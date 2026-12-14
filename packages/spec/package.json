@@ -1,6 +1,6 @@
 {
   "name": "@archwayai/connections-spec",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Archway Connections event envelope, consent gate, Shopify normalizer, person keys, and JSON Schema (Apache-2.0)",
   "keywords": [
     "archway",
