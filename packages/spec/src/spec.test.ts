@@ -426,6 +426,9 @@ describe("@archwayai/pixel wire compatibility", () => {
 
     assert.equal(isUndecidedConsent({ scope: "unknown", analytics_storage: "unknown", ad_storage: "unknown" }), true);
     assert.equal(isUndecidedConsent({ scope: "unknown", gpc: true }), true);
+    assert.equal(isUndecidedConsent({ scope: "unknown", source: "cmp" } as never), true);
+    assert.equal(isUndecidedConsent({ scope: "unknown", analytics: false } as never), false);
+    assert.equal(isUndecidedConsent({ scope: "unknown", categoryPreferences: { Analytics: false } } as never), false);
     assert.equal(isUndecidedConsent({ scope: "unknown", ad_storage: "denied" }), false);
     assert.equal(isUndecidedConsent({ scope: "unknown", analytics_storage: "granted" }), false);
     assert.equal(isUndecidedConsent({ scope: "unknown", functionality_storage: "denied" } as never), false);
@@ -506,6 +509,8 @@ describe("@archwayai/pixel wire compatibility", () => {
       ["unknown with denied ad_storage only", { consent_scope: "unknown", ad_storage: "denied" }, "denied"],
       ["unknown with mixed unknown/denied purposes", { consent_scope: "unknown", analytics_storage: "unknown", ad_storage: "denied" }, "unknown"],
       ["unknown with denied functionality_storage", { ...heldConsent, functionality_storage: "denied" }, "unknown"],
+      ["unknown with legacy analytics:false", { scope: "unknown", analytics: false }, "unknown"],
+      ["unknown with categoryPreferences Analytics:false", { scope: "unknown", categoryPreferences: { Analytics: false } }, "unknown"],
       ["unknown with analytics_storage granted", { consent_scope: "unknown", analytics_storage: "granted" }, "unknown"],
       ["unknown with sale_of_data:false", { consent_scope: "unknown", sale_of_data: false }, "unknown"],
       ["legacy sale_of_data:false only", { sale_of_data: false }, "unknown"],

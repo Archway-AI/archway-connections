@@ -26,20 +26,40 @@ function bareShopifyId(raw: string): string {
   return m ? m[1]! : trimmed;
 }
 
+const UNDECIDED_CONSENT_KEYS = new Set([
+  "scope",
+  "policy_revision",
+  "analytics_storage",
+  "ad_storage",
+  "ad_user_data",
+  "ad_personalization",
+  "functionality_storage",
+  "sale_of_data",
+  "gpc",
+  "region",
+  "source",
+]);
+
 /**
  * True when a schema-valid consent block represents an undecided pre-consent capture placeholder (`scope: "unknown"`,
- * every present purpose/functionality/sale_of_data field still `"unknown"`, and storable), such as `@archwayai/pixel`
- * events buffered before the CMP banner was answered. `gpc: true` is allowed here as a browser marketing cap and is
- * preserved onto the promoted consent block so marketing consent can never bypass GPC.
+ * only recognized canonical/`@archwayai/pixel` consent fields present, every present purpose/functionality/sale_of_data
+ * field still `"unknown"`, and storable), such as `@archwayai/pixel` events buffered before the CMP banner was
+ * answered. `gpc: true` is allowed here as a browser marketing cap and is preserved onto the promoted consent block
+ * so marketing consent can never bypass GPC.
  */
 export function isUndecidedConsent(c: ConsentBlock | undefined): boolean {
   if (!c) return false;
+  const raw = obj(c);
+  if (!raw) return false;
+  for (const key of Object.keys(raw)) {
+    if (!UNDECIDED_CONSENT_KEYS.has(key)) return false;
+  }
   const parsed = ConsentBlock.safeParse(c);
   if (!parsed.success || parsed.data.scope !== "unknown") return false;
   if (firstUnstorable(c)) return false;
-  const raw = c as Record<string, unknown>;
   if (raw.sale_of_data !== undefined && raw.sale_of_data !== "unknown") return false;
   if (raw.functionality_storage !== undefined && raw.functionality_storage !== "unknown") return false;
+  if (raw.source !== undefined && (typeof raw.source !== "string" || raw.source.length > 32)) return false;
   const { analytics_storage, ad_storage, ad_user_data, ad_personalization } = parsed.data;
   return (
     (analytics_storage === undefined || analytics_storage === "unknown") &&
