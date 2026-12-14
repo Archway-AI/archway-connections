@@ -343,9 +343,57 @@ describe("@archwayai/pixel wire compatibility", () => {
     assert.ok(noConvKey.ok);
     assert.equal(noConvKey.event.event_id, "00000000-0000-4000-8000-000000000104");
     assert.equal(noConvKey.event.properties.order_id, "5551234571");
+
+    // Whitespace-only order_id falls back cleanly to conversion_key.
+    const wsOrderId = parseEvent({
+      protocol_version: "archway.event.v1",
+      event_id: "00000000-0000-4000-8000-000000000105",
+      type: "track",
+      event_name: "purchase_observed",
+      source: "web",
+      consent: { consent_scope: "marketing" },
+      properties: { order_id: "   ", conversion_key: "order:gid://shopify/Order/5551234572", currency: "USD", value_minor: 2400 },
+    });
+    assert.ok(wsOrderId.ok, JSON.stringify(!wsOrderId.ok && wsOrderId.issues));
+    assert.equal(wsOrderId.event.properties.order_id, "5551234572");
+    assert.equal(wsOrderId.event.event_id, "purchase_5551234572");
+
+    // Trust=2 shopify_checkout source MUST NOT derive purchase_<orderId> (prevents colliding with Commerce orders/paid).
+    const checkoutSrc = parseEvent({
+      protocol_version: "archway.event.v1",
+      event_id: "00000000-0000-4000-8000-000000000106",
+      type: "track",
+      event_name: "purchase_observed",
+      source: "shopify_checkout",
+      consent: { consent_scope: "marketing" },
+      properties: { conversion_key: "order:5551234573", order_id: "5551234573", currency: "USD", value_minor: 2400 },
+    });
+    assert.ok(checkoutSrc.ok);
+    assert.equal(checkoutSrc.event.event_id, "00000000-0000-4000-8000-000000000106");
+
+    // Unsafe characters (slash, non-ASCII), symbol-only, or >100-char order IDs keep their caller UUID to avoid collisions.
+    for (const [idx, rawOrder] of [
+      ["0107", "shop/order-1"],
+      ["0108", "___"],
+      ["0109", "注文一"],
+      ["0110", `ord_${"a".repeat(105)}`],
+    ] as const) {
+      const uuid = `00000000-0000-4000-8000-00000000${idx}`;
+      const r = parseEvent({
+        protocol_version: "archway.event.v1",
+        event_id: uuid,
+        type: "track",
+        event_name: "purchase_observed",
+        source: "web",
+        consent: { consent_scope: "marketing" },
+        properties: { conversion_key: `order:${rawOrder}`, order_id: rawOrder, currency: "USD", value_minor: 2400 },
+      });
+      assert.ok(r.ok, rawOrder);
+      assert.equal(r.event.event_id, uuid, `unsafe/long order_id ${rawOrder} must keep caller UUID`);
+    }
   });
 
-  it("promotes held pre-consent unknown events under decided batch consent without overriding explicit per-event decisions or source defaults", () => {
+  it("promotes held pre-consent unknown events under explicit batchConsent while preserving GPC caps, opt-outs, validation, and fail-closed defaults.consent", () => {
     const heldConsent = {
       consent_scope: "unknown",
       analytics_storage: "unknown",
@@ -377,8 +425,12 @@ describe("@archwayai/pixel wire compatibility", () => {
     };
 
     assert.equal(isUndecidedConsent({ scope: "unknown", analytics_storage: "unknown", ad_storage: "unknown" }), true);
-    assert.equal(isUndecidedConsent({ scope: "unknown", gpc: true }), false);
+    assert.equal(isUndecidedConsent({ scope: "unknown", gpc: true }), true);
     assert.equal(isUndecidedConsent({ scope: "unknown", ad_storage: "denied" }), false);
+    assert.equal(isUndecidedConsent({ scope: "unknown", analytics_storage: "granted" }), false);
+    assert.equal(isUndecidedConsent({ scope: "unknown", functionality_storage: "denied" } as never), false);
+    assert.equal(isUndecidedConsent({ scope: "unknown", gpc: "true" } as never), false);
+    assert.equal(isUndecidedConsent({ scope: "unknown", policy_revision: "\u0000" }), false);
     assert.equal(isUndecidedConsent({ scope: "denied" }), false);
 
     const heldPage = {
@@ -390,24 +442,46 @@ describe("@archwayai/pixel wire compatibility", () => {
       context: { page_path: "/landing", click_ids: { gclid: "g_held", ga: "GA1.1.5.6" } },
     };
 
-    // Direct parseEvent conformance caller passing release batch consent as `defaults.consent`
-    const viaDirectConsent = parseEvent(heldPage, { consent: marketingBatch });
-    assert.ok(viaDirectConsent.ok);
-    assert.equal(effectiveScope(viaDirectConsent.event.consent), "marketing");
-    assert.equal(viaDirectConsent.event.consent.region, "US-CA");
+    // Fallback `defaults.consent` alone MUST NEVER override explicit per-event `unknown` (fail-closed backwards compatibility).
+    const viaFallbackConsentOnly = parseEvent(heldPage, { consent: marketingBatch });
+    assert.ok(viaFallbackConsentOnly.ok);
+    assert.equal(effectiveScope(viaFallbackConsentOnly.event.consent), "unknown");
 
-    // Server /v1/batch path passing `batchConsent` alongside `consentIsSourceDefault: true`
-    const viaBatchConsent = parseEvent(heldPage, { consent: { scope: "unknown" }, consentIsSourceDefault: true, batchConsent: marketingBatch });
+    // Explicit `batchConsent` promotes held pre-consent events to decided batch scope.
+    const viaBatchConsent = parseEvent(heldPage, { consent: { scope: "unknown" }, batchConsent: marketingBatch });
     assert.ok(viaBatchConsent.ok);
     assert.equal(effectiveScope(viaBatchConsent.event.consent), "marketing");
+    assert.equal(viaBatchConsent.event.consent.region, "US-CA");
 
-    const viaAnalyticsBatch = parseEvent(heldPage, { consent: { scope: "unknown" }, consentIsSourceDefault: true, batchConsent: analyticsBatch });
+    const viaAnalyticsBatch = parseEvent(heldPage, { consent: { scope: "unknown" }, batchConsent: analyticsBatch });
     assert.ok(viaAnalyticsBatch.ok);
     assert.equal(effectiveScope(viaAnalyticsBatch.event.consent), "analytics");
 
-    const viaDeniedBatch = parseEvent(heldPage, { consent: { scope: "unknown" }, consentIsSourceDefault: true, batchConsent: deniedBatch });
+    const viaDeniedBatch = parseEvent(heldPage, { consent: { scope: "unknown" }, batchConsent: deniedBatch });
     assert.ok(viaDeniedBatch.ok);
     assert.equal(effectiveScope(viaDeniedBatch.event.consent), "denied");
+
+    // Held pre-consent GPC visitor (`gpc: true`): promotes to analytics under analytics/marketing batch (preserving `gpc: true` cap!), never marketing.
+    const gpcHeldPage = { ...heldPage, consent: { ...heldConsent, gpc: true } };
+    const gpcUnderAnalytics = parseEvent(gpcHeldPage, { batchConsent: { ...analyticsBatch, gpc: true } });
+    assert.ok(gpcUnderAnalytics.ok);
+    assert.equal(effectiveScope(gpcUnderAnalytics.event.consent), "analytics");
+    assert.equal(gpcUnderAnalytics.event.consent.gpc, true);
+
+    const gpcUnderMarketing = parseEvent(gpcHeldPage, { batchConsent: marketingBatch });
+    assert.ok(gpcUnderMarketing.ok);
+    assert.equal(gpcUnderMarketing.event.consent.gpc, true);
+    assert.equal(effectiveScope(gpcUnderMarketing.event.consent), "analytics");
+
+    const gpcUnderDenied = parseEvent(gpcHeldPage, { batchConsent: deniedBatch });
+    assert.ok(gpcUnderDenied.ok);
+    assert.equal(effectiveScope(gpcUnderDenied.event.consent), "denied");
+
+    // Legacy Segment `{ categoryPreferences: {}, gpc: true }` preserves `gpc: true` and cannot escalate to marketing.
+    const segGpc = parseEvent({ ...heldPage, consent: { categoryPreferences: {}, gpc: true } }, { batchConsent: marketingBatch });
+    assert.ok(segGpc.ok);
+    assert.equal(segGpc.event.consent.gpc, true);
+    assert.equal(effectiveScope(segGpc.event.consent), "analytics");
 
     // Held pre-consent purchase_observed promoted under marketing batch also derives purchase_<orderId>
     const heldPurchase = parseEvent({
@@ -423,23 +497,32 @@ describe("@archwayai/pixel wire compatibility", () => {
     assert.equal(effectiveScope(heldPurchase.event.consent), "marketing");
     assert.equal(heldPurchase.event.event_id, "purchase_777001");
 
-    // Server source default (`consentIsSourceDefault: true`, no `batchConsent`) MUST NEVER override explicit per-event `unknown`
-    const viaSourceDefaultOnly = parseEvent(heldPage, { consent: { scope: "marketing" }, consentIsSourceDefault: true });
-    assert.ok(viaSourceDefaultOnly.ok);
-    assert.equal(effectiveScope(viaSourceDefaultOnly.event.consent), "unknown");
-
-    // Explicit per-event denied, analytics, denied purpose, gpc:true, or sale_of_data:false MUST NEVER be promoted by a marketing batch header
+    // Explicit per-event denied, analytics, denied purposes (including functionality_storage), or sale_of_data opt-outs MUST NEVER promote to marketing.
     for (const [label, eventConsent, expectedScope] of [
       ["explicit denied", { consent_scope: "denied", analytics_storage: "denied", ad_storage: "denied" }, "denied"],
       ["explicit analytics", { consent_scope: "analytics", analytics_storage: "granted", ad_storage: "denied" }, "analytics"],
       ["unknown with denied ad_storage only", { consent_scope: "unknown", ad_storage: "denied" }, "denied"],
       ["unknown with mixed unknown/denied purposes", { consent_scope: "unknown", analytics_storage: "unknown", ad_storage: "denied" }, "unknown"],
-      ["unknown with gpc:true", { consent_scope: "unknown", gpc: true }, "unknown"],
+      ["unknown with denied functionality_storage", { ...heldConsent, functionality_storage: "denied" }, "unknown"],
+      ["unknown with analytics_storage granted", { consent_scope: "unknown", analytics_storage: "granted" }, "unknown"],
       ["unknown with sale_of_data:false", { consent_scope: "unknown", sale_of_data: false }, "unknown"],
+      ["legacy sale_of_data:false only", { sale_of_data: false }, "unknown"],
+      ["Segment empty categoryPreferences with sale_of_data:false", { categoryPreferences: {}, sale_of_data: false }, "unknown"],
     ] as const) {
       const r = parseEvent({ ...heldPage, consent: eventConsent }, { batchConsent: marketingBatch });
       assert.ok(r.ok, label);
       assert.equal(effectiveScope(r.event.consent), expectedScope, label);
+    }
+
+    // Malformed per-event consent objects with scope:'unknown' MUST fail validation rather than being promoted to marketing.
+    for (const [label, badConsent] of [
+      ["string gpc", { scope: "unknown", gpc: "true" }],
+      ["boolean ad_storage", { scope: "unknown", ad_storage: false }],
+      ["null-byte policy_revision", { scope: "unknown", policy_revision: "\u0000" }],
+      ["Segment string gpc", { categoryPreferences: {}, gpc: "true" }],
+    ] as const) {
+      const r = parseEvent({ ...heldPage, consent: badConsent }, { batchConsent: marketingBatch });
+      assert.equal(r.ok, false, `malformed consent (${label}) must be rejected`);
     }
 
     // Undecided batch consent (effectiveScope === "unknown") does not overwrite an undecided event
@@ -448,7 +531,7 @@ describe("@archwayai/pixel wire compatibility", () => {
     assert.equal(effectiveScope(undecidedBatch.event.consent), "unknown");
   });
 
-  it("extracts legacy encode:'engine' context.archway.click_ids (snake_case), campaign, and user_id", () => {
+  it("extracts legacy encode:'engine' context.archway.click_ids (snake_case), campaign, and user_id without swallowing malformed inputs", () => {
     const engineEvt = parseEvent({
       event_id: "purchase_5551234567",
       name: "checkout_completed",
@@ -479,14 +562,14 @@ describe("@archwayai/pixel wire compatibility", () => {
     assert.deepEqual(engineEvt.event.context.click_ids, { gclid: "g_eng_1", fbclid: "fb_eng_1", ga: "GA1.1.9.8", aleid: "al_eng_1" });
     assert.deepEqual(engineEvt.event.context.campaign, { source: "meta", medium: "cpc", name: "fall_drop", term: "boots", content: "ad_1" });
 
-    // Empty top-level click_ids/campaign objects still fall back to context.archway; non-empty top-level values take precedence.
+    // Empty top-level click_ids/campaign objects and empty archway.click_ids fall back cleanly; non-empty top-level values take precedence.
     const emptyTopLevel = parseEvent({
       event_id: "evt_eng_empty_01",
       name: "page_viewed",
       context: {
         click_ids: {},
         campaign: {},
-        archway: { click_ids: { gclid: "g_fallback" }, campaign: { source: "email", campaign: "winback" } },
+        archway: { click_ids: {}, clickIds: { gclid: "g_fallback" }, campaign: { source: "email", campaign: "winback" } },
       },
     }, { consent: { scope: "marketing" } });
     assert.ok(emptyTopLevel.ok);
@@ -505,6 +588,17 @@ describe("@archwayai/pixel wire compatibility", () => {
     assert.ok(explicitTopLevel.ok);
     assert.deepEqual(explicitTopLevel.event.context.click_ids, { gclid: "g_top" });
     assert.deepEqual(explicitTopLevel.event.context.campaign, { source: "google", name: "brand" });
+
+    // Malformed legacy click_ids / clickIds / campaign MUST reach schema validation and be rejected (never silently dropped).
+    for (const [label, archway] of [
+      ["malformed snake click_ids", { click_ids: "broken" }],
+      ["malformed camel clickIds", { clickIds: "broken" }],
+      ["malformed snake click_ids must not fall through to camel", { click_ids: "broken", clickIds: { gclid: "ok" } }],
+      ["malformed campaign", { campaign: "broken" }],
+    ] as const) {
+      const bad = parseEvent({ event_id: "evt_eng_bad_01", name: "page_viewed", context: { archway } }, { consent: { scope: "marketing" } });
+      assert.equal(bad.ok, false, `${label} must be rejected`);
+    }
   });
 });
 

@@ -1,6 +1,6 @@
 // Ingest: raw producer input -> validated, consent-gated, stored once, routed. The same function serves the track API, the engine source and the pixel forward.
 import { createHash } from "node:crypto";
-import { applyConsentGate, consentFromCategories, effectiveScope, hasStatedConsent, legacyPersonKeyAliases, parseEvent, personKeys, sourceTrust } from "@archwayai/connections-spec";
+import { applyConsentGate, ConsentBlock, consentFromCategories, effectiveScope, firstUnstorable, hasStatedConsent, legacyPersonKeyAliases, parseEvent, personKeys, sourceTrust } from "@archwayai/connections-spec";
 import type { ArchwayEvent, NormalizeDefaults } from "@archwayai/connections-spec";
 import { and, desc, eq, gte, lt, lte, ne, or, sql } from "drizzle-orm";
 import type { Deps } from "./deps.ts";
@@ -74,7 +74,6 @@ export function defaultsFor(source: SourceRow, meta: RequestMeta, deps: Pick<Dep
     source: serverKind ? "server" : "web",
     environment: source.environment,
     consent: { scope: source.defaultConsentScope },
-    consentIsSourceDefault: true,
     now: nowOf(deps),
     ...(meta.sentAt ? { sentAt: meta.sentAt } : {}),
     ...(serverKind ? {} : { ip: meta.ip, userAgent: meta.userAgent, origin: meta.origin }),
@@ -394,7 +393,19 @@ async function enrichServerPurchaseFromLateBrowser(tx: Deps, source: SourceRow, 
 export async function ingestRaw(deps: Deps, source: SourceRow, raw: unknown[], meta: RequestMeta, batchConsent?: unknown): Promise<IngestResult[]> {
   const results: IngestResult[] = new Array<IngestResult>(raw.length);
   const todo: { at: number; event: ArchwayEvent; stated: boolean; raw: unknown }[] = [];
-  const normalizedBatchConsent = batchConsent !== undefined ? consentFromCategories(batchConsent) : undefined;
+  let normalizedBatchConsent: ConsentBlock | undefined;
+  if (batchConsent !== undefined) {
+    const candidate = consentFromCategories(batchConsent);
+    const parsedBatch = candidate ? ConsentBlock.safeParse(candidate) : undefined;
+    if (!parsedBatch?.success || firstUnstorable(parsedBatch.data)) {
+      return raw.map((item) => {
+        const rec = item as { event_id?: unknown; messageId?: unknown } | null | undefined;
+        const id = typeof rec?.event_id === "string" ? rec.event_id : typeof rec?.messageId === "string" ? rec.messageId : null;
+        return { event_id: id, status: "rejected", issues: [{ path: "consent", message: "invalid batch consent" }] };
+      });
+    }
+    normalizedBatchConsent = candidate;
+  }
   const baseDefaults = defaultsFor(source, meta, deps);
   const parseDefaults = normalizedBatchConsent ? { ...baseDefaults, batchConsent: normalizedBatchConsent } : baseDefaults;
   for (const [at, item] of raw.entries()) {

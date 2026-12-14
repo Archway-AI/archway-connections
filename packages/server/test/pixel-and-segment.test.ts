@@ -311,6 +311,75 @@ describe("@archwayai/pixel@3.0.0 + @archwayai/cmp@1.0.0 -> Connections -> Signed
     });
     assert.equal(explicitUnknownTrack.status, 202, explicitUnknownTrack.text);
     assert.equal(explicitUnknownTrack.json.results[0].consent_scope, "unknown");
+
+    // Held pre-consent GPC visitor flushed under analytics batch consent promotes cleanly to analytics (delivers to GA4, blocks Meta, never writes `unknown` withdrawal).
+    outbound.length = 0;
+    const gpcRes = await t.call("POST", "/v1/batch", {
+      key: w.writeKey,
+      headers: { origin: "https://shop.example.com", "user-agent": "Mozilla/5.0" },
+      body: {
+        protocol_version: "archway.event.v1",
+        sent_at: "2026-12-11T11:59:55.000Z",
+        consent: {
+          consent_scope: "analytics",
+          analytics_storage: "granted",
+          ad_storage: "denied",
+          ad_user_data: "denied",
+          ad_personalization: "denied",
+          gpc: true,
+          source: "cmp",
+        },
+        events: [{
+          protocol_version: "archway.event.v1",
+          event_id: "00000000-0000-4000-8000-000000001003",
+          type: "page",
+          event_name: "page_view",
+          occurred_at: "2026-12-11T11:59:15.000Z",
+          identity: { instance_id: "cid_gpc_held_1" },
+          context: { page_path: "/gpc-landing", click_ids: { ga: "GA1.1.444.555", gclid: "g_gpc_dropped" } },
+          consent: {
+            consent_scope: "unknown",
+            analytics_storage: "unknown",
+            ad_storage: "unknown",
+            ad_user_data: "unknown",
+            ad_personalization: "unknown",
+            functionality_storage: "unknown",
+            sale_of_data: "unknown",
+            gpc: true,
+            source: "unknown",
+          },
+          properties: {},
+        }],
+      },
+    });
+    assert.equal(gpcRes.status, 202, gpcRes.text);
+    assert.equal(gpcRes.json.results[0].consent_scope, "analytics");
+    const gpcWithdrawals = await t.deps.db.select().from(consentWithdrawals).where(eq(consentWithdrawals.personKey, "iid:cid_gpc_held_1"));
+    assert.equal(gpcWithdrawals.length, 1);
+    assert.equal(gpcWithdrawals[0]!.scope, "analytics", "GPC held event must record analytics scope, never unknown");
+    await runWorkerOnce(t.deps);
+    assert.ok(outbound.some((r) => r.url.includes("google-analytics.com")), "GPC held landing page_view must reach GA4");
+    assert.equal(outbound.some((r) => r.url.includes("graph.facebook.com")), false, "GPC held landing page_view must NOT reach Meta");
+
+    // Malformed batchConsent (non-object or invalid field) MUST fail closed with HTTP 400 and never inherit source default `marketing`.
+    for (const badConsent of ["denied", null, { scope: "marketing", gpc: "true" }] as const) {
+      const badBatch = await t.call("POST", "/v1/batch", {
+        key: mktSrc.json.write_key as string,
+        body: {
+          consent: badConsent,
+          events: [{
+            event_id: "00000000-0000-4000-8000-000000001004",
+            event_name: "page_view",
+            occurred_at: "2026-12-11T11:59:40.000Z",
+            identity: { instance_id: "cid_bad_batch_1" },
+          }],
+        },
+      });
+      assert.equal(badBatch.status, 400, `malformed batch consent ${JSON.stringify(badConsent)} must reject with 400`);
+      assert.equal(badBatch.json.accepted, 0);
+      assert.equal(badBatch.json.rejected, 1);
+      assert.equal(badBatch.json.results[0].issues[0].path, "consent");
+    }
   });
 
   it("deduplicates encode:'archway' browser UUID purchase_observed (GID conversion_key) with Commerce server orders/paid ($24 vs $25)", async () => {
