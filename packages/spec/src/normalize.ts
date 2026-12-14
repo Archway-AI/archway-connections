@@ -1,7 +1,7 @@
 // The one boundary that accepts other spellings. Producers (Archway Pixel, Shopify-named events, Segment analytics-next/swift/kotlin/server SDKs)
 // are rewritten to the canonical envelope here, then parsed once. Nothing else in the service knows the aliases.
 import { z } from "zod";
-import { allowsIdentityLinking, ConsentBlock, ConsentScope, effectiveScope } from "./consent.ts";
+import { allowsIdentityLinking, ConsentBlock, effectiveScope } from "./consent.ts";
 import { EventEnvelope, LEGACY_PROTOCOL_VERSIONS, PROTOCOL_VERSION, sourceTrust } from "./event.ts";
 import type { ArchwayEvent, EventSource } from "./event.ts";
 import { toMinor } from "./money.ts";
@@ -59,16 +59,21 @@ export function isUndecidedConsent(c: ConsentBlock | undefined): boolean {
 export function consentFromCategories(c: unknown): ConsentBlock | undefined {
   const o = obj(c);
   if (!o) return undefined;
-  if (ConsentScope.safeParse(o.scope).success) return o as ConsentBlock;
-  if (ConsentScope.safeParse(o.consent_scope).success) {
+  if (o.scope !== undefined) return o as ConsentBlock;
+  if (o.consent_scope !== undefined) {
     const out: Obj = { ...o, scope: o.consent_scope };
     delete out.consent_scope;
     return out as ConsentBlock;
   }
   const gpcField: Obj = o.gpc !== undefined ? { gpc: o.gpc } : {};
   const saleOptOut = o.sale_of_data === false || o.sale_of_data === "denied";
-  const saleField: Obj = o.sale_of_data !== undefined ? { sale_of_data: o.sale_of_data } : {};
-  const funcField: Obj = o.functionality_storage !== undefined ? { functionality_storage: o.functionality_storage } : {};
+  const extraFallbackFields: Obj = {};
+  for (const k of [
+    "analytics_storage", "ad_storage", "ad_user_data", "ad_personalization",
+    "functionality_storage", "sale_of_data", "gpc", "policy_revision", "region",
+  ] as const) {
+    if (o[k] !== undefined) extraFallbackFields[k] = o[k];
+  }
   const prefs = obj(o.categoryPreferences);
   if (prefs) {
     const lowered = new Map<string, boolean>();
@@ -80,14 +85,17 @@ export function consentFromCategories(c: unknown): ConsentBlock | undefined {
     if (marketing === true) return { scope: "marketing", analytics_storage: analytics === true ? "granted" : undefined, ad_storage: "granted", ad_user_data: saleOptOut ? "denied" : "granted", ...gpcField } as ConsentBlock;
     if (analytics === true) return { scope: "analytics", analytics_storage: "granted", ad_storage: "denied", ad_user_data: "denied", ...gpcField } as ConsentBlock;
     if (marketing === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ...gpcField } as ConsentBlock;
-    return { scope: "unknown", ...gpcField, ...saleField, ...funcField } as ConsentBlock;
+    return { scope: "unknown", ...extraFallbackFields } as ConsentBlock;
+  }
+  if ((o.analytics !== undefined && typeof o.analytics !== "boolean") || (o.marketing !== undefined && typeof o.marketing !== "boolean")) {
+    return undefined;
   }
   const { analytics, marketing } = o;
   if (analytics === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ad_personalization: "denied", ...gpcField } as ConsentBlock;
   if (marketing === true) return { scope: "marketing", analytics_storage: analytics === true ? "granted" : undefined, ad_storage: "granted", ad_user_data: saleOptOut ? "denied" : "granted", ...gpcField } as ConsentBlock;
   if (analytics === true) return { scope: "analytics", analytics_storage: "granted", ad_storage: "denied", ad_user_data: "denied", ...gpcField } as ConsentBlock;
   if (marketing === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ...gpcField } as ConsentBlock;
-  return { scope: "unknown", ...gpcField, ...saleField, ...funcField } as ConsentBlock;
+  return { scope: "unknown", ...extraFallbackFields } as ConsentBlock;
 }
 
 /** True when the raw payload explicitly stated consent (top-level `consent` or Segment `context.consent`), as opposed to relying on source defaults. */
@@ -322,17 +330,26 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   out.identity = identity;
   for (const k of ["clientId", "client_id", "anonymous_id", "anonymousId", "sessionId", "session_id", "userId", "user_id"]) delete out[k];
 
-  // Consent: explicit decided per-event consent wins; schema-valid undecided capture-time `unknown` placeholders
-  // (e.g. Pixel held pre-consent events) inherit explicit release-time `batchConsent` while preserving any `gpc: true`
-  // marketing cap. Fallback `defaults.consent` never overrides explicit per-event `unknown`.
-  const eventConsent = consentFromCategories(r.consent) ?? consentFromCategories(rawCtx.consent);
-  const releaseConsent = defaults.batchConsent;
-  if (eventConsent && isUndecidedConsent(eventConsent) && releaseConsent) {
-    const promoted: ConsentBlock = eventConsent.gpc === true ? { ...releaseConsent, gpc: true } : releaseConsent;
-    const parsedPromoted = ConsentBlock.safeParse(promoted);
-    out.consent = parsedPromoted.success && effectiveScope(parsedPromoted.data) !== "unknown" ? promoted : eventConsent;
+  // Consent: explicit decided per-event consent wins; explicit malformed consent is preserved for schema rejection;
+  // schema-valid undecided capture-time `unknown` placeholders (explicit `scope`/`consent_scope: "unknown"`, e.g. Pixel
+  // held pre-consent events) inherit explicit release-time `batchConsent` while preserving any `gpc: true` marketing cap.
+  // Fallback `defaults.consent` never overrides explicit per-event consent.
+  const rawEventConsent = r.consent !== undefined ? r.consent : rawCtx.consent;
+  if (rawEventConsent !== undefined) {
+    const eventConsent = consentFromCategories(rawEventConsent);
+    const rawConsentObj = obj(rawEventConsent);
+    const explicitUnknownScope = rawConsentObj?.scope === "unknown" || rawConsentObj?.consent_scope === "unknown";
+    if (!eventConsent) {
+      out.consent = rawConsentObj ? { ...rawConsentObj, scope: null } : rawEventConsent;
+    } else if (explicitUnknownScope && isUndecidedConsent(eventConsent) && defaults.batchConsent) {
+      const promoted: ConsentBlock = eventConsent.gpc === true ? { ...defaults.batchConsent, gpc: true } : defaults.batchConsent;
+      const parsedPromoted = ConsentBlock.safeParse(promoted);
+      out.consent = parsedPromoted.success && effectiveScope(parsedPromoted.data) !== "unknown" ? promoted : eventConsent;
+    } else {
+      out.consent = eventConsent;
+    }
   } else {
-    out.consent = eventConsent ?? defaults.batchConsent ?? defaults.consent ?? { scope: "unknown" };
+    out.consent = defaults.batchConsent ?? defaults.consent ?? { scope: "unknown" };
   }
 
   // Properties and traits.

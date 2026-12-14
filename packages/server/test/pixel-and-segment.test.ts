@@ -380,6 +380,26 @@ describe("@archwayai/pixel@3.0.0 + @archwayai/cmp@1.0.0 -> Connections -> Signed
       assert.equal(badBatch.json.rejected, 1);
       assert.equal(badBatch.json.results[0].issues[0].path, "consent");
     }
+
+    // Explicit malformed per-event consent (`"denied"`, `null`) inside a marketing batch MUST reject with 400 (never inherit batch marketing).
+    for (const badEventConsent of ["denied", null] as const) {
+      const badEvtBatch = await t.call("POST", "/v1/batch", {
+        key: w.writeKey,
+        body: {
+          consent: { consent_scope: "marketing", analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted" },
+          events: [{
+            event_id: "00000000-0000-4000-8000-000000001005",
+            event_name: "page_view",
+            occurred_at: "2026-12-11T11:59:42.000Z",
+            identity: { instance_id: "cid_bad_evt_consent_1" },
+            consent: badEventConsent,
+          }],
+        },
+      });
+      assert.equal(badEvtBatch.status, 400, `malformed event consent ${JSON.stringify(badEventConsent)} inside marketing batch must reject`);
+      assert.equal(badEvtBatch.json.accepted, 0);
+      assert.equal(badEvtBatch.json.rejected, 1);
+    }
   });
 
   it("deduplicates encode:'archway' browser UUID purchase_observed (GID conversion_key) with Commerce server orders/paid ($24 vs $25)", async () => {

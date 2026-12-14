@@ -477,11 +477,11 @@ describe("@archwayai/pixel wire compatibility", () => {
     assert.ok(gpcUnderDenied.ok);
     assert.equal(effectiveScope(gpcUnderDenied.event.consent), "denied");
 
-    // Legacy Segment `{ categoryPreferences: {}, gpc: true }` preserves `gpc: true` and cannot escalate to marketing.
+    // Legacy Segment `{ categoryPreferences: {}, gpc: true }` preserves `gpc: true` and stays unknown (never escalates).
     const segGpc = parseEvent({ ...heldPage, consent: { categoryPreferences: {}, gpc: true } }, { batchConsent: marketingBatch });
     assert.ok(segGpc.ok);
     assert.equal(segGpc.event.consent.gpc, true);
-    assert.equal(effectiveScope(segGpc.event.consent), "analytics");
+    assert.equal(effectiveScope(segGpc.event.consent), "unknown");
 
     // Held pre-consent purchase_observed promoted under marketing batch also derives purchase_<orderId>
     const heldPurchase = parseEvent({
@@ -497,10 +497,12 @@ describe("@archwayai/pixel wire compatibility", () => {
     assert.equal(effectiveScope(heldPurchase.event.consent), "marketing");
     assert.equal(heldPurchase.event.event_id, "purchase_777001");
 
-    // Explicit per-event denied, analytics, denied purposes (including functionality_storage), or sale_of_data opt-outs MUST NEVER promote to marketing.
+    // Explicit per-event denied, analytics, denied purposes (with or without scope), or sale_of_data opt-outs MUST NEVER promote to marketing.
     for (const [label, eventConsent, expectedScope] of [
       ["explicit denied", { consent_scope: "denied", analytics_storage: "denied", ad_storage: "denied" }, "denied"],
       ["explicit analytics", { consent_scope: "analytics", analytics_storage: "granted", ad_storage: "denied" }, "analytics"],
+      ["purpose refusal without scope", { ad_storage: "denied" }, "denied"],
+      ["Segment empty categoryPreferences with ad_storage denied", { categoryPreferences: {}, ad_storage: "denied" }, "denied"],
       ["unknown with denied ad_storage only", { consent_scope: "unknown", ad_storage: "denied" }, "denied"],
       ["unknown with mixed unknown/denied purposes", { consent_scope: "unknown", analytics_storage: "unknown", ad_storage: "denied" }, "unknown"],
       ["unknown with denied functionality_storage", { ...heldConsent, functionality_storage: "denied" }, "unknown"],
@@ -514,10 +516,16 @@ describe("@archwayai/pixel wire compatibility", () => {
       assert.equal(effectiveScope(r.event.consent), expectedScope, label);
     }
 
-    // Malformed per-event consent objects with scope:'unknown' MUST fail validation rather than being promoted to marketing.
+    // Explicit malformed per-event consent (non-object, invalid scope, invalid fields) MUST fail validation rather than inheriting batchConsent.
     for (const [label, badConsent] of [
+      ["string consent", "denied"],
+      ["null consent", null],
+      ["invalid scope", { scope: "deny" }],
+      ["invalid consent_scope", { consent_scope: "deny" }],
+      ["non-boolean legacy analytics", { analytics: "no" }],
       ["string gpc", { scope: "unknown", gpc: "true" }],
       ["boolean ad_storage", { scope: "unknown", ad_storage: false }],
+      ["boolean ad_storage without scope", { ad_storage: false }],
       ["null-byte policy_revision", { scope: "unknown", policy_revision: "\u0000" }],
       ["Segment string gpc", { categoryPreferences: {}, gpc: "true" }],
     ] as const) {
