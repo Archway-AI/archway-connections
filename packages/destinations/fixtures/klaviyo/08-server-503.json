@@ -1,0 +1,11 @@
+{
+  "name": "Klaviyo outage -> 503 -> retry",
+  "description": "Klaviyo recommends retrying 429 and 503 with exponential backoff. Body strings illustrative (UNVERIFIED).",
+  "sources": [ { "url": "https://developers.klaviyo.com/en/reference/create_event", "retrievedOn": "2026-12-06", "note": "4XX/5XX body: errors[] with id, code, title, detail, source.pointer" }, { "url": "https://developers.klaviyo.com/en/docs/rate_limits_and_error_handling", "retrievedOn": "2026-12-06", "note": "status code table, error example, Retry-After on 429" } ],
+  "config": {},
+  "credentials": { "private_api_key": "pk_fixture_0123456789abcdef" },
+  "events": [{ "event_id": "purchase_2001", "event_name": "purchase", "occurred_at": "2026-12-06T10:00:00Z", "source": "server", "traits": { "email": "jo@example.com" }, "properties": { "order_id": "2001", "currency": "USD", "value_minor": 1500 } }],
+  "expect": { "map": [{ "kind": "item", "vendorEventName": "Placed Order", "matchInputs": ["email"] }], "requests": [{ "method": "POST", "url": "https://a.klaviyo.com/api/events", "body": { "data": { "type": "event", "attributes": { "properties": { "OrderId": "2001" }, "time": "2026-12-06T10:00:00Z", "value": 15, "value_currency": "USD", "unique_id": "purchase_2001", "metric": { "data": { "type": "metric", "attributes": { "name": "Placed Order" } } }, "profile": { "data": { "type": "profile", "attributes": { "email": "jo@example.com" } } } } } } }] },
+  "responses": [{ "status": 503, "headers": { "content-type": "application/vnd.api+json" }, "body": { "errors": [{ "id": "7a1c6f1e-0000-4000-8000-000000000503", "status": 503, "code": "service_unavailable", "title": "Service unavailable.", "detail": "Try again later.", "source": { "pointer": "/data/" } }] } }],
+  "outcomes": [{ "ok": false, "class": "retry" }]
+}

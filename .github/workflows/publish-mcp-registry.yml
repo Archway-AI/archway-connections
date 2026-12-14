@@ -1,0 +1,58 @@
+name: Publish MCP Registry
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Validate server.json without publishing
+        type: boolean
+        default: false
+  release:
+    types: [published]
+
+permissions: {}
+
+concurrency:
+  group: publish-mcp-registry
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish @archwayai/connections-mcp to Official MCP Registry
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.27
+      MCP_PUBLISHER_TARBALL: mcp-publisher_linux_amd64.tar.gz
+      MCP_PUBLISHER_SHA256: a3cf5c66cc4c3fedaff7734482a6b3d043c8a420c5fa2726768e5c6d71fdd48b
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install verified mcp-publisher CLI
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          curl -fsSL \
+            "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/${MCP_PUBLISHER_TARBALL}" \
+            -o "${tmp}/${MCP_PUBLISHER_TARBALL}"
+          echo "${MCP_PUBLISHER_SHA256}  ${tmp}/${MCP_PUBLISHER_TARBALL}" | sha256sum -c -
+          tar -xzf "${tmp}/${MCP_PUBLISHER_TARBALL}" -C "${tmp}" mcp-publisher
+          install -m 0755 "${tmp}/mcp-publisher" "${RUNNER_TEMP}/mcp-publisher"
+          echo "${RUNNER_TEMP}" >> "$GITHUB_PATH"
+          "${RUNNER_TEMP}/mcp-publisher" --version
+
+      - name: Validate server.json
+        working-directory: packages/mcp
+        run: mcp-publisher validate
+
+      - name: Publish to Official MCP Registry via GitHub OIDC
+        if: ${{ inputs.dry_run != true }}
+        working-directory: packages/mcp
+        run: |
+          mcp-publisher login github-oidc
+          mcp-publisher publish

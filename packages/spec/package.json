@@ -1,0 +1,59 @@
+{
+  "name": "@archwayai/connections-spec",
+  "version": "0.2.0",
+  "description": "Archway Connections event envelope, consent gate, Shopify normalizer, person keys, and JSON Schema (Apache-2.0)",
+  "keywords": [
+    "archway",
+    "connections",
+    "analytics",
+    "cdp",
+    "event-spec",
+    "consent",
+    "privacy",
+    "ecommerce",
+    "shopify",
+    "zod"
+  ],
+  "author": "Archway AI",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./schema.json": "./schema/archway-event.v1.schema.json"
+  },
+  "files": [
+    "dist",
+    "schema",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "dependencies": {
+    "zod": "4.6.7"
+  },
+  "publishConfig": {
+    "access": "public",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      },
+      "./schema.json": "./schema/archway-event.v1.schema.json"
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Archway-AI/archway-connections.git",
+    "directory": "packages/spec"
+  },
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-connections/issues"
+  },
+  "homepage": "https://github.com/Archway-AI/archway-connections/tree/main/packages/spec#readme"
+}

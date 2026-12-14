@@ -1,0 +1,29 @@
+{
+  "name": "HTTP 200 ok:false channel_not_found classifies as drop",
+  "sources": [
+    {
+      "url": "https://api.slack.com/methods/chat.postMessage#errors",
+      "retrievedOn": "2026-12-11",
+      "note": "Permanent channel error returns HTTP 200 ok:false channel_not_found"
+    }
+  ],
+  "now": "2026-12-11T17:00:00Z",
+  "config": { "channel": "C0123456789" },
+  "credentials": { "bot_token": "xoxb-valid-token" },
+  "events": [
+    {
+      "event_id": "evt_slack_drop_1",
+      "event_name": "lead_created",
+      "occurred_at": "2026-12-11T17:00:00Z",
+      "source": "server",
+      "identity": { "user_id": "u_1" },
+      "consent": { "scope": "analytics" }
+    }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "lead_created", "matchInputs": ["uid"] }],
+    "requests": [{ "method": "POST", "url": "https://slack.com/api/chat.postMessage" }]
+  },
+  "responses": [{ "status": 200, "body": { "ok": false, "error": "channel_not_found" } }],
+  "outcomes": [{ "ok": false, "class": "drop" }]
+}

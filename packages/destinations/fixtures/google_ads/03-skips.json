@@ -1,0 +1,110 @@
+{
+  "name": "unconfigured, custom, eventMap-null and identifier-less events all skip; no request",
+  "sources": [
+    {
+      "url": "https://developers.google.com/google-ads/api/docs/conversions/upload-offline",
+      "retrievedOn": "2026-12-06",
+      "note": "REST request and response structure (two-conversion batch, EXPIRED_EVENT partial failure), schema summary table, email normalisation"
+    },
+    {
+      "url": "https://developers.google.com/google-ads/api/reference/rpc/v26/ClickConversion",
+      "retrievedOn": "2026-12-06",
+      "note": "ClickConversion fields, order_id one conversion per action, only hashed_email and hashed_phone_number"
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": {
+    "customerId": "1234567890",
+    "loginCustomerId": "9876543210",
+    "conversionActions": {
+      "purchase": "111",
+      "purchase_observed": "111",
+      "lead": "customers/1234567890/conversionActions/222"
+    },
+    "eventMap": {
+      "purchase_observed": null
+    }
+  },
+  "credentials": {
+    "client_id": "fixture-client-id.apps.googleusercontent.com",
+    "client_secret": "fixture-client-secret",
+    "refresh_token": "1//fixture-refresh-token"
+  },
+  "events": [
+    {
+      "event_id": "pv_00000001",
+      "event_name": "product_view",
+      "occurred_at": "2026-12-06T08:00:00Z",
+      "context": {
+        "click_ids": {
+          "gclid": "g-1"
+        }
+      },
+      "properties": {
+        "items": [
+          {
+            "item_id": "sku1"
+          }
+        ]
+      }
+    },
+    {
+      "event_id": "custom_0001",
+      "event_name": "wishlist_shared",
+      "occurred_at": "2026-12-06T08:00:00Z",
+      "context": {
+        "click_ids": {
+          "gclid": "g-1"
+        }
+      }
+    },
+    {
+      "event_id": "po_00000001",
+      "event_name": "purchase_observed",
+      "occurred_at": "2026-12-06T08:00:00Z",
+      "context": {
+        "click_ids": {
+          "gclid": "g-1"
+        }
+      },
+      "properties": {
+        "order_id": "9",
+        "currency": "USD",
+        "value_minor": 100
+      }
+    },
+    {
+      "event_id": "purchase_0009",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-06T08:00:00Z",
+      "traits": {
+        "phone": "(650) 555-1234"
+      },
+      "properties": {
+        "order_id": "9",
+        "currency": "USD",
+        "value_minor": 100
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "skip",
+        "reason": "no conversion action configured for product_view"
+      },
+      {
+        "kind": "skip",
+        "reason": "no conversion action configured for wishlist_shared"
+      },
+      {
+        "kind": "skip",
+        "reason": "eventMap skips purchase_observed"
+      },
+      {
+        "kind": "skip",
+        "reason": "no click id or identifier"
+      }
+    ]
+  }
+}

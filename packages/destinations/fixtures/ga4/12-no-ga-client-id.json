@@ -1,0 +1,95 @@
+{
+  "name": "12-no-ga-client-id",
+  "description": "Server events with no usable _ga client id are skipped with the reason 'no ga client id' and nothing is sent. The Archway instance id is never used as a fallback client_id. Covers: no click ids at all, an instance id only, a malformed _ga value, and an ad click id (gclid) that is not a client id.",
+  "sources": [
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/reference?client_type=gtag",
+      "retrievedOn": "2026-12-06",
+      "note": "transport, query params, JSON body fields, consent values, 25 events, 2xx-on-receipt, region1 EU host, reserved names"
+    },
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/sending-events?client_type=gtag",
+      "retrievedOn": "2026-12-06",
+      "note": "request format with client_id, per-event timestamp_micros beside name, limits, page_view for web streams"
+    }
+  ],
+  "config": {
+    "measurementId": "G-TEST123"
+  },
+  "credentials": {
+    "api_secret": "test_secret_abc123"
+  },
+  "events": [
+    {
+      "event_id": "evt_noga_000001",
+      "event_name": "page_view",
+      "source": "server",
+      "consent": {
+        "scope": "analytics"
+      }
+    },
+    {
+      "event_id": "evt_noga_000002",
+      "event_name": "page_view",
+      "source": "server",
+      "identity": {
+        "instance_id": "inst_only"
+      },
+      "consent": {
+        "scope": "analytics"
+      }
+    },
+    {
+      "event_id": "evt_noga_000003",
+      "event_name": "page_view",
+      "source": "server",
+      "identity": {
+        "instance_id": "inst_bad"
+      },
+      "context": {
+        "click_ids": {
+          "ga": "GA1.2.abc"
+        }
+      },
+      "consent": {
+        "scope": "analytics"
+      }
+    },
+    {
+      "event_id": "evt_noga_000004",
+      "event_name": "lead",
+      "source": "server",
+      "identity": {
+        "instance_id": "inst_gclid"
+      },
+      "context": {
+        "click_ids": {
+          "gclid": "Cj0KCQiAfixture"
+        }
+      },
+      "consent": {
+        "scope": "marketing"
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "skip",
+        "reason": "^no ga client id"
+      },
+      {
+        "kind": "skip",
+        "reason": "^no ga client id"
+      },
+      {
+        "kind": "skip",
+        "reason": "^no ga client id"
+      },
+      {
+        "kind": "skip",
+        "reason": "^no ga client id"
+      }
+    ]
+  }
+}

@@ -1,0 +1,286 @@
+{
+  "name": "batch of three: success, EXPIRED_EVENT (drop) and TOO_RECENT_EVENT (retry) by conversions[i] index; wbraid-only sends no identifiers",
+  "sources": [
+    {
+      "url": "https://developers.google.com/google-ads/api/docs/conversions/upload-offline",
+      "retrievedOn": "2026-12-06",
+      "note": "REST request and response structure (two-conversion batch, EXPIRED_EVENT partial failure), schema summary table, email normalisation"
+    },
+    {
+      "url": "https://developers.google.com/google-ads/api/reference/rpc/v26/ConversionUploadErrorEnum.ConversionUploadError",
+      "retrievedOn": "2026-12-06",
+      "note": "ConversionUploadError values and descriptions"
+    },
+    {
+      "url": "https://developers.google.com/google-ads/api/reference/rpc/v26/ClickConversion",
+      "retrievedOn": "2026-12-06",
+      "note": "ClickConversion fields, order_id one conversion per action, only hashed_email and hashed_phone_number"
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": {
+    "customerId": "1234567890",
+    "loginCustomerId": "9876543210",
+    "conversionActions": {
+      "purchase": "111",
+      "purchase_observed": "111",
+      "lead": "customers/1234567890/conversionActions/222"
+    }
+  },
+  "credentials": {
+    "client_id": "fixture-client-id.apps.googleusercontent.com",
+    "client_secret": "fixture-client-secret",
+    "refresh_token": "1//fixture-refresh-token"
+  },
+  "events": [
+    {
+      "event_id": "purchase_2001",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-05T14:30:00-05:00",
+      "source": "server",
+      "consent": {
+        "scope": "marketing",
+        "ad_storage": "granted",
+        "ad_user_data": "granted"
+      },
+      "properties": {
+        "order_id": "2001",
+        "currency": "USD",
+        "value_minor": 8000
+      },
+      "traits": {
+        "email": "buyer@example.org"
+      },
+      "context": {
+        "click_ids": {
+          "gclid": "EAIaIQobChMI-fixture-2001"
+        }
+      }
+    },
+    {
+      "event_id": "purchase_2002",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-05T14:30:00-05:00",
+      "source": "server",
+      "consent": {
+        "scope": "marketing",
+        "ad_storage": "granted",
+        "ad_user_data": "granted"
+      },
+      "properties": {
+        "order_id": "2002",
+        "currency": "USD",
+        "value_minor": 8000
+      },
+      "context": {
+        "click_ids": {
+          "gclid": "EAIaIQobChMI_expired"
+        }
+      }
+    },
+    {
+      "event_id": "purchase_2003",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-05T14:30:00-05:00",
+      "source": "server",
+      "consent": {
+        "scope": "marketing",
+        "ad_storage": "granted",
+        "ad_user_data": "granted"
+      },
+      "properties": {
+        "order_id": "2003",
+        "currency": "USD",
+        "value_minor": 8000
+      },
+      "traits": {
+        "email": "second@example.org"
+      },
+      "context": {
+        "click_ids": {
+          "wbraid": "fixture-wbraid-2003"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "customers/1234567890/conversionActions/111",
+        "matchInputs": [
+          "gclid",
+          "hashed_email"
+        ]
+      },
+      {
+        "kind": "item",
+        "vendorEventName": "customers/1234567890/conversionActions/111",
+        "matchInputs": [
+          "gclid"
+        ]
+      },
+      {
+        "kind": "item",
+        "vendorEventName": "customers/1234567890/conversionActions/111",
+        "matchInputs": [
+          "wbraid"
+        ]
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://www.googleapis.com/oauth2/v3/token",
+        "headers": {
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "bodyText": "grant_type=refresh_token&client_id=fixture-client-id.apps.googleusercontent.com&client_secret=fixture-client-secret&refresh_token=1%2F%2Ffixture-refresh-token"
+      },
+      {
+        "method": "POST",
+        "url": "https://googleads.googleapis.com/v26/customers/1234567890:uploadClickConversions",
+        "headers": {
+          "authorization": "Bearer ya29.fixture-access-token",
+          "content-type": "application/json",
+          "login-customer-id": "9876543210"
+        },
+        "body": {
+          "conversions": [
+            {
+              "conversionAction": "customers/1234567890/conversionActions/111",
+              "conversionDateTime": "2026-12-05 19:30:00+00:00",
+              "orderId": "2001",
+              "conversionValue": 80,
+              "currencyCode": "USD",
+              "consent": {
+                "adUserData": "GRANTED"
+              },
+              "gclid": "EAIaIQobChMI-fixture-2001",
+              "userIdentifiers": [
+                {
+                  "userIdentifierSource": "FIRST_PARTY",
+                  "hashedEmail": "d1cfbef9e411da5f82963d902ba8b65dd940a74c9328561c1211083b9b967cc1"
+                }
+              ]
+            },
+            {
+              "conversionAction": "customers/1234567890/conversionActions/111",
+              "conversionDateTime": "2026-12-05 19:30:00+00:00",
+              "orderId": "2002",
+              "conversionValue": 80,
+              "currencyCode": "USD",
+              "consent": {
+                "adUserData": "GRANTED"
+              },
+              "gclid": "EAIaIQobChMI_expired"
+            },
+            {
+              "conversionAction": "customers/1234567890/conversionActions/111",
+              "conversionDateTime": "2026-12-05 19:30:00+00:00",
+              "orderId": "2003",
+              "conversionValue": 80,
+              "currencyCode": "USD",
+              "consent": {
+                "adUserData": "GRANTED"
+              },
+              "wbraid": "fixture-wbraid-2003"
+            }
+          ],
+          "partialFailure": true
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "access_token": "ya29.fixture-access-token",
+        "expires_in": 3599,
+        "scope": "https://www.googleapis.com/auth/adwords",
+        "token_type": "Bearer"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=UTF-8"
+      },
+      "body": {
+        "results": [
+          {
+            "conversionAction": "customers/1234567890/conversionActions/111",
+            "conversionDateTime": "2026-12-05 19:30:00+00:00",
+            "gclid": "EAIaIQobChMI-fixture-2001"
+          },
+          {},
+          {}
+        ],
+        "jobId": "9223372036854777",
+        "partialFailureError": {
+          "code": 3,
+          "message": "The imported event can't be recorded because its click occurred before this conversion's click-through window. Make sure you import the most recent data., at conversions[1].gclid",
+          "details": [
+            {
+              "@type": "type.googleapis.com/google.ads.googleads.v26.errors.GoogleAdsFailure",
+              "errors": [
+                {
+                  "errorCode": {
+                    "conversionUploadError": "EXPIRED_EVENT"
+                  },
+                  "message": "The imported event can't be recorded because its click occurred before this conversion's click-through window. Make sure you import the most recent data.",
+                  "location": {
+                    "fieldPathElements": [
+                      {
+                        "fieldName": "conversions",
+                        "index": 1
+                      },
+                      {
+                        "fieldName": "gclid"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "errorCode": {
+                    "conversionUploadError": "TOO_RECENT_EVENT"
+                  },
+                  "message": "The click associated with the given identifier or iOS URL parameter occurred less than 6 hours ago. Retry after 6 hours have passed.",
+                  "location": {
+                    "fieldPathElements": [
+                      {
+                        "fieldName": "conversions",
+                        "index": 2
+                      },
+                      {
+                        "fieldName": "wbraid"
+                      }
+                    ]
+                  }
+                }
+              ],
+              "requestId": "fixture-request-id"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    },
+    {
+      "ok": false,
+      "class": "drop"
+    },
+    {
+      "ok": false,
+      "class": "retry"
+    }
+  ]
+}

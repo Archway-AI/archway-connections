@@ -1,0 +1,98 @@
+{
+  "name": "11-eu-endpoint-consent-denied",
+  "description": "EU endpoint; ad_user_data and ad_personalization denied map to DENIED and keep user_data out even with includeUserData on.",
+  "sources": [
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/reference?client_type=gtag",
+      "retrievedOn": "2026-12-06",
+      "note": "transport, query params, JSON body fields, consent values, 25 events, 2xx-on-receipt, region1 EU host, reserved names. Success is \"a 2xx status\"; the exact code is not documented, and 200 is used because the harness cannot build a 204 response"
+    },
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/ga4/uid-data",
+      "retrievedOn": "2026-12-06",
+      "note": "user_data fields, normalisation and SHA-256 hex hashing"
+    },
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/reference/events?tech=aw_measurement_protocol",
+      "retrievedOn": "2026-12-06",
+      "note": "recommended events and params, items fields"
+    }
+  ],
+  "config": {
+    "measurementId": "G-TEST123",
+    "regionalEndpoint": "eu",
+    "includeUserData": true
+  },
+  "credentials": {
+    "api_secret": "test_secret_abc123"
+  },
+  "events": [
+    {
+      "event_id": "evt_eu_000000001",
+      "event_name": "lead",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "identity": {
+        "instance_id": "inst_eu",
+        "user_id": "u_7"
+      },
+      "traits": {
+        "email": "ana@example.com"
+      },
+      "consent": {
+        "scope": "analytics",
+        "analytics_storage": "granted",
+        "ad_storage": "denied",
+        "ad_user_data": "denied",
+        "ad_personalization": "denied"
+      },
+      "context": {
+        "click_ids": {
+          "ga": "GA1.1.151.515"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "generate_lead",
+        "matchInputs": [
+          "ga",
+          "user_id"
+        ]
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://region1.google-analytics.com/mp/collect?measurement_id=G-TEST123&api_secret=test_secret_abc123",
+        "body": {
+          "client_id": "151.515",
+          "user_id": "u_7",
+          "consent": {
+            "ad_user_data": "DENIED",
+            "ad_personalization": "DENIED"
+          },
+          "events": [
+            {
+              "name": "generate_lead",
+              "timestamp_micros": 1796558340000000,
+              "params": {}
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    }
+  ]
+}

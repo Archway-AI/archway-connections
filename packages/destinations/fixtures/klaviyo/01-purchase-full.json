@@ -1,0 +1,47 @@
+{
+  "name": "purchase with full identity -> Placed Order",
+  "description": "A server-verified order with email, phone, user id and the kx click id. Body follows the guide's server-side Placed Order example; Klaviyo answers 202 with no body.",
+  "sources": [
+    { "url": "https://developers.klaviyo.com/en/reference/create_event", "retrievedOn": "2026-12-06", "note": "endpoint, revision 2026-10-15, body fields, 202 with no body" },
+    { "url": "https://developers.klaviyo.com/en/docs/guide_to_integrating_a_platform_without_a_pre_built_klaviyo_integration", "retrievedOn": "2026-12-06", "note": "Placed Order properties (OrderId, Categories, ItemNames, Brands, DiscountCode, Items[]), value + value_currency, unique_id = order id" }
+  ],
+  "config": {},
+  "credentials": { "private_api_key": "pk_fixture_0123456789abcdef" },
+  "events": [{
+    "event_id": "purchase_1234", "event_name": "purchase", "occurred_at": "2026-12-06T10:00:00Z", "source": "server",
+    "identity": { "user_id": "cust_42" },
+    "traits": { "email": "sarah.mason@klaviyo-demo.com", "phone": "+15005550006", "first_name": "Sarah", "last_name": "Mason", "city": "New York", "region": "NY", "postal_code": "10017", "country": "United States" },
+    "context": { "click_ids": { "kx": "kx_exchange_abc123" } },
+    "properties": {
+      "order_id": "1234", "currency": "USD", "value_minor": 2998, "coupon": "Free Shipping",
+      "items": [
+        { "item_id": "1111", "sku": "WINNIEPOOH", "name": "Winnie the Pooh", "category": "Fiction", "brand": "Kids Books", "price_minor": 999, "quantity": 1 },
+        { "item_id": "1112", "sku": "TALEOFTWO", "name": "A Tale of Two Cities", "category": "Classics", "brand": "Harcourt Classics", "price_minor": 1999, "quantity": 1 }
+      ]
+    }
+  }],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "Placed Order", "matchInputs": ["email", "phone_number", "external_id", "kx"] }],
+    "requests": [{
+      "method": "POST", "url": "https://a.klaviyo.com/api/events",
+      "headers": { "authorization": "Klaviyo-API-Key pk_fixture_0123456789abcdef", "revision": "2026-10-15", "content-type": "application/vnd.api+json", "accept": "application/vnd.api+json" },
+      "body": { "data": { "type": "event", "attributes": {
+        "properties": {
+          "OrderId": "1234", "Categories": ["Fiction", "Classics"], "ItemNames": ["Winnie the Pooh", "A Tale of Two Cities"], "Brands": ["Kids Books", "Harcourt Classics"], "DiscountCode": "Free Shipping",
+          "Items": [
+            { "ProductID": "1111", "SKU": "WINNIEPOOH", "ProductName": "Winnie the Pooh", "Quantity": 1, "ItemPrice": 9.99, "RowTotal": 9.99, "Categories": ["Fiction"], "Brand": "Kids Books" },
+            { "ProductID": "1112", "SKU": "TALEOFTWO", "ProductName": "A Tale of Two Cities", "Quantity": 1, "ItemPrice": 19.99, "RowTotal": 19.99, "Categories": ["Classics"], "Brand": "Harcourt Classics" }
+          ]
+        },
+        "time": "2026-12-06T10:00:00Z", "value": 29.98, "value_currency": "USD", "unique_id": "purchase_1234",
+        "metric": { "data": { "type": "metric", "attributes": { "name": "Placed Order" } } },
+        "profile": { "data": { "type": "profile", "attributes": {
+          "email": "sarah.mason@klaviyo-demo.com", "phone_number": "+15005550006", "external_id": "cust_42", "_kx": "kx_exchange_abc123",
+          "first_name": "Sarah", "last_name": "Mason", "location": { "city": "New York", "region": "NY", "zip": "10017", "country": "United States" }
+        } } }
+      } } }
+    }]
+  },
+  "responses": [{ "status": 202 }],
+  "outcomes": [{ "ok": true }]
+}

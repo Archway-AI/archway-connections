@@ -1,0 +1,66 @@
+{
+  "name": "@archwayai/connections-mcp",
+  "mcpName": "io.github.Archway-AI/connections-mcp",
+  "version": "0.1.0",
+  "description": "Agent-first Model Context Protocol (MCP) server and CLI for Archway Connections with read-only inspection, dry-run previews, and Decision Card approval gates",
+  "keywords": [
+    "archway",
+    "connections",
+    "mcp",
+    "model-context-protocol",
+    "cli",
+    "cdp",
+    "agents",
+    "human-in-the-loop",
+    "reverse-etl",
+    "privacy"
+  ],
+  "author": "Archway AI",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "archway-connections": "./src/cli-main.ts",
+    "archway-connections-mcp": "./src/mcp-main.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "dependencies": {
+    "@archwayai/connections-sdk": "workspace:^",
+    "@archwayai/connections-spec": "workspace:^",
+    "zod": "4.6.7"
+  },
+  "publishConfig": {
+    "access": "public",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "bin": {
+      "archway-connections": "./dist/cli-main.js",
+      "archway-connections-mcp": "./dist/mcp-main.js"
+    },
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      }
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Archway-AI/archway-connections.git",
+    "directory": "packages/mcp"
+  },
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-connections/issues"
+  },
+  "homepage": "https://github.com/Archway-AI/archway-connections/tree/main/packages/mcp#readme"
+}

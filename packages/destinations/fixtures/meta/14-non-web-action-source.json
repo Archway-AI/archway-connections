@@ -1,0 +1,117 @@
+{
+  "name": "14-non-web-action-source",
+  "description": "A non-web action source (physical_store here) needs only action_source, so an order with no browser context is sent with what it has.",
+  "sources": [
+    {
+      "url": "https://developers.facebook.com/documentation/ads-commerce/conversions-api/parameters",
+      "retrievedOn": "2026-12-06",
+      "note": "website events require client_user_agent, action_source, event_source_url; non-web events require only action_source"
+    },
+    {
+      "url": "https://developers.facebook.com/documentation/ads-commerce/conversions-api/parameters/server-event",
+      "retrievedOn": "2026-12-06",
+      "note": "event_name, event_time (Unix s), event_id, action_source values, event_source_url"
+    },
+    {
+      "url": "https://developers.facebook.com/documentation/ads-commerce/conversions-api/parameters/customer-information-parameters",
+      "retrievedOn": "2026-12-06",
+      "note": "normalisation and the published SHA-256 examples (em John_Smith@gmail.com, ph 16505551212, fn Mary, db 19970216, country us); ip, ua, fbc, fbp raw"
+    },
+    {
+      "url": "https://github.com/facebook/facebook-nodejs-business-sdk/blob/main/src/objects/serverside/event-response.js",
+      "retrievedOn": "2026-12-06",
+      "note": "success body {events_received, messages, fbtrace_id} (Meta's official SDK; the reference pages show only events_received in a screenshot)"
+    }
+  ],
+  "config": {
+    "pixelId": "1234567890",
+    "actionSource": "physical_store"
+  },
+  "events": [
+    {
+      "event_id": "purchase_2001",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "source": "server",
+      "identity": {
+        "user_id": "42"
+      },
+      "traits": {
+        "email": "John_Smith@gmail.com",
+        "phone": "+16505551212"
+      },
+      "properties": {
+        "order_id": "2001",
+        "currency": "USD",
+        "value_minor": 4200
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "Purchase",
+        "matchInputs": [
+          "em",
+          "ph",
+          "external_id"
+        ]
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v27.0/1234567890/events?access_token=EAAfakeTokenForFixtures0001",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "data": [
+            {
+              "event_name": "Purchase",
+              "event_time": 1796558340,
+              "event_id": "purchase_2001",
+              "action_source": "physical_store",
+              "user_data": {
+                "em": [
+                  "62a14e44f765419d10fea99367361a727c12365e2520f32218d505ed9aa0f62f"
+                ],
+                "ph": [
+                  "e323ec626319ca94ee8bff2e4c87cf613be6ea19919ed1364124e16807ab3176"
+                ],
+                "external_id": [
+                  "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049"
+                ]
+              },
+              "custom_data": {
+                "currency": "USD",
+                "value": 42,
+                "order_id": "2001"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "body": {
+        "events_received": 1,
+        "messages": [],
+        "fbtrace_id": "AjG7DPxCTLUp3iCvuOG9Biq"
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "credentials": {
+    "access_token": "EAAfakeTokenForFixtures0001"
+  }
+}

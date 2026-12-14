@@ -1,0 +1,171 @@
+{
+  "name": "purchase with gclid, email, phone, value and consent: one ClickConversion, success",
+  "sources": [
+    {
+      "url": "https://developers.google.com/google-ads/api/docs/conversions/upload-offline",
+      "retrievedOn": "2026-12-06",
+      "note": "REST request and response structure (two-conversion batch, EXPIRED_EVENT partial failure), schema summary table, email normalisation"
+    },
+    {
+      "url": "https://developers.google.com/google-ads/api/reference/rpc/v26/ClickConversion",
+      "retrievedOn": "2026-12-06",
+      "note": "ClickConversion fields, order_id one conversion per action, only hashed_email and hashed_phone_number"
+    },
+    {
+      "url": "https://developers.google.com/google-ads/api/rest/auth",
+      "retrievedOn": "2026-12-06",
+      "note": "refresh-token grant to https://www.googleapis.com/oauth2/v3/token; login-customer-id header without hyphens"
+    },
+    {
+      "url": "https://developers.google.com/identity/protocols/oauth2/web-server",
+      "retrievedOn": "2026-12-06",
+      "note": "token response fields (access_token, expires_in, scope, token_type); invalid_grant on refresh. The token response bodies here are composed from that field list (the adwords scope value is not copied from a sample); the 400 status for invalid_grant is from RFC 6749 section 5.2, not this page"
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": {
+    "customerId": "1234567890",
+    "loginCustomerId": "9876543210",
+    "conversionActions": {
+      "purchase": "111",
+      "purchase_observed": "111",
+      "lead": "customers/1234567890/conversionActions/222"
+    }
+  },
+  "credentials": {
+    "client_id": "fixture-client-id.apps.googleusercontent.com",
+    "client_secret": "fixture-client-secret",
+    "refresh_token": "1//fixture-refresh-token"
+  },
+  "events": [
+    {
+      "event_id": "purchase_1001",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-05T14:30:00-05:00",
+      "source": "server",
+      "traits": {
+        "email": "  Jane.Doe+Shop@GMail.com ",
+        "phone": "+1 (650) 555-1234"
+      },
+      "context": {
+        "click_ids": {
+          "gclid": "EAIaIQobChMI-fixture-gclid-1",
+          "gbraid": "fixture-gbraid-1"
+        }
+      },
+      "consent": {
+        "scope": "marketing",
+        "ad_storage": "granted",
+        "ad_user_data": "granted"
+      },
+      "properties": {
+        "order_id": "1001",
+        "currency": "USD",
+        "value_minor": 12550
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "customers/1234567890/conversionActions/111",
+        "matchInputs": [
+          "gclid",
+          "hashed_email",
+          "hashed_phone_number"
+        ]
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://www.googleapis.com/oauth2/v3/token",
+        "headers": {
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "bodyText": "grant_type=refresh_token&client_id=fixture-client-id.apps.googleusercontent.com&client_secret=fixture-client-secret&refresh_token=1%2F%2Ffixture-refresh-token"
+      },
+      {
+        "method": "POST",
+        "url": "https://googleads.googleapis.com/v26/customers/1234567890:uploadClickConversions",
+        "headers": {
+          "authorization": "Bearer ya29.fixture-access-token",
+          "content-type": "application/json",
+          "login-customer-id": "9876543210"
+        },
+        "body": {
+          "conversions": [
+            {
+              "conversionAction": "customers/1234567890/conversionActions/111",
+              "conversionDateTime": "2026-12-05 19:30:00+00:00",
+              "orderId": "1001",
+              "gclid": "EAIaIQobChMI-fixture-gclid-1",
+              "conversionValue": 125.5,
+              "currencyCode": "USD",
+              "userIdentifiers": [
+                {
+                  "userIdentifierSource": "FIRST_PARTY",
+                  "hashedEmail": "d6117306485ed0e50afab3ac871e98f81699151f30281527d63ff5f233656c69"
+                },
+                {
+                  "userIdentifierSource": "FIRST_PARTY",
+                  "hashedPhoneNumber": "a2996076d3ad4af5dc818b908b3d8e354f26ededf7df0e0aa6ac354143805ee0"
+                }
+              ],
+              "consent": {
+                "adUserData": "GRANTED"
+              }
+            }
+          ],
+          "partialFailure": true
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "access_token": "ya29.fixture-access-token",
+        "expires_in": 3599,
+        "scope": "https://www.googleapis.com/auth/adwords",
+        "token_type": "Bearer"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=UTF-8"
+      },
+      "body": {
+        "results": [
+          {
+            "conversionAction": "customers/1234567890/conversionActions/111",
+            "conversionDateTime": "2026-12-05 19:30:00+00:00",
+            "gclid": "EAIaIQobChMI-fixture-gclid-1",
+            "userIdentifiers": [
+              {
+                "userIdentifierSource": "FIRST_PARTY",
+                "hashedEmail": "d6117306485ed0e50afab3ac871e98f81699151f30281527d63ff5f233656c69"
+              },
+              {
+                "userIdentifierSource": "FIRST_PARTY",
+                "hashedPhoneNumber": "a2996076d3ad4af5dc818b908b3d8e354f26ededf7df0e0aa6ac354143805ee0"
+              }
+            ]
+          }
+        ],
+        "jobId": "9223372036854775"
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    }
+  ]
+}

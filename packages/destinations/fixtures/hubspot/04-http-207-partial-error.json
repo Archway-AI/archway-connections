@@ -1,0 +1,60 @@
+{
+  "name": "HTTP 207 Multi-Status separates valid contacts from invalid ones by context.id",
+  "sources": [
+    {
+      "url": "https://developers.hubspot.com/docs/api/crm/contacts",
+      "retrievedOn": "2026-12-11",
+      "note": "HubSpot batch upsert 207 Multi-Status carries errors[] with context.id"
+    }
+  ],
+  "now": "2026-12-11T17:00:00Z",
+  "config": {},
+  "credentials": { "access_token": "pat-na1-fixture-token-0123456789" },
+  "events": [
+    {
+      "event_id": "identify_hs_ok",
+      "type": "identify",
+      "event_name": "identify",
+      "occurred_at": "2026-12-11T16:59:00Z",
+      "source": "server",
+      "traits": { "email": "good@example.com" },
+      "consent": { "scope": "analytics" }
+    },
+    {
+      "event_id": "identify_hs_bad",
+      "type": "identify",
+      "event_name": "identify",
+      "occurred_at": "2026-12-11T16:59:01Z",
+      "source": "server",
+      "traits": { "email": "bad-email" },
+      "consent": { "scope": "analytics" }
+    }
+  ],
+  "expect": {
+    "map": [
+      { "kind": "item", "vendorEventName": "upsert_contact", "matchInputs": ["em"] },
+      { "kind": "item", "vendorEventName": "upsert_contact", "matchInputs": ["em"] }
+    ],
+    "requests": [
+      { "method": "POST", "url": "https://api.hubapi.com/crm/v3/objects/contacts/batch/upsert" }
+    ]
+  },
+  "responses": [
+    {
+      "status": 207,
+      "body": {
+        "status": "COMPLETE",
+        "results": [{ "id": "101", "properties": { "email": "good@example.com" } }],
+        "errors": [
+          {
+            "status": "ERROR",
+            "category": "VALIDATION_ERROR",
+            "message": "Email address bad-email is invalid",
+            "context": { "id": ["bad-email"] }
+          }
+        ]
+      }
+    }
+  ],
+  "outcomes": [{ "ok": true }, { "ok": false, "class": "drop" }]
+}

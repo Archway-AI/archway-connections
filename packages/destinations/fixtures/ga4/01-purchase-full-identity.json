@@ -1,0 +1,179 @@
+{
+  "name": "01-purchase-full-identity",
+  "description": "Server purchase with the _ga cookie, user id, numeric session id, traits and consent purposes. The passthrough property `email` must not reach GA4.",
+  "sources": [
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/reference?client_type=gtag",
+      "retrievedOn": "2026-12-06",
+      "note": "transport, query params, JSON body fields, consent values, 25 events, 2xx-on-receipt, region1 EU host, reserved names. Success is \"a 2xx status\"; the exact code is not documented, and 200 is used because the harness cannot build a 204 response"
+    },
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/reference/events?tech=aw_measurement_protocol",
+      "retrievedOn": "2026-12-06",
+      "note": "recommended events and params, items fields"
+    },
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/ga4/uid-data",
+      "retrievedOn": "2026-12-06",
+      "note": "user_data fields, normalisation and SHA-256 hex hashing"
+    },
+    {
+      "url": "https://support.google.com/analytics/answer/12313109",
+      "retrievedOn": "2026-12-06",
+      "note": "purchase dedup by transaction_id for the same user; no window stated"
+    },
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/sending-events?client_type=gtag",
+      "retrievedOn": "2026-12-06",
+      "note": "request format with client_id, per-event timestamp_micros beside name, limits, page_view for web streams"
+    }
+  ],
+  "config": {
+    "measurementId": "G-TEST123",
+    "includeUserData": true
+  },
+  "credentials": {
+    "api_secret": "test_secret_abc123"
+  },
+  "events": [
+    {
+      "event_id": "purchase_1001",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-06T11:58:00.000Z",
+      "source": "server",
+      "identity": {
+        "instance_id": "inst_abc",
+        "session_id": "1796558000",
+        "user_id": "cust_42"
+      },
+      "traits": {
+        "email": " John.Doe@Gmail.com ",
+        "phone": "+1 (555) 010-0100",
+        "first_name": "John",
+        "last_name": "Doe",
+        "city": "San Francisco",
+        "region": "CA",
+        "postal_code": "94105",
+        "country": "us"
+      },
+      "context": {
+        "click_ids": {
+          "ga": "GA1.1.1234567890.1796550000"
+        }
+      },
+      "consent": {
+        "scope": "marketing",
+        "ad_storage": "granted",
+        "ad_user_data": "granted",
+        "ad_personalization": "denied",
+        "analytics_storage": "granted"
+      },
+      "properties": {
+        "order_id": "1001",
+        "currency": "USD",
+        "value_minor": 3003,
+        "shipping_minor": 333,
+        "tax_minor": 111,
+        "coupon": "SUMMER_FUN",
+        "email": "leak@example.com",
+        "items": [
+          {
+            "item_id": "SKU_12345",
+            "name": "Stan and Friends Tee",
+            "brand": "Google",
+            "category": "Apparel",
+            "variant": "green",
+            "price_minor": 1001,
+            "quantity": 3
+          }
+        ]
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "purchase",
+        "matchInputs": [
+          "ga",
+          "user_id",
+          "sha256_email_address",
+          "sha256_phone_number",
+          "address"
+        ]
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://www.google-analytics.com/mp/collect?measurement_id=G-TEST123&api_secret=test_secret_abc123",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "client_id": "1234567890.1796550000",
+          "user_id": "cust_42",
+          "consent": {
+            "ad_user_data": "GRANTED",
+            "ad_personalization": "DENIED"
+          },
+          "user_data": {
+            "sha256_email_address": [
+              "06a240d11cc201676da976f7b49341181fd180da37cbe40a77432c0a366c80c3"
+            ],
+            "sha256_phone_number": [
+              "e54d0c436486638a52c63894af2b2c2d5fa395441fa879df310cdbe87db907e9"
+            ],
+            "address": [
+              {
+                "sha256_first_name": "96d9632f363564cc3032521409cf22a852f2032eec099ed5967c0d000cec607a",
+                "sha256_last_name": "799ef92a11af918e3fb741df42934f3b568ed2d93ac1df74f1b8d41a27932a6f",
+                "city": "san francisco",
+                "region": "ca",
+                "postal_code": "94105",
+                "country": "US"
+              }
+            ]
+          },
+          "events": [
+            {
+              "name": "purchase",
+              "timestamp_micros": 1796558280000000,
+              "params": {
+                "session_id": "1796558000",
+                "currency": "USD",
+                "value": 30.03,
+                "transaction_id": "1001",
+                "coupon": "SUMMER_FUN",
+                "shipping": 3.33,
+                "tax": 1.11,
+                "items": [
+                  {
+                    "item_id": "SKU_12345",
+                    "item_name": "Stan and Friends Tee",
+                    "item_brand": "Google",
+                    "item_category": "Apparel",
+                    "item_variant": "green",
+                    "price": 10.01,
+                    "quantity": 3
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    }
+  ]
+}

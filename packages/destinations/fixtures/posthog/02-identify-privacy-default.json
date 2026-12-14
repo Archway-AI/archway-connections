@@ -1,0 +1,53 @@
+{
+  "name": "identify maps to $identify with $anon_distinct_id and omits raw email by default",
+  "sources": [
+    {
+      "url": "https://posthog.com/docs/product-analytics/identify",
+      "retrievedOn": "2026-12-11",
+      "note": "PostHog $identify linking distinct_id and $anon_distinct_id"
+    }
+  ],
+  "now": "2026-12-11T17:00:00Z",
+  "config": { "host": "https://eu.i.posthog.com" },
+  "credentials": { "project_api_key": "phc_eu_fixture_key_0123456789" },
+  "events": [
+    {
+      "event_id": "identify_ph_1",
+      "type": "identify",
+      "event_name": "identify",
+      "occurred_at": "2026-12-11T16:59:00Z",
+      "source": "server",
+      "identity": { "instance_id": "cid_anon_1", "user_id": "u_42" },
+      "traits": { "email": "ada@example.com", "extra": { "plan": "enterprise" } },
+      "consent": { "scope": "analytics" }
+    }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "$identify", "matchInputs": ["iid", "uid"] }],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://eu.i.posthog.com/batch/",
+        "body": {
+          "api_key": "phc_eu_fixture_key_0123456789",
+          "batch": [
+            {
+              "uuid": "496a7041-f3e5-5c0d-83e5-aa0531335e1a",
+              "event": "$identify",
+              "distinct_id": "u_42",
+              "timestamp": "2026-12-11T16:59:00Z",
+              "properties": {
+                "$insert_id": "identify_ph_1",
+                "$lib": "@archwayai/connections",
+                "$anon_distinct_id": "cid_anon_1",
+                "$set": { "plan": "enterprise" }
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [{ "status": 200, "body": { "status": 1 } }],
+  "outcomes": [{ "ok": true }]
+}

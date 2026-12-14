@@ -1,0 +1,195 @@
+{
+  "name": "server purchase and browser purchase_observed for one order travel as ONE conversion; ORDER_ID_ALREADY_IN_USE means already recorded, so both succeed",
+  "sources": [
+    {
+      "url": "https://developers.google.com/google-ads/api/reference/rpc/v26/ConversionUploadErrorEnum.ConversionUploadError",
+      "retrievedOn": "2026-12-06",
+      "note": "ConversionUploadError values and descriptions"
+    },
+    {
+      "url": "https://developers.google.com/google-ads/api/reference/rpc/v26/ClickConversion",
+      "retrievedOn": "2026-12-06",
+      "note": "ClickConversion fields, order_id one conversion per action, only hashed_email and hashed_phone_number"
+    },
+    {
+      "url": "https://developers.google.com/google-ads/api/docs/conversions/upload-offline",
+      "retrievedOn": "2026-12-06",
+      "note": "REST request and response structure (two-conversion batch, EXPIRED_EVENT partial failure), schema summary table, email normalisation"
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": {
+    "customerId": "1234567890",
+    "loginCustomerId": "9876543210",
+    "conversionActions": {
+      "purchase": "111",
+      "purchase_observed": "111",
+      "lead": "customers/1234567890/conversionActions/222"
+    }
+  },
+  "credentials": {
+    "client_id": "fixture-client-id.apps.googleusercontent.com",
+    "client_secret": "fixture-client-secret",
+    "refresh_token": "1//fixture-refresh-token"
+  },
+  "events": [
+    {
+      "event_id": "purchase_4001",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-05T14:30:00-05:00",
+      "source": "server",
+      "consent": {
+        "scope": "marketing",
+        "ad_storage": "granted",
+        "ad_user_data": "granted"
+      },
+      "properties": {
+        "order_id": "4001",
+        "currency": "USD",
+        "value_minor": 8000
+      },
+      "context": {
+        "click_ids": {
+          "gclid": "EAIaIQobChMI-fixture-4001"
+        }
+      }
+    },
+    {
+      "event_id": "purchase_observed_4001",
+      "event_name": "purchase_observed",
+      "occurred_at": "2026-12-05T14:29:58-05:00",
+      "source": "web",
+      "consent": {
+        "scope": "marketing",
+        "ad_storage": "granted",
+        "ad_user_data": "granted"
+      },
+      "context": {
+        "click_ids": {
+          "gclid": "EAIaIQobChMI-fixture-4001"
+        }
+      },
+      "properties": {
+        "order_id": "4001",
+        "currency": "USD",
+        "value_minor": 8000
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "customers/1234567890/conversionActions/111",
+        "matchInputs": [
+          "gclid"
+        ]
+      },
+      {
+        "kind": "item",
+        "vendorEventName": "customers/1234567890/conversionActions/111",
+        "matchInputs": [
+          "gclid"
+        ]
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://www.googleapis.com/oauth2/v3/token",
+        "headers": {
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "bodyText": "grant_type=refresh_token&client_id=fixture-client-id.apps.googleusercontent.com&client_secret=fixture-client-secret&refresh_token=1%2F%2Ffixture-refresh-token"
+      },
+      {
+        "method": "POST",
+        "url": "https://googleads.googleapis.com/v26/customers/1234567890:uploadClickConversions",
+        "headers": {
+          "authorization": "Bearer ya29.fixture-access-token",
+          "content-type": "application/json",
+          "login-customer-id": "9876543210"
+        },
+        "body": {
+          "conversions": [
+            {
+              "conversionAction": "customers/1234567890/conversionActions/111",
+              "conversionDateTime": "2026-12-05 19:30:00+00:00",
+              "orderId": "4001",
+              "conversionValue": 80,
+              "currencyCode": "USD",
+              "consent": {
+                "adUserData": "GRANTED"
+              },
+              "gclid": "EAIaIQobChMI-fixture-4001"
+            }
+          ],
+          "partialFailure": true
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "access_token": "ya29.fixture-access-token",
+        "expires_in": 3599,
+        "scope": "https://www.googleapis.com/auth/adwords",
+        "token_type": "Bearer"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=UTF-8"
+      },
+      "body": {
+        "results": [
+          {}
+        ],
+        "jobId": "9223372036854778",
+        "partialFailureError": {
+          "code": 3,
+          "message": "Partial failure",
+          "details": [
+            {
+              "@type": "type.googleapis.com/google.ads.googleads.v26.errors.GoogleAdsFailure",
+              "errors": [
+                {
+                  "errorCode": {
+                    "conversionUploadError": "ORDER_ID_ALREADY_IN_USE"
+                  },
+                  "message": "The imported event includes an order ID that was previously recorded, so the event was not processed.",
+                  "location": {
+                    "fieldPathElements": [
+                      {
+                        "fieldName": "conversions",
+                        "index": 0
+                      },
+                      {
+                        "fieldName": "order_id"
+                      }
+                    ]
+                  }
+                }
+              ],
+              "requestId": "fixture-request-id"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    },
+    {
+      "ok": true
+    }
+  ]
+}

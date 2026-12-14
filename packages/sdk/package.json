@@ -1,0 +1,61 @@
+{
+  "name": "@archwayai/connections-sdk",
+  "version": "0.2.0",
+  "description": "Destination adapter contract, credential sources, secret-scrubbing HTTP helper, phone/email normalizers, and contract-test harness for Archway Connections",
+  "keywords": [
+    "archway",
+    "connections",
+    "cdp",
+    "sdk",
+    "destinations",
+    "analytics",
+    "privacy",
+    "ecommerce"
+  ],
+  "author": "Archway AI",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./testing": "./src/testing.ts"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "dependencies": {
+    "@archwayai/connections-spec": "workspace:^",
+    "libphonenumber-js": "1.13.18",
+    "zod": "4.6.7"
+  },
+  "publishConfig": {
+    "access": "public",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      },
+      "./testing": {
+        "types": "./dist/testing.d.ts",
+        "import": "./dist/testing.js"
+      }
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Archway-AI/archway-connections.git",
+    "directory": "packages/sdk"
+  },
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-connections/issues"
+  },
+  "homepage": "https://github.com/Archway-AI/archway-connections/tree/main/packages/sdk#readme"
+}

@@ -1,0 +1,203 @@
+{
+  "name": "04-batch-three-events",
+  "description": "Three commerce events from one browser in one request (25 events per request allowed); checkout_step for shipping maps to add_shipping_info.",
+  "sources": [
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/reference?client_type=gtag",
+      "retrievedOn": "2026-12-06",
+      "note": "transport, query params, JSON body fields, consent values, 25 events, 2xx-on-receipt, region1 EU host, reserved names. Success is \"a 2xx status\"; the exact code is not documented, and 200 is used because the harness cannot build a 204 response"
+    },
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/reference/events?tech=aw_measurement_protocol",
+      "retrievedOn": "2026-12-06",
+      "note": "recommended events and params, items fields"
+    },
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/sending-events?client_type=gtag",
+      "retrievedOn": "2026-12-06",
+      "note": "request format with client_id, per-event timestamp_micros beside name, limits, page_view for web streams"
+    }
+  ],
+  "config": {
+    "measurementId": "G-TEST123"
+  },
+  "credentials": {
+    "api_secret": "test_secret_abc123"
+  },
+  "events": [
+    {
+      "event_id": "evt_add_0000001",
+      "event_name": "product_added",
+      "occurred_at": "2026-12-06T11:59:30Z",
+      "identity": {
+        "instance_id": "inst_b"
+      },
+      "context": {
+        "click_ids": {
+          "ga": "GA1.1.111.222"
+        }
+      },
+      "properties": {
+        "currency": "EUR",
+        "value_minor": 1999,
+        "items": [
+          {
+            "item_id": "SKU_1",
+            "name": "Book",
+            "price_minor": 1999,
+            "quantity": 1
+          }
+        ]
+      }
+    },
+    {
+      "event_id": "evt_chk_0000001",
+      "event_name": "checkout_started",
+      "occurred_at": "2026-12-06T11:59:30Z",
+      "identity": {
+        "instance_id": "inst_b"
+      },
+      "context": {
+        "click_ids": {
+          "ga": "GA1.1.111.222"
+        }
+      },
+      "properties": {
+        "currency": "EUR",
+        "value_minor": 1999,
+        "checkout_id": "tok1",
+        "items": [
+          {
+            "item_id": "SKU_1",
+            "name": "Book",
+            "price_minor": 1999,
+            "quantity": 1
+          }
+        ]
+      }
+    },
+    {
+      "event_id": "evt_stp_0000001",
+      "event_name": "checkout_step",
+      "occurred_at": "2026-12-06T11:59:30Z",
+      "identity": {
+        "instance_id": "inst_b"
+      },
+      "context": {
+        "click_ids": {
+          "ga": "GA1.1.111.222"
+        }
+      },
+      "properties": {
+        "currency": "EUR",
+        "value_minor": 1999,
+        "step": "checkout_shipping_info_submitted",
+        "items": [
+          {
+            "item_id": "SKU_1",
+            "name": "Book",
+            "price_minor": 1999,
+            "quantity": 1
+          }
+        ]
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "add_to_cart",
+        "matchInputs": [
+          "ga"
+        ]
+      },
+      {
+        "kind": "item",
+        "vendorEventName": "begin_checkout"
+      },
+      {
+        "kind": "item",
+        "vendorEventName": "add_shipping_info"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://www.google-analytics.com/mp/collect?measurement_id=G-TEST123&api_secret=test_secret_abc123",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "client_id": "111.222",
+          "events": [
+            {
+              "name": "add_to_cart",
+              "timestamp_micros": 1796558370000000,
+              "params": {
+                "currency": "EUR",
+                "value": 19.99,
+                "items": [
+                  {
+                    "item_id": "SKU_1",
+                    "item_name": "Book",
+                    "price": 19.99,
+                    "quantity": 1
+                  }
+                ]
+              }
+            },
+            {
+              "name": "begin_checkout",
+              "timestamp_micros": 1796558370000000,
+              "params": {
+                "currency": "EUR",
+                "value": 19.99,
+                "items": [
+                  {
+                    "item_id": "SKU_1",
+                    "item_name": "Book",
+                    "price": 19.99,
+                    "quantity": 1
+                  }
+                ]
+              }
+            },
+            {
+              "name": "add_shipping_info",
+              "timestamp_micros": 1796558370000000,
+              "params": {
+                "currency": "EUR",
+                "value": 19.99,
+                "items": [
+                  {
+                    "item_id": "SKU_1",
+                    "item_name": "Book",
+                    "price": 19.99,
+                    "quantity": 1
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    },
+    {
+      "ok": true
+    },
+    {
+      "ok": true
+    }
+  ]
+}

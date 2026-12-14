@@ -1,0 +1,43 @@
+{
+  "name": "archway-connections",
+  "version": "0.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "pnpm@11.6.0",
+  "engines": { "node": ">=24.0.0", "pnpm": ">=10.0.0" },
+  "scripts": {
+    "build": "node scripts/build-packages.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "lint": "eslint .",
+    "test": "node --test --test-concurrency=1 \"packages/*/src/**/*.test.ts\" \"packages/*/test/**/*.test.ts\"",
+    "test:unit": "node --test \"packages/spec/src/**/*.test.ts\" \"packages/sdk/src/**/*.test.ts\" \"packages/destinations/src/**/*.test.ts\" \"packages/node/src/**/*.test.ts\" \"packages/mcp/src/**/*.test.ts\"",
+    "pack:check": "node scripts/pack-check.mjs",
+    "db:generate": "drizzle-kit generate --config packages/server/drizzle.config.ts",
+    "spec:schema": "node packages/spec/scripts/emit-json-schema.ts",
+    "dev": "node --watch packages/server/src/main.ts",
+    "start": "node packages/server/src/main.ts",
+    "worker": "node packages/server/src/worker-main.ts",
+    "chaos": "node packages/server/chaos/run.ts",
+    "prune": "node packages/server/src/prune-main.ts",
+    "sink:backfill": "node packages/server/src/sinks/backfill-main.ts",
+    "sink:export-log": "node packages/server/src/sinks/export-log-main.ts",
+    "check": "pnpm typecheck && pnpm lint && pnpm build && pnpm test && pnpm pack:check"
+  },
+  "devDependencies": {
+    "@archwayai/connections-destinations": "workspace:*",
+    "@archwayai/connections-mcp": "workspace:*",
+    "@archwayai/connections-node": "workspace:*",
+    "@archwayai/connections-sdk": "workspace:*",
+    "@archwayai/connections-server": "workspace:*",
+    "@archwayai/connections-spec": "workspace:*",
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^26.6.11",
+    "@types/pg": "8.23.1",
+    "drizzle-kit": "0.31.11",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.74.0"
+  }
+}

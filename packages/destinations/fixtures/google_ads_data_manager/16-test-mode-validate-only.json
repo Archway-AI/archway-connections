@@ -1,0 +1,149 @@
+{
+  "name": "test mode sets validateOnly: true and any 2xx counts as valid",
+  "description": "validateOnly is documented ('the request is validated but not executed. Only errors are returned'). The 200 body here is SYNTHETIC: the docs do not show the validate-only body, so the adapter accepts any 2xx.",
+  "sources": [
+    {
+      "url": "https://developers.google.com/data-manager/api/reference/rest/v1/events/ingest",
+      "retrievedOn": "2026-12-06",
+      "note": "endpoint POST https://datamanager.googleapis.com/v1/events:ingest, request body fields, Event and AdIdentifiers fields, success body {requestId, fieldWarnings}, at most 2000 events, validateOnly, scope"
+    },
+    {
+      "url": "https://developers.google.com/data-manager/api/devguides/events/google-ads/offline/send-events",
+      "retrievedOn": "2026-12-06",
+      "note": "Google Ads offline destination (operatingAccount, loginAccount, productDestinationId), required eventTimestamp and eventSource, REST sample body with HEX encoding and consent, transactionId deduplication, sample success and 400 bodies"
+    },
+    {
+      "url": "https://developers.google.com/identity/protocols/oauth2/web-server",
+      "retrievedOn": "2026-12-06",
+      "note": "token response fields (access_token, expires_in, scope, token_type); invalid_grant on refresh. The token response bodies in these fixtures are composed from that field list; the 400 status for invalid_grant is from RFC 6749 section 5.2, not this page"
+    },
+    {
+      "url": "https://developers.google.com/google-ads/api/rest/auth",
+      "retrievedOn": "2026-12-06",
+      "note": "refresh-token grant to https://www.googleapis.com/oauth2/v3/token (form-encoded). The Data Manager API uses the same grant with the datamanager scope"
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "testMode": true,
+  "config": {
+    "customerId": "1234567890",
+    "loginCustomerId": "9876543210",
+    "conversionActions": {
+      "purchase": "111",
+      "purchase_observed": "111",
+      "lead": "customers/1234567890/conversionActions/222"
+    }
+  },
+  "credentials": {
+    "client_id": "fixture-client-id.apps.googleusercontent.com",
+    "client_secret": "fixture-client-secret",
+    "refresh_token": "1//fixture-refresh-token"
+  },
+  "events": [
+    {
+      "event_id": "purchase_9801",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-05T14:30:00-05:00",
+      "source": "server",
+      "consent": {
+        "scope": "marketing",
+        "ad_storage": "granted",
+        "ad_user_data": "granted"
+      },
+      "properties": {
+        "order_id": "9801",
+        "currency": "USD",
+        "value_minor": 8000
+      },
+      "context": {
+        "click_ids": {
+          "gclid": "EAIaIQobChMI-fixture-9801"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "customers/1234567890/conversionActions/111"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://www.googleapis.com/oauth2/v3/token",
+        "headers": {
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "bodyText": "grant_type=refresh_token&client_id=fixture-client-id.apps.googleusercontent.com&client_secret=fixture-client-secret&refresh_token=1%2F%2Ffixture-refresh-token"
+      },
+      {
+        "method": "POST",
+        "url": "https://datamanager.googleapis.com/v1/events:ingest",
+        "headers": {
+          "authorization": "Bearer ya29.fixture-access-token",
+          "content-type": "application/json"
+        },
+        "body": {
+          "destinations": [
+            {
+              "operatingAccount": {
+                "accountType": "GOOGLE_ADS",
+                "accountId": "1234567890"
+              },
+              "loginAccount": {
+                "accountType": "GOOGLE_ADS",
+                "accountId": "9876543210"
+              },
+              "productDestinationId": "111"
+            }
+          ],
+          "events": [
+            {
+              "eventTimestamp": "2026-12-05T19:30:00.000Z",
+              "eventSource": "WEB",
+              "transactionId": "9801",
+              "conversionValue": 80,
+              "currency": "USD",
+              "adIdentifiers": {
+                "gclid": "EAIaIQobChMI-fixture-9801"
+              },
+              "consent": {
+                "adUserData": "CONSENT_GRANTED"
+              }
+            }
+          ],
+          "encoding": "HEX",
+          "validateOnly": true
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "access_token": "ya29.fixture-access-token",
+        "expires_in": 3599,
+        "scope": "https://www.googleapis.com/auth/datamanager",
+        "token_type": "Bearer"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=UTF-8"
+      },
+      "body": {}
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    }
+  ]
+}

@@ -1,0 +1,126 @@
+{
+  "name": "06-test-mode-validation-messages",
+  "description": "The validation server's documented NAME_INVALID response fails every item in the request as drop (messages are not tied to items reliably).",
+  "sources": [
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/validating-events?client_type=gtag",
+      "retrievedOn": "2026-12-06",
+      "note": "response body copied from the page's 'Validation response' sample"
+    },
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/reference/events?tech=aw_measurement_protocol",
+      "retrievedOn": "2026-12-06",
+      "note": "recommended events and params, items fields"
+    }
+  ],
+  "config": {
+    "measurementId": "G-TEST123"
+  },
+  "credentials": {
+    "api_secret": "test_secret_abc123"
+  },
+  "testMode": true,
+  "events": [
+    {
+      "event_id": "evt_lead_0000001",
+      "event_name": "lead",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "identity": {
+        "instance_id": "inst_v"
+      },
+      "properties": {
+        "currency": "USD",
+        "value_minor": 500
+      },
+      "context": {
+        "click_ids": {
+          "ga": "GA1.1.777.888"
+        }
+      }
+    },
+    {
+      "event_id": "evt_sign_0000001",
+      "event_name": "sign_up",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "identity": {
+        "instance_id": "inst_v"
+      },
+      "properties": {
+        "method": "email"
+      },
+      "context": {
+        "click_ids": {
+          "ga": "GA1.1.777.888"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "generate_lead"
+      },
+      {
+        "kind": "item",
+        "vendorEventName": "sign_up"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://www.google-analytics.com/debug/mp/collect?measurement_id=G-TEST123&api_secret=test_secret_abc123",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "client_id": "777.888",
+          "events": [
+            {
+              "name": "generate_lead",
+              "timestamp_micros": 1796558340000000,
+              "params": {
+                "currency": "USD",
+                "value": 5
+              }
+            },
+            {
+              "name": "sign_up",
+              "timestamp_micros": 1796558340000000,
+              "params": {
+                "method": "email"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": {
+        "validationMessages": [
+          {
+            "fieldPath": "events",
+            "description": "Event at index: [0] has invalid name [_badEventName]. Names must start with an alphabetic character.",
+            "validationCode": "NAME_INVALID"
+          }
+        ]
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": false,
+      "class": "drop"
+    },
+    {
+      "ok": false,
+      "class": "drop"
+    }
+  ]
+}

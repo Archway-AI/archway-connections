@@ -1,0 +1,19 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": "src",
+    "outDir": "dist",
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "rewriteRelativeImportExtensions": true,
+    "paths": {
+      "@archwayai/connections-spec": ["../spec/dist/index.d.ts"],
+      "@archwayai/connections-spec/schema.json": ["../spec/schema/archway-event.v1.schema.json"],
+      "@archwayai/connections-sdk": ["../sdk/dist/index.d.ts"]
+    }
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/**/*.test.ts"]
+}

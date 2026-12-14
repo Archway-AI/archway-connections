@@ -1,0 +1,45 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Archway-AI/connections-mcp",
+  "title": "Archway Connections MCP",
+  "description": "Event router inspection, filter testing, Reverse ETL SQL previews, and Decision Card write gates.",
+  "version": "0.1.0",
+  "websiteUrl": "https://github.com/Archway-AI/archway-connections",
+  "repository": {
+    "url": "https://github.com/Archway-AI/archway-connections",
+    "source": "github",
+    "subfolder": "packages/mcp"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "@archwayai/connections-mcp",
+      "version": "0.1.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "CONNECTIONS_URL",
+          "description": "Base URL of the Archway Connections Admin API (optional for offline tools).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "CONNECTIONS_ADMIN_KEY",
+          "description": "Admin API bearer token for inspecting workspaces, destinations, and logs.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "CONNECTIONS_MCP_ALLOW_MUTATIONS",
+          "description": "Set to 1 to allow confirmation-gated replay and Reverse ETL runs when confirm: true is also passed.",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

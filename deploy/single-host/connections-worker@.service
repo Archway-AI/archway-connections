@@ -1,0 +1,28 @@
+[Unit]
+Description=Archway Connections delivery worker %i
+After=network-online.target postgresql.service connections-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=connections
+Group=connections
+WorkingDirectory=/opt/connections
+EnvironmentFile=/etc/connections/connections.env
+Environment=CONNECTIONS_MIGRATE=0
+# One metrics port per instance: 9464 for instance 1, 9465 for 2 ...  Start N instances: systemctl enable --now connections-worker@{1..N}
+ExecStart=/bin/sh -c 'WORKER_METRICS_PORT=$((9463 + %i)) exec /usr/bin/node packages/server/src/worker-main.ts'
+Restart=always
+RestartSec=3
+# SIGTERM: no new send starts, sends in flight finish (WORKER_SHUTDOWN_GRACE_MS), then it exits. Stop must wait longer than that.
+KillSignal=SIGTERM
+TimeoutStopSec=60
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

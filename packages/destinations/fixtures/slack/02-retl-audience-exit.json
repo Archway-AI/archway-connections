@@ -1,0 +1,36 @@
+{
+  "name": "Reverse ETL audience exit notification",
+  "sources": [
+    {
+      "url": "https://api.slack.com/methods/chat.postMessage",
+      "retrievedOn": "2026-12-11",
+      "note": "Slack chat.postMessage for Reverse ETL diff events"
+    }
+  ],
+  "now": "2026-12-11T17:00:00Z",
+  "config": { "channel": "C0987654321", "includeProperties": ["tier"] },
+  "credentials": { "bot_token": "xoxb-fixture-token-0123456789" },
+  "events": [
+    {
+      "event_id": "retl_sync1_abc_v2",
+      "event_name": "audience_exited",
+      "occurred_at": "2026-12-11T17:00:00Z",
+      "source": "server",
+      "identity": { "user_id": "u_42" },
+      "consent": { "scope": "analytics" },
+      "properties": { "retl_sync": "vip-customers", "retl_change": "removed", "tier": "platinum" }
+    }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "audience_exited", "matchInputs": ["uid"] }],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "headers": { "authorization": "Bearer xoxb-fixture-token-0123456789" }
+      }
+    ]
+  },
+  "responses": [{ "status": 200, "body": { "ok": true, "channel": "C0987654321", "ts": "1797000001.000200" } }],
+  "outcomes": [{ "ok": true }]
+}

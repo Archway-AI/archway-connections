@@ -1,0 +1,95 @@
+{
+  "name": "05-test-mode-valid",
+  "description": "Test mode posts to the validation server with RELAXED validation (no validation_behavior), the production default; the documented empty validationMessages means success.",
+  "sources": [
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/validating-events?client_type=gtag",
+      "retrievedOn": "2026-12-06",
+      "note": "/debug/mp/collect, validationMessages response shape and sample responses, api_secret not validated"
+    },
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/reference?client_type=gtag",
+      "retrievedOn": "2026-12-06",
+      "note": "transport, query params, JSON body fields, consent values, 25 events, 2xx-on-receipt, region1 EU host, reserved names"
+    },
+    {
+      "url": "https://support.google.com/analytics/answer/12313109",
+      "retrievedOn": "2026-12-06",
+      "note": "purchase dedup by transaction_id for the same user; no window stated"
+    }
+  ],
+  "config": {
+    "measurementId": "G-TEST123"
+  },
+  "credentials": {
+    "api_secret": "test_secret_abc123"
+  },
+  "testMode": true,
+  "events": [
+    {
+      "event_id": "purchase_2002",
+      "event_name": "purchase_observed",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "identity": {
+        "instance_id": "inst_t"
+      },
+      "context": {
+        "click_ids": {
+          "ga": "GA1.1.333.444"
+        }
+      },
+      "properties": {
+        "order_id": "2002",
+        "currency": "JPY",
+        "value_minor": 1000
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "purchase"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://www.google-analytics.com/debug/mp/collect?measurement_id=G-TEST123&api_secret=test_secret_abc123",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "client_id": "333.444",
+          "events": [
+            {
+              "name": "purchase",
+              "timestamp_micros": 1796558340000000,
+              "params": {
+                "currency": "JPY",
+                "value": 1000,
+                "transaction_id": "2002"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": {
+        "validationMessages": []
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    }
+  ]
+}

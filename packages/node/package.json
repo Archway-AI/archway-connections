@@ -1,0 +1,56 @@
+{
+  "name": "@archwayai/connections-node",
+  "version": "0.1.0",
+  "description": "Server-side Node.js / Fetch SDK for Archway Connections with batching, retries, consent-first helpers, Segment-compatible ergonomics, and HMAC webhook verification",
+  "keywords": [
+    "archway",
+    "connections",
+    "cdp",
+    "analytics",
+    "node",
+    "sdk",
+    "segment",
+    "privacy",
+    "webhooks",
+    "ecommerce"
+  ],
+  "author": "Archway AI",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "dependencies": {
+    "@archwayai/connections-spec": "workspace:^"
+  },
+  "publishConfig": {
+    "access": "public",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      }
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Archway-AI/archway-connections.git",
+    "directory": "packages/node"
+  },
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-connections/issues"
+  },
+  "homepage": "https://github.com/Archway-AI/archway-connections/tree/main/packages/node#readme"
+}

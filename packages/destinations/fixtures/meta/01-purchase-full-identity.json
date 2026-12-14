@@ -1,0 +1,216 @@
+{
+  "name": "01-purchase-full-identity",
+  "description": "Server purchase with every identifier: hashed contact fields, raw ip/ua/fbp/fbc, money in major units, items as contents.",
+  "sources": [
+    {
+      "url": "https://developers.facebook.com/documentation/ads-commerce/conversions-api/using-the-api",
+      "retrievedOn": "2026-12-06",
+      "note": "POST /{API_VERSION}/{PIXEL_ID}/events?access_token=..., body {data:[...]}, up to 1,000 events, event_time at most 7 days old"
+    },
+    {
+      "url": "https://developers.facebook.com/documentation/ads-commerce/conversions-api/parameters/server-event",
+      "retrievedOn": "2026-12-06",
+      "note": "event_name, event_time (Unix s), event_id, action_source values, event_source_url"
+    },
+    {
+      "url": "https://developers.facebook.com/documentation/ads-commerce/conversions-api/parameters/customer-information-parameters",
+      "retrievedOn": "2026-12-06",
+      "note": "normalisation and the published SHA-256 examples (em John_Smith@gmail.com, ph 16505551212, fn Mary, db 19970216, country us); ip, ua, fbc, fbp raw"
+    },
+    {
+      "url": "https://developers.facebook.com/documentation/ads-commerce/conversions-api/parameters/custom-data",
+      "retrievedOn": "2026-12-06",
+      "note": "currency, value, content_ids, contents {id, quantity, item_price}, content_type product, num_items (InitiateCheckout only), order_id, search_string"
+    },
+    {
+      "url": "https://developers.facebook.com/documentation/ads-commerce/conversions-api/parameters/fbp-and-fbc",
+      "retrievedOn": "2026-12-06",
+      "note": "fbc = fb.1.<creation time ms>.<fbclid> when generated on a server; example fbp/fbc values"
+    },
+    {
+      "url": "https://github.com/facebook/facebook-nodejs-business-sdk/blob/main/src/objects/serverside/event-response.js",
+      "retrievedOn": "2026-12-06",
+      "note": "success body {events_received, messages, fbtrace_id} (Meta's official SDK; the reference pages show only events_received in a screenshot)"
+    }
+  ],
+  "events": [
+    {
+      "event_id": "purchase_1001",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "source": "server",
+      "identity": {
+        "instance_id": "cid_1",
+        "user_id": "42"
+      },
+      "traits": {
+        "email": " John_Smith@gmail.com ",
+        "phone": "+1 (650) 555-1212",
+        "first_name": "Mary",
+        "last_name": "Smith",
+        "city": "Menlo Park",
+        "region": "CA",
+        "postal_code": "94025-1234",
+        "country": "US",
+        "birthdate": "1997-02-16",
+        "gender": "female"
+      },
+      "context": {
+        "page_url": "https://shop.example/checkouts/thank-you",
+        "referrer": "https://shop.example/cart",
+        "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+        "ip": "203.0.113.7",
+        "click_ids": {
+          "fbp": "fb.1.1596403881668.1116446470",
+          "fbc": "fb.1.1554763741205.AbCdEfGhIjKlMnOpQrStUvWxYz1234567890"
+        }
+      },
+      "properties": {
+        "order_id": "1001",
+        "currency": "USD",
+        "value_minor": 12345,
+        "items": [
+          {
+            "item_id": "product123",
+            "price_minor": 10000,
+            "quantity": 1
+          },
+          {
+            "item_id": "product456",
+            "price_minor": 2345,
+            "quantity": 1
+          }
+        ]
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "Purchase",
+        "matchInputs": [
+          "em",
+          "ph",
+          "fn",
+          "ln",
+          "db",
+          "ge",
+          "ct",
+          "st",
+          "zp",
+          "country",
+          "external_id",
+          "client_ip_address",
+          "client_user_agent",
+          "fbc",
+          "fbp"
+        ]
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v27.0/1234567890/events?access_token=EAAfakeTokenForFixtures0001",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "data": [
+            {
+              "event_name": "Purchase",
+              "event_time": 1796558340,
+              "event_id": "purchase_1001",
+              "action_source": "website",
+              "event_source_url": "https://shop.example/checkouts/thank-you",
+              "referrer_url": "https://shop.example/cart",
+              "user_data": {
+                "em": [
+                  "62a14e44f765419d10fea99367361a727c12365e2520f32218d505ed9aa0f62f"
+                ],
+                "ph": [
+                  "e323ec626319ca94ee8bff2e4c87cf613be6ea19919ed1364124e16807ab3176"
+                ],
+                "fn": [
+                  "6915771be1c5aa0c886870b6951b03d7eafc121fea0e80a5ea83beb7c449f4ec"
+                ],
+                "ln": [
+                  "6627835f988e2c5e50533d491163072d3f4f41f5c8b04630150debb3722ca2dd"
+                ],
+                "db": [
+                  "01acdbf6ec7b4f478a225f1a246e5d6767eeab1a7ffa17f025265b5b94f40f0c"
+                ],
+                "ge": [
+                  "252f10c83610ebca1a059c0bae8255eba2f95be4d1d7bcfa89d7248a82d9f111"
+                ],
+                "ct": [
+                  "0007a3d64c01e23d5075203c5977c14e4f7e01a3fc570686fcc50b5e1dd42685"
+                ],
+                "st": [
+                  "6959097001d10501ac7d54c0bdb8db61420f658f2922cc26e46d536119a31126"
+                ],
+                "zp": [
+                  "b9a9cf3cd3723a2e91b7c23ecf68456e872b6e5d86e5cab7f3d45a7302da32c7"
+                ],
+                "country": [
+                  "79adb2a2fce5c6ba215fe5f27f532d4e7edbac4b6a5e09e1ef3a08084a904621"
+                ],
+                "external_id": [
+                  "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049"
+                ],
+                "client_ip_address": "203.0.113.7",
+                "client_user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+                "fbc": "fb.1.1554763741205.AbCdEfGhIjKlMnOpQrStUvWxYz1234567890",
+                "fbp": "fb.1.1596403881668.1116446470"
+              },
+              "custom_data": {
+                "currency": "USD",
+                "value": 123.45,
+                "content_ids": [
+                  "product123",
+                  "product456"
+                ],
+                "contents": [
+                  {
+                    "id": "product123",
+                    "quantity": 1,
+                    "item_price": 100
+                  },
+                  {
+                    "id": "product456",
+                    "quantity": 1,
+                    "item_price": 23.45
+                  }
+                ],
+                "content_type": "product",
+                "order_id": "1001"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "body": {
+        "events_received": 1,
+        "messages": [],
+        "fbtrace_id": "AjG7DPxCTLUp3iCvuOG9Biq"
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": {
+    "pixelId": "1234567890"
+  },
+  "credentials": {
+    "access_token": "EAAfakeTokenForFixtures0001"
+  }
+}

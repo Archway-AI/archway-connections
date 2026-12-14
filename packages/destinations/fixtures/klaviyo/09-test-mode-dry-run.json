@@ -1,0 +1,15 @@
+{
+  "name": "test mode -> dry run, no request",
+  "description": "Klaviyo has no sandbox or validate-only flag (its test account is a separate production account), so test mode sends nothing and reports every item ok with dryRun.",
+  "sources": [
+    { "url": "https://developers.klaviyo.com/en/docs/create_a_test_account", "retrievedOn": "2026-12-06", "note": "a test account is a regular Klaviyo account in the same production environment" },
+    { "url": "https://developers.klaviyo.com/en/reference/create_event", "retrievedOn": "2026-12-06", "note": "no test or validate-only field in the request schema" }
+  ],
+  "config": {},
+  "credentials": { "private_api_key": "pk_fixture_0123456789abcdef" },
+  "testMode": true,
+  "events": [{ "event_id": "purchase_3001", "event_name": "purchase", "occurred_at": "2026-12-06T10:00:00Z", "source": "server", "traits": { "email": "jo@example.com" }, "properties": { "order_id": "3001", "currency": "USD", "value_minor": 1500 } }],
+  "expect": { "map": [{ "kind": "item", "vendorEventName": "Placed Order", "matchInputs": ["email"] }], "requests": [] },
+  "outcomes": [{ "ok": true }],
+  "dryRun": true
+}

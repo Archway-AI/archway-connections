@@ -1,0 +1,23 @@
+{
+  "name": "skips: custom name, fulfillment, page view, abandoned checkout with no identifier",
+  "description": "Nothing reaches Klaviyo. A custom name needs eventMap; fulfillment_created is not sent; page_view has no default metric; every event needs email, phone_number or external_id.",
+  "sources": [
+    { "url": "https://developers.klaviyo.com/en/reference/events", "retrievedOn": "2026-12-06", "note": "an event needs at least one profile identifier" }
+  ],
+  "config": {},
+  "credentials": { "private_api_key": "pk_fixture_0123456789abcdef" },
+  "events": [
+    { "event_id": "evt_quiz_0001", "event_name": "quiz_finished", "occurred_at": "2026-12-06T09:00:00Z", "traits": { "email": "a@example.com" }, "properties": { "score": 3 } },
+    { "event_id": "evt_fulfil_0001", "event_name": "fulfillment_created", "occurred_at": "2026-12-06T09:00:00Z", "traits": { "email": "a@example.com" }, "properties": { "order_id": "1234" } },
+    { "event_id": "evt_page_0001", "event_name": "page_view", "occurred_at": "2026-12-06T09:00:00Z", "traits": { "email": "a@example.com" } },
+    { "event_id": "evt_abandon_0001", "event_name": "checkout_abandoned", "occurred_at": "2026-12-06T09:00:00Z", "identity": { "instance_id": "cid_1" }, "properties": { "recovery_url": "https://shop.example/cart/recover" } }
+  ],
+  "expect": {
+    "map": [
+      { "kind": "skip", "reason": "no Klaviyo metric for quiz_finished" },
+      { "kind": "skip", "reason": "fulfillment_created is not sent" },
+      { "kind": "skip", "reason": "no Klaviyo metric for page_view" },
+      { "kind": "skip", "reason": "no profile identifier" }
+    ]
+  }
+}

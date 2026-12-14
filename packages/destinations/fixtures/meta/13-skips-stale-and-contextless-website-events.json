@@ -1,0 +1,61 @@
+{
+  "name": "13-skips-stale-and-contextless-website-events",
+  "description": "An event older than 7 days would fail the whole request, so it is skipped. A server order with no user agent or page URL cannot be a valid website event.",
+  "sources": [
+    {
+      "url": "https://developers.facebook.com/documentation/ads-commerce/conversions-api/using-the-api",
+      "retrievedOn": "2026-12-06",
+      "note": "POST /{API_VERSION}/{PIXEL_ID}/events?access_token=..., body {data:[...]}, up to 1,000 events, event_time at most 7 days old"
+    },
+    {
+      "url": "https://developers.facebook.com/documentation/ads-commerce/conversions-api/parameters",
+      "retrievedOn": "2026-12-06",
+      "note": "website events require client_user_agent, action_source, event_source_url; non-web events require only action_source"
+    }
+  ],
+  "events": [
+    {
+      "event_id": "evt_old_00001",
+      "event_name": "page_view",
+      "occurred_at": "2026-11-28T12:00:00Z",
+      "context": {
+        "page_url": "https://shop.example/products/socks",
+        "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+        "ip": "203.0.113.7"
+      }
+    },
+    {
+      "event_id": "purchase_1002",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "source": "server",
+      "traits": {
+        "email": "a@example.com"
+      },
+      "properties": {
+        "order_id": "1002",
+        "currency": "USD",
+        "value_minor": 500
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "skip",
+        "reason": "older than Meta accepts"
+      },
+      {
+        "kind": "skip",
+        "reason": "client_user_agent"
+      }
+    ]
+  },
+  "now": "2026-12-06T12:00:00Z",
+  "config": {
+    "pixelId": "1234567890"
+  },
+  "credentials": {
+    "access_token": "EAAfakeTokenForFixtures0001"
+  }
+}

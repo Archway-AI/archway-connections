@@ -1,0 +1,29 @@
+{
+  "name": "HTTP 429 rate limit classifies as retry",
+  "sources": [
+    {
+      "url": "https://api.slack.com/docs/rate-limits",
+      "retrievedOn": "2026-12-11",
+      "note": "Slack returns HTTP 429 with Retry-After seconds header"
+    }
+  ],
+  "now": "2026-12-11T17:00:00Z",
+  "config": { "channel": "C0123456789" },
+  "credentials": { "bot_token": "xoxb-valid-token" },
+  "events": [
+    {
+      "event_id": "evt_slack_429_1",
+      "event_name": "lead_created",
+      "occurred_at": "2026-12-11T17:00:00Z",
+      "source": "server",
+      "identity": { "user_id": "u_1" },
+      "consent": { "scope": "analytics" }
+    }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "lead_created", "matchInputs": ["uid"] }],
+    "requests": [{ "method": "POST", "url": "https://slack.com/api/chat.postMessage" }]
+  },
+  "responses": [{ "status": 429, "headers": { "retry-after": "3" }, "body": { "ok": false, "error": "ratelimited" } }],
+  "outcomes": [{ "ok": false, "class": "retry" }]
+}

@@ -1,0 +1,85 @@
+{
+  "name": "02-minimal-page-view",
+  "description": "Analytics-scope page view whose only identity is the _ga client id (no user, no consent purposes). The _ga value survives analytics consent, so this is sent.",
+  "sources": [
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/reference?client_type=gtag",
+      "retrievedOn": "2026-12-06",
+      "note": "transport, query params, JSON body fields, consent values, 25 events, 2xx-on-receipt, region1 EU host, reserved names. Success is \"a 2xx status\"; the exact code is not documented, and 200 is used because the harness cannot build a 204 response"
+    },
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/sending-events?client_type=gtag",
+      "retrievedOn": "2026-12-06",
+      "note": "request format with client_id, per-event timestamp_micros beside name, limits, page_view for web streams"
+    }
+  ],
+  "config": {
+    "measurementId": "G-TEST123"
+  },
+  "credentials": {
+    "api_secret": "test_secret_abc123"
+  },
+  "events": [
+    {
+      "event_id": "evt_pv_00000001",
+      "event_name": "page_view",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "identity": {
+        "instance_id": "inst_min"
+      },
+      "context": {
+        "page_url": "https://shop.example/p",
+        "title": "Product",
+        "click_ids": {
+          "ga": "GA1.1.555.666"
+        }
+      },
+      "consent": {
+        "scope": "analytics"
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "page_view",
+        "matchInputs": [
+          "ga"
+        ]
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://www.google-analytics.com/mp/collect?measurement_id=G-TEST123&api_secret=test_secret_abc123",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "client_id": "555.666",
+          "events": [
+            {
+              "name": "page_view",
+              "timestamp_micros": 1796558340000000,
+              "params": {
+                "page_location": "https://shop.example/p",
+                "page_title": "Product"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    }
+  ]
+}

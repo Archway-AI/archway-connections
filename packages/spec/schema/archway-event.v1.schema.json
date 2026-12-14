@@ -1,0 +1,531 @@
+{
+  "$id": "https://schemas.archwayai.com/event-spec/1/event.json",
+  "title": "ArchwayEvent",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "protocol_version": {
+      "default": "archway.event.v1",
+      "type": "string",
+      "const": "archway.event.v1"
+    },
+    "event_id": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+      "description": "A bare lowercase UUID, or a derived id such as purchase_<order id>. 8 to 128 characters of A-Za-z0-9_.:-."
+    },
+    "type": {
+      "default": "track",
+      "type": "string",
+      "enum": [
+        "track",
+        "page",
+        "screen",
+        "identify",
+        "alias",
+        "group",
+        "consent"
+      ]
+    },
+    "event_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[a-z][a-z0-9_]*$"
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+    },
+    "sent_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+    },
+    "tenant_id": {
+      "type": "string",
+      "maxLength": 128
+    },
+    "source": {
+      "default": "web",
+      "type": "string",
+      "enum": [
+        "web",
+        "ios",
+        "android",
+        "server",
+        "shopify_checkout"
+      ]
+    },
+    "environment": {
+      "default": "production",
+      "type": "string",
+      "enum": [
+        "test",
+        "preview",
+        "production"
+      ]
+    },
+    "build": {
+      "default": "unknown",
+      "type": "string",
+      "maxLength": 128
+    },
+    "identity": {
+      "type": "object",
+      "properties": {
+        "instance_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 128
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 128
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "user_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 128
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "traits": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "maxLength": 320
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "first_name": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "last_name": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "city": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "region": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "postal_code": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "country": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "birthdate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "gender": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "extra": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1024
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "context": {
+      "default": {
+        "click_ids": {}
+      },
+      "type": "object",
+      "properties": {
+        "page_url": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 2048
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "page_path": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 256
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "referrer": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 2048
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "referrer_origin": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 255
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "user_agent": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 512
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ip": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "locale": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 35
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timezone": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 64
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "campaign": {
+          "type": "object",
+          "properties": {
+            "source": {
+              "type": "string",
+              "maxLength": 256
+            },
+            "medium": {
+              "type": "string",
+              "maxLength": 256
+            },
+            "name": {
+              "type": "string",
+              "maxLength": 256
+            },
+            "term": {
+              "type": "string",
+              "maxLength": 256
+            },
+            "content": {
+              "type": "string",
+              "maxLength": 256
+            }
+          }
+        },
+        "click_ids": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "gclid": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "gbraid": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "wbraid": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "fbclid": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "fbp": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "fbc": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "ttclid": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "msclkid": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "gcl_aw": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "ga": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "ttp": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "sclid": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "epik": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "rdt_cid": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "twclid": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "kx": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "sccid": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "aleid": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "alart": {
+              "type": "string",
+              "maxLength": 512
+            }
+          },
+          "additionalProperties": false
+        },
+        "device": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "maxLength": 128
+            },
+            "platform": {
+              "type": "string",
+              "enum": [
+                "web",
+                "ios",
+                "android",
+                "other"
+              ]
+            },
+            "os_version": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "app_version": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "push_token": {
+              "type": "string",
+              "maxLength": 512
+            },
+            "push_permission": {
+              "type": "string",
+              "enum": [
+                "granted",
+                "denied",
+                "provisional",
+                "not_determined"
+              ]
+            }
+          }
+        },
+        "library": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "version": {
+              "type": "string",
+              "maxLength": 32
+            }
+          },
+          "required": [
+            "name",
+            "version"
+          ]
+        }
+      }
+    },
+    "consent": {
+      "default": {
+        "scope": "unknown"
+      },
+      "type": "object",
+      "properties": {
+        "scope": {
+          "default": "unknown",
+          "type": "string",
+          "enum": [
+            "marketing",
+            "analytics",
+            "denied",
+            "unknown"
+          ]
+        },
+        "policy_revision": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "analytics_storage": {
+          "type": "string",
+          "enum": [
+            "granted",
+            "denied",
+            "unknown"
+          ]
+        },
+        "ad_storage": {
+          "type": "string",
+          "enum": [
+            "granted",
+            "denied",
+            "unknown"
+          ]
+        },
+        "ad_user_data": {
+          "type": "string",
+          "enum": [
+            "granted",
+            "denied",
+            "unknown"
+          ]
+        },
+        "ad_personalization": {
+          "type": "string",
+          "enum": [
+            "granted",
+            "denied",
+            "unknown"
+          ]
+        },
+        "gpc": {
+          "type": "boolean"
+        },
+        "region": {
+          "type": "string",
+          "maxLength": 16
+        }
+      }
+    },
+    "properties": {
+      "default": {},
+      "type": "object",
+      "propertyNames": {
+        "type": "string"
+      },
+      "additionalProperties": {}
+    }
+  },
+  "required": [
+    "event_id",
+    "event_name",
+    "occurred_at"
+  ]
+}

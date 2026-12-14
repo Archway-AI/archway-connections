@@ -1,0 +1,5 @@
+<!-- Install as /etc/clickhouse-server/config.d/connections-listen.xml. ClickHouse answers on this host's loopback only. -->
+<clickhouse>
+  <listen_host>127.0.0.1</listen_host>
+  <listen_try>0</listen_try>
+</clickhouse>

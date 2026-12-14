@@ -1,0 +1,30 @@
+{
+  "name": "eventMap: lead -> Lead metric, product_view skipped by null",
+  "description": "lead has no default metric; eventMap names it. A null entry skips an event that has a default. Custom metrics carry the event's own scalar properties.",
+  "sources": [
+    { "url": "https://developers.klaviyo.com/en/reference/create_event", "retrievedOn": "2026-12-06", "note": "metric name is free text under 128 characters; properties is any object" }
+  ],
+  "config": { "eventMap": { "lead": "Lead", "product_view": null } },
+  "credentials": { "private_api_key": "pk_fixture_0123456789abcdef" },
+  "events": [
+    { "event_id": "evt_lead_0001", "event_name": "lead", "occurred_at": "2026-12-06T11:00:00Z", "traits": { "phone": "+44 20 7946 0958" }, "properties": { "form_id": "newsletter_footer" } },
+    { "event_id": "evt_view_0002", "event_name": "product_view", "occurred_at": "2026-12-06T11:00:00Z", "traits": { "email": "a@example.com" }, "properties": { "items": [{ "item_id": "1111" }] } }
+  ],
+  "expect": {
+    "map": [
+      { "kind": "item", "vendorEventName": "Lead", "matchInputs": ["phone_number"] },
+      { "kind": "skip", "reason": "eventMap skips product_view" }
+    ],
+    "requests": [{
+      "method": "POST", "url": "https://a.klaviyo.com/api/events",
+      "body": { "data": { "type": "event", "attributes": {
+        "properties": { "form_id": "newsletter_footer" },
+        "time": "2026-12-06T11:00:00Z", "unique_id": "evt_lead_0001",
+        "metric": { "data": { "type": "metric", "attributes": { "name": "Lead" } } },
+        "profile": { "data": { "type": "profile", "attributes": { "phone_number": "+442079460958" } } }
+      } } }
+    }]
+  },
+  "responses": [{ "status": 202 }],
+  "outcomes": [{ "ok": true }]
+}

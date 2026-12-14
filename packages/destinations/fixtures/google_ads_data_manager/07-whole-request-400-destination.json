@@ -1,0 +1,220 @@
+{
+  "name": "a 400 that names a destination field rejects every event in the request as drop (the worker then resends them one by one)",
+  "description": "The response body is the documented 'Understand API errors' example (INVALID_NUMBER_FORMAT on destinations[0].login_account.account_id), reproduced from the docs page (read through an extraction, not a raw copy).",
+  "sources": [
+    {
+      "url": "https://developers.google.com/data-manager/api/devguides/concepts/understand-errors",
+      "retrievedOn": "2026-12-06",
+      "note": "error envelope with ErrorInfo, RequestInfo and BadRequest details; the INVALID_NUMBER_FORMAT example body; retry rules; quota_limit metadata"
+    },
+    {
+      "url": "https://developers.google.com/data-manager/api/reference/rest/v1/ErrorReason",
+      "retrievedOn": "2026-12-06",
+      "note": "ErrorReason names and meanings (NOT_ALLOWLISTED, INVALID_AD_IDENTIFIER_FOR_ACCOUNT, INVALID_SHA256_FORMAT, ...)"
+    },
+    {
+      "url": "https://developers.google.com/identity/protocols/oauth2/web-server",
+      "retrievedOn": "2026-12-06",
+      "note": "token response fields (access_token, expires_in, scope, token_type); invalid_grant on refresh. The token response bodies in these fixtures are composed from that field list; the 400 status for invalid_grant is from RFC 6749 section 5.2, not this page"
+    },
+    {
+      "url": "https://developers.google.com/google-ads/api/rest/auth",
+      "retrievedOn": "2026-12-06",
+      "note": "refresh-token grant to https://www.googleapis.com/oauth2/v3/token (form-encoded). The Data Manager API uses the same grant with the datamanager scope"
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": {
+    "customerId": "1234567890",
+    "loginCustomerId": "9876543210",
+    "conversionActions": {
+      "purchase": "111",
+      "purchase_observed": "111",
+      "lead": "customers/1234567890/conversionActions/222"
+    }
+  },
+  "credentials": {
+    "client_id": "fixture-client-id.apps.googleusercontent.com",
+    "client_secret": "fixture-client-secret",
+    "refresh_token": "1//fixture-refresh-token"
+  },
+  "events": [
+    {
+      "event_id": "purchase_8001",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-05T14:30:00-05:00",
+      "source": "server",
+      "consent": {
+        "scope": "marketing",
+        "ad_storage": "granted",
+        "ad_user_data": "granted"
+      },
+      "properties": {
+        "order_id": "8001",
+        "currency": "USD",
+        "value_minor": 8000
+      },
+      "context": {
+        "click_ids": {
+          "gclid": "EAIaIQobChMI-fixture-8001"
+        }
+      }
+    },
+    {
+      "event_id": "purchase_8002",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-05T14:30:00-05:00",
+      "source": "server",
+      "consent": {
+        "scope": "marketing",
+        "ad_storage": "granted",
+        "ad_user_data": "granted"
+      },
+      "properties": {
+        "order_id": "8002",
+        "currency": "USD",
+        "value_minor": 8000
+      },
+      "context": {
+        "click_ids": {
+          "gclid": "EAIaIQobChMI-fixture-8002"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "customers/1234567890/conversionActions/111"
+      },
+      {
+        "kind": "item",
+        "vendorEventName": "customers/1234567890/conversionActions/111"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://www.googleapis.com/oauth2/v3/token",
+        "headers": {
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "bodyText": "grant_type=refresh_token&client_id=fixture-client-id.apps.googleusercontent.com&client_secret=fixture-client-secret&refresh_token=1%2F%2Ffixture-refresh-token"
+      },
+      {
+        "method": "POST",
+        "url": "https://datamanager.googleapis.com/v1/events:ingest",
+        "headers": {
+          "authorization": "Bearer ya29.fixture-access-token",
+          "content-type": "application/json"
+        },
+        "body": {
+          "destinations": [
+            {
+              "operatingAccount": {
+                "accountType": "GOOGLE_ADS",
+                "accountId": "1234567890"
+              },
+              "loginAccount": {
+                "accountType": "GOOGLE_ADS",
+                "accountId": "9876543210"
+              },
+              "productDestinationId": "111"
+            }
+          ],
+          "events": [
+            {
+              "eventTimestamp": "2026-12-05T19:30:00.000Z",
+              "eventSource": "WEB",
+              "transactionId": "8001",
+              "conversionValue": 80,
+              "currency": "USD",
+              "adIdentifiers": {
+                "gclid": "EAIaIQobChMI-fixture-8001"
+              },
+              "consent": {
+                "adUserData": "CONSENT_GRANTED"
+              }
+            },
+            {
+              "eventTimestamp": "2026-12-05T19:30:00.000Z",
+              "eventSource": "WEB",
+              "transactionId": "8002",
+              "conversionValue": 80,
+              "currency": "USD",
+              "adIdentifiers": {
+                "gclid": "EAIaIQobChMI-fixture-8002"
+              },
+              "consent": {
+                "adUserData": "CONSENT_GRANTED"
+              }
+            }
+          ],
+          "encoding": "HEX"
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "access_token": "ya29.fixture-access-token",
+        "expires_in": 3599,
+        "scope": "https://www.googleapis.com/auth/datamanager",
+        "token_type": "Bearer"
+      }
+    },
+    {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json; charset=UTF-8"
+      },
+      "body": {
+        "error": {
+          "code": 400,
+          "message": "There was a problem with the request.",
+          "status": "INVALID_ARGUMENT",
+          "details": [
+            {
+              "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+              "reason": "INVALID_ARGUMENT",
+              "domain": "datamanager.googleapis.com",
+              "metadata": {
+                "requestId": "t-a8896317-069f-4198-afed-182a3872a660"
+              }
+            },
+            {
+              "@type": "type.googleapis.com/google.rpc.RequestInfo",
+              "requestId": "t-a8896317-069f-4198-afed-182a3872a660"
+            },
+            {
+              "@type": "type.googleapis.com/google.rpc.BadRequest",
+              "fieldViolations": [
+                {
+                  "field": "destinations[0].login_account.account_id",
+                  "description": "String is not a valid number.",
+                  "reason": "INVALID_NUMBER_FORMAT"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": false,
+      "class": "drop"
+    },
+    {
+      "ok": false,
+      "class": "drop"
+    }
+  ]
+}

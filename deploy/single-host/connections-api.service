@@ -1,0 +1,27 @@
+[Unit]
+Description=Archway Connections API
+After=network-online.target postgresql.service tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=connections
+Group=connections
+WorkingDirectory=/opt/connections
+EnvironmentFile=/etc/connections/connections.env
+# Migrations run when the first process starts. The worker units set CONNECTIONS_MIGRATE=0 so only this one migrates.
+ExecStart=/usr/bin/node packages/server/src/main.ts
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=45
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/log/connections
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

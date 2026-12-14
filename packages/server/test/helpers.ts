@@ -1,0 +1,117 @@
+import { randomBytes } from "node:crypto";
+import { EnvCredentialSource, classifyByStatus, httpError, request } from "@archwayai/connections-sdk";
+import type { CredentialSource, DestinationAdapter, MappedItem } from "@archwayai/connections-sdk";
+import type { ConsentCategory } from "@archwayai/connections-spec";
+import pg from "pg";
+import { z } from "zod";
+import { createApp } from "../src/app.ts";
+import { createDb, runMigrations } from "../src/db/client.ts";
+import type { Deps } from "../src/deps.ts";
+
+const ADMIN_URL = process.env.TEST_DATABASE_ADMIN_URL ?? "postgresql://postgres:dev@127.0.0.1:54418/postgres";
+export const ADMIN_KEY = "test-admin-key-0123456789";
+export const SECRET_KEY = randomBytes(32).toString("base64");
+
+/** A fresh database for one test file, dropped at the end. Real Postgres 18, real migrations. */
+export async function createTestDb() {
+  const name = `${process.env.TEST_DB_PREFIX ?? "connections_test"}_${randomBytes(5).toString("hex")}`;
+  const admin = new pg.Client({ connectionString: ADMIN_URL });
+  await admin.connect();
+  await admin.query(`create database ${name}`);
+  const url = ADMIN_URL.replace(/\/[^/]*$/, `/${name}`);
+  const { db, pool } = createDb(url, { max: 12 });
+  await runMigrations(db);
+  return {
+    db, url,
+    async drop() {
+      await pool.end();
+      await admin.query(`drop database ${name} with (force)`);
+      await admin.end();
+    },
+  };
+}
+
+export type VendorRequest = { url: string; headers: Record<string, string>; body: string };
+/** An in-process fake vendor. It counts what it RECEIVED per item id, which is what "no double delivery" is judged on, not database status. */
+export function fakeVendor() {
+  const state = {
+    requests: [] as VendorRequest[],
+    received: new Map<string, number>(),
+    /** Decide the answer for a request. Default: 200. */
+    respond: (_req: VendorRequest, _items: { id: string }[]): { status: number; body?: unknown; headers?: Record<string, string> } => ({ status: 200, body: { ok: true } }),
+  };
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const headers: Record<string, string> = {};
+    new Headers(init?.headers).forEach((v, k) => { headers[k] = v; });
+    const req: VendorRequest = { url: String(input), headers, body: typeof init?.body === "string" ? init.body : "" };
+    state.requests.push(req);
+    const items = (JSON.parse(req.body || "{}") as { items?: { id: string }[] }).items ?? [];
+    const r = state.respond(req, items);
+    if (r.status >= 200 && r.status < 300) for (const it of items) state.received.set(it.id, (state.received.get(it.id) ?? 0) + 1);
+    return new Response(JSON.stringify(r.body ?? {}), { status: r.status, headers: r.headers });
+  }) as typeof fetch;
+  return Object.assign(state, { fetch: fetchImpl });
+}
+
+/** A destination adapter that talks to the fake vendor. Its item holds the raw email (as Klaviyo's would) so the leak tests have something to find. */
+export function fakeAdapter(type: string, category: ConsentCategory, limits = { maxBatchSize: 10, requestsPerSecond: 1000 }, extra: { idempotent?: DestinationAdapter["idempotent"] } = {}): DestinationAdapter<{ eventMap?: Record<string, string | null> }> {
+  return {
+    type, label: type, category, limits, credentialKeys: ["token"], ...extra,
+    configSchema: z.object({ eventMap: z.record(z.string(), z.string().nullable()).optional() }),
+    map(event, ctx) {
+      const name = ctx.config.eventMap && event.event_name in ctx.config.eventMap ? ctx.config.eventMap[event.event_name] : event.event_name === "custom_skip_me" ? null : event.event_name;
+      if (name === null || name === undefined) return { kind: "skip", reason: "event not mapped" };
+      return { kind: "item", vendorEventName: name, matchInputs: [...(event.traits.email ? ["em"] : []), ...(event.context.click_ids.gclid ? ["gclid"] : [])], item: { id: event.event_id, name, email: event.traits.email, user_id: event.identity.user_id, gclid: event.context.click_ids.gclid, scope: event.consent.scope } };
+    },
+    async send(items: MappedItem[], ctx) {
+      const res = await request({ fetch: ctx.fetch, method: "POST", url: `http://vendor.test/${type}?api_secret=${ctx.credentials.token}`, headers: { authorization: `Bearer ${ctx.credentials.token}` }, json: { items: items.map((i) => i.item) }, summary: { batch: items.length, events: items.map((i) => i.eventId) } });
+      if (res.error) return { http: [res.record], outcomes: items.map(() => ({ ok: false as const, error: res.error! })) };
+      const ok = res.status! >= 200 && res.status! < 300;
+      return { http: [res.record], outcomes: items.map(() => (ok ? { ok: true as const } : { ok: false as const, error: { ...httpError(res), message: `HTTP ${res.status}: ${res.text.slice(0, 200)}` } })) };
+    },
+    classify: classifyByStatus,
+  };
+}
+
+export type TestApp = Awaited<ReturnType<typeof createTestApp>>;
+
+export async function createTestApp(opts: { adapters?: Deps["adapters"]; credentials?: CredentialSource; fetch?: typeof fetch; now?: () => Date } = {}) {
+  const testDb = await createTestDb();
+  const vendor = fakeVendor();
+  const deps: Deps = {
+    db: testDb.db, adapters: opts.adapters ?? {}, credentials: opts.credentials ?? new EnvCredentialSource({ CONNECTIONS_FAKE_MARKETING_TOKEN: "tok_marketing_secret_123", CONNECTIONS_FAKE_ANALYTICS_TOKEN: "tok_analytics_secret_456" }),
+    fetch: opts.fetch ?? vendor.fetch, secretKey: SECRET_KEY, adminKey: ADMIN_KEY, cronSecret: "cron-secret-abcdef", now: opts.now,
+  };
+  const app = createApp(deps);
+  const call = async (method: string, path: string, init: { body?: unknown; raw?: string; headers?: Record<string, string>; admin?: boolean; key?: string } = {}) => {
+    const headers: Record<string, string> = { ...(init.admin ? { authorization: `Bearer ${ADMIN_KEY}` } : init.key ? { authorization: `Bearer ${init.key}` } : {}), ...init.headers };
+    const body = init.raw ?? (init.body === undefined ? undefined : JSON.stringify(init.body));
+    if (body !== undefined && !headers["content-type"]) headers["content-type"] = "application/json";
+    const res = await app.request(path, { method, headers, body });
+    const text = await res.text();
+    let json: any; // eslint-disable-line @typescript-eslint/no-explicit-any
+    try { json = JSON.parse(text); } catch { json = undefined; }
+    return { status: res.status, json, text, headers: res.headers };
+  };
+  return { ...testDb, deps, app, vendor, call };
+}
+
+/** Workspace + http source + engine source + destinations, through the admin API (so the API is exercised too). */
+export async function seedWorkspace(t: TestApp, o: { slug?: string; shop?: string; scope?: "marketing" | "analytics" | "unknown" | "denied"; destinations?: { type: string; name: string; config?: Record<string, unknown>; enabled?: boolean; filter?: { include?: string[]; exclude?: string[] }; credentialRef?: string }[] } = {}) {
+  const slug = o.slug ?? "shop";
+  const ws = await t.call("POST", "/admin/v1/workspaces", { admin: true, body: { slug, name: slug, shop_domain: o.shop ?? `${slug}.example.com` } });
+  if (ws.status !== 201) throw new Error(`workspace: ${ws.text}`);
+  const http = await t.call("POST", `/admin/v1/workspaces/${slug}/sources`, { admin: true, body: { kind: "http", name: "web", default_consent_scope: o.scope ?? "unknown" } });
+  const engine = await t.call("POST", `/admin/v1/workspaces/${slug}/sources`, { admin: true, body: { kind: "engine", name: "engine", default_consent_scope: o.scope ?? "unknown" } });
+  const dests: Record<string, string> = {};
+  for (const d of o.destinations ?? []) {
+    const r = await t.call("POST", `/admin/v1/workspaces/${slug}/destinations`, { admin: true, body: { type: d.type, name: d.name, config: d.config ?? {}, enabled: d.enabled ?? true, event_filter: d.filter, credential_ref: d.credentialRef } });
+    if (r.status !== 201) throw new Error(`destination: ${r.text}`);
+    dests[d.name] = r.json.id;
+  }
+  return { slug, workspaceId: ws.json.id as string, writeKey: http.json.write_key as string, httpSourceId: http.json.id as string, engineSecret: engine.json.hmac_secret as string, engineSourceId: engine.json.id as string, dests };
+}
+
+let counter = 0;
+export const evt = (over: Record<string, unknown> = {}) => ({ event_id: `evt_${String(++counter).padStart(8, "0")}_${Math.random().toString(36).slice(2, 8)}`, event_name: "page_view", occurred_at: "2026-12-06T10:00:00Z", identity: { instance_id: "cid_1" }, ...over });
+export const purchaseEvt = (id: string, over: Record<string, unknown> = {}) => evt({ event_id: `purchase_${id}`, event_name: "purchase", source: "server", properties: { order_id: id, currency: "USD", value_minor: 2500 }, ...over });

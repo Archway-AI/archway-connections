@@ -1,0 +1,49 @@
+{
+  "name": "group batch-upserts HubSpot company keyed by domain",
+  "sources": [
+    {
+      "url": "https://developers.hubspot.com/docs/api/crm/companies",
+      "retrievedOn": "2026-12-11",
+      "note": "HubSpot CRM v3 /crm/v3/objects/companies/batch/upsert with idProperty=domain"
+    }
+  ],
+  "now": "2026-12-11T17:00:00Z",
+  "config": {},
+  "credentials": { "access_token": "pat-na1-fixture-token-0123456789" },
+  "events": [
+    {
+      "event_id": "group_hs_1",
+      "type": "group",
+      "event_name": "group",
+      "occurred_at": "2026-12-11T16:59:00Z",
+      "source": "server",
+      "identity": { "user_id": "u_42" },
+      "consent": { "scope": "analytics" },
+      "properties": { "group_id": "org_acme", "domain": "Acme.io", "name": "Acme Corp", "seats": 50 }
+    }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "upsert_company", "matchInputs": ["uid"] }],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/companies/batch/upsert",
+        "body": {
+          "inputs": [
+            {
+              "id": "acme.io",
+              "idProperty": "domain",
+              "properties": {
+                "domain": "acme.io",
+                "name": "Acme Corp",
+                "numberofemployees": "50"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [{ "status": 200, "body": { "status": "COMPLETE", "results": [{ "id": "501" }] } }],
+  "outcomes": [{ "ok": true }]
+}

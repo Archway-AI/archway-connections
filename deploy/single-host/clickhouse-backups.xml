@@ -1,0 +1,15 @@
+<!-- Install as /etc/clickhouse-server/config.d/connections-backups.xml. Creates the `backups` disk that backup.sh writes to, and allows only that disk for BACKUP. -->
+<clickhouse>
+  <storage_configuration>
+    <disks>
+      <backups>
+        <type>local</type>
+        <path>/var/backups/clickhouse/</path>
+      </backups>
+    </disks>
+  </storage_configuration>
+  <backups>
+    <allowed_disk>backups</allowed_disk>
+    <allowed_path>/var/backups/clickhouse/</allowed_path>
+  </backups>
+</clickhouse>

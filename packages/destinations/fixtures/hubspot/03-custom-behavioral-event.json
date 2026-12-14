@@ -1,0 +1,44 @@
+{
+  "name": "mapped track event sends HubSpot Custom Behavioral Event (HTTP 204)",
+  "sources": [
+    {
+      "url": "https://developers.hubspot.com/docs/api/analytics/events",
+      "retrievedOn": "2026-12-11",
+      "note": "HubSpot Custom Behavioral Events v3 POST /events/v3/send returns 204 No Content"
+    }
+  ],
+  "now": "2026-12-11T17:00:00Z",
+  "config": { "eventMap": { "demo_booked": "pe99999_demo_booked" } },
+  "credentials": { "access_token": "pat-na1-fixture-token-0123456789" },
+  "events": [
+    {
+      "event_id": "evt_hs_demo_1",
+      "type": "track",
+      "event_name": "demo_booked",
+      "occurred_at": "2026-12-11T16:59:00Z",
+      "source": "server",
+      "identity": { "user_id": "u_42" },
+      "traits": { "email": "buyer@example.com" },
+      "consent": { "scope": "analytics" },
+      "properties": { "plan": "enterprise", "seats": 100 }
+    }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "pe99999_demo_booked", "matchInputs": ["em", "uid"] }],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://api.hubapi.com/events/v3/send",
+        "body": {
+          "eventName": "pe99999_demo_booked",
+          "uuid": "a38b3db4-e2a9-54ee-a8c4-4dd3d06ca8a0",
+          "email": "buyer@example.com",
+          "occurredAt": "2026-12-11T16:59:00Z",
+          "properties": { "plan": "enterprise", "seats": 100 }
+        }
+      }
+    ]
+  },
+  "responses": [{ "status": 204 }],
+  "outcomes": [{ "ok": true }]
+}

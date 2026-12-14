@@ -1,0 +1,368 @@
+// The one boundary that accepts other spellings. Producers (Archway Pixel, Shopify-named events, Segment analytics-next/swift/kotlin/server SDKs)
+// are rewritten to the canonical envelope here, then parsed once. Nothing else in the service knows the aliases.
+import { z } from "zod";
+import { ConsentScope } from "./consent.ts";
+import type { ConsentBlock } from "./consent.ts";
+import { EventEnvelope, LEGACY_PROTOCOL_VERSIONS, PROTOCOL_VERSION } from "./event.ts";
+import type { ArchwayEvent, EventSource } from "./event.ts";
+import { toMinor } from "./money.ts";
+import { PIXEL_EVENT_ALIASES, SEGMENT_EVENT_ALIASES, SHOPIFY_EVENT_ALIASES, toSnakeEventName } from "./names.ts";
+import { convertShopifyData } from "./shopify.ts";
+import { firstUnstorable } from "./storable.ts";
+import { sanitizeIdentityId } from "./taxonomy.ts";
+
+type Obj = Record<string, unknown>;
+const obj = (v: unknown): Obj | undefined => (v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : undefined);
+const str = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
+const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+
+const LEGACY_PROTOCOLS: ReadonlySet<string> = new Set(LEGACY_PROTOCOL_VERSIONS);
+
+/**
+ * Normalizes consent blocks from:
+ *   1. Connections canonical shape (`{ scope, analytics_storage?, ad_storage?, ... }`),
+ *   2. `@archwayai/pixel` shape (`{ consent_scope, analytics_storage, ad_storage, ... }`),
+ *   3. Segment Consent Wrapper shape (`{ categoryPreferences: { Advertising, Analytics, ... } }`),
+ *   4. Legacy pixel/Shopify category booleans (`{ analytics, marketing, sale_of_data }`).
+ */
+export function consentFromCategories(c: unknown): ConsentBlock | undefined {
+  const o = obj(c);
+  if (!o) return undefined;
+  if (ConsentScope.safeParse(o.scope).success) return o as ConsentBlock;
+  if (ConsentScope.safeParse(o.consent_scope).success) {
+    const out: Obj = { ...o, scope: o.consent_scope };
+    delete out.consent_scope;
+    return out as ConsentBlock;
+  }
+  const prefs = obj(o.categoryPreferences);
+  if (prefs) {
+    const lowered = new Map<string, boolean>();
+    for (const [k, v] of Object.entries(prefs)) if (typeof v === "boolean") lowered.set(k.toLowerCase(), v);
+    const marketing = lowered.get("marketing") ?? lowered.get("advertising") ?? lowered.get("targeting") ?? lowered.get("c0004");
+    const analytics = lowered.get("analytics") ?? lowered.get("performance") ?? lowered.get("c0002");
+    // Fail closed when analytics is explicitly denied: the linear scope hierarchy cannot grant marketing without also granting analytics/identity linking.
+    if (analytics === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ad_personalization: "denied" };
+    if (marketing === true) return { scope: "marketing", analytics_storage: analytics === true ? "granted" : undefined, ad_storage: "granted", ad_user_data: "granted" };
+    if (analytics === true) return { scope: "analytics", analytics_storage: "granted", ad_storage: "denied", ad_user_data: "denied" };
+    if (marketing === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied" };
+    return { scope: "unknown" };
+  }
+  const { analytics, marketing } = o;
+  if (analytics === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ad_personalization: "denied" };
+  if (marketing === true) return { scope: "marketing", analytics_storage: analytics === true ? "granted" : undefined, ad_storage: "granted", ad_user_data: o.sale_of_data === false ? "denied" : "granted" };
+  if (analytics === true) return { scope: "analytics", analytics_storage: "granted", ad_storage: "denied", ad_user_data: "denied" };
+  return { scope: "unknown" };
+}
+
+/** True when the raw payload explicitly stated consent (top-level `consent` or Segment `context.consent`), as opposed to relying on source defaults. */
+export function hasStatedConsent(raw: unknown): boolean {
+  const r = obj(raw);
+  if (!r) return false;
+  if (r.consent !== undefined) return true;
+  const ctx = obj(r.context);
+  return ctx?.consent !== undefined;
+}
+
+const TRAIT_KNOWN_KEYS = new Set(["email", "phone", "first_name", "last_name", "city", "region", "postal_code", "country", "birthdate", "gender", "extra"]);
+
+function normalizeTraits(rawTraits: Obj): Obj {
+  const out: Obj = {};
+  const extra: Record<string, string | number | boolean | null> = { ...(obj(rawTraits.extra) as Record<string, string | number | boolean | null> | undefined) };
+  const addr = obj(rawTraits.address);
+  if (addr) {
+    if (str(addr.city)) out.city = str(addr.city);
+    if (str(addr.region) ?? str(addr.state)) out.region = str(addr.region) ?? str(addr.state);
+    if (str(addr.postal_code) ?? str(addr.postalCode) ?? str(addr.zip)) out.postal_code = str(addr.postal_code) ?? str(addr.postalCode) ?? str(addr.zip);
+    if (str(addr.country)) out.country = str(addr.country);
+  }
+  const aliases: Record<string, string> = {
+    firstName: "first_name",
+    lastName: "last_name",
+    postalCode: "postal_code",
+    state: "region",
+    birthday: "birthdate",
+  };
+  for (const [k, v] of Object.entries(rawTraits)) {
+    if (k === "extra" || k === "address" || v === undefined) continue;
+    const mapped = aliases[k] ?? k;
+    if (TRAIT_KNOWN_KEYS.has(mapped)) {
+      out[mapped] = v;
+    } else if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null) {
+      extra[k] ??= v;
+    }
+  }
+  if (Object.keys(extra).length > 0) out.extra = extra;
+  return out;
+}
+
+function inferSource(ctx: Obj, fallback: EventSource): EventSource {
+  const lib = str(obj(ctx.library)?.name)?.toLowerCase() ?? "";
+  const os = str(obj(ctx.os)?.name)?.toLowerCase() ?? "";
+  if (lib.includes("swift") || lib.includes("ios") || os === "ios" || os === "ipados" || os === "tvos" || os === "watchos" || os === "visionos") return "ios";
+  if (lib.includes("kotlin") || lib.includes("android") || os === "android") return "android";
+  if (lib.includes("analytics-node") || lib.includes("analytics-python") || lib.includes("analytics-go") || lib.includes("analytics-ruby") || lib.includes("analytics-java") || lib.includes("analytics-php") || lib.includes("analytics-dotnet") || lib.includes("analytics-rust")) return "server";
+  return fallback;
+}
+
+function normalizeProductItem(raw: unknown, currency: string | undefined): Obj | undefined {
+  const p = obj(raw);
+  if (!p) return undefined;
+  const itemId = str(p.item_id) ?? str(p.product_id) ?? str(p.sku);
+  if (!itemId) return undefined;
+  const priceMinor = num(p.price_minor) ?? (num(p.price) !== undefined ? toMinor(num(p.price)!, currency ?? "USD") : undefined);
+  const out: Obj = { item_id: itemId };
+  if (str(p.variant_id)) out.variant_id = str(p.variant_id);
+  if (str(p.sku)) out.sku = str(p.sku);
+  if (str(p.name)) out.name = str(p.name);
+  if (str(p.brand)) out.brand = str(p.brand);
+  if (str(p.category)) out.category = str(p.category);
+  if (str(p.variant)) out.variant = str(p.variant);
+  if (priceMinor !== undefined) out.price_minor = priceMinor;
+  if (num(p.quantity) !== undefined) out.quantity = Math.max(1, Math.round(num(p.quantity)!));
+  return out;
+}
+
+export type NormalizeDefaults = {
+  source?: EventSource;
+  consent?: ConsentBlock;
+  environment?: "test" | "preview" | "production";
+  now?: Date;
+  /** Optional batch-level client flush time (`sentAt`/`sent_at`), inherited when the event omits `sent_at`. */
+  sentAt?: string;
+  /** Request metadata from the server, never from the body. */
+  ip?: string;
+  userAgent?: string;
+  /** HTTP `Origin` header from the request; used to build a clean absolute `page_url` when a pixel sends only `page_path`. */
+  origin?: string;
+};
+
+/** Rewrites one raw object to the canonical envelope shape (no validation). */
+export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {}): Obj {
+  const r = obj(raw) ?? {};
+  const out: Obj = { ...r };
+
+  // Protocol version: accept legacy `measurement.v1-draft.1` seamlessly alongside canonical `archway.event.v1`.
+  if (typeof r.protocol_version === "string" && LEGACY_PROTOCOLS.has(r.protocol_version)) out.protocol_version = PROTOCOL_VERSION;
+
+  // Context (Shopify web-pixel context, @archwayai/pixel context, Segment context).
+  const rawCtx = obj(r.context) ?? {};
+  const ctx: Obj = { ...rawCtx };
+  const resolvedSource = (str(r.source) as EventSource | undefined) ?? inferSource(rawCtx, defaults.source ?? "web");
+  out.source = resolvedSource;
+
+  const doc = obj(ctx.document);
+  const loc = obj(doc?.location);
+  const segPage = obj(ctx.page);
+  ctx.page_url ??= str(loc?.href) ?? str(segPage?.url);
+  ctx.page_path ??= str(loc?.pathname) ?? str(segPage?.path);
+  ctx.referrer ??= str(doc?.referrer) ?? str(segPage?.referrer);
+  ctx.title ??= str(ctx.page_title) ?? str(doc?.title) ?? str(segPage?.title);
+  ctx.user_agent ??= str(ctx.userAgent) ?? str(obj(ctx.navigator)?.userAgent);
+  ctx.locale ??= str(obj(ctx.navigator)?.language);
+  const archway = obj(ctx.archway);
+  if (archway?.clickIds && !ctx.click_ids) ctx.click_ids = archway.clickIds;
+  const rawDevice = obj(ctx.device);
+  const rawOs = obj(ctx.os);
+  const rawApp = obj(ctx.app);
+  if (rawDevice || rawOs || rawApp) {
+    const dev: Obj = {};
+    const devId = str(rawDevice?.id);
+    if (devId) dev.id = devId;
+    const rawPlatform = (str(rawDevice?.platform) ?? str(rawDevice?.type) ?? str(rawOs?.name))?.toLowerCase();
+    if (rawPlatform) {
+      if (rawPlatform.includes("ios") || rawPlatform.includes("ipados")) dev.platform = "ios";
+      else if (rawPlatform.includes("android")) dev.platform = "android";
+      else if (rawPlatform === "web" || rawPlatform === "browser") dev.platform = "web";
+      else if (rawDevice?.platform === "other") dev.platform = "other";
+    }
+    const osVersion = str(rawDevice?.os_version) ?? str(rawOs?.version);
+    if (osVersion) dev.os_version = osVersion;
+    const appVersion = str(rawDevice?.app_version) ?? str(rawApp?.version);
+    if (appVersion) dev.app_version = appVersion;
+    const pushToken = str(rawDevice?.push_token) ?? str(rawDevice?.token);
+    if (pushToken) dev.push_token = pushToken;
+    const pushPerm = str(rawDevice?.push_permission);
+    if (pushPerm === "granted" || pushPerm === "denied" || pushPerm === "provisional" || pushPerm === "not_determined") dev.push_permission = pushPerm;
+    if (Object.keys(dev).length > 0) ctx.device = dev;
+    else delete ctx.device;
+  }
+  for (const k of ["document", "navigator", "window", "archway", "page", "page_title", "userAgent", "consent", "os", "app"]) delete ctx[k];
+  // The server's view of the request wins over anything the body says.
+  if (defaults.ip) ctx.ip = defaults.ip;
+  if (defaults.userAgent) ctx.user_agent = defaults.userAgent;
+  const rawPagePath = str(ctx.page_path);
+  if (!ctx.page_url && rawPagePath?.startsWith("/") && !rawPagePath.startsWith("//") && defaults.origin && /^https?:\/\//i.test(defaults.origin)) {
+    try {
+      const baseOrigin = new URL(defaults.origin).origin;
+      const resolved = new URL(rawPagePath, baseOrigin);
+      if (baseOrigin && baseOrigin !== "null" && resolved.origin === baseOrigin) {
+        ctx.page_url = `${resolved.origin}${resolved.pathname}`;
+      }
+    } catch { /* ignore malformed origin or path */ }
+  }
+  out.context = ctx;
+
+  // Type & event name.
+  const rawType = str(r.type);
+  const rawEventName = str(r.event_name) ?? str(r.event);
+  const rawName = rawEventName ?? (rawType === "page" || rawType === "screen" ? undefined : str(r.name));
+  const shopifyName = rawName && SHOPIFY_EVENT_ALIASES[rawName] ? rawName : undefined;
+  const canonicalizeName = (name: string): string => {
+    if (SHOPIFY_EVENT_ALIASES[name]) return SHOPIFY_EVENT_ALIASES[name]!;
+    if (PIXEL_EVENT_ALIASES[name]) return PIXEL_EVENT_ALIASES[name]!;
+    const seg = SEGMENT_EVENT_ALIASES[name.toLowerCase()];
+    if (seg) return seg === "purchase_observed" && resolvedSource === "server" ? "purchase" : seg;
+    if (/^[a-z][a-z0-9_]*$/.test(name)) return name;
+    const snake = toSnakeEventName(name);
+    return /^[a-z][a-z0-9_]*$/.test(snake) ? snake : name;
+  };
+  let canonical: string | undefined;
+  if (rawEventName) canonical = canonicalizeName(rawEventName);
+  else if (rawType === "page") canonical = "page_view";
+  else if (rawType === "screen") canonical = "screen_view";
+  else if (rawType === "identify") canonical = "identify";
+  else if (rawType === "group") canonical = "group";
+  else if (rawType === "alias") canonical = "alias";
+  else if (rawType === "consent") canonical = "consent_updated";
+  else if (rawName) canonical = canonicalizeName(rawName);
+  out.event_name = canonical;
+  delete out.name; delete out.event;
+
+  // Time.
+  out.occurred_at = str(r.occurred_at) ?? str(r.timestamp) ?? str(r.originalTimestamp) ?? (defaults.now ?? new Date()).toISOString();
+  const resolvedSentAt = str(r.sent_at) ?? str(r.sentAt) ?? str(defaults.sentAt);
+  if (resolvedSentAt) out.sent_at = resolvedSentAt;
+  delete out.timestamp; delete out.originalTimestamp; delete out.sentAt; delete out.integrations; delete out.writeKey;
+
+  // Identity (poison-ID string sentinels coerced to null; non-string canonical types preserved so EventEnvelope rejects them).
+  const identity = { ...(obj(r.identity) ?? {}) };
+  const resolveIdentityField = (canonicalVal: unknown, ...fallbacks: unknown[]): unknown => {
+    if (canonicalVal !== undefined && canonicalVal !== null && typeof canonicalVal !== "string") {
+      return canonicalVal;
+    }
+    return sanitizeIdentityId(str(canonicalVal) ?? fallbacks.map(str).find((v) => v !== undefined));
+  };
+  identity.instance_id = resolveIdentityField(identity.instance_id, r.clientId, r.client_id, r.anonymous_id, r.anonymousId);
+  identity.session_id = resolveIdentityField(identity.session_id, r.sessionId, r.session_id);
+  identity.user_id = resolveIdentityField(identity.user_id, r.userId, r.user_id);
+  out.identity = identity;
+  for (const k of ["clientId", "client_id", "anonymous_id", "anonymousId", "sessionId", "session_id", "userId", "user_id"]) delete out[k];
+
+  // Consent: explicit event consent, else Segment `context.consent`, else batch/source default.
+  out.consent = consentFromCategories(r.consent) ?? consentFromCategories(rawCtx.consent) ?? defaults.consent ?? { scope: "unknown" };
+
+  // Properties and traits.
+  const rawTraits: Obj = { ...(obj(r.traits) ?? {}) };
+  let properties: Obj = { ...(obj(r.properties) ?? {}) };
+  if (obj(r.data) && !r.properties) {
+    if (shopifyName && canonical) {
+      const converted = convertShopifyData(shopifyName, canonical, r.data);
+      properties = { ...converted.properties };
+      for (const [k, v] of Object.entries(converted.traits)) rawTraits[k] ??= v;
+    } else properties = { ...(obj(r.data) ?? {}) };
+    delete out.data;
+  }
+  // @archwayai/pixel sends identify and group traits inside `properties.traits`. Moving them into canonical `traits` ensures `applyConsentGate` strips them below `analytics`.
+  if ((rawType === "identify" || rawType === "group") && obj(properties.traits)) {
+    for (const [k, v] of Object.entries(obj(properties.traits)!)) rawTraits[k] ??= v;
+    delete properties.traits;
+  }
+  // Segment page/screen top-level `name` & `category`, group `groupId`, alias `previousId`.
+  if ((rawType === "page" || rawType === "screen") && str(r.name)) properties.name ??= str(r.name);
+  if ((rawType === "page" || rawType === "screen") && str(r.category)) properties.category ??= str(r.category);
+  if (str(r.groupId) ?? str(r.group_id)) properties.group_id ??= str(r.groupId) ?? str(r.group_id);
+  const rawPrev = properties.previous_id !== undefined ? properties.previous_id : (r.previousId ?? r.previous_id);
+  if (typeof rawPrev === "string") {
+    const cleanPrev = sanitizeIdentityId(rawPrev);
+    if (cleanPrev) properties.previous_id = cleanPrev;
+    else delete properties.previous_id;
+  } else if (rawPrev !== undefined && rawPrev !== null) {
+    properties.previous_id = rawPrev;
+  }
+  delete out.category; delete out.groupId; delete out.group_id; delete out.previousId; delete out.previous_id;
+
+  // Segment & @archwayai/pixel commerce property normalization (`orderId`, decimal `revenue`/`total`, `product`/`products` -> `items`).
+  if (str(properties.orderId) && !properties.order_id) {
+    properties.order_id = str(properties.orderId);
+    delete properties.orderId;
+  }
+  const rawCurrency = str(properties.currency);
+  const currency = rawCurrency && /^[A-Za-z]{3}$/.test(rawCurrency) ? rawCurrency.toUpperCase() : undefined;
+  if (properties.value_minor === undefined) {
+    const decimalMoney = num(properties.revenue) ?? num(properties.total) ?? num(properties.value);
+    if (decimalMoney !== undefined && currency) {
+      properties.currency = currency;
+      properties.value_minor = toMinor(decimalMoney, currency);
+    }
+  }
+  if (!Array.isArray(properties.items)) {
+    const productList = Array.isArray(properties.products) ? properties.products : obj(properties.product) ? [properties.product] : undefined;
+    if (productList) {
+      const items = productList.map((p) => normalizeProductItem(p, currency)).filter((i): i is Obj => i !== undefined);
+      if (items.length > 0) properties.items = items;
+    } else if (
+      canonical === "product_view" ||
+      canonical === "product_added" ||
+      canonical === "product_removed" ||
+      canonical === "product_list_item_selected" ||
+      canonical === "product_added_to_wishlist"
+    ) {
+      // Segment eCommerce v2 puts product_id, price, quantity directly on top-level properties for single-product events.
+      const flat = normalizeProductItem(properties, currency);
+      if (flat) properties.items = [flat];
+    }
+  }
+
+  // Segment eCommerce v2 (`coupon_id` -> `coupon`) and A/B Testing (`variation_id` -> `variant_id`) property aliases.
+  if ((canonical === "coupon_applied" || canonical === "coupon_removed") && !str(properties.coupon) && str(properties.coupon_id)) {
+    properties.coupon = str(properties.coupon_id);
+  }
+  if (canonical === "experiment_exposed" && !str(properties.variant_id) && str(properties.variation_id)) {
+    properties.variant_id = str(properties.variation_id);
+  }
+
+  out.properties = properties;
+  out.traits = normalizeTraits(rawTraits);
+  if (defaults.environment) out.environment ??= defaults.environment;
+
+  // Never trusted from a producer.
+  delete out.tenant_id;
+  delete out.id;
+  if (r.id && !r.event_id) out.event_id = r.id;
+  if (r.messageId && !r.event_id) out.event_id = r.messageId;
+  return out;
+}
+
+export type ParseResult = { ok: true; event: ArchwayEvent } | { ok: false; issues: { path: string; message: string }[] };
+
+export function parseEvent(raw: unknown, defaults: NormalizeDefaults = {}): ParseResult {
+  const result = EventEnvelope.safeParse(toCanonicalInput(raw, defaults));
+  if (result.success) {
+    // Every path (track, batch, identify, page, screen, group, alias, consent, the engine, the pixel) ends here, so one event with a value Postgres refuses is rejected here, by itself.
+    const bad = firstUnstorable(result.data);
+    return bad ? { ok: false, issues: [{ path: bad.path, message: bad.message }] } : { ok: true, event: result.data };
+  }
+  return { ok: false, issues: result.error.issues.slice(0, 10).map((i) => ({ path: i.path.join("."), message: i.message })) };
+}
+
+/**
+ * The body of a batch: `{events: [...]}` (Archway Pixel & Connections) or `{batch: [...]}` (Segment analytics-next/swift/kotlin/server SDKs),
+ * with an optional batch-level consent. Always resolves to `{ events, consent?, sentAt? }`.
+ */
+export const BatchBody = z
+  .object({
+    events: z.array(z.unknown()).min(1).max(100).optional(),
+    batch: z.array(z.unknown()).min(1).max(100).optional(),
+    consent: z.unknown().optional(),
+    sentAt: z.string().optional(),
+    sent_at: z.string().optional(),
+  })
+  .superRefine((data, ctx) => {
+    const list = data.events ?? data.batch;
+    if (!list) ctx.addIssue({ code: "custom", path: ["events"], message: "provide events (or Segment batch) as an array of 1 to 100 items" });
+  })
+  .transform((data) => ({
+    events: (data.events ?? data.batch)!,
+    consent: data.consent,
+    sentAt: data.sentAt ?? data.sent_at,
+  }));

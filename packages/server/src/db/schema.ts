@@ -1,0 +1,328 @@
+// Postgres schema. One owner per fact:
+//   events      what arrived (consent-gated payload, one row per source and event id)
+//   deliveries  what each destination must be sent (the queue: one row per destination and event id, claimed with FOR UPDATE SKIP LOCKED)
+//   delivery_log what happened on each attempt (no secrets, no raw personal data)
+import type { FilterNode } from "@archwayai/connections-sdk";
+import { sql } from "drizzle-orm";
+import { bigint, boolean, doublePrecision, index, integer, jsonb, pgTable, primaryKey, smallint, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+
+const id = () => uuid("id").primaryKey().default(sql`uuidv7()`);
+const ts = (name: string) => timestamp(name, { withTimezone: true, mode: "date" });
+
+export const workspaces = pgTable("workspaces", {
+  id: id(),
+  slug: text("slug").notNull().unique(),
+  name: text("name").notNull(),
+  /** The Shopify-style shop domain an engine source signs with (x-shopify-shop-domain). */
+  shopDomain: text("shop_domain").unique(),
+  createdAt: ts("created_at").notNull().defaultNow(),
+});
+
+export const SOURCE_KINDS = ["http", "engine", "pixel", "reverse_etl"] as const;
+export const sources = pgTable("sources", {
+  id: id(),
+  workspaceId: uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
+  kind: text("kind", { enum: SOURCE_KINDS }).notNull(),
+  name: text("name").notNull(),
+  /** First characters of the write key, to tell keys apart in the admin API. */
+  keyPrefix: text("key_prefix"),
+  /** SHA-256 of the write key. The key itself is shown once and never stored. */
+  keyHash: text("key_hash").unique(),
+  /** Engine sources: the HMAC secret, sealed with CONNECTIONS_SECRET_KEY (AES-256-GCM). */
+  hmacSecretSealed: text("hmac_secret_sealed"),
+  /** What an event without its own consent block gets. Defaults to unknown: nothing is sent to a marketing destination until a source says otherwise. */
+  defaultConsentScope: text("default_consent_scope", { enum: ["marketing", "analytics", "denied", "unknown"] }).notNull().default("unknown"),
+  environment: text("environment", { enum: ["test", "preview", "production"] }).notNull().default("production"),
+  rateLimitPerMinute: integer("rate_limit_per_minute").notNull().default(600),
+  disabledAt: ts("disabled_at"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+}, (t) => [unique("sources_workspace_name_ux").on(t.workspaceId, t.name)]);
+
+export const destinations = pgTable("destinations", {
+  id: id(),
+  workspaceId: uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
+  type: text("type").notNull(),
+  name: text("name").notNull(),
+  enabled: boolean("enabled").notNull().default(false),
+  /** Non-secret settings, validated by the adapter's configSchema (ids, eventMap, ...). */
+  config: jsonb("config").$type<Record<string, unknown>>().notNull().default({}),
+  /** {include?: string[], exclude?: string[], when?: FilterNode} over post-consent Archway events. Empty include means every event. */
+  eventFilter: jsonb("event_filter").$type<{ include?: string[]; exclude?: string[]; when?: FilterNode }>().notNull().default({}),
+  /** Can only make the adapter's category stricter (analytics to marketing). */
+  consentCategory: text("consent_category", { enum: ["marketing", "analytics"] }),
+  testMode: boolean("test_mode").notNull().default(false),
+  /** Which credential set the CredentialSource uses. Not a secret. */
+  credentialRef: text("credential_ref"),
+  needsReauthAt: ts("needs_reauth_at"),
+  retryWindowHours: integer("retry_window_hours").notNull().default(24),
+  /** Set while the destination cannot send and no row is claimed (today: its credentials are missing). The text says why. Cleared by the worker when the cause is gone. */
+  pausedReason: text("paused_reason"),
+  pausedAt: ts("paused_at"),
+  /** Prune deleted finished deliveries of this destination older than this. A replay cannot tell "never sent" from "sent, then pruned" for an event received before it, so it leaves those alone. */
+  deliveriesPrunedThrough: ts("deliveries_pruned_through"),
+  /** Most requests in flight to this destination across every worker. Null: the service default (4). The in-flight row cap is this times the adapter's batch size. */
+  maxConcurrency: integer("max_concurrency"),
+  /** Overrides the adapter's vendor limit (requests per second across every worker). Null: the adapter's own. */
+  requestsPerSecond: doublePrecision("requests_per_second"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+}, (t) => [unique("destinations_workspace_name_ux").on(t.workspaceId, t.name)]);
+
+export const events = pgTable("events", {
+  id: id(),
+  workspaceId: uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
+  sourceId: uuid("source_id").notNull().references(() => sources.id, { onDelete: "cascade" }),
+  eventId: text("event_id").notNull(),
+  eventName: text("event_name").notNull(),
+  type: text("type").notNull(),
+  occurredAt: ts("occurred_at").notNull(),
+  receivedAt: ts("received_at").notNull().defaultNow(),
+  trust: smallint("trust").notNull(),
+  /** The effective consent scope after purposes and GPC. */
+  consentScope: text("consent_scope").notNull(),
+  /** Whether the producer explicitly stated consent (as opposed to falling back to the source default). */
+  consentStated: boolean("consent_stated").notNull().default(false),
+  /** The ArchwayEvent after the consent gate. Holds raw identity data where consent allows it: the system of record for retries and replay. */
+  payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
+  /** Hashed handles of the people the event names (see personKeys in the spec package), primary first. Erasure matches any of them. */
+  personKeys: text("person_keys").array().notNull().default(sql`'{}'::text[]`),
+}, (t) => [
+  unique("events_source_event_ux").on(t.sourceId, t.eventId),
+  index("events_person_keys_gin").using("gin", t.personKeys),
+  index("events_received_ix").on(t.receivedAt),
+  index("events_workspace_time_ix").on(t.workspaceId, t.occurredAt),
+  index("events_workspace_event_id_ix").on(t.workspaceId, t.eventId),
+]);
+
+/**
+ * `maybe_delivered`: a send started and its answer was lost, at a destination that cannot take the same event twice without double counting (GA4 events with no transaction id).
+ * Resending could count it twice and not resending could lose it, so the worker records the doubt and does neither. Replay re-sends it only on request (mode `all`).
+ */
+export const DELIVERY_STATUSES = ["pending", "in_flight", "delivered", "maybe_delivered", "dead", "dropped", "skipped", "blocked_consent"] as const;
+export type DeliveryStatus = (typeof DELIVERY_STATUSES)[number];
+
+export const deliveries = pgTable("deliveries", {
+  id: id(),
+  workspaceId: uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
+  destinationId: uuid("destination_id").notNull().references(() => destinations.id, { onDelete: "cascade" }),
+  eventRowId: uuid("event_row_id").notNull().references(() => events.id, { onDelete: "cascade" }),
+  eventId: text("event_id").notNull(),
+  status: text("status", { enum: DELIVERY_STATUSES }).notNull(),
+  attempts: integer("attempts").notNull().default(0),
+  nextAttemptAt: ts("next_attempt_at").notNull().defaultNow(),
+  /** A worker that claims a row writes its token; only that token may finish it. A straggler after lease expiry cannot overwrite. */
+  leaseToken: uuid("lease_token"),
+  lockedUntil: ts("locked_until"),
+  /** The vendor rejected a whole batch this item was in: send it alone next time. */
+  isolate: boolean("isolate").notNull().default(false),
+  trust: smallint("trust").notNull(),
+  /** Written, with the lease check, in the one statement that lets a worker send this row. A row that holds it was possibly sent: erasure cannot stop it, and a re-claim of an expired lease must not blindly send it again. Cleared when the row goes back to the queue. */
+  sendStartedAt: ts("send_started_at"),
+  lastError: text("last_error"),
+  lastErrorClass: text("last_error_class"),
+  /** Names of identity inputs present on the mapped item (em, ph, fbp ...). Names only. */
+  matchInputs: text("match_inputs").array(),
+  /** Set only for destinations whose adapter needs per-person order (Klaviyo: the profile before its events): the person's primary key. Rows with the same key are delivered one at a time, oldest `seq` first. */
+  orderingKey: text("ordering_key"),
+  /** Arrival order. Only meaningful among rows with the same destination and ordering key. */
+  seq: bigint("seq", { mode: "number" }).notNull().generatedAlwaysAsIdentity(),
+  createdAt: ts("created_at").notNull().defaultNow(),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+  deliveredAt: ts("delivered_at"),
+}, (t) => [
+  uniqueIndex("deliveries_destination_event_ux").on(t.destinationId, t.eventId),
+  /** The claim index. An in_flight row's next_attempt_at is its lease end, so one predicate (next_attempt_at <= now) finds due rows and expired leases. */
+  index("deliveries_claim_ix").on(t.destinationId, t.nextAttemptAt, t.id).where(sql`status in ('pending', 'in_flight')`),
+  index("deliveries_inflight_ix").on(t.destinationId).where(sql`status = 'in_flight'`),
+  index("deliveries_dead_ix").on(t.destinationId).where(sql`status = 'dead'`),
+  /** Retention: finished deliveries by age. */
+  index("deliveries_prune_ix").on(t.updatedAt).where(sql`status not in ('pending', 'in_flight')`),
+  index("deliveries_order_ix").on(t.destinationId, t.orderingKey, t.seq).where(sql`ordering_key is not null and status in ('pending', 'in_flight')`),
+  index("deliveries_event_ix").on(t.eventRowId),
+  index("deliveries_destination_status_ix").on(t.destinationId, t.status, t.createdAt),
+]);
+
+export const LOG_OUTCOMES = ["delivered", "maybe_delivered", "retry", "dropped", "dead", "reauth", "skipped", "blocked_consent", "isolated", "dry_run"] as const;
+export const deliveryLog = pgTable("delivery_log", {
+  id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+  workspaceId: uuid("workspace_id").notNull(),
+  destinationId: uuid("destination_id").notNull(),
+  deliveryId: uuid("delivery_id").notNull(),
+  eventId: text("event_id").notNull(),
+  attempt: integer("attempt").notNull(),
+  outcome: text("outcome", { enum: LOG_OUTCOMES }).notNull(),
+  /** The HTTP requests of the attempt: method, redacted URL, status, summary. No secrets, no raw personal data. */
+  http: jsonb("http").$type<unknown[]>(),
+  responseStatus: integer("response_status"),
+  responseExcerpt: text("response_excerpt"),
+  error: text("error"),
+  durationMs: integer("duration_ms"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+}, (t) => [index("delivery_log_destination_ix").on(t.destinationId, t.id), index("delivery_log_delivery_ix").on(t.deliveryId)]);
+
+export const rateBuckets = pgTable("rate_buckets", {
+  destinationId: uuid("destination_id").primaryKey().references(() => destinations.id, { onDelete: "cascade" }),
+  tokens: doublePrecision("tokens").notNull(),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+});
+
+/** The public API's rate limit: one fixed one-minute window per source, shared by every API process (a request is one atomic upsert). */
+export const sourceRateWindows = pgTable("source_rate_windows", {
+  sourceId: uuid("source_id").primaryKey().references(() => sources.id, { onDelete: "cascade" }),
+  windowStart: ts("window_start").notNull(),
+  count: integer("count").notNull(),
+});
+
+/** Shared per-destination runtime state. Every worker process reads and writes it, so a breaker that opens in one stops all of them. */
+export const BREAKER_STATES = ["closed", "open", "half_open"] as const;
+export const destinationRuntime = pgTable("destination_runtime", {
+  destinationId: uuid("destination_id").primaryKey().references(() => destinations.id, { onDelete: "cascade" }),
+  breakerState: text("breaker_state", { enum: BREAKER_STATES }).notNull().default("closed"),
+  consecutiveFailures: integer("consecutive_failures").notNull().default(0),
+  /** How many times the breaker opened without a success in between. Doubles the open time. */
+  openCount: integer("open_count").notNull().default(0),
+  openUntil: ts("open_until"),
+  /** While half open: the probe request's lease. A probe whose worker died is retried after this. */
+  probeUntil: ts("probe_until"),
+  /** A 429 with Retry-After pauses the whole destination until then. */
+  pausedUntil: ts("paused_until"),
+  lastFailureAt: ts("last_failure_at"),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+});
+
+/** One row per erasure request. Hashes only: the person keys are hashed again, so the receipt proves what was erased without being a list of people. */
+export const erasureReceipts = pgTable("erasure_receipts", {
+  id: id(),
+  workspaceId: uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
+  /** Free text from the requester: a ticket or request id. Not personal data. */
+  reference: text("reference"),
+  keyHashes: text("key_hashes").array().notNull(),
+  status: text("status", { enum: ["completed", "partial"] }).notNull(),
+  eventsDeleted: integer("events_deleted").notNull().default(0),
+  deliveriesCancelled: integer("deliveries_cancelled").notNull().default(0),
+  /** Deliveries whose send had already started when the erasure ran (their send-started marker was set). The vendor may already hold their data: erasure at the vendor is a separate request. */
+  inFlightCancelled: integer("in_flight_cancelled").notNull().default(0),
+  /** Deliveries cancelled before any send began: queued, retrying, or claimed by a worker that had not yet sent. These were stopped, and the vendor never received them from here. */
+  stoppedBeforeSend: integer("stopped_before_send").notNull().default(0),
+  sinks: jsonb("sinks").$type<Record<string, { ok: boolean; error?: string }>>().notNull().default({}),
+  requestedAt: ts("requested_at").notNull().defaultNow(),
+  completedAt: ts("completed_at"),
+}, (t) => [index("erasure_receipts_workspace_ix").on(t.workspaceId, t.requestedAt)]);
+
+/** The last time each alert was sent, so several workers evaluating the same alerts send one message per cooldown. */
+export const alertState = pgTable("alert_state", {
+  key: text("key").primaryKey(),
+  lastSentAt: ts("last_sent_at").notNull(),
+  lastValue: doublePrecision("last_value"),
+});
+
+/**
+ * The latest consent withdrawal per person: from `effective_at` on, an event of that person that occurred before it may not go to a destination whose category the scope does not satisfy.
+ * Read by routing (so a replay and a late arrival obey it too) and written when an event with a lower scope arrives. One row per (workspace, person key), keeping the latest.
+ */
+export const consentWithdrawals = pgTable("consent_withdrawals", {
+  workspaceId: uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
+  personKey: text("person_key").notNull(),
+  scope: text("scope", { enum: ["marketing", "analytics", "denied", "unknown"] }).notNull(),
+  effectiveAt: ts("effective_at").notNull(),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.workspaceId, t.personKey] }), index("consent_withdrawals_effective_ix").on(t.effectiveAt)]);
+
+export const RETL_DRIVERS = ["postgres", "clickhouse"] as const;
+export const RETL_SYNC_MODES = ["upsert", "insert_only", "diff"] as const;
+
+export type RetlColumnMappingRecord = {
+  user_id?: string;
+  instance_id?: string;
+  group_id?: string;
+  email?: string;
+  phone?: string;
+  first_name?: string;
+  last_name?: string;
+  city?: string;
+  region?: string;
+  postal_code?: string;
+  country?: string;
+  consent_scope?: string;
+  traits?: Record<string, string>;
+  properties?: Record<string, string>;
+};
+
+export type RetlRunSummaryRecord = {
+  dry_run: boolean;
+  rows_scanned: number;
+  added: number;
+  updated: number;
+  removed: number;
+  unchanged: number;
+  events_emitted: number;
+  events_accepted: number;
+  events_rejected: number;
+  duration_ms: number;
+};
+
+/** Reverse ETL SQL diff syncs: poll read-only Postgres or ClickHouse queries and emit canonical server events into the same router/worker pipeline. */
+export const retlSyncs = pgTable("retl_syncs", {
+  id: id(),
+  workspaceId: uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
+  sourceId: uuid("source_id").notNull().references(() => sources.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  enabled: boolean("enabled").notNull().default(false),
+  driver: text("driver", { enum: RETL_DRIVERS }).notNull(),
+  /** Non-secret credential ref for CredentialSource (CONNECTIONS_<REF>_RETL_POSTGRES_URL or RETL_CLICKHOUSE_*). */
+  connectionRef: text("connection_ref").notNull(),
+  querySql: text("query_sql").notNull(),
+  primaryKeyColumn: text("primary_key_column").notNull(),
+  eventName: text("event_name").notNull().default("identify"),
+  eventType: text("event_type", { enum: ["track", "identify", "group"] }).notNull().default("identify"),
+  syncMode: text("sync_mode", { enum: RETL_SYNC_MODES }).notNull().default("upsert"),
+  removedEventName: text("removed_event_name"),
+  columnMapping: jsonb("column_mapping").$type<RetlColumnMappingRecord>().notNull().default({}),
+  defaultConsentScope: text("default_consent_scope", { enum: ["marketing", "analytics", "denied", "unknown"] }).notNull().default("unknown"),
+  scheduleMinutes: integer("schedule_minutes"),
+  /** Lease columns preventing overlapping concurrent runs of the same sync across pooled connections and workers. */
+  runningToken: uuid("running_token"),
+  runningUntil: ts("running_until"),
+  lastRunAt: ts("last_run_at"),
+  lastRunStatus: text("last_run_status", { enum: ["ok", "error"] }),
+  lastRunError: text("last_run_error"),
+  lastRunSummary: jsonb("last_run_summary").$type<RetlRunSummaryRecord>(),
+  createdAt: ts("created_at").notNull().defaultNow(),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+}, (t) => [unique("retl_syncs_workspace_name_ux").on(t.workspaceId, t.name)]);
+
+export type RetlRowIdentityRecord = {
+  user_id?: string;
+  instance_id?: string;
+  group_id?: string;
+};
+
+/** Per-row SHA-256 diff state for Reverse ETL syncs. Stores only row keys, hashes, effective consent scope, and non-PII opaque ids — never raw PII. */
+export const retlSyncState = pgTable("retl_sync_state", {
+  syncId: uuid("sync_id").notNull().references(() => retlSyncs.id, { onDelete: "cascade" }),
+  rowKey: text("row_key").notNull(),
+  rowHash: text("row_hash").notNull(),
+  /** `removed` tombstones preserve monotonic `version` so a row that exits and later re-enters never collides with an earlier event_id. */
+  status: text("status", { enum: ["active", "removed"] }).notNull().default("active"),
+  version: integer("version").notNull().default(1),
+  /** Effective consent scope when the row was last active; stamped on removal events so removals never drift to sync defaults. */
+  lastConsentScope: text("last_consent_scope", { enum: ["marketing", "analytics", "denied", "unknown"] }).notNull().default("unknown"),
+  /** Non-PII opaque identity fields (user_id, instance_id, group_id) retained only when consent allows identity linking. */
+  lastIdentity: jsonb("last_identity").$type<RetlRowIdentityRecord>().notNull().default({}),
+  lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.syncId, t.rowKey] })]);
+
+/** Inspectable, PII-safe record of signed engine webhooks that were acknowledged 200 rejected (pending settlement, mixed currencies, replay window, malformed payload). */
+export const engineRejections = pgTable("engine_rejections", {
+  id: id(),
+  workspaceId: uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
+  sourceId: uuid("source_id").notNull().references(() => sources.id, { onDelete: "cascade" }),
+  topic: text("topic").notNull(),
+  code: text("code").notNull(),
+  error: text("error").notNull(),
+  orderId: text("order_id"),
+  refundId: text("refund_id"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+}, (t) => [
+  index("engine_rejections_workspace_order_ix").on(t.workspaceId, t.orderId, t.createdAt),
+]);

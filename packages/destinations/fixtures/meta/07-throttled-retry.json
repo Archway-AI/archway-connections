@@ -1,0 +1,72 @@
+{
+  "name": "07-throttled-retry",
+  "description": "Code 17 subcode 2446079 (user request limit reached) is throttling: retry.",
+  "sources": [
+    {
+      "url": "https://developers.facebook.com/documentation/ads-commerce/marketing-api/overview/rate-limiting",
+      "retrievedOn": "2026-12-06",
+      "note": "17 / 2446079 User request limit reached; 613; 80000-80014"
+    },
+    {
+      "url": "https://developers.facebook.com/docs/graph-api/guides/error-handling",
+      "retrievedOn": "2026-12-06",
+      "note": "error body {error:{message,type,code,error_subcode,error_user_title,error_user_msg,fbtrace_id}}, code table. HTTP status per code is not documented: the status, the message/type strings and any retry-after header here are illustrative, not quoted from Meta; classify() reads the body code"
+    }
+  ],
+  "events": [
+    {
+      "event_id": "evt_pv_000003",
+      "event_name": "page_view",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "context": {
+        "page_url": "https://shop.example/products/socks",
+        "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+        "ip": "203.0.113.7"
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "PageView"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v27.0/1234567890/events?access_token=EAAfakeTokenForFixtures0001"
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 400,
+      "headers": {
+        "retry-after": "60"
+      },
+      "body": {
+        "error": {
+          "message": "(#17) User request limit reached",
+          "type": "OAuthException",
+          "code": 17,
+          "error_subcode": 2446079,
+          "fbtrace_id": "EJplcsCHuLu"
+        }
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": false,
+      "class": "retry"
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": {
+    "pixelId": "1234567890"
+  },
+  "credentials": {
+    "access_token": "EAAfakeTokenForFixtures0001"
+  }
+}

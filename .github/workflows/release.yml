@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: 'Package to publish'
+        type: choice
+        options:
+          - spec
+          - sdk
+          - destinations
+          - node
+          - mcp
+          - all
+        default: all
+      dry_run:
+        description: 'Run pnpm publish --dry-run only (do not publish to npm)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Publish @archwayai/connections-${{ inputs.package }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: npm-publish
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck && pnpm lint && pnpm build && pnpm test:unit && pnpm pack:check
+      - name: Publish package(s) (OIDC Trusted Publisher or optional NPM_TOKEN)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          publish_one() {
+            local dir="$1"
+            if [ "${{ inputs.dry_run }}" = "true" ]; then
+              (cd "$dir" && pnpm publish --access public --no-git-checks --dry-run)
+            else
+              (cd "$dir" && pnpm publish --access public --no-git-checks --provenance)
+            fi
+          }
+          if [ "${{ inputs.package }}" = "spec" ] || [ "${{ inputs.package }}" = "all" ]; then
+            publish_one packages/spec
+          fi
+          if [ "${{ inputs.package }}" = "sdk" ] || [ "${{ inputs.package }}" = "all" ]; then
+            publish_one packages/sdk
+          fi
+          if [ "${{ inputs.package }}" = "destinations" ] || [ "${{ inputs.package }}" = "all" ]; then
+            publish_one packages/destinations
+          fi
+          if [ "${{ inputs.package }}" = "node" ] || [ "${{ inputs.package }}" = "all" ]; then
+            publish_one packages/node
+          fi
+          if [ "${{ inputs.package }}" = "mcp" ] || [ "${{ inputs.package }}" = "all" ]; then
+            publish_one packages/mcp
+          fi

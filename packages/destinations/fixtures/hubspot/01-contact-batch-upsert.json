@@ -1,0 +1,62 @@
+{
+  "name": "identify batch-upserts HubSpot contact keyed by email with custom property map",
+  "sources": [
+    {
+      "url": "https://developers.hubspot.com/docs/api/crm/contacts",
+      "retrievedOn": "2026-12-11",
+      "note": "HubSpot CRM v3 /crm/v3/objects/contacts/batch/upsert with idProperty=email"
+    }
+  ],
+  "now": "2026-12-11T17:00:00Z",
+  "config": {
+    "ownerId": "1042",
+    "lifecycleStage": "customer",
+    "contactPropertyMap": { "ltv_cents": "ltv_cents", "account_tier": "tier" }
+  },
+  "credentials": { "access_token": "pat-na1-fixture-token-0123456789" },
+  "events": [
+    {
+      "event_id": "identify_hs_1",
+      "type": "identify",
+      "event_name": "identify",
+      "occurred_at": "2026-12-11T16:59:00Z",
+      "source": "server",
+      "identity": { "user_id": "u_42" },
+      "traits": { "email": "Ada@Example.com", "first_name": "Ada", "last_name": "Lovelace", "extra": { "tier": "vip" } },
+      "properties": { "ltv_cents": 35000 },
+      "consent": { "scope": "analytics" }
+    }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "upsert_contact", "matchInputs": ["em", "uid"] }],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts/batch/upsert",
+        "headers": {
+          "content-type": "application/json",
+          "authorization": "Bearer pat-na1-fixture-token-0123456789"
+        },
+        "body": {
+          "inputs": [
+            {
+              "id": "ada@example.com",
+              "idProperty": "email",
+              "properties": {
+                "email": "ada@example.com",
+                "firstname": "Ada",
+                "lastname": "Lovelace",
+                "hubspot_owner_id": "1042",
+                "lifecyclestage": "customer",
+                "ltv_cents": "35000",
+                "account_tier": "vip"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [{ "status": 200, "body": { "status": "COMPLETE", "results": [{ "id": "101", "properties": { "email": "ada@example.com" } }] } }],
+  "outcomes": [{ "ok": true }]
+}

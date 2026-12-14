@@ -1,0 +1,105 @@
+{
+  "name": "server purchase: one row, no email, phone, name or ip",
+  "description": "The consent-gated purchase carries traits, an ip and an email in properties and in the page URL query. The row keeps only hashes in person_keys. ClickHouse answers 200 with an empty body once the async buffer is flushed.",
+  "sources": [
+    {
+      "url": "https://clickhouse.com/docs/interfaces/http",
+      "retrievedOn": "2026-12-06",
+      "note": "INSERT in the `query` URL parameter, rows in the body, credentials in X-ClickHouse-User and X-ClickHouse-Key headers"
+    },
+    {
+      "url": "https://clickhouse.com/docs/optimize/asynchronous-inserts",
+      "retrievedOn": "2026-12-06",
+      "note": "async_insert=1 and wait_for_async_insert=1; the answer is held until the buffer flushes"
+    },
+    {
+      "url": "https://clickhouse.com/docs/guides/developer/deduplicating-inserts-on-retries",
+      "retrievedOn": "2026-12-06",
+      "note": "insert_deduplication_token"
+    }
+  ],
+  "config": {
+    "url": "http://127.0.0.1:8123"
+  },
+  "credentials": {
+    "user": "ingest_user",
+    "password": "pw_fixture_0123456789"
+  },
+  "tenantId": "0198a000-0000-7000-8000-000000000001",
+  "events": [
+    {
+      "event_id": "purchase_1234",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-06T10:00:00Z",
+      "source": "server",
+      "identity": {
+        "user_id": "cust_42",
+        "instance_id": "cid_1"
+      },
+      "traits": {
+        "email": "sarah.mason@example.com",
+        "phone": "+15005550006",
+        "first_name": "Sarah"
+      },
+      "context": {
+        "ip": "203.0.113.9",
+        "page_url": "https://shop.example.com/thanks?email=sarah.mason%40example.com&utm_source=news",
+        "user_agent": "UA/1",
+        "click_ids": {
+          "ga": "GA1.1.123.456",
+          "gclid": "g1"
+        },
+        "campaign": {
+          "source": "news"
+        }
+      },
+      "consent": {
+        "scope": "marketing"
+      },
+      "properties": {
+        "order_id": "1234",
+        "currency": "USD",
+        "value_minor": 2998,
+        "email": "sarah.mason@example.com",
+        "items": [
+          {
+            "item_id": "1111",
+            "name": "Book",
+            "price_minor": 999,
+            "quantity": 1
+          }
+        ]
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "purchase"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "http://127.0.0.1:8123/?query=INSERT+INTO+connections.events+FORMAT+JSONEachRow&async_insert=1&wait_for_async_insert=1&async_insert_deduplicate=1&insert_deduplication_token=6f3a8b949fe1c160fb411c790ac8d031095787c768d3d1805bd08e75fd67c955",
+        "headers": {
+          "x-clickhouse-user": "ingest_user",
+          "x-clickhouse-key": "pw_fixture_0123456789"
+        },
+        "bodyText": "{\"workspace_id\":\"0198a000-0000-7000-8000-000000000001\",\"event_id\":\"purchase_1234\",\"version\":21796558400000,\"event_name\":\"purchase\",\"type\":\"track\",\"occurred_at\":\"2026-12-06 10:00:00.000\",\"received_at\":\"2026-12-06 12:00:00.000\",\"source\":\"server\",\"environment\":\"production\",\"consent_scope\":\"marketing\",\"trust\":2,\"person_keys\":[\"em:f107ddd32edf121352a45543122f7bb096d45352bc2fc8bc772058d9810709e5\",\"uid:cust_42\",\"iid:cid_1\",\"ph:af411f76144cfd1ee066118bf8f893b6f89652a547c34c4cebfc2baaf879a296\"],\"instance_id\":\"cid_1\",\"session_id\":null,\"user_id\":\"cust_42\",\"page_url\":\"https://shop.example.com/thanks?utm_source=news\",\"page_path\":null,\"referrer\":null,\"referrer_origin\":null,\"user_agent\":\"UA/1\",\"locale\":null,\"timezone\":null,\"utm_source\":\"news\",\"utm_medium\":null,\"utm_campaign\":null,\"utm_term\":null,\"utm_content\":null,\"ga\":\"GA1.1.123.456\",\"click_ids_json\":\"{\\\"gclid\\\":\\\"g1\\\"}\",\"currency\":\"USD\",\"value_minor\":2998,\"order_id\":\"1234\",\"item_count\":1,\"items_json\":\"[{\\\"item_id\\\":\\\"1111\\\",\\\"name\\\":\\\"Book\\\",\\\"price_minor\\\":999,\\\"quantity\\\":1}]\",\"properties_json\":\"{\\\"currency\\\":\\\"USD\\\",\\\"value_minor\\\":2998,\\\"order_id\\\":\\\"1234\\\"}\"}"
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "body": ""
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    }
+  ]
+}

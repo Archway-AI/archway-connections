@@ -1,0 +1,603 @@
+// The HTTP surface: public source endpoints (track, batch, identify, engine, cron) and the admin API.
+import { randomUUID } from "node:crypto";
+import { applyConsentGate, BatchBody, parseEvent } from "@archwayai/connections-spec";
+import { describeAdapter, FilterInputSchema, makeScrubber, MissingCredentials } from "@archwayai/connections-sdk";
+import type { ActionDestinationAdapter } from "@archwayai/connections-sdk";
+import { and, eq, isNull, or } from "drizzle-orm";
+import { Hono } from "hono";
+import { HTTPException } from "hono/http-exception";
+import type { Context } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { z } from "zod";
+import { destinationHealth, listEngineRejections, listEvents, listLog, traceOrder } from "./admin/inspect.ts";
+import type { Deps } from "./deps.ts";
+import { nowOf } from "./deps.ts";
+import { destinations, engineRejections, retlSyncs, sources, workspaces } from "./db/schema.ts";
+import { RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync } from "./retl/runner.ts";
+import type { RetlSyncRow } from "./retl/runner.ts";
+import { validateReadOnlySql } from "./retl/sql-guard.ts";
+import { defaultsFor, ingestRaw, storeEngineEvent } from "./ingest.ts";
+import type { SourceRow } from "./ingest.ts";
+import { takeSourceSlot } from "./ratelimit.ts";
+import { erasePerson, listErasures, pruneOnce, retentionFromEnv } from "./lifecycle.ts";
+import { replayRange } from "./replay.ts";
+import { decide } from "./router.ts";
+import type { DestinationRow } from "./router.ts";
+import { errorFacts } from "./safe-error.ts";
+import { newWriteKey, safeEqual, seal, sha256Hex, unseal } from "./secrets.ts";
+import { DEFAULT_REPLAY_WINDOW_MS, ENGINE_TOPICS, engineEventFrom, extractEngineIds, replayWindowProblem, sanitizeEngineId, verifyShopifyHmac } from "./sources/engine.ts";
+import { drain } from "./worker.ts";
+import { Metrics, renderMetrics } from "./metrics.ts";
+
+export const MAX_BODY_BYTES = 512 * 1024;
+export const MAX_BATCH_EVENTS = 100;
+
+type Env = { Variables: { source: SourceRow; parsedBody?: unknown; hasParsedBody?: boolean } };
+
+const clientIp = (c: Context): string | undefined => c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || c.req.header("x-real-ip") || undefined;
+const tooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_BODY_BYTES }, 413);
+
+function writeKeyOf(c: Context): string | undefined {
+  const auth = c.req.header("authorization");
+  if (auth?.toLowerCase().startsWith("bearer ")) return auth.slice(7).trim();
+  if (auth?.toLowerCase().startsWith("basic ")) return Buffer.from(auth.slice(6), "base64").toString("utf8").split(":")[0];
+  return c.req.header("x-write-key");
+}
+
+export function createApp(deps: Deps) {
+  const app = new Hono<Env>();
+
+  // The one place an unexpected error ends. Hono's default prints the error, and a database error carries the failing statement with its parameters: a producer's raw email,
+  // phone and name. This handler logs the class and code only, never the message, the request body, the query string or any parameter, and answers with no detail.
+  app.onError((err, c) => {
+    if (err instanceof HTTPException) return err.getResponse();
+    const line = { level: "error", msg: "request failed", method: c.req.method, path: new URL(c.req.url).pathname, ...errorFacts(err) };
+    if (deps.log) deps.log(line); else process.stderr.write(JSON.stringify(line) + "\n");
+    return c.json({ error: "internal_error" }, 500);
+  });
+
+  app.get("/healthz", (c) => c.json({ ok: true }));
+  // Prometheus text. Behind the admin key: queue depth by destination is business information. Counters are this process's own (the worker serves the same on its own port).
+  app.get("/metrics", async (c) => {
+    if (!deps.adminKey || !safeEqual(c.req.header("authorization") ?? "", `Bearer ${deps.adminKey}`)) return c.json({ error: "unauthorized" }, 401);
+    return c.text(await renderMetrics(deps.db, deps.metrics ?? new Metrics(), nowOf(deps)), 200, { "content-type": "text/plain; version=0.0.4" });
+  });
+
+  // ---- Public track API: per-source write key (Authorization Bearer/Basic, X-Write-Key, or Segment body.writeKey), size limit, rate limit (counted in Postgres, so every API process shares it).
+  const pub = new Hono<Env>();
+  const readJson = async (c: Context<Env>): Promise<unknown | undefined> => {
+    if (c.var.hasParsedBody) return c.var.parsedBody;
+    try {
+      const parsed = await c.req.json();
+      c.set("parsedBody", parsed);
+      c.set("hasParsedBody", true);
+      return parsed;
+    } catch {
+      c.set("parsedBody", undefined);
+      c.set("hasParsedBody", true);
+      return undefined;
+    }
+  };
+  pub.use("*", bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge }));
+  pub.use("*", async (c, next) => {
+    let key = writeKeyOf(c);
+    if (!key) {
+      const body = await readJson(c);
+      if (body && typeof body === "object" && typeof (body as { writeKey?: unknown }).writeKey === "string") {
+        key = (body as { writeKey: string }).writeKey.trim();
+      }
+    }
+    if (!key) return c.json({ error: "unauthorized" }, 401);
+    const [source] = await deps.db.select().from(sources).where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt)));
+    if (!source || source.kind === "engine" || source.kind === "reverse_etl") return c.json({ error: "unauthorized" }, 401);
+    const gate = await takeSourceSlot(deps.db, source.id, source.rateLimitPerMinute, nowOf(deps));
+    if (!gate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
+    c.set("source", source);
+    await next();
+  });
+  const meta = (c: Context) => ({ ip: clientIp(c), userAgent: c.req.header("user-agent"), origin: c.req.header("origin") });
+  const summarize = (results: Awaited<ReturnType<typeof ingestRaw>>) => {
+    const accepted = results.filter((r) => r.status !== "rejected").length;
+    return { status: accepted > 0 || results.length === 0 ? 202 : 400, body: { accepted, rejected: results.length - accepted, results } } as const;
+  };
+  const eventIdOf = (body: Record<string, unknown>, prefix: string): string =>
+    typeof body.event_id === "string" && body.event_id ? body.event_id : typeof body.messageId === "string" && body.messageId ? body.messageId : `${prefix}_${randomUUID()}`;
+
+  const handleTrack = async (c: Context<Env>) => {
+    const body = await readJson(c);
+    if (!body || typeof body !== "object") return c.json({ error: "invalid_json" }, 400);
+    const one = "event" in body && typeof (body as { event: unknown }).event === "object" && (body as { event: unknown }).event !== null ? (body as { event: unknown }).event : body;
+    const s = summarize(await ingestRaw(deps, c.var.source, [one], meta(c)));
+    return c.json(s.body, s.status);
+  };
+  const handleBatch = async (c: Context<Env>) => {
+    const body = BatchBody.safeParse(await readJson(c));
+    if (!body.success) return c.json({ error: "invalid_batch", detail: `events must be an array of 1 to ${MAX_BATCH_EVENTS}` }, 400);
+    const s = summarize(await ingestRaw(deps, c.var.source, body.data.events, { ...meta(c), sentAt: body.data.sentAt }, body.data.consent));
+    return c.json(s.body, s.status);
+  };
+  const handleTyped = (type: "identify" | "page" | "screen" | "group" | "alias" | "consent", eventName: string, prefix: string) => async (c: Context<Env>) => {
+    const body = (await readJson(c)) as Record<string, unknown> | undefined;
+    if (!body || typeof body !== "object") return c.json({ error: "invalid_json" }, 400);
+    const raw = { ...body, type, event_name: eventName, event_id: eventIdOf(body, prefix) };
+    const s = summarize(await ingestRaw(deps, c.var.source, [raw], meta(c)));
+    return c.json(s.body, s.status);
+  };
+
+  // Canonical endpoints + Segment HTTP Tracking API 1-letter shorthands (/v1/t, /v1/b, /v1/i, /v1/p, /v1/s, /v1/g, /v1/a).
+  pub.post("/track", handleTrack);
+  pub.post("/t", handleTrack);
+  pub.post("/batch", handleBatch);
+  pub.post("/b", handleBatch);
+  pub.post("/identify", handleTyped("identify", "identify", "identify"));
+  pub.post("/i", handleTyped("identify", "identify", "identify"));
+  pub.post("/page", handleTyped("page", "page_view", "page"));
+  pub.post("/p", handleTyped("page", "page_view", "page"));
+  pub.post("/screen", handleTyped("screen", "screen_view", "screen"));
+  pub.post("/s", handleTyped("screen", "screen_view", "screen"));
+  pub.post("/group", handleTyped("group", "group", "group"));
+  pub.post("/g", handleTyped("group", "group", "group"));
+  pub.post("/alias", handleTyped("alias", "alias", "alias"));
+  pub.post("/a", handleTyped("alias", "alias", "alias"));
+  pub.post("/consent", handleTyped("consent", "consent_updated", "consent"));
+  // ---- Engine source: the commerce engine's outbox deliveries, signed like Shopify webhooks.
+  app.post("/v1/sources/engine", bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge }), async (c) => {
+    const raw = await c.req.text();
+    const shop = c.req.header("x-shopify-shop-domain")?.toLowerCase();
+    const topic = c.req.header("x-shopify-topic")?.toLowerCase() ?? "";
+    const unauthorized = () => c.json({ error: "unauthorized" }, 401);
+    if (!shop) return unauthorized();
+    const [row] = await deps.db.select({ source: sources }).from(sources).innerJoin(workspaces, eq(workspaces.id, sources.workspaceId))
+      .where(and(eq(workspaces.shopDomain, shop), eq(sources.kind, "engine"), isNull(sources.disabledAt))).limit(1);
+    // The same answer for an unknown shop and a bad signature: no way to probe which shops exist.
+    if (!row?.source.hmacSecretSealed || !verifyShopifyHmac(raw, c.req.header("x-shopify-hmac-sha256"), unseal(row.source.hmacSecretSealed, deps.secretKey))) return unauthorized();
+    const source = row.source;
+    if (!(ENGINE_TOPICS as readonly string[]).includes(topic)) return c.json({ status: "ignored", topic });
+    const now = nowOf(deps);
+    const recordRejection = async (code: string, error: string, ids?: { orderId?: string; refundId?: string }, issues?: { path: string; message: string }[]) => {
+      await deps.db.insert(engineRejections).values({
+        workspaceId: source.workspaceId,
+        sourceId: source.id,
+        topic,
+        code,
+        error: error.slice(0, 300),
+        orderId: sanitizeEngineId(ids?.orderId) ?? null,
+        refundId: sanitizeEngineId(ids?.refundId) ?? null,
+        createdAt: now,
+      });
+      return c.json({ status: "rejected", code, error, ...(issues ? { issues } : {}) });
+    };
+    let payload: unknown;
+    try { payload = JSON.parse(raw); } catch { return recordRejection("invalid_json", "invalid_json"); }
+    // A captured webhook is signed forever, so its own signed timestamp bounds how long it is believed.
+    const stale = replayWindowProblem(payload, now, deps.engineReplayWindowMs ?? DEFAULT_REPLAY_WINDOW_MS);
+    if (stale) return recordRejection("replay_window", stale, extractEngineIds(topic, payload));
+    const mapped = engineEventFrom(topic, payload, now);
+    // Rejections answer 2xx on purpose: the engine retries every non-2xx for days, and a payload that does not map will not map next time either.
+    // Recording a PII-safe row in engine_rejections keeps permanent rejections and pending-settlement holds inspectable via the order trace.
+    if (!mapped) return recordRejection("unmapped_payload", "payload does not map to an event", extractEngineIds(topic, payload));
+    if ("rejected" in mapped) return recordRejection(mapped.code, mapped.rejected, { orderId: mapped.orderId, refundId: mapped.refundId });
+    const parsed = parseEvent(mapped.event, defaultsFor(source, {}, deps));
+    if (!parsed.ok) {
+      const safePaths = [...new Set(parsed.issues.map((i) => i.path).filter((p) => p && /^[a-z0-9_]+(?:\.[a-z0-9_]+)*$/i.test(p)))].slice(0, 6);
+      const safeMsg = safePaths.length > 0 ? `invalid event payload (${safePaths.join(", ")})` : "invalid event payload";
+      return recordRejection("invalid_event", safeMsg, { orderId: mapped.orderId, refundId: mapped.refundId }, parsed.issues);
+    }
+    return c.json(await storeEngineEvent(deps, source, parsed.event, mapped.ownConsent), 202);
+  });
+
+  // Mounted after the engine route: the write-key middleware covers everything under /v1 that is registered before it.
+  app.route("/v1", pub);
+
+  // ---- Cron: Vercel cron calls with GET and `Authorization: Bearer $CRON_SECRET`; POST serves other schedulers.
+  const cron = async (c: Context) => {
+    const auth = c.req.header("authorization") ?? "";
+    if (!deps.cronSecret || !safeEqual(auth, `Bearer ${deps.cronSecret}`)) return c.json({ error: "unauthorized" }, 401);
+    return c.json(await drain(deps, { maxMillis: 25_000 }));
+  };
+  app.get("/internal/cron/deliver", cron);
+  app.post("/internal/cron/deliver", cron);
+
+  // Retention. Same auth as the delivery cron. Limits come from RETENTION_*_DAYS.
+  const prune = async (c: Context) => {
+    const auth = c.req.header("authorization") ?? "";
+    if (!deps.cronSecret || !safeEqual(auth, `Bearer ${deps.cronSecret}`)) return c.json({ error: "unauthorized" }, 401);
+    return c.json(await pruneOnce(deps, retentionFromEnv(), { maxBatches: 20 }));
+  };
+  app.get("/internal/cron/prune", prune);
+  app.post("/internal/cron/prune", prune);
+
+  app.route("/admin/v1", adminApp(deps));
+  return app;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+const DestinationInput = z.object({
+  type: z.string().min(1),
+  name: z.string().min(1).max(128),
+  enabled: z.boolean().optional(),
+  config: z.record(z.string(), z.unknown()).optional(),
+  event_filter: z.object({ include: z.array(z.string()).optional(), exclude: z.array(z.string()).optional(), when: FilterInputSchema.optional() }).optional(),
+  consent_category: z.enum(["marketing", "analytics"]).nullable().optional(),
+  test_mode: z.boolean().optional(),
+  credential_ref: z.string().max(128).nullable().optional(),
+  retry_window_hours: z.number().int().min(1).max(24 * 14).optional(),
+});
+
+const SAMPLE_PURCHASE = (now: Date) => ({
+  event_id: `test_${randomUUID()}`, event_name: "purchase", occurred_at: now.toISOString(), source: "server", environment: "test",
+  identity: { instance_id: "test-client", user_id: "test-customer" }, traits: { email: "test.shopper@example.com", phone: "+15555550123", first_name: "Test", last_name: "Shopper", country: "US", postal_code: "10001" },
+  context: { page_url: "https://shop.example/thank-you", user_agent: "Mozilla/5.0 (test)", ip: "203.0.113.7", click_ids: { ga: "GA1.1.1000000001.1700000000" } },
+  consent: { scope: "marketing" }, properties: { order_id: `test-${Date.now()}`, currency: "USD", value_minor: 1999, items: [{ item_id: "sku-1", quantity: 1, price_minor: 1999, name: "Test item" }] },
+});
+
+function adminApp(deps: Deps) {
+  const admin = new Hono();
+  admin.use("*", async (c, next) => {
+    const auth = c.req.header("authorization") ?? "";
+    if (!deps.adminKey || !safeEqual(auth, `Bearer ${deps.adminKey}`)) return c.json({ error: "unauthorized" }, 401);
+    await next();
+  });
+
+  const workspaceOf = async (ref: string) => {
+    const isUuid = /^[0-9a-f-]{36}$/i.test(ref);
+    const [w] = await deps.db.select().from(workspaces).where(isUuid ? or(eq(workspaces.id, ref), eq(workspaces.slug, ref)) : eq(workspaces.slug, ref));
+    return w;
+  };
+  const destOf = async (workspaceId: string, id: string): Promise<DestinationRow | undefined> => {
+    if (!/^[0-9a-f-]{36}$/i.test(id)) return undefined;
+    const [d] = await deps.db.select().from(destinations).where(and(eq(destinations.id, id), eq(destinations.workspaceId, workspaceId)));
+    return d;
+  };
+  const view = (d: DestinationRow) => ({ id: d.id, type: d.type, name: d.name, enabled: d.enabled, config: d.config, event_filter: d.eventFilter, consent_category: d.consentCategory, test_mode: d.testMode, credential_ref: d.credentialRef, needs_reauth: d.needsReauthAt !== null, paused_reason: d.pausedReason, retry_window_hours: d.retryWindowHours, updated_at: d.updatedAt });
+
+  admin.get("/destinations/catalog", (c) => c.json({ destinations: Object.values(deps.adapters).map((a) => describeAdapter(a)) }));
+
+  admin.post("/workspaces", async (c) => {
+    const b = z.object({ slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,62}$/), name: z.string().min(1), shop_domain: z.string().optional() }).safeParse(await c.req.json().catch(() => null));
+    if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
+    const [w] = await deps.db.insert(workspaces).values({ slug: b.data.slug, name: b.data.name, shopDomain: b.data.shop_domain?.toLowerCase() ?? null }).onConflictDoNothing().returning();
+    return w ? c.json(w, 201) : c.json({ error: "conflict" }, 409);
+  });
+  admin.get("/workspaces", async (c) => c.json(await deps.db.select().from(workspaces)));
+
+  admin.post("/workspaces/:ws/sources", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const b = z.object({ kind: z.enum(["http", "engine", "pixel"]), name: z.string().min(1), default_consent_scope: z.enum(["marketing", "analytics", "denied", "unknown"]).optional(), environment: z.enum(["test", "preview", "production"]).optional(), rate_limit_per_minute: z.number().int().min(1).max(100000).optional(), hmac_secret: z.string().min(16).optional() }).safeParse(await c.req.json().catch(() => null));
+    if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
+    const key = b.data.kind === "engine" ? null : newWriteKey();
+    const hmac = b.data.kind === "engine" ? (b.data.hmac_secret ?? newWriteKey().key) : null;
+    const [s] = await deps.db.insert(sources).values({
+      workspaceId: w.id, kind: b.data.kind, name: b.data.name, keyPrefix: key?.prefix ?? null, keyHash: key?.hash ?? null, hmacSecretSealed: hmac ? seal(hmac, deps.secretKey) : null,
+      defaultConsentScope: b.data.default_consent_scope ?? "unknown", environment: b.data.environment ?? "production", rateLimitPerMinute: b.data.rate_limit_per_minute ?? 600,
+    }).onConflictDoNothing().returning();
+    if (!s) return c.json({ error: "conflict" }, 409);
+    // The secret is returned this once. It is not stored in a form that can be shown again.
+    return c.json({ id: s.id, kind: s.kind, name: s.name, default_consent_scope: s.defaultConsentScope, ...(key ? { write_key: key.key } : {}), ...(hmac ? { hmac_secret: hmac } : {}) }, 201);
+  });
+  admin.get("/workspaces/:ws/sources", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const rows = await deps.db.select().from(sources).where(eq(sources.workspaceId, w.id));
+    return c.json(rows.map((s) => ({ id: s.id, kind: s.kind, name: s.name, key_prefix: s.keyPrefix, default_consent_scope: s.defaultConsentScope, environment: s.environment, rate_limit_per_minute: s.rateLimitPerMinute, disabled: s.disabledAt !== null })));
+  });
+
+  admin.get("/workspaces/:ws/destinations", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    return c.json((await deps.db.select().from(destinations).where(eq(destinations.workspaceId, w.id))).map(view));
+  });
+  // `changed`: the config is being written now. A stored config is only checked against its schema, so an operator can still disable or rename a destination whose url is no longer allowed.
+  const validateConfig = (type: string, config: Record<string, unknown>, changed = true) => {
+    const adapter = deps.adapters[type];
+    if (!adapter) return { ok: false as const, error: `unknown destination type ${type}` };
+    const r = adapter.configSchema.safeParse(config);
+    if (!r.success) return { ok: false as const, error: "invalid config", issues: r.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })) };
+    const problem = changed ? adapter.configProblem?.(r.data as never) : undefined;
+    return problem ? { ok: false as const, error: "invalid config", issues: [{ path: "", message: problem }] } : { ok: true as const };
+  };
+  admin.post("/workspaces/:ws/destinations", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const b = DestinationInput.safeParse(await c.req.json().catch(() => null));
+    if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
+    const config = b.data.config ?? {};
+    const v = validateConfig(b.data.type, config);
+    if (!v.ok) return c.json(v, 400);
+    const [d] = await deps.db.insert(destinations).values({
+      workspaceId: w.id, type: b.data.type, name: b.data.name, enabled: b.data.enabled ?? false, config, eventFilter: b.data.event_filter ?? {}, consentCategory: b.data.consent_category ?? null,
+      testMode: b.data.test_mode ?? false, credentialRef: b.data.credential_ref ?? null, retryWindowHours: b.data.retry_window_hours ?? 24,
+    }).onConflictDoNothing().returning();
+    return d ? c.json(view(d), 201) : c.json({ error: "conflict" }, 409);
+  });
+  admin.patch("/workspaces/:ws/destinations/:id", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const d = w ? await destOf(w.id, c.req.param("id")) : undefined;
+    if (!w || !d) return c.json({ error: "not_found" }, 404);
+    const b = DestinationInput.partial().safeParse(await c.req.json().catch(() => null));
+    if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
+    const config = b.data.config ?? d.config;
+    const v = validateConfig(d.type, config, b.data.config !== undefined);
+    if (!v.ok) return c.json(v, 400);
+    const [u] = await deps.db.update(destinations).set({
+      ...(b.data.name !== undefined ? { name: b.data.name } : {}), ...(b.data.enabled !== undefined ? { enabled: b.data.enabled } : {}), config,
+      ...(b.data.event_filter !== undefined ? { eventFilter: b.data.event_filter } : {}), ...(b.data.consent_category !== undefined ? { consentCategory: b.data.consent_category } : {}),
+      ...(b.data.test_mode !== undefined ? { testMode: b.data.test_mode } : {}), ...(b.data.credential_ref !== undefined ? { credentialRef: b.data.credential_ref } : {}),
+      ...(b.data.retry_window_hours !== undefined ? { retryWindowHours: b.data.retry_window_hours } : {}), ...(b.data.credential_ref !== undefined ? { needsReauthAt: null } : {}), updatedAt: nowOf(deps),
+    }).where(eq(destinations.id, d.id)).returning();
+    return c.json(view(u!));
+  });
+
+  admin.get("/workspaces/:ws/destinations/:id/health", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const h = await destinationHealth(deps, w.id, c.req.param("id"), Math.min(Number(c.req.query("hours") ?? 24) || 24, 24 * 30));
+    return h ? c.json(h) : c.json({ error: "not_found" }, 404);
+  });
+
+  admin.post("/workspaces/:ws/destinations/:id/replay", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const d = w ? await destOf(w.id, c.req.param("id")) : undefined;
+    if (!w || !d) return c.json({ error: "not_found" }, 404);
+    const b = z.object({ from: z.iso.datetime({ offset: true }), to: z.iso.datetime({ offset: true }), mode: z.enum(["failed", "all"]).default("failed") }).safeParse(await c.req.json().catch(() => null));
+    if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
+    return c.json(await replayRange(deps, d, { from: new Date(b.data.from), to: new Date(b.data.to), mode: b.data.mode }));
+  });
+
+  // Test-send: one event through the same consent, mapping and adapter path, in the vendor's test mode unless `live` is true. Returns the request summaries, never a secret.
+  admin.post("/workspaces/:ws/destinations/:id/test-send", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const d = w ? await destOf(w.id, c.req.param("id")) : undefined;
+    if (!w || !d) return c.json({ error: "not_found" }, 404);
+    const adapter = deps.adapters[d.type];
+    if (!adapter) return c.json({ error: "no_adapter" }, 400);
+    const b = z.object({ event: z.unknown().optional(), live: z.boolean().optional() }).safeParse(await c.req.json().catch(() => ({})));
+    if (!b.success) return c.json({ error: "invalid_body" }, 400);
+    const now = nowOf(deps);
+    const parsed = parseEvent(b.data.event ?? SAMPLE_PURCHASE(now), { now, consent: { scope: "unknown" } });
+    if (!parsed.ok) return c.json({ error: "invalid_event", issues: parsed.issues }, 400);
+    const testMode = b.data.live ? d.testMode : true;
+    const decision = decide(adapter, { ...d, testMode }, parsed.event, now);
+    if (decision.kind !== "pending") return c.json({ decision });
+    const event = applyConsentGate(parsed.event);
+    const config = adapter.configSchema.parse(d.config);
+    const mapped = adapter.map(event, { config, testMode, now });
+    if (mapped.kind === "skip") return c.json({ decision: { kind: "skipped", reason: mapped.reason } });
+    let credentials: Record<string, string>;
+    try { credentials = await deps.credentials.get({ workspaceId: w.id, destinationId: d.id, type: d.type, ref: d.credentialRef, keys: adapter.credentialKeys }); } catch (e) { return c.json({ decision, error: "missing_credentials", detail: (e as Error).message }, 424); }
+    const scrub = makeScrubber([...Object.values(credentials), event.traits.email, event.traits.phone, event.traits.first_name, event.traits.last_name, event.context.ip ?? undefined]);
+    const sent = await adapter.send([{ eventId: event.event_id, item: mapped.item, matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName }], { config, credentials, testMode, fetch: deps.fetch, now });
+    const outcomes = sent.outcomes.map((o) => (o.ok ? { ok: true } : { ok: false, class: adapter.classify(o.error), message: scrub(o.error.message), status: o.error.status ?? null }));
+    return c.json({ decision, test_mode: testMode, dry_run: !!sent.dryRun, vendor_event: mapped.vendorEventName, match_inputs: mapped.matchInputs, http: JSON.parse(scrub(JSON.stringify(sent.http))), outcomes });
+  });
+
+  // Dynamic fields: query live choices (e.g. lists, channels, pixels) for a declarative action destination using CredentialSource without exposing credentials.
+  admin.post("/workspaces/:ws/destinations/:id/dynamic-fields/:action/:field", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const d = w ? await destOf(w.id, c.req.param("id")) : undefined;
+    if (!w || !d) return c.json({ error: "not_found" }, 404);
+    const adapter = deps.adapters[d.type] as ActionDestinationAdapter | undefined;
+    if (!adapter?.resolveDynamicField) return c.json({ error: "unsupported", detail: "destination does not provide dynamic fields" }, 400);
+    const parsedConfig = adapter.configSchema.safeParse(d.config);
+    if (!parsedConfig.success) return c.json({ error: "invalid_config" }, 400);
+    let credentials: Record<string, string>;
+    try {
+      credentials = await deps.credentials.get({ workspaceId: w.id, destinationId: d.id, type: d.type, ref: d.credentialRef, keys: adapter.credentialKeys });
+    } catch (e) {
+      return c.json({ error: "missing_credentials", detail: (e as Error).message }, 424);
+    }
+    const scrub = makeScrubber(Object.values(credentials));
+    try {
+      const rawChoices = await adapter.resolveDynamicField(c.req.param("action"), c.req.param("field"), { config: parsedConfig.data, credentials, fetch: deps.fetch });
+      if (!Array.isArray(rawChoices)) {
+        return c.json({ error: "dynamic_field_failed", detail: "dynamic field resolver returned an invalid response" }, 502);
+      }
+      const choices = rawChoices.map((ch) => {
+        if (!ch || typeof ch !== "object" || typeof ch.label !== "string" || typeof ch.value !== "string") {
+          throw new Error("dynamic field resolver returned an invalid choice");
+        }
+        return {
+          label: scrub(ch.label),
+          value: scrub(ch.value),
+          ...(typeof ch.description === "string" ? { description: scrub(ch.description) } : {}),
+        };
+      });
+      return c.json({ choices });
+    } catch (e) {
+      return c.json({ error: "dynamic_field_failed", detail: scrub((e as Error).message).slice(0, 200) }, 400);
+    }
+  });
+
+  // ---- Reverse ETL SQL diff syncs ----
+  const retlView = (s: RetlSyncRow) => ({
+    id: s.id,
+    source_id: s.sourceId,
+    name: s.name,
+    enabled: s.enabled,
+    driver: s.driver,
+    connection_ref: s.connectionRef,
+    query_sql: s.querySql,
+    primary_key_column: s.primaryKeyColumn,
+    event_name: s.eventName,
+    event_type: s.eventType,
+    sync_mode: s.syncMode,
+    removed_event_name: s.removedEventName,
+    column_mapping: s.columnMapping,
+    default_consent_scope: s.defaultConsentScope,
+    schedule_minutes: s.scheduleMinutes,
+    last_run_at: s.lastRunAt,
+    last_run_status: s.lastRunStatus,
+    last_run_error: s.lastRunError,
+    last_run_summary: s.lastRunSummary,
+    updated_at: s.updatedAt,
+  });
+  const retlOf = async (workspaceId: string, id: string): Promise<RetlSyncRow | undefined> => {
+    if (!/^[0-9a-f-]{36}$/i.test(id)) return undefined;
+    const [r] = await deps.db.select().from(retlSyncs).where(and(eq(retlSyncs.id, id), eq(retlSyncs.workspaceId, workspaceId)));
+    return r;
+  };
+
+  admin.post("/workspaces/:ws/retl/syncs", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const b = RetlSyncInputSchema.safeParse(await c.req.json().catch(() => null));
+    if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
+    const created = await deps.db.transaction(async (tx) => {
+      const [src] = await tx
+        .insert(sources)
+        .values({ workspaceId: w.id, kind: "reverse_etl", name: `retl:${b.data.name}`, defaultConsentScope: b.data.default_consent_scope, environment: "production" })
+        .onConflictDoNothing()
+        .returning();
+      if (!src) return undefined;
+      const [sync] = await tx
+        .insert(retlSyncs)
+        .values({
+          workspaceId: w.id,
+          sourceId: src.id,
+          name: b.data.name,
+          enabled: b.data.enabled ?? false,
+          driver: b.data.driver,
+          connectionRef: b.data.connection_ref,
+          querySql: b.data.query_sql,
+          primaryKeyColumn: b.data.primary_key_column,
+          eventName: b.data.event_name,
+          eventType: b.data.event_type,
+          syncMode: b.data.sync_mode,
+          removedEventName: b.data.removed_event_name ?? null,
+          columnMapping: b.data.column_mapping,
+          defaultConsentScope: b.data.default_consent_scope,
+          scheduleMinutes: b.data.schedule_minutes ?? null,
+        })
+        .onConflictDoNothing()
+        .returning();
+      return sync;
+    });
+    return created ? c.json(retlView(created), 201) : c.json({ error: "conflict" }, 409);
+  });
+
+  admin.get("/workspaces/:ws/retl/syncs", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    return c.json((await deps.db.select().from(retlSyncs).where(eq(retlSyncs.workspaceId, w.id))).map(retlView));
+  });
+
+  admin.patch("/workspaces/:ws/retl/syncs/:id", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const existing = w ? await retlOf(w.id, c.req.param("id")) : undefined;
+    if (!w || !existing) return c.json({ error: "not_found" }, 404);
+    const b = RetlSyncPatchSchema.safeParse(await c.req.json().catch(() => null));
+    if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
+    const nextSql = b.data.query_sql ?? existing.querySql;
+    const sqlCheck = validateReadOnlySql(nextSql);
+    if (!sqlCheck.ok) return c.json({ error: "invalid_body", issues: [{ path: ["query_sql"], message: sqlCheck.error }] }, 400);
+    const nextMode = b.data.sync_mode ?? existing.syncMode;
+    const nextRemoved = b.data.removed_event_name !== undefined ? b.data.removed_event_name : existing.removedEventName;
+    if (nextMode === "diff" && !nextRemoved) return c.json({ error: "invalid_body", issues: [{ path: ["removed_event_name"], message: "diff mode requires removed_event_name" }] }, 400);
+    const [updated] = await deps.db.transaction(async (tx) => {
+      if (b.data.default_consent_scope !== undefined || b.data.name !== undefined) {
+        await tx
+          .update(sources)
+          .set({
+            ...(b.data.default_consent_scope !== undefined ? { defaultConsentScope: b.data.default_consent_scope } : {}),
+            ...(b.data.name !== undefined ? { name: `retl:${b.data.name}` } : {}),
+          })
+          .where(eq(sources.id, existing.sourceId));
+      }
+      return tx
+        .update(retlSyncs)
+        .set({
+          ...(b.data.name !== undefined ? { name: b.data.name } : {}),
+          ...(b.data.enabled !== undefined ? { enabled: b.data.enabled } : {}),
+          ...(b.data.driver !== undefined ? { driver: b.data.driver } : {}),
+          ...(b.data.connection_ref !== undefined ? { connectionRef: b.data.connection_ref } : {}),
+          querySql: nextSql,
+          ...(b.data.primary_key_column !== undefined ? { primaryKeyColumn: b.data.primary_key_column } : {}),
+          ...(b.data.event_name !== undefined ? { eventName: b.data.event_name } : {}),
+          ...(b.data.event_type !== undefined ? { eventType: b.data.event_type } : {}),
+          syncMode: nextMode,
+          removedEventName: nextRemoved ?? null,
+          ...(b.data.column_mapping !== undefined ? { columnMapping: b.data.column_mapping } : {}),
+          ...(b.data.default_consent_scope !== undefined ? { defaultConsentScope: b.data.default_consent_scope } : {}),
+          ...(b.data.schedule_minutes !== undefined ? { scheduleMinutes: b.data.schedule_minutes } : {}),
+          updatedAt: nowOf(deps),
+        })
+        .where(eq(retlSyncs.id, existing.id))
+        .returning();
+    });
+    return c.json(retlView(updated!));
+  });
+
+  admin.delete("/workspaces/:ws/retl/syncs/:id", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const existing = w ? await retlOf(w.id, c.req.param("id")) : undefined;
+    if (!w || !existing) return c.json({ error: "not_found" }, 404);
+    const now = nowOf(deps);
+    await deps.db.transaction(async (tx) => {
+      await tx.delete(retlSyncs).where(eq(retlSyncs.id, existing.id));
+      // Keep the retired reverse_etl source row disabled so historical event lineage stays intact while freeing the sync name.
+      await tx.update(sources).set({ disabledAt: now, name: `retl:deleted:${existing.id}` }).where(eq(sources.id, existing.sourceId));
+    });
+    return c.json({ deleted: true, id: existing.id });
+  });
+
+  admin.post("/workspaces/:ws/retl/syncs/:id/run", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const existing = w ? await retlOf(w.id, c.req.param("id")) : undefined;
+    if (!w || !existing) return c.json({ error: "not_found" }, 404);
+    const b = z.object({ dry_run: z.boolean().default(false), max_rows: z.number().int().min(1).max(50_000).optional() }).safeParse(await c.req.json().catch(() => ({})));
+    if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
+    try {
+      const result = await runRetlSync(deps, existing.id, { dryRun: b.data.dry_run, maxRows: b.data.max_rows });
+      return c.json(result);
+    } catch (e) {
+      if (e instanceof MissingCredentials) return c.json({ error: "missing_credentials", detail: e.message }, 424);
+      if (e instanceof RetlSafeError) {
+        const status = /already running|lease expired/.test(e.message) ? 409 : 400;
+        return c.json({ error: "retl_error", detail: e.message }, status);
+      }
+      throw e;
+    }
+  });
+
+  // Erasure: remove one person (by any of email, phone, user_id, instance_id) from Postgres and from every sink, and keep a receipt with hashes only.
+  admin.post("/workspaces/:ws/erasures", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const b = z.object({ email: z.string().min(3).max(320).optional(), phone: z.string().min(7).max(40).optional(), user_id: z.string().min(1).max(128).optional(), instance_id: z.string().min(1).max(128).optional(), reference: z.string().max(200).optional() }).safeParse(await c.req.json().catch(() => null));
+    if (!b.success || !(b.data.email || b.data.phone || b.data.user_id || b.data.instance_id)) return c.json({ error: "invalid_body", detail: "give at least one of email, phone, user_id, instance_id" }, 400);
+    const { reference, ...subject } = b.data;
+    return c.json(await erasePerson(deps, w.id, subject, reference), 200);
+  });
+  admin.get("/workspaces/:ws/erasures", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    return c.json((await listErasures(deps, w.id)).map((r) => ({ id: r.id, reference: r.reference, status: r.status, events_deleted: r.eventsDeleted, deliveries_cancelled: r.deliveriesCancelled, stopped_before_send: r.stoppedBeforeSend, in_flight_cancelled: r.inFlightCancelled, sinks: r.sinks, key_count: r.keyHashes.length, requested_at: r.requestedAt, completed_at: r.completedAt })));
+  });
+
+  admin.get("/workspaces/:ws/log", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const q = c.req.query();
+    return c.json(await listLog(deps, w.id, { destinationId: q.destination_id, status: q.status, eventId: q.event_id, beforeId: q.before_id ? Number(q.before_id) : undefined, limit: q.limit ? Number(q.limit) : undefined }));
+  });
+  admin.get("/workspaces/:ws/events", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const q = c.req.query();
+    return c.json(await listEvents(deps, w.id, { sourceId: q.source_id, destinationId: q.destination_id, eventName: q.event_name, limit: q.limit ? Number(q.limit) : undefined }));
+  });
+  admin.get("/workspaces/:ws/orders/:orderId/trace", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    return c.json(await traceOrder(deps, w.id, c.req.param("orderId")));
+  });
+  admin.get("/workspaces/:ws/engine-rejections", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const q = c.req.query();
+    return c.json(await listEngineRejections(deps, w.id, { orderId: q.order_id, limit: q.limit ? Number(q.limit) : undefined }));
+  });
+  return admin;
+}

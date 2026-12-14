@@ -1,0 +1,1 @@
+ALTER TABLE "destinations" ADD COLUMN "deliveries_pruned_through" timestamp with time zone;

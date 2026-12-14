@@ -1,0 +1,39 @@
+{
+  "name": "skips null-mapped event and renames mapped event",
+  "sources": [
+    { "url": "https://www.standardwebhooks.com/", "retrievedOn": "2026-12-11" }
+  ],
+  "now": "2026-12-11T12:00:00Z",
+  "tenantId": "ws_01",
+  "config": {
+    "url": "https://hooks.example.com/archway",
+    "eventMap": { "page_view": null, "sign_up": "user.registered" }
+  },
+  "credentials": { "signing_secret": "whsec_fixture_secret_0123456789" },
+  "events": [
+    {
+      "event_id": "evt_skip_0001",
+      "event_name": "page_view",
+      "occurred_at": "2026-12-11T11:55:00Z",
+      "identity": { "instance_id": "cid_1" },
+      "consent": { "scope": "analytics" }
+    },
+    {
+      "event_id": "evt_signup_01",
+      "event_name": "sign_up",
+      "occurred_at": "2026-12-11T11:56:00Z",
+      "identity": { "instance_id": "cid_1", "user_id": "u_9" },
+      "consent": { "scope": "analytics" },
+      "properties": { "method": "email" }
+    }
+  ],
+  "expect": {
+    "map": [
+      { "kind": "skip", "reason": "skipped" },
+      { "kind": "item", "vendorEventName": "user.registered", "matchInputs": ["iid", "uid"] }
+    ],
+    "requests": [{ "method": "POST", "url": "https://hooks.example.com/archway" }]
+  },
+  "responses": [{ "status": 202, "body": { "ok": true } }],
+  "outcomes": [{ "ok": true }]
+}

@@ -1,0 +1,253 @@
+// Zero-dependency CLI for Archway Connections (`archway-connections`), sharing the exact tool registry & safety gates as MCP.
+import { readFileSync } from "node:fs";
+import type { Readable, Writable } from "node:stream";
+import { parseArgs } from "node:util";
+import { ConnectionsAdminClient } from "./admin-client.ts";
+import { ConnectionsMcpServer, MCP_SERVER_VERSION } from "./mcp-server.ts";
+import { createConnectionsTools, isToolResultFailure } from "./tools.ts";
+import type { ToolContext } from "./tools.ts";
+
+export type CliIo = {
+  stdin: Readable;
+  stdout: Writable;
+  stderr: Writable;
+  env: Record<string, string | undefined>;
+  fetch?: typeof fetch;
+  now?: () => Date;
+};
+
+const HELP = `archway-connections v${MCP_SERVER_VERSION} — Agent-first CLI & MCP server for Archway Connections
+
+Usage:
+  archway-connections mcp                                         Start MCP JSON-RPC 2.0 stdio server
+  archway-connections catalog                                     List destination adapter manifests & schemas
+  archway-connections workspaces                                  List configured workspaces
+  archway-connections sources <workspace>                         List sources in a workspace
+  archway-connections destinations <workspace>                    List destinations in a workspace
+  archway-connections health <workspace> <destinationId>          Inspect destination delivery health [--hours 24]
+  archway-connections events <workspace>                          Inspect masked recent events [--limit 20] [--event-name X]
+  archway-connections log <workspace>                             Inspect redacted delivery log [--destination-id ID] [--status X]
+  archway-connections test-send <workspace> <destinationId>       Dry-run test send [--event-json JSON]
+  archway-connections filter test <expr>                          Offline post-consent filter test [--event-json JSON]
+  archway-connections retl validate-sql <sql>                     Offline read-only SQL guard check
+  archway-connections retl list <workspace>                       List Reverse ETL syncs
+  archway-connections retl preview <workspace> <syncId>           Dry-run Reverse ETL diff preview [--max-rows N]
+  archway-connections retl run <workspace> <syncId>               Propose (or with --confirm + CONNECTIONS_MCP_ALLOW_MUTATIONS=1, run) sync
+  archway-connections replay <workspace> <destinationId>          Propose/run replay --from ISO --to ISO [--mode failed|all] [--confirm]
+  archway-connections verify-webhook                              Verify x-archway-signature --signature SIG --secret-env VAR --body RAW|--body-file PATH
+
+Global flags:
+  --url <url>             Connections server base URL (default: env CONNECTIONS_URL)
+  --admin-key-env <var>   Env var holding Admin API key (default: CONNECTIONS_ADMIN_KEY)
+  --pretty                Pretty-print JSON output
+  --confirm               Confirm an approval-gated write (also requires CONNECTIONS_MCP_ALLOW_MUTATIONS=1)
+  -h, --help              Show this help
+  -v, --version           Print version
+`;
+
+export function buildContextFromEnv(env: Record<string, string | undefined>, overrides: { url?: string; adminKeyEnv?: string; fetch?: typeof fetch; now?: () => Date } = {}): ToolContext {
+  const baseUrl = overrides.url ?? env.CONNECTIONS_URL;
+  const adminKeyVar = overrides.adminKeyEnv ?? "CONNECTIONS_ADMIN_KEY";
+  const adminKey = env[adminKeyVar];
+  const client =
+    baseUrl && adminKey
+      ? new ConnectionsAdminClient({ baseUrl, adminKey, fetch: overrides.fetch })
+      : undefined;
+  return {
+    client,
+    allowMutations: env.CONNECTIONS_MCP_ALLOW_MUTATIONS === "1",
+    env,
+    now: overrides.now ?? (() => new Date()),
+  };
+}
+
+export async function runCli(argv: string[], io: CliIo): Promise<number> {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      strict: true,
+      options: {
+        help: { type: "boolean", short: "h", default: false },
+        version: { type: "boolean", short: "v", default: false },
+        pretty: { type: "boolean", default: false },
+        confirm: { type: "boolean", default: false },
+        url: { type: "string" },
+        "admin-key-env": { type: "string" },
+        hours: { type: "string" },
+        limit: { type: "string" },
+        "event-name": { type: "string" },
+        "destination-id": { type: "string" },
+        status: { type: "string" },
+        "event-json": { type: "string" },
+        "max-rows": { type: "string" },
+        from: { type: "string" },
+        to: { type: "string" },
+        mode: { type: "string" },
+        signature: { type: "string" },
+        secret: { type: "string" },
+        "secret-env": { type: "string" },
+        body: { type: "string" },
+        "body-file": { type: "string" },
+      },
+    });
+  } catch (e) {
+    io.stderr.write(`${(e as Error).message}\n`);
+    return 2;
+  }
+
+  const { values, positionals } = parsed;
+  if (values.version) {
+    io.stdout.write(`${MCP_SERVER_VERSION}\n`);
+    return 0;
+  }
+  if (values.help || positionals.length === 0) {
+    io.stdout.write(HELP);
+    return 0;
+  }
+
+  const ctx = buildContextFromEnv(io.env, {
+    url: values.url,
+    adminKeyEnv: values["admin-key-env"],
+    fetch: io.fetch,
+    now: io.now,
+  });
+
+  const cmd = positionals[0]!;
+  if (cmd === "mcp") {
+    const server = new ConnectionsMcpServer({ ctx });
+    await server.serveStdio(io.stdin, io.stdout);
+    return 0;
+  }
+
+  const tools = createConnectionsTools();
+  const emit = (data: unknown) => {
+    io.stdout.write(`${JSON.stringify(data, null, values.pretty ? 2 : 0)}\n`);
+  };
+  const invoke = async (toolName: string, rawArgs: unknown): Promise<number> => {
+    const tool = tools.get(toolName);
+    if (!tool) {
+      io.stderr.write(`unknown tool: ${toolName}\n`);
+      return 2;
+    }
+    const check = tool.inputSchema.safeParse(rawArgs);
+    if (!check.success) {
+      io.stderr.write(`invalid arguments: ${check.error.issues.map((i) => `${i.path.join(".") || "input"}: ${i.message}`).join("; ")}\n`);
+      return 2;
+    }
+    const res = await tool.execute(check.data, ctx);
+    emit(res);
+    return isToolResultFailure(res) ? 1 : 0;
+  };
+
+  const parseJsonArg = (flag: string, raw: string | undefined): Record<string, unknown> | undefined => {
+    if (!raw) return undefined;
+    try {
+      const v = JSON.parse(raw);
+      if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error(`${flag} must be a JSON object`);
+      return v as Record<string, unknown>;
+    } catch (e) {
+      throw new Error(`invalid ${flag}: ${(e as Error).message}`, { cause: e });
+    }
+  };
+
+  const numArg = (raw: string | undefined): number | undefined => (raw !== undefined ? Number(raw) : undefined);
+
+  try {
+    switch (cmd) {
+      case "catalog":
+        return await invoke("connections_list_catalog", {});
+      case "workspaces":
+        return await invoke("connections_list_workspaces", {});
+      case "sources":
+        return await invoke("connections_list_sources", { workspace: positionals[1] });
+      case "destinations":
+        return await invoke("connections_list_destinations", { workspace: positionals[1] });
+      case "health":
+        return await invoke("connections_destination_health", {
+          workspace: positionals[1],
+          destination_id: positionals[2],
+          hours: numArg(values.hours),
+        });
+      case "events":
+        return await invoke("connections_inspect_events", {
+          workspace: positionals[1],
+          destination_id: values["destination-id"],
+          event_name: values["event-name"],
+          limit: numArg(values.limit),
+        });
+      case "log":
+        return await invoke("connections_inspect_log", {
+          workspace: positionals[1],
+          destination_id: values["destination-id"],
+          status: values.status,
+          limit: numArg(values.limit),
+        });
+      case "test-send":
+        return await invoke("connections_test_send", {
+          workspace: positionals[1],
+          destination_id: positionals[2],
+          event: parseJsonArg("--event-json", values["event-json"]),
+        });
+      case "filter": {
+        if (positionals[1] !== "test" || !positionals[2]) {
+          io.stderr.write("Usage: archway-connections filter test <expr> [--event-json JSON]\n");
+          return 2;
+        }
+        const sample = parseJsonArg("--event-json", values["event-json"]) ?? {
+          event_name: "purchase",
+          consent: { scope: "marketing" },
+          properties: { order_id: "ord_sample", currency: "USD", value_minor: 10_000 },
+        };
+        return await invoke("connections_evaluate_filter", { filter: positionals[2], event: sample });
+      }
+      case "retl": {
+        const sub = positionals[1];
+        if (sub === "validate-sql") return await invoke("connections_validate_retl_sql", { query_sql: positionals[2] });
+        if (sub === "list") return await invoke("connections_list_retl_syncs", { workspace: positionals[2] });
+        if (sub === "preview") {
+          return await invoke("connections_preview_retl_sync", {
+            workspace: positionals[2],
+            sync_id: positionals[3],
+            max_rows: numArg(values["max-rows"]),
+          });
+        }
+        if (sub === "run") {
+          return await invoke("connections_run_retl_sync", {
+            workspace: positionals[2],
+            sync_id: positionals[3],
+            max_rows: numArg(values["max-rows"]),
+            confirm: values.confirm,
+          });
+        }
+        io.stderr.write("Usage: archway-connections retl <validate-sql|list|preview|run> ...\n");
+        return 2;
+      }
+      case "replay":
+        return await invoke("connections_replay_destination", {
+          workspace: positionals[1],
+          destination_id: positionals[2],
+          from: values.from,
+          to: values.to,
+          mode: values.mode,
+          confirm: values.confirm,
+        });
+      case "verify-webhook": {
+        const rawBody = values["body-file"] ? readFileSync(values["body-file"], "utf8") : values.body;
+        return await invoke("connections_verify_webhook", {
+          raw_body: rawBody,
+          signature: values.signature,
+          secret_env: values["secret-env"],
+          secret: values.secret,
+        });
+      }
+      default:
+        io.stderr.write(`unknown command: ${cmd}\nRun 'archway-connections --help' for usage.\n`);
+        return 2;
+    }
+  } catch (e) {
+    io.stderr.write(`${(e as Error).message}\n`);
+    return 1;
+  }
+}

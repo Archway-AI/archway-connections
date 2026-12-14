@@ -1,0 +1,139 @@
+{
+  "name": "events with no conversion action, an eventMap null, no click id or identifier, or only user data the user did not allow are skipped",
+  "description": "No request is made. A denied ad_user_data removes user data (an Archway choice), so an email-only event then has no identifier. A phone without a country code (and no country on the event or in the config to complete it) and an address missing a field give no identifier.",
+  "sources": [
+    {
+      "url": "https://developers.google.com/data-manager/api/devguides/events/google-ads/offline/send-events",
+      "retrievedOn": "2026-12-06",
+      "note": "Google Ads offline destination (operatingAccount, loginAccount, productDestinationId), required eventTimestamp and eventSource, REST sample body with HEX encoding and consent, transactionId deduplication, sample success and 400 bodies"
+    },
+    {
+      "url": "https://developers.google.com/data-manager/api/devguides/concepts/formatting",
+      "retrievedOn": "2026-12-06",
+      "note": "email and phone normalisation, SHA-256 with hex or Base64, names lower-case, regionCode and postalCode not hashed"
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": {
+    "customerId": "1234567890",
+    "loginCustomerId": "9876543210",
+    "conversionActions": {
+      "purchase": "111",
+      "purchase_observed": "111",
+      "lead": "customers/1234567890/conversionActions/222"
+    },
+    "eventMap": {
+      "sign_up": null
+    }
+  },
+  "credentials": {
+    "client_id": "fixture-client-id.apps.googleusercontent.com",
+    "client_secret": "fixture-client-secret",
+    "refresh_token": "1//fixture-refresh-token"
+  },
+  "events": [
+    {
+      "event_id": "evt_skip_000001",
+      "event_name": "quiz_done",
+      "source": "server",
+      "context": {
+        "click_ids": {
+          "gclid": "g"
+        }
+      }
+    },
+    {
+      "event_id": "evt_skip_000002",
+      "event_name": "sign_up",
+      "source": "server",
+      "context": {
+        "click_ids": {
+          "gclid": "g"
+        }
+      }
+    },
+    {
+      "event_id": "evt_skip_000003",
+      "event_name": "purchase",
+      "source": "server",
+      "properties": {
+        "order_id": "1",
+        "currency": "USD",
+        "value_minor": 1
+      }
+    },
+    {
+      "event_id": "evt_skip_000004",
+      "event_name": "purchase",
+      "source": "server",
+      "consent": {
+        "scope": "marketing",
+        "ad_user_data": "denied"
+      },
+      "traits": {
+        "email": "a@example.com"
+      },
+      "properties": {
+        "order_id": "2",
+        "currency": "USD",
+        "value_minor": 1
+      }
+    },
+    {
+      "event_id": "evt_skip_000005",
+      "event_name": "purchase",
+      "source": "server",
+      "traits": {
+        "phone": "(650) 555-1234",
+        "first_name": "A",
+        "last_name": "B"
+      },
+      "properties": {
+        "order_id": "3",
+        "currency": "USD",
+        "value_minor": 1
+      }
+    },
+    {
+      "event_id": "evt_skip_000006",
+      "event_name": "purchase",
+      "source": "server",
+      "traits": {
+        "email": "not-an-email"
+      },
+      "properties": {
+        "order_id": "4",
+        "currency": "USD",
+        "value_minor": 1
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "skip",
+        "reason": "no conversion action configured for quiz_done"
+      },
+      {
+        "kind": "skip",
+        "reason": "eventMap skips sign_up"
+      },
+      {
+        "kind": "skip",
+        "reason": "no click id or identifier"
+      },
+      {
+        "kind": "skip",
+        "reason": "no click id or identifier"
+      },
+      {
+        "kind": "skip",
+        "reason": "no click id or identifier"
+      },
+      {
+        "kind": "skip",
+        "reason": "no click id or identifier"
+      }
+    ]
+  }
+}

@@ -1,0 +1,135 @@
+{
+  "name": "12-dedup-browser-purchase-and-refund",
+  "description": "purchase_observed keeps the shared event_id purchase_1001, the key the Pixel's eventID must equal. refund goes as the custom event Refund.",
+  "sources": [
+    {
+      "url": "https://developers.facebook.com/documentation/ads-commerce/conversions-api/deduplicate-pixel-and-server-events",
+      "retrievedOn": "2026-12-06",
+      "note": "Pixel eventID must equal event_id and event must equal event_name; 48-hour window"
+    },
+    {
+      "url": "https://developers.facebook.com/documentation/ads-commerce/conversions-api/parameters/server-event",
+      "retrievedOn": "2026-12-06",
+      "note": "event_name, event_time (Unix s), event_id, action_source values, event_source_url"
+    },
+    {
+      "url": "https://github.com/facebook/facebook-nodejs-business-sdk/blob/main/src/objects/serverside/event-response.js",
+      "retrievedOn": "2026-12-06",
+      "note": "success body {events_received, messages, fbtrace_id} (Meta's official SDK; the reference pages show only events_received in a screenshot)"
+    }
+  ],
+  "events": [
+    {
+      "event_id": "purchase_1001",
+      "event_name": "purchase_observed",
+      "occurred_at": "2026-12-06T11:58:00Z",
+      "context": {
+        "page_url": "https://shop.example/products/socks",
+        "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+        "ip": "203.0.113.7"
+      },
+      "properties": {
+        "order_id": "1001",
+        "currency": "USD",
+        "value_minor": 2500
+      }
+    },
+    {
+      "event_id": "refund_1001_1",
+      "event_name": "refund",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "context": {
+        "page_url": "https://shop.example/products/socks",
+        "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+        "ip": "203.0.113.7"
+      },
+      "properties": {
+        "order_id": "1001",
+        "currency": "JPY",
+        "value_minor": 1000
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "Purchase"
+      },
+      {
+        "kind": "item",
+        "vendorEventName": "Refund"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v27.0/1234567890/events?access_token=EAAfakeTokenForFixtures0001",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "data": [
+            {
+              "event_name": "Purchase",
+              "event_time": 1796558280,
+              "event_id": "purchase_1001",
+              "action_source": "website",
+              "event_source_url": "https://shop.example/products/socks",
+              "user_data": {
+                "client_ip_address": "203.0.113.7",
+                "client_user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+              },
+              "custom_data": {
+                "currency": "USD",
+                "value": 25,
+                "order_id": "1001"
+              }
+            },
+            {
+              "event_name": "Refund",
+              "event_time": 1796558340,
+              "event_id": "refund_1001_1",
+              "action_source": "website",
+              "event_source_url": "https://shop.example/products/socks",
+              "user_data": {
+                "client_ip_address": "203.0.113.7",
+                "client_user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+              },
+              "custom_data": {
+                "currency": "JPY",
+                "value": 1000,
+                "order_id": "1001"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "body": {
+        "events_received": 2,
+        "messages": [],
+        "fbtrace_id": "AjG7DPxCTLUp3iCvuOG9Biq"
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    },
+    {
+      "ok": true
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": {
+    "pixelId": "1234567890"
+  },
+  "credentials": {
+    "access_token": "EAAfakeTokenForFixtures0001"
+  }
+}

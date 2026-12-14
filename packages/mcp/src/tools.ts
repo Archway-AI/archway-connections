@@ -1,0 +1,505 @@
+// Transport-agnostic agent tool registry powering both the MCP stdio server and the archway-connections CLI.
+// Read/dry-run tools execute directly; mutating tools emit a structured Decision Card proposal by default
+// and only execute when confirm=true AND allowMutations=true (CONNECTIONS_MCP_ALLOW_MUTATIONS=1).
+import { applyConsentGate, ConsentScope, effectiveScope, EventName, parseEvent, verifyWebhookSignature } from "@archwayai/connections-spec";
+import { evaluateFilter, FilterInputSchema, formatFilterExpression, validateReadOnlySql } from "@archwayai/connections-sdk";
+import { z } from "zod";
+import type { ConnectionsAdminClient } from "./admin-client.ts";
+import { buildDecisionCard, gateMutation } from "./decision.ts";
+
+export type ToolAnnotations = {
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+};
+
+export type ToolContext = {
+  client?: ConnectionsAdminClient;
+  allowMutations: boolean;
+  env: Record<string, string | undefined>;
+  now: () => Date;
+};
+
+export type ToolDefinition<I = unknown> = {
+  name: string;
+  description: string;
+  inputSchema: z.ZodType<I>;
+  annotations: ToolAnnotations;
+  execute(input: I, ctx: ToolContext): Promise<unknown>;
+};
+
+const READ_LOCAL: ToolAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const READ_API: ToolAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
+const WRITE_API: ToolAnnotations = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
+
+function requireClient(ctx: ToolContext): ConnectionsAdminClient {
+  if (!ctx.client) {
+    throw new Error("Live Connections Admin API not configured. Set CONNECTIONS_URL and CONNECTIONS_ADMIN_KEY.");
+  }
+  return ctx.client;
+}
+
+const WorkspaceRef = z.string().min(1).max(128).describe("Workspace slug or UUID");
+const UuidRef = z.string().min(1).max(128).describe("Resource UUID");
+
+const FilterArgSchema = z.union([
+  z.string().min(1).max(2048),
+  z.record(z.string(), z.unknown()),
+]);
+
+function parseFilterArg(raw: string | Record<string, unknown>) {
+  return FilterInputSchema.safeParse(raw);
+}
+
+export function isToolResultFailure(res: unknown): boolean {
+  if (!res || typeof res !== "object") return false;
+  const rec = res as Record<string, unknown>;
+  if (rec.ok === false || rec.valid === false) return true;
+  if (rec.status === "invalid" || rec.status === "mutations_disabled") return true;
+  if (typeof rec.error === "string" && rec.error.length > 0) return true;
+  if (Array.isArray(rec.outcomes) && rec.outcomes.some((o) => o && typeof o === "object" && (o as { ok?: unknown }).ok === false)) {
+    return true;
+  }
+  return false;
+}
+
+export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const list: ToolDefinition<any>[] = [
+    // ---- Offline / Local Tools (zero network, zero secrets required) ----
+    {
+      name: "connections_evaluate_filter",
+      description:
+        "Parse and validate a destination subscription filter (DSL expression or AST), apply the Archway consent gate to a sample event, and return whether the event matches plus the canonical formatted expression.",
+      inputSchema: z.object({
+        filter: FilterArgSchema.describe('Filter DSL string (e.g. `event_name == "purchase" && properties.value_minor >= 5000`) or structured FilterNode AST'),
+        event: z.record(z.string(), z.unknown()).describe("Sample event payload to evaluate after applying the consent gate"),
+      }),
+      annotations: READ_LOCAL,
+      async execute(input, ctx) {
+        const parsedFilter = parseFilterArg(input.filter);
+        if (!parsedFilter.success) {
+          return { ok: false, error: "invalid_filter", issues: parsedFilter.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })) };
+        }
+        const now = ctx.now();
+        const candidate = {
+          event_id: "evt_preview_0001",
+          occurred_at: now.toISOString(),
+          ...input.event,
+        };
+        const parsed = parseEvent(candidate, { now, consent: { scope: "unknown" } });
+        if (!parsed.ok) {
+          return { ok: false, error: "invalid_sample_event", issues: parsed.issues };
+        }
+        const scope = effectiveScope(parsed.event.consent);
+        const gated = applyConsentGate(parsed.event, scope);
+        const matched = evaluateFilter(parsedFilter.data, gated);
+        return {
+          ok: true,
+          matched,
+          effective_consent_scope: scope,
+          canonical_expression: formatFilterExpression(parsedFilter.data),
+          ast: parsedFilter.data,
+        };
+      },
+    },
+    {
+      name: "connections_validate_retl_sql",
+      description: "Validate a Reverse ETL SQL query against the read-only SQL guard (single SELECT/WITH statement, no DDL/DML/dollar-quoting/forbidden functions) before creating a sync.",
+      inputSchema: z.object({
+        query_sql: z.string().min(1).max(16_384).describe("SQL query to validate"),
+      }),
+      annotations: READ_LOCAL,
+      async execute(input) {
+        const res = validateReadOnlySql(input.query_sql);
+        return res.ok ? { valid: true, cleaned_sql: res.sql } : { valid: false, error: res.error };
+      },
+    },
+    {
+      name: "connections_verify_webhook",
+      description: "Verify an incoming Archway webhook signature header (`t=<unix>,v1=<hex>`) in constant time. Prefer passing `secret_env` (an environment variable name) instead of a raw secret.",
+      inputSchema: z.object({
+        raw_body: z.string().describe("Exact raw UTF-8 HTTP request body"),
+        signature: z.string().describe("Value of the x-archway-signature header"),
+        secret_env: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).optional().describe("Environment variable holding the signing secret (recommended)"),
+        secret: z.string().min(1).optional().describe("Raw signing secret (prefer secret_env when possible)"),
+        tolerance_sec: z.number().int().min(1).max(86_400).optional().describe("Allowed timestamp skew in seconds (default 300)"),
+        now_sec: z.number().int().optional().describe("Reference Unix timestamp in seconds (defaults to current time)"),
+      }),
+      annotations: READ_LOCAL,
+      async execute(input, ctx) {
+        const secret = input.secret_env ? ctx.env[input.secret_env] : input.secret;
+        if (!secret) {
+          return { ok: false, reason: input.secret_env ? `environment variable ${input.secret_env} is not set` : "missing secret or secret_env" };
+        }
+        return verifyWebhookSignature(input.raw_body, input.signature, secret, {
+          toleranceSec: input.tolerance_sec,
+          nowSec: input.now_sec ?? Math.floor(ctx.now().getTime() / 1000),
+        });
+      },
+    },
+
+    // ---- Live Read & Dry-Run Inspection Tools (zero side effects) ----
+    {
+      name: "connections_list_catalog",
+      description: "List all available destination adapters with machine-readable JSON Schemas, consent categories, rate limits, declarative actions, and dynamic field keys.",
+      inputSchema: z.object({}),
+      annotations: READ_API,
+      async execute(_input, ctx) {
+        return requireClient(ctx).getCatalog();
+      },
+    },
+    {
+      name: "connections_list_workspaces",
+      description: "List all Archway Connections workspaces configured on the server.",
+      inputSchema: z.object({}),
+      annotations: READ_API,
+      async execute(_input, ctx) {
+        return { workspaces: await requireClient(ctx).listWorkspaces() };
+      },
+    },
+    {
+      name: "connections_list_sources",
+      description: "List configured event sources (http, pixel, engine, reverse_etl) for a workspace (write keys are never returned).",
+      inputSchema: z.object({ workspace: WorkspaceRef }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return { sources: await requireClient(ctx).listSources(input.workspace) };
+      },
+    },
+    {
+      name: "connections_list_destinations",
+      description: "List configured destinations, subscription filters, consent overrides, test_mode, reauth status, and paused_reason for a workspace.",
+      inputSchema: z.object({ workspace: WorkspaceRef }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return { destinations: await requireClient(ctx).listDestinations(input.workspace) };
+      },
+    },
+    {
+      name: "connections_destination_health",
+      description: "Inspect a destination's delivery success rate, queue depth, dead letters, last error, and identity match input coverage over a rolling window.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        destination_id: UuidRef,
+        hours: z.number().int().min(1).max(24 * 30).optional().describe("Lookback window in hours (default 24, max 720)"),
+      }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return requireClient(ctx).getDestinationHealth(input.workspace, input.destination_id, input.hours);
+      },
+    },
+    {
+      name: "connections_inspect_events",
+      description: "Inspect recent stored events (with PII masked) and their per-destination delivery statuses.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        source_id: UuidRef.optional(),
+        destination_id: UuidRef.optional(),
+        event_name: z.string().max(128).optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        const events = await requireClient(ctx).listEvents(input.workspace, {
+          source_id: input.source_id,
+          destination_id: input.destination_id,
+          event_name: input.event_name,
+          limit: input.limit,
+        });
+        return { events };
+      },
+    },
+    {
+      name: "connections_inspect_log",
+      description: "Inspect redacted delivery_log entries (HTTP status, error class, duration, outcomes) for debugging failed or consent-blocked deliveries.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        destination_id: UuidRef.optional(),
+        status: z.string().max(32).optional(),
+        event_id: z.string().max(128).optional(),
+        before_id: z.number().int().positive().optional(),
+        limit: z.number().int().min(1).max(500).optional(),
+      }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return requireClient(ctx).listLog(input.workspace, {
+          destination_id: input.destination_id,
+          status: input.status,
+          event_id: input.event_id,
+          before_id: input.before_id,
+          limit: input.limit,
+        });
+      },
+    },
+    {
+      name: "connections_test_send",
+      description: "Dry-run a sample or custom event through consent gating, destination `when` filter, and adapter mapping in test mode (never sends live production traffic).",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        destination_id: UuidRef,
+        event: z.record(z.string(), z.unknown()).optional().describe("Optional custom event payload; omits to use the server's sample purchase event"),
+      }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return requireClient(ctx).testSend(input.workspace, input.destination_id, {
+          ...(input.event ? { event: input.event } : {}),
+          live: false,
+        });
+      },
+    },
+    {
+      name: "connections_resolve_dynamic_field",
+      description: "Query live scrubbed choice options (e.g. lists, channels, pixels) for a declarative action destination without exposing credentials.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        destination_id: UuidRef,
+        action: z.string().min(1).max(128),
+        field: z.string().min(1).max(128),
+      }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return requireClient(ctx).resolveDynamicField(input.workspace, input.destination_id, input.action, input.field);
+      },
+    },
+    {
+      name: "connections_list_retl_syncs",
+      description: "List configured Reverse ETL SQL diff syncs and their latest run summaries for a workspace.",
+      inputSchema: z.object({ workspace: WorkspaceRef }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return { syncs: await requireClient(ctx).listRetlSyncs(input.workspace) };
+      },
+    },
+    {
+      name: "connections_preview_retl_sync",
+      description: "Run a read-only dry-run diff preview (`dry_run: true`) on a Reverse ETL sync to inspect exact added/updated/removed/unchanged counts without mutating state or emitting events.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        sync_id: UuidRef,
+        max_rows: z.number().int().min(1).max(50_000).optional(),
+      }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return requireClient(ctx).runRetlSync(input.workspace, input.sync_id, {
+          dry_run: true,
+          ...(input.max_rows !== undefined ? { max_rows: input.max_rows } : {}),
+        });
+      },
+    },
+
+    // ---- Approval-Gated Mutating Tools (emit Decision Card proposal unless confirm=true + CONNECTIONS_MCP_ALLOW_MUTATIONS=1) ----
+    {
+      name: "connections_update_destination_filter",
+      description:
+        "Propose or apply a partial subscription filter update (`include`, `exclude`, `when` Filter AST/DSL; pass null to clear a field) on a destination while preserving omitted filter fields. Returns a Decision Card proposal with before/after filters unless confirm=true and CONNECTIONS_MCP_ALLOW_MUTATIONS=1.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        destination_id: UuidRef,
+        include: z.array(z.string().min(1).max(128)).nullable().optional(),
+        exclude: z.array(z.string().min(1).max(128)).nullable().optional(),
+        when: FilterArgSchema.nullable().optional().describe("Subscription filter DSL expression or AST (or null to clear)"),
+        enabled: z.boolean().optional(),
+        confirm: z.boolean().optional().default(false),
+      }),
+      annotations: WRITE_API,
+      async execute(input, ctx) {
+        const hasFilterChange = input.include !== undefined || input.exclude !== undefined || input.when !== undefined;
+        if (!hasFilterChange && input.enabled === undefined) {
+          return { status: "invalid", error: "provide at least one of include, exclude, when, or enabled" };
+        }
+        let parsedWhen;
+        if (input.when !== undefined && input.when !== null) {
+          const check = parseFilterArg(input.when);
+          if (!check.success) {
+            return { status: "invalid", error: check.error.issues[0]?.message ?? "invalid filter" };
+          }
+          parsedWhen = check.data;
+        }
+        const client = requireClient(ctx);
+        const dests = (await client.listDestinations(input.workspace)) as { id?: string; event_filter?: Record<string, unknown>; enabled?: boolean }[];
+        const existing = dests.find((d) => d.id === input.destination_id);
+        if (!existing) {
+          return { status: "invalid", error: `destination not found: ${input.destination_id}` };
+        }
+        const beforeFilter = (existing.event_filter && typeof existing.event_filter === "object" ? existing.event_filter : {}) as Record<string, unknown>;
+        const afterFilter: Record<string, unknown> = { ...beforeFilter };
+        if (input.include !== undefined) {
+          if (input.include === null) delete afterFilter.include;
+          else afterFilter.include = input.include;
+        }
+        if (input.exclude !== undefined) {
+          if (input.exclude === null) delete afterFilter.exclude;
+          else afterFilter.exclude = input.exclude;
+        }
+        if (input.when !== undefined) {
+          if (input.when === null) delete afterFilter.when;
+          else afterFilter.when = parsedWhen;
+        }
+        const patch = {
+          ...(hasFilterChange ? { event_filter: afterFilter } : {}),
+          ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+        };
+        const card = buildDecisionCard({
+          action: "update_destination_filter",
+          title: `Update destination filter (${input.destination_id})`,
+          summary: parsedWhen
+            ? `Apply post-consent subscription filter \`${formatFilterExpression(parsedWhen)}\` to destination ${input.destination_id} (preserving other existing filter rules).`
+            : `Update event_filter/enabled settings on destination ${input.destination_id}.`,
+          risk: input.enabled === true ? "medium" : "low",
+          workspace: input.workspace,
+          impact: {
+            destination_id: input.destination_id,
+            ...(parsedWhen ? { canonical_when: formatFilterExpression(parsedWhen) } : {}),
+            ...(input.when === null ? { cleared_when: true } : {}),
+            ...(Array.isArray(afterFilter.include) ? { include_count: afterFilter.include.length } : {}),
+            ...(Array.isArray(afterFilter.exclude) ? { exclude_count: afterFilter.exclude.length } : {}),
+            ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+          },
+          preview: {
+            before_filter: beforeFilter,
+            after_filter: afterFilter,
+            ...(input.enabled !== undefined ? { before_enabled: existing.enabled, after_enabled: input.enabled } : {}),
+          },
+          payload: patch,
+        });
+        const blocked = gateMutation(input.confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        const updated = await client.patchDestination(input.workspace, input.destination_id, patch);
+        return { status: "executed", decision_id: card.id, destination: updated };
+      },
+    },
+    {
+      name: "connections_create_retl_sync",
+      description:
+        "Validate and propose (or create) a read-only Reverse ETL SQL diff sync. Returns a Decision Card proposal unless confirm=true and CONNECTIONS_MCP_ALLOW_MUTATIONS=1.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        name: z.string().min(1).max(128),
+        enabled: z.boolean().optional().default(false),
+        driver: z.enum(["postgres", "clickhouse"]),
+        connection_ref: z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/),
+        query_sql: z.string().min(1).max(16_384),
+        primary_key_column: z.string().min(1).max(128),
+        event_name: EventName.optional().default("identify"),
+        event_type: z.enum(["track", "identify", "group"]).optional().default("identify"),
+        sync_mode: z.enum(["upsert", "insert_only", "diff"]).optional().default("upsert"),
+        removed_event_name: EventName.nullable().optional(),
+        column_mapping: z.record(z.string(), z.unknown()).optional().default({}),
+        default_consent_scope: ConsentScope.optional().default("unknown"),
+        schedule_minutes: z.number().int().min(1).max(10_080).nullable().optional(),
+        confirm: z.boolean().optional().default(false),
+      }),
+      annotations: WRITE_API,
+      async execute(input, ctx) {
+        const sqlCheck = validateReadOnlySql(input.query_sql);
+        if (!sqlCheck.ok) {
+          return { status: "invalid", error: sqlCheck.error };
+        }
+        if (input.sync_mode === "diff" && !input.removed_event_name) {
+          return { status: "invalid", error: "diff mode requires removed_event_name" };
+        }
+        const { workspace, confirm, ...payload } = input;
+        const card = buildDecisionCard({
+          action: "create_retl_sync",
+          title: `Create Reverse ETL sync "${input.name}"`,
+          summary: `Create ${input.driver} ${input.sync_mode} Reverse ETL sync "${input.name}" emitting ${input.event_type}/${input.event_name} (default consent: ${input.default_consent_scope}).`,
+          risk: input.default_consent_scope === "marketing" ? "high" : "medium",
+          workspace,
+          impact: {
+            driver: input.driver,
+            connection_ref: input.connection_ref,
+            sync_mode: input.sync_mode,
+            default_consent_scope: input.default_consent_scope,
+            enabled: input.enabled,
+          },
+          payload,
+        });
+        const blocked = gateMutation(confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        const created = await requireClient(ctx).createRetlSync(workspace, payload);
+        return { status: "executed", decision_id: card.id, sync: created };
+      },
+    },
+    {
+      name: "connections_run_retl_sync",
+      description:
+        "Preview and propose (or execute live) a Reverse ETL sync run. When confirm=false, automatically runs a dry-run diff preview and embeds exact change counts in the Decision Card.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        sync_id: UuidRef,
+        max_rows: z.number().int().min(1).max(50_000).optional(),
+        confirm: z.boolean().optional().default(false),
+      }),
+      annotations: WRITE_API,
+      async execute(input, ctx) {
+        const client = requireClient(ctx);
+        const needPreview = input.confirm !== true || !ctx.allowMutations;
+        const preview = needPreview
+          ? ((await client.runRetlSync(input.workspace, input.sync_id, {
+              dry_run: true,
+              ...(input.max_rows !== undefined ? { max_rows: input.max_rows } : {}),
+            })) as Record<string, unknown>)
+          : undefined;
+        const eventsToEmit = typeof preview?.events_emitted === "number" ? preview.events_emitted : undefined;
+        const card = buildDecisionCard({
+          action: "run_retl_sync",
+          title: `Run Reverse ETL sync (${input.sync_id})`,
+          summary:
+            eventsToEmit !== undefined
+              ? `Live run will emit ${eventsToEmit} server events (added: ${preview?.added ?? 0}, updated: ${preview?.updated ?? 0}, removed: ${preview?.removed ?? 0}, unchanged: ${preview?.unchanged ?? 0}).`
+              : `Execute live Reverse ETL sync ${input.sync_id}.`,
+          risk: eventsToEmit !== undefined && eventsToEmit > 1000 ? "high" : "medium",
+          workspace: input.workspace,
+          impact: {
+            sync_id: input.sync_id,
+            ...(input.max_rows !== undefined ? { max_rows: input.max_rows } : {}),
+            ...(eventsToEmit !== undefined ? { events_to_emit: eventsToEmit } : {}),
+          },
+          ...(preview ? { preview } : {}),
+          payload: { dry_run: false, ...(input.max_rows !== undefined ? { max_rows: input.max_rows } : {}) },
+        });
+        const blocked = gateMutation(input.confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        const res = await client.runRetlSync(input.workspace, input.sync_id, {
+          dry_run: false,
+          ...(input.max_rows !== undefined ? { max_rows: input.max_rows } : {}),
+        });
+        return { status: "executed", decision_id: card.id, result: res };
+      },
+    },
+    {
+      name: "connections_replay_destination",
+      description:
+        "Propose or execute a time-bounded delivery replay on a destination (`mode: failed` or `all`). Returns a Decision Card proposal unless confirm=true and CONNECTIONS_MCP_ALLOW_MUTATIONS=1.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        destination_id: UuidRef,
+        from: z.iso.datetime({ offset: true }).describe("Inclusive ISO-8601 start timestamp with timezone offset"),
+        to: z.iso.datetime({ offset: true }).describe("Inclusive ISO-8601 end timestamp with timezone offset"),
+        mode: z.enum(["failed", "all"]).optional().default("failed"),
+        confirm: z.boolean().optional().default(false),
+      }),
+      annotations: WRITE_API,
+      async execute(input, ctx) {
+        const body = { from: input.from, to: input.to, mode: input.mode };
+        const card = buildDecisionCard({
+          action: "replay_destination",
+          title: `Replay ${input.mode} deliveries (${input.destination_id})`,
+          summary: `Re-queue ${input.mode} deliveries for destination ${input.destination_id} between ${input.from} and ${input.to}.`,
+          risk: input.mode === "all" ? "high" : "medium",
+          workspace: input.workspace,
+          impact: { destination_id: input.destination_id, ...body },
+          payload: body,
+        });
+        const blocked = gateMutation(input.confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        const res = await requireClient(ctx).replayDestination(input.workspace, input.destination_id, body);
+        return { status: "executed", decision_id: card.id, result: res };
+      },
+    },
+  ];
+
+  return new Map(list.map((t) => [t.name, t]));
+}

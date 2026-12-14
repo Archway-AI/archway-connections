@@ -1,0 +1,54 @@
+{
+  "name": "group maps to $groupidentify for B2B/SaaS accounts",
+  "sources": [
+    {
+      "url": "https://posthog.com/docs/product-analytics/group-analytics",
+      "retrievedOn": "2026-12-11",
+      "note": "PostHog $groupidentify with $group_type, $group_key, and $group_set"
+    }
+  ],
+  "now": "2026-12-11T17:00:00Z",
+  "config": { "host": "https://us.i.posthog.com", "defaultGroupType": "organization" },
+  "credentials": { "project_api_key": "phc_fixture_key_0123456789" },
+  "events": [
+    {
+      "event_id": "group_ph_1",
+      "type": "group",
+      "event_name": "group",
+      "occurred_at": "2026-12-11T16:59:00Z",
+      "source": "server",
+      "identity": { "user_id": "u_42" },
+      "consent": { "scope": "analytics" },
+      "properties": { "group_id": "org_acme", "seats": 25, "tier": "pro" }
+    }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "$groupidentify", "matchInputs": ["uid"] }],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://us.i.posthog.com/batch/",
+        "body": {
+          "api_key": "phc_fixture_key_0123456789",
+          "batch": [
+            {
+              "uuid": "0c77e3fc-937a-59c7-82d8-d9ffcac9f379",
+              "event": "$groupidentify",
+              "distinct_id": "u_42",
+              "timestamp": "2026-12-11T16:59:00Z",
+              "properties": {
+                "$insert_id": "group_ph_1",
+                "$lib": "@archwayai/connections",
+                "$group_type": "organization",
+                "$group_key": "org_acme",
+                "$group_set": { "seats": 25, "tier": "pro" }
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [{ "status": 200, "body": { "status": 1 } }],
+  "outcomes": [{ "ok": true }]
+}

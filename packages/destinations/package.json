@@ -1,0 +1,63 @@
+{
+  "name": "@archwayai/connections-destinations",
+  "version": "0.2.0",
+  "description": "First-party destination adapters for Archway Connections: Meta CAPI, GA4 Measurement Protocol, Google Ads Data Manager & ClickConversions, Klaviyo, ClickHouse, Slack, PostHog, HubSpot, and signed HTTP Webhooks",
+  "keywords": [
+    "archway",
+    "connections",
+    "cdp",
+    "meta-capi",
+    "ga4",
+    "google-ads",
+    "klaviyo",
+    "clickhouse",
+    "analytics",
+    "ecommerce"
+  ],
+  "author": "Archway AI",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./clickhouse/testing": "./src/clickhouse/testing.ts"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "dependencies": {
+    "@archwayai/connections-sdk": "workspace:^",
+    "@archwayai/connections-spec": "workspace:^",
+    "zod": "4.6.7"
+  },
+  "publishConfig": {
+    "access": "public",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      },
+      "./clickhouse/testing": {
+        "types": "./dist/clickhouse/testing.d.ts",
+        "import": "./dist/clickhouse/testing.js"
+      }
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Archway-AI/archway-connections.git",
+    "directory": "packages/destinations"
+  },
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-connections/issues"
+  },
+  "homepage": "https://github.com/Archway-AI/archway-connections/tree/main/packages/destinations#readme"
+}

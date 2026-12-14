@@ -1,0 +1,31 @@
+{
+  "name": "product view with only a user id -> Viewed Product",
+  "description": "Fewest identifiers: external_id alone. No currency, so no price and no value. Properties follow the guide's Viewed Product example.",
+  "sources": [
+    { "url": "https://developers.klaviyo.com/en/reference/create_event", "retrievedOn": "2026-12-06", "note": "properties required; external_id is a profile attribute" },
+    { "url": "https://developers.klaviyo.com/en/reference/profiles", "retrievedOn": "2026-12-06", "note": "email, phone_number and external_id are profile identifiers" },
+    { "url": "https://developers.klaviyo.com/en/docs/guide_to_integrating_a_platform_without_a_pre_built_klaviyo_integration", "retrievedOn": "2026-12-06", "note": "Viewed Product properties: ProductName, ProductID, SKU, Categories, URL, Brand, Price" }
+  ],
+  "config": {},
+  "credentials": { "private_api_key": "pk_fixture_0123456789abcdef" },
+  "events": [{
+    "event_id": "evt_view_0001", "event_name": "product_view", "occurred_at": "2026-12-06T09:30:00Z",
+    "identity": { "user_id": "cust_7" },
+    "properties": { "items": [{ "item_id": "1111", "name": "Winnie the Pooh" }] }
+  }],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "Viewed Product", "matchInputs": ["external_id"] }],
+    "requests": [{
+      "method": "POST", "url": "https://a.klaviyo.com/api/events",
+      "headers": { "revision": "2026-10-15" },
+      "body": { "data": { "type": "event", "attributes": {
+        "properties": { "ProductName": "Winnie the Pooh", "ProductID": "1111" },
+        "time": "2026-12-06T09:30:00Z", "unique_id": "evt_view_0001",
+        "metric": { "data": { "type": "metric", "attributes": { "name": "Viewed Product" } } },
+        "profile": { "data": { "type": "profile", "attributes": { "external_id": "cust_7" } } }
+      } } }
+    }]
+  },
+  "responses": [{ "status": 202 }],
+  "outcomes": [{ "ok": true }]
+}

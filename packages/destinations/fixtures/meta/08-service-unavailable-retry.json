@@ -1,0 +1,63 @@
+{
+  "name": "08-service-unavailable-retry",
+  "description": "Code 2 (temporary downtime) and any 5xx: retry.",
+  "sources": [
+    {
+      "url": "https://developers.facebook.com/docs/graph-api/guides/error-handling",
+      "retrievedOn": "2026-12-06",
+      "note": "error body {error:{message,type,code,error_subcode,error_user_title,error_user_msg,fbtrace_id}}, code table. HTTP status per code is not documented: the status, the message/type strings and any retry-after header here are illustrative, not quoted from Meta; classify() reads the body code"
+    }
+  ],
+  "events": [
+    {
+      "event_id": "evt_pv_000004",
+      "event_name": "page_view",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "context": {
+        "page_url": "https://shop.example/products/socks",
+        "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+        "ip": "203.0.113.7"
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "PageView"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v27.0/1234567890/events?access_token=EAAfakeTokenForFixtures0001"
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 500,
+      "body": {
+        "error": {
+          "message": "An unexpected error has occurred. Please retry your request later.",
+          "type": "OAuthException",
+          "code": 2,
+          "fbtrace_id": "EJplcsCHuLu"
+        }
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": false,
+      "class": "retry"
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": {
+    "pixelId": "1234567890"
+  },
+  "credentials": {
+    "access_token": "EAAfakeTokenForFixtures0001"
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "name": "batch purchase without traits (default privacy)",
+  "sources": [
+    { "url": "https://www.standardwebhooks.com/", "retrievedOn": "2026-12-11", "note": "HMAC-SHA256 webhook signature and delivery idempotency pattern" }
+  ],
+  "now": "2026-12-11T12:00:00Z",
+  "tenantId": "ws_01",
+  "config": { "url": "https://hooks.example.com/archway", "headers": { "X-Env": "prod" } },
+  "credentials": { "signing_secret": "whsec_fixture_secret_0123456789" },
+  "events": [
+    {
+      "event_id": "purchase_1001",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-11T11:55:00Z",
+      "source": "server",
+      "identity": { "instance_id": "cid_1", "user_id": "u_42" },
+      "traits": { "email": "buyer@example.com" },
+      "context": { "ip": "203.0.113.5", "page_url": "https://shop.example.com/thanks" },
+      "consent": { "scope": "marketing" },
+      "properties": { "order_id": "1001", "currency": "USD", "value_minor": 2999 }
+    }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "purchase", "matchInputs": ["iid", "uid"] }],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://hooks.example.com/archway",
+        "headers": {
+          "content-type": "application/json",
+          "x-env": "prod",
+          "x-archway-timestamp": "1796990400"
+        }
+      }
+    ]
+  },
+  "responses": [{ "status": 200, "body": { "received": true } }],
+  "outcomes": [{ "ok": true }]
+}

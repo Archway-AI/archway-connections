@@ -1,0 +1,106 @@
+{
+  "name": "05-invalid-parameter-rejects-request",
+  "description": "Meta answers for the whole request. Code 100 (invalid parameter) fails every item in it; resending would fail again, so drop. Valid events with an event_id were still stored (using-the-api).",
+  "sources": [
+    {
+      "url": "https://developers.facebook.com/documentation/ads-commerce/conversions-api/using-the-api",
+      "retrievedOn": "2026-12-06",
+      "note": "POST /{API_VERSION}/{PIXEL_ID}/events?access_token=..., body {data:[...]}, up to 1,000 events, event_time at most 7 days old"
+    },
+    {
+      "url": "https://developers.facebook.com/docs/graph-api/guides/error-handling",
+      "retrievedOn": "2026-12-06",
+      "note": "error body {error:{message,type,code,error_subcode,error_user_title,error_user_msg,fbtrace_id}}, code table. HTTP status per code is not documented: the status, the message/type strings and any retry-after header here are illustrative, not quoted from Meta; classify() reads the body code"
+    },
+    {
+      "url": "https://developers.facebook.com/docs/marketing-api/error-reference",
+      "retrievedOn": "2026-12-06",
+      "note": "100 Invalid parameter, 190 Invalid OAuth 2.0 Access Token"
+    }
+  ],
+  "events": [
+    {
+      "event_id": "evt_vc_000001",
+      "event_name": "product_view",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "context": {
+        "page_url": "https://shop.example/products/socks",
+        "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+        "ip": "203.0.113.7"
+      },
+      "properties": {
+        "items": [
+          {
+            "item_id": "product123"
+          }
+        ]
+      }
+    },
+    {
+      "event_id": "evt_vc_000002",
+      "event_name": "product_view",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "context": {
+        "page_url": "https://shop.example/products/socks",
+        "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+        "ip": "203.0.113.7"
+      },
+      "properties": {
+        "items": [
+          {
+            "item_id": "product456"
+          }
+        ]
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "ViewContent"
+      },
+      {
+        "kind": "item",
+        "vendorEventName": "ViewContent"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v27.0/1234567890/events?access_token=EAAfakeTokenForFixtures0001"
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 400,
+      "body": {
+        "error": {
+          "message": "(#100) Invalid parameter",
+          "type": "OAuthException",
+          "code": 100,
+          "error_user_title": "Invalid parameter",
+          "fbtrace_id": "EJplcsCHuLu"
+        }
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": false,
+      "class": "drop"
+    },
+    {
+      "ok": false,
+      "class": "drop"
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": {
+    "pixelId": "1234567890"
+  },
+  "credentials": {
+    "access_token": "EAAfakeTokenForFixtures0001"
+  }
+}

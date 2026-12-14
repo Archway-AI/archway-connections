@@ -1,0 +1,194 @@
+{
+  "name": "04-batch-add-to-cart-and-checkout",
+  "description": "Two events in one request (data holds up to 1,000). InitiateCheckout carries num_items.",
+  "sources": [
+    {
+      "url": "https://developers.facebook.com/documentation/ads-commerce/conversions-api/using-the-api",
+      "retrievedOn": "2026-12-06",
+      "note": "POST /{API_VERSION}/{PIXEL_ID}/events?access_token=..., body {data:[...]}, up to 1,000 events, event_time at most 7 days old"
+    },
+    {
+      "url": "https://developers.facebook.com/documentation/ads-commerce/conversions-api/parameters/custom-data",
+      "retrievedOn": "2026-12-06",
+      "note": "currency, value, content_ids, contents {id, quantity, item_price}, content_type product, num_items (InitiateCheckout only), order_id, search_string"
+    },
+    {
+      "url": "https://github.com/facebook/facebook-nodejs-business-sdk/blob/main/src/objects/serverside/event-response.js",
+      "retrievedOn": "2026-12-06",
+      "note": "success body {events_received, messages, fbtrace_id} (Meta's official SDK; the reference pages show only events_received in a screenshot)"
+    }
+  ],
+  "events": [
+    {
+      "event_id": "evt_atc_00001",
+      "event_name": "product_added",
+      "occurred_at": "2026-12-06T11:58:00Z",
+      "identity": {
+        "instance_id": "cid_1"
+      },
+      "context": {
+        "page_url": "https://shop.example/products/socks",
+        "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+        "ip": "203.0.113.7",
+        "click_ids": {
+          "fbp": "fb.1.1596403881668.1116446470"
+        }
+      },
+      "properties": {
+        "currency": "EUR",
+        "value_minor": 1999,
+        "items": [
+          {
+            "item_id": "product123",
+            "price_minor": 1999,
+            "quantity": 1
+          }
+        ]
+      }
+    },
+    {
+      "event_id": "evt_chk_00001",
+      "event_name": "checkout_started",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "identity": {
+        "instance_id": "cid_1"
+      },
+      "context": {
+        "page_url": "https://shop.example/checkout",
+        "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+        "ip": "203.0.113.7",
+        "click_ids": {
+          "fbp": "fb.1.1596403881668.1116446470"
+        }
+      },
+      "properties": {
+        "currency": "EUR",
+        "value_minor": 3998,
+        "items": [
+          {
+            "item_id": "product123",
+            "price_minor": 1999,
+            "quantity": 2
+          }
+        ]
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "AddToCart",
+        "matchInputs": [
+          "external_id",
+          "client_ip_address",
+          "client_user_agent",
+          "fbp"
+        ]
+      },
+      {
+        "kind": "item",
+        "vendorEventName": "InitiateCheckout"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v27.0/1234567890/events?access_token=EAAfakeTokenForFixtures0001",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "data": [
+            {
+              "event_name": "AddToCart",
+              "event_time": 1796558280,
+              "event_id": "evt_atc_00001",
+              "action_source": "website",
+              "event_source_url": "https://shop.example/products/socks",
+              "user_data": {
+                "external_id": [
+                  "e0374c6d3a21eb6ae695ab5927d25984a22c68036a4499836f9dc6a5162b4df2"
+                ],
+                "client_ip_address": "203.0.113.7",
+                "client_user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+                "fbp": "fb.1.1596403881668.1116446470"
+              },
+              "custom_data": {
+                "currency": "EUR",
+                "value": 19.99,
+                "content_ids": [
+                  "product123"
+                ],
+                "contents": [
+                  {
+                    "id": "product123",
+                    "quantity": 1,
+                    "item_price": 19.99
+                  }
+                ],
+                "content_type": "product"
+              }
+            },
+            {
+              "event_name": "InitiateCheckout",
+              "event_time": 1796558340,
+              "event_id": "evt_chk_00001",
+              "action_source": "website",
+              "event_source_url": "https://shop.example/checkout",
+              "user_data": {
+                "external_id": [
+                  "e0374c6d3a21eb6ae695ab5927d25984a22c68036a4499836f9dc6a5162b4df2"
+                ],
+                "client_ip_address": "203.0.113.7",
+                "client_user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+                "fbp": "fb.1.1596403881668.1116446470"
+              },
+              "custom_data": {
+                "currency": "EUR",
+                "value": 39.98,
+                "content_ids": [
+                  "product123"
+                ],
+                "contents": [
+                  {
+                    "id": "product123",
+                    "quantity": 2,
+                    "item_price": 19.99
+                  }
+                ],
+                "content_type": "product",
+                "num_items": 2
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "body": {
+        "events_received": 2,
+        "messages": [],
+        "fbtrace_id": "AjG7DPxCTLUp3iCvuOG9Biq"
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    },
+    {
+      "ok": true
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": {
+    "pixelId": "1234567890"
+  },
+  "credentials": {
+    "access_token": "EAAfakeTokenForFixtures0001"
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "name": "HTTP 200 ok:false invalid_auth classifies as reauth",
+  "sources": [
+    {
+      "url": "https://api.slack.com/methods/chat.postMessage#errors",
+      "retrievedOn": "2026-12-11",
+      "note": "Slack returns HTTP 200 with ok:false and error:invalid_auth"
+    }
+  ],
+  "now": "2026-12-11T17:00:00Z",
+  "config": { "channel": "C0123456789" },
+  "credentials": { "bot_token": "xoxb-revoked-token" },
+  "events": [
+    {
+      "event_id": "evt_slack_auth_1",
+      "event_name": "lead_created",
+      "occurred_at": "2026-12-11T17:00:00Z",
+      "source": "server",
+      "identity": { "user_id": "u_1" },
+      "consent": { "scope": "analytics" }
+    }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "lead_created", "matchInputs": ["uid"] }],
+    "requests": [{ "method": "POST", "url": "https://slack.com/api/chat.postMessage" }]
+  },
+  "responses": [{ "status": 200, "body": { "ok": false, "error": "invalid_auth" } }],
+  "outcomes": [{ "ok": false, "class": "reauth" }]
+}

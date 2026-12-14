@@ -1,0 +1,94 @@
+{
+  "name": "09-test-mode-sends-test-event-code",
+  "description": "Test mode puts test_event_code at the top level of the body (Meta's own example code TEST123). Meta still counts these events.",
+  "sources": [
+    {
+      "url": "https://developers.facebook.com/documentation/ads-commerce/conversions-api/using-the-api",
+      "retrievedOn": "2026-12-06",
+      "note": "POST /{API_VERSION}/{PIXEL_ID}/events?access_token=..., body {data:[...]}, up to 1,000 events, event_time at most 7 days old"
+    },
+    {
+      "url": "https://developers.facebook.com/documentation/ads-commerce/conversions-api/parameters/main-body",
+      "retrievedOn": "2026-12-06",
+      "note": "test_event_code is a top-level body field"
+    },
+    {
+      "url": "https://github.com/facebook/facebook-nodejs-business-sdk/blob/main/src/objects/serverside/event-response.js",
+      "retrievedOn": "2026-12-06",
+      "note": "success body {events_received, messages, fbtrace_id} (Meta's official SDK; the reference pages show only events_received in a screenshot)"
+    }
+  ],
+  "config": {
+    "pixelId": "1234567890",
+    "testEventCode": "TEST123"
+  },
+  "testMode": true,
+  "events": [
+    {
+      "event_id": "event.id.123",
+      "event_name": "product_view",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "context": {
+        "page_url": "http://jaspers-market.com",
+        "user_agent": "test user agent",
+        "ip": "1.2.3.4"
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "ViewContent",
+        "matchInputs": [
+          "client_ip_address",
+          "client_user_agent"
+        ]
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v27.0/1234567890/events?access_token=EAAfakeTokenForFixtures0001",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "data": [
+            {
+              "event_name": "ViewContent",
+              "event_time": 1796558340,
+              "event_id": "event.id.123",
+              "action_source": "website",
+              "event_source_url": "http://jaspers-market.com",
+              "user_data": {
+                "client_ip_address": "1.2.3.4",
+                "client_user_agent": "test user agent"
+              }
+            }
+          ],
+          "test_event_code": "TEST123"
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "body": {
+        "events_received": 1,
+        "messages": [],
+        "fbtrace_id": "AjG7DPxCTLUp3iCvuOG9Biq"
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "credentials": {
+    "access_token": "EAAfakeTokenForFixtures0001"
+  }
+}

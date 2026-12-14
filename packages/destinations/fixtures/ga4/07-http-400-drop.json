@@ -1,0 +1,82 @@
+{
+  "name": "07-http-400-drop",
+  "description": "A whole-request 400 drops the refund (not retried).",
+  "sources": [
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/reference?client_type=gtag",
+      "retrievedOn": "2026-12-06",
+      "note": "transport, query params, JSON body fields, consent values, 25 events, 2xx-on-receipt, region1 EU host, reserved names. Google documents no error body or non-2xx status for /mp/collect: this response is status-only and synthetic"
+    },
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/reference/events?tech=aw_measurement_protocol",
+      "retrievedOn": "2026-12-06",
+      "note": "recommended events and params, items fields"
+    }
+  ],
+  "config": {
+    "measurementId": "G-TEST123"
+  },
+  "credentials": {
+    "api_secret": "test_secret_abc123"
+  },
+  "events": [
+    {
+      "event_id": "evt_ref_00000001",
+      "event_name": "refund",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "identity": {
+        "instance_id": "inst_r"
+      },
+      "properties": {
+        "order_id": "1001",
+        "currency": "USD",
+        "value_minor": 3003,
+        "refund_id": "r1"
+      },
+      "context": {
+        "click_ids": {
+          "ga": "GA1.1.999.111"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "refund"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://www.google-analytics.com/mp/collect?measurement_id=G-TEST123&api_secret=test_secret_abc123",
+        "body": {
+          "client_id": "999.111",
+          "events": [
+            {
+              "name": "refund",
+              "timestamp_micros": 1796558340000000,
+              "params": {
+                "currency": "USD",
+                "value": 30.03,
+                "transaction_id": "1001"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 400
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": false,
+      "class": "drop"
+    }
+  ]
+}

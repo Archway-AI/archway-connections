@@ -1,0 +1,27 @@
+# Dev and CI only. The production droplet has no Docker and runs ClickHouse natively from the apt repository (docs/clickhouse.md),
+# so nothing in the code may depend on this file.
+# Postgres 18 for the tests is a separate container (archway-commerce-pg18); this file starts ClickHouse only.
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.3.62.3
+    ports:
+      # Loopback only, on host ports that do not clash with a ClickHouse you may already run (8123 and 9000).
+      - "127.0.0.1:18123:8123"
+      - "127.0.0.1:19000:9000"
+    environment:
+      CLICKHOUSE_DB: connections
+      CLICKHOUSE_USER: connections
+      CLICKHOUSE_PASSWORD: dev
+      # Lets the dev user create databases (the integration tests create one per test file).
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://127.0.0.1:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+volumes:
+  clickhouse-data:

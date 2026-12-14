@@ -1,0 +1,143 @@
+{
+  "name": "a Cloud project that is not on the offline-conversion allowlist: CUSTOMER_NOT_ALLOWLISTED_FOR_THIS_FEATURE parks the destination (reauth). The HTTP status (403) and message text are UNVERIFIED: the blog names only the error",
+  "sources": [
+    {
+      "url": "https://developers.google.com/ads/blog/posts/2026/05/changes-to-offline-click-conversion",
+      "retrievedOn": "2026-12-06",
+      "note": "new adopters get CUSTOMER_NOT_ALLOWLISTED_FOR_THIS_FEATURE from UploadClickConversions since 2026-06-15"
+    },
+    {
+      "url": "https://google.aip.dev/193",
+      "retrievedOn": "2026-12-06",
+      "note": "HTTP/JSON error envelope {error:{code,message,status,details}}. Error response bodies in this fixture are composed from this envelope plus the Google Ads enum names; they are not copied from a Google Ads doc sample"
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": {
+    "customerId": "1234567890",
+    "loginCustomerId": "9876543210",
+    "conversionActions": {
+      "purchase": "111",
+      "purchase_observed": "111",
+      "lead": "customers/1234567890/conversionActions/222"
+    }
+  },
+  "credentials": {
+    "client_id": "fixture-client-id.apps.googleusercontent.com",
+    "client_secret": "fixture-client-secret",
+    "refresh_token": "1//fixture-refresh-token"
+  },
+  "events": [
+    {
+      "event_id": "purchase_3001",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-05T14:30:00-05:00",
+      "source": "server",
+      "consent": {
+        "scope": "marketing",
+        "ad_storage": "granted",
+        "ad_user_data": "granted"
+      },
+      "properties": {
+        "order_id": "3001",
+        "currency": "USD",
+        "value_minor": 8000
+      },
+      "context": {
+        "click_ids": {
+          "gclid": "EAIaIQobChMI-fixture-3001"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "customers/1234567890/conversionActions/111"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://www.googleapis.com/oauth2/v3/token",
+        "headers": {
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "bodyText": "grant_type=refresh_token&client_id=fixture-client-id.apps.googleusercontent.com&client_secret=fixture-client-secret&refresh_token=1%2F%2Ffixture-refresh-token"
+      },
+      {
+        "method": "POST",
+        "url": "https://googleads.googleapis.com/v26/customers/1234567890:uploadClickConversions",
+        "headers": {
+          "authorization": "Bearer ya29.fixture-access-token",
+          "content-type": "application/json",
+          "login-customer-id": "9876543210"
+        },
+        "body": {
+          "conversions": [
+            {
+              "conversionAction": "customers/1234567890/conversionActions/111",
+              "conversionDateTime": "2026-12-05 19:30:00+00:00",
+              "orderId": "3001",
+              "conversionValue": 80,
+              "currencyCode": "USD",
+              "consent": {
+                "adUserData": "GRANTED"
+              },
+              "gclid": "EAIaIQobChMI-fixture-3001"
+            }
+          ],
+          "partialFailure": true
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "access_token": "ya29.fixture-access-token",
+        "expires_in": 3599,
+        "scope": "https://www.googleapis.com/auth/adwords",
+        "token_type": "Bearer"
+      }
+    },
+    {
+      "status": 403,
+      "headers": {
+        "content-type": "application/json; charset=UTF-8"
+      },
+      "body": {
+        "error": {
+          "code": 403,
+          "message": "The caller does not have permission",
+          "details": [
+            {
+              "@type": "type.googleapis.com/google.ads.googleads.v26.errors.GoogleAdsFailure",
+              "errors": [
+                {
+                  "errorCode": {
+                    "notAllowlistedError": "CUSTOMER_NOT_ALLOWLISTED_FOR_THIS_FEATURE"
+                  },
+                  "message": "Customer is not allowlisted for accessing this feature."
+                }
+              ],
+              "requestId": "fixture-request-id"
+            }
+          ],
+          "status": "PERMISSION_DENIED"
+        }
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": false,
+      "class": "reauth"
+    }
+  ]
+}

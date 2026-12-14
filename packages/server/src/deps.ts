@@ -1,0 +1,37 @@
+import type { CredentialSource, DestinationAdapter } from "@archwayai/connections-sdk";
+import type { Db } from "./db/client.ts";
+import type { Metrics } from "./metrics.ts";
+import type { Notifier } from "./alerts.ts";
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type AnyAdapter = DestinationAdapter<any>;
+
+/** Everything the service needs from outside, in one place, so tests and the end-to-end run replace it. */
+export type Deps = {
+  db: Db;
+  adapters: Record<string, AnyAdapter>;
+  credentials: CredentialSource;
+  fetch: typeof fetch;
+  secretKey: string;
+  adminKey: string;
+  cronSecret?: string;
+  /** Clock override for tests. */
+  now?: () => Date;
+  random?: () => number;
+  log?: (line: Record<string, unknown>) => void;
+  /** Counters and histograms of this process. Absent in tests that do not look at them. */
+  metrics?: Metrics;
+  /** Stores that hold copies of events outside Postgres (ClickHouse). An erasure asks each one to delete the person's rows. */
+  erasureSinks?: ErasureSink[];
+  /** How old (or how far in the future) the signed timestamp of an engine webhook may be. Absent: 7 days. */
+  engineReplayWindowMs?: number;
+  /** Where alerts go (dead letters, lag, breaker open). Absent: no alerts. */
+  notifier?: Notifier;
+};
+
+export type ErasureSink = { name: string; erase(input: { workspaceId: string; personKeys: string[]; /** Ids of the events Postgres deleted, so a copy the person keys miss is still found. */ eventIds: string[] }): Promise<void> };
+
+export const nowOf = (deps: Pick<Deps, "now">): Date => deps.now?.() ?? new Date();
+
+/** Runs `fn` in one transaction: the Deps it receives talk to the transaction, so everything it writes commits together or not at all. */
+export const inTransaction = <T>(deps: Deps, fn: (d: Deps) => Promise<T>): Promise<T> => deps.db.transaction((tx) => fn({ ...deps, db: tx as unknown as Db }));

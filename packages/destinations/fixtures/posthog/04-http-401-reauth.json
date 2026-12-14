@@ -1,0 +1,30 @@
+{
+  "name": "HTTP 401 unauthorized classifies as reauth",
+  "sources": [
+    {
+      "url": "https://posthog.com/docs/api/capture",
+      "retrievedOn": "2026-12-11",
+      "note": "Invalid project_api_key answers HTTP 401"
+    }
+  ],
+  "now": "2026-12-11T17:00:00Z",
+  "config": { "host": "https://us.i.posthog.com" },
+  "credentials": { "project_api_key": "phc_invalid_key" },
+  "events": [
+    {
+      "event_id": "evt_ph_401_1",
+      "type": "track",
+      "event_name": "signup",
+      "occurred_at": "2026-12-11T17:00:00Z",
+      "source": "server",
+      "identity": { "user_id": "u_1" },
+      "consent": { "scope": "analytics" }
+    }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "signup", "matchInputs": ["uid"] }],
+    "requests": [{ "method": "POST", "url": "https://us.i.posthog.com/batch/" }]
+  },
+  "responses": [{ "status": 401, "body": { "type": "authentication_error", "code": "invalid_api_key" } }],
+  "outcomes": [{ "ok": false, "class": "reauth" }]
+}

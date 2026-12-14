@@ -1,0 +1,129 @@
+{
+  "name": "03-skips",
+  "description": "Custom name with no mapping, eventMap to a reserved and to an invalid name, eventMap null, no _ga client id (an instance id is not sent in its place), unmapped checkout step, search without a term.",
+  "sources": [
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/reference?client_type=gtag",
+      "retrievedOn": "2026-12-06",
+      "note": "transport, query params, JSON body fields, consent values, 25 events, 2xx-on-receipt, region1 EU host, reserved names"
+    },
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/sending-events?client_type=gtag",
+      "retrievedOn": "2026-12-06",
+      "note": "request format with client_id, per-event timestamp_micros beside name, limits, page_view for web streams"
+    },
+    {
+      "url": "https://developers.google.com/analytics/devguides/collection/protocol/ga4/reference/events?tech=aw_measurement_protocol",
+      "retrievedOn": "2026-12-06",
+      "note": "recommended events and params, items fields"
+    }
+  ],
+  "config": {
+    "measurementId": "G-TEST123",
+    "eventMap": {
+      "lead": "session_start",
+      "sign_up": "bad-name",
+      "content_view": null,
+      "quiz_done": "quiz_done"
+    }
+  },
+  "credentials": {
+    "api_secret": "test_secret_abc123"
+  },
+  "events": [
+    {
+      "event_id": "evt_skip_0000001",
+      "event_name": "quiz_finished",
+      "identity": {
+        "instance_id": "i1"
+      }
+    },
+    {
+      "event_id": "evt_skip_0000002",
+      "event_name": "lead",
+      "identity": {
+        "instance_id": "i1"
+      }
+    },
+    {
+      "event_id": "evt_skip_0000003",
+      "event_name": "sign_up",
+      "identity": {
+        "instance_id": "i1"
+      }
+    },
+    {
+      "event_id": "evt_skip_0000004",
+      "event_name": "content_view",
+      "identity": {
+        "instance_id": "i1"
+      }
+    },
+    {
+      "event_id": "evt_skip_0000005",
+      "event_name": "quiz_done",
+      "identity": {
+        "instance_id": "i1"
+      }
+    },
+    {
+      "event_id": "evt_skip_0000006",
+      "event_name": "checkout_step",
+      "identity": {
+        "instance_id": "i1"
+      },
+      "properties": {
+        "step": "checkout_contact_info_submitted"
+      },
+      "context": {
+        "click_ids": {
+          "ga": "GA1.1.161.616"
+        }
+      }
+    },
+    {
+      "event_id": "evt_skip_0000007",
+      "event_name": "search",
+      "identity": {
+        "instance_id": "i1"
+      },
+      "context": {
+        "click_ids": {
+          "ga": "GA1.1.171.717"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "skip",
+        "reason": "no GA4 mapping for quiz_finished"
+      },
+      {
+        "kind": "skip",
+        "reason": "session_start is reserved"
+      },
+      {
+        "kind": "skip",
+        "reason": "bad-name is invalid"
+      },
+      {
+        "kind": "skip",
+        "reason": "eventMap skips content_view"
+      },
+      {
+        "kind": "skip",
+        "reason": "no ga client id"
+      },
+      {
+        "kind": "skip",
+        "reason": "checkout_step checkout_contact_info_submitted has no GA4 recommended event"
+      },
+      {
+        "kind": "skip",
+        "reason": "search needs search_term"
+      }
+    ]
+  }
+}

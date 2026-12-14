@@ -1,0 +1,164 @@
+{
+  "name": "403 SERVICE_DISABLED (Data Manager API not enabled in the Cloud project) parks the destination (reauth)",
+  "description": "SYNTHETIC response body: the SERVICE_DISABLED reason is the standard google.rpc.ErrorInfo reason the 'Understand API errors' page mentions; the rest is composed. The status code is UNVERIFIED.",
+  "sources": [
+    {
+      "url": "https://google.aip.dev/193",
+      "retrievedOn": "2026-12-06",
+      "note": "the generic Google error envelope {error:{code,message,status,details}}. Response bodies marked synthetic are composed from it and the Data Manager reason names; they are not copied from a Data Manager doc sample"
+    },
+    {
+      "url": "https://developers.google.com/data-manager/api/devguides/concepts/understand-errors",
+      "retrievedOn": "2026-12-06",
+      "note": "error envelope with ErrorInfo, RequestInfo and BadRequest details; the INVALID_NUMBER_FORMAT example body; retry rules; quota_limit metadata"
+    },
+    {
+      "url": "https://developers.google.com/identity/protocols/oauth2/web-server",
+      "retrievedOn": "2026-12-06",
+      "note": "token response fields (access_token, expires_in, scope, token_type); invalid_grant on refresh. The token response bodies in these fixtures are composed from that field list; the 400 status for invalid_grant is from RFC 6749 section 5.2, not this page"
+    },
+    {
+      "url": "https://developers.google.com/google-ads/api/rest/auth",
+      "retrievedOn": "2026-12-06",
+      "note": "refresh-token grant to https://www.googleapis.com/oauth2/v3/token (form-encoded). The Data Manager API uses the same grant with the datamanager scope"
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": {
+    "customerId": "1234567890",
+    "loginCustomerId": "9876543210",
+    "conversionActions": {
+      "purchase": "111",
+      "purchase_observed": "111",
+      "lead": "customers/1234567890/conversionActions/222"
+    }
+  },
+  "credentials": {
+    "client_id": "fixture-client-id.apps.googleusercontent.com",
+    "client_secret": "fixture-client-secret",
+    "refresh_token": "1//fixture-refresh-token"
+  },
+  "events": [
+    {
+      "event_id": "purchase_9201",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-05T14:30:00-05:00",
+      "source": "server",
+      "consent": {
+        "scope": "marketing",
+        "ad_storage": "granted",
+        "ad_user_data": "granted"
+      },
+      "properties": {
+        "order_id": "9201",
+        "currency": "USD",
+        "value_minor": 8000
+      },
+      "context": {
+        "click_ids": {
+          "gclid": "EAIaIQobChMI-fixture-9201"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "customers/1234567890/conversionActions/111"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://www.googleapis.com/oauth2/v3/token",
+        "headers": {
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "bodyText": "grant_type=refresh_token&client_id=fixture-client-id.apps.googleusercontent.com&client_secret=fixture-client-secret&refresh_token=1%2F%2Ffixture-refresh-token"
+      },
+      {
+        "method": "POST",
+        "url": "https://datamanager.googleapis.com/v1/events:ingest",
+        "headers": {
+          "authorization": "Bearer ya29.fixture-access-token",
+          "content-type": "application/json"
+        },
+        "body": {
+          "destinations": [
+            {
+              "operatingAccount": {
+                "accountType": "GOOGLE_ADS",
+                "accountId": "1234567890"
+              },
+              "loginAccount": {
+                "accountType": "GOOGLE_ADS",
+                "accountId": "9876543210"
+              },
+              "productDestinationId": "111"
+            }
+          ],
+          "events": [
+            {
+              "eventTimestamp": "2026-12-05T19:30:00.000Z",
+              "eventSource": "WEB",
+              "transactionId": "9201",
+              "conversionValue": 80,
+              "currency": "USD",
+              "adIdentifiers": {
+                "gclid": "EAIaIQobChMI-fixture-9201"
+              },
+              "consent": {
+                "adUserData": "CONSENT_GRANTED"
+              }
+            }
+          ],
+          "encoding": "HEX"
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "access_token": "ya29.fixture-access-token",
+        "expires_in": 3599,
+        "scope": "https://www.googleapis.com/auth/datamanager",
+        "token_type": "Bearer"
+      }
+    },
+    {
+      "status": 403,
+      "headers": {
+        "content-type": "application/json; charset=UTF-8"
+      },
+      "body": {
+        "error": {
+          "code": 403,
+          "message": "Data Manager API has not been used in project 0 before or it is disabled.",
+          "status": "PERMISSION_DENIED",
+          "details": [
+            {
+              "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+              "reason": "SERVICE_DISABLED",
+              "domain": "googleapis.com",
+              "metadata": {
+                "service": "datamanager.googleapis.com"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": false,
+      "class": "reauth"
+    }
+  ]
+}

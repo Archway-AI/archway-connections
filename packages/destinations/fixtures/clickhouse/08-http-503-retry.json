@@ -1,0 +1,77 @@
+{
+  "name": "503 overloaded: retry",
+  "description": "Overload is transient. The error body is synthetic: its text shape (`Code: N. DB::Exception: ... (NAME)`) follows the ClickHouse docs; the HTTP status for this error name is UNVERIFIED against a recorded answer.",
+  "sources": [
+    {
+      "url": "https://clickhouse.com/docs/interfaces/http",
+      "retrievedOn": "2026-12-06",
+      "note": "INSERT in the `query` URL parameter, rows in the body, credentials in X-ClickHouse-User and X-ClickHouse-Key headers"
+    },
+    {
+      "url": "https://clickhouse.com/docs/optimize/asynchronous-inserts",
+      "retrievedOn": "2026-12-06",
+      "note": "async_insert=1 and wait_for_async_insert=1; the answer is held until the buffer flushes"
+    },
+    {
+      "url": "https://clickhouse.com/docs/guides/developer/deduplicating-inserts-on-retries",
+      "retrievedOn": "2026-12-06",
+      "note": "insert_deduplication_token"
+    }
+  ],
+  "config": {
+    "url": "http://127.0.0.1:8123"
+  },
+  "credentials": {
+    "user": "ingest_user",
+    "password": "pw_fixture_0123456789"
+  },
+  "tenantId": "0198a000-0000-7000-8000-000000000001",
+  "events": [
+    {
+      "event_id": "evt_page_0001",
+      "event_name": "page_view",
+      "occurred_at": "2026-12-06T10:05:00Z",
+      "identity": {
+        "instance_id": "cid_2"
+      },
+      "context": {
+        "page_url": "https://shop.example.com/",
+        "page_path": "/"
+      },
+      "consent": {
+        "scope": "analytics"
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "page_view"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "http://127.0.0.1:8123/?query=INSERT+INTO+connections.events+FORMAT+JSONEachRow&async_insert=1&wait_for_async_insert=1&async_insert_deduplicate=1&insert_deduplication_token=0840ee7bf3fbff21d899a28410428f97e49a55096f978b4c115c6450df4a14de",
+        "headers": {
+          "x-clickhouse-user": "ingest_user",
+          "x-clickhouse-key": "pw_fixture_0123456789"
+        },
+        "bodyText": "{\"workspace_id\":\"0198a000-0000-7000-8000-000000000001\",\"event_id\":\"evt_page_0001\",\"version\":11796558400000,\"event_name\":\"page_view\",\"type\":\"track\",\"occurred_at\":\"2026-12-06 10:05:00.000\",\"received_at\":\"2026-12-06 12:00:00.000\",\"source\":\"web\",\"environment\":\"production\",\"consent_scope\":\"analytics\",\"trust\":1,\"person_keys\":[\"iid:cid_2\"],\"instance_id\":\"cid_2\",\"session_id\":null,\"user_id\":null,\"page_url\":\"https://shop.example.com/\",\"page_path\":\"/\",\"referrer\":null,\"referrer_origin\":null,\"user_agent\":null,\"locale\":null,\"timezone\":null,\"utm_source\":null,\"utm_medium\":null,\"utm_campaign\":null,\"utm_term\":null,\"utm_content\":null,\"ga\":null,\"click_ids_json\":\"{}\",\"currency\":null,\"value_minor\":null,\"order_id\":null,\"item_count\":null,\"items_json\":\"[]\",\"properties_json\":\"{}\"}"
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 503,
+      "body": "Code: 202. DB::Exception: Too many simultaneous queries. Maximum: 100. (TOO_MANY_SIMULTANEOUS_QUERIES) (version 26.3.62.3 (official build))\n"
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": false,
+      "class": "retry"
+    }
+  ]
+}

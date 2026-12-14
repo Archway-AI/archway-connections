@@ -1,0 +1,130 @@
+{
+  "name": "lead with only an email (enhanced conversions for leads, no click id, no manager account): order id falls back to event_id",
+  "sources": [
+    {
+      "url": "https://developers.google.com/google-ads/api/docs/conversions/upload-offline",
+      "retrievedOn": "2026-12-06",
+      "note": "REST request and response structure (two-conversion batch, EXPIRED_EVENT partial failure), schema summary table, email normalisation"
+    },
+    {
+      "url": "https://developers.google.com/google-ads/api/reference/rpc/v26/ClickConversion",
+      "retrievedOn": "2026-12-06",
+      "note": "ClickConversion fields, order_id one conversion per action, only hashed_email and hashed_phone_number"
+    },
+    {
+      "url": "https://developers.google.com/google-ads/api/rest/auth",
+      "retrievedOn": "2026-12-06",
+      "note": "refresh-token grant to https://www.googleapis.com/oauth2/v3/token; login-customer-id header without hyphens"
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": {
+    "customerId": "1234567890",
+    "conversionActions": {
+      "lead": "customers/1234567890/conversionActions/222"
+    }
+  },
+  "credentials": {
+    "client_id": "fixture-client-id.apps.googleusercontent.com",
+    "client_secret": "fixture-client-secret",
+    "refresh_token": "1//fixture-refresh-token"
+  },
+  "events": [
+    {
+      "event_id": "lead_evt_0002",
+      "event_name": "lead",
+      "occurred_at": "2026-12-06T08:15:30Z",
+      "traits": {
+        "email": "lead.person+NYC@Example.com"
+      },
+      "consent": {
+        "scope": "marketing"
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "customers/1234567890/conversionActions/222",
+        "matchInputs": [
+          "hashed_email"
+        ]
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://www.googleapis.com/oauth2/v3/token",
+        "headers": {
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        "bodyText": "grant_type=refresh_token&client_id=fixture-client-id.apps.googleusercontent.com&client_secret=fixture-client-secret&refresh_token=1%2F%2Ffixture-refresh-token"
+      },
+      {
+        "method": "POST",
+        "url": "https://googleads.googleapis.com/v26/customers/1234567890:uploadClickConversions",
+        "headers": {
+          "authorization": "Bearer ya29.fixture-access-token",
+          "content-type": "application/json"
+        },
+        "body": {
+          "conversions": [
+            {
+              "conversionAction": "customers/1234567890/conversionActions/222",
+              "conversionDateTime": "2026-12-06 08:15:30+00:00",
+              "orderId": "lead_evt_0002",
+              "userIdentifiers": [
+                {
+                  "userIdentifierSource": "FIRST_PARTY",
+                  "hashedEmail": "5fb9c2b8649953c7f6951d8b7bc49ab23c6fdf98be7a9c88b6a0000a62c63208"
+                }
+              ]
+            }
+          ],
+          "partialFailure": true
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8"
+      },
+      "body": {
+        "access_token": "ya29.fixture-access-token",
+        "expires_in": 3599,
+        "scope": "https://www.googleapis.com/auth/adwords",
+        "token_type": "Bearer"
+      }
+    },
+    {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=UTF-8"
+      },
+      "body": {
+        "results": [
+          {
+            "conversionAction": "customers/1234567890/conversionActions/222",
+            "conversionDateTime": "2026-12-06 08:15:30+00:00",
+            "userIdentifiers": [
+              {
+                "userIdentifierSource": "FIRST_PARTY",
+                "hashedEmail": "5fb9c2b8649953c7f6951d8b7bc49ab23c6fdf98be7a9c88b6a0000a62c63208"
+              }
+            ]
+          }
+        ],
+        "jobId": "9223372036854776"
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "name": "VIP purchase Block Kit notification (privacy-by-default omits raw email)",
+  "sources": [
+    {
+      "url": "https://api.slack.com/methods/chat.postMessage",
+      "retrievedOn": "2026-12-11",
+      "note": "Slack Web API chat.postMessage Bearer auth and Block Kit JSON format"
+    }
+  ],
+  "now": "2026-12-11T17:00:00Z",
+  "config": { "channel": "C0123456789", "titlePrefix": "[VIP]" },
+  "credentials": { "bot_token": "xoxb-fixture-token-0123456789" },
+  "events": [
+    {
+      "event_id": "purchase_9001",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-11T16:59:00Z",
+      "source": "server",
+      "identity": { "instance_id": "cid_1", "user_id": "u_vip_1" },
+      "traits": { "email": "vip@example.com" },
+      "consent": { "scope": "marketing" },
+      "properties": { "order_id": "9001", "currency": "USD", "value_minor": 24950 }
+    }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "purchase", "matchInputs": ["iid", "uid"] }],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "headers": {
+          "content-type": "application/json",
+          "authorization": "Bearer xoxb-fixture-token-0123456789"
+        }
+      }
+    ]
+  },
+  "responses": [{ "status": 200, "body": { "ok": true, "channel": "C0123456789", "ts": "1797000000.000100" } }],
+  "outcomes": [{ "ok": true }]
+}

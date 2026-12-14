@@ -1,0 +1,25 @@
+{
+  "name": "401 unauthorized parks destination for reauth",
+  "sources": [
+    { "url": "https://www.rfc-editor.org/rfc/rfc9110#section-15.5.2", "retrievedOn": "2026-12-11" }
+  ],
+  "now": "2026-12-11T12:00:00Z",
+  "tenantId": "ws_01",
+  "config": { "url": "https://hooks.example.com/archway" },
+  "credentials": { "signing_secret": "whsec_fixture_secret_0123456789" },
+  "events": [
+    {
+      "event_id": "evt_unauth_01",
+      "event_name": "page_view",
+      "occurred_at": "2026-12-11T11:55:00Z",
+      "identity": { "instance_id": "cid_1" },
+      "consent": { "scope": "analytics" }
+    }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "page_view" }],
+    "requests": [{ "method": "POST", "url": "https://hooks.example.com/archway" }]
+  },
+  "responses": [{ "status": 401, "body": { "error": "invalid signature" } }],
+  "outcomes": [{ "ok": false, "class": "reauth" }]
+}

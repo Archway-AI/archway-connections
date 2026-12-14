@@ -1,0 +1,20 @@
+# Security Policy
+
+## Reporting a Vulnerability
+
+Please report security or privacy issues privately rather than opening a public GitHub issue:
+
+- **GitHub Private Vulnerability Reporting:** Use *Security → Advisories → Report a vulnerability* on `Archway-AI/archway-connections`.
+- **Email:** `security@archwayai.com`
+
+We aim to acknowledge reports within 2 business days and share a remediation timeline once reproduced.
+
+## Privacy & Security Invariants
+
+- **Double consent gating & withdrawal:** Every event passes through `applyConsentGate` before storage (stripping marketing click IDs below `marketing` and stripping identity links, `traits`, and `_ga` below `analytics`), and each destination enforces its own consent category (`marketing`, `analytics`, or `service`) on top. An event explicitly stating a lower consent scope retroactively withdraws queued, retrying, and claimed-but-unsent deliveries (as well as late-arriving events and replays) for that person whose `occurred_at` is strictly before the withdrawal's `occurred_at` (events at or after the withdrawal are judged by their own consent, requests already in flight cannot be recalled, and events without an explicit consent field that rely on source defaults do not trigger withdrawal).
+- **Credential isolation & log scrubbing:** The server runs `EnvCredentialSource` with `requireRef: true`, so each destination reads only `CONNECTIONS_<REF>_<TYPE>_<KEY>` with no cross-workspace fallback. The SDK HTTP helper strips secret query parameters and scrubs credential values from recorded HTTP logs and error messages.
+- **ClickHouse origin allowlist:** The ClickHouse destination refuses any URL whose origin is not explicitly permitted via `CLICKHOUSE_URL` or `CONNECTIONS_CLICKHOUSE_ALLOWED_ORIGINS` (failing closed when neither is set), and passes ClickHouse credentials exclusively in `X-ClickHouse-User` / `X-ClickHouse-Key` headers.
+- **Webhook signing & SSRF guard:** The generic Webhook destination signs every outbound body with replay-resistant HMAC-SHA256 (`t=<unix>,v1=<hex>`), uses `redirect: "manual"` (dropping 3xx redirects rather than following them), rejects embedded URL credentials and reserved/auth headers in destination config, omits raw `context.ip` always and omits `traits` unless `includeTraits: true`, and refuses non-HTTPS URLs plus literal private, loopback, link-local/metadata, CGNAT, RFC1918, ULA, `.local`/`.internal`/`.localhost` targets unless explicitly allowlisted via `CONNECTIONS_WEBHOOK_ALLOWED_ORIGINS` (optional `CONNECTIONS_WEBHOOK_STRICT_ALLOWLIST=1` restricts delivery strictly to that allowlist). Note that `webhookUrlProblem` validates literal hosts and IPs at request time; multi-tenant deployments should additionally enforce DNS/egress controls at the network layer against DNS rebinding.
+- **Reverse ETL SQL & diff state safety:** Reverse ETL queries must pass `validateReadOnlySql` (single `SELECT`/`WITH` statement, no writes/DDL/dollar-quoting/filesystem functions) and execute inside Postgres `BEGIN TRANSACTION READ ONLY` (`statement_timeout = 30s`) or ClickHouse `readonly=1` (subject to `clickhouseUrlProblem`). Warehouse credentials are resolved per-run via `CredentialSource` and never persisted in Postgres. `retl_sync_state` stores only opaque `row_key` values and SHA-256 payload hashes (never raw traits/PII); operators should configure opaque entity IDs (`user_id`, `account_id`, `order_id`) as `primary_key_column`.
+- **Consent-gated subscription filters:** Destination `event_filter.when` predicates run strictly after `applyConsentGate`, block prototype-chain keys (`__proto__`, `constructor`, `prototype`), avoid user-supplied regexes (no ReDoS), and enforce strict AST depth/node bounds.
+- **Analytics PII hygiene:** The ClickHouse event mapper drops `traits` and `context.ip`, strips known PII keys (`email`, `phone`, `name`, `address`) from properties and URL query strings, and stores SHA-256 hashes for email/phone in `person_keys` (free-text values in custom fields are not automatically redacted).
