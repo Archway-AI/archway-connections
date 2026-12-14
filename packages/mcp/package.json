@@ -1,7 +1,7 @@
 {
   "name": "@archwayai/connections-mcp",
   "mcpName": "io.github.Archway-AI/connections-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Agent-first Model Context Protocol (MCP) server and CLI for Archway Connections with read-only inspection, dry-run previews, and Decision Card approval gates",
   "keywords": [
     "archway",

@@ -3,7 +3,7 @@
   "name": "io.github.Archway-AI/connections-mcp",
   "title": "Archway Connections MCP",
   "description": "Event router inspection, filter testing, Reverse ETL SQL previews, and Decision Card write gates.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "websiteUrl": "https://github.com/Archway-AI/archway-connections",
   "repository": {
     "url": "https://github.com/Archway-AI/archway-connections",
@@ -15,7 +15,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@archwayai/connections-mcp",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
