@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { allowsAnalyticsIdentifiers, allowsIdentityLinking, allowsMarketingIdentifiers, ANALYTICS_IDENTIFIER_FIELDS, applyConsentGate, BatchBody, CANONICAL_EVENT_NAMES, canExposeColumnInAnalytics, CanonicalEventDef, CanonicalPropertyDef, canSyncColumn, CLICK_ID_KEYS, CLOCK_SKEW_DEADBAND_MS, effectiveScope, EVENT_REGISTRY, EventEnvelope, familyOf, hasStatedConsent, isPoisonIdentityId, MARKETING_IDENTIFIER_FIELDS, parseEvent, PROTOCOL_VERSION, reconcileEffectiveAt, sanitizeIdentityId, toMajor, toMinor, withoutClickIdParams } from "./index.ts";
+import { allowsAnalyticsIdentifiers, allowsIdentityLinking, allowsMarketingIdentifiers, ANALYTICS_IDENTIFIER_FIELDS, applyConsentGate, BatchBody, CANONICAL_EVENT_NAMES, canExposeColumnInAnalytics, CanonicalEventDef, CanonicalPropertyDef, canSyncColumn, CLICK_ID_KEYS, CLOCK_SKEW_DEADBAND_MS, effectiveScope, EVENT_REGISTRY, EventEnvelope, familyOf, hasStatedConsent, isPoisonIdentityId, isUndecidedConsent, MARKETING_IDENTIFIER_FIELDS, parseEvent, PROTOCOL_VERSION, reconcileEffectiveAt, sanitizeIdentityId, toMajor, toMinor, withoutClickIdParams } from "./index.ts";
 import type { ArchwayEvent } from "./index.ts";
 import { legacyPersonKeyAliases, personKeys, personKeysOf } from "./index.ts";
 
@@ -101,6 +101,7 @@ describe("normalise and validate", () => {
         lineItems: [{ id: "l1", quantity: 2, title: "Book", variant: { id: "gid://shopify/ProductVariant/9", sku: "BK", price: { amount: 12.75, currencyCode: "USD" }, product: { id: "gid://shopify/Product/7", title: "Book" } } }] } },
     }, { consent: { scope: "marketing" } });
     assert.ok(r.ok, JSON.stringify(!r.ok && r.issues));
+    assert.equal(r.event.event_id, "purchase_1001");
     assert.equal(r.event.event_name, "purchase_observed");
     assert.equal(r.event.identity.instance_id, "cid_1");
     assert.equal(r.event.properties.value_minor, 2550);
@@ -202,6 +203,7 @@ describe("@archwayai/pixel wire compatibility", () => {
       },
     });
     assert.ok(r.ok, JSON.stringify(!r.ok && r.issues));
+    assert.equal(r.event.event_id, "purchase_ord_9001");
     assert.equal(r.event.event_name, "purchase_observed");
     assert.equal(r.event.tenant_id, undefined);
     assert.equal(r.event.consent.scope, "marketing");
@@ -253,6 +255,256 @@ describe("@archwayai/pixel wire compatibility", () => {
     assert.ok(p.ok);
     assert.equal(p.event.event_name, "product_view");
     assert.equal((p.event.properties.items as { item_id: string }[])[0]?.item_id, "p_1");
+  });
+
+  it("dedups encode:'archway' browser UUID purchase_observed via conversion_key and strips Shopify GIDs without leaking denied order IDs", () => {
+    const consented = parseEvent({
+      protocol_version: "archway.event.v1",
+      event_id: "00000000-0000-4000-8000-000000000101",
+      type: "track",
+      event_name: "purchase_observed",
+      source: "web",
+      consent: { consent_scope: "marketing", analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted" },
+      properties: {
+        conversion_key: "order:gid://shopify/Order/5551234567",
+        order_id: "gid://shopify/Order/5551234567",
+        currency: "USD",
+        value_minor: 2400,
+      },
+    });
+    assert.ok(consented.ok, JSON.stringify(!consented.ok && consented.issues));
+    assert.equal(consented.event.event_id, "purchase_5551234567");
+    assert.equal(consented.event.properties.order_id, "5551234567");
+
+    // Derives bare order_id from conversion_key (stripping optional GID query/fragment) even when properties.order_id is omitted.
+    const fromConvKeyOnly = parseEvent({
+      protocol_version: "archway.event.v1",
+      event_id: "00000000-0000-4000-8000-000000000102",
+      type: "track",
+      event_name: "purchase_observed",
+      source: "web",
+      consent: { consent_scope: "analytics", analytics_storage: "granted", ad_storage: "denied" },
+      properties: {
+        conversion_key: "order:gid://shopify/Order/5551234568?key=secret#frag",
+        currency: "USD",
+        value_minor: 2400,
+      },
+    });
+    assert.ok(fromConvKeyOnly.ok, JSON.stringify(!fromConvKeyOnly.ok && fromConvKeyOnly.issues));
+    assert.equal(fromConvKeyOnly.event.event_id, "purchase_5551234568");
+    assert.equal(fromConvKeyOnly.event.properties.order_id, "5551234568");
+
+    // Denied or permanently unknown purchases MUST NOT embed order_id into event_id when identity linking is disallowed.
+    for (const scope of ["denied", "unknown"] as const) {
+      const unlinked = parseEvent({
+        protocol_version: "archway.event.v1",
+        event_id: "00000000-0000-4000-8000-000000000103",
+        type: "track",
+        event_name: "purchase_observed",
+        source: "web",
+        consent: { consent_scope: scope },
+        properties: {
+          conversion_key: "order:gid://shopify/Order/5551234569",
+          order_id: "gid://shopify/Order/5551234569",
+          currency: "USD",
+          value_minor: 2400,
+        },
+      });
+      assert.ok(unlinked.ok);
+      assert.equal(unlinked.event.event_id, "00000000-0000-4000-8000-000000000103");
+      const gated = applyConsentGate(unlinked.event);
+      assert.equal(gated.properties.order_id, undefined);
+      assert.equal(gated.properties.conversion_key, undefined);
+    }
+
+    // Custom non-UUID event_id and events without conversion_key keep their caller event_id while still normalizing GID order_id.
+    const customId = parseEvent({
+      protocol_version: "archway.event.v1",
+      event_id: "px_custom_order_1",
+      type: "track",
+      event_name: "purchase_observed",
+      source: "web",
+      consent: { consent_scope: "marketing" },
+      properties: { conversion_key: "order:gid://shopify/Order/5551234570", order_id: "gid://shopify/Order/5551234570", currency: "USD", value_minor: 2400 },
+    });
+    assert.ok(customId.ok);
+    assert.equal(customId.event.event_id, "px_custom_order_1");
+    assert.equal(customId.event.properties.order_id, "5551234570");
+
+    const noConvKey = parseEvent({
+      protocol_version: "archway.event.v1",
+      event_id: "00000000-0000-4000-8000-000000000104",
+      type: "track",
+      event_name: "purchase_observed",
+      source: "web",
+      consent: { consent_scope: "marketing" },
+      properties: { order_id: "gid://shopify/Order/5551234571", currency: "USD", value_minor: 2400 },
+    });
+    assert.ok(noConvKey.ok);
+    assert.equal(noConvKey.event.event_id, "00000000-0000-4000-8000-000000000104");
+    assert.equal(noConvKey.event.properties.order_id, "5551234571");
+  });
+
+  it("promotes held pre-consent unknown events under decided batch consent without overriding explicit per-event decisions or source defaults", () => {
+    const heldConsent = {
+      consent_scope: "unknown",
+      analytics_storage: "unknown",
+      ad_storage: "unknown",
+      ad_user_data: "unknown",
+      ad_personalization: "unknown",
+      functionality_storage: "unknown",
+      sale_of_data: "unknown",
+      source: "unknown",
+    };
+    const marketingBatch = {
+      scope: "marketing" as const,
+      analytics_storage: "granted" as const,
+      ad_storage: "granted" as const,
+      ad_user_data: "granted" as const,
+      ad_personalization: "granted" as const,
+      region: "US-CA",
+    };
+    const analyticsBatch = {
+      scope: "analytics" as const,
+      analytics_storage: "granted" as const,
+      ad_storage: "denied" as const,
+      ad_user_data: "denied" as const,
+    };
+    const deniedBatch = {
+      scope: "denied" as const,
+      analytics_storage: "denied" as const,
+      ad_storage: "denied" as const,
+    };
+
+    assert.equal(isUndecidedConsent({ scope: "unknown", analytics_storage: "unknown", ad_storage: "unknown" }), true);
+    assert.equal(isUndecidedConsent({ scope: "unknown", gpc: true }), false);
+    assert.equal(isUndecidedConsent({ scope: "unknown", ad_storage: "denied" }), false);
+    assert.equal(isUndecidedConsent({ scope: "denied" }), false);
+
+    const heldPage = {
+      protocol_version: "archway.event.v1",
+      event_id: "00000000-0000-4000-8000-000000000201",
+      type: "page",
+      event_name: "page_view",
+      consent: heldConsent,
+      context: { page_path: "/landing", click_ids: { gclid: "g_held", ga: "GA1.1.5.6" } },
+    };
+
+    // Direct parseEvent conformance caller passing release batch consent as `defaults.consent`
+    const viaDirectConsent = parseEvent(heldPage, { consent: marketingBatch });
+    assert.ok(viaDirectConsent.ok);
+    assert.equal(effectiveScope(viaDirectConsent.event.consent), "marketing");
+    assert.equal(viaDirectConsent.event.consent.region, "US-CA");
+
+    // Server /v1/batch path passing `batchConsent` alongside `consentIsSourceDefault: true`
+    const viaBatchConsent = parseEvent(heldPage, { consent: { scope: "unknown" }, consentIsSourceDefault: true, batchConsent: marketingBatch });
+    assert.ok(viaBatchConsent.ok);
+    assert.equal(effectiveScope(viaBatchConsent.event.consent), "marketing");
+
+    const viaAnalyticsBatch = parseEvent(heldPage, { consent: { scope: "unknown" }, consentIsSourceDefault: true, batchConsent: analyticsBatch });
+    assert.ok(viaAnalyticsBatch.ok);
+    assert.equal(effectiveScope(viaAnalyticsBatch.event.consent), "analytics");
+
+    const viaDeniedBatch = parseEvent(heldPage, { consent: { scope: "unknown" }, consentIsSourceDefault: true, batchConsent: deniedBatch });
+    assert.ok(viaDeniedBatch.ok);
+    assert.equal(effectiveScope(viaDeniedBatch.event.consent), "denied");
+
+    // Held pre-consent purchase_observed promoted under marketing batch also derives purchase_<orderId>
+    const heldPurchase = parseEvent({
+      protocol_version: "archway.event.v1",
+      event_id: "00000000-0000-4000-8000-000000000202",
+      type: "track",
+      event_name: "purchase_observed",
+      source: "web",
+      consent: heldConsent,
+      properties: { conversion_key: "order:gid://shopify/Order/777001", order_id: "gid://shopify/Order/777001", currency: "USD", value_minor: 2400 },
+    }, { batchConsent: marketingBatch });
+    assert.ok(heldPurchase.ok);
+    assert.equal(effectiveScope(heldPurchase.event.consent), "marketing");
+    assert.equal(heldPurchase.event.event_id, "purchase_777001");
+
+    // Server source default (`consentIsSourceDefault: true`, no `batchConsent`) MUST NEVER override explicit per-event `unknown`
+    const viaSourceDefaultOnly = parseEvent(heldPage, { consent: { scope: "marketing" }, consentIsSourceDefault: true });
+    assert.ok(viaSourceDefaultOnly.ok);
+    assert.equal(effectiveScope(viaSourceDefaultOnly.event.consent), "unknown");
+
+    // Explicit per-event denied, analytics, denied purpose, gpc:true, or sale_of_data:false MUST NEVER be promoted by a marketing batch header
+    for (const [label, eventConsent, expectedScope] of [
+      ["explicit denied", { consent_scope: "denied", analytics_storage: "denied", ad_storage: "denied" }, "denied"],
+      ["explicit analytics", { consent_scope: "analytics", analytics_storage: "granted", ad_storage: "denied" }, "analytics"],
+      ["unknown with denied ad_storage only", { consent_scope: "unknown", ad_storage: "denied" }, "denied"],
+      ["unknown with mixed unknown/denied purposes", { consent_scope: "unknown", analytics_storage: "unknown", ad_storage: "denied" }, "unknown"],
+      ["unknown with gpc:true", { consent_scope: "unknown", gpc: true }, "unknown"],
+      ["unknown with sale_of_data:false", { consent_scope: "unknown", sale_of_data: false }, "unknown"],
+    ] as const) {
+      const r = parseEvent({ ...heldPage, consent: eventConsent }, { batchConsent: marketingBatch });
+      assert.ok(r.ok, label);
+      assert.equal(effectiveScope(r.event.consent), expectedScope, label);
+    }
+
+    // Undecided batch consent (effectiveScope === "unknown") does not overwrite an undecided event
+    const undecidedBatch = parseEvent(heldPage, { batchConsent: { scope: "marketing", analytics_storage: "unknown", ad_storage: "unknown" } });
+    assert.ok(undecidedBatch.ok);
+    assert.equal(effectiveScope(undecidedBatch.event.consent), "unknown");
+  });
+
+  it("extracts legacy encode:'engine' context.archway.click_ids (snake_case), campaign, and user_id", () => {
+    const engineEvt = parseEvent({
+      event_id: "purchase_5551234567",
+      name: "checkout_completed",
+      timestamp: "2026-12-14T12:00:00.000Z",
+      clientId: "cid_eng_1",
+      sessionId: "sess_eng_1",
+      context: {
+        document: { location: { href: "https://shop.example/thank-you" }, referrer: "https://google.com", title: "Thanks" },
+        archway: {
+          v: 1,
+          user_id: "cust_eng_42",
+          click_ids: { gclid: "g_eng_1", fbclid: "fb_eng_1", ga: "GA1.1.9.8", aleid: "al_eng_1" },
+          campaign: { source: "meta", medium: "cpc", campaign: "fall_drop", term: "boots", content: "ad_1" },
+        },
+      },
+      data: {
+        checkout: {
+          currencyCode: "USD",
+          totalPrice: { amount: 24, currencyCode: "USD" },
+          order: { id: "gid://shopify/Order/5551234567" },
+          lineItems: [],
+        },
+      },
+    }, { consent: { scope: "marketing" } });
+    assert.ok(engineEvt.ok, JSON.stringify(!engineEvt.ok && engineEvt.issues));
+    assert.equal(engineEvt.event.event_name, "purchase_observed");
+    assert.equal(engineEvt.event.identity.user_id, "cust_eng_42");
+    assert.deepEqual(engineEvt.event.context.click_ids, { gclid: "g_eng_1", fbclid: "fb_eng_1", ga: "GA1.1.9.8", aleid: "al_eng_1" });
+    assert.deepEqual(engineEvt.event.context.campaign, { source: "meta", medium: "cpc", name: "fall_drop", term: "boots", content: "ad_1" });
+
+    // Empty top-level click_ids/campaign objects still fall back to context.archway; non-empty top-level values take precedence.
+    const emptyTopLevel = parseEvent({
+      event_id: "evt_eng_empty_01",
+      name: "page_viewed",
+      context: {
+        click_ids: {},
+        campaign: {},
+        archway: { click_ids: { gclid: "g_fallback" }, campaign: { source: "email", campaign: "winback" } },
+      },
+    }, { consent: { scope: "marketing" } });
+    assert.ok(emptyTopLevel.ok);
+    assert.deepEqual(emptyTopLevel.event.context.click_ids, { gclid: "g_fallback" });
+    assert.deepEqual(emptyTopLevel.event.context.campaign, { source: "email", name: "winback" });
+
+    const explicitTopLevel = parseEvent({
+      event_id: "evt_eng_top_01",
+      name: "page_viewed",
+      context: {
+        click_ids: { gclid: "g_top" },
+        campaign: { source: "google", name: "brand" },
+        archway: { click_ids: { gclid: "g_fallback" }, campaign: { source: "email", campaign: "winback" } },
+      },
+    }, { consent: { scope: "marketing" } });
+    assert.ok(explicitTopLevel.ok);
+    assert.deepEqual(explicitTopLevel.event.context.click_ids, { gclid: "g_top" });
+    assert.deepEqual(explicitTopLevel.event.context.campaign, { source: "google", name: "brand" });
   });
 });
 

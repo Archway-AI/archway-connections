@@ -3,11 +3,12 @@
 //   2. Exact Segment SDK payloads (analytics-next browser body.writeKey, analytics-swift iOS Basic /v1/b + /v1/s, analytics-kotlin Android /v1/g + /v1/a, analytics-node server Order Completed).
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, it } from "node:test";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { ADAPTERS, verifyWebhookSignature } from "@archwayai/connections-destinations";
 import { consentWithdrawals, events } from "../src/db/schema.ts";
 import { erasePerson } from "../src/lifecycle.ts";
+import { signShopifyBody } from "../src/sources/engine.ts";
 import { runWorkerOnce } from "../src/worker.ts";
 import { createTestApp, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
@@ -213,6 +214,232 @@ describe("@archwayai/pixel@3.0.0 + @archwayai/cmp@1.0.0 -> Connections -> Signed
 
     await runWorkerOnce(t.deps);
     assert.equal(outbound.length, 0, "withdrawn events must not reach any destination");
+  });
+
+  it("promotes held pre-consent unknown events flushed under a marketing batch header without recording withdrawals, while respecting explicit denied events and source defaults", async () => {
+    const heldBatchRes = await t.call("POST", "/v1/batch", {
+      key: w.writeKey,
+      headers: { origin: "https://shop.example.com", "user-agent": "Mozilla/5.0" },
+      body: {
+        protocol_version: "archway.event.v1",
+        sent_at: "2026-12-11T11:59:55.000Z",
+        consent: {
+          consent_scope: "marketing",
+          analytics_storage: "granted",
+          ad_storage: "granted",
+          ad_user_data: "granted",
+          ad_personalization: "granted",
+          functionality_storage: "granted",
+          sale_of_data: "granted",
+          region: "US-CA",
+          source: "cmp",
+        },
+        events: [
+          {
+            protocol_version: "archway.event.v1",
+            event_id: "00000000-0000-4000-8000-000000001001",
+            type: "page",
+            event_name: "page_view",
+            occurred_at: "2026-12-11T11:59:10.000Z",
+            identity: { instance_id: "cid_held_1", session_id: "sess_held_1", user_id: null },
+            context: { page_path: "/landing", click_ids: { ga: "GA1.1.111.222", gclid: "g_held_1" } },
+            consent: {
+              consent_scope: "unknown",
+              analytics_storage: "unknown",
+              ad_storage: "unknown",
+              ad_user_data: "unknown",
+              ad_personalization: "unknown",
+              functionality_storage: "unknown",
+              sale_of_data: "unknown",
+              source: "unknown",
+            },
+            properties: {},
+          },
+        ],
+      },
+    });
+    assert.equal(heldBatchRes.status, 202, heldBatchRes.text);
+    assert.equal(heldBatchRes.json.accepted, 1);
+    assert.equal(heldBatchRes.json.results[0].consent_scope, "marketing");
+
+    const [storedHeld] = await t.deps.db.select().from(events).where(eq(events.eventId, "00000000-0000-4000-8000-000000001001"));
+    assert.ok(storedHeld);
+    assert.equal(storedHeld.consentScope, "marketing");
+    assert.equal((await t.deps.db.select().from(consentWithdrawals)).length, 0, "promoted held event must not create a consent withdrawal");
+
+    await runWorkerOnce(t.deps);
+    assert.ok(outbound.some((r) => r.url.includes("graph.facebook.com")), "held landing page_view promoted to marketing must reach Meta");
+    assert.ok(outbound.some((r) => r.url.includes("google-analytics.com")), "held landing page_view promoted to marketing must reach GA4");
+
+    // Explicit per-event `denied` inside a marketing batch MUST stay denied and block delivery.
+    outbound.length = 0;
+    const explicitDeniedRes = await t.call("POST", "/v1/batch", {
+      key: w.writeKey,
+      body: {
+        consent: { consent_scope: "marketing", analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted" },
+        events: [{
+          protocol_version: "archway.event.v1",
+          event_id: "00000000-0000-4000-8000-000000001002",
+          type: "page",
+          event_name: "page_view",
+          occurred_at: "2026-12-11T11:59:20.000Z",
+          identity: { instance_id: "cid_denied_in_mkt_batch" },
+          consent: { consent_scope: "denied", analytics_storage: "denied", ad_storage: "denied" },
+        }],
+      },
+    });
+    assert.equal(explicitDeniedRes.status, 202, explicitDeniedRes.text);
+    assert.equal(explicitDeniedRes.json.results[0].consent_scope, "denied");
+    await runWorkerOnce(t.deps);
+    assert.equal(outbound.length, 0, "explicit per-event denied inside marketing batch must not deliver");
+
+    // Source default (`marketing`) on /v1/track MUST NOT promote an explicit per-event `unknown` consent.
+    const mktSrc = await t.call("POST", `/admin/v1/workspaces/${w.slug}/sources`, {
+      admin: true,
+      body: { kind: "http", name: "web-mkt-default", default_consent_scope: "marketing" },
+    });
+    assert.equal(mktSrc.status, 201, mktSrc.text);
+    const explicitUnknownTrack = await t.call("POST", "/v1/track", {
+      key: mktSrc.json.write_key as string,
+      body: {
+        event_id: "evt_explicit_unknown_track_01",
+        event_name: "page_view",
+        occurred_at: "2026-12-11T11:59:30.000Z",
+        identity: { instance_id: "cid_unknown_track_1" },
+        consent: { scope: "unknown" },
+      },
+    });
+    assert.equal(explicitUnknownTrack.status, 202, explicitUnknownTrack.text);
+    assert.equal(explicitUnknownTrack.json.results[0].consent_scope, "unknown");
+  });
+
+  it("deduplicates encode:'archway' browser UUID purchase_observed (GID conversion_key) with Commerce server orders/paid ($24 vs $25)", async () => {
+    const pxRes = await t.call("POST", "/v1/batch", {
+      key: w.writeKey,
+      headers: { origin: "https://archway-demo.example.com", "user-agent": "Mozilla/5.0" },
+      body: {
+        protocol_version: "archway.event.v1",
+        sent_at: "2026-12-11T11:59:50.000Z",
+        consent: { consent_scope: "marketing", analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted", ad_personalization: "granted", source: "cmp" },
+        events: [{
+          protocol_version: "archway.event.v1",
+          event_id: "00000000-0000-4000-8000-000000009922",
+          type: "track",
+          event_name: "purchase_observed",
+          occurred_at: "2026-12-11T11:59:45.000Z",
+          source: "web",
+          identity: { instance_id: "cid_arch_99", session_id: "sess_arch_99", user_id: null },
+          context: {
+            page_path: "/thank-you",
+            click_ids: { ga: "GA1.1.777.888", fbclid: "fb_arch_99", fbp: "fb.1.1700000000.99", gclid: "g_arch_99" },
+            user_agent: "Mozilla/5.0",
+          },
+          consent: { consent_scope: "marketing", analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted", ad_personalization: "granted", source: "cmp" },
+          properties: {
+            conversion_key: "order:gid://shopify/Order/9910022",
+            order_id: "gid://shopify/Order/9910022",
+            currency: "USD",
+            value_minor: 2400,
+            products: [{ product_id: "gid://shopify/Product/42", name: "Wool Hat", price_minor: 2400, quantity: 1 }],
+          },
+        }],
+      },
+    });
+    assert.equal(pxRes.status, 202, pxRes.text);
+    assert.equal(pxRes.json.results[0].event_id, "purchase_9910022");
+
+    const [browserRow] = await t.deps.db.select().from(events).where(eq(events.eventId, "purchase_9910022"));
+    assert.ok(browserRow, "expected browser purchase_observed normalized to purchase_9910022");
+    assert.equal((browserRow.payload as { properties?: { order_id?: string } }).properties?.order_id, "9910022");
+
+    // Commerce verifies $25 for the same order without consent in the webhook payload.
+    const rawEngine = JSON.stringify({
+      id: "9910022",
+      currency: "USD",
+      totalMinor: "2500",
+      processed_at: "2026-12-11T11:59:50.000Z",
+      email: "buyer99@example.com",
+      line_items: [{ product_id: "42", title: "Wool Hat", price: "25.00", quantity: 1 }],
+    });
+    const engRes = await t.call("POST", "/v1/sources/engine", {
+      raw: rawEngine,
+      headers: {
+        "x-shopify-topic": "orders/paid",
+        "x-shopify-shop-domain": "archway-demo.example.com",
+        "x-shopify-hmac-sha256": signShopifyBody(rawEngine, w.engineSecret),
+        "x-shopify-webhook-id": "wh_arch_9910022",
+      },
+    });
+    assert.equal(engRes.status, 202, engRes.text);
+    assert.equal(engRes.json.status, "accepted");
+
+    await runWorkerOnce(t.deps);
+    await runWorkerOnce(t.deps);
+
+    const metaReqs = outbound.filter((r) => r.url.includes("graph.facebook.com"));
+    assert.equal(metaReqs.length, 1, "Meta must receive exactly ONE verified $25 purchase (never browser $24 or both)");
+    const metaPayload = JSON.parse(metaReqs[0]!.body) as { data: { event_id: string; custom_data: { value: number }; user_data: { fbp?: string } }[] };
+    assert.equal(metaPayload.data.length, 1);
+    assert.equal(metaPayload.data[0]!.event_id, "purchase_9910022");
+    assert.equal(metaPayload.data[0]!.custom_data.value, 25);
+    assert.equal(metaPayload.data[0]!.user_data.fbp, "fb.1.1700000000.99");
+
+    const gaReqs = outbound.filter((r) => r.url.includes("google-analytics.com"));
+    assert.equal(gaReqs.length, 1, "GA4 must receive exactly ONE verified $25 purchase");
+    const gaPayload = JSON.parse(gaReqs[0]!.body) as { client_id: string; events: { name: string; params: { transaction_id: string; value: number } }[] };
+    assert.equal(gaPayload.client_id, "777.888");
+    assert.equal(gaPayload.events[0]!.name, "purchase");
+    assert.equal(gaPayload.events[0]!.params.transaction_id, "9910022");
+    assert.equal(gaPayload.events[0]!.params.value, 25);
+  });
+
+  it("preserves legacy encode:'engine' context.archway.click_ids (snake_case), campaign, and user_id through ingest and delivery", async () => {
+    const res = await t.call("POST", "/v1/batch", {
+      key: w.writeKey,
+      body: {
+        sentAt: "2026-12-11T11:59:50.000Z",
+        consent: { analytics: true, marketing: true, preferences: true, sale_of_data: true },
+        events: [{
+          event_id: "evt_engine_snake_01",
+          name: "page_viewed",
+          timestamp: "2026-12-11T11:59:40.000Z",
+          clientId: "cid_eng_snake_1",
+          sessionId: "sess_eng_snake_1",
+          context: {
+            document: { location: { href: "https://archway-demo.example.com/hats" }, referrer: "https://instagram.com", title: "Hats" },
+            navigator: { userAgent: "Mozilla/5.0", language: "en-US" },
+            archway: {
+              v: 1,
+              user_id: "u_eng_99",
+              click_ids: { ga: "GA1.1.333.444", gclid: "g_eng_99", fbclid: "fb_eng_99", aleid: "al_eng_99" },
+              campaign: { source: "meta", medium: "cpc", campaign: "spring_launch" },
+            },
+          },
+          data: {},
+        }],
+      },
+    });
+    assert.equal(res.status, 202, res.text);
+    assert.equal(res.json.accepted, 1);
+
+    const [row] = await t.deps.db.select().from(events).where(eq(events.eventId, "evt_engine_snake_01"));
+    assert.ok(row);
+    const payload = row.payload as {
+      identity: { user_id: string | null };
+      context: { click_ids: Record<string, string>; campaign?: Record<string, string> };
+    };
+    assert.equal(payload.identity.user_id, "u_eng_99");
+    assert.deepEqual(payload.context.click_ids, { ga: "GA1.1.333.444", gclid: "g_eng_99", fbclid: "fb_eng_99", aleid: "al_eng_99" });
+    assert.deepEqual(payload.context.campaign, { source: "meta", medium: "cpc", name: "spring_launch" });
+
+    await runWorkerOnce(t.deps);
+    const metaReq = outbound.find((r) => r.url.includes("graph.facebook.com"));
+    assert.ok(metaReq, "expected Meta delivery for legacy engine event");
+    const metaData = JSON.parse(metaReq.body) as { data: { user_data: { fbc?: string } }[] };
+    assert.match(metaData.data[0]!.user_data.fbc ?? "", /^fb\.1\.\d+\.fb_eng_99$/, "Meta fbc must preserve snake_case archway.click_ids.fbclid");
+    const gaReq = outbound.find((r) => r.url.includes("google-analytics.com"));
+    assert.ok(gaReq, "expected GA4 delivery for legacy engine event");
+    assert.equal((JSON.parse(gaReq.body) as { client_id: string }).client_id, "333.444");
   });
 });
 
