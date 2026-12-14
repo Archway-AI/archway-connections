@@ -1,9 +1,8 @@
 // The one boundary that accepts other spellings. Producers (Archway Pixel, Shopify-named events, Segment analytics-next/swift/kotlin/server SDKs)
 // are rewritten to the canonical envelope here, then parsed once. Nothing else in the service knows the aliases.
 import { z } from "zod";
-import { ConsentScope } from "./consent.ts";
-import type { ConsentBlock } from "./consent.ts";
-import { EventEnvelope, LEGACY_PROTOCOL_VERSIONS, PROTOCOL_VERSION } from "./event.ts";
+import { allowsIdentityLinking, ConsentBlock, effectiveScope } from "./consent.ts";
+import { EventEnvelope, LEGACY_PROTOCOL_VERSIONS, PROTOCOL_VERSION, sourceTrust } from "./event.ts";
 import type { ArchwayEvent, EventSource } from "./event.ts";
 import { toMinor } from "./money.ts";
 import { PIXEL_EVENT_ALIASES, SEGMENT_EVENT_ALIASES, SHOPIFY_EVENT_ALIASES, toSnakeEventName } from "./names.ts";
@@ -17,6 +16,58 @@ const str = (v: unknown): string | undefined => (typeof v === "string" && v ? v 
 const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 
 const LEGACY_PROTOCOLS: ReadonlySet<string> = new Set(LEGACY_PROTOCOL_VERSIONS);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SHOPIFY_GID_RE = /^gid:\/\/shopify\/[A-Za-z]+\/([^/?#]+)(?:[?#].*)?$/i;
+const SAFE_ORDER_ID_RE = /^[A-Za-z0-9_.:-]{1,100}$/;
+
+function bareShopifyId(raw: string): string {
+  const trimmed = raw.trim();
+  const m = SHOPIFY_GID_RE.exec(trimmed);
+  return m ? m[1]! : trimmed;
+}
+
+const UNDECIDED_CONSENT_KEYS = new Set([
+  "scope",
+  "policy_revision",
+  "analytics_storage",
+  "ad_storage",
+  "ad_user_data",
+  "ad_personalization",
+  "functionality_storage",
+  "sale_of_data",
+  "gpc",
+  "region",
+  "source",
+]);
+
+/**
+ * True when a schema-valid consent block represents an undecided pre-consent capture placeholder (`scope: "unknown"`,
+ * only recognized canonical/`@archwayai/pixel` consent fields present, every present purpose/functionality/sale_of_data
+ * field still `"unknown"`, and storable), such as `@archwayai/pixel` events buffered before the CMP banner was
+ * answered. `gpc: true` is allowed here as a browser marketing cap and is preserved onto the promoted consent block
+ * so marketing consent can never bypass GPC.
+ */
+export function isUndecidedConsent(c: ConsentBlock | undefined): boolean {
+  if (!c) return false;
+  const raw = obj(c);
+  if (!raw) return false;
+  for (const key of Object.keys(raw)) {
+    if (!UNDECIDED_CONSENT_KEYS.has(key)) return false;
+  }
+  const parsed = ConsentBlock.safeParse(c);
+  if (!parsed.success || parsed.data.scope !== "unknown") return false;
+  if (firstUnstorable(c)) return false;
+  if (raw.sale_of_data !== undefined && raw.sale_of_data !== "unknown") return false;
+  if (raw.functionality_storage !== undefined && raw.functionality_storage !== "unknown") return false;
+  if (raw.source !== undefined && (typeof raw.source !== "string" || raw.source.length > 32)) return false;
+  const { analytics_storage, ad_storage, ad_user_data, ad_personalization } = parsed.data;
+  return (
+    (analytics_storage === undefined || analytics_storage === "unknown") &&
+    (ad_storage === undefined || ad_storage === "unknown") &&
+    (ad_user_data === undefined || ad_user_data === "unknown") &&
+    (ad_personalization === undefined || ad_personalization === "unknown")
+  );
+}
 
 /**
  * Normalizes consent blocks from:
@@ -28,11 +79,20 @@ const LEGACY_PROTOCOLS: ReadonlySet<string> = new Set(LEGACY_PROTOCOL_VERSIONS);
 export function consentFromCategories(c: unknown): ConsentBlock | undefined {
   const o = obj(c);
   if (!o) return undefined;
-  if (ConsentScope.safeParse(o.scope).success) return o as ConsentBlock;
-  if (ConsentScope.safeParse(o.consent_scope).success) {
+  if (o.scope !== undefined) return o as ConsentBlock;
+  if (o.consent_scope !== undefined) {
     const out: Obj = { ...o, scope: o.consent_scope };
     delete out.consent_scope;
     return out as ConsentBlock;
+  }
+  const gpcField: Obj = o.gpc !== undefined ? { gpc: o.gpc } : {};
+  const saleOptOut = o.sale_of_data === false || o.sale_of_data === "denied";
+  const extraFallbackFields: Obj = {};
+  for (const k of [
+    "analytics_storage", "ad_storage", "ad_user_data", "ad_personalization",
+    "functionality_storage", "sale_of_data", "gpc", "policy_revision", "region",
+  ] as const) {
+    if (o[k] !== undefined) extraFallbackFields[k] = o[k];
   }
   const prefs = obj(o.categoryPreferences);
   if (prefs) {
@@ -41,17 +101,21 @@ export function consentFromCategories(c: unknown): ConsentBlock | undefined {
     const marketing = lowered.get("marketing") ?? lowered.get("advertising") ?? lowered.get("targeting") ?? lowered.get("c0004");
     const analytics = lowered.get("analytics") ?? lowered.get("performance") ?? lowered.get("c0002");
     // Fail closed when analytics is explicitly denied: the linear scope hierarchy cannot grant marketing without also granting analytics/identity linking.
-    if (analytics === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ad_personalization: "denied" };
-    if (marketing === true) return { scope: "marketing", analytics_storage: analytics === true ? "granted" : undefined, ad_storage: "granted", ad_user_data: "granted" };
-    if (analytics === true) return { scope: "analytics", analytics_storage: "granted", ad_storage: "denied", ad_user_data: "denied" };
-    if (marketing === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied" };
-    return { scope: "unknown" };
+    if (analytics === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ad_personalization: "denied", ...gpcField } as ConsentBlock;
+    if (marketing === true) return { scope: "marketing", analytics_storage: analytics === true ? "granted" : undefined, ad_storage: "granted", ad_user_data: saleOptOut ? "denied" : "granted", ...gpcField } as ConsentBlock;
+    if (analytics === true) return { scope: "analytics", analytics_storage: "granted", ad_storage: "denied", ad_user_data: "denied", ...gpcField } as ConsentBlock;
+    if (marketing === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ...gpcField } as ConsentBlock;
+    return { scope: "unknown", ...extraFallbackFields } as ConsentBlock;
+  }
+  if ((o.analytics !== undefined && typeof o.analytics !== "boolean") || (o.marketing !== undefined && typeof o.marketing !== "boolean")) {
+    return undefined;
   }
   const { analytics, marketing } = o;
-  if (analytics === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ad_personalization: "denied" };
-  if (marketing === true) return { scope: "marketing", analytics_storage: analytics === true ? "granted" : undefined, ad_storage: "granted", ad_user_data: o.sale_of_data === false ? "denied" : "granted" };
-  if (analytics === true) return { scope: "analytics", analytics_storage: "granted", ad_storage: "denied", ad_user_data: "denied" };
-  return { scope: "unknown" };
+  if (analytics === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ad_personalization: "denied", ...gpcField } as ConsentBlock;
+  if (marketing === true) return { scope: "marketing", analytics_storage: analytics === true ? "granted" : undefined, ad_storage: "granted", ad_user_data: saleOptOut ? "denied" : "granted", ...gpcField } as ConsentBlock;
+  if (analytics === true) return { scope: "analytics", analytics_storage: "granted", ad_storage: "denied", ad_user_data: "denied", ...gpcField } as ConsentBlock;
+  if (marketing === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ...gpcField } as ConsentBlock;
+  return { scope: "unknown", ...extraFallbackFields } as ConsentBlock;
 }
 
 /** True when the raw payload explicitly stated consent (top-level `consent` or Segment `context.consent`), as opposed to relying on source defaults. */
@@ -124,7 +188,14 @@ function normalizeProductItem(raw: unknown, currency: string | undefined): Obj |
 
 export type NormalizeDefaults = {
   source?: EventSource;
+  /** Fallback default consent applied ONLY when an event omits consent (never overrides explicit per-event `unknown`). */
   consent?: ConsentBlock;
+  /**
+   * Explicit batch-level release-time consent (e.g. `{ consent, events }`). Applied when an event omits consent OR
+   * carries a schema-valid undecided capture-time placeholder (`isUndecidedConsent`), preserving any capture-time
+   * `gpc: true` marketing cap and never overriding explicit `denied`, `analytics`, or `marketing` per-event decisions.
+   */
+  batchConsent?: ConsentBlock;
   environment?: "test" | "preview" | "production";
   now?: Date;
   /** Optional batch-level client flush time (`sentAt`/`sent_at`), inherited when the event omits `sent_at`. */
@@ -160,7 +231,34 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   ctx.user_agent ??= str(ctx.userAgent) ?? str(obj(ctx.navigator)?.userAgent);
   ctx.locale ??= str(obj(ctx.navigator)?.language);
   const archway = obj(ctx.archway);
-  if (archway?.clickIds && !ctx.click_ids) ctx.click_ids = archway.clickIds;
+  const existingClickIds = obj(ctx.click_ids);
+  const hasOwnClickIds = ctx.click_ids !== undefined && (!existingClickIds || Object.keys(existingClickIds).length > 0);
+  const archwaySnakeClickIds = archway?.click_ids;
+  const archwaySnakeEmptyObj = obj(archwaySnakeClickIds) !== undefined && Object.keys(obj(archwaySnakeClickIds)!).length === 0;
+  // Preserve malformed raw values so ClickIds schema rejects them; only fall through from an empty `{}` snake_case object to camelCase.
+  const archwayRawClickIds =
+    archwaySnakeClickIds !== undefined && !archwaySnakeEmptyObj
+      ? archwaySnakeClickIds
+      : archway?.clickIds !== undefined
+        ? archway.clickIds
+        : archwaySnakeClickIds;
+  if (archwayRawClickIds !== undefined && !hasOwnClickIds) ctx.click_ids = archwayRawClickIds;
+  const existingCampaign = obj(ctx.campaign);
+  const hasOwnCampaign = ctx.campaign !== undefined && (!existingCampaign || Object.keys(existingCampaign).length > 0);
+  if (archway?.campaign !== undefined && !hasOwnCampaign) {
+    const archwayCampaign = obj(archway.campaign);
+    if (!archwayCampaign) {
+      ctx.campaign = archway.campaign;
+    } else {
+      const camp: Obj = {};
+      if (str(archwayCampaign.source)) camp.source = str(archwayCampaign.source);
+      if (str(archwayCampaign.medium)) camp.medium = str(archwayCampaign.medium);
+      if (str(archwayCampaign.name) ?? str(archwayCampaign.campaign)) camp.name = str(archwayCampaign.name) ?? str(archwayCampaign.campaign);
+      if (str(archwayCampaign.term)) camp.term = str(archwayCampaign.term);
+      if (str(archwayCampaign.content)) camp.content = str(archwayCampaign.content);
+      if (Object.keys(camp).length > 0) ctx.campaign = camp;
+    }
+  }
   const rawDevice = obj(ctx.device);
   const rawOs = obj(ctx.os);
   const rawApp = obj(ctx.app);
@@ -248,12 +346,31 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   };
   identity.instance_id = resolveIdentityField(identity.instance_id, r.clientId, r.client_id, r.anonymous_id, r.anonymousId);
   identity.session_id = resolveIdentityField(identity.session_id, r.sessionId, r.session_id);
-  identity.user_id = resolveIdentityField(identity.user_id, r.userId, r.user_id);
+  identity.user_id = resolveIdentityField(identity.user_id, r.userId, r.user_id, archway?.user_id);
   out.identity = identity;
   for (const k of ["clientId", "client_id", "anonymous_id", "anonymousId", "sessionId", "session_id", "userId", "user_id"]) delete out[k];
 
-  // Consent: explicit event consent, else Segment `context.consent`, else batch/source default.
-  out.consent = consentFromCategories(r.consent) ?? consentFromCategories(rawCtx.consent) ?? defaults.consent ?? { scope: "unknown" };
+  // Consent: explicit decided per-event consent wins; explicit malformed consent is preserved for schema rejection;
+  // schema-valid undecided capture-time `unknown` placeholders (explicit `scope`/`consent_scope: "unknown"`, e.g. Pixel
+  // held pre-consent events) inherit explicit release-time `batchConsent` while preserving any `gpc: true` marketing cap.
+  // Fallback `defaults.consent` never overrides explicit per-event consent.
+  const rawEventConsent = r.consent !== undefined ? r.consent : rawCtx.consent;
+  if (rawEventConsent !== undefined) {
+    const eventConsent = consentFromCategories(rawEventConsent);
+    const rawConsentObj = obj(rawEventConsent);
+    const explicitUnknownScope = rawConsentObj?.scope === "unknown" || rawConsentObj?.consent_scope === "unknown";
+    if (!eventConsent) {
+      out.consent = rawConsentObj ? { ...rawConsentObj, scope: null } : rawEventConsent;
+    } else if (explicitUnknownScope && isUndecidedConsent(eventConsent) && defaults.batchConsent) {
+      const promoted: ConsentBlock = eventConsent.gpc === true ? { ...defaults.batchConsent, gpc: true } : defaults.batchConsent;
+      const parsedPromoted = ConsentBlock.safeParse(promoted);
+      out.consent = parsedPromoted.success && effectiveScope(parsedPromoted.data) !== "unknown" ? promoted : eventConsent;
+    } else {
+      out.consent = eventConsent;
+    }
+  } else {
+    out.consent = defaults.batchConsent ?? defaults.consent ?? { scope: "unknown" };
+  }
 
   // Properties and traits.
   const rawTraits: Obj = { ...(obj(r.traits) ?? {}) };
@@ -285,10 +402,18 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   }
   delete out.category; delete out.groupId; delete out.group_id; delete out.previousId; delete out.previous_id;
 
-  // Segment & @archwayai/pixel commerce property normalization (`orderId`, decimal `revenue`/`total`, `product`/`products` -> `items`).
-  if (str(properties.orderId) && !properties.order_id) {
-    properties.order_id = str(properties.orderId);
+  // Segment & @archwayai/pixel commerce property normalization (`orderId`, Shopify GIDs, `conversion_key`, decimal `revenue`/`total`, `product`/`products` -> `items`).
+  if (str(properties.orderId)?.trim() && !str(properties.order_id)?.trim()) {
+    properties.order_id = str(properties.orderId)!.trim();
     delete properties.orderId;
+  }
+  const convKey = str(properties.conversion_key);
+  if (!str(properties.order_id)?.trim() && convKey?.startsWith("order:")) {
+    const tail = convKey.slice("order:".length).trim();
+    if (tail) properties.order_id = tail;
+  }
+  if (str(properties.order_id)) {
+    properties.order_id = bareShopifyId(str(properties.order_id)!);
   }
   const rawCurrency = str(properties.currency);
   const currency = rawCurrency && /^[A-Za-z]{3}$/.test(rawCurrency) ? rawCurrency.toUpperCase() : undefined;
@@ -334,6 +459,28 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   delete out.id;
   if (r.id && !r.event_id) out.event_id = r.id;
   if (r.messageId && !r.event_id) out.event_id = r.messageId;
+
+  // Paid-order dedup for `@archwayai/pixel` `encode: "archway"` browser `purchase_observed` events:
+  // when a consented client (`trust < 2`) UUID event carries `conversion_key: "order:..."` and an already-safe,
+  // untruncated `order_id`, derive `purchase_<bareOrderId>` so browser observations share the exact same `event_id`
+  // as `encode: "engine"` and Commerce server `orders/paid` without risking character-replacement or truncation collisions.
+  // Gated on `allowsIdentityLinking` so `denied`/`unknown` events never leak `order_id` into `event_id`.
+  const parsedConsent = ConsentBlock.safeParse(out.consent);
+  const resolvedScope = parsedConsent.success ? effectiveScope(parsedConsent.data) : "unknown";
+  const normalizedOrderId = str(properties.order_id);
+  if (
+    canonical === "purchase_observed" &&
+    sourceTrust(resolvedSource) < 2 &&
+    allowsIdentityLinking(resolvedScope) &&
+    normalizedOrderId &&
+    SAFE_ORDER_ID_RE.test(normalizedOrderId) &&
+    /[A-Za-z0-9]/.test(normalizedOrderId) &&
+    convKey?.startsWith("order:") &&
+    typeof out.event_id === "string" &&
+    UUID_RE.test(out.event_id)
+  ) {
+    out.event_id = `purchase_${normalizedOrderId}`;
+  }
   return out;
 }
 

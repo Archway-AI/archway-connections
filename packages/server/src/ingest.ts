@@ -1,6 +1,6 @@
 // Ingest: raw producer input -> validated, consent-gated, stored once, routed. The same function serves the track API, the engine source and the pixel forward.
 import { createHash } from "node:crypto";
-import { applyConsentGate, effectiveScope, hasStatedConsent, legacyPersonKeyAliases, parseEvent, personKeys, sourceTrust } from "@archwayai/connections-spec";
+import { applyConsentGate, ConsentBlock, consentFromCategories, effectiveScope, firstUnstorable, hasStatedConsent, legacyPersonKeyAliases, parseEvent, personKeys, sourceTrust } from "@archwayai/connections-spec";
 import type { ArchwayEvent, NormalizeDefaults } from "@archwayai/connections-spec";
 import { and, desc, eq, gte, lt, lte, ne, or, sql } from "drizzle-orm";
 import type { Deps } from "./deps.ts";
@@ -393,9 +393,23 @@ async function enrichServerPurchaseFromLateBrowser(tx: Deps, source: SourceRow, 
 export async function ingestRaw(deps: Deps, source: SourceRow, raw: unknown[], meta: RequestMeta, batchConsent?: unknown): Promise<IngestResult[]> {
   const results: IngestResult[] = new Array<IngestResult>(raw.length);
   const todo: { at: number; event: ArchwayEvent; stated: boolean; raw: unknown }[] = [];
+  let normalizedBatchConsent: ConsentBlock | undefined;
+  if (batchConsent !== undefined) {
+    const candidate = consentFromCategories(batchConsent);
+    const parsedBatch = candidate ? ConsentBlock.safeParse(candidate) : undefined;
+    if (!parsedBatch?.success || firstUnstorable(parsedBatch.data)) {
+      return raw.map((item) => {
+        const rec = item as { event_id?: unknown; messageId?: unknown } | null | undefined;
+        const id = typeof rec?.event_id === "string" ? rec.event_id : typeof rec?.messageId === "string" ? rec.messageId : null;
+        return { event_id: id, status: "rejected", issues: [{ path: "consent", message: "invalid batch consent" }] };
+      });
+    }
+    normalizedBatchConsent = candidate;
+  }
+  const baseDefaults = defaultsFor(source, meta, deps);
+  const parseDefaults = normalizedBatchConsent ? { ...baseDefaults, batchConsent: normalizedBatchConsent } : baseDefaults;
   for (const [at, item] of raw.entries()) {
-    const withBatchConsent = batchConsent !== undefined && item && typeof item === "object" && !hasStatedConsent(item) ? { ...(item as object), consent: batchConsent } : item;
-    const parsed = parseEvent(withBatchConsent, defaultsFor(source, meta, deps));
+    const parsed = parseEvent(item, parseDefaults);
     const rec = item as { event_id?: unknown; messageId?: unknown } | null | undefined;
     const id = typeof rec?.event_id === "string" ? rec.event_id : typeof rec?.messageId === "string" ? rec.messageId : null;
     if (!parsed.ok) results[at] = { event_id: id, status: "rejected", issues: parsed.issues };
@@ -404,7 +418,7 @@ export async function ingestRaw(deps: Deps, source: SourceRow, raw: unknown[], m
       const event = source.kind === "pixel" && parsed.event.source !== "web" && parsed.event.source !== "ios" && parsed.event.source !== "android"
         ? { ...parsed.event, source: "web" as const }
         : parsed.event;
-      todo.push({ at, event, stated: hasStatedConsent(withBatchConsent), raw: item });
+      todo.push({ at, event, stated: hasStatedConsent(item) || normalizedBatchConsent !== undefined, raw: item });
     }
   }
   if (todo.length === 0) return results;
