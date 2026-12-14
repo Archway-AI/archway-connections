@@ -13,21 +13,50 @@ mkdir -p "$BACKUP_DIR"
 chmod 700 "$BACKUP_DIR"
 
 # Keep the Postgres password off pg_dump's argv (visible in ps / /proc/<pid>/cmdline):
-# move any embedded :password@ segment into PGPASSWORD in the environment before calling pg_dump.
+# percent-decode any embedded :password@ segment (matching libpq URI semantics) into PGPASSWORD before calling pg_dump.
+uri_decode() {
+  str="$1"
+  out=""
+  while [ -n "$str" ]; do
+    case "$str" in
+      %[0-9A-Fa-f][0-9A-Fa-f]*)
+        hex="${str#%}"
+        hex="${hex%"${hex#??}"}"
+        oct="$(printf '%o' "0x$hex")"
+        out="${out}$(printf "\\$oct")"
+        str="${str#???}"
+        ;;
+      *)
+        ch="${str%"${str#?}"}"
+        out="${out}${ch}"
+        str="${str#?}"
+        ;;
+    esac
+  done
+  printf '%s' "$out"
+}
 PG_DSN="$DATABASE_URL"
 case "$PG_DSN" in
-  *://*:*@*)
+  *://*)
     scheme="${PG_DSN%%://*}"
     rest="${PG_DSN#*://}"
-    authority="${rest%%/*}"
-    path_and_query=""
-    case "$rest" in */*) path_and_query="/${rest#*/}" ;; esac
-    userinfo="${authority%@*}"
-    hostport="${authority##*@}"
-    pg_user="${userinfo%%:*}"
-    pg_pass="${userinfo#*:}"
-    export PGPASSWORD="$pg_pass"
-    PG_DSN="${scheme}://${pg_user}@${hostport}${path_and_query}"
+    # Extract authority strictly before '/' or '?' so '@' or ':' in query params (e.g. ?application_name=ops@prod) never misparses.
+    authority="${rest%%[/?]*}"
+    suffix="${rest#"$authority"}"
+    case "$authority" in
+      *@*)
+        userinfo="${authority%@*}"
+        hostport="${authority##*@}"
+        case "$userinfo" in
+          *:*)
+            pg_user="${userinfo%%:*}"
+            pg_pass="$(uri_decode "${userinfo#*:}")"
+            export PGPASSWORD="$pg_pass"
+            PG_DSN="${scheme}://${pg_user}@${hostport}${suffix}"
+            ;;
+        esac
+        ;;
+    esac
     ;;
 esac
 

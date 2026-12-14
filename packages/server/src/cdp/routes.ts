@@ -1,5 +1,6 @@
 // HTTP routes for Composable CDP compilation/simulation and Signed-Token In-App Eligibility & Bell Inbox Feed.
 import { createHmac, randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import {
   assertAudienceIrBounds,
   AudienceCompileError,
@@ -8,6 +9,7 @@ import {
   ClickHouseWarehouseDriver,
   DEFAULT_COMMERCE_SCHEMA_GRAPH,
   evaluateInAppEligibility,
+  filterRowByPrivacy,
   isSafeActionUrl,
   JourneyGraphSchema,
   PostgresWarehouseDriver,
@@ -36,7 +38,21 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const IN_APP_SYSTEM_SOURCE_NAME = "__archway_in_app_system";
 const SHOPPER_MAX_BODY_BYTES = 32 * 1024;
 const SHOPPER_RATE_LIMIT_PER_MIN = 120;
+const ANON_ELIGIBLE_WS_RATE_LIMIT_PER_MIN = 600;
 const MARK_ALL_READ_BATCH_LIMIT = 200;
+
+function trustedClientIp(c: Context, trustProxy: boolean): string | undefined {
+  if (!trustProxy) return undefined;
+  const xff = c.req.header("x-forwarded-for");
+  if (xff) {
+    const parts = xff.split(",").map((p) => p.trim()).filter(Boolean);
+    for (let i = parts.length - 1; i >= 0; i--) {
+      if (isIP(parts[i]!) !== 0) return parts[i];
+    }
+  }
+  const real = c.req.header("x-real-ip")?.trim();
+  return real && isIP(real) !== 0 ? real : undefined;
+}
 const AUDIENCE_RESOLVE_MAX_PROFILES = 50_000;
 const URL_FIELD_NAMES = new Set(["url", "href", "action_url", "actionurl", "src"]);
 
@@ -95,7 +111,8 @@ function hasUnstorableUnicode(value: unknown, depth = 0): boolean {
 }
 
 function findUnsafeEmbeddedUrl(value: unknown, path = "", depth = 0): string | null {
-  if (depth > 16 || !value || typeof value !== "object") return null;
+  if (!value || typeof value !== "object") return null;
+  if (depth > 16) return path || "nesting_depth_exceeded";
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {
       const bad = findUnsafeEmbeddedUrl(value[i], `${path}[${i}]`, depth + 1);
@@ -318,6 +335,11 @@ function mapMessageRow(row: Record<string, unknown>): InAppFeedMessage {
 export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: Deps): void {
   const secrets = () => inboxSigningSecrets(deps);
   const shopperLimiter = new MemoryRateLimiter();
+  // Isolate anonymous eligibility traffic from authenticated shoppers so rotating `x-archway-cid`
+  // can neither bypass limits nor evict authenticated shoppers' buckets.
+  const anonEligibleCidLimiter = new MemoryRateLimiter();
+  const anonEligibleScopeLimiter = new MemoryRateLimiter();
+  const trustProxy = deps.trustProxy === true;
   const shopperTooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: SHOPPER_MAX_BODY_BYTES }, 413);
   app.use("/v1/inbox", bodyLimit({ maxSize: SHOPPER_MAX_BODY_BYTES, onError: shopperTooLarge }));
   app.use("/v1/inbox/*", bodyLimit({ maxSize: SHOPPER_MAX_BODY_BYTES, onError: shopperTooLarge }));
@@ -363,8 +385,15 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
       if (!UUID_RE.test(wsHeader) || !cid || cid.length > 128) {
         return c.json({ error: "missing_workspace_or_cid" }, 401);
       }
-      rateKey = `elig:a:${canonicalUuid(wsHeader)}:${cid}`;
-      const gate = shopperLimiter.take(rateKey, SHOPPER_RATE_LIMIT_PER_MIN, now.getTime());
+      const wsCanon = canonicalUuid(wsHeader);
+      const scopeGate = anonEligibleScopeLimiter.take(
+        `elig:scope:${wsCanon}:${trustedClientIp(c, trustProxy) ?? "global"}`,
+        ANON_ELIGIBLE_WS_RATE_LIMIT_PER_MIN,
+        now.getTime(),
+      );
+      if (!scopeGate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(scopeGate.retryAfterSec) });
+      rateKey = `elig:a:${wsCanon}:${cid}`;
+      const gate = anonEligibleCidLimiter.take(rateKey, SHOPPER_RATE_LIMIT_PER_MIN, now.getTime());
       if (!gate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
       workspaceId = wsHeader;
     }
@@ -1052,16 +1081,23 @@ export function mountAdminCdpRoutes(
     };
     const epChannels = endpointVariants[channel];
     const pgEpChannels = sql`ARRAY[${sql.join(epChannels.map((v) => sql`${v}`), sql`, `)}]::text[]`;
-    const epRes = await deps.db.execute<{ address_or_token: string; status: string }>(
-      sql`SELECT address_or_token, status FROM cdp_channel_endpoints
+    const epRes = await deps.db.execute<{ endpoint_id: string; address_or_token: string; status: string }>(
+      sql`SELECT endpoint_id, address_or_token, status FROM cdp_channel_endpoints
           WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid AND channel = ANY(${pgEpChannels}) AND status = 'active'
           ORDER BY last_seen_at DESC LIMIT 1`,
     );
+    const selectedEndpoint = epRes.rows[0];
+    // Resolve consent applicable ONLY to the selected active endpoint (endpoint-specific entries take precedence on timestamp ties,
+    // profile-wide `endpoint_id IS NULL` entries apply otherwise, and entries for OTHER endpoints are never applied).
+    const endpointFilter = selectedEndpoint
+      ? sql`AND (endpoint_id = ${selectedEndpoint.endpoint_id}::uuid OR endpoint_id IS NULL)`
+      : sql`AND endpoint_id IS NULL`;
     const consentRes = await deps.db.execute<{ status: string; effective_at: Date | string }>(
       sql`SELECT status, effective_at FROM cdp_consent_ledger
           WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid
             AND channel = ${channel} AND purpose = ${purpose} AND effective_at <= ${nowIso}::timestamptz
-          ORDER BY effective_at DESC LIMIT 1`,
+            ${endpointFilter}
+          ORDER BY effective_at DESC, (endpoint_id IS NOT NULL) DESC LIMIT 1`,
     );
     const suppressed = prof.suppressed_at !== null;
     let consentStatus = consentRes.rows[0]?.status ?? "not_subscribed";
@@ -1126,16 +1162,22 @@ export function mountAdminCdpRoutes(
       }
     }
     const hasConsent = !suppressed && consentStatus === "subscribed";
+    const safeAttributes = filterRowByPrivacy(
+      DEFAULT_COMMERCE_SCHEMA_GRAPH,
+      "customers",
+      prof.attributes ?? {},
+      "internal_personalization",
+    ).row;
     return c.json({
       profile_id: profileId,
       as_of: nowIso,
       channel,
       purpose,
-      address: epRes.rows[0]?.address_or_token ?? null,
+      address: selectedEndpoint?.address_or_token ?? null,
       suppressed,
       consent_status: consentStatus,
       has_marketing_consent: hasConsent,
-      attributes: prof.attributes ?? {},
+      attributes: safeAttributes,
     });
   });
 }

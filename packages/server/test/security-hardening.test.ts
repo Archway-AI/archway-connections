@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,7 +13,8 @@ import {
   webhookUrlProblem,
 } from "@archwayai/connections-destinations";
 import { EnvCredentialSource } from "@archwayai/connections-sdk";
-import { signCustomerToken } from "@archwayai/connections-cdp";
+import { PostgresJourneyRunner, signCustomerToken } from "@archwayai/connections-cdp";
+import type { JourneyGraph, JourneySqlClient } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import { SlackWebhookNotifier } from "../src/alerts.ts";
 import { seal, unseal } from "../src/secrets.ts";
@@ -398,14 +399,14 @@ describe("Server adversarial security hardening (real Postgres 18)", () => {
         env: {
           PATH: `${stubs}:/usr/bin:/bin`,
           BACKUP_DIR: join(tmp, "pg"),
-          DATABASE_URL: "postgresql://conn:SUPER_SECRET_PG_PASS@127.0.0.1:5432/connections",
+          DATABASE_URL: "postgresql://conn:p%40ss%3Aword%25SECRET@127.0.0.1:5432/connections",
         },
       });
       assert.equal(run.status, 0, run.stderr);
       const pgArgv = readFileSync(join(tmp, "pg.argv"), "utf8");
       const pgPass = readFileSync(join(tmp, "pg.pass"), "utf8");
-      assert.ok(!pgArgv.includes("SUPER_SECRET_PG_PASS"), `Postgres password leaked on pg_dump argv: ${pgArgv}`);
-      assert.equal(pgPass, "SUPER_SECRET_PG_PASS");
+      assert.ok(!pgArgv.includes("SECRET"), `Postgres password leaked on pg_dump argv: ${pgArgv}`);
+      assert.equal(pgPass, "p@ss:word%SECRET");
 
       // Invalid CLICKHOUSE_DATABASE rejected cleanly
       const badDb = spawnSync("/bin/sh", [script], {
@@ -423,5 +424,165 @@ describe("Server adversarial security hardening (real Postgres 18)", () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("Review round hardening: over-depth payload rejection, endpoint-scoped recipient consent + Privacy Firewall, bridge withdrawal check, and direct UUID priority", async () => {
+    // 1. Over-depth (>16 levels) nested URL payload fails closed with 400
+    let deep: Record<string, unknown> = { href: "javascript:alert(1)" };
+    for (let i = 0; i < 18; i++) deep = { nested: deep };
+    const deepRes = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/in-app/messages`, {
+      admin: true,
+      body: { profile_id: randomUUID(), payload: deep },
+    });
+    assert.equal(deepRes.status, 400);
+    assert.match(deepRes.text, /unsafe URL/);
+
+    // 2. /recipient isolates endpoint-specific consent AND filters attributes via Privacy Firewall
+    const recipProfile = randomUUID();
+    const epA = randomUUID();
+    const epB = randomUUID();
+    const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+    await t.deps.db.execute(sql`
+      INSERT INTO cdp_profiles (workspace_id, profile_id, attributes)
+      VALUES (${w.workspaceId}::uuid, ${recipProfile}::uuid, '{"first_name":"Ada","country":"US","ssn_last4":"1234","raw_email":"secret@example.com","email_hash":"abcd"}'::jsonb)
+    `);
+    await t.deps.db.execute(sql`
+      INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at)
+      VALUES (${w.workspaceId}::uuid, ${epA}::uuid, ${recipProfile}::uuid, 'email', 'a@example.com', ${sha("a@example.com")}, 'active', '2026-12-14T10:00:00Z'::timestamptz),
+             (${w.workspaceId}::uuid, ${epB}::uuid, ${recipProfile}::uuid, 'email', 'b@example.com', ${sha("b@example.com")}, 'active', '2026-12-14T11:00:00Z'::timestamptz)
+    `);
+    // Endpoint B unsubscribed at 11:05, Endpoint A subscribed newer at 11:10 -> active endpoint is B, so B MUST stay unsubscribed!
+    await t.deps.db.execute(sql`
+      INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, endpoint_id, channel, purpose, status, source, effective_at)
+      VALUES (${randomUUID()}::uuid, ${w.workspaceId}::uuid, ${recipProfile}::uuid, ${epB}::uuid, 'email', 'marketing', 'unsubscribed', 'link', '2026-12-14T11:05:00Z'::timestamptz),
+             (${randomUUID()}::uuid, ${w.workspaceId}::uuid, ${recipProfile}::uuid, ${epA}::uuid, 'email', 'marketing', 'subscribed', 'form', '2026-12-14T11:10:00Z'::timestamptz)
+    `);
+    const rec = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles/${recipProfile}/recipient?channel=email&purpose=marketing`, { admin: true });
+    assert.equal(rec.status, 200, rec.text);
+    assert.equal(rec.json.address, "b@example.com");
+    assert.equal(rec.json.consent_status, "unsubscribed");
+    assert.equal(rec.json.has_marketing_consent, false);
+    assert.deepEqual(rec.json.attributes, { first_name: "Ada", country: "US" });
+
+    // 3. Bridge honors withdrawalFor on late pre-withdrawal events AND ranks direct user_id UUID ahead of shared instance_id
+    const bobUuid = randomUUID();
+    const aliceUuid = randomUUID();
+    const withdrawnUuid = randomUUID();
+    await t.deps.db.execute(sql`
+      INSERT INTO cdp_profiles (workspace_id, profile_id)
+      VALUES (${w.workspaceId}::uuid, ${bobUuid}::uuid), (${w.workspaceId}::uuid, ${aliceUuid}::uuid), (${w.workspaceId}::uuid, ${withdrawnUuid}::uuid)
+    `);
+    await t.deps.db.execute(sql`
+      INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority)
+      VALUES (${w.workspaceId}::uuid, 'instance_id', 'shared_cid_uuid_rank', ${aliceUuid}::uuid, 40)
+    `);
+    const pool = (t.deps.db as unknown as { $client: JourneySqlClient }).$client;
+    const runner = new PostgresJourneyRunner({
+      sql: pool,
+      channelPort: { send: async () => ({ sendId: randomUUID(), status: "sent" }), retract: async () => {} },
+      now: () => clock,
+    });
+    const jId = randomUUID();
+    const vId = randomUUID();
+    const graph: JourneyGraph = {
+      journeyId: jId,
+      versionId: vId,
+      versionNum: 1,
+      entryNodeId: "e",
+      exitRules: [{ eventName: "custom_goal", matchCorrelationKey: false, reason: "goal" }],
+      nodes: [{ id: "e", type: "entry", triggerKind: "event", next: null }],
+    };
+    await t.deps.db.execute(sql`
+      INSERT INTO journeys (workspace_id, journey_id, name, status) VALUES (${w.workspaceId}::uuid, ${jId}::uuid, 'RankCheck', 'active')
+    `);
+    await t.deps.db.execute(sql`
+      INSERT INTO journey_versions (workspace_id, version_id, journey_id, version_num, graph_json) VALUES (${w.workspaceId}::uuid, ${vId}::uuid, ${jId}::uuid, 1, ${JSON.stringify(graph)}::jsonb)
+    `);
+    const { runId: bobRun } = await runner.enroll({ workspaceId: w.workspaceId, profileId: bobUuid, graph });
+    const { runId: aliceRun } = await runner.enroll({ workspaceId: w.workspaceId, profileId: aliceUuid, graph });
+    const { runId: wdRun } = await runner.enroll({ workspaceId: w.workspaceId, profileId: withdrawnUuid, graph });
+
+    // Bob's user_id is his direct profile UUID (no cdp_identities row), with Alice's shared browser instance_id -> Bob wins!
+    const bobEv = await t.call("POST", "/v1/track", {
+      key: w.writeKey,
+      body: evt({
+        event_id: "rank_bob_direct_uuid",
+        event_name: "custom_goal",
+        occurred_at: clock.toISOString(),
+        identity: { user_id: bobUuid, instance_id: "shared_cid_uuid_rank" },
+        consent: { scope: "analytics" },
+      }),
+    });
+    assert.equal(bobEv.status, 202, bobEv.text);
+    const bobStatus = (await t.deps.db.execute<{ status: string }>(sql`SELECT status FROM journey_runs WHERE run_id = ${bobRun}::uuid`)).rows[0]?.status;
+    const aliceStatus = (await t.deps.db.execute<{ status: string }>(sql`SELECT status FROM journey_runs WHERE run_id = ${aliceRun}::uuid`)).rows[0]?.status;
+    assert.equal(bobStatus, "exited", "direct user_id UUID profile must win over shared instance_id");
+    assert.notEqual(aliceStatus, "exited", "shared-browser Alice must not be exited by Bob's direct UUID event");
+
+    // Denied withdrawal at 12:00 (matched via pseudonymous instance_id kept through the denied consent gate)
+    // blocks a late-arriving event occurred at 11:30 from projecting into cdp_events or exiting journey!
+    const wdRes = await t.call("POST", "/v1/consent", {
+      key: w.writeKey,
+      body: {
+        event_id: "wd_deny_bridge_1",
+        occurred_at: "2026-12-14T12:00:00Z",
+        identity: { instance_id: "wd_inst_bridge_1" },
+        consent: { scope: "denied" },
+      },
+    });
+    assert.equal(wdRes.status, 202, wdRes.text);
+    const lateRes = await t.call("POST", "/v1/track", {
+      key: w.writeKey,
+      body: evt({
+        event_id: "late_pre_wd_bridge_1",
+        event_name: "custom_goal",
+        occurred_at: "2026-12-14T11:30:00Z",
+        identity: { user_id: withdrawnUuid, instance_id: "wd_inst_bridge_1" },
+        consent: { scope: "analytics" },
+      }),
+    });
+    assert.equal(lateRes.status, 202, lateRes.text);
+    const wdEvCount = (await t.deps.db.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM cdp_events WHERE event_id = 'late_pre_wd_bridge_1'`)).rows[0]?.n;
+    const wdStatus = (await t.deps.db.execute<{ status: string }>(sql`SELECT status FROM journey_runs WHERE run_id = ${wdRun}::uuid`)).rows[0]?.status;
+    assert.equal(wdEvCount, 0, "late event covered by denied withdrawal must NOT project to cdp_events");
+    assert.notEqual(wdStatus, "exited", "late event covered by denied withdrawal must NOT exit journey");
+  });
+
+  it("Review round hardening: spoofed engine shop headers cannot exhaust real shop quota and transient webhook DNS failures retry", async () => {
+    const { webhookAdapter } = await import("@archwayai/connections-destinations");
+    assert.equal(
+      webhookAdapter.classify({ message: "webhook url host hooks.example.com could not be resolved", network: true, ambiguous: false }),
+      "retry",
+      "transient DNS lookup failures must retry with backoff, not trigger 15-min reauth park",
+    );
+    assert.equal(
+      webhookAdapter.classify({ message: "webhook url host evil.example resolved to private or reserved address", code: "url_not_allowed" }),
+      "reauth",
+      "SSRF private-IP blocks must still pause as reauth",
+    );
+
+    // 605 spoofed invalid-HMAC requests from a different proxy IP for victim shop must NOT lock out the shop's post-HMAC bucket.
+    const bogusHeaders = {
+      "x-shopify-shop-domain": "sec.example.com",
+      "x-shopify-topic": "orders/paid",
+      "x-shopify-hmac-sha256": "invalid_sig",
+      "x-forwarded-for": "198.51.100.20",
+    };
+    for (let i = 0; i < 605; i++) {
+      const r = await t.call("POST", "/v1/sources/engine", { headers: bogusHeaders, body: { id: i } });
+      assert.equal(r.status, 401);
+    }
+    const validPayload = JSON.stringify({ id: "ord_rl_ok", created_at: clock.toISOString(), total_price: "25.00", currency: "USD" });
+    const validSig = signShopifyBody(validPayload, w.engineSecret);
+    const realRes = await t.call("POST", "/v1/sources/engine", {
+      headers: {
+        "x-shopify-shop-domain": "sec.example.com",
+        "x-shopify-topic": "orders/paid",
+        "x-shopify-hmac-sha256": validSig,
+        "x-forwarded-for": "203.0.113.55",
+      },
+      raw: validPayload,
+    });
+    assert.equal(realRes.status, 202, `real signed shop webhook must not be locked out by spoofed invalid-HMAC traffic: ${realRes.text}`);
   });
 });

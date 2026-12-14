@@ -51,7 +51,7 @@ docker compose -f compose.quickstart.yml up --build   # Postgres 18 + API + Work
 # Enable optional Composable CDP, Unified JourneyEngine & Bell Inbox on the same DB:
 # CONNECTIONS_CDP_ENABLED=1 docker compose -f compose.quickstart.yml up
 # Add optional ClickHouse OSS analytics acceleration:
-# CONNECTIONS_CDP_ENABLED=1 docker compose -f compose.quickstart.yml --profile clickhouse up
+# CLICKHOUSE_URL=http://clickhouse:8123 CONNECTIONS_CDP_ENABLED=1 docker compose -f compose.quickstart.yml --profile clickhouse up
 ```
 
 ### Local Node Process

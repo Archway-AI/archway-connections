@@ -36,6 +36,7 @@ export const MAX_ADMIN_BODY_BYTES = 1024 * 1024;
 export const MAX_BATCH_EVENTS = 100;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ENGINE_RATE_LIMIT_PER_MIN = 600;
+const ENGINE_PREAUTH_RATE_LIMIT_PER_MIN = 1200;
 
 type Env = { Variables: { source: SourceRow; parsedBody?: unknown; hasParsedBody?: boolean } };
 
@@ -122,7 +123,8 @@ export function createApp(deps: Deps) {
     await next();
   });
   const trustProxy = deps.trustProxy === true;
-  const engineLimiter = new MemoryRateLimiter();
+  const enginePreAuthLimiter = new MemoryRateLimiter();
+  const engineShopLimiter = new MemoryRateLimiter();
   const meta = (c: Context) => ({ ip: clientIp(c, trustProxy), userAgent: c.req.header("user-agent"), origin: c.req.header("origin") });
   const summarize = (results: Awaited<ReturnType<typeof ingestRaw>>) => {
     const accepted = results.filter((r) => r.status !== "rejected").length;
@@ -170,10 +172,13 @@ export function createApp(deps: Deps) {
   pub.post("/consent", handleTyped("consent", "consent_updated", "consent"));
   // ---- Engine source: the commerce engine's outbox deliveries, signed like Shopify webhooks.
   app.post("/v1/sources/engine", bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge }), async (c) => {
+    const nowMs = nowOf(deps).getTime();
+    // Rate-limit unauthenticated/pre-HMAC requests by verified proxy IP (or global bucket) BEFORE DB lookup,
+    // never by caller-supplied shop domain so spoofed headers cannot lock out real shops or evict shop buckets.
+    const preAuthKey = `engine:pre:${clientIp(c, trustProxy) ?? "global"}`;
+    const preGate = enginePreAuthLimiter.take(preAuthKey, ENGINE_PREAUTH_RATE_LIMIT_PER_MIN, nowMs);
+    if (!preGate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(preGate.retryAfterSec) });
     const shop = c.req.header("x-shopify-shop-domain")?.toLowerCase();
-    const rateBucket = `engine:${shop?.slice(0, 128) || clientIp(c, trustProxy) || "anon"}`;
-    const gate = engineLimiter.take(rateBucket, ENGINE_RATE_LIMIT_PER_MIN, nowOf(deps).getTime());
-    if (!gate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
     const raw = await c.req.text();
     const topic = c.req.header("x-shopify-topic")?.toLowerCase() ?? "";
     const unauthorized = () => c.json({ error: "unauthorized" }, 401);
@@ -183,6 +188,8 @@ export function createApp(deps: Deps) {
     // The same answer for an unknown shop and a bad signature: no way to probe which shops exist.
     if (!row?.source.hmacSecretSealed || !verifyShopifyHmac(raw, c.req.header("x-shopify-hmac-sha256"), unseal(row.source.hmacSecretSealed, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys }))) return unauthorized();
     const source = row.source;
+    const shopGate = engineShopLimiter.take(`engine:shop:${source.workspaceId}:${shop}`, ENGINE_RATE_LIMIT_PER_MIN, nowMs);
+    if (!shopGate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(shopGate.retryAfterSec) });
     if (!(ENGINE_TOPICS as readonly string[]).includes(topic)) return c.json({ status: "ignored", topic });
     const now = nowOf(deps);
     const recordRejection = async (code: string, error: string, ids?: { orderId?: string; refundId?: string }, issues?: { path: string; message: string }[]) => {

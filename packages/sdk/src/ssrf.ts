@@ -1,6 +1,9 @@
 // Shared SSRF guard: full 128-bit IPv6 + IPv4 private/reserved classification, hostname blocking, and DNS lookup validation.
 import { lookup as dnsLookup } from "node:dns/promises";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import { Readable } from "node:stream";
 
 /** Returns true if an IPv4 dotted-quad string falls in any private, loopback, link-local, metadata, CGNAT, documentation, or multicast/reserved range. */
 export function isPrivateIpv4(ip: string): boolean {
@@ -123,26 +126,152 @@ export type DnsLookupFn = (hostname: string) => Promise<readonly { address: stri
 
 const defaultDnsLookup: DnsLookupFn = async (hostname) => dnsLookup(hostname, { all: true, verbatim: true });
 
+export type ResolvedAddress = { readonly address: string; readonly family: 4 | 6 };
+
+export type PublicDnsResolution =
+  | { readonly ok: true; readonly address: string; readonly family: 4 | 6; readonly addresses: readonly ResolvedAddress[] }
+  | { readonly ok: false; readonly kind: "blocked" | "lookup_failed"; readonly error: string };
+
+/**
+ * Resolves `hostname` via DNS, verifies EVERY returned A/AAAA record is a public unicast IP,
+ * and returns all validated addresses so pinned sockets support dual-stack Happy Eyeballs without DNS rebinding.
+ */
+export async function resolvePublicDns(hostname: string, lookupFn: DnsLookupFn = defaultDnsLookup): Promise<PublicDnsResolution> {
+  const host = hostname.toLowerCase().replace(/\.+$/, "");
+  if (isBlockedHostname(host)) return { ok: false, kind: "blocked", error: `host ${hostname} is private or reserved` };
+  const unbracketed = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  const ipVer = isIP(unbracketed);
+  if (ipVer === 4 || ipVer === 6) {
+    const rec: ResolvedAddress = { address: unbracketed, family: ipVer };
+    return { ok: true, address: rec.address, family: rec.family, addresses: [rec] };
+  }
+  let records: readonly { address: string; family: number }[];
+  try {
+    records = await lookupFn(host);
+  } catch {
+    return { ok: false, kind: "lookup_failed", error: `host ${hostname} could not be resolved` };
+  }
+  if (!records || records.length === 0) return { ok: false, kind: "lookup_failed", error: `host ${hostname} resolved to no addresses` };
+  const validated: ResolvedAddress[] = [];
+  for (const rec of records) {
+    if (isPrivateIp(rec.address)) {
+      return { ok: false, kind: "blocked", error: `host ${hostname} resolved to private or reserved address` };
+    }
+    validated.push({ address: rec.address, family: rec.family === 6 ? 6 : 4 });
+  }
+  const first = validated[0]!;
+  return { ok: true, address: first.address, family: first.family, addresses: validated };
+}
+
 /**
  * Resolves `hostname` via DNS and verifies every returned A/AAAA record is a public unicast IP.
  * Returns an error string when any resolved IP is private/reserved (or DNS returns no addresses), else `undefined`.
  */
 export async function publicDnsProblem(hostname: string, lookupFn: DnsLookupFn = defaultDnsLookup): Promise<string | undefined> {
-  const host = hostname.toLowerCase().replace(/\.+$/, "");
-  if (isBlockedHostname(host)) return `host ${hostname} is private or reserved`;
-  const unbracketed = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
-  if (isIP(unbracketed) !== 0) return undefined;
-  let records: readonly { address: string; family: number }[];
-  try {
-    records = await lookupFn(host);
-  } catch {
-    return `host ${hostname} could not be resolved`;
+  const res = await resolvePublicDns(hostname, lookupFn);
+  return res.ok ? undefined : res.error;
+}
+
+/**
+ * Returns a `fetch`-compatible transport that pins every socket connection for `expectedHostname` directly
+ * to pre-validated public IP(s) via Node's native `http`/`https` `lookup` hook while preserving
+ * the `Host` header, Happy Eyeballs multi-address fallback, RFC 6066 TLS SNI (`servername` for DNS names only),
+ * certificate hostname verification, `AbortSignal`, and manual redirects.
+ */
+export function createPinnedFetch(
+  expectedHostname: string,
+  target: string | readonly ResolvedAddress[],
+  family?: 4 | 6,
+): typeof fetch {
+  const normalizedHost = expectedHostname.toLowerCase().replace(/\.+$/, "");
+  const pinnedRecords: readonly ResolvedAddress[] =
+    typeof target === "string"
+      ? [{ address: target, family: family ?? (isIP(target) === 6 ? 6 : 4) }]
+      : target;
+  if (pinnedRecords.length === 0) {
+    throw new Error("createPinnedFetch requires at least one validated address");
   }
-  if (!records || records.length === 0) return `host ${hostname} resolved to no addresses`;
-  for (const rec of records) {
-    if (isPrivateIp(rec.address)) {
-      return `host ${hostname} resolved to private or reserved address`;
+  const primary = pinnedRecords[0]!;
+  return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const url = new URL(rawUrl);
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      throw new Error(`Pinned fetch refused unsupported protocol ${url.protocol}`);
     }
-  }
-  return undefined;
+    if (url.hostname.toLowerCase().replace(/\.+$/, "") !== normalizedHost) {
+      throw new Error("Pinned fetch refused mismatched hostname");
+    }
+    const isHttps = url.protocol === "https:";
+    const unbracketedHost = url.hostname.startsWith("[") && url.hostname.endsWith("]") ? url.hostname.slice(1, -1) : url.hostname;
+    const isIpLiteral = isIP(unbracketedHost) !== 0;
+    const headers: Record<string, string> = {};
+    new Headers(init?.headers).forEach((v, k) => {
+      headers[k] = v;
+    });
+    if (!Object.keys(headers).some((k) => k.toLowerCase() === "host")) {
+      headers.host = url.host;
+    }
+    const bodyBuf =
+      init?.body == null
+        ? undefined
+        : typeof init.body === "string"
+          ? Buffer.from(init.body, "utf8")
+          : init.body instanceof Uint8Array
+            ? Buffer.from(init.body)
+            : Buffer.from(String(init.body), "utf8");
+    if (bodyBuf && !Object.keys(headers).some((k) => k.toLowerCase() === "content-length")) {
+      headers["content-length"] = String(bodyBuf.byteLength);
+    }
+
+    return new Promise<Response>((resolve, reject) => {
+      const reqFn = isHttps ? httpsRequest : httpRequest;
+      const pinnedLookup = (
+        _host: string,
+        opts: { all?: boolean } | ((err: NodeJS.ErrnoException | null, addr: string, fam: number) => void),
+        cb?: (err: NodeJS.ErrnoException | null, addr: string | { address: string; family: number }[], fam?: number) => void,
+      ) => {
+        if (typeof opts === "function") {
+          opts(null, primary.address, primary.family);
+          return;
+        }
+        if (opts?.all) {
+          cb?.(null, pinnedRecords.map((r) => ({ address: r.address, family: r.family })));
+        } else {
+          cb?.(null, primary.address, primary.family);
+        }
+      };
+      const req = reqFn(
+        {
+          protocol: url.protocol,
+          hostname: unbracketedHost,
+          port: url.port ? Number(url.port) : isHttps ? 443 : 80,
+          path: `${url.pathname}${url.search}`,
+          method: init?.method ?? "GET",
+          headers,
+          signal: init?.signal ?? undefined,
+          // RFC 6066 forbids IP addresses in TLS SNI; set servername only for DNS hostnames.
+          ...(isHttps && !isIpLiteral ? { servername: unbracketedHost } : {}),
+          lookup: pinnedLookup as never,
+        },
+        (res) => {
+          const respHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (Array.isArray(v)) {
+              for (const item of v) respHeaders.append(k, item);
+            } else if (v !== undefined) {
+              respHeaders.set(k, v);
+            }
+          }
+          const status = res.statusCode ?? 500;
+          const bodyless = status === 204 || status === 205 || status === 304 || (status >= 300 && status < 400);
+          const stream = bodyless ? null : (Readable.toWeb(res) as unknown as BodyInit);
+          if (bodyless) res.resume();
+          resolve(new Response(stream, { status, headers: respHeaders }));
+        },
+      );
+      req.once("error", reject);
+      if (bodyBuf) req.end(bodyBuf);
+      else req.end();
+    });
+  }) as typeof fetch;
 }

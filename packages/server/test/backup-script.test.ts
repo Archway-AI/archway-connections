@@ -19,7 +19,10 @@ function run(name: string, env: Record<string, string>) {
   const dir = join(root, name);
   const stubs = join(dir, "stubs");
   mkdirSync(stubs, { recursive: true });
-  writeFileSync(join(stubs, "pg_dump"), `#!/bin/sh\nfor a in "$@"; do case "$a" in --file=*) : > "\${a#--file=}";; esac; done\n`);
+  writeFileSync(
+    join(stubs, "pg_dump"),
+    `#!/bin/sh\nprintf '%s\\n' "$@" > "${dir}/pg_dump.argv"\nprintf '%s' "\${PGPASSWORD-}" > "${dir}/pg_dump.pgpassword"\nfor a in "$@"; do case "$a" in --file=*) : > "\${a#--file=}";; esac; done\n`,
+  );
   writeFileSync(join(stubs, "curl"), `#!/bin/sh\nprintf '%s\\n' "$@" > "${dir}/curl.argv"\ncat > "${dir}/curl.stdin"\n`);
   chmodSync(join(stubs, "pg_dump"), 0o755);
   chmodSync(join(stubs, "curl"), 0o755);
@@ -31,7 +34,16 @@ function run(name: string, env: Record<string, string>) {
     env: { PATH: `${stubs}:/usr/bin:/bin`, BACKUP_DIR: backups, CLICKHOUSE_BACKUP_DIR: clickhouse, DATABASE_URL: "postgresql://u:pw@127.0.0.1/db", CLICKHOUSE_URL: "http://127.0.0.1:8123", ...env },
   });
   const read = (f: string) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), "utf8") : "");
-  return { ...r, dir, backups, clickhouse, argv: read("curl.argv"), stdin: read("curl.stdin") };
+  return {
+    ...r,
+    dir,
+    backups,
+    clickhouse,
+    argv: read("curl.argv"),
+    stdin: read("curl.stdin"),
+    pgArgv: read("pg_dump.argv"),
+    pgPassword: read("pg_dump.pgpassword"),
+  };
 }
 
 const old = (path: string, days: number) => { writeFileSync(path, "x"); const t = new Date(Date.now() - days * 86_400_000); utimesSync(path, t, t); };
@@ -77,6 +89,41 @@ describe("backup.sh", () => {
     assert.notEqual(r.status, 0, "a prune that cannot run must not look like success");
     assert.match(r.stderr, /could not prune/);
     assert.ok(!/backup \S+ done/.test(r.stdout), "must not print the success line");
+  });
+
+  it("extracts and percent-decodes Postgres URI passwords without corrupting passwordless or query-@ DSNs", () => {
+    const encoded = run("pg-encoded", {
+      DATABASE_URL: "postgresql://connections:p%40ss%3Aw%2Ford%251@127.0.0.1:5432/connections?sslmode=require",
+      CLICKHOUSE_URL: "",
+    });
+    assert.equal(encoded.status, 0, encoded.stderr);
+    assert.equal(encoded.pgPassword, "p@ss:w/ord%1");
+    assert.ok(!encoded.pgArgv.includes("p%40ss"), `encoded password leaked into pg_dump argv: ${encoded.pgArgv}`);
+    assert.ok(encoded.pgArgv.includes("postgresql://connections@127.0.0.1:5432/connections?sslmode=require"), encoded.pgArgv);
+
+    const noPassWithQueryAt = run("pg-nopass-at", {
+      DATABASE_URL: "postgresql://connections@127.0.0.1:5432/connections?application_name=ops@prod",
+      CLICKHOUSE_URL: "",
+    });
+    assert.equal(noPassWithQueryAt.status, 0, noPassWithQueryAt.stderr);
+    assert.equal(noPassWithQueryAt.pgPassword, "");
+    assert.ok(noPassWithQueryAt.pgArgv.includes("postgresql://connections@127.0.0.1:5432/connections?application_name=ops@prod"), noPassWithQueryAt.pgArgv);
+
+    const noUserWithQueryAt = run("pg-nouser-at", {
+      DATABASE_URL: "postgresql://127.0.0.1:5432/connections?application_name=ops@prod",
+      CLICKHOUSE_URL: "",
+    });
+    assert.equal(noUserWithQueryAt.status, 0, noUserWithQueryAt.stderr);
+    assert.equal(noUserWithQueryAt.pgPassword, "");
+    assert.ok(noUserWithQueryAt.pgArgv.includes("postgresql://127.0.0.1:5432/connections?application_name=ops@prod"), noUserWithQueryAt.pgArgv);
+
+    const passNoSlashQueryAt = run("pg-noslash-at", {
+      DATABASE_URL: "postgresql://connections:p%40ss@127.0.0.1:5432?application_name=ops@prod",
+      CLICKHOUSE_URL: "",
+    });
+    assert.equal(passNoSlashQueryAt.status, 0, passNoSlashQueryAt.stderr);
+    assert.equal(passNoSlashQueryAt.pgPassword, "p@ss");
+    assert.ok(passNoSlashQueryAt.pgArgv.includes("postgresql://connections@127.0.0.1:5432?application_name=ops@prod"), passNoSlashQueryAt.pgArgv);
   });
 });
 

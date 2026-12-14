@@ -11,4 +11,4 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/var/backups/connections /var/backups/clickhouse
+ReadWritePaths=/var/backups/connections -/var/backups/clickhouse

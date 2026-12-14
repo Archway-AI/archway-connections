@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import { ConsentScope, Context, effectiveScope, Environment, EventId, EventSource, EventType, signWebhookBody, Traits, verifyWebhookSignature } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
-import { classifyByStatus, failAll, httpError, isBlockedHostname, okAll, publicDnsProblem, redactUrl, request } from "@archwayai/connections-sdk";
+import { classifyByStatus, createPinnedFetch, failAll, httpError, isBlockedHostname, okAll, publicDnsProblem, redactUrl, request, resolvePublicDns } from "@archwayai/connections-sdk";
 import type { ActionManifest, DeliveryError, DestinationAdapter, DnsLookupFn, MapContext, MappedItem, MapResult, SendResult } from "@archwayai/connections-sdk";
 import { z } from "zod";
 
@@ -231,9 +231,19 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Webh
   const problem = webhookUrlProblem(ctx.config.url);
   if (problem) return { http: [], outcomes: failAll(items.length, { message: problem, code: "url_not_allowed" }) };
   if (ctx.testMode) return { dryRun: true, http: [{ method: "POST", url: redactUrl(ctx.config.url), durationMs: 0, request: summary }], outcomes: okAll(items.length) };
-  if (ctx.fetch === globalThis.fetch) {
-    const dnsProblem = await webhookDnsProblem(ctx.config.url);
-    if (dnsProblem) return { http: [], outcomes: failAll(items.length, { message: dnsProblem, code: "url_not_allowed" }) };
+  let effectiveCtx = ctx;
+  const parsedUrl = new URL(ctx.config.url);
+  if (ctx.fetch === globalThis.fetch && !allowedOriginsFromEnv().includes(parsedUrl.origin)) {
+    const resolved = await resolvePublicDns(parsedUrl.hostname);
+    if (!resolved.ok) {
+      if (resolved.kind === "lookup_failed") {
+        // Transient DNS resolution failures (EAI_AGAIN/ETIMEDOUT/ESERVFAIL) should retry with normal backoff, not trip reauth.
+        return { http: [], outcomes: failAll(items.length, { message: `webhook url ${resolved.error}`, network: true, ambiguous: false }) };
+      }
+      return { http: [], outcomes: failAll(items.length, { message: `webhook url ${resolved.error}`, code: "url_not_allowed" }) };
+    }
+    // Pin socket connect to the validated public IP(s) while preserving Host, Happy Eyeballs fallback, and TLS SNI.
+    effectiveCtx = { ...ctx, fetch: createPinnedFetch(parsedUrl.hostname, resolved.addresses) };
   }
 
   const ts = Math.floor(ctx.now.getTime() / 1000);
@@ -243,7 +253,7 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Webh
     for (const payload of payloads) {
       const id = webhookDeliveryId([{ workspaceId: payload.workspace_id, eventId: payload.event_id, trust: payload.source === "server" || payload.source === "shopify_checkout" ? 2 : 1 }]);
       const rawBody = JSON.stringify({ delivery_id: id, sent_at: ctx.now.toISOString(), event: payload });
-      const one = await sendOneRequest(rawBody, id, ts, { mode: "single", count: 1, delivery_id: id, events: [payload.event_id] }, ctx);
+      const one = await sendOneRequest(rawBody, id, ts, { mode: "single", count: 1, delivery_id: id, events: [payload.event_id] }, effectiveCtx);
       http.push(one.record);
       outcomes.push(one.outcome);
     }
@@ -251,7 +261,7 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Webh
   }
 
   const rawBody = JSON.stringify({ delivery_id: deliveryId, sent_at: ctx.now.toISOString(), events: payloads });
-  const res = await sendOneRequest(rawBody, deliveryId, ts, summary, ctx);
+  const res = await sendOneRequest(rawBody, deliveryId, ts, summary, effectiveCtx);
   return { http: [res.record], outcomes: items.map(() => res.outcome) };
 }
 

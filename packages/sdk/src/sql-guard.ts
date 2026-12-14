@@ -133,12 +133,20 @@ function stripCommentsAndLiterals(raw: string): { ok: true; skeleton: string; se
       i++;
       continue;
     }
-    // Line comment
+    // Line comment (`--`)
     if (ch === "-" && next === "-") {
       i += 2;
       while (i < raw.length && raw[i] !== "\n") i++;
       out += " ";
       continue;
+    }
+    // Reject ClickHouse-specific line comment forms (`//`, `#!`, `# ` / `#\t` / `#\r` / `#\n` / trailing `#`)
+    // so PostgreSQL and ClickHouse lexers can never disagree on comment boundaries (while keeping Postgres `#>` / `#>>`).
+    if (ch === "/" && next === "/") {
+      return { ok: false, error: "C-style line comments (//) are not permitted; use -- instead" };
+    }
+    if (ch === "#" && (next === undefined || next === "!" || /\s/.test(next))) {
+      return { ok: false, error: "hash line comments (#) are not permitted; use -- instead" };
     }
     // Block comment: reject nested `/*` outright so PostgreSQL (which nests) and ClickHouse (which does not)
     // can never disagree on where a block comment terminates.
@@ -199,12 +207,16 @@ function stripCommentsAndLiterals(raw: string): { ok: true; skeleton: string; se
       out += "''";
       continue;
     }
-    // Double-quoted identifier
+    // Double-quoted identifier: reject `\"` so ClickHouse (which honors backslash escapes inside `"..."`)
+    // and PostgreSQL (which only uses `""`) can never disagree on identifier termination.
     if (ch === '"') {
       let ident = '"';
       i++;
       let closed = false;
       while (i < raw.length) {
+        if (raw[i] === "\\" && raw[i + 1] === '"') {
+          return { ok: false, error: 'backslash-escaped quotes in SQL identifiers are not permitted; use "" instead' };
+        }
         if (raw[i] === '"') {
           if (raw[i + 1] === '"') {
             ident += '""';
@@ -224,12 +236,15 @@ function stripCommentsAndLiterals(raw: string): { ok: true; skeleton: string; se
       out += ident;
       continue;
     }
-    // Backtick-quoted identifier (ClickHouse)
+    // Backtick-quoted identifier (ClickHouse): reject `` \` `` to prevent lexer-differential breakouts.
     if (ch === "`") {
       let ident = "`";
       i++;
       let closed = false;
       while (i < raw.length) {
+        if (raw[i] === "\\" && raw[i + 1] === "`") {
+          return { ok: false, error: "backslash-escaped backticks in SQL identifiers are not permitted; use `` instead" };
+        }
         if (raw[i] === "`") {
           if (raw[i + 1] === "`") {
             ident += "``";

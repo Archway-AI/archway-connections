@@ -14,6 +14,7 @@ import type { Db } from "../db/client.ts";
 import { events } from "../db/schema.ts";
 import { withdrawalFor } from "../consent-withdrawal.ts";
 import { erasureGuardsForKeys, hasAnyErasureTombstone } from "../lifecycle.ts";
+import { eraseFromClickHouse } from "./clickhouse-log.ts";
 
 const SCOPE_RANK: Record<ConsentScope, number> = { denied: 0, unknown: 1, analytics: 2, marketing: 3 };
 const minScope = (a: ConsentScope, b: ConsentScope): ConsentScope => (SCOPE_RANK[a] <= SCOPE_RANK[b] ? a : b);
@@ -47,6 +48,7 @@ export async function backfillEvents(db: Db, ch: ClickHouseTarget, o: BackfillOp
     lastId = rows.at(-1)!.id;
     result.read += rows.length;
     const items: MappedItem[] = [];
+    const sentRecords: Array<{ workspaceId: string; eventId: string; personKeys: string[] }> = [];
     for (const row of rows) {
       // Honor erasure tombstones and active consent withdrawals before backfilling historical rows into ClickHouse.
       if (row.personKeys.length > 0) {
@@ -66,11 +68,35 @@ export async function backfillEvents(db: Db, ch: ClickHouseTarget, o: BackfillOp
       const mapped = clickhouseAdapter.map(applyConsentGate(event, scope), { config, testMode: false, now: row.receivedAt });
       if (mapped.kind === "skip") { result.skippedMap++; continue; }
       items.push({ eventId: row.eventId, item: mapped.item, matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName });
+      sentRecords.push({ workspaceId: row.workspaceId, eventId: row.eventId, personKeys: row.personKeys });
     }
     if (items.length > 0) {
       const sent = await clickhouseAdapter.send(items, { config, credentials, testMode: false, fetch: ch.fetch ?? fetch, now: new Date() });
       const failed = sent.outcomes.find((x) => !x.ok);
       if (failed && !failed.ok) throw new Error(`backfill stopped after ${result.sent} rows; re-run to continue: ${failed.error.message}`);
+      // Post-send erasure reconciliation: if any person in this batch was erased concurrently while the HTTP insert was in flight,
+      // immediately purge their resurrected rows from ClickHouse so backfill can never leave an erased person behind.
+      const byWs = new Map<string, { personKeys: Set<string>; eventIds: Set<string> }>();
+      for (const rec of sentRecords) {
+        if (rec.personKeys.length === 0) continue;
+        const guards = erasureGuardsForKeys(rec.workspaceId, rec.personKeys);
+        if (await hasAnyErasureTombstone(db, rec.workspaceId, guards.tombstoneHashes)) {
+          let entry = byWs.get(rec.workspaceId);
+          if (!entry) {
+            entry = { personKeys: new Set<string>(), eventIds: new Set<string>() };
+            byWs.set(rec.workspaceId, entry);
+          }
+          for (const k of rec.personKeys) entry.personKeys.add(k);
+          entry.eventIds.add(rec.eventId);
+        }
+      }
+      for (const [wsId, data] of byWs.entries()) {
+        await eraseFromClickHouse(ch, {
+          workspaceId: wsId,
+          personKeys: [...data.personKeys],
+          eventIds: [...data.eventIds],
+        });
+      }
       result.sent += items.length;
       result.batches++;
     }

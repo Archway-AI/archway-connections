@@ -108,6 +108,8 @@ async function runMondayRoutingCheck(baseUrl, adminKey, { expectCdpOff = false, 
         name: "local-capture",
         enabled: true,
         credential_ref: "dogfood",
+        // Exclude observational browser purchase_observed so this webhook acts as a verified-conversion consumer.
+        event_filter: { exclude: ["purchase_observed"] },
         config: { url: webhookCaptureUrl, mode: "single" },
       },
     });
@@ -115,18 +117,23 @@ async function runMondayRoutingCheck(baseUrl, adminKey, { expectCdpOff = false, 
   }
 
   // Optional live vendor sandbox test-send when operator configures sandbox credentials + IDs.
-  if (process.env.DOGFOOD_META_PIXEL_ID && process.env.CONNECTIONS_DOGFOOD_META_ACCESS_TOKEN) {
+  // Sandbox destinations are created with `enabled: false` so RUN_WORKER=1 never forwards synthetic dogfood traffic to live pixels.
+  if (
+    process.env.DOGFOOD_META_PIXEL_ID &&
+    process.env.DOGFOOD_META_TEST_EVENT_CODE &&
+    process.env.CONNECTIONS_DOGFOOD_META_ACCESS_TOKEN
+  ) {
     const metaDest = await api(baseUrl, "POST", `/admin/v1/workspaces/${slug}/destinations`, {
       adminKey,
       body: {
         type: "meta",
         name: "meta-sandbox",
-        enabled: true,
+        enabled: false,
         test_mode: true,
         credential_ref: "dogfood",
         config: {
           pixelId: process.env.DOGFOOD_META_PIXEL_ID,
-          ...(process.env.DOGFOOD_META_TEST_EVENT_CODE ? { testEventCode: process.env.DOGFOOD_META_TEST_EVENT_CODE } : {}),
+          testEventCode: process.env.DOGFOOD_META_TEST_EVENT_CODE,
         },
       },
     });
@@ -136,7 +143,8 @@ async function runMondayRoutingCheck(baseUrl, adminKey, { expectCdpOff = false, 
       body: {},
     });
     assert.equal(ts.status, 200, ts.text);
-    console.log(`✔ Optional Meta CAPI sandbox test-send checked (outcomes: ${JSON.stringify(ts.json.outcomes)})`);
+    assert.ok(Array.isArray(ts.json?.outcomes) && ts.json.outcomes.length > 0 && ts.json.outcomes.every((o) => o?.ok === true), `Meta sandbox test-send failed: ${ts.text}`);
+    console.log(`✔ Optional Meta CAPI sandbox test-send passed (${ts.json.outcomes.length} ok)`);
   }
 
   if (process.env.DOGFOOD_GA4_MEASUREMENT_ID && process.env.CONNECTIONS_DOGFOOD_GA4_API_SECRET) {
@@ -145,7 +153,7 @@ async function runMondayRoutingCheck(baseUrl, adminKey, { expectCdpOff = false, 
       body: {
         type: "ga4",
         name: "ga4-sandbox",
-        enabled: true,
+        enabled: false,
         test_mode: true,
         credential_ref: "dogfood",
         config: { measurementId: process.env.DOGFOOD_GA4_MEASUREMENT_ID },
@@ -157,7 +165,8 @@ async function runMondayRoutingCheck(baseUrl, adminKey, { expectCdpOff = false, 
       body: {},
     });
     assert.equal(ts.status, 200, ts.text);
-    console.log(`✔ Optional GA4 DebugView sandbox test-send checked (outcomes: ${JSON.stringify(ts.json.outcomes)})`);
+    assert.ok(Array.isArray(ts.json?.outcomes) && ts.json.outcomes.length > 0 && ts.json.outcomes.every((o) => o?.ok === true), `GA4 sandbox test-send failed: ${ts.text}`);
+    console.log(`✔ Optional GA4 DebugView sandbox test-send passed (${ts.json.outcomes.length} ok)`);
   }
 
   const nowIso = new Date().toISOString();
@@ -431,6 +440,34 @@ async function main() {
   try {
     await waitHealthy(baseUrl);
     monday = await runMondayRoutingCheck(baseUrl, adminKey, { expectCdpOff: true, webhookCaptureUrl: capture.url });
+    // Wait for the live delivery worker to actually deliver the verified $25 purchase and both settled refunds ($5 + $7)
+    // to our local capture webhook (and verify the held $24 browser purchase and duplicate $7 refund were NOT delivered).
+    const deadline = Date.now() + 10_000;
+    let deliveredEvents = [];
+    while (Date.now() < deadline) {
+      deliveredEvents = capture.received
+        .map((r) => {
+          try {
+            return JSON.parse(r.body)?.event;
+          } catch {
+            return null;
+          }
+        })
+        .filter((e) => e && e.properties?.order_id === monday.orderId);
+      const hasPurchase = deliveredEvents.some((e) => e.event_name === "purchase");
+      const refunds = deliveredEvents.filter((e) => e.event_name === "refund");
+      if (hasPurchase && refunds.length >= 2) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    const deliveredPurchases = deliveredEvents.filter((e) => e.event_name === "purchase" || e.event_name === "purchase_observed");
+    const deliveredRefunds = deliveredEvents.filter((e) => e.event_name === "refund");
+    assert.equal(deliveredPurchases.length, 1, `expected exactly 1 delivered purchase, got ${JSON.stringify(deliveredPurchases)}`);
+    assert.equal(deliveredPurchases[0].event_name, "purchase");
+    assert.equal(deliveredPurchases[0].properties.value_minor, 2500, "delivered purchase must carry verified $25 amount, not browser $24");
+    assert.equal(deliveredRefunds.length, 2, `expected exactly 2 delivered refunds (duplicate suppressed), got ${deliveredRefunds.length}`);
+    const deliveredRefundSum = deliveredRefunds.reduce((acc, e) => acc + Number(e.properties.value_minor ?? 0), 0);
+    assert.equal(deliveredRefundSum, 1200, "delivered refunds must sum to $12.00");
+    console.log(`✔ Live worker outbound delivery verified (${deliveredPurchases.length} purchase=$25, ${deliveredRefunds.length} refunds=$12, duplicate & $24 browser hold suppressed)`);
   } catch (err) {
     console.error("Server stderr (CDP=0):\n", proc1.stderr());
     throw err;

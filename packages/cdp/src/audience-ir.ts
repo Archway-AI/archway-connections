@@ -521,6 +521,7 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
           const winSql = compileWindow("e0.effective_at", node.window);
           const firstNames = expandEventNames(node.steps[0]!.eventName, options.aliases);
           const convSec = push(node.conversionWindowSec);
+          const asOfStepCap = node.window.kind === "last_days" ? ` AND __ALIAS__.effective_at <= ${push(nowIso)}::timestamptz` : "";
 
           // Recursively nest positive steps so each previous step alias stays in lexical scope (supports 2..5 steps cleanly)
           // and enforce distinct event_id across every positive step so `[purchase, purchase]` requires two distinct events.
@@ -529,7 +530,8 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
             const step = node.steps[idx]!;
             const alias = `e${idx}`;
             const stepNames = expandEventNames(step.eventName, options.aliases);
-            const baseCond = `${alias}.workspace_id = p.workspace_id AND ${alias}.profile_id = p.profile_id AND ${alias}.event_name = ANY(${push(stepNames)}::text[]) AND ${alias}.effective_at >= ${prevPosAlias}.effective_at AND ${alias}.effective_at <= e0.effective_at + (${convSec}::int * interval '1 second')`;
+            const cap = asOfStepCap ? asOfStepCap.replace("__ALIAS__", alias) : "";
+            const baseCond = `${alias}.workspace_id = p.workspace_id AND ${alias}.profile_id = p.profile_id AND ${alias}.event_name = ANY(${push(stepNames)}::text[]) AND ${alias}.effective_at >= ${prevPosAlias}.effective_at AND ${alias}.effective_at <= e0.effective_at + (${convSec}::int * interval '1 second')${cap}`;
             if (step.negated) {
               const negSql = `NOT EXISTS (SELECT 1 FROM cdp_events ${alias} WHERE ${baseCond})`;
               const rest = compileSteps(idx + 1, prevPosAlias, priorPosAliases);
@@ -688,7 +690,12 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
           : kind === "number"
             ? `JSONExtract(${jsonCol}, ${keyParam}, 'Nullable(Float64)')`
             : `JSONExtract(${jsonCol}, ${keyParam}, 'Nullable(String)')`;
-      const containsExpr = `JSONExtract(${jsonCol}, ${keyParam}, 'Nullable(String)')`;
+      const containsExpr =
+        kind === "boolean"
+          ? `if(JSONExtract(${jsonCol}, ${keyParam}, 'Nullable(Bool)'), 'true', 'false')`
+          : kind === "number"
+            ? `trimBoth(JSONExtractRaw(${jsonCol}, ${keyParam}), '"')`
+            : `JSONExtract(${jsonCol}, ${keyParam}, 'Nullable(String)')`;
       return compileChValueFilter(raw, existsExpr, op, value, kind, true, containsExpr);
     };
 

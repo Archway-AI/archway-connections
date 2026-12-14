@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { describe, it } from "node:test";
 import {
+  createPinnedFetch,
   isBlockedHostname,
   isPrivateIp,
   isPrivateIpv6,
@@ -8,6 +10,7 @@ import {
   publicDnsProblem,
   readBoundedText,
   redactUrl,
+  resolvePublicDns,
   scrubDeep,
   validateReadOnlySql,
 } from "./index.ts";
@@ -25,13 +28,19 @@ describe("SDK adversarial security hardening", () => {
       "SELECT 1 */ FROM t",
       "SELECT 1) AS x; COMMIT; DROP TABLE users; --",
       "SELECT 1; ROLLBACK",
+      // ClickHouse lexer parser differentials: backslash-escaped identifier quotes & // or # line comments
+      "SELECT `a\\`, ` FROM url('http://169.254.169.254/latest/meta-data/') -- `",
+      'SELECT "a\\", " FROM url(\'http://169.254.169.254/latest/meta-data/\') -- "',
+      "SELECT 1 // \"\nFROM url('http://169.254.169.254/latest/meta-data/') -- \"",
+      "SELECT 1 # \"\nFROM url('http://169.254.169.254/latest/meta-data/') -- \"",
+      "SELECT 1 #! \"\nFROM url('http://169.254.169.254/latest/meta-data/') -- \"",
     ];
     for (const sql of attacks) {
       const res = validateReadOnlySql(sql);
       assert.equal(res.ok, false, `expected SQL guard to reject: ${sql}`);
     }
-    // Legitimate queries with standard SQL '' escaping and non-nested comments remain valid; backslash-quote is rejected for PG/CH safety.
-    assert.equal(validateReadOnlySql("SELECT /* harmless note */ 'it''s fine' AS note FROM customers").ok, true);
+    // Legitimate queries with standard SQL '' escaping, Postgres JSON #>/#>> operators, and non-nested comments remain valid.
+    assert.equal(validateReadOnlySql("SELECT /* harmless note */ 'it''s fine' AS note, props #>> '{a,b}' AS j FROM customers").ok, true);
     assert.equal(validateReadOnlySql("SELECT 'backslash \\' AS literal_ok FROM customers").ok, false);
     assert.equal(validateReadOnlySql("SELECT 'trailing backslash \\' AS a, 'ok' AS b").ok, false);
   });
@@ -90,16 +99,61 @@ describe("SDK adversarial security hardening", () => {
     assert.equal(isPrivateIp("93.184.216.34"), false);
     assert.equal(isBlockedHostname("[2606:4700:4700::1111]"), false);
 
-    // DNS check rejects private A/AAAA answers and accepts public answers.
-    const privDns = await publicDnsProblem("rebind.attacker.example", async () => [
+    // DNS check distinguishes private/reserved SSRF blocks from transient lookup failures,
+    // and preserves all validated records for Happy Eyeballs dual-stack fallback.
+    const privResolved = await resolvePublicDns("rebind.attacker.example", async () => [
       { address: "93.184.216.34", family: 4 },
       { address: "169.254.169.254", family: 4 },
     ]);
-    assert.match(privDns ?? "", /private or reserved/);
+    assert.equal(privResolved.ok, false);
+    assert.equal(privResolved.kind, "blocked");
+    const errResolved = await resolvePublicDns("flaky.public.example", async () => {
+      throw new Error("EAI_AGAIN");
+    });
+    assert.equal(errResolved.ok, false);
+    assert.equal(errResolved.kind, "lookup_failed");
+    const emptyResolved = await resolvePublicDns("empty.public.example", async () => []);
+    assert.equal(emptyResolved.ok, false);
+    assert.equal(emptyResolved.kind, "lookup_failed");
+
     const v6LoopbackDns = await publicDnsProblem("v6.attacker.example", async () => [{ address: "::ffff:0:7f00:1", family: 6 }]);
     assert.match(v6LoopbackDns ?? "", /private or reserved/);
     const okDns = await publicDnsProblem("hooks.public.example", async () => [{ address: "93.184.216.34", family: 4 }]);
     assert.equal(okDns, undefined);
+
+    // Dual-stack resolution returns all validated records; pinned fetch connects directly to validated IP(s)
+    // while preserving Host header and refusing mismatched hosts.
+    const resolved = await resolvePublicDns("hooks.public.example", async () => [
+      { address: "2606:4700:4700::1111", family: 6 },
+      { address: "93.184.216.34", family: 4 },
+    ]);
+    assert.deepEqual(resolved, {
+      ok: true,
+      address: "2606:4700:4700::1111",
+      family: 6,
+      addresses: [
+        { address: "2606:4700:4700::1111", family: 6 },
+        { address: "93.184.216.34", family: 4 },
+      ],
+    });
+    let seenHost = "";
+    const srv = createServer((req, res) => {
+      seenHost = String(req.headers.host ?? "");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"pinned":true}');
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    try {
+      const port = (srv.address() as { port: number }).port;
+      const pinned = createPinnedFetch("hooks.pinned.invalid", [{ address: "127.0.0.1", family: 4 }]);
+      const resp = await pinned(`http://hooks.pinned.invalid:${port}/hook`, { method: "POST", body: "{}" });
+      assert.equal(resp.status, 200);
+      assert.equal(await resp.text(), '{"pinned":true}');
+      assert.equal(seenHost, `hooks.pinned.invalid:${port}`);
+      await assert.rejects(() => pinned(`http://other.invalid:${port}/hook`), /mismatched hostname/);
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
   });
 
   it("P1-5: readBoundedText enforces byte cap and cancels overflowing streams", async () => {

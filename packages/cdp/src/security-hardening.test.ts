@@ -159,6 +159,39 @@ describe("CDP adversarial security hardening", () => {
       () => ch.compileAudience(okIr, DEFAULT_COMMERCE_SCHEMA_GRAPH, { holdout: { pct: Number.NaN, salt: "s", arm: "holdout" } }),
       AudienceCompileError,
     );
+
+    // PG last_days completed_sequence caps subsequent steps at nowIso (matching ClickHouse)
+    const seqIr: AudienceIR = {
+      version: "audience-ir/1",
+      workspaceId: ws,
+      parentModel: "customers",
+      root: {
+        kind: "completed_sequence",
+        steps: [{ eventName: "checkout_started" }, { eventName: "purchase" }],
+        conversionWindowSec: 86_400,
+        window: { kind: "last_days", days: 7 },
+      },
+    };
+    const pgSeq = pg.compileAudience(seqIr, DEFAULT_COMMERCE_SCHEMA_GRAPH, { nowIso: "2026-12-14T12:00:00.000Z" });
+    assert.match(pgSeq.sql, /e1\.effective_at <= \$\d+::timestamptz/);
+
+    // ClickHouse contains on numeric & boolean JSON properties converts typed extractions cleanly
+    const numContainsIr: AudienceIR = {
+      version: "audience-ir/1",
+      workspaceId: ws,
+      parentModel: "customers",
+      root: {
+        kind: "group",
+        op: "and",
+        children: [
+          { kind: "event", eventName: "purchase", quantifier: { op: ">=", value: 1 }, window: { kind: "last_days", days: 30 }, propertyFilters: [{ key: "value_minor", op: "contains", value: "23" }] },
+          { kind: "trait", trait: "email_subscribed", op: "contains", value: "tru" },
+        ],
+      },
+    };
+    const chContains = ch.compileAudience(numContainsIr, DEFAULT_COMMERCE_SCHEMA_GRAPH);
+    assert.match(chContains.sql, /trimBoth\(JSONExtractRaw\(e\.properties,/);
+    assert.match(chContains.sql, /if\(JSONExtract\(p\.traits_cache,.*, 'Nullable\(Bool\)'\), 'true', 'false'\)/);
   });
 
   it("P1-4: Privacy Firewall fails closed on unregistered event properties in external_sync and sensitive keys in analytics", () => {

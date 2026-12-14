@@ -4,7 +4,9 @@
 // atomically exits matching `journey_runs` (including runs freshly claimed by a racing timer worker),
 // retracts open Bell Inbox cards in `in_app_messages`, and leaves unrelated shoppers untouched.
 import { reconcileEffectiveAt } from "@archwayai/connections-spec";
+import type { ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
+import { withdrawalFor } from "../consent-withdrawal.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
@@ -13,6 +15,8 @@ import type { EventRow } from "../router.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PURCHASE_EVENTS = new Set(["purchase", "purchase_observed"]);
+const SCOPE_RANK: Record<ConsentScope, number> = { denied: 0, unknown: 1, analytics: 2, marketing: 3 };
+const minScope = (a: ConsentScope, b: ConsentScope): ConsentScope => (SCOPE_RANK[a] <= SCOPE_RANK[b] ? a : b);
 
 export interface CdpProjectionResult {
   readonly projectedProfileIds: string[];
@@ -115,6 +119,9 @@ export async function projectEventToCdpAndJourneys(tx: Deps, row: EventRow): Pro
   if (!tx.cdpEnabled) return EMPTY_RESULT;
   if (row.consentScope !== "analytics" && row.consentScope !== "marketing") return EMPTY_RESULT;
   if (row.personKeys.length === 0) return EMPTY_RESULT;
+  const withdrawn = await withdrawalFor(tx, row.workspaceId, row.personKeys, row.occurredAt);
+  const effectiveConsent = withdrawn ? minScope(row.consentScope, withdrawn) : row.consentScope;
+  if (effectiveConsent !== "analytics" && effectiveConsent !== "marketing") return EMPTY_RESULT;
 
   // On a paired shop (active signed engine source), never allow unverified browser purchase observations
   // to project as revenue or trigger `purchase` journey exits.
@@ -128,12 +135,13 @@ export async function projectEventToCdpAndJourneys(tx: Deps, row: EventRow): Pro
   const pgTextArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}`), sql`, `)}]::text[]`;
   const pgUuidArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}::uuid`), sql`, `)}]::uuid[]`;
 
-  const matchedProfiles: string[] = [];
-  const seen = new Set<string>();
+  // Rank direct user-ID UUID profile matches alongside authoritative customer_id identities (priority 10),
+  // strictly ahead of weaker shared-browser instance_id matches (priority 40+).
+  const candidates: Array<{ profileId: string; priority: number; firstSeenMs: number }> = [];
 
   if (lookup.idTypes.length > 0) {
-    const res = await tx.db.execute<{ profile_id: string }>(
-      sql`SELECT i.profile_id
+    const res = await tx.db.execute<{ profile_id: string; priority: number; first_seen_at: Date | string }>(
+      sql`SELECT i.profile_id, i.priority, i.first_seen_at
           FROM cdp_identities i
           JOIN unnest(${pgTextArray(lookup.idTypes)}, ${pgTextArray(lookup.idValues)}) AS q(id_type, id_value_norm)
             ON i.id_type = q.id_type
@@ -149,26 +157,38 @@ export async function projectEventToCdpAndJourneys(tx: Deps, row: EventRow): Pro
           ORDER BY i.priority ASC, i.first_seen_at ASC`,
     );
     for (const r of res.rows) {
-      const pid = canonicalUuid(String(r.profile_id));
-      if (!seen.has(pid)) {
-        seen.add(pid);
-        matchedProfiles.push(pid);
-      }
+      const ts = r.first_seen_at instanceof Date ? r.first_seen_at.getTime() : Date.parse(String(r.first_seen_at));
+      candidates.push({
+        profileId: canonicalUuid(String(r.profile_id)),
+        priority: Number(r.priority ?? 100),
+        firstSeenMs: Number.isFinite(ts) ? ts : 0,
+      });
     }
   }
 
   if (lookup.directProfileIds.length > 0) {
-    const res = await tx.db.execute<{ profile_id: string }>(
-      sql`SELECT profile_id FROM cdp_profiles
+    const res = await tx.db.execute<{ profile_id: string; created_at: Date | string }>(
+      sql`SELECT profile_id, created_at FROM cdp_profiles
           WHERE workspace_id = ${row.workspaceId}::uuid
             AND profile_id = ANY(${pgUuidArray(lookup.directProfileIds)})`,
     );
     for (const r of res.rows) {
-      const pid = canonicalUuid(String(r.profile_id));
-      if (!seen.has(pid)) {
-        seen.add(pid);
-        matchedProfiles.push(pid);
-      }
+      const ts = r.created_at instanceof Date ? r.created_at.getTime() : Date.parse(String(r.created_at));
+      candidates.push({
+        profileId: canonicalUuid(String(r.profile_id)),
+        priority: 10,
+        firstSeenMs: Number.isFinite(ts) ? ts : 0,
+      });
+    }
+  }
+
+  candidates.sort((a, b) => a.priority - b.priority || a.firstSeenMs - b.firstSeenMs || a.profileId.localeCompare(b.profileId));
+  const matchedProfiles: string[] = [];
+  const seen = new Set<string>();
+  for (const c of candidates) {
+    if (!seen.has(c.profileId)) {
+      seen.add(c.profileId);
+      matchedProfiles.push(c.profileId);
     }
   }
 
