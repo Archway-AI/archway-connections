@@ -206,11 +206,15 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   const rawType = str(r.type);
   const rawEventName = str(r.event_name) ?? str(r.event);
   const rawName = rawEventName ?? (rawType === "page" || rawType === "screen" ? undefined : str(r.name));
-  const shopifyName = rawName && SHOPIFY_EVENT_ALIASES[rawName] ? rawName : undefined;
+  const ownAlias = (map: Readonly<Record<string, string>>, key: string): string | undefined =>
+    Object.hasOwn(map, key) ? map[key] : undefined;
+  const shopifyName = rawName && ownAlias(SHOPIFY_EVENT_ALIASES, rawName) ? rawName : undefined;
   const canonicalizeName = (name: string): string => {
-    if (SHOPIFY_EVENT_ALIASES[name]) return SHOPIFY_EVENT_ALIASES[name]!;
-    if (PIXEL_EVENT_ALIASES[name]) return PIXEL_EVENT_ALIASES[name]!;
-    const seg = SEGMENT_EVENT_ALIASES[name.toLowerCase()];
+    const shopifyAlias = ownAlias(SHOPIFY_EVENT_ALIASES, name);
+    if (shopifyAlias) return shopifyAlias;
+    const pixelAlias = ownAlias(PIXEL_EVENT_ALIASES, name);
+    if (pixelAlias) return pixelAlias;
+    const seg = ownAlias(SEGMENT_EVENT_ALIASES, name.toLowerCase());
     if (seg) return seg === "purchase_observed" && resolvedSource === "server" ? "purchase" : seg;
     if (/^[a-z][a-z0-9_]*$/.test(name)) return name;
     const snake = toSnakeEventName(name);

@@ -40,8 +40,11 @@ function requireClient(ctx: ToolContext): ConnectionsAdminClient {
   return ctx.client;
 }
 
-const WorkspaceRef = z.string().min(1).max(128).describe("Workspace slug or UUID");
-const UuidRef = z.string().min(1).max(128).describe("Resource UUID");
+const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const WEBHOOK_SECRET_ENV_RE = /^(?:[A-Z0-9_]+_)?(?:WEBHOOK|HOOK|WH)_SECRET(?:_[A-Z0-9_]+)?$/i;
+
+const WorkspaceRef = z.string().regex(SAFE_SEGMENT_RE, "Invalid workspace reference").describe("Workspace slug or UUID");
+const UuidRef = z.string().regex(SAFE_SEGMENT_RE, "Invalid resource ID").describe("Resource UUID");
 
 const FilterArgSchema = z.union([
   z.string().min(1).max(2048),
@@ -122,16 +125,24 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       inputSchema: z.object({
         raw_body: z.string().describe("Exact raw UTF-8 HTTP request body"),
         signature: z.string().describe("Value of the x-archway-signature header"),
-        secret_env: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).optional().describe("Environment variable holding the signing secret (recommended)"),
+        secret_env: z
+          .string()
+          .regex(WEBHOOK_SECRET_ENV_RE, "secret_env must name a webhook signing secret environment variable (e.g. CONNECTIONS_WEBHOOK_SECRET)")
+          .optional()
+          .describe("Environment variable holding the webhook signing secret (recommended)"),
         secret: z.string().min(1).optional().describe("Raw signing secret (prefer secret_env when possible)"),
         tolerance_sec: z.number().int().min(1).max(86_400).optional().describe("Allowed timestamp skew in seconds (default 300)"),
         now_sec: z.number().int().optional().describe("Reference Unix timestamp in seconds (defaults to current time)"),
       }),
       annotations: READ_LOCAL,
       async execute(input, ctx) {
-        const secret = input.secret_env ? ctx.env[input.secret_env] : input.secret;
+        const secret = input.secret_env
+          ? Object.hasOwn(ctx.env, input.secret_env)
+            ? ctx.env[input.secret_env]
+            : undefined
+          : input.secret;
         if (!secret) {
-          return { ok: false, reason: input.secret_env ? `environment variable ${input.secret_env} is not set` : "missing secret or secret_env" };
+          return { ok: false, reason: "webhook signing secret unavailable" };
         }
         return verifyWebhookSignature(input.raw_body, input.signature, secret, {
           toleranceSec: input.tolerance_sec,
@@ -255,8 +266,8 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       inputSchema: z.object({
         workspace: WorkspaceRef,
         destination_id: UuidRef,
-        action: z.string().min(1).max(128),
-        field: z.string().min(1).max(128),
+        action: z.string().regex(SAFE_SEGMENT_RE, "Invalid action key"),
+        field: z.string().regex(SAFE_SEGMENT_RE, "Invalid field key"),
       }),
       annotations: READ_API,
       async execute(input, ctx) {

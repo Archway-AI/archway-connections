@@ -30,26 +30,93 @@ const FORBIDDEN_KEYWORDS = new Set([
   "LOAD",
   "SECURITY",
   "INTO",
+  "COMMIT",
+  "ROLLBACK",
+  "SAVEPOINT",
 ]);
 
 const FORBIDDEN_FUNCTIONS = new Set([
+  // PostgreSQL filesystem, network, config, dynamic-SQL, large-object, lock, and sleep functions
   "PG_READ_FILE",
   "PG_READ_BINARY_FILE",
   "PG_LS_DIR",
+  "PG_LS_LOGDIR",
+  "PG_LS_WALDIR",
+  "PG_LS_TMPDIR",
+  "PG_LS_ARCHIVE_STATUSDIR",
   "PG_STAT_FILE",
+  "PG_RELOAD_CONF",
+  "PG_ROTATE_LOGFILE",
+  "SET_CONFIG",
+  "QUERY_TO_XML",
+  "QUERY_TO_XML_AND_XMLSCHEMA",
+  "QUERY_TO_XMLSCHEMA",
+  "TABLE_TO_XML",
+  "TABLE_TO_XML_AND_XMLSCHEMA",
+  "DATABASE_TO_XML",
+  "SCHEMA_TO_XML",
   "LO_IMPORT",
   "LO_EXPORT",
+  "LO_GET",
+  "LO_PUT",
+  "LO_FROM_BYTEA",
+  "LO_UNLINK",
   "DBLINK",
   "DBLINK_EXEC",
+  "DBLINK_CONNECT",
+  "DBLINK_CONNECT_U",
+  "DBLINK_SEND_QUERY",
+  "DBLINK_OPEN",
+  "DBLINK_GET_RESULT",
   "PG_SLEEP",
+  "PG_SLEEP_FOR",
+  "PG_SLEEP_UNTIL",
   "PG_TERMINATE_BACKEND",
   "PG_CANCEL_BACKEND",
+  "PG_ADVISORY_LOCK",
+  "PG_ADVISORY_LOCK_SHARED",
+  "PG_ADVISORY_XACT_LOCK",
+  "PG_ADVISORY_XACT_LOCK_SHARED",
+  "PG_TRY_ADVISORY_LOCK",
+  "PG_TRY_ADVISORY_XACT_LOCK",
+  // ClickHouse external-source, filesystem, network, execution, and sleep table functions
+  "URL",
+  "URLCLUSTER",
+  "REMOTE",
+  "REMOTESECURE",
+  "FILE",
+  "FILECLUSTER",
+  "S3",
+  "S3CLUSTER",
+  "GCS",
+  "HDFS",
+  "HDFSCLUSTER",
+  "MYSQL",
+  "POSTGRESQL",
+  "JDBC",
+  "ODBC",
+  "MONGODB",
+  "REDIS",
+  "SQLITE",
+  "EXECUTABLE",
+  "EXECUTABLEPOOL",
+  "ICEBERG",
+  "ICEBERGS3",
+  "DELTALAKE",
+  "HUDI",
+  "AZUREBLOBSTORAGE",
+  "INPUT",
+  "CLUSTERALLREPLICAS",
+  "SLEEP",
+  "SLEEPEACHROW",
+  "ADDRESSSTOLINE",
+  "DEMANGLE",
 ]);
 
 /**
- * Strips SQL comments and replaces single-quoted string literals with empty quotes so keyword/semicolon checks
- * never miss injected statements and never false-positive on harmless string values.
- * Rejects dollar-quoting (`$$` / `$tag$`) and unterminated quotes/comments.
+ * Strips SQL comments and replaces standard single-quoted string literals with empty quotes so keyword/semicolon checks
+ * stay synchronized with PostgreSQL (`standard_conforming_strings = on`, nested block comments) and ClickHouse (backtick identifiers).
+ * Rejects dollar-quoting (`$$`/`$tag$`), PostgreSQL escape/Unicode literals (`E'...'`, `U&'...'`, `U&"..."`), and unterminated quotes/comments.
  */
 function stripCommentsAndLiterals(raw: string): { ok: true; skeleton: string; semiPositions: number[]; lastCodeIdx: number } | { ok: false; error: string } {
   let out = "";
@@ -73,21 +140,48 @@ function stripCommentsAndLiterals(raw: string): { ok: true; skeleton: string; se
       out += " ";
       continue;
     }
-    // Block comment
+    // Block comment: reject nested `/*` outright so PostgreSQL (which nests) and ClickHouse (which does not)
+    // can never disagree on where a block comment terminates.
     if (ch === "/" && next === "*") {
-      const end = raw.indexOf("*/", i + 2);
-      if (end < 0) return { ok: false, error: "unterminated SQL block comment" };
-      i = end + 2;
+      i += 2;
+      let closed = false;
+      while (i < raw.length) {
+        if (raw[i] === "/" && raw[i + 1] === "*") {
+          return { ok: false, error: "nested SQL block comments are not permitted" };
+        }
+        if (raw[i] === "*" && raw[i + 1] === "/") {
+          i += 2;
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) return { ok: false, error: "unterminated SQL block comment" };
       out += " ";
       continue;
     }
-    // Single-quoted string literal (handles '' escapes and rejects backslash-escaped quotes outside standard conforming strings)
+    // Reject stray closing block comment delimiter
+    if (ch === "*" && next === "/") {
+      return { ok: false, error: "unexpected SQL block comment terminator" };
+    }
+    // Reject PostgreSQL escape strings (`E'...'`) and Unicode-escaped strings/identifiers (`U&'...'`, `U&"..."`)
+    // that desynchronize lexical scanning from server-side parsing.
+    const prev = i > 0 ? raw[i - 1]! : "";
+    const atWordBoundary = !/[A-Za-z0-9_$]/.test(prev);
+    if (atWordBoundary && (ch === "E" || ch === "e") && next === "'") {
+      return { ok: false, error: "PostgreSQL escape string literals (E'...') are not permitted" };
+    }
+    if (atWordBoundary && (ch === "U" || ch === "u") && next === "&" && (raw[i + 2] === "'" || raw[i + 2] === '"')) {
+      return { ok: false, error: "Unicode-escaped SQL literals/identifiers (U&...) are not permitted" };
+    }
+    // Single-quoted string literal: allow SQL-standard `''` escaping and reject `\'` so PostgreSQL
+    // (`standard_conforming_strings = on`) and ClickHouse (backslash escapes) can never disagree on string termination.
     if (ch === "'") {
       i++;
+      let closed = false;
       while (i < raw.length) {
-        if (raw[i] === "\\" && i + 1 < raw.length) {
-          i += 2;
-          continue;
+        if (raw[i] === "\\" && raw[i + 1] === "'") {
+          return { ok: false, error: "backslash-escaped quotes in SQL string literals are not permitted; use '' instead" };
         }
         if (raw[i] === "'") {
           if (raw[i + 1] === "'") {
@@ -95,11 +189,12 @@ function stripCommentsAndLiterals(raw: string): { ok: true; skeleton: string; se
             continue;
           }
           i++;
+          closed = true;
           break;
         }
         i++;
       }
-      if (raw[i - 1] !== "'") return { ok: false, error: "unterminated SQL string literal" };
+      if (!closed) return { ok: false, error: "unterminated SQL string literal" };
       lastCodeIdx = i - 1;
       out += "''";
       continue;
@@ -108,6 +203,7 @@ function stripCommentsAndLiterals(raw: string): { ok: true; skeleton: string; se
     if (ch === '"') {
       let ident = '"';
       i++;
+      let closed = false;
       while (i < raw.length) {
         if (raw[i] === '"') {
           if (raw[i + 1] === '"') {
@@ -117,12 +213,38 @@ function stripCommentsAndLiterals(raw: string): { ok: true; skeleton: string; se
           }
           ident += '"';
           i++;
+          closed = true;
           break;
         }
         ident += raw[i]!;
         i++;
       }
-      if (!ident.endsWith('"') || ident.length < 2) return { ok: false, error: "unterminated SQL identifier" };
+      if (!closed || ident.length < 2) return { ok: false, error: "unterminated SQL identifier" };
+      lastCodeIdx = i - 1;
+      out += ident;
+      continue;
+    }
+    // Backtick-quoted identifier (ClickHouse)
+    if (ch === "`") {
+      let ident = "`";
+      i++;
+      let closed = false;
+      while (i < raw.length) {
+        if (raw[i] === "`") {
+          if (raw[i + 1] === "`") {
+            ident += "``";
+            i += 2;
+            continue;
+          }
+          ident += "`";
+          i++;
+          closed = true;
+          break;
+        }
+        ident += raw[i]!;
+        i++;
+      }
+      if (!closed || ident.length < 2) return { ok: false, error: "unterminated SQL identifier" };
       lastCodeIdx = i - 1;
       out += ident;
       continue;
@@ -164,16 +286,20 @@ export function validateReadOnlySql(raw: string): { ok: true; sql: string } | { 
     return { ok: false, error: "query_sql must be a read-only SELECT or WITH query" };
   }
 
-  // Block forbidden functions even when double-quoted (e.g. SELECT "pg_read_file"('/etc/passwd') or pg_catalog."pg_sleep"(10)),
+  // Block forbidden functions even when double-quoted (Postgres) or backtick-quoted (ClickHouse),
   // while still allowing harmless quoted column identifiers like SELECT "update" FROM t.
   for (const match of skeleton.matchAll(/"((?:[^"]|"")*)"\s*\(/g)) {
     const fnName = match[1]!.replace(/""/g, '"').toUpperCase();
     if (FORBIDDEN_FUNCTIONS.has(fnName)) return { ok: false, error: `forbidden SQL function: ${fnName}` };
   }
+  for (const match of skeleton.matchAll(/`((?:[^`]|``)*)`\s*\(/g)) {
+    const fnName = match[1]!.replace(/``/g, "`").toUpperCase();
+    if (FORBIDDEN_FUNCTIONS.has(fnName)) return { ok: false, error: `forbidden SQL function: ${fnName}` };
+  }
 
-  // Strip double-quoted identifiers when checking keywords so column names like "update" or "set" don't false-positive,
+  // Strip quoted identifiers when checking keywords so column names like "update" or `set` don't false-positive,
   // while checking all unquoted identifiers and function calls strictly.
-  const unquoted = skeleton.replace(/"(?:[^"]|"")*"/g, " ");
+  const unquoted = skeleton.replace(/"(?:[^"]|"")*"/g, " ").replace(/`(?:[^`]|``)*`/g, " ");
   for (const match of unquoted.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
     const word = match[1]!.toUpperCase();
     if (FORBIDDEN_KEYWORDS.has(word)) return { ok: false, error: `forbidden SQL keyword: ${word}` };

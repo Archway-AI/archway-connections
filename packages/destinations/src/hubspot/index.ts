@@ -10,7 +10,7 @@
 //   Batch upsert answers 200 (all ok) or 207 Multi-Status (partial errors in `errors[]` with `context.id`).
 //   Response bodies echo contact PII, so excerpts are built strictly from an allowlist (status, counts, categories).
 //   HubSpot has no dry-run flag on these endpoints, so `ctx.testMode` performs a dry run (`dryRun: true`).
-import { classifyByStatus, defineActionDestination, failAll, httpError, okAll, request } from "@archwayai/connections-sdk";
+import { classifyByStatus, defineActionDestination, failAll, httpError, okAll, readBoundedText, request } from "@archwayai/connections-sdk";
 import type { ActionDestinationAdapter, ActionMappedItem, DeliveryError, SendContext, SendResult } from "@archwayai/connections-sdk";
 import { z } from "zod";
 import { stableEventUuid } from "../uuid.ts";
@@ -272,7 +272,8 @@ export const hubspotAdapter: ActionDestinationAdapter<HubSpotConfig> = defineAct
             });
             if (res.status >= 300 && res.status < 400) throw new Error(`HubSpot API refused HTTP ${res.status} redirect`);
             if (!res.ok) throw new Error(`HubSpot owners lookup failed (HTTP ${res.status})`);
-            const data = (await res.json()) as {
+            const { text } = await readBoundedText(res, 2 * 1024 * 1024, { throwOnOverflow: true });
+            const data = JSON.parse(text) as {
               results?: { id?: string; firstName?: string; lastName?: string }[];
               paging?: { next?: { after?: string } };
             };

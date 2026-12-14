@@ -22,7 +22,7 @@ before(async () => {
 });
 after(async () => { await t.drop(); });
 beforeEach(async () => {
-  await t.deps.db.execute(sql`truncate delivery_log, deliveries, events, erasure_receipts, alert_state restart identity cascade`);
+  await t.deps.db.execute(sql`truncate delivery_log, deliveries, events, erasure_receipts, alert_state, privacy_erasure_tombstones, privacy_erasure_pending_sinks restart identity cascade`);
   await t.deps.db.execute(sql`delete from destination_runtime`);
   await t.deps.db.update(destinations).set({ enabled: true });
   t.deps.erasureSinks = undefined; t.deps.notifier = undefined;

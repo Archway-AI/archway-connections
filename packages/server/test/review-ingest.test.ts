@@ -100,10 +100,18 @@ describe("H1: no personal data reaches stdout or stderr when a request fails", (
     assert.deepEqual(forbidden(b.output), [], b.output);
   });
   it("an admin route that fails logs no query string and no parameters", async () => {
-    const { result: r, output } = await captureOutput(() => t.call("GET", `/admin/v1/workspaces/${w.slug}/log?before_id=1e400&email=${EMAIL}`, { admin: true }));
-    assert.equal(r.status, 500);
-    assert.deepEqual(forbidden(output), [], output);
-    assert.ok(!output.includes("1e400"), "the query string is not logged");
+    const origSelect = t.deps.db.select.bind(t.deps.db);
+    (t.deps.db as unknown as { select: unknown }).select = () => {
+      throw new Error(`simulated db failure email=${EMAIL} secret=1e400`);
+    };
+    try {
+      const { result: r, output } = await captureOutput(() => t.call("GET", `/admin/v1/workspaces/${w.slug}/log?email=${EMAIL}`, { admin: true }));
+      assert.equal(r.status, 500);
+      assert.deepEqual(forbidden(output), [], output);
+      assert.ok(!output.includes("1e400"), "the error message is not logged");
+    } finally {
+      (t.deps.db as unknown as { select: unknown }).select = origSelect;
+    }
   });
   it("the batch fallback does not log what it could not store", async () => {
     const { output } = await captureOutput(() => t.call("POST", "/v1/batch", { key: w.writeKey, body: { events: [evt({ event_id: "good_000041" }), evt({ event_id: "bad_0000041", traits: person, properties: { note: "POISON" } })] } }));

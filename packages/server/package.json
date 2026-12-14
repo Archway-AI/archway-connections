@@ -9,6 +9,7 @@
   },
   "exports": { ".": "./src/index.ts" },
   "dependencies": {
+    "@archwayai/connections-cdp": "workspace:*",
     "@archwayai/connections-destinations": "workspace:*",
     "@archwayai/connections-sdk": "workspace:*",
     "@archwayai/connections-spec": "workspace:*",

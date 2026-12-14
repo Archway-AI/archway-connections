@@ -64,6 +64,13 @@
       "when": 1797200000000,
       "tag": "0008_router_alignment",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797200100000,
+      "tag": "0009_privacy_tombstones",
+      "breakpoints": true
     }
   ]
 }

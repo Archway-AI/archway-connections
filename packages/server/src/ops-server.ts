@@ -5,6 +5,7 @@ import type { Server } from "node:http";
 import { sql } from "drizzle-orm";
 import type { Deps } from "./deps.ts";
 import { errorFacts } from "./safe-error.ts";
+import { safeEqual } from "./secrets.ts";
 import { renderMetrics } from "./metrics.ts";
 import type { Metrics } from "./metrics.ts";
 import type { WorkerState } from "./worker.ts";
@@ -15,6 +16,8 @@ export function startOpsServer(deps: Deps, state: WorkerState, metrics: Metrics,
   const poll = o.pollMs ?? 500;
   let cache: { at: number; text: string } | undefined;
   const alive = () => state.lastCycleAt !== null && Date.now() - state.lastCycleAt.getTime() < Math.max(30_000, poll * 20);
+  const bindHost = o.host ?? "127.0.0.1";
+  const isLoopback = bindHost === "127.0.0.1" || bindHost === "::1" || bindHost === "localhost";
   const server = createServer(async (req, res) => {
     const send = (code: number, body: string, type = "application/json") => { res.writeHead(code, { "content-type": type }); res.end(body); };
     try {
@@ -30,6 +33,12 @@ export function startOpsServer(deps: Deps, state: WorkerState, metrics: Metrics,
         return send(ready ? 200 : 503, JSON.stringify({ ready, database: db, stopping: state.stopping }));
       }
       if (path === "/metrics") {
+        if (!isLoopback) {
+          const auth = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
+          if (!deps.adminKey || !safeEqual(auth, `Bearer ${deps.adminKey}`)) {
+            return send(401, JSON.stringify({ error: "unauthorized" }));
+          }
+        }
         // One scrape at a time reads Postgres; a burst of scrapes shares the answer for a moment.
         if (!cache || Date.now() - cache.at > (o.metricsCacheMs ?? 2000)) cache = { at: Date.now(), text: await renderMetrics(deps.db, metrics) };
         return send(200, cache.text, "text/plain; version=0.0.4");
@@ -37,5 +46,5 @@ export function startOpsServer(deps: Deps, state: WorkerState, metrics: Metrics,
       send(404, JSON.stringify({ error: "not_found" }));
     } catch (e) { send(500, JSON.stringify({ error: "scrape_failed", detail: errorFacts(e).error })); }
   });
-  return new Promise((resolve, reject) => { server.once("error", reject); server.listen(o.port, o.host ?? "127.0.0.1", () => resolve(server)); });
+  return new Promise((resolve, reject) => { server.once("error", reject); server.listen(o.port, bindHost, () => resolve(server)); });
 }

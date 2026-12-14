@@ -13,6 +13,7 @@ const PACKAGES = [
   { dir: "destinations", name: "@archwayai/connections-destinations" },
   { dir: "node", name: "@archwayai/connections-node" },
   { dir: "mcp", name: "@archwayai/connections-mcp" },
+  { dir: "cdp", name: "@archwayai/connections-cdp" },
 ];
 
 const FORBIDDEN_PATTERNS = [
@@ -118,7 +119,7 @@ try {
     }
   }
   // Link transitive runtime deps inside pnpm virtual store if needed via package directories
-  for (const pkg of ["sdk", "destinations", "node", "mcp"]) {
+  for (const pkg of ["sdk", "destinations", "node", "mcp", "cdp"]) {
     const pkgNodeModules = join(ROOT, "packages", pkg, "node_modules");
     if (!existsSync(pkgNodeModules)) continue;
     for (const entry of readdirSync(pkgNodeModules)) {
@@ -149,6 +150,7 @@ import { ADAPTERS, SCHEMA_DIR, signWebhookBody, verifyWebhookSignature } from "@
 import { TEST_CLICKHOUSE_URL } from "@archwayai/connections-destinations/clickhouse/testing";
 import { ConnectionsClient, verifyWebhookSignature as verifyFromNode } from "@archwayai/connections-node";
 import { ConnectionsMcpServer, MCP_SERVER_VERSION } from "@archwayai/connections-mcp";
+import { PostgresWarehouseDriver, ClickHouseWarehouseDriver, DEFAULT_COMMERCE_SCHEMA_GRAPH, signCustomerToken, verifyCustomerToken } from "@archwayai/connections-cdp";
 
 const parsed = parseEvent({
   protocol_version: "archway.event.v1",
@@ -187,6 +189,11 @@ assert.equal(cliVer, MCP_SERVER_VERSION);
 const sqlFiles = readdirSync(SCHEMA_DIR).filter((f) => f.endsWith(".sql")).sort();
 assert.deepEqual(sqlFiles, ["delivery_log.sql", "events.sql"]);
 assert.ok(TEST_CLICKHOUSE_URL.startsWith("http"));
+const tok = signCustomerToken({ workspaceId: "ws_1", profileId: "p_1", nowSec: 1797000000 }, "super_secret_key_for_smoke_test");
+assert.equal(verifyCustomerToken(tok, "super_secret_key_for_smoke_test", { expectedWorkspaceId: "ws_1", nowSec: 1797000010 }).ok, true);
+assert.equal(new PostgresWarehouseDriver().capabilities.tier, "postgres_bounded");
+assert.equal(new ClickHouseWarehouseDriver().capabilities.tier, "clickhouse_native");
+assert.equal(DEFAULT_COMMERCE_SCHEMA_GRAPH.parentModel, "customers");
 console.log("✔ unpacked npm tarballs runtime smoke passed");
 `,
   );
@@ -223,6 +230,8 @@ import { ConnectionsClient, verifyWebhookSignature } from "@archwayai/connection
 import type { ConnectionsClientOptions } from "@archwayai/connections-node";
 import { ConnectionsAdminClient, ConnectionsMcpServer, runCli } from "@archwayai/connections-mcp";
 import type { DecisionCard } from "@archwayai/connections-mcp";
+import { PostgresWarehouseDriver, ClickHouseWarehouseDriver } from "@archwayai/connections-cdp";
+import type { AudienceIR, WarehouseDriver } from "@archwayai/connections-cdp";
 
 export type Check = {
   event: ArchwayEvent;
@@ -233,6 +242,8 @@ export type Check = {
   ch: TestClickHouse | null;
   nodeOpts: ConnectionsClientOptions;
   card: DecisionCard;
+  ir: AudienceIR;
+  driver: WarehouseDriver;
 };
 
 export const runtimeRef = {
@@ -246,6 +257,8 @@ export const runtimeRef = {
   ConnectionsAdminClient,
   ConnectionsMcpServer,
   runCli,
+  PostgresWarehouseDriver,
+  ClickHouseWarehouseDriver,
 };
 `,
   );

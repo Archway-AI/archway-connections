@@ -2,6 +2,7 @@
 // Implements initialize, notifications/initialized, ping, tools/list, tools/call, resources/list, and resources/read.
 import type { Readable, Writable } from "node:stream";
 import eventJsonSchema from "@archwayai/connections-spec/schema.json" with { type: "json" };
+import { makeScrubber } from "@archwayai/connections-sdk";
 import { z } from "zod";
 import { createConnectionsTools, isToolResultFailure } from "./tools.ts";
 import type { ToolContext, ToolDefinition } from "./tools.ts";
@@ -118,7 +119,12 @@ export class ConnectionsMcpServer {
             structuredContent: data && typeof data === "object" && !Array.isArray(data) ? data : { result: data },
           });
         } catch (e) {
-          const message = e instanceof Error ? e.message : "tool execution failed";
+          const scrubEnv = makeScrubber(
+            Object.entries(this.ctx.env)
+              .filter(([k, v]) => typeof v === "string" && v.length >= 4 && /secret|key|token|pass|auth|url/i.test(k))
+              .map(([, v]) => v),
+          );
+          const message = scrubEnv(e instanceof Error ? e.message : "tool execution failed").slice(0, 300);
           return ok({
             isError: true,
             content: [{ type: "text", text: JSON.stringify({ error: message }, null, 2) }],

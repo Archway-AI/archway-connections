@@ -11,8 +11,8 @@ Needs Node 26 or later (the code runs TypeScript directly) and pnpm.
 sudo useradd --system --create-home --home-dir /opt/connections --shell /usr/sbin/nologin connections
 sudo install -d -o connections -g connections /var/log/connections
 sudo install -d -m 0700 -o connections -g connections /var/backups/connections
-# ClickHouse writes its backups here as `clickhouse`; the backup unit runs as `connections` and deletes the old ones, so the group needs write access to the folder
-sudo install -d -m 2775 -o clickhouse -g connections /var/backups/clickhouse
+# ClickHouse writes its backups here as `clickhouse`; the backup unit runs as `connections` and deletes the old ones, so the group needs write access (no world access)
+sudo install -d -m 2770 -o clickhouse -g connections /var/backups/clickhouse
 sudo install -d -m 0750 -o root -g connections /etc/connections
 
 # 2. code

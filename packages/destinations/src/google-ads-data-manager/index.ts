@@ -117,8 +117,10 @@ function address(event: ArchwayEvent): { address: { givenName: string; familyNam
 const consentStatus = (state: string | undefined): ConsentStatus | undefined => (state === "granted" ? "CONSENT_GRANTED" : state === "denied" ? "CONSENT_DENIED" : undefined);
 
 function mapEvent(event: ArchwayEvent, config: GoogleAdsDataManagerConfig): MapResult {
-  if (config.eventMap?.[event.event_name] === null) return { kind: "skip", reason: `eventMap skips ${event.event_name}` };
-  const action = config.conversionActions[event.event_name];
+  if (config.eventMap && Object.hasOwn(config.eventMap, event.event_name) && config.eventMap[event.event_name] === null) {
+    return { kind: "skip", reason: `eventMap skips ${event.event_name}` };
+  }
+  const action = Object.hasOwn(config.conversionActions, event.event_name) ? config.conversionActions[event.event_name] : undefined;
   if (!action) return { kind: "skip", reason: `no conversion action configured for ${event.event_name}` };
 
   const { gclid, wbraid, gbraid } = event.context.click_ids;

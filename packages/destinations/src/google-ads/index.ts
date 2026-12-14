@@ -101,8 +101,10 @@ export function conversionDateTime(occurredAt: string): string {
 const resourceName = (customerId: string, ref: string): string => (ref.startsWith("customers/") ? ref : `customers/${customerId}/conversionActions/${ref}`);
 
 function mapEvent(event: ArchwayEvent, config: GoogleAdsConfig): ReturnType<DestinationAdapter<GoogleAdsConfig>["map"]> {
-  if (config.eventMap?.[event.event_name] === null) return { kind: "skip", reason: `eventMap skips ${event.event_name}` };
-  const action = config.conversionActions[event.event_name];
+  if (config.eventMap && Object.hasOwn(config.eventMap, event.event_name) && config.eventMap[event.event_name] === null) {
+    return { kind: "skip", reason: `eventMap skips ${event.event_name}` };
+  }
+  const action = Object.hasOwn(config.conversionActions, event.event_name) ? config.conversionActions[event.event_name] : undefined;
   if (!action) return { kind: "skip", reason: `no conversion action configured for ${event.event_name}` };
 
   const { gclid, wbraid, gbraid } = event.context.click_ids;

@@ -9,7 +9,7 @@
 //   Rate limit: ~1 message/second per channel (Tier 1); HTTP 429 carries `Retry-After`.
 //   Slack has no sandbox endpoint, so `ctx.testMode` performs a dry run (`dryRun: true`).
 import { currencyExponent, toMajor } from "@archwayai/connections-spec";
-import { classifyByStatus, defineActionDestination, httpError, okAll, request, retryAfterMs } from "@archwayai/connections-sdk";
+import { classifyByStatus, defineActionDestination, httpError, okAll, readBoundedText, request, retryAfterMs } from "@archwayai/connections-sdk";
 import type { ActionDestinationAdapter, DeliveryError } from "@archwayai/connections-sdk";
 import { z } from "zod";
 
@@ -147,7 +147,8 @@ export const slackAdapter: ActionDestinationAdapter<SlackConfig> = defineActionD
             });
             if (res.status >= 300 && res.status < 400) throw new Error(`Slack API refused HTTP ${res.status} redirect`);
             if (!res.ok) throw new Error(`Slack conversations.list failed (HTTP ${res.status})`);
-            const data = (await res.json()) as {
+            const { text } = await readBoundedText(res, 2 * 1024 * 1024, { throwOnOverflow: true });
+            const data = JSON.parse(text) as {
               ok?: boolean;
               error?: string;
               channels?: { id?: string; name?: string; topic?: { value?: string } }[];

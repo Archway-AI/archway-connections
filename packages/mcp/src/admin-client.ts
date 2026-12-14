@@ -1,5 +1,5 @@
 // Typed HTTP client for the Archway Connections Admin API (zero secret leakage, strict path encoding, manual redirect refusal).
-import { makeScrubber } from "@archwayai/connections-sdk";
+import { makeScrubber, readBoundedText, scrubDeep } from "@archwayai/connections-sdk";
 
 export type ConnectionsAdminClientOptions = {
   baseUrl: string;
@@ -36,7 +36,12 @@ function normalizeBaseUrl(raw: string): string {
   return u.toString().replace(/\/+$/, "");
 }
 
-const seg = (value: string): string => encodeURIComponent(value);
+const seg = (value: string): string => {
+  if (!value || value === "." || value === ".." || /[\r\n\0]/.test(value)) {
+    throw new Error("Invalid URL path segment");
+  }
+  return encodeURIComponent(value);
+};
 
 export class ConnectionsAdminClient {
   private readonly baseUrl: string;
@@ -57,11 +62,7 @@ export class ConnectionsAdminClient {
   private scrubBody(val: unknown): unknown {
     if (val === undefined || val === null) return val;
     if (typeof val === "string") return this.scrub(val).slice(0, 300);
-    try {
-      return JSON.parse(this.scrub(JSON.stringify(val)));
-    } catch {
-      return undefined;
-    }
+    return scrubDeep(val, this.scrub);
   }
 
   private async call<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown, query?: Record<string, string | number | undefined>): Promise<T> {
@@ -94,7 +95,7 @@ export class ConnectionsAdminClient {
       throw new AdminApiError(res.status, `Admin API refused HTTP ${res.status} redirect`);
     }
 
-    const text = await res.text().catch(() => "");
+    const { text } = await readBoundedText(res, 10 * 1024 * 1024).catch(() => ({ text: "" }));
     let parsed: unknown;
     try {
       parsed = text ? JSON.parse(text) : undefined;

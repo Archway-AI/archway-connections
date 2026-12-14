@@ -5,4 +5,5 @@ export * from "./hashing.ts";
 export * from "./http.ts";
 export * from "./phone.ts";
 export * from "./sql-guard.ts";
+export * from "./ssrf.ts";
 export * from "./types.ts";

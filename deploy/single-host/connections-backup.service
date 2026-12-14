@@ -1,5 +1,5 @@
 [Unit]
-Description=Archway Connections backup (Postgres dump, ClickHouse backup)
+Description=Archway Connections backup (Postgres dump, optional ClickHouse backup)
 
 [Service]
 Type=oneshot
@@ -7,3 +7,8 @@ User=connections
 Group=connections
 EnvironmentFile=/etc/connections/connections.env
 ExecStart=/opt/connections/deploy/single-host/backup.sh
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/backups/connections /var/backups/clickhouse

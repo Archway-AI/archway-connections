@@ -13,8 +13,12 @@ export type Deps = {
   credentials: CredentialSource;
   fetch: typeof fetch;
   secretKey: string;
+  /** Optional retired base64 32-byte keys accepted during zero-downtime rotation for unseal() and shopper inbox tokens. */
+  previousSecretKeys?: string[];
   adminKey: string;
   cronSecret?: string;
+  /** Trust reverse-proxy IP headers (`X-Forwarded-For` / `X-Real-IP`). Default false (fail closed against IP spoofing). */
+  trustProxy?: boolean;
   /** Clock override for tests. */
   now?: () => Date;
   random?: () => number;
@@ -27,6 +31,8 @@ export type Deps = {
   engineReplayWindowMs?: number;
   /** Where alerts go (dead letters, lag, breaker open). Absent: no alerts. */
   notifier?: Notifier;
+  /** Optional CDP, Unified JourneyEngine, and In-App / Bell Inbox capability. Default false (routing-only Connections install). */
+  cdpEnabled?: boolean;
 };
 
 export type ErasureSink = { name: string; erase(input: { workspaceId: string; personKeys: string[]; /** Ids of the events Postgres deleted, so a copy the person keys miss is still found. */ eventIds: string[] }): Promise<void> };
