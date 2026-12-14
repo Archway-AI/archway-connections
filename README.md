@@ -8,9 +8,12 @@ Apache-2.0. Node 24 LTS / Node 26, pnpm, Hono, Drizzle, Postgres 18.
 
 | Package | Path | Role |
 |---|---|---|
-| `@archwayai/connections-spec` | `packages/spec` | Event envelope (`zod` + `./schema.json`), consent gate, Shopify normalizer, person keys |
-| `@archwayai/connections-sdk` | `packages/sdk` | Destination adapter contract (`map`, `send`, `classify`), credential sources, secret-scrubbing HTTP helper, phone/email normalizers, contract-test harness (`./testing`) |
-| `@archwayai/connections-destinations` | `packages/destinations` | First-party destination adapters (Meta CAPI, GA4, Google Ads Data Manager & ClickConversions, Klaviyo, ClickHouse, Signed Webhook) + ClickHouse DDL assets |
+| `@archwayai/connections-spec` | `packages/spec` | Event envelope (`zod` + `./schema.json`), consent gate, Shopify/Pixel/Segment normalizer, person keys, 5-level ColumnPrivacy |
+| `@archwayai/connections-sdk` | `packages/sdk` | Destination adapter contract (`map`, `send`, `classify`), declarative Actions, Filter AST/DSL, read-only SQL guard, SSRF guard, credential sources, bounded HTTP helper, contract-test harness (`./testing`) |
+| `@archwayai/connections-destinations` | `packages/destinations` | First-party destination adapters (Meta CAPI, GA4, Google Ads Data Manager & ClickConversions, Klaviyo, ClickHouse, Signed Webhook, Slack, PostHog, HubSpot) + ClickHouse DDL assets |
+| `@archwayai/connections-node` | `packages/node` | Zero-dependency server-side Node.js SDK (`ConnectionsClient`, batching, retries, webhook signature verification) |
+| `@archwayai/connections-mcp` | `packages/mcp` | Zero-dependency MCP stdio server (`io.github.Archway-AI/connections-mcp`) and operator CLI with two-key Decision Card mutation gating |
+| `@archwayai/connections-cdp` | `packages/cdp` | Optional Composable CDP core: dual Postgres 18 / ClickHouse `WarehouseDriver`, `AudienceIR`, 5-level Privacy Firewall & 10-hop Lineage, Profiles/IDR, Unified `JourneyEngine`, and Signed-Token In-App / Bell Inbox |
 
 ## How it fits together
 
@@ -39,12 +42,27 @@ When the engine's copy of a purchase arrives before the browser's and is blocked
 
 ## Run
 
+### Turnkey Docker Compose Quickstart
+
 ```sh
-cp .env.example .env            # or use Doppler: doppler run -p <project> -c <config> -- ...
+export CONNECTIONS_SECRET_KEY="$(openssl rand -base64 32)"
+export CONNECTIONS_ADMIN_KEY="$(openssl rand -hex 24)"
+docker compose -f compose.quickstart.yml up --build   # Postgres 18 + API + Worker (default CONNECTIONS_CDP_ENABLED=0)
+# Enable optional Composable CDP, Unified JourneyEngine & Bell Inbox on the same DB:
+# CONNECTIONS_CDP_ENABLED=1 docker compose -f compose.quickstart.yml up
+# Add optional ClickHouse OSS analytics acceleration:
+# CONNECTIONS_CDP_ENABLED=1 docker compose -f compose.quickstart.yml --profile clickhouse up
+```
+
+### Local Node Process
+
+```sh
+cp .env.example .env            # set DATABASE_URL, CONNECTIONS_SECRET_KEY, CONNECTIONS_ADMIN_KEY
 pnpm install
-pnpm start                      # API on :8787 (RUN_WORKER=1 also runs the delivery loop)
+pnpm start                      # API on 127.0.0.1:8787 (RUN_WORKER=1 also runs the delivery loop; CONNECTIONS_CDP_ENABLED=1 enables optional CDP)
 pnpm worker                     # long-lived worker: /healthz /readyz /metrics (Prometheus) on WORKER_METRICS_PORT; run as many as needed
 pnpm prune                      # one retention pass (RETENTION_EVENTS_DAYS, RETENTION_DELIVERIES_DAYS, RETENTION_LOG_DAYS)
+pnpm dogfood:smoke              # end-to-end Monday -> Month 2/6 smoke verification over HTTP (see docs/dogfood.md)
 pnpm chaos -- --events 100000   # chaos and load proof against a local Postgres 18; see docs/load.md
 ```
 
@@ -67,4 +85,5 @@ node scripts/verify-meta.ts    # also verify-ga4, verify-google-ads, verify-goog
 - `docs/destinations.md`: what each destination maps and the vendor facts it was built from.
 - `docs/load.md`: the chaos and load proof: method, numbers, and what it does and does not show.
 - `deploy/single-host/README.md`: running on one host with systemd, Postgres and ClickHouse over Tailscale; backup and restore.
+- `docs/dogfood.md`: turnkey Docker Compose quickstart, Monday → Month 2/6 smoke verification, and live vendor sandbox `test-send`.
 - `docs/clickhouse.md`: the ClickHouse analytics copy: tables, deduplication, backfill, delivery-log export, erasure, running it locally and on a droplet.
