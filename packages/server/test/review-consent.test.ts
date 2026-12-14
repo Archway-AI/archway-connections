@@ -26,7 +26,7 @@ before(async () => {
 after(async () => { await t.drop(); });
 beforeEach(async () => {
   t.vendor.requests.length = 0; t.vendor.received.clear(); t.vendor.respond = () => ({ status: 200 });
-  await t.deps.db.execute(sql`truncate delivery_log, deliveries, events, consent_withdrawals restart identity cascade`);
+  await t.deps.db.execute(sql`truncate delivery_log, deliveries, events, consent_withdrawals, privacy_erasure_tombstones, privacy_erasure_pending_sinks restart identity cascade`);
   await t.deps.db.execute(sql`delete from rate_buckets`);
   await t.deps.db.execute(sql`delete from destination_runtime`);
   clock = new Date("2026-12-06T12:00:00Z");

@@ -41,3 +41,39 @@ export async function takeSourceSlot(db: Db, sourceId: string, limitPerMinute: n
   const left = Math.ceil((60_000 - (now.getTime() - new Date(row.window_start).getTime())) / 1000);
   return { ok: false, retryAfterSec: Math.min(60, Math.max(1, left)) };
 }
+
+/**
+ * Bounded per-process fixed-window rate limiter for unauthenticated / shopper / webhook entrypoints
+ * that do not belong to a source write-key row in Postgres. Evicts expired windows when capacity is reached.
+ */
+export class MemoryRateLimiter {
+  readonly #buckets = new Map<string, { windowStartMs: number; count: number }>();
+  readonly #maxBuckets: number;
+  readonly #windowMs: number;
+
+  constructor(options: { maxBuckets?: number; windowMs?: number } = {}) {
+    this.#maxBuckets = options.maxBuckets ?? 10_000;
+    this.#windowMs = options.windowMs ?? 60_000;
+  }
+
+  take(key: string, limit: number, nowMs: number): { ok: boolean; retryAfterSec: number } {
+    const existing = this.#buckets.get(key);
+    if (!existing || nowMs - existing.windowStartMs >= this.#windowMs) {
+      if (this.#buckets.size >= this.#maxBuckets) {
+        for (const [k, v] of this.#buckets) {
+          if (nowMs - v.windowStartMs >= this.#windowMs) this.#buckets.delete(k);
+        }
+        if (this.#buckets.size >= this.#maxBuckets) {
+          const oldest = this.#buckets.keys().next().value;
+          if (oldest !== undefined) this.#buckets.delete(oldest);
+        }
+      }
+      this.#buckets.set(key, { windowStartMs: nowMs, count: 1 });
+      return { ok: true, retryAfterSec: 0 };
+    }
+    existing.count += 1;
+    if (existing.count <= limit) return { ok: true, retryAfterSec: 0 };
+    const leftMs = this.#windowMs - (nowMs - existing.windowStartMs);
+    return { ok: false, retryAfterSec: Math.max(1, Math.ceil(leftMs / 1000)) };
+  }
+}

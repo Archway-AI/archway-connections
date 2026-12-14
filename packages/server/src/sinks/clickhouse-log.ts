@@ -85,11 +85,14 @@ export async function eraseFromClickHouse(ch: ClickHouseTarget, o: { personKeys:
   const uniqueKeys = [...new Set(o.personKeys)];
   const trimmedIids = [...new Set(uniqueKeys.filter((k) => k.startsWith("iid:")).map((k) => k.slice(4).trim()).filter(Boolean))];
   const trimmedUids = [...new Set(uniqueKeys.filter((k) => k.startsWith("uid:")).map((k) => k.slice(4).trim()).filter(Boolean))];
-  // Resolve legacy whitespace-padded iid:/uid: keys directly in ClickHouse so retrying a failed sink erasure after Postgres deletion still finds legacy rows.
+  const lowerUuidUids = [...new Set(trimmedUids.filter((u) => UUID.test(u)).map((u) => u.toLowerCase()))];
+  // Resolve legacy whitespace-padded iid:/uid: keys and case-insensitive UUID uid: spellings directly in ClickHouse
+  // so retrying a failed sink erasure after Postgres deletion still finds legacy and mixed-case rows.
   const keyClauses = [
     ...batches(uniqueKeys).map((b) => `hasAny(person_keys, [${list(b)}])`),
     ...batches(trimmedIids).map((b) => `arrayExists(pk -> startsWith(pk, 'iid:') AND trimBoth(substring(pk, 5)) IN [${list(b)}], person_keys)`),
     ...batches(trimmedUids).map((b) => `arrayExists(pk -> startsWith(pk, 'uid:') AND trimBoth(substring(pk, 5)) IN [${list(b)}], person_keys)`),
+    ...batches(lowerUuidUids).map((b) => `arrayExists(pk -> startsWith(pk, 'uid:') AND lower(trimBoth(substring(pk, 5))) IN [${list(b)}], person_keys)`),
   ];
   const found = new Set(o.eventIds);
   for (const clause of keyClauses) for (const [id] of await chRows(target, `SELECT DISTINCT event_id FROM events WHERE ${workspace} AND ${clause}`)) found.add(id!);

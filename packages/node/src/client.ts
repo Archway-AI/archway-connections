@@ -285,6 +285,40 @@ function scrubSecret(text: string, secret: string): string {
   return text.split(secret).join("[redacted]");
 }
 
+function finiteInt(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : fallback;
+}
+
+const MAX_BATCH_BYTES = 480 * 1024; // Stays safely under the collector's 512 KiB MAX_BODY_BYTES limit.
+const MAX_RESPONSE_BYTES = 1024 * 1024;
+
+async function readBoundedResponseJson(res: Response): Promise<unknown> {
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const raw = await res.text();
+    if (Buffer.byteLength(raw, "utf8") > MAX_RESPONSE_BYTES) throw new Error("response too large");
+    return JSON.parse(raw);
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (total + value.byteLength > MAX_RESPONSE_BYTES) {
+        await reader.cancel().catch(() => {});
+        throw new Error("response too large");
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return JSON.parse(Buffer.concat(chunks, total).toString("utf8"));
+}
+
 export class ConnectionsClient {
   private readonly endpoint: string;
   private readonly writeKey: string;
@@ -333,13 +367,13 @@ export class ConnectionsClient {
     this.source = opts.source ?? "server";
     this.build = opts.build;
     this.defaultConsent = opts.defaultConsent ? normalizeConsent(opts.defaultConsent) : undefined;
-    this.flushAt = Math.min(Math.max(Math.trunc(opts.flushAt ?? 20), 1), MAX_BATCH_SIZE);
-    this.flushIntervalMs = Math.max(Math.trunc(opts.flushIntervalMs ?? 5000), 0);
-    this.maxQueueSize = Math.max(Math.trunc(opts.maxQueueSize ?? 1000), this.flushAt);
-    this.maxRetries = Math.min(Math.max(Math.trunc(opts.maxRetries ?? 3), 0), 10);
-    this.retryBaseMs = Math.max(Math.trunc(opts.retryBaseMs ?? 250), 10);
-    this.retryMaxMs = Math.max(Math.trunc(opts.retryMaxMs ?? 10_000), this.retryBaseMs);
-    this.timeoutMs = Math.max(Math.trunc(opts.timeoutMs ?? 10_000), 100);
+    this.flushAt = Math.min(Math.max(finiteInt(opts.flushAt, 20), 1), MAX_BATCH_SIZE);
+    this.flushIntervalMs = Math.max(finiteInt(opts.flushIntervalMs, 5000), 0);
+    this.maxQueueSize = Math.max(finiteInt(opts.maxQueueSize, 1000), this.flushAt);
+    this.maxRetries = Math.min(Math.max(finiteInt(opts.maxRetries, 3), 0), 10);
+    this.retryBaseMs = Math.max(finiteInt(opts.retryBaseMs, 250), 10);
+    this.retryMaxMs = Math.max(finiteInt(opts.retryMaxMs, 10_000), this.retryBaseMs);
+    this.timeoutMs = Math.max(finiteInt(opts.timeoutMs, 10_000), 100);
     this.validateLocally = opts.validateLocally ?? true;
     this.fetchImpl = opts.fetch ?? globalThis.fetch;
     this.now = opts.now ?? (() => new Date());
@@ -604,6 +638,11 @@ export class ConnectionsClient {
       this.reportError(new ConnectionsClientError("invalid_event", "event payload is not JSON-serializable"));
       return { eventId: built.eventId, queued: false, reason: "invalid", issues: [{ path: "", message: "event payload is not JSON-serializable" }] };
     }
+    if (Buffer.byteLength(serialized, "utf8") + 13 > MAX_BATCH_BYTES) {
+      this.rejectedCount++;
+      this.reportError(new ConnectionsClientError("invalid_event", `event payload exceeds maximum batch size of ${MAX_BATCH_BYTES} bytes`));
+      return { eventId: built.eventId, queued: false, reason: "invalid", issues: [{ path: "", message: `event payload exceeds ${MAX_BATCH_BYTES} bytes` }] };
+    }
 
     if (this.validateLocally) {
       const checked = parseEvent(snapshot, {
@@ -654,10 +693,25 @@ export class ConnectionsClient {
     this.onError?.(err);
   }
 
+  private takeNextBatch(): string[] {
+    const slice: string[] = [];
+    // Account for '{"events":[' + ']}' wrapper overhead (13 bytes) plus comma separators.
+    let bytes = 13;
+    while (this.queue.length > 0 && slice.length < MAX_BATCH_SIZE) {
+      const next = this.queue[0]!;
+      const nextBytes = Buffer.byteLength(next, "utf8") + (slice.length > 0 ? 1 : 0);
+      if (slice.length > 0 && bytes + nextBytes > MAX_BATCH_BYTES) break;
+      this.queue.shift();
+      slice.push(next);
+      bytes += nextBytes;
+    }
+    return slice;
+  }
+
   private async runDrain(signal?: AbortSignal): Promise<FlushResult> {
     const out: FlushResult = { batches: 0, accepted: 0, duplicated: 0, rejected: 0, failed: 0, dryRun: this.dryRun };
     while (this.queue.length > 0 && !signal?.aborted) {
-      const slice = this.queue.splice(0, MAX_BATCH_SIZE);
+      const slice = this.takeNextBatch();
       const batch = await this.sendBatch(slice, signal);
       out.batches++;
       if (batch.ok) {
@@ -733,7 +787,7 @@ export class ConnectionsClient {
         let duplicated = 0;
         let rejected = 0;
         try {
-          const parsed = (await res.json()) as { results?: { status?: string }[]; accepted?: number; rejected?: number };
+          const parsed = (await readBoundedResponseJson(res)) as { results?: { status?: string }[]; accepted?: number; rejected?: number };
           if (Array.isArray(parsed.results)) {
             accepted = parsed.results.filter((r) => r.status === "accepted").length;
             duplicated = parsed.results.filter((r) => r.status === "duplicate").length;
@@ -750,7 +804,7 @@ export class ConnectionsClient {
 
       let serverCode = "";
       try {
-        const errJson = (await res.json()) as { error?: unknown };
+        const errJson = (await readBoundedResponseJson(res)) as { error?: unknown };
         // Scrub the full string BEFORE truncating so a writeKey straddling the 64-char boundary cannot expose its prefix.
         if (typeof errJson?.error === "string") serverCode = ` (${scrubSecret(errJson.error, this.writeKey).slice(0, 64)})`;
       } catch {

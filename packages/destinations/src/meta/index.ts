@@ -95,7 +95,8 @@ const tooBroad = (keys: string[]): boolean => keys.length === 0 || TOO_BROAD.som
 const absoluteUrl = (u: string | null | undefined): string | undefined => (u && /^https?:\/\//i.test(u) ? u : undefined);
 
 function vendorEventName(name: string, eventMap: EventMap): string | null | undefined {
-  return Object.hasOwn(eventMap, name) ? eventMap[name] : DEFAULT_EVENT_NAMES[name];
+  if (Object.hasOwn(eventMap, name)) return eventMap[name];
+  return Object.hasOwn(DEFAULT_EVENT_NAMES, name) ? DEFAULT_EVENT_NAMES[name] : undefined;
 }
 
 /** fbc from the _fbc cookie, else built from an fbclid as Meta documents for servers: fb.1.<ms when first seen>.<fbclid> (fbclid kept case-sensitive). */

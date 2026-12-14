@@ -104,7 +104,7 @@ export const EventEnvelope = z.object({
   properties: z.record(z.string(), z.unknown()).default({}),
 }).transform((event, ctx) => {
   // Known events get their properties parsed (defaults applied, e.g. item quantity 1); custom events pass unchecked.
-  const schema = PROPERTY_SCHEMAS[event.event_name];
+  const schema = Object.hasOwn(PROPERTY_SCHEMAS, event.event_name) ? PROPERTY_SCHEMAS[event.event_name] : undefined;
   if (!schema) return event;
   const result = schema.safeParse(event.properties);
   if (result.success) return { ...event, properties: result.data as Record<string, unknown> };

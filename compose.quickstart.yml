@@ -1,0 +1,77 @@
+# Turnkey local/staging quickstart for Archway Connections:
+#   - Default (Postgres 18 + Connections API & Worker):
+#       CONNECTIONS_SECRET_KEY="$(openssl rand -base64 32)" \
+#       CONNECTIONS_ADMIN_KEY="$(openssl rand -hex 24)" \
+#       docker compose -f compose.quickstart.yml up --build
+#   - Enable optional CDP, Unified JourneyEngine & Bell Inbox (same DB, zero data loss):
+#       CONNECTIONS_CDP_ENABLED=1 ... docker compose -f compose.quickstart.yml up
+#   - Add optional ClickHouse OSS analytics acceleration:
+#       CLICKHOUSE_URL=http://clickhouse:8123 CONNECTIONS_CDP_ENABLED=1 ... docker compose -f compose.quickstart.yml --profile clickhouse up
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: connections
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-connections_dev}
+      POSTGRES_DB: connections
+    ports:
+      - "127.0.0.1:54418:5432"
+    volumes:
+      - quickstart-pg-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U connections -d connections"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  connections:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${PORT:-8787}:8787"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8787
+      RUN_WORKER: ${RUN_WORKER:-1}
+      DATABASE_URL: postgresql://connections:${POSTGRES_PASSWORD:-connections_dev}@postgres:5432/connections
+      CONNECTIONS_SECRET_KEY: "${CONNECTIONS_SECRET_KEY:?Set CONNECTIONS_SECRET_KEY using openssl rand -base64 32}"
+      CONNECTIONS_ADMIN_KEY: "${CONNECTIONS_ADMIN_KEY:?Set CONNECTIONS_ADMIN_KEY using openssl rand -hex 24}"
+      CRON_SECRET: ${CRON_SECRET:-}
+      CONNECTIONS_CDP_ENABLED: ${CONNECTIONS_CDP_ENABLED:-0}
+      TRUST_PROXY: ${TRUST_PROXY:-0}
+      CLICKHOUSE_URL: ${CLICKHOUSE_URL:-}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-connections}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-dev}
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8787/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  clickhouse:
+    profiles: ["clickhouse"]
+    image: clickhouse/clickhouse-server:26.3.62.3
+    ports:
+      - "127.0.0.1:18123:8123"
+      - "127.0.0.1:19000:9000"
+    environment:
+      CLICKHOUSE_DB: connections
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-connections}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-dev}
+    volumes:
+      - quickstart-ch-data:/var/lib/clickhouse
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://127.0.0.1:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  quickstart-pg-data:
+  quickstart-ch-data:

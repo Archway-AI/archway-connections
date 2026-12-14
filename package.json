@@ -11,8 +11,9 @@
     "typecheck": "tsc -p tsconfig.json",
     "lint": "eslint .",
     "test": "node --test --test-concurrency=1 \"packages/*/src/**/*.test.ts\" \"packages/*/test/**/*.test.ts\"",
-    "test:unit": "node --test \"packages/spec/src/**/*.test.ts\" \"packages/sdk/src/**/*.test.ts\" \"packages/destinations/src/**/*.test.ts\" \"packages/node/src/**/*.test.ts\" \"packages/mcp/src/**/*.test.ts\"",
+    "test:unit": "node --test \"packages/spec/src/**/*.test.ts\" \"packages/sdk/src/**/*.test.ts\" \"packages/destinations/src/**/*.test.ts\" \"packages/node/src/**/*.test.ts\" \"packages/mcp/src/**/*.test.ts\" \"packages/cdp/src/**/*.test.ts\"",
     "pack:check": "node scripts/pack-check.mjs",
+    "dogfood:smoke": "node scripts/dogfood-smoke.mjs",
     "db:generate": "drizzle-kit generate --config packages/server/drizzle.config.ts",
     "spec:schema": "node packages/spec/scripts/emit-json-schema.ts",
     "dev": "node --watch packages/server/src/main.ts",
@@ -25,6 +26,7 @@
     "check": "pnpm typecheck && pnpm lint && pnpm build && pnpm test && pnpm pack:check"
   },
   "devDependencies": {
+    "@archwayai/connections-cdp": "workspace:*",
     "@archwayai/connections-destinations": "workspace:*",
     "@archwayai/connections-mcp": "workspace:*",
     "@archwayai/connections-node": "workspace:*",

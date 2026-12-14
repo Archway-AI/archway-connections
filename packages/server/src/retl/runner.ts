@@ -12,7 +12,7 @@ import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { destinations, retlSyncState, retlSyncs, sources } from "../db/schema.ts";
 import type { RetlColumnMappingRecord, RetlRowIdentityRecord, RetlRunSummaryRecord } from "../db/schema.ts";
-import { defaultsFor, storeAndRouteIn } from "../ingest.ts";
+import { defaultsFor, prelockEventsBatch, storeAndRouteIn } from "../ingest.ts";
 import { errorLabel } from "../safe-error.ts";
 import { validateReadOnlySql } from "./sql-guard.ts";
 
@@ -22,7 +22,9 @@ const SYNC_LEASE_MS = 5 * 60_000;
 
 export type RetlSyncRow = typeof retlSyncs.$inferSelect;
 
-const colName = z.string().min(1).max(128);
+const FORBIDDEN_MAP_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const colName = z.string().min(1).max(128).refine((k) => !FORBIDDEN_MAP_KEYS.has(k), "forbidden column name");
+const safeMapKey = z.string().min(1).max(64).refine((k) => !FORBIDDEN_MAP_KEYS.has(k), "forbidden key name");
 
 export const RetlColumnMappingSchema: z.ZodType<RetlColumnMappingRecord> = z.object({
   user_id: colName.optional(),
@@ -37,8 +39,8 @@ export const RetlColumnMappingSchema: z.ZodType<RetlColumnMappingRecord> = z.obj
   postal_code: colName.optional(),
   country: colName.optional(),
   consent_scope: colName.optional(),
-  traits: z.record(z.string().min(1).max(64), colName).optional(),
-  properties: z.record(z.string().min(1).max(64), colName).optional(),
+  traits: z.record(safeMapKey, colName).optional(),
+  properties: z.record(safeMapKey, colName).optional(),
 });
 
 export const RetlSyncBaseSchema = z.object({
@@ -124,7 +126,9 @@ export const defaultRetlDriver: RetlQueryDriver = {
       try {
         await client.query("BEGIN TRANSACTION READ ONLY");
         await client.query("SET LOCAL statement_timeout = '30000'");
-        const res = await client.query(`SELECT * FROM (\n${validated.sql}\n) AS _archway_retl LIMIT ${maxRows + 1}`);
+        await client.query("SET LOCAL lock_timeout = '5000'");
+        // Bound parameter forces PostgreSQL's Extended Query Protocol, structurally preventing multi-statement execution.
+        const res = await client.query(`SELECT * FROM (\n${validated.sql}\n) AS _archway_retl LIMIT $1`, [maxRows + 1]);
         await client.query("COMMIT");
         return res.rows as Record<string, unknown>[];
       } catch (e) {
@@ -148,7 +152,7 @@ export const defaultRetlDriver: RetlQueryDriver = {
     const text = await chQuery(
       { url: creds.url!, user: creds.user, password: creds.password, fetch: deps.fetch },
       `SELECT * FROM (\n${validated.sql}\n) LIMIT ${maxRows + 1} FORMAT JSONEachRow`,
-      { settings: { readonly: 1, max_execution_time: 30 } },
+      { settings: { readonly: 1, max_execution_time: 30, allow_introspection_functions: 0 } },
     );
     return text
       .trim()
@@ -171,28 +175,33 @@ type ProjectedRow = {
   storedIdentity: RetlRowIdentityRecord;
 };
 
+function ownCell(row: Record<string, unknown>, col: string): unknown {
+  return Object.hasOwn(row, col) ? row[col] : undefined;
+}
+
 function projectRow(row: Record<string, unknown>, sync: RetlSyncRow): ProjectedRow {
-  const rowKey = asString(row[sync.primaryKeyColumn]);
+  const rowKey = asString(ownCell(row, sync.primaryKeyColumn));
   if (!rowKey) throw new RetlSafeError(`Reverse ETL row is missing primary key column '${sync.primaryKeyColumn}'`);
 
   const m = sync.columnMapping;
   const identity: { user_id?: string; instance_id?: string } = {};
-  const userId = m.user_id ? asString(row[m.user_id]) : sync.eventType === "identify" ? rowKey : undefined;
+  const userId = m.user_id ? asString(ownCell(row, m.user_id)) : sync.eventType === "identify" ? rowKey : undefined;
   if (userId) identity.user_id = userId;
-  const instanceId = m.instance_id ? asString(row[m.instance_id]) : undefined;
+  const instanceId = m.instance_id ? asString(ownCell(row, m.instance_id)) : undefined;
   if (instanceId) identity.instance_id = instanceId;
 
   const traits: Record<string, unknown> = {};
   for (const field of ["email", "phone", "first_name", "last_name", "city", "region", "postal_code", "country"] as const) {
     const col = m[field];
     if (col) {
-      const v = asString(row[col]);
+      const v = asString(ownCell(row, col));
       if (v !== undefined) traits[field] = v;
     }
   }
   const extraTraits: Record<string, string | number | boolean | null> = {};
   for (const [traitKey, col] of Object.entries(m.traits ?? {})) {
-    const v = row[col];
+    if (FORBIDDEN_MAP_KEYS.has(traitKey)) continue;
+    const v = ownCell(row, col);
     if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null) extraTraits[traitKey] = v;
     else if (v instanceof Date) extraTraits[traitKey] = v.toISOString();
   }
@@ -201,20 +210,21 @@ function projectRow(row: Record<string, unknown>, sync: RetlSyncRow): ProjectedR
   const properties: Record<string, unknown> = {};
   let groupId: string | undefined;
   if (m.group_id) {
-    groupId = asString(row[m.group_id]);
+    groupId = asString(ownCell(row, m.group_id));
     if (groupId) properties.group_id = groupId;
   } else if (sync.eventType === "group") {
     groupId = rowKey;
     properties.group_id = rowKey;
   }
   for (const [propKey, col] of Object.entries(m.properties ?? {})) {
-    const v = row[col];
+    if (FORBIDDEN_MAP_KEYS.has(propKey)) continue;
+    const v = ownCell(row, col);
     if (v !== undefined) properties[propKey] = v instanceof Date ? v.toISOString() : typeof v === "bigint" ? Number(v) : v;
   }
 
   let consent: { scope: ConsentScopeValue } | undefined;
   if (m.consent_scope) {
-    const rawScope = asString(row[m.consent_scope])?.toLowerCase();
+    const rawScope = asString(ownCell(row, m.consent_scope))?.toLowerCase();
     const parsed = ConsentScope.safeParse(rawScope);
     consent = { scope: parsed.success ? parsed.data : "unknown" };
   }
@@ -237,6 +247,8 @@ export type RetlRunOptions = {
   dryRun?: boolean;
   maxRows?: number;
   driver?: RetlQueryDriver;
+  /** Optional tenant guard for defense-in-depth when called directly outside HTTP routes. */
+  workspaceId?: string;
 };
 
 export type RetlRunResult = RetlRunSummaryRecord & {
@@ -280,7 +292,11 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
   let leaseToken: string | undefined;
 
   if (dryRun) {
-    [sync] = await deps.db.select().from(retlSyncs).where(eq(retlSyncs.id, syncId)).limit(1);
+    [sync] = await deps.db
+      .select()
+      .from(retlSyncs)
+      .where(opts.workspaceId ? and(eq(retlSyncs.id, syncId), eq(retlSyncs.workspaceId, opts.workspaceId)) : eq(retlSyncs.id, syncId))
+      .limit(1);
     if (!sync) throw new RetlSafeError(`Reverse ETL sync not found: ${syncId}`);
   } else {
     leaseToken = randomUUID();
@@ -288,10 +304,20 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
     [sync] = await deps.db
       .update(retlSyncs)
       .set({ runningToken: leaseToken, runningUntil: until })
-      .where(and(eq(retlSyncs.id, syncId), or(isNull(retlSyncs.runningUntil), lte(retlSyncs.runningUntil, now))))
+      .where(
+        and(
+          eq(retlSyncs.id, syncId),
+          ...(opts.workspaceId ? [eq(retlSyncs.workspaceId, opts.workspaceId)] : []),
+          or(isNull(retlSyncs.runningUntil), lte(retlSyncs.runningUntil, now)),
+        ),
+      )
       .returning();
     if (!sync) {
-      const [exists] = await deps.db.select({ id: retlSyncs.id, name: retlSyncs.name }).from(retlSyncs).where(eq(retlSyncs.id, syncId)).limit(1);
+      const [exists] = await deps.db
+        .select({ id: retlSyncs.id, name: retlSyncs.name })
+        .from(retlSyncs)
+        .where(opts.workspaceId ? and(eq(retlSyncs.id, syncId), eq(retlSyncs.workspaceId, opts.workspaceId)) : eq(retlSyncs.id, syncId))
+        .limit(1);
       if (!exists) throw new RetlSafeError(`Reverse ETL sync not found: ${syncId}`);
       throw new RetlSafeError(`Reverse ETL sync ${exists.name} is already running`);
     }
@@ -506,6 +532,10 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
       const chunkAccepted = await inTransaction(deps, async (tx) => {
         // Locks the retl_syncs row, verifies lease ownership, and renews running_until for this chunk.
         await assertAndRenewLease(tx, sync.id, leaseToken!);
+        // Acquire the sorted union of all chunk lock keys upfront so concurrent rETL chunks and erasures never deadlock.
+        if (parsedItems.length > 0) {
+          await prelockEventsBatch(tx, source, parsedItems.map((item) => ({ event: item.parsed })));
+        }
         const dests =
           parsedItems.length > 0
             ? await tx.db.select().from(destinations).where(and(eq(destinations.workspaceId, source.workspaceId), eq(destinations.enabled, true)))
@@ -513,7 +543,7 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
         let accepted = 0;
         const upserts: StateUpsert[] = [...eventlessUpserts];
         for (const item of parsedItems) {
-          const res = await storeAndRouteIn(tx, source, item.parsed, item.stated, dests);
+          const res = await storeAndRouteIn(tx, source, item.parsed, item.stated, dests, undefined, { prelocked: true });
           if (res.status === "accepted") accepted++;
           if (res.status !== "rejected") upserts.push(toStateUpsert(item.change));
         }

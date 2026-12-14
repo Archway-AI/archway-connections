@@ -1,11 +1,10 @@
 // Signed generic HTTP webhook destination: delivers post-consent canonical events to any HTTPS endpoint (or explicitly allowlisted dev origin)
 // with replay-resistant HMAC-SHA256 signatures (`t=<unix>,v1=<hex>`) and deterministic delivery idempotency keys.
 import { createHash } from "node:crypto";
-import { isIP } from "node:net";
 import { ConsentScope, Context, effectiveScope, Environment, EventId, EventSource, EventType, signWebhookBody, Traits, verifyWebhookSignature } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
-import { classifyByStatus, failAll, httpError, okAll, redactUrl, request } from "@archwayai/connections-sdk";
-import type { ActionManifest, DeliveryError, DestinationAdapter, MapContext, MappedItem, MapResult, SendResult } from "@archwayai/connections-sdk";
+import { classifyByStatus, createPinnedFetch, failAll, httpError, isBlockedHostname, okAll, publicDnsProblem, redactUrl, request, resolvePublicDns } from "@archwayai/connections-sdk";
+import type { ActionManifest, DeliveryError, DestinationAdapter, DnsLookupFn, MapContext, MappedItem, MapResult, SendResult } from "@archwayai/connections-sdk";
 import { z } from "zod";
 
 const RESERVED_HEADERS = new Set([
@@ -96,64 +95,18 @@ const originOf = (value: string): string | undefined => {
   }
 };
 
-function isPrivateIpv4(ip: string): boolean {
-  const parts = ip.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [a, b] = parts as [number, number, number, number];
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale
-  if (a === 169 && b === 254) return true; // Link-local / cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 192 && b === 0 && (parts[2] === 0 || parts[2] === 2)) return true;
-  if (a === 198 && (b === 18 || b === 19)) return true;
-  if (a >= 224) return true; // Multicast & reserved
-  return false;
-}
-
-function isPrivateIpv6(rawHost: string): boolean {
-  const host = rawHost.toLowerCase();
-  if (host === "::" || host === "::1") return true;
-  // IPv4-mapped IPv6 in dotted (`::ffff:127.0.0.1`) or normalized hex (`::ffff:7f00:1`) form.
-  const mappedDotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(host);
-  if (mappedDotted) return isPrivateIpv4(mappedDotted[1]!);
-  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
-  if (mappedHex) {
-    const hi = parseInt(mappedHex[1]!, 16);
-    const lo = parseInt(mappedHex[2]!, 16);
-    return isPrivateIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
-  }
-  if (host.startsWith("64:ff9b:")) return true; // NAT64 well-known prefix
-  const firstGroup = host.split(":")[0];
-  if (firstGroup) {
-    const first = parseInt(firstGroup, 16);
-    if (!Number.isNaN(first)) {
-      if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 Unique Local
-      if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 Link-Local
-      if ((first & 0xff00) === 0xff00) return true; // ff00::/8 Multicast
-    }
-  }
-  return false;
-}
-
-function isBlockedHostname(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/\.+$/, "");
-  if (!host) return true;
-  if (host === "localhost" || host === "metadata" || host === "metadata.google.internal") return true;
-  if (host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".home.arpa")) return true;
-  const unbracketed = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
-  const ipVersion = isIP(unbracketed);
-  if (ipVersion === 4) return isPrivateIpv4(unbracketed);
-  if (ipVersion === 6) return isPrivateIpv6(unbracketed);
-  return false;
-}
+const allowedOriginsFromEnv = (env: Record<string, string | undefined> = process.env): string[] =>
+  (env.CONNECTIONS_WEBHOOK_ALLOWED_ORIGINS ?? "")
+    .split(",")
+    .map((v) => originOf(v.trim()))
+    .filter((o): o is string => o !== undefined);
 
 /**
  * Validates a webhook target URL against SSRF rules:
  *   - Must be a valid http(s) URL with no embedded username/password.
  *   - Exact origins listed in `CONNECTIONS_WEBHOOK_ALLOWED_ORIGINS` (comma-separated) are permitted (including `http:` for local dev/tests).
  *   - When `CONNECTIONS_WEBHOOK_STRICT_ALLOWLIST=1`, ONLY origins listed in `CONNECTIONS_WEBHOOK_ALLOWED_ORIGINS` are permitted.
- *   - Otherwise, requires `https:` and refuses loopback, link-local, metadata, CGNAT, RFC1918, ULA, and `.local`/`.internal`/`.localhost` hosts.
+ *   - Otherwise, requires `https:` and refuses loopback, link-local, metadata, CGNAT, RFC1918, ULA, IPv6 embedded/tunnel ranges, and `.local`/`.internal`/`.localhost` hosts.
  */
 export function webhookUrlProblem(url: string, env: Record<string, string | undefined> = process.env): string | undefined {
   let parsed: URL;
@@ -167,11 +120,7 @@ export function webhookUrlProblem(url: string, env: Record<string, string | unde
   const origin = parsed.origin;
   if (!origin || origin === "null") return "webhook url is not a valid http(s) url";
 
-  const allowed = (env.CONNECTIONS_WEBHOOK_ALLOWED_ORIGINS ?? "")
-    .split(",")
-    .map((v) => originOf(v.trim()))
-    .filter((o): o is string => o !== undefined);
-
+  const allowed = allowedOriginsFromEnv(env);
   if (allowed.includes(origin)) return undefined;
   if (env.CONNECTIONS_WEBHOOK_STRICT_ALLOWLIST === "1") {
     return `webhook url ${origin} is not in CONNECTIONS_WEBHOOK_ALLOWED_ORIGINS`;
@@ -179,6 +128,23 @@ export function webhookUrlProblem(url: string, env: Record<string, string | unde
   if (parsed.protocol !== "https:") return `webhook url ${origin} must use https unless its origin is in CONNECTIONS_WEBHOOK_ALLOWED_ORIGINS`;
   if (isBlockedHostname(parsed.hostname)) return `webhook url host ${parsed.hostname} is private or reserved`;
   return undefined;
+}
+
+/**
+ * Async DNS-level SSRF check for non-allowlisted webhook URLs: verifies every resolved A/AAAA record is a public unicast IP.
+ * Operator-allowlisted origins (`CONNECTIONS_WEBHOOK_ALLOWED_ORIGINS`) bypass DNS blocking intentionally for local/private integration endpoints.
+ */
+export async function webhookDnsProblem(
+  url: string,
+  env: Record<string, string | undefined> = process.env,
+  lookupFn?: DnsLookupFn,
+): Promise<string | undefined> {
+  const staticProblem = webhookUrlProblem(url, env);
+  if (staticProblem) return staticProblem;
+  const parsed = new URL(url);
+  if (allowedOriginsFromEnv(env).includes(parsed.origin)) return undefined;
+  const dnsErr = await publicDnsProblem(parsed.hostname, lookupFn);
+  return dnsErr ? `webhook url ${dnsErr}` : undefined;
 }
 
 /** Deterministic idempotency token for a webhook delivery batch or single event. */
@@ -192,7 +158,8 @@ export { signWebhookBody, verifyWebhookSignature };
 const SINGLE_MODE_ITEMS = new WeakSet<WebhookEventPayload>();
 
 export function mapWebhook(event: ArchwayEvent, ctx: MapContext<WebhookConfig>): MapResult {
-  const mappedName = ctx.config.eventMap && event.event_name in ctx.config.eventMap ? ctx.config.eventMap[event.event_name] : event.event_name;
+  const mappedName =
+    ctx.config.eventMap && Object.hasOwn(ctx.config.eventMap, event.event_name) ? ctx.config.eventMap[event.event_name] : event.event_name;
   if (mappedName === null || mappedName === undefined) return { kind: "skip", reason: "event skipped by eventMap" };
   const { ip: _ip, ...safeContext } = event.context;
   const payload: WebhookEventPayload = {
@@ -264,6 +231,20 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Webh
   const problem = webhookUrlProblem(ctx.config.url);
   if (problem) return { http: [], outcomes: failAll(items.length, { message: problem, code: "url_not_allowed" }) };
   if (ctx.testMode) return { dryRun: true, http: [{ method: "POST", url: redactUrl(ctx.config.url), durationMs: 0, request: summary }], outcomes: okAll(items.length) };
+  let effectiveCtx = ctx;
+  const parsedUrl = new URL(ctx.config.url);
+  if (ctx.fetch === globalThis.fetch && !allowedOriginsFromEnv().includes(parsedUrl.origin)) {
+    const resolved = await resolvePublicDns(parsedUrl.hostname);
+    if (!resolved.ok) {
+      if (resolved.kind === "lookup_failed") {
+        // Transient DNS resolution failures (EAI_AGAIN/ETIMEDOUT/ESERVFAIL) should retry with normal backoff, not trip reauth.
+        return { http: [], outcomes: failAll(items.length, { message: `webhook url ${resolved.error}`, network: true, ambiguous: false }) };
+      }
+      return { http: [], outcomes: failAll(items.length, { message: `webhook url ${resolved.error}`, code: "url_not_allowed" }) };
+    }
+    // Pin socket connect to the validated public IP(s) while preserving Host, Happy Eyeballs fallback, and TLS SNI.
+    effectiveCtx = { ...ctx, fetch: createPinnedFetch(parsedUrl.hostname, resolved.addresses) };
+  }
 
   const ts = Math.floor(ctx.now.getTime() / 1000);
   if (ctx.config.mode === "single") {
@@ -272,7 +253,7 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Webh
     for (const payload of payloads) {
       const id = webhookDeliveryId([{ workspaceId: payload.workspace_id, eventId: payload.event_id, trust: payload.source === "server" || payload.source === "shopify_checkout" ? 2 : 1 }]);
       const rawBody = JSON.stringify({ delivery_id: id, sent_at: ctx.now.toISOString(), event: payload });
-      const one = await sendOneRequest(rawBody, id, ts, { mode: "single", count: 1, delivery_id: id, events: [payload.event_id] }, ctx);
+      const one = await sendOneRequest(rawBody, id, ts, { mode: "single", count: 1, delivery_id: id, events: [payload.event_id] }, effectiveCtx);
       http.push(one.record);
       outcomes.push(one.outcome);
     }
@@ -280,7 +261,7 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Webh
   }
 
   const rawBody = JSON.stringify({ delivery_id: deliveryId, sent_at: ctx.now.toISOString(), events: payloads });
-  const res = await sendOneRequest(rawBody, deliveryId, ts, summary, ctx);
+  const res = await sendOneRequest(rawBody, deliveryId, ts, summary, effectiveCtx);
   return { http: [res.record], outcomes: items.map(() => res.outcome) };
 }
 

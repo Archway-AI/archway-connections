@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { applyConsentGate } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
-import { MissingCredentials, makeScrubber } from "@archwayai/connections-sdk";
+import { MissingCredentials, makeScrubber, scrubDeep } from "@archwayai/connections-sdk";
 import type { DeliveryError, ErrorClass, HttpRecord, ItemOutcome, MappedItem } from "@archwayai/connections-sdk";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "./db/client.ts";
@@ -332,7 +332,22 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
   const notIdempotent = (item: MappedItem): boolean => adapter.idempotent?.(item) === false;
   for (const row of rows) {
     const event: ArchwayEvent = applyConsentGate(storedEvent(row.payload));
-    personal.push(event.traits.email, event.traits.phone, event.traits.first_name, event.traits.last_name, event.context.ip ?? undefined);
+    personal.push(
+      event.traits.email,
+      event.traits.phone,
+      event.traits.first_name,
+      event.traits.last_name,
+      event.traits.city,
+      event.traits.postal_code,
+      event.traits.birthdate,
+      event.identity.user_id ?? undefined,
+      event.context.ip ?? undefined,
+    );
+    if (event.traits.extra && typeof event.traits.extra === "object") {
+      for (const v of Object.values(event.traits.extra)) {
+        if (typeof v === "string" && v.length >= 4) personal.push(v);
+      }
+    }
     let mapped;
     try { mapped = adapter.map(event, { config: config.data, testMode: dest.testMode, now: now0 }); } catch (e) { early.push(failFin(row, { message: `map failed: ${errorLabel(e)}` }, "drop", plain)); continue; }
     if (mapped.kind === "skip") { early.push({ row, f: { status: "skipped", outcome: "skipped", counter: "skipped", error: mapped.reason.slice(0, 300) } }); continue; }
@@ -390,8 +405,7 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
       if (after.state !== "closed" || verdict === "throttled") state.halted = true;
     } catch (e) { deps.log?.({ level: "warn", msg: "could not record request result", ...errorFacts(e) }); }
 
-    let safeHttp: unknown[];
-    try { safeHttp = JSON.parse(scrub(JSON.stringify(http))) as unknown[]; } catch { safeHttp = [{ note: "unloggable" }]; }
+    const safeHttp: unknown[] = scrubDeep(http, scrub);
     const base: Partial<Finish> = { http: safeHttp, httpKey: String(++httpSeq), responseStatus: last?.status, responseExcerpt: last?.responseExcerpt ? scrub(last.responseExcerpt) : undefined, durationMs: tookMs };
 
     // A batch the vendor rejected as a whole with a permanent error: resend its items alone, so one bad event cannot take down its neighbours.

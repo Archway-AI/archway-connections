@@ -12,7 +12,7 @@
 //   overload or a failed flush 5xx. The answer text can quote the offending row, so only the error name in its closing parentheses is kept.
 // Test mode is a dry run: this destination has no sandbox, and a test destination would write into the live table.
 import { createHash } from "node:crypto";
-import { classifyByStatus, failAll, httpError, okAll, request } from "@archwayai/connections-sdk";
+import { classifyByStatus, failAll, httpError, okAll, redactUrl, request } from "@archwayai/connections-sdk";
 import type { DeliveryError, DestinationAdapter, MappedItem, SendResult } from "@archwayai/connections-sdk";
 import { chAuthHeaders, insertSettings } from "./client.ts";
 import { clickhouseConfig, mapClickHouse } from "./map.ts";
@@ -50,8 +50,17 @@ const originOf = (value: string): string | undefined => { try { return new URL(v
  * like an allowed one do not pass. Without this an admin key could point a workspace at an internal service or an outside server and read the login from the request.
  */
 export function clickhouseUrlProblem(url: string, env: Record<string, string | undefined> = process.env): string | undefined {
-  const origin = originOf(url);
-  if (!origin || origin === "null") return `ClickHouse url is not a valid http(s) url`;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return "ClickHouse url is not a valid http(s) url";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "ClickHouse url is not a valid http(s) url";
+  if (parsed.username || parsed.password) return "ClickHouse url is not allowed: embedded credentials are forbidden";
+  if (parsed.search || parsed.hash) return "ClickHouse url is not allowed: query parameters and fragments are forbidden";
+  const origin = parsed.origin;
+  if (!origin || origin === "null") return "ClickHouse url is not a valid http(s) url";
   const allowed = [env.CLICKHOUSE_URL, ...(env.CONNECTIONS_CLICKHOUSE_ALLOWED_ORIGINS ?? "").split(",")].map((v) => originOf((v ?? "").trim())).filter((o): o is string => o !== undefined);
   return allowed.includes(origin) ? undefined : `ClickHouse url ${origin} is not allowed: use the CLICKHOUSE_URL server, or list its origin in CONNECTIONS_CLICKHOUSE_ALLOWED_ORIGINS`;
 }
@@ -62,7 +71,7 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Clic
   const token = batchToken(rows);
   const base = resolveUrl(ctx.config);
   const summary = { database: ctx.config.database, table: ctx.config.table, rows: rows.length, token };
-  if (ctx.testMode) return { dryRun: true, http: [{ method: "POST", url: `${base ?? "clickhouse"}/`, durationMs: 0, request: summary }], outcomes: okAll(items.length) };
+  if (ctx.testMode) return { dryRun: true, http: [{ method: "POST", url: base ? redactUrl(base) : "clickhouse/", durationMs: 0, request: summary }], outcomes: okAll(items.length) };
   if (!base) return { http: [], outcomes: failAll(items.length, { message: "no ClickHouse url: set the destination config url or CLICKHOUSE_URL", code: "missing_url" }) };
   // Checked on every send, not only when the destination was saved: a stored config can name a server that is no longer allowed.
   const problem = ctx.config.url ? clickhouseUrlProblem(ctx.config.url) : undefined;

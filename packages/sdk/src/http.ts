@@ -1,22 +1,128 @@
 // One HTTP request, recorded for the delivery log. Secrets leave the URL and headers before anything is recorded.
 import type { DeliveryError, HttpRecord } from "./types.ts";
 
-const SECRET_QUERY_KEYS = new Set(["api_secret", "access_token", "token", "key", "api_key", "client_secret", "refresh_token", "private_key", "apikey"]);
+const SECRET_QUERY_KEYS = new Set([
+  "api_secret",
+  "access_token",
+  "token",
+  "key",
+  "api_key",
+  "apikey",
+  "client_secret",
+  "refresh_token",
+  "private_key",
+  "password",
+  "passwd",
+  "pass",
+  "secret",
+  "auth",
+  "authorization",
+  "sig",
+  "signature",
+  "x-clickhouse-key",
+  "jwt",
+  "code",
+]);
+
+const SECRET_QUERY_RE = /(?:^|[_-])(?:secret|token|key|pass(?:word)?|auth(?:orization)?|sig(?:nature)?|jwt)(?:$|[_-])/i;
+
+export const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024; // 1 MiB
 
 export function redactUrl(raw: string): string {
   try {
     const u = new URL(raw);
-    for (const k of [...u.searchParams.keys()]) if (SECRET_QUERY_KEYS.has(k.toLowerCase())) u.searchParams.set(k, "REDACTED");
+    if (u.username || u.password) {
+      u.username = "";
+      u.password = "";
+    }
+    for (const k of [...u.searchParams.keys()]) {
+      const lower = k.toLowerCase();
+      if (SECRET_QUERY_KEYS.has(lower) || SECRET_QUERY_RE.test(lower)) {
+        u.searchParams.set(k, "REDACTED");
+      }
+    }
     return u.toString();
   } catch {
     return "invalid-url";
   }
 }
 
-/** Replaces every occurrence of a secret or raw personal value in a string. Values shorter than 4 characters are left (they would shred ordinary text). */
+/** Replaces every occurrence of a secret or raw personal value (plus URL-encoded variants) in a string. Values shorter than 4 characters are left. */
 export function makeScrubber(values: Iterable<string | undefined | null>): (text: string) => string {
-  const list = [...new Set([...values].filter((v): v is string => !!v && v.length >= 4))].sort((a, b) => b.length - a.length);
+  const expanded = new Set<string>();
+  for (const raw of values) {
+    if (!raw || raw.length < 4) continue;
+    expanded.add(raw);
+    const encoded = encodeURIComponent(raw);
+    if (encoded !== raw && encoded.length >= 4) expanded.add(encoded);
+  }
+  const list = [...expanded].sort((a, b) => b.length - a.length);
   return (text) => list.reduce((acc, v) => acc.split(v).join("[redacted]"), text);
+}
+
+/** Recursively scrubs string values (and object keys) without corrupting JSON structure when secrets contain quotes or braces. */
+export function scrubDeep<T>(value: T, scrub: (text: string) => string): T {
+  if (typeof value === "string") return scrub(value) as T;
+  if (Array.isArray(value)) return value.map((item) => scrubDeep(item, scrub)) as T;
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+      out[scrub(k)] = scrubDeep(v, scrub);
+    }
+    return out as T;
+  }
+  return value;
+}
+
+/**
+ * Reads an HTTP Response body as UTF-8 text capped strictly at `maxBytes` (cancelling the stream immediately if exceeded)
+ * so an oversized or hostile upstream response can never OOM-crash the process.
+ */
+export async function readBoundedText(
+  res: Response,
+  maxBytes: number = DEFAULT_MAX_RESPONSE_BYTES,
+  options: { throwOnOverflow?: boolean } = {},
+): Promise<{ text: string; truncated: boolean }> {
+  const limit = Math.max(1, Math.trunc(maxBytes));
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const raw = await res.text();
+    const buf = Buffer.from(raw, "utf8");
+    if (buf.length > limit) {
+      if (options.throwOnOverflow) throw new Error(`HTTP response exceeded ${limit} bytes`);
+      return { text: buf.subarray(0, limit).toString("utf8"), truncated: true };
+    }
+    return { text: raw, truncated: false };
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let truncated = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (total + value.byteLength > limit) {
+        if (options.throwOnOverflow) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`HTTP response exceeded ${limit} bytes`);
+        }
+        const remaining = limit - total;
+        if (remaining > 0) chunks.push(value.subarray(0, remaining));
+        total = limit;
+        truncated = true;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = Buffer.concat(chunks, total);
+  return { text: merged.toString("utf8"), truncated };
 }
 
 export type RequestOptions = {
@@ -29,6 +135,8 @@ export type RequestOptions = {
   rawBody?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Maximum response bytes buffered in memory (default 1 MiB). */
+  maxResponseBytes?: number;
   /** What the log may keep about the request. Never the body itself unless it is secret-free by construction. */
   summary: Record<string, unknown>;
   excerptChars?: number;
@@ -57,7 +165,7 @@ export async function request(o: RequestOptions): Promise<HttpResult> {
   try {
     const signals = [AbortSignal.timeout(o.timeoutMs ?? 15_000), ...(o.signal ? [o.signal] : [])];
     const res = await o.fetch(o.url, { method: o.method, headers, body, redirect: "manual", signal: AbortSignal.any(signals) });
-    const text = await res.text().catch(() => "");
+    const { text } = await readBoundedText(res, o.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES).catch(() => ({ text: "" }));
     record.status = res.status;
     record.responseExcerpt = text.slice(0, o.excerptChars ?? 500);
     record.durationMs = Math.round(performance.now() - started);

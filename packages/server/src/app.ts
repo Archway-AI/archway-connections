@@ -1,9 +1,10 @@
 // The HTTP surface: public source endpoints (track, batch, identify, engine, cron) and the admin API.
 import { randomUUID } from "node:crypto";
-import { applyConsentGate, BatchBody, parseEvent } from "@archwayai/connections-spec";
-import { describeAdapter, FilterInputSchema, makeScrubber, MissingCredentials } from "@archwayai/connections-sdk";
+import { isIP } from "node:net";
+import { applyConsentGate, BatchBody, parseEvent, personKeysOf } from "@archwayai/connections-spec";
+import { describeAdapter, FilterInputSchema, makeScrubber, MissingCredentials, scrubDeep } from "@archwayai/connections-sdk";
 import type { ActionDestinationAdapter } from "@archwayai/connections-sdk";
-import { and, eq, isNull, or } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, or } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { Context } from "hono";
@@ -18,7 +19,7 @@ import type { RetlSyncRow } from "./retl/runner.ts";
 import { validateReadOnlySql } from "./retl/sql-guard.ts";
 import { defaultsFor, ingestRaw, storeEngineEvent } from "./ingest.ts";
 import type { SourceRow } from "./ingest.ts";
-import { takeSourceSlot } from "./ratelimit.ts";
+import { MemoryRateLimiter, takeSourceSlot } from "./ratelimit.ts";
 import { erasePerson, listErasures, pruneOnce, retentionFromEnv } from "./lifecycle.ts";
 import { replayRange } from "./replay.ts";
 import { decide } from "./router.ts";
@@ -28,14 +29,40 @@ import { newWriteKey, safeEqual, seal, sha256Hex, unseal } from "./secrets.ts";
 import { DEFAULT_REPLAY_WINDOW_MS, ENGINE_TOPICS, engineEventFrom, extractEngineIds, replayWindowProblem, sanitizeEngineId, verifyShopifyHmac } from "./sources/engine.ts";
 import { drain } from "./worker.ts";
 import { Metrics, renderMetrics } from "./metrics.ts";
+import { mountAdminCdpRoutes, mountShopperInAppRoutes } from "./cdp/routes.ts";
 
 export const MAX_BODY_BYTES = 512 * 1024;
+export const MAX_ADMIN_BODY_BYTES = 1024 * 1024;
 export const MAX_BATCH_EVENTS = 100;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ENGINE_RATE_LIMIT_PER_MIN = 600;
+const ENGINE_PREAUTH_RATE_LIMIT_PER_MIN = 1200;
 
 type Env = { Variables: { source: SourceRow; parsedBody?: unknown; hasParsedBody?: boolean } };
 
-const clientIp = (c: Context): string | undefined => c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || c.req.header("x-real-ip") || undefined;
+function clientIp(c: Context, trustProxy: boolean): string | undefined {
+  if (!trustProxy) return undefined;
+  const xff = c.req.header("x-forwarded-for");
+  if (xff) {
+    // Take the rightmost valid IP added by our trusted reverse proxy (never the client-spoofable leftmost hop).
+    const parts = xff.split(",").map((p) => p.trim()).filter(Boolean);
+    for (let i = parts.length - 1; i >= 0; i--) {
+      if (isIP(parts[i]!) !== 0) return parts[i];
+    }
+  }
+  const real = c.req.header("x-real-ip")?.trim();
+  return real && isIP(real) !== 0 ? real : undefined;
+}
 const tooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_BODY_BYTES }, 413);
+const adminTooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_ADMIN_BODY_BYTES }, 413);
+
+function parseQueryInt(raw: string | undefined, opts: { min: number; max: number }): { ok: true; value: number | undefined } | { ok: false } {
+  if (raw === undefined || raw === "") return { ok: true, value: undefined };
+  if (!/^-?\d+$/.test(raw.trim())) return { ok: false };
+  const n = Number(raw.trim());
+  if (!Number.isSafeInteger(n) || n < opts.min || n > opts.max) return { ok: false };
+  return { ok: true, value: n };
+}
 
 function writeKeyOf(c: Context): string | undefined {
   const auth = c.req.header("authorization");
@@ -95,7 +122,10 @@ export function createApp(deps: Deps) {
     c.set("source", source);
     await next();
   });
-  const meta = (c: Context) => ({ ip: clientIp(c), userAgent: c.req.header("user-agent"), origin: c.req.header("origin") });
+  const trustProxy = deps.trustProxy === true;
+  const enginePreAuthLimiter = new MemoryRateLimiter();
+  const engineShopLimiter = new MemoryRateLimiter();
+  const meta = (c: Context) => ({ ip: clientIp(c, trustProxy), userAgent: c.req.header("user-agent"), origin: c.req.header("origin") });
   const summarize = (results: Awaited<ReturnType<typeof ingestRaw>>) => {
     const accepted = results.filter((r) => r.status !== "rejected").length;
     return { status: accepted > 0 || results.length === 0 ? 202 : 400, body: { accepted, rejected: results.length - accepted, results } } as const;
@@ -142,16 +172,24 @@ export function createApp(deps: Deps) {
   pub.post("/consent", handleTyped("consent", "consent_updated", "consent"));
   // ---- Engine source: the commerce engine's outbox deliveries, signed like Shopify webhooks.
   app.post("/v1/sources/engine", bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge }), async (c) => {
-    const raw = await c.req.text();
+    const nowMs = nowOf(deps).getTime();
+    // Rate-limit unauthenticated/pre-HMAC requests by verified proxy IP (or global bucket) BEFORE DB lookup,
+    // never by caller-supplied shop domain so spoofed headers cannot lock out real shops or evict shop buckets.
+    const preAuthKey = `engine:pre:${clientIp(c, trustProxy) ?? "global"}`;
+    const preGate = enginePreAuthLimiter.take(preAuthKey, ENGINE_PREAUTH_RATE_LIMIT_PER_MIN, nowMs);
+    if (!preGate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(preGate.retryAfterSec) });
     const shop = c.req.header("x-shopify-shop-domain")?.toLowerCase();
+    const raw = await c.req.text();
     const topic = c.req.header("x-shopify-topic")?.toLowerCase() ?? "";
     const unauthorized = () => c.json({ error: "unauthorized" }, 401);
     if (!shop) return unauthorized();
     const [row] = await deps.db.select({ source: sources }).from(sources).innerJoin(workspaces, eq(workspaces.id, sources.workspaceId))
-      .where(and(eq(workspaces.shopDomain, shop), eq(sources.kind, "engine"), isNull(sources.disabledAt))).limit(1);
+      .where(and(eq(workspaces.shopDomain, shop), eq(sources.kind, "engine"), isNull(sources.disabledAt), isNotNull(sources.hmacSecretSealed))).limit(1);
     // The same answer for an unknown shop and a bad signature: no way to probe which shops exist.
-    if (!row?.source.hmacSecretSealed || !verifyShopifyHmac(raw, c.req.header("x-shopify-hmac-sha256"), unseal(row.source.hmacSecretSealed, deps.secretKey))) return unauthorized();
+    if (!row?.source.hmacSecretSealed || !verifyShopifyHmac(raw, c.req.header("x-shopify-hmac-sha256"), unseal(row.source.hmacSecretSealed, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys }))) return unauthorized();
     const source = row.source;
+    const shopGate = engineShopLimiter.take(`engine:shop:${source.workspaceId}:${shop}`, ENGINE_RATE_LIMIT_PER_MIN, nowMs);
+    if (!shopGate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(shopGate.retryAfterSec) });
     if (!(ENGINE_TOPICS as readonly string[]).includes(topic)) return c.json({ status: "ignored", topic });
     const now = nowOf(deps);
     const recordRejection = async (code: string, error: string, ids?: { orderId?: string; refundId?: string }, issues?: { path: string; message: string }[]) => {
@@ -185,6 +223,16 @@ export function createApp(deps: Deps) {
     }
     return c.json(await storeEngineEvent(deps, source, parsed.event, mapped.ownConsent), 202);
   });
+
+  // Signed-token shopper endpoints (In-App eligibility & Bell Notification Feed) are mounted ONLY when optional CDP is enabled.
+  if (deps.cdpEnabled) {
+    mountShopperInAppRoutes(app, deps);
+  } else {
+    const cdpOff = (c: Context) => c.json({ error: "cdp_disabled" }, 404);
+    app.all("/v1/in-app/eligible", cdpOff);
+    app.all("/v1/inbox", cdpOff);
+    app.all("/v1/inbox/*", cdpOff);
+  }
 
   // Mounted after the engine route: the write-key middleware covers everything under /v1 that is registered before it.
   app.route("/v1", pub);
@@ -221,7 +269,7 @@ const DestinationInput = z.object({
   event_filter: z.object({ include: z.array(z.string()).optional(), exclude: z.array(z.string()).optional(), when: FilterInputSchema.optional() }).optional(),
   consent_category: z.enum(["marketing", "analytics"]).nullable().optional(),
   test_mode: z.boolean().optional(),
-  credential_ref: z.string().max(128).nullable().optional(),
+  credential_ref: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/, "credential_ref must contain only letters, digits, underscores, or hyphens").nullable().optional(),
   retry_window_hours: z.number().int().min(1).max(24 * 14).optional(),
 });
 
@@ -234,19 +282,21 @@ const SAMPLE_PURCHASE = (now: Date) => ({
 
 function adminApp(deps: Deps) {
   const admin = new Hono();
+  admin.use("*", bodyLimit({ maxSize: MAX_ADMIN_BODY_BYTES, onError: adminTooLarge }));
   admin.use("*", async (c, next) => {
     const auth = c.req.header("authorization") ?? "";
     if (!deps.adminKey || !safeEqual(auth, `Bearer ${deps.adminKey}`)) return c.json({ error: "unauthorized" }, 401);
     await next();
   });
 
+  const adapterOf = (type: string) => (Object.hasOwn(deps.adapters, type) ? deps.adapters[type] : undefined);
   const workspaceOf = async (ref: string) => {
-    const isUuid = /^[0-9a-f-]{36}$/i.test(ref);
+    const isUuid = UUID_RE.test(ref);
     const [w] = await deps.db.select().from(workspaces).where(isUuid ? or(eq(workspaces.id, ref), eq(workspaces.slug, ref)) : eq(workspaces.slug, ref));
     return w;
   };
   const destOf = async (workspaceId: string, id: string): Promise<DestinationRow | undefined> => {
-    if (!/^[0-9a-f-]{36}$/i.test(id)) return undefined;
+    if (!UUID_RE.test(id)) return undefined;
     const [d] = await deps.db.select().from(destinations).where(and(eq(destinations.id, id), eq(destinations.workspaceId, workspaceId)));
     return d;
   };
@@ -291,12 +341,12 @@ function adminApp(deps: Deps) {
   });
   // `changed`: the config is being written now. A stored config is only checked against its schema, so an operator can still disable or rename a destination whose url is no longer allowed.
   const validateConfig = (type: string, config: Record<string, unknown>, changed = true) => {
-    const adapter = deps.adapters[type];
+    const adapter = adapterOf(type);
     if (!adapter) return { ok: false as const, error: `unknown destination type ${type}` };
     const r = adapter.configSchema.safeParse(config);
     if (!r.success) return { ok: false as const, error: "invalid config", issues: r.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })) };
     const problem = changed ? adapter.configProblem?.(r.data as never) : undefined;
-    return problem ? { ok: false as const, error: "invalid config", issues: [{ path: "", message: problem }] } : { ok: true as const };
+    return problem ? { ok: false as const, error: "invalid config", issues: [{ path: "", message: problem }] } : { ok: true as const, data: r.data as Record<string, unknown> };
   };
   admin.post("/workspaces/:ws/destinations", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
@@ -307,7 +357,7 @@ function adminApp(deps: Deps) {
     const v = validateConfig(b.data.type, config);
     if (!v.ok) return c.json(v, 400);
     const [d] = await deps.db.insert(destinations).values({
-      workspaceId: w.id, type: b.data.type, name: b.data.name, enabled: b.data.enabled ?? false, config, eventFilter: b.data.event_filter ?? {}, consentCategory: b.data.consent_category ?? null,
+      workspaceId: w.id, type: b.data.type, name: b.data.name, enabled: b.data.enabled ?? false, config: v.data, eventFilter: b.data.event_filter ?? {}, consentCategory: b.data.consent_category ?? null,
       testMode: b.data.test_mode ?? false, credentialRef: b.data.credential_ref ?? null, retryWindowHours: b.data.retry_window_hours ?? 24,
     }).onConflictDoNothing().returning();
     return d ? c.json(view(d), 201) : c.json({ error: "conflict" }, 409);
@@ -322,7 +372,7 @@ function adminApp(deps: Deps) {
     const v = validateConfig(d.type, config, b.data.config !== undefined);
     if (!v.ok) return c.json(v, 400);
     const [u] = await deps.db.update(destinations).set({
-      ...(b.data.name !== undefined ? { name: b.data.name } : {}), ...(b.data.enabled !== undefined ? { enabled: b.data.enabled } : {}), config,
+      ...(b.data.name !== undefined ? { name: b.data.name } : {}), ...(b.data.enabled !== undefined ? { enabled: b.data.enabled } : {}), config: v.data,
       ...(b.data.event_filter !== undefined ? { eventFilter: b.data.event_filter } : {}), ...(b.data.consent_category !== undefined ? { consentCategory: b.data.consent_category } : {}),
       ...(b.data.test_mode !== undefined ? { testMode: b.data.test_mode } : {}), ...(b.data.credential_ref !== undefined ? { credentialRef: b.data.credential_ref } : {}),
       ...(b.data.retry_window_hours !== undefined ? { retryWindowHours: b.data.retry_window_hours } : {}), ...(b.data.credential_ref !== undefined ? { needsReauthAt: null } : {}), updatedAt: nowOf(deps),
@@ -332,8 +382,11 @@ function adminApp(deps: Deps) {
 
   admin.get("/workspaces/:ws/destinations/:id/health", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
-    if (!w) return c.json({ error: "not_found" }, 404);
-    const h = await destinationHealth(deps, w.id, c.req.param("id"), Math.min(Number(c.req.query("hours") ?? 24) || 24, 24 * 30));
+    const id = c.req.param("id");
+    if (!w || !UUID_RE.test(id)) return c.json({ error: "not_found" }, 404);
+    const parsedHours = parseQueryInt(c.req.query("hours"), { min: 1, max: 24 * 30 });
+    if (!parsedHours.ok) return c.json({ error: "invalid_query", detail: "hours must be an integer between 1 and 720" }, 400);
+    const h = await destinationHealth(deps, w.id, id, parsedHours.value ?? 24);
     return h ? c.json(h) : c.json({ error: "not_found" }, 404);
   });
 
@@ -351,7 +404,7 @@ function adminApp(deps: Deps) {
     const w = await workspaceOf(c.req.param("ws"));
     const d = w ? await destOf(w.id, c.req.param("id")) : undefined;
     if (!w || !d) return c.json({ error: "not_found" }, 404);
-    const adapter = deps.adapters[d.type];
+    const adapter = adapterOf(d.type);
     if (!adapter) return c.json({ error: "no_adapter" }, 400);
     const b = z.object({ event: z.unknown().optional(), live: z.boolean().optional() }).safeParse(await c.req.json().catch(() => ({})));
     if (!b.success) return c.json({ error: "invalid_body" }, 400);
@@ -367,10 +420,21 @@ function adminApp(deps: Deps) {
     if (mapped.kind === "skip") return c.json({ decision: { kind: "skipped", reason: mapped.reason } });
     let credentials: Record<string, string>;
     try { credentials = await deps.credentials.get({ workspaceId: w.id, destinationId: d.id, type: d.type, ref: d.credentialRef, keys: adapter.credentialKeys }); } catch (e) { return c.json({ decision, error: "missing_credentials", detail: (e as Error).message }, 424); }
-    const scrub = makeScrubber([...Object.values(credentials), event.traits.email, event.traits.phone, event.traits.first_name, event.traits.last_name, event.context.ip ?? undefined]);
+    const scrub = makeScrubber([
+      ...Object.values(credentials),
+      event.traits.email,
+      event.traits.phone,
+      event.traits.first_name,
+      event.traits.last_name,
+      event.traits.city,
+      event.traits.postal_code,
+      event.traits.birthdate,
+      event.identity.user_id ?? undefined,
+      event.context.ip ?? undefined,
+    ]);
     const sent = await adapter.send([{ eventId: event.event_id, item: mapped.item, matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName }], { config, credentials, testMode, fetch: deps.fetch, now });
     const outcomes = sent.outcomes.map((o) => (o.ok ? { ok: true } : { ok: false, class: adapter.classify(o.error), message: scrub(o.error.message), status: o.error.status ?? null }));
-    return c.json({ decision, test_mode: testMode, dry_run: !!sent.dryRun, vendor_event: mapped.vendorEventName, match_inputs: mapped.matchInputs, http: JSON.parse(scrub(JSON.stringify(sent.http))), outcomes });
+    return c.json({ decision, test_mode: testMode, dry_run: !!sent.dryRun, vendor_event: mapped.vendorEventName, match_inputs: mapped.matchInputs, http: scrubDeep(sent.http, scrub), outcomes });
   });
 
   // Dynamic fields: query live choices (e.g. lists, channels, pixels) for a declarative action destination using CredentialSource without exposing credentials.
@@ -378,7 +442,7 @@ function adminApp(deps: Deps) {
     const w = await workspaceOf(c.req.param("ws"));
     const d = w ? await destOf(w.id, c.req.param("id")) : undefined;
     if (!w || !d) return c.json({ error: "not_found" }, 404);
-    const adapter = deps.adapters[d.type] as ActionDestinationAdapter | undefined;
+    const adapter = adapterOf(d.type) as ActionDestinationAdapter | undefined;
     if (!adapter?.resolveDynamicField) return c.json({ error: "unsupported", detail: "destination does not provide dynamic fields" }, 400);
     const parsedConfig = adapter.configSchema.safeParse(d.config);
     if (!parsedConfig.success) return c.json({ error: "invalid_config" }, 400);
@@ -434,7 +498,7 @@ function adminApp(deps: Deps) {
     updated_at: s.updatedAt,
   });
   const retlOf = async (workspaceId: string, id: string): Promise<RetlSyncRow | undefined> => {
-    if (!/^[0-9a-f-]{36}$/i.test(id)) return undefined;
+    if (!UUID_RE.test(id)) return undefined;
     const [r] = await deps.db.select().from(retlSyncs).where(and(eq(retlSyncs.id, id), eq(retlSyncs.workspaceId, workspaceId)));
     return r;
   };
@@ -549,7 +613,7 @@ function adminApp(deps: Deps) {
     const b = z.object({ dry_run: z.boolean().default(false), max_rows: z.number().int().min(1).max(50_000).optional() }).safeParse(await c.req.json().catch(() => ({})));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
     try {
-      const result = await runRetlSync(deps, existing.id, { dryRun: b.data.dry_run, maxRows: b.data.max_rows });
+      const result = await runRetlSync(deps, existing.id, { dryRun: b.data.dry_run, maxRows: b.data.max_rows, workspaceId: w.id });
       return c.json(result);
     } catch (e) {
       if (e instanceof MissingCredentials) return c.json({ error: "missing_credentials", detail: e.message }, 424);
@@ -568,6 +632,9 @@ function adminApp(deps: Deps) {
     const b = z.object({ email: z.string().min(3).max(320).optional(), phone: z.string().min(7).max(40).optional(), user_id: z.string().min(1).max(128).optional(), instance_id: z.string().min(1).max(128).optional(), reference: z.string().max(200).optional() }).safeParse(await c.req.json().catch(() => null));
     if (!b.success || !(b.data.email || b.data.phone || b.data.user_id || b.data.instance_id)) return c.json({ error: "invalid_body", detail: "give at least one of email, phone, user_id, instance_id" }, 400);
     const { reference, ...subject } = b.data;
+    if (personKeysOf(subject).length === 0) {
+      return c.json({ error: "invalid_body", detail: "erasure subject did not yield any valid identifier" }, 400);
+    }
     return c.json(await erasePerson(deps, w.id, subject, reference), 200);
   });
   admin.get("/workspaces/:ws/erasures", async (c) => {
@@ -580,13 +647,22 @@ function adminApp(deps: Deps) {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
     const q = c.req.query();
-    return c.json(await listLog(deps, w.id, { destinationId: q.destination_id, status: q.status, eventId: q.event_id, beforeId: q.before_id ? Number(q.before_id) : undefined, limit: q.limit ? Number(q.limit) : undefined }));
+    if (q.destination_id && !UUID_RE.test(q.destination_id)) return c.json({ error: "invalid_query", detail: "destination_id must be a UUID" }, 400);
+    const beforeId = parseQueryInt(q.before_id, { min: 1, max: Number.MAX_SAFE_INTEGER });
+    if (!beforeId.ok) return c.json({ error: "invalid_query", detail: "before_id must be a positive integer" }, 400);
+    const limit = parseQueryInt(q.limit, { min: 1, max: 500 });
+    if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 500" }, 400);
+    return c.json(await listLog(deps, w.id, { destinationId: q.destination_id, status: q.status, eventId: q.event_id, beforeId: beforeId.value, limit: limit.value }));
   });
   admin.get("/workspaces/:ws/events", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
     const q = c.req.query();
-    return c.json(await listEvents(deps, w.id, { sourceId: q.source_id, destinationId: q.destination_id, eventName: q.event_name, limit: q.limit ? Number(q.limit) : undefined }));
+    if (q.source_id && !UUID_RE.test(q.source_id)) return c.json({ error: "invalid_query", detail: "source_id must be a UUID" }, 400);
+    if (q.destination_id && !UUID_RE.test(q.destination_id)) return c.json({ error: "invalid_query", detail: "destination_id must be a UUID" }, 400);
+    const limit = parseQueryInt(q.limit, { min: 1, max: 200 });
+    if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 200" }, 400);
+    return c.json(await listEvents(deps, w.id, { sourceId: q.source_id, destinationId: q.destination_id, eventName: q.event_name, limit: limit.value }));
   });
   admin.get("/workspaces/:ws/orders/:orderId/trace", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
@@ -597,7 +673,12 @@ function adminApp(deps: Deps) {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
     const q = c.req.query();
-    return c.json(await listEngineRejections(deps, w.id, { orderId: q.order_id, limit: q.limit ? Number(q.limit) : undefined }));
+    const limit = parseQueryInt(q.limit, { min: 1, max: 200 });
+    if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 200" }, 400);
+    return c.json(await listEngineRejections(deps, w.id, { orderId: q.order_id, limit: limit.value }));
   });
+  if (deps.cdpEnabled) {
+    mountAdminCdpRoutes(admin, deps, workspaceOf);
+  }
   return admin;
 }

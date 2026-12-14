@@ -12,6 +12,7 @@ on:
           - destinations
           - node
           - mcp
+          - cdp
           - all
         default: all
       dry_run:
@@ -67,4 +68,7 @@ jobs:
           fi
           if [ "${{ inputs.package }}" = "mcp" ] || [ "${{ inputs.package }}" = "all" ]; then
             publish_one packages/mcp
+          fi
+          if [ "${{ inputs.package }}" = "cdp" ] || [ "${{ inputs.package }}" = "all" ]; then
+            publish_one packages/cdp
           fi

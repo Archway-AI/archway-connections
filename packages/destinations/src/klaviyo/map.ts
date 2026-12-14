@@ -187,7 +187,7 @@ export function mapKlaviyo(event: ArchwayEvent, ctx: MapContext<KlaviyoConfig>):
     return { kind: "item", item, matchInputs: profile.matchInputs, vendorEventName: PROFILE_IMPORT };
   }
   const p = event.properties as Props & { value_minor?: number };
-  const shape = PROPERTY_SHAPES[event.event_name];
+  const shape = Object.hasOwn(PROPERTY_SHAPES, event.event_name) ? PROPERTY_SHAPES[event.event_name] : undefined;
   const value = major(p.value_minor, p.currency);
   const attributes = compact({
     properties: shape ? shape(p, event) : scalarProperties(event.properties),

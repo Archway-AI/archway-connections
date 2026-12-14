@@ -8,8 +8,7 @@
 //   Deduplication: `$insert_id` per event deduplicates retries within PostHog's ingestion window.
 //   Batch limit: recommended <= 100 events/request; HTTP 200 `{ status: 1 }` on success; 401 on invalid key; 429/5xx retryable.
 //   PostHog has no sandbox flag on `/batch/`, so `ctx.testMode` performs a dry run (`dryRun: true`).
-import { isIP } from "node:net";
-import { classifyByStatus, defineActionDestination, failAll, httpError, okAll, redactUrl, request } from "@archwayai/connections-sdk";
+import { classifyByStatus, defineActionDestination, failAll, httpError, isBlockedHostname, okAll, redactUrl, request } from "@archwayai/connections-sdk";
 import type { ActionDestinationAdapter, ActionMappedItem, DeliveryError, SendContext, SendResult } from "@archwayai/connections-sdk";
 import { z } from "zod";
 import { stableEventUuid } from "../uuid.ts";
@@ -168,57 +167,6 @@ const originOf = (value: string): string | undefined => {
   }
 };
 
-function isPrivateIpv4(ip: string): boolean {
-  const parts = ip.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [a, b] = parts as [number, number, number, number];
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 192 && b === 0 && (parts[2] === 0 || parts[2] === 2)) return true;
-  if (a === 198 && (b === 18 || b === 19)) return true;
-  if (a >= 224) return true;
-  return false;
-}
-
-function isPrivateIpv6(rawHost: string): boolean {
-  const host = rawHost.toLowerCase();
-  if (host === "::" || host === "::1") return true;
-  const mappedDotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(host);
-  if (mappedDotted) return isPrivateIpv4(mappedDotted[1]!);
-  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
-  if (mappedHex) {
-    const hi = parseInt(mappedHex[1]!, 16);
-    const lo = parseInt(mappedHex[2]!, 16);
-    return isPrivateIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
-  }
-  if (host.startsWith("64:ff9b:")) return true;
-  const firstGroup = host.split(":")[0];
-  if (firstGroup) {
-    const first = parseInt(firstGroup, 16);
-    if (!Number.isNaN(first)) {
-      if ((first & 0xfe00) === 0xfc00) return true;
-      if ((first & 0xffc0) === 0xfe80) return true;
-      if ((first & 0xff00) === 0xff00) return true;
-    }
-  }
-  return false;
-}
-
-function isBlockedHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/\.+$/, "");
-  if (!host) return true;
-  if (host === "localhost" || host === "metadata" || host === "metadata.google.internal") return true;
-  if (host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".home.arpa")) return true;
-  const unbracketed = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
-  const v = isIP(unbracketed);
-  if (v === 4) return isPrivateIpv4(unbracketed);
-  if (v === 6) return isPrivateIpv6(unbracketed);
-  return false;
-}
-
 /**
  * Validates a PostHog host URL against SSRF and DNS-rebinding attacks:
  *   - Permits exact origins explicitly listed in `CONNECTIONS_POSTHOG_ALLOWED_ORIGINS`.
@@ -249,7 +197,7 @@ export function posthogUrlProblem(rawHost: string, env: Record<string, string | 
   }
   if (DEFAULT_ALLOWED_POSTHOG_ORIGINS.has(origin)) return undefined;
   if (parsed.protocol !== "https:") return `posthog host ${origin} must use https unless its origin is in CONNECTIONS_POSTHOG_ALLOWED_ORIGINS`;
-  if (isBlockedHost(parsed.hostname)) return `posthog host ${parsed.hostname} is private or reserved`;
+  if (isBlockedHostname(parsed.hostname)) return `posthog host ${parsed.hostname} is private or reserved`;
   return `posthog host ${origin} must be a PostHog Cloud origin (https://us.i.posthog.com, https://eu.i.posthog.com) or listed in CONNECTIONS_POSTHOG_ALLOWED_ORIGINS`;
 }
 

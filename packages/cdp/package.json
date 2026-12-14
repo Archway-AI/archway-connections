@@ -1,0 +1,57 @@
+{
+  "name": "@archwayai/connections-cdp",
+  "version": "0.1.0",
+  "description": "Composable CDP core for Archway Connections: Postgres 18 / ClickHouse WarehouseDriver, AudienceIR, 5-level Privacy Firewall, Profiles/IDR, JourneyEngine, and Signed-Token In-App APIs",
+  "keywords": [
+    "archway",
+    "connections",
+    "cdp",
+    "audience",
+    "journeys",
+    "postgres",
+    "clickhouse",
+    "privacy",
+    "in-app",
+    "ecommerce"
+  ],
+  "author": "Archway AI",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "dependencies": {
+    "@archwayai/connections-spec": "workspace:^",
+    "zod": "4.6.7"
+  },
+  "publishConfig": {
+    "access": "public",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      }
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Archway-AI/archway-connections.git",
+    "directory": "packages/cdp"
+  },
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-connections/issues"
+  },
+  "homepage": "https://github.com/Archway-AI/archway-connections/tree/main/packages/cdp#readme"
+}

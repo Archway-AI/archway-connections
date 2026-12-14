@@ -1,9 +1,10 @@
 import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { ADAPTERS } from "@archwayai/connections-destinations";
 import { notifierFromEnv } from "./alerts.ts";
-import { createDb, runMigrations } from "./db/client.ts";
+import { createDb, runCdpMigrations, runMigrations } from "./db/client.ts";
 import type { Deps, ErasureSink } from "./deps.ts";
 import { Metrics } from "./metrics.ts";
+import { key32 } from "./secrets.ts";
 import { eraseFromClickHouse } from "./sinks/clickhouse-log.ts";
 import { clickHouseFromEnv } from "./sinks/env.ts";
 import type { WorkerOptions } from "./worker.ts";
@@ -28,13 +29,27 @@ export const clickHouseErasureSink = (env: Record<string, string | undefined>): 
   erase: async ({ workspaceId, personKeys, eventIds }) => { await eraseFromClickHouse(clickHouseFromEnv(env), { workspaceId, personKeys, eventIds }); },
 });
 
-/** Reads the environment (Doppler fills it: `doppler run -p <project> -c <config> -- node packages/server/src/main.ts`). */
+/** Reads configuration from the process environment. */
 export async function depsFromEnv(env: Record<string, string | undefined> = process.env, o: { adapters?: Deps["adapters"] } = {}): Promise<{ deps: Deps; close: () => Promise<void> }> {
+  const secretKey = need(env, "CONNECTIONS_SECRET_KEY");
+  key32(secretKey);
+  const previousSecretKeys = (env.CONNECTIONS_PREVIOUS_SECRET_KEYS ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const prev of previousSecretKeys) key32(prev);
+  const adminKey = need(env, "CONNECTIONS_ADMIN_KEY");
   const { db, pool } = createDb(need(env, "DATABASE_URL"), { max: num(env, "DB_POOL_MAX") ?? 10 });
-  if (env.CONNECTIONS_MIGRATE !== "0") await runMigrations(db);
+  const cdpEnabled = env.CONNECTIONS_CDP_ENABLED === "1" || env.CONNECTIONS_CDP_ENABLED?.toLowerCase() === "true";
+  const trustProxy = env.TRUST_PROXY === "1" || env.TRUST_PROXY?.toLowerCase() === "true";
+  if (env.CONNECTIONS_MIGRATE !== "0") {
+    await runMigrations(db);
+    if (cdpEnabled) await runCdpMigrations(db);
+  }
   const deps: Deps = {
-    db, adapters: o.adapters ?? ADAPTERS, credentials: new EnvCredentialSource(env, { requireRef: true }), fetch, secretKey: need(env, "CONNECTIONS_SECRET_KEY"), adminKey: need(env, "CONNECTIONS_ADMIN_KEY"),
-    cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier: notifierFromEnv(env),
+    db, adapters: o.adapters ?? ADAPTERS, credentials: new EnvCredentialSource(env, { requireRef: true }), fetch, secretKey,
+    ...(previousSecretKeys.length > 0 ? { previousSecretKeys } : {}),
+    adminKey, cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier: notifierFromEnv(env), cdpEnabled, trustProxy,
     ...(num(env, "ENGINE_REPLAY_WINDOW_HOURS") ? { engineReplayWindowMs: num(env, "ENGINE_REPLAY_WINDOW_HOURS")! * 3600_000 } : {}),
     // With CLICKHOUSE_URL set, an erasure also deletes the person from ClickHouse.
     ...(env.CLICKHOUSE_URL ? { erasureSinks: [clickHouseErasureSink(env)] } : {}),

@@ -1,6 +1,5 @@
-# Dev and CI only. The production droplet has no Docker and runs ClickHouse natively from the apt repository (docs/clickhouse.md),
-# so nothing in the code may depend on this file.
-# Postgres 18 for the tests is a separate container (archway-commerce-pg18); this file starts ClickHouse only.
+# Dev and CI ClickHouse container.
+# Postgres 18 is provided separately for tests (via TEST_DATABASE_ADMIN_URL); for a full turnkey local stack (Postgres 18 + API + optional ClickHouse), use `compose.quickstart.yml`.
 services:
   clickhouse:
     image: clickhouse/clickhouse-server:26.3.62.3

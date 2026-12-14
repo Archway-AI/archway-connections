@@ -10,6 +10,8 @@ import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
 import { deliveries, erasureReceipts, events } from "./db/schema.ts";
+import { errorLabel } from "./safe-error.ts";
+import { seal, unseal } from "./secrets.ts";
 
 export type Retention = { eventsDays: number; deliveriesDays: number; logDays: number };
 export const DEFAULT_RETENTION: Retention = { eventsDays: 90, deliveriesDays: 30, logDays: 30 };
@@ -52,47 +54,256 @@ export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETEN
 export type ErasureResult = { receipt_id: string; status: "completed" | "partial"; events_deleted: number; deliveries_cancelled: number; stopped_before_send: number; in_flight_cancelled: number; sinks: Record<string, { ok: boolean; error?: string }> };
 
 const hashKey = (k: string): string => createHash("sha256").update(`erasure:${k}`, "utf8").digest("hex");
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export const canonicalUuid = (id: string): string => id.toLowerCase();
+export const erasureHashOf = (personKey: string): string => hashKey(personKey);
+export const profileLockKey = (workspaceId: string, profileId: string): string =>
+  `${workspaceId.toLowerCase()}:profile:${profileId.toLowerCase()}`;
+export const personKeyLockKey = (workspaceId: string, personKey: string): string =>
+  `${workspaceId.toLowerCase()}:key:${personKey}`;
+
+/** Expands canonical person keys (including lowercased UUID aliases & `profile:<uuid>` keys) into tombstone hashes and sorted advisory lock keys. */
+export function erasureGuardsForKeys(workspaceId: string, keys: readonly string[]): { lockKeys: string[]; tombstoneHashes: string[] } {
+  const lockSet = new Set<string>();
+  const hashSet = new Set<string>();
+  const wsLower = workspaceId.toLowerCase();
+  for (const key of keys) {
+    lockSet.add(`${wsLower}:key:${key}`);
+    hashSet.add(hashKey(key));
+    if (key.startsWith("uid:")) {
+      const val = key.slice(4);
+      if (UUID_RE.test(val)) {
+        const lower = val.toLowerCase();
+        lockSet.add(`${wsLower}:key:uid:${lower}`);
+        lockSet.add(`${wsLower}:profile:${lower}`);
+        hashSet.add(hashKey(`uid:${lower}`));
+        hashSet.add(hashKey(`profile:${lower}`));
+      }
+    }
+  }
+  return { lockKeys: [...lockSet].sort(), tombstoneHashes: [...hashSet] };
+}
+
+/** Acquires PostgreSQL transaction-scoped advisory locks in deterministic sorted order to prevent deadlocks. */
+export async function acquireErasureLocks(db: Deps["db"], lockKeys: readonly string[]): Promise<void> {
+  const sorted = [...new Set(lockKeys)].sort();
+  if (sorted.length === 0) return;
+  const arr = sql`ARRAY[${sql.join(sorted.map((v) => sql`${v}`), sql`, `)}]::text[]`;
+  await db.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtextextended(k, 0))
+        FROM unnest(${arr}) WITH ORDINALITY AS t(k, ord)
+        ORDER BY ord`,
+  );
+}
+
+/** Returns true if a canonical profile UUID is tombstoned (under either `profile:<uuid>` or `uid:<uuid>`). */
+export async function isProfileTombstoned(db: Deps["db"], workspaceId: string, profileId: string): Promise<boolean> {
+  const lower = canonicalUuid(profileId);
+  const hashes = [hashKey(`profile:${lower}`), hashKey(`uid:${lower}`)];
+  const arr = sql`ARRAY[${sql.join(hashes.map((v) => sql`${v}`), sql`, `)}]::text[]`;
+  const res = await db.execute(
+    sql`SELECT 1 FROM privacy_erasure_tombstones WHERE workspace_id = ${workspaceId}::uuid AND person_key_hash = ANY(${arr}) LIMIT 1`,
+  );
+  return res.rows.length > 0;
+}
+
+/** Returns true if ANY of the supplied tombstone hashes exists for the workspace. */
+export async function hasAnyErasureTombstone(db: Deps["db"], workspaceId: string, tombstoneHashes: readonly string[]): Promise<boolean> {
+  if (tombstoneHashes.length === 0) return false;
+  const arr = sql`ARRAY[${sql.join(tombstoneHashes.map((v) => sql`${v}`), sql`, `)}]::text[]`;
+  const res = await db.execute(
+    sql`SELECT 1 FROM privacy_erasure_tombstones WHERE workspace_id = ${workspaceId}::uuid AND person_key_hash = ANY(${arr}) LIMIT 1`,
+  );
+  return res.rows.length > 0;
+}
+
+function cdpIdentityLookupPairs(subject: PersonSubject, keys: readonly string[]): { idTypes: string[]; idValues: string[]; directProfileIds: string[] } {
+  const idTypes: string[] = [];
+  const idValues: string[] = [];
+  const directProfileIds: string[] = [];
+  for (const key of keys) {
+    if (key.startsWith("em:")) {
+      idTypes.push("email_hash");
+      idValues.push(key.slice(3));
+    } else if (key.startsWith("ph:")) {
+      idTypes.push("phone_hash");
+      idValues.push(key.slice(3));
+    } else if (key.startsWith("uid:")) {
+      const val = key.slice(4);
+      idTypes.push("customer_id", "external_id");
+      idValues.push(val, val);
+      if (UUID_RE.test(val)) {
+        const lower = canonicalUuid(val);
+        if (lower !== val) {
+          idTypes.push("customer_id", "external_id");
+          idValues.push(lower, lower);
+        }
+        if (!directProfileIds.includes(lower)) directProfileIds.push(lower);
+      }
+    } else if (key.startsWith("iid:")) {
+      idTypes.push("instance_id");
+      idValues.push(key.slice(4));
+    }
+  }
+  if (subject.user_id && UUID_RE.test(subject.user_id)) {
+    const lower = canonicalUuid(subject.user_id);
+    if (!directProfileIds.includes(lower)) directProfileIds.push(lower);
+  }
+  return { idTypes, idValues, directProfileIds };
+}
 
 /**
  * Erases one person from a workspace. In ONE transaction: every unfinished delivery of the person's events is cancelled (a worker that holds a lease finds its token gone and
- * writes nothing), then the events are deleted, and their deliveries go with them. Then each sink (ClickHouse) is asked to delete. A receipt is stored with hashes only.
+ * writes nothing), then the events are deleted, and their deliveries go with them, alongside all CDP profile/identity/journey/inbox rows and resurrection-blocking tombstones.
+ * Then each sink (ClickHouse) is asked to delete. A receipt is stored with hashes only.
  * Safe to run again with the same subject: the second run finds nothing in Postgres and asks the sinks again, which is how a failed sink is retried.
  * The person is matched by any of their keys (email hash, user id, instance id, phone hash). Delivery log rows stay: they hold event ids, never personal data.
  * Not covered: copies a vendor already received. Those need the vendor's own deletion request.
  */
+function personKeyFromCdpIdentityRow(idType: string, idValueNorm: string): string | null {
+  switch (idType) {
+    case "email_hash": return `em:${idValueNorm}`;
+    case "phone_hash": return `ph:${idValueNorm}`;
+    case "instance_id": return `iid:${idValueNorm}`;
+    case "customer_id":
+    case "external_id": return `uid:${idValueNorm}`;
+    default: return null;
+  }
+}
+
+async function cdpTablesExist(db: Deps["db"]): Promise<boolean> {
+  const res = await db.execute<{ present: boolean }>(
+    sql`SELECT to_regclass('public.cdp_identities') IS NOT NULL AS present`,
+  );
+  return Boolean(res.rows[0]?.present);
+}
+
 export async function erasePerson(deps: Deps, workspaceId: string, subject: PersonSubject, reference?: string): Promise<ErasureResult> {
   const keys = personKeysOf(subject);
   if (keys.length === 0) throw new Error("erasure needs at least one of email, phone, user_id, instance_id");
   const now = nowOf(deps);
+  const requestId = reference?.slice(0, 200) ?? `erasure:${now.toISOString()}`;
   const done = await inTransaction(deps, async (tx) => {
     const pgTextArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}`), sql`, `)}]::text[]`;
-    const trimmedIids = [...new Set(keys.filter((k) => k.startsWith("iid:")).map((k) => k.slice(4).trim()).filter(Boolean))];
-    const trimmedUids = [...new Set(keys.filter((k) => k.startsWith("uid:")).map((k) => k.slice(4).trim()).filter(Boolean))];
-    const eventPaddedIid = trimmedIids.length > 0 ? sql` OR EXISTS (SELECT 1 FROM unnest(person_keys) pk WHERE pk LIKE 'iid:%' AND btrim(substring(pk from 5)) = ANY(${pgTextArray(trimmedIids)}))` : sql``;
-    const eventPaddedUid = trimmedUids.length > 0 ? sql` OR EXISTS (SELECT 1 FROM unnest(person_keys) pk WHERE pk LIKE 'uid:%' AND btrim(substring(pk from 5)) = ANY(${pgTextArray(trimmedUids)}))` : sql``;
-    const foundRes = await tx.db.execute<{ id: string; event_id: string; person_keys: string[] }>(
-      sql`SELECT id, event_id, person_keys FROM events WHERE workspace_id = ${workspaceId}::uuid AND (person_keys && ${pgTextArray(keys)}${eventPaddedIid}${eventPaddedUid})`,
-    );
-    const found = foundRes.rows.map((r) => ({ id: String(r.id), eventId: String(r.event_id), personKeys: Array.isArray(r.person_keys) ? r.person_keys.map(String) : [] }));
-    const ids = found.map((r) => r.id);
-    // Collect ONLY whitespace-padded aliases of the requested subject's own iid:/uid: keys (never unrelated co-occurring browser/account keys).
-    const trimmedIidSet = new Set(trimmedIids);
-    const trimmedUidSet = new Set(trimmedUids);
-    const scopedKeys = new Set<string>(keys);
-    for (const r of found) {
-      for (const pk of r.personKeys) {
-        if (pk.startsWith("iid:") && trimmedIidSet.has(pk.slice(4).trim())) scopedKeys.add(pk);
-        else if (pk.startsWith("uid:") && trimmedUidSet.has(pk.slice(4).trim())) scopedKeys.add(pk);
+    const pgUuidArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}::uuid`), sql`, `)}]::uuid[]`;
+    const hasCdpTables = await cdpTablesExist(tx.db);
+
+    // 1. Resolve all matching CDP profiles AND capture every linked identity BEFORE acquiring locks or deleting anything
+    //    (skipped cleanly when optional CDP tables are not installed, while still erasing any existing CDP tables even if the feature flag was later toggled off).
+    const lookup = cdpIdentityLookupPairs(subject, keys);
+    const profileIds = new Set<string>(hasCdpTables ? lookup.directProfileIds.map(canonicalUuid) : []);
+    if (hasCdpTables && lookup.idTypes.length > 0) {
+      const matchedIdentities = await tx.db.execute<{ profile_id: string }>(
+        sql`SELECT DISTINCT i.profile_id
+            FROM cdp_identities i
+            JOIN unnest(${pgTextArray(lookup.idTypes)}, ${pgTextArray(lookup.idValues)}) AS q(id_type, id_value_norm)
+              ON i.id_type = q.id_type
+             AND (
+               i.id_value_norm = q.id_value_norm
+               OR (
+                 i.id_type IN ('customer_id', 'external_id')
+                 AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                 AND lower(i.id_value_norm) = lower(q.id_value_norm)
+               )
+             )
+            WHERE i.workspace_id = ${workspaceId}::uuid`,
+      );
+      for (const r of matchedIdentities.rows) profileIds.add(canonicalUuid(String(r.profile_id)));
+    }
+
+    const erasedProfiles = [...profileIds];
+    const expandedKeySet = new Set<string>(keys);
+    for (const k of keys) {
+      if (k.startsWith("uid:") && UUID_RE.test(k.slice(4))) {
+        expandedKeySet.add(`uid:${canonicalUuid(k.slice(4))}`);
       }
     }
-    const finalKeys = [...scopedKeys];
+    for (const pid of erasedProfiles) expandedKeySet.add(`uid:${pid}`);
 
+    if (hasCdpTables && erasedProfiles.length > 0) {
+      const pidArr = pgUuidArray(erasedProfiles);
+      const linkedIdentities = await tx.db.execute<{ id_type: string; id_value_norm: string }>(
+        sql`SELECT id_type, id_value_norm FROM cdp_identities WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`,
+      );
+      for (const row of linkedIdentities.rows) {
+        const pk = personKeyFromCdpIdentityRow(String(row.id_type), String(row.id_value_norm));
+        if (pk) expandedKeySet.add(pk);
+      }
+    }
+    const expandedKeys = [...expandedKeySet];
+
+    // 1b. Serialize against concurrent ingest, inbox publish/mutations, and journey enrollments via sorted advisory locks.
+    const guards = erasureGuardsForKeys(workspaceId, expandedKeys);
+    const allLockKeys = [...new Set([...guards.lockKeys, ...erasedProfiles.map((pid) => profileLockKey(workspaceId, pid))])];
+    await acquireErasureLocks(tx.db, allLockKeys);
+
+    // 1c. Merge any encrypted pending sink retry payloads left over from a prior partial sink failure.
+    // Fail closed if a pending payload cannot be decrypted (never drop linked identities or mark completed).
+    const lookupHashes = [...new Set([...guards.tombstoneHashes, ...erasedProfiles.map((pid) => hashKey(`profile:${pid}`))])];
+    const pendingKeySet = new Set<string>(expandedKeys);
+    const pendingEventIdSet = new Set<string>();
+    if (lookupHashes.length > 0) {
+      const pendingRows = await tx.db.execute<{ encrypted_payload: string }>(
+        sql`SELECT DISTINCT encrypted_payload
+            FROM privacy_erasure_pending_sinks
+            WHERE workspace_id = ${workspaceId}::uuid AND key_hash = ANY(${pgTextArray(lookupHashes)})`,
+      );
+      for (const row of pendingRows.rows) {
+        const decoded = JSON.parse(
+          unseal(String(row.encrypted_payload), deps.secretKey, { previousSecretKeys: deps.previousSecretKeys }),
+        ) as { keys?: string[]; eventIds?: string[] };
+        for (const k of decoded.keys ?? []) pendingKeySet.add(k);
+        for (const eid of decoded.eventIds ?? []) pendingEventIdSet.add(eid);
+      }
+    }
+    const allExpandedKeys = [...pendingKeySet];
+    const erasedUuidList = [
+      ...new Set([
+        ...erasedProfiles,
+        ...allExpandedKeys
+          .filter((k) => k.startsWith("uid:") && UUID_RE.test(k.slice(4)))
+          .map((k) => canonicalUuid(k.slice(4))),
+      ]),
+    ];
+
+    // 2. Cancel pending/in-flight deliveries and delete all events + consent withdrawals matching ANY expanded key
+    //    (including canonical case-insensitive UUID spellings in `events.person_keys` and legacy whitespace-padded aliases of the subject's own iid:/uid: keys).
+    const trimmedIids = [...new Set(allExpandedKeys.filter((k) => k.startsWith("iid:")).map((k) => k.slice(4).trim()).filter(Boolean))];
+    const trimmedUids = [...new Set(allExpandedKeys.filter((k) => k.startsWith("uid:")).map((k) => k.slice(4).trim()).filter(Boolean))];
+    const eventPaddedIid = trimmedIids.length > 0 ? sql` OR EXISTS (SELECT 1 FROM unnest(person_keys) pk WHERE pk LIKE 'iid:%' AND btrim(substring(pk from 5)) = ANY(${pgTextArray(trimmedIids)}))` : sql``;
+    const eventPaddedUid = trimmedUids.length > 0 ? sql` OR EXISTS (SELECT 1 FROM unnest(person_keys) pk WHERE pk LIKE 'uid:%' AND btrim(substring(pk from 5)) = ANY(${pgTextArray(trimmedUids)}))` : sql``;
+    const uuidEventOverlap =
+      erasedUuidList.length > 0
+        ? sql` OR EXISTS (SELECT 1 FROM unnest(person_keys) pk WHERE pk LIKE 'uid:%' AND lower(btrim(substring(pk from 5))) = ANY(${pgTextArray(erasedUuidList)}))`
+        : sql``;
+    const foundRes = await tx.db.execute<{ id: string; event_id: string; person_keys: string[] }>(
+      sql`SELECT id, event_id, person_keys FROM events
+          WHERE workspace_id = ${workspaceId}::uuid
+            AND (person_keys && ${pgTextArray(allExpandedKeys)}${eventPaddedIid}${eventPaddedUid}${uuidEventOverlap})`,
+    );
+    const found = foundRes.rows.map((r) => ({
+      id: String(r.id),
+      eventId: String(r.event_id),
+      personKeys: Array.isArray(r.person_keys) ? r.person_keys.map(String) : [],
+    }));
+    const ids = found.map((r) => r.id);
+    const trimmedIidSet = new Set(trimmedIids);
+    const trimmedUidSet = new Set(trimmedUids);
+    const scopedExpandedKeys = new Set<string>(allExpandedKeys);
+    for (const r of found) {
+      pendingEventIdSet.add(r.eventId);
+      for (const pk of r.personKeys) {
+        if (pk.startsWith("iid:") && trimmedIidSet.has(pk.slice(4).trim())) scopedExpandedKeys.add(pk);
+        else if (pk.startsWith("uid:") && trimmedUidSet.has(pk.slice(4).trim())) scopedExpandedKeys.add(pk);
+      }
+    }
+    const finalExpandedKeys = [...scopedExpandedKeys];
     let eventsDeleted = 0;
     let cancelledCount = 0;
     let sending = 0;
+
     if (ids.length > 0) {
-      // One statement marks every unfinished delivery dropped and clears its lease. A worker's last check before a send (markSending) is also one statement on the same rows, so for each row
-      // either this runs first (the worker's check no longer finds the row, nothing is sent) or the worker's marker is already there (the send began: it is counted as one we could not stop).
       const cancelled = await tx.db.update(deliveries).set({ status: "dropped", leaseToken: null, lockedUntil: null, lastError: "erased", lastErrorClass: "drop", updatedAt: now })
         .where(and(inArray(deliveries.eventRowId, ids), inArray(deliveries.status, ["pending", "in_flight"]))).returning({ id: deliveries.id, sendStartedAt: deliveries.sendStartedAt });
       sending = cancelled.filter((r) => r.sendStartedAt !== null).length;
@@ -103,18 +314,118 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     // The person's consent history goes with the person (including any legacy whitespace-padded iid:/uid: aliases of the requested subject).
     const paddedIidMatch = trimmedIids.length > 0 ? sql` OR (person_key LIKE 'iid:%' AND btrim(substring(person_key from 5)) = ANY(${pgTextArray(trimmedIids)}))` : sql``;
     const paddedUidMatch = trimmedUids.length > 0 ? sql` OR (person_key LIKE 'uid:%' AND btrim(substring(person_key from 5)) = ANY(${pgTextArray(trimmedUids)}))` : sql``;
+    const uuidWithdrawalMatch =
+      erasedUuidList.length > 0
+        ? sql` OR (person_key LIKE 'uid:%' AND lower(btrim(substring(person_key from 5))) = ANY(${pgTextArray(erasedUuidList)}))`
+        : sql``;
     await tx.db.execute(
-      sql`DELETE FROM consent_withdrawals WHERE workspace_id = ${workspaceId}::uuid AND (person_key = ANY(${pgTextArray(finalKeys)})${paddedIidMatch}${paddedUidMatch})`,
+      sql`DELETE FROM consent_withdrawals
+          WHERE workspace_id = ${workspaceId}::uuid
+            AND (person_key = ANY(${pgTextArray(finalExpandedKeys)})${paddedIidMatch}${paddedUidMatch}${uuidWithdrawalMatch})`,
     );
-    return { events: eventsDeleted, eventIds: found.map((r) => r.eventId), keys: finalKeys, cancelled: cancelledCount, stopped: cancelledCount - sending, sending };
+
+    // 2b. Purge Reverse ETL diff-state rows referencing erased user_id / instance_id keys so no residual identifiers survive erasure.
+    const retlIdentityVals = [...new Set([...trimmedUids, ...trimmedIids, ...erasedUuidList])];
+    if (retlIdentityVals.length > 0) {
+      const pgRetlVals = pgTextArray(retlIdentityVals);
+      const pgRetlLowerUuid = erasedUuidList.length > 0 ? pgTextArray(erasedUuidList) : null;
+      const lowerUuidRetl = pgRetlLowerUuid
+        ? sql` OR lower(btrim(row_key)) = ANY(${pgRetlLowerUuid}) OR lower(btrim(COALESCE(last_identity ->> 'user_id', ''))) = ANY(${pgRetlLowerUuid})`
+        : sql``;
+      await tx.db.execute(
+        sql`DELETE FROM retl_sync_state
+            WHERE sync_id IN (SELECT id FROM retl_syncs WHERE workspace_id = ${workspaceId}::uuid)
+              AND (
+                btrim(row_key) = ANY(${pgRetlVals})
+                OR btrim(COALESCE(last_identity ->> 'user_id', '')) = ANY(${pgRetlVals})
+                OR btrim(COALESCE(last_identity ->> 'instance_id', '')) = ANY(${pgRetlVals})
+                ${lowerUuidRetl}
+              )`,
+      );
+    }
+
+    // 3. Delete all CDP profile-scoped records (only when optional CDP tables are present).
+    if (hasCdpTables && erasedProfiles.length > 0) {
+      const pidArr = pgUuidArray(erasedProfiles);
+      await tx.db.execute(sql`DELETE FROM in_app_messages WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
+      await tx.db.execute(sql`DELETE FROM journey_exit_subscriptions WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
+      await tx.db.execute(
+        sql`DELETE FROM journey_run_steps WHERE workspace_id = ${workspaceId}::uuid AND run_id IN (
+              SELECT run_id FROM journey_runs WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})
+            )`,
+      );
+      await tx.db.execute(sql`DELETE FROM journey_runs WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
+      await tx.db.execute(sql`DELETE FROM cdp_holdout_logs WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
+      await tx.db.execute(sql`DELETE FROM cdp_consent_ledger WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
+      await tx.db.execute(sql`DELETE FROM cdp_channel_endpoints WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
+      await tx.db.execute(
+        sql`DELETE FROM cdp_profile_merges WHERE workspace_id = ${workspaceId}::uuid AND (from_profile_id = ANY(${pidArr}) OR to_profile_id = ANY(${pidArr}))`,
+      );
+      await tx.db.execute(sql`DELETE FROM cdp_events WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
+      await tx.db.execute(sql`DELETE FROM commerce_orders WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
+      await tx.db.execute(sql`DELETE FROM cdp_identities WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
+      await tx.db.execute(sql`DELETE FROM cdp_profiles WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
+    }
+
+    // 4. Write resurrection-blocking tombstones AND durably persist the sealed sink retry payload INSIDE the erasure transaction
+    //    BEFORE committing or contacting external sinks, so a process crash mid-sink call never loses deleted linked keys.
+    const allGuards = erasureGuardsForKeys(workspaceId, finalExpandedKeys);
+    // Sort hashes deterministically so concurrent email-only and customer-ID-only partial-erasure retries acquire row locks in identical order.
+    const tombstoneHashes = [...new Set([...allGuards.tombstoneHashes, ...erasedProfiles.map((pid) => hashKey(`profile:${pid}`))])].sort();
+    const finalEventIds = [...pendingEventIdSet];
+    let sealedPayload: string | null = null;
+    if (tombstoneHashes.length > 0) {
+      await tx.db.execute(
+        sql`INSERT INTO privacy_erasure_tombstones (workspace_id, person_key_hash, erased_at, request_id)
+            SELECT ${workspaceId}::uuid, h, ${now.toISOString()}::timestamptz, ${requestId}
+            FROM unnest(${pgTextArray(tombstoneHashes)}) AS t(h)
+            ON CONFLICT (workspace_id, person_key_hash) DO NOTHING`,
+      );
+      if ((deps.erasureSinks?.length ?? 0) > 0) {
+        sealedPayload = seal(JSON.stringify({ keys: finalExpandedKeys, eventIds: finalEventIds }), deps.secretKey);
+        await tx.db.execute(
+          sql`INSERT INTO privacy_erasure_pending_sinks (workspace_id, key_hash, encrypted_payload, updated_at)
+              SELECT ${workspaceId}::uuid, h, ${sealedPayload}, ${now.toISOString()}::timestamptz
+              FROM unnest(${pgTextArray(tombstoneHashes)}) AS t(h)
+              ON CONFLICT (workspace_id, key_hash) DO UPDATE SET encrypted_payload = EXCLUDED.encrypted_payload, updated_at = EXCLUDED.updated_at`,
+        );
+      }
+    }
+
+    return {
+      events: eventsDeleted,
+      eventIds: finalEventIds,
+      expandedKeys: finalExpandedKeys,
+      tombstoneHashes,
+      sealedPayload,
+      cancelled: cancelledCount,
+      stopped: cancelledCount - sending,
+      sending,
+    };
   });
+  const safeSinkError = (e: unknown): string => {
+    const status = typeof (e as { status?: unknown })?.status === "number" ? (e as { status: number }).status : undefined;
+    const label = errorLabel(e);
+    return status !== undefined ? `${label} HTTP ${status}`.slice(0, 120) : label.slice(0, 120);
+  };
   const sinks: ErasureResult["sinks"] = {};
   for (const sink of deps.erasureSinks ?? []) {
-    try { await sink.erase({ workspaceId, personKeys: done.keys, eventIds: done.eventIds }); sinks[sink.name] = { ok: true }; } catch (e) { sinks[sink.name] = { ok: false, error: (e as Error).message.slice(0, 200) }; }
+    try { await sink.erase({ workspaceId, personKeys: done.expandedKeys, eventIds: done.eventIds }); sinks[sink.name] = { ok: true }; } catch (e) { sinks[sink.name] = { ok: false, error: safeSinkError(e) }; }
   }
   const status = Object.values(sinks).every((s) => s.ok) ? "completed" : "partial";
+  const pgTextArrayTop = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}`), sql`, `)}]::text[]`;
+  // Delete the sealed retry payload ONLY once every configured sink confirms deletion, fenced to the exact AES-256-GCM
+  // ciphertext this request persisted so a concurrent newer erasure's wider retry payload is never deleted.
+  if (status === "completed" && done.sealedPayload && done.tombstoneHashes.length > 0) {
+    await deps.db.execute(
+      sql`DELETE FROM privacy_erasure_pending_sinks
+          WHERE workspace_id = ${workspaceId}::uuid
+            AND key_hash = ANY(${pgTextArrayTop(done.tombstoneHashes)})
+            AND encrypted_payload = ${done.sealedPayload}`,
+    );
+  }
   const [receipt] = await deps.db.insert(erasureReceipts).values({
-    workspaceId, reference: reference?.slice(0, 200) ?? null, keyHashes: keys.map(hashKey), status, eventsDeleted: done.events, deliveriesCancelled: done.cancelled, stoppedBeforeSend: done.stopped, inFlightCancelled: done.sending, sinks,
+    workspaceId, reference: reference?.slice(0, 200) ?? null, keyHashes: done.expandedKeys.map(hashKey), status, eventsDeleted: done.events, deliveriesCancelled: done.cancelled, stoppedBeforeSend: done.stopped, inFlightCancelled: done.sending, sinks,
     requestedAt: now, completedAt: nowOf(deps),
   }).returning();
   return { receipt_id: receipt!.id, status, events_deleted: done.events, deliveries_cancelled: done.cancelled, stopped_before_send: done.stopped, in_flight_cancelled: done.sending, sinks };

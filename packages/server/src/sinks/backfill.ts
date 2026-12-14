@@ -4,7 +4,7 @@
 // Row versions come from the stored event (trust and the Postgres received_at), never from the clock, so a re-run is the same row every time.
 // A live row's received_at (and so its version) is the worker's clock at send time, because the worker calls map() with its own `now`; at equal trust a live row is newer than its backfilled twin, which is the right way round.
 import { applyConsentGate, effectiveScope, satisfies } from "@archwayai/connections-spec";
-import type { ArchwayEvent } from "@archwayai/connections-spec";
+import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { clickhouseAdapter, clickhouseConfig, dbOf } from "@archwayai/connections-destinations";
 import type { ClickHouseTarget } from "@archwayai/connections-destinations";
 import type { MappedItem } from "@archwayai/connections-sdk";
@@ -12,6 +12,12 @@ import { and, asc, eq, gt, gte, lt } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import { events } from "../db/schema.ts";
+import { withdrawalFor } from "../consent-withdrawal.ts";
+import { erasureGuardsForKeys, hasAnyErasureTombstone } from "../lifecycle.ts";
+import { eraseFromClickHouse } from "./clickhouse-log.ts";
+
+const SCOPE_RANK: Record<ConsentScope, number> = { denied: 0, unknown: 1, analytics: 2, marketing: 3 };
+const minScope = (a: ConsentScope, b: ConsentScope): ConsentScope => (SCOPE_RANK[a] <= SCOPE_RANK[b] ? a : b);
 
 export type BackfillOptions = {
   /** Events that occurred at or after this time. */
@@ -42,19 +48,55 @@ export async function backfillEvents(db: Db, ch: ClickHouseTarget, o: BackfillOp
     lastId = rows.at(-1)!.id;
     result.read += rows.length;
     const items: MappedItem[] = [];
+    const sentRecords: Array<{ workspaceId: string; eventId: string; personKeys: string[] }> = [];
     for (const row of rows) {
+      // Honor erasure tombstones and active consent withdrawals before backfilling historical rows into ClickHouse.
+      if (row.personKeys.length > 0) {
+        const guards = erasureGuardsForKeys(row.workspaceId, row.personKeys);
+        if (await hasAnyErasureTombstone(db, row.workspaceId, guards.tombstoneHashes)) {
+          result.skippedConsent++;
+          continue;
+        }
+      }
       // The stored payload already went through the gate at ingest; the router applies it again before mapping, and so does this.
       const event = { ...(row.payload as unknown as ArchwayEvent), tenant_id: row.workspaceId };
-      const scope = effectiveScope(event.consent);
+      const withdrawn = row.personKeys.length > 0
+        ? await withdrawalFor({ db } as Parameters<typeof withdrawalFor>[0], row.workspaceId, row.personKeys, row.occurredAt)
+        : undefined;
+      const scope = withdrawn ? minScope(effectiveScope(event.consent), withdrawn) : effectiveScope(event.consent);
       if (!satisfies(scope, clickhouseAdapter.category)) { result.skippedConsent++; continue; }
       const mapped = clickhouseAdapter.map(applyConsentGate(event, scope), { config, testMode: false, now: row.receivedAt });
       if (mapped.kind === "skip") { result.skippedMap++; continue; }
       items.push({ eventId: row.eventId, item: mapped.item, matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName });
+      sentRecords.push({ workspaceId: row.workspaceId, eventId: row.eventId, personKeys: row.personKeys });
     }
     if (items.length > 0) {
       const sent = await clickhouseAdapter.send(items, { config, credentials, testMode: false, fetch: ch.fetch ?? fetch, now: new Date() });
       const failed = sent.outcomes.find((x) => !x.ok);
       if (failed && !failed.ok) throw new Error(`backfill stopped after ${result.sent} rows; re-run to continue: ${failed.error.message}`);
+      // Post-send erasure reconciliation: if any person in this batch was erased concurrently while the HTTP insert was in flight,
+      // immediately purge their resurrected rows from ClickHouse so backfill can never leave an erased person behind.
+      const byWs = new Map<string, { personKeys: Set<string>; eventIds: Set<string> }>();
+      for (const rec of sentRecords) {
+        if (rec.personKeys.length === 0) continue;
+        const guards = erasureGuardsForKeys(rec.workspaceId, rec.personKeys);
+        if (await hasAnyErasureTombstone(db, rec.workspaceId, guards.tombstoneHashes)) {
+          let entry = byWs.get(rec.workspaceId);
+          if (!entry) {
+            entry = { personKeys: new Set<string>(), eventIds: new Set<string>() };
+            byWs.set(rec.workspaceId, entry);
+          }
+          for (const k of rec.personKeys) entry.personKeys.add(k);
+          entry.eventIds.add(rec.eventId);
+        }
+      }
+      for (const [wsId, data] of byWs.entries()) {
+        await eraseFromClickHouse(ch, {
+          workspaceId: wsId,
+          personKeys: [...data.personKeys],
+          eventIds: [...data.eventIds],
+        });
+      }
       result.sent += items.length;
       result.batches++;
     }

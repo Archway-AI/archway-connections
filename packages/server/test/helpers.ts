@@ -5,7 +5,7 @@ import type { ConsentCategory } from "@archwayai/connections-spec";
 import pg from "pg";
 import { z } from "zod";
 import { createApp } from "../src/app.ts";
-import { createDb, runMigrations } from "../src/db/client.ts";
+import { createDb, runCdpMigrations, runMigrations } from "../src/db/client.ts";
 import type { Deps } from "../src/deps.ts";
 
 const ADMIN_URL = process.env.TEST_DATABASE_ADMIN_URL ?? "postgresql://postgres:dev@127.0.0.1:54418/postgres";
@@ -13,7 +13,7 @@ export const ADMIN_KEY = "test-admin-key-0123456789";
 export const SECRET_KEY = randomBytes(32).toString("base64");
 
 /** A fresh database for one test file, dropped at the end. Real Postgres 18, real migrations. */
-export async function createTestDb() {
+export async function createTestDb(opts: { cdpEnabled?: boolean } = {}) {
   const name = `${process.env.TEST_DB_PREFIX ?? "connections_test"}_${randomBytes(5).toString("hex")}`;
   const admin = new pg.Client({ connectionString: ADMIN_URL });
   await admin.connect();
@@ -21,6 +21,7 @@ export async function createTestDb() {
   const url = ADMIN_URL.replace(/\/[^/]*$/, `/${name}`);
   const { db, pool } = createDb(url, { max: 12 });
   await runMigrations(db);
+  if (opts.cdpEnabled) await runCdpMigrations(db);
   return {
     db, url,
     async drop() {
@@ -75,12 +76,14 @@ export function fakeAdapter(type: string, category: ConsentCategory, limits = { 
 
 export type TestApp = Awaited<ReturnType<typeof createTestApp>>;
 
-export async function createTestApp(opts: { adapters?: Deps["adapters"]; credentials?: CredentialSource; fetch?: typeof fetch; now?: () => Date } = {}) {
-  const testDb = await createTestDb();
+export async function createTestApp(opts: { adapters?: Deps["adapters"]; credentials?: CredentialSource; fetch?: typeof fetch; now?: () => Date; cdpEnabled?: boolean; trustProxy?: boolean; previousSecretKeys?: string[] } = {}) {
+  const testDb = await createTestDb({ cdpEnabled: opts.cdpEnabled });
   const vendor = fakeVendor();
   const deps: Deps = {
     db: testDb.db, adapters: opts.adapters ?? {}, credentials: opts.credentials ?? new EnvCredentialSource({ CONNECTIONS_FAKE_MARKETING_TOKEN: "tok_marketing_secret_123", CONNECTIONS_FAKE_ANALYTICS_TOKEN: "tok_analytics_secret_456" }),
-    fetch: opts.fetch ?? vendor.fetch, secretKey: SECRET_KEY, adminKey: ADMIN_KEY, cronSecret: "cron-secret-abcdef", now: opts.now,
+    fetch: opts.fetch ?? vendor.fetch, secretKey: SECRET_KEY,
+    ...(opts.previousSecretKeys ? { previousSecretKeys: opts.previousSecretKeys } : {}),
+    adminKey: ADMIN_KEY, cronSecret: "cron-secret-abcdef", now: opts.now, cdpEnabled: opts.cdpEnabled ?? false, trustProxy: opts.trustProxy ?? true,
   };
   const app = createApp(deps);
   const call = async (method: string, path: string, init: { body?: unknown; raw?: string; headers?: Record<string, string>; admin?: boolean; key?: string } = {}) => {

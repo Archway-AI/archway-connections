@@ -21,7 +21,15 @@ export class SlackWebhookNotifier implements Notifier {
   readonly #fetch: typeof fetch;
   constructor(url: string, fetchImpl: typeof fetch = fetch) { this.#url = url; this.#fetch = fetchImpl; }
   async notify(alert: Alert): Promise<void> {
-    const res = await this.#fetch(this.#url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: `[connections] ${alert.message}` }), signal: AbortSignal.timeout(10_000) });
+    const res = await this.#fetch(this.#url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: `[connections] ${alert.message}` }),
+      redirect: "manual",
+      signal: AbortSignal.timeout(10_000),
+    });
+    await res.body?.cancel().catch(() => {});
+    if (res.status >= 300 && res.status < 400) throw new Error(`slack webhook refused redirect (${res.status})`);
     if (!res.ok) throw new Error(`slack webhook answered ${res.status}`);
   }
 }

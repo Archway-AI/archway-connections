@@ -23,7 +23,7 @@ before(async () => {
 });
 after(async () => { await t.drop(); });
 beforeEach(async () => {
-  await t.deps.db.execute(sql`truncate delivery_log, deliveries, events, erasure_receipts, consent_withdrawals restart identity cascade`);
+  await t.deps.db.execute(sql`truncate delivery_log, deliveries, events, erasure_receipts, consent_withdrawals, privacy_erasure_tombstones, privacy_erasure_pending_sinks restart identity cascade`);
   t.vendor.requests.length = 0; t.vendor.received.clear(); sinkCalls.length = 0;
 });
 const post = async (id: string, extra: Record<string, unknown> = {}) => { const r = await t.call("POST", "/v1/track", { key: w.writeKey, body: evt({ event_id: id, ...extra }) }); assert.equal(r.status, 202, r.text); };

@@ -1,0 +1,874 @@
+// Unified JourneyEngine: 11 tile types, version pinning, per-node live/manual/draft overlay, continuous Exit Rules,
+// deterministic holdouts, 30-day virtual-clock Dry-Run Simulator, and Postgres 18 SKIP LOCKED runner.
+import { createHash, randomUUID } from "node:crypto";
+import { isIP } from "node:net";
+import { z } from "zod";
+import { erasureTombstoneHash } from "./profiles.ts";
+
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const SafeKey = z
+  .string()
+  .min(1)
+  .max(128)
+  .refine((k) => !FORBIDDEN_KEYS.has(k), { message: "forbidden key name" });
+
+function isSafeJourneyWebhookUrl(raw: string): boolean {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "https:" || u.username || u.password || u.origin === "null") return false;
+  const host = u.hostname.toLowerCase().replace(/\.+$/, "");
+  if (!host || host === "localhost" || host === "metadata" || host === "metadata.google.internal") return false;
+  if (host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".home.arpa")) return false;
+  const unbracketed = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  if (isIP(unbracketed) !== 0) return false; // Refuse raw IP literals in journey webhooks; use public HTTPS hostnames.
+  return true;
+}
+
+export type MessagingChannel = "email" | "sms" | "push" | "in_app_modal" | "in_app_feed";
+export type JourneyNodeStatus = "draft" | "live" | "manual" | "disabled";
+export type JourneyRunStatus =
+  | "running"
+  | "waiting_time"
+  | "waiting_event"
+  | "waiting_delivery"
+  | "awaiting_review"
+  | "exited"
+  | "completed"
+  | "failed";
+
+export const JourneyExitRuleSchema = z.object({
+  eventName: z.string().min(1).max(128),
+  matchCorrelationKey: z.boolean().default(false),
+  reason: z.string().min(1).max(128).default("exit_rule_matched"),
+});
+export type JourneyExitRule = z.infer<typeof JourneyExitRuleSchema>;
+
+export const JourneyNodeSchema = z.discriminatedUnion("type", [
+  z.object({
+    id: SafeKey,
+    type: z.literal("entry"),
+    triggerKind: z.enum(["event", "audience_enter", "audience_exit", "date_property", "criteria_met"]),
+    eventName: z.string().optional(),
+    correlationField: z.string().optional(),
+    next: z.string().nullable(),
+  }),
+  z.object({
+    id: SafeKey,
+    type: z.literal("time_delay"),
+    delaySec: z.number().int().min(0).max(31_536_000),
+    next: z.string().nullable(),
+  }),
+  z.object({
+    id: SafeKey,
+    type: z.literal("hold_until"),
+    branches: z.array(z.object({ eventName: z.string().min(1), alias: SafeKey.optional(), next: z.string().nullable() })).min(1).max(9),
+    timeoutSec: z.number().int().min(1).max(31_536_000),
+    timeoutNext: z.string().nullable(),
+  }),
+  z.object({
+    id: SafeKey,
+    type: z.literal("conditional_split"),
+    branches: z.array(
+      z.object({
+        label: z.string(),
+        field: z.string().min(1),
+        op: z.enum(["eq", "neq", "gt", "gte", "lt", "lte", "exists"]),
+        value: z.unknown().optional(),
+        next: z.string().nullable(),
+      }),
+    ).min(1).max(20),
+    elseNext: z.string().nullable(),
+  }),
+  z.object({
+    id: SafeKey,
+    type: z.literal("random_split"),
+    salt: z.string().min(1),
+    arms: z.array(
+      z.object({
+        key: z.string().min(1),
+        weightPct: z.number().min(0).max(100),
+        isHoldout: z.boolean().default(false),
+        next: z.string().nullable(),
+      }),
+    ).min(2).max(10),
+  }),
+  z.object({
+    id: SafeKey,
+    type: z.literal("send_message"),
+    channel: z.enum(["email", "sms", "push", "in_app_modal", "in_app_feed"]),
+    templateVersionId: z.string().min(1),
+    next: z.string().nullable(),
+  }),
+  z.object({
+    id: SafeKey,
+    type: z.literal("send_to_destination"),
+    destinationId: z.string().min(1),
+    mode: z.enum(["message", "cohort"]).default("message"),
+    next: z.string().nullable(),
+  }),
+  z.object({
+    id: SafeKey,
+    type: z.literal("set_variable"),
+    key: SafeKey,
+    value: z.unknown(),
+    next: z.string().nullable(),
+  }),
+  z.object({
+    id: SafeKey,
+    type: z.literal("assign_coupon"),
+    poolId: z.string().min(1),
+    contextKey: SafeKey.default("coupon_code"),
+    next: z.string().nullable(),
+  }),
+  z.object({
+    id: SafeKey,
+    type: z.literal("invoke_governed_action"),
+    actionType: z.string().min(1),
+    next: z.string().nullable(),
+  }),
+  z.object({
+    id: SafeKey,
+    type: z.literal("path_join"),
+    next: z.string().nullable(),
+  }),
+  z.object({
+    id: SafeKey,
+    type: z.literal("webhook"),
+    url: z.string().max(2048).refine(isSafeJourneyWebhookUrl, { message: "webhook url must be a public credential-free https:// URL" }),
+    next: z.string().nullable(),
+  }),
+]);
+export type JourneyNode = z.infer<typeof JourneyNodeSchema>;
+
+export const JourneyGraphSchema = z.object({
+  journeyId: z.string().min(1).max(128),
+  versionId: z.string().min(1).max(128),
+  versionNum: z.number().int().positive(),
+  entryNodeId: SafeKey,
+  nodes: z.array(JourneyNodeSchema).min(1).max(200),
+  exitRules: z.array(JourneyExitRuleSchema).max(50).default([]),
+});
+export type JourneyGraph = z.infer<typeof JourneyGraphSchema>;
+
+/** Validates that a JourneyGraph has unique node IDs, a valid entryNodeId, and no dangling next/branch targets. */
+export function validateJourneyGraph(rawGraph: JourneyGraph): { readonly graph: JourneyGraph; readonly nodeMap: Map<string, JourneyNode> } {
+  const graph = JourneyGraphSchema.parse(rawGraph);
+  const nodeMap = new Map<string, JourneyNode>();
+  for (const node of graph.nodes) {
+    if (nodeMap.has(node.id)) {
+      throw new Error(`Duplicate journey node id: "${node.id}".`);
+    }
+    nodeMap.set(node.id, node);
+  }
+  if (!nodeMap.has(graph.entryNodeId)) {
+    throw new Error(`Journey entryNodeId "${graph.entryNodeId}" does not reference any node.`);
+  }
+  const checkRef = (fromId: string, ref: string | null): void => {
+    if (ref !== null && !nodeMap.has(ref)) {
+      throw new Error(`Journey node "${fromId}" references missing target node "${ref}".`);
+    }
+  };
+  for (const node of graph.nodes) {
+    if ("next" in node) checkRef(node.id, node.next);
+    if (node.type === "hold_until") {
+      checkRef(node.id, node.timeoutNext);
+      for (const b of node.branches) checkRef(node.id, b.next);
+    } else if (node.type === "conditional_split") {
+      checkRef(node.id, node.elseNext);
+      for (const b of node.branches) checkRef(node.id, b.next);
+    } else if (node.type === "random_split") {
+      const weightSum = node.arms.reduce((acc, a) => acc + a.weightPct, 0);
+      if (Math.abs(weightSum - 100) > 0.001) {
+        throw new Error(`Journey random_split node "${node.id}" arm weights must total 100% (got ${weightSum}%).`);
+      }
+      for (const a of node.arms) checkRef(node.id, a.next);
+    }
+  }
+  return { graph, nodeMap };
+}
+
+export interface ChannelActionPort {
+  send(req: {
+    readonly workspaceId: string;
+    readonly journeyId: string;
+    readonly journeyRunId: string;
+    readonly nodeId: string;
+    readonly profileId: string;
+    readonly channel: MessagingChannel;
+    readonly templateVersionId: string;
+    readonly idempotencyKey: string;
+    readonly contextVars: Readonly<Record<string, unknown>>;
+  }): Promise<{ readonly sendId: string; readonly status: "queued" | "sent" | "delivered" | "suppressed" }>;
+  retract(sendId: string, reason: string): Promise<void>;
+}
+
+/** Deterministic salted bucket in [0, 9999] using unsigned 32-bit big-endian SHA-256 prefix (bit-identical across JS, Postgres 18, and ClickHouse). */
+export function deterministicBucket(salt: string, profileId: string): number {
+  const hash = createHash("sha256").update(`${salt}:${profileId}`, "utf8").digest();
+  return hash.readUInt32BE(0) % 10_000;
+}
+
+export function pickRandomSplitArm(
+  node: Extract<JourneyNode, { type: "random_split" }>,
+  profileId: string,
+): { readonly key: string; readonly isHoldout: boolean; readonly bucket: number; readonly next: string | null } {
+  const bucket = deterministicBucket(node.salt, profileId);
+  let cursor = 0;
+  for (const arm of node.arms) {
+    cursor += Math.round(arm.weightPct * 100);
+    if (bucket < cursor) {
+      return { key: arm.key, isHoldout: arm.isHoldout, bucket, next: arm.next };
+    }
+  }
+  const fallback = node.arms[node.arms.length - 1]!;
+  return { key: fallback.key, isHoldout: fallback.isHoldout, bucket, next: fallback.next };
+}
+
+function readPath(root: Record<string, unknown>, path: string): unknown {
+  let cur: unknown = root;
+  for (const part of path.split(".")) {
+    if (cur === null || cur === undefined || typeof cur !== "object") return undefined;
+    cur = Object.hasOwn(cur, part) ? (cur as Record<string, unknown>)[part] : undefined;
+  }
+  return cur;
+}
+
+function evalSplitPredicate(
+  actual: unknown,
+  op: "eq" | "neq" | "gt" | "gte" | "lt" | "lte" | "exists",
+  expected: unknown,
+): boolean {
+  switch (op) {
+    case "exists": return actual !== undefined && actual !== null;
+    case "eq": return actual === expected;
+    case "neq": return actual !== expected;
+    case "gt": return typeof actual === "number" && typeof expected === "number" && actual > expected;
+    case "gte": return typeof actual === "number" && typeof expected === "number" && actual >= expected;
+    case "lt": return typeof actual === "number" && typeof expected === "number" && actual < expected;
+    case "lte": return typeof actual === "number" && typeof expected === "number" && actual <= expected;
+  }
+}
+
+export interface SimulationProfile {
+  readonly profileId: string;
+  readonly attributes: Readonly<Record<string, unknown>>;
+  readonly correlationKey?: string;
+  readonly consentEmailSubscribed?: boolean;
+  readonly futureEvents?: readonly {
+    readonly eventName: string;
+    readonly atOffsetSec: number;
+    readonly correlationKey?: string;
+    readonly properties?: Record<string, unknown>;
+  }[];
+}
+
+export interface SimulationStepTrace {
+  readonly nodeId: string;
+  readonly nodeType: JourneyNode["type"];
+  readonly atOffsetSec: number;
+  readonly outcome: string;
+}
+
+export interface SimulationProfileResult {
+  readonly profileId: string;
+  readonly finalStatus: "completed" | "exited" | "awaiting_review" | "window_ended" | "step_limit_exceeded";
+  readonly exitReason?: string;
+  readonly messagesWouldSend: readonly { readonly nodeId: string; readonly channel: MessagingChannel; readonly templateVersionId: string }[];
+  readonly holdoutArms: readonly { readonly nodeId: string; readonly armKey: string; readonly isHoldout: boolean; readonly bucket: number }[];
+  readonly trace: readonly SimulationStepTrace[];
+}
+
+export interface JourneySimulationReport {
+  readonly journeyId: string;
+  readonly versionId: string;
+  readonly horizonSec: number;
+  readonly tileArrivals: Readonly<Record<string, number>>;
+  readonly profiles: readonly SimulationProfileResult[];
+}
+
+const MAX_SIMULATION_STEPS = 100;
+
+/**
+ * 30-day (default) virtual-clock Dry-Run Simulator: evaluates a draft or live JourneyGraph across synthetic or sampled
+ * profiles without sending any real messages or mutating production state.
+ */
+export function simulateJourney(
+  rawGraph: JourneyGraph,
+  profiles: readonly SimulationProfile[],
+  options: {
+    readonly horizonSec?: number;
+    readonly nodeStatuses?: Readonly<Record<string, JourneyNodeStatus>>;
+  } = {},
+): JourneySimulationReport {
+  const { graph, nodeMap } = validateJourneyGraph(rawGraph);
+  const horizonSec = options.horizonSec ?? 30 * 86_400;
+  const tileArrivals = new Map<string, number>();
+
+  const results: SimulationProfileResult[] = [];
+  for (const profile of profiles) {
+    const events = [...(profile.futureEvents ?? [])].sort((a, b) => a.atOffsetSec - b.atOffsetSec);
+    const consumedEventIndices = new Set<number>();
+    const trace: SimulationStepTrace[] = [];
+    const messagesWouldSend: { nodeId: string; channel: MessagingChannel; templateVersionId: string }[] = [];
+    const holdoutArms: { nodeId: string; armKey: string; isHoldout: boolean; bucket: number }[] = [];
+    const contextVars: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    let currentId: string | null = graph.entryNodeId;
+    let clockSec = 0;
+    let finalStatus: SimulationProfileResult["finalStatus"] = "completed";
+    let exitReason: string | undefined;
+
+    const matchesExitRule = (e: { readonly eventName: string; readonly correlationKey?: string }): boolean =>
+      graph.exitRules.some(
+        (rule) =>
+          rule.eventName === e.eventName &&
+          (!rule.matchCorrelationKey || (profile.correlationKey !== undefined && e.correlationKey === profile.correlationKey)),
+      );
+
+    const findExitBetween = (fromSec: number, toSec: number) =>
+      events.find((e, idx) => !consumedEventIndices.has(idx) && e.atOffsetSec >= fromSec && e.atOffsetSec <= toSec && matchesExitRule(e));
+
+    let stepsRun = 0;
+    while (stepsRun < MAX_SIMULATION_STEPS && currentId !== null) {
+      stepsRun += 1;
+      const node = nodeMap.get(currentId);
+      if (!node) throw new Error(`Journey simulation encountered missing node "${currentId}".`);
+      tileArrivals.set(node.id, (tileArrivals.get(node.id) ?? 0) + 1);
+
+      const exitNow = findExitBetween(clockSec, clockSec);
+      if (exitNow && node.type !== "entry") {
+        finalStatus = "exited";
+        exitReason = `exit_event:${exitNow.eventName}`;
+        trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: exitReason });
+        currentId = null;
+        break;
+      }
+
+      const nodeStatus =
+        options.nodeStatuses && Object.hasOwn(options.nodeStatuses, node.id) ? options.nodeStatuses[node.id]! : "live";
+      if (nodeStatus === "disabled") {
+        trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: "skipped_disabled" });
+        currentId = "next" in node ? node.next : null;
+        continue;
+      }
+
+      switch (node.type) {
+        case "entry":
+          trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: "entered" });
+          currentId = node.next;
+          break;
+        case "time_delay": {
+          const targetSec = clockSec + node.delaySec;
+          const midExit = findExitBetween(clockSec, Math.min(targetSec, horizonSec));
+          if (midExit) {
+            clockSec = midExit.atOffsetSec;
+            finalStatus = "exited";
+            exitReason = `exit_event:${midExit.eventName}`;
+            trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: exitReason });
+            currentId = null;
+          } else if (targetSec > horizonSec) {
+            finalStatus = "window_ended";
+            trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: horizonSec, outcome: "waiting_beyond_horizon" });
+            currentId = null;
+          } else {
+            clockSec = targetSec;
+            trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: "delay_elapsed" });
+            currentId = node.next;
+          }
+          break;
+        }
+        case "hold_until": {
+          const deadline = clockSec + node.timeoutSec;
+          const branchNames = new Set(node.branches.map((b) => b.eventName));
+          const hitIdx = events.findIndex(
+            (e, idx) =>
+              !consumedEventIndices.has(idx) &&
+              e.atOffsetSec >= clockSec &&
+              e.atOffsetSec <= Math.min(deadline, horizonSec) &&
+              (matchesExitRule(e) || branchNames.has(e.eventName)),
+          );
+          const hit = hitIdx >= 0 ? events[hitIdx] : undefined;
+          if (hit && matchesExitRule(hit)) {
+            consumedEventIndices.add(hitIdx);
+            clockSec = hit.atOffsetSec;
+            finalStatus = "exited";
+            exitReason = `exit_event:${hit.eventName}`;
+            trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: exitReason });
+            currentId = null;
+          } else if (hit) {
+            consumedEventIndices.add(hitIdx);
+            const matched = node.branches.find((b) => b.eventName === hit.eventName)!;
+            clockSec = hit.atOffsetSec;
+            if (matched.alias) contextVars[matched.alias] = hit.properties ?? {};
+            trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: `matched:${hit.eventName}` });
+            currentId = matched.next;
+          } else if (deadline > horizonSec) {
+            finalStatus = "window_ended";
+            trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: horizonSec, outcome: "waiting_beyond_horizon" });
+            currentId = null;
+          } else {
+            clockSec = deadline;
+            trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: "timeout" });
+            currentId = node.timeoutNext;
+          }
+          break;
+        }
+        case "conditional_split": {
+          const scope = { profile: profile.attributes, context_vars: contextVars };
+          const hit = node.branches.find((b) => evalSplitPredicate(readPath(scope, b.field), b.op, b.value));
+          trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: hit ? `branch:${hit.label}` : "branch:else" });
+          currentId = hit ? hit.next : node.elseNext;
+          break;
+        }
+        case "random_split": {
+          const picked = pickRandomSplitArm(node, profile.profileId);
+          holdoutArms.push({ nodeId: node.id, armKey: picked.key, isHoldout: picked.isHoldout, bucket: picked.bucket });
+          trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: `arm:${picked.key}` });
+          currentId = picked.next;
+          break;
+        }
+        case "send_message": {
+          if (nodeStatus === "manual") {
+            finalStatus = "awaiting_review";
+            trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: "held_manual_review" });
+            currentId = null;
+            break;
+          }
+          if (node.channel === "email" && profile.consentEmailSubscribed === false) {
+            trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: "skipped_unsubscribed" });
+            currentId = node.next;
+            break;
+          }
+          messagesWouldSend.push({ nodeId: node.id, channel: node.channel, templateVersionId: node.templateVersionId });
+          trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: `would_send:${node.channel}` });
+          currentId = node.next;
+          break;
+        }
+        case "set_variable":
+          contextVars[node.key] = node.value;
+          trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: `set:${node.key}` });
+          currentId = node.next;
+          break;
+        case "assign_coupon":
+          contextVars[node.contextKey] = `SIM-${node.poolId.slice(0, 6).toUpperCase()}`;
+          trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: `coupon:${node.poolId}` });
+          currentId = node.next;
+          break;
+        case "send_to_destination":
+        case "invoke_governed_action":
+        case "path_join":
+        case "webhook":
+          trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: `passed:${node.type}` });
+          currentId = node.next;
+          break;
+      }
+    }
+
+    if (currentId !== null && finalStatus === "completed") {
+      finalStatus = "step_limit_exceeded";
+    }
+
+    results.push({
+      profileId: profile.profileId,
+      finalStatus,
+      ...(exitReason ? { exitReason } : {}),
+      messagesWouldSend,
+      holdoutArms,
+      trace,
+    });
+  }
+
+  return {
+    journeyId: graph.journeyId,
+    versionId: graph.versionId,
+    horizonSec,
+    tileArrivals: Object.fromEntries(tileArrivals.entries()),
+    profiles: results,
+  };
+}
+
+/** Structural single-connection Postgres query executor matching `pg.PoolClient` / `pg.Client`. */
+export interface JourneyQueryExecutor {
+  query<R extends Record<string, unknown> = Record<string, unknown>>(
+    sql: string,
+    params?: readonly unknown[],
+  ): Promise<{ readonly rows: readonly R[]; readonly rowCount: number | null }>;
+}
+
+/** Structural Postgres query client matching `pg.Pool` (preferred, with `connect()`) or a pinned `pg.Client` / `pg.PoolClient`. */
+export interface JourneySqlClient extends JourneyQueryExecutor {
+  /** Optional pool checkout for pinning multi-statement transactions (present on `pg.Pool`). */
+  connect?(): Promise<JourneyQueryExecutor & { release(): void }>;
+}
+
+/** Postgres 18 SKIP LOCKED runtime for live journey runs, exit-rule retraction, and version-pinned wakeups. */
+export class PostgresJourneyRunner {
+  private readonly sql: JourneySqlClient;
+  private readonly channelPort: ChannelActionPort;
+  private readonly now: () => Date;
+
+  constructor(options: { readonly sql: JourneySqlClient; readonly channelPort: ChannelActionPort; readonly now?: () => Date }) {
+    this.sql = options.sql;
+    this.channelPort = options.channelPort;
+    this.now = options.now ?? (() => new Date());
+  }
+
+  /**
+   * Atomically enrolls a profile into a published journey version and registers all Exit Rule subscriptions,
+   * acquiring sorted UID + profile advisory locks in a separate statement on a pinned transaction connection
+   * so PostgreSQL READ COMMITTED takes a fresh MVCC snapshot before checking tombstones.
+   */
+  async enroll(params: {
+    workspaceId: string;
+    graph: JourneyGraph;
+    profileId: string;
+    correlationKey?: string;
+    triggerEventId?: string;
+    triggerPayload?: Record<string, unknown>;
+  }): Promise<{ runId: string }> {
+    validateJourneyGraph(params.graph);
+    const requiresCorrelation = params.graph.exitRules.some((r) => r.matchCorrelationKey);
+    const corr = params.correlationKey?.trim() ?? "";
+    if (requiresCorrelation && !corr) {
+      throw new Error("Journey enrollment requires a non-empty correlationKey because an exit rule uses matchCorrelationKey.");
+    }
+    const runId = randomUUID();
+    const nowIso = this.now().toISOString();
+    const canonicalWs = params.workspaceId.toLowerCase();
+    const canonicalProfile = params.profileId.toLowerCase();
+    // Same sorted lock ordering as erasure and inbox mutations (`:key:uid:...` before `:profile:...`).
+    const lockKeys = [
+      `${canonicalWs}:key:uid:${canonicalProfile}`,
+      `${canonicalWs}:profile:${canonicalProfile}`,
+    ].sort();
+    const tombstoneHashes = [
+      erasureTombstoneHash(`profile:${canonicalProfile}`),
+      erasureTombstoneHash(`uid:${canonicalProfile}`),
+    ];
+    // Collapse multiple exit rules for the same eventName so an uncorrelated rule ("") takes precedence over a correlated rule.
+    const collapsedSubs = new Map<string, string>();
+    for (const rule of params.graph.exitRules) {
+      const ruleCorr = rule.matchCorrelationKey ? corr : "";
+      const existing = collapsedSubs.get(rule.eventName);
+      if (existing === undefined || ruleCorr === "") {
+        collapsedSubs.set(rule.eventName, ruleCorr);
+      }
+    }
+    const subEvents = [...collapsedSubs.keys()];
+    const subCorrKeys = [...collapsedSubs.values()];
+
+    const isPool = typeof this.sql.connect === "function" && !("release" in this.sql) && !("_connected" in this.sql);
+    const pooledClient = isPool ? await this.sql.connect!() : null;
+    const client: JourneyQueryExecutor = pooledClient ?? this.sql;
+    let began = false;
+    try {
+      await client.query("BEGIN");
+      began = true;
+      // 1. Separate lock statement: waits for any concurrent erasure transaction to commit BEFORE taking the next snapshot.
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtextextended(k, 0))
+         FROM unnest($1::text[]) WITH ORDINALITY AS t(k, ord)
+         ORDER BY ord`,
+        [lockKeys],
+      );
+      // 2. Fresh READ COMMITTED snapshot after lock acquisition sees any newly committed erasure tombstone.
+      const tombCheck = await client.query(
+        `SELECT 1 FROM privacy_erasure_tombstones
+         WHERE workspace_id = $1::uuid AND person_key_hash = ANY($2::text[])
+         LIMIT 1`,
+        [canonicalWs, tombstoneHashes],
+      );
+      if (tombCheck.rows.length > 0) {
+        throw new Error("profile_erased: cannot enroll tombstoned profile into journey.");
+      }
+      // 3. Insert run + exit subscriptions atomically within the locked transaction.
+      await client.query(
+        `WITH inserted_run AS (
+           INSERT INTO journey_runs (
+             workspace_id, run_id, journey_id, journey_version_id, profile_id,
+             correlation_key, entry_seq, trigger_event_id, trigger_payload,
+             current_node_id, status, next_wake_at, created_at, updated_at
+           ) VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6, 1, $7, $8::jsonb, $9, 'waiting_time', $10::timestamptz, $10::timestamptz, $10::timestamptz)
+           RETURNING workspace_id, run_id, profile_id
+         ),
+         inserted_subs AS (
+           INSERT INTO journey_exit_subscriptions (workspace_id, run_id, profile_id, event_name, correlation_key, created_at)
+           SELECT r.workspace_id, r.run_id, r.profile_id, sub.event_name, sub.correlation_key, $10::timestamptz
+           FROM inserted_run r
+           CROSS JOIN unnest($11::text[], $12::text[]) AS sub(event_name, correlation_key)
+           ON CONFLICT DO NOTHING
+           RETURNING run_id
+         )
+         SELECT run_id FROM inserted_run`,
+        [
+          canonicalWs,
+          runId,
+          params.graph.journeyId,
+          params.graph.versionId,
+          canonicalProfile,
+          corr,
+          params.triggerEventId ?? null,
+          JSON.stringify(params.triggerPayload ?? {}),
+          params.graph.entryNodeId,
+          nowIso,
+          subEvents,
+          subCorrKeys,
+        ],
+      );
+      await client.query("COMMIT");
+      began = false;
+      return { runId };
+    } catch (err) {
+      if (began) {
+        await client.query("ROLLBACK").catch(() => {});
+      }
+      throw err;
+    } finally {
+      pooledClient?.release();
+    }
+  }
+
+  /**
+   * Atomically exits matching journey runs, retracts open In-App cards in Postgres, clears subscriptions,
+   * and persists durable `retraction_pending` records so transient `channelPort.retract()` failures can be retried.
+   */
+  async handleExitEvent(params: {
+    workspaceId: string;
+    profileId: string;
+    eventName: string;
+    correlationKey?: string;
+    reason?: string;
+  }): Promise<{ exitedRunIds: string[]; retractedMessageIds: string[]; failedRetractionMessageIds: string[] }> {
+    const nowIso = this.now().toISOString();
+    const reason = params.reason ?? `exit_event:${params.eventName}`;
+    const canonicalWs = params.workspaceId.toLowerCase();
+    const canonicalProfile = params.profileId.toLowerCase();
+    // Acquire the exact same sorted UID + profile advisory locks as erasePerson/enroll before modifying runs & inbox messages
+    // so concurrent exit handling and erasure can never deadlock, then commit BEFORE external channelPort.retract() calls.
+    const lockKeys = [
+      `${canonicalWs}:key:uid:${canonicalProfile}`,
+      `${canonicalWs}:profile:${canonicalProfile}`,
+    ].sort();
+
+    const isPool = typeof this.sql.connect === "function" && !("release" in this.sql) && !("_connected" in this.sql);
+    const pooledClient = isPool ? await this.sql.connect!() : null;
+    const client: JourneyQueryExecutor = pooledClient ?? this.sql;
+    let began = false;
+    let row:
+      | {
+          exited_run_ids: string[] | null;
+          retracted_rows: Array<{ message_id: string; run_id: string; step_log_id: number }> | null;
+        }
+      | undefined;
+    try {
+      await client.query("BEGIN");
+      began = true;
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtextextended(k, 0))
+         FROM unnest($1::text[]) WITH ORDINALITY AS t(k, ord)
+         ORDER BY ord`,
+        [lockKeys],
+      );
+      const res = await client.query<{
+        exited_run_ids: string[] | null;
+        retracted_rows: Array<{ message_id: string; run_id: string; step_log_id: number }> | null;
+      }>(
+        `WITH matched AS (
+           SELECT s.run_id
+           FROM journey_exit_subscriptions s
+           WHERE s.workspace_id = $1::uuid
+             AND s.profile_id = $2::uuid
+             AND s.event_name = $3
+             AND (s.correlation_key = '' OR s.correlation_key = $4)
+         ),
+         exited AS (
+           UPDATE journey_runs r
+           SET status = 'exited', next_wake_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = $5::timestamptz
+           FROM matched m
+           WHERE r.workspace_id = $1::uuid AND r.run_id = m.run_id
+             AND r.status IN ('running', 'waiting_time', 'waiting_event', 'waiting_delivery', 'awaiting_review')
+           RETURNING r.run_id
+         ),
+         retracted AS (
+           UPDATE in_app_messages m
+           SET delivery_status = 'retracted', retracted_at = $5::timestamptz, retract_reason = $6
+           WHERE m.workspace_id = $1::uuid
+             AND m.journey_run_id IN (SELECT run_id FROM exited)
+             AND m.retracted_at IS NULL
+           RETURNING m.message_id, m.journey_run_id
+         ),
+         logged AS (
+           INSERT INTO journey_run_steps (workspace_id, run_id, node_id, outcome, detail, executed_at)
+           SELECT $1::uuid, r.journey_run_id, '__exit__', 'retraction_pending',
+                  jsonb_build_object('message_id', r.message_id, 'reason', $6::text), $5::timestamptz
+           FROM retracted r
+           RETURNING step_log_id, run_id, detail ->> 'message_id' AS message_id
+         ),
+         cleared AS (
+           DELETE FROM journey_exit_subscriptions
+           WHERE workspace_id = $1::uuid AND run_id IN (SELECT run_id FROM exited)
+           RETURNING run_id
+         )
+         SELECT
+           COALESCE((SELECT array_agg(run_id) FROM exited), ARRAY[]::uuid[]) AS exited_run_ids,
+           COALESCE((SELECT jsonb_agg(jsonb_build_object('message_id', message_id, 'run_id', run_id, 'step_log_id', step_log_id)) FROM logged), '[]'::jsonb) AS retracted_rows`,
+        [canonicalWs, canonicalProfile, params.eventName, params.correlationKey ?? "", nowIso, reason],
+      );
+      row = res.rows[0];
+      await client.query("COMMIT");
+      began = false;
+    } catch (err) {
+      if (began) {
+        await client.query("ROLLBACK").catch(() => {});
+      }
+      throw err;
+    } finally {
+      pooledClient?.release();
+    }
+
+    const exitedRunIds = (row?.exited_run_ids ?? []).map(String);
+    const pendingRetractions = Array.isArray(row?.retracted_rows) ? row.retracted_rows : [];
+    const retractedMessageIds: string[] = [];
+    const failedRetractionMessageIds: string[] = [];
+
+    for (const item of pendingRetractions) {
+      try {
+        await this.channelPort.retract(item.message_id, reason);
+        await this.sql.query(
+          `UPDATE journey_run_steps SET outcome = 'retracted', executed_at = $2::timestamptz WHERE step_log_id = $1`,
+          [item.step_log_id, this.now().toISOString()],
+        );
+        retractedMessageIds.push(item.message_id);
+      } catch {
+        failedRetractionMessageIds.push(item.message_id);
+      }
+    }
+
+    return { exitedRunIds, retractedMessageIds, failedRetractionMessageIds };
+  }
+
+  /** Retries any persisted `retraction_pending` channel retractions after a transient channelPort outage. */
+  async retryPendingRetractions(workspaceId: string, limit = 50): Promise<{ retried: string[]; failed: string[] }> {
+    const pending = await this.sql.query<{ step_log_id: number; detail: { message_id?: string; reason?: string } }>(
+      `SELECT step_log_id, detail FROM journey_run_steps
+       WHERE workspace_id = $1::uuid AND outcome = 'retraction_pending'
+       ORDER BY step_log_id ASC
+       LIMIT $2`,
+      [workspaceId, limit],
+    );
+    const retried: string[] = [];
+    const failed: string[] = [];
+    for (const row of pending.rows) {
+      const msgId = row.detail?.message_id;
+      const reason = row.detail?.reason ?? "exit_retraction_retry";
+      if (!msgId) continue;
+      try {
+        await this.channelPort.retract(msgId, reason);
+        await this.sql.query(
+          `UPDATE journey_run_steps SET outcome = 'retracted', executed_at = $2::timestamptz WHERE step_log_id = $1`,
+          [row.step_log_id, this.now().toISOString()],
+        );
+        retried.push(msgId);
+      } catch {
+        failed.push(msgId);
+      }
+    }
+    return { retried, failed };
+  }
+
+  /**
+   * Claims up to `limit` due `waiting_time` runs AND expired `running` leases atomically using `FOR UPDATE SKIP LOCKED`.
+   * Assigns a unique fenced `claimToken` (`${workerId}:${uuid}`) as `lease_owner` so stale workers cannot overwrite reclaimed runs.
+   */
+  async claimDueBatch(
+    workerId: string,
+    limit = 50,
+    leaseSec = 30,
+  ): Promise<Array<{ workspaceId: string; runId: string; journeyId: string; journeyVersionId: string; profileId: string; currentNodeId: string; claimToken: string }>> {
+    const now = this.now();
+    const nowIso = now.toISOString();
+    const leaseUntil = new Date(now.getTime() + leaseSec * 1000).toISOString();
+    const claimToken = `${workerId}:${randomUUID()}`;
+    const res = await this.sql.query<{
+      workspace_id: string;
+      run_id: string;
+      journey_id: string;
+      journey_version_id: string;
+      profile_id: string;
+      current_node_id: string;
+    }>(
+      `WITH due AS (
+         SELECT workspace_id, run_id FROM journey_runs
+         WHERE (status IN ('waiting_time', 'waiting_event', 'waiting_delivery') AND next_wake_at IS NOT NULL AND next_wake_at <= $1::timestamptz)
+            OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= $1::timestamptz)
+         ORDER BY COALESCE(next_wake_at, lease_expires_at) ASC
+         FOR UPDATE SKIP LOCKED
+         LIMIT $2
+       )
+       UPDATE journey_runs r
+       SET status = 'running', lease_owner = $3, lease_expires_at = $4::timestamptz, updated_at = $1::timestamptz
+       FROM due
+       WHERE r.workspace_id = due.workspace_id AND r.run_id = due.run_id
+       RETURNING r.workspace_id, r.run_id, r.journey_id, r.journey_version_id, r.profile_id, r.current_node_id`,
+      [nowIso, limit, claimToken, leaseUntil],
+    );
+    return res.rows.map((r) => ({
+      workspaceId: r.workspace_id,
+      runId: r.run_id,
+      journeyId: r.journey_id,
+      journeyVersionId: r.journey_version_id,
+      profileId: r.profile_id,
+      currentNodeId: r.current_node_id,
+      claimToken,
+    }));
+  }
+
+  /**
+   * Fenced transition update: only commits if this worker still owns the active `claimToken` lease on a `running` run.
+   * Preserves (and extends) the lease when `nextStatus === 'running'`; clears lease fields only when leaving `running`.
+   */
+  async advanceClaimedRun(params: {
+    workspaceId: string;
+    runId: string;
+    claimToken: string;
+    nextNodeId: string;
+    nextStatus: JourneyRunStatus;
+    nextWakeAt?: string | null;
+    extendLeaseSec?: number;
+  }): Promise<boolean> {
+    const now = this.now();
+    const nowIso = now.toISOString();
+    const stayingRunning = params.nextStatus === "running";
+    const extendedLeaseIso = stayingRunning
+      ? new Date(now.getTime() + Math.max(1, params.extendLeaseSec ?? 30) * 1000).toISOString()
+      : null;
+    const res = await this.sql.query<{ run_id: string }>(
+      `UPDATE journey_runs
+       SET current_node_id = $4,
+           status = $5,
+           next_wake_at = $6::timestamptz,
+           lease_owner = CASE WHEN $5 = 'running' THEN lease_owner ELSE NULL END,
+           lease_expires_at = CASE WHEN $5 = 'running' THEN GREATEST(COALESCE(lease_expires_at, $8::timestamptz), $8::timestamptz) ELSE NULL END,
+           updated_at = $7::timestamptz
+       WHERE workspace_id = $1::uuid
+         AND run_id = $2::uuid
+         AND status = 'running'
+         AND lease_owner = $3
+       RETURNING run_id`,
+      [
+        params.workspaceId,
+        params.runId,
+        params.claimToken,
+        params.nextNodeId,
+        params.nextStatus,
+        params.nextWakeAt ?? null,
+        nowIso,
+        extendedLeaseIso,
+      ],
+    );
+    return res.rows.length === 1;
+  }
+}
