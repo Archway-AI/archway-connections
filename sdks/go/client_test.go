@@ -346,3 +346,60 @@ func TestFlushSnapshotLeavesConcurrentEnqueue(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReviewReceiptsAndHTTP400(t *testing.T) {
+	mode := "rejected"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Events []struct {
+				ID string `json:"event_id"`
+			} `json:"events"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		ids := []string{payload.Events[0].ID, payload.Events[1].ID}
+		switch mode {
+		case "rejected":
+			w.WriteHeader(400)
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": []map[string]string{{"event_id": ids[0], "status": "rejected"}, {"event_id": ids[1], "status": "rejected"}}})
+		case "reordered":
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": []map[string]string{{"event_id": ids[1], "status": "accepted"}, {"event_id": ids[0], "status": "accepted"}}})
+		case "null_id":
+			_, _ = w.Write([]byte(`{"results":[{"event_id":null,"status":"accepted"},{"event_id":null,"status":"accepted"}]}`))
+		case "wrong":
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": []map[string]string{{"event_id": "wrong", "status": "accepted"}, {"event_id": ids[1], "status": "accepted"}}})
+		default:
+			_, _ = w.Write([]byte(`{"results":null,"accepted":2,"rejected":0}`))
+		}
+	}))
+	defer server.Close()
+	c, err := NewClient(Config{Host: server.URL, WriteKey: "key", DisableTimer: true, DisableRetries: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode = range []string{"rejected", "reordered", "wrong", "null_id", "malformed"} {
+		_, _ = c.Track(context.Background(), "one", EventOptions{})
+		_, _ = c.Track(context.Background(), "two", EventOptions{})
+		result, err := c.Flush(context.Background())
+		if mode == "reordered" {
+			if err != nil || result.Accepted != 2 {
+				t.Fatalf("%s %+v %v", mode, result, err)
+			}
+		} else if err == nil || (mode == "rejected" && result.Rejected != 2) || (mode != "rejected" && result.Failed != 2) {
+			t.Fatalf("%s %+v %v", mode, result, err)
+		}
+	}
+}
+func TestReviewBackgroundPublishesBeforeDrainRelease(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(400) }))
+	defer server.Close()
+	c, err := NewClient(Config{Host: server.URL, WriteKey: "key", DisableTimer: true, DisableRetries: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c.Track(context.Background(), "event", EventOptions{})
+	_, _ = c.flush(context.Background(), true)
+	result, err := c.Flush(context.Background())
+	if err == nil || result.Failed != 1 {
+		t.Fatalf("background failure lost: %+v %v", result, err)
+	}
+}

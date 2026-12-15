@@ -318,3 +318,156 @@ class DeliveryTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join()
+
+    def test_review_receipts_and_http_400(self):
+        from archway_connections import DeliveryError
+        class Handler(BaseHTTPRequestHandler):
+            mode = 'rejected'
+            def do_POST(self):
+                events = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['events']
+                ids = [event['event_id'] for event in events]
+                if self.mode == 'rejected':
+                    status = 400
+                    body = {'results': [{'event_id': value, 'status': 'rejected'} for value in ids]}
+                elif self.mode == 'reordered':
+                    status = 202
+                    body = {'results': [{'event_id': value, 'status': 'accepted'} for value in reversed(ids)]}
+                elif self.mode == 'null_id':
+                    status = 202
+                    body = {'results': [{'event_id': None, 'status': 'accepted'} for _ in ids]}
+                elif self.mode == 'wrong_id':
+                    status = 202
+                    body = {'results': [{'event_id': 'wrong', 'status': 'accepted'} for _ in ids]}
+                else:
+                    status = 202
+                    body = {'results': None, 'accepted': len(ids), 'rejected': 0}
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
+            def log_message(self, *args):
+                pass
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            c = ArchwayClient('http://127.0.0.1:%d' % server.server_port, 'key', flush_interval=0, max_retries=0)
+            for mode in ('rejected', 'reordered', 'wrong_id', 'null_id', 'malformed'):
+                Handler.mode = mode
+                c.track('one')
+                c.track('two')
+                if mode == 'reordered':
+                    self.assertEqual(c.flush().accepted, 2)
+                else:
+                    with self.assertRaises(DeliveryError) as failure:
+                        c.flush()
+                    self.assertEqual(failure.exception.result.rejected if mode == 'rejected' else failure.exception.result.failed, 2)
+            c.shutdown()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_review_background_publication_and_recursion(self):
+        from unittest.mock import patch
+        from archway_connections import DeliveryError
+        c = ArchwayClient('http://127.0.0.1:1', 'key', flush_interval=0, max_retries=0)
+        c.track('event')
+        with patch.object(c, '_request', side_effect=RecursionError):
+            try:
+                c._flush(background=True)
+            except DeliveryError:
+                pass
+        with self.assertRaises(DeliveryError) as failure:
+            c.flush()
+        self.assertEqual(failure.exception.result.failed, 1)
+
+    def test_review_slow_response_deadline(self):
+        import time
+        from archway_connections import DeliveryError
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.send_response(202)
+                self.end_headers()
+                try:
+                    for byte in b'{"accepted":1}':
+                        self.wfile.write(bytes([byte]))
+                        self.wfile.flush()
+                        time.sleep(.04)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            def log_message(self, *args):
+                pass
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            c = ArchwayClient('http://127.0.0.1:%d' % server.server_port, 'key', flush_interval=0, timeout=.12, max_retries=0)
+            c.track('event')
+            start = time.monotonic()
+            with self.assertRaises(DeliveryError):
+                c.flush()
+            self.assertLess(time.monotonic() - start, .4)
+            c.shutdown()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_review_worker_survives_response_exception(self):
+        import time
+        from unittest.mock import patch
+        from archway_connections import DeliveryError
+        c = ArchwayClient('http://127.0.0.1:1', 'key', flush_interval=.01, max_retries=0)
+        with patch.object(c, '_request', side_effect=[RecursionError(), (202, None, b'{"accepted":1}')]):
+            c.track('first')
+            deadline = time.monotonic() + 2
+            while not c._background_failed and time.monotonic() < deadline:
+                time.sleep(.005)
+            self.assertTrue(c._background_failed)
+            self.assertTrue(c._thread.is_alive())
+            c.track('second')
+            with self.assertRaises(DeliveryError) as failure:
+                c.shutdown()
+            self.assertEqual((failure.exception.result.failed, failure.exception.result.accepted), (1, 1))
+
+    def test_review_non_success_does_not_read_body_or_retry_400(self):
+        from archway_connections import DeliveryError
+        class Handler(BaseHTTPRequestHandler):
+            status = 302
+            calls = 0
+            def do_POST(self):
+                self.__class__.calls += 1
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.send_response(self.status)
+                self.send_header('Content-Length', '100')
+                self.end_headers()
+                self.wfile.write(b'{')
+                self.wfile.flush()
+                if self.status == 400:
+                    import time
+                    time.sleep(.4)
+            def log_message(self, *args):
+                pass
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            c = ArchwayClient('http://127.0.0.1:%d' % server.server_port, 'key', flush_interval=0, timeout=.2, max_retries=2, retry_base=.01)
+            for status in (302, 400):
+                Handler.status = status
+                c.track('event')
+                with self.assertRaises(DeliveryError):
+                    c.flush()
+            self.assertEqual(Handler.calls, 2)
+            c.shutdown()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_review_nonfinite_config_rejected(self):
+        for option in ('timeout', 'flush_interval', 'retry_base', 'retry_max'):
+            with self.subTest(option=option):
+                with self.assertRaises(ValueError):
+                    ArchwayClient('http://127.0.0.1:1', 'key', **{option: float('nan')})

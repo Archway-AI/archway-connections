@@ -1,4 +1,5 @@
 """A bounded, standard-library client for the Connections batch endpoint."""
+from collections import Counter
 import hashlib
 import http.client
 import ipaddress
@@ -6,11 +7,10 @@ import math
 import json
 import random
 import secrets
+import socket
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -41,11 +41,6 @@ class DeliveryError(Exception):
         self.result = result
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 class ArchwayClient:
     def __init__(self, host: str, write_key: str, *, max_queue_size: int = 1000,
                  max_batch_size: int = 20, flush_interval: float = 5,
@@ -61,7 +56,11 @@ class ArchwayClient:
                 loopback = url.hostname == 'localhost'
             if not loopback:
                 raise ValueError('plaintext HTTP requires a loopback host')
-        if not write_key or not 1 <= max_batch_size <= 100 or max_queue_size < max_batch_size or timeout <= 0 or not 0 <= max_retries <= 10 or flush_interval < 0 or retry_base < 0 or retry_max < retry_base:
+        counts = (max_queue_size, max_batch_size, max_retries)
+        durations = (timeout, flush_interval, retry_base, retry_max)
+        if any(type(value) is not int for value in counts) or any(type(value) not in (int, float) or not math.isfinite(value) or value > threading.TIMEOUT_MAX for value in durations):
+            raise ValueError('invalid client configuration')
+        if not isinstance(write_key, str) or not write_key or not 1 <= max_batch_size <= 100 or max_queue_size < max_batch_size or timeout <= 0 or not 0 <= max_retries <= 10 or flush_interval < 0 or retry_base < 0 or retry_max < retry_base:
             raise ValueError('invalid client configuration')
         self.endpoint = host.rstrip('/') + '/v1/batch'
         self._key = write_key
@@ -76,7 +75,7 @@ class ArchwayClient:
         self._closed = False
         self._background_result = FlushResult()
         self._background_failed = False
-        self._opener = urllib.request.build_opener(_NoRedirect())
+        self._url = url
         self._thread = None
         if flush_interval:
             self._thread = threading.Thread(target=self._worker, args=(flush_interval,), daemon=True)
@@ -86,13 +85,8 @@ class ArchwayClient:
         while not self._stop.wait(interval):
             try:
                 self._flush(background=True)
-            except DeliveryError as error:
-                with self._lock:
-                    self._background_failed = True
-                    self._background_result.accepted += error.result.accepted
-                    self._background_result.duplicated += error.result.duplicated
-                    self._background_result.rejected += error.result.rejected
-                    self._background_result.failed += error.result.failed
+            except DeliveryError:
+                pass
 
     def _enqueue(self, kind: str, name: str, *, idempotency_key: str | None = None,
                  properties: Mapping[str, Any] | None = None, user_id: str | None = None,
@@ -144,45 +138,104 @@ class ArchwayClient:
         properties['group_id'] = group_id
         return self._enqueue('group', 'group', properties=properties, **kwargs)
 
+    def _request(self, body):
+        connection_type = http.client.HTTPSConnection if self._url.scheme == 'https' else http.client.HTTPConnection
+        connection = connection_type(self._url.hostname, self._url.port, timeout=self._timeout)
+        expired = threading.Event()
+        captured_socket = [None]
+
+        def expire():
+            expired.set()
+            sock = captured_socket[0] or connection.sock
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        deadline = time.monotonic() + self._timeout
+        timer = threading.Timer(self._timeout, expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            connection.connect()
+            captured_socket[0] = connection.sock
+            if expired.is_set() or time.monotonic() >= deadline:
+                raise TimeoutError('request deadline exceeded')
+            path = self._url.path.rstrip('/') + '/v1/batch'
+            connection.request('POST', path, body=body, headers={
+                'Content-Type': 'application/json', 'Authorization': 'Bearer ' + self._key,
+            })
+            response = connection.getresponse()
+            if not (200 <= response.status < 300) and response.status != 400:
+                return response.status, response.getheader('Retry-After'), b''
+            try:
+                raw = response.read(1024 * 1024 + 1)
+            except (OSError, http.client.HTTPException) as error:
+                if response.status == 400:
+                    raise ValueError('incomplete HTTP 400 response') from error
+                raise
+            if expired.is_set() or time.monotonic() >= deadline:
+                if response.status == 400:
+                    raise ValueError('incomplete HTTP 400 response')
+                raise TimeoutError('request deadline exceeded')
+            if len(raw) > 1024 * 1024:
+                raise ValueError('response too large')
+            declared = response.getheader('Content-Length')
+            if declared is not None and (not declared.isdigit() or int(declared) != len(raw)):
+                raise ValueError('incomplete response')
+            return response.status, response.getheader('Retry-After'), raw
+        finally:
+            timer.cancel()
+            timer.join()
+            connection.close()
+
     def _send(self, events):
         body = b'{"events":[' + b','.join(events) + b']}'
         for attempt in range(self._retries + 1):
-            request = urllib.request.Request(self.endpoint, data=body, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + self._key}, method='POST')
+            retry_after = None
             try:
-                with self._opener.open(request, timeout=self._timeout) as response:
-                    raw = response.read(1024 * 1024 + 1)
-                    if len(raw) > 1024 * 1024:
-                        raise ValueError('response too large')
-                    declared = response.headers.get('Content-Length')
-                    if declared is not None and (not declared.isdigit() or int(declared) != len(raw)):
-                        raise ValueError('incomplete response')
+                status, retry_after, raw = self._request(body)
+                if 200 <= status < 300 or status == 400:
                     parsed = json.loads(raw)
+                    if not isinstance(parsed, dict):
+                        raise ValueError('invalid batch response')
                     result = FlushResult()
-                    if isinstance(parsed, dict) and isinstance(parsed.get('results'), list):
-                        statuses = [r.get('status') if isinstance(r, dict) else None for r in parsed['results']]
-                        if len(statuses) != len(events) or any(s not in ('accepted', 'duplicate', 'rejected', 'dropped_contract', 'dropped_guardrail', 'quarantined_contract') for s in statuses):
+                    if 'results' in parsed:
+                        items = parsed['results']
+                        if not isinstance(items, list) or len(items) != len(events) or any(not isinstance(item, dict) for item in items):
                             raise ValueError('incomplete batch response')
-                        result = FlushResult(statuses.count('accepted'), statuses.count('duplicate'), sum(statuses.count(s) for s in ('rejected', 'dropped_contract', 'dropped_guardrail', 'quarantined_contract')))
-                    elif isinstance(parsed, dict) and 'accepted' in parsed:
-                        a, r = parsed['accepted'], parsed.get('rejected', 0)
-                        if type(a) is not int or type(r) is not int or min(a, r) < 0 or a + r != len(events):
+                        if any('event_id' in item for item in items):
+                            expected = Counter(json.loads(event)['event_id'] for event in events)
+                            received = [item.get('event_id') for item in items]
+                            if any(not isinstance(value, str) for value in received) or Counter(received) != expected:
+                                raise ValueError('receipt IDs mismatch')
+                        statuses = [item.get('status') for item in items]
+                        if any(value not in ('accepted', 'duplicate', 'rejected', 'dropped_contract', 'dropped_guardrail', 'quarantined_contract') for value in statuses):
                             raise ValueError('incomplete batch response')
-                        result = FlushResult(a, 0, r)
+                        result = FlushResult(statuses.count('accepted'), statuses.count('duplicate'), sum(statuses.count(value) for value in ('rejected', 'dropped_contract', 'dropped_guardrail', 'quarantined_contract')))
+                    elif 'accepted' in parsed and status != 400:
+                        accepted, rejected = parsed['accepted'], parsed.get('rejected', 0)
+                        if type(accepted) is not int or type(rejected) is not int or min(accepted, rejected) < 0 or accepted + rejected != len(events):
+                            raise ValueError('incomplete batch response')
+                        result = FlushResult(accepted, 0, rejected)
                     else:
                         raise ValueError('incomplete batch response')
                     if result.rejected:
                         raise DeliveryError('batch partially rejected', result)
+                    if status == 400:
+                        raise ValueError('invalid HTTP 400 receipt')
                     return result
-            except urllib.error.HTTPError as error:
-                status = error.code
-                retry_after = error.headers.get('Retry-After')
-                error.close()
-                if not (status in (408, 425, 429) or status >= 500) or attempt == self._retries:
-                    raise DeliveryError('HTTP %d' % status, FlushResult(failed=len(events))) from None
-            except (OSError, ValueError, http.client.HTTPException) as error:
-                retry_after = None
-                if isinstance(error, ValueError) or attempt == self._retries:
+                if status not in (408, 425, 429) and status < 500:
+                    raise DeliveryError('HTTP %d' % status, FlushResult(failed=len(events)))
+                if attempt == self._retries:
+                    raise DeliveryError('HTTP %d' % status, FlushResult(failed=len(events)))
+            except DeliveryError:
+                raise
+            except Exception as error:
+                if not isinstance(error, (OSError, http.client.HTTPException)) or attempt == self._retries:
                     raise DeliveryError('batch delivery failed', FlushResult(failed=len(events))) from None
+                retry_after = None
             delay = min(self._max_delay, self._base * (2 ** attempt)) * random.uniform(.5, 1)
             if retry_after:
                 try:
@@ -234,6 +287,13 @@ class ArchwayClient:
                 total.rejected += result.rejected
                 total.failed += result.failed
             if failed:
+                if background:
+                    with self._lock:
+                        self._background_failed = True
+                        self._background_result.accepted += total.accepted
+                        self._background_result.duplicated += total.duplicated
+                        self._background_result.rejected += total.rejected
+                        self._background_result.failed += total.failed
                 raise DeliveryError('batch delivery failed', total)
             return total
 

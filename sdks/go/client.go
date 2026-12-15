@@ -119,16 +119,7 @@ func (c *Client) worker() {
 		case <-c.stop:
 			return
 		case <-ticker.C:
-			_, err := c.flush(context.Background(), true)
-			if err != nil {
-				var de *DeliveryError
-				if errors.As(err, &de) {
-					c.mu.Lock()
-					add(&c.background, de.Result)
-					c.backgroundFailed = true
-					c.mu.Unlock()
-				}
-			}
+			_, _ = c.flush(context.Background(), true)
 		}
 	}
 }
@@ -265,6 +256,12 @@ func (c *Client) flush(ctx context.Context, background bool) (FlushResult, error
 		}
 	}
 	if failed {
+		if background {
+			c.mu.Lock()
+			add(&c.background, total)
+			c.backgroundFailed = true
+			c.mu.Unlock()
+		}
 		return total, &DeliveryError{"batch delivery failed", total}
 	}
 	return total, nil
@@ -289,53 +286,80 @@ func (c *Client) send(ctx context.Context, events [][]byte) (FlushResult, error)
 			retryAfter = res.Header.Get("Retry-After")
 			raw, readErr := io.ReadAll(io.LimitReader(res.Body, 1024*1024+1))
 			res.Body.Close()
-			if res.StatusCode >= 200 && res.StatusCode < 300 {
+			if (res.StatusCode >= 200 && res.StatusCode < 300) || res.StatusCode == 400 {
 				if readErr != nil || len(raw) > 1024*1024 {
 					return failed, errors.New("incomplete response")
 				}
 				var parsed struct {
-					Results []struct {
-						Status string `json:"status"`
-					} `json:"results"`
-					Accepted *int `json:"accepted"`
-					Rejected *int `json:"rejected"`
+					Results  json.RawMessage `json:"results"`
+					Accepted *int            `json:"accepted"`
+					Rejected *int            `json:"rejected"`
 				}
-				result := FlushResult{}
 				if json.Unmarshal(raw, &parsed) != nil {
 					return failed, errors.New("invalid batch response")
 				}
-				{
-					if parsed.Results != nil {
-						result = FlushResult{}
-						if len(parsed.Results) != len(events) {
-							return failed, errors.New("incomplete batch response")
-						}
-						for _, item := range parsed.Results {
-							switch item.Status {
-							case "accepted":
-								result.Accepted++
-							case "duplicate":
-								result.Duplicated++
-							case "rejected", "dropped_contract", "dropped_guardrail", "quarantined_contract":
-								result.Rejected++
-							default:
-								return failed, errors.New("incomplete batch response")
-							}
-						}
-					} else if parsed.Accepted != nil {
-						result = FlushResult{Accepted: *parsed.Accepted}
-						if parsed.Rejected != nil {
-							result.Rejected = *parsed.Rejected
-						}
-						if result.Accepted < 0 || result.Rejected < 0 || result.Accepted+result.Rejected != len(events) {
-							return failed, errors.New("incomplete batch response")
-						}
-					} else {
+				result := FlushResult{}
+				if parsed.Results != nil {
+					var items []struct {
+						Status string          `json:"status"`
+						ID     json.RawMessage `json:"event_id"`
+					}
+					if string(parsed.Results) == "null" || json.Unmarshal(parsed.Results, &items) != nil || len(items) != len(events) {
 						return failed, errors.New("incomplete batch response")
 					}
+					ids := make(map[string]int)
+					hasIDs := false
+					for _, item := range items {
+						if item.ID != nil {
+							hasIDs = true
+						}
+					}
+					if hasIDs {
+						for _, event := range events {
+							var e struct {
+								ID string `json:"event_id"`
+							}
+							if json.Unmarshal(event, &e) != nil || e.ID == "" {
+								return failed, errors.New("invalid batch event")
+							}
+							ids[e.ID]++
+						}
+					}
+					for _, item := range items {
+						if hasIDs {
+							var id string
+							if item.ID == nil || json.Unmarshal(item.ID, &id) != nil || id == "" || ids[id] == 0 {
+								return failed, errors.New("receipt IDs mismatch")
+							}
+							ids[id]--
+						}
+						switch item.Status {
+						case "accepted":
+							result.Accepted++
+						case "duplicate":
+							result.Duplicated++
+						case "rejected", "dropped_contract", "dropped_guardrail", "quarantined_contract":
+							result.Rejected++
+						default:
+							return failed, errors.New("incomplete batch response")
+						}
+					}
+				} else if parsed.Accepted != nil && res.StatusCode != 400 {
+					result.Accepted = *parsed.Accepted
+					if parsed.Rejected != nil {
+						result.Rejected = *parsed.Rejected
+					}
+					if result.Accepted < 0 || result.Rejected < 0 || result.Accepted+result.Rejected != len(events) {
+						return failed, errors.New("incomplete batch response")
+					}
+				} else {
+					return failed, errors.New("incomplete batch response")
 				}
 				if result.Rejected > 0 {
 					return result, errors.New("batch partially rejected")
+				}
+				if res.StatusCode == 400 {
+					return failed, errors.New("invalid HTTP 400 receipt")
 				}
 				return result, nil
 			}
