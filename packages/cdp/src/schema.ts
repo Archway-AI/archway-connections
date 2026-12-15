@@ -1,7 +1,7 @@
 // Postgres 18 DDL split cleanly between:
 //   - PRIVACY_TOMBSTONES_SQL: 2 always-on privacy tables required in every Connections installation (even with CDP off)
-//   - CDP_OPTIONAL_SQL:       17 optional CDP, Unified JourneyEngine, and Signed-Token In-App / Bell Inbox tables (opt-in via CONNECTIONS_CDP_ENABLED)
-//   - CDP_JOURNEYS_INAPP_SQL: combined 19-table DDL preserved for standalone `@archwayai/connections-cdp` consumers
+//   - CDP_OPTIONAL_SQL:       18 optional CDP, Unified JourneyEngine, and Signed-Token In-App / Bell Inbox tables (opt-in via CONNECTIONS_CDP_ENABLED)
+//   - CDP_JOURNEYS_INAPP_SQL: combined 20-table DDL preserved for standalone `@archwayai/connections-cdp` consumers
 
 export const PRIVACY_TOMBSTONES_SQL = `
 CREATE TABLE IF NOT EXISTS privacy_erasure_tombstones (
@@ -294,6 +294,20 @@ CREATE TABLE IF NOT EXISTS commerce_orders (
 
 CREATE INDEX IF NOT EXISTS commerce_orders_profile_ix
   ON commerce_orders (workspace_id, profile_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS cdp_cohort_outbox (
+  workspace_id UUID NOT NULL,
+  event_id     TEXT NOT NULL,
+  payload_json JSONB NOT NULL,
+  attempts     INTEGER NOT NULL DEFAULT 0,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  delivered_at TIMESTAMPTZ,
+  PRIMARY KEY (workspace_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS cdp_cohort_outbox_pending_ix
+  ON cdp_cohort_outbox (workspace_id, created_at ASC)
+  WHERE delivered_at IS NULL;
 `;
 
 export const CDP_JOURNEYS_INAPP_SQL = `${PRIVACY_TOMBSTONES_SQL}\n${CDP_OPTIONAL_SQL}`;

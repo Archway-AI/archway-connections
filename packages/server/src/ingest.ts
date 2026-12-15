@@ -10,7 +10,7 @@ import type { sources } from "./db/schema.ts";
 import { errorFacts, isTransient } from "./safe-error.ts";
 import { recordWithdrawal, withdrawalFor } from "./consent-withdrawal.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, profileLockKey } from "./lifecycle.ts";
-import { projectEventToCdpAndJourneys, resolveBatchCdpProfileIds } from "./cdp/bridge.ts";
+import { aliasPreviousPersonKeys, projectEventToCdpAndJourneys, resolveBatchCdpProfileIds } from "./cdp/bridge.ts";
 import { routeEvent, storedEvent } from "./router.ts";
 import type { DestinationRow, EventRow, RouteDecision } from "./router.ts";
 
@@ -44,9 +44,11 @@ export async function prelockEventsBatch(
     const scope = effectiveScope(item.event.consent);
     const gated = applyConsentGate({ ...item.event, tenant_id: source.workspaceId }, scope);
     const keys = canonicalStoredPersonKeys(gated, item.raw);
-    if (keys.length === 0) continue;
-    for (const k of keys) allPersonKeys.add(k);
-    const guards = erasureGuardsForKeys(source.workspaceId, keys);
+    const aliasPrevKeys = aliasPreviousPersonKeys(gated);
+    const lockSubjectKeys = aliasPrevKeys.length > 0 ? [...new Set([...keys, ...aliasPrevKeys])] : keys;
+    if (lockSubjectKeys.length === 0) continue;
+    for (const k of lockSubjectKeys) allPersonKeys.add(k);
+    const guards = erasureGuardsForKeys(source.workspaceId, lockSubjectKeys);
     for (const lk of guards.lockKeys) allLockKeys.add(lk);
   }
   if (tx.cdpEnabled && allPersonKeys.size > 0) {
@@ -139,8 +141,10 @@ export async function storeAndRouteIn(
   const scope = effectiveScope(parsed.consent);
   const gated = applyConsentGate({ ...parsed, tenant_id: source.workspaceId }, scope);
   const keys = canonicalStoredPersonKeys(gated, raw);
-  if (keys.length > 0) {
-    const guards = erasureGuardsForKeys(source.workspaceId, keys);
+  const aliasPrevKeys = aliasPreviousPersonKeys(gated);
+  const guardKeys = aliasPrevKeys.length > 0 ? [...new Set([...keys, ...aliasPrevKeys])] : keys;
+  if (guardKeys.length > 0) {
+    const guards = erasureGuardsForKeys(source.workspaceId, guardKeys);
     if (!opts.prelocked) await acquireErasureLocks(tx.db, guards.lockKeys);
     if (await hasAnyErasureTombstone(tx.db, source.workspaceId, guards.tombstoneHashes)) {
       return { event_id: gated.event_id, status: "rejected", issues: [{ path: "identity", message: "person_erased" }] };
@@ -155,7 +159,11 @@ export async function storeAndRouteIn(
   const known = stated ? (dests ??= await tx.db.select().from(destinations).where(and(eq(destinations.workspaceId, source.workspaceId), eq(destinations.enabled, true)))) : [];
   if (stated) await recordWithdrawal(tx, source.workspaceId, row.personKeys, scope, row.occurredAt, known);
   const routed = await routeEvent(tx, row, dests);
-  await projectEventToCdpAndJourneys(tx, row);
+  const revocationKeys =
+    row.eventName === "consent_updated" && stated && (scope === "denied" || scope === "unknown")
+      ? personKeys(parsed)
+      : undefined;
+  await projectEventToCdpAndJourneys(tx, row, revocationKeys ? { revocationKeys } : undefined);
   if (row.trust < 2 && PURCHASE_EVENTS.has(row.eventName)) {
     await enrichServerPurchaseFromLateBrowser(tx, source, row, stated, dests);
   }

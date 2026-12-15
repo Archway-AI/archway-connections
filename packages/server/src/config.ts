@@ -4,6 +4,7 @@ import { notifierFromEnv } from "./alerts.ts";
 import { createDb, runCdpMigrations, runMigrations } from "./db/client.ts";
 import type { Deps, ErasureSink } from "./deps.ts";
 import { Metrics } from "./metrics.ts";
+import { ingressGuardFromEnv } from "./ingress-guard.ts";
 import { key32 } from "./secrets.ts";
 import { eraseFromClickHouse } from "./sinks/clickhouse-log.ts";
 import { clickHouseFromEnv } from "./sinks/env.ts";
@@ -49,7 +50,7 @@ export async function depsFromEnv(env: Record<string, string | undefined> = proc
   const deps: Deps = {
     db, adapters: o.adapters ?? ADAPTERS, credentials: new EnvCredentialSource(env, { requireRef: true }), fetch, secretKey,
     ...(previousSecretKeys.length > 0 ? { previousSecretKeys } : {}),
-    adminKey, cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier: notifierFromEnv(env), cdpEnabled, trustProxy,
+    adminKey, cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier: notifierFromEnv(env), cdpEnabled, trustProxy, ingressGuard: ingressGuardFromEnv(env),
     ...(num(env, "ENGINE_REPLAY_WINDOW_HOURS") ? { engineReplayWindowMs: num(env, "ENGINE_REPLAY_WINDOW_HOURS")! * 3600_000 } : {}),
     // With CLICKHOUSE_URL set, an erasure also deletes the person from ClickHouse.
     ...(env.CLICKHOUSE_URL ? { erasureSinks: [clickHouseErasureSink(env)] } : {}),

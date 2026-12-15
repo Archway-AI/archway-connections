@@ -179,64 +179,142 @@ async function cdpTablesExist(db: Deps["db"]): Promise<boolean> {
   return Boolean(res.rows[0]?.present);
 }
 
+class ErasureLineageChangedError extends Error {
+  readonly profiles: string[];
+  readonly keys: string[];
+  constructor(profiles: string[], keys: string[]) {
+    super("erasure lineage changed during lock wait");
+    this.profiles = profiles;
+    this.keys = keys;
+  }
+}
+
 export async function erasePerson(deps: Deps, workspaceId: string, subject: PersonSubject, reference?: string): Promise<ErasureResult> {
   const keys = personKeysOf(subject);
   if (keys.length === 0) throw new Error("erasure needs at least one of email, phone, user_id, instance_id");
   const now = nowOf(deps);
   const requestId = reference?.slice(0, 200) ?? `erasure:${now.toISOString()}`;
-  const done = await inTransaction(deps, async (tx) => {
-    const pgTextArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}`), sql`, `)}]::text[]`;
-    const pgUuidArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}::uuid`), sql`, `)}]::uuid[]`;
-    const hasCdpTables = await cdpTablesExist(tx.db);
 
-    // 1. Resolve all matching CDP profiles AND capture every linked identity BEFORE acquiring locks or deleting anything
-    //    (skipped cleanly when optional CDP tables are not installed, while still erasing any existing CDP tables even if the feature flag was later toggled off).
-    const lookup = cdpIdentityLookupPairs(subject, keys);
-    const profileIds = new Set<string>(hasCdpTables ? lookup.directProfileIds.map(canonicalUuid) : []);
-    if (hasCdpTables && lookup.idTypes.length > 0) {
-      const matchedIdentities = await tx.db.execute<{ profile_id: string }>(
-        sql`SELECT DISTINCT i.profile_id
-            FROM cdp_identities i
-            JOIN unnest(${pgTextArray(lookup.idTypes)}, ${pgTextArray(lookup.idValues)}) AS q(id_type, id_value_norm)
-              ON i.id_type = q.id_type
-             AND (
-               i.id_value_norm = q.id_value_norm
-               OR (
-                 i.id_type IN ('customer_id', 'external_id')
-                 AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-                 AND lower(i.id_value_norm) = lower(q.id_value_norm)
-               )
-             )
-            WHERE i.workspace_id = ${workspaceId}::uuid`,
-      );
-      for (const r of matchedIdentities.rows) profileIds.add(canonicalUuid(String(r.profile_id)));
-    }
+  const seedExtraProfiles = new Set<string>();
+  const seedExtraKeys = new Set<string>();
 
-    const erasedProfiles = [...profileIds];
-    const expandedKeySet = new Set<string>(keys);
-    for (const k of keys) {
-      if (k.startsWith("uid:") && UUID_RE.test(k.slice(4))) {
-        expandedKeySet.add(`uid:${canonicalUuid(k.slice(4))}`);
+  const runErasureTx = async () =>
+    inTransaction(deps, async (tx) => {
+      const pgTextArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}`), sql`, `)}]::text[]`;
+      const pgUuidArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}::uuid`), sql`, `)}]::uuid[]`;
+      const hasCdpTables = await cdpTablesExist(tx.db);
+
+      const discoverClosure = async (
+        initialProfiles: Iterable<string>,
+        initialKeys: Iterable<string>,
+      ): Promise<{ profiles: Set<string>; keys: Set<string> }> => {
+        const currentKeys = new Set<string>(initialKeys);
+        for (const k of [...currentKeys]) {
+          if (k.startsWith("uid:") && UUID_RE.test(k.slice(4))) {
+            currentKeys.add(`uid:${canonicalUuid(k.slice(4))}`);
+          }
+        }
+        const profileIds = new Set<string>(initialProfiles);
+        if (!hasCdpTables) return { profiles: profileIds, keys: currentKeys };
+
+        const lookup = cdpIdentityLookupPairs(subject, [...currentKeys]);
+        for (const pid of lookup.directProfileIds) profileIds.add(canonicalUuid(pid));
+        if (lookup.idTypes.length > 0) {
+          const matchedIdentities = await tx.db.execute<{ profile_id: string }>(
+            sql`SELECT DISTINCT i.profile_id
+                FROM cdp_identities i
+                JOIN unnest(${pgTextArray(lookup.idTypes)}, ${pgTextArray(lookup.idValues)}) AS q(id_type, id_value_norm)
+                  ON i.id_type = q.id_type
+                 AND (
+                   i.id_value_norm = q.id_value_norm
+                   OR (
+                     i.id_type IN ('customer_id', 'external_id')
+                     AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                     AND lower(i.id_value_norm) = lower(q.id_value_norm)
+                   )
+                 )
+                WHERE i.workspace_id = ${workspaceId}::uuid`,
+          );
+          for (const r of matchedIdentities.rows) profileIds.add(canonicalUuid(String(r.profile_id)));
+        }
+
+        // Also match profiles via cdp_channel_endpoints so endpoint-only emails/phones are never missed.
+        const emailHashes = [...currentKeys].filter((k) => k.startsWith("em:")).map((k) => k.slice(3));
+        const phoneHashes = [...currentKeys].filter((k) => k.startsWith("ph:")).map((k) => k.slice(3));
+        if (emailHashes.length > 0 || phoneHashes.length > 0) {
+          const epConds = [];
+          if (emailHashes.length > 0) {
+            epConds.push(sql`(channel = 'email' AND address_hash = ANY(${pgTextArray(emailHashes)}))`);
+          }
+          if (phoneHashes.length > 0) {
+            epConds.push(sql`(channel = 'sms' AND address_hash = ANY(${pgTextArray(phoneHashes)}))`);
+          }
+          const matchedEndpoints = await tx.db.execute<{ profile_id: string }>(
+            sql`SELECT DISTINCT profile_id FROM cdp_channel_endpoints
+                WHERE workspace_id = ${workspaceId}::uuid AND (${sql.join(epConds, sql` OR `)})`,
+          );
+          for (const r of matchedEndpoints.rows) profileIds.add(canonicalUuid(String(r.profile_id)));
+        }
+
+        if (profileIds.size > 0) {
+          // Recursively expand merged profile lineage (both from_profile_id and to_profile_id edges).
+          const seedArr = pgUuidArray([...profileIds]);
+          const lineageRes = await tx.db.execute<{ profile_id: string }>(
+            sql`WITH RECURSIVE lineage(profile_id) AS (
+                  SELECT unnest(${seedArr})
+                  UNION
+                  SELECT CASE WHEN m.to_profile_id = l.profile_id THEN m.from_profile_id ELSE m.to_profile_id END
+                  FROM cdp_profile_merges m
+                  JOIN lineage l ON m.to_profile_id = l.profile_id OR m.from_profile_id = l.profile_id
+                  WHERE m.workspace_id = ${workspaceId}::uuid
+                )
+                SELECT profile_id FROM lineage`,
+          );
+          for (const r of lineageRes.rows) profileIds.add(canonicalUuid(String(r.profile_id)));
+        }
+
+        const profileArr = [...profileIds];
+        for (const pid of profileArr) currentKeys.add(`uid:${pid}`);
+        if (profileArr.length > 0) {
+          const pidArr = pgUuidArray(profileArr);
+          const linkedIdentities = await tx.db.execute<{ id_type: string; id_value_norm: string }>(
+            sql`SELECT id_type, id_value_norm FROM cdp_identities WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`,
+          );
+          for (const row of linkedIdentities.rows) {
+            const pk = personKeyFromCdpIdentityRow(String(row.id_type), String(row.id_value_norm));
+            if (pk) currentKeys.add(pk);
+          }
+          const linkedEndpoints = await tx.db.execute<{ channel: string; address_hash: string }>(
+            sql`SELECT channel, address_hash FROM cdp_channel_endpoints
+                WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr}) AND channel IN ('email', 'sms')`,
+          );
+          for (const row of linkedEndpoints.rows) {
+            if (row.channel === "email") currentKeys.add(`em:${row.address_hash}`);
+            else if (row.channel === "sms") currentKeys.add(`ph:${row.address_hash}`);
+          }
+        }
+
+        return { profiles: profileIds, keys: currentKeys };
+      };
+
+      // 1. Discover initial closure (profiles, merged lineage, identities, endpoints) and acquire ALL advisory locks in ONE global sorted pass.
+      const initial = await discoverClosure(seedExtraProfiles, [...keys, ...seedExtraKeys]);
+      const erasedProfiles = [...initial.profiles].sort();
+      const expandedKeys = [...initial.keys].sort();
+      const guards = erasureGuardsForKeys(workspaceId, expandedKeys);
+      const allLockKeys = [...new Set([...guards.lockKeys, ...erasedProfiles.map((pid) => profileLockKey(workspaceId, pid))])];
+      await acquireErasureLocks(tx.db, allLockKeys);
+
+      // 1a. Revalidate closure AFTER waiting on locks: if a concurrent merge committed while we waited and expanded
+      //     the profile/identity set, roll back cleanly and re-acquire the full sorted lock set (zero deadlock risk!).
+      if (hasCdpTables) {
+        const verified = await discoverClosure(initial.profiles, initial.keys);
+        const newProfiles = [...verified.profiles].filter((p) => !initial.profiles.has(p));
+        const newKeys = [...verified.keys].filter((k) => !initial.keys.has(k));
+        if (newProfiles.length > 0 || newKeys.length > 0) {
+          throw new ErasureLineageChangedError([...verified.profiles], [...verified.keys]);
+        }
       }
-    }
-    for (const pid of erasedProfiles) expandedKeySet.add(`uid:${pid}`);
-
-    if (hasCdpTables && erasedProfiles.length > 0) {
-      const pidArr = pgUuidArray(erasedProfiles);
-      const linkedIdentities = await tx.db.execute<{ id_type: string; id_value_norm: string }>(
-        sql`SELECT id_type, id_value_norm FROM cdp_identities WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`,
-      );
-      for (const row of linkedIdentities.rows) {
-        const pk = personKeyFromCdpIdentityRow(String(row.id_type), String(row.id_value_norm));
-        if (pk) expandedKeySet.add(pk);
-      }
-    }
-    const expandedKeys = [...expandedKeySet];
-
-    // 1b. Serialize against concurrent ingest, inbox publish/mutations, and journey enrollments via sorted advisory locks.
-    const guards = erasureGuardsForKeys(workspaceId, expandedKeys);
-    const allLockKeys = [...new Set([...guards.lockKeys, ...erasedProfiles.map((pid) => profileLockKey(workspaceId, pid))])];
-    await acquireErasureLocks(tx.db, allLockKeys);
 
     // 1c. Merge any encrypted pending sink retry payloads left over from a prior partial sink failure.
     // Fail closed if a pending payload cannot be decrypted (never drop linked identities or mark completed).
@@ -364,6 +442,11 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       await tx.db.execute(sql`DELETE FROM cdp_events WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
       await tx.db.execute(sql`DELETE FROM commerce_orders WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
       await tx.db.execute(sql`DELETE FROM cdp_identities WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
+      await tx.db.execute(
+        sql`DELETE FROM cdp_cohort_outbox
+            WHERE workspace_id = ${workspaceId}::uuid
+              AND (payload_json -> 'identity' ->> 'user_id') = ANY(${pgTextArray(erasedProfiles)})`,
+      );
       await tx.db.execute(sql`DELETE FROM cdp_profiles WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
     }
 
@@ -392,17 +475,32 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       }
     }
 
-    return {
-      events: eventsDeleted,
-      eventIds: finalEventIds,
-      expandedKeys: finalExpandedKeys,
-      tombstoneHashes,
-      sealedPayload,
-      cancelled: cancelledCount,
-      stopped: cancelledCount - sending,
-      sending,
-    };
-  });
+      return {
+        events: eventsDeleted,
+        eventIds: finalEventIds,
+        expandedKeys: finalExpandedKeys,
+        tombstoneHashes,
+        sealedPayload,
+        cancelled: cancelledCount,
+        stopped: cancelledCount - sending,
+        sending,
+      };
+    });
+
+  let done!: Awaited<ReturnType<typeof runErasureTx>>;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      done = await runErasureTx();
+      break;
+    } catch (err) {
+      if (err instanceof ErasureLineageChangedError && attempt < 4) {
+        for (const p of err.profiles) seedExtraProfiles.add(p);
+        for (const k of err.keys) seedExtraKeys.add(k);
+        continue;
+      }
+      throw err;
+    }
+  }
   const safeSinkError = (e: unknown): string => {
     const status = typeof (e as { status?: unknown })?.status === "number" ? (e as { status: number }).status : undefined;
     const label = errorLabel(e);

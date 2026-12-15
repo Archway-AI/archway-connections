@@ -510,6 +510,244 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
         return { status: "executed", decision_id: card.id, result: res };
       },
     },
+
+    // ---- Optional Composable CDP Read & Dry-Run Tools ----
+    {
+      name: "cdp_list_profiles",
+      description:
+        "List privacy-filtered CDP profiles in a workspace with optional search, saved audience filter, limit, and offset.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        search: z.string().min(1).max(128).optional().describe("Optional identity or attribute search term"),
+        audience_id: UuidRef.optional().describe("Filter to profiles currently belonging to a saved audience UUID"),
+        limit: z.number().int().min(1).max(200).optional(),
+        offset: z.number().int().min(0).optional(),
+      }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        const { workspace, ...query } = input;
+        return requireClient(ctx).listCdpProfiles(workspace, query);
+      },
+    },
+    {
+      name: "cdp_get_profile",
+      description:
+        "Fetch a complete privacy-filtered Profile 360 view (attributes, computed traits, audience memberships, linked identities, channel endpoints, consent ledger, recent events, orders, merges, and active journey runs).",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        profile_id: UuidRef.describe("Profile UUID"),
+      }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return requireClient(ctx).getCdpProfile(input.workspace, input.profile_id);
+      },
+    },
+    {
+      name: "cdp_list_audiences",
+      description: "List all saved Composable CDP audiences and their AudienceIR definitions in a workspace.",
+      inputSchema: z.object({ workspace: WorkspaceRef }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return requireClient(ctx).listCdpAudiences(input.workspace);
+      },
+    },
+    {
+      name: "cdp_explain_audience",
+      description:
+        "Run a live clause-by-clause AudienceIR qualification audit explaining exactly why a specific profile qualifies or fails to qualify for a saved audience.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        audience_id: UuidRef.describe("Saved audience UUID"),
+        profile_id: UuidRef.describe("Profile UUID to explain"),
+      }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return requireClient(ctx).explainCdpAudience(input.workspace, input.audience_id, input.profile_id);
+      },
+    },
+    {
+      name: "cdp_compile_audience",
+      description:
+        "Dry-run compile an AudienceIR segment against Postgres 18 or ClickHouse through the 5-level Privacy Firewall without storing or syncing anything.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        ir: z.record(z.string(), z.unknown()).describe("AudienceIR JSON definition (version: audience-ir/1)"),
+        driver: z.enum(["postgres", "clickhouse"]).optional().default("postgres"),
+        context: z.enum(["internal_personalization", "external_sync"]).optional().default("internal_personalization"),
+      }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return requireClient(ctx).compileCdpAudience(input.workspace, {
+          ir: input.ir,
+          dialect: input.driver,
+          context: input.context,
+        });
+      },
+    },
+    {
+      name: "cdp_list_journeys",
+      description: "List all Composable CDP Journeys, their lifecycle status, active version, and per-node execution modes.",
+      inputSchema: z.object({ workspace: WorkspaceRef }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return requireClient(ctx).listCdpJourneys(input.workspace);
+      },
+    },
+    {
+      name: "cdp_list_journey_runs",
+      description: "Inspect recent or active execution runs for a Journey with optional status filter.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        journey_id: UuidRef.describe("Journey UUID"),
+        status: z
+          .enum(["running", "waiting_time", "waiting_event", "waiting_delivery", "awaiting_review", "exited", "completed", "failed"])
+          .optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        const { workspace, journey_id, ...query } = input;
+        return requireClient(ctx).listCdpJourneyRuns(workspace, journey_id, query);
+      },
+    },
+    {
+      name: "cdp_simulate_journey",
+      description:
+        "Run a zero-send 30-day virtual-clock Dry-Run Simulation of a JourneyGraph against synthetic profiles to inspect tile arrivals, exit rules, holdouts, and messages that would send.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        graph: z.record(z.string(), z.unknown()).describe("JourneyGraph JSON"),
+        profiles: z.array(z.record(z.string(), z.unknown())).min(1).max(100).describe("Synthetic SimulationProfile records"),
+        horizon_sec: z.number().int().min(60).max(31_536_000).optional(),
+        node_statuses: z.record(z.string(), z.enum(["draft", "manual", "live", "disabled"])).optional(),
+      }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        const { workspace, ...body } = input;
+        return requireClient(ctx).simulateCdpJourney(workspace, body);
+      },
+    },
+
+    // ---- Optional Composable CDP Approval-Gated Write Tools ----
+    {
+      name: "cdp_create_audience",
+      description:
+        "Propose or create a saved AudienceIR segment in a workspace. Returns a Decision Card proposal unless confirm=true and CONNECTIONS_MCP_ALLOW_MUTATIONS=1.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        name: z.string().min(1).max(128),
+        description: z.string().max(1024).optional(),
+        ir: z.record(z.string(), z.unknown()).describe("AudienceIR JSON definition (version: audience-ir/1)"),
+        confirm: z.boolean().optional().default(false),
+      }),
+      annotations: WRITE_API,
+      async execute(input, ctx) {
+        const { workspace, confirm, ...payload } = input;
+        const card = buildDecisionCard({
+          action: "cdp_create_audience",
+          title: `Create CDP audience "${input.name}"`,
+          summary: `Save AudienceIR definition "${input.name}" in workspace ${workspace}.`,
+          risk: "low",
+          workspace,
+          impact: { name: input.name },
+          payload,
+        });
+        const blocked = gateMutation(confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        const audience = await requireClient(ctx).createCdpAudience(workspace, payload);
+        return { status: "executed", decision_id: card.id, audience };
+      },
+    },
+    {
+      name: "cdp_create_journey",
+      description:
+        "Propose or create a CDP Journey with versioned JourneyGraph and optional initial status/node statuses. Returns a Decision Card proposal unless confirm=true and CONNECTIONS_MCP_ALLOW_MUTATIONS=1.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        name: z.string().min(1).max(128),
+        status: z.enum(["draft", "active", "paused", "archived"]).optional().default("draft"),
+        graph: z.record(z.string(), z.unknown()).describe("JourneyGraph JSON"),
+        node_statuses: z.record(z.string(), z.enum(["draft", "manual", "live", "disabled"])).optional(),
+        confirm: z.boolean().optional().default(false),
+      }),
+      annotations: WRITE_API,
+      async execute(input, ctx) {
+        const { workspace, confirm, ...payload } = input;
+        const card = buildDecisionCard({
+          action: "cdp_create_journey",
+          title: `Create CDP journey "${input.name}" (${payload.status})`,
+          summary: `Create Journey "${input.name}" in status=${payload.status} in workspace ${workspace}.`,
+          risk: payload.status === "active" ? "high" : "low",
+          workspace,
+          impact: { name: input.name, status: payload.status },
+          payload,
+        });
+        const blocked = gateMutation(confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        const journey = await requireClient(ctx).createCdpJourney(workspace, payload);
+        return { status: "executed", decision_id: card.id, journey };
+      },
+    },
+    {
+      name: "cdp_set_journey_node_status",
+      description:
+        "Propose or change a Journey tile's execution mode (`draft | manual | live | disabled`). Moving a node to `live` is marked high-risk and requires human approval.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        journey_id: UuidRef,
+        node_id: z.string().regex(SAFE_SEGMENT_RE, "Invalid node_id"),
+        status: z.enum(["draft", "manual", "live", "disabled"]),
+        confirm: z.boolean().optional().default(false),
+      }),
+      annotations: WRITE_API,
+      async execute(input, ctx) {
+        const card = buildDecisionCard({
+          action: "cdp_set_journey_node_status",
+          title: `Set journey node "${input.node_id}" -> ${input.status}`,
+          summary: `Change node ${input.node_id} on journey ${input.journey_id} to mode=${input.status}.`,
+          risk: input.status === "live" ? "high" : "medium",
+          workspace: input.workspace,
+          impact: { journey_id: input.journey_id, node_id: input.node_id, status: input.status },
+          payload: { status: input.status },
+        });
+        const blocked = gateMutation(input.confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        const result = await requireClient(ctx).setCdpJourneyNodeStatus(
+          input.workspace,
+          input.journey_id,
+          input.node_id,
+          input.status,
+        );
+        return { status: "executed", decision_id: card.id, result };
+      },
+    },
+    {
+      name: "cdp_materialize",
+      description:
+        "Propose or execute set-based SQL computed traits and saved audience materialization (optionally emitting `audience_entered`/`audience_exited` cohort diff events).",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        emit_cohort_events: z.boolean().optional().default(false),
+        confirm: z.boolean().optional().default(false),
+      }),
+      annotations: WRITE_API,
+      async execute(input, ctx) {
+        const body = { emit_cohort_events: input.emit_cohort_events };
+        const card = buildDecisionCard({
+          action: "cdp_materialize",
+          title: `Materialize CDP traits & audiences (${input.workspace})`,
+          summary: `Refresh SQL computed traits and saved audience memberships in workspace ${input.workspace} (emit_cohort_events=${input.emit_cohort_events}).`,
+          risk: input.emit_cohort_events ? "medium" : "low",
+          workspace: input.workspace,
+          impact: body,
+          payload: body,
+        });
+        const blocked = gateMutation(input.confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        const result = await requireClient(ctx).materializeCdp(input.workspace, body);
+        return { status: "executed", decision_id: card.id, result };
+      },
+    },
   ];
 
   return new Map(list.map((t) => [t.name, t]));

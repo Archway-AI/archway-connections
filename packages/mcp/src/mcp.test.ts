@@ -119,9 +119,9 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
     // ping
     assert.deepEqual(replies[1], { jsonrpc: "2.0", id: 1, result: {} });
 
-    // tools/list returns all 18 tools with clean JSON Schemas and annotations
+    // tools/list returns all 30 tools (18 core + 12 Composable CDP) with clean JSON Schemas and annotations
     const tools = (replies[2]!.result as { tools: { name: string; inputSchema: unknown; annotations: { readOnlyHint: boolean } }[] }).tools;
-    assert.equal(tools.length, 18);
+    assert.equal(tools.length, 30);
     assert.ok(tools.every((t) => t.inputSchema && typeof t.inputSchema === "object"));
     assert.equal(tools.find((t) => t.name === "connections_list_catalog")?.annotations.readOnlyHint, true);
     assert.equal(tools.find((t) => t.name === "connections_run_retl_sync")?.annotations.readOnlyHint, false);
@@ -274,5 +274,65 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
       params: { name: "connections_test_send", arguments: { workspace: "shop", destination_id: "dest_1" } },
     });
     assert.equal((mcpFail!.result as { isError?: boolean }).isError, true);
+  });
+
+  it("exposes Composable CDP MCP tools and CLI subcommands with Decision Card two-key safety gates", async () => {
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+    const cdpFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      calls.push({ method, url, body });
+      if (url.endsWith("/cdp/profiles")) return new Response(JSON.stringify({ count: 1, profiles: [{ profile_id: "p_1" }] }), { status: 200 });
+      if (url.includes("/explain")) return new Response(JSON.stringify({ matched: true, clauses: [] }), { status: 200 });
+      if (url.endsWith("/cdp/materialize")) return new Response(JSON.stringify({ audience_entries: 3, cohort_events_emitted: 3 }), { status: 200 });
+      if (url.includes("/nodes/send_email/status")) return new Response(JSON.stringify({ ok: true, status: "live" }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const runCdpCli = async (argv: string[], env: Record<string, string>) => {
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let out = "";
+      let err = "";
+      stdout.on("data", (d) => { out += String(d); });
+      stderr.on("data", (d) => { err += String(d); });
+      const code = await runCli(argv, { stdin: new PassThrough(), stdout, stderr, env, fetch: cdpFetch, now: () => FIXED_NOW });
+      return { code, out, err };
+    };
+
+    const baseEnv = { CONNECTIONS_URL: "https://api.example.com", CONNECTIONS_ADMIN_KEY: "adm_cdp_test" };
+
+    // Read-only CLI commands execute directly
+    const profRes = await runCdpCli(["cdp", "profiles", "shop-1"], baseEnv);
+    assert.equal(profRes.code, 0, profRes.err);
+    assert.equal((JSON.parse(profRes.out) as { count: number }).count, 1);
+
+    const expRes = await runCdpCli(["cdp", "explain", "shop-1", "aud_1", "prof_1"], baseEnv);
+    assert.equal(expRes.code, 0, expRes.err);
+    assert.equal((JSON.parse(expRes.out) as { matched: boolean }).matched, true);
+
+    // Mutating CLI command without --confirm returns Decision Card proposal with zero HTTP write
+    const beforeCalls = calls.length;
+    const proposeLive = await runCdpCli(["cdp", "node-status", "shop-1", "j_1", "send_email", "--status", "live"], baseEnv);
+    assert.equal(proposeLive.code, 0, proposeLive.err);
+    const propJson = JSON.parse(proposeLive.out) as { status: string; decision_card: { risk: string } };
+    assert.equal(propJson.status, "proposal_required");
+    assert.equal(propJson.decision_card.risk, "high");
+    assert.equal(calls.length, beforeCalls);
+
+    // --confirm WITHOUT CONNECTIONS_MCP_ALLOW_MUTATIONS=1 refuses fail-closed with exit code 1
+    const deniedMat = await runCdpCli(["cdp", "materialize", "shop-1", "--emit-cohort-events", "--confirm"], baseEnv);
+    assert.equal(deniedMat.code, 1);
+    assert.equal((JSON.parse(deniedMat.out) as { status: string }).status, "mutations_disabled");
+
+    // --confirm WITH CONNECTIONS_MCP_ALLOW_MUTATIONS=1 executes cleanly
+    const execMat = await runCdpCli(["cdp", "materialize", "shop-1", "--emit-cohort-events", "--confirm"], {
+      ...baseEnv,
+      CONNECTIONS_MCP_ALLOW_MUTATIONS: "1",
+    });
+    assert.equal(execMat.code, 0, execMat.err);
+    assert.equal((JSON.parse(execMat.out) as { status: string }).status, "executed");
+    assert.equal((calls.at(-1)!.body as { emit_cohort_events: boolean }).emit_cohort_events, true);
   });
 });

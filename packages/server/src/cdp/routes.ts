@@ -32,6 +32,7 @@ import { storeAndRouteIn } from "../ingest.ts";
 import type { SourceRow } from "../ingest.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned } from "../lifecycle.ts";
 import { MemoryRateLimiter } from "../ratelimit.ts";
+import { mountAdminCdpCrudRoutes } from "./admin-crud.ts";
 import { errorFacts } from "../safe-error.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -962,6 +963,7 @@ export function mountAdminCdpRoutes(
       const compiled = driver.compileAudience({ ...ir, workspaceId: w.id }, DEFAULT_COMMERCE_SCHEMA_GRAPH, {
         context: body.data.context,
         nowIso,
+        reconcileConsentWithdrawals: true,
       });
       const boundedSql = `${compiled.sql} LIMIT ${AUDIENCE_RESOLVE_MAX_PROFILES + 1}`;
       const res = await client.query<{ profile_id: string }>(boundedSql, [...compiled.params]);
@@ -1180,4 +1182,6 @@ export function mountAdminCdpRoutes(
       attributes: safeAttributes,
     });
   });
+
+  mountAdminCdpCrudRoutes(admin, deps, workspaceOf);
 }

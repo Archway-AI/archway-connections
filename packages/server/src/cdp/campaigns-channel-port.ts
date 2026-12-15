@@ -1,0 +1,264 @@
+// HTTP ChannelActionPort bridging Connections' Unified JourneyEngine to Archway Campaigns'
+// `/internal/channels/send` & `/internal/channels/retract` boundary, plus direct local writes for `in_app_feed`.
+import { createHash } from "node:crypto";
+import type { ChannelActionPort } from "@archwayai/connections-cdp";
+import { sql } from "drizzle-orm";
+import type { Db } from "../db/client.ts";
+import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
+
+export interface HttpCampaignsChannelPortOptions {
+  readonly db: Db;
+  /** Base URL of Archway Campaigns HTTP API (e.g. `http://127.0.0.1:4310`). Optional if only using local in_app_feed. */
+  readonly campaignsBaseUrl?: string;
+  readonly campaignsAdminKey?: string;
+  readonly defaultFromName?: string;
+  readonly defaultFromEmail?: string;
+  readonly fetch?: typeof fetch;
+  readonly timeoutMs?: number;
+  readonly now?: () => Date;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Deterministic RFC-4122-shaped UUID derived from `(workspaceId, idempotencyKey)` so retries never duplicate in-app cards. */
+export function deterministicInAppMessageId(workspaceId: string, idempotencyKey: string): string {
+  const bytes = createHash("sha256")
+    .update(`inapp:${workspaceId.toLowerCase()}:${idempotencyKey}`, "utf8")
+    .digest()
+    .subarray(0, 16);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+export class HttpCampaignsChannelActionPort implements ChannelActionPort {
+  private readonly db: Db;
+  private readonly baseUrl: string | null;
+  private readonly adminKey: string | null;
+  private readonly defaultFromName: string;
+  private readonly defaultFromEmail: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly timeoutMs: number;
+  private readonly now: () => Date;
+
+  constructor(options: HttpCampaignsChannelPortOptions) {
+    this.db = options.db;
+    if (options.campaignsBaseUrl) {
+      const parsed = new URL(options.campaignsBaseUrl);
+      if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password || parsed.search || parsed.hash) {
+        throw new Error("Invalid campaignsBaseUrl: must be http:// or https:// without embedded credentials, query, or fragment.");
+      }
+      this.baseUrl = options.campaignsBaseUrl.replace(/\/+$/, "");
+    } else {
+      this.baseUrl = null;
+    }
+    this.adminKey = options.campaignsAdminKey?.trim() || null;
+    this.defaultFromName = options.defaultFromName ?? "Store";
+    this.defaultFromEmail = options.defaultFromEmail ?? "hello@store.invalid";
+    this.fetchImpl = options.fetch ?? fetch;
+    this.timeoutMs = options.timeoutMs ?? 10_000;
+    this.now = options.now ?? (() => new Date());
+  }
+
+  async send(req: Parameters<ChannelActionPort["send"]>[0]): ReturnType<ChannelActionPort["send"]> {
+    const nowIso = this.now().toISOString();
+
+    // 1. Local persistent Bell Notification Inbox feed writes directly into `in_app_messages`, serialized via
+    //    shared profile/erasure advisory locks + `journey_runs ... FOR UPDATE`, and idempotent on `idempotencyKey`.
+    if (req.channel === "in_app_feed" || req.channel === "in_app_modal") {
+      const profileId = canonicalUuid(req.profileId);
+      const messageId = deterministicInAppMessageId(req.workspaceId, req.idempotencyKey);
+      const payloadJson = JSON.stringify({
+        template_version_id: req.templateVersionId,
+        node_id: req.nodeId,
+        ...(typeof req.contextVars.title === "string" ? { title: req.contextVars.title } : {}),
+        ...(typeof req.contextVars.body === "string" ? { body: req.contextVars.body } : {}),
+      });
+      const lockKeys = [
+        ...new Set([
+          ...erasureGuardsForKeys(req.workspaceId, [`uid:${profileId}`]).lockKeys,
+          profileLockKey(req.workspaceId, profileId),
+        ]),
+      ];
+
+      const outcome = await this.db.transaction(async (rawTx) => {
+        const txDb = rawTx as unknown as Db;
+        await acquireErasureLocks(txDb, lockKeys);
+        if (await isProfileTombstoned(txDb, req.workspaceId, profileId)) {
+          return "suppressed" as const;
+        }
+        const runRes = await txDb.execute<{ status: string }>(
+          sql`SELECT status FROM journey_runs
+              WHERE workspace_id = ${req.workspaceId}::uuid
+                AND run_id = ${req.journeyRunId}::uuid
+                AND profile_id = ${profileId}::uuid
+              FOR UPDATE`,
+        );
+        const runStatus = runRes.rows[0]?.status;
+        if (!runStatus || !["running", "waiting_time", "waiting_event", "waiting_delivery"].includes(runStatus)) {
+          return "suppressed" as const;
+        }
+        const ins = await txDb.execute<{ message_id: string }>(
+          sql`INSERT INTO in_app_messages (
+                workspace_id, message_id, profile_id, feed_id, source_module, journey_run_id, payload_json, delivery_status, created_at
+              ) VALUES (
+                ${req.workspaceId}::uuid, ${messageId}::uuid, ${profileId}::uuid, 'default', 'journeys', ${req.journeyRunId}::uuid, ${payloadJson}::jsonb, 'delivered', ${nowIso}::timestamptz
+              )
+              ON CONFLICT (workspace_id, message_id) DO NOTHING
+              RETURNING message_id`,
+        );
+        if (ins.rows[0]) return "delivered" as const;
+        // Idempotent retry: preserve existing delivery outcome without creating duplicate cards.
+        const existing = await txDb.execute<{ delivery_status: string; retracted_at: Date | string | null }>(
+          sql`SELECT delivery_status, retracted_at FROM in_app_messages
+              WHERE workspace_id = ${req.workspaceId}::uuid AND message_id = ${messageId}::uuid
+              LIMIT 1`,
+        );
+        if (existing.rows[0] && existing.rows[0].retracted_at === null && existing.rows[0].delivery_status === "delivered") {
+          return "delivered" as const;
+        }
+        return "suppressed" as const;
+      });
+      if (outcome !== "delivered") {
+        return { sendId: messageId, status: "suppressed" };
+      }
+      return { sendId: `inapp:${messageId}`, status: "delivered" };
+    }
+
+    // 2. Email dispatches over the clean HTTP boundary to Archway Campaigns `/internal/channels/send`.
+    // Reject non-email external channels cleanly rather than misrouting SMS/push through the email endpoint.
+    if (req.channel !== "email") {
+      return { sendId: `unsupported:${req.channel}:${req.idempotencyKey}`, status: "skipped" };
+    }
+    if (!this.baseUrl || !this.adminKey) {
+      return { sendId: `unconfigured:${req.idempotencyKey}`, status: "deferred" };
+    }
+
+    const versionId =
+      typeof req.contextVars.__journey_version_id === "string" && req.contextVars.__journey_version_id
+        ? req.contextVars.__journey_version_id
+        : req.journeyId;
+    const nodeMode =
+      req.contextVars.__node_mode === "live" ||
+      req.contextVars.__node_mode === "manual" ||
+      req.contextVars.__node_mode === "draft" ||
+      req.contextVars.__node_mode === "disabled"
+        ? req.contextVars.__node_mode
+        : undefined;
+    const subject =
+      typeof req.contextVars.subject === "string" && req.contextVars.subject.trim()
+        ? req.contextVars.subject
+        : "Update from your store";
+    const fromName =
+      typeof req.contextVars.from_name === "string" && req.contextVars.from_name.trim()
+        ? req.contextVars.from_name
+        : this.defaultFromName;
+    const fromEmail =
+      typeof req.contextVars.from_email === "string" && req.contextVars.from_email.trim()
+        ? req.contextVars.from_email
+        : this.defaultFromEmail;
+
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.baseUrl}/internal/channels/send`, {
+        method: "POST",
+        redirect: "error",
+        headers: {
+          authorization: `Bearer ${this.adminKey}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          workspace_id: req.workspaceId,
+          flow_id: req.journeyId,
+          version_id: versionId,
+          journey_run_id: req.journeyRunId,
+          node_id: req.nodeId,
+          profile_id: req.profileId,
+          template_version_id: req.templateVersionId,
+          subject,
+          from_name: fromName,
+          from_email: fromEmail,
+          idempotency_key: req.idempotencyKey,
+          ...(nodeMode ? { node_mode: nodeMode } : {}),
+          ...(typeof req.contextVars.__exit_event === "string" ? { exit_event: req.contextVars.__exit_event } : {}),
+          ...(typeof req.contextVars.__cycle_id === "string" ? { cycle_id: req.contextVars.__cycle_id } : {}),
+        }),
+        ...(this.timeoutMs > 0 ? { signal: AbortSignal.timeout(this.timeoutMs) } : {}),
+      });
+    } catch {
+      // Transient transport failures (connection refused/reset, DNS blip, AbortSignal timeout) defer cleanly
+      // and retry safely under the same idempotency_key instead of permanently failing the journey run.
+      return { sendId: `deferred:${req.idempotencyKey}`, status: "deferred" };
+    }
+
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      if (res.status === 503 || res.status === 429 || res.status >= 500) {
+        return { sendId: `deferred:${req.idempotencyKey}`, status: "deferred" };
+      }
+      throw new Error(`Campaigns /internal/channels/send failed (${res.status})`);
+    }
+    const body = (await res.json().catch(() => ({}))) as {
+      status?: string;
+      provider_message_id?: string;
+      providerMessageId?: string;
+      queue_id?: string;
+      queueId?: string;
+    };
+    if (body.status === "sent") {
+      return { sendId: body.provider_message_id ?? body.providerMessageId ?? req.idempotencyKey, status: "sent" };
+    }
+    if (body.status === "held_for_review") {
+      const qid = body.queue_id ?? body.queueId ?? req.idempotencyKey;
+      return { sendId: `run:${req.workspaceId}:${req.journeyRunId}:${qid}`, status: "held_for_review" };
+    }
+    if (body.status === "deferred") {
+      return { sendId: req.idempotencyKey, status: "deferred" };
+    }
+    if (body.status === "skipped") {
+      return { sendId: req.idempotencyKey, status: "skipped" };
+    }
+    return { sendId: req.idempotencyKey, status: "suppressed" };
+  }
+
+  async retract(sendId: string, reason: string, workspaceId?: string): Promise<void> {
+    const nowIso = this.now().toISOString();
+    if (sendId.startsWith("inapp:") || UUID_RE.test(sendId)) {
+      const msgId = sendId.startsWith("inapp:") ? sendId.slice("inapp:".length) : sendId;
+      if (!UUID_RE.test(msgId)) return;
+      if (!workspaceId || !UUID_RE.test(workspaceId)) {
+        throw new Error("retract requires a valid workspaceId for in-app message retraction.");
+      }
+      await this.db.execute(
+        sql`UPDATE in_app_messages
+            SET delivery_status = 'retracted', retracted_at = ${nowIso}::timestamptz, retract_reason = ${reason}
+            WHERE workspace_id = ${workspaceId}::uuid AND message_id = ${msgId}::uuid AND retracted_at IS NULL`,
+      );
+      return;
+    }
+    // HTTP retraction call for held review queue items in Campaigns.
+    const [runWs, journeyRunId] = sendId.startsWith("run:") ? sendId.slice(4).split(":") : [null, null];
+    if (!runWs || !journeyRunId) return;
+    if (workspaceId && runWs.toLowerCase() !== workspaceId.toLowerCase()) {
+      throw new Error("Cross-tenant journey retraction refused.");
+    }
+    if (!this.baseUrl || !this.adminKey) {
+      throw new Error("Campaigns HTTP endpoint is not configured for external journey retraction.");
+    }
+    const resp = await this.fetchImpl(`${this.baseUrl}/internal/channels/retract`, {
+      method: "POST",
+      redirect: "error",
+      headers: {
+        authorization: `Bearer ${this.adminKey}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ workspace_id: runWs, journey_run_id: journeyRunId, reason }),
+      ...(this.timeoutMs > 0 ? { signal: AbortSignal.timeout(this.timeoutMs) } : {}),
+    });
+    await resp.body?.cancel().catch(() => {});
+    if (!resp.ok) {
+      throw new Error(`Campaigns /internal/channels/retract failed (${resp.status})`);
+    }
+  }
+}

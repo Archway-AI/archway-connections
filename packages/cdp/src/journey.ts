@@ -202,8 +202,8 @@ export interface ChannelActionPort {
     readonly templateVersionId: string;
     readonly idempotencyKey: string;
     readonly contextVars: Readonly<Record<string, unknown>>;
-  }): Promise<{ readonly sendId: string; readonly status: "queued" | "sent" | "delivered" | "suppressed" }>;
-  retract(sendId: string, reason: string): Promise<void>;
+  }): Promise<{ readonly sendId: string; readonly status: "queued" | "sent" | "delivered" | "suppressed" | "deferred" | "held_for_review" | "skipped" }>;
+  retract(sendId: string, reason: string, workspaceId?: string): Promise<void>;
 }
 
 /** Deterministic salted bucket in [0, 9999] using unsigned 32-bit big-endian SHA-256 prefix (bit-identical across JS, Postgres 18, and ClickHouse). */
@@ -700,11 +700,24 @@ export class PostgresJourneyRunner {
              AND m.retracted_at IS NULL
            RETURNING m.message_id, m.journey_run_id
          ),
+         held_sends AS (
+           SELECT DISTINCT s.run_id AS journey_run_id, s.detail ->> 'send_id' AS target_id
+           FROM journey_run_steps s
+           WHERE s.workspace_id = $1::uuid
+             AND s.run_id IN (SELECT run_id FROM exited)
+             AND s.outcome = 'held_for_review'
+             AND (s.detail ->> 'send_id') IS NOT NULL
+         ),
+         to_retract AS (
+           SELECT r.journey_run_id, r.message_id::text AS target_id FROM retracted r
+           UNION ALL
+           SELECT h.journey_run_id, h.target_id FROM held_sends h
+         ),
          logged AS (
            INSERT INTO journey_run_steps (workspace_id, run_id, node_id, outcome, detail, executed_at)
-           SELECT $1::uuid, r.journey_run_id, '__exit__', 'retraction_pending',
-                  jsonb_build_object('message_id', r.message_id, 'reason', $6::text), $5::timestamptz
-           FROM retracted r
+           SELECT $1::uuid, t.journey_run_id, '__exit__', 'retraction_pending',
+                  jsonb_build_object('message_id', t.target_id, 'reason', $6::text), $5::timestamptz
+           FROM to_retract t
            RETURNING step_log_id, run_id, detail ->> 'message_id' AS message_id
          ),
          cleared AS (
@@ -736,10 +749,10 @@ export class PostgresJourneyRunner {
 
     for (const item of pendingRetractions) {
       try {
-        await this.channelPort.retract(item.message_id, reason);
+        await this.channelPort.retract(item.message_id, reason, canonicalWs);
         await this.sql.query(
-          `UPDATE journey_run_steps SET outcome = 'retracted', executed_at = $2::timestamptz WHERE step_log_id = $1`,
-          [item.step_log_id, this.now().toISOString()],
+          `UPDATE journey_run_steps SET outcome = 'retracted', executed_at = $2::timestamptz WHERE step_log_id = $1 AND workspace_id = $3::uuid`,
+          [item.step_log_id, this.now().toISOString(), canonicalWs],
         );
         retractedMessageIds.push(item.message_id);
       } catch {
@@ -766,10 +779,10 @@ export class PostgresJourneyRunner {
       const reason = row.detail?.reason ?? "exit_retraction_retry";
       if (!msgId) continue;
       try {
-        await this.channelPort.retract(msgId, reason);
+        await this.channelPort.retract(msgId, reason, workspaceId);
         await this.sql.query(
-          `UPDATE journey_run_steps SET outcome = 'retracted', executed_at = $2::timestamptz WHERE step_log_id = $1`,
-          [row.step_log_id, this.now().toISOString()],
+          `UPDATE journey_run_steps SET outcome = 'retracted', executed_at = $2::timestamptz WHERE step_log_id = $1 AND workspace_id = $3::uuid`,
+          [row.step_log_id, this.now().toISOString(), workspaceId],
         );
         retried.push(msgId);
       } catch {

@@ -15,6 +15,7 @@ import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
 import { destinations, engineRejections, retlSyncs, sources, workspaces } from "./db/schema.ts";
 import { RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync } from "./retl/runner.ts";
+import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
 import { validateReadOnlySql } from "./retl/sql-guard.ts";
 import { defaultsFor, ingestRaw, storeEngineEvent } from "./ingest.ts";
@@ -30,6 +31,7 @@ import { DEFAULT_REPLAY_WINDOW_MS, ENGINE_TOPICS, engineEventFrom, extractEngine
 import { drain } from "./worker.ts";
 import { Metrics, renderMetrics } from "./metrics.ts";
 import { mountAdminCdpRoutes, mountShopperInAppRoutes } from "./cdp/routes.ts";
+import { evaluateIngressGuard } from "./ingress-guard.ts";
 
 export const MAX_BODY_BYTES = 512 * 1024;
 export const MAX_ADMIN_BODY_BYTES = 1024 * 1024;
@@ -133,24 +135,65 @@ export function createApp(deps: Deps) {
   const eventIdOf = (body: Record<string, unknown>, prefix: string): string =>
     typeof body.event_id === "string" && body.event_id ? body.event_id : typeof body.messageId === "string" && body.messageId ? body.messageId : `${prefix}_${randomUUID()}`;
 
+  const TYPE_DEFAULT_EVENT_NAME: Readonly<Record<string, string>> = {
+    page: "page_view",
+    screen: "screen_view",
+    identify: "identify",
+    group: "group",
+    alias: "alias",
+    consent: "consent_updated",
+  };
+
+  const filterWithIngressGuard = (source: SourceRow, raws: unknown[], reqMeta: { userAgent?: string }) => {
+    if (!deps.ingressGuard) return { kept: raws, dropped: [] as Array<{ event_id: string | null; status: "dropped_guardrail"; reason: string }> };
+    const kept: unknown[] = [];
+    const dropped: Array<{ event_id: string | null; status: "dropped_guardrail"; reason: string }> = [];
+    for (const raw of raws) {
+      const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+      const evType = typeof rec?.type === "string" ? rec.type.trim().toLowerCase() : null;
+      const explicitName = typeof rec?.event_name === "string" ? rec.event_name : typeof rec?.event === "string" ? rec.event : null;
+      const evName = explicitName ?? (evType && Object.hasOwn(TYPE_DEFAULT_EVENT_NAME, evType) ? TYPE_DEFAULT_EVENT_NAME[evType]! : null);
+      const evId = typeof rec?.event_id === "string" ? rec.event_id : typeof rec?.messageId === "string" ? rec.messageId : null;
+      const verdict = evaluateIngressGuard(deps.ingressGuard, {
+        sourceKind: source.kind,
+        userAgent: reqMeta.userAgent,
+        eventName: evName,
+        eventType: evType,
+        eventId: evId,
+      });
+      if (verdict.allow) kept.push(raw);
+      else dropped.push({ event_id: evId, status: "dropped_guardrail", reason: verdict.reason });
+    }
+    return { kept, dropped };
+  };
+
   const handleTrack = async (c: Context<Env>) => {
     const body = await readJson(c);
     if (!body || typeof body !== "object") return c.json({ error: "invalid_json" }, 400);
     const one = "event" in body && typeof (body as { event: unknown }).event === "object" && (body as { event: unknown }).event !== null ? (body as { event: unknown }).event : body;
-    const s = summarize(await ingestRaw(deps, c.var.source, [one], meta(c)));
+    const reqMeta = meta(c);
+    const { kept, dropped } = filterWithIngressGuard(c.var.source, [one], reqMeta);
+    if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
+    const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta));
     return c.json(s.body, s.status);
   };
   const handleBatch = async (c: Context<Env>) => {
     const body = BatchBody.safeParse(await readJson(c));
     if (!body.success) return c.json({ error: "invalid_batch", detail: `events must be an array of 1 to ${MAX_BATCH_EVENTS}` }, 400);
-    const s = summarize(await ingestRaw(deps, c.var.source, body.data.events, { ...meta(c), sentAt: body.data.sentAt }, body.data.consent));
-    return c.json(s.body, s.status);
+    const reqMeta = { ...meta(c), sentAt: body.data.sentAt };
+    const { kept, dropped } = filterWithIngressGuard(c.var.source, body.data.events, reqMeta);
+    if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
+    const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta, body.data.consent));
+    return c.json({ ...s.body, ...(dropped.length > 0 ? { dropped: dropped.length, results: [...s.body.results, ...dropped] } : {}) }, s.status);
   };
   const handleTyped = (type: "identify" | "page" | "screen" | "group" | "alias" | "consent", eventName: string, prefix: string) => async (c: Context<Env>) => {
     const body = (await readJson(c)) as Record<string, unknown> | undefined;
     if (!body || typeof body !== "object") return c.json({ error: "invalid_json" }, 400);
     const raw = { ...body, type, event_name: eventName, event_id: eventIdOf(body, prefix) };
-    const s = summarize(await ingestRaw(deps, c.var.source, [raw], meta(c)));
+    const reqMeta = meta(c);
+    const { kept, dropped } = filterWithIngressGuard(c.var.source, [raw], reqMeta);
+    if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
+    const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta));
     return c.json(s.body, s.status);
   };
 
@@ -254,6 +297,14 @@ export function createApp(deps: Deps) {
   };
   app.get("/internal/cron/prune", prune);
   app.post("/internal/cron/prune", prune);
+
+  const retlCron = async (c: Context) => {
+    const auth = c.req.header("authorization") ?? "";
+    if (!deps.cronSecret || !safeEqual(auth, `Bearer ${deps.cronSecret}`)) return c.json({ error: "unauthorized" }, 401);
+    return c.json(await runDueRetlSyncs(deps));
+  };
+  app.get("/internal/cron/retl", retlCron);
+  app.post("/internal/cron/retl", retlCron);
 
   app.route("/admin/v1", adminApp(deps));
   return app;

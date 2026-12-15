@@ -178,4 +178,120 @@ export class ConnectionsAdminClient {
   listErasures(workspace: string): Promise<unknown[]> {
     return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/erasures`);
   }
+
+  // ---- Optional Composable CDP Admin APIs (`/admin/v1/workspaces/:ws/cdp/*`) ----
+
+  listCdpProfiles(
+    workspace: string,
+    query: { search?: string; audience_id?: string; limit?: number; offset?: number } = {},
+  ): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/cdp/profiles`, undefined, query);
+  }
+
+  getCdpProfile(workspace: string, profileId: string): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/cdp/profiles/${seg(profileId)}`);
+  }
+
+  createCdpProfile(workspace: string, body: Record<string, unknown>): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/profiles`, body);
+  }
+
+  patchCdpProfile(workspace: string, profileId: string, body: Record<string, unknown>): Promise<unknown> {
+    return this.call("PATCH", `/admin/v1/workspaces/${seg(workspace)}/cdp/profiles/${seg(profileId)}`, body);
+  }
+
+  mergeCdpProfiles(workspace: string, body: { from_profile_id: string; to_profile_id: string; reason?: string }): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/profiles/merge`, body);
+  }
+
+  recordCdpConsent(workspace: string, profileId: string, body: Record<string, unknown>): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/profiles/${seg(profileId)}/consent`, body);
+  }
+
+  upsertCdpEndpoint(workspace: string, profileId: string, body: Record<string, unknown>): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/profiles/${seg(profileId)}/endpoints`, body);
+  }
+
+  getCdpRecipient(
+    workspace: string,
+    profileId: string,
+    query: { channel?: string; purpose?: string } = {},
+  ): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/cdp/profiles/${seg(profileId)}/recipient`, undefined, query);
+  }
+
+  listCdpAudiences(workspace: string): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/cdp/audiences`);
+  }
+
+  getCdpAudience(workspace: string, audienceId: string): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/cdp/audiences/${seg(audienceId)}`);
+  }
+
+  createCdpAudience(workspace: string, body: Record<string, unknown>): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/audiences`, body);
+  }
+
+  deleteCdpAudience(workspace: string, audienceId: string): Promise<unknown> {
+    return this.call("DELETE", `/admin/v1/workspaces/${seg(workspace)}/cdp/audiences/${seg(audienceId)}`);
+  }
+
+  explainCdpAudience(workspace: string, audienceId: string, profileId: string): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/audiences/${seg(audienceId)}/explain`, {
+      profile_id: profileId,
+    });
+  }
+
+  resolveCdpAudiences(workspace: string, body: { include_audience_ids: string[]; exclude_audience_ids?: string[] }): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/audiences/resolve`, body);
+  }
+
+  compileCdpAudience(workspace: string, body: Record<string, unknown>): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/audiences/compile`, body);
+  }
+
+  listCdpJourneys(workspace: string): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/cdp/journeys`);
+  }
+
+  createCdpJourney(workspace: string, body: Record<string, unknown>): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/journeys`, body);
+  }
+
+  patchCdpJourney(workspace: string, journeyId: string, body: Record<string, unknown>): Promise<unknown> {
+    return this.call("PATCH", `/admin/v1/workspaces/${seg(workspace)}/cdp/journeys/${seg(journeyId)}`, body);
+  }
+
+  setCdpJourneyNodeStatus(
+    workspace: string,
+    journeyId: string,
+    nodeId: string,
+    status: "draft" | "manual" | "live" | "disabled",
+  ): Promise<unknown> {
+    return this.call(
+      "PATCH",
+      `/admin/v1/workspaces/${seg(workspace)}/cdp/journeys/${seg(journeyId)}/nodes/${seg(nodeId)}/status`,
+      { status },
+    );
+  }
+
+  enrollCdpJourney(workspace: string, journeyId: string, body: Record<string, unknown>): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/journeys/${seg(journeyId)}/enroll`, body);
+  }
+
+  listCdpJourneyRuns(
+    workspace: string,
+    journeyId: string,
+    query: { status?: string; limit?: number } = {},
+  ): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/cdp/journeys/${seg(journeyId)}/runs`, undefined, query);
+  }
+
+  simulateCdpJourney(workspace: string, body: Record<string, unknown>): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/journeys/simulate`, body);
+  }
+
+  materializeCdp(workspace: string, body: { emit_cohort_events?: boolean } = {}): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/materialize`, body);
+  }
 }
