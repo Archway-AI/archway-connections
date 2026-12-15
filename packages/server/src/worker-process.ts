@@ -1,5 +1,10 @@
 // The body of a worker process: loop, ops server, graceful shutdown. `worker-main.ts` runs it with the real adapters; the chaos harness runs it with fake vendors.
 import { alertConfigFromEnv, evaluateAlerts } from "./alerts.ts";
+import { HttpCampaignsChannelActionPort } from "./cdp/campaigns-channel-port.ts";
+import { newJourneyWorkerId, runJourneyWorkerCycle } from "./cdp/journey-worker.ts";
+import { materializeWorkspaceCdp } from "./cdp/materializer.ts";
+import { workspaces } from "./db/schema.ts";
+import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import { exportDeliveryLog } from "./sinks/clickhouse-log.ts";
 import { clickHouseFromEnv } from "./sinks/env.ts";
 import { numFromEnv, workerOptionsFromEnv } from "./config.ts";
@@ -25,6 +30,35 @@ export async function runWorkerProcess(deps: Deps, close: () => Promise<void>, e
   // Copy the delivery log to ClickHouse every CLICKHOUSE_LOG_EXPORT_INTERVAL_MS (opt-in; enable it on one worker, a second one only repeats idempotent inserts).
   const exportEvery = numFromEnv(env, "CLICKHOUSE_LOG_EXPORT_INTERVAL_MS");
   if (exportEvery && env.CLICKHOUSE_URL) timers.push(setInterval(() => { exportDeliveryLog(deps.db, clickHouseFromEnv(env), { maxBatches: 20 }).catch((e: unknown) => deps.log?.({ level: "warn", msg: "delivery log export failed", ...errorFacts(e) })); }, exportEvery));
+  // Scheduled Reverse ETL poller (opt-in via RETL_POLL_INTERVAL_MS; safe across multiple workers via fenced retl_syncs leases).
+  const retlEvery = numFromEnv(env, "RETL_POLL_INTERVAL_MS");
+  if (retlEvery) timers.push(setInterval(() => { runDueRetlSyncs(deps).catch((e: unknown) => deps.log?.({ level: "warn", msg: "scheduled retl poll failed", ...errorFacts(e) })); }, Math.max(5_000, retlEvery)));
+  // Optional CDP JourneyEngine timer worker & SQL traits/audiences materializer (runs ONLY when deps.cdpEnabled === true).
+  if (deps.cdpEnabled) {
+    const journeyEvery = numFromEnv(env, "CDP_JOURNEY_POLL_INTERVAL_MS");
+    if (journeyEvery) {
+      const journeyWorkerId = newJourneyWorkerId();
+      const channelPort = new HttpCampaignsChannelActionPort({
+        db: deps.db,
+        ...(env.CAMPAIGNS_BASE_URL ? { campaignsBaseUrl: env.CAMPAIGNS_BASE_URL } : {}),
+        ...(env.CAMPAIGNS_ADMIN_KEY ? { campaignsAdminKey: env.CAMPAIGNS_ADMIN_KEY } : {}),
+        fetch: deps.fetch,
+      });
+      timers.push(setInterval(() => { runJourneyWorkerCycle(deps, { workerId: journeyWorkerId, channelPort }).catch((e: unknown) => deps.log?.({ level: "warn", msg: "cdp journey cycle failed", ...errorFacts(e) })); }, Math.max(1_000, journeyEvery)));
+    }
+    const materializeEvery = numFromEnv(env, "CDP_MATERIALIZE_INTERVAL_MS");
+    if (materializeEvery) {
+      const emitCohorts = env.CDP_EMIT_COHORT_EVENTS === "1" || env.CDP_EMIT_COHORT_EVENTS === "true";
+      timers.push(setInterval(async () => {
+        try {
+          const allWs = await deps.db.select({ id: workspaces.id }).from(workspaces);
+          for (const ws of allWs) await materializeWorkspaceCdp(deps, ws.id, { emitCohortEvents: emitCohorts });
+        } catch (e: unknown) {
+          deps.log?.({ level: "warn", msg: "cdp materialize failed", ...errorFacts(e) });
+        }
+      }, Math.max(10_000, materializeEvery)));
+    }
+  }
   for (const t of timers) t.unref();
 
   let stopping = false;

@@ -2,6 +2,7 @@ import type { CredentialSource, DestinationAdapter } from "@archwayai/connection
 import type { Db } from "./db/client.ts";
 import type { Metrics } from "./metrics.ts";
 import type { Notifier } from "./alerts.ts";
+import type { IngressGuardConfig } from "./ingress-guard.ts";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type AnyAdapter = DestinationAdapter<any>;
@@ -33,6 +34,8 @@ export type Deps = {
   notifier?: Notifier;
   /** Optional CDP, Unified JourneyEngine, and In-App / Bell Inbox capability. Default false (routing-only Connections install). */
   cdpEnabled?: boolean;
+  /** Optional edge ingress volume & bot guardrail (bot UA dropping + deterministic event drop/sampling). */
+  ingressGuard?: IngressGuardConfig;
 };
 
 export type ErasureSink = { name: string; erase(input: { workspaceId: string; personKeys: string[]; /** Ids of the events Postgres deleted, so a copy the person keys miss is still found. */ eventIds: string[] }): Promise<void> };

@@ -32,6 +32,7 @@ import { storeAndRouteIn } from "../ingest.ts";
 import type { SourceRow } from "../ingest.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned } from "../lifecycle.ts";
 import { MemoryRateLimiter } from "../ratelimit.ts";
+import { mountAdminCdpCrudRoutes } from "./admin-crud.ts";
 import { errorFacts } from "../safe-error.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1180,4 +1181,6 @@ export function mountAdminCdpRoutes(
       attributes: safeAttributes,
     });
   });
+
+  mountAdminCdpCrudRoutes(admin, deps, workspaceOf);
 }

@@ -3,8 +3,15 @@
 // Projects consented events into `cdp_events` (and verified purchases into `commerce_orders`),
 // atomically exits matching `journey_runs` (including runs freshly claimed by a racing timer worker),
 // retracts open Bell Inbox cards in `in_app_messages`, and leaves unrelated shoppers untouched.
+import { createHash, randomUUID } from "node:crypto";
+import {
+  applyProfilePatch,
+  extractNormalizedIdentities,
+  JourneyGraphSchema,
+} from "@archwayai/connections-cdp";
+import type { ProfilePatchOp } from "@archwayai/connections-cdp";
 import { reconcileEffectiveAt } from "@archwayai/connections-spec";
-import type { ConsentScope } from "@archwayai/connections-spec";
+import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import { withdrawalFor } from "../consent-withdrawal.ts";
 import type { Deps } from "../deps.ts";
@@ -22,13 +29,125 @@ export interface CdpProjectionResult {
   readonly projectedProfileIds: string[];
   readonly exitedRunIds: string[];
   readonly retractedMessageIds: string[];
+  readonly enrolledRunIds: string[];
+  readonly mergedFromProfileIds: string[];
 }
 
 const EMPTY_RESULT: CdpProjectionResult = {
   projectedProfileIds: [],
   exitedRunIds: [],
   retractedMessageIds: [],
+  enrolledRunIds: [],
+  mergedFromProfileIds: [],
 };
+
+const sha256Hex = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
+const FORBIDDEN_ATTR_KEYS = new Set(["__proto__", "constructor", "prototype", "email", "raw_email", "phone", "ssn_last4", "password", "secret"]);
+
+function extractSafeAttributeOps(event: ArchwayEvent): ProfilePatchOp[] {
+  const traits = event.traits;
+  if (!traits || typeof traits !== "object") return [];
+  const ops: ProfilePatchOp[] = [];
+  const pushSafe = (key: string, val: unknown) => {
+    if (!key || FORBIDDEN_ATTR_KEYS.has(key) || val === undefined || val === null) return;
+    if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
+      ops.push({ op: "set", key, value: val });
+    }
+  };
+  pushSafe("first_name", traits.first_name);
+  pushSafe("last_name", traits.last_name);
+  pushSafe("city", traits.city);
+  pushSafe("region", traits.region);
+  pushSafe("postal_code", traits.postal_code);
+  pushSafe("country", traits.country);
+  if (traits.extra && typeof traits.extra === "object" && !Array.isArray(traits.extra)) {
+    for (const [k, v] of Object.entries(traits.extra as Record<string, unknown>)) {
+      if (k.length <= 64 && /^[A-Za-z0-9_.-]+$/.test(k)) pushSafe(k, v);
+    }
+  }
+  return ops;
+}
+
+/**
+ * Reassigns all CDP state from an anonymous-only profile into a surviving known profile inside the caller's tx.
+ * Only called when `fromProfileId` has ZERO known identities (`priority < 40`) so two known shoppers on a shared
+ * browser are NEVER merged automatically.
+ */
+async function mergeAnonProfileIntoKnown(
+  tx: Deps,
+  workspaceId: string,
+  fromProfileId: string,
+  toProfileId: string,
+  nowIso: string,
+): Promise<boolean> {
+  if (fromProfileId === toProfileId) return false;
+  const knownCheck = await tx.db.execute<{ hit: number }>(
+    sql`SELECT 1 AS hit FROM cdp_identities
+        WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid AND priority < 40
+        LIMIT 1`,
+  );
+  if (knownCheck.rows.length > 0) return false;
+
+  const [fromProfRes, toProfRes] = await Promise.all([
+    tx.db.execute<{ attributes: Record<string, unknown> | null }>(
+      sql`SELECT attributes FROM cdp_profiles WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid LIMIT 1`,
+    ),
+    tx.db.execute<{ attributes: Record<string, unknown> | null }>(
+      sql`SELECT attributes FROM cdp_profiles WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${toProfileId}::uuid LIMIT 1`,
+    ),
+  ]);
+  if (!fromProfRes.rows[0] || !toProfRes.rows[0]) return false;
+
+  const fromAttrs = fromProfRes.rows[0].attributes ?? {};
+  const toAttrs = toProfRes.rows[0].attributes ?? {};
+  const setOnceOps: ProfilePatchOp[] = Object.entries(fromAttrs)
+    .filter(([k, v]) => !FORBIDDEN_ATTR_KEYS.has(k) && v !== undefined && v !== null)
+    .map(([key, value]) => ({ op: "setOnce" as const, key, value }));
+  if (setOnceOps.length > 0) {
+    const mergedAttrs = applyProfilePatch(toAttrs, setOnceOps);
+    await tx.db.execute(
+      sql`UPDATE cdp_profiles SET attributes = ${JSON.stringify(mergedAttrs)}::jsonb, updated_at = ${nowIso}::timestamptz
+          WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${toProfileId}::uuid`,
+    );
+  }
+
+  await tx.db.execute(
+    sql`INSERT INTO cdp_profile_merges (merge_id, workspace_id, from_profile_id, to_profile_id, reason, merged_at)
+        VALUES (${randomUUID()}::uuid, ${workspaceId}::uuid, ${fromProfileId}::uuid, ${toProfileId}::uuid, 'anon_to_known', ${nowIso}::timestamptz)`,
+  );
+  await tx.db.execute(
+    sql`UPDATE cdp_identities SET profile_id = ${toProfileId}::uuid, last_seen_at = ${nowIso}::timestamptz
+        WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid`,
+  );
+  await tx.db.execute(
+    sql`UPDATE cdp_events SET profile_id = ${toProfileId}::uuid
+        WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid`,
+  );
+  await tx.db.execute(
+    sql`UPDATE commerce_orders SET profile_id = ${toProfileId}::uuid
+        WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid`,
+  );
+  await tx.db.execute(
+    sql`UPDATE cdp_consent_ledger SET profile_id = ${toProfileId}::uuid
+        WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid`,
+  );
+  await tx.db.execute(
+    sql`UPDATE cdp_channel_endpoints SET profile_id = ${toProfileId}::uuid, last_seen_at = ${nowIso}::timestamptz
+        WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid`,
+  );
+  await tx.db.execute(
+    sql`UPDATE in_app_messages SET profile_id = ${toProfileId}::uuid
+        WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid`,
+  );
+  await tx.db.execute(
+    sql`UPDATE journey_exit_subscriptions SET profile_id = ${toProfileId}::uuid
+        WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid`,
+  );
+  await tx.db.execute(
+    sql`DELETE FROM cdp_profiles WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid`,
+  );
+  return true;
+}
 
 function identityPairsFromPersonKeys(keys: readonly string[]): { idTypes: string[]; idValues: string[]; directProfileIds: string[] } {
   const idTypes: string[] = [];
@@ -192,19 +311,6 @@ export async function projectEventToCdpAndJourneys(tx: Deps, row: EventRow): Pro
     }
   }
 
-  if (matchedProfiles.length === 0) return EMPTY_RESULT;
-
-  // Acquire sorted `:profile:` advisory locks strictly after ingest's `:key:` locks (global deadlock-free order).
-  await acquireErasureLocks(tx.db, matchedProfiles.map((pid) => profileLockKey(row.workspaceId, pid)));
-
-  const activeProfiles: string[] = [];
-  for (const pid of matchedProfiles) {
-    if (!(await isProfileTombstoned(tx.db, row.workspaceId, pid))) {
-      activeProfiles.push(pid);
-    }
-  }
-  if (activeProfiles.length === 0) return EMPTY_RESULT;
-
   const event = storedEvent(row.payload);
   const nowIso = nowOf(tx).toISOString();
   const effectiveAtIso = reconcileEffectiveAt({
@@ -212,8 +318,118 @@ export async function projectEventToCdpAndJourneys(tx: Deps, row: EventRow): Pro
     sentAt: event.sent_at ?? null,
     receivedAt: row.receivedAt.toISOString(),
   }).effectiveAt;
-  const propsJson = JSON.stringify(event.properties ?? {});
+
+  const normalizedIds = extractNormalizedIdentities({
+    customerId: event.identity?.user_id ?? null,
+    email: event.traits?.email ?? null,
+    phone: event.traits?.phone ?? null,
+    instanceId: event.identity?.instance_id ?? null,
+  });
+
+  const activeProfiles: string[] = [];
+  if (matchedProfiles.length === 0) {
+    // Live Auto-IDR: materialize a brand-new CDP profile & identity links for consented incoming events!
+    if (normalizedIds.length === 0) return EMPTY_RESULT;
+    const rawUid = event.identity?.user_id?.trim() ?? "";
+    const newProfileId = UUID_RE.test(rawUid) ? canonicalUuid(rawUid) : randomUUID();
+    await acquireErasureLocks(tx.db, [profileLockKey(row.workspaceId, newProfileId)]);
+    if (await isProfileTombstoned(tx.db, row.workspaceId, newProfileId)) return EMPTY_RESULT;
+    await tx.db.execute(
+      sql`INSERT INTO cdp_profiles (workspace_id, profile_id, created_at, updated_at)
+          VALUES (${row.workspaceId}::uuid, ${newProfileId}::uuid, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+          ON CONFLICT (workspace_id, profile_id) DO NOTHING`,
+    );
+    activeProfiles.push(newProfileId);
+  } else {
+    // Acquire sorted `:profile:` advisory locks strictly after ingest's `:key:` locks (global deadlock-free order).
+    await acquireErasureLocks(tx.db, matchedProfiles.map((pid) => profileLockKey(row.workspaceId, pid)));
+    for (const pid of matchedProfiles) {
+      if (!(await isProfileTombstoned(tx.db, row.workspaceId, pid))) {
+        activeProfiles.push(pid);
+      }
+    }
+    if (activeProfiles.length === 0) return EMPTY_RESULT;
+  }
+
   const primaryProfile = activeProfiles[0]!;
+  const mergedFromProfileIds: string[] = [];
+
+  // Governed anon->known auto-merge: ONLY on explicit `identify` / `alias` events (never on passive `track` /
+  // `orders/paid` webhooks, protecting shared-browser shoppers!), absorb strictly anonymous-only secondary profiles.
+  const isIdentityBindingEvent = row.type === "identify" || row.type === "alias";
+  const primaryHasKnownId =
+    normalizedIds.some((id) => id.priority < 40) ||
+    candidates.some((c) => c.profileId === primaryProfile && c.priority < 40);
+  if (isIdentityBindingEvent && primaryHasKnownId && activeProfiles.length > 1) {
+    for (const otherPid of activeProfiles.slice(1)) {
+      const merged = await mergeAnonProfileIntoKnown(tx, row.workspaceId, otherPid, primaryProfile, nowIso);
+      if (merged) mergedFromProfileIds.push(otherPid);
+    }
+  }
+
+  // Upsert normalized identities onto primaryProfile (never stealing an identity owned by another profile).
+  for (const id of normalizedIds) {
+    await tx.db.execute(
+      sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at)
+          VALUES (${row.workspaceId}::uuid, ${id.idType}, ${id.idValueNorm}, ${primaryProfile}::uuid, ${id.priority}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+          ON CONFLICT (workspace_id, id_type, id_value_norm) DO UPDATE
+          SET last_seen_at = EXCLUDED.last_seen_at
+          WHERE cdp_identities.profile_id = ${primaryProfile}::uuid`,
+    );
+  }
+
+  // Auto-patch safe profile attributes from consented traits.
+  const attrOps = extractSafeAttributeOps(event);
+  if (attrOps.length > 0) {
+    const curProf = await tx.db.execute<{ attributes: Record<string, unknown> | null }>(
+      sql`SELECT attributes FROM cdp_profiles WHERE workspace_id = ${row.workspaceId}::uuid AND profile_id = ${primaryProfile}::uuid LIMIT 1`,
+    );
+    const mergedAttrs = applyProfilePatch(curProf.rows[0]?.attributes ?? {}, attrOps);
+    await tx.db.execute(
+      sql`UPDATE cdp_profiles SET attributes = ${JSON.stringify(mergedAttrs)}::jsonb, updated_at = ${nowIso}::timestamptz
+          WHERE workspace_id = ${row.workspaceId}::uuid AND profile_id = ${primaryProfile}::uuid`,
+    );
+  }
+
+  // Monotonically upsert email & SMS channel endpoints (preserving suppressed/bounced/revoked status if set).
+  const rawEmail = event.traits?.email?.trim().toLowerCase();
+  if (rawEmail && rawEmail.includes("@")) {
+    const emailHash = sha256Hex(rawEmail);
+    await tx.db.execute(
+      sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
+          VALUES (${row.workspaceId}::uuid, ${randomUUID()}::uuid, ${primaryProfile}::uuid, 'email', ${rawEmail}, ${emailHash}, 'active', ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+          ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE
+          SET last_seen_at = EXCLUDED.last_seen_at
+          WHERE cdp_channel_endpoints.profile_id = ${primaryProfile}::uuid`,
+    );
+  }
+  const rawPhone = event.traits?.phone?.trim();
+  const phoneDigits = rawPhone?.replace(/\D/g, "") ?? "";
+  if (rawPhone && phoneDigits.length >= 7) {
+    const phoneHash = sha256Hex(phoneDigits);
+    await tx.db.execute(
+      sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
+          VALUES (${row.workspaceId}::uuid, ${randomUUID()}::uuid, ${primaryProfile}::uuid, 'sms', ${rawPhone}, ${phoneHash}, 'active', ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+          ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE
+          SET last_seen_at = EXCLUDED.last_seen_at
+          WHERE cdp_channel_endpoints.profile_id = ${primaryProfile}::uuid`,
+    );
+  }
+
+  // Explicit `/v1/consent` (`consent_updated` with stated consent) appends time-bounded ledger rows.
+  if (row.eventName === "consent_updated" && row.consentStated) {
+    const emailStatus = effectiveConsent === "marketing" ? "subscribed" : "unsubscribed";
+    await tx.db.execute(
+      sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
+          VALUES (${randomUUID()}::uuid, ${row.workspaceId}::uuid, ${primaryProfile}::uuid, 'email', 'marketing', ${emailStatus}, 'v1_consent', ${JSON.stringify({ event_id: row.eventId })}::jsonb, ${effectiveAtIso}::timestamptz)`,
+    );
+    await tx.db.execute(
+      sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
+          VALUES (${randomUUID()}::uuid, ${row.workspaceId}::uuid, ${primaryProfile}::uuid, 'analytics', 'analytics', 'subscribed', 'v1_consent', ${JSON.stringify({ event_id: row.eventId })}::jsonb, ${effectiveAtIso}::timestamptz)`,
+    );
+  }
+
+  const propsJson = JSON.stringify(event.properties ?? {});
 
   await tx.db.execute(
     sql`INSERT INTO cdp_events (workspace_id, event_id, profile_id, event_name, effective_at, properties, created_at)
@@ -315,9 +531,88 @@ export async function projectEventToCdpAndJourneys(tx: Deps, row: EventRow): Pro
     for (const id of out?.retracted_message_ids ?? []) retractedMessageIds.push(String(id));
   }
 
+  // Auto-enroll primaryProfile into any LIVE journeys whose entry node triggers on `row.eventName`.
+  // Runs directly inside the caller's already-locked transaction (zero nested BEGIN/COMMIT; atomic with ingest!).
+  const enrolledRunIds: string[] = [];
+  const liveJourneysRes = await tx.db.execute<{ journey_id: string; version_id: string; graph_json: unknown }>(
+    sql`SELECT j.journey_id, jv.version_id, jv.graph_json
+        FROM journeys j
+        JOIN LATERAL (
+          SELECT version_id, graph_json
+          FROM journey_versions
+          WHERE workspace_id = j.workspace_id AND journey_id = j.journey_id
+          ORDER BY version_num DESC
+          LIMIT 1
+        ) jv ON true
+        WHERE j.workspace_id = ${row.workspaceId}::uuid
+          AND j.status = 'active'`,
+  );
+  if (liveJourneysRes.rows.length > 0) {
+    const entryCorrKey = corrKeys[0] ?? "";
+    for (const jr of liveJourneysRes.rows) {
+      const parsedGraph = JourneyGraphSchema.safeParse(jr.graph_json);
+      if (!parsedGraph.success) continue;
+      const graph = parsedGraph.data;
+      const entryNode = graph.nodes.find((n) => n.id === graph.entryNodeId);
+      if (!entryNode || entryNode.type !== "entry" || entryNode.triggerKind !== "event" || entryNode.eventName !== row.eventName) {
+        continue;
+      }
+      const corrField = entryNode.correlationField;
+      const resolvedCorr =
+        corrField && typeof event.properties?.[corrField] === "string" && event.properties[corrField].trim()
+          ? event.properties[corrField].trim()
+          : entryCorrKey;
+      const requiresCorr = graph.exitRules.some((r) => r.matchCorrelationKey);
+      if (requiresCorr && !resolvedCorr) continue;
+
+      // Collapse exit rules identically to `PostgresJourneyRunner.enroll()` (uncorrelated "" wins over correlated).
+      const collapsedSubs = new Map<string, string>();
+      for (const rule of graph.exitRules) {
+        const ruleCorr = rule.matchCorrelationKey ? resolvedCorr : "";
+        const prev = collapsedSubs.get(rule.eventName);
+        if (prev === undefined || ruleCorr === "") collapsedSubs.set(rule.eventName, ruleCorr);
+      }
+      const subEvents = [...collapsedSubs.keys()];
+      const subCorrKeys = [...collapsedSubs.values()];
+      const runId = randomUUID();
+      const triggerPayloadJson = JSON.stringify({
+        trigger_event_id: row.eventId,
+        trigger_event_name: row.eventName,
+        ...(event.properties ?? {}),
+      });
+
+      const insRes = await tx.db.execute<{ run_id: string }>(
+        sql`INSERT INTO journey_runs (
+              workspace_id, run_id, journey_id, journey_version_id, profile_id,
+              correlation_key, entry_seq, trigger_event_id, trigger_payload,
+              current_node_id, status, next_wake_at, created_at, updated_at
+            ) VALUES (
+              ${row.workspaceId}::uuid, ${runId}::uuid, ${graph.journeyId}::uuid, ${graph.versionId}::uuid, ${primaryProfile}::uuid,
+              ${resolvedCorr}, 1, ${row.eventId}, ${triggerPayloadJson}::jsonb,
+              ${graph.entryNodeId}, 'waiting_time', ${nowIso}::timestamptz, ${nowIso}::timestamptz, ${nowIso}::timestamptz
+            )
+            ON CONFLICT (workspace_id, journey_id, profile_id, correlation_key, entry_seq) DO NOTHING
+            RETURNING run_id`,
+      );
+      if (insRes.rows[0]?.run_id) {
+        if (subEvents.length > 0) {
+          await tx.db.execute(
+            sql`INSERT INTO journey_exit_subscriptions (workspace_id, run_id, profile_id, event_name, correlation_key, created_at)
+                SELECT ${row.workspaceId}::uuid, ${runId}::uuid, ${primaryProfile}::uuid, sub.event_name, sub.correlation_key, ${nowIso}::timestamptz
+                FROM unnest(${pgTextArray(subEvents)}, ${pgTextArray(subCorrKeys)}) AS sub(event_name, correlation_key)
+                ON CONFLICT DO NOTHING`,
+          );
+        }
+        enrolledRunIds.push(String(insRes.rows[0].run_id));
+      }
+    }
+  }
+
   return {
     projectedProfileIds: exitProfiles,
     exitedRunIds,
     retractedMessageIds,
+    enrolledRunIds,
+    mergedFromProfileIds,
   };
 }

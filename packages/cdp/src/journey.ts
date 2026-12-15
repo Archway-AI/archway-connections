@@ -202,7 +202,7 @@ export interface ChannelActionPort {
     readonly templateVersionId: string;
     readonly idempotencyKey: string;
     readonly contextVars: Readonly<Record<string, unknown>>;
-  }): Promise<{ readonly sendId: string; readonly status: "queued" | "sent" | "delivered" | "suppressed" }>;
+  }): Promise<{ readonly sendId: string; readonly status: "queued" | "sent" | "delivered" | "suppressed" | "deferred" | "held_for_review" | "skipped" }>;
   retract(sendId: string, reason: string): Promise<void>;
 }
 
