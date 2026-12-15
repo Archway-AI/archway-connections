@@ -9,7 +9,6 @@ import {
   ClickHouseWarehouseDriver,
   DEFAULT_COMMERCE_SCHEMA_GRAPH,
   evaluateInAppEligibility,
-  filterRowByPrivacy,
   isSafeActionUrl,
   JourneyGraphSchema,
   PostgresWarehouseDriver,
@@ -32,6 +31,7 @@ import { storeAndRouteIn } from "../ingest.ts";
 import type { SourceRow } from "../ingest.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned } from "../lifecycle.ts";
 import { MemoryRateLimiter } from "../ratelimit.ts";
+import { lookupRecipients } from "./recipients.ts";
 import { mountAdminCdpCrudRoutes } from "./admin-crud.ts";
 import { errorFacts } from "../safe-error.ts";
 
@@ -1049,138 +1049,41 @@ export function mountAdminCdpRoutes(
     }
   });
 
-  // Fresh delivery-time recipient lookup for Campaigns (`CampaignAudienceDirectory.getRecipient` seam):
-  // re-checks tombstones, profile suppression, effective_at <= now consent ledger, and active channel endpoint fresh on every send.
+  const recipientChannel = z.enum(["email", "sms", "push", "in_app"]).default("email");
+  const batchSchema = z.object({
+    profile_ids: z.array(z.string().regex(UUID_RE)).min(1).max(250),
+    channel: recipientChannel,
+    purpose: z.string().default("marketing"),
+  });
+
   admin.get("/workspaces/:ws/cdp/profiles/:profileId/recipient", async (c) => {
-    const w = await workspaceOf(c.req.param("ws"));
-    if (!w) return c.json({ error: "not_found" }, 404);
-    const rawPid = c.req.param("profileId");
-    if (!UUID_RE.test(rawPid)) return c.json({ error: "not_found" }, 404);
-    const profileId = canonicalUuid(rawPid);
-    const rawChannel = c.req.query("channel") ?? "email";
-    if (!["email", "sms", "push", "in_app"].includes(rawChannel)) {
-      return c.json({ error: "invalid_channel" }, 400);
-    }
-    const channel = rawChannel as "email" | "sms" | "push" | "in_app";
-    const purpose = c.req.query("purpose") ?? "marketing";
-    const nowIso = nowOf(deps).toISOString();
+    const id = c.req.param("profileId");
+    if (!UUID_RE.test(id)) return c.json({ error: "not_found" }, 404);
+    const channel = recipientChannel.safeParse(c.req.query("channel"));
+    if (!channel.success) return c.json({ error: "invalid_channel" }, 400);
+    const as_of = nowOf(deps).toISOString();
+    const [row] = await lookupRecipients(deps.db, c.req.param("ws"), [id], channel.data, c.req.query("purpose") ?? "marketing", as_of);
+    if (!row || row.status === "not_found") return c.json({ error: "not_found" }, 404);
+    if (row.status === "erased") return c.json({ error: "profile_erased" }, 404);
+    const { status: _status, ...recipient } = row;
+    return c.json({ ...recipient, as_of });
+  });
 
-    if (await isProfileTombstoned(deps.db, w.id, profileId)) {
-      return c.json({ error: "profile_erased" }, 404);
-    }
-    const profRes = await deps.db.execute<{ attributes: Record<string, unknown>; suppressed_at: Date | string | null }>(
-      sql`SELECT attributes, suppressed_at FROM cdp_profiles WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid LIMIT 1`,
-    );
-    const prof = profRes.rows[0];
-    if (!prof) return c.json({ error: "not_found" }, 404);
-
-    // Map consent channel families (`push`, `in_app`) to their concrete cdp_channel_endpoints variants while evaluating consent on the family.
-    const endpointVariants: Record<"email" | "sms" | "push" | "in_app", readonly string[]> = {
-      email: ["email"],
-      sms: ["sms"],
-      push: ["push_apns", "push_fcm", "push_web", "push"],
-      in_app: ["in_app_web", "in_app_mobile", "in_app"],
-    };
-    const epChannels = endpointVariants[channel];
-    const pgEpChannels = sql`ARRAY[${sql.join(epChannels.map((v) => sql`${v}`), sql`, `)}]::text[]`;
-    const epRes = await deps.db.execute<{ endpoint_id: string; address_or_token: string; status: string }>(
-      sql`SELECT endpoint_id, address_or_token, status FROM cdp_channel_endpoints
-          WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid AND channel = ANY(${pgEpChannels}) AND status = 'active'
-          ORDER BY last_seen_at DESC LIMIT 1`,
-    );
-    const selectedEndpoint = epRes.rows[0];
-    // Resolve consent applicable ONLY to the selected active endpoint (endpoint-specific entries take precedence on timestamp ties,
-    // profile-wide `endpoint_id IS NULL` entries apply otherwise, and entries for OTHER endpoints are never applied).
-    const endpointFilter = selectedEndpoint
-      ? sql`AND (endpoint_id = ${selectedEndpoint.endpoint_id}::uuid OR endpoint_id IS NULL)`
-      : sql`AND endpoint_id IS NULL`;
-    const consentRes = await deps.db.execute<{ status: string; effective_at: Date | string }>(
-      sql`SELECT status, effective_at FROM cdp_consent_ledger
-          WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid
-            AND channel = ${channel} AND purpose = ${purpose} AND effective_at <= ${nowIso}::timestamptz
-            ${endpointFilter}
-          ORDER BY effective_at DESC, (endpoint_id IS NOT NULL) DESC LIMIT 1`,
-    );
-    const suppressed = prof.suppressed_at !== null;
-    let consentStatus = consentRes.rows[0]?.status ?? "not_subscribed";
-    const toMs = (raw: Date | string | null | undefined): number => {
-      if (raw == null) return Number.NEGATIVE_INFINITY;
-      const ts = raw instanceof Date ? raw.getTime() : Date.parse(String(raw));
-      return Number.isFinite(ts) ? ts : Number.NEGATIVE_INFINITY;
-    };
-    const ledgerEffectiveMs = toMs(consentRes.rows[0]?.effective_at);
-
-    // Reconcile effective `/v1/consent` withdrawals across all linked person keys so a marketing downgrade
-    // (e.g. to `analytics`, `denied`, or `unknown`) blocks sends even if `cdp_consent_ledger` had an earlier subscription.
-    if (!suppressed && consentStatus === "subscribed" && (purpose === "marketing" || purpose === "analytics")) {
-      const personKeysToCheck = new Set<string>([`uid:${profileId}`]);
-      const linked = await deps.db.execute<{ id_type: string; id_value_norm: string }>(
-        sql`SELECT id_type, id_value_norm FROM cdp_identities WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid`,
-      );
-      for (const row of linked.rows) {
-        if (row.id_type === "email_hash") personKeysToCheck.add(`em:${row.id_value_norm}`);
-        else if (row.id_type === "phone_hash") personKeysToCheck.add(`ph:${row.id_value_norm}`);
-        else if (row.id_type === "instance_id") personKeysToCheck.add(`iid:${row.id_value_norm}`);
-        else if (row.id_type === "customer_id" || row.id_type === "external_id") {
-          personKeysToCheck.add(`uid:${row.id_value_norm}`);
-          if (UUID_RE.test(row.id_value_norm)) personKeysToCheck.add(`uid:${canonicalUuid(row.id_value_norm)}`);
-        }
-      }
-      const keyArr = [...personKeysToCheck];
-      const pgKeyArr = sql`ARRAY[${sql.join(keyArr.map((v) => sql`${v}`), sql`, `)}]::text[]`;
-      const forbiddenScopes = purpose === "marketing" ? ["denied", "unknown", "analytics"] : ["denied", "unknown"];
-      const pgForbidden = sql`ARRAY[${sql.join(forbiddenScopes.map((v) => sql`${v}`), sql`, `)}]::text[]`;
-      const wdRes = await deps.db.execute<{ max_at: Date | string | null }>(
-        sql`SELECT MAX(effective_at) AS max_at FROM consent_withdrawals
-            WHERE workspace_id = ${w.id}::uuid
-              AND person_key = ANY(${pgKeyArr})
-              AND scope = ANY(${pgForbidden})
-              AND effective_at <= ${nowIso}::timestamptz`,
-      );
-      const evRes = await deps.db.execute<{ latest_grant_at: Date | string | null; latest_analytics_at: Date | string | null; latest_downgrade_at: Date | string | null }>(
-        sql`SELECT
-              MAX(occurred_at) FILTER (WHERE event_name = 'consent_updated' AND consent_scope = ANY(${purpose === "marketing" ? sql`ARRAY['marketing']::text[]` : sql`ARRAY['analytics','marketing']::text[]`})) AS latest_grant_at,
-              MAX(occurred_at) FILTER (WHERE event_name = 'consent_updated' AND consent_scope = 'analytics') AS latest_analytics_at,
-              MAX(occurred_at) FILTER (WHERE consent_scope = ANY(${pgForbidden})) AS latest_downgrade_at
-            FROM events
-            WHERE workspace_id = ${w.id}::uuid
-              AND person_keys && ${pgKeyArr}
-              AND consent_stated = true
-              AND occurred_at <= ${nowIso}::timestamptz`,
-      );
-      const latestWdMs = toMs(wdRes.rows[0]?.max_at);
-      const latestEvGrantMs = toMs(evRes.rows[0]?.latest_grant_at);
-      const latestEvAnalyticsMs = toMs(evRes.rows[0]?.latest_analytics_at);
-      const latestEvDowngradeMs = toMs(evRes.rows[0]?.latest_downgrade_at);
-      const latestGrantMs = Math.max(ledgerEffectiveMs, latestEvGrantMs);
-
-      const blockedByEvent = Number.isFinite(latestEvDowngradeMs) && !(latestGrantMs > latestEvDowngradeMs);
-      const blockedByTable =
-        Number.isFinite(latestWdMs) &&
-        !(latestGrantMs > latestWdMs) &&
-        !(purpose === "analytics" && Number.isFinite(latestEvAnalyticsMs) && latestEvAnalyticsMs === latestWdMs && !(latestEvDowngradeMs >= latestEvAnalyticsMs));
-      if (blockedByEvent || blockedByTable) {
-        consentStatus = "unsubscribed";
-      }
-    }
-    const hasConsent = !suppressed && consentStatus === "subscribed";
-    const safeAttributes = filterRowByPrivacy(
-      DEFAULT_COMMERCE_SCHEMA_GRAPH,
-      "customers",
-      prof.attributes ?? {},
-      "internal_personalization",
-    ).row;
-    return c.json({
-      profile_id: profileId,
-      as_of: nowIso,
-      channel,
-      purpose,
-      address: selectedEndpoint?.address_or_token ?? null,
-      suppressed,
-      consent_status: consentStatus,
-      has_marketing_consent: hasConsent,
-      attributes: safeAttributes,
+  admin.post("/workspaces/:ws/cdp/profiles/recipients/batch", async (c) => {
+    const body = batchSchema.safeParse(await c.req.json().catch(() => null));
+    if (!body.success) return c.json({ error: "invalid_batch" }, 400);
+    const { profile_ids, channel, purpose } = body.data;
+    const as_of = nowOf(deps).toISOString();
+    const rows = await lookupRecipients(deps.db, c.req.param("ws"), profile_ids, channel, purpose, as_of);
+    if (!rows.length) return c.json({ error: "not_found" }, 404);
+    const recipients = rows.map((row) => {
+      if (row.status !== "ok" || row.address) return row;
+      return {
+        profile_id: row.profile_id, status: "no_active_endpoint", suppressed: row.suppressed,
+        consent_status: row.consent_status, has_marketing_consent: false,
+      };
     });
+    return c.json({ as_of, recipients });
   });
 
   mountAdminCdpCrudRoutes(admin, deps, workspaceOf);

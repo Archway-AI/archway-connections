@@ -46,8 +46,12 @@ describe("clickhouse sinks", { skip: ch ? false : SKIP_MESSAGE }, () => {
 
   describe("backfill", () => {
     before(async () => {
+      // A December withdrawal also blocks that person's November history. Keep a separate eligible control.
+      const withdrawn = { identity: { instance_id: "cid_withdrawn", user_id: "cust_withdrawn" }, traits: {} };
       await track([
-        e("evt_bf_marketing", "marketing"), e("evt_bf_analytics", "analytics"), e("evt_bf_unknown", "unknown"), e("evt_bf_denied", "denied"),
+        e("evt_bf_marketing", "marketing"), e("evt_bf_analytics", "analytics"), e("evt_bf_unknown", "unknown", withdrawn),
+        e("evt_bf_denied", "denied", withdrawn),
+        e("evt_bf_nov_withdrawn", "analytics", { ...withdrawn, occurred_at: "2026-11-10T10:00:00Z" }),
         e("evt_bf_nov", "analytics", { occurred_at: "2026-11-10T10:00:00Z" }),
       ]);
     });
@@ -55,13 +59,13 @@ describe("clickhouse sinks", { skip: ch ? false : SKIP_MESSAGE }, () => {
 
     it("exports only events whose scope satisfies analytics, with no raw personal data", async () => {
       const r = await backfillEvents(t.db, target, { workspaceId: w.workspaceId });
-      assert.equal(r.read, 5);
-      assert.equal(r.skippedConsent, 2);
+      assert.equal(r.read, 6);
+      assert.equal(r.skippedConsent, 3);
       assert.equal(r.sent, 3);
       assert.deepEqual(await finalIds(), ["evt_bf_analytics", "evt_bf_marketing", "evt_bf_nov"]);
       const stored = await chQuery(target, "SELECT * FROM events FORMAT TSVRaw");
       for (const v of [EMAIL, PHONE, "Sarah", "203.0.113.9"]) assert.ok(!stored.includes(v), `${v} reached ClickHouse`);
-      assert.equal(await count("SELECT count() FROM events WHERE event_id IN ('evt_bf_unknown', 'evt_bf_denied')"), 0);
+      assert.equal(await count("SELECT count() FROM events WHERE event_id IN ('evt_bf_unknown', 'evt_bf_denied', 'evt_bf_nov_withdrawn')"), 0);
       assert.equal(await count(`SELECT count() FROM events WHERE workspace_id = '${w.workspaceId}' AND has(person_keys, 'uid:cust_main') AND consent_scope IN ('analytics', 'marketing')`), 3);
     });
 
@@ -80,7 +84,7 @@ describe("clickhouse sinks", { skip: ch ? false : SKIP_MESSAGE }, () => {
 
     it("--from and --to select by occurred_at", async () => {
       const r = await backfillEvents(t.db, target, { workspaceId: w.workspaceId, from: new Date("2026-11-01T00:00:00Z"), to: new Date("2026-12-01T00:00:00Z") });
-      assert.deepEqual([r.read, r.sent], [1, 1]);
+      assert.deepEqual([r.read, r.skippedConsent, r.sent], [2, 1, 1]);
     });
 
     it("another workspace's events are not read", async () => {

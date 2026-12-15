@@ -1,5 +1,6 @@
 // Read side of the admin API: the event inspector, the delivery log and per-destination health. Nothing here returns a secret or a raw personal value.
 import { and, asc, desc, eq, gte, inArray, lt, or, sql } from "drizzle-orm";
+import { matchesCommerceId } from "../db/commerce.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { deliveries, deliveryLog, destinations, engineRejections, events, sources } from "../db/schema.ts";
@@ -167,7 +168,7 @@ export async function traceOrder(deps: Deps, workspaceId: string, orderId: strin
       .where(and(
         eq(events.workspaceId, workspaceId),
         or(
-          sql`(${events.payload} -> 'properties' ->> 'order_id') = ${orderId}`,
+          matchesCommerceId("order_id", orderId),
           and(
             sql`(${events.payload} -> 'properties' ->> 'order_id') is null`,
             or(

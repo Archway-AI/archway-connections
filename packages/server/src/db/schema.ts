@@ -89,6 +89,10 @@ export const events = pgTable("events", {
 }, (t) => [
   unique("events_source_event_ux").on(t.sourceId, t.eventId),
   index("events_person_keys_gin").using("gin", t.personKeys),
+  index("events_stated_keys_gin").using("gin", t.personKeys).where(sql`consent_stated = true`),
+  index("events_stated_time_ix").on(t.workspaceId, t.occurredAt).where(sql`consent_stated = true`),
+  index("events_order_ix").on(t.workspaceId, sql`(payload -> 'properties' ->> 'order_id')`).where(sql`octet_length((payload -> 'properties' ->> 'order_id')) <= 1024`),
+  index("events_checkout_ix").on(t.workspaceId, sql`(payload -> 'properties' ->> 'checkout_id')`).where(sql`octet_length((payload -> 'properties' ->> 'checkout_id')) <= 1024`),
   index("events_received_ix").on(t.receivedAt),
   index("events_workspace_time_ix").on(t.workspaceId, t.occurredAt),
   index("events_workspace_event_id_ix").on(t.workspaceId, t.eventId),
@@ -226,7 +230,12 @@ export const consentWithdrawals = pgTable("consent_withdrawals", {
   scope: text("scope", { enum: ["marketing", "analytics", "denied", "unknown"] }).notNull(),
   effectiveAt: ts("effective_at").notNull(),
   updatedAt: ts("updated_at").notNull().defaultNow(),
-}, (t) => [primaryKey({ columns: [t.workspaceId, t.personKey] }), index("consent_withdrawals_effective_ix").on(t.effectiveAt)]);
+}, (t) => [
+  primaryKey({ columns: [t.workspaceId, t.personKey] }),
+  index("consent_withdrawals_effective_ix").on(t.effectiveAt),
+  index("consent_withdrawals_iid_ix").on(t.workspaceId, sql`btrim(substring(person_key from 5))`).where(sql`person_key LIKE 'iid:%'`),
+  index("consent_withdrawals_uid_ix").on(t.workspaceId, sql`btrim(substring(person_key from 5))`).where(sql`person_key LIKE 'uid:%'`),
+]);
 
 export const RETL_DRIVERS = ["postgres", "clickhouse"] as const;
 export const RETL_SYNC_MODES = ["upsert", "insert_only", "diff"] as const;

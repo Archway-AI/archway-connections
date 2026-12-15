@@ -71,6 +71,13 @@
       "when": 1797200100000,
       "tag": "0009_privacy_tombstones",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797336000000,
+      "tag": "0010_perf_indexes",
+      "breakpoints": true
     }
   ]
 }
