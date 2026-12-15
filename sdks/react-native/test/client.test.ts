@@ -400,3 +400,87 @@ test("removing a granted consent purpose discards events queued under that grant
   assert.equal((await client.flush()).accepted, 1);
   assert.deepEqual(names, ["consent_changed"]);
 });
+
+async function captureLifecycle(t: TestContext) {
+  const events: { event_name: string; consent: { scope: string }; identity: { user_id?: string } }[] = [];
+  const host = await receiver(t, async (req, res) => {
+    let body = "";
+    for await (const part of req) body += part;
+    const batch = JSON.parse(body).events;
+    events.push(...batch);
+    res.writeHead(202, { "content-type": "application/json" });
+    res.end(JSON.stringify({ results: batch.map(() => ({ status: "accepted" })) }));
+  });
+  const options = { host, writeKey: "app-source-key", platform: "ios", autoFlush: false, storage: new MemoryStorage() } as const;
+  return { options, events };
+}
+
+test("deferred startup events are discarded on denial even if a grant follows immediately", async (t) => {
+  const { options, events } = await captureLifecycle(t);
+  const client = new ConnectionsClient({ ...options, maxQueueSize: 2 });
+  await client.setConsent({ scope: "marketing" });
+  await client.track("before_start");
+  await client.start();
+  await client.setConsent({ scope: "denied" });
+  await client.setConsent({ scope: "analytics" });
+  await client.flush();
+  assert.deepEqual(events.map((e) => [e.event_name, e.consent.scope]), [
+    ["consent_changed", "denied"], ["consent_changed", "analytics"],
+  ]);
+  await client.dispose();
+  const restarted = new ConnectionsClient(options);
+  await restarted.start();
+  await restarted.flush();
+  assert.deepEqual(events.slice(2).map((e) => e.event_name), ["application_opened"]);
+  await restarted.dispose();
+});
+
+test("deferred startup retains the identity in effect before sign-out", async (t) => {
+  const { options, events } = await captureLifecycle(t);
+  const client = new ConnectionsClient({ ...options, maxQueueSize: 1 });
+  await client.identify("original");
+  await client.start();
+  await client.resetIdentity();
+  await client.flush();
+  assert.deepEqual(events.map((e) => [e.event_name, e.identity.user_id]), [
+    ["identify", "original"], ["application_installed", "original"], ["application_opened", "original"],
+  ]);
+  await client.dispose();
+});
+
+test("deferred startup keeps the consent from capture time after a grant", async (t) => {
+  const { options, events } = await captureLifecycle(t);
+  const first = new ConnectionsClient({ ...options, appVersion: "1".repeat(1500) });
+  await first.start();
+  await first.flush();
+  await first.dispose();
+  events.length = 0;
+  const client = new ConnectionsClient({ ...options, appVersion: "2", maxQueueBytes: 2600 });
+  await client.track("before_start", { padding: "x".repeat(900) });
+  await client.start();
+  await client.setConsent({ scope: "marketing" });
+  await client.flush();
+  const update = events.find((event) => event.event_name === "application_updated");
+  assert.equal(update?.consent.scope, "unknown");
+  await client.dispose();
+});
+
+test("a first consent grant while flushing preserves the acknowledgment of the original batch", async (t) => {
+  const { options, events } = await captureLifecycle(t);
+  let grant = true;
+  const client: ConnectionsClient = new ConnectionsClient({
+    ...options,
+    fetch: async (...args) => {
+      const response = await fetch(...args);
+      if (grant) {
+        grant = false;
+        await client.setConsent({ scope: "analytics" });
+      }
+      return response;
+    },
+  });
+  await client.track("before_grant");
+  assert.equal((await client.flush()).accepted, 2);
+  assert.deepEqual(events.map((e) => e.event_name), ["before_grant", "consent_changed"]);
+  await client.dispose();
+});

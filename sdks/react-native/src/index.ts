@@ -65,6 +65,7 @@ interface Capture {
 
 interface StartupEvent {
   capture: Capture;
+  context: { consent: Consent; userId?: string };
   installation?: Pick<Snapshot, "installed" | "appVersion">;
 }
 
@@ -263,22 +264,23 @@ export class ConnectionsClient {
       const state = await this.load();
       const firstActive = this.options.appState ? this.options.appState.currentState : "active";
       const version = this.options.appVersion;
+      const context = { consent: state.consent, userId: this.userId };
       this.startupEvents = [];
       if (!state.installed) {
         this.startupEvents.push({
-          capture: this.capture("track", "application_installed"),
+          context, capture: this.capture("track", "application_installed"),
           installation: { installed: true, appVersion: version },
         });
       } else if (version !== undefined && version !== state.appVersion) {
         if (state.appVersion === undefined) await this.save({ ...state, appVersion: version });
         else {
           this.startupEvents.push({
-            capture: this.capture("track", "application_updated", { previous_version: state.appVersion }),
+            context, capture: this.capture("track", "application_updated", { previous_version: state.appVersion }),
             installation: { installed: true, appVersion: version },
           });
         }
       }
-      if (firstActive === "active") this.startupEvents.push({ capture: this.capture("track", "application_opened") });
+      if (firstActive === "active") this.startupEvents.push({ context, capture: this.capture("track", "application_opened") });
       await this.enqueueStartup();
       this.active = firstActive === "active";
       this.started = true;
@@ -327,7 +329,10 @@ export class ConnectionsClient {
       }
       const queue = restrictive ? [] : state.queue;
       const consentEpoch = (state.consentEpoch ?? 0) + Number(restrictive);
-      const [id] = await this.append({ ...state, consent: next, consentEpoch, queue }, [change]);
+      // Discard deferred captures on restriction without reporting the install again on restart.
+      const installation = restrictive ? this.startupEvents[0]?.installation : undefined;
+      const [id] = await this.append({ ...state, ...installation, consent: next, consentEpoch, queue }, [change]);
+      if (restrictive) this.startupEvents = [];
       this.restrictionPending = false;
       this.schedule();
       return id!;
@@ -504,7 +509,7 @@ export class ConnectionsClient {
       const first = this.startupEvents[0]!;
       const state = await this.load();
       try {
-        await this.append({ ...state, ...first.installation }, [first.capture]);
+        await this.append({ ...state, ...first.installation }, [first.capture], first.context);
       } catch (error) {
         if (error instanceof ConnectionsError && error.code === "queue_full") return;
         throw error;
@@ -523,7 +528,7 @@ export class ConnectionsClient {
         await this.enqueueStartup();
         const state = await this.load();
         if (state.queue.length > 0) {
-          return { batch: this.batch(state.queue), consentEpoch: state.consentEpoch };
+          return { batch: this.batch(state.queue), consentEpoch: state.consentEpoch ?? 0 };
         }
       });
       if (!selection) break;
@@ -532,7 +537,7 @@ export class ConnectionsClient {
       await this.serial(async () => {
         if (controller.signal.aborted) return;
         const state = await this.load();
-        if (state.consentEpoch !== selection.consentEpoch) return;
+        if ((state.consentEpoch ?? 0) !== selection.consentEpoch) return;
         await this.save({ ...state, queue: state.queue.slice(selection.batch.length) });
         for (const key of ["accepted", "duplicated", "rejected", "dropped", "quarantined"] as const) total[key] += report[key];
       });
@@ -540,7 +545,10 @@ export class ConnectionsClient {
     return total;
   }
 
-  private async append(state: Snapshot, events: Capture[]): Promise<string[]> {
+  private async append(
+    state: Snapshot, events: Capture[],
+    context: StartupEvent["context"] = { consent: state.consent, userId: this.userId },
+  ): Promise<string[]> {
     if (state.queue.length + events.length > this.maxQueueSize) throw new ConnectionsError("queue_full", "offline queue is full");
     let bytes = state.queue.reduce((total, entry) => total + entry.bytes, 0);
     const queue = [...state.queue];
@@ -555,7 +563,7 @@ export class ConnectionsClient {
         occurred_at: event.occurredAt,
         source: this.options.platform,
         environment: this.options.environment ?? "production",
-        identity: { instance_id: state.installationId, user_id: event.userId ?? this.userId },
+        identity: { instance_id: state.installationId, user_id: event.userId ?? context.userId },
         traits: event.traits,
         context: {
           locale: this.options.locale, timezone: this.options.timezone,
@@ -564,7 +572,7 @@ export class ConnectionsClient {
             os_version: this.options.osVersion, ...event.device,
           },
         },
-        consent: state.consent,
+        consent: context.consent,
         properties: event.properties,
       });
       const size = utf8Size(json);
