@@ -284,3 +284,143 @@ fn blocking_capture_flushes_partial_batches_to_make_room() {
     assert_eq!(client.shutdown().unwrap().accepted, 2);
     receiver.join().unwrap();
 }
+
+#[test]
+fn receipt_ids_match_frozen_events_even_if_guardrails_reorder_results() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = Client::new(configured(&listener)).unwrap();
+    let receiver = thread::spawn(move || {
+        for valid in [false, true] {
+            let mut stream = listener.accept().unwrap().0;
+            let (_, body) = request(&mut stream);
+            let envelope: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let events = envelope["events"].as_array().unwrap();
+            let second = &events[1]["event_id"];
+            let first = if valid {
+                &events[0]["event_id"]
+            } else {
+                second
+            };
+            let results = serde_json::json!({
+                "results": [
+                    { "status": "accepted", "event_id": second },
+                    { "status": "dropped_guardrail", "event_id": first }
+                ]
+            });
+            reply(&mut stream, 202, "", &results.to_string());
+        }
+    });
+    client
+        .track(TrackEvent::new("blocked_by_guardrail"))
+        .unwrap();
+    client.track(TrackEvent::new("not_blocked")).unwrap();
+    let bad_receipt = client.flush().unwrap();
+    let first_result = (
+        bad_receipt.failed,
+        bad_receipt.accepted,
+        bad_receipt.dropped,
+    );
+
+    client
+        .track(TrackEvent::new("blocked_by_guardrail"))
+        .unwrap();
+    client.track(TrackEvent::new("not_blocked")).unwrap();
+    let reordered_receipt = client.shutdown().unwrap();
+    receiver.join().unwrap();
+    assert_eq!(first_result, (2, 0, 0));
+    assert_eq!(
+        (
+            reordered_receipt.failed,
+            reordered_receipt.accepted,
+            reordered_receipt.dropped
+        ),
+        (2, 1, 1)
+    );
+}
+
+#[test]
+fn known_400_does_not_retry_incomplete_content_length_or_timed_out_chunks() {
+    for chunked in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = configured(&listener);
+        config.timeout = Duration::from_millis(250);
+        let client = Client::new(config).unwrap();
+        let receiver = thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let _ = request(&mut stream);
+            if chunked {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n{",
+                    )
+                    .unwrap();
+                thread::sleep(Duration::from_millis(600));
+            } else {
+                stream
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 32\r\n\r\n{")
+                    .unwrap();
+            }
+            drop(stream);
+            thread::sleep(Duration::from_millis(75));
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_err(), "a known 400 status was retried");
+        });
+        client
+            .track(TrackEvent::new("invalid_fixture_event"))
+            .unwrap();
+        let stats = client.shutdown().unwrap();
+        receiver.join().unwrap();
+        assert_eq!((stats.failed, stats.last_status), (1, Some(400)));
+    }
+}
+
+#[test]
+fn refuses_partial_or_null_receipt_ids_and_accepted_400_receipts() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = Client::new(configured(&listener)).unwrap();
+    let receiver = thread::spawn(move || {
+        for attempt in 1..=4 {
+            let mut stream = listener.accept().unwrap().0;
+            let (_, body) = request(&mut stream);
+            let envelope: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let events = envelope["events"].as_array().unwrap();
+            let id = |i: usize| &events[i]["event_id"];
+            let results = match attempt {
+                1 => {
+                    serde_json::json!([{"status":"accepted","event_id": id(0)}, {"status":"accepted"}])
+                }
+                2 => {
+                    serde_json::json!([{"status":"accepted","event_id":null}, {"status":"accepted","event_id":null}])
+                }
+                3 => {
+                    serde_json::json!([{"status":"accepted","event_id":id(0)}, {"status":"accepted","event_id":id(1)}])
+                }
+                _ => {
+                    serde_json::json!([{"status":"rejected","event_id":id(0)}, {"status":"rejected","event_id":id(1)}])
+                }
+            };
+            reply(
+                &mut stream,
+                if attempt >= 3 { 400 } else { 202 },
+                "",
+                &serde_json::json!({"results":results}).to_string(),
+            );
+        }
+    });
+    for _ in 0..4 {
+        client.track(TrackEvent::new("first_event")).unwrap();
+        client.track(TrackEvent::new("second_event")).unwrap();
+        client.flush().unwrap();
+    }
+    receiver.join().unwrap();
+    let stats = client.shutdown().unwrap();
+    assert_eq!(
+        (
+            stats.failed,
+            stats.accepted,
+            stats.rejected,
+            stats.last_status
+        ),
+        (6, 0, 2, Some(400))
+    );
+}

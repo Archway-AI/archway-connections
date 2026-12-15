@@ -49,6 +49,7 @@ interface Snapshot {
   installed: boolean;
   appVersion?: string;
   consent: Consent;
+  consentEpoch?: number;
 }
 
 interface Capture {
@@ -60,6 +61,11 @@ interface Capture {
   traits?: JsonObject;
   userId?: string;
   device?: { push_token: string; push_permission?: PushPermission };
+}
+
+interface StartupEvent {
+  capture: Capture;
+  installation?: Pick<Snapshot, "installed" | "appVersion">;
 }
 
 function origin(raw: string): string {
@@ -133,7 +139,7 @@ function restricts(before: Consent, after: Consent): boolean {
   return scopeRank[after.scope] < scopeRank[before.scope]
     || after.gpc === true && before.gpc !== true
     || (["analytics_storage", "ad_storage", "ad_user_data", "ad_personalization"] as const).some((key) =>
-      after[key] !== before[key] && after[key] !== "granted" && after[key] !== undefined);
+      after[key] !== before[key] && after[key] !== "granted" && (after[key] !== undefined || before[key] === "granted"));
 }
 
 function retryDelay(header: string | null, attempt: number, base: number, max: number): number {
@@ -149,11 +155,26 @@ function retryable(status: number): boolean {
   return [408, 425, 429].includes(status) || status >= 500 && status <= 599;
 }
 
-function summarize(payload: unknown, count: number): FlushResult {
-  if (!object(payload) || !Array.isArray(payload.results) || payload.results.length !== count) {
+function summarize(payload: unknown, batch: QueuedEvent[]): FlushResult {
+  if (!object(payload) || !Array.isArray(payload.results) || payload.results.length !== batch.length) {
     throw new ConnectionsError("invalid_response", "collector returned incomplete event results");
   }
   const counts: FlushResult = { accepted: 0, duplicated: 0, rejected: 0, dropped: 0, quarantined: 0 };
+  if (payload.results.some((result) => object(result) && Object.hasOwn(result, "event_id"))) {
+    const unclaimed = new Map<string, number>();
+    for (const entry of batch) {
+      const { event_id } = JSON.parse(entry.json) as { event_id: string };
+      unclaimed.set(event_id, (unclaimed.get(event_id) ?? 0) + 1);
+    }
+    for (const result of payload.results) {
+      const id: unknown = result?.event_id;
+      const available = typeof id === "string" ? unclaimed.get(id) : undefined;
+      if (typeof id !== "string" || !available) {
+        throw new ConnectionsError("invalid_response", "collector receipt ID did not match the batch");
+      }
+      unclaimed.set(id, available - 1);
+    }
+  }
   for (const result of payload.results) {
     switch (result?.status) {
       case "accepted": counts.accepted++; break;
@@ -167,6 +188,19 @@ function summarize(payload: unknown, count: number): FlushResult {
     }
   }
   return counts;
+}
+
+function waitForRetry(delay: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, delay);
+    signal.addEventListener("abort", done, { once: true });
+  });
 }
 
 export class ConnectionsClient {
@@ -188,6 +222,9 @@ export class ConnectionsClient {
   private snapshot?: Snapshot;
   private processing: Promise<unknown> = Promise.resolve();
   private drain?: Promise<FlushResult>;
+  private activeDrain?: AbortController;
+  private restrictionPending = false;
+  private startupEvents: StartupEvent[] = [];
   private timer?: ReturnType<typeof setTimeout>;
   private subscriptions: Subscription[] = [];
   private started = false;
@@ -225,14 +262,24 @@ export class ConnectionsClient {
       if (this.started) return;
       const state = await this.load();
       const firstActive = this.options.appState ? this.options.appState.currentState : "active";
-      const next = { ...state, installed: true, appVersion: this.options.appVersion ?? state.appVersion };
-      const events: Capture[] = [];
-      if (!state.installed) events.push(this.capture("track", "application_installed"));
-      if (state.installed && state.appVersion !== undefined && this.options.appVersion !== undefined && this.options.appVersion !== state.appVersion) {
-        events.push(this.capture("track", "application_updated", { previous_version: state.appVersion }));
+      const version = this.options.appVersion;
+      this.startupEvents = [];
+      if (!state.installed) {
+        this.startupEvents.push({
+          capture: this.capture("track", "application_installed"),
+          installation: { installed: true, appVersion: version },
+        });
+      } else if (version !== undefined && version !== state.appVersion) {
+        if (state.appVersion === undefined) await this.save({ ...state, appVersion: version });
+        else {
+          this.startupEvents.push({
+            capture: this.capture("track", "application_updated", { previous_version: state.appVersion }),
+            installation: { installed: true, appVersion: version },
+          });
+        }
       }
-      if (firstActive === "active") events.push(this.capture("track", "application_opened"));
-      await this.append(next, events);
+      if (firstActive === "active") this.startupEvents.push({ capture: this.capture("track", "application_opened") });
+      await this.enqueueStartup();
       this.active = firstActive === "active";
       this.started = true;
       const app = this.options.appState?.addEventListener("change", (value) => {
@@ -268,11 +315,20 @@ export class ConnectionsClient {
     const next = jsonCopy(consent);
     if (!consentValid(next)) throw new ConnectionsError("invalid_event", "invalid consent");
     const change = this.capture("consent", "consent_changed", {}, idempotencyKey);
+    this.ensureOpen();
+    if (this.snapshot && restricts(this.snapshot.consent, next)) this.activeDrain?.abort();
     return this.serial(async () => {
       this.ensureOpen();
       const state = await this.load();
-      const queue = restricts(state.consent, next) ? [] : state.queue;
-      const [id] = await this.append({ ...state, consent: next, queue }, [change]);
+      const restrictive = this.restrictionPending || restricts(state.consent, next);
+      if (restrictive) {
+        this.restrictionPending = true;
+        this.activeDrain?.abort();
+      }
+      const queue = restrictive ? [] : state.queue;
+      const consentEpoch = (state.consentEpoch ?? 0) + Number(restrictive);
+      const [id] = await this.append({ ...state, consent: next, consentEpoch, queue }, [change]);
+      this.restrictionPending = false;
       this.schedule();
       return id!;
     });
@@ -292,23 +348,17 @@ export class ConnectionsClient {
   }
 
   flush(): Promise<FlushResult> {
+    if (this.closed) return Promise.reject(new ConnectionsError("closed", "Connections client is disposed"));
     if (!this.drain) {
-      const task = this.serial(async () => {
-        this.ensureOpen();
-        clearTimeout(this.timer);
-        this.timer = undefined;
-        let state = await this.load();
-        const total: FlushResult = { accepted: 0, duplicated: 0, rejected: 0, dropped: 0, quarantined: 0 };
-        while (state.queue.length > 0) {
-          const batch = this.batch(state.queue);
-          const report = await this.deliver(`{"events":[${batch.map((entry) => entry.json).join(",")}]}`, batch.length);
-          state = { ...state, queue: state.queue.slice(batch.length) };
-          await this.save(state);
-          for (const key of ["accepted", "duplicated", "rejected", "dropped", "quarantined"] as const) total[key] += report[key];
-        }
-        return total;
+      clearTimeout(this.timer);
+      this.timer = undefined;
+      const controller = new AbortController();
+      const task = this.drainQueue(controller);
+      this.drain = task.finally(() => {
+        this.activeDrain = undefined;
+        this.drain = undefined;
+        if (controller.signal.aborted) this.schedule();
       });
-      this.drain = task.finally(() => { this.drain = undefined; });
     }
     return this.drain;
   }
@@ -316,6 +366,7 @@ export class ConnectionsClient {
   async dispose(): Promise<void> {
     await this.serial(async () => {
       this.closed = true;
+      this.activeDrain?.abort();
       clearTimeout(this.timer);
       this.timer = undefined;
       for (const subscription of this.subscriptions.splice(0)) subscription.remove();
@@ -384,6 +435,8 @@ export class ConnectionsClient {
         const data: unknown = JSON.parse(raw);
         if (!object(data) || data.version !== 1 || typeof data.installationId !== "string"
           || typeof data.installed !== "boolean" || !consentValid(data.consent)
+          || data.consentEpoch !== undefined && (typeof data.consentEpoch !== "number"
+            || !Number.isSafeInteger(data.consentEpoch) || data.consentEpoch < 0)
           || !Array.isArray(data.queue) || !data.queue.every((entry) => object(entry)
             && typeof entry.json === "string" && entry.bytes === utf8Size(entry.json)
             && entry.bytes <= MAX_BATCH_BYTES - BATCH_WRAPPER_BYTES)) {
@@ -430,6 +483,7 @@ export class ConnectionsClient {
     try {
       return await this.serial(async () => {
         this.ensureOpen();
+        this.ensureConsentPersisted();
         const [id] = await this.append(await this.load(), [event]);
         if (event.userId !== undefined) this.userId = event.userId;
         this.schedule();
@@ -438,6 +492,52 @@ export class ConnectionsClient {
     } finally {
       this.pendingCaptures--;
     }
+  }
+
+  private ensureConsentPersisted(): void {
+    if (this.restrictionPending) throw new ConnectionsError("storage_error", "restrictive consent change is pending persistence");
+  }
+
+  private async enqueueStartup(): Promise<void> {
+    if (this.restrictionPending) return;
+    while (this.startupEvents.length > 0) {
+      const first = this.startupEvents[0]!;
+      const state = await this.load();
+      try {
+        await this.append({ ...state, ...first.installation }, [first.capture]);
+      } catch (error) {
+        if (error instanceof ConnectionsError && error.code === "queue_full") return;
+        throw error;
+      }
+      this.startupEvents.shift();
+    }
+  }
+
+  private async drainQueue(controller: AbortController): Promise<FlushResult> {
+    const total: FlushResult = { accepted: 0, duplicated: 0, rejected: 0, dropped: 0, quarantined: 0 };
+    while (!controller.signal.aborted) {
+      const selection = await this.serial(async () => {
+        if (this.closed || controller.signal.aborted) return;
+        this.ensureConsentPersisted();
+        this.activeDrain = controller;
+        await this.enqueueStartup();
+        const state = await this.load();
+        if (state.queue.length > 0) {
+          return { batch: this.batch(state.queue), consentEpoch: state.consentEpoch };
+        }
+      });
+      if (!selection) break;
+      const report = await this.deliver(selection.batch, controller.signal);
+      if (!report) break;
+      await this.serial(async () => {
+        if (controller.signal.aborted) return;
+        const state = await this.load();
+        if (state.consentEpoch !== selection.consentEpoch) return;
+        await this.save({ ...state, queue: state.queue.slice(selection.batch.length) });
+        for (const key of ["accepted", "duplicated", "rejected", "dropped", "quarantined"] as const) total[key] += report[key];
+      });
+    }
+    return total;
   }
 
   private async append(state: Snapshot, events: Capture[]): Promise<string[]> {
@@ -489,11 +589,11 @@ export class ConnectionsClient {
   }
 
   private schedule(): void {
-    if (this.closed || this.options.autoFlush === false || this.timer !== undefined || this.snapshot?.queue.length === 0) return;
+    if (this.closed || this.restrictionPending || this.options.autoFlush === false || this.timer !== undefined || !this.snapshot?.queue.length) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
       this.background(this.flush());
-    }, (this.snapshot?.queue.length ?? 0) >= this.batchSize ? 0 : this.interval);
+    }, this.snapshot.queue.length >= Math.min(this.batchSize, this.maxQueueSize) ? 0 : this.interval);
   }
 
   private background(operation: Promise<unknown>): void {
@@ -515,29 +615,39 @@ export class ConnectionsClient {
     return batch;
   }
 
-  private async deliver(body: string, size: number): Promise<FlushResult> {
+  private async deliver(batch: QueuedEvent[], signal: AbortSignal): Promise<FlushResult | undefined> {
+    const body = `{"events":[${batch.map((entry) => entry.json).join(",")}]}`;
     const headers = { authorization: `Bearer ${this.options.writeKey}`, "content-type": "application/json" };
-    for (let attempt = 0; ; attempt++) {
+    for (let attempt = 0; !signal.aborted; attempt++) {
       let res: Awaited<ReturnType<ConnectionsClient["request"]>> | undefined;
       try {
-        res = await this.request(this.host + "/v1/batch", { method: "POST", body, headers }, true);
+        res = await this.request(this.host + "/v1/batch", { method: "POST", body, headers }, true, signal);
       } catch (error) {
+        if (signal.aborted) return;
         if (attempt >= this.maxRetries || !(error instanceof ConnectionsError) || error.code !== "network_error") throw error;
       }
+      if (signal.aborted) return;
       if (res && (res.ok || res.status === 400 && object(res.data) && Array.isArray(res.data.results))) {
-        return summarize(res.data, size);
+        const report = summarize(res.data, batch);
+        if (res.status === 400 && (report.accepted > 0 || report.duplicated > 0 || report.rejected === 0)) {
+          throw new ConnectionsError("invalid_response", "collector receipt contradicts HTTP 400", 400);
+        }
+        return report;
       }
       const delay = retryDelay(res?.retryAfter ?? null, attempt, this.retryBase, this.retryMax);
       if (res && (!retryable(res.status) || attempt >= this.maxRetries || delay > this.retryMax)) {
         throw new ConnectionsError("http_error", `collector returned HTTP ${res.status}`, res.status);
       }
-      await new Promise<void>((resolve) => setTimeout(resolve, delay));
+      await waitForRetry(delay, signal);
     }
   }
 
-  private async request(url: string, options: RequestInit, collection = false) {
+  private async request(url: string, options: RequestInit, collection = false, signal?: AbortSignal) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), this.timeout);
+    const cancel = () => controller.abort();
+    if (signal?.aborted) cancel();
+    signal?.addEventListener("abort", cancel, { once: true });
+    const timeout = setTimeout(cancel, this.timeout);
     try {
       const response = await this.fetcher(url, { ...options, redirect: "manual", signal: controller.signal });
       if (response.redirected || response.type === "opaqueredirect" || response.status >= 300 && response.status < 400) {
@@ -551,14 +661,19 @@ export class ConnectionsClient {
       let data: unknown;
       try { data = await this.responseJson(response); }
       catch {
-        if (controller.signal.aborted) throw new ConnectionsError("network_error", "HTTP request timed out");
-        if (response.status !== 400) throw new ConnectionsError("invalid_response", "service returned invalid JSON");
+        if (response.status !== 400) {
+          if (controller.signal.aborted) throw new ConnectionsError("network_error", "HTTP request timed out");
+          throw new ConnectionsError("invalid_response", "service returned invalid JSON");
+        }
       }
       return { ok: response.ok, status: response.status, retryAfter: response.headers.get("retry-after"), data };
     } catch (error) {
       if (error instanceof ConnectionsError) throw error;
       throw new ConnectionsError("network_error", "HTTP request failed");
-    } finally { clearTimeout(timeout); }
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", cancel);
+    }
   }
 
   private async responseJson(response: Response): Promise<unknown> {

@@ -5,7 +5,7 @@ pub use transport::{BatchRequest, BatchResponse, Transport, TransportError};
 
 use event::FrozenEvent;
 use serde::Deserialize;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error as StdError;
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex};
@@ -112,7 +112,7 @@ pub struct DeliveryStats {
 
 struct QueuedEvent {
     added: Instant,
-    json: Vec<u8>,
+    event: FrozenEvent,
 }
 
 #[derive(Default)]
@@ -235,7 +235,10 @@ impl Client {
         queue.enqueued += 1;
         queue.pending.push_back(QueuedEvent {
             added: Instant::now(),
-            json,
+            event: FrozenEvent {
+                id: id.clone(),
+                json,
+            },
         });
         self.shared.changed.notify_all();
         Ok(Capture::Queued { event_id: id })
@@ -308,29 +311,29 @@ fn drain(shared: &Shared, config: &Config, endpoint: &str, transport: &impl Tran
 
         let mut body = b"{\"events\":[".to_vec();
         let mut byte_count = 0;
-        let mut count = 0;
+        let mut ids = Vec::new();
         while let Some(item) = queue.pending.front() {
-            let separator = usize::from(count > 0);
-            if count == config.max_batch_size
-                || body.len() + separator + item.json.len() + 2 > MAX_BATCH_BYTES
+            let separator = usize::from(!ids.is_empty());
+            if ids.len() == config.max_batch_size
+                || body.len() + separator + item.event.json.len() + 2 > MAX_BATCH_BYTES
             {
                 break;
             }
-            let event = queue.pending.pop_front().unwrap();
+            let event = queue.pending.pop_front().unwrap().event;
             if separator > 0 {
                 body.push(b',');
             }
             body.extend_from_slice(&event.json);
             byte_count += event.json.len();
-            count += 1;
+            ids.push(event.id);
         }
         body.extend_from_slice(b"]}");
         drop(queue);
 
-        let result = deliver(transport, config, endpoint, &body, count);
+        let result = deliver(transport, config, endpoint, &body, &ids);
         queue = shared.queue.lock().unwrap();
         queue.bytes -= byte_count;
-        queue.completed += count;
+        queue.completed += ids.len();
         queue.stats.accepted += result.accepted;
         queue.stats.duplicated += result.duplicated;
         queue.stats.rejected += result.rejected;
@@ -347,8 +350,9 @@ fn deliver(
     config: &Config,
     endpoint: &str,
     body: &[u8],
-    count: usize,
+    ids: &[String],
 ) -> DeliveryStats {
+    let count = ids.len();
     for attempt in 0..=config.max_retries {
         let reply = transport.send(BatchRequest {
             endpoint,
@@ -358,7 +362,7 @@ fn deliver(
         });
         let (status, retryable, retry_after) = match reply {
             Ok(response) if (200..300).contains(&response.status) || response.status == 400 => {
-                let parsed = summarize(&response, count);
+                let parsed = summarize(&response, ids);
                 if let Some(stats) = parsed {
                     return stats;
                 }
@@ -420,21 +424,43 @@ struct Results {
 #[derive(Deserialize)]
 struct ItemResult {
     status: String,
+    #[serde(default, deserialize_with = "present_receipt_id")]
+    event_id: Option<String>,
 }
 
-fn summarize(response: &BatchResponse, count: usize) -> Option<DeliveryStats> {
+fn present_receipt_id<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
+}
+
+fn summarize(response: &BatchResponse, ids: &[String]) -> Option<DeliveryStats> {
     if response.body.len() > MAX_RESPONSE_BYTES {
         return None;
     }
     let results: Results = serde_json::from_slice(&response.body).ok()?;
-    if results.results.len() != count {
+    if results.results.len() != ids.len() {
         return None;
+    }
+    let has_ids = results
+        .results
+        .iter()
+        .any(|result| result.event_id.is_some());
+    let mut unclaimed = HashMap::new();
+    if has_ids {
+        for id in ids {
+            *unclaimed.entry(id.as_str()).or_insert(0_usize) += 1;
+        }
     }
     let mut stats = DeliveryStats {
         last_status: Some(response.status),
         ..DeliveryStats::default()
     };
     for result in results.results {
+        if has_ids {
+            let available = unclaimed.get_mut(result.event_id.as_deref()?)?;
+            *available = available.checked_sub(1)?;
+        }
         match result.status.as_str() {
             "accepted" => stats.accepted += 1,
             "duplicate" => stats.duplicated += 1,
@@ -443,6 +469,11 @@ fn summarize(response: &BatchResponse, count: usize) -> Option<DeliveryStats> {
             "quarantined_contract" => stats.quarantined += 1,
             _ => stats.failed += 1,
         }
+    }
+    if response.status == 400
+        && (stats.accepted > 0 || stats.duplicated > 0 || stats.rejected == 0 || stats.failed > 0)
+    {
+        return None;
     }
     Some(stats)
 }

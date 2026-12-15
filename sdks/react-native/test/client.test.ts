@@ -208,8 +208,8 @@ test("serializes flush and consent changes without losing or leaking newly queue
   const changed = client.setConsent({ scope: "denied" });
   const newConsent = client.track("captured_after_downgrade");
   release();
-  assert.equal((await draining).accepted, 2);
-  assert.equal((await parallelFlush).accepted, 2);
+  assert.equal((await draining).accepted, 0);
+  assert.equal((await parallelFlush).accepted, 0);
   await Promise.all([oldConsent, changed, newConsent]);
   await client.dispose();
 
@@ -219,4 +219,184 @@ test("serializes flush and consent changes without losing or leaking newly queue
   assert.equal(bodies.length, 2);
   assert.deepEqual(JSON.parse(bodies[1]!).events.map(({ event_name, consent }: { event_name: string; consent: { scope: string } }) =>
     [event_name, consent.scope]), [["consent_changed", "denied"], ["captured_after_downgrade", "denied"]]);
+});
+
+test("a persisted downgrade interrupts an in-flight batch before sending the next old batch", async (t) => {
+  const delivered: { event_name: string; consent: { scope: string } }[] = [];
+  let firstArrived!: () => void;
+  let release!: () => void;
+  const arrived = new Promise<void>((resolve) => { firstArrived = resolve; });
+  const responseMayComplete = new Promise<void>((resolve) => { release = resolve; });
+  const host = await receiver(t, async (req, res) => {
+    let body = "";
+    for await (const part of req) body += part;
+    const { events } = JSON.parse(body);
+    delivered.push(...events);
+    if (delivered.length === 1) {
+      firstArrived();
+      await responseMayComplete;
+    }
+    res.writeHead(202, { "content-type": "application/json" });
+    res.end(JSON.stringify({ results: events.map(() => ({ status: "accepted" })) }));
+  });
+  const storage = new MemoryStorage();
+  const options = { host, writeKey: "app-source-key", platform: "ios", storage, autoFlush: false, batchSize: 1 } as const;
+  const client = new ConnectionsClient(options);
+  await client.setConsent({ scope: "marketing" });
+  await client.track("must_remain_unsent");
+  const draining = client.flush();
+  await arrived;
+  const changed = client.setConsent({ scope: "denied" });
+  const savedBeforeResponse = await Promise.race([changed.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 800))]);
+  release();
+  await Promise.all([draining, changed]);
+  await client.dispose();
+
+  const restarted = new ConnectionsClient(options);
+  assert.deepEqual(await restarted.getConsent(), { scope: "denied" });
+  await restarted.flush();
+  assert.equal(savedBeforeResponse, true);
+  assert.deepEqual(delivered.map(({ event_name, consent }) => [event_name, consent.scope]), [
+    ["consent_changed", "marketing"], ["consent_changed", "denied"],
+  ]);
+});
+
+test("a downgrade stops an old-consent Retry-After wait", async (t) => {
+  const batches: string[][] = [];
+  let awaitingRetry!: () => void;
+  const firstResponseRead = new Promise<void>((resolve) => { awaitingRetry = resolve; });
+  const host = await receiver(t, async (req, res) => {
+    let body = "";
+    for await (const part of req) body += part;
+    const { events } = JSON.parse(body);
+    batches.push(events.map(({ consent }: { consent: { scope: string } }) => consent.scope));
+    res.writeHead(batches.length === 1 ? 503 : 202, { "content-type": "application/json", "retry-after": "2" });
+    res.end(JSON.stringify({ results: events.map(() => ({ status: "accepted" })) }));
+  });
+  const client = new ConnectionsClient({
+    host, writeKey: "app-source-key", platform: "ios", autoFlush: false,
+    fetch: async (...args) => {
+      const response = await fetch(...args);
+      if (response.status === 503) awaitingRetry();
+      return response;
+    },
+  });
+  await client.setConsent({ scope: "marketing" });
+  await client.track("never_retry_old_consent");
+  const draining = client.flush();
+  await firstResponseRead;
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const started = Date.now();
+  await client.setConsent({ scope: "denied" });
+  await draining;
+  await client.flush();
+  assert.ok(Date.now() - started < 1000);
+  assert.deepEqual(batches, [["marketing", "marketing"], ["denied"]]);
+});
+
+test("a full restored queue still drains with lifecycle and navigation wired", async (t) => {
+  const names: string[] = [];
+  let delivered!: () => void;
+  const lifecycleDelivered = new Promise<void>((resolve) => { delivered = resolve; });
+  const host = await receiver(t, async (req, res) => {
+    let body = "";
+    for await (const part of req) body += part;
+    const { events } = JSON.parse(body);
+    names.push(...events.map(({ event_name }: { event_name: string }) => event_name));
+    if (names.includes("application_opened")) delivered();
+    res.writeHead(202, { "content-type": "application/json" });
+    res.end(JSON.stringify({ results: events.map(() => ({ status: "accepted" })) }));
+  });
+  const storage = new MemoryStorage();
+  const options = { host, writeKey: "app-source-key", platform: "ios", storage, maxQueueSize: 1 } as const;
+  const first = new ConnectionsClient({ ...options, autoFlush: false });
+  await first.track("restored_at_capacity");
+  await first.dispose();
+  let onScreen: ((name: string) => void) | undefined;
+  const reopened = new ConnectionsClient({
+    ...options, flushIntervalMs: 5,
+    navigation: { subscribe(handler) { onScreen = handler; return { remove() { onScreen = undefined; } }; } },
+  });
+  await reopened.start();
+  assert.equal(typeof onScreen, "function");
+  await Promise.race([
+    lifecycleDelivered,
+    new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("startup lifecycle did not drain")), 1500)),
+  ]);
+  await reopened.flush();
+  onScreen?.("Settings");
+  await reopened.getConsent(); // Wait for the navigation capture before asking for a drain.
+  await reopened.flush();
+  assert.deepEqual(names, ["restored_at_capacity", "application_installed", "application_opened", "screen_view"]);
+  await reopened.dispose();
+});
+
+test("matches supplied receipt IDs as a multiset and leaves a mismatched batch queued", async (t) => {
+  const sent: string[] = [];
+  const host = await receiver(t, async (req, res) => {
+    let body = "";
+    for await (const part of req) body += part;
+    sent.push(body);
+    const { events } = JSON.parse(body);
+    const first = events[0].event_id;
+    const second = events[1].event_id;
+    const results = [
+      { event_id: second, status: "accepted" },
+      { event_id: sent.length === 1 ? second : first, status: "dropped_guardrail" },
+    ];
+    res.writeHead(202, { "content-type": "application/json" });
+    res.end(JSON.stringify({ results }));
+  });
+  const storage = new MemoryStorage();
+  const client = new ConnectionsClient({ host, writeKey: "app-source-key", platform: "ios", storage, autoFlush: false });
+  await client.track("before_guardrail", {}, "guardrail");
+  await client.track("kept_by_guardrail", {}, "kept");
+  await assert.rejects(client.flush(), { code: "invalid_response" });
+  await client.dispose();
+  const reopened = new ConnectionsClient({ host, writeKey: "app-source-key", platform: "ios", storage, autoFlush: false });
+  assert.deepEqual(await reopened.flush(), { accepted: 1, duplicated: 0, dropped: 1, rejected: 0, quarantined: 0 });
+  assert.equal(sent[0], sent[1]);
+});
+
+test("rejects partial receipt IDs, explicit null IDs, and accepted HTTP 400 receipts", async (t) => {
+  let attempt = 0;
+  const host = await receiver(t, async (req, res) => {
+    let body = "";
+    for await (const part of req) body += part;
+    const { events } = JSON.parse(body);
+    attempt++;
+    const id = (index: number) => events[index].event_id;
+    const results = [
+      { event_id: attempt === 2 ? null : id(0), status: attempt === 4 ? "rejected" : "accepted" },
+      { event_id: attempt === 1 ? undefined : attempt === 2 ? null : id(1), status: attempt === 4 ? "rejected" : "accepted" },
+    ];
+    res.writeHead(attempt >= 3 ? 400 : 202, { "content-type": "application/json" });
+    res.end(JSON.stringify({ results }));
+  });
+  const client = new ConnectionsClient({ host, writeKey: "app-source-key", platform: "ios", autoFlush: false });
+  await client.track("first_event");
+  await client.track("second_event");
+  await assert.rejects(client.flush(), { code: "invalid_response" });
+  await assert.rejects(client.flush(), { code: "invalid_response" });
+  await assert.rejects(client.flush(), { code: "invalid_response", status: 400 });
+  assert.equal((await client.flush()).rejected, 2);
+  assert.equal(attempt, 4);
+});
+
+test("removing a granted consent purpose discards events queued under that grant", async (t) => {
+  const names: string[] = [];
+  const host = await receiver(t, async (req, res) => {
+    let body = "";
+    for await (const part of req) body += part;
+    const { events } = JSON.parse(body);
+    names.push(...events.map(({ event_name }: { event_name: string }) => event_name));
+    res.writeHead(202, { "content-type": "application/json" });
+    res.end(JSON.stringify({ results: events.map(() => ({ status: "accepted" })) }));
+  });
+  const client = new ConnectionsClient({ host, writeKey: "app-source-key", platform: "ios", autoFlush: false });
+  await client.setConsent({ scope: "marketing", ad_storage: "granted", ad_user_data: "granted" });
+  await client.track("captured_under_old_purposes");
+  await client.setConsent({ scope: "marketing", ad_storage: "granted" });
+  assert.equal((await client.flush()).accepted, 1);
+  assert.deepEqual(names, ["consent_changed"]);
 });

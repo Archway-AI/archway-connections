@@ -79,30 +79,50 @@ impl Transport for LoopbackHttp {
                 bytes = &bytes[written..];
             }
         }
-        let mut input = Vec::new();
-        let mut buffer = [0; 8192];
-        loop {
-            stream
-                .set_read_timeout(Some(remaining(deadline)?))
-                .map_err(|_| TransportError::Transient)?;
-            let count = stream
-                .read(&mut buffer)
-                .map_err(|_| TransportError::Transient)?;
-            if input.len() + count > MAX_RESPONSE_BYTES {
-                return Err(TransportError::Permanent);
-            }
-            input.extend_from_slice(&buffer[..count]);
-            if let Some(response) = parse_response(&input, count == 0)? {
-                return Ok(response);
-            }
-            if count == 0 {
-                return Err(TransportError::Transient);
-            }
+        let mut response_status = None;
+        match read_response(&mut stream, deadline, &mut response_status) {
+            Err(_) if response_status == Some(400) => Ok(BatchResponse {
+                status: 400,
+                retry_after: None,
+                body: Vec::new(),
+            }),
+            result => result,
         }
     }
 }
 
-fn parse_response(input: &[u8], eof: bool) -> Result<Option<BatchResponse>, TransportError> {
+fn read_response(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    response_status: &mut Option<u16>,
+) -> Result<BatchResponse, TransportError> {
+    let mut input = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        stream
+            .set_read_timeout(Some(remaining(deadline)?))
+            .map_err(|_| TransportError::Transient)?;
+        let count = stream
+            .read(&mut buffer)
+            .map_err(|_| TransportError::Transient)?;
+        if input.len() + count > MAX_RESPONSE_BYTES {
+            return Err(TransportError::Permanent);
+        }
+        input.extend_from_slice(&buffer[..count]);
+        if let Some(response) = parse_response(&input, count == 0, response_status)? {
+            return Ok(response);
+        }
+        if count == 0 {
+            return Err(TransportError::Transient);
+        }
+    }
+}
+
+fn parse_response(
+    input: &[u8],
+    eof: bool,
+    response_status: &mut Option<u16>,
+) -> Result<Option<BatchResponse>, TransportError> {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut response = httparse::Response::new(&mut headers);
     let httparse::Status::Complete(body_offset) = response
@@ -116,6 +136,7 @@ fn parse_response(input: &[u8], eof: bool) -> Result<Option<BatchResponse>, Tran
         };
     };
     let status = response.code.ok_or(TransportError::Permanent)?;
+    *response_status = Some(status);
     let header = |name: &str| {
         response
             .headers
