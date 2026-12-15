@@ -75,7 +75,7 @@ test("restarts with a frozen offline queue, tracks lifecycle and tokens, and bat
   assert.ok(events.every((event) => event.protocol_version === "archway.event.v1" && event.source === "ios"));
   assert.ok(events.every((event) => event.consent.scope === "analytics"));
   assert.ok(events.some((event) => event.event_name === "screen_view" && event.properties.name === "Settings"));
-  assert.deepEqual(events.at(-2).context.device, { platform: "ios", id: events[1].identity.instance_id, app_version: "2", push_token: "push-token", push_permission: "granted" });
+  assert.deepEqual(events.at(-2).context.device, { platform: "ios", id: events[1].context.device.id, app_version: "2", push_token: "push-token", push_permission: "granted" });
   assert.equal(events.at(-1).context.device.push_token, "push-token");
   await second.dispose();
   assert.equal(onAppState, undefined);
@@ -402,7 +402,12 @@ test("removing a granted consent purpose discards events queued under that grant
 });
 
 async function captureLifecycle(t: TestContext) {
-  const events: { event_name: string; consent: { scope: string }; identity: { user_id?: string } }[] = [];
+  const events: {
+    event_name: string;
+    consent: { scope: string };
+    identity: { instance_id: string; user_id?: string };
+    context: { device: { id: string } };
+  }[] = [];
   const host = await receiver(t, async (req, res) => {
     let body = "";
     for await (const part of req) body += part;
@@ -445,6 +450,61 @@ test("deferred startup retains the identity in effect before sign-out", async (t
   assert.deepEqual(events.map((e) => [e.event_name, e.identity.user_id]), [
     ["identify", "original"], ["application_installed", "original"], ["application_opened", "original"],
   ]);
+  assert.ok(events.every((event) => event.identity.instance_id === events[0]!.identity.instance_id));
+  await client.dispose();
+});
+
+test("sign-out rotates the anonymous instance ID without changing queued identities or installation ID", async (t) => {
+  const { options, events } = await captureLifecycle(t);
+  const storage = options.storage;
+  const client = new ConnectionsClient({ ...options, storage });
+  await client.identify("account-a");
+  await client.track("before_sign_out");
+  await client.resetIdentity();
+  await client.track("after_sign_out");
+  await client.flush();
+
+  const identify = events.find((event) => event.event_name === "identify")!;
+  const before = events.find((event) => event.event_name === "before_sign_out")!;
+  const after = events.find((event) => event.event_name === "after_sign_out")!;
+  assert.equal(before.identity.user_id, "account-a");
+  assert.equal(before.identity.instance_id, identify.identity.instance_id);
+  assert.equal(after.identity.user_id, undefined);
+  assert.notEqual(after.identity.instance_id, identify.identity.instance_id);
+  assert.equal(after.context.device.id, before.context.device.id);
+
+  await client.dispose();
+  const restarted = new ConnectionsClient({ ...options, storage });
+  await restarted.track("after_restart");
+  await restarted.flush();
+  const afterRestart = events.find((event) => event.event_name === "after_restart")!;
+  assert.equal(afterRestart.identity.instance_id, after.identity.instance_id);
+  assert.equal(afterRestart.context.device.id, before.context.device.id);
+  await restarted.dispose();
+});
+
+test("migrates an older persisted installation identity before a later sign-out", async (t) => {
+  const { options, events } = await captureLifecycle(t);
+  const storage = options.storage;
+  const namespace = createHash("sha256").update("app-source-key").digest("hex");
+  const key = `archway-connections/v1/${new URL(options.host).origin}/${options.platform}/${namespace}`;
+  await storage.save(key, JSON.stringify({
+    version: 1, queue: [], installationId: "legacy-installation", installed: true, consent: { scope: "unknown" },
+  }));
+
+  const client = new ConnectionsClient({ ...options, storage });
+  await client.track("migrated_identity");
+  await client.flush();
+  const beforeSignOut = events.find((event) => event.event_name === "migrated_identity")!;
+  assert.equal(beforeSignOut.identity.instance_id, "legacy-installation");
+  assert.equal(beforeSignOut.context.device.id, "legacy-installation");
+
+  await client.resetIdentity();
+  await client.track("migrated_sign_out");
+  await client.flush();
+  const afterSignOut = events.find((event) => event.event_name === "migrated_sign_out")!;
+  assert.notEqual(afterSignOut.identity.instance_id, "legacy-installation");
+  assert.equal(afterSignOut.context.device.id, "legacy-installation");
   await client.dispose();
 });
 

@@ -65,3 +65,38 @@ test("collects native events and completes signed Bell Inbox actions over real C
   assert.deepEqual((await client.fetchInbox()).metadata, { total_count: 1, unread_count: 0, unseen_count: 0 });
   await client.dispose();
 });
+
+test("sign-out leaves queued events on the original CDP profile and creates a separate anonymous profile", async (t) => {
+  const fixture = await createTestApp({ cdpEnabled: true });
+  t.after(() => fixture.drop());
+  const workspace = await seedWorkspace(fixture, { scope: "analytics" });
+  const requireServer = createRequire(new URL("../../../packages/server/package.json", import.meta.url));
+  const { serve } = requireServer("@hono/node-server");
+  const server = serve({ fetch: fixture.app.fetch, hostname: "127.0.0.1", port: 0 });
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const client = new ConnectionsClient({
+    host: `http://127.0.0.1:${address.port}`, writeKey: workspace.writeKey, platform: "ios", autoFlush: false,
+  });
+  t.after(() => client.dispose());
+  await client.setConsent({ scope: "analytics" });
+  await client.identify("account_a");
+  await client.track("before_logout");
+  await client.resetIdentity();
+  await client.track("after_logout");
+  assert.equal((await client.flush()).accepted, 4);
+
+  const pool = fixture.db.$client;
+  const { rows } = await pool.query(`
+    SELECT e.event_name, i.profile_id
+    FROM events e JOIN cdp_identities i ON i.workspace_id = e.workspace_id
+      AND i.id_type = 'instance_id' AND i.id_value_norm = e.payload->'identity'->>'instance_id'
+    WHERE e.workspace_id = $1 AND e.event_name IN ('identify', 'before_logout', 'after_logout')
+  `, [workspace.workspaceId]);
+  const profiles = new Map(rows.map((row) => [row.event_name, row.profile_id]));
+  assert.equal(profiles.size, 3);
+  assert.equal(profiles.get("before_logout"), profiles.get("identify"));
+  assert.notEqual(profiles.get("after_logout"), profiles.get("identify"));
+});

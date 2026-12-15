@@ -46,6 +46,7 @@ interface Snapshot {
   version: 1;
   queue: QueuedEvent[];
   installationId: string;
+  instanceId: string;
   installed: boolean;
   appVersion?: string;
   consent: Consent;
@@ -65,7 +66,7 @@ interface Capture {
 
 interface StartupEvent {
   capture: Capture;
-  context: { consent: Consent; userId?: string };
+  context: { consent: Consent; userId?: string; instanceId: string };
   installation?: Pick<Snapshot, "installed" | "appVersion">;
 }
 
@@ -264,7 +265,7 @@ export class ConnectionsClient {
       const state = await this.load();
       const firstActive = this.options.appState ? this.options.appState.currentState : "active";
       const version = this.options.appVersion;
-      const context = { consent: state.consent, userId: this.userId };
+      const context = { consent: state.consent, userId: this.userId, instanceId: state.instanceId };
       this.startupEvents = [];
       if (!state.installed) {
         this.startupEvents.push({
@@ -339,9 +340,14 @@ export class ConnectionsClient {
     });
   }
 
-  /** Clear the in-memory identity binding on account sign-out. */
+  /** Clear the user binding and rotate its anonymous instance on account sign-out. */
   async resetIdentity(): Promise<void> {
-    await this.serial(async () => { this.userId = undefined; });
+    await this.serial(async () => {
+      this.ensureOpen();
+      const state = await this.load();
+      await this.save({ ...state, instanceId: this.crypto.randomUUID() });
+      this.userId = undefined;
+    });
   }
 
   async registerPushToken(token: string, permission?: PushPermission, idempotencyKey?: string): Promise<string> {
@@ -439,6 +445,7 @@ export class ConnectionsClient {
       if (raw !== null) {
         const data: unknown = JSON.parse(raw);
         if (!object(data) || data.version !== 1 || typeof data.installationId !== "string"
+          || data.instanceId !== undefined && typeof data.instanceId !== "string"
           || typeof data.installed !== "boolean" || !consentValid(data.consent)
           || data.consentEpoch !== undefined && (typeof data.consentEpoch !== "number"
             || !Number.isSafeInteger(data.consentEpoch) || data.consentEpoch < 0)
@@ -450,10 +457,15 @@ export class ConnectionsClient {
         saved = data as unknown as Snapshot;
       }
     } catch { throw new ConnectionsError("storage_error", "could not load SDK state"); }
-    const state: Snapshot = saved ?? {
-      version: 1, queue: [], installationId: this.crypto.randomUUID(), installed: false, consent: { scope: "unknown" },
+    const state: Snapshot = saved ? {
+      ...saved,
+      // Older snapshots used the durable installation marker as the anonymous instance ID.
+      instanceId: saved.instanceId ?? saved.installationId,
+    } : {
+      version: 1, queue: [], installationId: this.crypto.randomUUID(), instanceId: this.crypto.randomUUID(),
+      installed: false, consent: { scope: "unknown" },
     };
-    if (saved) this.snapshot = saved;
+    if (saved && saved.instanceId !== undefined) this.snapshot = state;
     else await this.save(state);
     return state;
   }
@@ -547,7 +559,7 @@ export class ConnectionsClient {
 
   private async append(
     state: Snapshot, events: Capture[],
-    context: StartupEvent["context"] = { consent: state.consent, userId: this.userId },
+    context: StartupEvent["context"] = { consent: state.consent, userId: this.userId, instanceId: state.instanceId },
   ): Promise<string[]> {
     if (state.queue.length + events.length > this.maxQueueSize) throw new ConnectionsError("queue_full", "offline queue is full");
     let bytes = state.queue.reduce((total, entry) => total + entry.bytes, 0);
@@ -563,7 +575,7 @@ export class ConnectionsClient {
         occurred_at: event.occurredAt,
         source: this.options.platform,
         environment: this.options.environment ?? "production",
-        identity: { instance_id: state.installationId, user_id: event.userId ?? context.userId },
+        identity: { instance_id: context.instanceId, user_id: event.userId ?? context.userId },
         traits: event.traits,
         context: {
           locale: this.options.locale, timezone: this.options.timezone,
