@@ -544,12 +544,14 @@ fn write_json_string<S: ByteSink>(s: &str, sink: &mut S) {
 
 fn write_canonical_number<S: ByteSink>(raw: &str, sink: &mut S) {
     let b = raw.as_bytes();
-    // Fast path: standard decimal integer or non-trailing-zero fraction without exponent and not -0.
+    // Fast path: standard decimal integer or non-trailing-zero fraction without exponent, not -0,
+    // and NOT a sub-1e-6 decimal (e.g. `0.0000001` which ES Number.prototype.toString formats as `1e-7`).
     let has_exp = b.iter().any(|&c| c == b'e' || c == b'E');
     let is_neg_zero = raw == "-0" || raw.starts_with("-0.");
     let has_dot = b.contains(&b'.');
     let trailing_frac_zero = has_dot && b.last() == Some(&b'0');
-    if !has_exp && !is_neg_zero && !trailing_frac_zero && raw.len() <= 15 {
+    let tiny_decimal = raw.starts_with("0.00000") || raw.starts_with("-0.00000");
+    if !has_exp && !is_neg_zero && !trailing_frac_zero && !tiny_decimal && raw.len() <= 15 {
         sink.push_bytes(b);
         return;
     }
@@ -640,11 +642,16 @@ pub fn canonicalize_json(input: &[u8]) -> Result<Vec<u8>, &'static str> {
 /// (zero intermediate string allocation), and appends newline-delimited 64-char hex hashes into `out`.
 pub fn retl_hash_batch_into(ndjson: &[u8], out: &mut Vec<u8>) -> Result<usize, &'static str> {
     out.clear();
-    if ndjson.is_empty() {
+    // Trim trailing newline(s) emitted by warehouse NDJSON streams (e.g. ClickHouse `FORMAT JSONEachRow`).
+    let mut trimmed = ndjson;
+    while matches!(trimmed.last(), Some(b'\n' | b'\r')) {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    if trimmed.is_empty() {
         return Ok(0);
     }
     let mut count = 0usize;
-    for line in ndjson.split(|&b| b == b'\n') {
+    for line in trimmed.split(|&b| b == b'\n') {
         let mut parser = JsonParser::new(line);
         let mut val = parser.parse_value(0)?;
         parser.skip_ws();
@@ -1163,10 +1170,10 @@ pub fn validate_readonly_sql(raw: &str) -> Result<String, String> {
             continue;
         }
 
-        // Dollar-quoting (`$$` or `$tag$`)
+        // Dollar-quoting (`$$` or `$tag$`, including PostgreSQL non-ASCII UTF-8 tag bytes `>= 0x80`)
         if b == b'$' {
             let mut j = i + 1;
-            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] >= 0x80) {
                 j += 1;
             }
             if bytes.get(j) == Some(&b'$') {
@@ -1299,16 +1306,23 @@ pub fn validate_readonly_sql(raw: &str) -> Result<String, String> {
 // 7. Zero-Leak Reusable Linear-Memory WASM ABI
 // ============================================================================
 
+const SHRINK_THRESHOLD_BYTES: usize = 1_048_576;
+const BASE_BUFFER_BYTES: usize = 65_536;
+
 thread_local! {
-    static IN_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(65_536));
-    static IN_BUF2: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(65_536));
-    static OUT_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(65_536));
+    static IN_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(BASE_BUFFER_BYTES));
+    static IN_BUF2: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(BASE_BUFFER_BYTES));
+    static OUT_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(BASE_BUFFER_BYTES));
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_in_ptr(len: usize) -> *mut u8 {
     IN_BUF.with(|b| {
         let mut buf = b.borrow_mut();
+        if buf.capacity() > SHRINK_THRESHOLD_BYTES && len <= BASE_BUFFER_BYTES {
+            buf.clear();
+            buf.shrink_to(BASE_BUFFER_BYTES);
+        }
         if buf.len() < len {
             buf.resize(len, 0);
         }
@@ -1320,6 +1334,10 @@ pub extern "C" fn wasm_in_ptr(len: usize) -> *mut u8 {
 pub extern "C" fn wasm_in2_ptr(len: usize) -> *mut u8 {
     IN_BUF2.with(|b| {
         let mut buf = b.borrow_mut();
+        if buf.capacity() > SHRINK_THRESHOLD_BYTES && len <= BASE_BUFFER_BYTES {
+            buf.clear();
+            buf.shrink_to(BASE_BUFFER_BYTES);
+        }
         if buf.len() < len {
             buf.resize(len, 0);
         }

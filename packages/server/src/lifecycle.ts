@@ -212,6 +212,24 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       for (const r of matchedIdentities.rows) profileIds.add(canonicalUuid(String(r.profile_id)));
     }
 
+    if (hasCdpTables && profileIds.size > 0) {
+      // Recursively expand merged profile lineage (both from_profile_id and to_profile_id edges) BEFORE
+      // locking/erasing so all historical merged profiles, runs, holdouts, and linked identities are wiped & tombstoned.
+      const seedArr = pgUuidArray([...profileIds]);
+      const lineageRes = await tx.db.execute<{ profile_id: string }>(
+        sql`WITH RECURSIVE lineage(profile_id) AS (
+              SELECT unnest(${seedArr})
+              UNION
+              SELECT CASE WHEN m.to_profile_id = l.profile_id THEN m.from_profile_id ELSE m.to_profile_id END
+              FROM cdp_profile_merges m
+              JOIN lineage l ON m.to_profile_id = l.profile_id OR m.from_profile_id = l.profile_id
+              WHERE m.workspace_id = ${workspaceId}::uuid
+            )
+            SELECT profile_id FROM lineage`,
+      );
+      for (const r of lineageRes.rows) profileIds.add(canonicalUuid(String(r.profile_id)));
+    }
+
     const erasedProfiles = [...profileIds];
     const expandedKeySet = new Set<string>(keys);
     for (const k of keys) {

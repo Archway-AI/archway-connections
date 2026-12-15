@@ -4,9 +4,13 @@
 // overlays, dispatches channel actions via `ChannelActionPort` (Campaigns HTTP + local Bell Inbox),
 // handles deferred retries, and retries any pending exit retractions.
 import { createHmac, randomUUID } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import {
-  deterministicBucket,
+  DEFAULT_COMMERCE_SCHEMA_GRAPH,
+  filterRowByPrivacy,
   JourneyGraphSchema,
+  pickRandomSplitArm,
   PostgresJourneyRunner,
 } from "@archwayai/connections-cdp";
 import type { ChannelActionPort, JourneyNode, JourneyNodeStatus } from "@archwayai/connections-cdp";
@@ -17,6 +21,68 @@ import { isProfileTombstoned } from "../lifecycle.ts";
 
 const MAX_NODES_PER_CLAIM = 32;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isPublicIpv4(ip: string): boolean {
+  const parts = ip.split(".").map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b, c] = parts as [number, number, number, number];
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return false;
+  if (a === 192 && b === 168) return false;
+  if (a === 198 && (b === 18 || b === 19)) return false;
+  if (a === 198 && b === 51 && c === 100) return false;
+  if (a === 203 && b === 0 && c === 113) return false;
+  return true;
+}
+
+function isPublicIpAddress(raw: string): boolean {
+  const ip = raw.toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  const v = isIP(ip);
+  if (v === 4) return isPublicIpv4(ip);
+  if (v !== 6) return false;
+  if (ip === "::" || ip === "::1") return false;
+  const mappedDotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
+  if (mappedDotted) return isPublicIpv4(mappedDotted[1]!);
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ip);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1]!, 16);
+    const lo = parseInt(mappedHex[2]!, 16);
+    return isPublicIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
+  }
+  const firstHextet = parseInt(ip.split(":")[0] || "0", 16);
+  if (!Number.isFinite(firstHextet)) return false;
+  if ((firstHextet & 0xfe00) === 0xfc00) return false; // fc00::/7 ULA
+  if ((firstHextet & 0xffc0) === 0xfe80) return false; // fe80::/10 link-local
+  if ((firstHextet & 0xff00) === 0xff00) return false; // ff00::/8 multicast
+  if (ip.startsWith("2001:db8:") || ip.startsWith("2001:0db8:")) return false;
+  if (ip.startsWith("64:ff9b:")) return false; // NAT64 well-known prefix
+  return true;
+}
+
+async function isSafePublicWebhookUrl(rawUrl: string): Promise<boolean> {
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "https:" || u.username || u.password || u.origin === "null") return false;
+  const host = u.hostname.toLowerCase().replace(/\.+$/, "");
+  if (!host || host === "localhost" || host === "metadata" || host === "metadata.google.internal") return false;
+  if (host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".home.arpa")) return false;
+  const unbracketed = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  if (isIP(unbracketed) !== 0) return false;
+  try {
+    const records = await dnsLookup(host, { all: true });
+    if (records.length === 0) return false;
+    return records.every((r) => isPublicIpAddress(r.address));
+  } catch {
+    return false;
+  }
+}
 
 export interface JourneyWorkerCycleSummary {
   readonly claimed: number;
@@ -151,8 +217,10 @@ export async function runJourneyWorkerCycle(
       const nodeStatuses = new Map<string, JourneyNodeStatus>(statusRes.rows.map((r) => [r.node_id, r.status]));
       const contextVars: Record<string, unknown> = { ...(runRes.rows[0]?.context_vars ?? {}) };
       const triggerPayload: Record<string, unknown> = runRes.rows[0]?.trigger_payload ?? {};
-      const profileAttrs: Record<string, unknown> = profRes.rows[0]?.attributes ?? {};
-      const profileTraits: Record<string, unknown> = profRes.rows[0]?.traits_cache ?? {};
+      const profileRow = profRes.rows[0];
+      const isSuppressed = !profileRow || profileRow.suppressed_at !== null;
+      const profileAttrs: Record<string, unknown> = profileRow?.attributes ?? {};
+      const profileTraits: Record<string, unknown> = profileRow?.traits_cache ?? {};
 
       const logStep = async (nodeId: string, outcome: string, detail: Record<string, unknown> = {}) => {
         await deps.db.execute(
@@ -191,6 +259,11 @@ export async function runJourneyWorkerCycle(
         if (node.type === "time_delay") {
           const alreadySleptKey = `__slept:${node.id}`;
           if (contextVars[alreadySleptKey] === true) {
+            delete contextVars[alreadySleptKey];
+            await deps.db.execute(
+              sql`UPDATE journey_runs SET context_vars = ${JSON.stringify(contextVars)}::jsonb
+                  WHERE workspace_id = ${item.workspaceId}::uuid AND run_id = ${item.runId}::uuid AND lease_owner = ${item.claimToken}`,
+            );
             await logStep(node.id, "delay_resumed");
             curId = node.next;
             continue;
@@ -219,13 +292,35 @@ export async function runJourneyWorkerCycle(
 
         if (node.type === "hold_until") {
           const waitingKey = `__hold_started:${node.id}`;
+          const matchedKey = `__hold_matched:${node.id}`;
+          const matchedEvent = typeof contextVars[matchedKey] === "string" ? String(contextVars[matchedKey]) : null;
+          if (matchedEvent) {
+            const matchedBranch = node.branches.find((b) => b.eventName === matchedEvent);
+            delete contextVars[matchedKey];
+            delete contextVars[waitingKey];
+            delete contextVars.__hold_branches;
+            await deps.db.execute(
+              sql`UPDATE journey_runs SET context_vars = ${JSON.stringify(contextVars)}::jsonb, timeout_at = NULL
+                  WHERE workspace_id = ${item.workspaceId}::uuid AND run_id = ${item.runId}::uuid AND lease_owner = ${item.claimToken}`,
+            );
+            await logStep(node.id, "hold_matched", { event_name: matchedEvent });
+            curId = matchedBranch ? matchedBranch.next : node.timeoutNext;
+            continue;
+          }
           if (contextVars[waitingKey] === true) {
+            delete contextVars[waitingKey];
+            delete contextVars.__hold_branches;
+            await deps.db.execute(
+              sql`UPDATE journey_runs SET context_vars = ${JSON.stringify(contextVars)}::jsonb, timeout_at = NULL
+                  WHERE workspace_id = ${item.workspaceId}::uuid AND run_id = ${item.runId}::uuid AND lease_owner = ${item.claimToken}`,
+            );
             await logStep(node.id, "hold_timed_out");
             curId = node.timeoutNext;
             continue;
           }
           const wakeAt = new Date(now.getTime() + node.timeoutSec * 1000).toISOString();
           contextVars[waitingKey] = true;
+          contextVars.__hold_branches = node.branches.map((b) => b.eventName);
           await deps.db.execute(
             sql`UPDATE journey_runs SET context_vars = ${JSON.stringify(contextVars)}::jsonb, timeout_at = ${wakeAt}::timestamptz
                 WHERE workspace_id = ${item.workspaceId}::uuid AND run_id = ${item.runId}::uuid AND lease_owner = ${item.claimToken}`,
@@ -270,26 +365,14 @@ export async function runJourneyWorkerCycle(
         }
 
         if (node.type === "random_split") {
-          const bucket = deterministicBucket(`${node.salt}:${item.journeyId}:${node.id}`, item.profileId);
-          const total = node.arms.reduce((s, a) => s + a.weightPct, 0);
-          let cum = 0;
-          let chosen = node.arms[node.arms.length - 1]!;
-          for (const arm of node.arms) {
-            cum += total > 0 ? (arm.weightPct / total) * 10_000 : 0;
-            if (bucket < cum) {
-              chosen = arm;
-              break;
-            }
-          }
-          if (chosen.isHoldout) {
-            await deps.db.execute(
-              sql`INSERT INTO cdp_holdout_logs (workspace_id, experiment_id, profile_id, arm, assigned_at)
-                  VALUES (${item.workspaceId}::uuid, ${item.journeyId}::uuid, ${item.profileId}::uuid, 'holdout', ${nowIso}::timestamptz)
-                  ON CONFLICT DO NOTHING`,
-            );
-          }
-          await logStep(node.id, "random_split", { arm: chosen.key, is_holdout: chosen.isHoldout });
-          curId = chosen.next;
+          const picked = pickRandomSplitArm(node, item.profileId);
+          await deps.db.execute(
+            sql`INSERT INTO cdp_holdout_logs (workspace_id, audience_id, profile_id, arm, bucket, assigned_at)
+                VALUES (${item.workspaceId}::uuid, ${item.journeyId}::uuid, ${item.profileId}::uuid, ${picked.isHoldout ? "holdout" : "treatment"}, ${picked.bucket}, ${nowIso}::timestamptz)
+                ON CONFLICT DO NOTHING`,
+          );
+          await logStep(node.id, "random_split", { arm: picked.key, is_holdout: picked.isHoldout, bucket: picked.bucket });
+          curId = picked.next;
           continue;
         }
 
@@ -307,11 +390,33 @@ export async function runJourneyWorkerCycle(
         }
 
         if (node.type === "send_message") {
-          const nodeStatus = nodeStatuses.get(node.id) ?? "live";
+          // Fail closed: unconfigured send nodes default to `draft` until explicitly promoted to `live` or `manual`.
+          const nodeStatus = nodeStatuses.get(node.id) ?? "draft";
           if (nodeStatus === "draft" || nodeStatus === "disabled") {
             await logStep(node.id, `skipped_${nodeStatus}`);
             curId = node.next;
             continue;
+          }
+          if (isSuppressed) {
+            await logStep(node.id, "suppressed", { channel: node.channel, reason: "profile_suppressed" });
+            curId = node.next;
+            continue;
+          }
+          if (nodeStatus === "manual" && (node.channel === "in_app_feed" || node.channel === "in_app_modal")) {
+            const ok = await runner.advanceClaimedRun({
+              workspaceId: item.workspaceId,
+              runId: item.runId,
+              claimToken: item.claimToken,
+              nextNodeId: node.id,
+              nextStatus: "awaiting_review",
+              nextWakeAt: null,
+            });
+            if (ok) {
+              await logStep(node.id, "held_for_review", { channel: node.channel });
+              waiting += 1;
+            }
+            settled = true;
+            break;
           }
           const sendRes = await options.channelPort.send({
             workspaceId: item.workspaceId,
@@ -324,8 +429,9 @@ export async function runJourneyWorkerCycle(
             idempotencyKey: `journey:${item.journeyId}:run:${item.runId}:node:${node.id}`,
             contextVars: {
               ...contextVars,
-              ...triggerPayload,
+              trigger: triggerPayload,
               __journey_version_id: item.journeyVersionId,
+              __node_mode: nodeStatus,
               ...(graph.exitRules[0]?.eventName ? { __exit_event: graph.exitRules[0].eventName } : {}),
             },
           });
@@ -346,6 +452,22 @@ export async function runJourneyWorkerCycle(
             settled = true;
             break;
           }
+          if (sendRes.status === "held_for_review") {
+            const ok = await runner.advanceClaimedRun({
+              workspaceId: item.workspaceId,
+              runId: item.runId,
+              claimToken: item.claimToken,
+              nextNodeId: node.id,
+              nextStatus: "awaiting_review",
+              nextWakeAt: null,
+            });
+            if (ok) {
+              await logStep(node.id, "held_for_review", { send_id: sendRes.sendId, channel: node.channel });
+              waiting += 1;
+            }
+            settled = true;
+            break;
+          }
           if (sendRes.status === "sent" || sendRes.status === "delivered" || sendRes.status === "queued") {
             messagesSent += 1;
           }
@@ -355,6 +477,32 @@ export async function runJourneyWorkerCycle(
         }
 
         if (node.type === "webhook") {
+          const nodeStatus = nodeStatuses.get(node.id) ?? "draft";
+          if (nodeStatus === "draft" || nodeStatus === "disabled") {
+            await logStep(node.id, `skipped_${nodeStatus}`);
+            curId = node.next;
+            continue;
+          }
+          if (nodeStatus === "manual") {
+            await logStep(node.id, "skipped_manual_review_required");
+            curId = node.next;
+            continue;
+          }
+          if (isSuppressed) {
+            await logStep(node.id, "suppressed", { reason: "profile_suppressed" });
+            curId = node.next;
+            continue;
+          }
+          if (!(await isSafePublicWebhookUrl(node.url))) {
+            await logStep(node.id, "webhook_blocked_ssrf");
+            curId = node.next;
+            continue;
+          }
+          const publicContext: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(contextVars)) {
+            if (!k.startsWith("__") && !FORBIDDEN_KEYS.has(k)) publicContext[k] = v;
+          }
+          const safeContext = filterRowByPrivacy(DEFAULT_COMMERCE_SCHEMA_GRAPH, "customers", publicContext, "external_sync").row;
           const bodyStr = JSON.stringify({
             workspace_id: item.workspaceId,
             journey_id: item.journeyId,
@@ -362,12 +510,16 @@ export async function runJourneyWorkerCycle(
             node_id: node.id,
             profile_id: item.profileId,
             occurred_at: nowIso,
-            context: contextVars,
+            context: safeContext,
           });
           const ts = Math.floor(now.getTime() / 1000);
-          const sig = createHmac("sha256", deps.secretKey).update(`${ts}.${bodyStr}`, "utf8").digest("hex");
+          const derivedKey = createHmac("sha256", deps.secretKey)
+            .update(`archway:cdp:journey-webhook-v1:${item.workspaceId}`, "utf8")
+            .digest();
+          const sig = createHmac("sha256", derivedKey).update(`${ts}.${bodyStr}`, "utf8").digest("hex");
           const resp = await deps.fetch(node.url, {
             method: "POST",
+            redirect: "error",
             headers: {
               "content-type": "application/json",
               "x-archway-timestamp": String(ts),

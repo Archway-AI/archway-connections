@@ -155,7 +155,11 @@ export async function storeAndRouteIn(
   const known = stated ? (dests ??= await tx.db.select().from(destinations).where(and(eq(destinations.workspaceId, source.workspaceId), eq(destinations.enabled, true)))) : [];
   if (stated) await recordWithdrawal(tx, source.workspaceId, row.personKeys, scope, row.occurredAt, known);
   const routed = await routeEvent(tx, row, dests);
-  await projectEventToCdpAndJourneys(tx, row);
+  const revocationKeys =
+    row.eventName === "consent_updated" && stated && (scope === "denied" || scope === "unknown")
+      ? personKeys(parsed)
+      : undefined;
+  await projectEventToCdpAndJourneys(tx, row, revocationKeys ? { revocationKeys } : undefined);
   if (row.trust < 2 && PURCHASE_EVENTS.has(row.eventName)) {
     await enrichServerPurchaseFromLateBrowser(tx, source, row, stated, dests);
   }

@@ -4,12 +4,13 @@ import { and, eq, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { retlSyncs } from "../db/schema.ts";
-import { runRetlSync } from "./runner.ts";
+import { RetlSafeError, runRetlSync } from "./runner.ts";
 import type { RetlQueryDriver, RetlRunResult } from "./runner.ts";
 
 export interface ScheduledRetlPollSummary {
   readonly checked: number;
   readonly executed: number;
+  readonly skippedRunning: number;
   readonly failed: number;
   readonly results: readonly RetlRunResult[];
 }
@@ -36,9 +37,11 @@ export async function runDueRetlSyncs(
         ),
       ),
     )
+    .orderBy(sql`${retlSyncs.lastRunAt} ASC NULLS FIRST, ${retlSyncs.id} ASC`)
     .limit(limit);
 
   const results: RetlRunResult[] = [];
+  let skippedRunning = 0;
   let failed = 0;
   for (const sync of due) {
     try {
@@ -48,14 +51,19 @@ export async function runDueRetlSyncs(
         ...(options.maxRows !== undefined ? { maxRows: options.maxRows } : {}),
       });
       results.push(res);
-    } catch {
-      failed += 1;
+    } catch (err) {
+      if (err instanceof RetlSafeError && err.message.includes("already running")) {
+        skippedRunning += 1;
+      } else {
+        failed += 1;
+      }
     }
   }
 
   return {
     checked: due.length,
     executed: results.length,
+    skippedRunning,
     failed,
     results,
   };

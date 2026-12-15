@@ -963,6 +963,7 @@ export function mountAdminCdpRoutes(
       const compiled = driver.compileAudience({ ...ir, workspaceId: w.id }, DEFAULT_COMMERCE_SCHEMA_GRAPH, {
         context: body.data.context,
         nowIso,
+        reconcileConsentWithdrawals: true,
       });
       const boundedSql = `${compiled.sql} LIMIT ${AUDIENCE_RESOLVE_MAX_PROFILES + 1}`;
       const res = await client.query<{ profile_id: string }>(boundedSql, [...compiled.params]);

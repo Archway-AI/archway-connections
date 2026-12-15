@@ -267,6 +267,8 @@ export interface CompileAudienceOptions {
   readonly excludeAudienceIds?: readonly string[];
   readonly holdout?: { readonly pct: number; readonly salt: string; readonly arm: "treatment" | "holdout" };
   readonly nowIso?: string;
+  /** Reconcile router `consent_withdrawals` alongside `cdp_consent_ledger` (enabled inside Connections server). */
+  readonly reconcileConsentWithdrawals?: boolean;
 }
 
 export interface CompiledSql {
@@ -552,7 +554,16 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
         }
         case "consent": {
           const purposeSql = node.purpose ? ` AND c.purpose = ${push(node.purpose)}` : "";
-          return `EXISTS (SELECT 1 FROM (SELECT DISTINCT ON (channel, purpose) status FROM cdp_consent_ledger c WHERE c.workspace_id = p.workspace_id AND c.profile_id = p.profile_id AND c.channel = ${push(node.channel)}${purposeSql} AND c.effective_at <= ${push(nowIso)}::timestamptz ORDER BY channel, purpose, effective_at DESC) latest WHERE latest.status = ${push(node.status)})`;
+          const nowParam = push(nowIso);
+          let withdrawalGuard = "";
+          if (options.reconcileConsentWithdrawals && node.status === "subscribed") {
+            const isAnalytics = node.purpose === "analytics";
+            const forbiddenScopes = isAnalytics ? ["denied", "unknown"] : ["denied", "unknown", "analytics"];
+            const cmp = isAnalytics ? ">" : ">=";
+            const scopesParam = push(forbiddenScopes);
+            withdrawalGuard = ` AND NOT EXISTS (SELECT 1 FROM consent_withdrawals cw WHERE cw.workspace_id = p.workspace_id AND cw.effective_at <= ${nowParam}::timestamptz AND cw.effective_at ${cmp} latest.effective_at AND cw.scope = ANY(${scopesParam}::text[]) AND (cw.person_key = 'uid:' || lower(p.profile_id::text) OR EXISTS (SELECT 1 FROM cdp_identities ci WHERE ci.workspace_id = p.workspace_id AND ci.profile_id = p.profile_id AND cw.person_key = CASE ci.id_type WHEN 'email_hash' THEN 'em:' || ci.id_value_norm WHEN 'phone_hash' THEN 'ph:' || ci.id_value_norm WHEN 'instance_id' THEN 'iid:' || ci.id_value_norm ELSE 'uid:' || ci.id_value_norm END)))`;
+          }
+          return `EXISTS (SELECT 1 FROM (SELECT DISTINCT ON (channel, purpose) status, effective_at FROM cdp_consent_ledger c WHERE c.workspace_id = p.workspace_id AND c.profile_id = p.profile_id AND c.channel = ${push(node.channel)}${purposeSql} AND c.effective_at <= ${nowParam}::timestamptz ORDER BY channel, purpose, effective_at DESC) latest WHERE latest.status = ${push(node.status)}${withdrawalGuard})`;
         }
       }
     };

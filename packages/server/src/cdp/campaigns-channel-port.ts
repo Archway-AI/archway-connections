@@ -17,6 +17,8 @@ export interface HttpCampaignsChannelPortOptions {
   readonly now?: () => Date;
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export class HttpCampaignsChannelActionPort implements ChannelActionPort {
   private readonly db: Db;
   private readonly baseUrl: string | null;
@@ -31,8 +33,8 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
     this.db = options.db;
     if (options.campaignsBaseUrl) {
       const parsed = new URL(options.campaignsBaseUrl);
-      if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) {
-        throw new Error("Invalid campaignsBaseUrl: must be http:// or https:// without embedded credentials.");
+      if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password || parsed.search || parsed.hash) {
+        throw new Error("Invalid campaignsBaseUrl: must be http:// or https:// without embedded credentials, query, or fragment.");
       }
       this.baseUrl = options.campaignsBaseUrl.replace(/\/+$/, "");
     } else {
@@ -78,7 +80,11 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
       return { sendId: `inapp:${messageId}`, status: "delivered" };
     }
 
-    // 2. Email / SMS / Push dispatches over the clean HTTP boundary to Archway Campaigns `/internal/channels/send`.
+    // 2. Email dispatches over the clean HTTP boundary to Archway Campaigns `/internal/channels/send`.
+    // Reject non-email external channels cleanly rather than misrouting SMS/push through the email endpoint.
+    if (req.channel !== "email") {
+      return { sendId: `unsupported:${req.channel}:${req.idempotencyKey}`, status: "skipped" };
+    }
     if (!this.baseUrl || !this.adminKey) {
       return { sendId: `unconfigured:${req.idempotencyKey}`, status: "deferred" };
     }
@@ -87,6 +93,13 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
       typeof req.contextVars.__journey_version_id === "string" && req.contextVars.__journey_version_id
         ? req.contextVars.__journey_version_id
         : req.journeyId;
+    const nodeMode =
+      req.contextVars.__node_mode === "live" ||
+      req.contextVars.__node_mode === "manual" ||
+      req.contextVars.__node_mode === "draft" ||
+      req.contextVars.__node_mode === "disabled"
+        ? req.contextVars.__node_mode
+        : undefined;
     const subject =
       typeof req.contextVars.subject === "string" && req.contextVars.subject.trim()
         ? req.contextVars.subject
@@ -102,6 +115,7 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
 
     const res = await this.fetchImpl(`${this.baseUrl}/internal/channels/send`, {
       method: "POST",
+      redirect: "error",
       headers: {
         authorization: `Bearer ${this.adminKey}`,
         "content-type": "application/json",
@@ -118,6 +132,7 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
         from_name: fromName,
         from_email: fromEmail,
         idempotency_key: req.idempotencyKey,
+        ...(nodeMode ? { node_mode: nodeMode } : {}),
         ...(typeof req.contextVars.__exit_event === "string" ? { exit_event: req.contextVars.__exit_event } : {}),
         ...(typeof req.contextVars.__cycle_id === "string" ? { cycle_id: req.contextVars.__cycle_id } : {}),
       }),
@@ -153,29 +168,41 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
     return { sendId: req.idempotencyKey, status: "suppressed" };
   }
 
-  async retract(sendId: string, reason: string): Promise<void> {
+  async retract(sendId: string, reason: string, workspaceId?: string): Promise<void> {
     const nowIso = this.now().toISOString();
-    if (sendId.startsWith("inapp:")) {
-      const msgId = sendId.slice("inapp:".length);
+    if (sendId.startsWith("inapp:") || UUID_RE.test(sendId)) {
+      const msgId = sendId.startsWith("inapp:") ? sendId.slice("inapp:".length) : sendId;
+      if (!UUID_RE.test(msgId)) return;
+      if (!workspaceId || !UUID_RE.test(workspaceId)) {
+        throw new Error("retract requires a valid workspaceId for in-app message retraction.");
+      }
       await this.db.execute(
         sql`UPDATE in_app_messages
             SET delivery_status = 'retracted', retracted_at = ${nowIso}::timestamptz, retract_reason = ${reason}
-            WHERE message_id = ${msgId}::uuid AND retracted_at IS NULL`,
+            WHERE workspace_id = ${workspaceId}::uuid AND message_id = ${msgId}::uuid AND retracted_at IS NULL`,
       );
       return;
     }
     if (!this.baseUrl || !this.adminKey) return;
-    // Best-effort HTTP retraction call for held review queue items in Campaigns.
-    const [workspaceId, journeyRunId] = sendId.startsWith("run:") ? sendId.slice(4).split(":") : [null, null];
-    if (!workspaceId || !journeyRunId) return;
-    await this.fetchImpl(`${this.baseUrl}/internal/channels/retract`, {
+    // HTTP retraction call for held review queue items in Campaigns.
+    const [runWs, journeyRunId] = sendId.startsWith("run:") ? sendId.slice(4).split(":") : [null, null];
+    if (!runWs || !journeyRunId) return;
+    if (workspaceId && runWs.toLowerCase() !== workspaceId.toLowerCase()) {
+      throw new Error("Cross-tenant journey retraction refused.");
+    }
+    const resp = await this.fetchImpl(`${this.baseUrl}/internal/channels/retract`, {
       method: "POST",
+      redirect: "error",
       headers: {
         authorization: `Bearer ${this.adminKey}`,
         "content-type": "application/json",
       },
-      body: JSON.stringify({ workspace_id: workspaceId, journey_run_id: journeyRunId, reason }),
+      body: JSON.stringify({ workspace_id: runWs, journey_run_id: journeyRunId, reason }),
       ...(this.timeoutMs > 0 ? { signal: AbortSignal.timeout(this.timeoutMs) } : {}),
     });
+    await resp.body?.cancel().catch(() => {});
+    if (!resp.ok) {
+      throw new Error(`Campaigns /internal/channels/retract failed (${resp.status})`);
+    }
   }
 }

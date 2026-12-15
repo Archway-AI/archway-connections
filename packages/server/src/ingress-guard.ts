@@ -63,16 +63,21 @@ export function evaluateIngressGuard(
     readonly sourceKind: string;
     readonly userAgent?: string | null;
     readonly eventName?: string | null;
+    readonly eventType?: string | null;
     readonly eventId?: string | null;
   },
 ): IngressGuardDecision {
   if (!config) return { allow: true };
+  const evName = params.eventName?.trim() ?? "";
+  // Consent transitions & opt-outs MUST NEVER be dropped by bot-UA filters, drop-lists, or sampling.
+  if (params.eventType === "consent" || evName === "consent_updated") {
+    return { allow: true };
+  }
   if (config.dropBotUserAgents && params.sourceKind !== "engine" && params.sourceKind !== "reverse_etl") {
     if (isBotUserAgent(params.userAgent)) {
       return { allow: false, reason: "bot_user_agent" };
     }
   }
-  const evName = params.eventName?.trim() ?? "";
   if (evName && config.dropEventNames.has(evName)) {
     return { allow: false, reason: "dropped_event_name" };
   }

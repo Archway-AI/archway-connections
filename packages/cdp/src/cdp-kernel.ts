@@ -113,7 +113,8 @@ export function deterministicBucketBatch(
   const n = profileIds.length;
   if (n === 0) return new Uint32Array(0);
   const wasm = opts?.forceJsFallback ? null : loadWasm();
-  if (wasm && !profileIds.some((id) => id.includes("\n"))) {
+  // Avoid empty-payload framing ambiguity for single empty string `[""]` and any newline-containing IDs.
+  if (wasm && !(n === 1 && profileIds[0] === "") && !profileIds.some((id) => id.includes("\n"))) {
     const saltLen = writeInBuf(wasm, salt);
     const idsLen = writeInBuf2(wasm, profileIds.join("\n"));
     const count = wasm.wasm_bucket_batch(saltLen, idsLen);
@@ -181,7 +182,9 @@ export function hashRetlRowsBatch(
   }
 
   if (isNdjson) {
-    return rowsOrNdjson.split("\n").map((line) => {
+    const trimmed = rowsOrNdjson.replace(/[\r\n]+$/, "");
+    if (!trimmed) return [];
+    return trimmed.split("\n").map((line) => {
       const canonical = canonicalJsonValueJs(JSON.parse(line));
       return createHash("sha256").update(canonical, "utf8").digest("hex");
     });
@@ -216,7 +219,7 @@ export function classifyBotUserAgentsBatch(
   if (n === 0) return new Uint8Array(0);
   const wasm = opts?.forceJsFallback ? null : loadWasm();
   const normalized = userAgents.map((ua) => ua ?? "");
-  if (wasm && !normalized.some((s) => s.includes("\n"))) {
+  if (wasm && !(n === 1 && normalized[0] === "") && !normalized.some((s) => s.includes("\n"))) {
     const inLen = writeInBuf(wasm, normalized.join("\n"));
     const count = wasm.wasm_bot_ua_batch(inLen);
     const outPtr = wasm.wasm_out_ptr();
@@ -248,7 +251,7 @@ export function classifyPoisonIdsBatch(ids: readonly string[], opts?: KernelCall
   const n = ids.length;
   if (n === 0) return new Uint8Array(0);
   const wasm = opts?.forceJsFallback ? null : loadWasm();
-  if (wasm && !ids.some((s) => s.includes("\n"))) {
+  if (wasm && !(n === 1 && ids[0] === "") && !ids.some((s) => s.includes("\n"))) {
     const inLen = writeInBuf(wasm, ids.join("\n"));
     const count = wasm.wasm_poison_id_batch(inLen);
     const outPtr = wasm.wasm_out_ptr();

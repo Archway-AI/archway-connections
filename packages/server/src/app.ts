@@ -135,18 +135,30 @@ export function createApp(deps: Deps) {
   const eventIdOf = (body: Record<string, unknown>, prefix: string): string =>
     typeof body.event_id === "string" && body.event_id ? body.event_id : typeof body.messageId === "string" && body.messageId ? body.messageId : `${prefix}_${randomUUID()}`;
 
+  const TYPE_DEFAULT_EVENT_NAME: Readonly<Record<string, string>> = {
+    page: "page_view",
+    screen: "screen_view",
+    identify: "identify",
+    group: "group",
+    alias: "alias",
+    consent: "consent_updated",
+  };
+
   const filterWithIngressGuard = (source: SourceRow, raws: unknown[], reqMeta: { userAgent?: string }) => {
     if (!deps.ingressGuard) return { kept: raws, dropped: [] as Array<{ event_id: string | null; status: "dropped_guardrail"; reason: string }> };
     const kept: unknown[] = [];
     const dropped: Array<{ event_id: string | null; status: "dropped_guardrail"; reason: string }> = [];
     for (const raw of raws) {
       const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
-      const evName = typeof rec?.event_name === "string" ? rec.event_name : typeof rec?.event === "string" ? rec.event : null;
+      const evType = typeof rec?.type === "string" ? rec.type.trim().toLowerCase() : null;
+      const explicitName = typeof rec?.event_name === "string" ? rec.event_name : typeof rec?.event === "string" ? rec.event : null;
+      const evName = explicitName ?? (evType && Object.hasOwn(TYPE_DEFAULT_EVENT_NAME, evType) ? TYPE_DEFAULT_EVENT_NAME[evType]! : null);
       const evId = typeof rec?.event_id === "string" ? rec.event_id : typeof rec?.messageId === "string" ? rec.messageId : null;
       const verdict = evaluateIngressGuard(deps.ingressGuard, {
         sourceKind: source.kind,
         userAgent: reqMeta.userAgent,
         eventName: evName,
+        eventType: evType,
         eventId: evId,
       });
       if (verdict.allow) kept.push(raw);

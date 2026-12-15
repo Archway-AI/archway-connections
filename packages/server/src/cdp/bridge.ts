@@ -16,7 +16,7 @@ import { sql } from "drizzle-orm";
 import { withdrawalFor } from "../consent-withdrawal.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
-import { acquireErasureLocks, canonicalUuid, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
+import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
 import { hasActiveEngineSource, storedEvent } from "../router.ts";
 import type { EventRow } from "../router.ts";
 
@@ -89,11 +89,11 @@ async function mergeAnonProfileIntoKnown(
   if (knownCheck.rows.length > 0) return false;
 
   const [fromProfRes, toProfRes] = await Promise.all([
-    tx.db.execute<{ attributes: Record<string, unknown> | null }>(
-      sql`SELECT attributes FROM cdp_profiles WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid LIMIT 1`,
+    tx.db.execute<{ attributes: Record<string, unknown> | null; suppressed_at: Date | string | null }>(
+      sql`SELECT attributes, suppressed_at FROM cdp_profiles WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid LIMIT 1`,
     ),
-    tx.db.execute<{ attributes: Record<string, unknown> | null }>(
-      sql`SELECT attributes FROM cdp_profiles WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${toProfileId}::uuid LIMIT 1`,
+    tx.db.execute<{ attributes: Record<string, unknown> | null; suppressed_at: Date | string | null }>(
+      sql`SELECT attributes, suppressed_at FROM cdp_profiles WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${toProfileId}::uuid LIMIT 1`,
     ),
   ]);
   if (!fromProfRes.rows[0] || !toProfRes.rows[0]) return false;
@@ -103,10 +103,16 @@ async function mergeAnonProfileIntoKnown(
   const setOnceOps: ProfilePatchOp[] = Object.entries(fromAttrs)
     .filter(([k, v]) => !FORBIDDEN_ATTR_KEYS.has(k) && v !== undefined && v !== null)
     .map(([key, value]) => ({ op: "setOnce" as const, key, value }));
-  if (setOnceOps.length > 0) {
-    const mergedAttrs = applyProfilePatch(toAttrs, setOnceOps);
+  const toSup = toProfRes.rows[0].suppressed_at ? new Date(toProfRes.rows[0].suppressed_at).toISOString() : null;
+  const fromSup = fromProfRes.rows[0].suppressed_at ? new Date(fromProfRes.rows[0].suppressed_at).toISOString() : null;
+  const mergedSup = toSup && fromSup ? (toSup <= fromSup ? toSup : fromSup) : (toSup ?? fromSup);
+  const mergedAttrs = setOnceOps.length > 0 ? applyProfilePatch(toAttrs, setOnceOps) : toAttrs;
+  if (setOnceOps.length > 0 || mergedSup !== toSup) {
     await tx.db.execute(
-      sql`UPDATE cdp_profiles SET attributes = ${JSON.stringify(mergedAttrs)}::jsonb, updated_at = ${nowIso}::timestamptz
+      sql`UPDATE cdp_profiles
+          SET attributes = ${JSON.stringify(mergedAttrs)}::jsonb,
+              suppressed_at = ${mergedSup}::timestamptz,
+              updated_at = ${nowIso}::timestamptz
           WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${toProfileId}::uuid`,
     );
   }
@@ -138,6 +144,42 @@ async function mergeAnonProfileIntoKnown(
   await tx.db.execute(
     sql`UPDATE in_app_messages SET profile_id = ${toProfileId}::uuid
         WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid`,
+  );
+  await tx.db.execute(
+    sql`INSERT INTO cdp_holdout_logs (workspace_id, audience_id, profile_id, arm, bucket, assigned_at)
+        SELECT workspace_id, audience_id, ${toProfileId}::uuid, arm, bucket, assigned_at
+        FROM cdp_holdout_logs
+        WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid
+        ON CONFLICT (workspace_id, audience_id, profile_id) DO NOTHING`,
+  );
+  await tx.db.execute(
+    sql`DELETE FROM cdp_holdout_logs WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid`,
+  );
+  await tx.db.execute(
+    sql`UPDATE journey_runs f
+        SET profile_id = ${toProfileId}::uuid, updated_at = ${nowIso}::timestamptz
+        WHERE f.workspace_id = ${workspaceId}::uuid AND f.profile_id = ${fromProfileId}::uuid
+          AND NOT EXISTS (
+            SELECT 1 FROM journey_runs t
+            WHERE t.workspace_id = f.workspace_id
+              AND t.journey_id = f.journey_id
+              AND t.profile_id = ${toProfileId}::uuid
+              AND t.correlation_key = f.correlation_key
+              AND t.entry_seq = f.entry_seq
+          )`,
+  );
+  await tx.db.execute(
+    sql`DELETE FROM journey_exit_subscriptions
+        WHERE workspace_id = ${workspaceId}::uuid
+          AND run_id IN (SELECT run_id FROM journey_runs WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid)`,
+  );
+  await tx.db.execute(
+    sql`DELETE FROM journey_run_steps
+        WHERE workspace_id = ${workspaceId}::uuid
+          AND run_id IN (SELECT run_id FROM journey_runs WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid)`,
+  );
+  await tx.db.execute(
+    sql`DELETE FROM journey_runs WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid`,
   );
   await tx.db.execute(
     sql`UPDATE journey_exit_subscriptions SET profile_id = ${toProfileId}::uuid
@@ -234,8 +276,55 @@ export async function resolveBatchCdpProfileIds(tx: Deps, workspaceId: string, a
  * atomically fires matching journey exit rules + Bell Inbox card retractions inside the caller's transaction.
  * Preserves global advisory lock ordering (`:key:` acquired in ingest BEFORE sorted `:profile:` locks here).
  */
-export async function projectEventToCdpAndJourneys(tx: Deps, row: EventRow): Promise<CdpProjectionResult> {
+export async function projectEventToCdpAndJourneys(
+  tx: Deps,
+  row: EventRow,
+  options?: { readonly revocationKeys?: readonly string[] },
+): Promise<CdpProjectionResult> {
   if (!tx.cdpEnabled) return EMPTY_RESULT;
+
+  // Handle explicit `/v1/consent` revocations (`denied` / `unknown`) BEFORE the consent-scope early return:
+  // record `unsubscribed` in `cdp_consent_ledger` on EXISTING non-tombstoned profiles without creating profiles,
+  // storing PII, or writing `cdp_events`.
+  if (
+    row.eventName === "consent_updated" &&
+    row.consentStated &&
+    (row.consentScope === "denied" || row.consentScope === "unknown")
+  ) {
+    const revKeys = [...new Set([...row.personKeys, ...(options?.revocationKeys ?? [])])];
+    if (revKeys.length === 0) return EMPTY_RESULT;
+    const guards = erasureGuardsForKeys(row.workspaceId, revKeys);
+    if (await hasAnyErasureTombstone(tx.db, row.workspaceId, guards.tombstoneHashes)) return EMPTY_RESULT;
+    const revProfiles = await resolveBatchCdpProfileIds(tx, row.workspaceId, revKeys);
+    if (revProfiles.length === 0) return EMPTY_RESULT;
+    await acquireErasureLocks(tx.db, revProfiles.map((pid) => profileLockKey(row.workspaceId, pid)));
+    const event = storedEvent(row.payload);
+    const effectiveAtIso = reconcileEffectiveAt({
+      occurredAt: row.occurredAt.toISOString(),
+      sentAt: event.sent_at ?? null,
+      receivedAt: row.receivedAt.toISOString(),
+    }).effectiveAt;
+    const evidenceJson = JSON.stringify({ event_id: row.eventId, scope: row.consentScope });
+    const revokedPairs: ReadonlyArray<readonly [string, string]> = [
+      ["email", "marketing"],
+      ["sms", "marketing"],
+      ["push", "marketing"],
+      ["in_app", "marketing"],
+      ["ads", "marketing"],
+      ["analytics", "analytics"],
+    ];
+    for (const pid of revProfiles) {
+      if (await isProfileTombstoned(tx.db, row.workspaceId, pid)) continue;
+      for (const [channel, purpose] of revokedPairs) {
+        await tx.db.execute(
+          sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
+              VALUES (${randomUUID()}::uuid, ${row.workspaceId}::uuid, ${pid}::uuid, ${channel}, ${purpose}, 'unsubscribed', 'v1_consent', ${evidenceJson}::jsonb, ${effectiveAtIso}::timestamptz)`,
+        );
+      }
+    }
+    return EMPTY_RESULT;
+  }
+
   if (row.consentScope !== "analytics" && row.consentScope !== "marketing") return EMPTY_RESULT;
   if (row.personKeys.length === 0) return EMPTY_RESULT;
   const withdrawn = await withdrawalFor(tx, row.workspaceId, row.personKeys, row.occurredAt);
@@ -418,14 +507,19 @@ export async function projectEventToCdpAndJourneys(tx: Deps, row: EventRow): Pro
 
   // Explicit `/v1/consent` (`consent_updated` with stated consent) appends time-bounded ledger rows.
   if (row.eventName === "consent_updated" && row.consentStated) {
-    const emailStatus = effectiveConsent === "marketing" ? "subscribed" : "unsubscribed";
+    const mktStatus = effectiveConsent === "marketing" ? "subscribed" : "unsubscribed";
+    const evJson = JSON.stringify({ event_id: row.eventId, scope: effectiveConsent });
+    for (const ch of ["email", "sms", "push", "in_app", "ads"] as const) {
+      if (ch === "email" || mktStatus === "unsubscribed") {
+        await tx.db.execute(
+          sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
+              VALUES (${randomUUID()}::uuid, ${row.workspaceId}::uuid, ${primaryProfile}::uuid, ${ch}, 'marketing', ${mktStatus}, 'v1_consent', ${evJson}::jsonb, ${effectiveAtIso}::timestamptz)`,
+        );
+      }
+    }
     await tx.db.execute(
       sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
-          VALUES (${randomUUID()}::uuid, ${row.workspaceId}::uuid, ${primaryProfile}::uuid, 'email', 'marketing', ${emailStatus}, 'v1_consent', ${JSON.stringify({ event_id: row.eventId })}::jsonb, ${effectiveAtIso}::timestamptz)`,
-    );
-    await tx.db.execute(
-      sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
-          VALUES (${randomUUID()}::uuid, ${row.workspaceId}::uuid, ${primaryProfile}::uuid, 'analytics', 'analytics', 'subscribed', 'v1_consent', ${JSON.stringify({ event_id: row.eventId })}::jsonb, ${effectiveAtIso}::timestamptz)`,
+          VALUES (${randomUUID()}::uuid, ${row.workspaceId}::uuid, ${primaryProfile}::uuid, 'analytics', 'analytics', 'subscribed', 'v1_consent', ${evJson}::jsonb, ${effectiveAtIso}::timestamptz)`,
     );
   }
 
@@ -516,6 +610,18 @@ export async function projectEventToCdpAndJourneys(tx: Deps, row: EventRow): Pro
             FROM retracted r
             RETURNING detail ->> 'message_id' AS message_id
           ),
+          held_retractions AS (
+            INSERT INTO journey_run_steps (workspace_id, run_id, node_id, outcome, detail, executed_at)
+            SELECT DISTINCT ${row.workspaceId}::uuid, s.run_id, '__exit__', 'retraction_pending',
+                   jsonb_build_object('message_id', s.detail ->> 'send_id', 'reason', ${reason}::text, 'event_id', ${row.eventId}::text),
+                   ${nowIso}::timestamptz
+            FROM journey_run_steps s
+            WHERE s.workspace_id = ${row.workspaceId}::uuid
+              AND s.run_id IN (SELECT run_id FROM exited)
+              AND s.outcome = 'held_for_review'
+              AND (s.detail ->> 'send_id') IS NOT NULL
+            RETURNING run_id
+          ),
           cleared AS (
             DELETE FROM journey_exit_subscriptions
             WHERE workspace_id = ${row.workspaceId}::uuid
@@ -529,6 +635,20 @@ export async function projectEventToCdpAndJourneys(tx: Deps, row: EventRow): Pro
     const out = exitRes.rows[0];
     for (const id of out?.exited_run_ids ?? []) exitedRunIds.push(String(id));
     for (const id of out?.retracted_message_ids ?? []) retractedMessageIds.push(String(id));
+
+    // Wake any `waiting_event` (`hold_until`) journey runs listening for `row.eventName`.
+    await tx.db.execute(
+      sql`UPDATE journey_runs
+          SET status = 'waiting_time',
+              next_wake_at = ${nowIso}::timestamptz,
+              timeout_at = NULL,
+              context_vars = coalesce(context_vars, '{}'::jsonb) || jsonb_build_object('__hold_matched:' || current_node_id, ${row.eventName}::text),
+              updated_at = ${nowIso}::timestamptz
+          WHERE workspace_id = ${row.workspaceId}::uuid
+            AND profile_id = ${profileId}::uuid
+            AND status = 'waiting_event'
+            AND (context_vars -> '__hold_branches') ? ${row.eventName}::text`,
+    );
   }
 
   // Auto-enroll primaryProfile into any LIVE journeys whose entry node triggers on `row.eventName`.
@@ -576,9 +696,9 @@ export async function projectEventToCdpAndJourneys(tx: Deps, row: EventRow): Pro
       const subCorrKeys = [...collapsedSubs.values()];
       const runId = randomUUID();
       const triggerPayloadJson = JSON.stringify({
+        ...(event.properties ?? {}),
         trigger_event_id: row.eventId,
         trigger_event_name: row.eventName,
-        ...(event.properties ?? {}),
       });
 
       const insRes = await tx.db.execute<{ run_id: string }>(

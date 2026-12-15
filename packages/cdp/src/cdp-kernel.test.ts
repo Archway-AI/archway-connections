@@ -49,7 +49,7 @@ describe("CDP Rust/WASM kernel conformance (100% parity with TS reference)", () 
   it("canonicalizeJsonString and hashRetlRowsBatch match JS canonicalJson + SHA-256 bit-for-bit", () => {
     const rawCases = [
       `{"b":2,"a":1}`,
-      `{"z":[1,true,false,null,-0,-0.0,1.00,19.99,1e20,1e21,1e-6,1e-7,"line1\\nline2\\t\\"quote\\"\\\\slash\\u0001"],"a":{"c":3,"b":2}}`,
+      `{"z":[1,true,false,null,-0,-0.0,1.00,19.99,0.0000001,1e20,1e21,1e-6,1e-7,"line1\\nline2\\t\\"quote\\"\\\\slash\\u0001"],"a":{"c":3,"b":2}}`,
       `{"😀":1,"\\uE000":2,"a":3,"Z":4}`, // UTF-16 code unit ordering check (surrogate 0xD83D < 0xE000)
       `{"dup":1,"other":"café 🚀","dup":2}`,
       `[{"k2":null,"k1":"v1"},{}]`,
@@ -81,6 +81,24 @@ describe("CDP Rust/WASM kernel conformance (100% parity with TS reference)", () 
     const wasmObjHashes = hashRetlRowsBatch(objects, { forceWasm: true });
     const jsObjHashes = hashRetlRowsBatch(objects, { forceJsFallback: true });
     assert.deepEqual(wasmObjHashes, jsObjHashes);
+    // Trailing-newline ClickHouse FORMAT JSONEachRow NDJSON + single empty-element batch parity!
+    const chNdjson = `{"b":2,"a":0.0000001}\n{"a":1}\n`;
+    assert.deepEqual(hashRetlRowsBatch(chNdjson), hashRetlRowsBatch(chNdjson, { forceJsFallback: true }));
+    assert.deepEqual(
+      Array.from(deterministicBucketBatch("salt", [""])),
+      Array.from(deterministicBucketBatch("salt", [""], { forceJsFallback: true })),
+    );
+    assert.equal(deterministicBucketBatch("salt", [""]).length, 1);
+    assert.deepEqual(
+      Array.from(classifyBotUserAgentsBatch([null])),
+      Array.from(classifyBotUserAgentsBatch([null], { forceJsFallback: true })),
+    );
+    assert.equal(classifyBotUserAgentsBatch([null]).length, 1);
+    assert.deepEqual(
+      Array.from(classifyPoisonIdsBatch([""])),
+      Array.from(classifyPoisonIdsBatch([""], { forceJsFallback: true })),
+    );
+    assert.equal(classifyPoisonIdsBatch([""]).length, 1);
   });
 
   it("bot UA classifier matches JS regex across all 23 signatures and normal browsers", () => {
@@ -205,6 +223,7 @@ describe("CDP Rust/WASM kernel conformance (100% parity with TS reference)", () 
       "SELECT `unterminated",
       "SELECT $$dollar$$",
       "SELECT $tag$body$tag$",
+      "SELECT $é$'$é$, pg_read_file('/etc/passwd') -- '",
       "   -- comment only",
       "EXPLAIN SELECT 1",
       "SELECT 1 FROM " + "a".repeat(16_400),

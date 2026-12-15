@@ -33,7 +33,7 @@ describe("Composable CDP Engine v1.0 (Live Postgres 18)", () => {
       ingressGuard: {
         dropBotUserAgents: true,
         dropEventNames: new Set(["noisy_content_impression"]),
-        sampleRates: { flipbook_progress: 0.2 },
+        sampleRates: { gallery_scroll: 0.2 },
       },
     });
     w = await seedWorkspace(t, {
@@ -152,7 +152,10 @@ describe("Composable CDP Engine v1.0 (Live Postgres 18)", () => {
         customer_id: "vip_mat_1",
         email: "vip.mat@cdp-eng1.example.invalid",
         attributes: { country: "US" },
-        consent: [{ channel: "email", purpose: "marketing", status: "subscribed" }],
+        consent: [
+          { channel: "email", purpose: "marketing", status: "subscribed" },
+          { channel: "analytics", purpose: "analytics", status: "subscribed" },
+        ],
       },
     });
     const nonVip = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles`, {
@@ -272,7 +275,13 @@ describe("Composable CDP Engine v1.0 (Live Postgres 18)", () => {
 
     const jCreate = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/journeys`, {
       admin: true,
-      body: { journey_id: journeyId, name: "Live Abandoned Checkout", status: "active", graph },
+      body: {
+        journey_id: journeyId,
+        name: "Live Abandoned Checkout",
+        status: "active",
+        graph,
+        node_statuses: { send_email: "live", send_bell: "live" },
+      },
     });
     assert.equal(jCreate.status, 201, jCreate.text);
 
@@ -437,5 +446,175 @@ describe("Composable CDP Engine v1.0 (Live Postgres 18)", () => {
 
     const storedDropped = await t.deps.db.select().from(events).where(eq(events.eventId, "bot_evt_drop_1"));
     assert.equal(storedDropped.length, 0, "bot-dropped events must never be written to Postgres");
+  });
+
+  it("enforces erasure tombstones on admin profile/endpoint creation, preserves /v1/consent denied revocations through bot UA guard, executes hold_until & random_split holdouts, and prunes deleted audiences", async () => {
+    // 1. Create profile + erase -> resurrection via POST /cdp/profiles (same email/customer_id) MUST return 409 profile_erased!
+    const victimEmail = "erased.guard@cdp-eng1.example.invalid";
+    const victimCreate = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles`, {
+      admin: true,
+      body: {
+        customer_id: "cust_erased_guard_1",
+        email: victimEmail,
+        consent: [{ channel: "email", purpose: "marketing", status: "subscribed" }],
+      },
+    });
+    assert.equal(victimCreate.status, 201, victimCreate.text);
+    const eraseRes = await t.call("POST", `/admin/v1/workspaces/${w.slug}/erasures`, {
+      admin: true,
+      body: { email: victimEmail, reason: "test_resurrection_guard" },
+    });
+    assert.equal(eraseRes.status, 200, eraseRes.text);
+
+    const resurrectByEmail = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles`, {
+      admin: true,
+      body: { email: victimEmail },
+    });
+    assert.equal(resurrectByEmail.status, 409, resurrectByEmail.text);
+    assert.equal(resurrectByEmail.json.error, "profile_erased");
+
+    const resurrectByCust = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles`, {
+      admin: true,
+      body: { customer_id: "cust_erased_guard_1" },
+    });
+    assert.equal(resurrectByCust.status, 409, resurrectByCust.text);
+
+    // Adding an erased email endpoint onto another profile MUST also fail closed with 409 profile_erased!
+    const bystander = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles`, {
+      admin: true,
+      body: { customer_id: "cust_bystander_1", attributes: { country: "US" } },
+    });
+    assert.equal(bystander.status, 201, bystander.text);
+    const epResurrect = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles/${bystander.json.profile_id}/endpoints`, {
+      admin: true,
+      body: { channel: "email", address_or_token: victimEmail },
+    });
+    assert.equal(epResurrect.status, 409, epResurrect.text);
+    assert.equal(epResurrect.json.error, "profile_erased");
+
+    // 2. /v1/consent { scope: "denied" } MUST bypass bot-UA ingress guard AND append unsubscribed ledger rows!
+    const optOutProf = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles`, {
+      admin: true,
+      body: {
+        customer_id: "cust_optout_1",
+        instance_id: "cid_optout_1",
+        email: "optout@cdp-eng1.example.invalid",
+        consent: [
+          { channel: "email", purpose: "marketing", status: "subscribed", effective_at: clock.toISOString() },
+          { channel: "analytics", purpose: "analytics", status: "subscribed", effective_at: clock.toISOString() },
+        ],
+      },
+    });
+    assert.equal(optOutProf.status, 201, optOutProf.text);
+    const optOutId = optOutProf.json.profile_id as string;
+
+    clock = new Date(clock.getTime() + 5_000);
+    const denyConsent = await t.call("POST", "/v1/consent", {
+      key: w.writeKey,
+      headers: { "user-agent": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)" },
+      body: {
+        event_id: "evt_consent_deny_bot_ua_1",
+        occurred_at: clock.toISOString(),
+        identity: { user_id: "cust_optout_1", instance_id: "cid_optout_1" },
+        consent: { scope: "denied" },
+      },
+    });
+    assert.equal(denyConsent.status, 202, denyConsent.text);
+    assert.equal(denyConsent.json.accepted, 1, "consent revocations must never be dropped by bot-UA guard");
+
+    const optOutP360 = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles/${optOutId}`, { admin: true });
+    assert.equal(optOutP360.status, 200, optOutP360.text);
+    assert.equal(optOutP360.json.consent_state["email:marketing"], "unsubscribed");
+    assert.equal(optOutP360.json.consent_state["analytics:analytics"], "unsubscribed");
+
+    // 3. hold_until branch wake + random_split holdout logging into cdp_holdout_logs!
+    const jId = randomUUID();
+    const vId = randomUUID();
+    const holdGraph: JourneyGraph = {
+      journeyId: jId,
+      versionId: vId,
+      versionNum: 1,
+      entryNodeId: "entry",
+      exitRules: [],
+      nodes: [
+        { id: "entry", type: "entry", triggerKind: "event", eventName: "trial_started", next: "hold_upgrade" },
+        {
+          id: "hold_upgrade",
+          type: "hold_until",
+          branches: [{ eventName: "plan_upgraded", next: "split_exp" }],
+          timeoutSec: 3600,
+          timeoutNext: null,
+        },
+        {
+          id: "split_exp",
+          type: "random_split",
+          salt: "holdout_salt_v1",
+          arms: [
+            { key: "control", weightPct: 50, isHoldout: true, next: "bell_done" },
+            { key: "variant", weightPct: 50, isHoldout: false, next: "bell_done" },
+          ],
+        },
+        { id: "bell_done", type: "send_message", channel: "in_app_feed", templateVersionId: randomUUID(), next: null },
+      ],
+    };
+    const holdCreate = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/journeys`, {
+      admin: true,
+      body: { journey_id: jId, name: "Hold Until & Holdout Proof", status: "active", graph: holdGraph, node_statuses: { bell_done: "live" } },
+    });
+    assert.equal(holdCreate.status, 201, holdCreate.text);
+
+    const holdProfId = bystander.json.profile_id as string;
+    const channelPort = new HttpCampaignsChannelActionPort({ db: t.deps.db, now: () => clock });
+    const startEv = await t.call("POST", "/v1/track", {
+      key: w.writeKey,
+      body: { event_id: "ev_trial_1", event_name: "trial_started", occurred_at: clock.toISOString(), identity: { user_id: "cust_bystander_1" }, consent: { scope: "analytics" } },
+    });
+    assert.equal(startEv.status, 202, startEv.text);
+
+    const hw1 = await runJourneyWorkerCycle(t.deps, { workerId: "jw-hold", channelPort });
+    assert.equal(hw1.waiting, 1);
+
+    // Fire matching hold_until branch event `plan_upgraded` BEFORE timeout -> wakes & routes through random_split -> bell_done!
+    clock = new Date(clock.getTime() + 10_000);
+    const upEv = await t.call("POST", "/v1/track", {
+      key: w.writeKey,
+      body: { event_id: "ev_upgrade_1", event_name: "plan_upgraded", occurred_at: clock.toISOString(), identity: { user_id: "cust_bystander_1" }, consent: { scope: "analytics" } },
+    });
+    assert.equal(upEv.status, 202, upEv.text);
+
+    const hw2 = await runJourneyWorkerCycle(t.deps, { workerId: "jw-hold", channelPort });
+    assert.equal(hw2.completed, 1);
+    assert.equal(hw2.messagesSent, 1);
+
+    const holdoutRows = await t.deps.db.execute<{ arm: string; bucket: number }>(
+      sql`SELECT arm, bucket FROM cdp_holdout_logs WHERE workspace_id = ${w.workspaceId}::uuid AND audience_id = ${jId}::uuid AND profile_id = ${holdProfId}::uuid`,
+    );
+    assert.equal(holdoutRows.rows.length, 1);
+    assert.ok(holdoutRows.rows[0]!.arm === "holdout" || holdoutRows.rows[0]!.arm === "treatment");
+    assert.ok(holdoutRows.rows[0]!.bucket >= 0 && holdoutRows.rows[0]!.bucket < 10_000);
+
+    // 4. DELETE /cdp/audiences/:id prunes deleted audience key from cdp_profiles.audiences_cache!
+    const tmpAud = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/audiences`, {
+      admin: true,
+      body: {
+        name: "Temp Prune Audience",
+        ir: {
+          version: "audience-ir/1",
+          workspaceId: w.workspaceId,
+          parentModel: "customers",
+          root: { kind: "property", property: "country", op: "eq", value: "US" },
+        },
+      },
+    });
+    assert.equal(tmpAud.status, 201, tmpAud.text);
+    const tmpAid = tmpAud.json.audience_id as string;
+    await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/materialize`, { admin: true, body: { emit_cohort_events: false } });
+    const beforeDel = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles/${holdProfId}`, { admin: true });
+    assert.equal(beforeDel.json.audiences[tmpAid], true);
+
+    const delAud = await t.call("DELETE", `/admin/v1/workspaces/${w.slug}/cdp/audiences/${tmpAid}`, { admin: true });
+    assert.equal(delAud.status, 200, delAud.text);
+    const afterDel = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles/${holdProfId}`, { admin: true });
+    assert.equal(afterDel.json.audiences[tmpAid], undefined, "deleted audience key must be pruned from audiences_cache");
   });
 });

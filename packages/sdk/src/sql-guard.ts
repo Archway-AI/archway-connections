@@ -264,10 +264,13 @@ function stripCommentsAndLiterals(raw: string): { ok: true; skeleton: string; se
       out += ident;
       continue;
     }
-    // Dollar-quoting (`$$` or `$tag$`) is rejected outright so statements cannot hide inside Postgres dollar strings.
+    // Dollar-quoting (`$$` or `$tag$` including PostgreSQL non-ASCII UTF-8 tag bytes 0x80..0xFF) is rejected outright
+    // so statements or forbidden functions cannot hide inside Postgres dollar strings.
     if (ch === "$") {
       const rest = raw.slice(i);
-      if (/^\$[A-Za-z_0-9]*\$/.test(rest)) return { ok: false, error: "dollar-quoted SQL strings are not permitted" };
+      if (/^\$(?:[A-Za-z_0-9]|[^\x00-\x7F])*\$/.test(rest)) { // eslint-disable-line no-control-regex
+        return { ok: false, error: "dollar-quoted SQL strings are not permitted" };
+      }
     }
 
     if (ch === ";") semiPositions.push(i);
