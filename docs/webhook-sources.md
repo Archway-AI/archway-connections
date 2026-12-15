@@ -53,11 +53,20 @@ cannot emit that format. No collector follows URLs or fetches enrichment data.
   the event and do not change global consent or enroll other channels.
 - Stripe uses the signed event `id`, `created` and `data.object`.
   `checkout.session.completed` and `invoice.paid` emit `order_completed`.
-  `charge.refunded` emits `order_refunded` using the change in `amount_refunded`
-  from `data.previous_attributes`. Supply the signed prior amount, including
-  zero for the first refund. Missing history is rejected. Subscription
-  updates and deletions produce `subscription_updated` and
+  Subscription updates and deletions produce `subscription_updated` and
   `subscription_cancelled` respectively. These are ordinary input events.
+- For Stripe refunds, subscribe to [`refund.created` and `refund.updated`](https://docs.stripe.com/api/events/types).
+  The receiver also accepts `charge.refund.updated`. Each successful signed
+  [Refund object](https://docs.stripe.com/api/refunds/object) emits one
+  `order_refunded` with its own positive integer `amount` in minor units.
+  The source and refund ID determine the event ID, so updates and retries of
+  the same refund deduplicate even if their Stripe event IDs differ. Two
+  partial refunds on one charge have distinct refund IDs. The order reference
+  uses `metadata.order_id`, then the payment intent ID, then the charge ID.
+  Pending, action-required, failed and canceled refunds return HTTP 202 with
+  status `ignored`. They do not reserve a refund ID. A later successful update
+  can still be ingested. Cumulative `charge.refunded` snapshots also return
+  `ignored`. A subscription to that event alone will produce no refund events.
 - For Zendesk and Gorgias send `event_id`, `event` (`ticket.created`,
   `ticket.updated` or `ticket.solved`), and `ticket` with `id`, `status` and
   optional `requester_id`. Solved and closed tickets map to

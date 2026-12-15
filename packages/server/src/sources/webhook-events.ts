@@ -96,7 +96,7 @@ function shopify(topic: string, p: Obj, at: string): Mapped | undefined {
     : { ...buyer, key: `checkout:${resourceId}:${revision()}`, name: "checkout_started", properties: { ...money, checkout_id: resourceId } };
 }
 
-function stripe(p: Obj): Mapped | undefined {
+function stripe(p: Obj): Mapped | "ignored" | undefined {
   const key = id(p.id);
   const data = object(p.data);
   const record = object(data?.object);
@@ -113,15 +113,23 @@ function stripe(p: Obj): Mapped | undefined {
   }
   const code = currency(record.currency);
   if (!code) return;
-  const orderId = id(object(record.metadata)?.order_id) ?? id(record.payment_intent) ?? objectId;
-  const properties = { currency: code, order_id: orderId };
+  // A charge is a cumulative snapshot. Only individual settled refunds drive the ledger.
   if (p.type === "charge.refunded") {
-    // The charge total is cumulative. Missing history cannot establish a first refund.
-    const previous = object(data?.previous_attributes)?.amount_refunded;
-    const total = record.amount_refunded;
-    if (!minor(previous) || !minor(total) || total <= previous) return;
-    return { ...common, name: "order_refunded", properties: { ...properties, value_minor: total - previous } };
+    if (record.object !== "charge" || !minor(record.amount_refunded)) return;
+    return "ignored";
   }
+  const payment = id(object(record.payment_intent)?.id) ?? id(record.payment_intent);
+  const order = id(object(record.metadata)?.order_id) ?? payment;
+  if (p.type === "refund.created" || p.type === "refund.updated" || p.type === "charge.refund.updated") {
+    if (record.object !== "refund" || !minor(record.amount) || record.amount === 0) return;
+    if (typeof record.status === "string" && ["pending", "requires_action", "failed", "canceled"].includes(record.status)) return "ignored";
+    const orderId = order ?? id(object(record.charge)?.id) ?? id(record.charge);
+    if (!orderId || record.status !== "succeeded") return;
+    // Creation and subsequent updates use distinct event IDs for the same refund.
+    return { ...common, key: "refund:" + objectId, name: "order_refunded",
+      properties: { currency: code, order_id: orderId, refund_id: objectId, value_minor: record.amount } };
+  }
+  const properties = { currency: code, order_id: order ?? objectId };
   if (p.type !== "checkout.session.completed" && p.type !== "invoice.paid") return;
   const amount = p.type === "invoice.paid" ? record.amount_paid : record.amount_total;
   if (!minor(amount)) return;
@@ -161,7 +169,7 @@ function postback(p: Obj): Mapped | undefined {
 export function mapWebhook(
   kind: WebhookProvider, topic: string, payload: Obj, occurredAt: string, sourceId: string, scope: ConsentScope,
 ) {
-  let mapped: Mapped | undefined;
+  let mapped: Mapped | "ignored" | undefined;
   switch (kind) {
     case "shopify": mapped = shopify(topic, payload, occurredAt); break;
     case "stripe": mapped = stripe(payload); break;
@@ -169,7 +177,7 @@ export function mapWebhook(
     case "zendesk": mapped = helpdesk(payload); break;
     default: mapped = postback(payload);
   }
-  if (!mapped) return;
+  if (!mapped || mapped === "ignored") return mapped;
   // Only an explicitly mapped customer_user_id on a postback belongs to the workspace's ID space.
   // Filter placeholder identities before adding the prefix, so "guest" cannot become a real person.
   const local = kind === "shopify" || kind === "stripe" || kind === "zendesk" || kind === "gorgias";

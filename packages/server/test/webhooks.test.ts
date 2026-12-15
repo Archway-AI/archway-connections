@@ -292,26 +292,86 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
     assert.equal((event.properties.items as Payload[])[0]!.item_id, "9012345678901234569");
   });
 
-  it("requires signed evidence for Stripe's prior cumulative refund", async () => {
-    const h = hooks.stripe!;
-    const missing = stripe("unknown_prior", "charge.refunded", { amount_refunded: 805 });
-    assert.equal((await send(h, missing)).code, 400);
-    const first = { ...missing, data: { ...missing.data, previous_attributes: { amount_refunded: 0 } } };
-    assert.equal((await accept(h, first, "order_refunded")).properties.value_minor, 805);
+  const refund = (eventId: string, type: string, fields: Payload = {}) => ({
+    id: eventId, type, created: seconds, data: { object: {
+      object: "refund", id: "re_one", amount: 700, currency: "usd", status: "succeeded",
+      payment_intent: "pi_order", charge: "ch_order", ...fields,
+    } },
   });
 
-  it("maps Stripe types and uses the delta for successive partial refunds", async () => {
+  it("deduplicates simultaneous Stripe success notifications by refund ID across event types", async () => {
+    const h = await provision("stripe");
+    const replies = await Promise.all(["refund.created", "refund.updated", "charge.refund.updated"]
+      .map((type) => send(h, refund("evt_" + type, type))));
+    assert.deepEqual(replies.map((r) => r.json.status).sort(), ["accepted", "deduplicated", "deduplicated"]);
+    const rows = await t.db.select().from(events).where(eq(events.sourceId, h.id));
+    assert.equal(rows.length, 1);
+    assert.equal((rows[0]!.payload as ArchwayEvent).properties.value_minor, 700);
+  });
+
+  it("counts each Stripe refund once across creation, updates and cumulative charge notifications", async () => {
+    const h = hooks.stripe!;
+    const charge = stripe("evt_charge", "charge.refunded", {
+      id: "ch_order", object: "charge", amount_refunded: 850, payment_intent: "pi_order",
+    });
+    const aggregate = await send(h, charge);
+    assert.deepEqual([aggregate.code, aggregate.json.status], [202, "ignored"]);
+    const first = await accept(h, refund("evt_first", "refund.created"), "order_refunded");
+    assert.deepEqual([first.properties.refund_id, first.properties.order_id, first.properties.currency,
+      first.properties.value_minor], ["re_one", "pi_order", "USD", 700]);
+    const next = { id: "re_two", amount: 150, payment_intent: { id: "pi_order" } };
+    const second = await accept(h, refund("evt_next", "charge.refund.updated", next), "order_refunded");
+    assert.equal(second.properties.value_minor, 150);
+    assert.equal(second.properties.order_id, "pi_order");
+    assert.notEqual(first.event_id, second.event_id);
+    for (const type of ["refund.created", "refund.updated", "charge.refund.updated"]) {
+      const replay = await send(h, refund("evt_replay_" + type, type, next));
+      assert.deepEqual([replay.code, replay.json.status, replay.json.event_id], [202, "deduplicated", second.event_id]);
+    }
+  });
+
+  it("waits for signed Stripe refund success without reserving the refund ID", async () => {
+    const h = await provision("stripe");
+    for (const status of ["pending", "requires_action", "failed", "canceled"]) {
+      const res = await send(h, refund("evt_" + status, "refund.created", { status }));
+      assert.deepEqual([res.code, res.json.status], [202, "ignored"]);
+    }
+    assert.equal((await t.db.select().from(events).where(eq(events.sourceId, h.id))).length, 0);
+    const settled = refund("evt_success", "refund.updated", { payment_intent: null, charge: { id: "ch_order" } });
+    const first = await accept(h, settled, "order_refunded");
+    assert.equal(first.properties.order_id, "ch_order");
+    const other = await accept(h, refund("evt_other", "refund.created", {
+      id: "re_other", metadata: { order_id: "merchant-order" },
+    }), "order_refunded");
+    assert.equal(other.properties.order_id, "merchant-order");
+    const denied = await provision("stripe", { default_consent_scope: "denied" });
+    const gated = await accept(denied, settled, "order_refunded");
+    assert.equal(gated.properties.refund_id, undefined);
+    assert.equal(gated.properties.order_id, undefined);
+  });
+
+  it("rejects malformed Stripe refund objects without inferring amounts from the charge", async () => {
+    const h = hooks.stripe!;
+    for (const fields of [
+      { amount: 0 }, { amount: 0.5 }, { amount: "850" }, { amount: -1 },
+      { amount: undefined, amount_refunded: 850 }, { object: "charge" }, { status: "other" },
+      { currency: "US" }, { id: "" }, { payment_intent: null, charge: null },
+    ]) {
+      const res = await send(h, refund("evt_bad", "refund.created", fields));
+      assert.equal(res.code, 400);
+    }
+  });
+
+  it("maps Stripe checkout, invoice and subscription events", async () => {
     const h = hooks.stripe!;
     for (const [kind, name, fields, amount] of [
       ["checkout.session.completed", "order_completed", { amount_total: 203 }, 203],
       ["invoice.paid", "order_completed", {}, 581],
-      ["charge.refunded", "order_refunded", { amount_refunded: 850 }, 150],
       ["customer.subscription.updated", "subscription_updated", {}, undefined],
       ["customer.subscription.deleted", "subscription_cancelled", {}, undefined],
     ] as const) {
       const body = stripe("evt_" + kind, kind, fields);
-      const data = { ...body.data, previous_attributes: { amount_refunded: 700 } };
-      const event = await accept(h, { ...body, data }, name);
+      const event = await accept(h, body, name);
       assert.equal(event.properties.value_minor, amount);
       assert.equal(event.identity.user_id, `stripe:${h.id}:cus_921`);
     }

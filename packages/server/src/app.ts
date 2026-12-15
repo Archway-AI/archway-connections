@@ -245,6 +245,7 @@ export function createApp(deps: Deps) {
     if (!slot.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(slot.retryAfterSec) });
     const mapped = mapWebhook(provider, c.req.header("x-shopify-topic") ?? "", payload, occurredAt, source.id, source.defaultConsentScope);
     if (!mapped) return c.json({ error: "invalid_webhook" }, 400);
+    if (mapped === "ignored") return c.json({ status: "ignored" }, 202);
     const { kept, dropped } = filterWithIngressGuard(source, [mapped.event], meta(c));
     if (dropped.length) return c.json(dropped[0]!, 202);
     const [result] = await ingestRaw(deps, { ...source, defaultConsentScope: mapped.scope }, kept, {});
