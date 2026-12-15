@@ -92,6 +92,13 @@
       "when": 1797393600000,
       "tag": "0012_withdrawal_times",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1797480000000,
+      "tag": "0013_archway_links",
+      "breakpoints": true
     }
   ]
 }

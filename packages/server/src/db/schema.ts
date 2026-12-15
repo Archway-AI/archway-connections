@@ -376,3 +376,63 @@ export const trackingPlanWindows = pgTable("tracking_plan_windows", {
   minute: ts("minute").notNull(),
   count: integer("count").notNull(),
 }, t => [primaryKey({ columns: [t.workspaceId, t.sourceId, t.eventName, t.minute] }), index("tracking_plan_windows_prune_ix").on(t.minute)]);
+
+export const DEFERRED_LINK_MECHANISMS = ["play_install_referrer", "ios_paste_control", "app_clip", "cdp_identity_stitch"] as const;
+export type DeferredLinkMechanism = (typeof DEFERRED_LINK_MECHANISMS)[number];
+
+/** Workspace-owned Universal Links (AASA), Android App Links (assetlinks.json), and custom short-link domain settings. */
+export const linkDomainConfigs = pgTable("link_domain_configs", {
+  workspaceId: uuid("workspace_id").primaryKey().references(() => workspaces.id, { onDelete: "cascade" }),
+  customDomain: text("custom_domain").unique(),
+  brandName: text("brand_name").notNull().default("Archway"),
+  appleTeamId: text("apple_team_id"),
+  appleBundleIds: text("apple_bundle_ids").array().notNull().default(sql`'{}'::text[]`),
+  appleAppClipIds: text("apple_app_clip_ids").array().notNull().default(sql`'{}'::text[]`),
+  applePaths: text("apple_paths").array().notNull().default(sql`ARRAY['/l/*', '/go/*']::text[]`),
+  iosAppStoreUrl: text("ios_app_store_url"),
+  androidPackageName: text("android_package_name"),
+  androidSha256Fingerprints: text("android_sha256_fingerprints").array().notNull().default(sql`'{}'::text[]`),
+  defaultFallbackUrl: text("default_fallback_url"),
+  domainVerifiedAt: ts("domain_verified_at"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+});
+
+/** Owned branded short links with Universal/App Link routes, UTM attribution, and QR support. */
+export const shortLinks = pgTable("short_links", {
+  id: id(),
+  workspaceId: workspaceFk(),
+  code: text("code").notNull().unique(),
+  targetUrl: text("target_url").notNull(),
+  appRoute: text("app_route"),
+  iosFallbackUrl: text("ios_fallback_url"),
+  androidFallbackUrl: text("android_fallback_url"),
+  campaignId: text("campaign_id"),
+  utmParams: jsonb("utm_params").$type<Record<string, string>>().notNull().default({}),
+  metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+  clickCount: bigint("click_count", { mode: "number" }).notNull().default(0),
+  expiresAt: ts("expires_at"),
+  disabledAt: ts("disabled_at"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+}, (t) => [index("short_links_workspace_created_ix").on(t.workspaceId, t.createdAt.desc())]);
+
+/** Single-use deterministic deferred deep-link intents (zero covert fingerprinting; stores SHA-256 token hash only). */
+export const deferredLinkIntents = pgTable("deferred_link_intents", {
+  id: id(),
+  workspaceId: workspaceFk(),
+  linkId: uuid("link_id").notNull().references(() => shortLinks.id, { onDelete: "cascade" }),
+  tokenHash: text("token_hash").notNull().unique(),
+  mechanism: text("mechanism", { enum: DEFERRED_LINK_MECHANISMS }).notNull(),
+  profileId: uuid("profile_id"),
+  targetUrl: text("target_url").notNull(),
+  appRoute: text("app_route"),
+  campaignId: text("campaign_id"),
+  utmParams: jsonb("utm_params").$type<Record<string, string>>().notNull().default({}),
+  expiresAt: ts("expires_at").notNull(),
+  consumedAt: ts("consumed_at"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+}, (t) => [
+  index("deferred_link_intents_ws_profile_ix").on(t.workspaceId, t.profileId).where(sql`profile_id IS NOT NULL`),
+  index("deferred_link_intents_expires_ix").on(t.expiresAt),
+]);

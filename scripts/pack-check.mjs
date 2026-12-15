@@ -14,6 +14,7 @@ const PACKAGES = [
   { dir: "node", name: "@archwayai/connections-node" },
   { dir: "mcp", name: "@archwayai/connections-mcp" },
   { dir: "cdp", name: "@archwayai/connections-cdp" },
+  { dir: "links", name: "@archwayai/connections-links" },
 ];
 
 const FORBIDDEN_PATTERNS = [
@@ -119,7 +120,7 @@ try {
     }
   }
   // Link transitive runtime deps inside pnpm virtual store if needed via package directories
-  for (const pkg of ["sdk", "destinations", "node", "mcp", "cdp"]) {
+  for (const pkg of ["sdk", "destinations", "node", "mcp", "cdp", "links"]) {
     const pkgNodeModules = join(ROOT, "packages", pkg, "node_modules");
     if (!existsSync(pkgNodeModules)) continue;
     for (const entry of readdirSync(pkgNodeModules)) {
@@ -151,6 +152,7 @@ import { TEST_CLICKHOUSE_URL } from "@archwayai/connections-destinations/clickho
 import { ConnectionsClient, verifyWebhookSignature as verifyFromNode } from "@archwayai/connections-node";
 import { ConnectionsMcpServer, MCP_SERVER_VERSION } from "@archwayai/connections-mcp";
 import { scoreProfilesBatch, PostgresWarehouseDriver, ClickHouseWarehouseDriver, DEFAULT_COMMERCE_SCHEMA_GRAPH, DataGraphSchema, signCustomerToken, verifyCustomerToken } from "@archwayai/connections-cdp";
+import { buildAppleAppSiteAssociation, buildAndroidAssetLinks, generateShortCode, renderQrSvg, buildPlayStoreDeferredUrl, validateSafeLinkUrl } from "@archwayai/connections-links";
 
 assert.equal(scoreProfilesBatch([]).engine, "wasm");
 const parsed = parseEvent({
@@ -203,6 +205,12 @@ assert.equal(verifyCustomerToken(tok, "super_secret_key_for_smoke_test", { expec
 assert.equal(new PostgresWarehouseDriver().capabilities.tier, "postgres_bounded");
 assert.equal(new ClickHouseWarehouseDriver().capabilities.tier, "clickhouse_native");
 assert.equal(DEFAULT_COMMERCE_SCHEMA_GRAPH.parentModel, "customers");
+assert.equal(buildAppleAppSiteAssociation({ teamId: "AB12CD34EF", bundleIds: ["com.example.app"] }).applinks.details[0].appIDs[0], "AB12CD34EF.com.example.app");
+assert.equal(buildAndroidAssetLinks({ packageName: "com.example.app", sha256CertFingerprints: ["AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"] })[0].target.package_name, "com.example.app");
+assert.equal(generateShortCode(8).length, 8);
+assert.equal(validateSafeLinkUrl("https://shop.example/p/1").ok, true);
+assert.ok(buildPlayStoreDeferredUrl("com.example.app", "dl_smoke_123456").includes("archway_dl%3Ddl_smoke_123456"));
+assert.ok(renderQrSvg("https://go.example.com/l/abc12345").startsWith("<svg "));
 console.log("✔ unpacked npm tarballs runtime smoke passed");
 `,
   );
@@ -241,6 +249,8 @@ import { ConnectionsAdminClient, ConnectionsMcpServer, runCli } from "@archwayai
 import type { DecisionCard } from "@archwayai/connections-mcp";
 import { PostgresWarehouseDriver, ClickHouseWarehouseDriver, DataGraphSchema } from "@archwayai/connections-cdp";
 import type { AudienceIR, WarehouseDriver } from "@archwayai/connections-cdp";
+import { buildAppleAppSiteAssociation, buildAndroidAssetLinks, renderQrSvg } from "@archwayai/connections-links";
+import type { AppleAppSiteAssociationDocument, DomainVerificationResult } from "@archwayai/connections-links";
 
 export type Check = {
   event: ArchwayEvent;
@@ -253,6 +263,8 @@ export type Check = {
   card: DecisionCard;
   ir: AudienceIR;
   driver: WarehouseDriver;
+  aasa: AppleAppSiteAssociationDocument;
+  domainCheck: DomainVerificationResult;
 };
 
 export const runtimeRef = {
@@ -269,6 +281,9 @@ export const runtimeRef = {
   DataGraphSchema,
   PostgresWarehouseDriver,
   ClickHouseWarehouseDriver,
+  buildAppleAppSiteAssociation,
+  buildAndroidAssetLinks,
+  renderQrSvg,
 };
 `,
   );

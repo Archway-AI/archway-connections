@@ -11,7 +11,7 @@
     "typecheck": "tsc -p tsconfig.json",
     "lint": "eslint .",
     "test": "node --test --test-concurrency=1 \"packages/*/src/**/*.test.ts\" \"packages/*/test/**/*.test.ts\"",
-    "test:unit": "node --test \"packages/spec/src/**/*.test.ts\" \"packages/sdk/src/**/*.test.ts\" \"packages/destinations/src/**/*.test.ts\" \"packages/node/src/**/*.test.ts\" \"packages/mcp/src/**/*.test.ts\" \"packages/cdp/src/**/*.test.ts\"",
+    "test:unit": "node --test \"packages/spec/src/**/*.test.ts\" \"packages/sdk/src/**/*.test.ts\" \"packages/destinations/src/**/*.test.ts\" \"packages/node/src/**/*.test.ts\" \"packages/mcp/src/**/*.test.ts\" \"packages/cdp/src/**/*.test.ts\" \"packages/links/src/**/*.test.ts\"",
     "pack:check": "node scripts/pack-check.mjs",
     "dogfood:smoke": "node scripts/dogfood-smoke.mjs",
     "db:generate": "drizzle-kit generate --config packages/server/drizzle.config.ts",
@@ -28,6 +28,7 @@
   "devDependencies": {
     "@archwayai/connections-cdp": "workspace:*",
     "@archwayai/connections-destinations": "workspace:*",
+    "@archwayai/connections-links": "workspace:*",
     "@archwayai/connections-mcp": "workspace:*",
     "@archwayai/connections-node": "workspace:*",
     "@archwayai/connections-sdk": "workspace:*",

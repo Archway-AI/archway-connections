@@ -11,6 +11,7 @@
   "dependencies": {
     "@archwayai/connections-cdp": "workspace:*",
     "@archwayai/connections-destinations": "workspace:*",
+    "@archwayai/connections-links": "workspace:*",
     "@archwayai/connections-sdk": "workspace:*",
     "@archwayai/connections-spec": "workspace:*",
     "@hono/node-server": "2.1.11",
