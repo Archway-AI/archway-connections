@@ -44,6 +44,12 @@ const seg = (value: string): string => {
   return encodeURIComponent(value);
 };
 
+// Keep keys compatible with the CDP Data Graph identifier and reserved-name rules.
+export function isCdpTraitKey(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z_][a-z0-9_]{0,62}$/.test(value) &&
+    !["__proto__", "constructor", "prototype"].includes(value);
+}
+
 export class ConnectionsAdminClient {
   private readonly baseUrl: string;
   private readonly adminKey: string;
@@ -274,6 +280,13 @@ export class ConnectionsAdminClient {
   }
 
   cdpV11b(workspace: string, method: "GET" | "POST" | "PATCH" | "DELETE", path: string[], body?: unknown): Promise<unknown> {
+    if (path[0] === "traits") {
+      if (method === "DELETE" && (path.length !== 2 || !isCdpTraitKey(path[1]))) throw new Error("Invalid trait key");
+      if (method === "POST" && path.length === 1 &&
+        (!body || typeof body !== "object" || !Object.hasOwn(body, "key") || !isCdpTraitKey((body as { key: unknown }).key))) {
+        throw new Error("Invalid trait key");
+      }
+    }
     return this.call(method, `/admin/v1/workspaces/${seg(workspace)}/cdp/${path.map(seg).join("/")}`, body, undefined, true);
   }
 

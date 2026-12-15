@@ -49,3 +49,16 @@ test("Mode 3 refuses unknown and private fields, unsafe identifiers, and local-o
     namespace: ["analytics`;DELETE", "data"],
   }), /identifier/);
 });
+
+test("warehouse contains lowercases the column and bound needle without treating wildcards as patterns", () => {
+  const value = "MiXeD_%'";
+  const ir = audience({ kind: "property", property: "country", op: "contains", value });
+  for (const dialect of EXTERNAL_WAREHOUSE_KINDS) {
+    const { sql, parameters } = compileWarehouseAudience(dialect, ir, graph, binding);
+    if (dialect === "snowflake") assert.match(sql, /POSITION\(LOWER\(\?\), LOWER\(p\."country"\)\) > 0/);
+    if (dialect === "bigquery") assert.match(sql, /STRPOS\(LOWER\(p\.\x60country\x60\), LOWER\(@p2\)\) > 0/);
+    if (dialect === "databricks") assert.match(sql, /INSTR\(LOWER\(p\.\x60country\x60\), LOWER\(:p2\)\) > 0/);
+    assert.equal(parameters[1]?.value, value);
+    assert.equal(sql.includes(value), false);
+  }
+});

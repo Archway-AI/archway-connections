@@ -3,6 +3,10 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { sql } from "drizzle-orm";
 import { computeScores } from "../src/cdp/scores.ts";
+import { sources } from "../src/db/schema.ts";
+import { ingestRaw } from "../src/ingest.ts";
+import { pruneOnce } from "../src/lifecycle.ts";
+import { signShopifyBody } from "../src/sources/engine.ts";
 import { createTestApp, seedWorkspace } from "./helpers.ts";
 
 test("scores only the selected workspace and derives local-time affinity from human engagement", async () => {
@@ -26,13 +30,13 @@ test("scores only the selected workspace and derives local-time affinity from hu
         (${other.workspaceId}::uuid, ${foreign}::uuid, 'order-c', 'paid', 'EUR', 1000, '2026-06-25T14:00:00Z')
     `);
     await t.db.execute(sql`
-      INSERT INTO cdp_events (workspace_id, profile_id, event_id, event_name, effective_at, properties)
+      INSERT INTO cdp_events (workspace_id, profile_id, event_id, event_name, effective_at, properties, source_trust)
       SELECT ${w.workspaceId}::uuid, ${human}::uuid, 'human_' || n,
-        'message_opened', '2026-06-25T22:00:00Z'::timestamptz, '{"channel":"email","verified_human":true}'::jsonb
+        'message_opened', '2026-06-25T22:00:00Z'::timestamptz, '{"channel":"email","verified_human":true}'::jsonb, 2
       FROM generate_series(1, 15) n
       UNION ALL
       SELECT ${w.workspaceId}::uuid, ${proxy}::uuid, 'proxy_' || n,
-        'message_opened', '2026-06-25T18:00:00Z'::timestamptz, '{"channel":"email","verified_human":true,"apple_mpp":true}'::jsonb
+        'message_opened', '2026-06-25T18:00:00Z'::timestamptz, '{"channel":"email","verified_human":true,"apple_mpp":true}'::jsonb, 2
       FROM generate_series(1, 15) n
     `);
     const path = `/admin/v1/workspaces/${w.slug}/cdp`;
@@ -118,22 +122,6 @@ test("requires mixed-currency workspaces to choose a currency and refuses unclas
   assert.equal(paid.status, 200, paid.text);
   assert.equal(paid.json.currency, "USD");
   assert.equal(paid.json.calibration.gamma, 200);
-  const props = '{"order_id":"usd-order","refund_id":"refund-a","value_minor":200,"currency":"USD"}';
-  await t.db.execute(sql`
-    INSERT INTO cdp_events(workspace_id, profile_id, event_id, event_name, effective_at, properties)
-    VALUES (${w.workspaceId}::uuid, ${profileId}::uuid, 'refund_score_a', 'refund', '2026-02-02', ${props}::jsonb)
-  `);
-  const forgedRefund = await request({ asOf, currency: "USD" });
-  assert.equal(forgedRefund.json.calibration.gamma, 200);
-  await t.db.execute(sql`
-    INSERT INTO events(workspace_id, source_id, event_id, event_name, type, occurred_at, trust, consent_scope, payload)
-    VALUES (${w.workspaceId}::uuid, ${w.engineSourceId}::uuid, 'refund_score_a', 'refund', 'track', '2026-02-02',
-      2, 'analytics', jsonb_build_object('properties', ${props}::jsonb))
-  `);
-  const verifiedRefund = await request({ asOf, currency: "USD" });
-  assert.equal(verifiedRefund.status, 200, verifiedRefund.text);
-  assert.equal(verifiedRefund.json.calibration.gamma, 100);
-
   const custom = await t.call("PUT", path + "/data-graph", { admin: true, body: { graph: {
     parentModel: "person",
     models: { person: {
@@ -155,4 +143,146 @@ test("keeps scoring unavailable in router-only mode", async (ctx) => {
   assert.equal(response.status, 404, response.text);
   const relation = await t.db.execute<{ name: string | null }>(sql`SELECT to_regclass('cdp_profile_computed_traits') AS name`);
   assert.equal(relation.rows[0]!.name, null);
+});
+
+test("engine refund credit survives raw retention without inheriting a colliding projection's profile", async (ctx) => {
+  let clock = new Date();
+  const t = await createTestApp({ cdpEnabled: true, now: () => clock });
+  ctx.after(() => t.drop());
+  const w = await seedWorkspace(t, { slug: "retained-refunds", scope: "marketing" });
+  const at = (minutes: number) => new Date(clock.getTime() + minutes * 60_000).toISOString();
+  const cutoff = at(1);
+  const requestScores = () => t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/scores/compute`, {
+    admin: true, body: { asOf: cutoff, currency: "USD" },
+  });
+  const signed = (topic: string, payload: Record<string, unknown>) => {
+    const raw = JSON.stringify({ ...payload, archway: { consent_scope: "marketing" } });
+    return t.call("POST", "/v1/sources/engine", { raw, headers: {
+      "x-shopify-topic": topic,
+      "x-shopify-shop-domain": "retained-refunds.example.com",
+      "x-shopify-hmac-sha256": signShopifyBody(raw, w.engineSecret),
+    } });
+  };
+  const paid = await signed("orders/paid", {
+    id: "retained-order", currency: "USD", totalMinor: "400", processed_at: at(-60), customer: { id: "safe-buyer" },
+  });
+  assert.equal(paid.status, 202, paid.text);
+  const before = await requestScores();
+  assert.equal(before.status, 200, before.text);
+  assert.equal(before.json.calibration.gamma, 200);
+
+  const collisionId = "refund_retained-order_collision";
+  const publicRefund = await t.call("POST", "/v1/track", { key: w.writeKey, body: {
+    event_id: collisionId, event_name: "refund", source: "web", occurred_at: at(-30),
+    identity: { user_id: "safe-buyer" }, consent: { scope: "marketing" },
+    properties: { order_id: "retained-order", refund_id: "collision", currency: "USD", value_minor: 100 },
+  } });
+  assert.equal(publicRefund.status, 202, publicRefund.text);
+  assert.equal((await requestScores()).json.calibration.gamma, 200);
+
+  const mismatched = await signed("refunds/create", {
+    order_id: "retained-order", refund_id: "collision", amountMinor: "100", currency: "USD",
+    processed_at: at(-30), customer: { id: "different-shopper" },
+  });
+  assert.equal(mismatched.status, 202, mismatched.text);
+  const matchesInRaw = await t.db.execute(sql`SELECT 1 FROM events WHERE workspace_id = ${w.workspaceId}::uuid AND event_id = ${collisionId}`);
+  assert.equal(matchesInRaw.rowCount, 2);
+  assert.equal((await requestScores()).json.calibration.gamma, 200);
+  const projectedCollision = await t.db.execute<{ source_trust: number; belongs_to_buyer: boolean }>(sql`
+    SELECT p.source_trust, p.profile_id = o.profile_id AS belongs_to_buyer FROM cdp_events p
+    JOIN commerce_orders o ON o.workspace_id = p.workspace_id AND o.order_id = 'retained-order'
+    WHERE p.workspace_id = ${w.workspaceId}::uuid AND p.event_id = ${collisionId}
+  `);
+  assert.deepEqual(projectedCollision.rows, [{ source_trust: 2, belongs_to_buyer: false }]);
+
+  const valid = await signed("refunds/create", {
+    order_id: "retained-order", refund_id: "correct", amountMinor: "200", currency: "USD", processed_at: at(-20),
+  });
+  assert.equal(valid.status, 202, valid.text);
+  const credited = await requestScores();
+  assert.equal(credited.status, 200, credited.text);
+  assert.equal(credited.json.calibration.gamma, 100);
+  const values = async () => (await t.db.execute(sql`
+    SELECT profile_id, value_json FROM cdp_profile_computed_traits
+    WHERE workspace_id = ${w.workspaceId}::uuid AND trait_key = 'predicted_clv_365d'
+    ORDER BY profile_id
+  `)).rows;
+  const ordinaryId = "refund_retained-order_unrelated";
+  const viewed = await t.call("POST", "/v1/track", { key: w.writeKey, body: {
+    event_id: ordinaryId, event_name: "page_view", occurred_at: at(-15),
+    identity: { user_id: "other-visitor" }, consent: { scope: "marketing" },
+  } });
+  assert.equal(viewed.status, 202, viewed.text);
+  const collidingTopic = await signed("refunds/create", {
+    order_id: "retained-order", refund_id: "unrelated", amountMinor: "100", currency: "USD", processed_at: at(-15),
+  });
+  assert.equal(collidingTopic.status, 202, collidingTopic.text);
+  const unrelated = await t.db.execute<{ event_name: string; source_trust: number }>(sql`
+    SELECT event_name, source_trust FROM cdp_events WHERE workspace_id = ${w.workspaceId}::uuid AND event_id = ${ordinaryId}
+  `);
+  assert.deepEqual(unrelated.rows, [{ event_name: "page_view", source_trust: 1 }]);
+  const beforePrune = await requestScores();
+  assert.equal(beforePrune.status, 200, beforePrune.text);
+  assert.equal(beforePrune.json.calibration.gamma, 100);
+  const creditedValues = await values();
+
+
+  clock = new Date(clock.getTime() + 3 * 86400_000);
+  const pruned = await pruneOnce(t.deps, { eventsDays: 1, deliveriesDays: 1, logDays: 1 });
+  assert.equal(pruned.events, 6);
+  const retained = await requestScores();
+  assert.equal(retained.status, 200, retained.text);
+  assert.equal(retained.json.calibration.gamma, 100);
+  assert.deepEqual(await values(), creditedValues);
+});
+
+test("scores verified human email activity from a trusted batch and rejects public and proxy signals", async (ctx) => {
+  const clock = new Date();
+  const t = await createTestApp({ cdpEnabled: true, now: () => clock });
+  ctx.after(() => t.drop());
+  const w = await seedWorkspace(t, { slug: "scoring-public-signals", scope: "marketing" });
+  const signal = (number: number, eventName: string) => ({
+    event_id: `scoring_public_${number}`, event_name: eventName, source: "server",
+    occurred_at: clock.toISOString(), identity: { instance_id: "untrusted-device" },
+    consent: { scope: "marketing" }, properties: { channel: "email", verified_human: true, apple_mpp: false, is_bot: false },
+  });
+  const one = await t.call("POST", "/v1/track", { key: w.writeKey, body: signal(0, "message_opened") });
+  assert.equal(one.status, 202, one.text);
+  const batch = await t.call("POST", "/v1/batch", { key: w.writeKey, body: {
+    batch: Array.from({ length: 12 }, (_, i) => signal(i + 1, "message_clicked")),
+  } });
+  assert.equal(batch.status, 202, batch.text);
+  const projections = await t.db.execute<{ source_trust: number }>(sql`
+    SELECT source_trust FROM cdp_events WHERE workspace_id = ${w.workspaceId}::uuid
+  `);
+  assert.deepEqual(projections.rows.map((row) => row.source_trust), Array(13).fill(1));
+  const [provider] = await t.db.insert(sources).values({
+    kind: "reverse_etl", name: "scoring-import", workspaceId: w.workspaceId, defaultConsentScope: "marketing",
+  }).returning();
+  const trusted = await ingestRaw(t.deps, provider!, Array.from({ length: 24 }, (_, i) => {
+    const row = signal(i + 30, i < 12 ? "message_clicked" : "message_opened");
+    const proxy = i >= 12;
+    return {
+      ...row,
+      identity: { instance_id: proxy ? "trusted-proxy" : "trusted-human" },
+      properties: { ...row.properties, apple_mpp: proxy },
+    };
+  }), {});
+  assert.ok(trusted.every((result) => result.status === "accepted"));
+  const trustedRows = await t.db.execute(sql`
+    SELECT event_id FROM cdp_events WHERE workspace_id = ${w.workspaceId}::uuid AND source_trust = 2
+  `);
+  assert.equal(trustedRows.rowCount, 24);
+  await computeScores(t.deps, w.workspaceId, { asOf: new Date(clock.getTime() + 60_000).toISOString() });
+  const values = (await t.db.execute<{ id_value_norm: string; value_json: string }>(sql`
+    SELECT i.id_value_norm, t.value_json FROM cdp_profile_computed_traits t
+    JOIN cdp_identities i USING (workspace_id, profile_id)
+    WHERE t.workspace_id = ${w.workspaceId}::uuid AND t.trait_key = 'engagement_status'
+    ORDER BY i.id_value_norm
+  `)).rows;
+  assert.deepEqual(values, [
+    { id_value_norm: "trusted-human", value_json: "active" },
+    { id_value_norm: "trusted-proxy", value_json: "sunset_candidate" },
+    { id_value_norm: "untrusted-device", value_json: "sunset_candidate" },
+  ]);
 });

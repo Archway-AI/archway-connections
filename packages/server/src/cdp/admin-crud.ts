@@ -141,7 +141,8 @@ export function mountAdminCdpCrudRoutes(
         const definitions = await tx.db.execute<SavedAudienceRow>(sql`
           SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id = ${w.id}::uuid
         `);
-        const plan = planWorkspaceAudiences(definitions.rows, graph, w.id, nowIso);
+        const effective = await loadDataGraph(tx.db, w.id);
+        const plan = planWorkspaceAudiences(definitions.rows, effective.graph, w.id, nowIso);
         const validIds = plan.filter((audience) => audience.compiled).map((audience) => audience.audienceId);
         await tx.db.execute(sql`UPDATE cdp_audiences SET graph_usable = audience_id = ANY(${sql.param(validIds)}::uuid[])
           WHERE workspace_id = ${w.id}::uuid AND graph_usable <> (audience_id = ANY(${sql.param(validIds)}::uuid[]))`);
@@ -465,6 +466,10 @@ export function mountAdminCdpCrudRoutes(
                 VALUES (${randomUUID()}::uuid, ${w.id}::uuid, ${profileId}::uuid, ${entry.channel}, ${entry.purpose}, ${entry.status}, ${entry.source}, '{}'::jsonb, ${entry.effective_at ?? nowIso}::timestamptz)`,
           );
         }
+        if (body.data.consent?.some(entry => entry.purpose === "marketing" && entry.status !== "subscribed"
+          && Date.parse(entry.effective_at ?? nowIso) <= Date.parse(nowIso))) {
+          await revokeCohorts(tx, w.id, [profileId]);
+        }
         return { erased: false as const };
       });
     } catch (err) {
@@ -749,6 +754,9 @@ export function mountAdminCdpCrudRoutes(
           if (!idRes.rows[0]) {
             throw new OwnershipConflictError("endpoint_owned_by_another_profile");
           }
+        }
+        if (["email", "sms"].includes(body.data.channel) && body.data.status !== "active") {
+          await revokeCohorts(tx, w.id, [profileId]);
         }
         return { status: "ok" as const, endpointId: String(res.rows[0].endpoint_id) };
       });

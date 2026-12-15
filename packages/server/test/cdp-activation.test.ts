@@ -369,3 +369,161 @@ it("withdraws cached audience references when a derived trait is deleted and pre
   await f.materialize();
   assert.ok(!(await cache())[indirect]);
 });
+
+it("revokes pending adds from profile upserts and revoked contact endpoints", async (ctx) => {
+  const f = await fixture(ctx);
+  const a = await f.profile("upsert@example.test");
+  const b = await f.profile("revoked@example.test");
+  await f.materialize();
+  f.tick();
+  const upsert = await f.api("POST", "/profiles", { profile_id: a, consent: [{ channel: "email", status: "unsubscribed" }] });
+  assert.equal(upsert.status, 201, upsert.text);
+  const ep = await f.api("POST", "/profiles/" + b + "/endpoints", {
+    channel: "email",
+    address_or_token: "revoked@example.test",
+    status: "revoked",
+  });
+  assert.ok(ep.status < 300, ep.text);
+  assert.deepEqual((await f.rows()).map((x) => [x.action, x.priority]), [["remove", "urgent"], ["remove", "urgent"]]);
+});
+
+it("keeps a scheduled opt-out urgent when materialization runs before cron", async (ctx) => {
+  const f = await fixture(ctx);
+  const id = await f.profile("beforecron@example.test");
+  await f.materialize();
+  await f.run();
+  const denied = await f.api("POST", "/profiles/" + id + "/consent", {
+    channel: "email",
+    status: "unsubscribed",
+    effective_at: "2026-12-11T19:00:00Z",
+  });
+  assert.equal(denied.status, 201);
+  f.tick();
+  await f.materialize();
+  const rows = await f.rows();
+  assert.equal(rows[1].action, "remove");
+  assert.equal(rows[1].priority, "urgent");
+});
+
+it("processes scheduled router withdrawals even on drained syncs", async (ctx) => {
+  const f = await fixture(ctx);
+  const pid = await f.profile("analytics@example.test");
+  await f.materialize();
+  await f.run();
+  const track = await f.t.call("POST", "/v1/track", {
+    key: f.w.writeKey,
+    body: {
+      event_id: "visitor-analytics-scheduled",
+      event_name: "page_view",
+      occurred_at: "2026-12-11T18:17:00Z",
+      identity: { user_id: pid.toUpperCase() },
+      consent: { scope: "analytics" },
+    },
+  });
+  assert.ok(track.status < 300, track.text);
+  assert.equal((await f.rows()).length, 1);
+  f.tick();
+  const cron = await f.t.call("POST", "/internal/cron/cohorts", { headers: { authorization: "Bearer " + f.t.deps.cronSecret } });
+  assert.equal(cron.status, 200, cron.text);
+  assert.deepEqual(f.calls.map((r) => JSON.parse(r.body).action), ["add", "remove"]);
+  await f.materialize();
+  assert.equal((await f.rows()).length, 2);
+});
+
+it("isolates malformed CRM identifiers from valid neighbors in one generation", async (ctx) => {
+  const f = await fixture(ctx);
+  for (const [i, record] of ["12345", "bad record"].entries()) {
+    const id = await f.profile("contact" + i + "@example.test");
+    const edit = await f.api("PATCH", "/profiles/" + id, { ops: [{ op: "set", key: "tier", value: record }] });
+    assert.equal(edit.status, 200, edit.text);
+  }
+  const created = await f.api("POST", "/audience-syncs", {
+    audience_id: f.audience,
+    name: "CRM",
+    destination_type: "hubspot_list",
+    config: { external_id_field: "tier", list_id: "125" },
+    credentials: { token: "fixture-only" },
+  });
+  assert.equal(created.status, 201, created.text);
+  await f.materialize();
+  const path = "/audience-syncs/" + created.json.sync_id + "/run";
+  const run = await f.api("POST", path, {});
+  assert.equal(run.json.delivered, 1, run.text);
+  assert.deepEqual(f.calls.map((c) => JSON.parse(c.body)), [["12345"]]);
+  assert.equal(run.json.pending, 1);
+  for (let i = 1; i < 5; i++) {
+    f.tick();
+    await f.api("POST", path, {});
+  }
+  assert.equal(f.calls.length, 1);
+  const status = await f.api("GET", "/cohort-outbox");
+  assert.equal(status.json.counts.dead_letter, 1);
+  assert.ok(!status.text.includes("bad record"));
+});
+
+it("keeps healthy syncs and privacy removals running when one credential cannot be opened", async (ctx) => {
+  const f = await fixture(ctx);
+  const second = await f.api("POST", "/audience-syncs", {
+    audience_id: f.audience,
+    name: "second",
+    destination_type: "signed_webhook",
+    config: { url: f.t.deps.cohortLoopbackOrigin + "/other" },
+    credentials: { secret: f.secret },
+  });
+  assert.equal(second.status, 201, second.text);
+  const id = second.json.sync_id;
+  // The envelope from another sync cannot be opened under this sync's authenticated data.
+  await f.pool.query(
+    "UPDATE cdp_audience_syncs SET sealed_credentials=(SELECT sealed_credentials FROM cdp_audience_syncs WHERE id=$1) WHERE id=$2",
+    [f.sync, id],
+  );
+  const pid = await f.profile("rotation@example.test");
+  await f.materialize();
+  const secondRun = await f.api("POST", "/audience-syncs/" + id + "/run", {});
+  assert.equal(secondRun.status, 200, secondRun.text);
+  assert.deepEqual(secondRun.json, { delivered: 0, pending: 1, dead_letter: 0 });
+  assert.equal(f.calls.length, 0);
+  assert.equal((await f.run()).delivered, 1);
+  f.tick();
+  await erasePerson({ ...f.t.deps, cdpEnabled: false }, f.w.workspaceId, { user_id: pid });
+  const out = await f.pool.query("SELECT action,priority FROM cdp_cohort_outbox WHERE sync_id=$1", [id]);
+  assert.deepEqual(out.rows, [{ action: "remove", priority: "urgent" }]);
+  assert.equal((await f.run()).delivered, 1);
+  assert.deepEqual(f.calls.map((c) => JSON.parse(c.body).action), ["add", "remove"]);
+});
+
+it("reactivates only a newly granted channel after a router withdrawal", async (ctx) => {
+  const f = await fixture(ctx);
+  const profile = await f.api("POST", "/profiles", {
+    attributes: { country: "US" },
+    email: "again@example.test",
+    phone: "+15551234567",
+    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed" }],
+  });
+  assert.equal(profile.status, 201, profile.text);
+  const id = profile.json.profile_id;
+  await f.materialize();
+  await f.run();
+  assert.match(f.calls[0]!.body, /phone_hash/);
+  f.tick();
+  const denied = await f.t.call("POST", "/v1/track", {
+    key: f.w.writeKey,
+    body: {
+      event_name: "page_view",
+      event_id: "withdraw-all",
+      occurred_at: "2026-12-11T19:15:00Z",
+      identity: { user_id: id },
+      consent: { scope: "analytics" },
+    },
+  });
+  assert.ok(denied.status < 300, denied.text);
+  await f.run();
+  f.tick();
+  const grant = await f.api("POST", "/profiles/" + id + "/consent", { channel: "email", status: "subscribed" });
+  assert.equal(grant.status, 201, grant.text);
+  await f.materialize();
+  await f.run();
+  assert.deepEqual(f.calls.map((c) => JSON.parse(c.body).action), ["add", "remove", "add"]);
+  assert.match(f.calls[2]!.body, /email_hash/);
+  assert.doesNotMatch(f.calls[2]!.body, /phone_hash/);
+});

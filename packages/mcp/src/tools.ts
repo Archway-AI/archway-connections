@@ -2,8 +2,9 @@
 // Read/dry-run tools execute directly; mutating tools emit a structured Decision Card proposal by default
 // and only execute when confirm=true AND allowMutations=true (CONNECTIONS_MCP_ALLOW_MUTATIONS=1).
 import { applyConsentGate, ConsentScope, effectiveScope, EventName, parseEvent, verifyWebhookSignature } from "@archwayai/connections-spec";
-import { evaluateFilter, FilterInputSchema, formatFilterExpression, validateReadOnlySql } from "@archwayai/connections-sdk";
+import { evaluateFilter, FilterInputSchema, formatFilterExpression, validateExternalWarehouseSql, validateReadOnlySql } from "@archwayai/connections-sdk";
 import { z } from "zod";
+import { isCdpTraitKey } from "./admin-client.ts";
 import type { ConnectionsAdminClient } from "./admin-client.ts";
 import { buildDecisionCard, gateMutation } from "./decision.ts";
 
@@ -32,6 +33,7 @@ export type ToolDefinition<I = unknown> = {
 const READ_LOCAL: ToolAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const READ_API: ToolAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 const WRITE_API: ToolAnnotations = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
+const DELETE_API: ToolAnnotations = { ...WRITE_API, destructiveHint: true };
 
 function requireClient(ctx: ToolContext): ConnectionsAdminClient {
   if (!ctx.client) {
@@ -53,6 +55,12 @@ const WEBHOOK_SECRET_ENV_RE = /^(?:[A-Z0-9_]+_)?(?:WEBHOOK|HOOK|WH)_SECRET(?:_[A
 
 const WorkspaceRef = z.string().regex(SAFE_SEGMENT_RE, "Invalid workspace reference").describe("Workspace slug or UUID");
 const UuidRef = z.string().regex(SAFE_SEGMENT_RE, "Invalid resource ID").describe("Resource UUID");
+const TraitKey = z.string().refine(isCdpTraitKey, "Invalid trait key");
+const RetlDriver = z.enum(["postgres", "clickhouse", "bigquery", "snowflake", "databricks"]);
+
+function validateRetlSql(query: string, driver: z.infer<typeof RetlDriver>) {
+  return driver === "postgres" || driver === "clickhouse" ? validateReadOnlySql(query) : validateExternalWarehouseSql(query);
+}
 
 const FilterArgSchema = z.union([
   z.string().min(1).max(2048),
@@ -77,6 +85,16 @@ export function isToolResultFailure(res: unknown): boolean {
 
 const v11Confirmation = { confirm: z.boolean().optional().default(false), approval_digest: z.string().regex(/^[a-f0-9]{64}$/).optional() };
 const v11Record = z.record(z.string(), z.unknown());
+const SummaryCount = z.number().int().nonnegative().optional().catch(undefined);
+const SyncSummary = z.object({ sync_id: z.uuid().optional().catch(undefined) });
+const CohortRunSummary = z.object({ delivered: SummaryCount, pending: SummaryCount, dead_letter: SummaryCount });
+const TraitComputeSummary = z.object({
+  persisted: SummaryCount,
+  skipped: z.array(z.unknown()).transform((items) => items.filter(isCdpTraitKey)).optional().catch(undefined),
+});
+const ScoreComputeSummary = z.object({
+  scanned: SummaryCount, persisted: SummaryCount, engine: z.enum(["wasm", "typescript"]).optional().catch(undefined),
+});
 
 function redactCdpResult(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(redactCdpResult);
@@ -129,10 +147,11 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       description: "Validate a Reverse ETL SQL query against the read-only SQL guard (single SELECT/WITH statement, no DDL/DML/dollar-quoting/forbidden functions) before creating a sync.",
       inputSchema: z.object({
         query_sql: z.string().min(1).max(16_384).describe("SQL query to validate"),
+        driver: RetlDriver.default("postgres").describe("Reverse ETL warehouse dialect"),
       }),
       annotations: READ_LOCAL,
       async execute(input) {
-        const res = validateReadOnlySql(input.query_sql);
+        const res = validateRetlSql(input.query_sql, input.driver);
         return res.ok ? { valid: true, cleaned_sql: res.sql } : { valid: false, error: res.error };
       },
     },
@@ -406,7 +425,7 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
         workspace: WorkspaceRef,
         name: z.string().min(1).max(128),
         enabled: z.boolean().optional().default(false),
-        driver: z.enum(["postgres", "clickhouse", "bigquery", "snowflake", "databricks"]),
+        driver: RetlDriver,
         connection_ref: z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/),
         query_sql: z.string().min(1).max(16_384),
         primary_key_column: z.string().min(1).max(128),
@@ -421,7 +440,7 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       }),
       annotations: WRITE_API,
       async execute(input, ctx) {
-        const sqlCheck = validateReadOnlySql(input.query_sql);
+        const sqlCheck = validateRetlSql(input.query_sql, input.driver);
         if (!sqlCheck.ok) {
           return { status: "invalid", error: sqlCheck.error };
         }
@@ -732,17 +751,17 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       async execute(input: { workspace: string }, ctx: ToolContext) { return redactCdpResult(await requireClient(ctx).cdpV11b(input.workspace, "GET", [resource])); },
     })),
     ...([
-      { name: "cdp_upsert_trait", resource: "traits", method: "POST", schema: { key: UuidRef, name: z.string().min(1), source_kind: z.enum(["events", "data_graph"]), event_name: z.string().optional(), entity_name: z.string().optional(), property_path: z.string().optional(), aggregation: z.enum(["count", "sum", "avg", "min", "max", "first", "last", "most_frequent", "exists"]), window: z.enum(["7d", "30d", "90d", "365d", "lifetime"]), filter_json: v11Record.optional(), enabled: z.boolean().optional() } },
-      { name: "cdp_delete_trait", resource: "traits", method: "DELETE", idField: "key", schema: { key: UuidRef } },
-      { name: "cdp_compute_traits", resource: "traits", method: "POST", suffix: "compute", schema: { asOf: z.iso.datetime().optional() } },
-      { name: "cdp_compute_scores", resource: "scores", method: "POST", suffix: "compute", schema: { asOf: z.string().optional(), timezone: z.string().optional(), currency: z.string().regex(/^[A-Z]{3}$/).optional() } },
-      { name: "cdp_create_audience_sync", resource: "audience-syncs", method: "POST", schema: { audience_id: UuidRef, name: z.string().min(1), destination_type: z.enum(["meta_custom_audience", "google_customer_match", "tiktok_custom_audience", "hubspot_list", "salesforce_campaign", "klaviyo_list", "signed_webhook"]), config: v11Record, credentials: z.record(z.string(), z.string()), schedule_minutes: z.number().int().positive().optional(), enabled: z.boolean().optional() } },
-      { name: "cdp_patch_audience_sync", resource: "audience-syncs", method: "PATCH", idField: "sync_id", schema: { sync_id: UuidRef, name: z.string().optional(), credentials: z.record(z.string(), z.string()).optional(), schedule_minutes: z.number().int().positive().optional(), enabled: z.boolean().optional() } },
+      { name: "cdp_upsert_trait", resource: "traits", method: "POST", schema: { key: TraitKey, name: z.string().min(1), source_kind: z.enum(["events", "data_graph"]), event_name: z.string().optional(), entity_name: z.string().optional(), property_path: z.string().optional(), aggregation: z.enum(["count", "sum", "avg", "min", "max", "first", "last", "most_frequent", "exists"]), window: z.enum(["7d", "30d", "90d", "365d", "lifetime"]), filter_json: v11Record.optional(), enabled: z.boolean().optional() } },
+      { name: "cdp_delete_trait", resource: "traits", method: "DELETE", idField: "key", schema: { key: TraitKey } },
+      { name: "cdp_compute_traits", resource: "traits", method: "POST", suffix: "compute", result: TraitComputeSummary, schema: { asOf: z.iso.datetime().optional() } },
+      { name: "cdp_compute_scores", resource: "scores", method: "POST", suffix: "compute", result: ScoreComputeSummary, schema: { asOf: z.string().optional(), timezone: z.string().optional(), currency: z.string().regex(/^[A-Z]{3}$/).optional() } },
+      { name: "cdp_create_audience_sync", resource: "audience-syncs", method: "POST", result: SyncSummary, schema: { audience_id: UuidRef, name: z.string().min(1), destination_type: z.enum(["meta_custom_audience", "google_customer_match", "tiktok_custom_audience", "hubspot_list", "salesforce_campaign", "klaviyo_list", "signed_webhook"]), config: v11Record, credentials: z.record(z.string(), z.string()), schedule_minutes: z.number().int().positive().optional(), enabled: z.boolean().optional() } },
+      { name: "cdp_patch_audience_sync", resource: "audience-syncs", method: "PATCH", idField: "sync_id", result: SyncSummary, schema: { sync_id: UuidRef, name: z.string().optional(), credentials: z.record(z.string(), z.string()).optional(), schedule_minutes: z.number().int().positive().optional(), enabled: z.boolean().optional() } },
       { name: "cdp_delete_audience_sync", resource: "audience-syncs", method: "DELETE", idField: "sync_id", schema: { sync_id: UuidRef } },
-      { name: "cdp_run_audience_sync", resource: "audience-syncs", method: "POST", idField: "sync_id", suffix: "run", schema: { sync_id: UuidRef } },
+      { name: "cdp_run_audience_sync", resource: "audience-syncs", method: "POST", idField: "sync_id", suffix: "run", result: CohortRunSummary, schema: { sync_id: UuidRef } },
     ] as const).map((spec) => ({
       name: spec.name, description: `Propose or execute ${spec.name}; requires confirmation and the exact reviewed digest.`,
-      inputSchema: z.object({ workspace: WorkspaceRef, ...spec.schema, ...v11Confirmation }), annotations: WRITE_API,
+      inputSchema: z.object({ workspace: WorkspaceRef, ...spec.schema, ...v11Confirmation }), annotations: spec.method === "DELETE" ? DELETE_API : WRITE_API,
       async execute(input: Record<string, unknown> & { workspace: string; confirm?: boolean; approval_digest?: string }, ctx: ToolContext) {
         const { confirm: _confirm, approval_digest: _approval, ...approved } = input;
         const digest = requireClient(ctx).approvalDigest(spec.name, approved);
@@ -752,8 +771,10 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
         const path: string[] = [spec.resource];
         if ("idField" in spec) { path.push(String(body[spec.idField])); delete body[spec.idField]; }
         if ("suffix" in spec) path.push(spec.suffix);
-        await requireClient(ctx).cdpV11b(workspace, spec.method, path, spec.method === "DELETE" ? undefined : body);
-        return { status: "executed", decision_id: card.id };
+        const response = await requireClient(ctx).cdpV11b(workspace, spec.method, path, spec.method === "DELETE" ? undefined : body);
+        const summary = "result" in spec ? spec.result.safeParse(response) : undefined;
+        const result = summary?.success ? Object.fromEntries(Object.entries(summary.data).filter(([, value]) => value !== undefined)) : {};
+        return { status: "executed", decision_id: card.id, ...(Object.keys(result).length ? { result } : {}) };
       },
     })),
 

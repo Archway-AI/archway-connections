@@ -329,3 +329,15 @@ export function validateReadOnlySql(raw: string): { ok: true; sql: string } | { 
   const cleaned = semiIdx !== undefined ? `${trimmed.slice(0, semiIdx)} ${trimmed.slice(semiIdx + 1)}`.trim() : trimmed;
   return { ok: true, sql: cleaned };
 }
+
+/** External warehouse API dialects share a stricter policy for syntax with divergent lexer rules. */
+export function validateExternalWarehouseSql(
+  raw: string, validate: typeof validateReadOnlySql = validateReadOnlySql,
+): ReturnType<typeof validateReadOnlySql> {
+  const unsafe = /[\\\r#]|\x60{2}|'{3}|"{3}|--|\/\*|\bSYSTEM\$|\b(?:EXTERNAL_QUERY|READ_FILES|AI_QUERY|TO_QUERY)\b/i;
+  if (raw.includes("\0") || unsafe.test(raw)) {
+    return { ok: false, error: "unsupported SQL syntax; use scalar parameters and a single SELECT" };
+  }
+  const checked = validate(raw);
+  return checked.ok ? checked : { ok: false, error: "only a single read-only SELECT is permitted" };
+}

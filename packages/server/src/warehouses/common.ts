@@ -1,6 +1,7 @@
 import { createPrivateKey, sign } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 import { setTimeout as pause } from "node:timers/promises";
+import { validateExternalWarehouseSql } from "@archwayai/connections-sdk";
 import { validateReadOnlySql } from "../retl/sql-guard.ts";
 import type { ExternalWarehouseKind, WarehouseParameter, WarehouseQuery } from "@archwayai/connections-cdp";
 
@@ -26,12 +27,7 @@ export type WarehouseDriverRuntime = {
 };
 
 export function validateWarehouseSql(raw: string): ReturnType<typeof validateReadOnlySql> {
-  // Reject alternate quote and comment forms that the shared SQL lexer cannot interpret identically across providers.
-  const unsafe = /[\\\r#]|\x60{2}|'{3}|"{3}|--|\/\*|\bSYSTEM\$|\b(?:EXTERNAL_QUERY|READ_FILES|AI_QUERY|TO_QUERY)\b/i;
-  if (raw.includes("\0") || unsafe.test(raw)) return { ok: false, error: "unsupported SQL syntax; use scalar parameters and a single SELECT" };
-  const checked = validateReadOnlySql(raw);
-  if (!checked.ok) return { ok: false, error: "only a single read-only SELECT is permitted" };
-  return checked;
+  return validateExternalWarehouseSql(raw, validateReadOnlySql);
 }
 
 export function invalidConfig(kind: ExternalWarehouseKind) {

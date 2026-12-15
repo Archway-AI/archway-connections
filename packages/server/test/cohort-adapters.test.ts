@@ -90,6 +90,7 @@ describe("cohort destinations", () => {
         if (destination === "tiktok_custom_audience") {
           assert.equal(calls.length, 2);
           assert.equal(body.action, action.toUpperCase());
+          assert.notEqual(calls[0]!.headers["idempotency-key"], calls[1]!.headers["idempotency-key"]);
           assert.equal(body.schema, "EMAIL_SHA256");
           assert.equal(JSON.parse(calls[1]!.body).schema, "PHONE_SHA256");
         }

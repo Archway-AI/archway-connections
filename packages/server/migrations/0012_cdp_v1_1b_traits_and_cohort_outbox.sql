@@ -1,3 +1,14 @@
+-- Trust belongs to the projected event and survives raw router retention.
+-- Historical rows without source evidence remain unverified.
+ALTER TABLE cdp_events ADD COLUMN source_trust integer NOT NULL DEFAULT 0;
+
+-- Remember retired names without retaining deleted definitions or filters.
+CREATE TABLE cdp_managed_trait_keys (
+  workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  key text NOT NULL, ready boolean NOT NULL DEFAULT false,
+  PRIMARY KEY (workspace_id, key)
+);
+
 CREATE TABLE cdp_computed_traits (
   id uuid PRIMARY KEY DEFAULT uuidv7(),
   workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -100,12 +111,12 @@ END $$;
 -- Use the same live view at materialization and at the send boundary. A new
 -- withdrawal can take effect while an older cohort snapshot is still cached.
 CREATE FUNCTION cdp_sync_candidates(ws uuid, audience uuid, as_of timestamptz,
-  allow_email boolean, allow_phone boolean, external_field text)
-RETURNS TABLE (profile_id uuid, member jsonb, digest text) LANGUAGE sql STABLE AS $$
+  allow_email boolean, allow_phone boolean, external_field text, sid uuid)
+RETURNS TABLE (profile_id uuid, member jsonb, digest text, in_audience boolean) LANGUAGE sql STABLE AS $$
   WITH eligible AS (
-    SELECT p.profile_id, jsonb_strip_nulls(jsonb_build_object(
-      'email_hash', CASE WHEN allow_email AND grants.email_at>grants.denied_at THEN email.address_hash END,
-      'phone_hash', CASE WHEN allow_phone AND grants.phone_at>grants.denied_at THEN phone.address_hash END,
+    SELECT p.profile_id, coalesce(p.audiences_cache->>audience::text='true',false) AS in_audience, jsonb_strip_nulls(jsonb_build_object(
+      'email_hash', CASE WHEN allow_email AND grants.email_at>greatest(grants.denied_at,router.denied_at) THEN email.address_hash END,
+      'phone_hash', CASE WHEN allow_phone AND grants.phone_at>greatest(grants.denied_at,router.denied_at) THEN phone.address_hash END,
       'external_id', CASE WHEN external_field = 'profile_id' THEN p.profile_id::text
                           WHEN external_field IS NOT NULL THEN p.attributes ->> external_field END
     )) AS member
@@ -130,17 +141,26 @@ RETURNS TABLE (profile_id uuid, member jsonb, digest text) LANGUAGE sql STABLE A
       FROM cdp_effective_consent c
       WHERE c.workspace_id=ws AND c.profile_id=p.profile_id AND c.purpose='marketing' AND c.effective_at<=as_of
     ) grants
-    WHERE p.workspace_id=ws AND p.suppressed_at IS NULL AND p.audiences_cache->>audience::text='true'
-      AND greatest(grants.email_at,grants.phone_at)>grants.denied_at
-      AND NOT EXISTS (SELECT 1 FROM cdp_data_graphs g WHERE g.workspace_id=ws AND NOT g.audiences_ready)
-      AND NOT EXISTS (
-        SELECT 1 FROM consent_withdrawals w WHERE w.workspace_id=ws AND w.scope <> 'marketing'
-          AND w.effective_at BETWEEN least(grants.email_at,grants.phone_at) AND as_of
-          AND (w.person_key='uid:'||p.profile_id::text OR EXISTS (
+    CROSS JOIN LATERAL (
+        SELECT max(w.effective_at) AS denied_at FROM consent_withdrawals w WHERE w.workspace_id=ws AND w.scope <> 'marketing'
+          AND w.effective_at <=as_of
+          AND ((left(w.person_key,4)='uid:' AND lower(btrim(substr(w.person_key,5)))=p.profile_id::text) OR EXISTS (
             SELECT 1 FROM cdp_identities i WHERE i.workspace_id=ws AND i.profile_id=p.profile_id
-              AND w.person_key = CASE i.id_type WHEN 'instance_id' THEN 'iid:' WHEN 'email_hash' THEN 'em:'
-                WHEN 'phone_hash' THEN 'ph:' ELSE 'uid:' END || i.id_value_norm)))
+              AND CASE i.id_type
+                WHEN 'instance_id' THEN left(w.person_key,4)='iid:' AND btrim(substr(w.person_key,5))=i.id_value_norm
+                WHEN 'email_hash' THEN w.person_key='em:'||i.id_value_norm
+                WHEN 'phone_hash' THEN w.person_key='ph:'||i.id_value_norm
+                ELSE left(w.person_key,4)='uid:' AND (btrim(substr(w.person_key,5))=i.id_value_norm OR
+                  (i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                    AND lower(btrim(substr(w.person_key,5)))=lower(i.id_value_norm)))
+              END))
+    ) router
+    WHERE p.workspace_id=ws AND p.suppressed_at IS NULL AND (
+        p.audiences_cache->>audience::text='true' OR EXISTS (
+          SELECT 1 FROM cdp_sync_members m WHERE m.workspace_id=ws AND m.sync_id=sid AND m.profile_id=p.profile_id))
+      AND greatest(grants.email_at,grants.phone_at)>greatest(grants.denied_at,router.denied_at)
+      AND NOT EXISTS (SELECT 1 FROM cdp_data_graphs g WHERE g.workspace_id=ws AND NOT g.audiences_ready)
   )
-  SELECT e.profile_id,e.member,encode(sha256(convert_to(e.member::text,'UTF8')),'hex')
+  SELECT e.profile_id,e.member,encode(sha256(convert_to(e.member::text,'UTF8')),'hex'),e.in_audience
     FROM eligible e WHERE e.member <> '{}'::jsonb
 $$;

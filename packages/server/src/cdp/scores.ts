@@ -81,11 +81,7 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
         JOIN cdp_events e ON e.workspace_id = ${workspaceId}::uuid AND e.profile_id = o.profile_id
           AND e.event_name = 'refund' AND e.effective_at BETWEEN o.created_at AND ${cutoff}::timestamptz
           AND e.properties ->> 'order_id' = o.order_id AND e.properties ->> 'currency' = o.currency
-        WHERE jsonb_typeof(e.properties -> 'value_minor') = 'number'
-          AND EXISTS (
-            SELECT 1 FROM events raw WHERE raw.workspace_id = e.workspace_id AND raw.event_id = e.event_id
-              AND raw.event_name = 'refund' AND raw.trust >= 2 AND raw.payload -> 'properties' = e.properties
-          )
+        WHERE e.source_trust >= 2 AND jsonb_typeof(e.properties -> 'value_minor') = 'number'
         ORDER BY o.profile_id, o.order_id, coalesce(nullif(e.properties ->> 'refund_id', ''), e.event_id),
           e.effective_at DESC, e.event_id DESC
       ), refunds AS (
@@ -113,6 +109,7 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
             e.event_name IN ('session_start', 'session_started')
             OR (
               e.event_name IN ('message_opened', 'message_clicked')
+              AND e.source_trust >= 2
               AND e.properties ->> 'channel' = 'email'
               AND e.properties @> '{"verified_human":true}'
               AND lower(coalesce(e.properties ->> 'apple_mpp', 'false')) NOT IN ('true','1')

@@ -260,3 +260,146 @@ test("governed traits require explicit result permissions and traverse scoped re
   assert.equal((await call("POST", "traits", trait)).status, 400);
   assert.deepEqual(await readTraits(t, w.workspaceId, profile), { cached: {}, saved: {} });
 });
+
+test("rejects PostgreSQL-incompatible ISO timestamps before entering materialization", async (ctx) => {
+  const t = await createTestApp({ cdpEnabled: true });
+  ctx.after(() => t.drop());
+  const w = await seedWorkspace(t);
+  const call = admin(t, w.slug);
+  const profile = randomUUID();
+  await t.db.execute(sql`INSERT INTO cdp_profiles (workspace_id, profile_id, created_at)
+    VALUES (${w.workspaceId}, ${profile}, '2026-01-01')`);
+  await t.db.execute(sql`INSERT INTO commerce_orders (workspace_id, profile_id, order_id, status, currency, total_minor, created_at)
+    VALUES (${w.workspaceId}, ${profile}, 'order-a', 'paid', 'USD', 42, ${AS_OF})`);
+  const orderTrait = {
+    ...definition, key: "order_total", source_kind: "data_graph",
+    event_name: undefined, entity_name: "orders", property_path: "total_minor",
+  };
+  const timestampFilter = (value: string) => ({ conditions: [{ field: "created_at", op: "eq", value }] });
+  const valid = { ...orderTrait, filter_json: timestampFilter("2026-06-26T15:59:00+15:59") };
+  assert.equal((await call("POST", "traits", valid)).status, 200);
+  assert.equal((await call("POST", "traits/compute", { asOf: AS_OF })).status, 200);
+  assert.deepEqual((await readTraits(t, w.workspaceId, profile)).saved, { order_total: 42 });
+
+  await ctx.test("invalid request timestamps return bad input", async () => {
+    const response = await call("POST", "traits/compute", { asOf: "0000-01-01T00:00:00Z" });
+    assert.equal(response.status, 400, response.text);
+    assert.equal(response.json.error, "invalid_trait_compute_options");
+  });
+  const invalid = ["0000-01-01T00:00:00Z", "2026-06-26T00:00:00+16:00", "2026-06-26T00:00:00-16:00"];
+  await ctx.test("invalid timestamp filters are refused during creation or replacement", async () => {
+    for (const value of invalid) {
+      const response = await call("POST", "traits", { ...orderTrait, filter_json: timestampFilter(value) });
+      assert.equal(response.status, 400, response.text);
+      assert.equal(response.json.error, "invalid_trait_definition");
+    }
+  });
+  await ctx.test("invalid stored filters clear values and leave the key unavailable", async () => {
+    for (const value of invalid) {
+      assert.equal((await call("POST", "traits", valid)).status, 200);
+      assert.equal((await call("POST", "traits/compute", { asOf: AS_OF })).status, 200);
+      await t.db.execute(sql`UPDATE cdp_computed_traits SET filter_json = ${JSON.stringify(timestampFilter(value))}::jsonb
+        WHERE workspace_id = ${w.workspaceId}::uuid AND key = 'order_total'`);
+      const response = await call("POST", "traits/compute", { asOf: AS_OF });
+      assert.equal(response.status, 200, response.text);
+      assert.deepEqual(response.json.skipped, ["order_total"]);
+      assert.deepEqual(await readTraits(t, w.workspaceId, profile), { cached: {}, saved: {} });
+      const noValue = await call("POST", "audiences/compile", { ir: {
+        version: "audience-ir/1", workspaceId: w.workspaceId, parentModel: "customers",
+        root: { kind: "trait", trait: "order_total", op: "not_exists" },
+      } });
+      assert.equal(noValue.status, 400, noValue.text);
+    }
+  });
+});
+
+test("unavailable managed keys cannot republish a custom graph audience based on missing values", async (ctx) => {
+  const t = await createTestApp({ cdpEnabled: true, now: () => new Date(COMPUTED_AT) });
+  ctx.after(() => t.drop());
+  const w = await seedWorkspace(t);
+  const call = admin(t, w.slug);
+  const [profile, previouslyCached] = [randomUUID(), randomUUID()];
+  await t.db.execute(sql`INSERT INTO cdp_profiles (workspace_id, profile_id, created_at, traits_cache)
+    VALUES (${w.workspaceId}, ${profile}, '2026-01-01', '{"imported_rank":7}'),
+      (${w.workspaceId}, ${previouslyCached}, '2026-01-01', '{"order_total":42}')`);
+  const field = (name: string, valueType: string) =>
+    ({ name, valueType, sensitivity: "public", allowed_uses: ["segmentation", "personalization"] });
+  const graph = {
+    parentModel: "person",
+    models: {
+      person: {
+        name: "person", kind: "parent", tableName: "cdp_profiles", primaryKey: "profile_id",
+        columns: { profile_id: field("profile_id", "uuid") },
+        relations: [{
+          name: "orders", targetModel: "orders", parentKey: "profile_id", foreignKey: "profile_id", cardinality: "1:N",
+        }],
+      },
+      orders: {
+        name: "orders", kind: "related", tableName: "commerce_orders", primaryKey: "order_id",
+        columns: {
+          profile_id: field("profile_id", "uuid"), order_id: field("order_id", "string"),
+          created_at: field("created_at", "timestamp"), total_minor: field("total_minor", "integer"),
+        },
+      },
+    },
+    traits: { order_total: field("order_total", "integer"), imported_rank: field("imported_rank", "integer") },
+  };
+  assert.equal((await call("PUT", "data-graph", { graph })).status, 200);
+  const missingOrderTotal = {
+    version: "audience-ir/1", workspaceId: w.workspaceId, parentModel: "person",
+    root: { kind: "trait", trait: "order_total", op: "not_exists" },
+  };
+  const audience = await call("POST", "audiences", { name: "No computed value", ir: missingOrderTotal });
+  assert.equal(audience.status, 201, audience.text);
+  const audienceId = String(audience.json.audience_id);
+  const readAudienceState = async () => (await t.db.execute<{ graph_usable: boolean; is_member: boolean }>(sql`
+    SELECT a.graph_usable, coalesce(p.audiences_cache ->> ${audienceId} = 'true', false) AS is_member
+    FROM cdp_audiences a JOIN cdp_profiles p USING (workspace_id)
+    WHERE a.workspace_id = ${w.workspaceId}::uuid AND a.audience_id = ${audienceId}::uuid AND p.profile_id = ${profile}::uuid
+  `)).rows[0]!;
+  const materialize = async () => {
+    const materialized = await call("POST", "materialize", {});
+    assert.equal(materialized.status, 200, materialized.text);
+  };
+  const requireBlocked = async () => {
+    await materialize();
+    assert.deepEqual(await readAudienceState(), { graph_usable: false, is_member: false });
+    assert.equal((await call("POST", "audiences/compile", { ir: missingOrderTotal })).status, 400);
+  };
+
+  await materialize();
+  assert.deepEqual(await readAudienceState(), { graph_usable: true, is_member: true });
+  const trait = {
+    key: "order_total", name: "Order total", source_kind: "data_graph",
+    entity_name: "orders", property_path: "total_minor", aggregation: "sum", window: "lifetime",
+  };
+  await ctx.test("first definition invalidates old values and referencing memberships before computing", async () => {
+    assert.equal((await call("POST", "traits", trait)).status, 200);
+    assert.deepEqual((await readTraits(t, w.workspaceId, previouslyCached)).saved, {});
+    const inspected = await call("GET", `profiles/${previouslyCached}`);
+    assert.equal(inspected.status, 200, inspected.text);
+    assert.equal(Object.hasOwn(inspected.json.traits, "order_total"), false);
+    assert.deepEqual(await readAudienceState(), { graph_usable: false, is_member: false });
+    await requireBlocked();
+  });
+
+  const computed = await call("POST", "traits/compute", { asOf: AS_OF });
+  assert.equal(computed.status, 200, computed.text);
+  await materialize();
+  assert.deepEqual(await readAudienceState(), { graph_usable: true, is_member: true });
+  await ctx.test("disabling persists across a subsequent materialization", async () => {
+    assert.equal((await call("POST", "traits", { ...trait, enabled: false })).status, 200);
+    await requireBlocked();
+  });
+  await ctx.test("deletion leaves a managed key unavailable without changing graph configuration", async () => {
+    assert.equal((await call("DELETE", "traits/order_total")).status, 200);
+    await requireBlocked();
+    const raw = await call("GET", "data-graph");
+    assert.deepEqual(raw.json.graph.traits.order_total, graph.traits.order_total);
+    const unmanaged = await call("POST", "audiences/resolve", { ir: {
+      ...missingOrderTotal, root: { kind: "trait", trait: "imported_rank", op: "eq", value: 7 },
+    } });
+    assert.equal(unmanaged.status, 200, unmanaged.text);
+    assert.deepEqual(unmanaged.json.profile_ids, [profile]);
+  });
+});

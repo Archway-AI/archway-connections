@@ -44,7 +44,11 @@ const TraitDefinitionSchema = z.strictObject({
   enabled: z.boolean().default(true),
 });
 const StoredTraitDefinitionSchema = z.object(TraitDefinitionSchema.shape);
-const ComputeOptionsSchema = z.strictObject({ asOf: z.iso.datetime().optional() });
+const positiveYear = (timestamp: string) => !timestamp.startsWith("0000-");
+const utcTimestamp = z.iso.datetime().refine(positiveYear);
+const filterTimestamp = z.iso.datetime({ offset: true }).refine((timestamp) =>
+  positiveYear(timestamp) && /(?:Z|[+-](?:0[0-9]|1[0-5]):[0-5][0-9])$/.test(timestamp));
+const ComputeOptionsSchema = z.strictObject({ asOf: utcTimestamp.optional() });
 const reservedKeys = new Set([
   ...Object.keys(DEFAULT_COMMERCE_SCHEMA_GRAPH.traits ?? {}),
   ...Object.keys(DEFAULT_COMMERCE_SCHEMA_GRAPH.models.customers!.columns),
@@ -128,7 +132,7 @@ function buildFilter(field: Field, predicate: z.output<typeof filter>): SQL {
     field.type === "number" ? typeof value === "number" :
     field.type === "integer" ? typeof value === "number" && Number.isSafeInteger(value) :
     field.type === "boolean" ? typeof value === "boolean" :
-    field.type === "timestamp" ? z.iso.datetime({ offset: true }).safeParse(value).success :
+    field.type === "timestamp" ? filterTimestamp.safeParse(value).success :
     field.type === "uuid" ? z.guid().safeParse(value).success : typeof value === "string";
   if (!valid || (field.type === "boolean" && op !== "eq" && op !== "neq")) {
     throw new TraitDefinitionError("The filter operator or value does not match the field type.");
@@ -345,7 +349,16 @@ async function persistTrait(
   return result.rows[0]!.count;
 }
 
-async function clearTrait(db: Db, workspaceId: string, key: string) {
+async function setTraitReady(db: Db, workspaceId: string, key: string, ready: boolean) {
+  await db.execute(sql`
+    INSERT INTO cdp_managed_trait_keys (workspace_id, key, ready) VALUES (${workspaceId}::uuid, ${key}, ${ready})
+    ON CONFLICT (workspace_id, key) DO UPDATE SET ready = excluded.ready
+    WHERE cdp_managed_trait_keys.ready IS DISTINCT FROM excluded.ready
+  `);
+}
+
+async function invalidateTrait(db: Db, workspaceId: string, key: string, now: string) {
+  await setTraitReady(db, workspaceId, key, false);
   await db.execute(sql`
     WITH deleted AS (
       DELETE FROM cdp_profile_computed_traits WHERE workspace_id = ${workspaceId}::uuid AND trait_key = ${key}
@@ -354,6 +367,7 @@ async function clearTrait(db: Db, workspaceId: string, key: string) {
     SET traits_cache = traits_cache - ${key}::text
     WHERE workspace_id = ${workspaceId}::uuid AND traits_cache ? ${key}
   `);
+  await invalidateTraitAudiences(db, workspaceId, key, now);
 }
 
 const traitColumns = sql`id, key, name, source_kind, event_name, entity_name, property_path, aggregation, "window", filter_json, enabled, updated_at`;
@@ -387,14 +401,13 @@ async function upsertTrait(deps: Deps, workspaceId: string, def: TraitDefinition
     `);
     const previous = existing.rows[0];
     const trait = saved.rows[0]!;
-    if (previous && (
+    if (!previous ||
       previous.source_kind !== trait.source_kind || previous.entity_name !== trait.entity_name ||
       previous.event_name !== trait.event_name || previous.property_path !== trait.property_path ||
       previous.aggregation !== trait.aggregation || previous.window !== trait.window || previous.enabled !== trait.enabled ||
       !isDeepStrictEqual(previous.filter_json, trait.filter_json)
-    )) {
-      await clearTrait(db, workspaceId, def.key);
-      await invalidateTraitAudiences(db, workspaceId, def.key, now);
+    ) {
+      await invalidateTrait(db, workspaceId, def.key, now);
     }
     return trait;
   });
@@ -419,14 +432,12 @@ async function computeTraits(deps: Deps, workspaceId: string, asOf: string | und
         source = buildSource(snapshot, parsed.data, cutoff);
       } catch (err) {
         if (!(err instanceof TraitDefinitionError)) throw err;
-        if (!reservedKeys.has(row.key)) {
-          await clearTrait(db, workspaceId, row.key);
-          await invalidateTraitAudiences(db, workspaceId, row.key, computedAt);
-        }
+        if (!reservedKeys.has(row.key)) await invalidateTrait(db, workspaceId, row.key, computedAt);
         skipped.push(row.key);
         continue;
       }
       persisted += await persistTrait(db, workspaceId, row, source, cutoff, computedAt);
+      await setTraitReady(db, workspaceId, row.key, true);
     }
     return { computed_at: computedAt, as_of: cutoff, persisted, skipped };
   });
@@ -469,8 +480,7 @@ export function mountTraitRoutes(
         DELETE FROM cdp_computed_traits WHERE workspace_id = ${w.id}::uuid AND key = ${key} RETURNING key
       `);
       if (!result.rows.length) return false;
-      await clearTrait(db, w.id, key);
-      await invalidateTraitAudiences(db, w.id, key, nowOf(deps).toISOString());
+      await invalidateTrait(db, w.id, key, nowOf(deps).toISOString());
       return true;
     });
     return deleted ? c.json({ deleted: true }) : c.json({ error: "not_found" }, 404);

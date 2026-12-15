@@ -132,9 +132,9 @@ export function compileWarehouseAudience(
     if (op === "contains") {
       if (type !== "string") throw new AudienceCompileError("Contains requires a string column.");
       const marker = literal(value, type);
-      if (kind === "snowflake") return `POSITION(${marker}, ${expression}) > 0`;
+      if (kind === "snowflake") return `POSITION(LOWER(${marker}), LOWER(${expression})) > 0`;
       const fn = kind === "bigquery" ? "STRPOS" : "INSTR";
-      return `${fn}(${expression}, ${marker}) > 0`;
+      return `${fn}(LOWER(${expression}), LOWER(${marker})) > 0`;
     }
     return `${expression} ${COMPARISONS[op]} ${literal(value, type)}`;
   };

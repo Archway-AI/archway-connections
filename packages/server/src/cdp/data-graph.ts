@@ -29,24 +29,35 @@ export function readDataGraphRow(row: DataGraphRow | undefined): { graph: Schema
   return { graph: validated.graph, version: row.version, isDefault: validated.isDefault };
 }
 
-type TraitDefinition = {
-  key: string; source_kind: string; entity_name: string | null; aggregation: string; property_path: string | null;
+type ManagedTrait = {
+  key: string; ready: boolean; source_kind: string | null; entity_name: string | null;
+  aggregation: string | null; property_path: string | null;
 };
 
-// Only the built-in graph gains dynamic metadata. Custom graphs have an explicit
-// field registry and must authorize the target as well as every source field.
-function derivedGraph(snapshot: ReturnType<typeof readDataGraphRow>, definitions: TraitDefinition[]) {
+function derivedGraph(snapshot: ReturnType<typeof readDataGraphRow>, managed: ManagedTrait[]) {
   const { graph } = snapshot;
   const traits: Record<string, SchemaColumn> = { ...graph.traits };
+  if (!snapshot.isDefault) {
+    const parentFields = graph.models[graph.parentModel]?.columns ?? {};
+    for (const { key: name, ready } of managed) {
+      if (ready) continue;
+      const field = Object.hasOwn(traits, name) ? traits[name]
+        : Object.hasOwn(parentFields, name) ? parentFields[name] : undefined;
+      if (field) traits[name] = { ...field, privacy: "blocked" };
+    }
+    return { ...snapshot, graph: { ...graph, traits } };
+  }
+
   for (const name of SCORE_KEYS) {
     const valueType = name === "rfm_segment" || name === "engagement_status" ? "string"
       : name === "send_time_distribution" ? "jsonb" : "number";
     traits[name] = { name, valueType, privacy: "sync_blocked" };
   }
-  for (const { key: name, aggregation, source_kind, entity_name, property_path } of definitions) {
+  for (const { key: name, ready, aggregation, source_kind, entity_name, property_path } of managed) {
+    if (!ready || !aggregation) continue;
     const fields = source_kind === "events" ? graph.eventProperties : graph.models[entity_name ?? ""]?.columns;
     const property = property_path?.split(".").at(-1);
-    const valueType = aggregation === "exists" ? "boolean" : ["count","sum","avg"].includes(aggregation)
+    const valueType = aggregation === "exists" ? "boolean" : ["count", "sum", "avg"].includes(aggregation)
       ? "number" : property && fields?.[property]?.valueType;
     if (valueType) traits[name] = { name, valueType, privacy: "sync_blocked" };
   }
@@ -58,10 +69,15 @@ export async function loadDataGraph(db: Db, workspaceId: string, includeDerived 
     SELECT version, graph_json FROM cdp_data_graphs WHERE workspace_id = ${workspaceId}::uuid
   `);
   const snapshot = readDataGraphRow(result.rows[0]);
-  if (!includeDerived || !snapshot.isDefault) return snapshot;
-  const defs = await db.execute<TraitDefinition>(sql`SELECT key,source_kind,entity_name,aggregation,property_path
-    FROM cdp_computed_traits WHERE workspace_id=${workspaceId} AND enabled`);
-  return derivedGraph(snapshot, defs.rows);
+  if (!includeDerived) return snapshot;
+  const managed = await db.execute<ManagedTrait>(sql`
+    SELECT m.key, coalesce(m.ready AND d.enabled, false) AS ready,
+      d.source_kind, d.entity_name, d.aggregation, d.property_path
+    FROM cdp_managed_trait_keys m
+    LEFT JOIN cdp_computed_traits d USING (workspace_id, key)
+    WHERE m.workspace_id = ${workspaceId}::uuid
+  `);
+  return derivedGraph(snapshot, managed.rows);
 }
 
 export async function loadDataGraphSnapshot(
@@ -70,11 +86,14 @@ export async function loadDataGraphSnapshot(
 ) {
   const result = await client.query<DataGraphRow>("SELECT version, graph_json FROM cdp_data_graphs WHERE workspace_id = $1::uuid", [workspaceId]);
   const snapshot = readDataGraphRow(result.rows[0]);
-  if (!snapshot.isDefault) return snapshot;
-  const defs = await client.query<TraitDefinition>(
-    "SELECT key,source_kind,entity_name,aggregation,property_path FROM cdp_computed_traits WHERE workspace_id=$1 AND enabled",
-    [workspaceId]);
-  return derivedGraph(snapshot, defs.rows);
+  const managed = await client.query<ManagedTrait>(`
+    SELECT m.key, coalesce(m.ready AND d.enabled, false) AS ready,
+      d.source_kind, d.entity_name, d.aggregation, d.property_path
+    FROM cdp_managed_trait_keys m
+    LEFT JOIN cdp_computed_traits d USING (workspace_id, key)
+    WHERE m.workspace_id = $1::uuid
+  `, [workspaceId]);
+  return derivedGraph(snapshot, managed.rows);
 }
 
 export function materializerLockKey(workspaceId: string): string {

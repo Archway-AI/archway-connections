@@ -346,6 +346,43 @@ function projectionEffectiveAt(row: EventRow, event: ArchwayEvent): string {
   }).effectiveAt;
 }
 
+const PROVENANCE_EVENTS = new Set(["refund", "message_opened", "message_clicked"]);
+
+type CdpEventProjection = {
+  row: EventRow; event: ArchwayEvent; profileId: string; effectiveAt: string; createdAt: string;
+};
+
+async function insertCdpEvents(tx: Deps, workspaceId: string, projections: CdpEventProjection[]): Promise<void> {
+  if (projections.length === 0) return;
+  const requiresProvenance = (row: EventRow) => row.trust >= 2 && PROVENANCE_EVENTS.has(row.eventName);
+  const requestedSources = [...new Set(projections.flatMap(({ row }) => requiresProvenance(row) ? [row.sourceId] : []))];
+  const trustedSources = new Set<string>();
+  if (requestedSources.length > 0) {
+    const { rows } = await tx.db.execute<{ id: string }>(sql`
+      SELECT id FROM sources WHERE workspace_id = ${workspaceId}::uuid AND id = ANY(${sql.param(requestedSources)}::uuid[])
+        AND key_hash IS NULL AND ((kind = 'engine' AND hmac_secret_sealed IS NOT NULL) OR kind = 'reverse_etl')
+    `);
+    for (const { id } of rows) trustedSources.add(id);
+  }
+  const values = projections.map(({ row, event, profileId, effectiveAt, createdAt }) => sql`
+    (${workspaceId}::uuid, ${row.eventId}, ${profileId}::uuid, ${row.eventName},
+      ${effectiveAt}::timestamptz, ${JSON.stringify(event.properties ?? {})}::jsonb,
+      ${createdAt}::timestamptz, ${sql.param(row.personKeys.map(erasureHashOf))}::text[],
+      ${requiresProvenance(row) && trustedSources.has(row.sourceId) ? 2 : 1})`);
+  // Trust and profile ownership move together only when a verified event supersedes the same event name and ID.
+  await tx.db.execute(sql`
+    INSERT INTO cdp_events AS current_event
+      (workspace_id, event_id, profile_id, event_name, effective_at, properties, created_at, erasure_hashes, source_trust)
+    VALUES ${sql.join(values, sql`, `)}
+    ON CONFLICT (workspace_id, event_id) DO UPDATE SET
+      profile_id = excluded.profile_id,
+      effective_at = excluded.effective_at, properties = excluded.properties,
+      created_at = excluded.created_at, erasure_hashes = excluded.erasure_hashes,
+      source_trust = excluded.source_trust
+    WHERE current_event.event_name = excluded.event_name AND current_event.source_trust < 2 AND excluded.source_trust >= 2
+  `);
+}
+
 function profileTombstoneHashes(id: string): string[] {
   return [erasureHashOf(`profile:${id}`), erasureHashOf(`uid:${id}`)];
 }
@@ -410,7 +447,7 @@ async function projectInstanceEvents(
 
   const newProfiles = new Map<string, string>();
   const identities = new Map<string, { iid: string; id: string; priority: number; firstSeen: string; lastSeen: string; eventId: string }>();
-  const cdpEvents = [];
+  const cdpEvents: CdpEventProjection[] = [];
   for (const { row, event, iid, priority } of projected) {
     const id = ids.get(iid)!;
     if (profileTombstoneHashes(id).some((hash) => erased.has(hash))) continue;
@@ -419,9 +456,7 @@ async function projectInstanceEvents(
     const identity = identities.get(iid);
     if (identity) identity.lastSeen = now;
     else identities.set(iid, { iid, id, priority, firstSeen: now, lastSeen: now, eventId: row.eventId });
-    cdpEvents.push(sql`(${workspaceId}::uuid, ${row.eventId}, ${id}::uuid, ${row.eventName},
-      ${projectionEffectiveAt(row, event)}::timestamptz, ${JSON.stringify(event.properties ?? {})}::jsonb,
-      ${now}::timestamptz, ${sql.param(row.personKeys.map(erasureHashOf))}::text[])`);
+    cdpEvents.push({ row, event, profileId: id, effectiveAt: projectionEffectiveAt(row, event), createdAt: now });
   }
 
   if (newProfiles.size > 0) {
@@ -439,11 +474,7 @@ async function projectInstanceEvents(
           SET last_seen_at = EXCLUDED.last_seen_at
           WHERE cdp_identities.profile_id = EXCLUDED.profile_id`,
     );
-    await tx.db.execute(
-      sql`INSERT INTO cdp_events (workspace_id, event_id, profile_id, event_name, effective_at, properties, created_at, erasure_hashes)
-          VALUES ${sql.join(cdpEvents, sql`, `)}
-          ON CONFLICT (workspace_id, event_id) DO NOTHING`,
-    );
+    await insertCdpEvents(tx, workspaceId, cdpEvents);
   }
   return true;
 }
@@ -796,15 +827,9 @@ export async function projectEventToCdpAndJourneys(
     );
   }
 
-  const propsJson = JSON.stringify(event.properties ?? {});
-
-  await tx.db.execute(
-    sql`INSERT INTO cdp_events (workspace_id, event_id, profile_id, event_name, effective_at, properties, created_at, erasure_hashes)
-        VALUES (${row.workspaceId}::uuid, ${row.eventId}, ${primaryProfile}::uuid, ${row.eventName},
-          ${effectiveAtIso}::timestamptz, ${propsJson}::jsonb, ${nowIso}::timestamptz,
-          ${sql.param(row.personKeys.map(erasureHashOf))}::text[])
-        ON CONFLICT (workspace_id, event_id) DO NOTHING`,
-  );
+  await insertCdpEvents(tx, row.workspaceId, [{
+    row, event, profileId: primaryProfile, effectiveAt: effectiveAtIso, createdAt: nowIso,
+  }]);
 
   if (row.eventName === "purchase" && row.trust >= 2) {
     const orderId = typeof event.properties?.order_id === "string" ? event.properties.order_id.trim() : "";

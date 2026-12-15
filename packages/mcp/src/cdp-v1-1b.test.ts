@@ -83,3 +83,90 @@ it("routes CDP tools and binds writes to a redacted reviewed digest", async () =
     if (name === "cdp_compute_scores" || name === "cdp_compute_traits") assert.deepEqual(calls.at(-1)?.body, args);
   }
 });
+
+it("uses the selected reverse ETL driver's SQL policy before issuing decision cards", async () => {
+  const server = new ConnectionsMcpServer({ ctx: { allowMutations: false, env: {}, now: () => new Date() } });
+  for (const driver of ["postgres", "clickhouse", "bigquery", "snowflake", "databricks"]) {
+    const query_sql = "SELECT id FROM customers -- safe only on legacy dialects";
+    const argumentsFor = {
+      workspace: "ws", name: "example", driver, connection_ref: "ref", query_sql, primary_key_column: "id",
+    };
+    const external = driver !== "postgres" && driver !== "clickhouse";
+    const invoke = async (name: string, args: object) => {
+      const response = await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
+      return (response?.result as { structuredContent: Record<string, unknown> }).structuredContent;
+    };
+    assert.equal((await invoke("connections_create_retl_sync", argumentsFor)).status, external ? "invalid" : "proposal_required", driver);
+    assert.equal((await invoke("connections_validate_retl_sql", { query_sql, driver })).valid, !external, driver);
+  }
+});
+
+function summaryFixture() {
+  const syncId = "11111111-1111-4111-a111-111111111111";
+  const requests: string[] = [];
+  const fetch: typeof globalThis.fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    requests.push(url.pathname);
+    let result: Record<string, unknown> = {};
+    if (url.pathname.endsWith("/run")) result = { delivered: 3, pending: 0, dead_letter: 1 };
+    if (url.pathname.endsWith("/traits/compute")) result = { persisted: 7, skipped: ["_visits", "tiers", "private@example.test", "constructor", "UPPER", "name-too-long" ] };
+    if (url.pathname.endsWith("/scores/compute")) result = { scanned: 9, persisted: 17, engine: "wasm" };
+    if (url.pathname.endsWith("/audience-syncs") || init?.method === "PATCH") result = { sync_id: syncId };
+    return new Response(JSON.stringify({ ...result, payload: "private@example.test", status: "vendor-data", config: { name: "private" } }));
+  };
+  const client = new ConnectionsAdminClient({ baseUrl: "http://localhost", adminKey: "key", fetch });
+  const server = new ConnectionsMcpServer({ ctx: { client, allowMutations: true, env: {}, now: () => new Date() } });
+  const invoke = async (name: string, args: object) => {
+    const response = await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+      name, arguments: { workspace: "ws", ...args },
+    } });
+    return (response?.result as { structuredContent?: Record<string, unknown> })?.structuredContent;
+  };
+  const run = async (name: string, args: object) => {
+    const proposal = await invoke(name, args);
+    assert.equal(proposal?.status, "proposal_required", name);
+    const digest = (proposal.decision_card as { payload: { digest: string } }).payload.digest;
+    const execution = await invoke(name, { ...args, confirm: true, approval_digest: digest });
+    assert.equal(execution?.status, "executed", name);
+    assert.doesNotMatch(JSON.stringify(execution), /private@example\.test|vendor-data/);
+    return execution.result;
+  };
+  return { client, invoke, requests, run, server, syncId };
+}
+
+it("uses the Data Graph identifier contract for computed trait keys", async () => {
+  const { client, invoke, requests, run } = summaryFixture();
+  const traitDefinition = { name: "Visits", source_kind: "events", event_name: "view", aggregation: "count", window: "30d" };
+  await run("cdp_upsert_trait", { key: "_visits", ...traitDefinition });
+  await run("cdp_delete_trait", { key: "_visits" });
+  assert.match(requests.at(-1)!, /\/traits\/_visits$/);
+  for (const key of ["constructor", "__proto__", "prototype", "UPPER", "a-b", "a".repeat(64)]) {
+    const n = requests.length;
+    assert.notEqual((await invoke("cdp_delete_trait", { key }))?.status, "proposal_required");
+    assert.notEqual((await invoke("cdp_upsert_trait", { key, ...traitDefinition }))?.status, "proposal_required");
+    assert.throws(() => client.cdpV11b("ws", "DELETE", ["traits", key]), /trait key/i);
+    assert.throws(() => client.cdpV11b("ws", "POST", ["traits"], { key, ...traitDefinition }), /trait key/i);
+    assert.equal(requests.length, n);
+  }
+});
+
+it("exposes typed mutation results through per-tool response allowlists", async () => {
+  const { run, syncId } = summaryFixture();
+  assert.deepEqual(await run("cdp_compute_traits", {}), { persisted: 7, skipped: ["_visits", "tiers"] });
+  assert.deepEqual(await run("cdp_compute_scores", {}), { scanned: 9, persisted: 17, engine: "wasm" });
+  assert.deepEqual(await run("cdp_run_audience_sync", { sync_id: syncId }), { delivered: 3, pending: 0, dead_letter: 1 });
+  assert.deepEqual(await run("cdp_patch_audience_sync", { sync_id: syncId, enabled: true }), { sync_id: syncId });
+  assert.deepEqual(await run("cdp_create_audience_sync", {
+    audience_id: syncId, name: "sync", destination_type: "signed_webhook", config: {}, credentials: {},
+  }), { sync_id: syncId });
+
+});
+
+it("marks CDP deletions as destructive", async () => {
+  const { server } = summaryFixture();
+  const listed = await server.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  const tools = (listed?.result as { tools: { name: string; annotations: { destructiveHint: boolean } }[] }).tools;
+  for (const name of ["cdp_delete_trait", "cdp_delete_audience_sync"]) {
+    assert.equal(tools.find((t) => t.name === name)?.annotations.destructiveHint, true);
+  }
+});

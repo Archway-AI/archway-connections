@@ -22,7 +22,12 @@ A definition uses a lowercase identifier for `key` and sets `name`,
 Data Graph profile columns are reserved. `enabled` defaults to `true`.
 Replacing the calculation, disabling the definition, or deleting it clears
 the old values immediately. Run `POST /compute` after creating, replacing,
-or re-enabling a definition to populate its values.
+or re-enabling a definition to populate its values. A newly managed key
+becomes available to audience compilation after its first successful
+computation. While the definition is disabled, deleted, or awaiting
+computation, dependent audiences stay unavailable, including rules that
+test for a missing value. Unmanaged Data Graph traits keep their declared
+behavior.
 
 This definition averages integer minor-unit purchase amounts for purchases
 in the home goods category.
@@ -60,8 +65,9 @@ in the home goods category.
   lifetime aggregations that do not depend on row order.
 - `filter_json.conditions` applies all conditions together. Each condition
   identifies a `field` and an `op`. Comparison operators `eq`, `neq`, `gt`,
-  `gte`, `lt`, and `lte` take a typed scalar `value`. Boolean comparisons
-  use `eq` or `neq`. `exists` and `not_exists` test for non-null or null
+  `gte`, `lt`, and `lte` take a typed scalar `value`. Timestamp comparisons
+  accept ISO dates from year 0001 onward with a `Z` suffix or an offset
+  through ±15:59. Boolean comparisons use `eq` or `neq`. `exists` and `not_exists` test for non-null or null
   values and take no `value`.
 
 | Aggregation | Result |

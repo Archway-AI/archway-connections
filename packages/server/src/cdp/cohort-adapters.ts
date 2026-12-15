@@ -1,5 +1,5 @@
 import { createHash, createHmac } from "node:crypto";
-import { createPinnedFetch, isBlockedHostname, resolvePublicDns } from "@archwayai/connections-sdk";
+import { createPinnedFetch, isBlockedHostname, readBoundedText, resolvePublicDns } from "@archwayai/connections-sdk";
 
 export const destinationTypes = [
   "meta_custom_audience",
@@ -97,39 +97,24 @@ export function validateCohortDestination(
   }
 }
 
-async function readReply(response: Response): Promise<string> {
-  if (!response.body) return "";
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > 1024 * 1024) {
-      void reader.cancel().catch(() => {});
-      throw new Error();
-    }
-    chunks.push(value);
+export function validCohortMember(destination: CohortDestination, member: CohortMember) {
+  const crm = ["hubspot_list", "salesforce_campaign", "klaviyo_list"].includes(destination);
+  if (!member.idempotency_key || member.idempotency_key.length > 1024 || /[\r\n]/.test(member.idempotency_key)) return false;
+  if (member.email_hash && !/^[a-f0-9]{64}$/.test(member.email_hash)) return false;
+  if (member.phone_hash && !/^[a-f0-9]{64}$/.test(member.phone_hash)) return false;
+  if (crm && (!member.external_id || !/^[a-zA-Z0-9_-]+$/.test(member.external_id))) return false;
+  if (destination === "salesforce_campaign" && !/^(?:[a-zA-Z0-9]{15}|[a-zA-Z0-9]{18})$/.test(member.external_id!)) {
+    return false;
   }
-  return Buffer.concat(chunks).toString("utf8");
+  if (!crm && !member.email_hash && !member.phone_hash) return false;
+  return true;
 }
 
 export async function sendCohortBatch(input: Input): Promise<void> {
   validateCohortDestination(input.destination, input.config, input.credentials, input.loopbackOrigin);
   try {
     if (!input.members.length || input.members.length > 1000 || !["add", "remove"].includes(input.action)) throw new Error();
-    const crm = ["hubspot_list", "salesforce_campaign", "klaviyo_list"].includes(input.destination);
-    for (const member of input.members) {
-      if (!member.idempotency_key || member.idempotency_key.length > 1024 || /[\r\n]/.test(member.idempotency_key)) throw new Error();
-      if (member.email_hash && !/^[a-f0-9]{64}$/.test(member.email_hash)) throw new Error();
-      if (member.phone_hash && !/^[a-f0-9]{64}$/.test(member.phone_hash)) throw new Error();
-      if (crm && (!member.external_id || !/^[a-zA-Z0-9_-]+$/.test(member.external_id))) throw new Error();
-      if (input.destination === "salesforce_campaign" && !/^(?:[a-zA-Z0-9]{15}|[a-zA-Z0-9]{18})$/.test(member.external_id!)) {
-        throw new Error();
-      }
-      if (!crm && input.destination !== "signed_webhook" && !member.email_hash && !member.phone_hash) throw new Error();
-    }
+    if (!input.members.every((member) => validCohortMember(input.destination, member))) throw new Error();
     const { config, credentials, action, members } = input;
     const batchKey = createHash("sha256").update(JSON.stringify([input.destination, action, members.map((m) => m.idempotency_key)])).digest(
       "hex",
@@ -167,7 +152,7 @@ export async function sendCohortBatch(input: Input): Promise<void> {
         void response.body?.cancel().catch(() => {});
         throw new Error();
       }
-      const text = (await readReply(response)).trim();
+      const text = (await readBoundedText(response, 1024 * 1024, { throwOnOverflow: true })).text.trim();
       if (input.destination === "signed_webhook" && !text.startsWith("{") && !text.startsWith("[")) return {};
       const result: unknown = text ? JSON.parse(text) : {};
       if (!result || typeof result !== "object") throw new Error();
@@ -233,7 +218,11 @@ export async function sendCohortBatch(input: Input): Promise<void> {
             action: action.toUpperCase(),
             schema,
             identifiers,
-          }, { "access-token": credentials.token!, authorization: "" });
+          }, {
+            "access-token": credentials.token!,
+            authorization: "",
+            "idempotency-key": createHash("sha256").update(batchKey + ":" + schema).digest("hex"),
+          });
           if (result.code !== 0) throw new Error();
         }
         break;
