@@ -415,14 +415,28 @@ export class ConnectionsClient {
       const match = /^\/(?:l\/)?([^/]+)$/.exec(url.pathname);
       if (url.origin !== this.linksHost || url.username || url.password || !match) throw new Error();
       code = decodeURIComponent(match[1]!);
-      if (!/^[A-Za-z0-9._~-][A-Za-z0-9._~+-]{0,511}$/.test(code)) throw new Error();
+      if (!/^[A-Za-z0-9_-]{4,64}$/.test(code)) throw new Error();
     } catch { throw new ConnectionsError("invalid_link", "invalid or untrusted Archway Link"); }
     return this.linkRequest(`/v1/links/resolve?code=${encodeURIComponent(code)}`);
   }
 
-  async resolveDeferredLink(token: string): Promise<LinkResolution> {
-    if (!token.trim() || token.length > 4096) throw new ConnectionsError("invalid_link", "invalid deferred token");
-    return this.linkRequest("/v1/links/resolve-deferred", JSON.stringify({ token }));
+  async resolveDeferredLink(
+    token: string,
+    mechanism: "play_install_referrer" | "ios_paste_control" | "app_clip" =
+      this.options.platform === "android" ? "play_install_referrer" : "ios_paste_control",
+  ): Promise<LinkResolution> {
+    this.ensureOpen();
+    if (token.trim().length < 8 || token.length > 256 ||
+        !["play_install_referrer", "ios_paste_control", "app_clip"].includes(mechanism)) {
+      throw new ConnectionsError("invalid_link", "invalid deferred link");
+    }
+    const scope = await this.serial(async () => {
+      this.ensureConsentPersisted();
+      return (await this.load()).consent.scope;
+    });
+    return this.linkRequest("/v1/links/deferred/resolve", JSON.stringify({
+      mechanism, deferred_token: token, consent_scope: scope,
+    }));
   }
 
   private serial<T>(operation: () => Promise<T>): Promise<T> {
@@ -756,13 +770,18 @@ export class ConnectionsClient {
 
   private async linkRequest(path: string, body?: string): Promise<LinkResolution> {
     this.ensureOpen();
-    const res = await this.request(this.linksHost + path, body === undefined ? {} : {
-      method: "POST", headers: { "content-type": "application/json" }, body,
+    // Only the collector is authorized to receive the source key. linksHost validates incoming URLs.
+    const headers = { authorization: `Bearer ${this.options.writeKey}` };
+    const res = await this.request(this.host + path, body === undefined ? { headers } : {
+      method: "POST", headers: { ...headers, "content-type": "application/json" }, body,
     });
     if (!res.ok) throw new ConnectionsError("http_error", `Links service returned HTTP ${res.status}`, res.status);
-    if (!object(res.data) || typeof res.data.route !== "string") {
+    const data = res.data;
+    if (!object(data) || typeof data.link_id !== "string" || typeof data.target_url !== "string" ||
+        !(data.app_route === null || typeof data.app_route === "string")) {
       throw new ConnectionsError("invalid_response", "Links service returned an invalid route");
     }
-    return { ...res.data, route: res.data.route };
+    return { ...data, link_id: data.link_id, app_route: data.app_route, target_url: data.target_url,
+      route: data.app_route ?? data.target_url };
   }
 }

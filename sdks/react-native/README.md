@@ -37,6 +37,20 @@ On transient failure the SDK uses bounded exponential jitter and honors `Retry-A
 
 Configure an HTTPS origin for authenticated requests. HTTP is available for local loopback tests. Standard Web Crypto and redirect-aware Fetch work in compatible runtimes. In React Native, use a fetch adapter that refuses redirects before following them and honors abort, and supply a `CryptoAdapter` if your runtime lacks Web Crypto. The crypto adapter must generate secure UUIDs and hash UTF-8 strings as lowercase SHA-256 hex. Keep the write key scoped to the app's collector source. Mint short-lived customer tokens on your application backend and return the current user's token through `customerToken`. Inbox requests use that token. Anonymous In-App eligibility uses the workspace and installation ID.
 
-Use `fetchEligibleInApp`, `fetchInbox`, `inboxAction`, and `markAllRead` for Bell Inbox. The Links helpers call the configured Links origin without collector or Bell credentials. `resolveUniversalLink` accepts trusted full URLs with `/l/<code>` or `/<code>` paths. `resolveDeferredLink` accepts an explicit app-provided token. Both require an Archway Links service and return its route for application-controlled navigation.
+Use `fetchEligibleInApp`, `fetchInbox`, `inboxAction`, and `markAllRead` for Bell Inbox.
+
+For Archway Links, `linksHost` selects the public origin trusted by `resolveUniversalLink`.
+The client accepts `/l/<code>` or `/<code>` and resolves the code through the collector.
+Both resolvers send the source write key only to `host`. Neither sends a shopper token.
+The result includes `link_id`, `app_route` and `target_url`. The `route` convenience
+field uses the app route when present and the web target otherwise. Your app
+decides whether to navigate.
+
+Pass just the decoded `archway_dl` token from Play Install Referrer or the value
+explicitly pasted on iOS to `resolveDeferredLink(token)`. The mechanism defaults
+to `play_install_referrer` on Android and `ios_paste_control` on iOS. For App Clip
+handoffs use `resolveDeferredLink(token, "app_clip")`. The POST to
+`/v1/links/deferred/resolve` includes the current consent scope. The server
+consumes each token once and returns 404 on replay.
 
 From the repository root, run `node sdks/react-native/scripts/build.mjs` after installing the repository dependencies and `node --test sdks/react-native/test/*.test.ts` with the local Connections test PostgreSQL instance available. The tests exercise both a fixture HTTP receiver and the real collector and Bell Inbox APIs. Native app adapters and Links service deployment have their own integration requirements.

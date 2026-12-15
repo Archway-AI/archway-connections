@@ -385,20 +385,29 @@ final class ClientTests: XCTestCase {
     let remaining = await client.queuedEventCount
     XCTAssertEqual(remaining, 0)
   }
-  func testLinksEncodePlusAndKeepCustomerCredentialsOutOfRequests() async throws {
+  func testLinksEncodePlusAndAuthenticateWithTheSourceKey() async throws {
     let received = ReceivedRequest()
-    let server = try LoopbackServer { received.store($0) }
+    let server = try LoopbackServer(body: #"{"app_route":"/product/42"}"#) { received.store($0) }
     defer { server.stop() }
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let client = try ConnectionsClient(host: server.url, writeKey: "fixture", queueURL: url)
     _ = try await client.resolveLink(code: "abc+123")
     XCTAssertEqual(received.load()?.path, "/v1/links/resolve?code=abc%2B123")
-    XCTAssertNil(received.load()?.authorization)
-    let deferred = try LoopbackServer { received.store($0) }
-    defer { deferred.stop() }
-    let app = try ConnectionsClient(host: deferred.url, writeKey: "fixture", queueURL: url)
-    _ = try await app.resolveDeferredLink(token: "opaque")
-    XCTAssertEqual(received.load()?.path, "/v1/links/resolve-deferred")
-    XCTAssertNil(received.load()?.authorization)
+    XCTAssertEqual(received.load()?.authorization, "Bearer fixture")
+  }
+
+  func testExplicitPasteHandoffUsesAuthenticatedDeferredResolver() async throws {
+    let received = ReceivedRequest()
+    let server = try LoopbackServer(body: #"{"ok":true,"app_route":"/product/42"}"#) { received.store($0) }
+    defer { server.stop() }
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let client = try ConnectionsClient(host: server.url, writeKey: "fixture", queueURL: url)
+    _ = try await client.resolveDeferredLink(token: "archway_dl:opaque_token")
+    let request = try XCTUnwrap(received.load())
+    XCTAssertEqual(request.path, "/v1/links/deferred/resolve")
+    XCTAssertEqual(request.authorization, "Bearer fixture")
+    XCTAssertEqual(request.json as? [String: String], [
+      "mechanism": "ios_paste_control", "deferred_token": "archway_dl:opaque_token", "consent_scope": "unknown",
+    ])
   }
 }

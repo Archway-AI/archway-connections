@@ -43,9 +43,13 @@ batch for retry with the same IDs. Wait for a flush to finish before starting
 another.
 
 `fetchInbox(token:)` uses a signed shopper token issued by your backend.
-`resolveDeferredLink(token:)` posts an explicit token supplied by the app to
-`/v1/links/resolve-deferred`. `resolveLink(code:)` requests
-`/v1/links/resolve?code=...`. Both require a Links service.
+`resolveLink(code:)` requests `GET /v1/links/resolve?code=...`.
+For a user-initiated paste, pass the handoff to `resolveDeferredLink(token:)`.
+For an App Clip, pass `mechanism: .appClip`. Both handoffs use a single-use
+token at `POST /v1/links/deferred/resolve`. Pass the current `consentScope`
+when available. It defaults to unknown. Both Links endpoints use the source
+write key on the collector host. The app handles the returned JSON fields
+`app_route` and `target_url` and decides whether to navigate.
 Use HTTPS. Plain HTTP is restricted to loopback and redirects are refused.
 
 Run `swift test` with Xcode selected. The XCTest suite uses local HTTP sockets.

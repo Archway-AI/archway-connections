@@ -60,7 +60,7 @@ export interface ConnectionsOptions {
   workspaceId?: string;
   /** Fetch a short-lived signed customer token from your application backend. */
   customerToken?: () => Promise<string | null> | string | null;
-  /** The trusted Archway Links origin. Defaults to the collector origin. */
+  /** Trusted origin for incoming short links. Authenticated requests always go to host. */
   linksHost?: string;
   batchSize?: number;
   maxQueueSize?: number;
@@ -139,5 +139,9 @@ export interface EligibleCampaign {
 
 /** The Links service may return campaign and other application-specific fields. */
 export interface LinkResolution extends JsonObject {
+  link_id: string;
+  app_route: string | null;
+  target_url: string;
+  /** App route, falling back to the web target when absent. */
   route: string;
 }

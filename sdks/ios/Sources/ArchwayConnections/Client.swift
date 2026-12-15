@@ -11,6 +11,11 @@ public enum ConsentScope: String, Codable, Sendable {
   case unknown, denied, analytics, marketing
 }
 
+public enum DeferredLinkMechanism: String, Sendable {
+  case pasteControl = "ios_paste_control"
+  case appClip = "app_clip"
+}
+
 func sha256(_ value: String) -> String {
   SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
 }
@@ -305,12 +310,17 @@ public actor ConnectionsClient {
     return try await perform(request)
   }
 
-  public func resolveDeferredLink(token: String) async throws -> Data {
-    var request = URLRequest(url: host.appendingPathComponent("v1/links/resolve-deferred"))
+  public func resolveDeferredLink(
+    token: String, mechanism: DeferredLinkMechanism = .pasteControl,
+    consentScope: ConsentScope = .unknown
+  ) async throws -> Data {
+    var request = URLRequest(url: host.appendingPathComponent("v1/links/deferred/resolve"))
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.httpBody = try JSONEncoder().encode(["token": token])
-    return try await perform(request)
+    request.httpBody = try JSONEncoder().encode([
+      "mechanism": mechanism.rawValue, "deferred_token": token, "consent_scope": consentScope.rawValue,
+    ])
+    return try await performLinkRequest(request)
   }
 
   public func resolveLink(code: String) async throws -> Data {
@@ -321,7 +331,13 @@ public actor ConnectionsClient {
     let encoded = parts?.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
     parts?.percentEncodedQuery = encoded
     guard let url = parts?.url else { throw ConnectionsError.invalidHost }
-    return try await perform(URLRequest(url: url))
+    return try await performLinkRequest(URLRequest(url: url))
+  }
+
+  private func performLinkRequest(_ original: URLRequest) async throws -> Data {
+    var request = original
+    request.setValue("Bearer \(writeKey)", forHTTPHeaderField: "Authorization")
+    return try await perform(request)
   }
 
   private func perform(_ request: URLRequest) async throws -> Data {

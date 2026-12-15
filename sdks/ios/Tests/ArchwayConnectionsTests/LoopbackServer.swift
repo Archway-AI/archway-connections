@@ -19,7 +19,8 @@ final class ReceivedRequest: @unchecked Sendable {
     let auth = first.dropFirst().first(where: { $0.lowercased().hasPrefix("authorization:") })?
       .split(separator: ":", maxSplits: 1).last.map { $0.trimmingCharacters(in: .whitespaces) }
     let body = parts.count > 1 ? parts[1] : ""
-    return ParsedRequest(path: path, authorization: auth, events: requestEvents(body))
+    let json = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: Any]
+    return ParsedRequest(path: path, authorization: auth, events: requestEvents(body), json: json)
   }
 }
 
@@ -27,6 +28,7 @@ struct ParsedRequest {
   let path: String
   let authorization: String?
   let events: [[String: Any]]
+  let json: [String: Any]?
   var eventId: String? { events.first?["event_id"] as? String }
 }
 

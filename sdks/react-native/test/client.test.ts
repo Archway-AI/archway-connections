@@ -112,26 +112,43 @@ test("queue survives transient exhaustion, admits bounded events, and avoids ret
   assert.equal(bodies[0], bodies[3]);
 });
 
-test("resolves Links on the configured host without collector credentials", async (t) => {
-  const host = await receiver(t, async (req, res) => {
-    assert.equal(req.headers.authorization, undefined);
-    if (req.method === "GET") {
-      assert.equal(req.url, "/v1/links/resolve?code=abc%2B123");
-    } else {
-      assert.equal(req.method, "POST");
-      assert.equal(req.url, "/v1/links/resolve-deferred");
-      let body = "";
-      for await (const part of req) body += part;
-      assert.deepEqual(JSON.parse(body), { token: "opaque+token" });
-    }
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end('{"route":"/product/123"}');
+test("authenticates only to the collector when resolving a public Links URL", async (t) => {
+  let publicHits = 0;
+  const linksHost = await receiver(t, (_req, res) => {
+    publicHits++;
+    res.writeHead(403);
+    res.end();
   });
-  const client = new ConnectionsClient({ host, linksHost: host, writeKey: "app-source-key", platform: "android" });
-  assert.deepEqual(await client.resolveUniversalLink(`${host}/l/abc%2B123`), { route: "/product/123" });
-  assert.deepEqual(await client.resolveDeferredLink("opaque+token"), { route: "/product/123" });
-  await assert.rejects(client.resolveUniversalLink("https://other.example/l/abc"), { code: "invalid_link" });
+  const requests: { path?: string; auth?: string; body: string }[] = [];
+  const host = await receiver(t, async (req, res) => {
+    let body = "";
+    for await (const part of req) body += part;
+    requests.push({ path: req.url, auth: req.headers.authorization, body });
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end('{"link_id":"fixture","app_route":"/product/123","target_url":"https://shop.example/item"}');
+  });
+  const client = new ConnectionsClient({
+    host, linksHost, writeKey: "app-source-key", platform: "android", autoFlush: false,
+    customerToken: () => "unused-shopper-token",
+  });
+  await client.setConsent({ scope: "denied" });
+  assert.equal((await client.resolveUniversalLink(`${linksHost}/l/abc_123`)).route, "/product/123");
+  assert.equal((await client.resolveDeferredLink("opaque-token")).route, "/product/123");
+  assert.equal(publicHits, 0);
+  assert.equal(requests.length, 2);
+  assert.ok(requests.every((r) => r.auth === "Bearer app-source-key"));
+  assert.equal(requests[0]!.path, "/v1/links/resolve?code=abc_123");
+  assert.equal(requests[1]!.path, "/v1/links/deferred/resolve");
+  assert.deepEqual(JSON.parse(requests[1]!.body), {
+    mechanism: "play_install_referrer", deferred_token: "opaque-token", consent_scope: "denied",
+  });
+  await assert.rejects(client.resolveUniversalLink("https://other.example/l/abc1"), { code: "invalid_link" });
+  await assert.rejects(client.resolveUniversalLink(`${linksHost}/l/invalid%2Bcode`), { code: "invalid_link" });
+  await client.dispose();
+});
 
+test("supports a portable crypto adapter", async (t) => {
+  const host = await receiver(t, (_req, res) => res.end());
   const expected = createHash("sha256").update("portable").digest("hex");
   const portable = new ConnectionsClient({
     host, writeKey: "app-source-key", platform: "ios", autoFlush: false,

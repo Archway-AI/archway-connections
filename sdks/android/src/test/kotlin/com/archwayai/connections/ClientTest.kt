@@ -118,23 +118,35 @@ class ClientTest {
         }
     }
 
-    @Test fun playReferrerPostsOnlyTheExplicitToken() {
-        var request = ""
+    @Test fun linksUseCollectorAuthenticationAndOnlyTheExplicitReferrerToken() {
+        val requests = java.util.concurrent.LinkedBlockingQueue<Triple<String, String?, String>>()
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext("/v1/links/resolve-deferred") { exchange ->
-            request = exchange.requestBody.use { it.readBytes().decodeToString() }
+        server.createContext("/v1/links/") { exchange ->
+            val body = exchange.requestBody.use { it.readBytes().decodeToString() }
+            requests.add(Triple(exchange.requestURI.toString(), exchange.requestHeaders.getFirst("Authorization"), body))
             exchange.sendResponseHeaders(200, 2)
             exchange.responseBody.use { it.write("{}".toByteArray()) }
         }
         server.start()
         try {
             val client = ConnectionsClient("http://127.0.0.1:${server.address.port}", "fixture", MemoryQueue())
+            client.resolveLink("abc_123")
+            val direct = requests.remove()
+            assertEquals("/v1/links/resolve?code=abc_123", direct.first)
+            assertEquals("Bearer fixture", direct.second)
             assertEquals(null, client.resolveDeferredLink(PlayInstallReferrer { "campaign=other" }))
-            assertEquals("{}", client.resolveDeferredLink(PlayInstallReferrer { "campaign=other&archway_dl=a%2Bb" }))
-            assertEquals("a+b", JSONObject(request).getString("token"))
-        } finally {
-            server.stop(0)
-        }
+            assertEquals(null, client.resolveDeferredLink(PlayInstallReferrer { "archway_dl=token_001&archway_dl=token_002" }))
+            val referrer = PlayInstallReferrer { "campaign=other&archway_dl=token%5F001" }
+            assertEquals("{}", client.resolveDeferredLink(referrer))
+            val deferred = requests.remove()
+            assertEquals("/v1/links/deferred/resolve", deferred.first)
+            assertEquals("Bearer fixture", deferred.second)
+            val payload = JSONObject(deferred.third)
+            assertEquals(3, payload.length())
+            assertEquals("token_001", payload.getString("deferred_token"))
+            assertEquals("play_install_referrer", payload.getString("mechanism"))
+            assertEquals("unknown", payload.getString("consent_scope"))
+        } finally { server.stop(0) }
     }
 
     @Test fun jsonAndIdentityPersistThroughSignOut() {

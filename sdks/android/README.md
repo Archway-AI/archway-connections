@@ -24,8 +24,13 @@ Choose consent from the user's current settings. The default is `unknown`.
 Push tokens are sent in device context. Provide the signed customer token
 issued by your backend to `fetchInbox`. The `PlayInstallReferrer` adapter
 accepts the raw query returned by Play Install Referrer and sends only a
-single explicit `archway_dl` token to `POST /v1/links/resolve-deferred`.
-`resolveLink` uses `GET /v1/links/resolve?code=...`. Both need a Links service.
+single explicit `archway_dl` token as `deferred_token` to
+`POST /v1/links/deferred/resolve` with mechanism `play_install_referrer`.
+The server consumes the token once. Supply the current `consentScope` to
+`resolveDeferredLink` when available. It defaults to unknown.
+`resolveLink` uses `GET /v1/links/resolve?code=...`. Both Links endpoints
+use the source write key on the collector host. The app handles the returned
+`app_route` and `target_url` JSON fields and decides whether to navigate.
 
 The client binds the queue to its origin and write key. Protect the queue as
 personal data. Use a new queue file when changing sources. You can implement

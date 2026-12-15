@@ -283,15 +283,21 @@ class ArchwayConnectionsClient(
     fun fetchInbox(token: String): String = request("/v1/inbox", token)
 
     fun resolveLink(code: String): String =
-        request("/v1/links/resolve?code=" + URLEncoder.encode(code, "UTF-8"))
+        request("/v1/links/resolve?code=" + URLEncoder.encode(code, "UTF-8"), writeKey)
 
-    fun resolveDeferredLink(token: String): String =
-        request("/v1/links/resolve-deferred", body = JSONObject().put("token", token).toString().toByteArray())
+    fun resolveDeferredLink(token: String, consentScope: String = "unknown"): String {
+        require(consentScope in setOf("unknown", "denied", "analytics", "marketing"))
+        val body = JSONObject()
+            .put("mechanism", "play_install_referrer")
+            .put("deferred_token", token)
+            .put("consent_scope", consentScope)
+        return request("/v1/links/deferred/resolve", writeKey, body.toString().toByteArray())
+    }
 
-    fun resolveDeferredLink(provider: PlayInstallReferrer): String? {
+    fun resolveDeferredLink(provider: PlayInstallReferrer, consentScope: String = "unknown"): String? {
         val pair = provider.read()?.split('&')?.singleOrNull { it.startsWith("archway_dl=") } ?: return null
         val token = URLDecoder.decode(pair.substringAfter('='), "UTF-8")
-        return if (token.isBlank()) null else resolveDeferredLink(token)
+        return if (token.isBlank()) null else resolveDeferredLink(token, consentScope)
     }
 
     private fun validToken(value: String) = value.isNotEmpty() && value.all { it.code in 33..126 }
