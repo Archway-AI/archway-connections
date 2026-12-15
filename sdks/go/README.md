@@ -1,0 +1,7 @@
+# Go SDK
+
+The client uses only the Go standard library. Construct a `Client` with `NewClient(Config{Host: ..., WriteKey: ...})`, enqueue events with `Track`, `Identify`, `Group`, or `Page`, and call `Flush` or `Close` with a context. `EventOptions.IdempotencyKey` must uniquely identify a logical event; the event ID is the lowercase SHA-256 of its UTF-8 bytes. An empty key selects a fresh random nonce. Event JSON is frozen at enqueue.
+
+The in-memory queue is bounded and rejects new events when full. A batch that fails or receives rejected results is removed and reported through `DeliveryError.Result`; persist source events independently for recovery. Background failures are surfaced by the next flush or close. The queue does not survive process exit. Redirects are refused; retries and request timeouts are bounded. The default is three retries; set `DisableRetries` to disable them or `MaxRetries` to choose a positive limit. `Close` rejects new events, waits for the worker, then flushes. Context cancellation bounds the caller's wait; a worker already sending is bounded by its configured timeout and retries. Callers supply canonical event properties and consent.
+
+HTTPS is required except for loopback HTTP. Responses must contain complete per-event results or complete accepted/rejected counts. Malformed and incomplete responses are failures. A `Retry-After` beyond the configured maximum fails the batch rather than retrying early. A flush processes the queue snapshot present when it begins. Supply identify traits through `EventOptions.Traits`.
