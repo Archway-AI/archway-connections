@@ -361,6 +361,13 @@ func TestReviewReceiptsAndHTTP400(t *testing.T) {
 		case "rejected":
 			w.WriteHeader(400)
 			_ = json.NewEncoder(w).Encode(map[string]any{"results": []map[string]string{{"event_id": ids[0], "status": "rejected"}, {"event_id": ids[1], "status": "rejected"}}})
+		case "accepted", "duplicate", "dropped_guardrail":
+			w.WriteHeader(400)
+			second := "rejected"
+			if mode == "dropped_guardrail" {
+				second = mode
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": []map[string]string{{"status": mode}, {"status": second}}})
 		case "reordered":
 			_ = json.NewEncoder(w).Encode(map[string]any{"results": []map[string]string{{"event_id": ids[1], "status": "accepted"}, {"event_id": ids[0], "status": "accepted"}}})
 		case "null_id":
@@ -376,7 +383,7 @@ func TestReviewReceiptsAndHTTP400(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mode = range []string{"rejected", "reordered", "wrong", "null_id", "malformed"} {
+	for _, mode = range []string{"rejected", "accepted", "duplicate", "dropped_guardrail", "reordered", "wrong", "null_id", "malformed"} {
 		_, _ = c.Track(context.Background(), "one", EventOptions{})
 		_, _ = c.Track(context.Background(), "two", EventOptions{})
 		result, err := c.Flush(context.Background())

@@ -325,6 +325,7 @@ func (c *Client) send(ctx context.Context, events [][]byte) (FlushResult, error)
 							ids[e.ID]++
 						}
 					}
+					hasRejection := false
 					for _, item := range items {
 						if hasIDs {
 							var id string
@@ -338,11 +339,17 @@ func (c *Client) send(ctx context.Context, events [][]byte) (FlushResult, error)
 							result.Accepted++
 						case "duplicate":
 							result.Duplicated++
-						case "rejected", "dropped_contract", "dropped_guardrail", "quarantined_contract":
+						case "rejected":
+							hasRejection = true
+							result.Rejected++
+						case "dropped_contract", "dropped_guardrail", "quarantined_contract":
 							result.Rejected++
 						default:
 							return failed, errors.New("incomplete batch response")
 						}
+					}
+					if res.StatusCode == http.StatusBadRequest && (!hasRejection || result.Accepted > 0 || result.Duplicated > 0) {
+						return failed, errors.New("invalid HTTP 400 receipt")
 					}
 				} else if parsed.Accepted != nil && res.StatusCode != 400 {
 					result.Accepted = *parsed.Accepted
@@ -357,9 +364,6 @@ func (c *Client) send(ctx context.Context, events [][]byte) (FlushResult, error)
 				}
 				if result.Rejected > 0 {
 					return result, errors.New("batch partially rejected")
-				}
-				if res.StatusCode == 400 {
-					return failed, errors.New("invalid HTTP 400 receipt")
 				}
 				return result, nil
 			}

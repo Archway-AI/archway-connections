@@ -213,6 +213,8 @@ class ArchwayClient:
                         statuses = [item.get('status') for item in items]
                         if any(value not in ('accepted', 'duplicate', 'rejected', 'dropped_contract', 'dropped_guardrail', 'quarantined_contract') for value in statuses):
                             raise ValueError('incomplete batch response')
+                        if status == 400 and ('rejected' not in statuses or 'accepted' in statuses or 'duplicate' in statuses):
+                            raise ValueError('invalid HTTP 400 receipt')
                         result = FlushResult(statuses.count('accepted'), statuses.count('duplicate'), sum(statuses.count(value) for value in ('rejected', 'dropped_contract', 'dropped_guardrail', 'quarantined_contract')))
                     elif 'accepted' in parsed and status != 400:
                         accepted, rejected = parsed['accepted'], parsed.get('rejected', 0)
@@ -223,8 +225,6 @@ class ArchwayClient:
                         raise ValueError('incomplete batch response')
                     if result.rejected:
                         raise DeliveryError('batch partially rejected', result)
-                    if status == 400:
-                        raise ValueError('invalid HTTP 400 receipt')
                     return result
                 if status not in (408, 425, 429) and status < 500:
                     raise DeliveryError('HTTP %d' % status, FlushResult(failed=len(events)))

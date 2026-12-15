@@ -329,6 +329,9 @@ class DeliveryTests(unittest.TestCase):
                 if self.mode == 'rejected':
                     status = 400
                     body = {'results': [{'event_id': value, 'status': 'rejected'} for value in ids]}
+                elif self.mode in ('accepted', 'duplicate', 'dropped_guardrail'):
+                    status = 400
+                    body = {'results': [{'status': self.mode}, {'status': 'rejected' if self.mode != 'dropped_guardrail' else self.mode}]}
                 elif self.mode == 'reordered':
                     status = 202
                     body = {'results': [{'event_id': value, 'status': 'accepted'} for value in reversed(ids)]}
@@ -351,7 +354,7 @@ class DeliveryTests(unittest.TestCase):
         thread.start()
         try:
             c = ArchwayClient('http://127.0.0.1:%d' % server.server_port, 'key', flush_interval=0, max_retries=0)
-            for mode in ('rejected', 'reordered', 'wrong_id', 'null_id', 'malformed'):
+            for mode in ('rejected', 'accepted', 'duplicate', 'dropped_guardrail', 'reordered', 'wrong_id', 'null_id', 'malformed'):
                 Handler.mode = mode
                 c.track('one')
                 c.track('two')
