@@ -11,6 +11,14 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -18,6 +26,28 @@ import org.json.JSONObject
 private const val MAX_BATCH_BYTES = 480 * 1024
 private const val MAX_FILE_BYTES = 8 * 1024 * 1024
 private const val MAX_EVENTS = 1000
+
+sealed class JsonValue {
+    data class String(val value: kotlin.String) : JsonValue()
+    data class Int(val value: Long) : JsonValue()
+    data class Double(val value: kotlin.Double) : JsonValue()
+    data class Bool(val value: Boolean) : JsonValue()
+    data class Array(val value: List<JsonValue>) : JsonValue()
+    data class Object(val value: Map<kotlin.String, JsonValue>) : JsonValue()
+    data object Null : JsonValue()
+}
+
+private fun JsonValue.json(): Any = when (this) {
+    is JsonValue.String -> value
+    is JsonValue.Int -> value
+    is JsonValue.Double -> value.also { require(it.isFinite()) }
+    is JsonValue.Bool -> value
+    is JsonValue.Array -> JSONArray(value.map { it.json() })
+    is JsonValue.Object -> jsonObject(value)
+    JsonValue.Null -> JSONObject.NULL
+}
+private fun jsonObject(values: Map<String, JsonValue>): JSONObject =
+    JSONObject().also { result -> values.forEach { (key, value) -> result.put(key, value.json()) } }
 
 /** One app-private file or SQLite row per client. A failed save must leave the previous value intact. */
 interface EventQueue {
@@ -67,7 +97,12 @@ fun interface PlayInstallReferrer {
 }
 
 /** Synchronous client. Call from an IO dispatcher, with a single writer per queue. */
-class ArchwayConnectionsClient(host: String, private val writeKey: String, private val queue: EventQueue) {
+class ArchwayConnectionsClient(
+    host: String,
+    private val writeKey: String,
+    private val queue: EventQueue,
+    private val requestTimeoutMillis: Long = 10_000
+) {
     private val base = URI(host).also {
         require(it.host != null && it.userInfo == null && it.query == null && it.fragment == null)
         require(it.path.isEmpty() || it.path == "/")
@@ -76,7 +111,17 @@ class ArchwayConnectionsClient(host: String, private val writeKey: String, priva
         require(validToken(writeKey))
     }
     private val owner = Sha256.hex("$base\n$writeKey")
+    private var instanceId = UUID.randomUUID().toString()
+    private var currentUserId: String? = null
+    private val flushing = AtomicBoolean(false)
+    // Backpressure if platform I/O outlives disconnect. Never queue a timed-out request for later execution.
+    private val requests = ThreadPoolExecutor(
+        0, 4, 30, TimeUnit.SECONDS, SynchronousQueue<Runnable>(),
+        ThreadFactory { task -> Thread(task, "connections-request").apply { isDaemon = true } }
+    )
     private var events: List<JSONObject> = restore()
+
+    init { require(requestTimeoutMillis > 0) }
 
     private fun restore(): List<JSONObject> {
         val saved = queue.load() ?: return emptyList()
@@ -84,6 +129,8 @@ class ArchwayConnectionsClient(host: String, private val writeKey: String, priva
         try {
             val snapshot = JSONObject(saved)
             check(snapshot.getString("owner") == owner) { "Queue belongs to another source" }
+            if (snapshot.has("instance_id")) instanceId = snapshot.getString("instance_id")
+            if (snapshot.has("user_id") && !snapshot.isNull("user_id")) currentUserId = snapshot.getString("user_id")
             val rows = snapshot.getJSONArray("events")
             check(rows.length() <= MAX_EVENTS)
             return List(rows.length()) { i ->
@@ -94,25 +141,33 @@ class ArchwayConnectionsClient(host: String, private val writeKey: String, priva
         }
     }
 
-    private fun commit(next: List<JSONObject>) {
-        val snapshot = JSONObject().put("owner", owner).put("events", JSONArray(next)).toString()
+    private fun commit(next: List<JSONObject>, nextInstanceId: String = instanceId, nextUserId: String? = currentUserId) {
+        val snapshot = JSONObject()
+            .put("owner", owner)
+            .put("events", JSONArray(next))
+            .put("instance_id", nextInstanceId)
+            .put("user_id", nextUserId ?: JSONObject.NULL)
+            .toString()
         check(snapshot.toByteArray().size <= MAX_FILE_BYTES) { "Queue file is full" }
         queue.save(snapshot)
         events = next
+        instanceId = nextInstanceId
+        currentUserId = nextUserId
     }
 
     @Synchronized
     private fun enqueue(
         type: String, name: String, consent: String, key: String?,
-        properties: Map<String, String> = emptyMap(), userId: String? = null,
-        traits: Map<String, String> = emptyMap(), device: Map<String, String> = emptyMap()
+        properties: Map<String, JsonValue> = emptyMap(), userId: String? = null,
+        traits: Map<String, JsonValue> = emptyMap(), device: Map<String, String> = emptyMap(), updateUser: Boolean = false
     ) {
         check(events.size < MAX_EVENTS) { "Queue is full" }
         require(name.matches(Regex("[a-z][a-z0-9_]{0,127}")) && key != "")
-        require(userId == null || userId.length in 1..128)
+        require(userId == null || (userId.isNotBlank() && userId.length <= 128))
         require(consent in setOf("unknown", "denied", "analytics", "marketing"))
-        val identity = JSONObject()
-        if (userId != null) identity.put("user_id", userId)
+        val identity = JSONObject().put("instance_id", instanceId)
+        val eventUserId = userId ?: currentUserId
+        if (eventUserId != null) identity.put("user_id", eventUserId)
         val event = JSONObject()
             .put("protocol_version", "archway.event.v1")
             .put("source", "android")
@@ -122,27 +177,39 @@ class ArchwayConnectionsClient(host: String, private val writeKey: String, priva
             .put("type", type)
             .put("identity", identity)
             .put("consent", JSONObject().put("scope", consent))
-            .put("properties", JSONObject(properties))
-            .put("traits", JSONObject(traits))
+            .put("properties", jsonObject(properties))
+            .put("traits", jsonObject(traits))
             .put("context", JSONObject().put("device", JSONObject(device)))
         require(batch(listOf(event)).size <= MAX_BATCH_BYTES) { "Event is too large" }
-        commit(events + event)
+        commit(events + event, nextUserId = if (updateUser) userId else currentUserId)
     }
 
     fun track(
-        name: String, properties: Map<String, String> = emptyMap(), userId: String? = null,
+        name: String, properties: Map<String, JsonValue> = emptyMap(), userId: String? = null,
         consentScope: String = "unknown", idempotencyKey: String? = null
     ) = enqueue("track", name, consentScope, idempotencyKey, properties, userId)
 
     fun identify(
-        userId: String, traits: Map<String, String> = emptyMap(),
+        userId: String, traits: Map<String, JsonValue> = emptyMap(),
         consentScope: String = "unknown", idempotencyKey: String? = null
-    ) = enqueue("identify", "identify", consentScope, idempotencyKey, userId = userId, traits = traits)
+    ) = enqueue("identify", "identify", consentScope, idempotencyKey, userId = userId, traits = traits, updateUser = true)
 
     fun screen(
-        name: String, properties: Map<String, String> = emptyMap(),
+        name: String, properties: Map<String, JsonValue> = emptyMap(),
         consentScope: String = "unknown", idempotencyKey: String? = null
-    ) = enqueue("screen", "screen_view", consentScope, idempotencyKey, properties + ("name" to name))
+    ) = enqueue("screen", "screen_view", consentScope, idempotencyKey, properties + ("name" to JsonValue.String(name)))
+
+    fun group(
+        groupId: String, traits: Map<String, JsonValue> = emptyMap(),
+        consentScope: String = "unknown", idempotencyKey: String? = null
+    ) {
+        require(groupId.isNotBlank() && groupId.length <= 128)
+        enqueue("group", "group", consentScope, idempotencyKey,
+            properties = mapOf("group_id" to JsonValue.String(groupId)), traits = traits)
+    }
+
+    @Synchronized
+    fun resetIdentity() = commit(events, UUID.randomUUID().toString(), null)
 
     fun registerFcmToken(
         token: String, consentScope: String = "unknown", idempotencyKey: String? = null, userId: String? = null
@@ -158,29 +225,58 @@ class ArchwayConnectionsClient(host: String, private val writeKey: String, priva
     private fun batch(items: List<JSONObject>) =
         JSONObject().put("events", JSONArray(items)).toString().toByteArray()
 
-    @Synchronized
     fun flush() {
-        while (events.isNotEmpty()) {
-            var size = minOf(events.size, 100)
-            var payload = batch(events.take(size))
-            while (payload.size > MAX_BATCH_BYTES && size > 1) {
-                size /= 2
-                payload = batch(events.take(size))
-            }
-            check(payload.size <= MAX_BATCH_BYTES)
-            val reply = request("/v1/batch", writeKey, payload)
-            try {
-                val results = JSONObject(reply).getJSONArray("results")
-                check(results.length() == size)
-                repeat(size) { i ->
-                    val result = results.getJSONObject(i)
-                    check(result.getString("status") in setOf("accepted", "duplicate"))
-                    if (result.has("event_id")) check(result.getString("event_id") == events[i].getString("event_id"))
+        check(flushing.compareAndSet(false, true)) { "Flush already in progress" }
+        try {
+            var remaining = synchronized(this) { events.size }
+            while (remaining > 0) {
+                val (submitted, payload) = synchronized(this) {
+                    var count = minOf(remaining, 100)
+                    var bytes = batch(events.take(count))
+                    while (bytes.size > MAX_BATCH_BYTES && count > 1) {
+                        count /= 2
+                        bytes = batch(events.take(count))
+                    }
+                    check(bytes.size <= MAX_BATCH_BYTES)
+                    events.take(count) to bytes
                 }
-            } catch (_: JSONException) {
-                throw IllegalStateException("Invalid batch acknowledgment")
+                val (status, reply) = requestResult("/v1/batch", writeKey, payload, allow400 = true)
+                validateReceipt(status, reply, submitted)
+                // Only this flush removes rows. Capture and reset can change the tail and identity during I/O.
+                synchronized(this) { commit(events.drop(submitted.size)) }
+                remaining -= submitted.size
             }
-            commit(events.drop(size))
+        } finally {
+            flushing.set(false)
+        }
+    }
+
+    private fun validateReceipt(status: Int, reply: String, submitted: List<JSONObject>) {
+        try {
+            val results = JSONObject(reply).getJSONArray("results")
+            check(results.length() == submitted.size)
+            val ids = mutableListOf<String>()
+            val statuses = mutableListOf<String>()
+            repeat(results.length()) { i ->
+                val result = results.getJSONObject(i)
+                statuses.add(result.getString("status"))
+                if (result.has("event_id")) ids.add(result.get("event_id") as? String
+                    ?: throw IllegalStateException("Invalid receipt ID"))
+            }
+            if (status == 400) {
+                check("rejected" in statuses && statuses.all { it == "rejected" || it == "dropped_guardrail" })
+            }
+            if (ids.isEmpty()) {
+                // Legacy success receipts may omit every ID. Never discard a rejection without its ID.
+                check(statuses.all { it == "accepted" || it == "duplicate" })
+                return
+            }
+            val terminal = setOf("accepted", "duplicate", "rejected", "dropped_guardrail", "dropped_contract", "quarantined_contract")
+            check(statuses.all { it in terminal })
+            val expected = submitted.groupingBy { it.getString("event_id") }.eachCount()
+            check(ids.groupingBy { it }.eachCount() == expected)
+        } catch (_: JSONException) {
+            throw IllegalStateException("Invalid batch acknowledgment")
         }
     }
 
@@ -200,9 +296,45 @@ class ArchwayConnectionsClient(host: String, private val writeKey: String, priva
 
     private fun validToken(value: String) = value.isNotEmpty() && value.all { it.code in 33..126 }
 
-    private fun request(path: String, bearer: String? = null, body: ByteArray? = null): String {
-        val connection = base.resolve(path).toURL().openConnection() as HttpURLConnection
+    private fun request(path: String, bearer: String? = null, body: ByteArray? = null): String =
+        requestResult(path, bearer, body).second
+
+    private fun requestResult(
+        path: String, bearer: String?, body: ByteArray?, allow400: Boolean = false
+    ): Pair<Int, String> {
+        val started = System.nanoTime()
+        val active = AtomicReference<HttpURLConnection?>()
+        val cancelled = AtomicBoolean(false)
+        val future = requests.submit<Pair<Int, String>> {
+            performRequest(path, bearer, body, allow400, active, cancelled)
+        }
         try {
+            val remaining = TimeUnit.MILLISECONDS.toNanos(requestTimeoutMillis) - (System.nanoTime() - started)
+            return future.get(remaining, TimeUnit.NANOSECONDS)
+        } catch (e: TimeoutException) {
+            throw IllegalStateException("Connections request timed out", e)
+        } catch (e: ExecutionException) {
+            throw (e.cause ?: e)
+        } finally {
+            if (!future.isDone) {
+                cancelled.set(true)
+                future.cancel(true)
+                // disconnect itself can wait for a platform stream lock. Do not block the caller past its deadline.
+                active.get()?.let { connection ->
+                    Thread({ connection.disconnect() }, "connections-cancel").apply { isDaemon = true; start() }
+                }
+            }
+        }
+    }
+
+    private fun performRequest(
+        path: String, bearer: String?, body: ByteArray?, allow400: Boolean,
+        active: AtomicReference<HttpURLConnection?>, cancelled: AtomicBoolean
+    ): Pair<Int, String> {
+        val connection = base.resolve(path).toURL().openConnection() as HttpURLConnection
+        active.set(connection)
+        try {
+            check(!cancelled.get()) { "Connections request timed out" }
             connection.instanceFollowRedirects = false
             connection.connectTimeout = 5_000
             connection.readTimeout = 10_000
@@ -216,14 +348,21 @@ class ArchwayConnectionsClient(host: String, private val writeKey: String, priva
                 connection.doOutput = true
                 connection.setRequestProperty("Content-Type", "application/json")
                 connection.setFixedLengthStreamingMode(body.size)
-                connection.outputStream.use { it.write(body) }
+                check(!cancelled.get())
+                connection.outputStream.use {
+                    check(!cancelled.get())
+                    it.write(body)
+                }
             }
+            check(!cancelled.get())
             val status = connection.responseCode
-            check(status in 200..299) { "Connections returned HTTP $status" }
-            return connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+            check(status in 200..299 || (allow400 && status == 400)) { "Connections returned HTTP $status" }
+            val input = if (status == 400) checkNotNull(connection.errorStream) else connection.inputStream
+            return status to input.bufferedReader(Charsets.UTF_8).use { reader ->
                 val result = StringBuilder()
                 val block = CharArray(4096)
                 while (true) {
+                    check(!cancelled.get())
                     val n = reader.read(block)
                     if (n == -1) break
                     check(result.length + n <= 1024 * 1024) { "Response too large" }
