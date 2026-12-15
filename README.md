@@ -80,6 +80,8 @@ node scripts/verify-meta.ts    # also verify-ga4, verify-google-ads, verify-goog
 
 ## Docs
 
+- [Signed webhook sources](docs/webhook-sources.md) covers Shopify, Stripe, Zendesk, Gorgias and paid mobile attribution postbacks.
+- Server SDKs are available in [Rust](crates/archway-connections-sdk), [Python](sdks/python) and [Go](sdks/go). Mobile clients live in [React Native](sdks/react-native), [Swift](sdks/ios) and [Kotlin](sdks/android).
 - [Read-only warehouses](docs/warehouses.md) covers BigQuery, Snowflake and Databricks connections, Reverse ETL and audience previews.
 - [Computed traits](docs/computed-traits.md) and [scoring](docs/scoring.md) describe how to build and query profile features.
 - [Cohort destinations](docs/cohort-destinations.md) covers audience syncs, consent changes and removal delivery.
