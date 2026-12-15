@@ -6,6 +6,7 @@ import { z } from "zod";
 import { inTransaction } from "../deps.ts";
 import type { Deps } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
+import { revokeCohorts } from "./cohort-sync.ts";
 import { loadPolicy, profileConsentKeys } from "./idr.ts";
 
 const uuidPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -65,6 +66,8 @@ async function splitIdentity(deps: Deps, workspaceId: string, source: string, bo
     await tx.db.execute(sql`UPDATE cdp_profiles SET suppressed_at=COALESCE(suppressed_at,now()),
       traits_cache='{}', audiences_cache='{}', previous_audiences_cache=NULL, updated_at=now()
       WHERE workspace_id=${workspaceId}::uuid AND profile_id=${source}::uuid`);
+    await revokeCohorts(tx, workspaceId, [source]);
+    await tx.db.execute(sql`DELETE FROM cdp_profile_computed_traits WHERE workspace_id=${workspaceId} AND profile_id=${source}`);
     await tx.db.execute(sql`INSERT INTO cdp_profiles(workspace_id,profile_id,suppressed_at)
       VALUES (${workspaceId}::uuid,${target}::uuid,now())`);
     // Capture both sides' positive evidence before detaching the key. Raw events

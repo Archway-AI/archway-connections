@@ -97,7 +97,7 @@ export async function lookupRecipients(
       SELECT h.ws, h.profile_id, wd.withdrawal, ev.*
       FROM handles h
       CROSS JOIN LATERAL (
-        SELECT MAX(effective_at) AS withdrawal FROM consent_withdrawals
+        SELECT MAX(effective_at) AS withdrawal FROM consent_withdrawal_times
         WHERE workspace_id = h.ws AND person_key = ANY(h.keys) AND scope = ANY(${sql.param(forbidden)}::text[])
           AND effective_at <= ${asOf}::timestamptz
       ) wd

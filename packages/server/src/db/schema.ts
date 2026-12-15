@@ -229,6 +229,7 @@ export const consentWithdrawals = pgTable("consent_withdrawals", {
   personKey: text("person_key").notNull(),
   scope: text("scope", { enum: ["marketing", "analytics", "denied", "unknown"] }).notNull(),
   effectiveAt: ts("effective_at").notNull(),
+  liveWithdrawals: jsonb("live_withdrawals").$type<{ scope: string; effective_at: string }[]>().notNull().default([]),
   updatedAt: ts("updated_at").notNull().defaultNow(),
 }, (t) => [
   primaryKey({ columns: [t.workspaceId, t.personKey] }),
@@ -237,7 +238,7 @@ export const consentWithdrawals = pgTable("consent_withdrawals", {
   index("consent_withdrawals_uid_ix").on(t.workspaceId, sql`btrim(substring(person_key from 5))`).where(sql`person_key LIKE 'uid:%'`),
 ]);
 
-export const RETL_DRIVERS = ["postgres", "clickhouse"] as const;
+export const RETL_DRIVERS = ["postgres", "clickhouse", "bigquery", "snowflake", "databricks"] as const;
 export const RETL_SYNC_MODES = ["upsert", "insert_only", "diff"] as const;
 
 export type RetlColumnMappingRecord = {

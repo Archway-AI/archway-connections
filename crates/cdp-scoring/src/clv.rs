@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::bounded_positive;
+
+#[derive(Clone, Copy)]
+pub struct ClvFeatures {
+    /// Repeat purchases, excluding the first purchase.
+    pub frequency: f64,
+    /// Days from the first purchase to the last purchase.
+    pub recency: f64,
+    /// Days from the first purchase to the observation cutoff.
+    pub age: f64,
+    /// Mean spend across repeat purchases in the supplied monetary unit.
+    pub monetary_avg: f64,
+}
+
+impl ClvFeatures {
+    fn normalized(self) -> Self {
+        let age = bounded_positive(self.age, 36525.);
+        Self {
+            frequency: if self.frequency <= 1e6 {
+                bounded_positive(self.frequency, 1e6).floor()
+            } else {
+                0.
+            },
+            recency: bounded_positive(self.recency, age),
+            age,
+            monetary_avg: bounded_positive(self.monetary_avg, 1e12),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Model {
+    pub r: f64,
+    pub alpha: f64,
+    pub a: f64,
+    pub b: f64,
+    pub p: f64,
+    pub q: f64,
+    pub gamma: f64,
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Self {
+            r: 0.8,
+            alpha: 45.,
+            a: 1.5,
+            b: 3.,
+            p: 4.,
+            q: 3.,
+            gamma: 0.,
+        }
+    }
+}
+
+impl Model {
+    pub fn normalized(self) -> Self {
+        let d = Self::default();
+        Self::from_array(std::array::from_fn(|i| {
+            let value = self.as_array()[i];
+            let (lo, hi) = LIMITS[i];
+            if value.is_finite() && value >= lo && value <= hi {
+                value
+            } else {
+                d.as_array()[i]
+            }
+        }))
+    }
+
+    pub fn as_array(self) -> [f64; 7] {
+        [
+            self.r, self.alpha, self.a, self.b, self.p, self.q, self.gamma,
+        ]
+    }
+
+    pub fn from_array([r, alpha, a, b, p, q, gamma]: [f64; 7]) -> Self {
+        Self {
+            r,
+            alpha,
+            a,
+            b,
+            p,
+            q,
+            gamma,
+        }
+    }
+}
+
+const LIMITS: [(f64, f64); 7] = [
+    (0.25, 128.),
+    (0.25, 36525.),
+    (0.25, 128.),
+    (0.25, 128.),
+    (0.25, 128.),
+    (1.25, 128.),
+    (0., 1e12),
+];
+
+#[derive(Clone, Copy, Debug)]
+pub struct ClvScore {
+    pub p_alive: f64,
+    pub predicted_orders_90d: f64,
+    pub predicted_clv_365d: f64,
+    /// Mean delay conditional on still being active; None for a divergent mean.
+    pub expected_next_order_days: Option<f64>,
+}
+
+fn log_dropout(x: f64, recency: f64, age: f64, m: Model) -> f64 {
+    m.a.ln() - (m.b + x - 1.).ln() + (m.r + x) * ((age - recency) / (m.alpha + recency)).ln_1p()
+}
+
+fn softplus(x: f64) -> f64 {
+    x.max(0.) + (-x.abs()).exp().ln_1p()
+}
+
+pub fn score_clv_bgnbd_batch(rows: &[ClvFeatures], model: Model) -> Vec<ClvScore> {
+    let m = model.normalized();
+    rows.iter()
+        .map(|row| {
+            let ClvFeatures {
+                frequency: x,
+                recency,
+                age,
+                monetary_avg,
+            } = row.normalized();
+            let shape = m.r + x;
+            let rate = m.alpha + age;
+            let p_alive = if x == 0. {
+                1.
+            } else {
+                (-softplus(log_dropout(x, recency, age, m))).exp()
+            };
+            let [orders_90d, orders_365d] = expected_transactions(shape, rate, m.a, m.b + x);
+            let observed = if monetary_avg > 0. { x } else { 0. };
+            let spend = m.p * (m.gamma + observed * monetary_avg) / (m.p * observed + m.q - 1.);
+            ClvScore {
+                p_alive,
+                predicted_orders_90d: p_alive * orders_90d,
+                predicted_clv_365d: p_alive * orders_365d * spend,
+                expected_next_order_days: if shape > 1. {
+                    Some(rate / (shape - 1.))
+                } else {
+                    None
+                },
+            }
+        })
+        .collect()
+}
+
+// Integrate the BG/NBD expectation over a Beta posterior for per-order dropout. Logit-space
+// Gauss-Legendre quadrature avoids the a=1 singularity in the hypergeometric closed form.
+fn expected_transactions(shape: f64, rate: f64, a: f64, b: f64) -> [f64; 2] {
+    const NODES: [f64; 8] = [
+        -0.9602898564975363,
+        -0.7966664774136267,
+        -0.525532409916329,
+        -0.1834346424956498,
+        0.1834346424956498,
+        0.525532409916329,
+        0.7966664774136267,
+        0.9602898564975363,
+    ];
+    const WEIGHTS: [f64; 8] = [
+        0.1012285362903763,
+        0.2223810344533745,
+        0.3137066458778873,
+        0.362683783378362,
+        0.362683783378362,
+        0.3137066458778873,
+        0.2223810344533745,
+        0.1012285362903763,
+    ];
+    const PANELS: usize = 64;
+    let mode = a.ln() - b.ln();
+    let log_density = |s: f64| -a * softplus(-s) - b * softplus(s);
+    let peak = log_density(mode);
+    let width = 6. * (1. / a.sqrt() + 1. / b.sqrt());
+    let low = mode - 42. / a - width;
+    let high = mode + 42. / b + width;
+    let horizons = [90. / rate, 365. / rate];
+    let mut integrals = [0.; 2];
+    let mut denominator = 0.;
+    for (left, right) in [(low, mode), (mode, high)] {
+        let half = (right - left) / (2. * PANELS as f64);
+        for j in 0..PANELS {
+            let mid = left + (2 * j + 1) as f64 * half;
+            for (node, w) in NODES.into_iter().zip(WEIGHTS) {
+                let s = mid + node * half;
+                let p = (-softplus(-s)).exp();
+                let weight = w * half * (log_density(s) - peak).exp();
+                denominator += weight;
+                for (integral, &horizon) in integrals.iter_mut().zip(&horizons) {
+                    let conditional = if p == 0. {
+                        shape * horizon
+                    } else {
+                        -(-shape * (p * horizon).ln_1p()).exp_m1() / p
+                    };
+                    *integral += weight * conditional;
+                }
+            }
+        }
+    }
+    integrals.map(|sum| sum / denominator)
+}
+
+fn log_gamma(x: f64) -> f64 {
+    const COEFFICIENTS: [f64; 8] = [
+        676.5203681218851,
+        -1259.1392167224028,
+        771.3234287776531,
+        -176.6150291621406,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.984369578019572e-6,
+        1.5056327351493116e-7,
+    ];
+    let z = x - 1.;
+    let sum = COEFFICIENTS
+        .iter()
+        .enumerate()
+        .fold(0.9999999999998099, |sum, (i, c)| {
+            sum + c / (z + i as f64 + 1.)
+        });
+    let t = z + 7.5;
+    0.9189385332046727 + (z + 0.5) * t.ln() - t + sum.ln()
+}
+
+fn log_beta(a: f64, b: f64) -> f64 {
+    log_gamma(a) + log_gamma(b) - log_gamma(a + b)
+}
+
+/// Fit the BG/NBD and Gamma-Gamma likelihoods by deterministic bounded log-space search.
+/// Sparse cohorts retain the transaction defaults and use a cohort monetary prior when available.
+pub fn calibrate(rows: &[ClvFeatures]) -> Model {
+    let mut rows: Vec<_> = rows.iter().map(|r| r.normalized()).collect();
+    rows.sort_unstable_by(|l, r| {
+        l.frequency
+            .total_cmp(&r.frequency)
+            .then(l.age.total_cmp(&r.age))
+            .then(l.recency.total_cmp(&r.recency))
+            .then(l.monetary_avg.total_cmp(&r.monetary_avg))
+    });
+    let monetary: Vec<_> = rows
+        .iter()
+        .filter(|r| r.frequency > 0. && r.monetary_avg > 0.)
+        .collect();
+    let mut m = Model::default();
+    let prior_samples: Vec<_> = if monetary.is_empty() {
+        rows.iter().filter(|r| r.monetary_avg > 0.).collect()
+    } else {
+        monetary.clone()
+    };
+    if !prior_samples.is_empty() {
+        let mean =
+            prior_samples.iter().map(|r| r.monetary_avg).sum::<f64>() / prior_samples.len() as f64;
+        m.gamma = mean * (m.q - 1.) / m.p;
+    }
+    if rows.len() >= 5 && rows.iter().filter(|r| r.frequency > 0.).count() >= 2 {
+        m = optimize(m, 0..4, |m| {
+            let baseline = m.r * m.alpha.ln() - log_gamma(m.r) - log_beta(m.a, m.b);
+            rows.iter()
+                .map(|row| {
+                    let x = row.frequency;
+                    let shape = m.r + x;
+                    let survived = baseline + log_gamma(shape) + log_beta(m.a, m.b + x)
+                        - shape * (m.alpha + row.age).ln();
+                    survived
+                        + if x > 0. {
+                            softplus(log_dropout(x, row.recency, row.age, m))
+                        } else {
+                            0.
+                        }
+                })
+                .sum::<f64>()
+                / rows.len() as f64
+        });
+    }
+    if monetary.len() >= 5
+        && monetary
+            .iter()
+            .any(|r| r.monetary_avg != monetary[0].monetary_avg)
+    {
+        m = optimize(m, 4..7, |m| {
+            let baseline = m.q * m.gamma.ln() - log_gamma(m.q);
+            monetary
+                .iter()
+                .map(|row| {
+                    let x = row.frequency;
+                    let mean = row.monetary_avg;
+                    let px = m.p * x;
+                    baseline + log_gamma(px + m.q) - log_gamma(px)
+                        + (px - 1.) * mean.ln()
+                        + px * x.ln()
+                        - (px + m.q) * (m.gamma + mean * x).ln()
+                })
+                .sum::<f64>()
+                / monetary.len() as f64
+        });
+    }
+    m
+}
+
+fn optimize(
+    start: Model,
+    dimension: std::ops::Range<usize>,
+    likelihood: impl Fn(Model) -> f64,
+) -> Model {
+    let mut parameters = start.as_array();
+    let mut best = likelihood(start);
+    for step in [1., 0.5, 0.25, 0.125, 0.0625, 0.03125] {
+        for _ in 0..4 {
+            let mut improved = false;
+            for i in dimension.clone() {
+                let initial = parameters[i];
+                let (lo, hi) = LIMITS[i];
+                for direction in [-1_f64, 1.] {
+                    let mut candidate = parameters;
+                    candidate[i] = (initial * (direction * step).exp()).clamp(lo, hi);
+                    let score = likelihood(Model::from_array(candidate));
+                    if score > best + 1e-8 {
+                        parameters = candidate;
+                        best = score;
+                        improved = true;
+                    }
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
+    }
+    Model::from_array(parameters)
+}

@@ -150,8 +150,9 @@ import { ADAPTERS, SCHEMA_DIR, signWebhookBody, verifyWebhookSignature } from "@
 import { TEST_CLICKHOUSE_URL } from "@archwayai/connections-destinations/clickhouse/testing";
 import { ConnectionsClient, verifyWebhookSignature as verifyFromNode } from "@archwayai/connections-node";
 import { ConnectionsMcpServer, MCP_SERVER_VERSION } from "@archwayai/connections-mcp";
-import { PostgresWarehouseDriver, ClickHouseWarehouseDriver, DEFAULT_COMMERCE_SCHEMA_GRAPH, DataGraphSchema, signCustomerToken, verifyCustomerToken } from "@archwayai/connections-cdp";
+import { scoreProfilesBatch, PostgresWarehouseDriver, ClickHouseWarehouseDriver, DEFAULT_COMMERCE_SCHEMA_GRAPH, DataGraphSchema, signCustomerToken, verifyCustomerToken } from "@archwayai/connections-cdp";
 
+assert.equal(scoreProfilesBatch([]).engine, "wasm");
 const parsed = parseEvent({
   protocol_version: "archway.event.v1",
   event_id: "evt_smoke_0001",
@@ -183,11 +184,13 @@ const flushed = await nodeSdk.close();
 assert.equal(flushed.accepted, 1);
 const mcp = new ConnectionsMcpServer({ ctx: { allowMutations: false, env: {}, now: () => new Date("2026-12-11T12:00:00Z") } });
 const listRes = await mcp.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-assert.equal(listRes.result.tools.length, 41);
+assert.equal(listRes.result.tools.length, 52);
 for (const name of [
   "connections_get_tracking_plan", "connections_list_contract_violations", "connections_put_tracking_plan",
   "cdp_get_data_graph", "cdp_put_data_graph", "cdp_get_idr_policy", "cdp_put_idr_policy",
   "cdp_list_idr_conflicts", "cdp_list_accounts", "cdp_get_account", "cdp_split_profile",
+  "cdp_list_traits", "cdp_upsert_trait", "cdp_delete_trait", "cdp_compute_traits", "cdp_compute_scores",
+  "cdp_list_audience_syncs", "cdp_create_audience_sync", "cdp_patch_audience_sync", "cdp_delete_audience_sync", "cdp_run_audience_sync", "cdp_list_cohort_outbox",
 ]) assert.ok(listRes.result.tools.some((tool) => tool.name === name), name);
 assert.equal(DataGraphSchema.safeParse({}).success, false);
 const cliVer = execFileSync(process.execPath, ["./node_modules/@archwayai/connections-mcp/dist/cli-main.js", "--version"], { encoding: "utf8" }).trim();

@@ -1,0 +1,15 @@
+[package]
+name = "archway-cdp-scoring"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Deterministic, zero-dependency scoring for Archway Connections CDP"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

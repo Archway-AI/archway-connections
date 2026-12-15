@@ -35,6 +35,10 @@ import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTomb
 import { MemoryRateLimiter } from "../ratelimit.ts";
 import { lookupRecipients } from "./recipients.ts";
 import { profileConsentKeys } from "./idr.ts";
+import { computeScores, ScoreInputError } from "./scores.ts";
+import { mountWarehouseRoutes } from "../warehouses/routes.ts";
+import { mountTraitRoutes } from "./computed-traits.ts";
+import { mountCohortRoutes } from "./cohort-sync.ts";
 import { mountIdrRoutes } from "./idr-routes.ts";
 import { mountAdminCdpCrudRoutes } from "./admin-crud.ts";
 import { loadDataGraph, loadDataGraphSnapshot } from "./data-graph.ts";
@@ -223,7 +227,7 @@ async function resolveInboxTelemetryConsent(tx: Deps, workspaceId: string, profi
   // Resolve CURRENT active consent withdrawals (already in effect) across `uid:<profileId>` and linked identities.
   const pgKeyArr = sql`${sql.param(await profileConsentKeys(tx, workspaceId, lower))}::text[]`;
   const withdrawalsRes = await tx.db.execute<{ scope: string; effective_at: Date | string }>(
-    sql`SELECT scope, effective_at FROM consent_withdrawals
+    sql`SELECT scope, effective_at FROM consent_withdrawal_times
         WHERE workspace_id = ${workspaceId}::uuid
           AND person_key = ANY(${pgKeyArr})
           AND scope IN ('denied', 'unknown')
@@ -1096,6 +1100,23 @@ export function mountAdminCdpRoutes(
     return c.json({ as_of, recipients });
   });
 
+  admin.post("/workspaces/:ws/cdp/scores/compute", async (c) => {
+    const workspace = await workspaceOf(c.req.param("ws"));
+    if (!workspace) return c.json({ error: "not_found" }, 404);
+    const payload = await c.req.text();
+    try {
+      const options = payload.trim() ? JSON.parse(payload) : {};
+      return c.json(await computeScores(deps, workspace.id, options));
+    } catch (error) {
+      if (error instanceof SyntaxError) return c.json({ error: "invalid_score_options" }, 400);
+      if (error instanceof ScoreInputError) return c.json({ error: error.code }, 400);
+      throw error;
+    }
+  });
+
   mountAdminCdpCrudRoutes(admin, deps, workspaceOf);
   mountIdrRoutes(admin, deps, workspaceOf);
+  mountCohortRoutes(admin, deps, workspaceOf);
+  mountTraitRoutes(admin, deps, workspaceOf);
+  mountWarehouseRoutes(admin, deps, workspaceOf);
 }

@@ -86,7 +86,8 @@ it("rolls back a failed migration claim and retries the legacy identity backfill
   await pool.query("INSERT INTO workspaces(id,slug,name) VALUES ($1,'legacy','Legacy')", [workspace]);
   await Promise.all([runCdpMigrations(t.db), runCdpMigrations(t.db)]);
   assert.deepEqual((await pool.query("SELECT profile_id FROM cdp_identity_edges")).rows, [{ profile_id: profile }]);
-  assert.equal((await pool.query("SELECT * FROM cdp_schema_migrations")).rowCount, 1);
+  assert.deepEqual((await pool.query("SELECT left(name,4) AS version FROM cdp_schema_migrations ORDER BY name")).rows,
+    [{ version: "0011" }, { version: "0012" }, { version: "0013" }]);
 });
 
 it("skips baseline index and companion table DDL on restart with concurrent traffic", async ctx => {

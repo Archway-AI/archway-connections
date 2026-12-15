@@ -34,17 +34,20 @@ export async function runCdpMigrations(db: Db): Promise<void> {
     await tx.execute(sql`CREATE TABLE IF NOT EXISTS cdp_schema_migrations (
       name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
     )`);
-    const migration = "0011_cdp_v1_1a_composable_core.sql";
-    // The marker commits atomically with both the baseline schema and the companion migration.
-    const claimed = await tx.execute(sql`INSERT INTO cdp_schema_migrations(name) VALUES (${migration})
-      ON CONFLICT DO NOTHING RETURNING name`);
-    if (!claimed.rowCount) return;
-
-    const statements = CDP_OPTIONAL_SQL.split(/;\s*(?:\n|$)/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    for (const stmt of statements) await tx.execute(sql.raw(stmt));
-    const core = readFileSync(new URL(`../../migrations/${migration}`, import.meta.url), "utf8");
-    await tx.execute(sql.raw(core));
+    const migrations = [
+      "0011_cdp_v1_1a_composable_core.sql",
+      "0012_cdp_v1_1b_traits_and_cohort_outbox.sql",
+      "0013_cdp_cohort_consent.sql",
+    ];
+    for (const migration of migrations) {
+      const claimed = await tx.execute(sql`INSERT INTO cdp_schema_migrations(name) VALUES (${migration})
+        ON CONFLICT DO NOTHING RETURNING name`);
+      if (!claimed.rowCount) continue;
+      if (migration === migrations[0]) {
+        const statements = CDP_OPTIONAL_SQL.split(/;\s*(?:\n|$)/).map(s => s.trim()).filter(Boolean);
+        for (const stmt of statements) await tx.execute(sql.raw(stmt));
+      }
+      await tx.execute(sql.raw(readFileSync(new URL(`../../migrations/${migration}`, import.meta.url), "utf8")));
+    }
   });
 }

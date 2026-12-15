@@ -11,3 +11,6 @@ export { HttpCampaignsChannelActionPort } from "./cdp/campaigns-channel-port.ts"
 export { newJourneyWorkerId, runJourneyWorkerCycle } from "./cdp/journey-worker.ts";
 export { materializeWorkspaceCdp } from "./cdp/materializer.ts";
 export { drain, runWorkerOnce, workerLoop } from "./worker.ts";
+export { BigQueryWarehouseDriver, SnowflakeWarehouseDriver, DatabricksWarehouseDriver } from "./warehouses/drivers.ts";
+export type { BigQueryWarehouseConfig, SnowflakeWarehouseConfig, DatabricksWarehouseConfig } from "./warehouses/drivers.ts";
+export { sealWarehouseConnection, WarehouseAudienceExecutor } from "./warehouses/connections.ts";

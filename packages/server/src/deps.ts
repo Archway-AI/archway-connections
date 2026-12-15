@@ -34,6 +34,9 @@ export type Deps = {
   notifier?: Notifier;
   /** Optional CDP, Unified JourneyEngine, and In-App / Bell Inbox capability. Default false (routing-only Connections install). */
   cdpEnabled?: boolean;
+  /** Explicit loopback fixtures. Never populated by HTTP requests or environment configuration. */
+  warehouseLoopbackOrigin?: string;
+  cohortLoopbackOrigin?: string;
   /** Optional edge ingress volume & bot guardrail (bot UA dropping + deterministic event drop/sampling). */
   ingressGuard?: IngressGuardConfig;
 };

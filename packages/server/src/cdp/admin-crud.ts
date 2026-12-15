@@ -28,8 +28,10 @@ import { errorFacts } from "../safe-error.ts";
 import { canonicalJson } from "../retl/runner.ts";
 import { loadDataGraph, loadDataGraphSnapshot, materializerLockKey, validateDataGraph, validateDataGraphStorage } from "./data-graph.ts";
 import { moveMemberships, poisonIdentityFromRaw, refuseUnsafeLink } from "./idr.ts";
-import { materializeWorkspaceCdp, planWorkspaceAudiences } from "./materializer.ts";
-import type { SavedAudienceRow } from "./materializer.ts";
+import { revokeCohorts } from "./cohort-sync.ts";
+import { materializeWorkspaceCdp } from "./materializer.ts";
+import { planWorkspaceAudiences } from "./audience-plan.ts";
+import type { SavedAudienceRow } from "./audience-plan.ts";
 
 // Read the publication flag and the cache in the same PostgreSQL snapshot. Legacy
 // workspaces without a saved graph have no rebuild barrier.
@@ -102,7 +104,7 @@ export function mountAdminCdpCrudRoutes(
   admin.get("/workspaces/:ws/cdp/data-graph", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
-    return c.json(await loadDataGraph(deps.db, w.id));
+    return c.json(await loadDataGraph(deps.db, w.id, false));
   });
 
   admin.put("/workspaces/:ws/cdp/data-graph", async (c) => {
@@ -116,7 +118,7 @@ export function mountAdminCdpCrudRoutes(
     const version = await inTransaction(deps, async (tx) => {
       await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(w.id)}, 0))`);
       if (!isDefault && !(await validateDataGraphStorage(tx.db, graph))) return undefined;
-      const prev = await loadDataGraph(tx.db, w.id);
+      const prev = await loadDataGraph(tx.db, w.id, false);
       const changed = canonicalJson(prev.graph) !== canonicalJson(graph);
       const nowIso = nowOf(deps).toISOString();
       const result = await tx.db.execute<{ version: number }>(sql`
@@ -128,16 +130,27 @@ export function mountAdminCdpCrudRoutes(
         RETURNING version
       `);
       if (changed) {
+        // Old results cannot carry forward the permissions of a superseded graph.
+        await tx.db.execute(sql`UPDATE cdp_computed_traits SET enabled=false,updated_at=now()
+          WHERE workspace_id=${w.id} AND enabled`);
+        await tx.db.execute(sql`WITH stale AS (
+          DELETE FROM cdp_profile_computed_traits WHERE workspace_id=${w.id} RETURNING profile_id,trait_key
+        ), keys AS (SELECT profile_id,array_agg(trait_key) AS names FROM stale GROUP BY profile_id)
+        UPDATE cdp_profiles p SET traits_cache=p.traits_cache - keys.names FROM keys
+          WHERE p.workspace_id=${w.id} AND p.profile_id=keys.profile_id`);
         const definitions = await tx.db.execute<SavedAudienceRow>(sql`
           SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id = ${w.id}::uuid
         `);
-        const plan = planWorkspaceAudiences(definitions.rows, graph, w.id, nowIso, true);
+        const effective = await loadDataGraph(tx.db, w.id);
+        const plan = planWorkspaceAudiences(definitions.rows, effective.graph, w.id, nowIso);
         const validIds = plan.filter((audience) => audience.compiled).map((audience) => audience.audienceId);
         await tx.db.execute(sql`UPDATE cdp_audiences SET graph_usable = audience_id = ANY(${sql.param(validIds)}::uuid[])
           WHERE workspace_id = ${w.id}::uuid AND graph_usable <> (audience_id = ANY(${sql.param(validIds)}::uuid[]))`);
         await tx.db.execute(sql`UPDATE cdp_profiles
           SET previous_audiences_cache = coalesce(previous_audiences_cache, audiences_cache), audiences_cache = '{}'::jsonb
           WHERE workspace_id = ${w.id}::uuid AND audiences_cache <> '{}'::jsonb`);
+        await tx.db.execute(sql`SELECT cdp_revoke_members(${w.id},ARRAY(
+          SELECT DISTINCT profile_id FROM cdp_sync_members WHERE workspace_id=${w.id}),${nowIso})`);
       }
       return result.rows[0]!.version;
     });
@@ -453,6 +466,10 @@ export function mountAdminCdpCrudRoutes(
                 VALUES (${randomUUID()}::uuid, ${w.id}::uuid, ${profileId}::uuid, ${entry.channel}, ${entry.purpose}, ${entry.status}, ${entry.source}, '{}'::jsonb, ${entry.effective_at ?? nowIso}::timestamptz)`,
           );
         }
+        if (body.data.consent?.some(entry => entry.purpose === "marketing" && entry.status !== "subscribed"
+          && Date.parse(entry.effective_at ?? nowIso) <= Date.parse(nowIso))) {
+          await tx.db.execute(sql`SELECT cdp_recheck_member(${w.id},${profileId},${nowIso}::timestamptz)`);
+        }
         return { erased: false as const };
       });
     } catch (err) {
@@ -500,6 +517,7 @@ export function mountAdminCdpCrudRoutes(
                 updated_at = ${nowIso}::timestamptz
             WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid`,
       );
+      if (body.data.suppressed) await revokeCohorts(tx, w.id, [profileId]);
       return { status: "ok" as const, attributes: nextAttrs, suppressed: nextSuppressed !== null };
     });
     if (out.status === "erased") return c.json({ error: "profile_erased" }, 404);
@@ -609,6 +627,7 @@ export function mountAdminCdpCrudRoutes(
       await tx.db.execute(sql`DELETE FROM journey_runs WHERE workspace_id = ${w.id}::uuid AND profile_id = ${fromId}::uuid`);
       await tx.db.execute(sql`UPDATE journey_exit_subscriptions SET profile_id = ${toId}::uuid WHERE workspace_id = ${w.id}::uuid AND profile_id = ${fromId}::uuid`);
       await moveMemberships(tx, w.id, fromId, toId);
+      await revokeCohorts(tx, w.id, [fromId, toId]);
       await tx.db.execute(sql`DELETE FROM cdp_profiles WHERE workspace_id = ${w.id}::uuid AND profile_id = ${fromId}::uuid`);
       return { ok: true as const, mergeId };
     });
@@ -648,6 +667,9 @@ export function mountAdminCdpCrudRoutes(
         sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, endpoint_id, channel, purpose, status, source, evidence, effective_at)
             VALUES (${consentId}::uuid, ${w.id}::uuid, ${profileId}::uuid, ${body.data.endpoint_id ?? null}::uuid, ${body.data.channel}, ${body.data.purpose}, ${body.data.status}, ${body.data.source}, ${JSON.stringify(body.data.evidence)}::jsonb, ${effectiveAt}::timestamptz)`,
       );
+      if (body.data.purpose === "marketing" && body.data.status !== "subscribed" && Date.parse(effectiveAt) <= nowOf(tx).getTime()) {
+        await tx.db.execute(sql`SELECT cdp_recheck_member(${w.id},${profileId},${nowOf(tx).toISOString()}::timestamptz)`);
+      }
       return "ok" as const;
     });
     if (out === "erased") return c.json({ error: "profile_erased" }, 409);
@@ -732,6 +754,9 @@ export function mountAdminCdpCrudRoutes(
           if (!idRes.rows[0]) {
             throw new OwnershipConflictError("endpoint_owned_by_another_profile");
           }
+        }
+        if (["email", "sms"].includes(body.data.channel) && body.data.status !== "active") {
+          await tx.db.execute(sql`SELECT cdp_recheck_member(${w.id},${profileId},${nowIso}::timestamptz)`);
         }
         return { status: "ok" as const, endpointId: String(res.rows[0].endpoint_id) };
       });
@@ -834,6 +859,9 @@ export function mountAdminCdpCrudRoutes(
     const aid = canonicalUuid(rawAid);
     const deleted = await inTransaction(deps, async (tx) => {
       await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(w.id)}, 0))`);
+      const syncs = await tx.db.execute(sql`SELECT 1 FROM cdp_audience_syncs
+        WHERE workspace_id=${w.id} AND audience_id=${aid} LIMIT 1`);
+      if (syncs.rowCount) return "in_use";
       const del = await tx.db.execute<{ audience_id: string }>(
         sql`DELETE FROM cdp_audiences WHERE workspace_id = ${w.id}::uuid AND audience_id = ${aid}::uuid RETURNING audience_id`,
       );
@@ -848,6 +876,7 @@ export function mountAdminCdpCrudRoutes(
       return String(del.rows[0].audience_id);
     });
     if (!deleted) return c.json({ error: "not_found" }, 404);
+    if (deleted === "in_use") return c.json({ error: "audience_in_use" }, 409);
     return c.json({ deleted: true, audience_id: deleted });
   });
 

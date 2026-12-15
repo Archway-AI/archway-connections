@@ -1,0 +1,451 @@
+import { randomUUID } from "node:crypto";
+import { evaluateColumnAccess } from "@archwayai/connections-cdp";
+import type { SchemaGraph } from "@archwayai/connections-cdp";
+import { sql } from "drizzle-orm";
+import type { Hono } from "hono";
+import type { Pool } from "pg";
+import { z } from "zod";
+import { inTransaction, nowOf } from "../deps.ts";
+import type { Deps } from "../deps.ts";
+import { seal, sha256Hex, unseal } from "../secrets.ts";
+import { destinationTypes, sendCohortBatch, validateCohortDestination, validCohortMember } from "./cohort-adapters.ts";
+import type { CohortDestination, CohortMember } from "./cohort-adapters.ts";
+import { planWorkspaceAudiences } from "./audience-plan.ts";
+import type { SavedAudienceRow } from "./audience-plan.ts";
+import { loadDataGraph, loadDataGraphSnapshot, materializerLockKey } from "./data-graph.ts";
+
+type Client = { query: <T>(text: string, values?: readonly unknown[]) => Promise<{ rows: T[] }> };
+type Sync = {
+  id: string;
+  workspace_id: string;
+  audience_id: string;
+  destination_type: CohortDestination;
+  enabled: boolean;
+  name: string;
+  sealed_credentials: string;
+  config_json: Record<string, unknown>;
+  schedule_minutes: number;
+  last_synced_at: Date | null;
+  last_generation: string;
+};
+type Entry = {
+  id: string;
+  profile_id: string;
+  sealed_payload: string;
+  idempotency_key: string;
+  action: "add" | "remove";
+  attempts: number;
+};
+
+const credentials = z.record(z.string().max(64), z.string().min(1).max(16384));
+const settings = z.strictObject({
+  enabled: z.boolean().optional(),
+  name: z.string().trim().min(1).max(128).optional(),
+  schedule_minutes: z.number().int().min(1).max(10080).optional(),
+  credentials: credentials.optional(),
+});
+const create = settings.extend({
+  audience_id: z.uuid(),
+  name: z.string().trim().min(1).max(128),
+  destination_type: z.enum(destinationTypes),
+  config: z.record(z.string(), z.unknown()),
+  credentials,
+});
+const crm = new Set(["hubspot_list", "salesforce_campaign", "klaviyo_list"]);
+const aad = (ws: string, id: string) => "cohort:" + ws + ":" + id;
+const memberAad = (sync: Sync, profile: string) => aad(sync.workspace_id, sync.id) + ":member:" + profile;
+const publicSync = (s: Sync) => ({
+  sync_id: s.id,
+  audience_id: s.audience_id,
+  name: s.name,
+  destination_type: s.destination_type,
+  enabled: s.enabled,
+  schedule_minutes: s.schedule_minutes,
+  last_synced_at: s.last_synced_at,
+  last_generation: Number(s.last_generation),
+});
+
+function columns(graph: SchemaGraph, type: CohortDestination, config: Record<string, unknown>) {
+  const allowed = (field: string) => evaluateColumnAccess(graph, graph.parentModel, field, "external_sync").allowed;
+  if (crm.has(type)) {
+    const field = config.external_id_field;
+    const meta = typeof field === "string" ? graph.models[graph.parentModel]?.columns[field] : undefined;
+    const permitted = typeof field === "string" && meta && ["string", "uuid"].includes(meta.valueType) && allowed(field);
+    return [false, false, permitted ? field : null] as const;
+  }
+  return [allowed("email_hash"), allowed("phone_hash"), null] as const;
+}
+
+function permittedAudiences(rows: SavedAudienceRow[], graph: SchemaGraph, ws: string, now: string) {
+  // Validate references transitively, so a second audience cannot re-export a blocked predicate.
+  const plan = planWorkspaceAudiences(rows, graph, ws, now, "external_sync");
+  return new Set(plan.filter((a) => a.compiled).map((a) => a.audienceId));
+}
+
+async function activationPolicy(client: Client, graph: SchemaGraph, ws: string, now: string) {
+  const definitions = await client.query<SavedAudienceRow>(
+    "SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id=$1 AND graph_usable",
+    [ws],
+  );
+  return permittedAudiences(definitions.rows, graph, ws, now);
+}
+
+function openSettings(deps: Deps, sync: Sync) {
+  return JSON.parse(unseal(sync.sealed_credentials, deps.secretKey, {
+    aad: aad(sync.workspace_id, sync.id),
+    previousSecretKeys: deps.previousSecretKeys,
+  })) as { config: Record<string, unknown>; credentials: Record<string, string> };
+}
+
+/** Run in the materializer's transaction, including when router events are disabled. */
+export async function reconcileCohorts(client: Client, deps: Deps, ws: string, graph: SchemaGraph, now: string) {
+  const syncs = await client.query<Sync>(
+    "SELECT * FROM cdp_audience_syncs WHERE workspace_id=$1 AND enabled ORDER BY id FOR UPDATE",
+    [ws],
+  );
+  if (!syncs.rows.length) return;
+  const permitted = await activationPolicy(client, graph, ws, now);
+  for (const sync of syncs.rows) {
+    if (!permitted.has(sync.audience_id)) {
+      await client.query(
+        `SELECT cdp_remove_members($1,$2,ARRAY(
+        SELECT profile_id FROM cdp_sync_members WHERE workspace_id=$1 AND sync_id=$2),true,$3)`,
+        [ws, sync.id, now],
+      );
+      continue;
+    }
+    // The scheduler must compare against exactly the same identifier set as
+    // the newly materialized snapshot, including after a graph replacement.
+    const identifiers = columns(graph, sync.destination_type, sync.config_json);
+    const [allow_email, allow_phone] = identifiers;
+    if (allow_email !== sync.config_json.allow_email || allow_phone !== sync.config_json.allow_phone) {
+      await client.query(
+        "UPDATE cdp_audience_syncs SET config_json=config_json || $3::jsonb WHERE workspace_id=$1 AND id=$2",
+        [ws, sync.id, JSON.stringify({ allow_email, allow_phone })],
+      );
+    }
+    const diff = await client.query<{ profile_id: string; member: CohortMember | null; digest: string; existed: boolean; urgent: boolean }>(
+      `WITH desired AS (SELECT * FROM cdp_sync_candidates($1,$2,$3,$4,$5,$6,$7)),
+       prior AS (SELECT profile_id,payload_digest FROM cdp_sync_members WHERE workspace_id=$1 AND sync_id=$7)
+       SELECT profile_id, CASE WHEN d.in_audience THEN d.member END AS member, d.digest,
+         p.payload_digest IS NOT NULL AS existed, d.digest IS NULL OR d.digest <> p.payload_digest AS urgent
+       FROM desired d FULL JOIN prior p USING(profile_id)
+       WHERE (CASE WHEN d.in_audience THEN d.digest END) IS DISTINCT FROM p.payload_digest ORDER BY profile_id`,
+      [ws, sync.audience_id, now, ...identifiers, sync.id],
+    );
+    for (const urgent of [true, false]) {
+      const removals = diff.rows.filter((r) => r.existed && r.urgent === urgent).map((r) => r.profile_id);
+      if (removals.length) await client.query("SELECT cdp_remove_members($1,$2,$3,$4,$5)", [ws, sync.id, removals, urgent, now]);
+    }
+    const adds = diff.rows.filter((r) => r.member).map((r) => ({
+      pid: r.profile_id,
+      digest: r.digest,
+      sealed: seal(JSON.stringify(r.member), deps.secretKey, { aad: memberAad(sync, r.profile_id) }),
+    }));
+    if (!adds.length) continue;
+    await client.query(
+      `WITH generation AS (
+         UPDATE cdp_audience_syncs SET last_generation=last_generation+1 WHERE workspace_id=$1 AND id=$2
+         RETURNING last_generation AS gen
+       ), members AS (
+         INSERT INTO cdp_sync_members(workspace_id,sync_id,audience_id,profile_id,sealed_payload,payload_digest)
+         SELECT $1,$2,$3,pid,sealed,digest FROM jsonb_to_recordset($4::jsonb) AS m(pid uuid,sealed text,digest text) RETURNING *
+       ), delta AS (
+         SELECT m.*,gen,concat_ws(':',workspace_id,sync_id,audience_id,profile_id,gen,'add') AS k
+         FROM members m CROSS JOIN generation
+       )
+       INSERT INTO cdp_cohort_outbox(workspace_id,event_id,payload_json,sync_id,audience_id,profile_id,
+         generation,action,idempotency_key,priority,status,next_attempt_at,sealed_payload,payload_digest,created_at,updated_at)
+       SELECT workspace_id,k,'{}',sync_id,audience_id,profile_id,gen,'add',k,'normal','pending',$5,sealed_payload,payload_digest,$5,$5 FROM delta`,
+      [ws, sync.id, sync.audience_id, JSON.stringify(adds), now],
+    );
+  }
+}
+
+export async function revokeCohorts(tx: Deps, ws: string, ids: readonly string[]) {
+  if (!ids.length) return;
+  await tx.db.execute(sql`SELECT cdp_revoke_members(${ws}::uuid,${sql.param(ids)}::uuid[],${nowOf(tx).toISOString()}::timestamptz)`);
+}
+
+// The transaction holds the sync lock through one bounded request. Revocation
+// either wins before the claim or follows this send with an ordered removal.
+// A crash rolls the lease back and replays with the same idempotency key.
+async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: boolean) {
+  const ws = sync.workspace_id;
+  const now = nowOf(deps).toISOString();
+  const { graph } = await loadDataGraphSnapshot(client, ws);
+  const permitted = await activationPolicy(client, graph, ws, now);
+  const identifiers = permitted.has(sync.audience_id) && sync.enabled
+    ? columns(graph, sync.destination_type, sync.config_json)
+    : [false, false, null];
+  const invalid = await client.query<{ profile_id: string }>(
+    `SELECT m.profile_id FROM cdp_sync_members m
+     LEFT JOIN cdp_sync_candidates($1,$2,$3,$4,$5,$6,$7) c USING(profile_id)
+     WHERE m.workspace_id=$1 AND m.sync_id=$7 AND (c.in_audience IS NOT TRUE OR c.digest IS DISTINCT FROM m.payload_digest)`,
+    [ws, sync.audience_id, now, ...identifiers, sync.id],
+  );
+  if (invalid.rows.length) {
+    await client.query("SELECT cdp_remove_members($1,$2,$3,true,$4)", [
+      ws,
+      sync.id,
+      invalid.rows.map((r) => r.profile_id),
+      now,
+    ]);
+  }
+  const { rows } = await client.query<Entry>(
+    `WITH due AS (
+      SELECT o.* FROM cdp_cohort_outbox o
+      WHERE o.workspace_id=$1 AND o.sync_id=$2 AND o.status='pending' AND o.next_attempt_at <= $3
+        AND (o.action='remove' OR $4)
+        AND ($5 OR o.priority='urgent' OR o.attempts>0)
+        AND NOT EXISTS (SELECT 1 FROM cdp_cohort_outbox prev
+          WHERE prev.workspace_id=o.workspace_id AND prev.sync_id=o.sync_id AND prev.profile_id=o.profile_id
+            AND prev.generation<o.generation AND prev.status IN ('pending','leased'))
+      ORDER BY priority DESC, next_attempt_at, generation, id LIMIT 100 FOR UPDATE SKIP LOCKED
+    ), first_due AS (SELECT action,generation,attempts FROM due ORDER BY priority DESC,next_attempt_at,generation,id LIMIT 1)
+    UPDATE cdp_cohort_outbox o SET status='leased', attempts=o.attempts+1, updated_at=$3
+    FROM due d JOIN first_due USING(action,generation,attempts) WHERE d.id=o.id
+    RETURNING o.id,o.profile_id,o.idempotency_key,o.sealed_payload,o.action,o.attempts`,
+    [ws, sync.id, now, sync.enabled, regularDue],
+  );
+  if (!rows.length) return null;
+  rows.sort((a, b) => a.id.localeCompare(b.id));
+  const first = rows[0]!;
+  // Isolate invalid bindings inside a generation. A malformed contact must
+  // never prevent an unrelated member's opt-out from reaching its destination.
+  const members: CohortMember[] = [];
+  const accepted: string[] = [];
+  for (const row of rows) {
+    try {
+      const member = {
+        ...JSON.parse(unseal(row.sealed_payload, deps.secretKey, {
+          aad: memberAad(sync, row.profile_id),
+          previousSecretKeys: deps.previousSecretKeys,
+        })) as CohortMember,
+        idempotency_key: sha256Hex(row.idempotency_key),
+      };
+      if (!validCohortMember(sync.destination_type, member)) continue;
+      members.push(member);
+      accepted.push(row.id);
+    } catch {
+      // Unreadable ciphertext takes the same bounded retry path as an invalid binding.
+    }
+  }
+  if (members.length) {
+    try {
+      const settings = openSettings(deps, sync);
+      if (crm.has(sync.destination_type) && settings.config.external_id_field !== sync.config_json.external_id_field) {
+        throw new Error("Cohort binding mismatch");
+      }
+      await sendCohortBatch({
+        ...settings,
+        destination: sync.destination_type,
+        action: first.action,
+        members,
+        loopbackOrigin: deps.cohortLoopbackOrigin,
+      });
+    } catch {
+      accepted.length = 0;
+    }
+  }
+  const failed: "dead_letter" | "pending" = first.attempts >= 5 ? "dead_letter" : "pending";
+  const next = new Date(Date.parse(now) + Math.min(3600, 30 * 2 ** (first.attempts - 1)) * 1000);
+  await client.query(
+    `UPDATE cdp_cohort_outbox SET status=CASE WHEN id=ANY($1::uuid[]) THEN 'delivered' ELSE $2 END,
+      next_attempt_at=$3, updated_at=$4,
+      delivered_at=CASE WHEN id=ANY($1::uuid[]) THEN $4::timestamptz END,
+      sealed_payload=CASE WHEN id=ANY($1::uuid[]) THEN NULL ELSE sealed_payload END,
+      last_error=CASE WHEN id=ANY($1::uuid[]) THEN NULL ELSE 'delivery_failed' END
+      WHERE workspace_id=$5 AND sync_id=$6 AND id=ANY($7::uuid[])`,
+    [accepted, failed, next, now, ws, sync.id, rows.map((r) => r.id)],
+  );
+  return { delivered: accepted.length, failureStatus: failed, failures: rows.length - accepted.length } as const;
+}
+
+export async function runCohortSync(deps: Deps, ws: string, id: string, trigger: "manual" | "cron" = "manual") {
+  // A due run can span multiple transactions. An urgent-only wake-up never
+  // advances the regular schedule or sends newly queued normal work early.
+  let regularDue: boolean | undefined;
+  const counts = { delivered: 0, pending: 0, dead_letter: 0 };
+  const client = await (deps.db.$client as Pool).connect();
+  try {
+    for (let batch = 0; batch < 20; batch++) {
+      await client.query("BEGIN");
+      const result = await client.query<Sync>(
+        "SELECT * FROM cdp_audience_syncs WHERE workspace_id=$1 AND id=$2 FOR UPDATE SKIP LOCKED",
+        [ws, id],
+      );
+      const sync = result.rows[0];
+      if (!sync) {
+        await client.query("ROLLBACK");
+        const found = await client.query("SELECT 1 FROM cdp_audience_syncs WHERE workspace_id=$1 AND id=$2", [ws, id]);
+        return found.rowCount ? counts : null;
+      }
+      const checkedAt = nowOf(deps);
+      regularDue ??= trigger === "manual" || !sync.last_synced_at ||
+        sync.last_synced_at.getTime() + sync.schedule_minutes * 60_000 <= checkedAt.getTime();
+      const sent = await sendNext(client, deps, sync, regularDue);
+      if (regularDue) {
+        await client.query("UPDATE cdp_audience_syncs SET last_synced_at=$3 WHERE workspace_id=$1 AND id=$2", [ws, id, checkedAt]);
+      }
+      await client.query("COMMIT");
+      if (!sent) break;
+      counts.delivered += sent.delivered;
+      counts[sent.failureStatus] += sent.failures;
+    }
+    return counts;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function runDueCohortSyncs(deps: Deps) {
+  const now = nowOf(deps).toISOString();
+  const due = await deps.db.execute<{ workspace_id: string; id: string }>(sql`
+    WITH candidates AS (
+      SELECT s.workspace_id, s.id, o.priority, o.next_attempt_at FROM cdp_audience_syncs s
+      JOIN cdp_cohort_outbox o ON o.workspace_id=s.workspace_id AND o.sync_id=s.id
+      WHERE o.status='pending' AND o.next_attempt_at<=${now}
+        AND (o.priority='urgent' OR o.attempts>0 OR s.last_synced_at IS NULL
+          OR s.last_synced_at+make_interval(mins=>s.schedule_minutes)<=${now})
+      UNION ALL
+      -- Look at live permission even on an idle sync. Router withdrawals and
+      -- ledger decisions can become effective long after their original write.
+      SELECT s.workspace_id,s.id,'urgent',${now}::timestamptz FROM cdp_audience_syncs s
+      WHERE EXISTS (
+        SELECT 1 FROM cdp_sync_members m
+        LEFT JOIN cdp_sync_candidates(s.workspace_id,s.audience_id,${now},
+          (s.config_json->>'allow_email')::boolean,(s.config_json->>'allow_phone')::boolean,
+          s.config_json->>'external_id_field',s.id) c USING(profile_id)
+        WHERE m.workspace_id=s.workspace_id AND m.sync_id=s.id
+          AND (c.in_audience IS NOT TRUE OR c.digest IS DISTINCT FROM m.payload_digest)
+      )
+    )
+    SELECT workspace_id,id FROM candidates GROUP BY workspace_id,id
+    ORDER BY max(priority) DESC,min(next_attempt_at),id LIMIT 25`);
+  let failed = 0;
+  for (const sync of due.rows) {
+    try {
+      await runCohortSync(deps, sync.workspace_id, sync.id, "cron");
+    } catch {
+      failed++;
+    }
+  }
+  return { attempted: due.rows.length, failed };
+}
+
+export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: string) => Promise<{ id: string } | undefined>) {
+  const path = "/workspaces/:ws/cdp/audience-syncs";
+  admin.get(path, async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const result = await deps.db.execute<Sync>(sql`SELECT * FROM cdp_audience_syncs WHERE workspace_id=${w.id} ORDER BY id`);
+    return c.json(result.rows.map(publicSync));
+  });
+  admin.post(path, async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const parsed = create.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: "invalid_sync" }, 400);
+    const { config, credentials, destination_type: type, ...body } = parsed.data;
+    try {
+      validateCohortDestination(type, config, credentials, deps.cohortLoopbackOrigin);
+    } catch {
+      return c.json({ error: "invalid_destination" }, 400);
+    }
+    const id = randomUUID();
+    const sealed = seal(JSON.stringify({ config, credentials }), deps.secretKey, { aad: aad(w.id, id) });
+    return inTransaction(deps, async (tx) => {
+      await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(w.id)}, 0))`);
+      const { graph } = await loadDataGraph(tx.db, w.id);
+      const [allow_email, allow_phone, external_id_field] = columns(graph, type, config);
+      if (!allow_email && !allow_phone && !external_id_field) return c.json({ error: "identifiers_disallowed" }, 400);
+      const definitions = await tx.db.execute<SavedAudienceRow>(sql`
+        SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id=${w.id} AND graph_usable`);
+      if (!permittedAudiences(definitions.rows, graph, w.id, nowOf(tx).toISOString()).has(body.audience_id.toLowerCase())) {
+        return c.json({ error: "audience_disallowed" }, 400);
+      }
+      const publicConfig = { allow_email, allow_phone, external_id_field };
+      const result = await tx.db.execute<Sync>(sql`INSERT INTO cdp_audience_syncs
+      (id,workspace_id,audience_id,name,destination_type,config_json,sealed_credentials,enabled,schedule_minutes)
+      SELECT ${id},workspace_id,audience_id,${body.name},${type},${JSON.stringify(publicConfig)}::jsonb,${sealed},${body.enabled ?? true},${
+        body.schedule_minutes ?? 60
+      }
+      FROM cdp_audiences WHERE workspace_id=${w.id} AND audience_id=${body.audience_id}
+      ON CONFLICT DO NOTHING RETURNING *`);
+      return result.rows[0] ? c.json(publicSync(result.rows[0]), 201) : c.json({ error: "sync_conflict" }, 409);
+    });
+  });
+  admin.patch(`${path}/:syncId`, async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const id = c.req.param("syncId");
+    if (!w || !z.uuid().safeParse(id).success) return c.json({ error: "not_found" }, 404);
+    const body = settings.safeParse(await c.req.json().catch(() => null));
+    if (!body.success) return c.json({ error: "invalid_sync" }, 400);
+    const updated = await inTransaction(deps, async (tx) => {
+      const found = await tx.db.execute<Sync>(sql`SELECT * FROM cdp_audience_syncs WHERE workspace_id=${w.id} AND id=${id} FOR UPDATE`);
+      const sync = found.rows[0];
+      if (!sync) return null;
+      let sealed = sync.sealed_credentials;
+      if (body.data.credentials) {
+        let config: Record<string, unknown>;
+        try {
+          config = openSettings(deps, sync).config;
+          validateCohortDestination(sync.destination_type, config, body.data.credentials, deps.cohortLoopbackOrigin);
+        } catch {
+          return "invalid";
+        }
+        sealed = seal(JSON.stringify({ config, credentials: body.data.credentials }), deps.secretKey, { aad: aad(w.id, sync.id) });
+      }
+      if (body.data.enabled === false) {
+        await tx.db.execute(sql`SELECT cdp_remove_members(${w.id},${id}, ARRAY(
+          SELECT profile_id FROM cdp_sync_members WHERE workspace_id=${w.id} AND sync_id=${id}),true,${nowOf(tx).toISOString()})`);
+      }
+      const result = await tx.db.execute<Sync>(sql`UPDATE cdp_audience_syncs SET enabled=${body.data.enabled ?? sync.enabled},
+        name=${body.data.name ?? sync.name}, schedule_minutes=${body.data.schedule_minutes ?? sync.schedule_minutes},
+        sealed_credentials=${sealed} WHERE workspace_id=${w.id} AND id=${id} RETURNING *`);
+      return result.rows[0]!;
+    });
+    if (!updated) return c.json({ error: "not_found" }, 404);
+    if (updated === "invalid") return c.json({ error: "invalid_destination" }, 400);
+    return c.json(publicSync(updated));
+  });
+  admin.delete(`${path}/:syncId`, async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const id = c.req.param("syncId");
+    if (!w || !z.uuid().safeParse(id).success) return c.json({ error: "not_found" }, 404);
+    const result = await inTransaction(deps, async (tx) => {
+      const sync = await tx.db.execute(sql`SELECT 1 FROM cdp_audience_syncs WHERE workspace_id=${w.id} AND id=${id} FOR UPDATE`);
+      if (!sync.rowCount) return 404;
+      const active = await tx.db.execute(sql`SELECT 1 FROM cdp_sync_members WHERE workspace_id=${w.id} AND sync_id=${id}
+        UNION ALL SELECT 1 FROM cdp_cohort_outbox WHERE workspace_id=${w.id} AND sync_id=${id} AND status <> 'delivered' LIMIT 1`);
+      if (active.rowCount) return 409;
+      await tx.db.execute(sql`DELETE FROM cdp_audience_syncs WHERE workspace_id=${w.id} AND id=${id}`);
+      return 200;
+    });
+    return result === 200 ? c.json({ deleted: true }) : c.json({ error: result === 404 ? "not_found" : "drain_required" }, result);
+  });
+  admin.post(`${path}/:syncId/run`, async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const id = c.req.param("syncId");
+    if (!w || !z.uuid().safeParse(id).success) return c.json({ error: "not_found" }, 404);
+    const summary = await runCohortSync(deps, w.id, id);
+    return summary ? c.json(summary) : c.json({ error: "not_found" }, 404);
+  });
+  admin.get("/workspaces/:ws/cdp/cohort-outbox", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const counts = await deps.db.execute<{ status: string; n: number }>(sql`SELECT status,count(*)::int AS n FROM cdp_cohort_outbox
+      WHERE workspace_id=${w.id} AND sync_id IS NOT NULL GROUP BY status`);
+    const rows = await deps.db.execute(sql`SELECT id,sync_id,audience_id,generation,action,priority,status,attempts,
+      next_attempt_at,last_error,created_at,updated_at FROM cdp_cohort_outbox
+      WHERE workspace_id=${w.id} AND sync_id IS NOT NULL ORDER BY updated_at DESC,id DESC LIMIT 100`);
+    return c.json({
+      counts: { pending: 0, leased: 0, delivered: 0, dead_letter: 0, ...Object.fromEntries(counts.rows.map((r) => [r.status, r.n])) },
+      rows: rows.rows,
+    });
+  });
+}

@@ -80,6 +80,9 @@ node scripts/verify-meta.ts    # also verify-ga4, verify-google-ads, verify-goog
 
 ## Docs
 
+- [Read-only warehouses](docs/warehouses.md) covers BigQuery, Snowflake and Databricks connections, Reverse ETL and audience previews.
+- [Computed traits](docs/computed-traits.md) and [scoring](docs/scoring.md) describe how to build and query profile features.
+- [Cohort destinations](docs/cohort-destinations.md) covers audience syncs, consent changes and removal delivery.
 - [Workspace contracts, Data Graph and identity resolution](docs/composable-core.md) covers configuration, privacy and profile splits.
 - `docs/engine-source.md`: connecting the commerce engine, and the consent gap for server events.
 - `docs/spec-alignment.md`: where the event spec differs from the other Archway specs.
