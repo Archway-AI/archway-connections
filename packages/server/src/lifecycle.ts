@@ -39,6 +39,10 @@ export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETEN
   };
   const del = async (query: ReturnType<typeof sql>): Promise<number> => (await deps.db.execute(query)).rowCount ?? 0;
   const log = await loop(() => del(sql`delete from delivery_log where id in (select id from delivery_log where created_at < ${cutoff(retention.logDays)} order by id limit ${batch})`));
+  await loop(() => del(sql`DELETE FROM tracking_plan_violations WHERE id IN (
+    SELECT id FROM tracking_plan_violations WHERE occurred_at < ${cutoff(retention.logDays)} ORDER BY occurred_at LIMIT ${batch})`));
+  await loop(() => del(sql`DELETE FROM tracking_plan_windows WHERE ctid IN (
+    SELECT ctid FROM tracking_plan_windows WHERE minute < ${cutoff(1)} ORDER BY minute LIMIT ${batch})`));
   // The same statement records, per destination, how far back finished deliveries are gone. Replay reads it: an event older than that with no delivery row may have been delivered.
   const delCutoff = cutoff(retention.deliveriesDays);
   const dels = await loop(async () => (await deps.db.execute<{ n: number }>(sql`
@@ -182,11 +186,14 @@ function personKeyFromCdpIdentityRow(idType: string, idValueNorm: string): strin
   }
 }
 
-async function cdpTablesExist(db: Deps["db"]): Promise<boolean> {
-  const res = await db.execute<{ present: boolean }>(
-    sql`SELECT to_regclass('public.cdp_identities') IS NOT NULL AS present`,
+// CDP may have been switched off while an earlier version of its schema remains.
+async function cdpErasureSchema(db: Deps["db"]) {
+  const res = await db.execute<{ present: boolean; projection_hashes: boolean }>(
+    sql`SELECT to_regclass('public.cdp_identities') IS NOT NULL AS present,
+        EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.cdp_events')
+          AND attname = 'erasure_hashes' AND NOT attisdropped) AS projection_hashes`,
   );
-  return Boolean(res.rows[0]?.present);
+  return res.rows[0]!;
 }
 
 class ErasureLineageChangedError extends Error {
@@ -212,7 +219,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     inTransaction(deps, async (tx) => {
       const pgTextArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}`), sql`, `)}]::text[]`;
       const pgUuidArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}::uuid`), sql`, `)}]::uuid[]`;
-      const hasCdpTables = await cdpTablesExist(tx.db);
+      const { present: hasCdpTables, projection_hashes: hasProjectionHashes } = await cdpErasureSchema(tx.db);
 
       const discoverClosure = async (
         initialProfiles: Iterable<string>,
@@ -396,8 +403,18 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         .where(and(inArray(deliveries.eventRowId, ids), inArray(deliveries.status, ["pending", "in_flight"]))).returning({ id: deliveries.id, sendStartedAt: deliveries.sendStartedAt });
       sending = cancelled.filter((r) => r.sendStartedAt !== null).length;
       cancelledCount = cancelled.length;
-      const gone = await tx.db.delete(events).where(inArray(events.id, ids)).returning({ id: events.id });
-      eventsDeleted = gone.length;
+      eventsDeleted = (await tx.db.delete(events).where(inArray(events.id, ids))).rowCount ?? 0;
+    }
+    // A split leaves earlier projections on the original profile. For projections
+    // written before erasure digests existed, use the matching raw event IDs.
+    if (hasCdpTables && (hasProjectionHashes || found.length > 0)) {
+      const legacy = sql`event_id = ANY(${sql.param(found.map(row => row.eventId))}::text[])`;
+      const matches = hasProjectionHashes
+        ? sql`erasure_hashes && ${sql.param(finalExpandedKeys.map(hashKey))}::text[] OR (erasure_hashes IS NULL AND ${legacy})`
+        : legacy;
+      const purged = await tx.db.execute<{ event_id: string }>(sql`DELETE FROM cdp_events
+        WHERE workspace_id = ${workspaceId}::uuid AND (${matches}) RETURNING event_id`);
+      for (const row of purged.rows) pendingEventIdSet.add(row.event_id);
     }
     // The person's consent history goes with the person (including any legacy whitespace-padded iid:/uid: aliases of the requested subject).
     const paddedIidMatch = trimmedIids.length > 0 ? sql` OR (person_key LIKE 'iid:%' AND btrim(substring(person_key from 5)) = ANY(${pgTextArray(trimmedIids)}))` : sql``;
@@ -435,6 +452,19 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     // 3. Delete all CDP profile-scoped records (only when optional CDP tables are present).
     if (hasCdpTables && erasedProfiles.length > 0) {
       const pidArr = pgUuidArray(erasedProfiles);
+      // An installation can switch CDP off while retaining an older optional schema.
+      const ledger = await tx.db.execute(sql`SELECT 1 WHERE to_regclass('cdp_identity_edges') IS NOT NULL`);
+      if (ledger.rowCount) {
+        // Also purge earlier owners' revoked records for a key detached by a split.
+        await tx.db.execute(sql`DELETE FROM cdp_identity_edges e WHERE e.workspace_id=${workspaceId}::uuid
+          AND e.graph_type='person' AND (e.profile_id=ANY(${pidArr}) OR EXISTS (
+            SELECT 1 FROM cdp_identities i WHERE i.workspace_id=e.workspace_id AND i.profile_id=ANY(${pidArr})
+              AND i.id_type=e.id_type AND i.id_value_norm=e.id_value_norm))`);
+        await tx.db.execute(sql`DELETE FROM cdp_idr_conflicts WHERE workspace_id=${workspaceId}::uuid
+          AND existing_profile_id=ANY(${pidArr})`);
+        await tx.db.execute(sql`DELETE FROM cdp_profile_splits WHERE workspace_id=${workspaceId}::uuid
+          AND (source_profile_id=ANY(${pidArr}) OR split_profile_id=ANY(${pidArr}))`);
+      }
       await tx.db.execute(sql`DELETE FROM in_app_messages WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
       await tx.db.execute(sql`DELETE FROM journey_exit_subscriptions WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
       await tx.db.execute(

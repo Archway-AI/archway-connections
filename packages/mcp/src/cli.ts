@@ -35,6 +35,14 @@ Usage:
   archway-connections retl run <workspace> <syncId>               Propose (or with --confirm + CONNECTIONS_MCP_ALLOW_MUTATIONS=1, run) sync
   archway-connections replay <workspace> <destinationId>          Propose/run replay --from ISO --to ISO [--mode failed|all] [--confirm]
   archway-connections verify-webhook                              Verify x-archway-signature --signature SIG --secret-env VAR --body RAW|--body-file PATH
+  archway-connections tracking-plans <workspace>                  Read tracking plans
+  archway-connections tracking-violations <workspace>             Read contract violations
+  archway-connections tracking-plan-put <workspace> --plan-json JSON [--confirm]
+  archway-connections cdp data-graph|idr-policy|idr-conflicts|accounts <workspace>
+  archway-connections cdp account <workspace> <accountId>
+  archway-connections cdp put-data-graph <workspace> --graph-json JSON [--confirm]
+  archway-connections cdp put-idr-policy <workspace> --policy-json JSON [--confirm]
+  archway-connections cdp split-profile <workspace> <profileId> --id-type TYPE --id-value VALUE --reason REASON [--confirm]
   archway-connections cdp profiles <workspace>                    List privacy-filtered CDP profiles [--search Q] [--audience-id ID] [--limit N]
   archway-connections cdp profile <workspace> <profileId>         Inspect complete Profile 360 view
   archway-connections cdp audiences <workspace>                   List saved CDP audiences
@@ -48,6 +56,7 @@ Global flags:
   --url <url>             Connections server base URL (default: env CONNECTIONS_URL)
   --admin-key-env <var>   Env var holding Admin API key (default: CONNECTIONS_ADMIN_KEY)
   --pretty                Pretty-print JSON output
+  --approval-digest <hex> Digest from the reviewed composable write proposal
   --confirm               Confirm an approval-gated write (also requires CONNECTIONS_MCP_ALLOW_MUTATIONS=1)
   -h, --help              Show this help
   -v, --version           Print version
@@ -81,9 +90,16 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         version: { type: "boolean", short: "v", default: false },
         pretty: { type: "boolean", default: false },
         confirm: { type: "boolean", default: false },
+        "approval-digest": { type: "string" },
         url: { type: "string" },
         "admin-key-env": { type: "string" },
         hours: { type: "string" },
+        "plan-json": { type: "string" },
+        "graph-json": { type: "string" },
+        "policy-json": { type: "string" },
+        "id-type": { type: "string" },
+        "id-value": { type: "string" },
+        reason: { type: "string" },
         limit: { type: "string" },
         "event-name": { type: "string" },
         "destination-id": { type: "string" },
@@ -160,7 +176,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
       if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error(`${flag} must be a JSON object`);
       return v as Record<string, unknown>;
     } catch (e) {
-      throw new Error(`invalid ${flag}: ${(e as Error).message}`, { cause: e });
+      throw new Error(`invalid ${flag}: expected a JSON object`, { cause: e });
     }
   };
 
@@ -168,6 +184,9 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
 
   try {
     switch (cmd) {
+      case "tracking-plans": return await invoke("connections_get_tracking_plan", { workspace: positionals[1] });
+      case "tracking-violations": return await invoke("connections_list_contract_violations", { workspace: positionals[1] });
+      case "tracking-plan-put": return await invoke("connections_put_tracking_plan", { ...parseJsonArg("--plan-json", values["plan-json"]), workspace: positionals[1], confirm: values.confirm, approval_digest: values["approval-digest"] });
       case "catalog":
         return await invoke("connections_list_catalog", {});
       case "workspaces":
@@ -256,6 +275,14 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
       }
       case "cdp": {
         const sub = positionals[1];
+        if (sub === "data-graph") return await invoke("cdp_get_data_graph", { workspace: positionals[2] });
+        if (sub === "idr-policy") return await invoke("cdp_get_idr_policy", { workspace: positionals[2] });
+        if (sub === "idr-conflicts") return await invoke("cdp_list_idr_conflicts", { workspace: positionals[2] });
+        if (sub === "accounts") return await invoke("cdp_list_accounts", { workspace: positionals[2] });
+        if (sub === "account") return await invoke("cdp_get_account", { workspace: positionals[2], account_id: positionals[3] });
+        if (sub === "put-data-graph") return await invoke("cdp_put_data_graph", { workspace: positionals[2], graph: parseJsonArg("--graph-json", values["graph-json"]), confirm: values.confirm, approval_digest: values["approval-digest"] });
+        if (sub === "put-idr-policy") return await invoke("cdp_put_idr_policy", { workspace: positionals[2], policy: parseJsonArg("--policy-json", values["policy-json"]), confirm: values.confirm, approval_digest: values["approval-digest"] });
+        if (sub === "split-profile") return await invoke("cdp_split_profile", { workspace: positionals[2], profile_id: positionals[3], id_type: values["id-type"], id_value_norm: values["id-value"], reason: values.reason, confirm: values.confirm, approval_digest: values["approval-digest"] });
         if (sub === "profiles") {
           return await invoke("cdp_list_profiles", {
             workspace: positionals[2],

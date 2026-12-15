@@ -1,0 +1,90 @@
+import { createHmac } from "node:crypto";
+import { EVENT_REGISTRY } from "@archwayai/connections-spec";
+import type { ArchwayEvent } from "@archwayai/connections-spec";
+import { sql } from "drizzle-orm";
+import { trackingPlanViolations, trackingPlanWindows } from "../db/schema.ts";
+import type { Deps } from "../deps.ts";
+import type { activeTrackingPlan } from "./plans.ts";
+import { evaluateProperties, MAX_MINUTE_LIMIT, SAMPLE_PATH } from "./rules.ts";
+import type { RuleCode } from "./rules.ts";
+
+export type TrackingPlan = NonNullable<Awaited<ReturnType<typeof activeTrackingPlan>>>;
+export type BlockedContract = {
+  event_id: string;
+  status: "quarantined_contract" | "dropped_contract";
+  rule_codes: RuleCode[];
+};
+
+const fingerprint = (secret: string, scope: string, kind: string, value: string) =>
+  createHmac("sha256", secret).update(scope).update("\0").update(kind).update("\0").update(value).digest("hex");
+
+export async function enforceTrackingPlan<T extends { event: ArchwayEvent }>(
+  tx: Deps, source: { workspaceId: string; id: string }, plan: TrackingPlan, items: readonly T[], now: Date,
+): Promise<(T & { blocked?: BlockedContract })[]> {
+  const workspaceId = source.workspaceId;
+  const names = new Map<string, string>();
+  const safeName = (name: string): string => {
+    const found = names.get(name);
+    if (found) return found;
+    // Only the built-in vocabulary can appear verbatim. An arbitrary identifier can encode a name or a phone number.
+    const safe = Object.hasOwn(EVENT_REGISTRY, name) ? name : `custom:${fingerprint(tx.secretKey, workspaceId, "name", name)}`;
+    names.set(name, safe);
+    return safe;
+  };
+
+  const counts = new Map<string, { count: number; limit: number }>();
+  const assessed = items.map((item) => {
+    const { event, problems } = evaluateProperties(item.event, plan.rules);
+    const name = event.event_name;
+    const limit = Object.hasOwn(plan.rules.events, name) ? plan.rules.events[name]?.max_per_minute : undefined;
+    if (limit === undefined) return { item, event, problems };
+
+    const bucket = safeName(name);
+    const counter = counts.get(bucket) ?? { count: 0, limit };
+    const ordinal = ++counter.count;
+    counts.set(bucket, counter);
+    return { item, event, problems, rate: { bucket, ordinal } };
+  });
+
+  const availableByBucket = new Map<string, number>();
+  if (counts.size > 0) {
+    const window = trackingPlanWindows;
+    const minute = new Date(Math.floor(now.getTime() / 60_000) * 60_000);
+    const rows = await tx.db.insert(window)
+      .values([...counts.keys()].sort().map((eventName) => ({
+        workspaceId, sourceId: source.id, eventName, minute, count: counts.get(eventName)!.count,
+      })))
+      .onConflictDoUpdate({
+        target: [window.workspaceId, window.sourceId, window.eventName, window.minute],
+        set: { count: sql`least(${window.count}, ${MAX_MINUTE_LIMIT}) + excluded.count` },
+      }).returning({ eventName: window.eventName, count: window.count });
+    for (const { eventName, count } of rows) {
+      const requested = counts.get(eventName)!;
+      availableByBucket.set(eventName, requested.limit - (count - requested.count));
+    }
+  }
+
+  const violations: (typeof trackingPlanViolations.$inferInsert)[] = [];
+  const results = assessed.map(({ item, event, problems, rate }) => {
+    if (rate && rate.ordinal > availableByBucket.get(rate.bucket)!) problems.add("event_rate_cap");
+    if (problems.size === 0) return item;
+    const rule_codes = [...problems];
+    const enforcing = plan.mode !== "observe";
+    const blocking = enforcing && rule_codes.some((code) => code !== "unlisted_property");
+    const eventId = fingerprint(tx.secretKey, `${workspaceId}:${source.id}`, "id", event.event_id);
+    for (const rule of rule_codes) {
+      violations.push({
+        workspaceId, sourceId: source.id, planId: plan.id, eventId, eventName: safeName(event.event_name), ruleCode: rule,
+        actionTaken: blocking ? (plan.mode === "drop" ? "dropped" : "quarantined") : enforcing ? "stripped" : "observed",
+        samplePath: SAMPLE_PATH[rule], occurredAt: now,
+      });
+    }
+    if (blocking) {
+      const status = plan.mode === "drop" ? "dropped_contract" : "quarantined_contract";
+      return { ...item, blocked: { event_id: eventId, status, rule_codes } satisfies BlockedContract };
+    }
+    return enforcing ? { ...item, event } : item;
+  });
+  if (violations.length > 0) await tx.db.insert(trackingPlanViolations).values(violations);
+  return results;
+}

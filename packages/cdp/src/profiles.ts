@@ -204,3 +204,58 @@ export function isErasedByTombstone(
   }
   return false;
 }
+
+export interface IdentityPolicy {
+  readonly strict_auth: boolean;
+  readonly max_instance_ids: number;
+  readonly max_email_hashes: number;
+  readonly max_phone_hashes: number;
+  readonly denylist_values: readonly string[];
+  readonly enable_account_graph: boolean;
+  readonly enable_household_graph: boolean;
+}
+
+export const DEFAULT_IDENTITY_POLICY: IdentityPolicy = Object.freeze({
+  strict_auth: false, max_instance_ids: 50, max_email_hashes: 10, max_phone_hashes: 10,
+  denylist_values: Object.freeze([]), enable_account_graph: true, enable_household_graph: false,
+});
+
+export type IdentityConflictReason = "cardinality_cap" | "strict_auth_collision" | "denylisted_identifier";
+export type IdentityConflict = Pick<NormalizedIdentityKey, "idType" | "idValueNorm"> & { reason: IdentityConflictReason };
+
+/** Compare contact placeholders after exactly the same normalization used to create their keys. */
+export function identityDenylist(policy: IdentityPolicy): ReadonlySet<string> {
+  const blocked = new Set<string>();
+  for (const raw of ["null", "undefined", "test@test.com", "0000000000", ...policy.denylist_values]) {
+    const normalized = raw.trim().toLowerCase();
+    blocked.add(normalized);
+    if (normalized.includes("@")) blocked.add(sha256Hex(normalized));
+    const digits = normalized.replace(/\D/g, "");
+    if (digits.length >= 7) blocked.add(sha256Hex(digits));
+  }
+  return blocked;
+}
+
+/** Check the proposed union before an identity owner is changed. Repeated observations count once. */
+export function identityConflict(
+  policy: IdentityPolicy,
+  identities: readonly Pick<NormalizedIdentityKey, "idType" | "idValueNorm">[],
+  blocked = identityDenylist(policy),
+): IdentityConflict | undefined {
+  const limits: Partial<Record<IdentityType, number>> = {
+    instance_id: policy.max_instance_ids, email_hash: policy.max_email_hashes, phone_hash: policy.max_phone_hashes,
+    ...(policy.strict_auth ? { customer_id: 1 } : {}),
+  };
+  const values = new Map<IdentityType, Set<string>>();
+  for (const { idType, idValueNorm } of identities) {
+    const value = idValueNorm.trim().toLowerCase();
+    if (blocked.has(value) || !sanitizeIdentityId(idValueNorm)) return { reason: "denylisted_identifier", idType, idValueNorm };
+    const limit = limits[idType];
+    if (!limit) continue;
+    const seen = values.get(idType) ?? new Set<string>();
+    seen.add(idType === "customer_id" && UUID_RE.test(value) ? value : idValueNorm);
+    if (seen.size > limit) return { reason: idType === "customer_id" ? "strict_auth_collision" : "cardinality_cap", idType, idValueNorm };
+    values.set(idType, seen);
+  }
+  return undefined;
+}

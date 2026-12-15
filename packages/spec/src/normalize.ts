@@ -391,6 +391,13 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   // Segment page/screen top-level `name` & `category`, group `groupId`, alias `previousId`.
   if ((rawType === "page" || rawType === "screen") && str(r.name)) properties.name ??= str(r.name);
   if ((rawType === "page" || rawType === "screen") && str(r.category)) properties.category ??= str(r.category);
+  if (rawType === "group") {
+    for (const key of ["account_id", "organization_id", "household_id", "domain"]) {
+      const value = str(r[key]);
+      if (value) properties[key] ??= value;
+      delete out[key];
+    }
+  }
   if (str(r.groupId) ?? str(r.group_id)) properties.group_id ??= str(r.groupId) ?? str(r.group_id);
   const rawPrev = properties.previous_id !== undefined ? properties.previous_id : (r.previousId ?? r.previous_id);
   if (typeof rawPrev === "string") {

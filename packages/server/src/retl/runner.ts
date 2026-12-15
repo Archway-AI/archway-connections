@@ -1,5 +1,5 @@
 // Reverse ETL SQL diff runner: executes read-only Postgres or ClickHouse SQL queries, diffs rows by SHA-256 hash
-// against `retl_sync_state` (zero raw PII stored in diff state), and emits canonical server events into `ingestRaw`.
+// against `retl_sync_state` (zero raw PII stored in diff state), and emits canonical server events into Connections ingestion.
 import { createHash, randomUUID } from "node:crypto";
 import { hashRetlRowsBatch } from "@archwayai/connections-cdp";
 import { ConsentScope, EventName, parseEvent, satisfies } from "@archwayai/connections-spec";
@@ -13,6 +13,9 @@ import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { destinations, retlSyncState, retlSyncs, sources } from "../db/schema.ts";
 import type { RetlColumnMappingRecord, RetlRowIdentityRecord, RetlRunSummaryRecord } from "../db/schema.ts";
+import { enforceTrackingPlan } from "../contracts/enforce.ts";
+import type { BlockedContract } from "../contracts/enforce.ts";
+import { activeTrackingPlan } from "../contracts/plans.ts";
 import { defaultsFor, prelockEventsBatch, storeAndRouteIn } from "../ingest.ts";
 import { errorLabel } from "../safe-error.ts";
 import { validateReadOnlySql } from "./sql-guard.ts";
@@ -545,7 +548,7 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
     // Commit each chunk's lease verification, event ingestion/routing, and diff state upsert in ONE Postgres transaction.
     for (let i = 0; i < changes.length; i += INGEST_CHUNK_SIZE) {
       const slice = changes.slice(i, i + INGEST_CHUNK_SIZE);
-      const parsedItems: { change: Change; parsed: ArchwayEvent; stated: boolean }[] = [];
+      const parsedItems: { change: Change; event: ArchwayEvent; stated: boolean; blocked?: BlockedContract }[] = [];
       const eventlessUpserts: StateUpsert[] = [];
       let chunkEmitted = 0;
       let chunkRejected = 0;
@@ -561,26 +564,30 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
           chunkRejected++;
           continue;
         }
-        parsedItems.push({ change: c, parsed: p.event, stated: c.stated });
+        parsedItems.push({ change: c, event: p.event, stated: c.stated });
       }
 
-      const chunkAccepted = await inTransaction(deps, async (tx) => {
+      const chunk = await inTransaction(deps, async (tx) => {
         // Locks the retl_syncs row, verifies lease ownership, and renews running_until for this chunk.
         await assertAndRenewLease(tx, sync.id, leaseToken!);
+        const plan = parsedItems.length > 0 ? await activeTrackingPlan(tx, source.workspaceId) : undefined;
+        const items = plan ? await enforceTrackingPlan(tx, source, plan, parsedItems, nowOf(tx)) : parsedItems;
         // Acquire the sorted union of all chunk lock keys upfront so concurrent rETL chunks and erasures never deadlock.
-        if (parsedItems.length > 0) {
-          await prelockEventsBatch(tx, source, parsedItems.map((item) => ({ event: item.parsed })));
-        }
+        if (items.length > 0) await prelockEventsBatch(tx, source, items);
         const dests =
-          parsedItems.length > 0
+          items.length > 0
             ? await tx.db.select().from(destinations).where(and(eq(destinations.workspaceId, source.workspaceId), eq(destinations.enabled, true)))
             : [];
         let accepted = 0;
+        let rejected = 0;
         const upserts: StateUpsert[] = [...eventlessUpserts];
-        for (const item of parsedItems) {
-          const res = await storeAndRouteIn(tx, source, item.parsed, item.stated, dests, undefined, { prelocked: true });
+        for (const item of items) {
+          const res = await storeAndRouteIn(tx, source, item.event, item.stated, dests, undefined, {
+            prelocked: true, blocked: item.blocked,
+          });
           if (res.status === "accepted") accepted++;
-          if (res.status !== "rejected") upserts.push(toStateUpsert(item.change));
+          if (res.status === "accepted" || res.status === "duplicate") upserts.push(toStateUpsert(item.change));
+          else rejected++;
         }
         if (upserts.length > 0) {
           await tx.db
@@ -598,12 +605,12 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
               },
             });
         }
-        return accepted;
+        return { accepted, rejected };
       });
 
       eventsEmitted += chunkEmitted;
-      eventsAccepted += chunkAccepted;
-      eventsRejected += chunkRejected;
+      eventsAccepted += chunk.accepted;
+      eventsRejected += chunkRejected + chunk.rejected;
     }
 
     const summary: RetlRunSummaryRecord = {

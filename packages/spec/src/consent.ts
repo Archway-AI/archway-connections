@@ -100,4 +100,4 @@ export function withoutClickIdParams<T extends string | null | undefined>(url: T
 }
 
 /** Property keys that link an event to a customer, email, phone, alias or order. */
-export const IDENTITY_LINK_PROPERTY_KEYS = ["order_id", "transaction_id", "conversion_key", "customer_id", "checkout_id", "previous_id", "email", "phone"] as const;
+export const IDENTITY_LINK_PROPERTY_KEYS = ["order_id", "transaction_id", "conversion_key", "customer_id", "checkout_id", "previous_id", "email", "phone", "household_id"] as const;

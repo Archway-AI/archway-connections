@@ -7,7 +7,7 @@ import {
   AudienceIRSchema,
   buildInboxEvent,
   ClickHouseWarehouseDriver,
-  DEFAULT_COMMERCE_SCHEMA_GRAPH,
+  DATA_GRAPH_USES,
   evaluateInAppEligibility,
   isSafeActionUrl,
   JourneyGraphSchema,
@@ -27,12 +27,17 @@ import { destinations, sources } from "../db/schema.ts";
 import type { DestinationRow } from "../router.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
+import { activeTrackingPlan } from "../contracts/plans.ts";
+import { enforceTrackingPlan } from "../contracts/enforce.ts";
 import { storeAndRouteIn } from "../ingest.ts";
 import type { SourceRow } from "../ingest.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned } from "../lifecycle.ts";
 import { MemoryRateLimiter } from "../ratelimit.ts";
 import { lookupRecipients } from "./recipients.ts";
+import { profileConsentKeys } from "./idr.ts";
+import { mountIdrRoutes } from "./idr-routes.ts";
 import { mountAdminCdpCrudRoutes } from "./admin-crud.ts";
+import { loadDataGraph, loadDataGraphSnapshot } from "./data-graph.ts";
 import { errorFacts } from "../safe-error.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -200,7 +205,7 @@ async function resolveInboxTelemetryConsent(tx: Deps, workspaceId: string, profi
   // is not explicitly `subscribed` (including `unsubscribed`, `suppressed`, `not_subscribed`, `pending_double_opt_in`) denies telemetry.
   const ledgerRes = await tx.db.execute<{ status: string; effective_at: Date | string }>(
     sql`SELECT DISTINCT ON (channel, purpose) status, effective_at
-        FROM cdp_consent_ledger
+        FROM cdp_effective_consent
         WHERE workspace_id = ${workspaceId}::uuid
           AND profile_id = ${lower}::uuid
           AND (purpose = 'analytics' OR channel = 'analytics')
@@ -216,21 +221,7 @@ async function resolveInboxTelemetryConsent(tx: Deps, workspaceId: string, profi
   }, Number.NEGATIVE_INFINITY);
 
   // Resolve CURRENT active consent withdrawals (already in effect) across `uid:<profileId>` and linked identities.
-  const personKeysToCheck = new Set<string>([`uid:${lower}`]);
-  const linked = await tx.db.execute<{ id_type: string; id_value_norm: string }>(
-    sql`SELECT id_type, id_value_norm FROM cdp_identities WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${lower}::uuid`,
-  );
-  for (const row of linked.rows) {
-    if (row.id_type === "email_hash") personKeysToCheck.add(`em:${row.id_value_norm}`);
-    else if (row.id_type === "phone_hash") personKeysToCheck.add(`ph:${row.id_value_norm}`);
-    else if (row.id_type === "instance_id") personKeysToCheck.add(`iid:${row.id_value_norm}`);
-    else if (row.id_type === "customer_id" || row.id_type === "external_id") {
-      personKeysToCheck.add(`uid:${row.id_value_norm}`);
-      if (UUID_RE.test(row.id_value_norm)) personKeysToCheck.add(`uid:${canonicalUuid(row.id_value_norm)}`);
-    }
-  }
-  const keyArr = [...personKeysToCheck];
-  const pgKeyArr = sql`ARRAY[${sql.join(keyArr.map((v) => sql`${v}`), sql`, `)}]::text[]`;
+  const pgKeyArr = sql`${sql.param(await profileConsentKeys(tx, workspaceId, lower))}::text[]`;
   const withdrawalsRes = await tx.db.execute<{ scope: string; effective_at: Date | string }>(
     sql`SELECT scope, effective_at FROM consent_withdrawals
         WHERE workspace_id = ${workspaceId}::uuid
@@ -252,13 +243,12 @@ async function resolveInboxTelemetryConsent(tx: Deps, workspaceId: string, profi
     latest_denial_at: Date | string | null;
   }>(
     sql`SELECT
-          MAX(occurred_at) FILTER (WHERE event_name = 'consent_updated' AND consent_scope IN ('analytics', 'marketing')) AS latest_grant_at,
-          MAX(occurred_at) FILTER (WHERE event_name = 'consent_updated' AND consent_scope = 'analytics') AS latest_analytics_grant_at,
+          MAX(occurred_at) FILTER (WHERE can_grant AND consent_scope IN ('analytics', 'marketing')) AS latest_grant_at,
+          MAX(occurred_at) FILTER (WHERE can_grant AND consent_scope = 'analytics') AS latest_analytics_grant_at,
           MAX(occurred_at) FILTER (WHERE consent_scope IN ('denied', 'unknown')) AS latest_denial_at
-        FROM events
+        FROM cdp_consent_transitions
         WHERE workspace_id = ${workspaceId}::uuid
           AND person_keys && ${pgKeyArr}
-          AND consent_stated = true
           AND occurred_at <= ${nowIso}::timestamptz`,
   );
   const toMs = (raw: Date | string | null | undefined): number => {
@@ -292,20 +282,27 @@ async function resolveInboxTelemetryConsent(tx: Deps, workspaceId: string, profi
   return Number.isFinite(latestGrantMs) ? "analytics" : "unknown";
 }
 
-async function persistInboxEvent(
+async function persistInboxEvents(
   tx: Deps,
   source: SourceRow,
   workspaceId: string,
   profileId: string,
-  event: EmittedMessagingEvent,
+  events: EmittedMessagingEvent[],
   opts: { scope?: "analytics" | "denied" | "unknown"; dests?: DestinationRow[] } = {},
-): Promise<"analytics" | "denied" | "unknown"> {
+) {
   const scope = opts.scope ?? (await resolveInboxTelemetryConsent(tx, workspaceId, profileId));
-  const parsed = parseEvent({ ...event, consent: { scope } });
-  if (parsed.ok) {
-    await storeAndRouteIn(tx, source, parsed.event, false, opts.dests, undefined, { prelocked: true });
+  const items = events.flatMap(event => {
+    const parsed = parseEvent({ ...event, consent: { scope } });
+    return parsed.ok ? [{ event: parsed.event, stated: false }] : [];
+  });
+  if (!items.length) return;
+  const plan = await activeTrackingPlan(tx, workspaceId);
+  const assessed = plan ? await enforceTrackingPlan(tx, source, plan, items, nowOf(tx)) : items;
+  // All telemetry in this operation is for the one profile already locked by the inbox transaction.
+  for (const item of assessed) {
+    if ("blocked" in item && item.blocked) continue;
+    await storeAndRouteIn(tx, { ...source, userIdKind: "profile" }, item.event, false, opts.dests, undefined, { prelocked: true });
   }
-  return scope;
 }
 
 function mapMessageRow(row: Record<string, unknown>): InAppFeedMessage {
@@ -354,7 +351,7 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
     const tok = bearerToken(c.req.header("authorization"));
     let workspaceId: string;
     let isAnonymous = true;
-    let audiencesCache: Record<string, boolean> = {};
+    let eligibleProfileId: string | null = null;
     let rateKey: string;
 
     if (tok) {
@@ -370,16 +367,7 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
       }
       workspaceId = v.claims.workspaceId;
       isAnonymous = false;
-      const profRes = await deps.db.execute(
-        sql`SELECT audiences_cache, suppressed_at FROM cdp_profiles WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${v.claims.profileId}::uuid`,
-      );
-      const profRow = (profRes.rows as Record<string, unknown>[])[0];
-      if (profRow?.suppressed_at != null) {
-        return c.json({ campaigns: [] });
-      }
-      if (profRow?.audiences_cache && typeof profRow.audiences_cache === "object") {
-        audiencesCache = profRow.audiences_cache as Record<string, boolean>;
-      }
+      eligibleProfileId = v.claims.profileId;
     } else {
       const wsHeader = wsCheck.workspaceId ?? "";
       const cid = (c.req.header("x-archway-cid") ?? "").trim();
@@ -400,16 +388,29 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
     }
 
     const res = await deps.db.execute(
-      sql`SELECT * FROM in_app_campaigns WHERE workspace_id = ${workspaceId}::uuid AND status = 'live'`,
+      sql`SELECT c.*, p.audiences_cache, g.workspace_id IS NOT NULL AS governed
+          FROM in_app_campaigns c
+          LEFT JOIN cdp_profiles p ON p.workspace_id = c.workspace_id AND p.profile_id = ${eligibleProfileId}::uuid
+          LEFT JOIN cdp_data_graphs g ON g.workspace_id = c.workspace_id
+          WHERE c.workspace_id = ${workspaceId}::uuid AND c.status = 'live' AND p.suppressed_at IS NULL
+            AND (g.workspace_id IS NULL OR (c.required_audience_ids = '[]'::jsonb AND c.excluded_audience_ids = '[]'::jsonb)
+              OR (p.profile_id IS NOT NULL AND g.audiences_ready AND NOT EXISTS (
+                SELECT 1 FROM jsonb_array_elements_text(c.required_audience_ids || c.excluded_audience_ids) ref(id)
+                WHERE NOT EXISTS (SELECT 1 FROM cdp_audiences a WHERE a.workspace_id = c.workspace_id
+                  AND a.graph_usable AND a.audience_id::text = lower(ref.id)))))`,
     );
-    const campaigns: InAppCampaignRule[] = (res.rows as Record<string, unknown>[]).map((r) => ({
+    const rows = res.rows as Record<string, unknown>[];
+    const audiencesCache = (rows[0]?.audiences_cache ?? {}) as Record<string, boolean>;
+    const readAudienceIds = (input: unknown, governed: unknown): string[] =>
+      Array.isArray(input) ? (input as string[]).map((id) => governed ? id.toLowerCase() : id) : [];
+    const campaigns: InAppCampaignRule[] = rows.map((r) => ({
       campaignId: String(r.campaign_id),
       name: String(r.name),
       status: String(r.status) as InAppCampaignRule["status"],
       priority: Number(r.priority ?? 100),
       allowAnonymous: Boolean(r.allow_anonymous),
-      requiredAudienceIds: Array.isArray(r.required_audience_ids) ? (r.required_audience_ids as string[]) : [],
-      excludedAudienceIds: Array.isArray(r.excluded_audience_ids) ? (r.excluded_audience_ids as string[]) : [],
+      requiredAudienceIds: readAudienceIds(r.required_audience_ids, r.governed),
+      excludedAudienceIds: readAudienceIds(r.excluded_audience_ids, r.governed),
       triggerRule: (r.trigger_rule ?? { eventName: "page_view" }) as InAppCampaignRule["triggerRule"],
       elements: Array.isArray(r.elements_json) ? (r.elements_json as Record<string, unknown>[]) : [],
       minTriggerIntervalSec: Number(r.min_trigger_interval_sec ?? 86_400),
@@ -589,9 +590,8 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
           .select()
           .from(destinations)
           .where(and(eq(destinations.workspaceId, v.claims.workspaceId), eq(destinations.enabled, true)));
-        for (const msg of rows) {
-          await persistInboxEvent(tx, src, v.claims.workspaceId, v.claims.profileId, buildInboxEvent("message_opened", msg, nowIso), { scope, dests });
-        }
+        await persistInboxEvents(tx, src, v.claims.workspaceId, v.claims.profileId,
+          rows.map(msg => buildInboxEvent("message_opened", msg, nowIso)), { scope, dests });
       }
       return { erased: false as const, updated: rows.length, hasMore };
     });
@@ -691,7 +691,7 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
               : buildInboxEvent("message_dismissed", message, nowIso, { reason: "archived" });
 
       const src = await ensureInAppSystemSource(tx, v.claims.workspaceId);
-      await persistInboxEvent(tx, src, v.claims.workspaceId, v.claims.profileId, event);
+      await persistInboxEvents(tx, src, v.claims.workspaceId, v.claims.profileId, [event]);
       return { kind: "ok" as const, body: { message, event, changed: true } };
     });
 
@@ -708,6 +708,7 @@ export function mountAdminCdpRoutes(
   workspaceOf: (ref: string) => Promise<{ id: string } | undefined>,
 ): void {
   const secret = () => inboxSigningSecret(deps);
+  const audienceContext = z.enum(["analytics", "internal_personalization", "external_sync", ...DATA_GRAPH_USES]);
 
   admin.post("/workspaces/:ws/cdp/audiences/compile", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
@@ -723,7 +724,7 @@ export function mountAdminCdpRoutes(
     const body = z
       .object({
         dialect: z.enum(["postgres", "clickhouse"]).default("postgres"),
-        context: z.enum(["analytics", "internal_personalization", "external_sync"]).default("analytics"),
+        context: audienceContext.default("analytics"),
         ir: AudienceIRSchema,
         exclude_audience_ids: z.array(z.string().min(1).max(128)).max(50).optional(),
         aliases: z.record(z.string().min(1).max(128), z.array(z.string().min(1).max(128)).max(20)).optional(),
@@ -734,11 +735,13 @@ export function mountAdminCdpRoutes(
 
     try {
       const driver = body.data.dialect === "clickhouse" ? new ClickHouseWarehouseDriver() : new PostgresWarehouseDriver();
+      const { graph, version } = await loadDataGraph(deps.db, w.id);
       const compiled = driver.compileAudience(
         { ...body.data.ir, workspaceId: w.id },
-        DEFAULT_COMMERCE_SCHEMA_GRAPH,
+        graph,
         {
           context: body.data.context,
+          audienceMemberships: version > 0 ? "published" : undefined,
           excludeAudienceIds: body.data.exclude_audience_ids,
           ...(body.data.aliases ? { aliases: { eventAliases: body.data.aliases } } : {}),
           ...(body.data.holdout ? { holdout: body.data.holdout } : {}),
@@ -917,7 +920,7 @@ export function mountAdminCdpRoutes(
       const insertedRow = (inserted.rows as Record<string, unknown>[])[0];
       if (insertedRow && body.data.delivery_status === "delivered") {
         const src = await ensureInAppSystemSource(tx, w.id);
-        await persistInboxEvent(tx, src, w.id, canonicalProfileId, buildInboxEvent("message_delivered", mapMessageRow(insertedRow), nowIso));
+        await persistInboxEvents(tx, src, w.id, canonicalProfileId, [buildInboxEvent("message_delivered", mapMessageRow(insertedRow), nowIso)]);
       }
       return "ok" as const;
     });
@@ -944,7 +947,7 @@ export function mountAdminCdpRoutes(
         include_audience_ids: z.array(z.string().uuid()).max(50).default([]),
         exclude_audience_ids: z.array(z.string().uuid()).max(50).default([]),
         ir: AudienceIRSchema.optional(),
-        context: z.enum(["analytics", "internal_personalization", "external_sync"]).default("internal_personalization"),
+        context: audienceContext.default("internal_personalization"),
       })
       .safeParse(rawJson);
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
@@ -959,25 +962,32 @@ export function mountAdminCdpRoutes(
 
     const client = await pool.connect();
     let inReadTx = false;
-    const evalIr = async (ir: z.infer<typeof AudienceIRSchema>): Promise<string[]> => {
-      const compiled = driver.compileAudience({ ...ir, workspaceId: w.id }, DEFAULT_COMMERCE_SCHEMA_GRAPH, {
-        context: body.data.context,
-        nowIso,
-        reconcileConsentWithdrawals: true,
-      });
-      const boundedSql = `${compiled.sql} LIMIT ${AUDIENCE_RESOLVE_MAX_PROFILES + 1}`;
-      const res = await client.query<{ profile_id: string }>(boundedSql, [...compiled.params]);
-      if (res.rows.length > AUDIENCE_RESOLVE_MAX_PROFILES) {
-        throw new AudienceCompileError(`audience resolution exceeded maximum of ${AUDIENCE_RESOLVE_MAX_PROFILES} profiles`);
-      }
-      return res.rows.map((r) => String(r.profile_id));
-    };
-
     try {
-      await client.query("BEGIN TRANSACTION READ ONLY");
+      await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
       inReadTx = true;
       await client.query("SET LOCAL statement_timeout = '10000'");
       await client.query("SET LOCAL lock_timeout = '3000'");
+      const { graph, version } = await loadDataGraphSnapshot(client, w.id);
+      if (version > 0 && body.data.exclude_audience_ids.length > 0) {
+        const readiness = await client.query<{ audiences_ready: boolean }>(
+          "SELECT audiences_ready FROM cdp_data_graphs WHERE workspace_id = $1::uuid", [w.id],
+        );
+        if (!readiness.rows[0]?.audiences_ready) throw new AudienceCompileError("Excluded audience memberships are being rebuilt.");
+      }
+      const evalIr = async (ir: z.infer<typeof AudienceIRSchema>): Promise<string[]> => {
+        const compiled = driver.compileAudience({ ...ir, workspaceId: w.id }, graph, {
+          context: body.data.context,
+          audienceMemberships: version > 0 ? "published" : undefined,
+          nowIso,
+          reconcileConsentWithdrawals: true,
+        });
+        const boundedSql = `${compiled.sql} LIMIT ${AUDIENCE_RESOLVE_MAX_PROFILES + 1}`;
+        const res = await client.query<{ profile_id: string }>(boundedSql, [...compiled.params]);
+        if (res.rows.length > AUDIENCE_RESOLVE_MAX_PROFILES) {
+          throw new AudienceCompileError(`audience resolution exceeded maximum of ${AUDIENCE_RESOLVE_MAX_PROFILES} profiles`);
+        }
+        return res.rows.map((r) => String(r.profile_id));
+      };
 
       const included = new Set<string>();
       if (body.data.ir) {
@@ -989,8 +999,8 @@ export function mountAdminCdpRoutes(
       const byId = new Map<string, z.infer<typeof AudienceIRSchema>>();
       const invalidIds: string[] = [];
       if (allIds.length > 0) {
-        const rows = await client.query<{ audience_id: string; ir_json: unknown }>(
-          "SELECT audience_id, ir_json FROM cdp_audiences WHERE workspace_id = $1::uuid AND audience_id = ANY($2::uuid[])",
+        const rows = await client.query<{ audience_id: string; ir_json: unknown; graph_usable: boolean }>(
+          "SELECT audience_id, ir_json, graph_usable FROM cdp_audiences WHERE workspace_id = $1::uuid AND audience_id = ANY($2::uuid[])",
           [w.id, allIds],
         );
         for (const r of rows.rows) {
@@ -998,7 +1008,7 @@ export function mountAdminCdpRoutes(
           try {
             assertAudienceIrBounds(r.ir_json);
             const parsed = AudienceIRSchema.safeParse(r.ir_json);
-            if (parsed.success) byId.set(aid, parsed.data);
+            if (parsed.success && r.graph_usable) byId.set(aid, parsed.data);
             else invalidIds.push(aid);
           } catch {
             invalidIds.push(aid);
@@ -1087,4 +1097,5 @@ export function mountAdminCdpRoutes(
   });
 
   mountAdminCdpCrudRoutes(admin, deps, workspaceOf);
+  mountIdrRoutes(admin, deps, workspaceOf);
 }

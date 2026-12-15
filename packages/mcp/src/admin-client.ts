@@ -1,4 +1,5 @@
 // Typed HTTP client for the Archway Connections Admin API (zero secret leakage, strict path encoding, manual redirect refusal).
+import { createHmac } from "node:crypto";
 import { makeScrubber, readBoundedText, scrubDeep } from "@archwayai/connections-sdk";
 
 export type ConnectionsAdminClientOptions = {
@@ -59,13 +60,22 @@ export class ConnectionsAdminClient {
     this.scrub = makeScrubber([this.adminKey]);
   }
 
+  approvalDigest(action: string, input: unknown): string {
+    const canonical = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(canonical);
+      if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, item]) => [key, canonical(item)]));
+      return value;
+    };
+    return createHmac("sha256", this.adminKey).update("connections-approval-v1\0").update(JSON.stringify(canonical({ baseUrl: this.baseUrl, action, input }))).digest("hex");
+  }
+
   private scrubBody(val: unknown): unknown {
     if (val === undefined || val === null) return val;
     if (typeof val === "string") return this.scrub(val).slice(0, 300);
     return scrubDeep(val, this.scrub);
   }
 
-  private async call<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown, query?: Record<string, string | number | undefined>): Promise<T> {
+  private async call<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown, query?: Record<string, string | number | undefined>, sensitive = false): Promise<T> {
     const qs = new URLSearchParams();
     if (query) {
       for (const [k, v] of Object.entries(query)) {
@@ -88,7 +98,7 @@ export class ConnectionsAdminClient {
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch (e) {
-      throw new AdminApiError(0, this.scrub(`Admin API request failed: ${(e as Error).message}`).slice(0, 300));
+      throw new AdminApiError(0, sensitive ? "Admin API request failed" : this.scrub(`Admin API request failed: ${(e as Error).message}`).slice(0, 300));
     }
 
     if (res.status >= 300 && res.status < 400) {
@@ -104,6 +114,7 @@ export class ConnectionsAdminClient {
     }
 
     if (!res.ok) {
+      if (sensitive) throw new AdminApiError(res.status, `Admin API HTTP ${res.status}`);
       const detail =
         parsed && typeof parsed === "object" && "detail" in parsed && typeof (parsed as { detail?: unknown }).detail === "string"
           ? `: ${(parsed as { detail: string }).detail}`
@@ -114,6 +125,18 @@ export class ConnectionsAdminClient {
     }
     return parsed as T;
   }
+
+  getTrackingPlan(workspace: string): Promise<unknown> { return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/tracking-plans`, undefined, undefined, true); }
+  listContractViolations(workspace: string): Promise<unknown> { return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/tracking-plans/violations`, undefined, undefined, true); }
+  putTrackingPlan(workspace: string, plan: Record<string, unknown>): Promise<unknown> { return this.call("PUT", `/admin/v1/workspaces/${seg(workspace)}/tracking-plans`, plan, undefined, true); }
+  getCdpDataGraph(workspace: string): Promise<unknown> { return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/cdp/data-graph`, undefined, undefined, true); }
+  putCdpDataGraph(workspace: string, graph: Record<string, unknown>): Promise<unknown> { return this.call("PUT", `/admin/v1/workspaces/${seg(workspace)}/cdp/data-graph`, { graph }, undefined, true); }
+  getCdpIdrPolicy(workspace: string): Promise<unknown> { return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/cdp/idr-policy`, undefined, undefined, true); }
+  putCdpIdrPolicy(workspace: string, policy: Record<string, unknown>): Promise<unknown> { return this.call("PUT", `/admin/v1/workspaces/${seg(workspace)}/cdp/idr-policy`, policy, undefined, true); }
+  listCdpIdrConflicts(workspace: string): Promise<unknown> { return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/cdp/idr-conflicts`, undefined, undefined, true); }
+  listCdpAccounts(workspace: string): Promise<unknown> { return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/cdp/accounts`, undefined, undefined, true); }
+  getCdpAccount(workspace: string, accountId: string): Promise<unknown> { return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/cdp/accounts/${seg(accountId)}`, undefined, undefined, true); }
+  splitCdpProfile(workspace: string, profileId: string, body: { id_type: string; id_value_norm: string; reason: string }): Promise<unknown> { return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/profiles/${seg(profileId)}/split`, body, undefined, true); }
 
   healthz(): Promise<{ ok: boolean }> {
     return this.call("GET", "/healthz");

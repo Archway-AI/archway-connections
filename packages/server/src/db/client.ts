@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { CDP_OPTIONAL_SQL } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
@@ -28,10 +29,22 @@ export async function runMigrations(db: Db): Promise<void> {
 
 /** Applies optional CDP, Unified JourneyEngine, and Bell Inbox DDL idempotently on top of an existing Connections DB. */
 export async function runCdpMigrations(db: Db): Promise<void> {
-  const statements = CDP_OPTIONAL_SQL.split(/;\s*(?:\n|$)/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  for (const stmt of statements) {
-    await db.execute(sql.raw(stmt));
-  }
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('connections:cdp:migrate', 0))`);
+    await tx.execute(sql`CREATE TABLE IF NOT EXISTS cdp_schema_migrations (
+      name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
+    )`);
+    const migration = "0011_cdp_v1_1a_composable_core.sql";
+    // The marker commits atomically with both the baseline schema and the companion migration.
+    const claimed = await tx.execute(sql`INSERT INTO cdp_schema_migrations(name) VALUES (${migration})
+      ON CONFLICT DO NOTHING RETURNING name`);
+    if (!claimed.rowCount) return;
+
+    const statements = CDP_OPTIONAL_SQL.split(/;\s*(?:\n|$)/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const stmt of statements) await tx.execute(sql.raw(stmt));
+    const core = readFileSync(new URL(`../../migrations/${migration}`, import.meta.url), "utf8");
+    await tx.execute(sql.raw(core));
+  });
 }
