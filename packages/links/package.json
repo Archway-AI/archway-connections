@@ -1,0 +1,52 @@
+{
+  "name": "@archwayai/connections-links",
+  "version": "0.1.0",
+  "description": "Owned Universal Links (AASA), Android App Links (assetlinks.json), branded short URLs, zero-dependency SVG QR codes, and App-Store-compliant deterministic deferred deep links for Archway Connections.",
+  "keywords": [
+    "archway",
+    "connections",
+    "deep-linking",
+    "universal-links",
+    "app-links",
+    "deferred-deep-linking",
+    "short-links",
+    "qr-code",
+    "privacy"
+  ],
+  "author": "Archway AI",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "import": "./dist/index.js"
+      }
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Archway-AI/archway-connections.git",
+    "directory": "packages/links"
+  },
+  "bugs": {
+    "url": "https://github.com/Archway-AI/archway-connections/issues"
+  },
+  "homepage": "https://github.com/Archway-AI/archway-connections/tree/main/packages/links#readme"
+}

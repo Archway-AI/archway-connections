@@ -43,6 +43,8 @@ export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETEN
     SELECT id FROM tracking_plan_violations WHERE occurred_at < ${cutoff(retention.logDays)} ORDER BY occurred_at LIMIT ${batch})`));
   await loop(() => del(sql`DELETE FROM tracking_plan_windows WHERE ctid IN (
     SELECT ctid FROM tracking_plan_windows WHERE minute < ${cutoff(1)} ORDER BY minute LIMIT ${batch})`));
+  await loop(() => del(sql`DELETE FROM deferred_link_intents WHERE id IN (
+    SELECT id FROM deferred_link_intents WHERE expires_at < ${now} OR (consumed_at IS NOT NULL AND consumed_at < ${cutoff(retention.logDays)}) ORDER BY expires_at LIMIT ${batch})`));
   // The same statement records, per destination, how far back finished deliveries are gone. Replay reads it: an event older than that with no delivery row may have been delivered.
   const delCutoff = cutoff(retention.deliveriesDays);
   const dels = await loop(async () => (await deps.db.execute<{ n: number }>(sql`
@@ -446,6 +448,15 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
                 OR btrim(COALESCE(last_identity ->> 'instance_id', '')) = ANY(${pgRetlVals})
                 ${lowerUuidRetl}
               )`,
+      );
+    }
+
+    // 2c. Purge any deferred deep-link intents bound to erased profile UUIDs (core table, safe in both CDP=0 and CDP=1).
+    if (erasedUuidList.length > 0) {
+      await tx.db.execute(
+        sql`DELETE FROM deferred_link_intents
+            WHERE workspace_id = ${workspaceId}::uuid
+              AND profile_id = ANY(${pgUuidArray(erasedUuidList)})`,
       );
     }
 

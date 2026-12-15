@@ -37,6 +37,7 @@ export type Deps = {
   /** Explicit loopback fixtures. Never populated by HTTP requests or environment configuration. */
   warehouseLoopbackOrigin?: string;
   cohortLoopbackOrigin?: string;
+  linksLoopbackOrigin?: string;
   /** Optional edge ingress volume & bot guardrail (bot UA dropping + deterministic event drop/sampling). */
   ingressGuard?: IngressGuardConfig;
 };

@@ -31,6 +31,7 @@ import { drain } from "./worker.ts";
 import { Metrics, renderMetrics } from "./metrics.ts";
 import { runDueCohortSyncs } from "./cdp/cohort-sync.ts";
 import { mountAdminCdpRoutes, mountShopperInAppRoutes } from "./cdp/routes.ts";
+import { mountAdminLinkRoutes, mountPubLinkRoutes, mountPublicLinkRoutes } from "./links/routes.ts";
 import { evaluateIngressGuard } from "./ingress-guard.ts";
 import { listTrackingPlans, listTrackingViolations, MAX_TRACKING_VIOLATIONS, putTrackingPlan } from "./contracts/plans.ts";
 import { parseTrackingPlan } from "./contracts/rules.ts";
@@ -88,6 +89,8 @@ export function createApp(deps: Deps) {
   });
 
   app.get("/healthz", (c) => c.json({ ok: true }));
+  // Owned Universal Links (AASA), Android App Links (assetlinks.json), and public short-link click router.
+  mountPublicLinkRoutes(app, deps);
   // Prometheus text. Behind the admin key: queue depth by destination is business information. Counters are this process's own (the worker serves the same on its own port).
   app.get("/metrics", async (c) => {
     if (!deps.adminKey || !safeEqual(c.req.header("authorization") ?? "", `Bearer ${deps.adminKey}`)) return c.json({ error: "unauthorized" }, 401);
@@ -221,6 +224,7 @@ export function createApp(deps: Deps) {
   pub.post("/alias", handleTyped("alias", "alias", "alias"));
   pub.post("/a", handleTyped("alias", "alias", "alias"));
   pub.post("/consent", handleTyped("consent", "consent_updated", "consent"));
+  mountPubLinkRoutes(pub, deps);
   // ---- Engine source: the commerce engine's outbox deliveries, signed like Shopify webhooks.
   app.post("/v1/sources/engine", bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge }), async (c) => {
     const nowMs = nowOf(deps).getTime();
@@ -768,6 +772,7 @@ function adminApp(deps: Deps) {
     if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 200" }, 400);
     return c.json(await listEngineRejections(deps, w.id, { orderId: q.order_id, limit: limit.value }));
   });
+  mountAdminLinkRoutes(admin, deps, workspaceOf);
   if (deps.cdpEnabled) {
     mountAdminCdpRoutes(admin, deps, workspaceOf);
   }
