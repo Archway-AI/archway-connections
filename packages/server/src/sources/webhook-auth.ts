@@ -63,6 +63,14 @@ export async function readWebhookBytes(body: ReadableStream<Uint8Array> | null, 
   }
 }
 
+// Node 24 supplies the original numeric lexeme to the reviver. Preserve opaque IDs before
+// JS rounds a 64-bit integer. Leave amounts, quantities and timestamps numeric.
+function preserveIds(name: string, value: unknown, context?: { source?: string }) {
+  if ((name === "id" || name.endsWith("_id")) && typeof value === "number" &&
+      context?.source && /^\d+$/.test(context.source)) return context.source;
+  return value;
+}
+
 export async function authenticateWebhook(
   deps: Deps, kind: WebhookProvider, sourceId: string, headers: Headers, raw: Uint8Array, now: Date,
 ) {
@@ -82,7 +90,7 @@ export async function authenticateWebhook(
 
   let payload: Record<string, unknown>;
   try {
-    payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
+    payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw), preserveIds);
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) return;
   } catch {
     return;

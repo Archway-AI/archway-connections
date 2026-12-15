@@ -212,6 +212,9 @@ public actor ConnectionsClient {
     var parts = URLComponents(
       url: host.appendingPathComponent("v1/links/resolve"), resolvingAgainstBaseURL: false)
     parts?.queryItems = [URLQueryItem(name: "code", value: code)]
+    // A form-style query decoder interprets a literal plus as a space.
+    let encoded = parts?.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+    parts?.percentEncodedQuery = encoded
     guard let url = parts?.url else { throw ConnectionsError.invalidHost }
     return try await perform(URLRequest(url: url))
   }

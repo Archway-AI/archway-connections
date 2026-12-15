@@ -44,7 +44,7 @@ cannot emit that format. No collector follows URLs or fetches enrichment data.
   single-currency refund transactions and emits `order_refunded`.
   `checkouts/create` and `checkouts/update` produce `checkout_started`.
   `customers/create` and `customers/update` produce `identify`. Customer and
-  checkout keys include a digest of the signed revision so two edits within
+  checkout keys include a canonical digest of the signed JSON so two edits within
   a second remain distinct. Changing the unsigned webhook UUID has no effect.
 - Shopify customer events carry separate `email_marketing_consent` and
   `sms_marketing_consent` properties. Both must be subscribed for an already
@@ -54,7 +54,8 @@ cannot emit that format. No collector follows URLs or fetches enrichment data.
 - Stripe uses the signed event `id`, `created` and `data.object`.
   `checkout.session.completed` and `invoice.paid` emit `order_completed`.
   `charge.refunded` emits `order_refunded` using the change in `amount_refunded`
-  from `data.previous_attributes` (zero for a first refund). Subscription
+  from `data.previous_attributes`. Supply the signed prior amount, including
+  zero for the first refund. Missing history is rejected. Subscription
   updates and deletions produce `subscription_updated` and
   `subscription_cancelled` respectively. These are ordinary input events.
 - For Zendesk and Gorgias send `event_id`, `event` (`ticket.created`,
@@ -69,6 +70,11 @@ cannot emit that format. No collector follows URLs or fetches enrichment data.
   `medium`, `campaign_id`, `ad_group_id`, `device_id` and `customer_user_id`.
   Device identity follows the consent gate. No mobile attribution service or
   deferred-link resolver is required.
+
+Shopify, Stripe and helpdesk customer IDs are provider-local. The collector uses
+`{provider}:{source_id}:{customer_id}` as the user ID and keeps the original
+`customer_id` when identity linking is allowed. Map attribution
+`customer_user_id` only to a genuine workspace identity.
 
 The same tracking plan, ingestion guard, consent gate, erasure checks and
 transactional routing run with either CDP setting. Configure destination event

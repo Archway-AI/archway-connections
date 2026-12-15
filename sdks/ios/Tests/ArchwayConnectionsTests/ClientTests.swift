@@ -167,4 +167,20 @@ final class ClientTests: XCTestCase {
     let remaining = await client.queuedEventCount
     XCTAssertEqual(remaining, 0)
   }
+  func testLinksEncodePlusAndKeepCustomerCredentialsOutOfRequests() async throws {
+    let received = ReceivedRequest()
+    let server = try LoopbackServer { received.store($0) }
+    defer { server.stop() }
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let client = try ConnectionsClient(host: server.url, writeKey: "fixture", queueURL: url)
+    _ = try await client.resolveLink(code: "abc+123")
+    XCTAssertEqual(received.load()?.path, "/v1/links/resolve?code=abc%2B123")
+    XCTAssertNil(received.load()?.authorization)
+    let deferred = try LoopbackServer { received.store($0) }
+    defer { deferred.stop() }
+    let app = try ConnectionsClient(host: deferred.url, writeKey: "fixture", queueURL: url)
+    _ = try await app.resolveDeferredLink(token: "opaque")
+    XCTAssertEqual(received.load()?.path, "/v1/links/resolve-deferred")
+    XCTAssertNil(received.load()?.authorization)
+  }
 }

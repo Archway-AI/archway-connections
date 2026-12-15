@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
-import { toMinor } from "@archwayai/connections-spec";
+import { allowsIdentityLinking, sanitizeIdentityId, toMinor } from "@archwayai/connections-spec";
 import type { ConsentScope } from "@archwayai/connections-spec";
+import { canonicalJson } from "../retl/runner.ts";
 import { sha256Hex } from "../secrets.ts";
 import { engineEventFrom } from "./engine.ts";
 import type { WebhookProvider } from "./providers.ts";
@@ -33,7 +33,7 @@ function channelConsent(value: unknown) {
   return "unknown";
 }
 
-function shopify(topic: string, p: Obj, at: string, raw: Uint8Array): Mapped | undefined {
+function shopify(topic: string, p: Obj, at: string): Mapped | undefined {
   const resourceId = id(p.id);
   if (!resourceId || (p.topic !== undefined && p.topic !== topic)) return;
   // Shopify signs only the body. Check the resource type independently of the topic and
@@ -44,7 +44,7 @@ function shopify(topic: string, p: Obj, at: string, raw: Uint8Array): Mapped | u
     if (!resource || resource[2] !== resourceId || !topic.startsWith(resource[1]!.toLowerCase() + "s/")) return;
   }
   // The signed revision clock has second precision. Preserve distinct edits within the same second.
-  const revision = () => createHash("sha256").update(raw).digest("hex");
+  const revision = () => sha256Hex(canonicalJson(p));
   const refund = Array.isArray(p.transactions) && id(p.order_id);
   const order = p.order_number !== undefined || p.financial_status !== undefined || gid?.startsWith("gid://shopify/Order/");
   const checkout = !order && (text(p.token) || gid?.startsWith("gid://shopify/Checkout/"));
@@ -116,7 +116,8 @@ function stripe(p: Obj): Mapped | undefined {
   const orderId = id(object(record.metadata)?.order_id) ?? id(record.payment_intent) ?? objectId;
   const properties = { currency: code, order_id: orderId };
   if (p.type === "charge.refunded") {
-    const previous = object(data?.previous_attributes)?.amount_refunded ?? 0;
+    // The charge total is cumulative. Missing history cannot establish a first refund.
+    const previous = object(data?.previous_attributes)?.amount_refunded;
     const total = record.amount_refunded;
     if (!minor(previous) || !minor(total) || total <= previous) return;
     return { ...common, name: "order_refunded", properties: { ...properties, value_minor: total - previous } };
@@ -158,17 +159,26 @@ function postback(p: Obj): Mapped | undefined {
 }
 
 export function mapWebhook(
-  kind: WebhookProvider, topic: string, payload: Obj, occurredAt: string, sourceId: string, scope: ConsentScope, raw: Uint8Array,
+  kind: WebhookProvider, topic: string, payload: Obj, occurredAt: string, sourceId: string, scope: ConsentScope,
 ) {
   let mapped: Mapped | undefined;
   switch (kind) {
-    case "shopify": mapped = shopify(topic, payload, occurredAt, raw); break;
+    case "shopify": mapped = shopify(topic, payload, occurredAt); break;
     case "stripe": mapped = stripe(payload); break;
     case "gorgias":
     case "zendesk": mapped = helpdesk(payload); break;
     default: mapped = postback(payload);
   }
   if (!mapped) return;
+  // Only an explicitly mapped customer_user_id on a postback belongs to the workspace's ID space.
+  // Filter placeholder identities before adding the prefix, so "guest" cannot become a real person.
+  const local = kind === "shopify" || kind === "stripe" || kind === "zendesk" || kind === "gorgias";
+  const userId = sanitizeIdentityId(mapped.userId);
+  const properties: Obj = { ...mapped.properties, provider: kind };
+  if (local && userId) properties.customer_id = userId;
+  if (!allowsIdentityLinking(scope)) {
+    for (const key of ["refund_id", "ticket_id", "subscription_id"]) delete properties[key];
+  }
   // A channel choice can restrict this event. It cannot grant general ad consent or withdraw other channels.
   return {
     scope: mapped.capMarketing && scope === "marketing" ? "analytics" as const : scope,
@@ -176,8 +186,8 @@ export function mapWebhook(
       event_id: sha256Hex(JSON.stringify([kind, sourceId, mapped.key])),
       event_name: mapped.name, type: mapped.name === "identify" ? "identify" : "track",
       source: "server", build: "webhook-" + kind, occurred_at: occurredAt,
-      identity: { user_id: mapped.userId }, traits: mapped.traits, context: mapped.context,
-      properties: { ...mapped.properties, provider: kind },
+      identity: { user_id: local && userId ? `${kind}:${sourceId}:${userId}` : userId },
+      traits: mapped.traits, context: mapped.context, properties,
     },
   };
 }

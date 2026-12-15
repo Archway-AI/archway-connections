@@ -230,20 +230,20 @@ export function createApp(deps: Deps) {
   mountPubLinkRoutes(pub, deps);
   const webhookLimiter = new MemoryRateLimiter();
   app.post("/v1/sources/webhooks/:provider/:sourceId", async (c) => {
-    const now = nowOf(deps);
-    const pre = webhookLimiter.take(clientIp(c, trustProxy) ?? "global", ENGINE_PREAUTH_RATE_LIMIT_PER_MIN, now.getTime());
+    const pre = webhookLimiter.take(clientIp(c, trustProxy) ?? "global", ENGINE_PREAUTH_RATE_LIMIT_PER_MIN, nowOf(deps).getTime());
     if (!pre.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(pre.retryAfterSec) });
     const { provider, sourceId } = c.req.param();
     const unauthorized = () => c.json({ error: "unauthorized" }, 401);
     if (!isWebhookProvider(provider) || !UUID_RE.test(sourceId)) return unauthorized();
     const raw = await readWebhookBytes(c.req.raw.body, MAX_BODY_BYTES);
     if (!raw) return tooLarge(c);
+    const now = nowOf(deps);
     const verified = await authenticateWebhook(deps, provider, sourceId, c.req.raw.headers, raw, now);
     if (!verified) return unauthorized();
     const { source, payload, occurredAt } = verified;
     const slot = await takeSourceSlot(deps.db, source.id, source.rateLimitPerMinute, now);
     if (!slot.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(slot.retryAfterSec) });
-    const mapped = mapWebhook(provider, c.req.header("x-shopify-topic") ?? "", payload, occurredAt, source.id, source.defaultConsentScope, raw);
+    const mapped = mapWebhook(provider, c.req.header("x-shopify-topic") ?? "", payload, occurredAt, source.id, source.defaultConsentScope);
     if (!mapped) return c.json({ error: "invalid_webhook" }, 400);
     const { kept, dropped } = filterWithIngressGuard(source, [mapped.event], meta(c));
     if (dropped.length) return c.json(dropped[0]!, 202);

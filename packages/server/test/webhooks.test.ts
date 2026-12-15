@@ -18,7 +18,7 @@ const providers = ["shopify", "stripe", "zendesk", "gorgias", ...mmps];
 type Hook = { kind: string; id: string; secret: string };
 type Payload = Record<string, unknown>;
 
-function sign(h: Hook, raw: string, date = at) {
+function sign(h: Hook, raw: string, date = at): Record<string, string> {
   const mac = (prefix = "", encoding: "hex" | "base64" = "hex") =>
     createHmac("sha256", h.secret).update(prefix).update(raw).digest(encoding);
   const ts = Date.parse(date) / 1000;
@@ -85,7 +85,7 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
 
   async function send(h: Hook, body: Payload, options: { date?: string; headers?: Record<string, string>; raw?: string } = {}) {
     const raw = JSON.stringify(body, null, 2);
-    const headers = { ...sign(h, raw, options.date), ...options.headers } as Record<string, string>;
+    const headers = { ...sign(h, raw, options.date), ...options.headers };
     const res = await fetch(`${origin}/v1/sources/webhooks/${h.kind}/${h.id}`, { method: "POST", body: options.raw ?? raw, headers });
     const text = await res.text();
     assert.ok(!text.includes(h.secret));
@@ -163,7 +163,8 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
     assert.equal(event.properties.value_minor, 3001);
     assert.equal(event.properties.currency, "USD");
     assert.equal(event.traits.email, "buyer@example.test");
-    assert.equal(event.identity.user_id, "819");
+    assert.equal(event.identity.user_id, `shopify:${h.id}:819`);
+    assert.equal(event.properties.customer_id, "819");
     assert.deepEqual(event.properties.items, [{ item_id: "27", variant_id: "52", quantity: 2, price_minor: 1500, name: "Café" }]);
     assert.equal((await send(h, order)).json.status, "deduplicated");
     const tx = { kind: "refund", status: "success", amount: "1.55", currency: "USD" };
@@ -239,6 +240,66 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
     assert.equal((await send(h, ev)).code, 401);
   });
 
+  it("strips provider record references on unknown and denied consent", async () => {
+    for (const scope of ["unknown", "denied"]) {
+      const options = { default_consent_scope: scope };
+      const shop = await provision("shopify", options);
+      const payments = await provision("stripe", options);
+      const helpdesk = await provision("zendesk", options);
+      const refund = await accept(shop, { id: "ref_private", order_id: 511, created_at: at, transactions: [
+        { status: "success", kind: "refund", amount: "1.00", currency: "USD" },
+      ] }, "order_refunded", "refunds/create");
+      const sub = await accept(payments, stripe("sub_evt", "customer.subscription.deleted"), "subscription_cancelled");
+      const support = await accept(helpdesk, ticket("evt_ticket"), "support_ticket_created");
+      assert.deepEqual([refund.properties.refund_id, sub.properties.subscription_id, support.properties.ticket_id],
+        [undefined, undefined, undefined]);
+    }
+  });
+
+  it("separates provider-local customer keys without elevating poison identifiers", async () => {
+    const h = hooks.gorgias!;
+    const other = await provision("gorgias");
+    const sample = { ...ticket("overlap"), ticket: { id: 791, requester_id: "819" } };
+    const one = await accept(h, sample, "support_ticket_created");
+    const two = await accept(other, sample, "support_ticket_created");
+    assert.equal(one.identity.user_id, `gorgias:${h.id}:819`);
+    assert.notEqual(one.identity.user_id, two.identity.user_id);
+    const empty = await accept(h, { ...ticket("missing"), ticket: { id: 792, requester_id: "guest" } }, "support_ticket_created");
+    assert.equal(empty.identity.user_id, null);
+  });
+
+  it("deduplicates equivalent signed Shopify revisions regardless of JSON formatting", async () => {
+    const h = hooks.shopify!;
+    const a = { id: 7881, updated_at: at, token: "key", currency: "USD", subtotal_price: "1.50" };
+    const b = { currency: "USD", subtotal_price: "1.50", updated_at: at, id: 7881, token: "key" };
+    const initial = await accept(h, a, "checkout_started", "checkouts/create");
+    const raw = JSON.stringify(b);
+    const replay = await send(h, b, { raw, headers: { ...sign(h, raw), "x-shopify-topic": "checkouts/update" } });
+    assert.equal(replay.json.status, "deduplicated");
+    assert.equal(replay.json.event_id, initial.event_id);
+  });
+
+  it("preserves large integer Shopify order, item and customer identifiers", async () => {
+    const h = hooks.shopify!;
+    const raw = JSON.stringify(order).replace('"id":512', '"id":9012345678901234567')
+      .replace('"id":819', '"id":9012345678901234568').replace('"product_id":27', '"product_id":9012345678901234569');
+    const response = await send(h, {}, { raw, headers: sign(h, raw) });
+    assert.equal(response.json.status, "accepted");
+    const [row] = await t.db.select().from(events).where(eq(events.eventId, response.json.event_id));
+    const event = row!.payload as ArchwayEvent;
+    assert.equal(event.properties.order_id, "9012345678901234567");
+    assert.equal(event.properties.customer_id, "9012345678901234568");
+    assert.equal((event.properties.items as Payload[])[0]!.item_id, "9012345678901234569");
+  });
+
+  it("requires signed evidence for Stripe's prior cumulative refund", async () => {
+    const h = hooks.stripe!;
+    const missing = stripe("unknown_prior", "charge.refunded", { amount_refunded: 805 });
+    assert.equal((await send(h, missing)).code, 400);
+    const first = { ...missing, data: { ...missing.data, previous_attributes: { amount_refunded: 0 } } };
+    assert.equal((await accept(h, first, "order_refunded")).properties.value_minor, 805);
+  });
+
   it("maps Stripe types and uses the delta for successive partial refunds", async () => {
     const h = hooks.stripe!;
     for (const [kind, name, fields, amount] of [
@@ -252,7 +313,7 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
       const data = { ...body.data, previous_attributes: { amount_refunded: 700 } };
       const event = await accept(h, { ...body, data }, name);
       assert.equal(event.properties.value_minor, amount);
-      assert.equal(event.identity.user_id, "cus_921");
+      assert.equal(event.identity.user_id, `stripe:${h.id}:cus_921`);
     }
   });
 
