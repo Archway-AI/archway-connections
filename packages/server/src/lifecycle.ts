@@ -118,6 +118,16 @@ export async function hasAnyErasureTombstone(db: Deps["db"], workspaceId: string
   return res.rows.length > 0;
 }
 
+/** Matches all candidate hashes in one read after the caller has acquired the relevant locks. */
+export async function findErasureTombstones(db: Deps["db"], workspaceId: string, hashes: readonly string[]): Promise<Set<string>> {
+  if (hashes.length === 0) return new Set();
+  const res = await db.execute<{ person_key_hash: string }>(
+    sql`SELECT person_key_hash FROM privacy_erasure_tombstones
+        WHERE workspace_id = ${workspaceId}::uuid AND person_key_hash = ANY(${sql.param(hashes)}::text[])`,
+  );
+  return new Set(res.rows.map((row) => row.person_key_hash));
+}
+
 function cdpIdentityLookupPairs(subject: PersonSubject, keys: readonly string[]): { idTypes: string[]; idValues: string[]; directProfileIds: string[] } {
   const idTypes: string[] = [];
   const idValues: string[] = [];

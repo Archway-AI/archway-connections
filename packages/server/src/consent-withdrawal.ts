@@ -26,10 +26,10 @@ const trimmedPrefixed = (keys: readonly string[], prefix: "iid:" | "uid:"): stri
   [...new Set(keys.filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length).trim()).filter(Boolean))];
 
 /** Records the withdrawal and stops what it forbids. Returns how many deliveries it stopped. Runs in the ingest transaction. */
-export async function recordWithdrawal(deps: Deps, workspaceId: string, keys: string[], scope: ConsentScope, at: Date, dests: DestinationRow[]): Promise<number> {
+export async function recordWithdrawal(deps: Deps, workspaceId: string, keys: string[], scope: ConsentScope, at: Date, dests: DestinationRow[], snapshot?: WithdrawalSnapshot): Promise<number> {
   if (keys.length === 0 || scope === "marketing") return 0;
   const now = nowOf(deps);
-  await deps.db.insert(consentWithdrawals).values(keys.map((personKey) => ({ workspaceId, personKey, scope, effectiveAt: at, updatedAt: now })))
+  const upsert = deps.db.insert(consentWithdrawals).values(keys.map((personKey) => ({ workspaceId, personKey, scope, effectiveAt: at, updatedAt: now })))
     .onConflictDoUpdate({
       target: [consentWithdrawals.workspaceId, consentWithdrawals.personKey],
       set: {
@@ -38,6 +38,15 @@ export async function recordWithdrawal(deps: Deps, workspaceId: string, keys: st
         effectiveAt: sql`greatest(excluded.effective_at, consent_withdrawals.effective_at)`, updatedAt: now,
       },
     });
+  if (snapshot) {
+    const updated = await upsert.returning({
+      person_key: consentWithdrawals.personKey, scope: consentWithdrawals.scope, effective_at: consentWithdrawals.effectiveAt,
+      trimmed_value: sql<string>`btrim(substring(${consentWithdrawals.personKey} from 5))`,
+    });
+    for (const row of updated) snapshot.set(row);
+  } else {
+    await upsert;
+  }
   const forbidden = dests.filter((d) => { const c = categoryOf(deps, d); return c !== undefined && !satisfies(scope, c); }).map((d) => d.id);
   if (forbidden.length === 0) return 0;
   const trimmedIids = trimmedPrefixed(keys, "iid:");
@@ -58,22 +67,69 @@ export async function recordWithdrawal(deps: Deps, workspaceId: string, keys: st
 
 const rankSql = (col: string) => `case ${col} when 'denied' then 0 when 'unknown' then 1 when 'analytics' then 2 else 3 end`;
 
-/** The strictest withdrawal that covers this event (it occurred before the withdrawal), or undefined. Matches legacy whitespace-padded iid:/uid: withdrawal keys too. */
-export async function withdrawalFor(deps: Deps, workspaceId: string, keys: string[], occurredAt: Date): Promise<ConsentScope | undefined> {
-  if (keys.length === 0) return undefined;
+type WithdrawalRow = { person_key: string; scope: ConsentScope; effective_at: Date | string; trimmed_value: string };
+type Coverage = { scope: ConsentScope; effectiveAtMs: number };
+
+const normalizedLookupKey = (key: string): string | undefined => {
+  if (!key.startsWith("iid:") && !key.startsWith("uid:")) return undefined;
+  const value = key.slice(4).trim();
+  return value ? key.slice(0, 4) + value : undefined;
+};
+
+/** Holds the exact and legacy-key matches for the batch's person keys. */
+export class WithdrawalSnapshot {
+  private readonly exact = new Map<string, Coverage>();
+  private readonly padded = new Map<string, Map<string, Coverage>>();
+
+  set(row: WithdrawalRow): void {
+    const effectiveAtMs = row.effective_at instanceof Date ? row.effective_at.getTime() : Date.parse(row.effective_at);
+    const coverage = { scope: row.scope, effectiveAtMs };
+    this.exact.set(row.person_key, coverage);
+    const prefix = row.person_key.slice(0, 4);
+    if ((prefix === "iid:" || prefix === "uid:") && row.trimmed_value) {
+      const key = prefix + row.trimmed_value;
+      const aliases = this.padded.get(key) ?? new Map<string, Coverage>();
+      aliases.set(row.person_key, coverage);
+      this.padded.set(key, aliases);
+    }
+  }
+
+  forEvent(keys: readonly string[], occurredAt: Date): ConsentScope | undefined {
+    let scope: ConsentScope | undefined;
+    const atMs = occurredAt.getTime();
+    const cover = (entry: Coverage | undefined) => {
+      if (entry && entry.effectiveAtMs > atMs && (scope === undefined || RANK[entry.scope] < RANK[scope])) scope = entry.scope;
+    };
+    for (const key of keys) {
+      cover(this.exact.get(key));
+      const normalized = normalizedLookupKey(key);
+      if (normalized) {
+        for (const entry of this.padded.get(normalized)?.values() ?? []) cover(entry);
+      }
+    }
+    return scope;
+  }
+}
+
+/** Fetch the union of withdrawals once, retaining each row's effective timestamp. */
+export async function loadWithdrawalSnapshot(deps: Deps, workspaceId: string, keys: readonly string[]): Promise<WithdrawalSnapshot> {
+  const snapshot = new WithdrawalSnapshot();
+  if (keys.length === 0) return snapshot;
   const trimmedIids = trimmedPrefixed(keys, "iid:");
   const trimmedUids = trimmedPrefixed(keys, "uid:");
-  const paddedIid = trimmedIids.length > 0 ? sql` OR (person_key LIKE 'iid:%' AND btrim(substring(person_key from 5)) = ANY(${pgTextArray(trimmedIids)}))` : sql``;
-  const paddedUid = trimmedUids.length > 0 ? sql` OR (person_key LIKE 'uid:%' AND btrim(substring(person_key from 5)) = ANY(${pgTextArray(trimmedUids)}))` : sql``;
-  const res = await deps.db.execute<{ scope: ConsentScope; effective_at: Date | string }>(
-    sql`SELECT scope, effective_at FROM consent_withdrawals
+  const paddedIid = trimmedIids.length > 0 ? sql` OR (person_key LIKE 'iid:%' AND btrim(substring(person_key from 5)) = ANY(${sql.param(trimmedIids)}::text[]))` : sql``;
+  const paddedUid = trimmedUids.length > 0 ? sql` OR (person_key LIKE 'uid:%' AND btrim(substring(person_key from 5)) = ANY(${sql.param(trimmedUids)}::text[]))` : sql``;
+  const res = await deps.db.execute<WithdrawalRow>(
+    sql`SELECT person_key, scope, effective_at, btrim(substring(person_key from 5)) AS trimmed_value FROM consent_withdrawals
         WHERE workspace_id = ${workspaceId}::uuid
-          AND (person_key = ANY(${pgTextArray(keys)})${paddedIid}${paddedUid})`,
+          AND (person_key = ANY(${sql.param(keys)}::text[])${paddedIid}${paddedUid})`,
   );
-  const covering = res.rows.filter((r) => {
-    const ms = r.effective_at instanceof Date ? r.effective_at.getTime() : Date.parse(String(r.effective_at));
-    return ms > occurredAt.getTime();
-  });
-  if (covering.length === 0) return undefined;
-  return covering.reduce((a, b) => (RANK[b.scope] < RANK[a.scope] ? b : a)).scope;
+  for (const row of res.rows) snapshot.set(row);
+  return snapshot;
+}
+
+/** Matches the strictest withdrawal covering the event, including legacy whitespace-padded keys. */
+export async function withdrawalFor(deps: Deps, workspaceId: string, keys: string[], occurredAt: Date): Promise<ConsentScope | undefined> {
+  const snapshot = await loadWithdrawalSnapshot(deps, workspaceId, keys);
+  return snapshot.forEvent(keys, occurredAt);
 }

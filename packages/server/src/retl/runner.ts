@@ -1,6 +1,7 @@
 // Reverse ETL SQL diff runner: executes read-only Postgres or ClickHouse SQL queries, diffs rows by SHA-256 hash
 // against `retl_sync_state` (zero raw PII stored in diff state), and emits canonical server events into `ingestRaw`.
 import { createHash, randomUUID } from "node:crypto";
+import { hashRetlRowsBatch } from "@archwayai/connections-cdp";
 import { ConsentScope, EventName, parseEvent, satisfies } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { MissingCredentials } from "@archwayai/connections-sdk";
@@ -179,7 +180,7 @@ function ownCell(row: Record<string, unknown>, col: string): unknown {
   return Object.hasOwn(row, col) ? row[col] : undefined;
 }
 
-function projectRow(row: Record<string, unknown>, sync: RetlSyncRow): ProjectedRow {
+function projectRow(row: Record<string, unknown>, sync: RetlSyncRow): Omit<ProjectedRow, "rowHash"> {
   const rowKey = asString(ownCell(row, sync.primaryKeyColumn));
   if (!rowKey) throw new RetlSafeError(`Reverse ETL row is missing primary key column '${sync.primaryKeyColumn}'`);
 
@@ -239,8 +240,7 @@ function projectRow(row: Record<string, unknown>, sync: RetlSyncRow): ProjectedR
       }
     : {};
 
-  const rowHash = sha256(canonicalJson({ identity, traits, properties, consent: { scope: effectiveConsentScope } }));
-  return { rowKey, rowHash, identity, traits, properties, consent, effectiveConsentScope, storedIdentity };
+  return { rowKey, identity, traits, properties, consent, effectiveConsentScope, storedIdentity };
 }
 
 export type RetlRunOptions = {
@@ -365,10 +365,16 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
     if (!dryRun) await assertAndRenewLease(deps, sync.id, leaseToken!);
 
     const projected = new Map<string, ProjectedRow>();
-    for (const raw of rawRows) {
-      const p = projectRow(raw, sync);
-      if (projected.has(p.rowKey)) throw new RetlSafeError("Reverse ETL query returned duplicate primary key values");
-      projected.set(p.rowKey, p);
+    for (let offset = 0; offset < rawRows.length; offset += INGEST_CHUNK_SIZE) {
+      const rows = rawRows.slice(offset, offset + INGEST_CHUNK_SIZE).map((raw) => projectRow(raw, sync));
+      // These are already mapped JS objects. Re-encoding them as NDJSON can change decimal rounding.
+      const hashes = hashRetlRowsBatch(rows.map(({ identity, traits, properties, effectiveConsentScope }) =>
+        ({ identity, traits, properties, consent: { scope: effectiveConsentScope } }),
+      ));
+      rows.forEach((row, i) => {
+        if (projected.has(row.rowKey)) throw new RetlSafeError("Reverse ETL query returned duplicate primary key values");
+        projected.set(row.rowKey, { ...row, rowHash: hashes[i]! });
+      });
     }
 
     const existingRows = await deps.db.select().from(retlSyncState).where(eq(retlSyncState.syncId, sync.id));

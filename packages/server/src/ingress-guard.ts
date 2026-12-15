@@ -2,9 +2,7 @@
 // Opt-in pre-storage protection against automated crawler traffic, runaway noisy event bursts,
 // and configurable deterministic SHA-256 event sampling (retries always yield the identical keep/drop decision).
 import { createHash } from "node:crypto";
-
-const BOT_UA_RE =
-  /(?:googlebot|bingbot|yandexbot|baiduspider|duckduckbot|slurp|facebookexternalhit|twitterbot|linkedinbot|semrushbot|ahrefsbot|mj12bot|dotbot|petalbot|bytespider|headlesschrome|phantomjs|puppeteer|playwright|lighthouse|uptimebot|pingdom|datadoghq)/i;
+import { isBotUserAgentKernel } from "@archwayai/connections-cdp";
 
 export interface IngressGuardConfig {
   /** Drops browser/web events carrying known crawler/headless-bot User-Agent headers. Default false. */
@@ -47,8 +45,7 @@ export function ingressGuardFromEnv(env: Record<string, string | undefined> = pr
 }
 
 export function isBotUserAgent(ua: string | null | undefined): boolean {
-  if (!ua || !ua.trim()) return false;
-  return BOT_UA_RE.test(ua);
+  return isBotUserAgentKernel(ua);
 }
 
 /** Deterministic SHA-256 sample bucket in `[0, 1)` so retried events get the exact same keep/drop verdict. */

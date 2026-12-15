@@ -1,17 +1,20 @@
 // Ingest: raw producer input -> validated, consent-gated, stored once, routed. The same function serves the track API, the engine source and the pixel forward.
 import { createHash } from "node:crypto";
 import { applyConsentGate, ConsentBlock, consentFromCategories, effectiveScope, firstUnstorable, hasStatedConsent, legacyPersonKeyAliases, parseEvent, personKeys, sourceTrust } from "@archwayai/connections-spec";
-import type { ArchwayEvent, NormalizeDefaults } from "@archwayai/connections-spec";
+import type { ArchwayEvent, ConsentScope, NormalizeDefaults } from "@archwayai/connections-spec";
 import { and, desc, eq, gte, lt, lte, ne, or, sql } from "drizzle-orm";
+import { matchesCommerceId } from "./db/commerce.ts";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
 import { destinations, events } from "./db/schema.ts";
 import type { sources } from "./db/schema.ts";
 import { errorFacts, isTransient } from "./safe-error.ts";
-import { recordWithdrawal, withdrawalFor } from "./consent-withdrawal.ts";
-import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, profileLockKey } from "./lifecycle.ts";
-import { aliasPreviousPersonKeys, projectEventToCdpAndJourneys, resolveBatchCdpProfileIds } from "./cdp/bridge.ts";
-import { routeEvent, storedEvent } from "./router.ts";
+import type { WithdrawalSnapshot } from "./consent-withdrawal.ts";
+import { loadWithdrawalSnapshot, recordWithdrawal, withdrawalFor } from "./consent-withdrawal.ts";
+import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, findErasureTombstones, hasAnyErasureTombstone, profileLockKey } from "./lifecycle.ts";
+import type { BatchCdpProjection } from "./cdp/bridge.ts";
+import { aliasPreviousPersonKeys, prepareBatchCdpProjection, projectEventsToCdpAndJourneys, projectEventToCdpAndJourneys, resolveBatchCdpProfileIds } from "./cdp/bridge.ts";
+import { hasActiveEngineSource, routeEvent, routeEvents, storedEvent } from "./router.ts";
 import type { DestinationRow, EventRow, RouteDecision } from "./router.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -32,32 +35,43 @@ function canonicalStoredPersonKeys(gated: ArchwayEvent, raw?: unknown): string[]
   return [...out];
 }
 
-/** Acquires the sorted union of erasure/consent key locks and mapped CDP profile locks for an entire batch/chunk transaction before storing any event. */
+function prepareEvent(source: SourceRow, event: ArchwayEvent, stated: boolean, raw?: unknown) {
+  const scope = effectiveScope(event.consent);
+  const gated = applyConsentGate({ ...event, tenant_id: source.workspaceId }, scope);
+  const keys = canonicalStoredPersonKeys(gated, raw);
+  const guardKeys = [...new Set([...keys, ...aliasPreviousPersonKeys(gated)])];
+  return {
+    values: {
+      workspaceId: source.workspaceId, sourceId: source.id, eventId: gated.event_id, eventName: gated.event_name, type: gated.type,
+      occurredAt: new Date(gated.occurred_at), trust: sourceTrust(gated.source), consentScope: scope, consentStated: stated,
+      payload: gated as unknown as Record<string, unknown>, personKeys: keys,
+    },
+    guardKeys,
+    guards: erasureGuardsForKeys(source.workspaceId, guardKeys),
+    revocationKeys: gated.event_name === "consent_updated" && stated && (scope === "denied" || scope === "unknown")
+      ? personKeys(event)
+      : undefined,
+  };
+}
+
+type PreparedEvent = ReturnType<typeof prepareEvent>;
+
+async function prelockPreparedEvents(tx: Deps, workspaceId: string, items: readonly PreparedEvent[]): Promise<Set<string>> {
+  const allPersonKeys = [...new Set(items.flatMap((item) => item.guardKeys))];
+  const mappedProfileIds = await resolveBatchCdpProfileIds(tx, workspaceId, allPersonKeys);
+  const lockKeys = [...items.flatMap((item) => item.guards.lockKeys), ...mappedProfileIds.map((id) => profileLockKey(workspaceId, id))];
+  await acquireErasureLocks(tx.db, lockKeys);
+  const profilePrefix = `${workspaceId.toLowerCase()}:profile:`;
+  return new Set(lockKeys.filter((key) => key.startsWith(profilePrefix)).map((key) => key.slice(profilePrefix.length)));
+}
+
+/** Acquires the sorted union of erasure and mapped CDP profile locks for a batch/chunk transaction before storing any event. */
 export async function prelockEventsBatch(
   tx: Deps,
   source: SourceRow,
   items: readonly { event: ArchwayEvent; raw?: unknown }[],
 ): Promise<void> {
-  const allLockKeys = new Set<string>();
-  const allPersonKeys = new Set<string>();
-  for (const item of items) {
-    const scope = effectiveScope(item.event.consent);
-    const gated = applyConsentGate({ ...item.event, tenant_id: source.workspaceId }, scope);
-    const keys = canonicalStoredPersonKeys(gated, item.raw);
-    const aliasPrevKeys = aliasPreviousPersonKeys(gated);
-    const lockSubjectKeys = aliasPrevKeys.length > 0 ? [...new Set([...keys, ...aliasPrevKeys])] : keys;
-    if (lockSubjectKeys.length === 0) continue;
-    for (const k of lockSubjectKeys) allPersonKeys.add(k);
-    const guards = erasureGuardsForKeys(source.workspaceId, lockSubjectKeys);
-    for (const lk of guards.lockKeys) allLockKeys.add(lk);
-  }
-  if (tx.cdpEnabled && allPersonKeys.size > 0) {
-    const profileIds = await resolveBatchCdpProfileIds(tx, source.workspaceId, [...allPersonKeys]);
-    for (const pid of profileIds) allLockKeys.add(profileLockKey(source.workspaceId, pid));
-  }
-  if (allLockKeys.size > 0) {
-    await acquireErasureLocks(tx.db, [...allLockKeys]);
-  }
+  await prelockPreparedEvents(tx, source.workspaceId, items.map(({ event, raw }) => prepareEvent(source, event, false, raw)));
 }
 
 export type SourceRow = typeof sources.$inferSelect;
@@ -100,13 +114,18 @@ function correlationKeysFor(event: ArchwayEvent): string[] {
 /** Acquires transaction-scoped Postgres advisory locks in global sorted key order so overlapping engine/browser arrivals serialize without deadlocking. */
 async function acquireCorrelationLocks(tx: Deps, workspaceId: string, keys: readonly string[]): Promise<void> {
   if (keys.length === 0) return;
-  const sorted = [...new Set(keys)].sort();
-  for (const key of sorted) {
+  const first: number[] = [];
+  const second: number[] = [];
+  for (const key of [...new Set(keys)].sort()) {
     const digest = createHash("sha256").update(`${workspaceId}|${key}`, "utf8").digest();
-    const k1 = digest.readInt32BE(0);
-    const k2 = digest.readInt32BE(4);
-    await tx.db.execute(sql`select pg_advisory_xact_lock(${k1}, ${k2})`);
+    first.push(digest.readInt32BE(0));
+    second.push(digest.readInt32BE(4));
   }
+  await tx.db.execute(sql`
+    SELECT pg_advisory_xact_lock(key_a, key_b)
+    FROM unnest(${sql.param(first)}::int[], ${sql.param(second)}::int[]) WITH ORDINALITY AS locks(key_a, key_b, ord)
+    ORDER BY ord`
+  );
 }
 
 /**
@@ -138,36 +157,91 @@ export async function storeAndRouteIn(
   raw?: unknown,
   opts: { prelocked?: boolean } = {},
 ): Promise<IngestResult> {
-  const scope = effectiveScope(parsed.consent);
-  const gated = applyConsentGate({ ...parsed, tenant_id: source.workspaceId }, scope);
-  const keys = canonicalStoredPersonKeys(gated, raw);
-  const aliasPrevKeys = aliasPreviousPersonKeys(gated);
-  const guardKeys = aliasPrevKeys.length > 0 ? [...new Set([...keys, ...aliasPrevKeys])] : keys;
-  if (guardKeys.length > 0) {
-    const guards = erasureGuardsForKeys(source.workspaceId, guardKeys);
-    if (!opts.prelocked) await acquireErasureLocks(tx.db, guards.lockKeys);
-    if (await hasAnyErasureTombstone(tx.db, source.workspaceId, guards.tombstoneHashes)) {
-      return { event_id: gated.event_id, status: "rejected", issues: [{ path: "identity", message: "person_erased" }] };
+  const item = prepareEvent(source, parsed, stated, raw);
+  if (!opts.prelocked) await acquireErasureLocks(tx.db, item.guards.lockKeys);
+  if (await hasAnyErasureTombstone(tx.db, source.workspaceId, item.guards.tombstoneHashes)) return erasedEvent(item.values.eventId);
+  const [row] = await insertEvents(tx, [item]);
+  if (!row) return { event_id: item.values.eventId, status: "duplicate" };
+  return finishEvent(tx, source, item, row, dests);
+}
+
+function erasedEvent(eventId: string): IngestResult {
+  return { event_id: eventId, status: "rejected", issues: [{ path: "identity", message: "person_erased" }] };
+}
+
+function insertEvents(tx: Deps, items: readonly PreparedEvent[]): Promise<EventRow[]> {
+  return tx.db.insert(events)
+    .values(items.map(({ values }) => ({ ...values, receivedAt: nowOf(tx) })))
+    .onConflictDoNothing({ target: [events.sourceId, events.eventId] }).returning();
+}
+
+const isBrowserPurchase = ({ trust, eventName }: Pick<EventRow, "trust" | "eventName">): boolean => trust < 2 && PURCHASE_EVENTS.has(eventName);
+
+async function finishEvent(
+  tx: Deps, source: SourceRow, item: PreparedEvent, row: EventRow, dests?: DestinationRow[],
+  withdrawals?: WithdrawalSnapshot, batch?: BatchCdpProjection,
+): Promise<IngestResult> {
+  const scope = item.values.consentScope;
+  if (row.consentStated && scope !== "marketing" && row.personKeys.length > 0) {
+    dests ??= await tx.db.select().from(destinations).where(and(eq(destinations.workspaceId, source.workspaceId), eq(destinations.enabled, true)));
+    await recordWithdrawal(tx, source.workspaceId, row.personKeys, scope, row.occurredAt, dests, withdrawals);
+  }
+  const withdrawn = withdrawals ? withdrawals.forEvent(row.personKeys, row.occurredAt) ?? null : undefined;
+  const pairedShop = isBrowserPurchase(row) ? await hasActiveEngineSource(tx, row.workspaceId) : undefined;
+  const routed = await routeEvent(tx, row, dests, { withdrawn, pairedShop });
+  await projectEventToCdpAndJourneys(tx, row, { revocationKeys: item.revocationKeys, withdrawn, batch, pairedShop });
+  if (isBrowserPurchase(row)) await enrichServerPurchaseFromLateBrowser(tx, source, row, row.consentStated, dests, batch);
+  return { event_id: row.eventId, status: "accepted", consent_scope: row.consentScope, routed };
+}
+
+async function storePreparedBatch(tx: Deps, source: SourceRow, items: readonly PreparedEvent[]): Promise<IngestResult[]> {
+  const lockedProfileIds = await prelockPreparedEvents(tx, source.workspaceId, items);
+  const batch = prepareBatchCdpProjection(tx, source.workspaceId, lockedProfileIds);
+  const tombstones = await findErasureTombstones(tx.db, source.workspaceId, [...new Set(items.flatMap((item) => item.guards.tombstoneHashes))]);
+  const dests = await tx.db.select().from(destinations).where(and(eq(destinations.workspaceId, source.workspaceId), eq(destinations.enabled, true)));
+  const withdrawals = await loadWithdrawalSnapshot(tx, source.workspaceId, [...new Set(items.flatMap((item) => item.values.personKeys))]);
+  const out: IngestResult[] = new Array<IngestResult>(items.length);
+  const pending: { index: number; item: PreparedEvent }[] = [];
+
+  const flush = async () => {
+    if (pending.length === 0) return;
+    const inserted = new Map((await insertEvents(tx, pending.map(({ item }) => item))).map((row) => [row.eventId, row]));
+    const accepted: { index: number; row: EventRow; withdrawn: ConsentScope | null }[] = [];
+    for (const { index, item } of pending) {
+      const id = item.values.eventId;
+      const row = inserted.get(id);
+      if (row) {
+        inserted.delete(id);
+        accepted.push({ index, row, withdrawn: withdrawals.forEvent(row.personKeys, row.occurredAt) ?? null });
+      } else {
+        out[index] = { event_id: id, status: "duplicate" };
+      }
+    }
+    const routes = await routeEvents(tx, accepted, dests);
+    await projectEventsToCdpAndJourneys(tx, source.workspaceId, accepted, batch);
+    for (const [i, { index, row }] of accepted.entries()) {
+      out[index] = { event_id: row.eventId, status: "accepted", consent_scope: row.consentScope, routed: routes[i]! };
+    }
+    pending.length = 0;
+  };
+
+  for (const [index, item] of items.entries()) {
+    const { eventId, consentStated, consentScope } = item.values;
+    if (item.guards.tombstoneHashes.some((hash) => tombstones.has(hash))) {
+      out[index] = erasedEvent(eventId);
+      continue;
+    }
+    // Publish all prior deliveries before withdrawing consent or enriching a previously stored server purchase.
+    if ((consentStated && consentScope !== "marketing") || isBrowserPurchase(item.values)) {
+      await flush();
+      const [row] = await insertEvents(tx, [item]);
+      out[index] = row ? await finishEvent(tx, source, item, row, dests, withdrawals, batch) : { event_id: eventId, status: "duplicate" };
+    } else {
+      pending.push({ index, item });
     }
   }
-  const [row] = await tx.db.insert(events).values({
-    workspaceId: source.workspaceId, sourceId: source.id, eventId: gated.event_id, eventName: gated.event_name, type: gated.type, occurredAt: new Date(gated.occurred_at),
-    receivedAt: nowOf(tx), trust: sourceTrust(gated.source), consentScope: scope, consentStated: stated, payload: gated as unknown as Record<string, unknown>, personKeys: keys,
-  }).onConflictDoNothing({ target: [events.sourceId, events.eventId] }).returning();
-  if (!row) return { event_id: gated.event_id, status: "duplicate" };
-  // `stated`: the producer said what the consent is (the event's or the batch's consent block), as opposed to the source default filling it in. Only a statement can withdraw.
-  const known = stated ? (dests ??= await tx.db.select().from(destinations).where(and(eq(destinations.workspaceId, source.workspaceId), eq(destinations.enabled, true)))) : [];
-  if (stated) await recordWithdrawal(tx, source.workspaceId, row.personKeys, scope, row.occurredAt, known);
-  const routed = await routeEvent(tx, row, dests);
-  const revocationKeys =
-    row.eventName === "consent_updated" && stated && (scope === "denied" || scope === "unknown")
-      ? personKeys(parsed)
-      : undefined;
-  await projectEventToCdpAndJourneys(tx, row, revocationKeys ? { revocationKeys } : undefined);
-  if (row.trust < 2 && PURCHASE_EVENTS.has(row.eventName)) {
-    await enrichServerPurchaseFromLateBrowser(tx, source, row, stated, dests);
-  }
-  return { event_id: gated.event_id, status: "accepted", consent_scope: scope, routed };
+  await flush();
+  return out;
 }
 
 /**
@@ -185,7 +259,7 @@ export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: A
         eq(events.eventName, "purchase"),
         gte(events.trust, 2),
         lte(events.occurredAt, refundOccurredAt),
-        or(eq(events.eventId, `purchase_${orderId}`), sql`${events.payload} -> 'properties' ->> 'order_id' = ${orderId}`),
+        or(eq(events.eventId, `purchase_${orderId}`), matchesCommerceId("order_id", orderId)),
       ))
       .orderBy(desc(events.occurredAt))
       .limit(1);
@@ -210,8 +284,8 @@ export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: A
   const windowFrom = new Date(serverMs - TIMELY_BROWSER_BEFORE_MS);
   const windowTo = new Date(serverMs + TIMELY_BROWSER_AFTER_MS);
   const matchClauses = [eq(events.eventId, event.event_id)];
-  if (orderId) matchClauses.push(sql`${events.payload} -> 'properties' ->> 'order_id' = ${orderId}`);
-  if (checkoutId) matchClauses.push(sql`${events.payload} -> 'properties' ->> 'checkout_id' = ${checkoutId}`);
+  if (orderId) matchClauses.push(matchesCommerceId("order_id", orderId));
+  if (checkoutId) matchClauses.push(matchesCommerceId("checkout_id", checkoutId));
 
   const compatibleBrowserForServer = (candPayload: ArchwayEvent): boolean => {
     const bCheckout = strProp(candPayload.properties, "checkout_id");
@@ -294,7 +368,9 @@ export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: A
  *  - never applies a future consent grant retroactively (> 5m after the verified purchase) and never overrides an explicit server consent or withdrawal;
  *  - re-routes ONLY `skipped` or `blocked_consent` deliveries of the trust=2 server purchase so already-delivered destinations never duplicate.
  */
-async function enrichServerPurchaseFromLateBrowser(tx: Deps, source: SourceRow, browserRow: EventRow, browserStated: boolean, dests?: DestinationRow[]): Promise<void> {
+async function enrichServerPurchaseFromLateBrowser(
+  tx: Deps, source: SourceRow, browserRow: EventRow, browserStated: boolean, dests?: DestinationRow[], batch?: BatchCdpProjection,
+): Promise<void> {
   const b = storedEvent(browserRow.payload);
   const orderId = strProp(b.properties, "order_id") ?? (browserRow.eventId.startsWith("purchase_") ? browserRow.eventId.slice("purchase_".length) : undefined);
   const checkoutId = strProp(b.properties, "checkout_id");
@@ -303,9 +379,9 @@ async function enrichServerPurchaseFromLateBrowser(tx: Deps, source: SourceRow, 
   const serverMatches = [];
   if (orderId) {
     serverMatches.push(eq(events.eventId, `purchase_${orderId}`));
-    serverMatches.push(sql`${events.payload} -> 'properties' ->> 'order_id' = ${orderId}`);
+    serverMatches.push(matchesCommerceId("order_id", orderId));
   }
-  if (checkoutId) serverMatches.push(sql`${events.payload} -> 'properties' ->> 'checkout_id' = ${checkoutId}`);
+  if (checkoutId) serverMatches.push(matchesCommerceId("checkout_id", checkoutId));
 
   const [serverRow] = await tx.db.select().from(events)
     .where(and(eq(events.workspaceId, source.workspaceId), eq(events.eventName, "purchase"), gte(events.trust, 2), or(...serverMatches)))
@@ -346,7 +422,7 @@ async function enrichServerPurchaseFromLateBrowser(tx: Deps, source: SourceRow, 
     .returning();
   if (!updated) return;
   await routeEvent(tx, updated, dests, { allowSkippedUpgrade: true });
-  await projectEventToCdpAndJourneys(tx, updated);
+  await projectEventToCdpAndJourneys(tx, updated, { batch });
 
   // Reconcile previously stored server refunds for this order (occurred_at >= purchase.occurred_at) that were blocked on unknown consent or skipped for missing attribution.
   const enrichedOrderId = strProp(gatedMerged.properties, "order_id") ?? orderId;
@@ -358,7 +434,7 @@ async function enrichServerPurchaseFromLateBrowser(tx: Deps, source: SourceRow, 
       gte(events.trust, 2),
       gte(events.occurredAt, updated.occurredAt),
       or(
-        sql`(${events.payload} -> 'properties' ->> 'order_id') = ${enrichedOrderId}`,
+        matchesCommerceId("order_id", enrichedOrderId),
         and(
           sql`(${events.payload} -> 'properties' ->> 'order_id') is null`,
           sql`(${events.payload} -> 'properties' ->> 'refund_id') is not null`,
@@ -393,7 +469,7 @@ async function enrichServerPurchaseFromLateBrowser(tx: Deps, source: SourceRow, 
       .returning();
     if (updatedRefund) {
       await routeEvent(tx, updatedRefund, dests, { allowSkippedUpgrade: true });
-      await projectEventToCdpAndJourneys(tx, updatedRefund);
+      await projectEventToCdpAndJourneys(tx, updatedRefund, { batch });
     }
   }
 }
@@ -437,11 +513,12 @@ export async function ingestRaw(deps: Deps, source: SourceRow, raw: unknown[], m
     const stored = await inTransaction(deps, async (tx) => {
       // Always acquire correlation locks before erasure locks (matching storeAndRoute / storeEngineEvent lock order) so concurrent transactions never deadlock.
       await acquireCorrelationLocks(tx, source.workspaceId, batchCorrelationKeys);
-      await prelockEventsBatch(tx, source, todo);
-      const dests = await tx.db.select().from(destinations).where(and(eq(destinations.workspaceId, source.workspaceId), eq(destinations.enabled, true)));
-      const out: IngestResult[] = [];
-      for (const { event, stated, raw: rawItem } of todo) out.push(await storeAndRouteIn(tx, source, event, stated, dests, rawItem, { prelocked: true }));
-      return out;
+      if (todo.length === 1) {
+        const item = todo[0]!;
+        await prelockEventsBatch(tx, source, [item]);
+        return [await storeAndRouteIn(tx, source, item.event, item.stated, undefined, item.raw, { prelocked: true })];
+      }
+      return storePreparedBatch(tx, source, todo.map(({ event, stated, raw: rawItem }) => prepareEvent(source, event, stated, rawItem)));
     });
     for (const [i, { at }] of todo.entries()) results[at] = stored[i]!;
     return results;

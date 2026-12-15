@@ -66,70 +66,117 @@ export function decide(adapter: AnyAdapter, dest: DestinationRow, event: Archway
 
 const STATUS_FOR: Record<Exclude<RouteDecision["kind"], "filtered">, DeliveryStatus> = { blocked_consent: "blocked_consent", skipped: "skipped", pending: "pending" };
 
-/**
- * Queues (or records) the delivery for one event at one destination. Idempotent per (destination, event id):
- *  - a repeat leaves the existing delivery alone, except that a higher-trust source (the server's verified order) replaces a delivery that has not been sent yet;
- *  - A higher-trust copy replaces a lower-trust one that has not been sent, except that a copy the destination would skip never replaces a pending one: the browser's report stays deliverable.
- *  - `force` (replay) resets any delivery that is not being sent right now.
- */
-export async function routeToDestination(
-  deps: Deps,
-  dest: DestinationRow,
-  row: EventRow,
-  opts: { force?: boolean; withdrawn?: ConsentScope | null; pairedShop?: boolean; allowSkippedUpgrade?: boolean } = {},
-): Promise<RouteDecision> {
-  const adapter = deps.adapters[dest.type];
-  if (!adapter) return { kind: "skipped", reason: `no adapter for type ${dest.type}` };
-  const now = nowOf(deps);
-  const event = storedEvent(row.payload);
+type DeliveryInsert = typeof deliveries.$inferInsert;
+type RouteOptions = { force?: boolean; allowSkippedUpgrade?: boolean };
+type EventRouteOptions = RouteOptions & { withdrawn?: ConsentScope | null; pairedShop?: boolean };
+
+function planDelivery(
+  adapter: AnyAdapter, dest: DestinationRow, row: EventRow, event: ArchwayEvent, now: Date,
+  withdrawn: ConsentScope | null | undefined, pairedShop: boolean | undefined,
+): { decision: RouteDecision; delivery?: DeliveryInsert } {
   let decision = decide(adapter, dest, event, now);
-  // A person who withdrew consent after this event happened: it is not sent where the withdrawn scope no longer suffices (a late arrival and a replay obey it too).
-  const withdrawn = opts.withdrawn === undefined ? await withdrawalFor(deps, row.workspaceId, row.personKeys, row.occurredAt) : opts.withdrawn;
   const category = stricter(adapter.category, dest.consentCategory);
-  if (withdrawn && decision.kind !== "filtered" && !satisfies(withdrawn, category)) decision = { kind: "blocked_consent", category, scope: withdrawn, withdrawn: true };
-  // On a paired shop (active signed engine source), browser purchase observations are kept for context/attribution and never fire as conversions at ad/analytics/CRM destinations.
-  if (decision.kind === "pending" && !OBSERVATIONAL_DESTINATIONS.has(dest.type) && row.trust < 2 && PURCHASE_EVENTS.has(row.eventName)) {
-    const pairedShop = opts.pairedShop ?? await hasActiveEngineSource(deps, row.workspaceId);
-    if (pairedShop) decision = { kind: "skipped", reason: PAIRED_BROWSER_PURCHASE_HOLD_REASON };
+  if (withdrawn && decision.kind !== "filtered" && !satisfies(withdrawn, category)) {
+    decision = { kind: "blocked_consent", category, scope: withdrawn, withdrawn: true };
   }
-  if (decision.kind === "filtered") return decision;
+  if (decision.kind === "pending" && pairedShop && !OBSERVATIONAL_DESTINATIONS.has(dest.type)) {
+    decision = { kind: "skipped", reason: PAIRED_BROWSER_PURCHASE_HOLD_REASON };
+  }
+  if (decision.kind === "filtered") return { decision };
   const status = STATUS_FOR[decision.kind];
   const matchInputs = decision.kind === "pending" ? decision.matchInputs : null;
-  // Per-person order is only worth a row's cost for a destination that needs it. The key is the person's primary handle (email hash, else user id, else instance id).
   const orderingKey = decision.kind === "pending" && adapter.ordering === "person" ? (row.personKeys[0] ?? personKeys(event)[0] ?? null) : null;
   const reason = decision.kind === "skipped" ? decision.reason : decision.kind === "blocked_consent" ? (decision.withdrawn ? `${WITHDRAWN}: needs ${decision.category}, the person is now at ${decision.scope}` : `needs ${decision.category} consent, event scope is ${decision.scope}`) : null;
-  // Never let a lower-trust browser observation overwrite a higher-trust server delivery (even one blocked for consent); timely browser enrichment updates the server row itself and re-routes with trust=2.
+  return {
+    decision,
+    delivery: {
+      workspaceId: dest.workspaceId, destinationId: dest.id, eventRowId: row.id, eventId: row.eventId, status, trust: row.trust, matchInputs, orderingKey, lastError: reason,
+      nextAttemptAt: now, createdAt: now, updatedAt: now,
+    },
+  };
+}
+
+async function persistDeliveries(deps: Deps, values: DeliveryInsert[], opts: RouteOptions = {}): Promise<void> {
+  // A lower-trust observation must never overwrite a verified server delivery. Enrichment updates and re-routes the verified row.
   const resettable = opts.force
     ? sql`${deliveries.status} <> 'in_flight' and ${deliveries.trust} <= excluded.trust`
     : opts.allowSkippedUpgrade
       ? sql`${deliveries.trust} <= excluded.trust and ${deliveries.status} in ('skipped', 'blocked_consent') and excluded.status = 'pending'`
       : sql`(${deliveries.trust} < excluded.trust and (${deliveries.status} in ('skipped', 'blocked_consent') or (${deliveries.status} = 'pending' and excluded.status in ('pending', 'blocked_consent')))) or (${deliveries.trust} <= excluded.trust and ${deliveries.status} = 'blocked_consent' and excluded.status = 'pending')`;
-  const [d] = await deps.db.insert(deliveries).values({
-    workspaceId: dest.workspaceId, destinationId: dest.id, eventRowId: row.id, eventId: row.eventId, status, trust: row.trust, matchInputs, orderingKey, lastError: reason,
-    nextAttemptAt: now, createdAt: now, updatedAt: now,
-  }).onConflictDoUpdate({
-    target: [deliveries.destinationId, deliveries.eventId],
-    set: {
-      eventRowId: row.id, status, trust: row.trust, matchInputs, orderingKey, lastError: reason, attempts: 0, isolate: false, leaseToken: null, lockedUntil: null, sendStartedAt: null, nextAttemptAt: now, updatedAt: now,
-      deliveredAt: null, lastErrorClass: null,
-    },
-    setWhere: resettable,
-  }).returning({ id: deliveries.id });
-  // d is undefined when the existing delivery was left alone (a plain repeat). Nothing to log then.
-  if (d && decision.kind !== "pending") {
-    await deps.db.insert(deliveryLog).values({
-      workspaceId: dest.workspaceId, destinationId: dest.id, deliveryId: d.id, eventId: row.eventId, attempt: 0, outcome: decision.kind === "blocked_consent" ? "blocked_consent" : "skipped", error: reason, createdAt: now,
+  // Workspaces can configure many destinations. Bound each statement well below Postgres's parameter limit.
+  const chunkSize = 1000;
+  for (let start = 0; start < values.length; start += chunkSize) {
+    const changed = await deps.db.insert(deliveries).values(values.slice(start, start + chunkSize)).onConflictDoUpdate({
+      target: [deliveries.destinationId, deliveries.eventId],
+      set: {
+        eventRowId: sql`excluded.event_row_id`, status: sql`excluded.status`, trust: sql`excluded.trust`, matchInputs: sql`excluded.match_inputs`,
+        orderingKey: sql`excluded.ordering_key`, lastError: sql`excluded.last_error`, attempts: 0, isolate: false, leaseToken: null,
+        lockedUntil: null, sendStartedAt: null, nextAttemptAt: sql`excluded.next_attempt_at`, updatedAt: sql`excluded.updated_at`,
+        deliveredAt: null, lastErrorClass: null,
+      },
+      setWhere: resettable,
+    }).returning({
+      id: deliveries.id, workspaceId: deliveries.workspaceId, destinationId: deliveries.destinationId,
+      eventId: deliveries.eventId, status: deliveries.status, error: deliveries.lastError, updatedAt: deliveries.updatedAt,
     });
+    const log = changed.flatMap((row) => {
+      const outcome = row.status;
+      if (outcome !== "skipped" && outcome !== "blocked_consent") return [];
+      return [{
+        workspaceId: row.workspaceId, destinationId: row.destinationId, deliveryId: row.id, eventId: row.eventId,
+        attempt: 0, outcome, error: row.error, createdAt: row.updatedAt,
+      }];
+    });
+    if (log.length > 0) await deps.db.insert(deliveryLog).values(log);
   }
+}
+
+/** Replay and per-destination routes share the same queue conflict rules as ingest. */
+export async function routeToDestination(deps: Deps, dest: DestinationRow, row: EventRow, opts: EventRouteOptions = {}): Promise<RouteDecision> {
+  const adapter = deps.adapters[dest.type];
+  if (!adapter) return { kind: "skipped", reason: `no adapter for type ${dest.type}` };
+  const now = nowOf(deps);
+  const event = storedEvent(row.payload);
+  const withdrawn = opts.withdrawn === undefined ? await withdrawalFor(deps, row.workspaceId, row.personKeys, row.occurredAt) : opts.withdrawn;
+  const isBrowserPurchase = row.trust < 2 && PURCHASE_EVENTS.has(row.eventName);
+  const pairedShop = isBrowserPurchase && !OBSERVATIONAL_DESTINATIONS.has(dest.type)
+    ? opts.pairedShop ?? await hasActiveEngineSource(deps, row.workspaceId)
+    : false;
+  const { decision, delivery } = planDelivery(adapter, dest, row, event, now, withdrawn, pairedShop);
+  if (delivery) await persistDeliveries(deps, [delivery], opts);
   return decision;
 }
 
+type EventToRoute = { row: EventRow; withdrawn: ConsentScope | null; pairedShop?: boolean };
+
+/** Routes events with distinct event IDs and preloaded consent to the supplied destinations. */
+export async function routeEvents(deps: Deps, eventsToRoute: readonly EventToRoute[], dests: readonly DestinationRow[], opts: RouteOptions = {}): Promise<Record<string, RouteDecision["kind"]>[]> {
+  const deliveriesToWrite: DeliveryInsert[] = [];
+  const results = eventsToRoute.map(({ row, withdrawn, pairedShop }) => {
+    const out: Record<string, RouteDecision["kind"]> = {};
+    const event = storedEvent(row.payload);
+    for (const dest of dests) {
+      const adapter = deps.adapters[dest.type];
+      if (!adapter) {
+        out[dest.id] = "skipped";
+        continue;
+      }
+      const { decision, delivery } = planDelivery(adapter, dest, row, event, nowOf(deps), withdrawn, pairedShop);
+      out[dest.id] = decision.kind;
+      if (delivery) deliveriesToWrite.push(delivery);
+    }
+    return out;
+  });
+  await persistDeliveries(deps, deliveriesToWrite, opts);
+  return results;
+}
+
 /** Routes one stored event to every enabled destination of its workspace. */
-export async function routeEvent(deps: Deps, row: EventRow, known?: DestinationRow[], opts: { allowSkippedUpgrade?: boolean } = {}): Promise<Record<string, RouteDecision["kind"]>> {
+export async function routeEvent(deps: Deps, row: EventRow, known?: DestinationRow[], opts: EventRouteOptions = {}): Promise<Record<string, RouteDecision["kind"]>> {
   const dests = known ?? await deps.db.select().from(destinations).where(and(eq(destinations.workspaceId, row.workspaceId), eq(destinations.enabled, true)));
-  const out: Record<string, RouteDecision["kind"]> = {};
-  const withdrawn = await withdrawalFor(deps, row.workspaceId, row.personKeys, row.occurredAt) ?? null;
-  const pairedShop = row.trust < 2 && PURCHASE_EVENTS.has(row.eventName) ? await hasActiveEngineSource(deps, row.workspaceId) : undefined;
-  for (const dest of dests) out[dest.id] = (await routeToDestination(deps, dest, row, { withdrawn, pairedShop, allowSkippedUpgrade: opts.allowSkippedUpgrade })).kind;
-  return out;
+  const withdrawn = opts.withdrawn === undefined
+    ? await withdrawalFor(deps, row.workspaceId, row.personKeys, row.occurredAt) ?? null
+    : opts.withdrawn;
+  const pairedShop = row.trust < 2 && PURCHASE_EVENTS.has(row.eventName) ? opts.pairedShop ?? await hasActiveEngineSource(deps, row.workspaceId) : undefined;
+  return (await routeEvents(deps, [{ row, withdrawn, pairedShop }], dests, opts))[0]!;
 }
