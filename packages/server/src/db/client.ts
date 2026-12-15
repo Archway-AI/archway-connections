@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { CDP_OPTIONAL_SQL } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
@@ -31,7 +32,10 @@ export async function runCdpMigrations(db: Db): Promise<void> {
   const statements = CDP_OPTIONAL_SQL.split(/;\s*(?:\n|$)/)
     .map((s) => s.trim())
     .filter(Boolean);
-  for (const stmt of statements) {
-    await db.execute(sql.raw(stmt));
-  }
+  const core = readFileSync(new URL("../../migrations/0011_cdp_v1_1a_composable_core.sql", import.meta.url), "utf8");
+  await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('connections:cdp:migrate', 0))`);
+    for (const stmt of statements) await tx.execute(sql.raw(stmt));
+    await tx.execute(sql.raw(core));
+  });
 }

@@ -1,11 +1,12 @@
 // Canonical AudienceIR (audience-ir/1) and Dual-Engine WarehouseDriver (Postgres 18 default + optional ClickHouse native).
 import { z } from "zod";
+import { audienceParentModel, DATA_GRAPH_IDENTIFIER, dataGraphModelSchema, isGovernedDataGraph } from "./data-graph.ts";
 import {
   evaluateColumnAccess,
   evaluateEventPropertyAccess,
   evaluateTraitAccess,
 } from "./privacy-firewall.ts";
-import type { ColumnAccessContext, SchemaGraph } from "./privacy-firewall.ts";
+import type { ColumnAccessContext, ColumnAccessVerdict, SchemaGraph } from "./privacy-firewall.ts";
 
 export type WarehouseKind = "postgres" | "clickhouse" | "bigquery" | "snowflake" | "databricks";
 
@@ -267,6 +268,8 @@ export interface CompileAudienceOptions {
   readonly excludeAudienceIds?: readonly string[];
   readonly holdout?: { readonly pct: number; readonly salt: string; readonly arm: "treatment" | "holdout" };
   readonly nowIso?: string;
+  /** Governed server workspaces consult published memberships except while rebuilding dependencies in order. */
+  readonly audienceMemberships?: "published" | "rebuilding";
   /** Reconcile router `consent_withdrawals` alongside `cdp_consent_ledger` (enabled inside Connections server). */
   readonly reconcileConsentWithdrawals?: boolean;
 }
@@ -291,30 +294,27 @@ function assertSafeIdent(ident: string, label: string): string {
   return ident;
 }
 
+function quoteGraphIdentifier(ident: string): string {
+  if (!DATA_GRAPH_IDENTIFIER.test(ident)) throw new AudienceCompileError("Unsafe Data Graph identifier.");
+  return `"${ident}"`;
+}
+
 function expandEventNames(name: string, aliases?: AliasSnapshot): string[] {
   const map = aliases?.eventAliases;
   const extra = map && Object.hasOwn(map, name) ? (map[name] ?? []) : [];
   return [...new Set([name, ...extra])];
 }
 
-function checkPrivacy(graph: SchemaGraph, model: string, column: string, context: ColumnAccessContext): void {
-  const verdict = evaluateColumnAccess(graph, model, column, context);
-  if (!verdict.allowed) {
-    throw new AudienceCompileError(verdict.reason ?? `Privacy firewall refused ${model}.${column} in ${context}`);
-  }
+function audienceAccess(context: ColumnAccessContext, governed: boolean): readonly ColumnAccessContext[] {
+  if (!governed) return [context];
+  if (context === "external_sync" || context === "external_destination" || context === "warehouse_export") return ["segmentation", context];
+  return ["segmentation"];
 }
 
-function checkTraitPrivacy(graph: SchemaGraph, model: string, trait: string, context: ColumnAccessContext): void {
-  const verdict = evaluateTraitAccess(graph, model, trait, context);
-  if (!verdict.allowed) {
-    throw new AudienceCompileError(verdict.reason ?? `Privacy firewall refused trait ${trait} in ${context}`);
-  }
-}
-
-function checkEventPropertyPrivacy(graph: SchemaGraph, propertyKey: string, context: ColumnAccessContext): void {
-  const verdict = evaluateEventPropertyAccess(graph, propertyKey, context);
-  if (!verdict.allowed) {
-    throw new AudienceCompileError(verdict.reason ?? `Privacy firewall refused event property ${propertyKey} in ${context}`);
+function requireAccess(contexts: readonly ColumnAccessContext[], evaluate: (context: ColumnAccessContext) => ColumnAccessVerdict): void {
+  for (const context of contexts) {
+    const verdict = evaluate(context);
+    if (!verdict.allowed) throw new AudienceCompileError(verdict.reason ?? "Privacy Firewall refused audience field.");
   }
 }
 
@@ -393,8 +393,21 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
     assertAudienceIrBounds(ir);
     assertCompileOptions(options);
     const validated = AudienceIRSchema.parse(ir);
-    assertSupportedParentModel(graph, validated.parentModel);
+    const rootModel = audienceParentModel(graph, validated.parentModel);
+    assertSupportedParentModel(graph, rootModel);
     const context = options.context ?? "analytics";
+    const governed = isGovernedDataGraph(graph);
+    const access = audienceAccess(context, governed);
+    const checkColumn = (model: string, column: string) => requireAccess(access, (use) => evaluateColumnAccess(graph, model, column, use));
+    const columnSql = (name: string) => governed ? quoteGraphIdentifier(name) : assertSafeIdent(name, "column");
+    const tableSql = (name: string) => {
+      const model = Object.hasOwn(graph.models, name) ? graph.models[name] : undefined;
+      if (!model) throw new AudienceCompileError(`Unknown target model "${name}".`);
+      if (!governed) return assertSafeIdent(model.tableName, "table");
+      const schema = dataGraphModelSchema(model);
+      if (!schema) throw new AudienceCompileError("Relation storage is outside the Data Graph allowlist.");
+      return `${quoteGraphIdentifier(schema)}.${quoteGraphIdentifier(model.tableName)}`;
+    };
     const nowIso = options.nowIso ?? new Date().toISOString();
     const params: unknown[] = [];
     const guardrails: string[] = [];
@@ -404,6 +417,33 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
     };
 
     const wsParam = push(validated.workspaceId);
+    const requiredRefs = new Set<string>();
+
+    const jsonScalar = (json: string, key: string, kind: FilterValueKind): string => {
+      const param = push(key);
+      const expr = `${json} ->> ${param}`;
+      if (!governed) return expr;
+      const type = kind === "number" || kind === "boolean" ? kind : "string";
+      const validTimestamp = kind === "timestamp" ? ` AND pg_input_is_valid(${expr}, 'timestamptz')` : "";
+      return `(CASE WHEN jsonb_typeof(${json} -> ${param}) = '${type}'${validTimestamp} THEN ${expr} END)`;
+    };
+
+    const joinColumn = (model: string, alias: string, column: string, profileAttribute: boolean) => {
+      if (governed) checkColumn(model, column);
+      if (profileAttribute && alias === "p") {
+        const type = graph.models[model]?.columns[column]?.valueType;
+        const value = jsonScalar("p.attributes", column, valueKindForColumn(graph.models[model]?.columns[column], undefined));
+        switch (type) {
+          case "uuid": return `(CASE WHEN pg_input_is_valid(${value}, 'uuid') THEN (${value})::uuid END)`;
+          case "number":
+          case "integer": return `(${value})::numeric`;
+          case "boolean": return `(${value})::boolean`;
+          case "timestamp": return `(${value})::timestamptz`;
+          default: return value;
+        }
+      }
+      return `${alias}.${columnSql(column)}`;
+    };
 
     const compileAttrFilter = (expr: string, op: FilterOp, value: unknown, kind: FilterValueKind, isJsonText: boolean): string => {
       const lhs =
@@ -468,52 +508,75 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
           if (col === "properties" && (modelName === "events" || graph.models[modelName]?.tableName === "cdp_events")) {
             throw new AudienceCompileError(`Filtering whole ${modelName}.properties is refused; use an event condition with per-key propertyFilters so privacy classification is enforced.`);
           }
-          checkPrivacy(graph, modelName, col, context);
+          checkColumn(modelName, col);
           const colMeta = graph.models[modelName]?.columns[col];
+          if (governed && colMeta?.valueType === "jsonb") throw new AudienceCompileError("Filtering whole Data Graph JSON fields is refused.");
           const kind = valueKindForColumn(colMeta, node.value);
-          if (parentAlias === "p" && modelName === validated.parentModel) {
+          if (parentAlias === "p") {
             if (isPhysicalParentColumn(graph, modelName, col)) {
-              const physExpr = node.op === "exists" || node.op === "not_exists" ? `p.${col}` : `p.${col}::text`;
+              const physExpr = node.op === "exists" || node.op === "not_exists" ? `p.${columnSql(col)}` : `p.${columnSql(col)}::text`;
               return compileAttrFilter(physExpr, node.op, node.value, "string", false);
             }
-            return compileAttrFilter(`p.attributes ->> ${push(col)}`, node.op, node.value, kind, true);
+            return compileAttrFilter(jsonScalar("p.attributes", col, kind), node.op, node.value, kind, true);
           }
-          return compileAttrFilter(`${parentAlias}.${col}`, node.op, node.value, kind, false);
+          return compileAttrFilter(`${parentAlias}.${columnSql(col)}`, node.op, node.value, kind, false);
         }
         case "trait": {
           const trait = assertSafeIdent(node.trait, "trait");
-          checkTraitPrivacy(graph, modelName, trait, context);
+          if (governed && (parentAlias !== "p" || (graph.traits?.[trait] ?? graph.models[modelName]?.columns[trait])?.valueType === "jsonb")) {
+            throw new AudienceCompileError("Trait filters require a scalar trait on the Data Graph parent model.");
+          }
+          requireAccess(access, (use) => evaluateTraitAccess(graph, modelName, trait, use));
           const kind = traitValueKind(graph, modelName, trait, node.value);
-          return compileAttrFilter(`p.traits_cache ->> ${push(trait)}`, node.op, node.value, kind, true);
+          return compileAttrFilter(jsonScalar("p.traits_cache", trait, kind), node.op, node.value, kind, true);
         }
         case "relation": {
           const relName = assertSafeIdent(node.relation, "relation");
           const parent = graph.models[modelName];
           const rel = parent?.relations?.find((r) => r.name === relName);
           if (!rel) throw new AudienceCompileError(`Unknown relation "${relName}" on model "${modelName}".`);
-          const target = graph.models[rel.targetModel];
-          if (!target) throw new AudienceCompileError(`Unknown target model "${rel.targetModel}".`);
-          const table = assertSafeIdent(target.tableName, "table");
-          const fk = assertSafeIdent(rel.foreignKey, "foreignKey");
-          const pk = assertSafeIdent(rel.parentKey, "parentKey");
+          const table = tableSql(rel.targetModel);
           const childAlias = `r${++relCounter}`;
+          const jsonJoin = governed && parentAlias === "p" && !isPhysicalParentColumn(graph, modelName, rel.parentKey);
+          const source = joinColumn(modelName, parentAlias, rel.parentKey, jsonJoin);
+          let association: string;
+          if (rel.cardinality === "many_to_many") {
+            if (!rel.through) throw new AudienceCompileError("Many-to-many relations require a junction model.");
+            const { model, sourceKey, targetKey } = rel.through;
+            const junction = `r${++relCounter}`;
+            const matchSource = joinColumn(model, junction, sourceKey, jsonJoin);
+            const matchTarget = joinColumn(model, junction, targetKey, false);
+            const target = joinColumn(rel.targetModel, childAlias, rel.foreignKey, false);
+            association = `EXISTS (SELECT 1 FROM ${tableSql(model)} ${junction} WHERE ${junction}.workspace_id = ${parentAlias}.workspace_id AND ${matchSource} = ${source} AND ${matchTarget} = ${target})`;
+          } else {
+            association = `${joinColumn(rel.targetModel, childAlias, rel.foreignKey, jsonJoin)} = ${source}`;
+          }
           const whereClause = node.where ? ` AND (${compileNode(node.where, rel.targetModel, childAlias)})` : "";
           const cmp = node.quantifier.op === "at_least" ? ">=" : node.quantifier.op === "at_most" ? "<=" : "=";
-          return `(SELECT count(*) FROM ${table} ${childAlias} WHERE ${childAlias}.workspace_id = ${parentAlias}.workspace_id AND ${childAlias}.${fk} = ${parentAlias}.${pk}${whereClause}) ${cmp} ${push(node.quantifier.count)}`;
+          return `(SELECT count(*) FROM ${table} ${childAlias} WHERE ${childAlias}.workspace_id = ${parentAlias}.workspace_id AND ${association}${whereClause}) ${cmp} ${push(node.quantifier.count)}`;
         }
         case "event": {
+          if (governed) {
+            checkColumn("events", "event_name");
+            checkColumn("events", "profile_id");
+            if (node.window.kind !== "all_time") checkColumn("events", "effective_at");
+          }
           const names = expandEventNames(node.eventName, options.aliases);
           const winSql = compileWindow("e.effective_at", node.window);
           const propSql = (node.propertyFilters ?? [])
             .map((pf) => {
-              checkEventPropertyPrivacy(graph, pf.key, context);
+              if (governed && graph.eventProperties?.[pf.key]?.valueType === "jsonb") throw new AudienceCompileError("Filtering whole Data Graph JSON fields is refused.");
+              requireAccess(access, (use) => evaluateEventPropertyAccess(graph, pf.key, use));
               const kind = eventPropertyValueKind(graph, pf.key, pf.value);
-              return ` AND ${compileAttrFilter(`e.properties ->> ${push(pf.key)}`, pf.op, pf.value, kind, true)}`;
+              return ` AND ${compileAttrFilter(jsonScalar("e.properties", pf.key, kind), pf.op, pf.value, kind, true)}`;
             })
             .join("");
           return `(SELECT count(*) FROM cdp_events e WHERE e.workspace_id = p.workspace_id AND e.profile_id = p.profile_id AND e.event_name = ANY(${push(names)}::text[]) AND ${winSql}${propSql}) ${node.quantifier.op} ${push(node.quantifier.value)}`;
         }
         case "completed_sequence": {
+          if (governed) {
+            for (const field of ["event_name", "profile_id", "effective_at", "event_id"]) checkColumn("events", field);
+          }
           if (node.steps.length > this.capabilities.maxFunnelSteps) {
             throw new AudienceCompileError(`postgres_bounded supports at most ${this.capabilities.maxFunnelSteps} sequence steps (got ${node.steps.length}); enable ClickHouse for up to 20 steps.`);
           }
@@ -549,7 +612,10 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
           return `EXISTS (SELECT 1 FROM cdp_events e0 WHERE e0.workspace_id = p.workspace_id AND e0.profile_id = p.profile_id AND e0.event_name = ANY(${push(firstNames)}::text[]) AND ${winSql} AND (${chainSql}))`;
         }
         case "audience_ref": {
-          const expr = `COALESCE((p.audiences_cache ->> ${push(node.audienceId)})::boolean, false)`;
+          if (access.length > 1) throw new AudienceCompileError("Cached audience membership has no export-use classification.");
+          const id = options.audienceMemberships ? node.audienceId.toLowerCase() : node.audienceId;
+          if (options.audienceMemberships === "published") requiredRefs.add(id);
+          const expr = `COALESCE((p.audiences_cache ->> ${push(id)})::boolean, false)`;
           return node.member ? `${expr} = true` : `${expr} = false`;
         }
         case "consent": {
@@ -571,7 +637,7 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
             }
             withdrawalGuard = ` AND NOT EXISTS (SELECT 1 FROM consent_withdrawals cw WHERE cw.workspace_id = p.workspace_id AND cw.effective_at <= ${nowParam}::timestamptz AND ${scopePredicate} AND (cw.person_key = 'uid:' || lower(p.profile_id::text) OR EXISTS (SELECT 1 FROM cdp_identities ci WHERE ci.workspace_id = p.workspace_id AND ci.profile_id = p.profile_id AND cw.person_key = CASE ci.id_type WHEN 'email_hash' THEN 'em:' || ci.id_value_norm WHEN 'phone_hash' THEN 'ph:' || ci.id_value_norm WHEN 'instance_id' THEN 'iid:' || ci.id_value_norm ELSE 'uid:' || ci.id_value_norm END)))`;
           }
-          return `EXISTS (SELECT 1 FROM (SELECT DISTINCT ON (channel, purpose) channel, purpose, status, effective_at FROM cdp_consent_ledger c WHERE c.workspace_id = p.workspace_id AND c.profile_id = p.profile_id AND c.channel = ${push(node.channel)}${purposeSql} AND c.effective_at <= ${nowParam}::timestamptz ORDER BY channel, purpose, effective_at DESC) latest WHERE latest.status = ${push(node.status)}${withdrawalGuard})`;
+          return `EXISTS (SELECT 1 FROM (SELECT DISTINCT ON (channel, purpose) channel, purpose, status, effective_at FROM ${options.reconcileConsentWithdrawals ? "cdp_effective_consent" : "cdp_consent_ledger"} c WHERE c.workspace_id = p.workspace_id AND c.profile_id = p.profile_id AND c.channel = ${push(node.channel)}${purposeSql} AND c.effective_at <= ${nowParam}::timestamptz ORDER BY channel, purpose, effective_at DESC) latest WHERE latest.status = ${push(node.status)}${withdrawalGuard})`;
         }
       }
     };
@@ -579,12 +645,19 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
     const predicates: string[] = [
       `p.workspace_id = ${wsParam}::uuid`,
       `p.suppressed_at IS NULL`,
-      `(${compileNode(validated.root, validated.parentModel)})`,
+      `(${compileNode(validated.root, rootModel)})`,
     ];
 
     // Priority List mutual exclusion.
     for (const exclId of options.excludeAudienceIds ?? []) {
-      predicates.push(`COALESCE((p.audiences_cache ->> ${push(exclId)})::boolean, false) = false`);
+      if (access.length > 1) throw new AudienceCompileError("Cached audience membership has no export-use classification.");
+      const id = options.audienceMemberships ? exclId.toLowerCase() : exclId;
+      if (options.audienceMemberships === "published") requiredRefs.add(id);
+      predicates.push(`COALESCE((p.audiences_cache ->> ${push(id)})::boolean, false) = false`);
+    }
+    if (requiredRefs.size > 0) {
+      predicates.push(`EXISTS (SELECT 1 FROM cdp_data_graphs g WHERE g.workspace_id = ${wsParam}::uuid AND g.audiences_ready)`);
+      predicates.push(`(SELECT count(*) FROM cdp_audiences a WHERE a.workspace_id = ${wsParam}::uuid AND a.graph_usable AND a.audience_id::text = ANY(${push([...requiredRefs])}::text[])) = ${push(requiredRefs.size)}`);
     }
 
     // Native deterministic salted holdout (unsigned 32-bit big-endian prefix of SHA-256 % 10,000 — bit-identical across JS, Postgres 18, and ClickHouse).
@@ -619,8 +692,12 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
     assertAudienceIrBounds(ir);
     assertCompileOptions(options);
     const validated = AudienceIRSchema.parse(ir);
-    assertSupportedParentModel(graph, validated.parentModel);
+    const rootModel = audienceParentModel(graph, validated.parentModel);
+    assertSupportedParentModel(graph, rootModel);
     const context = options.context ?? "analytics";
+    const governed = isGovernedDataGraph(graph);
+    const access = audienceAccess(context, governed);
+    const checkColumn = (model: string, column: string) => requireAccess(access, (use) => evaluateColumnAccess(graph, model, column, use));
     const nowIso = options.nowIso ?? new Date().toISOString();
     const params: unknown[] = [];
     const push = (val: unknown): string => {
@@ -699,7 +776,9 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
 
     const compileChJsonFilter = (jsonCol: string, key: string, op: FilterOp, value: unknown, kind: FilterValueKind): string => {
       const keyParam = push(key);
-      const existsExpr = `(JSONHas(${jsonCol}, ${keyParam}) AND JSONType(${jsonCol}, ${keyParam}) != 'Null')`;
+      const jsonType = `JSONType(${jsonCol}, ${keyParam})`;
+      const matchingType = kind === "number" ? "IN ('Int64', 'UInt64', 'Float64')" : kind === "boolean" ? "= 'Bool'" : "= 'String'";
+      const existsExpr = `(JSONHas(${jsonCol}, ${keyParam}) AND ${jsonType} ${governed ? matchingType : "!= 'Null'"})`;
       if (op === "exists" || op === "not_exists") {
         return compileChValueFilter("", existsExpr, op, value, kind, false);
       }
@@ -744,10 +823,11 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
           if (col === "properties" && (modelName === "events" || graph.models[modelName]?.tableName === "cdp_events")) {
             throw new AudienceCompileError(`Filtering whole ${modelName}.properties is refused; use an event condition with per-key propertyFilters so privacy classification is enforced.`);
           }
-          checkPrivacy(graph, modelName, col, context);
+          checkColumn(modelName, col);
           const colMeta = graph.models[modelName]?.columns[col];
+          if (governed && colMeta?.valueType === "jsonb") throw new AudienceCompileError("Filtering whole Data Graph JSON fields is refused.");
           const kind = valueKindForColumn(colMeta, node.value);
-          if (parentAlias === "p" && modelName === validated.parentModel) {
+          if (parentAlias === "p") {
             if (isPhysicalParentColumn(graph, modelName, col)) {
               const phys = `toString(p.${col})`;
               return compileChValueFilter(phys, `(p.${col} IS NOT NULL AND toString(p.${col}) != '')`, node.op, node.value, "string", false);
@@ -759,7 +839,10 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
         }
         case "trait": {
           const trait = assertSafeIdent(node.trait, "trait");
-          checkTraitPrivacy(graph, modelName, trait, context);
+          if (governed && (parentAlias !== "p" || (graph.traits?.[trait] ?? graph.models[modelName]?.columns[trait])?.valueType === "jsonb")) {
+            throw new AudienceCompileError("Trait filters require a scalar trait on the Data Graph parent model.");
+          }
+          requireAccess(access, (use) => evaluateTraitAccess(graph, modelName, trait, use));
           const kind = traitValueKind(graph, modelName, trait, node.value);
           return compileChJsonFilter("p.traits_cache", trait, node.op, node.value, kind);
         }
@@ -770,6 +853,14 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
           if (!rel) throw new AudienceCompileError(`Unknown relation "${relName}" on model "${modelName}".`);
           const target = graph.models[rel.targetModel];
           if (!target) throw new AudienceCompileError(`Unknown target model "${rel.targetModel}".`);
+          if (governed) {
+            if (dataGraphModelSchema(target) !== "public" || rel.through ||
+              (parentAlias === "p" && !isPhysicalParentColumn(graph, modelName, rel.parentKey))) {
+              throw new AudienceCompileError("This Data Graph relation requires the PostgreSQL driver.");
+            }
+            checkColumn(modelName, rel.parentKey);
+            checkColumn(rel.targetModel, rel.foreignKey);
+          }
           const table = assertSafeIdent(target.tableName, "table");
           const fk = assertSafeIdent(rel.foreignKey, "fk");
           const pk = assertSafeIdent(rel.parentKey, "pk");
@@ -779,12 +870,18 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
           return `(SELECT count() FROM ${table} ${childAlias} FINAL WHERE ${childAlias}.workspace_id = ${parentAlias}.workspace_id AND ${childAlias}.${fk} = ${parentAlias}.${pk}${whereClause}) ${cmp} ${node.quantifier.count}`;
         }
         case "event": {
+          if (governed) {
+            checkColumn("events", "event_name");
+            checkColumn("events", "profile_id");
+            if (node.window.kind !== "all_time") checkColumn("events", "effective_at");
+          }
           const names = expandEventNames(node.eventName, options.aliases);
           const inList = names.map((n) => push(n)).join(", ");
           const winSql = compileWindow("e.effective_at", node.window);
           const propSql = (node.propertyFilters ?? [])
             .map((pf) => {
-              checkEventPropertyPrivacy(graph, pf.key, context);
+              if (governed && graph.eventProperties?.[pf.key]?.valueType === "jsonb") throw new AudienceCompileError("Filtering whole Data Graph JSON fields is refused.");
+              requireAccess(access, (use) => evaluateEventPropertyAccess(graph, pf.key, use));
               return ` AND ${compileChJsonFilter("e.properties", pf.key, pf.op, pf.value, eventPropertyValueKind(graph, pf.key, pf.value))}`;
             })
             .join("");
@@ -792,6 +889,9 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
           return `(SELECT count() FROM cdp_events e FINAL WHERE e.workspace_id = p.workspace_id AND e.profile_id = p.profile_id AND e.event_name IN (${inList}) AND ${winSql}${propSql}) ${node.quantifier.op} ${node.quantifier.value}`;
         }
         case "completed_sequence": {
+          if (governed) {
+            for (const field of ["event_name", "profile_id", "effective_at", "event_id"]) checkColumn("events", field);
+          }
           if (node.steps[0]?.negated) {
             throw new AudienceCompileError("completed_sequence step 0 must be a positive anchor event.");
           }
@@ -834,6 +934,8 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
           return `p.profile_id IN (SELECT profile_id FROM (SELECT e.profile_id AS profile_id, ${stepCols.join(", ")} FROM cdp_events e FINAL WHERE e.workspace_id = ${wsParam} AND ${scanWinSql} GROUP BY e.profile_id HAVING windowFunnel(${windowMs})(toUInt64(toUnixTimestamp64Milli(e.effective_at)), ${funnelConds.join(", ")}) >= ${posSteps.length}) WHERE ${exactChain})`;
         }
         case "audience_ref": {
+          if (options.audienceMemberships) throw new AudienceCompileError("Workspace audience dependencies require the PostgreSQL driver.");
+          if (access.length > 1) throw new AudienceCompileError("Cached audience membership has no export-use classification.");
           const expr = `JSONExtractBool(p.audiences_cache, ${push(node.audienceId)})`;
           return node.member ? `${expr} = 1` : `${expr} = 0`;
         }
@@ -848,9 +950,11 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
     const predicates: string[] = [
       `p.workspace_id = ${wsParam}`,
       `p.suppressed_at IS NULL`,
-      `(${compileNode(validated.root, validated.parentModel)})`,
+      `(${compileNode(validated.root, rootModel)})`,
     ];
     for (const exclId of options.excludeAudienceIds ?? []) {
+      if (options.audienceMemberships) throw new AudienceCompileError("Workspace audience dependencies require the PostgreSQL driver.");
+      if (access.length > 1) throw new AudienceCompileError("Cached audience membership has no export-use classification.");
       predicates.push(`JSONExtractBool(p.audiences_cache, ${push(exclId)}) = 0`);
     }
     if (options.holdout) {

@@ -32,6 +32,8 @@ import { drain } from "./worker.ts";
 import { Metrics, renderMetrics } from "./metrics.ts";
 import { mountAdminCdpRoutes, mountShopperInAppRoutes } from "./cdp/routes.ts";
 import { evaluateIngressGuard } from "./ingress-guard.ts";
+import { listTrackingPlans, listTrackingViolations, MAX_TRACKING_VIOLATIONS, putTrackingPlan } from "./contracts/plans.ts";
+import { parseTrackingPlan } from "./contracts/rules.ts";
 
 export const MAX_BODY_BYTES = 512 * 1024;
 export const MAX_ADMIN_BODY_BYTES = 1024 * 1024;
@@ -129,8 +131,14 @@ export function createApp(deps: Deps) {
   const engineShopLimiter = new MemoryRateLimiter();
   const meta = (c: Context) => ({ ip: clientIp(c, trustProxy), userAgent: c.req.header("user-agent"), origin: c.req.header("origin") });
   const summarize = (results: Awaited<ReturnType<typeof ingestRaw>>) => {
-    const accepted = results.filter((r) => r.status !== "rejected").length;
-    return { status: accepted > 0 || results.length === 0 ? 202 : 400, body: { accepted, rejected: results.length - accepted, results } } as const;
+    const rejected = results.filter((r) => r.status === "rejected").length;
+    const dropped = results.filter((r) => r.status === "dropped_contract").length;
+    const quarantined = results.filter((r) => r.status === "quarantined_contract").length;
+    const accepted = results.length - rejected - dropped - quarantined;
+    return {
+      status: rejected < results.length || results.length === 0 ? 202 : 400,
+      body: { accepted, rejected, ...(dropped ? { dropped } : {}), ...(quarantined ? { quarantined } : {}), results },
+    } as const;
   };
   const eventIdOf = (body: Record<string, unknown>, prefix: string): string =>
     typeof body.event_id === "string" && body.event_id ? body.event_id : typeof body.messageId === "string" && body.messageId ? body.messageId : `${prefix}_${randomUUID()}`;
@@ -184,7 +192,7 @@ export function createApp(deps: Deps) {
     const { kept, dropped } = filterWithIngressGuard(c.var.source, body.data.events, reqMeta);
     if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
     const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta, body.data.consent));
-    return c.json({ ...s.body, ...(dropped.length > 0 ? { dropped: dropped.length, results: [...s.body.results, ...dropped] } : {}) }, s.status);
+    return c.json({ ...s.body, ...(dropped.length > 0 ? { dropped: (s.body.dropped ?? 0) + dropped.length, results: [...s.body.results, ...dropped] } : {}) }, s.status);
   };
   const handleTyped = (type: "identify" | "page" | "screen" | "group" | "alias" | "consent", eventName: string, prefix: string) => async (c: Context<Env>) => {
     const body = (await readJson(c)) as Record<string, unknown> | undefined;
@@ -343,8 +351,10 @@ function adminApp(deps: Deps) {
   const adapterOf = (type: string) => (Object.hasOwn(deps.adapters, type) ? deps.adapters[type] : undefined);
   const workspaceOf = async (ref: string) => {
     const isUuid = UUID_RE.test(ref);
-    const [w] = await deps.db.select().from(workspaces).where(isUuid ? or(eq(workspaces.id, ref), eq(workspaces.slug, ref)) : eq(workspaces.slug, ref));
-    return w;
+    if (!isUuid && !/^[a-z0-9][a-z0-9-]{1,62}$/.test(ref)) return undefined;
+    const matches = await deps.db.select().from(workspaces)
+      .where(isUuid ? or(eq(workspaces.id, ref), eq(workspaces.slug, ref)) : eq(workspaces.slug, ref)).limit(2);
+    return matches.length === 1 ? matches[0] : undefined;
   };
   const destOf = async (workspaceId: string, id: string): Promise<DestinationRow | undefined> => {
     if (!UUID_RE.test(id)) return undefined;
@@ -362,6 +372,27 @@ function adminApp(deps: Deps) {
     return w ? c.json(w, 201) : c.json({ error: "conflict" }, 409);
   });
   admin.get("/workspaces", async (c) => c.json(await deps.db.select().from(workspaces)));
+
+  admin.get("/workspaces/:ws/tracking-plans", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    return c.json({ tracking_plans: await listTrackingPlans(deps, w.id) });
+  });
+  admin.put("/workspaces/:ws/tracking-plans", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const plan = parseTrackingPlan(await c.req.json().catch(() => null));
+    if (!plan) return c.json({ error: "invalid_tracking_plan" }, 400);
+    const saved = await putTrackingPlan(deps, w.id, plan);
+    return saved ? c.json(saved) : c.json({ error: "tracking_plan_limit" }, 409);
+  });
+  admin.get("/workspaces/:ws/tracking-plans/violations", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const limit = parseQueryInt(c.req.query("limit"), { min: 1, max: MAX_TRACKING_VIOLATIONS });
+    if (!limit.ok) return c.json({ error: "invalid_limit" }, 400);
+    return c.json({ violations: await listTrackingViolations(deps, w.id, limit.value ?? 50) });
+  });
 
   admin.post("/workspaces/:ws/sources", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));

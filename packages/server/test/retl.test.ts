@@ -364,6 +364,54 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     assert.equal(r.json.results[0].routed[dest.json.id], "filtered");
   });
 
+  it("enforces the workspace plan on real Postgres syncs and retries contract-blocked changes", async () => {
+    const workspace = await seedWorkspace(t, { slug: "retl-contracts", scope: "marketing" });
+    const admin = `/admin/v1/workspaces/${workspace.slug}`;
+    const plan = {
+      name: "warehouse-contract",
+      enforcement_mode: "quarantine",
+      rules: { allow_unlisted_events: false, events: { custom_warehouse_change: {
+        strip_unknown_properties: true,
+        properties: { tier: { type: "string", required: true, enum: ["vip"] } },
+      } } },
+    };
+    assert.equal((await t.call("PUT", admin + "/tracking-plans", { admin: true, body: plan })).status, 200);
+    const created = await t.call("POST", admin + "/retl/syncs", { admin: true, body: {
+      name: "contract-sync",
+      driver: "postgres",
+      connection_ref: "wh",
+      query_sql: "SELECT customer_id, CASE WHEN customer_id = 'cust_vip_1' THEN 'vip' ELSE 'standard' END AS tier, email FROM warehouse_customers WHERE customer_id IN ('cust_vip_1', 'cust_std_2')",
+      primary_key_column: "customer_id",
+      event_name: "custom_warehouse_change",
+      event_type: "track",
+      default_consent_scope: "marketing",
+      column_mapping: { user_id: "customer_id", properties: { tier: "tier", private_hint: "email" } },
+    } });
+    assert.equal(created.status, 201, created.text);
+    const syncId = created.json.id as string;
+    const [sync] = await t.db.select().from(retlSyncs).where(eq(retlSyncs.id, syncId));
+    assert.ok(sync);
+    const run = async () => t.call("POST", admin + `/retl/syncs/${syncId}/run`, { admin: true, body: {} });
+    const first = await run();
+    assert.equal(first.status, 200, first.text);
+    assert.equal(first.json.events_emitted, 2);
+    assert.equal(first.json.events_accepted, 1);
+    assert.equal(first.json.events_rejected, 1);
+    const stored = await t.db.select().from(events).where(eq(events.sourceId, sync.sourceId));
+    assert.deepEqual(stored.map((row) => row.payload.properties), [{ tier: "vip" }]);
+    const states = await t.db.select().from(retlSyncState).where(eq(retlSyncState.syncId, syncId));
+    assert.deepEqual(states.map((state) => state.rowKey), ["cust_vip_1"]);
+    const telemetry = await t.call("GET", admin + "/tracking-plans/violations", { admin: true });
+    assert.equal(telemetry.json.violations.filter((row: { action_taken: string }) => row.action_taken === "quarantined").length, 2);
+
+    assert.equal((await t.call("PUT", admin + "/tracking-plans", { admin: true, body: { ...plan, status: "disabled" } })).status, 200);
+    const second = await run();
+    assert.equal(second.status, 200, second.text);
+    assert.equal(second.json.events_accepted, 1);
+    assert.equal(second.json.events_rejected, 0);
+    assert.equal(second.json.unchanged, 1);
+  });
+
   it("preserves configured user_id, instance_id, and group_id mappings on track-sync removals without storing PII", async () => {
     await whDb.db.execute(sql`
       create table warehouse_memberships (

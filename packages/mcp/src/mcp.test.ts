@@ -119,9 +119,9 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
     // ping
     assert.deepEqual(replies[1], { jsonrpc: "2.0", id: 1, result: {} });
 
-    // tools/list returns all 30 tools (18 core + 12 Composable CDP) with clean JSON Schemas and annotations
+    // tools/list returns all 41 tools with clean JSON Schemas and annotations
     const tools = (replies[2]!.result as { tools: { name: string; inputSchema: unknown; annotations: { readOnlyHint: boolean } }[] }).tools;
-    assert.equal(tools.length, 30);
+    assert.equal(tools.length, 41);
     assert.ok(tools.every((t) => t.inputSchema && typeof t.inputSchema === "object"));
     assert.equal(tools.find((t) => t.name === "connections_list_catalog")?.annotations.readOnlyHint, true);
     assert.equal(tools.find((t) => t.name === "connections_run_retl_sync")?.annotations.readOnlyHint, false);

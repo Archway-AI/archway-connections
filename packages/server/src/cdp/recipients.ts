@@ -1,6 +1,7 @@
-import { DEFAULT_COMMERCE_SCHEMA_GRAPH, filterRowByPrivacy } from "@archwayai/connections-cdp";
+import { filterRowByPrivacy } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
+import { readDataGraphRow } from "./data-graph.ts";
 
 const endpointChannels = {
   email: ["email"],
@@ -23,6 +24,8 @@ type LookupRow = {
   grant_at: Timestamp;
   analytics_at: Timestamp;
   downgrade_at: Timestamp;
+  graph_version: number | null;
+  graph_json: unknown;
 };
 
 function millis(value: Timestamp): number {
@@ -71,7 +74,7 @@ export async function lookupRecipients(
         ORDER BY last_seen_at DESC LIMIT 1
       ) ep ON true
       LEFT JOIN LATERAL (
-        SELECT status, effective_at FROM cdp_consent_ledger
+        SELECT status, effective_at FROM cdp_effective_consent
         WHERE workspace_id = w.id AND profile_id = r.pid AND channel = ${channel} AND purpose = ${purpose}
           AND effective_at <= ${asOf}::timestamptz AND (endpoint_id IS NULL OR endpoint_id = ep.endpoint_id)
         ORDER BY effective_at DESC, (endpoint_id IS NOT NULL) DESC LIMIT 1
@@ -107,9 +110,14 @@ export async function lookupRecipients(
           AND EXISTS (SELECT 1 FROM events e JOIN tenant t ON e.workspace_id = t.id WHERE e.consent_stated = true)
       ) ev
     )
-    SELECT r.*, t.withdrawal, t.grant_at, t.analytics_at, t.downgrade_at
-    FROM recipients r LEFT JOIN transitions t USING (ws, profile_id) ORDER BY r.ord
+    SELECT r.*, t.withdrawal, t.grant_at, t.analytics_at, t.downgrade_at, g.version AS graph_version, g.graph_json
+    FROM recipients r LEFT JOIN transitions t USING (ws, profile_id)
+    LEFT JOIN cdp_data_graphs g ON r.ord = 1 AND g.workspace_id = r.ws
+    ORDER BY r.ord
   `);
+  const first = result.rows[0];
+  if (!first) return [];
+  const { graph } = readDataGraphRow(first.graph_version === null ? undefined : { version: first.graph_version, graph_json: first.graph_json });
   return result.rows.map((row) => {
     const profile_id = row.profile_id;
     if (row.erased) return { profile_id, status: "erased" } as const;
@@ -119,7 +127,7 @@ export async function lookupRecipients(
       profile_id, status: "ok" as const, channel, purpose, address: row.address,
       suppressed: row.suppressed, consent_status,
       has_marketing_consent: !row.suppressed && consent_status === "subscribed",
-      attributes: filterRowByPrivacy(DEFAULT_COMMERCE_SCHEMA_GRAPH, "customers", row.attributes ?? {}, "internal_personalization").row,
+      attributes: filterRowByPrivacy(graph, graph.parentModel, row.attributes ?? {}, "internal_personalization").row,
     };
   });
 }

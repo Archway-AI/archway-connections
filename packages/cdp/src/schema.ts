@@ -311,3 +311,6 @@ CREATE INDEX IF NOT EXISTS cdp_cohort_outbox_pending_ix
 `;
 
 export const CDP_JOURNEYS_INAPP_SQL = `${PRIVACY_TOMBSTONES_SQL}\n${CDP_OPTIONAL_SQL}`;
+
+// Persisted workspace schema validation shares the public CDP schema entrypoint.
+export * from "./data-graph.ts";

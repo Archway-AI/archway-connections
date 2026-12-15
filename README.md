@@ -80,6 +80,7 @@ node scripts/verify-meta.ts    # also verify-ga4, verify-google-ads, verify-goog
 
 ## Docs
 
+- [Workspace contracts, Data Graph and identity resolution](docs/composable-core.md) covers configuration, privacy and profile splits.
 - `docs/engine-source.md`: connecting the commerce engine, and the consent gap for server events.
 - `docs/spec-alignment.md`: where the event spec differs from the other Archway specs.
 - `docs/destinations.md`: what each destination maps and the vendor facts it was built from.

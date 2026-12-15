@@ -7,9 +7,10 @@ import {
   AudienceCompileError,
   AudienceIRSchema,
   classifyPortabilityTier,
-  DEFAULT_COMMERCE_SCHEMA_GRAPH,
+  evaluateColumnAccess,
   extractNormalizedIdentities,
   filterRowByPrivacy,
+  filterTraitsByPrivacy,
   JourneyGraphSchema,
   PostgresJourneyRunner,
   PostgresWarehouseDriver,
@@ -25,7 +26,15 @@ import { inTransaction, nowOf } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
 import { errorFacts } from "../safe-error.ts";
 import { canonicalJson } from "../retl/runner.ts";
-import { materializeWorkspaceCdp } from "./materializer.ts";
+import { loadDataGraph, loadDataGraphSnapshot, materializerLockKey, validateDataGraph, validateDataGraphStorage } from "./data-graph.ts";
+import { moveMemberships, poisonIdentityFromRaw, refuseUnsafeLink } from "./idr.ts";
+import { materializeWorkspaceCdp, planWorkspaceAudiences } from "./materializer.ts";
+import type { SavedAudienceRow } from "./materializer.ts";
+
+// Read the publication flag and the cache in the same PostgreSQL snapshot. Legacy
+// workspaces without a saved graph have no rebuild barrier.
+const membershipsReady = (workspaceId: string) =>
+  sql`NOT EXISTS (SELECT 1 FROM cdp_data_graphs WHERE workspace_id=${workspaceId}::uuid AND NOT audiences_ready)`;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const sha256Hex = (v: string): string => createHash("sha256").update(v, "utf8").digest("hex");
@@ -90,6 +99,52 @@ export function mountAdminCdpCrudRoutes(
   deps: Deps,
   workspaceOf: (ref: string) => Promise<{ id: string } | undefined>,
 ): void {
+  admin.get("/workspaces/:ws/cdp/data-graph", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    return c.json(await loadDataGraph(deps.db, w.id));
+  });
+
+  admin.put("/workspaces/:ws/cdp/data-graph", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const raw = await c.req.json().catch(() => null);
+    const envelope = z.strictObject({ graph: z.unknown() }).safeParse(raw);
+    const parsed = validateDataGraph(envelope.success ? envelope.data.graph : raw);
+    if (!parsed.success) return c.json({ error: "invalid_data_graph", issues: parsed.issues }, 400);
+    const { graph, isDefault } = parsed;
+    const version = await inTransaction(deps, async (tx) => {
+      await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(w.id)}, 0))`);
+      if (!isDefault && !(await validateDataGraphStorage(tx.db, graph))) return undefined;
+      const prev = await loadDataGraph(tx.db, w.id);
+      const changed = canonicalJson(prev.graph) !== canonicalJson(graph);
+      const nowIso = nowOf(deps).toISOString();
+      const result = await tx.db.execute<{ version: number }>(sql`
+        INSERT INTO cdp_data_graphs (workspace_id, version, graph_json, updated_at, updated_by, audiences_ready)
+        VALUES (${w.id}::uuid, 1, ${JSON.stringify(graph)}::jsonb, ${nowIso}::timestamptz, 'admin', ${!changed})
+        ON CONFLICT (workspace_id) DO UPDATE SET version = cdp_data_graphs.version + 1,
+          graph_json = EXCLUDED.graph_json, updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by,
+          audiences_ready = cdp_data_graphs.audiences_ready AND EXCLUDED.audiences_ready
+        RETURNING version
+      `);
+      if (changed) {
+        const definitions = await tx.db.execute<SavedAudienceRow>(sql`
+          SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id = ${w.id}::uuid
+        `);
+        const plan = planWorkspaceAudiences(definitions.rows, graph, w.id, nowIso, true);
+        const validIds = plan.filter((audience) => audience.compiled).map((audience) => audience.audienceId);
+        await tx.db.execute(sql`UPDATE cdp_audiences SET graph_usable = audience_id = ANY(${sql.param(validIds)}::uuid[])
+          WHERE workspace_id = ${w.id}::uuid AND graph_usable <> (audience_id = ANY(${sql.param(validIds)}::uuid[]))`);
+        await tx.db.execute(sql`UPDATE cdp_profiles
+          SET previous_audiences_cache = coalesce(previous_audiences_cache, audiences_cache), audiences_cache = '{}'::jsonb
+          WHERE workspace_id = ${w.id}::uuid AND audiences_cache <> '{}'::jsonb`);
+      }
+      return result.rows[0]!.version;
+    });
+    if (version === undefined) return c.json({ error: "invalid_data_graph_storage" }, 400);
+    return c.json({ graph, version, isDefault });
+  });
+
   // ---------------------------------------------------------------------------
   // 1. Profiles & Profile 360 CRUD + Governed Manual Merge + Consent/Endpoints
   // ---------------------------------------------------------------------------
@@ -103,6 +158,7 @@ export function mountAdminCdpCrudRoutes(
     const customerIdQuery = c.req.query("customer_id")?.trim();
     const searchQuery = c.req.query("search")?.trim();
     const audienceIdQuery = c.req.query("audience_id")?.trim();
+    const { graph, isDefault } = await loadDataGraph(deps.db, w.id);
     const includeSuppressed = c.req.query("include_suppressed") === "true";
 
     const conds = [sql`p.workspace_id = ${w.id}::uuid`];
@@ -133,16 +189,17 @@ export function mountAdminCdpCrudRoutes(
         sql`EXISTS (SELECT 1 FROM cdp_identities i WHERE i.workspace_id = p.workspace_id AND i.profile_id = p.profile_id AND i.id_type IN ('customer_id', 'external_id', 'instance_id') AND i.id_value_norm = ${searchQuery})`,
       );
       const escapedLike = `%${searchQuery.replace(/[\\%_]/g, "\\$&")}%`;
-      searchConds.push(
-        sql`COALESCE(p.attributes ->> 'first_name', '') ILIKE ${escapedLike} ESCAPE '\\'`,
-      );
-      searchConds.push(
-        sql`COALESCE(p.attributes ->> 'last_name', '') ILIKE ${escapedLike} ESCAPE '\\'`,
-      );
+      for (const key of ["first_name", "last_name"]) {
+        if (isDefault || evaluateColumnAccess(graph, graph.parentModel, key, "segmentation").allowed) {
+          searchConds.push(sql`jsonb_typeof(p.attributes -> ${key}::text) = 'string'
+            AND (p.attributes ->> ${key}::text) ILIKE ${escapedLike} ESCAPE '\\'`);
+        }
+      }
       conds.push(sql`(${sql.join(searchConds, sql` OR `)})`);
     }
     if (audienceIdQuery && UUID_RE.test(audienceIdQuery)) {
       const aid = canonicalUuid(audienceIdQuery);
+      conds.push(membershipsReady(w.id));
       conds.push(sql`(p.audiences_cache ->> ${aid}) = 'true'`);
     }
 
@@ -157,7 +214,9 @@ export function mountAdminCdpCrudRoutes(
       created_at: Date | string;
       updated_at: Date | string;
     }>(
-      sql`SELECT p.profile_id, p.collection, p.attributes, p.traits_cache, p.audiences_cache, p.suppressed_at, p.created_at, p.updated_at
+      sql`SELECT p.profile_id, p.collection, p.attributes, p.traits_cache,
+            CASE WHEN ${membershipsReady(w.id)} THEN p.audiences_cache ELSE '{}'::jsonb END AS audiences_cache,
+            p.suppressed_at, p.created_at, p.updated_at
           FROM cdp_profiles p
           WHERE ${whereSql}
           ORDER BY p.updated_at DESC, p.profile_id ASC
@@ -167,8 +226,8 @@ export function mountAdminCdpCrudRoutes(
     const profiles = res.rows.map((r) => ({
       profile_id: String(r.profile_id),
       collection: String(r.collection),
-      attributes: filterRowByPrivacy(DEFAULT_COMMERCE_SCHEMA_GRAPH, "customers", r.attributes ?? {}, "internal_personalization").row,
-      traits: r.traits_cache ?? {},
+      attributes: filterRowByPrivacy(graph, graph.parentModel, r.attributes ?? {}, "internal_personalization").row,
+      traits: isDefault ? r.traits_cache ?? {} : filterTraitsByPrivacy(graph, r.traits_cache ?? {}, "personalization"),
       audiences: r.audiences_cache ?? {},
       suppressed: r.suppressed_at !== null,
       created_at: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
@@ -197,7 +256,9 @@ export function mountAdminCdpCrudRoutes(
       created_at: Date | string;
       updated_at: Date | string;
     }>(
-      sql`SELECT profile_id, collection, attributes, traits_cache, audiences_cache, suppressed_at, created_at, updated_at
+      sql`SELECT profile_id, collection, attributes, traits_cache,
+            CASE WHEN ${membershipsReady(w.id)} THEN audiences_cache ELSE '{}'::jsonb END AS audiences_cache,
+            suppressed_at, created_at, updated_at
           FROM cdp_profiles
           WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid
           LIMIT 1`,
@@ -218,7 +279,7 @@ export function mountAdminCdpCrudRoutes(
             ORDER BY last_seen_at DESC`,
       ),
       deps.db.execute<{ channel: string; purpose: string; status: string; source: string; effective_at: Date | string }>(
-        sql`SELECT channel, purpose, status, source, effective_at FROM cdp_consent_ledger
+        sql`SELECT channel, purpose, status, source, effective_at FROM cdp_effective_consent
             WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid
             ORDER BY effective_at ASC`,
       ),
@@ -255,19 +316,23 @@ export function mountAdminCdpCrudRoutes(
       effectiveAt: r.effective_at instanceof Date ? r.effective_at.toISOString() : String(r.effective_at),
     }));
 
+    const { graph, isDefault } = await loadDataGraph(deps.db, w.id);
     return c.json({
       profile_id: profileId,
       collection: String(prof.collection),
       as_of: nowIso,
       suppressed: prof.suppressed_at !== null,
-      attributes: filterRowByPrivacy(DEFAULT_COMMERCE_SCHEMA_GRAPH, "customers", prof.attributes ?? {}, "internal_personalization").row,
-      traits: prof.traits_cache ?? {},
+      attributes: filterRowByPrivacy(graph, graph.parentModel, prof.attributes ?? {}, "internal_personalization").row,
+      traits: isDefault ? prof.traits_cache ?? {} : filterTraitsByPrivacy(graph, prof.traits_cache ?? {}, "personalization"),
       audiences: prof.audiences_cache ?? {},
       identities: idsRes.rows,
       endpoints: epsRes.rows,
       consent_state: resolveConsentState(consentEntries, nowIso),
-      recent_events: eventsRes.rows,
-      orders: ordersRes.rows.map((o) => ({ ...o, total_minor: Number(o.total_minor) })),
+      recent_events: isDefault ? eventsRes.rows : eventsRes.rows.map((row) => filterRowByPrivacy(graph, "events", row, "personalization").row),
+      orders: (isDefault || graph.models.orders?.tableName === "commerce_orders" ? ordersRes.rows : []).map((order) => {
+        const row = { ...order, total_minor: Number(order.total_minor) };
+        return isDefault ? row : filterRowByPrivacy(graph, "orders", row, "personalization").row;
+      }),
       merges: mergesRes.rows,
       journey_runs: runsRes.rows,
       created_at: prof.created_at instanceof Date ? prof.created_at.toISOString() : String(prof.created_at),
@@ -326,7 +391,7 @@ export function mountAdminCdpCrudRoutes(
     const guards = erasureGuardsForKeys(w.id, subjectKeys);
     const lockKeys = [...new Set([...guards.lockKeys, profileLockKey(w.id, profileId)])];
 
-    let result: { erased: true } | { erased: false };
+    let result: { erased: boolean } | { conflict: true };
     try {
       result = await inTransaction(deps, async (tx) => {
         await acquireErasureLocks(tx.db, lockKeys);
@@ -335,6 +400,9 @@ export function mountAdminCdpCrudRoutes(
           (await hasAnyErasureTombstone(tx.db, w.id, guards.tombstoneHashes))
         ) {
           return { erased: true as const };
+        }
+        if (await refuseUnsafeLink(tx, w.id, [profileId], ids, { poison: poisonIdentityFromRaw(body.data) })) {
+          return { conflict: true as const };
         }
         await tx.db.execute(
           sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, created_at, updated_at)
@@ -391,6 +459,7 @@ export function mountAdminCdpCrudRoutes(
       if (err instanceof OwnershipConflictError) return c.json({ error: err.code }, 409);
       throw err;
     }
+    if ("conflict" in result) return c.json({ error: "identity_policy_conflict" }, 409);
     if (result.erased) return c.json({ error: "profile_erased" }, 409);
     return c.json({ profile_id: profileId }, 201);
   });
@@ -435,10 +504,11 @@ export function mountAdminCdpCrudRoutes(
     });
     if (out.status === "erased") return c.json({ error: "profile_erased" }, 404);
     if (out.status === "not_found") return c.json({ error: "not_found" }, 404);
+    const { graph } = await loadDataGraph(deps.db, w.id);
     return c.json({
       profile_id: profileId,
       suppressed: out.suppressed,
-      attributes: filterRowByPrivacy(DEFAULT_COMMERCE_SCHEMA_GRAPH, "customers", out.attributes, "internal_personalization").row,
+      attributes: filterRowByPrivacy(graph, graph.parentModel, out.attributes, "internal_personalization").row,
     });
   });
 
@@ -477,6 +547,9 @@ export function mountAdminCdpCrudRoutes(
         return { ok: false as const, status: 404 as const, error: "profile_not_found" };
       }
 
+      if (await refuseUnsafeLink(tx, w.id, [toId, fromId], [], { merge: "all" })) {
+        return { ok: false as const, status: 409 as const, error: "identity_policy_conflict" };
+      }
       const setOnceOps: ProfilePatchOp[] = Object.entries(fromRow.rows[0].attributes ?? {})
         .filter(([k, v]) => !FORBIDDEN_KEYS.has(k) && v !== undefined && v !== null)
         .map(([key, value]) => ({ op: "setOnce" as const, key, value }));
@@ -535,6 +608,7 @@ export function mountAdminCdpCrudRoutes(
       );
       await tx.db.execute(sql`DELETE FROM journey_runs WHERE workspace_id = ${w.id}::uuid AND profile_id = ${fromId}::uuid`);
       await tx.db.execute(sql`UPDATE journey_exit_subscriptions SET profile_id = ${toId}::uuid WHERE workspace_id = ${w.id}::uuid AND profile_id = ${fromId}::uuid`);
+      await moveMemberships(tx, w.id, fromId, toId);
       await tx.db.execute(sql`DELETE FROM cdp_profiles WHERE workspace_id = ${w.id}::uuid AND profile_id = ${fromId}::uuid`);
       return { ok: true as const, mergeId };
     });
@@ -630,6 +704,12 @@ export function mountAdminCdpCrudRoutes(
           sql`SELECT 1 AS hit FROM cdp_profiles WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid LIMIT 1`,
         );
         if (exists.rows.length === 0) return { status: "not_found" as const };
+        if (body.data.channel === "email" || body.data.channel === "sms") {
+          const idType = body.data.channel === "email" ? "email_hash" : "phone_hash";
+          if (await refuseUnsafeLink(tx, w.id, [profileId], [{ idType, idValueNorm: addrHash }])) {
+            return { status: "conflict" as const };
+          }
+        }
         const res = await tx.db.execute<{ endpoint_id: string }>(
           sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, locale, timezone, status, last_seen_at, created_at)
               VALUES (${w.id}::uuid, ${endpointId}::uuid, ${profileId}::uuid, ${body.data.channel}, ${body.data.address_or_token.trim()}, ${addrHash}, ${body.data.locale ?? null}, ${body.data.timezone ?? null}, ${body.data.status}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
@@ -673,7 +753,7 @@ export function mountAdminCdpCrudRoutes(
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
     const res = await deps.db.execute<Record<string, unknown>>(
-      sql`SELECT audience_id, name, portability_tier, ir_json, priority_list_id, priority_rank, holdout_pct, holdout_salt, created_at, updated_at
+      sql`SELECT audience_id, name, portability_tier, ir_json, priority_list_id, priority_rank, holdout_pct, holdout_salt, created_at, updated_at, graph_usable
           FROM cdp_audiences
           WHERE workspace_id = ${w.id}::uuid
           ORDER BY updated_at DESC, audience_id ASC
@@ -705,30 +785,26 @@ export function mountAdminCdpCrudRoutes(
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
 
     const irWithWs: AudienceIR = { ...body.data.ir, workspaceId: w.id };
-    try {
-      new PostgresWarehouseDriver().compileAudience(irWithWs, DEFAULT_COMMERCE_SCHEMA_GRAPH, {
-        context: "internal_personalization",
-        nowIso: nowOf(deps).toISOString(),
-        reconcileConsentWithdrawals: true,
-      });
-    } catch (err) {
-      if (err instanceof AudienceCompileError) {
-        return c.json({ error: "compile_refused", detail: err.message }, 400);
-      }
-      return c.json({ error: "compile_refused", detail: "audience compilation failed" }, 400);
-    }
-
     const audienceId = canonicalUuid(body.data.audience_id ?? randomUUID());
     const tier = classifyPortabilityTier(irWithWs);
     const nowIso = nowOf(deps).toISOString();
     try {
-      await deps.db.execute(
-        sql`INSERT INTO cdp_audiences (workspace_id, audience_id, name, portability_tier, ir_json, holdout_pct, holdout_salt, created_at, updated_at)
+      await inTransaction(deps, async (tx) => {
+        await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(w.id)}, 0))`);
+        const { graph, version } = await loadDataGraph(tx.db, w.id);
+        new PostgresWarehouseDriver().compileAudience(irWithWs, graph, {
+          context: "internal_personalization", nowIso, reconcileConsentWithdrawals: true,
+        });
+        await tx.db.execute(sql`
+          INSERT INTO cdp_audiences (workspace_id, audience_id, name, portability_tier, ir_json, holdout_pct, holdout_salt, created_at, updated_at)
             VALUES (${w.id}::uuid, ${audienceId}::uuid, ${body.data.name.trim()}, ${tier}, ${JSON.stringify(irWithWs)}::jsonb, ${body.data.holdout_pct}, ${body.data.holdout_salt ?? null}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
             ON CONFLICT (workspace_id, audience_id) DO UPDATE
             SET name = EXCLUDED.name, portability_tier = EXCLUDED.portability_tier, ir_json = EXCLUDED.ir_json, holdout_pct = EXCLUDED.holdout_pct, holdout_salt = EXCLUDED.holdout_salt, updated_at = EXCLUDED.updated_at`,
-      );
+        );
+        if (version > 0) await tx.db.execute(sql`UPDATE cdp_data_graphs SET audiences_ready = false WHERE workspace_id = ${w.id}::uuid AND audiences_ready`);
+      });
     } catch (err) {
+      if (err instanceof AudienceCompileError) return c.json({ error: "compile_refused", detail: err.message }, 400);
       const pgCode = errorFacts(err).code ?? errorFacts(err).cause_code;
       if (pgCode === "23505") return c.json({ error: "audience_name_exists" }, 409);
       if (pgCode === "22P02") return c.json({ error: "invalid_audience_input" }, 400);
@@ -743,7 +819,7 @@ export function mountAdminCdpCrudRoutes(
     const rawAid = c.req.param("audienceId");
     if (!UUID_RE.test(rawAid)) return c.json({ error: "not_found" }, 404);
     const res = await deps.db.execute<Record<string, unknown>>(
-      sql`SELECT audience_id, name, portability_tier, ir_json, holdout_pct, holdout_salt, created_at, updated_at
+      sql`SELECT audience_id, name, portability_tier, ir_json, holdout_pct, holdout_salt, created_at, updated_at, graph_usable
           FROM cdp_audiences WHERE workspace_id = ${w.id}::uuid AND audience_id = ${canonicalUuid(rawAid)}::uuid LIMIT 1`,
     );
     if (!res.rows[0]) return c.json({ error: "not_found" }, 404);
@@ -757,14 +833,17 @@ export function mountAdminCdpCrudRoutes(
     if (!UUID_RE.test(rawAid)) return c.json({ error: "not_found" }, 404);
     const aid = canonicalUuid(rawAid);
     const deleted = await inTransaction(deps, async (tx) => {
+      await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(w.id)}, 0))`);
       const del = await tx.db.execute<{ audience_id: string }>(
         sql`DELETE FROM cdp_audiences WHERE workspace_id = ${w.id}::uuid AND audience_id = ${aid}::uuid RETURNING audience_id`,
       );
       if (!del.rows[0]) return null;
+      await tx.db.execute(sql`UPDATE cdp_data_graphs SET audiences_ready = false WHERE workspace_id = ${w.id}::uuid AND audiences_ready`);
       await tx.db.execute(
         sql`UPDATE cdp_profiles
-            SET audiences_cache = audiences_cache - ${aid}::text
-            WHERE workspace_id = ${w.id}::uuid AND audiences_cache ? ${aid}::text`,
+            SET audiences_cache = audiences_cache - ${aid}::text,
+                previous_audiences_cache = previous_audiences_cache - ${aid}::text
+            WHERE workspace_id = ${w.id}::uuid AND (audiences_cache ? ${aid}::text OR previous_audiences_cache ? ${aid}::text)`,
       );
       return String(del.rows[0].audience_id);
     });
@@ -809,20 +888,31 @@ export function mountAdminCdpCrudRoutes(
     const client = await pool.connect();
     let inReadTx = false;
     try {
-      await client.query("BEGIN TRANSACTION READ ONLY");
+      await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
       inReadTx = true;
       await client.query("SET LOCAL statement_timeout = '5000'");
       await client.query("SET LOCAL lock_timeout = '2000'");
+      const { graph, version } = await loadDataGraphSnapshot(client, w.id);
+      const audience = await client.query<{ graph_usable: boolean }>(
+        "SELECT graph_usable FROM cdp_audiences WHERE workspace_id = $1::uuid AND audience_id = $2::uuid", [w.id, audienceId],
+      );
+      if (!audience.rows[0]?.graph_usable) throw new AudienceCompileError("Audience definition is unavailable under the current Data Graph.");
+      const options = { context: "internal_personalization", nowIso, reconcileConsentWithdrawals: true, audienceMemberships: version > 0 ? "published" : undefined } as const;
+      const { sql: rootSql, params: rootParams } = driver.compileAudience({ ...parsedIr.data, workspaceId: w.id }, graph, options);
+
+      const evalCompiled = async (text: string, params: readonly unknown[]): Promise<boolean> => {
+        const wrapped = `SELECT 1 AS hit FROM (${text}) _q WHERE _q.profile_id = $${params.length + 1}::uuid LIMIT 1`;
+        const query = await client.query<{ hit: number }>(wrapped, [...params, profileId]);
+        return query.rows.length > 0;
+      };
 
       const evalSingleNode = async (node: AudienceCondition): Promise<boolean> => {
         const compiled = driver.compileAudience(
           { ...parsedIr.data, workspaceId: w.id, root: node },
-          DEFAULT_COMMERCE_SCHEMA_GRAPH,
-          { context: "internal_personalization", nowIso, reconcileConsentWithdrawals: true },
+          graph,
+          options,
         );
-        const wrapped = `SELECT 1 AS hit FROM (${compiled.sql}) _q WHERE _q.profile_id = $${compiled.params.length + 1}::uuid LIMIT 1`;
-        const r = await client.query<{ hit: number }>(wrapped, [...compiled.params, profileId]);
-        return r.rows.length > 0;
+        return evalCompiled(compiled.sql, compiled.params);
       };
 
       const root = parsedIr.data.root;
@@ -835,7 +925,7 @@ export function mountAdminCdpCrudRoutes(
           matched: suppressed ? false : await evalSingleNode(clause),
         });
       }
-      const matched = suppressed ? false : await evalSingleNode(root);
+      const matched = suppressed ? false : await evalCompiled(rootSql, rootParams);
       await client.query("COMMIT");
       inReadTx = false;
       return c.json({
@@ -1115,11 +1205,13 @@ export function mountAdminCdpCrudRoutes(
           ORDER BY updated_at DESC
           LIMIT ${limit}`,
     );
+    const { graph, isDefault } = await loadDataGraph(deps.db, w.id);
     const runs = res.rows.map((row) => ({
       ...row,
+      correlation_key: isDefault ? row.correlation_key : null,
       context_vars: filterRowByPrivacy(
-        DEFAULT_COMMERCE_SCHEMA_GRAPH,
-        "customers",
+        graph,
+        graph.parentModel,
         (row.context_vars && typeof row.context_vars === "object" ? row.context_vars : {}) as Record<string, unknown>,
         "internal_personalization",
       ).row,

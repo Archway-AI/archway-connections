@@ -40,6 +40,14 @@ function requireClient(ctx: ToolContext): ConnectionsAdminClient {
   return ctx.client;
 }
 
+function gateComposableMutation(input: { confirm?: boolean; approval_digest?: string }, ctx: ToolContext, card: ReturnType<typeof buildDecisionCard>) {
+  card.how_to_approve = "Review this proposal and re-invoke with the same inputs, confirm=true, and approval_digest set to decision_card.payload.digest. Mutations must also be enabled.";
+  const blocked = gateMutation(input.confirm, ctx.allowMutations, card);
+  if (blocked) return blocked;
+  if (input.approval_digest !== card.payload.digest) return { status: "approval_mismatch", message: "Approval digest does not match the proposed mutation." };
+  return null;
+}
+
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const WEBHOOK_SECRET_ENV_RE = /^(?:[A-Z0-9_]+_)?(?:WEBHOOK|HOOK|WH)_SECRET(?:_[A-Z0-9_]+)?$/i;
 
@@ -59,7 +67,7 @@ export function isToolResultFailure(res: unknown): boolean {
   if (!res || typeof res !== "object") return false;
   const rec = res as Record<string, unknown>;
   if (rec.ok === false || rec.valid === false) return true;
-  if (rec.status === "invalid" || rec.status === "mutations_disabled") return true;
+  if (rec.status === "invalid" || rec.status === "mutations_disabled" || rec.status === "approval_mismatch") return true;
   if (typeof rec.error === "string" && rec.error.length > 0) return true;
   if (Array.isArray(rec.outcomes) && rec.outcomes.some((o) => o && typeof o === "object" && (o as { ok?: unknown }).ok === false)) {
     return true;
@@ -625,6 +633,88 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       async execute(input, ctx) {
         const { workspace, ...body } = input;
         return requireClient(ctx).simulateCdpJourney(workspace, body);
+      },
+    },
+
+    {
+      name: "connections_get_tracking_plan", description: "Read the workspace tracking plans and their current enforcement configuration.",
+      inputSchema: z.object({ workspace: WorkspaceRef }), annotations: READ_API,
+      async execute(input, ctx) { return requireClient(ctx).getTrackingPlan(input.workspace); },
+    },
+    {
+      name: "connections_list_contract_violations", description: "Read recent redacted tracking plan violations for the workspace.",
+      inputSchema: z.object({ workspace: WorkspaceRef }), annotations: READ_API,
+      async execute(input, ctx) { return requireClient(ctx).listContractViolations(input.workspace); },
+    },
+    {
+      name: "cdp_get_data_graph", description: "Read the workspace data graph, including the default graph when none is saved.",
+      inputSchema: z.object({ workspace: WorkspaceRef }), annotations: READ_API,
+      async execute(input, ctx) { return requireClient(ctx).getCdpDataGraph(input.workspace); },
+    },
+    {
+      name: "cdp_get_idr_policy", description: "Read the workspace identity resolution policy and cardinality limits.",
+      inputSchema: z.object({ workspace: WorkspaceRef }), annotations: READ_API,
+      async execute(input, ctx) { return requireClient(ctx).getCdpIdrPolicy(input.workspace); },
+    },
+    {
+      name: "cdp_list_idr_conflicts", description: "Read redacted workspace identity resolution conflicts.",
+      inputSchema: z.object({ workspace: WorkspaceRef }), annotations: READ_API,
+      async execute(input, ctx) { return requireClient(ctx).listCdpIdrConflicts(input.workspace); },
+    },
+    {
+      name: "cdp_list_accounts", description: "List workspace account graph profiles.",
+      inputSchema: z.object({ workspace: WorkspaceRef }), annotations: READ_API,
+      async execute(input, ctx) { return requireClient(ctx).listCdpAccounts(input.workspace); },
+    },
+    {
+      name: "cdp_get_account", description: "Read an account profile and its workspace memberships.",
+      inputSchema: z.object({ workspace: WorkspaceRef, account_id: UuidRef }), annotations: READ_API,
+      async execute(input, ctx) { return requireClient(ctx).getCdpAccount(input.workspace, input.account_id); },
+    },
+    {
+      name: "connections_put_tracking_plan", description: "Propose or update a workspace tracking plan. Execution requires the reviewed digest, confirmation, and enabled mutations.",
+      inputSchema: z.object({ workspace: WorkspaceRef, name: z.string().min(1), status: z.enum(["draft", "active", "disabled"]), enforcement_mode: z.enum(["observe", "quarantine", "drop"]), rules_json: z.record(z.string(), z.unknown()), confirm: z.boolean().optional().default(false), approval_digest: z.string().regex(/^[a-f0-9]{64}$/).optional() }), annotations: WRITE_API,
+      async execute(input, ctx) {
+        const { confirm: _confirm, approval_digest: _approvalDigest, ...approvedInput } = input;
+        const digest = requireClient(ctx).approvalDigest("connections_put_tracking_plan", approvedInput);
+        const card = buildDecisionCard({ action: "connections_put_tracking_plan", title: "Update tracking plan", summary: "Update the workspace tracking plan.", risk: "high", workspace: input.workspace, impact: {}, payload: { digest } });
+        const blocked = gateComposableMutation(input, ctx, card); if (blocked) return blocked;
+        const { workspace, ...body } = approvedInput;
+        return { status: "executed", decision_id: card.id, result: await requireClient(ctx).putTrackingPlan(workspace, body) };
+      },
+    },
+    {
+      name: "cdp_put_data_graph", description: "Propose or replace the workspace data graph. Execution requires the reviewed digest, confirmation, and enabled mutations.",
+      inputSchema: z.object({ workspace: WorkspaceRef, graph: z.record(z.string(), z.unknown()), confirm: z.boolean().optional().default(false), approval_digest: z.string().regex(/^[a-f0-9]{64}$/).optional() }), annotations: WRITE_API,
+      async execute(input, ctx) {
+        const { confirm: _confirm, approval_digest: _approvalDigest, ...approvedInput } = input;
+        const digest = requireClient(ctx).approvalDigest("cdp_put_data_graph", approvedInput);
+        const card = buildDecisionCard({ action: "cdp_put_data_graph", title: "Update data graph", summary: "Update the workspace data graph.", risk: "high", workspace: input.workspace, impact: {}, payload: { digest } });
+        const blocked = gateComposableMutation(input, ctx, card); if (blocked) return blocked;
+        return { status: "executed", decision_id: card.id, result: await requireClient(ctx).putCdpDataGraph(input.workspace, input.graph) };
+      },
+    },
+    {
+      name: "cdp_put_idr_policy", description: "Propose or update workspace identity resolution settings. Execution requires the reviewed digest, confirmation, and enabled mutations.",
+      inputSchema: z.object({ workspace: WorkspaceRef, policy: z.record(z.string(), z.unknown()), confirm: z.boolean().optional().default(false), approval_digest: z.string().regex(/^[a-f0-9]{64}$/).optional() }), annotations: WRITE_API,
+      async execute(input, ctx) {
+        const { confirm: _confirm, approval_digest: _approvalDigest, ...approvedInput } = input;
+        const digest = requireClient(ctx).approvalDigest("cdp_put_idr_policy", approvedInput);
+        const card = buildDecisionCard({ action: "cdp_put_idr_policy", title: "Update identity policy", summary: "Update the workspace identity policy.", risk: "high", workspace: input.workspace, impact: {}, payload: { digest } });
+        const blocked = gateComposableMutation(input, ctx, card); if (blocked) return blocked;
+        return { status: "executed", decision_id: card.id, result: await requireClient(ctx).putCdpIdrPolicy(input.workspace, input.policy) };
+      },
+    },
+    {
+      name: "cdp_split_profile", description: "Propose or detach an identity from a profile. A reason, reviewed digest, confirmation, and enabled mutations are required.",
+      inputSchema: z.object({ workspace: WorkspaceRef, profile_id: UuidRef, id_type: z.string().min(1), id_value_norm: z.string().min(1), reason: z.string().trim().min(1), confirm: z.boolean().optional().default(false), approval_digest: z.string().regex(/^[a-f0-9]{64}$/).optional() }), annotations: WRITE_API,
+      async execute(input, ctx) {
+        const { confirm: _confirm, approval_digest: _approvalDigest, ...approvedInput } = input;
+        const digest = requireClient(ctx).approvalDigest("cdp_split_profile", approvedInput);
+        const card = buildDecisionCard({ action: "cdp_split_profile", title: "Split profile identity", summary: "Split an identity from a profile.", risk: "high", workspace: input.workspace, impact: {}, payload: { digest } });
+        const blocked = gateComposableMutation(input, ctx, card); if (blocked) return blocked;
+        const { workspace, profile_id, ...body } = approvedInput;
+        return { status: "executed", decision_id: card.id, result: await requireClient(ctx).splitCdpProfile(workspace, profile_id, body) };
       },
     },
 

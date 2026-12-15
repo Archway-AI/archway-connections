@@ -1,0 +1,136 @@
+import { createHmac } from "node:crypto";
+import { DEFAULT_IDENTITY_POLICY, identityConflict, identityDenylist } from "@archwayai/connections-cdp";
+import type { IdentityConflict, IdentityPolicy, IdentityType, NormalizedIdentityKey } from "@archwayai/connections-cdp";
+import { isPoisonIdentityId } from "@archwayai/connections-spec";
+import type { ArchwayEvent } from "@archwayai/connections-spec";
+import { sql } from "drizzle-orm";
+import type { SQL } from "drizzle-orm";
+import { cdpIdrConflicts } from "../db/cdp-schema.ts";
+import type { Deps } from "../deps.ts";
+
+export type PoisonIdentity = Pick<NormalizedIdentityKey, "idType" | "idValueNorm">;
+type GraphType = "person" | "account" | "household";
+type Conflict = { reason: IdentityConflict["reason"]; idType: string; idValueNorm: string };
+
+function record(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+/** Preserve a sentinel only until the audit write. Normalization removes it from the stored event. */
+export function poisonIdentityFromRaw(raw: unknown): PoisonIdentity | undefined {
+  const r = record(raw);
+  const identity = record(r.identity);
+  const keys: [IdentityType, unknown][] = [
+    ["customer_id", identity.user_id ?? r.userId ?? r.user_id ?? r.customer_id],
+    ["instance_id", identity.instance_id ?? r.clientId ?? r.client_id ?? r.anonymous_id ?? r.anonymousId ?? r.instance_id],
+    ["external_id", r.external_id],
+    ["instance_id", record(r.properties).previous_id ?? r.previousId ?? r.previous_id],
+  ];
+  for (const [idType, value] of keys) {
+    if (typeof value === "string" && value.trim() && isPoisonIdentityId(value)) return { idType, idValueNorm: value.trim() };
+  }
+  return undefined;
+}
+
+export async function loadPolicy(tx: Deps, workspaceId: string): Promise<IdentityPolicy> {
+  const { rows } = await tx.db.execute<IdentityPolicy & Record<string, unknown>>(sql`
+    SELECT strict_auth, max_instance_ids, max_email_hashes, max_phone_hashes, denylist_values,
+           enable_account_graph, enable_household_graph
+    FROM cdp_idr_policies WHERE workspace_id = ${workspaceId}::uuid`);
+  return rows[0] ?? DEFAULT_IDENTITY_POLICY;
+}
+
+export async function logConflict(
+  tx: Deps, workspaceId: string, conflict: Conflict, eventId?: string, profileId?: string, graph: GraphType = "person",
+) {
+  const digest = (value: string) => createHmac("sha256", tx.secretKey).update(workspaceId).update("\0").update(value).digest("hex");
+  // Even an event ID is producer-controlled and may contain an address or another personal identifier.
+  await tx.db.insert(cdpIdrConflicts).values({
+    workspaceId, graphType: graph, reason: conflict.reason, idType: conflict.idType,
+    idValueHash: digest(conflict.idValueNorm), existingProfileId: profileId,
+    incomingEventId: eventId ? digest(eventId) : null,
+  });
+}
+
+/** Both sides of an operator split are excluded from automatic absorption. */
+export function splitProtected(workspaceId: string, profile: SQL) {
+  return sql`EXISTS (SELECT 1 FROM cdp_profile_splits s WHERE s.workspace_id=${workspaceId}::uuid
+    AND (s.split_profile_id=${profile} OR s.source_profile_id=${profile}))`;
+}
+
+/** Call with all owner locks held. Non-mergeable known siblings never contribute to a cap. */
+export async function refuseUnsafeLink(
+  tx: Deps, workspaceId: string, profileIds: readonly string[], incoming: readonly PoisonIdentity[],
+  options: { policy?: IdentityPolicy; blocked?: ReadonlySet<string>; eventId?: string; merge?: "anonymous" | "all"; separate?: boolean; poison?: PoisonIdentity } = {},
+): Promise<boolean> {
+  const policy = options.policy ?? await loadPolicy(tx, workspaceId);
+  const blocked = options.blocked ?? identityDenylist(policy);
+  let conflict: IdentityConflict | undefined = options.poison && { ...options.poison, reason: "denylisted_identifier" };
+  if (!conflict && profileIds.length) {
+    const protectedOwner = options.merge === "anonymous" && profileIds.length > 1
+      ? splitProtected(workspaceId, sql`i.profile_id`) : sql`false`;
+    const { rows } = await tx.db.execute<{ profile_id: string; id_type: IdentityType; id_value_norm: string; priority: number; protected: boolean }>(
+      sql`SELECT profile_id, id_type, id_value_norm, priority, ${protectedOwner} AS protected FROM cdp_identities i
+          WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${sql.param(profileIds)}::uuid[])
+          ORDER BY profile_id, id_type, id_value_norm`);
+    const known = new Set(rows.filter(r => r.priority < 40).map(r => r.profile_id));
+    const owner = options.separate ? undefined : profileIds[0];
+    const affected = rows.filter(r => r.profile_id === owner || options.merge === "all" ||
+      (options.merge === "anonymous" && !r.protected && !known.has(r.profile_id)) || (policy.strict_auth && r.id_type === "customer_id"));
+    const keyOf = (type: string, value: string) => type + ":" + value;
+    const owned = new Set(rows.map(r => keyOf(r.id_type, r.id_value_norm)));
+    const additions = incoming.filter(id => !owned.has(keyOf(id.idType, id.idValueNorm)));
+    // Refreshing an existing key changes neither its owner nor the cardinality. Match the passive batch path.
+    const merging = affected.some(r => r.profile_id !== owner);
+    conflict = identityConflict(policy, incoming, blocked);
+    if (!conflict && (additions.length || merging)) {
+      const ids = affected.map(r => ({ idType: r.id_type, idValueNorm: r.id_value_norm }));
+      conflict = identityConflict(policy, [...ids, ...additions], blocked);
+    }
+  } else if (!conflict) {
+    conflict = identityConflict(policy, incoming, blocked);
+  }
+  if (!conflict) return false;
+  await logConflict(tx, workspaceId, conflict, options.eventId, profileIds[0]);
+  return true;
+}
+
+export async function moveMemberships(tx: Deps, workspaceId: string, from: string, to: string) {
+  // Deleting the absorbed profile cascades only its old membership rows.
+  for (const [table, key] of [["cdp_account_memberships", "account_id"], ["cdp_household_memberships", "household_id"]] as const) {
+    await tx.db.execute(sql`INSERT INTO ${sql.identifier(table)} (workspace_id, ${sql.identifier(key)}, profile_id, linked_at)
+      SELECT workspace_id, ${sql.identifier(key)}, ${to}::uuid, linked_at FROM ${sql.identifier(table)}
+      WHERE workspace_id=${workspaceId}::uuid AND profile_id=${from}::uuid ON CONFLICT DO NOTHING`);
+  }
+}
+
+export async function linkGroups(tx: Deps, workspaceId: string, profileId: string, event: ArchwayEvent, policy: IdentityPolicy, blocked: ReadonlySet<string>) {
+  const props = event.properties ?? {};
+  const account = props.account_id ?? props.group_id ?? props.groupId ?? props.organization_id ?? props.domain;
+  const provenance = createHmac("sha256", tx.secretKey).update(workspaceId).update("\0group-event\0").update(event.event_id).digest("hex");
+  const groups = [
+    { graph: "account", value: account, enabled: policy.enable_account_graph },
+    { graph: "household", value: props.household_id, enabled: policy.enable_household_graph },
+  ] as const;
+  for (const { graph, value, enabled } of groups) {
+    if (!enabled || typeof value !== "string") continue;
+    const external = value.trim();
+    const idType = graph + "_id";
+    if (external.length > 256 || isPoisonIdentityId(external) || blocked.has(external.toLowerCase())) {
+      await logConflict(tx, workspaceId, { reason: "denylisted_identifier", idType, idValueNorm: external }, event.event_id, profileId, graph);
+      continue;
+    }
+    const key = sql.identifier(idType);
+    const table = sql.identifier("cdp_" + graph + "s");
+    const membership = sql.identifier("cdp_" + graph + "_memberships");
+    await tx.db.execute(sql`WITH entity AS (
+      INSERT INTO ${table} (workspace_id,external_id) VALUES (${workspaceId}::uuid,${external})
+      ON CONFLICT (workspace_id,external_id) DO UPDATE SET external_id=EXCLUDED.external_id RETURNING ${key}
+    ), edge AS (
+      INSERT INTO cdp_identity_edges (workspace_id,graph_type,profile_id,id_type,id_value_norm,source_event_id)
+      SELECT ${workspaceId}::uuid,${graph},${key},${idType},${external},${provenance} FROM entity
+      ON CONFLICT (workspace_id,graph_type,id_type,id_value_norm) WHERE revoked_at IS NULL DO NOTHING
+    ) INSERT INTO ${membership} (workspace_id,${key},profile_id)
+      SELECT ${workspaceId}::uuid,${key},${profileId}::uuid FROM entity ON CONFLICT DO NOTHING`);
+  }
+}

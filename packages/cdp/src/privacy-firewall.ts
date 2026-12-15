@@ -7,7 +7,9 @@ export type SchemaModelKind = "parent" | "related" | "event" | "general";
 export interface SchemaColumn {
   readonly name: string;
   readonly valueType: "string" | "number" | "integer" | "boolean" | "timestamp" | "jsonb" | "uuid";
-  readonly privacy: ColumnPrivacy;
+  readonly privacy?: ColumnPrivacy;
+  readonly sensitivity?: "public" | "internal" | "pii" | "secret";
+  readonly allowed_uses?: readonly DataGraphUse[];
   readonly description?: string;
 }
 
@@ -16,7 +18,8 @@ export interface SchemaRelation {
   readonly targetModel: string;
   readonly foreignKey: string;
   readonly parentKey: string;
-  readonly cardinality: "one_to_many" | "many_to_one" | "one_to_one";
+  readonly cardinality: "one_to_many" | "many_to_one" | "one_to_one" | "many_to_many";
+  readonly through?: { readonly model: string; readonly sourceKey: string; readonly targetKey: string };
 }
 
 export interface SchemaModel {
@@ -38,12 +41,38 @@ export interface SchemaGraph {
   readonly eventProperties?: Readonly<Record<string, SchemaColumn>>;
 }
 
-export type ColumnAccessContext = "analytics" | "internal_personalization" | "external_sync";
+type DataGraphUse = "segmentation" | "personalization" | "warehouse_export" | "external_destination";
+export type ColumnAccessContext = "analytics" | "internal_personalization" | "external_sync" | DataGraphUse;
 
 export interface ColumnAccessVerdict {
   readonly allowed: boolean;
   readonly privacy: ColumnPrivacy | "unknown_column";
   readonly reason?: string;
+}
+
+const useForContext = {
+  analytics: "segmentation", internal_personalization: "personalization", external_sync: "external_destination",
+  segmentation: "segmentation", personalization: "personalization", warehouse_export: "warehouse_export", external_destination: "external_destination",
+} as const;
+
+function evaluateField(col: SchemaColumn, context: ColumnAccessContext, label: string, baseline?: ColumnPrivacy): ColumnAccessVerdict {
+  const use = useForContext[context];
+  const external = use === "external_destination" || use === "warehouse_export";
+  const legacyAllows = external ? canSyncColumn : canExposeColumnInAnalytics;
+  if (col.sensitivity !== undefined || col.allowed_uses !== undefined) {
+    const allowed = col.allowed_uses?.includes(use) === true && (
+      col.sensitivity === "public" ||
+      (col.sensitivity === "internal" && use !== "external_destination") ||
+      (col.sensitivity === "pii" && use === "personalization")
+    ) && (!baseline || legacyAllows(baseline)) && (!col.privacy || legacyAllows(col.privacy));
+    return allowed
+      ? { allowed: true, privacy: col.privacy ?? "approved" }
+      : { allowed: false, privacy: col.privacy ?? "blocked", reason: `${label} is blocked from ${use} by its Data Graph privacy classification.` };
+  }
+  const privacy = col.privacy ?? "blocked";
+  return legacyAllows(privacy)
+    ? { allowed: true, privacy }
+    : { allowed: false, privacy, reason: `${label} has privacy="${privacy}" and is ${external ? "blocked from external syncs" : `blocked from ${context}`}.` };
 }
 
 /**
@@ -62,7 +91,7 @@ export function evaluateColumnAccess(
   if (!model) {
     return { allowed: false, privacy: "unknown_column", reason: `Model "${modelName}" not found in SchemaGraph.` };
   }
-  if (context === "external_sync" && model.isGeneralModel) {
+  if (useForContext[context] === "external_destination" && (model.isGeneralModel || model.kind === "general")) {
     return {
       allowed: false,
       privacy: "blocked",
@@ -77,15 +106,9 @@ export function evaluateColumnAccess(
       reason: `Column "${modelName}.${columnName}" not registered in SchemaGraph.`,
     };
   }
-  const privacy = col.privacy;
-  if (context === "external_sync") {
-    return canSyncColumn(privacy)
-      ? { allowed: true, privacy }
-      : { allowed: false, privacy, reason: `Column "${modelName}.${columnName}" has privacy="${privacy}" and is blocked from external syncs.` };
-  }
-  return canExposeColumnInAnalytics(privacy)
-    ? { allowed: true, privacy }
-    : { allowed: false, privacy, reason: `Column "${modelName}.${columnName}" has privacy="${privacy}" and cannot be exposed in ${context}.` };
+  const builtinName = model.tableName === "cdp_profiles" ? "customers" : modelName;
+  const baseline = DEFAULT_COMMERCE_SCHEMA_GRAPH.models[builtinName]?.columns[columnName]?.privacy;
+  return evaluateField(col, context, `Column "${modelName}.${columnName}"`, baseline);
 }
 
 /** Evaluates Privacy Firewall access for a computed trait on `traits_cache` (fails closed for unregistered traits). */
@@ -105,15 +128,14 @@ export function evaluateTraitAccess(
       reason: `Trait "${traitName}" is not registered in SchemaGraph.`,
     };
   }
-  const privacy = col.privacy;
-  if (context === "external_sync") {
-    return canSyncColumn(privacy)
-      ? { allowed: true, privacy }
-      : { allowed: false, privacy, reason: `Trait "${traitName}" has privacy="${privacy}" and is blocked from external syncs.` };
-  }
-  return canExposeColumnInAnalytics(privacy)
-    ? { allowed: true, privacy }
-    : { allowed: false, privacy, reason: `Trait "${traitName}" has privacy="${privacy}" and cannot be exposed in ${context}.` };
+  const baseline = DEFAULT_COMMERCE_SCHEMA_GRAPH.traits?.[traitName]?.privacy ??
+    DEFAULT_COMMERCE_SCHEMA_GRAPH.models.customers?.columns[traitName]?.privacy;
+  return evaluateField(col, context, `Trait "${traitName}"`, baseline);
+}
+
+export function filterTraitsByPrivacy(graph: SchemaGraph, traits: Record<string, unknown>, context: ColumnAccessContext): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(traits).filter(([key, value]) =>
+    (value === null || typeof value !== "object") && evaluateTraitAccess(graph, graph.parentModel, key, context).allowed));
 }
 
 const SENSITIVE_UNREGISTERED_EVENT_PROP_RE =
@@ -131,7 +153,7 @@ export function evaluateEventPropertyAccess(
     ? graph.eventProperties[propertyKey]
     : undefined;
   if (!propMeta) {
-    if (context === "external_sync") {
+    if (useForContext[context] === "external_destination" || useForContext[context] === "warehouse_export" || graph.models.events?.columns.properties?.sensitivity !== undefined) {
       return {
         allowed: false,
         privacy: "unknown_column",
@@ -147,15 +169,7 @@ export function evaluateEventPropertyAccess(
     }
     return { allowed: true, privacy: colVerdict.privacy };
   }
-  const privacy = propMeta.privacy;
-  if (context === "external_sync") {
-    return canSyncColumn(privacy)
-      ? { allowed: true, privacy }
-      : { allowed: false, privacy, reason: `Event property "${propertyKey}" has privacy="${privacy}" and is blocked from external syncs.` };
-  }
-  return canExposeColumnInAnalytics(privacy)
-    ? { allowed: true, privacy }
-    : { allowed: false, privacy, reason: `Event property "${propertyKey}" has privacy="${privacy}" and cannot be exposed in ${context}.` };
+  return evaluateField(propMeta, context, `Event property "${propertyKey}"`, DEFAULT_COMMERCE_SCHEMA_GRAPH.eventProperties?.[propertyKey]?.privacy);
 }
 
 /** Filters a record through the Privacy Firewall, stripping disallowed columns (and nested `events.properties` keys) before preview, render, or external sync. */
@@ -196,12 +210,16 @@ export function filterRowByPrivacy(
       const nestedOut: Record<string, unknown> = {};
       for (const [propKey, propVal] of Object.entries(parsedObj)) {
         const propVerdict = evaluateEventPropertyAccess(graph, propKey, context);
-        if (propVerdict.allowed) nestedOut[propKey] = propVal;
+        if (propVerdict.allowed && (graph.eventProperties?.[propKey]?.sensitivity === undefined || propVal === null || typeof propVal !== "object")) {
+          Object.defineProperty(nestedOut, propKey, { value: propVal, enumerable: true });
+        }
         else stripped.push(`properties.${propKey}`);
       }
       out[key] = wasString ? JSON.stringify(nestedOut) : nestedOut;
     } else {
-      out[key] = value;
+      const col = graph.models[modelName]?.columns[key];
+      if (col?.sensitivity !== undefined && value !== null && typeof value === "object") stripped.push(key);
+      else Object.defineProperty(out, key, { value, enumerable: true });
     }
   }
   return { row: out, stripped };

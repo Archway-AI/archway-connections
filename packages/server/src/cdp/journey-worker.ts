@@ -9,19 +9,21 @@ import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import type { LookupFunction } from "node:net";
 import {
-  DEFAULT_COMMERCE_SCHEMA_GRAPH,
+  evaluateColumnAccess,
   filterRowByPrivacy,
+  filterTraitsByPrivacy,
   JourneyGraphSchema,
   pickRandomSplitArm,
   PostgresJourneyRunner,
 } from "@archwayai/connections-cdp";
-import type { ChannelActionPort, JourneyNode, JourneyNodeStatus } from "@archwayai/connections-cdp";
+import type { ChannelActionPort, ColumnAccessContext, JourneyNode, JourneyNodeStatus } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
 import { deterministicInAppMessageId } from "./campaigns-channel-port.ts";
+import { loadDataGraph } from "./data-graph.ts";
 
 const MAX_NODES_PER_CLAIM = 32;
 const MAX_TOTAL_NODES_PER_RUN = 250;
@@ -289,6 +291,17 @@ export async function runJourneyWorkerCycle(
       const profileAttrs: Record<string, unknown> = profileRow?.attributes ?? {};
       const profileTraits: Record<string, unknown> = profileRow?.traits_cache ?? {};
 
+      const graphView = async (context: ColumnAccessContext) => {
+        const { graph: dataGraph, isDefault } = await loadDataGraph(deps.db, item.workspaceId);
+        return {
+          allowProfileId: isDefault || evaluateColumnAccess(dataGraph, dataGraph.parentModel, "profile_id", context).allowed,
+          attributes: (row: Record<string, unknown>) => isDefault && context !== "external_sync"
+            ? row : filterRowByPrivacy(dataGraph, dataGraph.parentModel, row, context).row,
+          traits: (row: Record<string, unknown>) => isDefault ? row : filterTraitsByPrivacy(dataGraph, row, context),
+          trigger: isDefault ? triggerPayload : filterRowByPrivacy(dataGraph, "events", { properties: triggerPayload }, context).row.properties ?? {},
+        };
+      };
+
       const logStep = async (nodeId: string, outcome: string, detail: Record<string, unknown> = {}) => {
         await deps.db.execute(
           sql`INSERT INTO journey_run_steps (workspace_id, run_id, node_id, outcome, detail, executed_at)
@@ -455,12 +468,14 @@ export async function runJourneyWorkerCycle(
         }
 
         if (node.type === "conditional_split") {
+          const view = await graphView("segmentation");
+          const attributes = view.attributes(profileAttrs);
           const evalScope: Record<string, unknown> = {
-            ...profileAttrs,
-            person: profileAttrs,
-            traits: profileTraits,
-            trigger: triggerPayload,
-            vars: contextVars,
+            ...attributes,
+            person: attributes,
+            traits: view.traits(profileTraits),
+            trigger: view.trigger,
+            vars: view.attributes(contextVars),
           };
           let matchedNext: string | null = node.elseNext;
           let matchedLabel = "else";
@@ -526,14 +541,16 @@ export async function runJourneyWorkerCycle(
             break;
           }
           const idempotencyKey = `journey:${item.journeyId}:run:${item.runId}:node:${node.id}`;
+          const view = await graphView("personalization");
+          const personalContext = view.attributes(contextVars);
           if (nodeStatus === "manual" && (node.channel === "in_app_feed" || node.channel === "in_app_modal")) {
             const profileId = canonicalUuid(item.profileId);
             const messageId = deterministicInAppMessageId(item.workspaceId, idempotencyKey);
             const payloadJson = JSON.stringify({
               template_version_id: node.templateVersionId,
               node_id: node.id,
-              ...(typeof contextVars.title === "string" ? { title: contextVars.title } : {}),
-              ...(typeof contextVars.body === "string" ? { body: contextVars.body } : {}),
+              ...(typeof personalContext.title === "string" ? { title: personalContext.title } : {}),
+              ...(typeof personalContext.body === "string" ? { body: personalContext.body } : {}),
             });
             const lockKeys = [
               ...new Set([
@@ -587,8 +604,9 @@ export async function runJourneyWorkerCycle(
             templateVersionId: node.templateVersionId,
             idempotencyKey,
             contextVars: {
-              ...contextVars,
-              trigger: triggerPayload,
+              ...personalContext,
+              trigger: view.trigger,
+              ...(typeof contextVars.__cycle_id === "string" ? { __cycle_id: contextVars.__cycle_id } : {}),
               __journey_version_id: item.journeyVersionId,
               __node_mode: nodeStatus,
               ...(graph.exitRules[0]?.eventName ? { __exit_event: graph.exitRules[0].eventName } : {}),
@@ -666,13 +684,14 @@ export async function runJourneyWorkerCycle(
           for (const [k, v] of Object.entries(contextVars)) {
             if (!k.startsWith("__") && !FORBIDDEN_KEYS.has(k)) publicContext[k] = v;
           }
-          const safeContext = filterRowByPrivacy(DEFAULT_COMMERCE_SCHEMA_GRAPH, "customers", publicContext, "external_sync").row;
+          const view = await graphView("external_sync");
+          const safeContext = view.attributes(publicContext);
           const bodyStr = JSON.stringify({
             workspace_id: item.workspaceId,
             journey_id: item.journeyId,
             run_id: item.runId,
             node_id: node.id,
-            profile_id: item.profileId,
+            ...(view.allowProfileId ? { profile_id: item.profileId } : {}),
             occurred_at: nowIso,
             context: safeContext,
           });

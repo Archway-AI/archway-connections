@@ -335,3 +335,43 @@ export const engineRejections = pgTable("engine_rejections", {
 }, (t) => [
   index("engine_rejections_workspace_order_ix").on(t.workspaceId, t.orderId, t.createdAt),
 ]);
+
+const workspaceFk = () => uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" });
+export const trackingPlans = pgTable("tracking_plans", {
+  id: id(),
+  workspaceId: workspaceFk(),
+  name: text("name").notNull(),
+  status: text("status", { enum: ["draft", "active", "disabled"] }).notNull(),
+  enforcementMode: text("enforcement_mode", { enum: ["observe", "quarantine", "drop"] }).notNull(),
+  rulesJson: jsonb("rules_json").notNull(),
+  version: integer("version").notNull().default(1),
+  createdAt: ts("created_at").notNull().defaultNow(),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+}, t => [
+  unique().on(t.workspaceId, t.name),
+  uniqueIndex("tracking_plans_active_ix").on(t.workspaceId).where(sql`${t.status} = 'active'`),
+]);
+
+export const trackingPlanViolations = pgTable("tracking_plan_violations", {
+  id: id(),
+  workspaceId: workspaceFk(),
+  sourceId: uuid("source_id").notNull().references(() => sources.id, { onDelete: "cascade" }),
+  planId: uuid("plan_id").notNull().references(() => trackingPlans.id, { onDelete: "cascade" }),
+  eventId: text("event_id").notNull(),
+  eventName: text("event_name").notNull(),
+  ruleCode: text("rule_code").notNull(),
+  actionTaken: text("action_taken").notNull(),
+  samplePath: text("sample_path").notNull(),
+  occurredAt: ts("occurred_at").notNull().defaultNow(),
+}, t => [
+  index("tracking_plan_violations_recent_ix").on(t.workspaceId, t.occurredAt.desc()),
+  index("tracking_plan_violations_prune_ix").on(t.occurredAt),
+]);
+
+export const trackingPlanWindows = pgTable("tracking_plan_windows", {
+  workspaceId: workspaceFk(),
+  sourceId: uuid("source_id").notNull().references(() => sources.id, { onDelete: "cascade" }),
+  eventName: text("event_name").notNull(),
+  minute: ts("minute").notNull(),
+  count: integer("count").notNull(),
+}, t => [primaryKey({ columns: [t.workspaceId, t.sourceId, t.eventName, t.minute] }), index("tracking_plan_windows_prune_ix").on(t.minute)]);

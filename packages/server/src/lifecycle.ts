@@ -39,6 +39,10 @@ export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETEN
   };
   const del = async (query: ReturnType<typeof sql>): Promise<number> => (await deps.db.execute(query)).rowCount ?? 0;
   const log = await loop(() => del(sql`delete from delivery_log where id in (select id from delivery_log where created_at < ${cutoff(retention.logDays)} order by id limit ${batch})`));
+  await loop(() => del(sql`DELETE FROM tracking_plan_violations WHERE id IN (
+    SELECT id FROM tracking_plan_violations WHERE occurred_at < ${cutoff(retention.logDays)} ORDER BY occurred_at LIMIT ${batch})`));
+  await loop(() => del(sql`DELETE FROM tracking_plan_windows WHERE ctid IN (
+    SELECT ctid FROM tracking_plan_windows WHERE minute < ${cutoff(1)} ORDER BY minute LIMIT ${batch})`));
   // The same statement records, per destination, how far back finished deliveries are gone. Replay reads it: an event older than that with no delivery row may have been delivered.
   const delCutoff = cutoff(retention.deliveriesDays);
   const dels = await loop(async () => (await deps.db.execute<{ n: number }>(sql`
@@ -435,6 +439,19 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     // 3. Delete all CDP profile-scoped records (only when optional CDP tables are present).
     if (hasCdpTables && erasedProfiles.length > 0) {
       const pidArr = pgUuidArray(erasedProfiles);
+      // An installation can switch CDP off while retaining an older optional schema.
+      const ledger = await tx.db.execute(sql`SELECT 1 WHERE to_regclass('cdp_identity_edges') IS NOT NULL`);
+      if (ledger.rowCount) {
+        // Also purge earlier owners' revoked records for a key detached by a split.
+        await tx.db.execute(sql`DELETE FROM cdp_identity_edges e WHERE e.workspace_id=${workspaceId}::uuid
+          AND e.graph_type='person' AND (e.profile_id=ANY(${pidArr}) OR EXISTS (
+            SELECT 1 FROM cdp_identities i WHERE i.workspace_id=e.workspace_id AND i.profile_id=ANY(${pidArr})
+              AND i.id_type=e.id_type AND i.id_value_norm=e.id_value_norm))`);
+        await tx.db.execute(sql`DELETE FROM cdp_idr_conflicts WHERE workspace_id=${workspaceId}::uuid
+          AND existing_profile_id=ANY(${pidArr})`);
+        await tx.db.execute(sql`DELETE FROM cdp_profile_splits WHERE workspace_id=${workspaceId}::uuid
+          AND (source_profile_id=ANY(${pidArr}) OR split_profile_id=ANY(${pidArr}))`);
+      }
       await tx.db.execute(sql`DELETE FROM in_app_messages WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
       await tx.db.execute(sql`DELETE FROM journey_exit_subscriptions WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
       await tx.db.execute(
