@@ -102,10 +102,10 @@ export async function lookupRecipients(
           AND effective_at <= ${asOf}::timestamptz
       ) wd
       CROSS JOIN LATERAL (
-        SELECT MAX(occurred_at) FILTER (WHERE event_name = 'consent_updated' AND consent_scope = ANY(${sql.param(grants)}::text[])) AS grant_at,
-               MAX(occurred_at) FILTER (WHERE event_name = 'consent_updated' AND consent_scope = 'analytics') AS analytics_at,
+        SELECT MAX(occurred_at) FILTER (WHERE can_grant AND consent_scope = ANY(${sql.param(grants)}::text[])) AS grant_at,
+               MAX(occurred_at) FILTER (WHERE can_grant AND consent_scope = 'analytics') AS analytics_at,
                MAX(occurred_at) FILTER (WHERE consent_scope = ANY(${sql.param(forbidden)}::text[])) AS downgrade_at
-        FROM events WHERE workspace_id = h.ws AND consent_stated = true AND occurred_at <= ${asOf}::timestamptz
+        FROM cdp_consent_transitions WHERE workspace_id = h.ws AND occurred_at <= ${asOf}::timestamptz
           AND person_keys && h.keys
           AND EXISTS (SELECT 1 FROM events e JOIN tenant t ON e.workspace_id = t.id WHERE e.consent_stated = true)
       ) ev

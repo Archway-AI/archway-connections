@@ -19,7 +19,7 @@ import type { DestinationRow, EventRow, RouteDecision } from "./router.ts";
 import { enforceTrackingPlan } from "./contracts/enforce.ts";
 import type { BlockedContract, TrackingPlan } from "./contracts/enforce.ts";
 import { activeTrackingPlan } from "./contracts/plans.ts";
-import { poisonIdentityFromRaw } from "./cdp/idr.ts";
+import { groupLockKeys, poisonIdentityFromRaw } from "./cdp/idr.ts";
 import type { PoisonIdentity } from "./cdp/idr.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -40,7 +40,7 @@ function canonicalStoredPersonKeys(gated: ArchwayEvent, raw?: unknown): string[]
   return [...out];
 }
 
-function prepareEvent(source: SourceRow, event: ArchwayEvent, stated: boolean, raw?: unknown) {
+function prepareEvent(tx: Deps, source: SourceRow, event: ArchwayEvent, stated: boolean, raw?: unknown) {
   const scope = effectiveScope(event.consent);
   const gated = applyConsentGate({ ...event, tenant_id: source.workspaceId }, scope);
   const group = gated.type === "group" || gated.event_name === "group";
@@ -53,6 +53,7 @@ function prepareEvent(source: SourceRow, event: ArchwayEvent, stated: boolean, r
   const storedKeys = [...keys, ...aliasPreviousPersonKeys(gated)];
   const guardKeys = [...new Set([...storedKeys, ...(revocationKeys ?? [])])];
   const guards = erasureGuardsForKeys(source.workspaceId, guardKeys);
+  if (tx.cdpEnabled && group) guards.lockKeys.push(...groupLockKeys(source.workspaceId, gated));
   if (revocationKeys?.length) guards.tombstoneHashes = erasureGuardsForKeys(source.workspaceId, storedKeys).tombstoneHashes;
   return {
     values: {
@@ -78,16 +79,18 @@ async function prelockPreparedEvents(tx: Deps, workspaceId: string, items: reado
   return new Set(lockKeys.filter((key) => key.startsWith(profilePrefix)).map((key) => key.slice(profilePrefix.length)));
 }
 
-/** Acquires the sorted union of erasure and mapped CDP profile locks for a batch/chunk transaction before storing any event. */
+/** Acquires the sorted union of group, erasure and mapped CDP profile locks for a batch/chunk transaction before storing any event. */
 export async function prelockEventsBatch(
   tx: Deps,
   source: SourceRow,
   items: readonly { event: ArchwayEvent; stated?: boolean; raw?: unknown }[],
 ): Promise<void> {
-  await prelockPreparedEvents(tx, source.workspaceId, items.map(({ event, stated, raw }) => prepareEvent(source, event, stated ?? false, raw)));
+  await prelockPreparedEvents(tx, source.workspaceId, items.map(({ event, stated, raw }) => prepareEvent(tx, source, event, stated ?? false, raw)));
 }
 
-export type SourceRow = typeof sources.$inferSelect;
+// Only internal emitters set userIdKind in memory. A persisted source, its kind and the
+// event payload never confer authority to reference a profile instead of a customer ID.
+export type SourceRow = typeof sources.$inferSelect & { readonly userIdKind?: "profile" };
 
 export type IngestResult =
   | { event_id: string | null; status: "accepted"; consent_scope: string; routed: Record<string, RouteDecision["kind"]> }
@@ -179,7 +182,7 @@ export async function storeAndRouteIn(
   raw?: unknown,
   opts: { prelocked?: boolean; blocked?: BlockedContract } = {},
 ): Promise<IngestResult> {
-  const item = prepareEvent(source, parsed, stated, raw);
+  const item = prepareEvent(tx, source, parsed, stated, raw);
   if (!opts.prelocked) await acquireErasureLocks(tx.db, item.guards.lockKeys);
   if (await hasAnyErasureTombstone(tx.db, source.workspaceId, item.guards.tombstoneHashes)) return erasedEvent(opts.blocked?.event_id ?? item.values.eventId);
   if (opts.blocked) {
@@ -237,7 +240,7 @@ async function finishEvent(
   const withdrawn = withdrawals ? withdrawals.forEvent(row.personKeys, row.occurredAt) ?? null : undefined;
   const pairedShop = isBrowserPurchase(row) ? await hasActiveEngineSource(tx, row.workspaceId) : undefined;
   const routed = await routeEvent(tx, row, dests, { withdrawn, pairedShop });
-  await projectEventToCdpAndJourneys(tx, row, { revocationKeys: item.revocationKeys, withdrawn, batch, pairedShop, poison: item.poison });
+  await projectEventToCdpAndJourneys(tx, row, { revocationKeys: item.revocationKeys, withdrawn, batch, pairedShop, poison: item.poison, userIdKind: source.userIdKind });
   if (isBrowserPurchase(row)) await enrichServerPurchaseFromLateBrowser(tx, source, row, row.consentStated, dests, batch);
   return { event_id: row.eventId, status: "accepted", consent_scope: row.consentScope, routed };
 }
@@ -266,7 +269,7 @@ async function storePreparedBatch(tx: Deps, source: SourceRow, items: readonly (
       }
     }
     const routes = await routeEvents(tx, accepted, dests);
-    await projectEventsToCdpAndJourneys(tx, source.workspaceId, accepted, batch);
+    await projectEventsToCdpAndJourneys(tx, source.workspaceId, accepted, batch, source.userIdKind);
     for (const [i, { index, row }] of accepted.entries()) {
       out[index] = { event_id: row.eventId, status: "accepted", consent_scope: row.consentScope, routed: routes[i]! };
     }
@@ -546,7 +549,7 @@ async function storeIngressBatch(
     await prelockEventsBatch(tx, source, [item]);
     return [await storeAndRouteIn(tx, source, item.event, item.stated, undefined, item.raw, { prelocked: true, blocked: item.blocked })];
   }
-  return storePreparedBatch(tx, source, items.map(({ event, stated, raw, blocked }) => ({ ...prepareEvent(source, event, stated, raw), blocked })));
+  return storePreparedBatch(tx, source, items.map(({ event, stated, raw, blocked }) => ({ ...prepareEvent(tx, source, event, stated, raw), blocked })));
 }
 
 export async function ingestRaw(deps: Deps, source: SourceRow, raw: unknown[], meta: RequestMeta, batchConsent?: unknown): Promise<IngestResult[]> {

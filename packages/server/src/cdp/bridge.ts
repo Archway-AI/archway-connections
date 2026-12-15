@@ -326,6 +326,7 @@ export function prepareBatchCdpProjection(tx: Deps, workspaceId: string, lockedP
 }
 
 type ProjectionOptions = {
+  readonly userIdKind?: "profile";
   readonly poison?: PoisonIdentity;
   readonly revocationKeys?: readonly string[];
   readonly withdrawn?: ConsentScope | null;
@@ -416,7 +417,9 @@ async function projectInstanceEvents(
     const identity = identities.get(iid);
     if (identity) identity.lastSeen = now;
     else identities.set(iid, { iid, id, priority, firstSeen: now, lastSeen: now, eventId: row.eventId });
-    cdpEvents.push(sql`(${workspaceId}::uuid, ${row.eventId}, ${id}::uuid, ${row.eventName}, ${projectionEffectiveAt(row, event)}::timestamptz, ${JSON.stringify(event.properties ?? {})}::jsonb, ${now}::timestamptz)`);
+    cdpEvents.push(sql`(${workspaceId}::uuid, ${row.eventId}, ${id}::uuid, ${row.eventName},
+      ${projectionEffectiveAt(row, event)}::timestamptz, ${JSON.stringify(event.properties ?? {})}::jsonb,
+      ${now}::timestamptz, ${sql.param(row.personKeys.map(erasureHashOf))}::text[])`);
   }
 
   if (newProfiles.size > 0) {
@@ -435,7 +438,7 @@ async function projectInstanceEvents(
           WHERE cdp_identities.profile_id = EXCLUDED.profile_id`,
     );
     await tx.db.execute(
-      sql`INSERT INTO cdp_events (workspace_id, event_id, profile_id, event_name, effective_at, properties, created_at)
+      sql`INSERT INTO cdp_events (workspace_id, event_id, profile_id, event_name, effective_at, properties, created_at, erasure_hashes)
           VALUES ${sql.join(cdpEvents, sql`, `)}
           ON CONFLICT (workspace_id, event_id) DO NOTHING`,
     );
@@ -445,13 +448,13 @@ async function projectInstanceEvents(
 
 /** Projects a contiguous group in ingest order when journey or identity transitions need to be observed. */
 export async function projectEventsToCdpAndJourneys(
-  tx: Deps, workspaceId: string, events: readonly BatchProjection[], batch: BatchCdpProjection,
+  tx: Deps, workspaceId: string, events: readonly BatchProjection[], batch: BatchCdpProjection, userIdKind?: "profile",
 ): Promise<void> {
   if (!tx.cdpEnabled || events.length === 0) return;
   const { liveJourneys, blocked } = await batch.config();
-  if (liveJourneys.length === 0 && await projectInstanceEvents(tx, workspaceId, events, batch.lockedProfileIds, blocked)) return;
+  if (!userIdKind && liveJourneys.length === 0 && await projectInstanceEvents(tx, workspaceId, events, batch.lockedProfileIds, blocked)) return;
   for (const { row, withdrawn, poison } of events) {
-    await projectEventToCdpAndJourneys(tx, row, { withdrawn, batch, poison });
+    await projectEventToCdpAndJourneys(tx, row, { withdrawn, batch, poison, userIdKind });
   }
 }
 
@@ -535,14 +538,21 @@ export async function projectEventToCdpAndJourneys(
   const stored = storedEvent(row.payload);
   // Organization traits describe the group, never the person joining it.
   const group = row.type === "group" || row.eventName === "group";
-  const event = group ? { ...stored, traits: {} } : stored;
+  // Cohort and inbox telemetry address one existing profile. Its UUID on the wire
+  // is neither a new customer identity nor a reason to fall back to another owner.
+  const profileRef = options?.userIdKind === "profile";
+  const uid = stored.identity?.user_id ?? "";
+  if (profileRef && (row.type !== "track" || group || !UUID_RE.test(uid))) return EMPTY_RESULT;
+  const event = group || profileRef ? { ...stored, traits: {} } : stored;
   const aliasPrevKeys = row.type === "alias" ? aliasPreviousPersonKeys(event) : [];
   const deniedPrevious = aliasPrevKeys.find(key => config.blocked.has(key.slice(4).toLowerCase()));
   if (deniedPrevious) {
     await logConflict(tx, row.workspaceId, { reason: "denylisted_identifier", idType: "instance_id", idValueNorm: deniedPrevious.slice(4) }, row.eventId);
     return EMPTY_RESULT;
   }
-  const currentLookup = identityPairsFromPersonKeys(row.personKeys);
+  const currentLookup = profileRef
+    ? { idTypes: [], idValues: [], directProfileIds: [canonicalUuid(uid)] }
+    : identityPairsFromPersonKeys(row.personKeys);
   const prevLookup = aliasPrevKeys.length > 0 ? identityPairsFromPersonKeys(aliasPrevKeys) : { idTypes: [], idValues: [], directProfileIds: [] };
   if (
     currentLookup.idTypes.length === 0 &&
@@ -635,7 +645,7 @@ export async function projectEventToCdpAndJourneys(
   const nowIso = nowOf(tx).toISOString();
   const effectiveAtIso = projectionEffectiveAt(row, event);
 
-  const normalizedIds = extractNormalizedIdentities({
+  const normalizedIds = profileRef ? [] : extractNormalizedIdentities({
     customerId: event.identity?.user_id ?? null,
     email: event.traits?.email ?? null,
     phone: event.traits?.phone ?? null,
@@ -658,6 +668,7 @@ export async function projectEventToCdpAndJourneys(
   };
 
   if (matchedProfiles.length === 0) {
+    if (profileRef) return EMPTY_RESULT;
     if (await refuseUnsafeLink(tx, row.workspaceId, [], normalizedIds, { policy: config.policy, blocked: config.blocked, eventId: row.eventId })) return EMPTY_RESULT;
     // Live Auto-IDR: materialize a brand-new CDP profile & identity links for consented incoming events!
     if (normalizedIds.length === 0) return EMPTY_RESULT;
@@ -682,7 +693,7 @@ export async function projectEventToCdpAndJourneys(
         AND profile_id=${primary}::uuid AND priority < 40 LIMIT 1`);
       separate = Boolean(existing.rowCount);
     }
-    if (await refuseUnsafeLink(tx, row.workspaceId, activeProfiles, normalizedIds, {
+    if (!profileRef && await refuseUnsafeLink(tx, row.workspaceId, activeProfiles, normalizedIds, {
       policy: config.policy, blocked: config.blocked, eventId: row.eventId, separate,
       merge: row.type === "identify" || row.type === "alias" ? "anonymous" : undefined,
     })) return EMPTY_RESULT;
@@ -782,8 +793,10 @@ export async function projectEventToCdpAndJourneys(
   const propsJson = JSON.stringify(event.properties ?? {});
 
   await tx.db.execute(
-    sql`INSERT INTO cdp_events (workspace_id, event_id, profile_id, event_name, effective_at, properties, created_at)
-        VALUES (${row.workspaceId}::uuid, ${row.eventId}, ${primaryProfile}::uuid, ${row.eventName}, ${effectiveAtIso}::timestamptz, ${propsJson}::jsonb, ${nowIso}::timestamptz)
+    sql`INSERT INTO cdp_events (workspace_id, event_id, profile_id, event_name, effective_at, properties, created_at, erasure_hashes)
+        VALUES (${row.workspaceId}::uuid, ${row.eventId}, ${primaryProfile}::uuid, ${row.eventName},
+          ${effectiveAtIso}::timestamptz, ${propsJson}::jsonb, ${nowIso}::timestamptz,
+          ${sql.param(row.personKeys.map(erasureHashOf))}::text[])
         ON CONFLICT (workspace_id, event_id) DO NOTHING`,
   );
 

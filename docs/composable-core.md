@@ -46,6 +46,10 @@ before changing enforcement.
 ## Configure a Data Graph
 
 Enable `CONNECTIONS_CDP_ENABLED=1` to install the optional SQL and expose the CDP routes.
+The first upgrade records migration 0011 in `cdp_schema_migrations` and indexes event
+erasure hashes. Allow time for the index build on large installations.
+It also preserves split invalidations for the lifetime of each raw consent event. Subsequent starts skip the migration and its identity backfill.
+
 `GET /cdp/data-graph` returns `graph`, `version` and `isDefault`. A workspace with no saved
 configuration uses the built-in commerce graph at version zero. Save with `PUT /cdp/data-graph`.
 Sending the exact built-in graph restores its legacy classifications.
@@ -95,7 +99,9 @@ Review saved audiences if the new graph no longer permits their conditions.
 supplied settings. By default one person may have 50 instance IDs, 10 email hashes and
 10 phone hashes. Enable `strict_auth` to refuse competing customer IDs. Add shared kiosk
 IDs or placeholder contacts to `denylist_values`. Inspect `GET /cdp/idr-conflicts` for
-redacted conflicts. A refused link leaves existing profiles intact.
+redacted conflicts. A refused link leaves existing profiles intact. Internally generated
+cohort and inbox events use the existing profile UUID without creating a customer ID.
+Events submitted through a write key still follow the workspace identity policy.
 
 Group events accept `groupId` or `account_id`. Use `GET /cdp/accounts` and
 `GET /cdp/accounts/:accountId` to inspect membership. Household links require an
@@ -113,3 +119,13 @@ without personal attributes, prior events, memberships or consent grants. A deta
 endpoint moves in a suppressed state. Both profiles are suppressed and pre-split grants
 require fresh authorization. A replay with the original owner returns 404. A shared erasure
 key, direct profile UUID or ambiguous merge lineage returns 409. Tombstones take precedence.
+
+Clearing suppression alone cannot restore a grant. Both profiles need new consent,
+including for identified inbox telemetry. Scheduled grants invalidated by the split
+remain in the audit ledger and have no effect when their original dates arrive.
+
+Erasing a detached device also removes its event projections from the original profile.
+New projections retain hashes of the original event's person keys so this works after
+raw retention expires and across sources that reuse an event ID. Older projections
+without hashes rely on retained raw event IDs within the workspace. Those IDs alone
+cannot distinguish historical cross-source collisions or recover expired raw links.

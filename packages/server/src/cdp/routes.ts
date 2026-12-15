@@ -34,6 +34,7 @@ import type { SourceRow } from "../ingest.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned } from "../lifecycle.ts";
 import { MemoryRateLimiter } from "../ratelimit.ts";
 import { lookupRecipients } from "./recipients.ts";
+import { profileConsentKeys } from "./idr.ts";
 import { mountIdrRoutes } from "./idr-routes.ts";
 import { mountAdminCdpCrudRoutes } from "./admin-crud.ts";
 import { loadDataGraph, loadDataGraphSnapshot } from "./data-graph.ts";
@@ -220,21 +221,7 @@ async function resolveInboxTelemetryConsent(tx: Deps, workspaceId: string, profi
   }, Number.NEGATIVE_INFINITY);
 
   // Resolve CURRENT active consent withdrawals (already in effect) across `uid:<profileId>` and linked identities.
-  const personKeysToCheck = new Set<string>([`uid:${lower}`]);
-  const linked = await tx.db.execute<{ id_type: string; id_value_norm: string }>(
-    sql`SELECT id_type, id_value_norm FROM cdp_identities WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${lower}::uuid`,
-  );
-  for (const row of linked.rows) {
-    if (row.id_type === "email_hash") personKeysToCheck.add(`em:${row.id_value_norm}`);
-    else if (row.id_type === "phone_hash") personKeysToCheck.add(`ph:${row.id_value_norm}`);
-    else if (row.id_type === "instance_id") personKeysToCheck.add(`iid:${row.id_value_norm}`);
-    else if (row.id_type === "customer_id" || row.id_type === "external_id") {
-      personKeysToCheck.add(`uid:${row.id_value_norm}`);
-      if (UUID_RE.test(row.id_value_norm)) personKeysToCheck.add(`uid:${canonicalUuid(row.id_value_norm)}`);
-    }
-  }
-  const keyArr = [...personKeysToCheck];
-  const pgKeyArr = sql`ARRAY[${sql.join(keyArr.map((v) => sql`${v}`), sql`, `)}]::text[]`;
+  const pgKeyArr = sql`${sql.param(await profileConsentKeys(tx, workspaceId, lower))}::text[]`;
   const withdrawalsRes = await tx.db.execute<{ scope: string; effective_at: Date | string }>(
     sql`SELECT scope, effective_at FROM consent_withdrawals
         WHERE workspace_id = ${workspaceId}::uuid
@@ -256,13 +243,12 @@ async function resolveInboxTelemetryConsent(tx: Deps, workspaceId: string, profi
     latest_denial_at: Date | string | null;
   }>(
     sql`SELECT
-          MAX(occurred_at) FILTER (WHERE event_name = 'consent_updated' AND consent_scope IN ('analytics', 'marketing')) AS latest_grant_at,
-          MAX(occurred_at) FILTER (WHERE event_name = 'consent_updated' AND consent_scope = 'analytics') AS latest_analytics_grant_at,
+          MAX(occurred_at) FILTER (WHERE can_grant AND consent_scope IN ('analytics', 'marketing')) AS latest_grant_at,
+          MAX(occurred_at) FILTER (WHERE can_grant AND consent_scope = 'analytics') AS latest_analytics_grant_at,
           MAX(occurred_at) FILTER (WHERE consent_scope IN ('denied', 'unknown')) AS latest_denial_at
-        FROM events
+        FROM cdp_consent_transitions
         WHERE workspace_id = ${workspaceId}::uuid
           AND person_keys && ${pgKeyArr}
-          AND consent_stated = true
           AND occurred_at <= ${nowIso}::timestamptz`,
   );
   const toMs = (raw: Date | string | null | undefined): number => {
@@ -315,7 +301,7 @@ async function persistInboxEvents(
   // All telemetry in this operation is for the one profile already locked by the inbox transaction.
   for (const item of assessed) {
     if ("blocked" in item && item.blocked) continue;
-    await storeAndRouteIn(tx, source, item.event, false, opts.dests, undefined, { prelocked: true });
+    await storeAndRouteIn(tx, { ...source, userIdKind: "profile" }, item.event, false, opts.dests, undefined, { prelocked: true });
   }
 }
 

@@ -6,7 +6,7 @@ import { z } from "zod";
 import { inTransaction } from "../deps.ts";
 import type { Deps } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
-import { loadPolicy } from "./idr.ts";
+import { loadPolicy, profileConsentKeys } from "./idr.ts";
 
 const uuidPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const cap = z.number().int().min(1).max(10_000);
@@ -67,6 +67,13 @@ async function splitIdentity(deps: Deps, workspaceId: string, source: string, bo
       WHERE workspace_id=${workspaceId}::uuid AND profile_id=${source}::uuid`);
     await tx.db.execute(sql`INSERT INTO cdp_profiles(workspace_id,profile_id,suppressed_at)
       VALUES (${workspaceId}::uuid,${target}::uuid,now())`);
+    // Capture both sides' positive evidence before detaching the key. Raw events
+    // can survive a later erasure of the profile that owned the ledger entry.
+    const consentKeys = await profileConsentKeys(tx, workspaceId, source);
+    await tx.db.execute(sql`INSERT INTO cdp_split_event_grants(event_row_id)
+      SELECT id FROM events WHERE workspace_id=${workspaceId}::uuid AND consent_stated
+        AND event_name='consent_updated' AND consent_scope IN ('marketing','analytics')
+        AND person_keys && ${sql.param(consentKeys)}::text[] ON CONFLICT DO NOTHING`);
     await tx.db.execute(sql`UPDATE cdp_identities SET profile_id=${target}::uuid
       WHERE workspace_id=${workspaceId}::uuid AND profile_id=${source}::uuid AND id_type=${idType} AND id_value_norm=${idValueNorm}`);
     const channel = idType === "email_hash" ? "email" : idType === "phone_hash" ? "sms" : undefined;

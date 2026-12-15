@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { DEFAULT_IDENTITY_POLICY, identityConflict, identityDenylist } from "@archwayai/connections-cdp";
+import { DEFAULT_IDENTITY_POLICY, erasurePersonKeyForIdentity, identityConflict, identityDenylist } from "@archwayai/connections-cdp";
 import type { IdentityConflict, IdentityPolicy, IdentityType, NormalizedIdentityKey } from "@archwayai/connections-cdp";
 import { isPoisonIdentityId } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
@@ -95,6 +95,21 @@ export async function refuseUnsafeLink(
   return true;
 }
 
+/** The same identity handles determine effective consent and which grants a split invalidates. */
+export async function profileConsentKeys(tx: Deps, workspaceId: string, profileId: string): Promise<string[]> {
+  const keys = new Set([`uid:${profileId.toLowerCase()}`]);
+  const identities = await tx.db.execute<{ idType: IdentityType; idValueNorm: string; priority: number }>(
+    sql`SELECT id_type AS "idType", id_value_norm AS "idValueNorm", priority FROM cdp_identities
+        WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${profileId}::uuid`,
+  );
+  for (const identity of identities.rows) {
+    const key = erasurePersonKeyForIdentity(identity);
+    keys.add(key);
+    if (/^uid:[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(key)) keys.add(key.toLowerCase());
+  }
+  return [...keys];
+}
+
 export async function moveMemberships(tx: Deps, workspaceId: string, from: string, to: string) {
   // Deleting the absorbed profile cascades only its old membership rows.
   for (const [table, key] of [["cdp_account_memberships", "account_id"], ["cdp_household_memberships", "household_id"]] as const) {
@@ -104,19 +119,37 @@ export async function moveMemberships(tx: Deps, workspaceId: string, from: strin
   }
 }
 
-export async function linkGroups(tx: Deps, workspaceId: string, profileId: string, event: ArchwayEvent, policy: IdentityPolicy, blocked: ReadonlySet<string>) {
+function groupIdentifiers(event: ArchwayEvent) {
   const props = event.properties ?? {};
   const account = props.account_id ?? props.group_id ?? props.groupId ?? props.organization_id ?? props.domain;
-  const provenance = createHmac("sha256", tx.secretKey).update(workspaceId).update("\0group-event\0").update(event.event_id).digest("hex");
-  const groups = [
-    { graph: "account", value: account, enabled: policy.enable_account_graph },
-    { graph: "household", value: props.household_id, enabled: policy.enable_household_graph },
+  return [
+    { graph: "account", external: typeof account === "string" ? account.trim() : undefined },
+    { graph: "household", external: typeof props.household_id === "string" ? props.household_id.trim() : undefined },
   ] as const;
-  for (const { graph, value, enabled } of groups) {
-    if (!enabled || typeof value !== "string") continue;
-    const external = value.trim();
+}
+
+function validGroupId(external: string): boolean {
+  return external.length <= 256 && !isPoisonIdentityId(external);
+}
+
+/** Include every potential upsert in the batch lock order, before any membership is written. */
+export function groupLockKeys(workspaceId: string, event: ArchwayEvent): string[] {
+  const keys: string[] = [];
+  for (const { graph, external } of groupIdentifiers(event)) {
+    if (external !== undefined && validGroupId(external)) {
+      keys.push(`${workspaceId.toLowerCase()}:group:${graph}:${external}`);
+    }
+  }
+  return keys;
+}
+
+export async function linkGroups(tx: Deps, workspaceId: string, profileId: string, event: ArchwayEvent, policy: IdentityPolicy, blocked: ReadonlySet<string>) {
+  const provenance = createHmac("sha256", tx.secretKey).update(workspaceId).update("\0group-event\0").update(event.event_id).digest("hex");
+  for (const { graph, external } of groupIdentifiers(event)) {
+    const enabled = graph === "account" ? policy.enable_account_graph : policy.enable_household_graph;
+    if (!enabled || external === undefined) continue;
     const idType = graph + "_id";
-    if (external.length > 256 || isPoisonIdentityId(external) || blocked.has(external.toLowerCase())) {
+    if (!validGroupId(external) || blocked.has(external.toLowerCase())) {
       await logConflict(tx, workspaceId, { reason: "denylisted_identifier", idType, idValueNorm: external }, event.event_id, profileId, graph);
       continue;
     }

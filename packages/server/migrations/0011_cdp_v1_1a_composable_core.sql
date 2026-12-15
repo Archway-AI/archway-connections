@@ -71,8 +71,35 @@ CREATE TABLE IF NOT EXISTS cdp_split_grants (
 );
 CREATE OR REPLACE VIEW cdp_effective_consent AS
   SELECT l.workspace_id, l.profile_id, l.endpoint_id, l.channel, l.purpose, l.source, l.effective_at,
-         CASE WHEN g.consent_id IS NULL THEN l.status ELSE 'suppressed' END AS status
-    FROM cdp_consent_ledger l LEFT JOIN cdp_split_grants g ON g.consent_id = l.consent_id;
+         l.status
+    FROM cdp_consent_ledger l
+    WHERE NOT EXISTS (SELECT 1 FROM cdp_split_grants g WHERE g.consent_id = l.consent_id);
+
+-- Invalidation of a raw grant must outlive either owner's ledger, but never
+-- outlive the raw event. Adopt invalidations from pre-journal installations.
+CREATE TABLE IF NOT EXISTS cdp_split_event_grants (
+  event_row_id uuid PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE
+);
+INSERT INTO cdp_split_event_grants (event_row_id)
+  SELECT e.id FROM cdp_split_grants g JOIN cdp_consent_ledger l USING (consent_id)
+    JOIN events e ON e.workspace_id = l.workspace_id AND e.event_id = l.evidence->>'event_id'
+  WHERE l.source = 'v1_consent' AND e.event_name = 'consent_updated' AND e.consent_stated
+    AND e.consent_scope IN ('marketing', 'analytics')
+  ON CONFLICT DO NOTHING;
+
+-- Preserve negative transitions, including analytics-only marketing downgrades.
+CREATE OR REPLACE VIEW cdp_consent_transitions AS
+  SELECT e.workspace_id, e.person_keys, e.occurred_at, e.consent_scope,
+         e.event_name = 'consent_updated' AND NOT EXISTS (
+           SELECT 1 FROM cdp_split_event_grants g WHERE g.event_row_id = e.id
+         ) AS can_grant
+    FROM events e WHERE e.consent_stated;
+
+-- Raw events expire independently and their IDs are unique per source. Keep only
+-- the erasure digests of the event that actually won the projection.
+ALTER TABLE cdp_events ADD COLUMN IF NOT EXISTS erasure_hashes text[];
+CREATE INDEX IF NOT EXISTS cdp_events_erasure_ix ON cdp_events USING gin(erasure_hashes)
+  WHERE erasure_hashes IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS cdp_accounts (
   workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -123,7 +150,6 @@ CREATE OR REPLACE VIEW cdp_related.household AS
 
 -- Identity ownership has several writers (including bulk inserts, admin profiles and merges).
 -- Audit the actual owner transition in the same statement. Refreshes of last_seen_at do not add links.
-ALTER TABLE cdp_identities ADD COLUMN IF NOT EXISTS source_event_id text;
 CREATE OR REPLACE FUNCTION cdp_record_person_edge() RETURNS trigger LANGUAGE plpgsql AS $edge$
 BEGIN
   IF TG_OP = 'UPDATE' THEN
@@ -138,12 +164,22 @@ BEGIN
   RETURN NEW;
 END;
 $edge$;
-CREATE OR REPLACE TRIGGER cdp_person_edge
-  AFTER INSERT OR UPDATE OF profile_id ON cdp_identities
-  FOR EACH ROW EXECUTE FUNCTION cdp_record_person_edge();
-INSERT INTO cdp_identity_edges(workspace_id, graph_type, profile_id, id_type, id_value_norm, source_event_id, linked_at)
-  SELECT workspace_id, 'person', profile_id, id_type, id_value_norm, source_event_id, first_seen_at
-  FROM cdp_identities ON CONFLICT (workspace_id,graph_type,id_type,id_value_norm) WHERE revoked_at IS NULL DO NOTHING;
+-- Pre-journal installations committed this trigger and the backfill in the same transaction.
+DO $install$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger WHERE tgrelid = 'cdp_identities'::regclass AND tgname = 'cdp_person_edge'
+  ) THEN
+    ALTER TABLE cdp_identities ADD COLUMN IF NOT EXISTS source_event_id text;
+    CREATE TRIGGER cdp_person_edge
+      AFTER INSERT OR UPDATE OF profile_id ON cdp_identities
+      FOR EACH ROW EXECUTE FUNCTION cdp_record_person_edge();
+    INSERT INTO cdp_identity_edges(workspace_id, graph_type, profile_id, id_type, id_value_norm, source_event_id, linked_at)
+      SELECT workspace_id, 'person', profile_id, id_type, id_value_norm, source_event_id, first_seen_at
+      FROM cdp_identities ON CONFLICT (workspace_id,graph_type,id_type,id_value_norm) WHERE revoked_at IS NULL DO NOTHING;
+  END IF;
+END;
+$install$;
 
 ALTER TABLE cdp_profiles ADD COLUMN IF NOT EXISTS previous_audiences_cache jsonb;
 ALTER TABLE cdp_audiences ADD COLUMN IF NOT EXISTS graph_usable boolean NOT NULL DEFAULT true;

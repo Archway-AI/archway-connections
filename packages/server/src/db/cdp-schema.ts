@@ -2,7 +2,7 @@
 import type { SchemaGraph } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import { boolean, index, integer, jsonb, pgTable, primaryKey, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
-import { workspaces } from "./schema.ts";
+import { events, workspaces } from "./schema.ts";
 
 const workspace = () => uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" });
 const time = (name: string) => timestamp(name, { withTimezone: true }).notNull().defaultNow();
@@ -74,6 +74,10 @@ export const cdpProfileSplits = pgTable("cdp_profile_splits", {
 export const cdpSplitGrants = pgTable("cdp_split_grants", {
   consentId: uuid("consent_id").primaryKey(),
   auditId: uuid("audit_id").notNull(),
+});
+
+export const cdpSplitEventGrants = pgTable("cdp_split_event_grants", {
+  eventRowId: uuid("event_row_id").primaryKey().references(() => events.id, { onDelete: "cascade" }),
 });
 
 export const cdpAccounts = pgTable("cdp_accounts", {

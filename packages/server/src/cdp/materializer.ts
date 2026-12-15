@@ -492,7 +492,7 @@ export async function flushCohortOutbox(deps: Deps, workspaceId: string, limit =
   for (let i = 0; i < pendingRes.rows.length; i += COHORT_INGEST_CHUNK_SIZE) {
     const slice = pendingRes.rows.slice(i, i + COHORT_INGEST_CHUNK_SIZE);
     const payloads = slice.map((r) => r.payload_json);
-    const results = await ingestRaw(deps, src, payloads, {});
+    const results = await ingestRaw(deps, { ...src, userIdKind: "profile" }, payloads, {});
     const deliveredIds: string[] = [];
     for (let j = 0; j < slice.length; j++) {
       const r = results[j];
