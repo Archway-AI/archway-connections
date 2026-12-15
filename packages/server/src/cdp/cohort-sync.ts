@@ -114,6 +114,16 @@ export async function reconcileCohorts(client: Client, deps: Deps, ws: string, g
       );
       continue;
     }
+    // The scheduler must compare against exactly the same identifier set as
+    // the newly materialized snapshot, including after a graph replacement.
+    const identifiers = columns(graph, sync.destination_type, sync.config_json);
+    const [allow_email, allow_phone] = identifiers;
+    if (allow_email !== sync.config_json.allow_email || allow_phone !== sync.config_json.allow_phone) {
+      await client.query(
+        "UPDATE cdp_audience_syncs SET config_json=config_json || $3::jsonb WHERE workspace_id=$1 AND id=$2",
+        [ws, sync.id, JSON.stringify({ allow_email, allow_phone })],
+      );
+    }
     const diff = await client.query<{ profile_id: string; member: CohortMember | null; digest: string; existed: boolean; urgent: boolean }>(
       `WITH desired AS (SELECT * FROM cdp_sync_candidates($1,$2,$3,$4,$5,$6,$7)),
        prior AS (SELECT profile_id,payload_digest FROM cdp_sync_members WHERE workspace_id=$1 AND sync_id=$7)
@@ -121,7 +131,7 @@ export async function reconcileCohorts(client: Client, deps: Deps, ws: string, g
          p.payload_digest IS NOT NULL AS existed, d.digest IS NULL OR d.digest <> p.payload_digest AS urgent
        FROM desired d FULL JOIN prior p USING(profile_id)
        WHERE (CASE WHEN d.in_audience THEN d.digest END) IS DISTINCT FROM p.payload_digest ORDER BY profile_id`,
-      [ws, sync.audience_id, now, ...columns(graph, sync.destination_type, sync.config_json), sync.id],
+      [ws, sync.audience_id, now, ...identifiers, sync.id],
     );
     for (const urgent of [true, false]) {
       const removals = diff.rows.filter((r) => r.existed && r.urgent === urgent).map((r) => r.profile_id);
@@ -160,7 +170,7 @@ export async function revokeCohorts(tx: Deps, ws: string, ids: readonly string[]
 // The transaction holds the sync lock through one bounded request. Revocation
 // either wins before the claim or follows this send with an ordered removal.
 // A crash rolls the lease back and replays with the same idempotency key.
-async function sendNext(client: Client, deps: Deps, sync: Sync) {
+async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: boolean) {
   const ws = sync.workspace_id;
   const now = nowOf(deps).toISOString();
   const { graph } = await loadDataGraphSnapshot(client, ws);
@@ -187,6 +197,7 @@ async function sendNext(client: Client, deps: Deps, sync: Sync) {
       SELECT o.* FROM cdp_cohort_outbox o
       WHERE o.workspace_id=$1 AND o.sync_id=$2 AND o.status='pending' AND o.next_attempt_at <= $3
         AND (o.action='remove' OR $4)
+        AND ($5 OR o.priority='urgent' OR o.attempts>0)
         AND NOT EXISTS (SELECT 1 FROM cdp_cohort_outbox prev
           WHERE prev.workspace_id=o.workspace_id AND prev.sync_id=o.sync_id AND prev.profile_id=o.profile_id
             AND prev.generation<o.generation AND prev.status IN ('pending','leased'))
@@ -195,7 +206,7 @@ async function sendNext(client: Client, deps: Deps, sync: Sync) {
     UPDATE cdp_cohort_outbox o SET status='leased', attempts=o.attempts+1, updated_at=$3
     FROM due d JOIN first_due USING(action,generation,attempts) WHERE d.id=o.id
     RETURNING o.id,o.profile_id,o.idempotency_key,o.sealed_payload,o.action,o.attempts`,
-    [ws, sync.id, now, sync.enabled],
+    [ws, sync.id, now, sync.enabled, regularDue],
   );
   if (!rows.length) return null;
   rows.sort((a, b) => a.id.localeCompare(b.id));
@@ -251,7 +262,10 @@ async function sendNext(client: Client, deps: Deps, sync: Sync) {
   return { delivered: accepted.length, failureStatus: failed, failures: rows.length - accepted.length } as const;
 }
 
-export async function runCohortSync(deps: Deps, ws: string, id: string) {
+export async function runCohortSync(deps: Deps, ws: string, id: string, trigger: "manual" | "cron" = "manual") {
+  // A due run can span multiple transactions. An urgent-only wake-up never
+  // advances the regular schedule or sends newly queued normal work early.
+  let regularDue: boolean | undefined;
   const counts = { delivered: 0, pending: 0, dead_letter: 0 };
   const client = await (deps.db.$client as Pool).connect();
   try {
@@ -268,8 +282,12 @@ export async function runCohortSync(deps: Deps, ws: string, id: string) {
         return found.rowCount ? counts : null;
       }
       const checkedAt = nowOf(deps);
-      const sent = await sendNext(client, deps, sync);
-      await client.query("UPDATE cdp_audience_syncs SET last_synced_at=$3 WHERE workspace_id=$1 AND id=$2", [ws, id, checkedAt]);
+      regularDue ??= trigger === "manual" || !sync.last_synced_at ||
+        sync.last_synced_at.getTime() + sync.schedule_minutes * 60_000 <= checkedAt.getTime();
+      const sent = await sendNext(client, deps, sync, regularDue);
+      if (regularDue) {
+        await client.query("UPDATE cdp_audience_syncs SET last_synced_at=$3 WHERE workspace_id=$1 AND id=$2", [ws, id, checkedAt]);
+      }
       await client.query("COMMIT");
       if (!sent) break;
       counts.delivered += sent.delivered;
@@ -311,7 +329,7 @@ export async function runDueCohortSyncs(deps: Deps) {
   let failed = 0;
   for (const sync of due.rows) {
     try {
-      await runCohortSync(deps, sync.workspace_id, sync.id);
+      await runCohortSync(deps, sync.workspace_id, sync.id, "cron");
     } catch {
       failed++;
     }

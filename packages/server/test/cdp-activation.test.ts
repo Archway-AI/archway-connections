@@ -527,3 +527,63 @@ it("reactivates only a newly granted channel after a router withdrawal", async (
   assert.match(f.calls[2]!.body, /email_hash/);
   assert.doesNotMatch(f.calls[2]!.body, /phone_hash/);
 });
+
+it("honors the schedule after the Data Graph narrows sync identifiers", async (ctx) => {
+  const f = await fixture(ctx);
+  const profile = await f.api("POST", "/profiles", {
+    attributes: { country: "US" },
+    email: "narrow@example.test",
+    phone: "+15551234567",
+    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed" }],
+  });
+  assert.equal(profile.status, 201, profile.text);
+  await f.materialize();
+  await f.run();
+  assert.match(f.calls[0]!.body, /phone_hash/);
+  const field = (name: string, valueType = "string") => ({
+    name,
+    valueType,
+    sensitivity: "public",
+    allowed_uses: ["segmentation", "personalization", "external_destination"],
+  });
+  const changed = await f.api("PUT", "/data-graph", {
+    graph: {
+      parentModel: "customers",
+      models: {
+        customers: {
+          name: "customers",
+          kind: "parent",
+          tableName: "cdp_profiles",
+          primaryKey: "profile_id",
+          columns: { profile_id: field("profile_id", "uuid"), country: field("country"), email_hash: field("email_hash") },
+        },
+      },
+    },
+  });
+  assert.equal(changed.status, 200, changed.text);
+  await f.materialize();
+  await f.run();
+  assert.equal(f.calls.length, 3);
+  assert.match(f.calls[2]!.body, /email_hash/);
+  assert.doesNotMatch(f.calls[2]!.body, /phone_hash/);
+  const cron = await f.t.call("POST", "/internal/cron/cohorts", { headers: { authorization: "Bearer " + f.t.deps.cronSecret } });
+  assert.equal(cron.status, 200, cron.text);
+  assert.equal(cron.json.attempted, 0);
+});
+
+it("drains urgent withdrawals without advancing normal additions before their scheduled run", async (ctx) => {
+  const f = await fixture(ctx);
+  const initial = await f.profile("initial@example.test");
+  await f.materialize();
+  await f.run();
+  await f.profile("later@example.test");
+  await f.materialize();
+  const withdrawal = await f.api("POST", "/profiles/" + initial + "/consent", { channel: "email", status: "unsubscribed" });
+  assert.equal(withdrawal.status, 201, withdrawal.text);
+  const cron = () => f.t.call("POST", "/internal/cron/cohorts", { headers: { authorization: "Bearer " + f.t.deps.cronSecret } });
+  await cron();
+  assert.deepEqual(f.calls.map((r) => JSON.parse(r.body).action), ["add", "remove"]);
+  f.tick();
+  await cron();
+  assert.deepEqual(f.calls.map((r) => JSON.parse(r.body).action), ["add", "remove", "add"]);
+});
