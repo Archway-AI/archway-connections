@@ -207,6 +207,12 @@ describe("Composable CDP Engine v1.0 (Live Postgres 18)", () => {
     assert.equal(mat1.json.audience_entries, 1);
     assert.equal(mat1.json.cohort_events_emitted, 1);
 
+    // Regression guard: emitting `audience_entered` cohort event must NEVER downgrade marketing consent on `/recipient`!
+    const vipRecipient = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles/${vipId}/recipient`, { admin: true });
+    assert.equal(vipRecipient.status, 200, vipRecipient.text);
+    assert.equal(vipRecipient.json.has_marketing_consent, true, vipRecipient.text);
+    assert.equal(vipRecipient.json.consent_status, "subscribed", vipRecipient.text);
+
     // Clause-by-clause /explain proves WHY vip qualified and WHY nonVip failed!
     const expVip = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/audiences/${audienceId}/explain`, {
       admin: true,

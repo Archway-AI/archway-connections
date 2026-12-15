@@ -61,7 +61,7 @@ export async function materializeWorkspaceCdp(
   const d90Iso = new Date(now.getTime() - 90 * 86_400_000).toISOString();
 
   // 1. Set-based SQL Computed Traits update directly inside Postgres 18!
-  const traitsRes = await deps.db.execute<{ profile_id: string }>(
+  const traitsRes = await deps.db.execute<{ profile_id: string; email_subscribed: boolean; analytics_denied: boolean }>(
     sql`WITH order_agg AS (
           SELECT profile_id,
                  count(*)::int AS orders_count,
@@ -82,6 +82,15 @@ export async function materializeWorkspaceCdp(
             AND purpose = 'marketing'
             AND effective_at <= ${nowIso}::timestamptz
           ORDER BY profile_id, effective_at DESC
+        ),
+        analytics_consent AS (
+          SELECT DISTINCT ON (profile_id) profile_id, (status <> 'subscribed') AS analytics_denied
+          FROM cdp_consent_ledger
+          WHERE workspace_id = ${workspaceId}::uuid
+            AND channel = 'analytics'
+            AND purpose = 'analytics'
+            AND effective_at <= ${nowIso}::timestamptz
+          ORDER BY profile_id, effective_at DESC
         )
         UPDATE cdp_profiles p
         SET traits_cache = coalesce(p.traits_cache, '{}'::jsonb) || jsonb_build_object(
@@ -95,11 +104,24 @@ export async function materializeWorkspaceCdp(
         FROM cdp_profiles p2
         LEFT JOIN order_agg o ON o.profile_id = p2.profile_id
         LEFT JOIN email_consent c ON c.profile_id = p2.profile_id
+        LEFT JOIN analytics_consent ac ON ac.profile_id = p2.profile_id
         WHERE p.workspace_id = ${workspaceId}::uuid
           AND p2.workspace_id = p.workspace_id
           AND p2.profile_id = p.profile_id
-        RETURNING p.profile_id`,
+        RETURNING p.profile_id,
+                  (p.suppressed_at IS NULL AND coalesce(c.email_subscribed, false)) AS email_subscribed,
+                  coalesce(ac.analytics_denied, false) AS analytics_denied`,
   );
+
+  // Preserve each profile's real effective consent scope on cohort diff events so emitting `audience_entered`
+  // NEVER falsely downgrades a marketing-subscribed shopper to analytics-only (or emits for analytics-denied users).
+  const marketingSubscribed = new Set<string>();
+  const analyticsDenied = new Set<string>();
+  for (const r of traitsRes.rows) {
+    const pid = String(r.profile_id);
+    if (r.email_subscribed) marketingSubscribed.add(pid);
+    if (r.analytics_denied) analyticsDenied.add(pid);
+  }
 
   // 2. Evaluate all saved audiences and compute exact per-profile enter/exit membership diffs!
   const audRes = await deps.db.execute<{ audience_id: string; name: string; ir_json: unknown }>(
@@ -151,13 +173,14 @@ export async function materializeWorkspaceCdp(
       audienceEntries += enteredIds.length;
       if (options.emitCohortEvents) {
         for (const pid of enteredIds) {
+          if (analyticsDenied.has(pid) && !marketingSubscribed.has(pid)) continue;
           cohortEventsToEmit.push({
             event_id: `cohort_in_${aud.audience_id.slice(0, 8)}_${pid.slice(0, 8)}_${randomUUID().slice(0, 8)}`,
             type: "track",
             event_name: "audience_entered",
             occurred_at: nowIso,
             identity: { user_id: pid },
-            consent: { scope: "analytics" },
+            consent: { scope: marketingSubscribed.has(pid) ? "marketing" : "analytics" },
             properties: { audience_id: aud.audience_id, audience_name: aud.name },
           });
         }
@@ -175,13 +198,14 @@ export async function materializeWorkspaceCdp(
       audienceExits += exitedIds.length;
       if (options.emitCohortEvents) {
         for (const pid of exitedIds) {
+          if (analyticsDenied.has(pid) && !marketingSubscribed.has(pid)) continue;
           cohortEventsToEmit.push({
             event_id: `cohort_out_${aud.audience_id.slice(0, 8)}_${pid.slice(0, 8)}_${randomUUID().slice(0, 8)}`,
             type: "track",
             event_name: "audience_exited",
             occurred_at: nowIso,
             identity: { user_id: pid },
-            consent: { scope: "analytics" },
+            consent: { scope: marketingSubscribed.has(pid) ? "marketing" : "analytics" },
             properties: { audience_id: aud.audience_id, audience_name: aud.name },
           });
         }
