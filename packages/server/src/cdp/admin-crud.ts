@@ -468,7 +468,7 @@ export function mountAdminCdpCrudRoutes(
         }
         if (body.data.consent?.some(entry => entry.purpose === "marketing" && entry.status !== "subscribed"
           && Date.parse(entry.effective_at ?? nowIso) <= Date.parse(nowIso))) {
-          await revokeCohorts(tx, w.id, [profileId]);
+          await tx.db.execute(sql`SELECT cdp_recheck_member(${w.id},${profileId},${nowIso}::timestamptz)`);
         }
         return { erased: false as const };
       });
@@ -668,7 +668,7 @@ export function mountAdminCdpCrudRoutes(
             VALUES (${consentId}::uuid, ${w.id}::uuid, ${profileId}::uuid, ${body.data.endpoint_id ?? null}::uuid, ${body.data.channel}, ${body.data.purpose}, ${body.data.status}, ${body.data.source}, ${JSON.stringify(body.data.evidence)}::jsonb, ${effectiveAt}::timestamptz)`,
       );
       if (body.data.purpose === "marketing" && body.data.status !== "subscribed" && Date.parse(effectiveAt) <= nowOf(tx).getTime()) {
-        await revokeCohorts(tx, w.id, [profileId]);
+        await tx.db.execute(sql`SELECT cdp_recheck_member(${w.id},${profileId},${nowOf(tx).toISOString()}::timestamptz)`);
       }
       return "ok" as const;
     });
@@ -756,7 +756,7 @@ export function mountAdminCdpCrudRoutes(
           }
         }
         if (["email", "sms"].includes(body.data.channel) && body.data.status !== "active") {
-          await revokeCohorts(tx, w.id, [profileId]);
+          await tx.db.execute(sql`SELECT cdp_recheck_member(${w.id},${profileId},${nowIso}::timestamptz)`);
         }
         return { status: "ok" as const, endpointId: String(res.rows[0].endpoint_id) };
       });

@@ -137,14 +137,29 @@ export async function sendCohortBatch(input: Input): Promise<void> {
         loop.search = url.search;
         url = loop;
       } else {
-        const resolution = await resolvePublicDns(url.hostname);
+        signal.throwIfAborted();
+        const aborted = Promise.withResolvers<never>();
+        const onAbort = () => aborted.reject(signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
+        const resolution = await Promise.race([resolvePublicDns(url.hostname), aborted.promise])
+          .finally(() => signal.removeEventListener("abort", onAbort));
         if (!resolution.ok) throw new Error();
         transport = createPinnedFetch(url.hostname, resolution.addresses);
       }
+      const requestHeaders = { ...headers, ...extra };
+      let payload: string | Uint8Array<ArrayBuffer> | undefined;
+      if (body instanceof FormData) {
+        // The pinned transport accepts bytes, so encode the form with its matching boundary.
+        const multipart = new Response(body);
+        requestHeaders["content-type"] = multipart.headers.get("content-type")!;
+        payload = await multipart.bytes();
+      } else if (body !== undefined) {
+        payload = JSON.stringify(body);
+      }
       const response = await transport(url, {
         method,
-        headers: { ...headers, ...extra },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        headers: requestHeaders,
+        ...(payload === undefined ? {} : { body: payload }),
         redirect: "manual",
         signal,
       });
@@ -183,7 +198,8 @@ export async function sendCohortBatch(input: Input): Promise<void> {
       }
       case "google_customer_match": {
         const customer = id(config, "customer_id");
-        const base = `https://googleads.googleapis.com/v19/customers/${customer}/offlineUserDataJobs`;
+        const apiBase = "https://googleads.googleapis.com/v25";
+        const base = `${apiBase}/customers/${customer}/offlineUserDataJobs`;
         const extra = { "developer-token": required(credentials, "developer_token") };
         const job = await request(`${base}:create`, "POST", {
           job: {
@@ -194,7 +210,7 @@ export async function sendCohortBatch(input: Input): Promise<void> {
         if (
           typeof job.resourceName !== "string" || !new RegExp(`^customers/${customer}/offlineUserDataJobs/[0-9]+$`).test(job.resourceName)
         ) throw new Error();
-        const resource = `https://googleads.googleapis.com/v19/${job.resourceName}`;
+        const resource = `${apiBase}/${job.resourceName}`;
         const operations = members.map((m) => ({
           [action === "add" ? "create" : "remove"]: {
             userIdentifiers: [
@@ -209,31 +225,50 @@ export async function sendCohortBatch(input: Input): Promise<void> {
         break;
       }
       case "tiktok_custom_audience": {
-        for (const [field, schema] of [["email_hash", "EMAIL_SHA256"], ["phone_hash", "PHONE_SHA256"]] as const) {
+        const base = "https://business-api.tiktok.com/open_api/v1.3/dmp/custom_audience";
+        const advertiser = id(config, "advertiser_id");
+        const extra = { "access-token": credentials.token!, authorization: "" };
+        for (const [field, identifierType] of [["email_hash", "EMAIL_SHA256"], ["phone_hash", "PHONE_SHA256"]] as const) {
           const identifiers = members.flatMap((m) => m[field] ? [m[field]] : []);
           if (!identifiers.length) continue;
-          const result = await request("https://business-api.tiktok.com/open_api/v1.3/dmp/custom_audience/update/", "POST", {
-            advertiser_id: id(config, "advertiser_id"),
+          const contents = identifiers.join("\n") + "\n";
+          const form = new FormData();
+          form.set("advertiser_id", advertiser);
+          form.set("file", new Blob([contents], { type: "text/plain" }), "customer-file.txt");
+          form.set("file_signature", createHash("md5").update(contents).digest("hex"));
+          form.set("calculate_type", identifierType);
+          const upload = await request(`${base}/file/upload/`, "POST", form, {
+            ...extra,
+            "idempotency-key": createHash("sha256").update(`${batchKey}:${identifierType}:upload`).digest("hex"),
+          });
+          const data = upload.data;
+          if (
+            upload.code !== 0 || !data || typeof data !== "object" || !("file_path" in data)
+            || typeof data.file_path !== "string" || !data.file_path.trim()
+          ) throw new Error();
+          const result = await request(`${base}/update/`, "POST", {
+            advertiser_id: advertiser,
             custom_audience_id: id(config, "audience_id"),
-            action: action.toUpperCase(),
-            schema,
-            identifiers,
+            action: action === "add" ? "APPEND" : "REMOVE",
+            file_paths: [data.file_path],
           }, {
-            "access-token": credentials.token!,
-            authorization: "",
-            "idempotency-key": createHash("sha256").update(batchKey + ":" + schema).digest("hex"),
+            ...extra,
+            "idempotency-key": createHash("sha256").update(`${batchKey}:${identifierType}:update`).digest("hex"),
           });
           if (result.code !== 0) throw new Error();
         }
         break;
       }
-      case "hubspot_list":
-        await request(
+      case "hubspot_list": {
+        const result = await request(
           `https://api.hubapi.com/crm/v3/lists/${id(config, "list_id")}/memberships/${action === "add" ? "add" : "remove"}`,
           "PUT",
           members.map((m) => m.external_id),
         );
+        const missing = result.recordIdsMissing;
+        if (action === "add" && missing !== undefined && (!Array.isArray(missing) || missing.length > 0)) throw new Error();
         break;
+      }
       case "salesforce_campaign": {
         const instance = httpsUrl(required(config, "instance_url")).origin;
         if (members.length > 100) throw new Error();

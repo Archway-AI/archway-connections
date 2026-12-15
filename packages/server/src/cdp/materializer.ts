@@ -135,7 +135,7 @@ export async function materializeWorkspaceCdp(
                   p2.suppressed_at IS NULL
                   AND coalesce(c.status = 'subscribed', false)
                   AND NOT EXISTS (
-                    SELECT 1 FROM consent_withdrawals cw
+                    SELECT 1 FROM consent_withdrawal_times cw
                     WHERE cw.workspace_id = p2.workspace_id
                       AND cw.effective_at <= $2::timestamptz
                       AND cw.effective_at >= c.effective_at
@@ -161,7 +161,7 @@ export async function materializeWorkspaceCdp(
                   p2.suppressed_at IS NULL
                   AND coalesce(ac.status = 'subscribed', false)
                   AND NOT EXISTS (
-                    SELECT 1 FROM consent_withdrawals cw
+                    SELECT 1 FROM consent_withdrawal_times cw
                     WHERE cw.workspace_id = p2.workspace_id
                       AND cw.effective_at <= $2::timestamptz
                       AND cw.effective_at > ac.effective_at

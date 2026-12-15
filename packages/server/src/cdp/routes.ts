@@ -227,7 +227,7 @@ async function resolveInboxTelemetryConsent(tx: Deps, workspaceId: string, profi
   // Resolve CURRENT active consent withdrawals (already in effect) across `uid:<profileId>` and linked identities.
   const pgKeyArr = sql`${sql.param(await profileConsentKeys(tx, workspaceId, lower))}::text[]`;
   const withdrawalsRes = await tx.db.execute<{ scope: string; effective_at: Date | string }>(
-    sql`SELECT scope, effective_at FROM consent_withdrawals
+    sql`SELECT scope, effective_at FROM consent_withdrawal_times
         WHERE workspace_id = ${workspaceId}::uuid
           AND person_key = ANY(${pgKeyArr})
           AND scope IN ('denied', 'unknown')

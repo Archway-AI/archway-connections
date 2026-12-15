@@ -34,7 +34,11 @@ export async function runCdpMigrations(db: Db): Promise<void> {
     await tx.execute(sql`CREATE TABLE IF NOT EXISTS cdp_schema_migrations (
       name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
     )`);
-    const migrations = ["0011_cdp_v1_1a_composable_core.sql", "0012_cdp_v1_1b_traits_and_cohort_outbox.sql"];
+    const migrations = [
+      "0011_cdp_v1_1a_composable_core.sql",
+      "0012_cdp_v1_1b_traits_and_cohort_outbox.sql",
+      "0013_cdp_cohort_consent.sql",
+    ];
     for (const migration of migrations) {
       const claimed = await tx.execute(sql`INSERT INTO cdp_schema_migrations(name) VALUES (${migration})
         ON CONFLICT DO NOTHING RETURNING name`);

@@ -85,6 +85,13 @@
       "when": 1797350400000,
       "tag": "0011_tracking_plans",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1797393600000,
+      "tag": "0012_withdrawal_times",
+      "breakpoints": true
     }
   ]
 }

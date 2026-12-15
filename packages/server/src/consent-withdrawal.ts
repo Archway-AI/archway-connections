@@ -35,7 +35,30 @@ export async function recordWithdrawal(deps: Deps, workspaceId: string, keys: st
       set: {
         // The stricter scope wins, and the later time: events up to that time stay blocked at the stricter level.
         scope: sql`case when ${sql.raw(rankSql("excluded.scope"))} <= ${sql.raw(rankSql("consent_withdrawals.scope"))} then excluded.scope else consent_withdrawals.scope end`,
-        effectiveAt: sql`greatest(excluded.effective_at, consent_withdrawals.effective_at)`, updatedAt: now,
+        effectiveAt: sql`greatest(excluded.effective_at, consent_withdrawals.effective_at)`,
+        // Only a single live scope with no overlapping schedule can use the
+        // replay cutoff directly. Otherwise retain the actual timestamps per
+        // scope, compacting decisions that have already taken effect.
+        liveWithdrawals: sql`CASE
+          WHEN consent_withdrawals.live_withdrawals = '[]'::jsonb
+            AND consent_withdrawals.scope = excluded.scope
+            AND greatest(excluded.effective_at, consent_withdrawals.effective_at) <= excluded.updated_at
+          THEN '[]'::jsonb
+          ELSE (
+            SELECT jsonb_agg(history)
+            FROM (
+              SELECT scope, max(effective_at) AS effective_at
+              FROM (
+                SELECT * FROM jsonb_to_recordset(consent_withdrawals.live_withdrawals) AS prior(scope text, effective_at timestamptz)
+                UNION ALL SELECT consent_withdrawals.scope, consent_withdrawals.effective_at
+                  WHERE consent_withdrawals.live_withdrawals = '[]'::jsonb
+                UNION ALL SELECT excluded.scope, excluded.effective_at
+              ) decisions
+              GROUP BY scope, greatest(effective_at, excluded.updated_at)
+            ) history
+          )
+        END`,
+        updatedAt: now,
       },
     });
   if (snapshot) {

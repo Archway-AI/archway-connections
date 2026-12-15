@@ -229,6 +229,7 @@ export const consentWithdrawals = pgTable("consent_withdrawals", {
   personKey: text("person_key").notNull(),
   scope: text("scope", { enum: ["marketing", "analytics", "denied", "unknown"] }).notNull(),
   effectiveAt: ts("effective_at").notNull(),
+  liveWithdrawals: jsonb("live_withdrawals").$type<{ scope: string; effective_at: string }[]>().notNull().default([]),
   updatedAt: ts("updated_at").notNull().defaultNow(),
 }, (t) => [
   primaryKey({ columns: [t.workspaceId, t.personKey] }),
