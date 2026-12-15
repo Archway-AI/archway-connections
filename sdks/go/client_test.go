@@ -410,3 +410,51 @@ func TestReviewBackgroundPublishesBeforeDrainRelease(t *testing.T) {
 		t.Fatalf("background failure lost: %+v %v", result, err)
 	}
 }
+
+func TestFlushReleasesConsumedPayloadReferences(t *testing.T) {
+	received := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var batch struct {
+			Events []struct {
+				ID string `json:"event_id"`
+			} `json:"events"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil || len(batch.Events) != 1 {
+			t.Error("expected one intact event", err)
+			w.WriteHeader(400)
+			return
+		}
+		received <- batch.Events[0].ID
+		w.WriteHeader(202)
+		_, _ = w.Write([]byte(`{"results":[{"status":"accepted"}]}`))
+	}))
+	defer server.Close()
+	ctx := context.Background()
+	c, err := NewClient(Config{Host: server.URL, WriteKey: "key", DisableTimer: true, MaxBatchSize: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(ctx)
+	var ids []string
+	for _, name := range []string{"first", "second"} {
+		id, err := c.Track(ctx, name, EventOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	// Hold the original slice to observe references even after the queue is resliced.
+	backing := c.queue
+	if result, err := c.Flush(ctx); err != nil || result.Accepted != 2 {
+		t.Fatalf("flush: %+v %v", result, err)
+	}
+	close(received)
+	for i, want := range ids {
+		if id := <-received; id != want {
+			t.Errorf("payload %d changed during delivery", i)
+		}
+		if backing[i] != nil {
+			t.Errorf("queue retained delivered payload %d", i)
+		}
+	}
+}

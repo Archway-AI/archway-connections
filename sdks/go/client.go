@@ -246,6 +246,7 @@ func (c *Client) flush(ctx context.Context, background bool) (FlushResult, error
 			n++
 		}
 		batch := append([][]byte(nil), c.queue[:n]...)
+		clear(c.queue[:n])
 		c.queue = c.queue[n:]
 		remaining -= n
 		c.mu.Unlock()
