@@ -19,17 +19,20 @@ final class ReceivedRequest: @unchecked Sendable {
     let auth = first.dropFirst().first(where: { $0.lowercased().hasPrefix("authorization:") })?
       .split(separator: ":", maxSplits: 1).last.map { $0.trimmingCharacters(in: .whitespaces) }
     let body = parts.count > 1 ? parts[1] : ""
-    let id = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: Any]
-    let events = id?["events"] as? [[String: Any]]
-    return ParsedRequest(
-      path: path, authorization: auth, eventId: events?.first?["event_id"] as? String)
+    return ParsedRequest(path: path, authorization: auth, events: requestEvents(body))
   }
 }
 
 struct ParsedRequest {
   let path: String
   let authorization: String?
-  let eventId: String?
+  let events: [[String: Any]]
+  var eventId: String? { events.first?["event_id"] as? String }
+}
+
+private func requestEvents(_ body: String) -> [[String: Any]] {
+  let payload = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: Any]
+  return payload?["events"] as? [[String: Any]] ?? []
 }
 
 final class LoopbackServer: @unchecked Sendable {
@@ -38,7 +41,7 @@ final class LoopbackServer: @unchecked Sendable {
   private let queue = DispatchQueue(label: "connections.loopback")
 
   init(
-    status: String = "202 Accepted", body: String = #"{"results":[{"status":"accepted"}]}"#,
+    status: String = "202 Accepted", body: String? = nil,
     location: String? = nil, handler: @escaping @Sendable (String) -> Void
   ) throws {
     let socketFD = socket(AF_INET, SOCK_STREAM, 0)
@@ -91,9 +94,15 @@ final class LoopbackServer: @unchecked Sendable {
       }
       let request = String(decoding: bytes, as: UTF8.self)
       handler(request)
+      let payload = request.components(separatedBy: "\r\n\r\n").dropFirst().first ?? ""
+      let results = requestEvents(payload).compactMap { $0["event_id"] as? String }.map {
+        ["event_id": $0, "status": "accepted"]
+      }
+      let responseBody = body ?? String(
+        decoding: (try? JSONEncoder().encode(["results": results])) ?? Data(), as: UTF8.self)
       let redirect = location.map { "Location: \($0)\r\n" } ?? ""
       let response =
-        "HTTP/1.1 \(status)\r\n\(redirect)Content-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+        "HTTP/1.1 \(status)\r\n\(redirect)Content-Length: \(responseBody.utf8.count)\r\nConnection: close\r\n\r\n\(responseBody)"
       _ = response.withCString { write(client, $0, response.utf8.count) }
       close(client)
     }

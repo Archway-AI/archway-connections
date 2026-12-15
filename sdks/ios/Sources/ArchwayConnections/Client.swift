@@ -23,23 +23,78 @@ private struct Event: Codable, Sendable {
   let occurred_at: String
   let source: String
   let identity: [String: String]
-  let traits: [String: String]?
+  let traits: [String: JSONValue]?
   let context: [String: [String: String]]
   let consent: [String: ConsentScope]
-  let properties: [String: String]?
+  let properties: [String: JSONValue]?
+}
+
+private struct Identity: Codable, Sendable {
+  let instanceId: String
+  let userId: String?
+
+  init(instanceId: String = UUID().uuidString.lowercased(), userId: String? = nil) {
+    self.instanceId = instanceId
+    self.userId = userId
+  }
 }
 
 private struct Snapshot: Codable {
   let owner: String
   let events: [Event]
+  let identity: Identity?
 }
 
 private struct Receipt: Decodable {
-  struct Result: Decodable {
-    let status: String
-    let event_id: String?
+  enum Status: String, Decodable {
+    case accepted, duplicate, rejected
+    case droppedGuardrail = "dropped_guardrail"
+    case droppedContract = "dropped_contract"
+    case quarantinedContract = "quarantined_contract"
   }
+
+  struct Result: Decodable {
+    let status: Status
+    let eventID: String?
+
+    private enum CodingKeys: String, CodingKey {
+      case status
+      case eventID = "event_id"
+    }
+
+    init(from decoder: Decoder) throws {
+      let fields = try decoder.container(keyedBy: CodingKeys.self)
+      status = try fields.decode(Status.self, forKey: .status)
+      eventID = fields.contains(.eventID) ? try fields.decode(String.self, forKey: .eventID) : nil
+    }
+  }
+
   let results: [Result]
+
+  func acknowledges(_ batch: ArraySlice<Event>, status: Int) -> Bool {
+    guard results.count == batch.count else { return false }
+    if status == 400 {
+      // The collector selects 400 when every event left after ingress guardrails is rejected.
+      guard results.contains(where: { $0.status == .rejected }),
+        results.allSatisfy({ $0.status == .rejected || $0.status == .droppedGuardrail })
+      else { return false }
+    }
+
+    let receiptIDs = results.compactMap(\.eventID)
+    if receiptIDs.isEmpty {
+      return results.allSatisfy { $0.status == .accepted || $0.status == .duplicate }
+    }
+    guard receiptIDs.count == batch.count else { return false }
+    var idCounts: [String: Int] = [:]
+    for item in batch {
+      idCounts[item.event_id, default: 0] += 1
+    }
+    for id in receiptIDs {
+      guard let occurrences = idCounts[id], occurrences > 0 else { return false }
+      idCounts[id] = occurrences - 1
+    }
+    return true
+  }
 }
 
 private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
@@ -62,6 +117,7 @@ public actor ConnectionsClient {
   private let owner: String
   private let session: URLSession
   private var queue: [Event]
+  private var identity: Identity
   private var isFlushing = false
 
   public init(host: String, writeKey: String, queueURL: URL) throws {
@@ -82,8 +138,10 @@ public actor ConnectionsClient {
         saved.owner == owner, saved.events.count <= 1000
       else { throw ConnectionsError.corruptQueue }
       queue = saved.events
+      identity = saved.identity ?? Identity()
     } else {
       queue = []
+      identity = Identity()
     }
     let config = URLSessionConfiguration.ephemeral
     config.httpShouldSetCookies = false
@@ -98,7 +156,7 @@ public actor ConnectionsClient {
   public var queuedEventIds: [String] { queue.map(\.event_id) }
 
   public func track(
-    _ name: String, properties: [String: String] = [:], userId: String? = nil,
+    _ name: String, properties: [String: JSONValue] = [:], userId: String? = nil,
     consentScope: ConsentScope = .unknown, idempotencyKey: String? = nil
   ) throws {
     try enqueue(
@@ -106,23 +164,64 @@ public actor ConnectionsClient {
       key: idempotencyKey)
   }
 
+  public func track(
+    _ name: String, properties: [String: some StringProtocol], userId: String? = nil,
+    consentScope: ConsentScope = .unknown, idempotencyKey: String? = nil
+  ) throws {
+    try track(
+      name, properties: properties.mapValues { .string(String($0)) }, userId: userId,
+      consentScope: consentScope, idempotencyKey: idempotencyKey)
+  }
+
   public func identify(
-    userId: String, traits: [String: String] = [:], consentScope: ConsentScope = .unknown,
+    userId: String, traits: [String: JSONValue] = [:], consentScope: ConsentScope = .unknown,
     idempotencyKey: String? = nil
   ) throws {
     try enqueue(
       "identify", "identify", userId: userId, traits: traits, scope: consentScope,
-      key: idempotencyKey)
+      key: idempotencyKey, updateIdentity: true)
+  }
+
+  public func identify(
+    userId: String, traits: [String: some StringProtocol], consentScope: ConsentScope = .unknown,
+    idempotencyKey: String? = nil
+  ) throws {
+    try identify(
+      userId: userId, traits: traits.mapValues { .string(String($0)) },
+      consentScope: consentScope, idempotencyKey: idempotencyKey)
   }
 
   public func screen(
-    _ name: String, properties: [String: String] = [:], consentScope: ConsentScope = .unknown,
+    _ name: String, properties: [String: JSONValue] = [:], consentScope: ConsentScope = .unknown,
     idempotencyKey: String? = nil
   ) throws {
     var fields = properties
-    fields["name"] = name
+    fields["name"] = .string(name)
     try enqueue(
       "screen", "screen_view", properties: fields, scope: consentScope, key: idempotencyKey)
+  }
+
+  public func screen(
+    _ name: String, properties: [String: some StringProtocol], consentScope: ConsentScope = .unknown,
+    idempotencyKey: String? = nil
+  ) throws {
+    try screen(
+      name, properties: properties.mapValues { .string(String($0)) },
+      consentScope: consentScope, idempotencyKey: idempotencyKey)
+  }
+
+  public func group(
+    groupId: String, traits: [String: JSONValue] = [:], consentScope: ConsentScope = .unknown,
+    idempotencyKey: String? = nil
+  ) throws {
+    guard !groupId.isEmpty, groupId.count <= 128 else { throw ConnectionsError.invalidEvent }
+    try enqueue(
+      "group", "group", properties: ["group_id": .string(groupId)], traits: traits,
+      scope: consentScope, key: idempotencyKey)
+  }
+
+  public func resetIdentity() throws {
+    try commit(queue, identity: Identity())
   }
 
   public func registerPushToken(
@@ -136,25 +235,30 @@ public actor ConnectionsClient {
   }
 
   private func enqueue(
-    _ type: String, _ name: String, properties: [String: String]? = nil, userId: String? = nil,
-    traits: [String: String]? = nil, scope: ConsentScope, key: String?,
-    device: [String: String]? = nil
+    _ type: String, _ name: String, properties: [String: JSONValue]? = nil, userId: String? = nil,
+    traits: [String: JSONValue]? = nil, scope: ConsentScope, key: String?,
+    device: [String: String]? = nil, updateIdentity: Bool = false
   ) throws {
     guard queue.count < 1000 else { throw ConnectionsError.queueFull }
     guard key != "", userId != "", (userId?.count ?? 0) <= 128,
       name.range(of: #"^[a-z][a-z0-9_]{0,127}\z"#, options: .regularExpression) != nil
     else { throw ConnectionsError.invalidEvent }
+    var capturedIdentity = ["instance_id": identity.instanceId]
+    capturedIdentity["user_id"] = userId ?? identity.userId
     let event = Event(
       protocol_version: "archway.event.v1", event_id: sha256(key ?? UUID().uuidString),
       type: type, event_name: name, occurred_at: ISO8601DateFormatter().string(from: Date()),
       source: "ios",
-      identity: userId.map { ["user_id": $0] } ?? [:], traits: traits,
+      identity: capturedIdentity, traits: traits,
       context: device.map { ["device": $0] } ?? [:], consent: ["scope": scope],
       properties: properties
     )
     guard try JSONEncoder().encode(["events": [event]]).count <= Self.maxBatchBytes
     else { throw ConnectionsError.invalidEvent }
-    try commit(queue + [event])
+    let nextIdentity = updateIdentity
+      ? Identity(instanceId: identity.instanceId, userId: userId)
+      : identity
+    try commit(queue + [event], identity: nextIdentity)
   }
 
   /// Retain the entire batch on ambiguous delivery. Retries use the original event IDs.
@@ -176,17 +280,18 @@ public actor ConnectionsClient {
       request.setValue("Bearer \(writeKey)", forHTTPHeaderField: "Authorization")
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
       request.httpBody = body
-      let data = try await perform(request)
+      let (data, status) = try await send(request)
+      guard (200..<300).contains(status) || status == 400 else {
+        throw ConnectionsError.httpStatus(status)
+      }
       guard let receipt = try? JSONDecoder().decode(Receipt.self, from: data),
-        receipt.results.count == count
-      else { throw ConnectionsError.invalidResponse }
-      for (result, item) in zip(receipt.results, queue.prefix(count)) {
-        guard result.status == "accepted" || result.status == "duplicate",
-          result.event_id == nil || result.event_id == item.event_id
-        else { throw ConnectionsError.invalidResponse }
+        receipt.acknowledges(queue.prefix(count), status: status)
+      else {
+        if status == 400 { throw ConnectionsError.httpStatus(status) }
+        throw ConnectionsError.invalidResponse
       }
       // Capture can append while we await HTTP, even with the same idempotency key.
-      try commit(Array(queue.dropFirst(count)))
+      try commit(Array(queue.dropFirst(count)), identity: identity)
       remaining -= count
     }
   }
@@ -220,21 +325,25 @@ public actor ConnectionsClient {
   }
 
   private func perform(_ request: URLRequest) async throws -> Data {
-    let (data, response) = try await session.data(for: request)
-    guard let http = response as? HTTPURLResponse else { throw ConnectionsError.invalidResponse }
-    guard (200..<300).contains(http.statusCode) else {
-      throw ConnectionsError.httpStatus(http.statusCode)
-    }
+    let (data, status) = try await send(request)
+    guard (200..<300).contains(status) else { throw ConnectionsError.httpStatus(status) }
     return data
   }
 
-  private func commit(_ events: [Event]) throws {
-    let data = try JSONEncoder().encode(Snapshot(owner: owner, events: events))
+  private func send(_ request: URLRequest) async throws -> (Data, Int) {
+    let (data, response) = try await session.data(for: request)
+    guard let http = response as? HTTPURLResponse else { throw ConnectionsError.invalidResponse }
+    return (data, http.statusCode)
+  }
+
+  private func commit(_ events: [Event], identity: Identity) throws {
+    let data = try JSONEncoder().encode(Snapshot(owner: owner, events: events, identity: identity))
     guard data.count <= Self.maxFileBytes else { throw ConnectionsError.queueFull }
     try FileManager.default.createDirectory(
       at: queueURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     try data.write(
       to: queueURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     queue = events
+    self.identity = identity
   }
 }

@@ -10,18 +10,37 @@ let client = try ConnectionsClient(
 )
 try await client.identify(userId: userId, consentScope: .analytics)
 try await client.screen("Home", consentScope: .analytics)
-try await client.registerPushToken(apnsToken, userId: userId, consentScope: .analytics)
+try await client.group(groupId: "account-1", traits: ["seats": .int(3)], consentScope: .analytics)
+try await client.track("purchase", properties: [
+    "order_id": .string("order-1"),
+    "currency": .string("USD"),
+    "value_minor": .int(1599),
+    "items": .array([.object(["item_id": .string("p-1"), "quantity": .int(2)])]),
+], consentScope: .analytics)
+try await client.registerPushToken(apnsToken, consentScope: .analytics)
 try await client.flush()
 ```
 
-The actor atomically replaces a JSON queue bound to the collector and write key.
-Treat the file as private data and use a new file when changing sources.
+Event properties and traits support JSON strings, integers, doubles, booleans,
+arrays, objects, and null. Existing string dictionaries still work with
+`track`, `screen`, and `identify`.
+
+The actor stores the current anonymous instance ID and identified user in the
+same app-private file as the queue. Each event keeps its capture-time identity
+through retries and restarts. Use `try await client.resetIdentity()` at sign-out
+to clear the identified user and persist a fresh anonymous instance ID.
+An explicit user ID on `track` or `registerPushToken` applies to that event.
+Use a new queue file when changing collector or write key.
 Capacity is 1,000 events and 8 MiB. A flush sends at most 100 events or
 480 KiB per request. A supplied idempotency key becomes lowercase SHA-256
-over its UTF-8 bytes. Omitting it uses a new UUID per event. A failed, partial
-or malformed acknowledgment retains the batch for retry with the same IDs.
-Flush when connectivity returns and investigate permanent rejections before
-retry. Wait for a flush to finish before starting another.
+over its UTF-8 bytes. Omitting it uses a new UUID per event. A complete
+collector receipt clears its batch, including terminal rejections, guardrail
+drops, and contract drops or quarantines. Receipts can arrive in any order
+and must match the count of every submitted event ID. A successful legacy
+receipt may omit all IDs if every result is accepted or duplicate.
+Transport errors, incomplete or malformed receipts, and other unexpected responses retain the
+batch for retry with the same IDs. Wait for a flush to finish before starting
+another.
 
 `fetchInbox(token:)` uses a signed shopper token issued by your backend.
 `resolveDeferredLink(token:)` posts an explicit token supplied by the app to
