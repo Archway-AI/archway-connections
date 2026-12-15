@@ -188,8 +188,8 @@ function personKeyFromCdpIdentityRow(idType: string, idValueNorm: string): strin
 
 // CDP may have been switched off while an earlier version of its schema remains.
 async function cdpErasureSchema(db: Deps["db"]) {
-  const res = await db.execute<{ present: boolean; projection_hashes: boolean }>(
-    sql`SELECT to_regclass('public.cdp_identities') IS NOT NULL AS present,
+  const res = await db.execute<{ present: boolean; projection_hashes: boolean; cohorts: boolean }>(
+    sql`SELECT to_regclass('public.cdp_identities') IS NOT NULL AS present, to_regclass('public.cdp_sync_members') IS NOT NULL AS cohorts,
         EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.cdp_events')
           AND attname = 'erasure_hashes' AND NOT attisdropped) AS projection_hashes`,
   );
@@ -219,7 +219,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     inTransaction(deps, async (tx) => {
       const pgTextArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}`), sql`, `)}]::text[]`;
       const pgUuidArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}::uuid`), sql`, `)}]::uuid[]`;
-      const { present: hasCdpTables, projection_hashes: hasProjectionHashes } = await cdpErasureSchema(tx.db);
+      const { present: hasCdpTables, projection_hashes: hasProjectionHashes, cohorts } = await cdpErasureSchema(tx.db);
 
       const discoverClosure = async (
         initialProfiles: Iterable<string>,
@@ -452,6 +452,9 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     // 3. Delete all CDP profile-scoped records (only when optional CDP tables are present).
     if (hasCdpTables && erasedProfiles.length > 0) {
       const pidArr = pgUuidArray(erasedProfiles);
+      if (cohorts) {
+        await tx.db.execute(sql`SELECT cdp_revoke_members(${workspaceId}::uuid,${pidArr},${now.toISOString()}::timestamptz)`);
+      }
       // An installation can switch CDP off while retaining an older optional schema.
       const ledger = await tx.db.execute(sql`SELECT 1 WHERE to_regclass('cdp_identity_edges') IS NOT NULL`);
       if (ledger.rowCount) {

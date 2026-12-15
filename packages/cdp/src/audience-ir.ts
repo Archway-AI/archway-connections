@@ -275,7 +275,7 @@ export interface CompileAudienceOptions {
 }
 
 export interface CompiledSql {
-  readonly dialect: "postgres" | "clickhouse";
+  readonly dialect: WarehouseKind;
   readonly tier: WarehouseCapabilities["tier"];
   readonly sql: string;
   readonly params: readonly unknown[];

@@ -3,18 +3,14 @@
 // transaction-scoped advisory locks, topologically orders dependent `audience_ref` segments, reconciles router
 // `consent_withdrawals` alongside `cdp_consent_ledger`, and chunks cohort diff events cleanly into Connections' router.
 import { randomUUID } from "node:crypto";
-import {
-  assertAudienceIrBounds,
-  AudienceCompileError,
-  AudienceIRSchema,
-  PostgresWarehouseDriver,
-} from "@archwayai/connections-cdp";
-import type { AudienceCondition, AudienceIR, CompiledSql, SchemaGraph } from "@archwayai/connections-cdp";
+import { planWorkspaceAudiences } from "./audience-plan.ts";
+import type { SavedAudienceRow } from "./audience-plan.ts";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { sources } from "../db/schema.ts";
 import { ingestRaw } from "../ingest.ts";
+import { reconcileCohorts } from "./cohort-sync.ts";
 import { loadDataGraphSnapshot, materializerLockKey } from "./data-graph.ts";
 
 const COHORT_SYSTEM_SOURCE_NAME = "__archway_cdp_cohorts";
@@ -57,111 +53,6 @@ async function ensureCohortSource(deps: Deps, workspaceId: string) {
     .limit(1);
   if (!existing) throw new Error("Failed to resolve workspace CDP cohort system source.");
   return existing;
-}
-
-function collectAudienceRefs(node: AudienceCondition, out: Set<string>): void {
-  if (node.kind === "audience_ref") {
-    out.add(node.audienceId.toLowerCase());
-    return;
-  }
-  if (node.kind === "group") {
-    for (const child of node.children) collectAudienceRefs(child, out);
-  } else if (node.kind === "relation" && node.where) {
-    collectAudienceRefs(node.where, out);
-  }
-}
-
-export type SavedAudienceRow = { audience_id: string; name: string; ir_json: unknown };
-
-interface ParsedAudienceRow {
-  readonly audienceId: string;
-  readonly name: string;
-  readonly ir: AudienceIR;
-}
-
-function topoSortAudiences(rows: readonly ParsedAudienceRow[], requireValidDependencies: boolean): ParsedAudienceRow[] {
-  const byId = new Map<string, ParsedAudienceRow>();
-  const orderIdx = new Map<string, number>();
-  rows.forEach((r, i) => {
-    const id = r.audienceId.toLowerCase();
-    byId.set(id, r);
-    orderIdx.set(id, i);
-  });
-
-  const inDegree = new Map<string, number>();
-  const dependents = new Map<string, string[]>();
-  for (const [id] of byId) {
-    inDegree.set(id, 0);
-    dependents.set(id, []);
-  }
-  for (const [id, row] of byId) {
-    const refs = new Set<string>();
-    collectAudienceRefs(row.ir.root, refs);
-    for (const ref of refs) {
-      if (!requireValidDependencies && (ref === id || !byId.has(ref))) continue;
-      inDegree.set(id, (inDegree.get(id) ?? 0) + 1);
-      dependents.get(ref)?.push(id);
-    }
-  }
-
-  const ready: string[] = [];
-  for (const [id, deg] of inDegree) {
-    if (deg === 0) ready.push(id);
-  }
-  ready.sort((a, b) => (orderIdx.get(a) ?? 0) - (orderIdx.get(b) ?? 0));
-
-  const sorted: ParsedAudienceRow[] = [];
-  const visited = new Set<string>();
-  while (ready.length > 0) {
-    const cur = ready.shift()!;
-    visited.add(cur);
-    sorted.push(byId.get(cur)!);
-    for (const dep of dependents.get(cur) ?? []) {
-      const nextDeg = (inDegree.get(dep) ?? 1) - 1;
-      inDegree.set(dep, nextDeg);
-      if (nextDeg === 0) {
-        ready.push(dep);
-        ready.sort((a, b) => (orderIdx.get(a) ?? 0) - (orderIdx.get(b) ?? 0));
-      }
-    }
-  }
-  if (!requireValidDependencies) {
-    for (const row of rows) {
-      if (!visited.has(row.audienceId.toLowerCase())) sorted.push(row);
-    }
-  }
-  return sorted;
-}
-
-/** A refused, missing or cyclic dependency makes its entire dependent definition unavailable. */
-export function planWorkspaceAudiences(rows: SavedAudienceRow[], graph: SchemaGraph, workspaceId: string, nowIso: string, requireValidDependencies: boolean) {
-  const driver = new PostgresWarehouseDriver();
-  const compiledById = new Map<string, CompiledSql>();
-  const parsedRows: ParsedAudienceRow[] = [];
-  for (const row of rows) {
-    try {
-      assertAudienceIrBounds(row.ir_json);
-      const parsed = AudienceIRSchema.safeParse(row.ir_json);
-      if (!parsed.success) continue;
-      const compiled = driver.compileAudience({ ...parsed.data, workspaceId }, graph, {
-        context: "internal_personalization", nowIso, reconcileConsentWithdrawals: true,
-        audienceMemberships: requireValidDependencies ? "rebuilding" : undefined,
-      });
-      compiledById.set(row.audience_id, compiled);
-      parsedRows.push({ audienceId: row.audience_id, name: row.name, ir: parsed.data });
-    } catch (err) {
-      if (!requireValidDependencies || !(err instanceof AudienceCompileError)) throw err;
-    }
-  }
-  const ordered = topoSortAudiences(parsedRows, requireValidDependencies);
-  const planned = ordered.map(({ audienceId, name }) => ({ audienceId, name, compiled: compiledById.get(audienceId) }));
-  if (requireValidDependencies) {
-    const usable = new Set(ordered.map((row) => row.audienceId));
-    for (const row of rows) {
-      if (!usable.has(row.audience_id)) planned.push({ audienceId: row.audience_id, name: row.name, compiled: undefined });
-    }
-  }
-  return planned;
 }
 
 /**
@@ -328,8 +219,8 @@ export async function materializeWorkspaceCdp(
       "SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id = $1::uuid ORDER BY created_at ASC",
       [workspaceId],
     );
-    const orderedAudiences = planWorkspaceAudiences(audRes.rows, graph, workspaceId, nowIso, version > 0);
-    if (version > 0) {
+    const orderedAudiences = planWorkspaceAudiences(audRes.rows, graph, workspaceId, nowIso);
+    if (orderedAudiences.length) {
       const validIds = orderedAudiences.filter((aud) => aud.compiled).map((aud) => aud.audienceId);
       await client.query(`UPDATE cdp_audiences SET graph_usable = audience_id = ANY($2::uuid[])
         WHERE workspace_id = $1::uuid AND graph_usable <> (audience_id = ANY($2::uuid[]))`, [workspaceId, validIds]);
@@ -422,11 +313,13 @@ export async function materializeWorkspaceCdp(
       }
     }
 
+    await client.query(`UPDATE cdp_profiles SET previous_audiences_cache = NULL
+      WHERE workspace_id = $1::uuid AND previous_audiences_cache IS NOT NULL`, [workspaceId]);
     if (version > 0) {
-      await client.query(`UPDATE cdp_profiles SET previous_audiences_cache = NULL
-        WHERE workspace_id = $1::uuid AND previous_audiences_cache IS NOT NULL`, [workspaceId]);
       await client.query("UPDATE cdp_data_graphs SET audiences_ready = true WHERE workspace_id = $1::uuid AND NOT audiences_ready", [workspaceId]);
     }
+
+    await reconcileCohorts(client, deps, workspaceId, graph, nowIso);
 
     // Persist cohort diff events into transactional `cdp_cohort_outbox` INSIDE the same transaction
     // as `audiences_cache` updates so a crash or ingestion outage after COMMIT never loses cohort events.
@@ -479,7 +372,7 @@ export async function flushCohortOutbox(deps: Deps, workspaceId: string, limit =
   const pendingRes = await deps.db.execute<{ event_id: string; payload_json: Record<string, unknown> }>(
     sql`SELECT event_id, payload_json
         FROM cdp_cohort_outbox
-        WHERE workspace_id = ${workspaceId}::uuid AND delivered_at IS NULL
+        WHERE workspace_id = ${workspaceId}::uuid AND sync_id IS NULL AND delivered_at IS NULL
         ORDER BY created_at ASC, event_id ASC
         LIMIT ${Math.max(1, Math.min(2_000, limit))}`,
   );
@@ -506,7 +399,7 @@ export async function flushCohortOutbox(deps: Deps, workspaceId: string, limit =
       await deps.db.execute(
         sql`UPDATE cdp_cohort_outbox
             SET delivered_at = ${nowIso}::timestamptz, attempts = attempts + 1
-            WHERE workspace_id = ${workspaceId}::uuid AND event_id = ANY(${pgIds}) AND delivered_at IS NULL`,
+            WHERE workspace_id = ${workspaceId}::uuid AND event_id = ANY(${pgIds}) AND sync_id IS NULL AND delivered_at IS NULL`,
       );
     }
   }

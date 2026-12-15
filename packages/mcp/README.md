@@ -73,3 +73,11 @@ Identifiers, reasons, graph definitions, and plan rules may contain sensitive da
 Treat command arguments and shell history as sensitive, and avoid placing secrets or
 personal data in command lines on shared systems. Successful API reads and writes can
 return server data; only the proposal and API error details are suppressed here.
+
+### Computed traits, scores and audience syncs
+
+Use `cdp_list_traits`, `cdp_list_audience_syncs` and `cdp_list_cohort_outbox` for inspection.
+The tools `cdp_upsert_trait`, `cdp_delete_trait`, `cdp_compute_traits`, `cdp_compute_scores`,
+`cdp_create_audience_sync`, `cdp_patch_audience_sync`, `cdp_delete_audience_sync` and
+`cdp_run_audience_sync` require the reviewed proposal digest, confirmation and enabled mutations.
+Use the identical workspace and inputs at execution. Proposals and success replies omit credentials.

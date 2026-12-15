@@ -17,6 +17,7 @@ import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import { linkGroups, logConflict, moveMemberships, refuseUnsafeLink, splitProtected } from "./idr.ts";
 import type { PoisonIdentity } from "./idr.ts";
+import { revokeCohorts } from "./cohort-sync.ts";
 import { withdrawalFor } from "../consent-withdrawal.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
@@ -192,6 +193,7 @@ async function mergeAnonProfileIntoKnown(
         WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid`,
   );
   await moveMemberships(tx, workspaceId, fromProfileId, toProfileId);
+  await revokeCohorts(tx, workspaceId, [fromProfileId, toProfileId]);
   await tx.db.execute(
     sql`DELETE FROM cdp_profiles WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid`,
   );
@@ -486,6 +488,7 @@ export async function recordCdpConsentWithdrawal(tx: Deps, input: {
         'unsubscribed','v1_consent',${evidence}::jsonb,${effectiveAt}::timestamptz
       FROM unnest(${sql.param(channels)}::text[]) AS ch(channel)`);
   }
+  if (Date.parse(effectiveAt) <= nowOf(tx).getTime()) await revokeCohorts(tx, workspaceId, profiles);
 }
 
 /**
@@ -775,6 +778,9 @@ export async function projectEventToCdpAndJourneys(
   // Explicit `/v1/consent` (`consent_updated` with stated consent) appends time-bounded ledger rows.
   if (row.eventName === "consent_updated" && row.consentStated) {
     const mktStatus = effectiveConsent === "marketing" ? "subscribed" : "unsubscribed";
+    if (mktStatus === "unsubscribed" && Date.parse(effectiveAtIso) <= nowOf(tx).getTime()) {
+      await revokeCohorts(tx, row.workspaceId, [primaryProfile]);
+    }
     const evJson = JSON.stringify({ event_id: row.eventId, scope: effectiveConsent });
     for (const ch of ["email", "sms", "push", "in_app", "ads"] as const) {
       if (ch === "email" || mktStatus === "unsubscribed") {

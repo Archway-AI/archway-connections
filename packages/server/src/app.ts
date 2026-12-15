@@ -14,10 +14,9 @@ import { destinationHealth, listEngineRejections, listEvents, listLog, traceOrde
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
 import { destinations, engineRejections, retlSyncs, sources, workspaces } from "./db/schema.ts";
-import { RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync } from "./retl/runner.ts";
+import { RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
-import { validateReadOnlySql } from "./retl/sql-guard.ts";
 import { defaultsFor, ingestRaw, storeEngineEvent } from "./ingest.ts";
 import type { SourceRow } from "./ingest.ts";
 import { MemoryRateLimiter, takeSourceSlot } from "./ratelimit.ts";
@@ -30,6 +29,7 @@ import { newWriteKey, safeEqual, seal, sha256Hex, unseal } from "./secrets.ts";
 import { DEFAULT_REPLAY_WINDOW_MS, ENGINE_TOPICS, engineEventFrom, extractEngineIds, replayWindowProblem, sanitizeEngineId, verifyShopifyHmac } from "./sources/engine.ts";
 import { drain } from "./worker.ts";
 import { Metrics, renderMetrics } from "./metrics.ts";
+import { runDueCohortSyncs } from "./cdp/cohort-sync.ts";
 import { mountAdminCdpRoutes, mountShopperInAppRoutes } from "./cdp/routes.ts";
 import { evaluateIngressGuard } from "./ingress-guard.ts";
 import { listTrackingPlans, listTrackingViolations, MAX_TRACKING_VIOLATIONS, putTrackingPlan } from "./contracts/plans.ts";
@@ -313,6 +313,15 @@ export function createApp(deps: Deps) {
   };
   app.get("/internal/cron/retl", retlCron);
   app.post("/internal/cron/retl", retlCron);
+  if (deps.cdpEnabled) {
+    const cohortCron = async (c: Context) => {
+      const auth = c.req.header("authorization") ?? "";
+      if (!deps.cronSecret || !safeEqual(auth, `Bearer ${deps.cronSecret}`)) return c.json({ error: "unauthorized" }, 401);
+      return c.json(await runDueCohortSyncs(deps));
+    };
+    app.get("/internal/cron/cohorts", cohortCron);
+    app.post("/internal/cron/cohorts", cohortCron);
+  }
 
   app.route("/admin/v1", adminApp(deps));
   return app;
@@ -636,7 +645,7 @@ function adminApp(deps: Deps) {
     const b = RetlSyncPatchSchema.safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
     const nextSql = b.data.query_sql ?? existing.querySql;
-    const sqlCheck = validateReadOnlySql(nextSql);
+    const sqlCheck = validateRetlSql(nextSql, b.data.driver ?? existing.driver);
     if (!sqlCheck.ok) return c.json({ error: "invalid_body", issues: [{ path: ["query_sql"], message: sqlCheck.error }] }, 400);
     const nextMode = b.data.sync_mode ?? existing.syncMode;
     const nextRemoved = b.data.removed_event_name !== undefined ? b.data.removed_event_name : existing.removedEventName;

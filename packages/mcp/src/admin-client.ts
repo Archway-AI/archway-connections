@@ -273,6 +273,10 @@ export class ConnectionsAdminClient {
     return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/audiences/compile`, body);
   }
 
+  cdpV11b(workspace: string, method: "GET" | "POST" | "PATCH" | "DELETE", path: string[], body?: unknown): Promise<unknown> {
+    return this.call(method, `/admin/v1/workspaces/${seg(workspace)}/cdp/${path.map(seg).join("/")}`, body, undefined, true);
+  }
+
   listCdpJourneys(workspace: string): Promise<unknown> {
     return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/cdp/journeys`);
   }

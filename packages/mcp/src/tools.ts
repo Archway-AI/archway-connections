@@ -75,6 +75,15 @@ export function isToolResultFailure(res: unknown): boolean {
   return false;
 }
 
+const v11Confirmation = { confirm: z.boolean().optional().default(false), approval_digest: z.string().regex(/^[a-f0-9]{64}$/).optional() };
+const v11Record = z.record(z.string(), z.unknown());
+
+function redactCdpResult(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactCdpResult);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !/credential|secret|token/i.test(key)).map(([key, item]) => [key, redactCdpResult(item)]));
+}
+
 export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const list: ToolDefinition<any>[] = [
@@ -397,7 +406,7 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
         workspace: WorkspaceRef,
         name: z.string().min(1).max(128),
         enabled: z.boolean().optional().default(false),
-        driver: z.enum(["postgres", "clickhouse"]),
+        driver: z.enum(["postgres", "clickhouse", "bigquery", "snowflake", "databricks"]),
         connection_ref: z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/),
         query_sql: z.string().min(1).max(16_384),
         primary_key_column: z.string().min(1).max(128),
@@ -717,6 +726,36 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
         return { status: "executed", decision_id: card.id, result: await requireClient(ctx).splitCdpProfile(workspace, profile_id, body) };
       },
     },
+
+    ...([ ["cdp_list_traits", "traits"], ["cdp_list_audience_syncs", "audience-syncs"], ["cdp_list_cohort_outbox", "cohort-outbox"] ] as const).map(([name, resource]) => ({
+      name, description: `Read workspace ${resource}.`, inputSchema: z.object({ workspace: WorkspaceRef }), annotations: READ_API,
+      async execute(input: { workspace: string }, ctx: ToolContext) { return redactCdpResult(await requireClient(ctx).cdpV11b(input.workspace, "GET", [resource])); },
+    })),
+    ...([
+      { name: "cdp_upsert_trait", resource: "traits", method: "POST", schema: { key: UuidRef, name: z.string().min(1), source_kind: z.enum(["events", "data_graph"]), event_name: z.string().optional(), entity_name: z.string().optional(), property_path: z.string().optional(), aggregation: z.enum(["count", "sum", "avg", "min", "max", "first", "last", "most_frequent", "exists"]), window: z.enum(["7d", "30d", "90d", "365d", "lifetime"]), filter_json: v11Record.optional(), enabled: z.boolean().optional() } },
+      { name: "cdp_delete_trait", resource: "traits", method: "DELETE", idField: "key", schema: { key: UuidRef } },
+      { name: "cdp_compute_traits", resource: "traits", method: "POST", suffix: "compute", schema: { asOf: z.iso.datetime().optional() } },
+      { name: "cdp_compute_scores", resource: "scores", method: "POST", suffix: "compute", schema: { asOf: z.string().optional(), timezone: z.string().optional(), currency: z.string().regex(/^[A-Z]{3}$/).optional() } },
+      { name: "cdp_create_audience_sync", resource: "audience-syncs", method: "POST", schema: { audience_id: UuidRef, name: z.string().min(1), destination_type: z.enum(["meta_custom_audience", "google_customer_match", "tiktok_custom_audience", "hubspot_list", "salesforce_campaign", "klaviyo_list", "signed_webhook"]), config: v11Record, credentials: z.record(z.string(), z.string()), schedule_minutes: z.number().int().positive().optional(), enabled: z.boolean().optional() } },
+      { name: "cdp_patch_audience_sync", resource: "audience-syncs", method: "PATCH", idField: "sync_id", schema: { sync_id: UuidRef, name: z.string().optional(), credentials: z.record(z.string(), z.string()).optional(), schedule_minutes: z.number().int().positive().optional(), enabled: z.boolean().optional() } },
+      { name: "cdp_delete_audience_sync", resource: "audience-syncs", method: "DELETE", idField: "sync_id", schema: { sync_id: UuidRef } },
+      { name: "cdp_run_audience_sync", resource: "audience-syncs", method: "POST", idField: "sync_id", suffix: "run", schema: { sync_id: UuidRef } },
+    ] as const).map((spec) => ({
+      name: spec.name, description: `Propose or execute ${spec.name}; requires confirmation and the exact reviewed digest.`,
+      inputSchema: z.object({ workspace: WorkspaceRef, ...spec.schema, ...v11Confirmation }), annotations: WRITE_API,
+      async execute(input: Record<string, unknown> & { workspace: string; confirm?: boolean; approval_digest?: string }, ctx: ToolContext) {
+        const { confirm: _confirm, approval_digest: _approval, ...approved } = input;
+        const digest = requireClient(ctx).approvalDigest(spec.name, approved);
+        const card = buildDecisionCard({ action: spec.name, title: "CDP mutation", summary: `Execute ${spec.name}.`, risk: "high", workspace: input.workspace, impact: {}, payload: { digest } });
+        const blocked = gateComposableMutation(input, ctx, card); if (blocked) return blocked;
+        const { workspace, ...body } = approved;
+        const path: string[] = [spec.resource];
+        if ("idField" in spec) { path.push(String(body[spec.idField])); delete body[spec.idField]; }
+        if ("suffix" in spec) path.push(spec.suffix);
+        await requireClient(ctx).cdpV11b(workspace, spec.method, path, spec.method === "DELETE" ? undefined : body);
+        return { status: "executed", decision_id: card.id };
+      },
+    })),
 
     // ---- Optional Composable CDP Approval-Gated Write Tools ----
     {

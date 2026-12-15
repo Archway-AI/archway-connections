@@ -1,7 +1,7 @@
 // Reverse ETL SQL diff runner: executes read-only Postgres or ClickHouse SQL queries, diffs rows by SHA-256 hash
 // against `retl_sync_state` (zero raw PII stored in diff state), and emits canonical server events into Connections ingestion.
 import { createHash, randomUUID } from "node:crypto";
-import { hashRetlRowsBatch } from "@archwayai/connections-cdp";
+import { EXTERNAL_WAREHOUSE_KINDS, hashRetlRowsBatch } from "@archwayai/connections-cdp";
 import { ConsentScope, EventName, parseEvent, satisfies } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { MissingCredentials } from "@archwayai/connections-sdk";
@@ -11,7 +11,7 @@ import pg from "pg";
 import { z } from "zod";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
-import { destinations, retlSyncState, retlSyncs, sources } from "../db/schema.ts";
+import { destinations, RETL_DRIVERS, retlSyncState, retlSyncs, sources } from "../db/schema.ts";
 import type { RetlColumnMappingRecord, RetlRowIdentityRecord, RetlRunSummaryRecord } from "../db/schema.ts";
 import { enforceTrackingPlan } from "../contracts/enforce.ts";
 import type { BlockedContract } from "../contracts/enforce.ts";
@@ -19,6 +19,8 @@ import { activeTrackingPlan } from "../contracts/plans.ts";
 import { defaultsFor, prelockEventsBatch, storeAndRouteIn } from "../ingest.ts";
 import { errorLabel } from "../safe-error.ts";
 import { validateReadOnlySql } from "./sql-guard.ts";
+import { validateWarehouseSql, WarehouseSafeError } from "../warehouses/common.ts";
+import { queryWarehouseConnection } from "../warehouses/connections.ts";
 
 export const DEFAULT_RETL_MAX_ROWS = 10_000;
 const INGEST_CHUNK_SIZE = 100;
@@ -50,7 +52,7 @@ export const RetlColumnMappingSchema: z.ZodType<RetlColumnMappingRecord> = z.obj
 export const RetlSyncBaseSchema = z.object({
   name: z.string().min(1).max(128),
   enabled: z.boolean().optional(),
-  driver: z.enum(["postgres", "clickhouse"]),
+  driver: z.enum(RETL_DRIVERS),
   connection_ref: z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/),
   query_sql: z.string().min(1).max(16_384),
   /** Prefer opaque entity IDs (user_id, account_id, order_id) rather than raw email/phone. */
@@ -73,12 +75,16 @@ export const RetlSyncInputSchema = RetlSyncBaseSchema.extend({
   column_mapping: RetlColumnMappingSchema.default({}),
   default_consent_scope: ConsentScope.default("unknown"),
 }).superRefine((data, ctx) => {
-  const check = validateReadOnlySql(data.query_sql);
+  const check = validateRetlSql(data.query_sql, data.driver);
   if (!check.ok) ctx.addIssue({ code: "custom", path: ["query_sql"], message: check.error });
   if (data.sync_mode === "diff" && !data.removed_event_name) {
     ctx.addIssue({ code: "custom", path: ["removed_event_name"], message: "diff mode requires removed_event_name" });
   }
 });
+
+export function validateRetlSql(raw: string, driver: RetlSyncRow["driver"]): ReturnType<typeof validateReadOnlySql> {
+  return driver === "postgres" || driver === "clickhouse" ? validateReadOnlySql(raw) : validateWarehouseSql(raw);
+}
 
 export type RetlQueryDriver = {
   query(sync: RetlSyncRow, deps: Deps, maxRows: number): Promise<Record<string, unknown>[]>;
@@ -111,10 +117,10 @@ const asString = (v: unknown): string | undefined => {
   return undefined;
 };
 
-/** Built-in warehouse query driver (Postgres `BEGIN TRANSACTION READ ONLY` and ClickHouse `readonly=1`). */
+/** Built-in read-only warehouse query drivers used by API and scheduled syncs. */
 export const defaultRetlDriver: RetlQueryDriver = {
   async query(sync, deps, maxRows) {
-    const validated = validateReadOnlySql(sync.querySql);
+    const validated = validateRetlSql(sync.querySql, sync.driver);
     if (!validated.ok) throw new RetlSafeError(`invalid Reverse ETL SQL: ${validated.error}`);
 
     if (sync.driver === "postgres") {
@@ -143,7 +149,18 @@ export const defaultRetlDriver: RetlQueryDriver = {
       }
     }
 
-    // ClickHouse driver
+    const kind = sync.driver;
+    if (kind !== "clickhouse") {
+      if (!EXTERNAL_WAREHOUSE_KINDS.includes(kind)) throw new RetlSafeError("unsupported Reverse ETL warehouse driver");
+      try {
+        return await queryWarehouseConnection(deps, { workspaceId: sync.workspaceId, kind, ref: sync.connectionRef }, sync.id,
+          { sql: validated.sql }, maxRows);
+      } catch (error) {
+        if (error instanceof WarehouseSafeError) throw new RetlSafeError(error.message);
+        throw error;
+      }
+    }
+
     const creds = await deps.credentials.get({
       workspaceId: sync.workspaceId,
       destinationId: sync.id,
@@ -281,7 +298,7 @@ async function assertAndRenewLease(deps: Deps, syncId: string, leaseToken: strin
 /**
  * Runs one Reverse ETL SQL diff cycle:
  *   - Acquires an atomic row lease (`running_token`/`running_until`) for live runs, renewing and verifying it inside every write transaction.
- *   - Queries Postgres (`READ ONLY`) or ClickHouse (`readonly=1`) via CredentialSource.
+ *   - Queries a read-only warehouse via CredentialSource.
  *   - Diffs SHA-256 hashes against `retl_sync_state` (no raw PII stored in diff state; `removed` tombstones preserve monotonic versions on re-entry).
  *   - In `dryRun: true` mode, returns exact diff counts without modifying state or emitting events.
  *   - In live mode, commits lease check + event ingestion/routing + `retl_sync_state` upserts atomically per chunk so crashes or lease loss never leave state and events out of sync.

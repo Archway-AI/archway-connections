@@ -4,8 +4,9 @@ import {
   dataGraphModelSchema,
   DataGraphSchema,
   DEFAULT_COMMERCE_SCHEMA_GRAPH,
+  SCORE_KEYS,
 } from "@archwayai/connections-cdp";
-import type { SchemaGraph } from "@archwayai/connections-cdp";
+import type { SchemaColumn, SchemaGraph } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 
@@ -28,11 +29,39 @@ export function readDataGraphRow(row: DataGraphRow | undefined): { graph: Schema
   return { graph: validated.graph, version: row.version, isDefault: validated.isDefault };
 }
 
-export async function loadDataGraph(db: Db, workspaceId: string) {
+type TraitDefinition = {
+  key: string; source_kind: string; entity_name: string | null; aggregation: string; property_path: string | null;
+};
+
+// Only the built-in graph gains dynamic metadata. Custom graphs have an explicit
+// field registry and must authorize the target as well as every source field.
+function derivedGraph(snapshot: ReturnType<typeof readDataGraphRow>, definitions: TraitDefinition[]) {
+  const { graph } = snapshot;
+  const traits: Record<string, SchemaColumn> = { ...graph.traits };
+  for (const name of SCORE_KEYS) {
+    const valueType = name === "rfm_segment" || name === "engagement_status" ? "string"
+      : name === "send_time_distribution" ? "jsonb" : "number";
+    traits[name] = { name, valueType, privacy: "sync_blocked" };
+  }
+  for (const { key: name, aggregation, source_kind, entity_name, property_path } of definitions) {
+    const fields = source_kind === "events" ? graph.eventProperties : graph.models[entity_name ?? ""]?.columns;
+    const property = property_path?.split(".").at(-1);
+    const valueType = aggregation === "exists" ? "boolean" : ["count","sum","avg"].includes(aggregation)
+      ? "number" : property && fields?.[property]?.valueType;
+    if (valueType) traits[name] = { name, valueType, privacy: "sync_blocked" };
+  }
+  return { ...snapshot, graph: { ...graph, traits } };
+}
+
+export async function loadDataGraph(db: Db, workspaceId: string, includeDerived = true) {
   const result = await db.execute<DataGraphRow>(sql`
     SELECT version, graph_json FROM cdp_data_graphs WHERE workspace_id = ${workspaceId}::uuid
   `);
-  return readDataGraphRow(result.rows[0]);
+  const snapshot = readDataGraphRow(result.rows[0]);
+  if (!includeDerived || !snapshot.isDefault) return snapshot;
+  const defs = await db.execute<TraitDefinition>(sql`SELECT key,source_kind,entity_name,aggregation,property_path
+    FROM cdp_computed_traits WHERE workspace_id=${workspaceId} AND enabled`);
+  return derivedGraph(snapshot, defs.rows);
 }
 
 export async function loadDataGraphSnapshot(
@@ -40,7 +69,12 @@ export async function loadDataGraphSnapshot(
   workspaceId: string,
 ) {
   const result = await client.query<DataGraphRow>("SELECT version, graph_json FROM cdp_data_graphs WHERE workspace_id = $1::uuid", [workspaceId]);
-  return readDataGraphRow(result.rows[0]);
+  const snapshot = readDataGraphRow(result.rows[0]);
+  if (!snapshot.isDefault) return snapshot;
+  const defs = await client.query<TraitDefinition>(
+    "SELECT key,source_kind,entity_name,aggregation,property_path FROM cdp_computed_traits WHERE workspace_id=$1 AND enabled",
+    [workspaceId]);
+  return derivedGraph(snapshot, defs.rows);
 }
 
 export function materializerLockKey(workspaceId: string): string {

@@ -237,7 +237,7 @@ export const consentWithdrawals = pgTable("consent_withdrawals", {
   index("consent_withdrawals_uid_ix").on(t.workspaceId, sql`btrim(substring(person_key from 5))`).where(sql`person_key LIKE 'uid:%'`),
 ]);
 
-export const RETL_DRIVERS = ["postgres", "clickhouse"] as const;
+export const RETL_DRIVERS = ["postgres", "clickhouse", "bigquery", "snowflake", "databricks"] as const;
 export const RETL_SYNC_MODES = ["upsert", "insert_only", "diff"] as const;
 
 export type RetlColumnMappingRecord = {

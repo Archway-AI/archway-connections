@@ -10,6 +10,7 @@ import { destinations, events } from "./db/schema.ts";
 import type { sources } from "./db/schema.ts";
 import { errorFacts, isTransient } from "./safe-error.ts";
 import type { WithdrawalSnapshot } from "./consent-withdrawal.ts";
+import { revokeCohorts } from "./cdp/cohort-sync.ts";
 import { loadWithdrawalSnapshot, recordWithdrawal, withdrawalFor } from "./consent-withdrawal.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, findErasureTombstones, hasAnyErasureTombstone, profileLockKey } from "./lifecycle.ts";
 import type { BatchCdpProjection } from "./cdp/bridge.ts";
@@ -211,6 +212,9 @@ async function applyEventWithdrawal(tx: Deps, item: PreparedEvent, dests?: Desti
   if (!consentStated || consentScope === "marketing" || personKeys.length === 0) return dests;
   dests ??= await tx.db.select().from(destinations).where(and(eq(destinations.workspaceId, workspaceId), eq(destinations.enabled, true)));
   await recordWithdrawal(tx, workspaceId, personKeys, consentScope, occurredAt, dests, snapshot);
+  if (tx.cdpEnabled && occurredAt <= nowOf(tx)) {
+    await revokeCohorts(tx, workspaceId, await resolveBatchCdpProfileIds(tx, workspaceId, personKeys));
+  }
   return dests;
 }
 
