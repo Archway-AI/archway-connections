@@ -41,13 +41,14 @@ async function fixture(ctx: TestContext) {
   const pool = t.db.$client;
   const calls: { body: string; key: string }[] = [];
   let fails = false;
+  let response = "{}";
   let pause: (() => Promise<void>) | undefined;
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const part of req) body += part;
     calls.push({ body, key: String(req.headers["idempotency-key"]) });
     await pause?.();
-    res.writeHead(fails ? 503 : 200).end(fails ? "private@example.test provider diagnostic" : "{}");
+    res.writeHead(fails ? 503 : 200).end(fails ? "private@example.test provider diagnostic" : response);
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   ctx.after(() => {
@@ -120,11 +121,14 @@ async function fixture(ctx: TestContext) {
     path,
     secret,
     sync,
+    missingContacts: () => {
+      response = JSON.stringify({ recordIdsMissing: ["12345"] });
+    },
     fail: (state: boolean) => {
       fails = state;
     },
-    tick: () => {
-      clock = new Date(clock.getTime() + 3600_000);
+    tick: (minutes = 60) => {
+      clock = new Date(clock.getTime() + minutes * 60_000);
     },
   };
 }
@@ -586,4 +590,299 @@ it("drains urgent withdrawals without advancing normal additions before their sc
   f.tick();
   await cron();
   assert.deepEqual(f.calls.map((r) => JSON.parse(r.body).action), ["add", "remove", "add"]);
+});
+
+it("keeps email-only membership after an SMS unsubscribe and never re-exports the denied phone", async (ctx) => {
+  const f = await fixture(ctx);
+  const profile = await f.api("POST", "/profiles", {
+    email: "allowed@example.test",
+    phone: "+15551234567",
+    attributes: { country: "US" },
+    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed" }],
+  });
+  assert.equal(profile.status, 201, profile.text);
+  const path = "/profiles/" + profile.json.profile_id + "/consent";
+  await f.materialize();
+  await f.run();
+  assert.match(f.calls[0]!.body, /phone_hash/);
+  f.tick();
+  const sms = await f.api("POST", path, { channel: "sms", status: "unsubscribed" });
+  assert.equal(sms.status, 201, sms.text);
+  assert.equal((await f.rows())[1].priority, "urgent");
+  await f.materialize();
+  await f.run();
+  assert.deepEqual(f.calls.map((call) => JSON.parse(call.body).action), ["add", "remove", "add"]);
+  const emailOnly = JSON.parse(f.calls[2]!.body).members[0];
+  assert.equal(emailOnly.email_hash, createHash("sha256").update("allowed@example.test").digest("hex"));
+  assert.equal(emailOnly.phone_hash, undefined);
+  f.tick();
+  assert.equal((await f.api("POST", path, { channel: "sms", status: "unsubscribed" })).status, 201);
+  assert.equal((await f.rows()).length, 3);
+  await f.materialize();
+  assert.equal((await f.run()).delivered, 0);
+});
+
+it("keeps an unchanged add when a different endpoint or channel opts out", async (ctx) => {
+  const f = await fixture(ctx);
+  const pid = await f.profile("former@example.test");
+  const previous = await f.pool.query("SELECT endpoint_id FROM cdp_channel_endpoints WHERE profile_id=$1", [pid]);
+  f.tick();
+  const current = await f.api("POST", "/profiles/" + pid + "/endpoints", {
+    channel: "email", address_or_token: "current@example.test",
+  });
+  assert.equal(current.status, 201, current.text);
+  await f.materialize();
+  const initial = (await f.rows())[0].id;
+  f.tick();
+  const denied = await f.api("POST", "/profiles/" + pid + "/consent", {
+    channel: "email", endpoint_id: previous.rows[0].endpoint_id, status: "unsubscribed",
+  });
+  assert.equal(denied.status, 201, denied.text);
+  const upsert = await f.api("POST", "/profiles", { profile_id: pid, consent: [{ channel: "sms", status: "unsubscribed" }] });
+  assert.equal(upsert.status, 201, upsert.text);
+  assert.deepEqual((await f.rows()).map((row) => row.id), [initial]);
+  await f.materialize();
+  await f.run();
+  assert.equal(JSON.parse(f.calls[0]!.body).members[0].email_hash, createHash("sha256").update("current@example.test").digest("hex"));
+  const revoked = await f.api("POST", "/profiles/" + pid + "/consent", {
+    channel: "email", endpoint_id: current.json.endpoint_id, status: "unsubscribed",
+  });
+  assert.equal(revoked.status, 201, revoked.text);
+  assert.equal((await f.rows())[1].priority, "urgent");
+  await f.materialize();
+  await f.run();
+  assert.deepEqual(f.calls.map((c) => JSON.parse(c.body).action), ["add", "remove"]);
+});
+
+it("keeps effective tracking withdrawals separate from scheduled withdrawals in either arrival order", async (ctx) => {
+  const f = await fixture(ctx);
+  const ids = [await f.profile("first@example.test"), await f.profile("second@example.test")];
+  await f.materialize();
+  await f.run();
+  f.tick();
+  for (const [i, pid] of ids.entries()) {
+    for (const minute of i === 0 ? ["14", "17"] : ["17", "14"]) {
+      const track = await f.t.call("POST", "/v1/track", {
+        key: f.w.writeKey,
+        body: {
+          event_id: "overlap-" + i + "-" + minute,
+          event_name: "page_view",
+          occurred_at: "2026-12-11T19:" + minute + ":00Z",
+          identity: { user_id: pid },
+          consent: { scope: "analytics" },
+        },
+      });
+      assert.ok(track.status < 300, track.text);
+    }
+  }
+  await f.run();
+  assert.equal((await f.rows()).filter((row) => row.action === "remove" && row.status === "delivered").length, 2);
+  // Withdrawal evidence must survive raw event retention.
+  await f.pool.query("DELETE FROM events WHERE workspace_id=$1 AND event_id LIKE 'overlap-%'", [f.w.workspaceId]);
+  await f.materialize();
+  assert.deepEqual((await f.rows()).filter((row) => row.status === "pending").map((row) => row.action), []);
+  assert.equal((await f.run()).delivered, 0);
+  const regrant = await f.api("POST", "/profiles/" + ids[0] + "/consent", { channel: "email", status: "subscribed" });
+  assert.equal(regrant.status, 201, regrant.text);
+  await f.materialize();
+  assert.equal((await f.run()).delivered, 1);
+  f.tick();
+  assert.equal((await f.run()).delivered, 1);
+  assert.equal(JSON.parse(f.calls.at(-1)!.body).action, "remove");
+});
+
+it("retries missing HubSpot adds with ciphertext intact and accepts already absent removals", async (ctx) => {
+  const f = await fixture(ctx);
+  const pid = await f.profile("crm@example.test");
+  const edit = await f.api("PATCH", "/profiles/" + pid, { ops: [{ op: "set", key: "tier", value: "12345" }] });
+  assert.equal(edit.status, 200, edit.text);
+  const created = await f.api("POST", "/audience-syncs", {
+    audience_id: f.audience,
+    name: "CRM",
+    destination_type: "hubspot_list",
+    config: { external_id_field: "tier", list_id: "125" },
+    credentials: { token: "fixture-only" },
+  });
+  assert.equal(created.status, 201, created.text);
+  const sync = created.json.sync_id;
+  const run = () => f.api("POST", "/audience-syncs/" + sync + "/run", {});
+  const latest = async () => (await f.pool.query(
+    "SELECT * FROM cdp_cohort_outbox WHERE sync_id=$1 ORDER BY generation DESC LIMIT 1", [sync],
+  )).rows[0];
+  await f.materialize();
+  const original = await latest();
+  assert.ok(original.sealed_payload);
+  f.missingContacts();
+  for (let attempts = 1; attempts <= 5; attempts++) {
+    const response = await run();
+    assert.equal(response.status, 200, response.text);
+    assert.equal(response.json.delivered, 0);
+    const row = await latest();
+    assert.equal(row.attempts, attempts);
+    assert.equal(row.status, attempts === 5 ? "dead_letter" : "pending");
+    assert.equal(row.sealed_payload, original.sealed_payload);
+    assert.equal(row.last_error, "delivery_failed");
+    assert.equal(row.delivered_at, null);
+    f.tick();
+  }
+  assert.equal(new Set(f.calls.map((c) => c.key)).size, 1);
+  const denied = await f.api("POST", "/profiles/" + pid + "/consent", { channel: "email", status: "unsubscribed" });
+  assert.equal(denied.status, 201, denied.text);
+  assert.equal((await run()).json.delivered, 1);
+  const removed = await latest();
+  assert.equal(removed.action, "remove");
+  assert.equal(removed.status, "delivered");
+  assert.equal(removed.sealed_payload, null);
+});
+
+it("applies the first of two scheduled downgrades to audiences and recipients even after raw retention", async (ctx) => {
+  const f = await fixture(ctx);
+  const pid = await f.profile("twice@example.test");
+  const state = async () => {
+    await f.materialize();
+    const audience = await f.api("POST", "/audiences/resolve", {
+      ir: {
+        version: "audience-ir/1", workspaceId: f.w.workspaceId, parentModel: "customers",
+        root: { kind: "consent", channel: "email", purpose: "marketing", status: "subscribed" },
+      },
+    });
+    assert.equal(audience.status, 200, audience.text);
+    const recipient = await f.api("GET", "/profiles/" + pid + "/recipient?channel=email&purpose=marketing");
+    assert.equal(recipient.status, 200, recipient.text);
+    const profile = await f.pool.query("SELECT traits_cache FROM cdp_profiles WHERE profile_id=$1", [pid]);
+    return [audience.json.profile_ids.includes(pid), recipient.json.has_marketing_consent, profile.rows[0].traits_cache.email_subscribed];
+  };
+  for (const minute of ["19", "17"]) {
+    const track = await f.t.call("POST", "/v1/track", {
+      key: f.w.writeKey,
+      body: {
+        event_id: "twice-" + minute, event_name: "page_view", occurred_at: "2026-12-11T18:" + minute + ":00Z",
+        identity: { user_id: pid }, consent: { scope: "analytics" },
+      },
+    });
+    assert.ok(track.status < 300, track.text);
+  }
+  await f.pool.query("DELETE FROM events WHERE workspace_id=$1 AND event_id LIKE 'twice-%'", [f.w.workspaceId]);
+  assert.deepEqual(await state(), [true, true, true]);
+  f.tick(2);
+  assert.deepEqual(await state(), [false, false, false]);
+  f.tick(1);
+  assert.equal((await f.api("POST", "/profiles/" + pid + "/consent", { channel: "email", status: "subscribed" })).status, 201);
+  assert.deepEqual(await state(), [true, true, true]);
+  f.tick(1);
+  assert.deepEqual(await state(), [false, false, false]);
+});
+
+it("rechecks a CRM audience's email requirement even when the contact ID and SMS grant are unchanged", async (ctx) => {
+  const f = await fixture(ctx);
+  const profile = await f.api("POST", "/profiles", {
+    email: "crm-consent@example.test", phone: "+15551234567", attributes: { country: "US", tier: "12345" },
+    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed" }],
+  });
+  assert.equal(profile.status, 201, profile.text);
+  const audience = await f.api("POST", "/audiences", {
+    name: "Email subscribers",
+    ir: {
+      version: "audience-ir/1", workspaceId: f.w.workspaceId, parentModel: "customers",
+      root: { kind: "consent", channel: "email", purpose: "marketing", status: "subscribed" },
+    },
+  });
+  assert.equal(audience.status, 201, audience.text);
+  const create = async (audience_id: string, name: string) => {
+    const created = await f.api("POST", "/audience-syncs", {
+      audience_id, name, destination_type: "hubspot_list",
+      config: { external_id_field: "tier", list_id: "125" }, credentials: { token: "fixture-only" },
+    });
+    assert.equal(created.status, 201, created.text);
+    return created.json.sync_id;
+  };
+  const restricted = await create(audience.json.audience_id, "Email only");
+  const general = await create(f.audience, "Country only");
+  const actions = async (id: string) => (await f.pool.query(
+    "SELECT action,priority FROM cdp_cohort_outbox WHERE sync_id=$1 AND status='pending' ORDER BY generation", [id],
+  )).rows;
+  await f.materialize();
+  assert.deepEqual(await actions(restricted), [{ action: "add", priority: "normal" }]);
+  f.tick();
+  const consent = async (status: string, effective_at?: string) => {
+    const result = await f.api("POST", "/profiles/" + profile.json.profile_id + "/consent", { channel: "email", status, effective_at });
+    assert.equal(result.status, 201, result.text);
+  };
+  await consent("unsubscribed");
+  assert.deepEqual(await actions(restricted), [{ action: "remove", priority: "urgent" }]);
+  assert.deepEqual(await actions(general), [{ action: "add", priority: "normal" }]);
+  const run = () => f.api("POST", "/audience-syncs/" + restricted + "/run", {});
+  assert.equal((await run()).json.delivered, 1);
+  f.tick();
+  await consent("subscribed");
+  await f.materialize();
+  assert.equal((await run()).json.delivered, 1);
+  await consent("unsubscribed", "2026-12-11T20:17:00Z");
+  assert.equal((await run()).json.delivered, 0);
+  f.tick(2);
+  assert.equal((await run()).json.delivered, 1);
+  const latest = await f.pool.query("SELECT action,status FROM cdp_cohort_outbox WHERE sync_id=$1 ORDER BY generation DESC LIMIT 1", [restricted]);
+  assert.deepEqual(latest.rows, [{ action: "remove", status: "delivered" }]);
+
+  // Both decisions become effective before the next worker run. Only SMS
+  // should recover, even though the email ledger still says subscribed.
+  f.tick(1);
+  await consent("subscribed");
+  await f.materialize();
+  assert.deepEqual(await actions(restricted), [{ action: "add", priority: "normal" }]);
+  const tracked = await f.t.call("POST", "/v1/track", {
+    key: f.w.writeKey,
+    body: {
+      event_id: "crm-scheduled", event_name: "page_view", occurred_at: "2026-12-11T20:19:00Z",
+      identity: { user_id: profile.json.profile_id }, consent: { scope: "analytics" },
+    },
+  });
+  assert.ok(tracked.status < 300, tracked.text);
+  const sms = await f.api("POST", "/profiles/" + profile.json.profile_id + "/consent", {
+    channel: "sms", status: "subscribed", effective_at: "2026-12-11T20:20:00Z",
+  });
+  assert.equal(sms.status, 201, sms.text);
+  f.tick(3);
+  assert.equal((await run()).json.delivered, 1);
+  const afterWithdrawal = await f.pool.query("SELECT action,status FROM cdp_cohort_outbox WHERE sync_id=$1 ORDER BY generation DESC LIMIT 1", [restricted]);
+  assert.deepEqual(afterWithdrawal.rows, [{ action: "remove", status: "delivered" }]);
+});
+
+it("preserves actual analytics scopes across scheduled decisions in either arrival order", async (ctx) => {
+  const f = await fixture(ctx);
+  const ids: string[] = [];
+  for (const [index, order] of [["17", "19"], ["19", "17"]].entries()) {
+    const instance_id = "decisions_" + index;
+    const profile = await f.api("POST", "/profiles", {
+      instance_id, email: "order" + index + "@example.test",
+      consent: [{ channel: "analytics", purpose: "analytics", status: "subscribed", effective_at: "2026-12-11T18:14:00Z" }],
+    });
+    assert.equal(profile.status, 201, profile.text);
+    ids.push(profile.json.profile_id);
+    for (const minute of ["13", ...order]) {
+      const track = await f.t.call("POST", "/v1/track", {
+        key: f.w.writeKey,
+        body: {
+          event_id: "mixed-" + index + "-" + minute, event_name: "page_view", occurred_at: "2026-12-11T18:" + minute + ":00Z",
+          identity: { instance_id }, consent: { scope: minute === "13" ? "denied" : "analytics" },
+        },
+      });
+      assert.ok(track.status < 300, track.text);
+    }
+  }
+  const permitted = async () => {
+    const result = await f.api("POST", "/audiences/resolve", {
+      ir: {
+        version: "audience-ir/1", workspaceId: f.w.workspaceId, parentModel: "customers",
+        root: { kind: "consent", channel: "analytics", purpose: "analytics", status: "subscribed" },
+      },
+    });
+    assert.equal(result.status, 200, result.text);
+    return result.json.profile_ids.sort();
+  };
+  assert.deepEqual(await permitted(), ids.sort());
+  f.tick(3);
+  assert.deepEqual(await permitted(), ids);
+  f.tick(2);
+  assert.deepEqual(await permitted(), ids);
 });
