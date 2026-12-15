@@ -101,6 +101,48 @@ describe("@archwayai/connections-links core engine", () => {
       );
       assert.equal(redirFail.ok, false);
       assert.equal(redirFail.apple.ok, false);
+
+      // Missing AASA components or App Clips, and Android statement lacking handle_all_urls relation must fail!
+      redirectAasa = false;
+      const missingClip = await verifyCustomLinkDomain(
+        `http://127.0.0.1:${port}`,
+        { apple: { teamId: "AB12CD34EF", bundleIds: ["com.northwind.shop"], appClipIds: ["com.northwind.shop.Clip"] } },
+        { allowLoopback: true },
+      );
+      assert.equal(missingClip.ok, false);
+      assert.equal(missingClip.apple.reason, "missing_expected_apple_app_clips");
+
+      const missingPath = await verifyCustomLinkDomain(
+        `http://127.0.0.1:${port}`,
+        { apple: { teamId: "AB12CD34EF", bundleIds: ["com.northwind.shop"], paths: ["/unlisted/*"] } },
+        { allowLoopback: true },
+      );
+      assert.equal(missingPath.ok, false);
+      assert.equal(missingPath.apple.reason, "missing_expected_apple_app_ids_or_components");
+
+      const badRelationCheck = await verifyCustomLinkDomain(
+        `http://127.0.0.1:${port}`,
+        { android: { packageName: "com.northwind.shop", sha256CertFingerprints: [VALID_SHA256_FP] } },
+        {
+          allowLoopback: true,
+          fetch: async () =>
+            new Response(
+              JSON.stringify([
+                {
+                  relation: ["delegate_permission/common.get_login_creds"],
+                  target: {
+                    namespace: "android_app",
+                    package_name: "com.northwind.shop",
+                    sha256_cert_fingerprints: [VALID_SHA256_FP],
+                  },
+                },
+              ]),
+              { status: 200, headers: { "content-type": "application/json" } },
+            ),
+        },
+      );
+      assert.equal(badRelationCheck.ok, false);
+      assert.equal(badRelationCheck.android.ok, false);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -113,6 +155,8 @@ describe("@archwayai/connections-links core engine", () => {
     assert.equal(validateSafeAppRoute("/products/vase-1").ok, true);
     assert.equal(validateSafeAppRoute("northwind://products/vase-1").ok, true);
     assert.equal(validateSafeAppRoute("javascript:alert(1)").ok, false);
+    assert.equal(validateSafeAppRoute("/\\attacker.example/product").ok, false);
+    assert.equal(validateSafeAppRoute("//attacker.example/product").ok, false);
 
     const code = generateShortCode(8);
     assert.match(code, /^[A-Za-z0-9]{8}$/);
@@ -146,9 +190,12 @@ describe("@archwayai/connections-links core engine", () => {
       appStoreUrl: "https://apps.apple.com/app/id123456789",
       webFallbackUrl: "https://northwind.example/cart",
       deferredToken: "dl_ios_paste_999",
+      scriptNonce: "YWJjZGVmZ2hpamtsbW5vcA==",
     });
     assert.ok(html.includes("Northwind &lt;Studio&gt;"), "HTML must escape brandName");
     assert.ok(html.includes("dl_ios_paste_999"));
+    assert.ok(html.includes("Copy handoff code"));
+    assert.ok(html.includes('nonce="YWJjZGVmZ2hpamtsbW5vcA=="'));
     assert.ok(html.includes("https://apps.apple.com/app/id123456789"));
   });
 

@@ -3,7 +3,7 @@
 // - Public short-link click router: GET /l/:code (zero covert fingerprinting, canonical `link_clicked` telemetry)
 // - Write-key authenticated app resolvers: GET /v1/links/resolve, POST /v1/links/deferred/resolve
 // - Admin CRUD + QR SVG + SSRF-pinned custom domain verification under /admin/v1/workspaces/:ws/links/*
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { verifyCustomerToken } from "@archwayai/connections-cdp";
 import {
@@ -12,13 +12,14 @@ import {
   buildAppStoreFallbackHtml,
   buildPlayStoreDeferredUrl,
   generateShortCode,
+  MAX_QR_UTF8_BYTES,
   renderQrSvg,
   validateSafeAppRoute,
   validateSafeLinkUrl,
   verifyCustomLinkDomain,
 } from "@archwayai/connections-links";
 import { createPinnedFetch, resolvePublicDns } from "@archwayai/connections-sdk";
-import { parseEvent } from "@archwayai/connections-spec";
+import { isPoisonIdentityId, parseEvent, personKeys } from "@archwayai/connections-spec";
 import { and, desc, eq, gt, isNull, or, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
@@ -33,9 +34,10 @@ import {
 import type { DeferredLinkMechanism } from "../db/schema.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
+import { resolveBatchCdpProfileIds, stitchAppInstanceToProfile } from "../cdp/bridge.ts";
 import { storeAndRouteIn } from "../ingest.ts";
 import type { SourceRow } from "../ingest.ts";
-import { acquireErasureLocks, canonicalUuid, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
+import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
 import { sha256Hex } from "../secrets.ts";
 
 const LINKS_SYSTEM_SOURCE_NAME = "__archway_links_system";
@@ -286,64 +288,94 @@ export function mountPublicLinkRoutes(app: Hono<PubEnv>, deps: Deps): void {
     const resolvedWebTarget = appendUtmParams(link.targetUrl, link.utmParams);
     const expiresAt = new Date(now.getTime() + DEFERRED_TTL_MS);
 
+    const verifiedStitch =
+      deps.cdpEnabled && stitchTokenParam
+        ? verifyCustomerTokenAnyKey(stitchTokenParam, deps, link.workspaceId)
+        : null;
+
     let deferredMechanism: DeferredLinkMechanism | null = null;
     let deferredToken: string | null = null;
+    if (!forceWebFallback && platform === "android" && !link.androidFallbackUrl && cfg?.androidPackageName) {
+      deferredMechanism = "play_install_referrer";
+      deferredToken = generateShortCode(24);
+    } else if (!forceWebFallback && platform === "ios" && (link.iosFallbackUrl || cfg?.iosAppStoreUrl)) {
+      deferredMechanism = "ios_paste_control";
+      deferredToken = generateShortCode(24);
+    }
+
+    // Prepare click-local canonical event BEFORE entering the lock pass (never share `link:<id>` across visitors!).
+    const clickUuid = randomUUID();
+    const targetHost = new URL(resolvedWebTarget).hostname;
+    const parsedClick = parseEvent(
+      {
+        protocol_version: "archway.event.v1",
+        event_id: `lnk_clk_${clickUuid}`,
+        event_name: "link_clicked",
+        type: "track",
+        occurred_at: now.toISOString(),
+        source: "server",
+        environment: "production",
+        identity: { instance_id: `lnk_clk_${clickUuid}` },
+        consent: { scope: "analytics" },
+        properties: {
+          link_id: link.id,
+          code: link.code,
+          target_host: targetHost,
+          platform_hint: platform,
+          ...(link.campaignId ? { campaign_id: link.campaignId } : {}),
+          ...(link.appRoute ? { app_route: link.appRoute } : {}),
+          ...(deferredMechanism ? { deferred_mechanism: deferredMechanism } : {}),
+          ...(Object.keys(link.utmParams).length > 0 ? { utm_params: link.utmParams } : {}),
+        },
+      },
+      { now, source: "server", environment: "production", consent: { scope: "analytics" } },
+    );
 
     await inTransaction(deps, async (tx) => {
+      // Acquire complete sorted lock set FIRST (matching lifecycle.ts order to prevent lock inversions/deadlocks).
+      const lockKeys: string[] = [];
+      if (parsedClick.ok) {
+        lockKeys.push(...erasureGuardsForKeys(link.workspaceId, personKeys(parsedClick.event)).lockKeys);
+      }
+      if (verifiedStitch?.ok) {
+        lockKeys.push(profileLockKey(link.workspaceId, verifiedStitch.profileId));
+      }
+      if (lockKeys.length > 0) {
+        await acquireErasureLocks(tx.db, lockKeys);
+      }
+
       await tx.db
         .update(shortLinks)
         .set({ clickCount: sql`${shortLinks.clickCount} + 1`, updatedAt: now })
         .where(eq(shortLinks.id, link.id));
 
       // Optional CDP identity stitch (only when CDP is enabled, token verifies for this workspace, and profile is not erased).
-      if (deps.cdpEnabled && stitchTokenParam) {
-        const verified = verifyCustomerTokenAnyKey(stitchTokenParam, deps, link.workspaceId);
-        if (verified.ok) {
-          await acquireErasureLocks(tx.db, [profileLockKey(link.workspaceId, verified.profileId)]);
-          const tombstoned = await isProfileTombstoned(tx.db, link.workspaceId, verified.profileId);
-          if (!tombstoned) {
-            const stitchRawToken = generateShortCode(24);
-            await tx.db.insert(deferredLinkIntents).values({
-              workspaceId: link.workspaceId,
-              linkId: link.id,
-              tokenHash: sha256Hex(stitchRawToken),
-              mechanism: "cdp_identity_stitch",
-              profileId: verified.profileId,
-              targetUrl: resolvedWebTarget,
-              appRoute: link.appRoute,
-              campaignId: link.campaignId,
-              utmParams: link.utmParams,
-              expiresAt,
-              createdAt: now,
-            });
-          }
+      if (verifiedStitch?.ok) {
+        const tombstoned = await isProfileTombstoned(tx.db, link.workspaceId, verifiedStitch.profileId);
+        if (!tombstoned) {
+          const stitchRawToken = generateShortCode(24);
+          await tx.db.insert(deferredLinkIntents).values({
+            workspaceId: link.workspaceId,
+            linkId: link.id,
+            tokenHash: sha256Hex(stitchRawToken),
+            mechanism: "cdp_identity_stitch",
+            profileId: verifiedStitch.profileId,
+            targetUrl: resolvedWebTarget,
+            appRoute: link.appRoute,
+            campaignId: link.campaignId,
+            utmParams: link.utmParams,
+            expiresAt,
+            createdAt: now,
+          });
         }
       }
 
-      if (!forceWebFallback && platform === "android" && !link.androidFallbackUrl && cfg?.androidPackageName) {
-        deferredMechanism = "play_install_referrer";
-        deferredToken = generateShortCode(24);
+      if (deferredMechanism && deferredToken) {
         await tx.db.insert(deferredLinkIntents).values({
           workspaceId: link.workspaceId,
           linkId: link.id,
           tokenHash: sha256Hex(deferredToken),
-          mechanism: "play_install_referrer",
-          profileId: null,
-          targetUrl: resolvedWebTarget,
-          appRoute: link.appRoute,
-          campaignId: link.campaignId,
-          utmParams: link.utmParams,
-          expiresAt,
-          createdAt: now,
-        });
-      } else if (!forceWebFallback && platform === "ios" && (link.iosFallbackUrl || cfg?.iosAppStoreUrl)) {
-        deferredMechanism = "ios_paste_control";
-        deferredToken = generateShortCode(24);
-        await tx.db.insert(deferredLinkIntents).values({
-          workspaceId: link.workspaceId,
-          linkId: link.id,
-          tokenHash: sha256Hex(deferredToken),
-          mechanism: "ios_paste_control",
+          mechanism: deferredMechanism,
           profileId: null,
           targetUrl: resolvedWebTarget,
           appRoute: link.appRoute,
@@ -355,34 +387,9 @@ export function mountPublicLinkRoutes(app: Hono<PubEnv>, deps: Deps): void {
       }
 
       // Emit canonical privacy-preserving `link_clicked` event with ZERO raw IP, ZERO UA, ZERO device fingerprint.
-      const sysSource = await ensureLinksSystemSource(tx, link.workspaceId);
-      const targetHost = new URL(resolvedWebTarget).hostname;
-      const parsed = parseEvent(
-        {
-          protocol_version: "archway.event.v1",
-          event_id: `lnk_clk_${randomUUID()}`,
-          event_name: "link_clicked",
-          type: "track",
-          occurred_at: now.toISOString(),
-          source: "server",
-          environment: "production",
-          identity: { instance_id: `link:${link.id}` },
-          consent: { scope: "analytics" },
-          properties: {
-            link_id: link.id,
-            code: link.code,
-            target_host: targetHost,
-            platform_hint: platform,
-            ...(link.campaignId ? { campaign_id: link.campaignId } : {}),
-            ...(link.appRoute ? { app_route: link.appRoute } : {}),
-            ...(deferredMechanism ? { deferred_mechanism: deferredMechanism } : {}),
-            ...(Object.keys(link.utmParams).length > 0 ? { utm_params: link.utmParams } : {}),
-          },
-        },
-        { now, source: "server", environment: "production", consent: { scope: "analytics" } },
-      );
-      if (parsed.ok) {
-        await storeAndRouteIn(tx, sysSource, parsed.event, false);
+      if (parsedClick.ok) {
+        const sysSource = await ensureLinksSystemSource(tx, link.workspaceId);
+        await storeAndRouteIn(tx, sysSource, parsedClick.event, false, undefined, undefined, { prelocked: true });
       }
     });
 
@@ -399,17 +406,19 @@ export function mountPublicLinkRoutes(app: Hono<PubEnv>, deps: Deps): void {
     }
     if (deferredMechanism === "ios_paste_control" && deferredToken) {
       const appStoreUrl = link.iosFallbackUrl ?? cfg?.iosAppStoreUrl ?? resolvedWebTarget;
+      const scriptNonce = randomBytes(16).toString("base64");
       const html = buildAppStoreFallbackHtml({
         brandName: cfg?.brandName ?? "Archway",
         appStoreUrl,
         webFallbackUrl: resolvedWebTarget,
         deferredToken,
+        scriptNonce,
       });
       return c.html(html, 200, {
         "cache-control": "no-store",
         "referrer-policy": "no-referrer",
         "content-security-policy":
-          "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+          `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${scriptNonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
       });
     }
 
@@ -476,7 +485,20 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
       if (!verified.ok) return c.json({ error: "unauthorized" }, 401);
 
       const consumed = await inTransaction(deps, async (tx) => {
-        await acquireErasureLocks(tx.db, [profileLockKey(workspaceId, verified.profileId)]);
+        const cleanInstanceId = instance_id?.trim() || undefined;
+        const scope = consent_scope ?? source.defaultConsentScope;
+        const canBindInstance = Boolean(cleanInstanceId && !isPoisonIdentityId(cleanInstanceId) && (scope === "analytics" || scope === "marketing"));
+
+        // Acquire the complete sorted identity + profile lock set BEFORE locking or updating deferred_link_intents.
+        const candidateKeys = [`uid:${verified.profileId}`, ...(cleanInstanceId ? [`iid:${cleanInstanceId}`] : [])];
+        const mappedProfiles = await resolveBatchCdpProfileIds(tx, workspaceId, candidateKeys);
+        const allLocks = [
+          ...erasureGuardsForKeys(workspaceId, candidateKeys).lockKeys,
+          profileLockKey(workspaceId, verified.profileId),
+          ...mappedProfiles.map((pid) => profileLockKey(workspaceId, pid)),
+        ];
+        await acquireErasureLocks(tx.db, allLocks);
+
         if (await isProfileTombstoned(tx.db, workspaceId, verified.profileId)) {
           return null;
         }
@@ -506,7 +528,22 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
         const row = res.rows[0];
         if (!row) return null;
 
-        const scope = consent_scope ?? source.defaultConsentScope;
+        // Authoritative profile-reference source keeps verified.profileId exact (never colliding with customer_id).
+        const profileRefSource: SourceRow = { ...source, userIdKind: "profile" };
+
+        // When consented and caller supplied an app instance_id, run guarded installation binding (merging an existing
+        // anonymous-only profile onto verified.profileId or inserting a fresh identity link under IDR policy).
+        if (canBindInstance && cleanInstanceId) {
+          await stitchAppInstanceToProfile(
+            tx,
+            workspaceId,
+            verified.profileId,
+            cleanInstanceId,
+            `lnk_stitch_${row.id}`,
+            now.toISOString(),
+          );
+        }
+
         const ev = parseEvent(
           {
             protocol_version: "archway.event.v1",
@@ -516,10 +553,7 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
             occurred_at: now.toISOString(),
             source: "server",
             environment: source.environment,
-            identity: {
-              ...(instance_id ? { instance_id } : { instance_id: `link:${row.link_id}` }),
-              user_id: verified.profileId,
-            },
+            identity: { user_id: verified.profileId },
             consent: { scope },
             properties: {
               link_id: row.link_id,
@@ -533,8 +567,8 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
           { now, source: "server", environment: source.environment, consent: { scope } },
         );
         if (ev.ok) {
-          await storeAndRouteIn(tx, source, ev.event, consent_scope !== undefined, undefined, undefined, {
-            prelocked: false,
+          await storeAndRouteIn(tx, profileRefSource, ev.event, consent_scope !== undefined, undefined, undefined, {
+            prelocked: true,
           });
         }
         return row;
@@ -561,6 +595,20 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
     const tokenHash = sha256Hex(normalizedToken);
 
     const consumed = await inTransaction(deps, async (tx) => {
+      const cleanInstance = instance_id?.trim() || undefined;
+      const cleanUser = user_id?.trim() || undefined;
+      const preCandidateKeys = [
+        ...(cleanInstance ? [`iid:${cleanInstance}`] : []),
+        ...(cleanUser ? [`uid:${cleanUser}`] : []),
+      ];
+      if (preCandidateKeys.length > 0) {
+        const mappedProfiles = await resolveBatchCdpProfileIds(tx, workspaceId, preCandidateKeys);
+        await acquireErasureLocks(tx.db, [
+          ...erasureGuardsForKeys(workspaceId, preCandidateKeys).lockKeys,
+          ...mappedProfiles.map((pid) => profileLockKey(workspaceId, pid)),
+        ]);
+      }
+
       const res = await tx.db.execute<{
         id: string;
         link_id: string;
@@ -582,6 +630,13 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
       if (!row) return null;
 
       const scope = consent_scope ?? source.defaultConsentScope;
+      const identityBlock =
+        cleanInstance || cleanUser
+          ? {
+              ...(cleanInstance ? { instance_id: cleanInstance } : {}),
+              ...(cleanUser ? { user_id: cleanUser } : {}),
+            }
+          : { instance_id: `lnk_def_${row.id}` };
       const ev = parseEvent(
         {
           protocol_version: "archway.event.v1",
@@ -591,10 +646,7 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
           occurred_at: now.toISOString(),
           source: "server",
           environment: source.environment,
-          identity: {
-            ...(instance_id ? { instance_id } : { instance_id: `link:${row.link_id}` }),
-            ...(user_id ? { user_id } : {}),
-          },
+          identity: identityBlock,
           consent: { scope },
           properties: {
             link_id: row.link_id,
@@ -608,7 +660,9 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
         { now, source: "server", environment: source.environment, consent: { scope } },
       );
       if (ev.ok) {
-        await storeAndRouteIn(tx, source, ev.event, consent_scope !== undefined);
+        await storeAndRouteIn(tx, source, ev.event, consent_scope !== undefined, undefined, undefined, {
+          prelocked: preCandidateKeys.length > 0,
+        });
       }
       return row;
     });
@@ -906,10 +960,14 @@ export function mountAdminLinkRoutes(
     });
     if (result.ok) {
       const now = nowOf(deps);
-      await deps.db
+      const updated = await deps.db
         .update(linkDomainConfigs)
         .set({ domainVerifiedAt: now, updatedAt: now })
-        .where(eq(linkDomainConfigs.workspaceId, w.id));
+        .where(and(eq(linkDomainConfigs.workspaceId, w.id), eq(linkDomainConfigs.updatedAt, cfg.updatedAt)))
+        .returning({ workspaceId: linkDomainConfigs.workspaceId });
+      if (updated.length === 0) {
+        return c.json({ ok: false, error: "config_changed_during_verification" }, 409);
+      }
     }
     return c.json(result);
   });
@@ -1088,7 +1146,10 @@ export function mountAdminLinkRoutes(
     } else if (cfg?.customDomain) {
       shortUrl = `https://${cfg.customDomain}/l/${link.code}`;
     } else {
-      shortUrl = `https://links.example/l/${link.code}`;
+      return c.json({ error: "link_origin_required", detail: "configure custom_domain or pass base_url" }, 400);
+    }
+    if (Buffer.byteLength(shortUrl, "utf8") > MAX_QR_UTF8_BYTES) {
+      return c.json({ error: "qr_url_too_long", max_bytes: MAX_QR_UTF8_BYTES }, 400);
     }
     const svg = renderQrSvg(shortUrl, { margin: 4 });
     return c.body(svg, 200, {

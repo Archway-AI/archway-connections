@@ -199,7 +199,9 @@ export async function verifyCustomLinkDomain(
   let appleCheck: DomainVerificationCheck = { checked: false, ok: true };
   if (expected.apple) {
     const want = buildAppleAppSiteAssociation(expected.apple);
-    const wantIds = new Set(want.applinks.details[0]?.appIDs ?? []);
+    const wantIds = want.applinks.details[0]?.appIDs ?? [];
+    const wantPaths = (want.applinks.details[0]?.components ?? []).map((c) => c["/"]);
+    const wantAppClips = want.appclips?.apps ?? [];
     try {
       const res = await fetchImpl(`${origin}/.well-known/apple-app-site-association`, {
         method: "GET",
@@ -211,13 +213,31 @@ export async function verifyCustomLinkDomain(
         appleCheck = { checked: true, ok: false, status: res.status, reason: `expected_200_no_redirect_got_${res.status}` };
       } else {
         const body = (await res.json().catch(() => null)) as AppleAppSiteAssociationDocument | null;
-        const foundIds = new Set(
-          (body?.applinks?.details ?? []).flatMap((d) => (Array.isArray(d.appIDs) ? d.appIDs : [])),
+        const details = Array.isArray(body?.applinks?.details) ? body.applinks.details : [];
+        const allAppsAndPathsMatched = wantIds.every((id) =>
+          details.some((d) => {
+            if (!Array.isArray(d.appIDs) || !d.appIDs.includes(id)) return false;
+            const compPaths = new Set(
+              (Array.isArray(d.components) ? d.components : [])
+                .map((c: unknown) =>
+                  c && typeof c === "object" && typeof (c as Record<string, unknown>)["/"] === "string"
+                    ? String((c as Record<string, unknown>)["/"])
+                    : null,
+                )
+                .filter((p: string | null): p is string => p !== null),
+            );
+            return wantPaths.every((wp) => compPaths.has(wp));
+          }),
         );
-        const allPresent = [...wantIds].every((id) => foundIds.has(id));
-        appleCheck = allPresent
-          ? { checked: true, ok: true, status: 200 }
-          : { checked: true, ok: false, status: 200, reason: "missing_expected_apple_app_ids" };
+        const foundClips = new Set(Array.isArray(body?.appclips?.apps) ? body.appclips.apps : []);
+        const allClipsMatched = wantAppClips.every((clip) => foundClips.has(clip));
+        if (!allAppsAndPathsMatched) {
+          appleCheck = { checked: true, ok: false, status: 200, reason: "missing_expected_apple_app_ids_or_components" };
+        } else if (!allClipsMatched) {
+          appleCheck = { checked: true, ok: false, status: 200, reason: "missing_expected_apple_app_clips" };
+        } else {
+          appleCheck = { checked: true, ok: true, status: 200 };
+        }
       }
     } catch {
       appleCheck = { checked: true, ok: false, reason: "aasa_fetch_failed" };
@@ -242,6 +262,8 @@ export async function verifyCustomLinkDomain(
           Array.isArray(body) &&
           body.some(
             (stmt) =>
+              Array.isArray(stmt?.relation) &&
+              stmt.relation.includes("delegate_permission/common.handle_all_urls") &&
               stmt?.target?.namespace === "android_app" &&
               stmt?.target?.package_name === want.target.package_name &&
               Array.isArray(stmt.target.sha256_cert_fingerprints) &&

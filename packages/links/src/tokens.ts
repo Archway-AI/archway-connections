@@ -54,7 +54,7 @@ export function validateSafeAppRoute(
     if (code <= 0x1f || code === 0x7f) return { ok: false, error: "control_chars_forbidden" };
   }
   if (FORBIDDEN_SCHEME_RE.test(trimmed)) return { ok: false, error: "unsafe_app_route_scheme" };
-  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//") && !trimmed.startsWith("/\\") && !trimmed.includes("\\")) {
     return { ok: true, route: trimmed };
   }
   if (APP_SCHEME_RE.test(trimmed)) {
@@ -146,6 +146,7 @@ export function buildAppStoreFallbackHtml(params: {
   readonly appStoreUrl: string;
   readonly webFallbackUrl: string;
   readonly deferredToken: string;
+  readonly scriptNonce?: string;
 }): string {
   const appUrlCheck = validateSafeLinkUrl(params.appStoreUrl);
   const webUrlCheck = validateSafeLinkUrl(params.webFallbackUrl);
@@ -156,6 +157,14 @@ export function buildAppStoreFallbackHtml(params: {
   const appHref = escapeHtml(appUrlCheck.url);
   const webHref = escapeHtml(webUrlCheck.url);
   const tok = escapeHtml(params.deferredToken.trim());
+  const handoffValue = `archway_dl:${tok}`;
+  const nonceAttr =
+    params.scriptNonce && /^[A-Za-z0-9+/=-]{16,128}$/.test(params.scriptNonce)
+      ? ` nonce="${escapeHtml(params.scriptNonce)}"`
+      : "";
+  const copyScript = nonceAttr
+    ? `\n  <script${nonceAttr}>(function(){var b=document.getElementById("copy-btn"),i=document.getElementById("handoff-code"),s=document.getElementById("copy-status");if(!b||!i)return;b.addEventListener("click",function(){i.select();if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(i.value).then(function(){if(s)s.textContent="Copied. Now install the app and tap Paste when prompted.";}).catch(function(){if(s)s.textContent="Select and copy the code above before installing.";});}else{if(s)s.textContent="Select and copy the code above before installing.";}});})();</script>`
+    : "";
 
   return `<!doctype html>
 <html lang="en">
@@ -168,22 +177,30 @@ export function buildAppStoreFallbackHtml(params: {
     body{font-family:system-ui,-apple-system,sans-serif;background:#f8f7f5;color:#1c1917;margin:0;padding:24px;display:flex;min-height:100vh;align-items:center;justify-content:center}
     main{max-width:420px;width:100%;background:#fff;border:1px solid #e7e5e4;border-radius:12px;padding:24px}
     h1{font-size:1.25rem;margin:0 0 8px}
-    p{font-size:.875rem;color:#57534e;line-height:1.5;margin:0 0 16px}
+    p{font-size:.875rem;color:#57534e;line-height:1.5;margin:0 0 12px}
+    ol{font-size:.8125rem;color:#44403c;line-height:1.5;padding-left:18px;margin:0 0 14px}
+    input.code{display:block;width:100%;box-sizing:border-box;font-family:ui-monospace,SFMono-Regular,monospace;background:#f5f5f4;border:1px solid #d6d3d1;padding:10px;border-radius:6px;font-size:.75rem;margin-bottom:10px;color:#1c1917}
     a.btn,button.btn{display:block;width:100%;box-sizing:border-box;text-align:center;padding:12px 16px;border-radius:8px;font-weight:600;font-size:.875rem;text-decoration:none;cursor:pointer;margin-bottom:10px}
     a.primary{background:#1c1917;color:#fff;border:none}
     button.secondary{background:#f5f5f4;color:#1c1917;border:1px solid #d6d3d1}
     a.link{color:#57534e;font-size:.8125rem;display:inline-block;margin-top:4px}
-    code{display:block;background:#f5f5f4;padding:8px;border-radius:6px;font-size:.75rem;word-break:break-all;margin-bottom:12px}
+    .status{font-size:.75rem;color:#0f766e;min-height:1.1em;margin:0 0 10px}
   </style>
 </head>
 <body>
   <main>
     <h1>Continue in ${brand}</h1>
-    <p>Install the app to open your exact destination, or continue directly on the web. No device fingerprinting is used.</p>
-    <code data-archway-deferred-token="${tok}">archway_dl:${tok}</code>
+    <p>No covert device fingerprinting is used. To preserve your exact destination through installation:</p>
+    <ol>
+      <li>Tap <strong>Copy handoff code</strong> below (or select and copy the code manually).</li>
+      <li>Install <strong>${brand}</strong> from the App Store, then open the app and allow paste.</li>
+    </ol>
+    <input id="handoff-code" class="code" type="text" readonly value="${handoffValue}" data-archway-deferred-token="${tok}" aria-label="Deferred deep-link handoff code" />
+    <button id="copy-btn" class="btn secondary" type="button">Copy handoff code</button>
+    <p id="copy-status" class="status" role="status"></p>
     <a class="btn primary" href="${appHref}" rel="noopener noreferrer">Get the App on the App Store</a>
     <a class="link" href="${webHref}" rel="noopener noreferrer">Continue in mobile web browser →</a>
-  </main>
+  </main>${copyScript}
 </body>
 </html>`;
 }

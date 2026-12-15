@@ -527,6 +527,66 @@ export async function recordCdpConsentWithdrawal(tx: Deps, input: {
  * atomically fires matching journey exit rules + Bell Inbox card retractions inside the caller's transaction.
  * Preserves global advisory lock ordering (`:key:` acquired in ingest BEFORE sorted `:profile:` locks here).
  */
+/**
+ * Guarded installation-stitch operation: attaches an app `instance_id` to a verified canonical profile UUID
+ * (absorbing an existing anonymous-only profile via `mergeAnonProfileIntoKnown` or inserting a fresh binding).
+ * Caller MUST hold the complete sorted erasure/profile lock set for both `verifiedProfileId` and any current
+ * owner of `instanceId` before invoking.
+ */
+export async function stitchAppInstanceToProfile(
+  tx: Deps,
+  workspaceId: string,
+  verifiedProfileId: string,
+  instanceId: string,
+  eventId: string,
+  nowIso: string,
+): Promise<{ stitched: boolean; mergedFromProfileId?: string }> {
+  if (!tx.cdpEnabled) return { stitched: false };
+  const cleanId = instanceId.trim();
+  if (!cleanId || isPoisonIdentityId(cleanId)) return { stitched: false };
+  const targetPid = canonicalUuid(verifiedProfileId);
+  if (await isProfileTombstoned(tx.db, workspaceId, targetPid)) return { stitched: false };
+
+  const profRes = await tx.db.execute<{ profile_id: string }>(
+    sql`SELECT profile_id FROM cdp_profiles WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${targetPid}::uuid LIMIT 1`,
+  );
+  if (profRes.rows.length === 0) return { stitched: false };
+
+  const existingRes = await tx.db.execute<{ profile_id: string }>(
+    sql`SELECT profile_id FROM cdp_identities
+        WHERE workspace_id = ${workspaceId}::uuid AND id_type = 'instance_id' AND id_value_norm = ${cleanId}
+        LIMIT 1`,
+  );
+  const existingOwner = existingRes.rows[0] ? canonicalUuid(String(existingRes.rows[0].profile_id)) : null;
+  if (existingOwner === targetPid) {
+    await tx.db.execute(
+      sql`UPDATE cdp_identities SET last_seen_at = ${nowIso}::timestamptz
+          WHERE workspace_id = ${workspaceId}::uuid AND id_type = 'instance_id' AND id_value_norm = ${cleanId} AND profile_id = ${targetPid}::uuid`,
+    );
+    return { stitched: true };
+  }
+
+  const incoming = [{ idType: "instance_id" as const, idValueNorm: cleanId }];
+  if (existingOwner) {
+    if (await isProfileTombstoned(tx.db, workspaceId, existingOwner)) return { stitched: false };
+    if (await refuseUnsafeLink(tx, workspaceId, [targetPid, existingOwner], incoming, { eventId, merge: "anonymous" })) {
+      return { stitched: false };
+    }
+    const merged = await mergeAnonProfileIntoKnown(tx, workspaceId, existingOwner, targetPid, nowIso);
+    return merged ? { stitched: true, mergedFromProfileId: existingOwner } : { stitched: false };
+  }
+
+  if (await refuseUnsafeLink(tx, workspaceId, [targetPid], incoming, { eventId })) {
+    return { stitched: false };
+  }
+  await tx.db.execute(
+    sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at, source_event_id)
+        VALUES (${workspaceId}::uuid, 'instance_id', ${cleanId}, ${targetPid}::uuid, 40, ${nowIso}::timestamptz, ${nowIso}::timestamptz, ${eventId})
+        ON CONFLICT (workspace_id, id_type, id_value_norm) DO NOTHING`,
+  );
+  return { stitched: true };
+}
+
 export async function projectEventToCdpAndJourneys(
   tx: Deps,
   row: EventRow,

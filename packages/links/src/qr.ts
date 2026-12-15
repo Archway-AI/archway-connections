@@ -13,6 +13,9 @@ interface QrVersionSpec {
   readonly alignments: readonly number[];
 }
 
+/** Maximum UTF-8 byte length supported by the Version 1..10 EC-M Byte-mode QR encoder. */
+export const MAX_QR_UTF8_BYTES = 213;
+
 // ISO/IEC 18004 Table 9 — Error Correction Level M (15% recovery), Versions 1..10 (up to 213 UTF-8 bytes)
 const QR_M_SPECS: readonly QrVersionSpec[] = [
   { version: 1, size: 21, dataCodewords: 16, ecPerBlock: 10, blocksGroup1: 1, dataPerBlock1: 16, blocksGroup2: 0, dataPerBlock2: 0, alignments: [] },

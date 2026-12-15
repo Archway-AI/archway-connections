@@ -108,6 +108,45 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
 
       const cfgAfter = await t.call("GET", `/admin/v1/workspaces/${wsA.slug}/links/config`, { admin: true });
       assert.ok(cfgAfter.json.domain_verified_at, "domain_verified_at should be set after successful verification");
+
+      // Optimistic concurrency: if config changes mid-flight while verify-domain is fetching, return 409 and keep domain_verified_at null!
+      let mutTriggered = false;
+      const raceServer = createServer(async (req, res) => {
+        if (!mutTriggered) {
+          mutTriggered = true;
+          clockMs += 1000;
+          await t.call("PUT", `/admin/v1/workspaces/${wsA.slug}/links/config`, {
+            admin: true,
+            body: {
+              custom_domain: "go.shop-a.example",
+              brand_name: "Shop Alpha Updated Mid-Flight",
+              apple_team_id: "AB12CD34EF",
+              apple_bundle_ids: ["com.shopalpha.app"],
+              apple_app_clip_ids: ["com.shopalpha.app.Clip"],
+              apple_paths: ["/l/*", "/promo/*"],
+              ios_app_store_url: "https://apps.apple.com/us/app/id1234567890",
+              android_package_name: "com.shopalpha.app",
+              android_sha256_fingerprints: [SAMPLE_FP],
+            },
+          });
+        }
+        const url = `http://127.0.0.1${req.url ?? "/"}`;
+        const headers = new Headers();
+        if (req.headers.host) headers.set("host", req.headers.host);
+        const honoRes = await t.app.request(url, { method: req.method, headers });
+        res.statusCode = honoRes.status;
+        honoRes.headers.forEach((v, k) => res.setHeader(k, v));
+        res.end(Buffer.from(await honoRes.arrayBuffer()));
+      });
+      await new Promise<void>((resolve) => raceServer.listen(0, "127.0.0.1", () => resolve()));
+      try {
+        t.deps.linksLoopbackOrigin = `http://127.0.0.1:${(raceServer.address() as AddressInfo).port}`;
+        const staleVerify = await t.call("POST", `/admin/v1/workspaces/${wsA.slug}/links/verify-domain`, { admin: true });
+        assert.equal(staleVerify.status, 409, staleVerify.text);
+        assert.equal(staleVerify.json.error, "config_changed_during_verification");
+      } finally {
+        await new Promise<void>((resolve) => raceServer.close(() => resolve()));
+      }
     } finally {
       t.deps.linksLoopbackOrigin = undefined;
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -173,6 +212,31 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     const qrSvg = await qrRes.text();
     assert.ok(qrSvg.startsWith("<svg ") && qrSvg.includes("</svg>"));
 
+    // QR endpoint rejects >213-byte short URLs with clean 400 (not 500) and requires configured domain or base_url
+    const overlongBase = `https://${"a".repeat(60)}.${"b".repeat(60)}.${"c".repeat(60)}.${"d".repeat(30)}.example`;
+    const qrTooLong = await t.app.request(
+      `http://localhost/admin/v1/workspaces/${wsA.slug}/links/${linkId}/qr.svg?base_url=${encodeURIComponent(overlongBase)}`,
+      { headers: { authorization: `Bearer ${t.deps.adminKey}` } },
+    );
+    assert.equal(qrTooLong.status, 400);
+    const qrTooLongJson = (await qrTooLong.json()) as { error: string };
+    assert.equal(qrTooLongJson.error, "qr_url_too_long");
+
+    // Workspace without custom_domain must get 400 link_origin_required on QR without base_url
+    const wsNoDomain = await seedWorkspace(t, { slug: "links-nodomain" });
+    const noDomLink = await t.call("POST", `/admin/v1/workspaces/${wsNoDomain.slug}/links`, {
+      admin: true,
+      body: { target_url: "https://nodomain.example/x" },
+    });
+    assert.equal(noDomLink.status, 201);
+    const qrMissingOrigin = await t.app.request(
+      `http://localhost/admin/v1/workspaces/${wsNoDomain.slug}/links/${String(noDomLink.json.id)}/qr.svg`,
+      { headers: { authorization: `Bearer ${t.deps.adminKey}` } },
+    );
+    assert.equal(qrMissingOrigin.status, 400);
+    const qrMissingJson = (await qrMissingOrigin.json()) as { error: string };
+    assert.equal(qrMissingJson.error, "link_origin_required");
+
     // Cross-workspace custom-domain host isolation: Shop B's host must NOT resolve Shop A's short code
     const wrongHost = await t.app.request("http://localhost/l/spring26", {
       headers: { host: "go.shop-b.example" },
@@ -191,15 +255,21 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     assert.equal(webLoc.searchParams.get("utm_source"), "qr_insert");
     assert.equal(webLoc.searchParams.get("utm_campaign"), "spring26");
 
-    // Verify canonical link_clicked event stored ZERO IP and ZERO user_agent
+    // Verify canonical link_clicked event stored ZERO IP, ZERO user_agent, and click-local instance_id (never link:<id>)
     const storedClicks = await t.deps.db
       .select()
       .from(events)
       .where(and(eq(events.workspaceId, wsA.workspaceId), eq(events.eventName, "link_clicked")));
     assert.equal(storedClicks.length, 1);
-    const payload = storedClicks[0]!.payload as { context?: { ip?: unknown; user_agent?: unknown }; properties?: Record<string, unknown> };
+    const payload = storedClicks[0]!.payload as {
+      identity?: { instance_id?: string };
+      context?: { ip?: unknown; user_agent?: unknown };
+      properties?: Record<string, unknown>;
+    };
     assert.equal(payload.context?.ip, undefined, "link_clicked must never store raw IP");
     assert.equal(payload.context?.user_agent, undefined, "link_clicked must never store raw user_agent");
+    assert.match(payload.identity?.instance_id ?? "", /^lnk_clk_/, "link_clicked must use click-local instance_id");
+    assert.notEqual(payload.identity?.instance_id, `link:${linkId}`);
     assert.equal(payload.properties?.campaign_id, "cmp_spring_launch");
 
     // Installed-app universal link resolver (write-key authenticated, workspace-scoped)
@@ -355,20 +425,51 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
     assert.equal(linkRes.status, 201, linkRes.text);
     const linkId = String(linkRes.json.id);
 
+    // Emit a pre-stitch anonymous app startup event so `ios_anon_install_99` already belongs to an anonymous CDP profile
+    const anonStartup = await t.call("POST", "/v1/track", {
+      key: ws.writeKey,
+      body: {
+        event_id: "evt_anon_startup_99",
+        event_name: "app_opened",
+        identity: { instance_id: "ios_anon_install_99" },
+        consent: { scope: "analytics" },
+      },
+    });
+    assert.equal(anonStartup.status, 202, anonStartup.text);
+    const beforeOwner = await t.deps.db.execute<{ profile_id: string }>(
+      sql`SELECT profile_id FROM cdp_identities WHERE workspace_id = ${ws.workspaceId}::uuid AND id_type = 'instance_id' AND id_value_norm = 'ios_anon_install_99' LIMIT 1`,
+    );
+    assert.equal(beforeOwner.rows.length, 1);
+    assert.notEqual(String(beforeOwner.rows[0]!.profile_id), profileId, "pre-stitch app instance should start on an anonymous profile");
+
     // Click link carrying signed stitch_token
     const click = await t.app.request(
       `http://localhost/l/vipstitch?stitch_token=${encodeURIComponent(customerToken)}`,
     );
     assert.equal(click.status, 302);
 
-    // Resolve via cdp_identity_stitch using signed customer token (single-use)
+    // Resolve via cdp_identity_stitch using signed customer token + anonymous instance_id (single-use + real anon->known merge!)
     const stitched = await t.call("POST", "/v1/links/deferred/resolve", {
       key: ws.writeKey,
-      body: { mechanism: "cdp_identity_stitch", customer_token: customerToken },
+      body: {
+        mechanism: "cdp_identity_stitch",
+        customer_token: customerToken,
+        instance_id: "ios_anon_install_99",
+        consent_scope: "analytics",
+      },
     });
     assert.equal(stitched.status, 200, stitched.text);
     assert.equal(stitched.json.app_route, "/drops/vip");
     assert.equal(stitched.json.campaign_id, "cmp_vip_drop");
+
+    const afterOwner = await t.deps.db.execute<{ profile_id: string }>(
+      sql`SELECT profile_id FROM cdp_identities WHERE workspace_id = ${ws.workspaceId}::uuid AND id_type = 'instance_id' AND id_value_norm = 'ios_anon_install_99' LIMIT 1`,
+    );
+    assert.equal(
+      String(afterOwner.rows[0]?.profile_id),
+      profileId,
+      "consented cdp_identity_stitch must merge pre-existing anonymous app instance_id onto the verified profile",
+    );
 
     // Second resolve must return 404 (consumed)
     const replay = await t.call("POST", "/v1/links/deferred/resolve", {
