@@ -132,14 +132,17 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
     }
     const body = (await res.json().catch(() => ({}))) as {
       status?: string;
+      provider_message_id?: string;
       providerMessageId?: string;
+      queue_id?: string;
       queueId?: string;
     };
     if (body.status === "sent") {
-      return { sendId: body.providerMessageId ?? req.idempotencyKey, status: "sent" };
+      return { sendId: body.provider_message_id ?? body.providerMessageId ?? req.idempotencyKey, status: "sent" };
     }
     if (body.status === "held_for_review") {
-      return { sendId: body.queueId ?? req.idempotencyKey, status: "held_for_review" };
+      const qid = body.queue_id ?? body.queueId ?? req.idempotencyKey;
+      return { sendId: `run:${req.workspaceId}:${req.journeyRunId}:${qid}`, status: "held_for_review" };
     }
     if (body.status === "deferred") {
       return { sendId: req.idempotencyKey, status: "deferred" };
