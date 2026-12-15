@@ -27,6 +27,9 @@ import type { DestinationRow } from "./router.ts";
 import { errorFacts } from "./safe-error.ts";
 import { newWriteKey, safeEqual, seal, sha256Hex, unseal } from "./secrets.ts";
 import { DEFAULT_REPLAY_WINDOW_MS, ENGINE_TOPICS, engineEventFrom, extractEngineIds, replayWindowProblem, sanitizeEngineId, verifyShopifyHmac } from "./sources/engine.ts";
+import { isWebhookProvider, WEBHOOK_PROVIDERS, webhookAad } from "./sources/providers.ts";
+import { authenticateWebhook, readWebhookBytes } from "./sources/webhook-auth.ts";
+import { mapWebhook } from "./sources/webhook-events.ts";
 import { drain } from "./worker.ts";
 import { Metrics, renderMetrics } from "./metrics.ts";
 import { runDueCohortSyncs } from "./cdp/cohort-sync.ts";
@@ -123,7 +126,7 @@ export function createApp(deps: Deps) {
     }
     if (!key) return c.json({ error: "unauthorized" }, 401);
     const [source] = await deps.db.select().from(sources).where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt)));
-    if (!source || source.kind === "engine" || source.kind === "reverse_etl") return c.json({ error: "unauthorized" }, 401);
+    if (!source || (source.kind !== "http" && source.kind !== "pixel")) return c.json({ error: "unauthorized" }, 401);
     const gate = await takeSourceSlot(deps.db, source.id, source.rateLimitPerMinute, nowOf(deps));
     if (!gate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
     c.set("source", source);
@@ -225,6 +228,30 @@ export function createApp(deps: Deps) {
   pub.post("/a", handleTyped("alias", "alias", "alias"));
   pub.post("/consent", handleTyped("consent", "consent_updated", "consent"));
   mountPubLinkRoutes(pub, deps);
+  const webhookLimiter = new MemoryRateLimiter();
+  app.post("/v1/sources/webhooks/:provider/:sourceId", async (c) => {
+    const now = nowOf(deps);
+    const pre = webhookLimiter.take(clientIp(c, trustProxy) ?? "global", ENGINE_PREAUTH_RATE_LIMIT_PER_MIN, now.getTime());
+    if (!pre.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(pre.retryAfterSec) });
+    const { provider, sourceId } = c.req.param();
+    const unauthorized = () => c.json({ error: "unauthorized" }, 401);
+    if (!isWebhookProvider(provider) || !UUID_RE.test(sourceId)) return unauthorized();
+    const raw = await readWebhookBytes(c.req.raw.body, MAX_BODY_BYTES);
+    if (!raw) return tooLarge(c);
+    const verified = await authenticateWebhook(deps, provider, sourceId, c.req.raw.headers, raw, now);
+    if (!verified) return unauthorized();
+    const { source, payload, occurredAt } = verified;
+    const slot = await takeSourceSlot(deps.db, source.id, source.rateLimitPerMinute, now);
+    if (!slot.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(slot.retryAfterSec) });
+    const mapped = mapWebhook(provider, c.req.header("x-shopify-topic") ?? "", payload, occurredAt, source.id, source.defaultConsentScope, raw);
+    if (!mapped) return c.json({ error: "invalid_webhook" }, 400);
+    const { kept, dropped } = filterWithIngressGuard(source, [mapped.event], meta(c));
+    if (dropped.length) return c.json(dropped[0]!, 202);
+    const [result] = await ingestRaw(deps, { ...source, defaultConsentScope: mapped.scope }, kept, {});
+    if (!result || result.status === "rejected") return c.json({ error: "invalid_event" }, 400);
+    return c.json(result.status === "duplicate" ? { ...result, status: "deduplicated" } : result, 202);
+  });
+
   // ---- Engine source: the commerce engine's outbox deliveries, signed like Shopify webhooks.
   app.post("/v1/sources/engine", bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge }), async (c) => {
     const nowMs = nowOf(deps).getTime();
@@ -410,16 +437,34 @@ function adminApp(deps: Deps) {
   admin.post("/workspaces/:ws/sources", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
-    const b = z.object({ kind: z.enum(["http", "engine", "pixel"]), name: z.string().min(1), default_consent_scope: z.enum(["marketing", "analytics", "denied", "unknown"]).optional(), environment: z.enum(["test", "preview", "production"]).optional(), rate_limit_per_minute: z.number().int().min(1).max(100000).optional(), hmac_secret: z.string().min(16).optional() }).safeParse(await c.req.json().catch(() => null));
+    const b = z.object({
+      kind: z.enum(["http", "engine", "pixel", ...WEBHOOK_PROVIDERS]),
+      name: z.string().min(1),
+      default_consent_scope: z.enum(["marketing", "analytics", "denied", "unknown"]).optional(),
+      environment: z.enum(["test", "preview", "production"]).optional(),
+      rate_limit_per_minute: z.number().int().min(1).max(100000).optional(),
+      hmac_secret: z.string().min(16).max(4096).optional(),
+    }).safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
-    const key = b.data.kind === "engine" ? null : newWriteKey();
-    const hmac = b.data.kind === "engine" ? (b.data.hmac_secret ?? newWriteKey().key) : null;
+    const { kind, hmac_secret: supplied } = b.data;
+    const id = randomUUID();
+    const key = kind === "http" || kind === "pixel" ? newWriteKey() : null;
+    const hmac = kind === "engine" ? supplied ?? newWriteKey().key : null;
+    let sealed = hmac ? seal(hmac, deps.secretKey) : null;
+    let keyHash = key?.hash ?? null;
+    if (isWebhookProvider(kind)) {
+      if (!supplied?.trim()) return c.json({ error: "hmac_secret_required" }, 400);
+      sealed = seal(supplied, deps.secretKey, { aad: webhookAad(w.id, id, kind) });
+      // A raw-body signature cannot authenticate the URL or tenant. Never route one key to two receivers.
+      // The unique index enforces this across processes. Write-key lookups only use bare hex digests.
+      keyHash = `webhook:${sha256Hex(supplied)}`;
+    }
     const [s] = await deps.db.insert(sources).values({
-      workspaceId: w.id, kind: b.data.kind, name: b.data.name, keyPrefix: key?.prefix ?? null, keyHash: key?.hash ?? null, hmacSecretSealed: hmac ? seal(hmac, deps.secretKey) : null,
+      id, workspaceId: w.id, kind, name: b.data.name, keyPrefix: key?.prefix ?? null, keyHash, hmacSecretSealed: sealed,
       defaultConsentScope: b.data.default_consent_scope ?? "unknown", environment: b.data.environment ?? "production", rateLimitPerMinute: b.data.rate_limit_per_minute ?? 600,
     }).onConflictDoNothing().returning();
     if (!s) return c.json({ error: "conflict" }, 409);
-    // The secret is returned this once. It is not stored in a form that can be shown again.
+    // Keep the existing one-time engine response. Webhook credentials are never returned.
     return c.json({ id: s.id, kind: s.kind, name: s.name, default_consent_scope: s.defaultConsentScope, ...(key ? { write_key: key.key } : {}), ...(hmac ? { hmac_secret: hmac } : {}) }, 201);
   });
   admin.get("/workspaces/:ws/sources", async (c) => {

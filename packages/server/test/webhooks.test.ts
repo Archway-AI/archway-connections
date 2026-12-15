@@ -1,0 +1,293 @@
+import assert from "node:assert/strict";
+import { randomBytes, createHmac, randomUUID } from "node:crypto";
+import { after, before, describe, it } from "node:test";
+import { serve } from "@hono/node-server";
+import { eq, sql } from "drizzle-orm";
+import type { ArchwayEvent } from "@archwayai/connections-spec";
+import { MAX_BODY_BYTES } from "../src/app.ts";
+import { events, sources } from "../src/db/schema.ts";
+import { createTestApp, fakeAdapter, seedWorkspace } from "./helpers.ts";
+import type { TestApp } from "./helpers.ts";
+
+const now = new Date("2026-12-15T10:00:00Z");
+const at = now.toISOString();
+const seconds = now.getTime() / 1000;
+const iso = (offset: number) => new Date(now.getTime() + offset * 1000).toISOString();
+const mmps = ["appsflyer", "adjust", "branch", "airbridge"];
+const providers = ["shopify", "stripe", "zendesk", "gorgias", ...mmps];
+type Hook = { kind: string; id: string; secret: string };
+type Payload = Record<string, unknown>;
+
+function sign(h: Hook, raw: string, date = at) {
+  const mac = (prefix = "", encoding: "hex" | "base64" = "hex") =>
+    createHmac("sha256", h.secret).update(prefix).update(raw).digest(encoding);
+  const ts = Date.parse(date) / 1000;
+  switch (h.kind) {
+    case "shopify": return { "x-shopify-hmac-sha256": mac("", "base64"), "x-shopify-topic": "orders/paid", "x-shopify-webhook-id": randomUUID() };
+    case "stripe": return { "stripe-signature": `t=${ts},v1=${"0".repeat(64)},v1=${mac(ts + ".")}` };
+    case "zendesk": return { "x-zendesk-webhook-signature": mac(date, "base64"), "x-zendesk-webhook-signature-timestamp": date };
+    default: return { ["x-" + h.kind + "-signature"]: mac() };
+  }
+}
+
+const order = {
+  id: 512, updated_at: at, order_number: 123, total_price: "34.00", subtotal_price: "30.01", currency: "USD",
+  customer: { id: 819, email: "buyer@example.test" },
+  line_items: [{ product_id: 27, variant_id: 52, quantity: 2, price: "15.00", title: "Café", private_note: "unmapped" }],
+};
+const ticket = (id: string, event = "ticket.created") =>
+  ({ event_id: id, event, timestamp: at, ticket: { id: 12345, status: "open", requester: { id: "owner" } } });
+const stripe = (id: string, type = "invoice.paid", fields: Payload = {}) =>
+  ({ id, type, created: seconds, data: { object: { id: "obj_21", amount_paid: 581, currency: "usd", customer: "cus_921", ...fields } } });
+const postback = (id: string, event = "install") => ({
+  event_id: id, event, timestamp: at, campaign: "Summer", media_source: "paid", device_id: "device_111", extra: "unmapped",
+});
+const fixture = (kind: string, id: string) => {
+  if (kind === "shopify") return { ...order, id };
+  if (kind === "stripe") return stripe(id);
+  return mmps.includes(kind) ? postback(id) : ticket(id);
+};
+
+for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${Number(cdpEnabled)}`, () => {
+  let t: TestApp;
+  let origin: string;
+  let server: ReturnType<typeof serve>;
+  const hooks: Record<string, Hook> = {};
+  const adminPath = "/admin/v1/workspaces/shop/sources";
+
+  async function provision(kind: string, options: Payload = {}) {
+    const secret = randomBytes(24).toString("hex");
+    const res = await t.call("POST", adminPath, { admin: true, body: {
+      kind, name: randomUUID(), hmac_secret: secret, default_consent_scope: "marketing", ...options,
+    } });
+    assert.equal(res.status, 201, res.text);
+    assert.equal(res.json.kind, kind);
+    assert.ok(!res.text.includes(secret) && !res.json.write_key && !res.json.hmac_secret);
+    return { id: res.json.id as string, kind, secret };
+  }
+
+  before(async () => {
+    t = await createTestApp({ cdpEnabled, now: () => now, adapters: { ads: fakeAdapter("ads", "marketing") },
+      ingressGuard: { dropBotUserAgents: true, dropEventNames: new Set(), sampleRates: {} } });
+    await seedWorkspace(t, { destinations: [{ type: "ads", name: "ads" }] });
+    await new Promise<void>((resolve) => {
+      server = serve({ fetch: t.app.fetch, hostname: "127.0.0.1", port: 0 }, ({ port }) => {
+        origin = "http://127.0.0.1:" + port;
+        resolve();
+      });
+    });
+    for (const kind of providers) hooks[kind] = await provision(kind);
+  });
+  after(async () => {
+    if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
+    await t?.drop();
+  });
+
+  async function send(h: Hook, body: Payload, options: { date?: string; headers?: Record<string, string>; raw?: string } = {}) {
+    const raw = JSON.stringify(body, null, 2);
+    const headers = { ...sign(h, raw, options.date), ...options.headers } as Record<string, string>;
+    const res = await fetch(`${origin}/v1/sources/webhooks/${h.kind}/${h.id}`, { method: "POST", body: options.raw ?? raw, headers });
+    const text = await res.text();
+    assert.ok(!text.includes(h.secret));
+    return { code: res.status, text, json: JSON.parse(text) };
+  }
+  async function accept(h: Hook, body: Payload, name: string, topic?: string) {
+    const res = await send(h, body, { headers: topic ? { "x-shopify-topic": topic } : {} });
+    assert.equal(res.code, 202, res.text);
+    assert.equal(res.json.status, "accepted", res.text);
+    const rows = await t.db.select().from(events).where(eq(events.eventId, res.json.event_id));
+    assert.equal(rows.length, 1);
+    const row = rows[0]!;
+    assert.equal(row.sourceId, h.id);
+    assert.equal(row.trust, 2);
+    assert.equal(row.eventName, name);
+    const event = row.payload as ArchwayEvent;
+    assert.equal(event.protocol_version, "archway.event.v1");
+    assert.equal(event.source, "server");
+    assert.ok(!JSON.stringify(event).includes("unmapped"));
+    return event;
+  }
+
+  it("binds sealed secrets to one source, excludes write-key auth and never returns credentials", async () => {
+    const list = await t.call("GET", adminPath, { admin: true });
+    for (const hook of Object.values(hooks)) {
+      const [row] = await t.db.select().from(sources).where(eq(sources.id, hook.id));
+      assert.match(row!.hmacSecretSealed!, /^v2\./);
+      assert.ok(!JSON.stringify(row).includes(hook.secret));
+      assert.ok(!list.text.includes(hook.secret) && !list.text.includes(row!.hmacSecretSealed!));
+      assert.equal((await t.call("POST", "/v1/track", { key: hook.secret, body: order })).status, 401);
+    }
+    assert.equal((await t.call("POST", adminPath, { admin: true, body: { kind: "shopify", name: "no-secret" } })).status, 400);
+    const copy = await t.call("POST", adminPath, { admin: true, body: { kind: "gorgias", name: "reused", hmac_secret: hooks.shopify!.secret } });
+    assert.equal(copy.status, 409);
+    const other = await provision("shopify");
+    const [old] = await t.db.select().from(sources).where(eq(sources.id, hooks.shopify!.id));
+    await t.db.update(sources).set({ hmacSecretSealed: old!.hmacSecretSealed }).where(eq(sources.id, other.id));
+    assert.equal((await send({ ...other, secret: hooks.shopify!.secret }, order)).code, 401);
+    assert.equal((await send({ ...hooks.shopify!, kind: "gorgias" }, ticket("wrong"))).code, 401);
+  });
+
+  for (const kind of providers) it(kind + " verifies exact bytes, freshness, and atomic replay on concurrent delivery", async () => {
+    const hook = hooks[kind]!;
+    const body = fixture(kind, "evt_" + kind);
+    assert.equal((await send(hook, body, { raw: JSON.stringify(body) })).code, 401);
+    assert.equal((await send({ ...hook, secret: "not-the-signing-secret" }, body)).code, 401);
+    for (const delta of [-301, 301]) {
+      assert.equal((await send(hook, { ...body, updated_at: iso(delta), timestamp: iso(delta) }, { date: iso(delta) })).code, 401);
+    }
+    const results = await Promise.all([send(hook, body), send(hook, body)]);
+    assert.deepEqual(results.map(r => r.json.status).sort(), ["accepted", "deduplicated"], JSON.stringify(results));
+    assert.equal(results[0]!.json.event_id, results[1]!.json.event_id);
+    const rows = await t.db.select().from(events).where(eq(events.eventId, results[0]!.json.event_id));
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.eventName, kind === "shopify" || kind === "stripe" ? "order_completed" :
+      mmps.includes(kind) ? "application_installed" : "support_ticket_created");
+  });
+
+  it("limits size, checks signed timestamps, rejects malformed signatures and changed unsigned topics", async () => {
+    const hook = hooks.shopify!;
+    assert.equal((await send(hook, order, { raw: "x".repeat(MAX_BODY_BYTES + 1) })).code, 413);
+    assert.equal((await send(hook, { ...order, updated_at: undefined })).code, 401);
+    assert.equal((await send(hook, order, { headers: { "x-shopify-topic": "customers/create" } })).code, 400);
+    const mac = createHmac("sha256", hook.secret).update(JSON.stringify(order, null, 2)).digest("base64");
+    assert.equal((await send(hook, order, { headers: { "x-shopify-hmac-sha256": mac + "!" } })).code, 401);
+    const body = stripe("evt_bad_ts");
+    const stripeHook = hooks.stripe!;
+    const sig = sign(stripeHook, JSON.stringify(body, null, 2))["stripe-signature"];
+    assert.equal((await send(stripeHook, body, { headers: { "stripe-signature": sig + ",t=" + seconds } })).code, 401);
+  });
+
+  it("normalizes Shopify net money, customer, lines, refund legs and checkouts", async () => {
+    const h = hooks.shopify!;
+    const event = await accept(h, order, "order_completed", "orders/create");
+    assert.equal(event.properties.value_minor, 3001);
+    assert.equal(event.properties.currency, "USD");
+    assert.equal(event.traits.email, "buyer@example.test");
+    assert.equal(event.identity.user_id, "819");
+    assert.deepEqual(event.properties.items, [{ item_id: "27", variant_id: "52", quantity: 2, price_minor: 1500, name: "Café" }]);
+    assert.equal((await send(h, order)).json.status, "deduplicated");
+    const tx = { kind: "refund", status: "success", amount: "1.55", currency: "USD" };
+    const refund = { id: 42, order_id: 512, created_at: at, transactions: [tx, tx, { ...tx, kind: "sale" }] };
+    const refunded = await accept(h, refund, "order_refunded", "refunds/create");
+    assert.equal(refunded.properties.order_id, "512");
+    assert.equal(refunded.properties.value_minor, 310);
+    for (const invalid of [{ ...tx, status: "pending" }, { ...tx, currency: "EUR" }]) {
+      assert.equal((await send(h, { ...refund, transactions: [tx, invalid] }, { headers: { "x-shopify-topic": "refunds/create" } })).code, 400);
+    }
+    for (const op of ["create", "update"]) {
+      const checkout = { id: 839, token: "opaque", currency: "USD", subtotal_price: "9.99", updated_at: op === "create" ? iso(-10) : at };
+      assert.equal((await accept(h, checkout, "checkout_started", "checkouts/" + op)).properties.checkout_id, "839");
+    }
+  });
+
+  it("keeps Shopify channel states separate and never turns a partial opt-in into marketing permission", async () => {
+    const customer = { id: 919, updated_at: at, email: "customer@example.test",
+      email_marketing_consent: { state: "subscribed" }, sms_marketing_consent: { state: "unsubscribed" } };
+    const ev = await accept(hooks.shopify!, customer, "identify", "customers/update");
+    assert.equal(ev.type, "identify");
+    assert.equal(ev.properties.email_marketing_consent, "subscribed");
+    assert.equal(ev.properties.sms_marketing_consent, "unsubscribed");
+    assert.equal(ev.consent.scope, "analytics");
+    const restricted = await provision("shopify", { default_consent_scope: "unknown" });
+    const hidden = await accept(restricted, { ...customer, sms_marketing_consent: { state: "subscribed" } }, "identify", "customers/create");
+    assert.equal(hidden.consent.scope, "unknown");
+    assert.equal(hidden.identity.user_id, null);
+    assert.deepEqual(hidden.traits, {});
+    const denied = await provision("shopify", { default_consent_scope: "denied" });
+    const res = await send(denied, order);
+    assert.equal(res.json.consent_scope, "denied");
+    assert.deepEqual(Object.values(res.json.routed), ["blocked_consent"]);
+    const [row] = await t.db.select().from(events).where(eq(events.sourceId, denied.id));
+    assert.ok(!JSON.stringify(row!.payload).includes("buyer@example.test"));
+  });
+
+  it("does not collapse two same-second Shopify revisions or trust an unsigned delivery UUID", async () => {
+    const h = hooks.shopify!;
+    const customer = { id: 4651, email: "update@example.test", updated_at: at, sms_marketing_consent: { state: "subscribed" } };
+    const first = { ...customer, email_marketing_consent: { state: "subscribed" } };
+    const second = { ...customer, email_marketing_consent: { state: "unsubscribed" } };
+    const a = await accept(h, first, "identify", "customers/create");
+    const b = await accept(h, second, "identify", "customers/update");
+    assert.notEqual(a.event_id, b.event_id);
+    assert.equal(a.consent.scope, "marketing");
+    assert.equal(b.consent.scope, "analytics");
+    const replay = await send(h, second, { headers: { "x-shopify-topic": "customers/create" } });
+    assert.equal(replay.json.status, "deduplicated");
+    assert.equal(replay.json.event_id, b.event_id);
+  });
+
+  it("rejects ambiguous Shopify payloads and ignores untrusted consent fields", async () => {
+    const h = hooks.shopify!;
+    const ambiguous = { ...order, admin_graphql_api_id: "gid://shopify/Customer/123", email: "someone@example.test" };
+    assert.equal((await send(h, ambiguous)).code, 400);
+    const restricted = await provision("branch", { default_consent_scope: "unknown" });
+    const e = await accept(restricted, { ...postback("private"), customer_user_id: "sensitive", consent: { scope: "marketing" } }, "application_installed");
+    assert.equal(e.consent.scope, "unknown");
+    assert.equal(e.identity.user_id, null);
+    assert.equal(e.context.device?.id, undefined);
+  });
+
+  it("uses signed event ids across new delivery times and rejects disabled sources", async () => {
+    const h = await provision("stripe");
+    const ev = stripe("evt_redelivery");
+    const a = await send(h, ev, { date: iso(-300) });
+    assert.equal(a.json.status, "accepted");
+    const b = await send(h, ev, { date: iso(300) });
+    assert.equal(b.json.status, "deduplicated");
+    assert.equal(a.json.event_id, b.json.event_id);
+    await t.db.update(sources).set({ disabledAt: now }).where(eq(sources.id, h.id));
+    assert.equal((await send(h, ev)).code, 401);
+  });
+
+  it("maps Stripe types and uses the delta for successive partial refunds", async () => {
+    const h = hooks.stripe!;
+    for (const [kind, name, fields, amount] of [
+      ["checkout.session.completed", "order_completed", { amount_total: 203 }, 203],
+      ["invoice.paid", "order_completed", {}, 581],
+      ["charge.refunded", "order_refunded", { amount_refunded: 850 }, 150],
+      ["customer.subscription.updated", "subscription_updated", {}, undefined],
+      ["customer.subscription.deleted", "subscription_cancelled", {}, undefined],
+    ] as const) {
+      const body = stripe("evt_" + kind, kind, fields);
+      const data = { ...body.data, previous_attributes: { amount_refunded: 700 } };
+      const event = await accept(h, { ...body, data }, name);
+      assert.equal(event.properties.value_minor, amount);
+      assert.equal(event.identity.user_id, "cus_921");
+    }
+  });
+
+  it("maps helpdesk transitions and the four providers' re-engagements", async () => {
+    for (const kind of ["gorgias", "zendesk"]) {
+      const h = hooks[kind]!;
+      await accept(h, ticket("created"), "support_ticket_created");
+      for (const event of ["ticket.updated", "ticket.solved"]) {
+        const body = ticket(event, event);
+        await accept(h, { ...body, ticket: { ...body.ticket, status: "solved" } }, "support_ticket_resolved");
+      }
+    }
+    for (const kind of mmps) {
+      const e = await accept(hooks[kind]!, postback("retarget", "re-engagement"), "campaign_attributed");
+      assert.equal(e.context.campaign?.name, "Summer");
+      assert.equal(e.context.device?.id, "device_111");
+    }
+  });
+
+  it("shares the source rate gate, ingress guard and tracking plan, with no implicit CDP DDL", async () => {
+    const h = await provision("stripe", { rate_limit_per_minute: 1 });
+    assert.equal((await send({ ...h, secret: "bad" }, stripe("rate"))).code, 401);
+    assert.equal((await send(h, stripe("rate"))).code, 202);
+    assert.equal((await send(h, stripe("second"))).code, 429);
+    const guard = t.deps.ingressGuard!;
+    t.deps.ingressGuard = { ...guard, sampleRates: { order_completed: 0 } };
+    assert.equal((await send(hooks.stripe!, stripe("guard"))).json.status, "dropped_guardrail");
+    t.deps.ingressGuard = guard;
+    const plan = await t.call("PUT", "/admin/v1/workspaces/shop/tracking-plans", { admin: true, body: {
+      name: "orders", enforcement_mode: "quarantine", rules: { allow_unlisted_events: false, events: { page_view: {} } },
+    } });
+    assert.equal(plan.status, 200, plan.text);
+    assert.equal((await send(hooks.stripe!, stripe("contract"))).json.status, "quarantined_contract");
+    const tables = await t.db.execute(sql`SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename LIKE 'cdp_%'`);
+    assert.equal(tables.rows.length > 0, cdpEnabled);
+    if (cdpEnabled) assert.ok((await t.db.execute(sql`SELECT 1 FROM cdp_events WHERE event_name='identify'`)).rows.length > 0);
+  });
+});

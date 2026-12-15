@@ -5,6 +5,7 @@
 import type { FilterNode } from "@archwayai/connections-sdk";
 import { sql } from "drizzle-orm";
 import { bigint, boolean, doublePrecision, index, integer, jsonb, pgTable, primaryKey, smallint, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { WEBHOOK_PROVIDERS } from "../sources/providers.ts";
 
 const id = () => uuid("id").primaryKey().default(sql`uuidv7()`);
 const ts = (name: string) => timestamp(name, { withTimezone: true, mode: "date" });
@@ -18,7 +19,7 @@ export const workspaces = pgTable("workspaces", {
   createdAt: ts("created_at").notNull().defaultNow(),
 });
 
-export const SOURCE_KINDS = ["http", "engine", "pixel", "reverse_etl"] as const;
+export const SOURCE_KINDS = ["http", "engine", "pixel", "reverse_etl", ...WEBHOOK_PROVIDERS] as const;
 export const sources = pgTable("sources", {
   id: id(),
   workspaceId: uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
@@ -26,9 +27,9 @@ export const sources = pgTable("sources", {
   name: text("name").notNull(),
   /** First characters of the write key, to tell keys apart in the admin API. */
   keyPrefix: text("key_prefix"),
-  /** SHA-256 of the write key. The key itself is shown once and never stored. */
+  /** SHA-256 of the write key, or a domain-prefixed unique fingerprint for a webhook signing secret. */
   keyHash: text("key_hash").unique(),
-  /** Engine sources: the HMAC secret, sealed with CONNECTIONS_SECRET_KEY (AES-256-GCM). */
+  /** Engine and webhook sources: the HMAC secret, sealed with CONNECTIONS_SECRET_KEY (AES-256-GCM). */
   hmacSecretSealed: text("hmac_secret_sealed"),
   /** What an event without its own consent block gets. Defaults to unknown: nothing is sent to a marketing destination until a source says otherwise. */
   defaultConsentScope: text("default_consent_scope", { enum: ["marketing", "analytics", "denied", "unknown"] }).notNull().default("unknown"),
