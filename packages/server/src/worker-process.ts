@@ -90,7 +90,11 @@ export async function runWorkerProcess(deps: Deps, close: () => Promise<void>, e
           const allWs = await deps.db.select({ id: workspaces.id }).from(workspaces);
           for (const ws of allWs) {
             if (abort.signal.aborted) break;
-            await materializeWorkspaceCdp(deps, ws.id, { emitCohortEvents: emitCohorts });
+            try {
+              await materializeWorkspaceCdp(deps, ws.id, { emitCohortEvents: emitCohorts });
+            } catch (e: unknown) {
+              deps.log?.({ level: "warn", msg: "cdp materialize workspace failed", workspace_id: ws.id, ...errorFacts(e) });
+            }
           }
         } catch (e: unknown) {
           deps.log?.({ level: "warn", msg: "cdp materialize failed", ...errorFacts(e) });

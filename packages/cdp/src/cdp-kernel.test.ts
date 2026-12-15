@@ -54,12 +54,25 @@ describe("CDP Rust/WASM kernel conformance (100% parity with TS reference)", () 
       `{"dup":1,"other":"café 🚀","dup":2}`,
       `[{"k2":null,"k1":"v1"},{}]`,
       `"hello\\u0020world\\/"`,
+      `{"amount":1000000000000000100}`, // Shortest ECMAScript round-trip float (must NOT print 1000000000000000128)
+      `{"s":"\\uD800","low":"\\uDC00"}`, // Escaped lone UTF-16 surrogates (must match JS JSON.parse + JSON.stringify)
     ];
     for (const raw of rawCases) {
       const wasmCanon = canonicalizeJsonString(raw);
       const jsCanon = canonicalizeJsonString(raw, { forceJsFallback: true });
       assert.equal(wasmCanon, jsCanon, `canonical mismatch on ${raw}`);
     }
+    assert.equal(canonicalizeJsonString(`{"amount":1000000000000000100}`), `{"amount":1000000000000000100}`);
+    // Literal unpaired UTF-16 surrogate in JS string also routes cleanly to JS parity path.
+    const literalLone = `{"s":"\uD800"}`;
+    assert.equal(
+      canonicalizeJsonString(literalLone),
+      canonicalizeJsonString(literalLone, { forceJsFallback: true }),
+    );
+    assert.deepEqual(
+      hashRetlRowsBatch(literalLone),
+      hashRetlRowsBatch(literalLone, { forceJsFallback: true }),
+    );
 
     // Batch NDJSON hashing vs JS fallback
     const ndjson = rawCases.join("\n");

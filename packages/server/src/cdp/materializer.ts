@@ -9,7 +9,7 @@ import {
   PostgresWarehouseDriver,
 } from "@archwayai/connections-cdp";
 import type { AudienceCondition, AudienceIR } from "@archwayai/connections-cdp";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { sources } from "../db/schema.ts";
@@ -207,9 +207,9 @@ export async function materializeWorkspaceCdp(
                 coalesce(o.ltv_minor, 0) AS ltv_minor,
                 coalesce(o.ltv_90d_minor, 0) AS ltv_90d_minor,
                 coalesce(o.orders_30d, 0) AS orders_30d,
-                (
+                coalesce(
                   p2.suppressed_at IS NULL
-                  AND c.status = 'subscribed'
+                  AND coalesce(c.status = 'subscribed', false)
                   AND NOT EXISTS (
                     SELECT 1 FROM consent_withdrawals cw
                     WHERE cw.workspace_id = p2.workspace_id
@@ -230,11 +230,12 @@ export async function materializeWorkspaceCdp(
                             END
                         )
                       )
-                  )
+                  ),
+                  false
                 ) AS email_subscribed,
-                (
+                coalesce(
                   p2.suppressed_at IS NULL
-                  AND ac.status = 'subscribed'
+                  AND coalesce(ac.status = 'subscribed', false)
                   AND NOT EXISTS (
                     SELECT 1 FROM consent_withdrawals cw
                     WHERE cw.workspace_id = p2.workspace_id
@@ -255,7 +256,8 @@ export async function materializeWorkspaceCdp(
                             END
                         )
                       )
-                  )
+                  ),
+                  false
                 ) AS analytics_subscribed
          FROM cdp_profiles p2
          LEFT JOIN order_agg o ON o.profile_id = p2.profile_id
@@ -388,6 +390,20 @@ export async function materializeWorkspaceCdp(
       }
     }
 
+    // Persist cohort diff events into transactional `cdp_cohort_outbox` INSIDE the same transaction
+    // as `audiences_cache` updates so a crash or ingestion outage after COMMIT never loses cohort events.
+    if (options.emitCohortEvents && cohortEventsToEmit.length > 0) {
+      const evIds = cohortEventsToEmit.map((e) => String(e.event_id));
+      const evPayloads = cohortEventsToEmit.map((e) => JSON.stringify(e));
+      await client.query(
+        `INSERT INTO cdp_cohort_outbox (workspace_id, event_id, payload_json, created_at)
+         SELECT $1::uuid, t.eid, t.payload::jsonb, $2::timestamptz
+         FROM unnest($3::text[], $4::text[]) AS t(eid, payload)
+         ON CONFLICT (workspace_id, event_id) DO NOTHING`,
+        [workspaceId, nowIso, evIds, evPayloads],
+      );
+    }
+
     await client.query("COMMIT");
     inTx = false;
     summary = {
@@ -403,15 +419,7 @@ export async function materializeWorkspaceCdp(
     client.release();
   }
 
-  let cohortEventsEmitted = 0;
-  if (options.emitCohortEvents && cohortEventsToEmit.length > 0) {
-    const src = await ensureCohortSource(deps, workspaceId);
-    for (let i = 0; i < cohortEventsToEmit.length; i += COHORT_INGEST_CHUNK_SIZE) {
-      const chunk = cohortEventsToEmit.slice(i, i + COHORT_INGEST_CHUNK_SIZE);
-      const results = await ingestRaw(deps, src, chunk, {});
-      cohortEventsEmitted += results.filter((r) => r.status === "accepted").length;
-    }
-  }
+  const cohortEventsEmitted = options.emitCohortEvents ? await flushCohortOutbox(deps, workspaceId) : 0;
 
   return {
     workspace_id: workspaceId,
@@ -422,4 +430,47 @@ export async function materializeWorkspaceCdp(
     audience_exits: summary.audienceExits,
     cohort_events_emitted: cohortEventsEmitted,
   };
+}
+
+/**
+ * Drains pending `cdp_cohort_outbox` rows into Connections' router via `ingestRaw` in idempotent chunks.
+ * Safe to retry after crashes or transient DB/source outages: `events` deduplicates by `(source_id, event_id)`,
+ * and rows remain pending until confirmed processed.
+ */
+export async function flushCohortOutbox(deps: Deps, workspaceId: string, limit = 500): Promise<number> {
+  const pendingRes = await deps.db.execute<{ event_id: string; payload_json: Record<string, unknown> }>(
+    sql`SELECT event_id, payload_json
+        FROM cdp_cohort_outbox
+        WHERE workspace_id = ${workspaceId}::uuid AND delivered_at IS NULL
+        ORDER BY created_at ASC, event_id ASC
+        LIMIT ${Math.max(1, Math.min(2_000, limit))}`,
+  );
+  if (pendingRes.rows.length === 0) return 0;
+
+  const src = await ensureCohortSource(deps, workspaceId);
+  const nowIso = nowOf(deps).toISOString();
+  let emitted = 0;
+
+  for (let i = 0; i < pendingRes.rows.length; i += COHORT_INGEST_CHUNK_SIZE) {
+    const slice = pendingRes.rows.slice(i, i + COHORT_INGEST_CHUNK_SIZE);
+    const payloads = slice.map((r) => r.payload_json);
+    const results = await ingestRaw(deps, src, payloads, {});
+    const deliveredIds: string[] = [];
+    for (let j = 0; j < slice.length; j++) {
+      const r = results[j];
+      if (!r) continue;
+      if (r.status === "accepted") emitted += 1;
+      // Accepted, duplicate, and permanent rejections (e.g. person_erased) are terminal; mark delivered.
+      deliveredIds.push(String(slice[j]!.event_id));
+    }
+    if (deliveredIds.length > 0) {
+      const pgIds = sql`ARRAY[${sql.join(deliveredIds.map((id) => sql`${id}`), sql`, `)}]::text[]`;
+      await deps.db.execute(
+        sql`UPDATE cdp_cohort_outbox
+            SET delivered_at = ${nowIso}::timestamptz, attempts = attempts + 1
+            WHERE workspace_id = ${workspaceId}::uuid AND event_id = ANY(${pgIds}) AND delivered_at IS NULL`,
+      );
+    }
+  }
+  return emitted;
 }

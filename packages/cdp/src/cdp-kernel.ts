@@ -141,12 +141,15 @@ export function deterministicBucketBatch(
 /** Parses a JSON string and returns its canonical JSON representation (recursively sorted keys). */
 export function canonicalizeJsonString(rawJson: string, opts?: KernelCallOptions): string {
   const wasm = opts?.forceJsFallback ? null : loadWasm();
-  if (wasm) {
+  if (wasm && rawJson.isWellFormed()) {
     const inLen = writeInBuf(wasm, rawJson);
     const ok = wasm.wasm_canonicalize_json(inLen);
     const payload = readOutText(wasm);
     if (ok === 1) return payload;
-    throw new SyntaxError(`canonicalizeJsonString failed: ${payload}`);
+    // Preserve ECMAScript JSON.parse parity for escaped lone UTF-16 surrogates (e.g. `"\uD800"`).
+    if (!payload.includes("surrogate")) {
+      throw new SyntaxError(`canonicalizeJsonString failed: ${payload}`);
+    }
   }
   return canonicalJsonValueJs(JSON.parse(rawJson));
 }
@@ -174,11 +177,15 @@ export function hashRetlRowsBatch(
             JSON.stringify(row, (_k, v) => (typeof v === "bigint" ? v.toString() : v)) ?? "null",
           )
           .join("\n");
-    const inLen = writeInBuf(wasm, ndjson);
-    const ok = wasm.wasm_retl_hash_batch(inLen);
-    const payload = readOutText(wasm);
-    if (ok === 1) return payload.length === 0 ? [] : payload.split("\n");
-    throw new SyntaxError(`hashRetlRowsBatch failed: ${payload}`);
+    if (ndjson.isWellFormed()) {
+      const inLen = writeInBuf(wasm, ndjson);
+      const ok = wasm.wasm_retl_hash_batch(inLen);
+      const payload = readOutText(wasm);
+      if (ok === 1) return payload.length === 0 ? [] : payload.split("\n");
+      if (!payload.includes("surrogate")) {
+        throw new SyntaxError(`hashRetlRowsBatch failed: ${payload}`);
+      }
+    }
   }
 
   if (isNdjson) {

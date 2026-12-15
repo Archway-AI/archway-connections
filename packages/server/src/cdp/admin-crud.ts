@@ -24,11 +24,31 @@ import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
 import { errorFacts } from "../safe-error.ts";
+import { canonicalJson } from "../retl/runner.ts";
 import { materializeWorkspaceCdp } from "./materializer.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const sha256Hex = (v: string): string => createHash("sha256").update(v, "utf8").digest("hex");
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const ALLOWED_RUN_STATUSES = new Set([
+  "running",
+  "waiting_time",
+  "waiting_event",
+  "waiting_delivery",
+  "awaiting_review",
+  "exited",
+  "completed",
+  "failed",
+]);
+
+class OwnershipConflictError extends Error {
+  readonly code: string;
+  constructor(code: string) {
+    super(code);
+    this.name = "OwnershipConflictError";
+    this.code = code;
+  }
+}
 
 const PatchOpSchema: z.ZodType<ProfilePatchOp> = z.discriminatedUnion("op", [
   z.object({ op: z.literal("set"), key: z.string().min(1).max(64).refine((k) => !FORBIDDEN_KEYS.has(k)), value: z.unknown() }),
@@ -81,6 +101,7 @@ export function mountAdminCdpCrudRoutes(
     const offset = Math.max(0, Number(c.req.query("offset") ?? 0) || 0);
     const emailQuery = c.req.query("email")?.trim().toLowerCase();
     const customerIdQuery = c.req.query("customer_id")?.trim();
+    const searchQuery = c.req.query("search")?.trim();
     const audienceIdQuery = c.req.query("audience_id")?.trim();
     const includeSuppressed = c.req.query("include_suppressed") === "true";
 
@@ -96,6 +117,29 @@ export function mountAdminCdpCrudRoutes(
       conds.push(
         sql`EXISTS (SELECT 1 FROM cdp_identities i WHERE i.workspace_id = p.workspace_id AND i.profile_id = p.profile_id AND i.id_type IN ('customer_id', 'external_id') AND i.id_value_norm = ${customerIdQuery})`,
       );
+    }
+    if (searchQuery) {
+      const searchConds = [];
+      if (UUID_RE.test(searchQuery)) {
+        searchConds.push(sql`p.profile_id = ${canonicalUuid(searchQuery)}::uuid`);
+      }
+      if (searchQuery.includes("@")) {
+        const eh = sha256Hex(searchQuery.toLowerCase());
+        searchConds.push(
+          sql`EXISTS (SELECT 1 FROM cdp_identities i WHERE i.workspace_id = p.workspace_id AND i.profile_id = p.profile_id AND i.id_type = 'email_hash' AND i.id_value_norm = ${eh})`,
+        );
+      }
+      searchConds.push(
+        sql`EXISTS (SELECT 1 FROM cdp_identities i WHERE i.workspace_id = p.workspace_id AND i.profile_id = p.profile_id AND i.id_type IN ('customer_id', 'external_id', 'instance_id') AND i.id_value_norm = ${searchQuery})`,
+      );
+      const escapedLike = `%${searchQuery.replace(/[\\%_]/g, "\\$&")}%`;
+      searchConds.push(
+        sql`COALESCE(p.attributes ->> 'first_name', '') ILIKE ${escapedLike} ESCAPE '\\'`,
+      );
+      searchConds.push(
+        sql`COALESCE(p.attributes ->> 'last_name', '') ILIKE ${escapedLike} ESCAPE '\\'`,
+      );
+      conds.push(sql`(${sql.join(searchConds, sql` OR `)})`);
     }
     if (audienceIdQuery && UUID_RE.test(audienceIdQuery)) {
       const aid = canonicalUuid(audienceIdQuery);
@@ -282,53 +326,71 @@ export function mountAdminCdpCrudRoutes(
     const guards = erasureGuardsForKeys(w.id, subjectKeys);
     const lockKeys = [...new Set([...guards.lockKeys, profileLockKey(w.id, profileId)])];
 
-    const result = await inTransaction(deps, async (tx) => {
-      await acquireErasureLocks(tx.db, lockKeys);
-      if (
-        (await isProfileTombstoned(tx.db, w.id, profileId)) ||
-        (await hasAnyErasureTombstone(tx.db, w.id, guards.tombstoneHashes))
-      ) {
-        return { erased: true as const };
-      }
-      await tx.db.execute(
-        sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, created_at, updated_at)
-            VALUES (${w.id}::uuid, ${profileId}::uuid, ${JSON.stringify(safeAttrs)}::jsonb, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-            ON CONFLICT (workspace_id, profile_id) DO UPDATE
-            SET attributes = cdp_profiles.attributes || EXCLUDED.attributes, updated_at = EXCLUDED.updated_at`,
-      );
-      for (const id of ids) {
+    let result: { erased: true } | { erased: false };
+    try {
+      result = await inTransaction(deps, async (tx) => {
+        await acquireErasureLocks(tx.db, lockKeys);
+        if (
+          (await isProfileTombstoned(tx.db, w.id, profileId)) ||
+          (await hasAnyErasureTombstone(tx.db, w.id, guards.tombstoneHashes))
+        ) {
+          return { erased: true as const };
+        }
         await tx.db.execute(
-          sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at)
-              VALUES (${w.id}::uuid, ${id.idType}, ${id.idValueNorm}, ${profileId}::uuid, ${id.priority}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-              ON CONFLICT (workspace_id, id_type, id_value_norm) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at WHERE cdp_identities.profile_id = ${profileId}::uuid`,
+          sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, created_at, updated_at)
+              VALUES (${w.id}::uuid, ${profileId}::uuid, ${JSON.stringify(safeAttrs)}::jsonb, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+              ON CONFLICT (workspace_id, profile_id) DO UPDATE
+              SET attributes = cdp_profiles.attributes || EXCLUDED.attributes, updated_at = EXCLUDED.updated_at`,
         );
-      }
-      if (body.data.email) {
-        const lower = body.data.email.trim().toLowerCase();
-        await tx.db.execute(
-          sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
-              VALUES (${w.id}::uuid, ${randomUUID()}::uuid, ${profileId}::uuid, 'email', ${lower}, ${sha256Hex(lower)}, 'active', ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-              ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at WHERE cdp_channel_endpoints.profile_id = ${profileId}::uuid`,
-        );
-      }
-      if (body.data.phone) {
-        const digits = body.data.phone.replace(/\D/g, "");
-        if (digits.length >= 7) {
-          await tx.db.execute(
+        for (const id of ids) {
+          const idRes = await tx.db.execute<{ profile_id: string }>(
+            sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at)
+                VALUES (${w.id}::uuid, ${id.idType}, ${id.idValueNorm}, ${profileId}::uuid, ${id.priority}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+                ON CONFLICT (workspace_id, id_type, id_value_norm) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at WHERE cdp_identities.profile_id = ${profileId}::uuid
+                RETURNING profile_id`,
+          );
+          if (!idRes.rows[0]) {
+            throw new OwnershipConflictError("identity_owned_by_another_profile");
+          }
+        }
+        if (body.data.email) {
+          const lower = body.data.email.trim().toLowerCase();
+          const epRes = await tx.db.execute<{ endpoint_id: string }>(
             sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
-                VALUES (${w.id}::uuid, ${randomUUID()}::uuid, ${profileId}::uuid, 'sms', ${body.data.phone.trim()}, ${sha256Hex(digits)}, 'active', ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-                ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at WHERE cdp_channel_endpoints.profile_id = ${profileId}::uuid`,
+                VALUES (${w.id}::uuid, ${randomUUID()}::uuid, ${profileId}::uuid, 'email', ${lower}, ${sha256Hex(lower)}, 'active', ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+                ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at WHERE cdp_channel_endpoints.profile_id = ${profileId}::uuid
+                RETURNING endpoint_id`,
+          );
+          if (!epRes.rows[0]) {
+            throw new OwnershipConflictError("endpoint_owned_by_another_profile");
+          }
+        }
+        if (body.data.phone) {
+          const digits = body.data.phone.replace(/\D/g, "");
+          if (digits.length >= 7) {
+            const epRes = await tx.db.execute<{ endpoint_id: string }>(
+              sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
+                  VALUES (${w.id}::uuid, ${randomUUID()}::uuid, ${profileId}::uuid, 'sms', ${body.data.phone.trim()}, ${sha256Hex(digits)}, 'active', ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+                  ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at WHERE cdp_channel_endpoints.profile_id = ${profileId}::uuid
+                  RETURNING endpoint_id`,
+            );
+            if (!epRes.rows[0]) {
+              throw new OwnershipConflictError("endpoint_owned_by_another_profile");
+            }
+          }
+        }
+        for (const entry of body.data.consent ?? []) {
+          await tx.db.execute(
+            sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
+                VALUES (${randomUUID()}::uuid, ${w.id}::uuid, ${profileId}::uuid, ${entry.channel}, ${entry.purpose}, ${entry.status}, ${entry.source}, '{}'::jsonb, ${entry.effective_at ?? nowIso}::timestamptz)`,
           );
         }
-      }
-      for (const entry of body.data.consent ?? []) {
-        await tx.db.execute(
-          sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
-              VALUES (${randomUUID()}::uuid, ${w.id}::uuid, ${profileId}::uuid, ${entry.channel}, ${entry.purpose}, ${entry.status}, ${entry.source}, '{}'::jsonb, ${entry.effective_at ?? nowIso}::timestamptz)`,
-        );
-      }
-      return { erased: false as const };
-    });
+        return { erased: false as const };
+      });
+    } catch (err) {
+      if (err instanceof OwnershipConflictError) return c.json({ error: err.code }, 409);
+      throw err;
+    }
     if (result.erased) return c.json({ error: "profile_erased" }, 409);
     return c.json({ profile_id: profileId }, 201);
   });
@@ -550,29 +612,53 @@ export function mountAdminCdpCrudRoutes(
     const endpointId = randomUUID();
     const nowIso = nowOf(deps).toISOString();
 
-    const out = await inTransaction(deps, async (tx) => {
-      await acquireErasureLocks(tx.db, lockKeys);
-      if (
-        (await isProfileTombstoned(tx.db, w.id, profileId)) ||
-        (await hasAnyErasureTombstone(tx.db, w.id, keyGuards.tombstoneHashes))
-      ) {
-        return { status: "erased" as const };
-      }
-      const exists = await tx.db.execute<{ hit: number }>(
-        sql`SELECT 1 AS hit FROM cdp_profiles WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid LIMIT 1`,
-      );
-      if (exists.rows.length === 0) return { status: "not_found" as const };
-      const res = await tx.db.execute<{ endpoint_id: string }>(
-        sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, locale, timezone, status, last_seen_at, created_at)
-            VALUES (${w.id}::uuid, ${endpointId}::uuid, ${profileId}::uuid, ${body.data.channel}, ${body.data.address_or_token.trim()}, ${addrHash}, ${body.data.locale ?? null}, ${body.data.timezone ?? null}, ${body.data.status}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-            ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE
-            SET status = EXCLUDED.status, locale = COALESCE(EXCLUDED.locale, cdp_channel_endpoints.locale), timezone = COALESCE(EXCLUDED.timezone, cdp_channel_endpoints.timezone), last_seen_at = EXCLUDED.last_seen_at
-            WHERE cdp_channel_endpoints.profile_id = ${profileId}::uuid
-            RETURNING endpoint_id`,
-      );
-      if (!res.rows[0]) return { status: "conflict" as const };
-      return { status: "ok" as const, endpointId: String(res.rows[0].endpoint_id) };
-    });
+    let out:
+      | { status: "erased" }
+      | { status: "not_found" }
+      | { status: "conflict" }
+      | { status: "ok"; endpointId: string };
+    try {
+      out = await inTransaction(deps, async (tx) => {
+        await acquireErasureLocks(tx.db, lockKeys);
+        if (
+          (await isProfileTombstoned(tx.db, w.id, profileId)) ||
+          (await hasAnyErasureTombstone(tx.db, w.id, keyGuards.tombstoneHashes))
+        ) {
+          return { status: "erased" as const };
+        }
+        const exists = await tx.db.execute<{ hit: number }>(
+          sql`SELECT 1 AS hit FROM cdp_profiles WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid LIMIT 1`,
+        );
+        if (exists.rows.length === 0) return { status: "not_found" as const };
+        const res = await tx.db.execute<{ endpoint_id: string }>(
+          sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, locale, timezone, status, last_seen_at, created_at)
+              VALUES (${w.id}::uuid, ${endpointId}::uuid, ${profileId}::uuid, ${body.data.channel}, ${body.data.address_or_token.trim()}, ${addrHash}, ${body.data.locale ?? null}, ${body.data.timezone ?? null}, ${body.data.status}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+              ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE
+              SET status = EXCLUDED.status, locale = COALESCE(EXCLUDED.locale, cdp_channel_endpoints.locale), timezone = COALESCE(EXCLUDED.timezone, cdp_channel_endpoints.timezone), last_seen_at = EXCLUDED.last_seen_at
+              WHERE cdp_channel_endpoints.profile_id = ${profileId}::uuid
+              RETURNING endpoint_id`,
+        );
+        if (!res.rows[0]) return { status: "conflict" as const };
+        if (body.data.channel === "email" || (body.data.channel === "sms" && addrNorm.length >= 7)) {
+          const idType = body.data.channel === "email" ? "email_hash" : "phone_hash";
+          const priority = body.data.channel === "email" ? 20 : 30;
+          const idRes = await tx.db.execute<{ profile_id: string }>(
+            sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at)
+                VALUES (${w.id}::uuid, ${idType}, ${addrHash}, ${profileId}::uuid, ${priority}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+                ON CONFLICT (workspace_id, id_type, id_value_norm) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at
+                WHERE cdp_identities.profile_id = ${profileId}::uuid
+                RETURNING profile_id`,
+          );
+          if (!idRes.rows[0]) {
+            throw new OwnershipConflictError("endpoint_owned_by_another_profile");
+          }
+        }
+        return { status: "ok" as const, endpointId: String(res.rows[0].endpoint_id) };
+      });
+    } catch (err) {
+      if (err instanceof OwnershipConflictError) return c.json({ error: err.code }, 409);
+      throw err;
+    }
     if (out.status === "erased") return c.json({ error: "profile_erased" }, 409);
     if (out.status === "not_found") return c.json({ error: "not_found" }, 404);
     if (out.status === "conflict") return c.json({ error: "endpoint_owned_by_another_profile" }, 409);
@@ -823,16 +909,48 @@ export function mountAdminCdpCrudRoutes(
         }
         versionId = canonicalUuid(normalizedGraph.versionId);
         await inTransaction(deps, async (tx) => {
+          const existingVer = await tx.db.execute<{ journey_id: string; graph_json: unknown }>(
+            sql`SELECT journey_id, graph_json FROM journey_versions
+                WHERE workspace_id = ${w.id}::uuid AND version_id = ${versionId}::uuid
+                LIMIT 1`,
+          );
+          if (existingVer.rows[0]) {
+            const existingJid = canonicalUuid(String(existingVer.rows[0].journey_id));
+            if (
+              existingJid !== journeyId ||
+              canonicalJson(existingVer.rows[0].graph_json) !== canonicalJson(normalizedGraph)
+            ) {
+              throw new OwnershipConflictError("version_id_conflict");
+            }
+          }
           await tx.db.execute(
             sql`INSERT INTO journeys (workspace_id, journey_id, name, status, active_version_id, created_at, updated_at)
                 VALUES (${w.id}::uuid, ${journeyId}::uuid, ${body.data.name.trim()}, ${body.data.status}, ${versionId}::uuid, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
                 ON CONFLICT (workspace_id, journey_id) DO UPDATE SET name = EXCLUDED.name, status = EXCLUDED.status, active_version_id = EXCLUDED.active_version_id, updated_at = EXCLUDED.updated_at`,
           );
-          await tx.db.execute(
-            sql`INSERT INTO journey_versions (workspace_id, version_id, journey_id, version_num, graph_json, published_at)
-                VALUES (${w.id}::uuid, ${versionId}::uuid, ${journeyId}::uuid, ${normalizedGraph.versionNum}, ${JSON.stringify(normalizedGraph)}::jsonb, ${nowIso}::timestamptz)
-                ON CONFLICT (workspace_id, version_id) DO NOTHING`,
-          );
+          if (!existingVer.rows[0]) {
+            const verIns = await tx.db.execute<{ version_id: string }>(
+              sql`INSERT INTO journey_versions (workspace_id, version_id, journey_id, version_num, graph_json, published_at)
+                  VALUES (${w.id}::uuid, ${versionId}::uuid, ${journeyId}::uuid, ${normalizedGraph.versionNum}, ${JSON.stringify(normalizedGraph)}::jsonb, ${nowIso}::timestamptz)
+                  ON CONFLICT (workspace_id, version_id) DO NOTHING
+                  RETURNING version_id`,
+            );
+            if (!verIns.rows[0]) {
+              // Concurrent insert raced on version_id: re-verify ownership & immutable graph match.
+              const raced = await tx.db.execute<{ journey_id: string; graph_json: unknown }>(
+                sql`SELECT journey_id, graph_json FROM journey_versions
+                    WHERE workspace_id = ${w.id}::uuid AND version_id = ${versionId}::uuid
+                    LIMIT 1`,
+              );
+              if (
+                !raced.rows[0] ||
+                canonicalUuid(String(raced.rows[0].journey_id)) !== journeyId ||
+                canonicalJson(raced.rows[0].graph_json) !== canonicalJson(normalizedGraph)
+              ) {
+                throw new OwnershipConflictError("version_id_conflict");
+              }
+            }
+          }
           for (const [nodeId, st] of nodeStatuses) {
             await tx.db.execute(
               sql`INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
@@ -858,6 +976,7 @@ export function mountAdminCdpCrudRoutes(
         });
       }
     } catch (err) {
+      if (err instanceof OwnershipConflictError) return c.json({ error: err.code }, 409);
       const pgCode = errorFacts(err).code ?? errorFacts(err).cause_code;
       if (pgCode === "23505") return c.json({ error: "journey_conflict" }, 409);
       if (pgCode === "22P02") return c.json({ error: "invalid_journey_input" }, 400);
@@ -933,9 +1052,19 @@ export function mountAdminCdpCrudRoutes(
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
 
     const verRes = await deps.db.execute<{ graph_json: unknown }>(
-      sql`SELECT graph_json FROM journey_versions
-          WHERE workspace_id = ${w.id}::uuid AND journey_id = ${journeyId}::uuid
-          ORDER BY version_num DESC LIMIT 1`,
+      sql`SELECT jv.graph_json
+          FROM journeys j
+          JOIN LATERAL (
+            SELECT graph_json
+            FROM journey_versions
+            WHERE workspace_id = j.workspace_id
+              AND journey_id = j.journey_id
+              AND (j.active_version_id IS NULL OR version_id = j.active_version_id)
+            ORDER BY version_num DESC
+            LIMIT 1
+          ) jv ON true
+          WHERE j.workspace_id = ${w.id}::uuid AND j.journey_id = ${journeyId}::uuid
+          LIMIT 1`,
     );
     if (!verRes.rows[0]) return c.json({ error: "journey_version_not_found" }, 404);
     const parsedGraph = JourneyGraphSchema.safeParse(verRes.rows[0].graph_json);
@@ -974,10 +1103,15 @@ export function mountAdminCdpCrudRoutes(
     if (!UUID_RE.test(rawJid)) return c.json({ error: "not_found" }, 404);
     const journeyId = canonicalUuid(rawJid);
     const limit = Math.max(1, Math.min(200, Number(c.req.query("limit") ?? 50) || 50));
+    const statusFilter = c.req.query("status")?.trim();
+    if (statusFilter && !ALLOWED_RUN_STATUSES.has(statusFilter)) {
+      return c.json({ error: "invalid_status" }, 400);
+    }
+    const statusCond = statusFilter ? sql` AND status = ${statusFilter}` : sql``;
     const res = await deps.db.execute<Record<string, unknown>>(
       sql`SELECT run_id, journey_id, journey_version_id, profile_id, correlation_key, current_node_id, status, next_wake_at, context_vars, created_at, updated_at
           FROM journey_runs
-          WHERE workspace_id = ${w.id}::uuid AND journey_id = ${journeyId}::uuid
+          WHERE workspace_id = ${w.id}::uuid AND journey_id = ${journeyId}::uuid${statusCond}
           ORDER BY updated_at DESC
           LIMIT ${limit}`,
     );
@@ -991,6 +1125,141 @@ export function mountAdminCdpCrudRoutes(
       ).row,
     }));
     return c.json({ journey_id: journeyId, runs });
+  });
+
+  admin.post("/workspaces/:ws/cdp/journeys/:journeyId/runs/:runId/resume", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const rawJid = c.req.param("journeyId");
+    const rawRid = c.req.param("runId");
+    if (!UUID_RE.test(rawJid) || !UUID_RE.test(rawRid)) return c.json({ error: "not_found" }, 404);
+    const journeyId = canonicalUuid(rawJid);
+    const runId = canonicalUuid(rawRid);
+    const body = z
+      .object({
+        action: z.enum(["approve", "reject"]).default("approve"),
+        reason: z.string().max(200).optional(),
+      })
+      .safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
+
+    const nowIso = nowOf(deps).toISOString();
+    const outcome = await inTransaction(deps, async (tx) => {
+      const runRes = await tx.db.execute<{
+        run_id: string;
+        profile_id: string;
+        journey_version_id: string;
+        current_node_id: string;
+        status: string;
+      }>(
+        sql`SELECT run_id, profile_id, journey_version_id, current_node_id, status
+            FROM journey_runs
+            WHERE workspace_id = ${w.id}::uuid AND journey_id = ${journeyId}::uuid AND run_id = ${runId}::uuid
+            FOR UPDATE`,
+      );
+      const run = runRes.rows[0];
+      if (!run) return { kind: "not_found" as const };
+      if (run.status !== "awaiting_review") {
+        return { kind: "not_awaiting_review" as const, status: run.status };
+      }
+
+      const profileId = canonicalUuid(String(run.profile_id));
+      const lockKeys = [
+        ...new Set([
+          ...erasureGuardsForKeys(w.id, [`uid:${profileId}`]).lockKeys,
+          profileLockKey(w.id, profileId),
+        ]),
+      ];
+      await acquireErasureLocks(tx.db, lockKeys);
+      if (await isProfileTombstoned(tx.db, w.id, profileId)) {
+        await tx.db.execute(
+          sql`UPDATE journey_runs
+              SET status = 'exited', next_wake_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = ${nowIso}::timestamptz
+              WHERE workspace_id = ${w.id}::uuid AND run_id = ${runId}::uuid`,
+        );
+        await tx.db.execute(
+          sql`DELETE FROM journey_exit_subscriptions WHERE workspace_id = ${w.id}::uuid AND run_id = ${runId}::uuid`,
+        );
+        return { kind: "erased" as const };
+      }
+
+      if (body.data.action === "reject") {
+        const rejectReason = body.data.reason?.trim() || "review_rejected";
+        await tx.db.execute(
+          sql`UPDATE in_app_messages
+              SET delivery_status = 'retracted', retracted_at = ${nowIso}::timestamptz, retract_reason = ${rejectReason}
+              WHERE workspace_id = ${w.id}::uuid AND journey_run_id = ${runId}::uuid AND delivery_status = 'queued' AND retracted_at IS NULL`,
+        );
+        await tx.db.execute(
+          sql`UPDATE journey_runs
+              SET status = 'exited', next_wake_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = ${nowIso}::timestamptz
+              WHERE workspace_id = ${w.id}::uuid AND run_id = ${runId}::uuid`,
+        );
+        await tx.db.execute(
+          sql`DELETE FROM journey_exit_subscriptions WHERE workspace_id = ${w.id}::uuid AND run_id = ${runId}::uuid`,
+        );
+        await tx.db.execute(
+          sql`INSERT INTO journey_run_steps (workspace_id, run_id, node_id, outcome, detail, executed_at)
+              VALUES (${w.id}::uuid, ${runId}::uuid, ${run.current_node_id}, 'review_rejected', ${JSON.stringify({ reason: rejectReason })}::jsonb, ${nowIso}::timestamptz)`,
+        );
+        return { kind: "ok" as const, status: "exited", currentNodeId: run.current_node_id, releasedInAppCount: 0 };
+      }
+
+      const verRes = await tx.db.execute<{ graph_json: unknown }>(
+        sql`SELECT graph_json FROM journey_versions
+            WHERE workspace_id = ${w.id}::uuid AND version_id = ${run.journey_version_id}::uuid
+            LIMIT 1`,
+      );
+      const parsedGraph = JourneyGraphSchema.safeParse(verRes.rows[0]?.graph_json);
+      if (!parsedGraph.success) return { kind: "invalid_graph" as const };
+      const curNode = parsedGraph.data.nodes.find((n) => n.id === run.current_node_id);
+      const nextNodeId = curNode && "next" in curNode ? curNode.next : null;
+
+      const releasedRes = await tx.db.execute<{ message_id: string }>(
+        sql`UPDATE in_app_messages
+            SET delivery_status = 'delivered'
+            WHERE workspace_id = ${w.id}::uuid AND journey_run_id = ${runId}::uuid AND delivery_status = 'queued' AND retracted_at IS NULL
+            RETURNING message_id`,
+      );
+      const nextStatus = nextNodeId ? "waiting_time" : "completed";
+      await tx.db.execute(
+        sql`UPDATE journey_runs
+            SET current_node_id = ${nextNodeId ?? run.current_node_id},
+                status = ${nextStatus},
+                next_wake_at = ${nextNodeId ? nowIso : null}::timestamptz,
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                updated_at = ${nowIso}::timestamptz
+            WHERE workspace_id = ${w.id}::uuid AND run_id = ${runId}::uuid`,
+      );
+      if (nextStatus === "completed") {
+        await tx.db.execute(
+          sql`DELETE FROM journey_exit_subscriptions WHERE workspace_id = ${w.id}::uuid AND run_id = ${runId}::uuid`,
+        );
+      }
+      await tx.db.execute(
+        sql`INSERT INTO journey_run_steps (workspace_id, run_id, node_id, outcome, detail, executed_at)
+            VALUES (${w.id}::uuid, ${runId}::uuid, ${run.current_node_id}, 'review_approved', ${JSON.stringify({ next_node_id: nextNodeId, released_in_app_count: releasedRes.rows.length })}::jsonb, ${nowIso}::timestamptz)`,
+      );
+      return {
+        kind: "ok" as const,
+        status: nextStatus,
+        currentNodeId: nextNodeId ?? run.current_node_id,
+        releasedInAppCount: releasedRes.rows.length,
+      };
+    });
+
+    if (outcome.kind === "not_found") return c.json({ error: "not_found" }, 404);
+    if (outcome.kind === "not_awaiting_review") return c.json({ error: "run_not_awaiting_review", status: outcome.status }, 409);
+    if (outcome.kind === "erased") return c.json({ error: "profile_erased" }, 409);
+    if (outcome.kind === "invalid_graph") return c.json({ error: "invalid_graph" }, 400);
+    return c.json({
+      run_id: runId,
+      journey_id: journeyId,
+      status: outcome.status,
+      current_node_id: outcome.currentNodeId,
+      released_in_app_count: outcome.releasedInAppCount,
+    });
   });
 
   // ---------------------------------------------------------------------------

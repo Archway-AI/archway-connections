@@ -5,7 +5,7 @@ import { ConsentScope, EventName, parseEvent, satisfies } from "@archwayai/conne
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { MissingCredentials } from "@archwayai/connections-sdk";
 import { chQuery, clickhouseUrlProblem } from "@archwayai/connections-destinations";
-import { and, eq, isNull, lte, or, sql } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import pg from "pg";
 import { z } from "zod";
 import type { Deps } from "../deps.ts";
@@ -249,6 +249,8 @@ export type RetlRunOptions = {
   driver?: RetlQueryDriver;
   /** Optional tenant guard for defense-in-depth when called directly outside HTTP routes. */
   workspaceId?: string;
+  /** When true (used by scheduled pollers), atomically requires the sync to still be enabled and schedule-due during lease claim. */
+  requireScheduleDue?: boolean;
 };
 
 export type RetlRunResult = RetlRunSummaryRecord & {
@@ -301,6 +303,7 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
   } else {
     leaseToken = randomUUID();
     const until = new Date(now.getTime() + SYNC_LEASE_MS);
+    const nowIso = now.toISOString();
     [sync] = await deps.db
       .update(retlSyncs)
       .set({ runningToken: leaseToken, runningUntil: until })
@@ -309,16 +312,42 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
           eq(retlSyncs.id, syncId),
           ...(opts.workspaceId ? [eq(retlSyncs.workspaceId, opts.workspaceId)] : []),
           or(isNull(retlSyncs.runningUntil), lte(retlSyncs.runningUntil, now)),
+          ...(opts.requireScheduleDue
+            ? [
+                eq(retlSyncs.enabled, true),
+                isNotNull(retlSyncs.scheduleMinutes),
+                or(
+                  isNull(retlSyncs.lastRunAt),
+                  sql`${retlSyncs.lastRunAt} + (${retlSyncs.scheduleMinutes} * interval '1 minute') <= ${nowIso}::timestamptz`,
+                ),
+              ]
+            : []),
         ),
       )
       .returning();
     if (!sync) {
       const [exists] = await deps.db
-        .select({ id: retlSyncs.id, name: retlSyncs.name })
+        .select({
+          id: retlSyncs.id,
+          name: retlSyncs.name,
+          enabled: retlSyncs.enabled,
+          scheduleMinutes: retlSyncs.scheduleMinutes,
+          lastRunAt: retlSyncs.lastRunAt,
+          runningUntil: retlSyncs.runningUntil,
+        })
         .from(retlSyncs)
         .where(opts.workspaceId ? and(eq(retlSyncs.id, syncId), eq(retlSyncs.workspaceId, opts.workspaceId)) : eq(retlSyncs.id, syncId))
         .limit(1);
       if (!exists) throw new RetlSafeError(`Reverse ETL sync not found: ${syncId}`);
+      if (
+        opts.requireScheduleDue &&
+        (!exists.runningUntil || exists.runningUntil.getTime() <= now.getTime()) &&
+        (!exists.enabled ||
+          exists.scheduleMinutes === null ||
+          (exists.lastRunAt !== null && exists.lastRunAt.getTime() + exists.scheduleMinutes * 60_000 > now.getTime()))
+      ) {
+        throw new RetlSafeError(`Reverse ETL sync ${exists.name} is not due yet`);
+      }
       throw new RetlSafeError(`Reverse ETL sync ${exists.name} is already running`);
     }
   }

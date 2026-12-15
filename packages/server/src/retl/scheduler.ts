@@ -47,12 +47,13 @@ export async function runDueRetlSyncs(
     try {
       const res = await runRetlSync(deps, sync.id, {
         workspaceId: sync.workspaceId,
+        requireScheduleDue: true,
         ...(options.driver ? { driver: options.driver } : {}),
         ...(options.maxRows !== undefined ? { maxRows: options.maxRows } : {}),
       });
       results.push(res);
     } catch (err) {
-      if (err instanceof RetlSafeError && err.message.includes("already running")) {
+      if (err instanceof RetlSafeError && (err.message.includes("already running") || err.message.includes("not due yet"))) {
         skippedRunning += 1;
       } else {
         failed += 1;

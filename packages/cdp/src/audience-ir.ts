@@ -145,7 +145,7 @@ export type AudienceCondition =
       readonly window: TimeWindow;
     }
   | { readonly kind: "audience_ref"; readonly audienceId: string; readonly member: boolean }
-  | { readonly kind: "consent"; readonly channel: "email" | "sms" | "push" | "in_app" | "ads"; readonly purpose?: string; readonly status: string };
+  | { readonly kind: "consent"; readonly channel: "email" | "sms" | "push" | "in_app" | "ads" | "analytics"; readonly purpose?: string; readonly status: string };
 
 const PropertyFilterSchema = z.object({
   key: z.string().regex(SAFE_IDENT),
@@ -205,7 +205,7 @@ export const AudienceConditionSchema: z.ZodType<AudienceCondition> = z.lazy(() =
     }),
     z.object({
       kind: z.literal("consent"),
-      channel: z.enum(["email", "sms", "push", "in_app", "ads"]),
+      channel: z.enum(["email", "sms", "push", "in_app", "ads", "analytics"]),
       purpose: z.string().min(1).max(64).optional(),
       status: z.string().min(1).max(64),
     }),
@@ -557,13 +557,21 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
           const nowParam = push(nowIso);
           let withdrawalGuard = "";
           if (options.reconcileConsentWithdrawals && node.status === "subscribed") {
-            const isAnalytics = node.purpose === "analytics";
-            const forbiddenScopes = isAnalytics ? ["denied", "unknown"] : ["denied", "unknown", "analytics"];
-            const cmp = isAnalytics ? ">" : ">=";
-            const scopesParam = push(forbiddenScopes);
-            withdrawalGuard = ` AND NOT EXISTS (SELECT 1 FROM consent_withdrawals cw WHERE cw.workspace_id = p.workspace_id AND cw.effective_at <= ${nowParam}::timestamptz AND cw.effective_at ${cmp} latest.effective_at AND cw.scope = ANY(${scopesParam}::text[]) AND (cw.person_key = 'uid:' || lower(p.profile_id::text) OR EXISTS (SELECT 1 FROM cdp_identities ci WHERE ci.workspace_id = p.workspace_id AND ci.profile_id = p.profile_id AND cw.person_key = CASE ci.id_type WHEN 'email_hash' THEN 'em:' || ci.id_value_norm WHEN 'phone_hash' THEN 'ph:' || ci.id_value_norm WHEN 'instance_id' THEN 'iid:' || ci.id_value_norm ELSE 'uid:' || ci.id_value_norm END)))`;
+            let scopePredicate: string;
+            if (node.purpose === "analytics" || (node.purpose === undefined && node.channel === "analytics")) {
+              const analyticsScopes = push(["denied", "unknown"]);
+              scopePredicate = `cw.effective_at > latest.effective_at AND cw.scope = ANY(${analyticsScopes}::text[])`;
+            } else if (node.purpose !== undefined) {
+              const marketingScopes = push(["denied", "unknown", "analytics"]);
+              scopePredicate = `cw.effective_at >= latest.effective_at AND cw.scope = ANY(${marketingScopes}::text[])`;
+            } else {
+              const analyticsScopes = push(["denied", "unknown"]);
+              const marketingScopes = push(["denied", "unknown", "analytics"]);
+              scopePredicate = `((latest.purpose = 'analytics' AND cw.effective_at > latest.effective_at AND cw.scope = ANY(${analyticsScopes}::text[])) OR (latest.purpose <> 'analytics' AND cw.effective_at >= latest.effective_at AND cw.scope = ANY(${marketingScopes}::text[])))`;
+            }
+            withdrawalGuard = ` AND NOT EXISTS (SELECT 1 FROM consent_withdrawals cw WHERE cw.workspace_id = p.workspace_id AND cw.effective_at <= ${nowParam}::timestamptz AND ${scopePredicate} AND (cw.person_key = 'uid:' || lower(p.profile_id::text) OR EXISTS (SELECT 1 FROM cdp_identities ci WHERE ci.workspace_id = p.workspace_id AND ci.profile_id = p.profile_id AND cw.person_key = CASE ci.id_type WHEN 'email_hash' THEN 'em:' || ci.id_value_norm WHEN 'phone_hash' THEN 'ph:' || ci.id_value_norm WHEN 'instance_id' THEN 'iid:' || ci.id_value_norm ELSE 'uid:' || ci.id_value_norm END)))`;
           }
-          return `EXISTS (SELECT 1 FROM (SELECT DISTINCT ON (channel, purpose) status, effective_at FROM cdp_consent_ledger c WHERE c.workspace_id = p.workspace_id AND c.profile_id = p.profile_id AND c.channel = ${push(node.channel)}${purposeSql} AND c.effective_at <= ${nowParam}::timestamptz ORDER BY channel, purpose, effective_at DESC) latest WHERE latest.status = ${push(node.status)}${withdrawalGuard})`;
+          return `EXISTS (SELECT 1 FROM (SELECT DISTINCT ON (channel, purpose) channel, purpose, status, effective_at FROM cdp_consent_ledger c WHERE c.workspace_id = p.workspace_id AND c.profile_id = p.profile_id AND c.channel = ${push(node.channel)}${purposeSql} AND c.effective_at <= ${nowParam}::timestamptz ORDER BY channel, purpose, effective_at DESC) latest WHERE latest.status = ${push(node.status)}${withdrawalGuard})`;
         }
       }
     };

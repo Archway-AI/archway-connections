@@ -583,10 +583,10 @@ fn write_canonical_number<S: ByteSink>(raw: &str, sink: &mut S) {
     } else if abs < 1e-6 {
         let s = format!("{v:e}");
         sink.push_bytes(s.as_bytes());
-    } else if abs >= 1.0 && v.fract() == 0.0 {
-        let s = format!("{v:.0}");
-        sink.push_bytes(s.as_bytes());
     } else {
+        // Rust's f64 Display uses shortest round-trip decimal formatting (Dragonbox/Ryu),
+        // matching ECMAScript Number.prototype.toString for all values in [1e-6, 1e21)
+        // including imprecise large floats like 1000000000000000100.
         let s = format!("{v}");
         sink.push_bytes(s.as_bytes());
     }

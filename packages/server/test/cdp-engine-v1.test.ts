@@ -617,4 +617,250 @@ describe("Composable CDP Engine v1.0 (Live Postgres 18)", () => {
     const afterDel = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles/${holdProfId}`, { admin: true });
     assert.equal(afterDel.json.audiences[tmpAid], undefined, "deleted audience key must be pruned from audiences_cache");
   });
+
+  it("PR #4 regressions: search/status filters, ownership rollback, endpoint erasure, shared-browser isolation, alias previousId, version rollback, manual in-app resume & non-null email_subscribed", async () => {
+    const w = await seedWorkspace(t, { slug: "cdp-pr4-regressions" });
+
+    // 1. Search filter + duplicate customer_id 409 rollback (no orphan profile) + zero-ledger email_subscribed === false!
+    const p1 = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles`, {
+      admin: true,
+      body: { customer_id: "cust_pr4_1", email: "pr4-one@example.invalid", attributes: { first_name: "Nadia", last_name: "Vance" } },
+    });
+    assert.equal(p1.status, 201, p1.text);
+    const p1Id = p1.json.profile_id as string;
+
+    const dup = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles`, {
+      admin: true,
+      body: { customer_id: "cust_pr4_1", attributes: { first_name: "Orphan" } },
+    });
+    assert.equal(dup.status, 409, dup.text);
+    assert.equal(dup.json.error, "identity_owned_by_another_profile");
+
+    const searchByName = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles?search=nadia`, { admin: true });
+    assert.equal(searchByName.status, 200);
+    assert.equal(searchByName.json.count, 1);
+    assert.equal(searchByName.json.profiles[0].profile_id, p1Id);
+
+    const searchMiss = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles?search=Orphan`, { admin: true });
+    assert.equal(searchMiss.status, 200);
+    assert.equal(searchMiss.json.count, 0, "rolled-back duplicate profile must not exist");
+
+    // Zero-ledger profile materializes boolean false (never null) for email_subscribed.
+    await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/materialize`, { admin: true, body: { emit_cohort_events: false } });
+    const p1AfterMat = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles/${p1Id}`, { admin: true });
+    assert.equal(p1AfterMat.json.traits.email_subscribed, false);
+
+    // 2. Endpoint-only email creates cdp_identities entry AND erasePerson({ email }) wipes it completely!
+    const epOnly = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles`, {
+      admin: true,
+      body: { customer_id: "cust_ep_only", attributes: { first_name: "EndpointOnly" } },
+    });
+    assert.equal(epOnly.status, 201);
+    const epOnlyId = epOnly.json.profile_id as string;
+    const epEmail = "endpoint-only@example.invalid";
+    const addEp = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles/${epOnlyId}/endpoints`, {
+      admin: true,
+      body: { channel: "email", address_or_token: epEmail },
+    });
+    assert.equal(addEp.status, 201, addEp.text);
+    const eraseEp = await t.call("POST", `/admin/v1/workspaces/${w.slug}/erasures`, {
+      admin: true,
+      body: { email: epEmail, reference: "pr4-endpoint-erasure" },
+    });
+    assert.equal(eraseEp.status, 200, eraseEp.text);
+    const afterEraseEp = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles/${epOnlyId}`, { admin: true });
+    assert.equal(afterEraseEp.status, 404);
+    assert.equal(afterEraseEp.json.error, "profile_erased");
+
+    // 3. Shared browser isolation: shopper A owns iid_shared; new shopper B identifying on iid_shared gets a SEPARATE profile!
+    const shopA = await t.call("POST", "/v1/track", {
+      key: w.writeKey,
+      body: {
+        type: "identify",
+        event_id: "ev_shared_a",
+        event_name: "identify",
+        occurred_at: clock.toISOString(),
+        identity: { user_id: "shopper_A", instance_id: "iid_shared_browser" },
+        traits: { email: "shopper-a@example.invalid", first_name: "ShopperA" },
+        consent: { scope: "marketing" },
+      },
+    });
+    assert.equal(shopA.status, 202, shopA.text);
+
+    clock = new Date(clock.getTime() + 1_000);
+    const shopB = await t.call("POST", "/v1/track", {
+      key: w.writeKey,
+      body: {
+        type: "identify",
+        event_id: "ev_shared_b",
+        event_name: "identify",
+        occurred_at: clock.toISOString(),
+        identity: { user_id: "shopper_B", instance_id: "iid_shared_browser" },
+        traits: { email: "shopper-b@example.invalid", first_name: "ShopperB" },
+        consent: { scope: "marketing" },
+      },
+    });
+    assert.equal(shopB.status, 202, shopB.text);
+    const listA = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles?customer_id=shopper_A`, { admin: true });
+    const listB = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles?customer_id=shopper_B`, { admin: true });
+    assert.equal(listA.json.count, 1);
+    assert.equal(listB.json.count, 1);
+    assert.notEqual(listA.json.profiles[0].profile_id, listB.json.profiles[0].profile_id, "two known shoppers on a shared browser must never merge");
+
+    // 4. Segment alias(userId, previousId) without anonymousId stitches existing anonymous profile!
+    clock = new Date(clock.getTime() + 1_000);
+    const anonEv = await t.call("POST", "/v1/track", {
+      key: w.writeKey,
+      body: {
+        event_id: "ev_alias_anon_1",
+        event_name: "product_viewed",
+        occurred_at: clock.toISOString(),
+        identity: { instance_id: "anon_prev_999" },
+        consent: { scope: "analytics" },
+      },
+    });
+    assert.equal(anonEv.status, 202, anonEv.text);
+    const anonBefore = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles?search=anon_prev_999`, { admin: true });
+    assert.equal(anonBefore.json.count, 1);
+    const anonPid = anonBefore.json.profiles[0].profile_id as string;
+
+    clock = new Date(clock.getTime() + 1_000);
+    const aliasEv = await t.call("POST", "/v1/track", {
+      key: w.writeKey,
+      body: {
+        type: "alias",
+        event_id: "ev_alias_link_1",
+        event_name: "alias",
+        occurred_at: clock.toISOString(),
+        identity: { user_id: "aliased_user_999" },
+        properties: { previous_id: "anon_prev_999" },
+        consent: { scope: "analytics" },
+      },
+    });
+    assert.equal(aliasEv.status, 202, aliasEv.text);
+    const aliasedAfter = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles?customer_id=aliased_user_999`, { admin: true });
+    assert.equal(aliasedAfter.json.count, 1);
+    assert.equal(aliasedAfter.json.profiles[0].profile_id, anonPid, "alias(userId, previousId) must attach to the existing anonymous profile");
+
+    // 5. Journey active_version_id rollback + version_id conflict + status filter + manual in-app review resume!
+    const jId = randomUUID();
+    const v1Id = randomUUID();
+    const v2Id = randomUUID();
+    const gV1: JourneyGraph = {
+      journeyId: jId,
+      versionId: v1Id,
+      versionNum: 1,
+      entryNodeId: "entry",
+      exitRules: [],
+      nodes: [
+        { id: "entry", type: "entry", triggerKind: "event", eventName: "v1_trigger", next: "manual_card" },
+        { id: "manual_card", type: "send_message", channel: "in_app_feed", templateVersionId: randomUUID(), next: "after_review" },
+        { id: "after_review", type: "set_variable", key: "reviewed", value: true, next: null },
+      ],
+    };
+    const gV2: JourneyGraph = {
+      journeyId: jId,
+      versionId: v2Id,
+      versionNum: 2,
+      entryNodeId: "entry",
+      exitRules: [],
+      nodes: [{ id: "entry", type: "entry", triggerKind: "event", eventName: "v2_trigger", next: null }],
+    };
+    assert.equal(
+      (await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/journeys`, {
+        admin: true,
+        body: { journey_id: jId, name: "Rollback & Review Proof", status: "active", graph: gV1, node_statuses: { manual_card: "manual" } },
+      })).status,
+      201,
+    );
+    assert.equal(
+      (await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/journeys`, {
+        admin: true,
+        body: { journey_id: jId, name: "Rollback & Review Proof", status: "active", graph: gV2 },
+      })).status,
+      201,
+    );
+    // Conflicting version_id reuse across another journey must fail closed with 409!
+    const badVer = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/journeys`, {
+      admin: true,
+      body: { journey_id: randomUUID(), name: "Steal Version", status: "draft", graph: { ...gV1 } },
+    });
+    assert.equal(badVer.status, 409);
+    assert.equal(badVer.json.error, "version_id_conflict");
+
+    // Roll back active_version_id to v1!
+    assert.equal(
+      (await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/journeys`, {
+        admin: true,
+        body: { journey_id: jId, name: "Rollback & Review Proof", status: "active", graph: gV1, node_statuses: { manual_card: "manual" } },
+      })).status,
+      201,
+    );
+
+    // Manual enroll must pin v1 (not higher version_num v2)!
+    const enr = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/journeys/${jId}/enroll`, {
+      admin: true,
+      body: { profile_id: p1Id },
+    });
+    assert.equal(enr.status, 201, enr.text);
+    const runId = enr.json.run_id as string;
+
+    const channelPort = new HttpCampaignsChannelActionPort({ db: t.deps.db, now: () => clock });
+    const w1 = await runJourneyWorkerCycle(t.deps, { workerId: "jw-pr4", channelPort });
+    assert.equal(w1.waiting, 1);
+
+    // Runs endpoint honors ?status=awaiting_review (and returns 0 for ?status=failed)!
+    const runsReview = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/journeys/${jId}/runs?status=awaiting_review`, { admin: true });
+    assert.equal(runsReview.status, 200);
+    assert.equal(runsReview.json.runs.length, 1);
+    assert.equal(runsReview.json.runs[0].journey_version_id, v1Id, "manual enroll must respect rolled-back active_version_id");
+    const runsFailed = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/journeys/${jId}/runs?status=failed`, { admin: true });
+    assert.equal(runsFailed.json.runs.length, 0);
+
+    // Queued review card is NOT visible in live inbox until approved via /resume!
+    const queuedRows = await t.deps.db.execute<{ delivery_status: string }>(
+      sql`SELECT delivery_status FROM in_app_messages WHERE workspace_id = ${w.workspaceId}::uuid AND journey_run_id = ${runId}::uuid`,
+    );
+    assert.equal(queuedRows.rows.length, 1);
+    assert.equal(queuedRows.rows[0]!.delivery_status, "queued");
+
+    const resumed = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/journeys/${jId}/runs/${runId}/resume`, {
+      admin: true,
+      body: { action: "approve" },
+    });
+    assert.equal(resumed.status, 200, resumed.text);
+    assert.equal(resumed.json.status, "waiting_time");
+    assert.equal(resumed.json.current_node_id, "after_review");
+    assert.equal(resumed.json.released_in_app_count, 1);
+
+    const w2 = await runJourneyWorkerCycle(t.deps, { workerId: "jw-pr4", channelPort });
+    assert.equal(w2.completed, 1);
+
+    // 6. Unconfigured Campaigns retract throws (keeping retraction_pending), and network failure on send defers cleanly!
+    await assert.rejects(
+      () => channelPort.retract(`run:${w.workspaceId}:${runId}:q1`, "purchase", w.workspaceId),
+      /not configured/,
+    );
+    const flakyPort = new HttpCampaignsChannelActionPort({
+      db: t.deps.db,
+      campaignsBaseUrl: "http://127.0.0.1:4310",
+      campaignsAdminKey: "test-key",
+      fetch: async () => {
+        throw new Error("ECONNRESET");
+      },
+      now: () => clock,
+    });
+    const deferredSend = await flakyPort.send({
+      workspaceId: w.workspaceId,
+      journeyId: jId,
+      journeyRunId: runId,
+      nodeId: "email_1",
+      profileId: p1Id,
+      channel: "email",
+      templateVersionId: randomUUID(),
+      idempotencyKey: "k-net-err",
+      contextVars: {},
+    });
+    assert.equal(deferredSend.status, "deferred");
+  });
 });

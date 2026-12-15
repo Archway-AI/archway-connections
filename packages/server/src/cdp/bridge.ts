@@ -10,7 +10,7 @@ import {
   JourneyGraphSchema,
 } from "@archwayai/connections-cdp";
 import type { ProfilePatchOp } from "@archwayai/connections-cdp";
-import { reconcileEffectiveAt } from "@archwayai/connections-spec";
+import { isPoisonIdentityId, reconcileEffectiveAt } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import { withdrawalFor } from "../consent-withdrawal.ts";
@@ -191,6 +191,16 @@ async function mergeAnonProfileIntoKnown(
   return true;
 }
 
+/** Extracts lookup & lock person keys for Segment-compatible `alias` events carrying `properties.previous_id`. */
+export function aliasPreviousPersonKeys(event: ArchwayEvent): string[] {
+  if (event.type !== "alias") return [];
+  const rawPrev = typeof event.properties?.previous_id === "string" ? event.properties.previous_id.trim() : "";
+  if (!rawPrev || isPoisonIdentityId(rawPrev)) return [];
+  const keys = new Set<string>([`iid:${rawPrev}`, `uid:${rawPrev}`]);
+  if (UUID_RE.test(rawPrev)) keys.add(`uid:${canonicalUuid(rawPrev)}`);
+  return [...keys];
+}
+
 function identityPairsFromPersonKeys(keys: readonly string[]): { idTypes: string[]; idValues: string[]; directProfileIds: string[] } {
   const idTypes: string[] = [];
   const idValues: string[] = [];
@@ -337,60 +347,89 @@ export async function projectEventToCdpAndJourneys(
     if (await hasActiveEngineSource(tx, row.workspaceId)) return EMPTY_RESULT;
   }
 
-  const lookup = identityPairsFromPersonKeys(row.personKeys);
-  if (lookup.idTypes.length === 0 && lookup.directProfileIds.length === 0) return EMPTY_RESULT;
+  const event = storedEvent(row.payload);
+  const aliasPrevKeys = row.type === "alias" ? aliasPreviousPersonKeys(event) : [];
+  const currentLookup = identityPairsFromPersonKeys(row.personKeys);
+  const prevLookup = aliasPrevKeys.length > 0 ? identityPairsFromPersonKeys(aliasPrevKeys) : { idTypes: [], idValues: [], directProfileIds: [] };
+  if (
+    currentLookup.idTypes.length === 0 &&
+    currentLookup.directProfileIds.length === 0 &&
+    prevLookup.idTypes.length === 0 &&
+    prevLookup.directProfileIds.length === 0
+  ) {
+    return EMPTY_RESULT;
+  }
 
   const pgTextArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}`), sql`, `)}]::text[]`;
   const pgUuidArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}::uuid`), sql`, `)}]::uuid[]`;
 
   // Rank direct user-ID UUID profile matches alongside authoritative customer_id identities (priority 10),
-  // strictly ahead of weaker shared-browser instance_id matches (priority 40+).
-  const candidates: Array<{ profileId: string; priority: number; firstSeenMs: number }> = [];
+  // strictly ahead of weaker shared-browser instance_id / alias previous_id matches (priority 40+).
+  const candidates: Array<{ profileId: string; priority: number; firstSeenMs: number; fromCurrentKnown: boolean }> = [];
 
-  if (lookup.idTypes.length > 0) {
-    const res = await tx.db.execute<{ profile_id: string; priority: number; first_seen_at: Date | string }>(
-      sql`SELECT i.profile_id, i.priority, i.first_seen_at
-          FROM cdp_identities i
-          JOIN unnest(${pgTextArray(lookup.idTypes)}, ${pgTextArray(lookup.idValues)}) AS q(id_type, id_value_norm)
-            ON i.id_type = q.id_type
-           AND (
-             i.id_value_norm = q.id_value_norm
-             OR (
-               i.id_type IN ('customer_id', 'external_id')
-               AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-               AND lower(i.id_value_norm) = lower(q.id_value_norm)
+  const queryIdentityCandidates = async (
+    lk: { idTypes: string[]; idValues: string[]; directProfileIds: string[] },
+    isCurrentEventKey: boolean,
+  ) => {
+    if (lk.idTypes.length > 0) {
+      const res = await tx.db.execute<{ profile_id: string; priority: number; first_seen_at: Date | string }>(
+        sql`SELECT i.profile_id, i.priority, i.first_seen_at
+            FROM cdp_identities i
+            JOIN unnest(${pgTextArray(lk.idTypes)}, ${pgTextArray(lk.idValues)}) AS q(id_type, id_value_norm)
+              ON i.id_type = q.id_type
+             AND (
+               i.id_value_norm = q.id_value_norm
+               OR (
+                 i.id_type IN ('customer_id', 'external_id')
+                 AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                 AND lower(i.id_value_norm) = lower(q.id_value_norm)
+               )
              )
-           )
-          WHERE i.workspace_id = ${row.workspaceId}::uuid
-          ORDER BY i.priority ASC, i.first_seen_at ASC`,
-    );
-    for (const r of res.rows) {
-      const ts = r.first_seen_at instanceof Date ? r.first_seen_at.getTime() : Date.parse(String(r.first_seen_at));
-      candidates.push({
-        profileId: canonicalUuid(String(r.profile_id)),
-        priority: Number(r.priority ?? 100),
-        firstSeenMs: Number.isFinite(ts) ? ts : 0,
-      });
+            WHERE i.workspace_id = ${row.workspaceId}::uuid
+            ORDER BY i.priority ASC, i.first_seen_at ASC`,
+      );
+      for (const r of res.rows) {
+        const ts = r.first_seen_at instanceof Date ? r.first_seen_at.getTime() : Date.parse(String(r.first_seen_at));
+        const prio = Number(r.priority ?? 100);
+        candidates.push({
+          profileId: canonicalUuid(String(r.profile_id)),
+          // Previous-id alias matches must never outrank the event's current authoritative identity.
+          priority: isCurrentEventKey ? prio : Math.max(prio, 40),
+          firstSeenMs: Number.isFinite(ts) ? ts : 0,
+          fromCurrentKnown: isCurrentEventKey && prio < 40,
+        });
+      }
     }
+    if (lk.directProfileIds.length > 0) {
+      const res = await tx.db.execute<{ profile_id: string; created_at: Date | string }>(
+        sql`SELECT profile_id, created_at FROM cdp_profiles
+            WHERE workspace_id = ${row.workspaceId}::uuid
+              AND profile_id = ANY(${pgUuidArray(lk.directProfileIds)})`,
+      );
+      for (const r of res.rows) {
+        const ts = r.created_at instanceof Date ? r.created_at.getTime() : Date.parse(String(r.created_at));
+        candidates.push({
+          profileId: canonicalUuid(String(r.profile_id)),
+          priority: isCurrentEventKey ? 10 : 40,
+          firstSeenMs: Number.isFinite(ts) ? ts : 0,
+          fromCurrentKnown: isCurrentEventKey,
+        });
+      }
+    }
+  };
+
+  await queryIdentityCandidates(currentLookup, true);
+  if (aliasPrevKeys.length > 0) {
+    await queryIdentityCandidates(prevLookup, false);
   }
 
-  if (lookup.directProfileIds.length > 0) {
-    const res = await tx.db.execute<{ profile_id: string; created_at: Date | string }>(
-      sql`SELECT profile_id, created_at FROM cdp_profiles
-          WHERE workspace_id = ${row.workspaceId}::uuid
-            AND profile_id = ANY(${pgUuidArray(lookup.directProfileIds)})`,
-    );
-    for (const r of res.rows) {
-      const ts = r.created_at instanceof Date ? r.created_at.getTime() : Date.parse(String(r.created_at));
-      candidates.push({
-        profileId: canonicalUuid(String(r.profile_id)),
-        priority: 10,
-        firstSeenMs: Number.isFinite(ts) ? ts : 0,
-      });
-    }
-  }
-
-  candidates.sort((a, b) => a.priority - b.priority || a.firstSeenMs - b.firstSeenMs || a.profileId.localeCompare(b.profileId));
+  candidates.sort(
+    (a, b) =>
+      Number(b.fromCurrentKnown) - Number(a.fromCurrentKnown) ||
+      a.priority - b.priority ||
+      a.firstSeenMs - b.firstSeenMs ||
+      a.profileId.localeCompare(b.profileId),
+  );
   const matchedProfiles: string[] = [];
   const seen = new Set<string>();
   for (const c of candidates) {
@@ -400,7 +439,6 @@ export async function projectEventToCdpAndJourneys(
     }
   }
 
-  const event = storedEvent(row.payload);
   const nowIso = nowOf(tx).toISOString();
   const effectiveAtIso = reconcileEffectiveAt({
     occurredAt: row.occurredAt.toISOString(),
@@ -415,20 +453,27 @@ export async function projectEventToCdpAndJourneys(
     instanceId: event.identity?.instance_id ?? null,
   });
 
+  const incomingHasKnownId = normalizedIds.some((id) => id.priority < 40);
   const activeProfiles: string[] = [];
-  if (matchedProfiles.length === 0) {
-    // Live Auto-IDR: materialize a brand-new CDP profile & identity links for consented incoming events!
-    if (normalizedIds.length === 0) return EMPTY_RESULT;
+  const materializeFreshProfile = async (): Promise<string | null> => {
     const rawUid = event.identity?.user_id?.trim() ?? "";
     const newProfileId = UUID_RE.test(rawUid) ? canonicalUuid(rawUid) : randomUUID();
     await acquireErasureLocks(tx.db, [profileLockKey(row.workspaceId, newProfileId)]);
-    if (await isProfileTombstoned(tx.db, row.workspaceId, newProfileId)) return EMPTY_RESULT;
+    if (await isProfileTombstoned(tx.db, row.workspaceId, newProfileId)) return null;
     await tx.db.execute(
       sql`INSERT INTO cdp_profiles (workspace_id, profile_id, created_at, updated_at)
           VALUES (${row.workspaceId}::uuid, ${newProfileId}::uuid, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
           ON CONFLICT (workspace_id, profile_id) DO NOTHING`,
     );
-    activeProfiles.push(newProfileId);
+    return newProfileId;
+  };
+
+  if (matchedProfiles.length === 0) {
+    // Live Auto-IDR: materialize a brand-new CDP profile & identity links for consented incoming events!
+    if (normalizedIds.length === 0) return EMPTY_RESULT;
+    const created = await materializeFreshProfile();
+    if (!created) return EMPTY_RESULT;
+    activeProfiles.push(created);
   } else {
     // Acquire sorted `:profile:` advisory locks strictly after ingest's `:key:` locks (global deadlock-free order).
     await acquireErasureLocks(tx.db, matchedProfiles.map((pid) => profileLockKey(row.workspaceId, pid)));
@@ -440,17 +485,39 @@ export async function projectEventToCdpAndJourneys(
     if (activeProfiles.length === 0) return EMPTY_RESULT;
   }
 
-  const primaryProfile = activeProfiles[0]!;
+  let primaryProfile = activeProfiles[0]!;
+  let remainingProfiles = activeProfiles.slice(1);
+  const primaryMatchedByCurrentKnown = candidates.some((c) => c.profileId === primaryProfile && c.fromCurrentKnown);
+
+  // Shared-browser known-shopper isolation: if the event carries a NEW known identity (`user_id`/`email`/`phone`)
+  // that did NOT match any existing known profile, and the browser/previous_id matched a profile that ALREADY owns
+  // a known identity (shopper A), NEVER attach shopper B's identities onto shopper A — materialize a separate profile!
+  if (incomingHasKnownId && !primaryMatchedByCurrentKnown) {
+    const existingKnown = await tx.db.execute<{ hit: number }>(
+      sql`SELECT 1 AS hit FROM cdp_identities
+          WHERE workspace_id = ${row.workspaceId}::uuid
+            AND profile_id = ${primaryProfile}::uuid
+            AND priority < 40
+          LIMIT 1`,
+    );
+    if (existingKnown.rows.length > 0) {
+      const created = await materializeFreshProfile();
+      if (!created) return EMPTY_RESULT;
+      remainingProfiles = activeProfiles;
+      primaryProfile = created;
+    }
+  }
+
   const mergedFromProfileIds: string[] = [];
 
   // Governed anon->known auto-merge: ONLY on explicit `identify` / `alias` events (never on passive `track` /
   // `orders/paid` webhooks, protecting shared-browser shoppers!), absorb strictly anonymous-only secondary profiles.
   const isIdentityBindingEvent = row.type === "identify" || row.type === "alias";
   const primaryHasKnownId =
-    normalizedIds.some((id) => id.priority < 40) ||
+    incomingHasKnownId ||
     candidates.some((c) => c.profileId === primaryProfile && c.priority < 40);
-  if (isIdentityBindingEvent && primaryHasKnownId && activeProfiles.length > 1) {
-    for (const otherPid of activeProfiles.slice(1)) {
+  if (isIdentityBindingEvent && primaryHasKnownId && remainingProfiles.length > 0) {
+    for (const otherPid of remainingProfiles) {
       const merged = await mergeAnonProfileIntoKnown(tx, row.workspaceId, otherPid, primaryProfile, nowIso);
       if (merged) mergedFromProfileIds.push(otherPid);
     }
@@ -555,8 +622,8 @@ export async function projectEventToCdpAndJourneys(
   // Restrict journey exits to the resolved primary profile plus any profiles explicitly merged into it,
   // so shared-browser co-occurring instance_ids belonging to another unmerged shopper are never retracted.
   let exitProfiles: string[] = [primaryProfile];
-  if (activeProfiles.length > 1) {
-    const others = activeProfiles.slice(1);
+  if (remainingProfiles.length > 0) {
+    const others = remainingProfiles;
     const mergedRes = await tx.db.execute<{ from_profile_id: string }>(
       sql`WITH RECURSIVE lineage AS (
             SELECT from_profile_id, to_profile_id
@@ -660,7 +727,9 @@ export async function projectEventToCdpAndJourneys(
         JOIN LATERAL (
           SELECT version_id, graph_json
           FROM journey_versions
-          WHERE workspace_id = j.workspace_id AND journey_id = j.journey_id
+          WHERE workspace_id = j.workspace_id
+            AND journey_id = j.journey_id
+            AND (j.active_version_id IS NULL OR version_id = j.active_version_id)
           ORDER BY version_num DESC
           LIMIT 1
         ) jv ON true

@@ -1,9 +1,10 @@
 // HTTP ChannelActionPort bridging Connections' Unified JourneyEngine to Archway Campaigns'
 // `/internal/channels/send` & `/internal/channels/retract` boundary, plus direct local writes for `in_app_feed`.
-import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { ChannelActionPort } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
+import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
 
 export interface HttpCampaignsChannelPortOptions {
   readonly db: Db;
@@ -18,6 +19,18 @@ export interface HttpCampaignsChannelPortOptions {
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Deterministic RFC-4122-shaped UUID derived from `(workspaceId, idempotencyKey)` so retries never duplicate in-app cards. */
+export function deterministicInAppMessageId(workspaceId: string, idempotencyKey: string): string {
+  const bytes = createHash("sha256")
+    .update(`inapp:${workspaceId.toLowerCase()}:${idempotencyKey}`, "utf8")
+    .digest()
+    .subarray(0, 16);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
 
 export class HttpCampaignsChannelActionPort implements ChannelActionPort {
   private readonly db: Db;
@@ -51,30 +64,63 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
   async send(req: Parameters<ChannelActionPort["send"]>[0]): ReturnType<ChannelActionPort["send"]> {
     const nowIso = this.now().toISOString();
 
-    // 1. Local persistent Bell Notification Inbox feed writes directly into `in_app_messages` fenced on active run.
+    // 1. Local persistent Bell Notification Inbox feed writes directly into `in_app_messages`, serialized via
+    //    shared profile/erasure advisory locks + `journey_runs ... FOR UPDATE`, and idempotent on `idempotencyKey`.
     if (req.channel === "in_app_feed" || req.channel === "in_app_modal") {
-      const messageId = randomUUID();
+      const profileId = canonicalUuid(req.profileId);
+      const messageId = deterministicInAppMessageId(req.workspaceId, req.idempotencyKey);
       const payloadJson = JSON.stringify({
         template_version_id: req.templateVersionId,
         node_id: req.nodeId,
         ...(typeof req.contextVars.title === "string" ? { title: req.contextVars.title } : {}),
         ...(typeof req.contextVars.body === "string" ? { body: req.contextVars.body } : {}),
       });
-      const res = await this.db.execute<{ message_id: string }>(
-        sql`INSERT INTO in_app_messages (
-              workspace_id, message_id, profile_id, feed_id, source_module, journey_run_id, payload_json, delivery_status, created_at
-            )
-            SELECT ${req.workspaceId}::uuid, ${messageId}::uuid, ${req.profileId}::uuid, 'default', 'journeys', ${req.journeyRunId}::uuid, ${payloadJson}::jsonb, 'delivered', ${nowIso}::timestamptz
-            WHERE EXISTS (
-              SELECT 1 FROM journey_runs r
-              WHERE r.workspace_id = ${req.workspaceId}::uuid
-                AND r.run_id = ${req.journeyRunId}::uuid
-                AND r.profile_id = ${req.profileId}::uuid
-                AND r.status IN ('running', 'waiting_time', 'waiting_event', 'waiting_delivery')
-            )
-            RETURNING message_id`,
-      );
-      if (!res.rows[0]) {
+      const lockKeys = [
+        ...new Set([
+          ...erasureGuardsForKeys(req.workspaceId, [`uid:${profileId}`]).lockKeys,
+          profileLockKey(req.workspaceId, profileId),
+        ]),
+      ];
+
+      const outcome = await this.db.transaction(async (rawTx) => {
+        const txDb = rawTx as unknown as Db;
+        await acquireErasureLocks(txDb, lockKeys);
+        if (await isProfileTombstoned(txDb, req.workspaceId, profileId)) {
+          return "suppressed" as const;
+        }
+        const runRes = await txDb.execute<{ status: string }>(
+          sql`SELECT status FROM journey_runs
+              WHERE workspace_id = ${req.workspaceId}::uuid
+                AND run_id = ${req.journeyRunId}::uuid
+                AND profile_id = ${profileId}::uuid
+              FOR UPDATE`,
+        );
+        const runStatus = runRes.rows[0]?.status;
+        if (!runStatus || !["running", "waiting_time", "waiting_event", "waiting_delivery"].includes(runStatus)) {
+          return "suppressed" as const;
+        }
+        const ins = await txDb.execute<{ message_id: string }>(
+          sql`INSERT INTO in_app_messages (
+                workspace_id, message_id, profile_id, feed_id, source_module, journey_run_id, payload_json, delivery_status, created_at
+              ) VALUES (
+                ${req.workspaceId}::uuid, ${messageId}::uuid, ${profileId}::uuid, 'default', 'journeys', ${req.journeyRunId}::uuid, ${payloadJson}::jsonb, 'delivered', ${nowIso}::timestamptz
+              )
+              ON CONFLICT (workspace_id, message_id) DO NOTHING
+              RETURNING message_id`,
+        );
+        if (ins.rows[0]) return "delivered" as const;
+        // Idempotent retry: preserve existing delivery outcome without creating duplicate cards.
+        const existing = await txDb.execute<{ delivery_status: string; retracted_at: Date | string | null }>(
+          sql`SELECT delivery_status, retracted_at FROM in_app_messages
+              WHERE workspace_id = ${req.workspaceId}::uuid AND message_id = ${messageId}::uuid
+              LIMIT 1`,
+        );
+        if (existing.rows[0] && existing.rows[0].retracted_at === null && existing.rows[0].delivery_status === "delivered") {
+          return "delivered" as const;
+        }
+        return "suppressed" as const;
+      });
+      if (outcome !== "delivered") {
         return { sendId: messageId, status: "suppressed" };
       }
       return { sendId: `inapp:${messageId}`, status: "delivered" };
@@ -113,33 +159,41 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
         ? req.contextVars.from_email
         : this.defaultFromEmail;
 
-    const res = await this.fetchImpl(`${this.baseUrl}/internal/channels/send`, {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        authorization: `Bearer ${this.adminKey}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        workspace_id: req.workspaceId,
-        flow_id: req.journeyId,
-        version_id: versionId,
-        journey_run_id: req.journeyRunId,
-        node_id: req.nodeId,
-        profile_id: req.profileId,
-        template_version_id: req.templateVersionId,
-        subject,
-        from_name: fromName,
-        from_email: fromEmail,
-        idempotency_key: req.idempotencyKey,
-        ...(nodeMode ? { node_mode: nodeMode } : {}),
-        ...(typeof req.contextVars.__exit_event === "string" ? { exit_event: req.contextVars.__exit_event } : {}),
-        ...(typeof req.contextVars.__cycle_id === "string" ? { cycle_id: req.contextVars.__cycle_id } : {}),
-      }),
-      ...(this.timeoutMs > 0 ? { signal: AbortSignal.timeout(this.timeoutMs) } : {}),
-    });
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.baseUrl}/internal/channels/send`, {
+        method: "POST",
+        redirect: "error",
+        headers: {
+          authorization: `Bearer ${this.adminKey}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          workspace_id: req.workspaceId,
+          flow_id: req.journeyId,
+          version_id: versionId,
+          journey_run_id: req.journeyRunId,
+          node_id: req.nodeId,
+          profile_id: req.profileId,
+          template_version_id: req.templateVersionId,
+          subject,
+          from_name: fromName,
+          from_email: fromEmail,
+          idempotency_key: req.idempotencyKey,
+          ...(nodeMode ? { node_mode: nodeMode } : {}),
+          ...(typeof req.contextVars.__exit_event === "string" ? { exit_event: req.contextVars.__exit_event } : {}),
+          ...(typeof req.contextVars.__cycle_id === "string" ? { cycle_id: req.contextVars.__cycle_id } : {}),
+        }),
+        ...(this.timeoutMs > 0 ? { signal: AbortSignal.timeout(this.timeoutMs) } : {}),
+      });
+    } catch {
+      // Transient transport failures (connection refused/reset, DNS blip, AbortSignal timeout) defer cleanly
+      // and retry safely under the same idempotency_key instead of permanently failing the journey run.
+      return { sendId: `deferred:${req.idempotencyKey}`, status: "deferred" };
+    }
 
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       if (res.status === 503 || res.status === 429 || res.status >= 500) {
         return { sendId: `deferred:${req.idempotencyKey}`, status: "deferred" };
       }
@@ -183,12 +237,14 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
       );
       return;
     }
-    if (!this.baseUrl || !this.adminKey) return;
     // HTTP retraction call for held review queue items in Campaigns.
     const [runWs, journeyRunId] = sendId.startsWith("run:") ? sendId.slice(4).split(":") : [null, null];
     if (!runWs || !journeyRunId) return;
     if (workspaceId && runWs.toLowerCase() !== workspaceId.toLowerCase()) {
       throw new Error("Cross-tenant journey retraction refused.");
+    }
+    if (!this.baseUrl || !this.adminKey) {
+      throw new Error("Campaigns HTTP endpoint is not configured for external journey retraction.");
     }
     const resp = await this.fetchImpl(`${this.baseUrl}/internal/channels/retract`, {
       method: "POST",

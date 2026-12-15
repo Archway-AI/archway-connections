@@ -579,7 +579,7 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       async execute(input, ctx) {
         return requireClient(ctx).compileCdpAudience(input.workspace, {
           ir: input.ir,
-          driver: input.driver,
+          dialect: input.driver,
           context: input.context,
         });
       },
@@ -617,7 +617,7 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       inputSchema: z.object({
         workspace: WorkspaceRef,
         graph: z.record(z.string(), z.unknown()).describe("JourneyGraph JSON"),
-        profiles: z.array(z.record(z.string(), z.unknown())).min(1).max(200).describe("Synthetic SimulationProfile records"),
+        profiles: z.array(z.record(z.string(), z.unknown())).min(1).max(100).describe("Synthetic SimulationProfile records"),
         horizon_sec: z.number().int().min(60).max(31_536_000).optional(),
         node_statuses: z.record(z.string(), z.enum(["draft", "manual", "live", "disabled"])).optional(),
       }),
