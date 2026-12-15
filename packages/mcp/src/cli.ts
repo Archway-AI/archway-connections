@@ -35,6 +35,14 @@ Usage:
   archway-connections retl run <workspace> <syncId>               Propose (or with --confirm + CONNECTIONS_MCP_ALLOW_MUTATIONS=1, run) sync
   archway-connections replay <workspace> <destinationId>          Propose/run replay --from ISO --to ISO [--mode failed|all] [--confirm]
   archway-connections verify-webhook                              Verify x-archway-signature --signature SIG --secret-env VAR --body RAW|--body-file PATH
+  archway-connections cdp profiles <workspace>                    List privacy-filtered CDP profiles [--search Q] [--audience-id ID] [--limit N]
+  archway-connections cdp profile <workspace> <profileId>         Inspect complete Profile 360 view
+  archway-connections cdp audiences <workspace>                   List saved CDP audiences
+  archway-connections cdp explain <workspace> <audId> <profileId> Explain per-clause audience qualification
+  archway-connections cdp journeys <workspace>                    List CDP journeys & per-node statuses
+  archway-connections cdp journey-runs <workspace> <journeyId>    List journey execution runs [--status X] [--limit N]
+  archway-connections cdp node-status <ws> <journeyId> <nodeId>   Propose/set node mode --status draft|manual|live|disabled [--confirm]
+  archway-connections cdp materialize <workspace>                 Propose/run SQL traits & audience refresh [--emit-cohort-events] [--confirm]
 
 Global flags:
   --url <url>             Connections server base URL (default: env CONNECTIONS_URL)
@@ -90,6 +98,10 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         "secret-env": { type: "string" },
         body: { type: "string" },
         "body-file": { type: "string" },
+        search: { type: "string" },
+        "audience-id": { type: "string" },
+        offset: { type: "string" },
+        "emit-cohort-events": { type: "boolean", default: false },
       },
     });
   } catch (e) {
@@ -241,6 +253,62 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
           secret_env: values["secret-env"],
           secret: values.secret,
         });
+      }
+      case "cdp": {
+        const sub = positionals[1];
+        if (sub === "profiles") {
+          return await invoke("cdp_list_profiles", {
+            workspace: positionals[2],
+            search: values.search,
+            audience_id: values["audience-id"],
+            limit: numArg(values.limit),
+            offset: numArg(values.offset),
+          });
+        }
+        if (sub === "profile") {
+          return await invoke("cdp_get_profile", { workspace: positionals[2], profile_id: positionals[3] });
+        }
+        if (sub === "audiences") {
+          return await invoke("cdp_list_audiences", { workspace: positionals[2] });
+        }
+        if (sub === "explain") {
+          return await invoke("cdp_explain_audience", {
+            workspace: positionals[2],
+            audience_id: positionals[3],
+            profile_id: positionals[4],
+          });
+        }
+        if (sub === "journeys") {
+          return await invoke("cdp_list_journeys", { workspace: positionals[2] });
+        }
+        if (sub === "journey-runs") {
+          return await invoke("cdp_list_journey_runs", {
+            workspace: positionals[2],
+            journey_id: positionals[3],
+            status: values.status,
+            limit: numArg(values.limit),
+          });
+        }
+        if (sub === "node-status") {
+          return await invoke("cdp_set_journey_node_status", {
+            workspace: positionals[2],
+            journey_id: positionals[3],
+            node_id: positionals[4],
+            status: values.status,
+            confirm: values.confirm,
+          });
+        }
+        if (sub === "materialize") {
+          return await invoke("cdp_materialize", {
+            workspace: positionals[2],
+            emit_cohort_events: values["emit-cohort-events"],
+            confirm: values.confirm,
+          });
+        }
+        io.stderr.write(
+          "Usage: archway-connections cdp <profiles|profile|audiences|explain|journeys|journey-runs|node-status|materialize> ...\n",
+        );
+        return 2;
       }
       default:
         io.stderr.write(`unknown command: ${cmd}\nRun 'archway-connections --help' for usage.\n`);

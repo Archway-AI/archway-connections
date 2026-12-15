@@ -183,7 +183,7 @@ const flushed = await nodeSdk.close();
 assert.equal(flushed.accepted, 1);
 const mcp = new ConnectionsMcpServer({ ctx: { allowMutations: false, env: {}, now: () => new Date("2026-12-11T12:00:00Z") } });
 const listRes = await mcp.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-assert.equal(listRes.result.tools.length, 18);
+assert.equal(listRes.result.tools.length, 30);
 const cliVer = execFileSync(process.execPath, ["./node_modules/@archwayai/connections-mcp/dist/cli-main.js", "--version"], { encoding: "utf8" }).trim();
 assert.equal(cliVer, MCP_SERVER_VERSION);
 const sqlFiles = readdirSync(SCHEMA_DIR).filter((f) => f.endsWith(".sql")).sort();
