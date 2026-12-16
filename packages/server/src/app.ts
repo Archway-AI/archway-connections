@@ -12,6 +12,8 @@ import type { Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
 import { z } from "zod";
+import { MoneyRequest, destinationMoney, listMoneyDestinations, preserveMoney, supportsMoney } from "./admin/destination-money.ts";
+import { moneyPage } from "./admin/money-page.ts";
 import { changeDestinations, checkPatch, Handoff, segmentHandoff } from "./admin/segment-bridge.ts";
 import { destinationHealth, listEngineRejections, listEvents, listLog, traceOrder } from "./admin/inspect.ts";
 import type { Deps } from "./deps.ts";
@@ -385,6 +387,7 @@ export function createApp(deps: Deps) {
     app.post("/internal/cron/cohorts", cohortCron);
   }
 
+  app.get("/admin/money", () => moneyPage());
   app.route("/admin/v1", adminApp(deps));
   return Object.assign(app, {
     flushLinks: flushPendingLinkClicks,
@@ -430,7 +433,7 @@ const SAMPLE_PURCHASE = (now: Date) => ({
   event_id: `test_${randomUUID()}`, event_name: "purchase", occurred_at: now.toISOString(), source: "server", environment: "test",
   identity: { instance_id: "test-client", user_id: "test-customer" }, traits: { email: "test.shopper@example.com", phone: "+15555550123", first_name: "Test", last_name: "Shopper", country: "US", postal_code: "10001" },
   context: { page_url: "https://shop.example/thank-you", user_agent: "Mozilla/5.0 (test)", ip: "203.0.113.7", click_ids: { ga: "GA1.1.1000000001.1700000000" } },
-  consent: { scope: "marketing" }, properties: { order_id: `test-${Date.now()}`, currency: "USD", value_minor: 1999, items: [{ item_id: "sku-1", quantity: 1, price_minor: 1999, name: "Test item" }] },
+  consent: { scope: "marketing" }, properties: { order_id: `test-${Date.now()}`, currency: "USD", value_minor: 1999, revenue_minor: 1999, order_total_minor: 2199, tax_minor: 200, items: [{ item_id: "sku-1", quantity: 1, price_minor: 1999, name: "Test item" }] },
 });
 
 function adminApp(deps: Deps) {
@@ -533,6 +536,7 @@ function adminApp(deps: Deps) {
   const validateConfig = (type: string, config: Record<string, unknown>, changed = true) => {
     const adapter = adapterOf(type);
     if (!adapter) return { ok: false as const, error: `unknown destination type ${type}` };
+    if (Object.hasOwn(config, "money") && !supportsMoney(adapter)) return { ok: false as const, error: "unsupported_money_destination" };
     const r = adapter.configSchema.safeParse(config);
     if (!r.success) return { ok: false as const, error: "invalid config", issues: r.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })) };
     const problem = changed ? adapter.configProblem?.(r.data as never) : undefined;
@@ -576,7 +580,7 @@ function adminApp(deps: Deps) {
       const filter = b.data.event_filter ? replacePredicates(before.eventFilter, b.data.event_filter) : before.eventFilter;
       const firstActivation = d.type === "segment" && b.data.enabled && !filter.segment_since;
       const [u] = await tx.db.update(destinations).set({
-        ...(b.data.name !== undefined ? { name: b.data.name } : {}), ...(b.data.enabled !== undefined ? { enabled: b.data.enabled } : {}), ...(b.data.config !== undefined ? { config: v.data } : {}),
+        ...(b.data.name !== undefined ? { name: b.data.name } : {}), ...(b.data.enabled !== undefined ? { enabled: b.data.enabled } : {}), ...(b.data.config !== undefined ? { config: preserveMoney(before, v.data) } : {}),
         eventFilter: firstActivation ? { ...filter, segment_since: nowOf(tx).toISOString() } : filter, ...(b.data.consent_category !== undefined ? { consentCategory: b.data.consent_category } : {}),
         ...(b.data.test_mode !== undefined ? { testMode: b.data.test_mode } : {}), ...(b.data.credential_ref !== undefined ? { credentialRef: b.data.credential_ref } : {}),
         ...(b.data.retry_window_hours !== undefined ? { retryWindowHours: b.data.retry_window_hours } : {}), ...(b.data.credential_ref !== undefined ? { needsReauthAt: null } : {}), updatedAt: nowOf(deps),
@@ -585,6 +589,22 @@ function adminApp(deps: Deps) {
       return u!;
     });
     return c.json(view(u));
+  });
+
+  admin.get("/workspaces/:ws/destination-money", async c => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    c.header("cache-control", "no-store");
+    return c.json({ destinations: await listMoneyDestinations(deps, w.id) });
+  });
+
+  admin.post("/workspaces/:ws/destinations/:id/money", async c => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const input = MoneyRequest.safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return c.json({ error: "invalid_body" }, 400);
+    c.header("cache-control", "no-store");
+    return c.json(await destinationMoney(deps, w.id, c.req.param("id"), input.data));
   });
 
   admin.post("/workspaces/:ws/destinations/:id/segment-handoff", async c => {

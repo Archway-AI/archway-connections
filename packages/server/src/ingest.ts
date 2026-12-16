@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
+import { MONEY_EVENT_NAMES } from "@archwayai/connections-sdk";
 import { applyConsentGate, ConsentBlock, consentFromCategories, effectiveScope, firstUnstorable, hasStatedConsent, legacyPersonKeyAliases, parseEvent, personKeys, sourceTrust } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope, NormalizeDefaults } from "@archwayai/connections-spec";
 import { and, desc, eq, gte, lt, lte, ne, or, sql } from "drizzle-orm";
 import { matchesCommerceId } from "./db/commerce.ts";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
-import { destinations, events, sources } from "./db/schema.ts";
+import { destinations, events, sources, workspaces } from "./db/schema.ts";
 import { errorFacts, isTransient } from "./safe-error.ts";
 import type { WithdrawalSnapshot } from "./consent-withdrawal.ts";
 import { revokeCohorts } from "./cdp/cohort-sync.ts";
@@ -270,6 +271,10 @@ async function storePreparedBatch(
   }
   const batch = prepareBatchCdpProjection(tx, source.workspaceId, lockedProfileIds);
   const tombstones = await findErasureTombstones(tx.db, source.workspaceId, [...new Set(items.flatMap((item) => item.guards.tombstoneHashes))]);
+  // Batches read destination config before event inserts acquire their workspace FK lock.
+  if (items.some(({ values }) => MONEY_EVENT_NAMES.includes(values.eventName))) {
+    await tx.db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, source.workspaceId)).for("key share");
+  }
   const dests = opts.dests ?? await tx.db.select().from(destinations).where(eq(destinations.workspaceId, source.workspaceId));
   const withdrawals = await loadWithdrawalSnapshot(tx, source.workspaceId, [...new Set(items.flatMap((item) => item.values.personKeys))]);
   const out: IngestResult[] = new Array<IngestResult>(items.length);
