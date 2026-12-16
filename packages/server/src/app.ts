@@ -37,6 +37,7 @@ import { mountAdminLinkRoutes, mountPubLinkRoutes, mountPublicLinkRoutes } from 
 import { evaluateIngressGuard } from "./ingress-guard.ts";
 import { listTrackingPlans, listTrackingViolations, MAX_TRACKING_VIOLATIONS, putTrackingPlan } from "./contracts/plans.ts";
 import { parseTrackingPlan } from "./contracts/rules.ts";
+import { applyWorkspaceConfig, diffWorkspaceConfig, exportWorkspaceConfig } from "./config-as-code.ts";
 
 export const MAX_BODY_BYTES = 512 * 1024;
 export const MAX_ADMIN_BODY_BYTES = 1024 * 1024;
@@ -797,6 +798,38 @@ function adminApp(deps: Deps) {
     if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 200" }, 400);
     return c.json(await listEngineRejections(deps, w.id, { orderId: q.order_id, limit: limit.value }));
   });
+  admin.get("/workspaces/:ws/config", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    return c.json(await exportWorkspaceConfig(deps, w.id));
+  });
+  admin.post("/workspaces/:ws/config/diff", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const body = await c.req.json().catch(() => null);
+    const desired = body && typeof body === "object" && "config" in body ? (body as { config: unknown }).config : body;
+    const res = await diffWorkspaceConfig(deps, w.id, desired);
+    if (!res.ok) {
+      if (res.cdpDisabled) return c.json({ error: "cdp_disabled" }, 404);
+      return c.json({ error: "invalid_config", validation: res.validation }, 400);
+    }
+    return c.json({ ok: true, diff: res.diff, validation: res.validation });
+  });
+  admin.post("/workspaces/:ws/config/apply", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const body = await c.req.json().catch(() => null);
+    const isEnvelope = body && typeof body === "object" && "config" in body;
+    const desired = isEnvelope ? (body as { config: unknown }).config : body;
+    const dryRun = isEnvelope ? (body as { dry_run?: unknown }).dry_run === true : false;
+    const res = await applyWorkspaceConfig(deps, w.id, desired, { dryRun });
+    if (!res.ok) {
+      if (res.cdpDisabled) return c.json({ error: "cdp_disabled" }, 404);
+      return c.json({ error: "invalid_config", validation: res.validation }, 400);
+    }
+    return c.json({ ok: true, result: res.result });
+  });
+
   mountAdminLinkRoutes(admin, deps, workspaceOf);
   if (deps.cdpEnabled) {
     mountAdminCdpRoutes(admin, deps, workspaceOf);

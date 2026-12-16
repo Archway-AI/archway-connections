@@ -31,7 +31,7 @@ const filter = z.strictObject({
   op: z.enum(["eq", "neq", "gt", "gte", "lt", "lte", "exists", "not_exists"]),
   value: scalar.optional(),
 });
-const TraitDefinitionSchema = z.strictObject({
+export const TraitDefinitionSchema = z.strictObject({
   key: identifier,
   name: z.string().trim().min(1).max(128).refine((value) => !value.includes("\0")),
   source_kind: z.enum(["events", "data_graph"]),
@@ -62,7 +62,7 @@ type ValueType = SchemaColumn["valueType"];
 type Field = { type: ValueType; expression: SQL };
 type RelationPath = readonly SchemaRelation[];
 
-class TraitDefinitionError extends Error {}
+export class TraitDefinitionError extends Error {}
 
 function getField(fields: SchemaModel["columns"] | undefined, key: string) {
   return fields && Object.hasOwn(fields, key) ? fields[key] : undefined;
@@ -380,7 +380,7 @@ async function withTraitLock<T>(deps: Deps, workspaceId: string, work: (db: Db) 
   });
 }
 
-async function upsertTrait(deps: Deps, workspaceId: string, def: TraitDefinition) {
+export async function upsertTrait(deps: Deps, workspaceId: string, def: TraitDefinition) {
   return withTraitLock(deps, workspaceId, async (db) => {
     const now = nowOf(deps).toISOString();
     buildSource(await loadDataGraph(db, workspaceId, false), def, now);

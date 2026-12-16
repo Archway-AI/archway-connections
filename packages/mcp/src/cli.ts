@@ -1,5 +1,5 @@
 // Zero-dependency CLI for Archway Connections (`archway-connections`), sharing the exact tool registry & safety gates as MCP.
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import type { Readable, Writable } from "node:stream";
 import { parseArgs } from "node:util";
 import { ConnectionsAdminClient } from "./admin-client.ts";
@@ -51,6 +51,10 @@ Usage:
   archway-connections cdp journey-runs <workspace> <journeyId>    List journey execution runs [--status X] [--limit N]
   archway-connections cdp node-status <ws> <journeyId> <nodeId>   Propose/set node mode --status draft|manual|live|disabled [--confirm]
   archway-connections cdp materialize <workspace>                 Propose/run SQL traits & audience refresh [--emit-cohort-events] [--confirm]
+  archway-connections config validate --config-json JSON|--config-file PATH
+  archway-connections config export <workspace> [--out PATH]
+  archway-connections config diff <workspace> --config-json JSON|--config-file PATH
+  archway-connections config apply <workspace> --config-json JSON|--config-file PATH [--dry-run] [--confirm --approval-digest HEX]
 
 Global flags:
   --url <url>             Connections server base URL (default: env CONNECTIONS_URL)
@@ -118,6 +122,10 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         "audience-id": { type: "string" },
         offset: { type: "string" },
         "emit-cohort-events": { type: "boolean", default: false },
+        "config-json": { type: "string" },
+        "config-file": { type: "string" },
+        out: { type: "string" },
+        "dry-run": { type: "boolean", default: false },
       },
     });
   } catch (e) {
@@ -335,6 +343,47 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         io.stderr.write(
           "Usage: archway-connections cdp <profiles|profile|audiences|explain|journeys|journey-runs|node-status|materialize> ...\n",
         );
+        return 2;
+      }
+      case "config": {
+        const sub = positionals[1];
+        const readConfigArg = (): Record<string, unknown> | undefined => {
+          const raw = values["config-file"] ? readFileSync(values["config-file"], "utf8") : values["config-json"];
+          return parseJsonArg(values["config-file"] ? "--config-file" : "--config-json", raw);
+        };
+        if (sub === "validate") {
+          return await invoke("connections_validate_config", { config: readConfigArg() });
+        }
+        if (sub === "export") {
+          const tool = tools.get("connections_export_config");
+          const check = tool!.inputSchema.safeParse({ workspace: positionals[2] });
+          if (!check.success) {
+            io.stderr.write(`invalid arguments: ${check.error.issues.map((i) => `${i.path.join(".") || "input"}: ${i.message}`).join("; ")}\n`);
+            return 2;
+          }
+          const res = await tool!.execute(check.data, ctx);
+          if (values.out && res && typeof res === "object" && "config" in res) {
+            writeFileSync(values.out, `${JSON.stringify((res as { config: unknown }).config, null, 2)}\n`, "utf8");
+          }
+          emit(res);
+          return isToolResultFailure(res) ? 1 : 0;
+        }
+        if (sub === "diff") {
+          return await invoke("connections_diff_config", {
+            workspace: positionals[2],
+            config: readConfigArg(),
+          });
+        }
+        if (sub === "apply") {
+          return await invoke("connections_apply_config", {
+            workspace: positionals[2],
+            config: readConfigArg(),
+            dry_run: values["dry-run"],
+            confirm: values.confirm,
+            approval_digest: values["approval-digest"],
+          });
+        }
+        io.stderr.write("Usage: archway-connections config <validate|export|diff|apply> ...\n");
         return 2;
       }
       default:

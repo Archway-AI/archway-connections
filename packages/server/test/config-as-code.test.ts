@@ -1,0 +1,488 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { describe, it } from "node:test";
+import { webhookAdapter } from "@archwayai/connections-destinations";
+import { ConnectionsAdminClient, runCli } from "@archwayai/connections-mcp";
+import { CONNECTIONS_CONFIG_SCHEMA_VERSION } from "@archwayai/connections-sdk";
+import type { ConnectionsWorkspaceConfigInput } from "@archwayai/connections-sdk";
+import { eq, sql } from "drizzle-orm";
+import { linkDomainConfigs } from "../src/db/schema.ts";
+import { ADMIN_KEY, createTestApp, fakeAdapter } from "./helpers.ts";
+
+function coreConfig(customDomain: string | null = "go.northwind-stage.example"): ConnectionsWorkspaceConfigInput {
+  return {
+    schemaVersion: CONNECTIONS_CONFIG_SCHEMA_VERSION,
+    sources: [
+      {
+        kind: "http",
+        name: "Storefront Web",
+        defaultConsentScope: "analytics",
+        environment: "production",
+        rateLimitPerMinute: 1200,
+        disabled: false,
+      },
+      {
+        kind: "pixel",
+        name: "Checkout Pixel",
+        defaultConsentScope: "unknown",
+        environment: "production",
+        rateLimitPerMinute: 600,
+        disabled: false,
+      },
+      {
+        kind: "engine",
+        name: "Commerce Engine",
+        defaultConsentScope: "unknown",
+        environment: "production",
+        rateLimitPerMinute: 600,
+        disabled: false,
+      },
+    ],
+    destinations: [
+      {
+        type: "fake_marketing",
+        name: "Paid Media Mock",
+        enabled: true,
+        config: { eventMap: { purchase: "OrderCompleted" } },
+        eventFilter: {
+          include: ["purchase"],
+          when: 'event_name == "purchase" && properties.value_minor >= 1000',
+        },
+        consentCategory: "marketing",
+        testMode: true,
+        credentialRef: "northwind_mkt",
+        retryWindowHours: 48,
+        maxConcurrency: 4,
+        requestsPerSecond: 25,
+      },
+      {
+        type: "webhook",
+        name: "Partner Webhook",
+        enabled: false,
+        config: { url: "https://hooks.northwind-example.test/v1/events" },
+        eventFilter: {},
+        consentCategory: "analytics",
+        testMode: true,
+        credentialRef: "northwind_wh",
+        retryWindowHours: 24,
+      },
+    ],
+    trackingPlans: [
+      {
+        name: "Draft Plan",
+        status: "draft",
+        enforcementMode: "observe",
+        rules: { allow_unlisted_events: true, events: {} },
+      },
+      {
+        name: "Prod Plan",
+        status: "active",
+        enforcementMode: "observe",
+        rules: {
+          allow_unlisted_events: true,
+          events: {
+            purchase: {
+              strip_unknown_properties: false,
+              properties: {
+                order_id: { type: "string", required: true },
+              },
+            },
+          },
+        },
+      },
+    ],
+    retlSyncs: [
+      {
+        name: "VIP Tier Sync",
+        enabled: false,
+        driver: "postgres",
+        connectionRef: "warehouse_ro",
+        querySql: "SELECT user_id, email FROM analytics.vip_users",
+        primaryKeyColumn: "user_id",
+        eventName: "identify",
+        eventType: "identify",
+        syncMode: "diff",
+        removedEventName: "vip_removed",
+        columnMapping: { user_id: "user_id", email: "email" },
+        defaultConsentScope: "analytics",
+        scheduleMinutes: 60,
+      },
+    ],
+    linkDomain: {
+      customDomain,
+      brandName: "Northwind",
+      appleTeamId: "TEAM123456",
+      appleBundleIds: ["com.northwind.app"],
+      appleAppClipIds: [],
+      applePaths: ["/l/*", "/go/*"],
+      iosAppStoreUrl: "https://apps.apple.com/app/id123456789",
+      androidPackageName: "com.northwind.app",
+      androidSha256Fingerprints: ["AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"],
+      defaultFallbackUrl: "https://northwind-example.test",
+    },
+  };
+}
+
+function cdpSection(): NonNullable<ConnectionsWorkspaceConfigInput["cdp"]> {
+  return {
+    idrPolicy: {
+      strictAuth: true,
+      maxInstanceIds: 20,
+      maxEmailHashes: 4,
+      maxPhoneHashes: 4,
+      denylistValues: ["bot@example.com"],
+      enableAccountGraph: true,
+      enableHouseholdGraph: true,
+    },
+    dataGraph: null,
+    computedTraits: [
+      {
+        key: "purchases_30d",
+        name: "Purchases 30d",
+        sourceKind: "events",
+        eventName: "purchase",
+        propertyPath: null,
+        aggregation: "count",
+        window: "30d",
+        filterJson: {},
+        enabled: true,
+      },
+    ],
+    audiences: [
+      {
+        name: "Repeat Buyers",
+        ir: {
+          version: "audience-ir/1",
+          workspaceId: "00000000-0000-4000-8000-000000000001",
+          root: {
+            kind: "group",
+            op: "and",
+            children: [
+              {
+                kind: "event",
+                eventName: "purchase",
+                quantifier: { op: ">=", value: 2 },
+                window: { kind: "last_days", days: 30 },
+              },
+            ],
+          },
+        },
+        holdoutPct: 10,
+        holdoutSalt: "repeat_v1",
+      },
+    ],
+    journeys: [
+      {
+        name: "Post Purchase Onboarding",
+        graph: {
+          entryNodeId: "n_entry",
+          nodes: [
+            { id: "n_entry", type: "entry", triggerKind: "event", eventName: "purchase", next: "n_wait" },
+            { id: "n_wait", type: "time_delay", delaySec: 3600, next: null },
+          ],
+          exitRules: [{ eventName: "order_refunded", matchCorrelationKey: false, reason: "refunded" }],
+        },
+      },
+    ],
+  };
+}
+
+describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
+  it("supports core export/diff/dry-run/apply, idempotency, webhook warning, link verification rules, cdp_disabled 404, and cross-workspace portability", async () => {
+    const t = await createTestApp({
+      cdpEnabled: false,
+      adapters: {
+        fake_marketing: fakeAdapter("fake_marketing", "marketing"),
+        webhook: webhookAdapter,
+      },
+    });
+    const admin = (method: string, path: string, body?: unknown) =>
+      t.call(method, `/admin/v1${path}`, { admin: true, ...(body !== undefined ? { body } : {}) });
+    try {
+      const wsStage = await admin("POST", "/workspaces", { slug: "stage-ws", name: "Stage" });
+      assert.equal(wsStage.status, 201);
+      const stageId = (wsStage.json as { id: string }).id;
+      const wsProd = await admin("POST", "/workspaces", { slug: "prod-ws", name: "Prod" });
+      assert.equal(wsProd.status, 201);
+
+      const initialExport = await admin("GET", "/workspaces/stage-ws/config");
+      assert.equal(initialExport.status, 200);
+      assert.equal((initialExport.json as { cdp_enabled: boolean }).cdp_enabled, false);
+      assert.equal((initialExport.json as { config: { cdp?: unknown } }).config.cdp, undefined);
+
+      const cdpRejected = await admin("POST", "/workspaces/stage-ws/config/diff", {
+        config: { ...coreConfig(), cdp: cdpSection() },
+      });
+      assert.equal(cdpRejected.status, 404);
+      assert.equal((cdpRejected.json as { error: string }).error, "cdp_disabled");
+
+      const unknownAdapter = await admin("POST", "/workspaces/stage-ws/config/diff", {
+        config: {
+          ...coreConfig(),
+          destinations: [{ type: "nonexistent_adapter", name: "Bad", config: {} }],
+        },
+      });
+      assert.equal(unknownAdapter.status, 400);
+
+      const desired = coreConfig(null);
+      const dryRun = await admin("POST", "/workspaces/stage-ws/config/apply", {
+        config: desired,
+        dry_run: true,
+      });
+      assert.equal(dryRun.status, 200);
+      const dryResult = (dryRun.json as { result: { applied: boolean; dryRun: boolean; diff: { counts: { create: number } } } }).result;
+      assert.equal(dryResult.applied, false);
+      assert.equal(dryResult.dryRun, true);
+      assert.equal(dryResult.diff.counts.create, 9);
+      const sourcesAfterDry = await admin("GET", "/workspaces/stage-ws/sources");
+      assert.equal((sourcesAfterDry.json as unknown[]).length, 0);
+
+      const withUnprovisionedWebhook: ConnectionsWorkspaceConfigInput = {
+        ...desired,
+        sources: [
+          ...desired.sources!,
+          {
+            kind: "shopify",
+            name: "Shopify Store",
+            defaultConsentScope: "unknown",
+            environment: "production",
+            rateLimitPerMinute: 600,
+            disabled: false,
+          },
+        ],
+      };
+      const firstApply = await admin("POST", "/workspaces/stage-ws/config/apply", {
+        config: withUnprovisionedWebhook,
+      });
+      assert.equal(firstApply.status, 200);
+      const firstRes = (firstApply.json as { result: { applied: boolean; appliedCounts: Record<string, number>; warnings: string[] } }).result;
+      assert.equal(firstRes.applied, true);
+      assert.equal(firstRes.appliedCounts.sources, 3);
+      assert.equal(firstRes.appliedCounts.destinations, 2);
+      assert.equal(firstRes.appliedCounts.trackingPlans, 2);
+      assert.equal(firstRes.appliedCounts.retlSyncs, 1);
+      assert.equal(firstRes.appliedCounts.linkDomain, 1);
+      assert.ok(firstRes.warnings.some((w) => w.includes("sources.Shopify Store") && w.includes("hmac_secret")));
+
+      const postDiff = await admin("POST", "/workspaces/stage-ws/config/diff", { config: desired });
+      assert.equal(postDiff.status, 200);
+      const diffBody = (postDiff.json as { diff: { inSync: boolean; counts: { create: number; update: number } } }).diff;
+      assert.equal(diffBody.inSync, true);
+      assert.equal(diffBody.counts.create, 0);
+      assert.equal(diffBody.counts.update, 0);
+
+      const secondApply = await admin("POST", "/workspaces/stage-ws/config/apply", { config: desired });
+      const secondRes = (secondApply.json as { result: { beforeDigest: string; afterDigest: string; appliedCounts: Record<string, number> } }).result;
+      assert.equal(secondRes.beforeDigest, secondRes.afterDigest);
+      assert.equal(Object.values(secondRes.appliedCounts).reduce((a, b) => a + b, 0), 0);
+
+      const stageExport = await admin("GET", "/workspaces/stage-ws/config");
+      const stageExportBody = stageExport.json as { config: Record<string, unknown>; digest: string };
+      const prodApply = await admin("POST", "/workspaces/prod-ws/config/apply", {
+        config: stageExportBody.config,
+      });
+      assert.equal(prodApply.status, 200);
+      const prodExport = await admin("GET", "/workspaces/prod-ws/config");
+      assert.equal((prodExport.json as { digest: string }).digest, stageExportBody.digest);
+
+      const withDomain = coreConfig("go.northwind-stage.example");
+      await admin("POST", "/workspaces/stage-ws/config/apply", { config: withDomain });
+      const verifiedAt = new Date("2026-12-16T00:00:00.000Z");
+      await t.deps.db
+        .update(linkDomainConfigs)
+        .set({ domainVerifiedAt: verifiedAt })
+        .where(eq(linkDomainConfigs.workspaceId, stageId));
+
+      const sameDomainBrandEdit = coreConfig("go.northwind-stage.example");
+      sameDomainBrandEdit.linkDomain!.brandName = "Northwind Updated";
+      await admin("POST", "/workspaces/stage-ws/config/apply", { config: sameDomainBrandEdit });
+      const [afterSameDomain] = await t.deps.db
+        .select()
+        .from(linkDomainConfigs)
+        .where(eq(linkDomainConfigs.workspaceId, stageId));
+      assert.equal(afterSameDomain?.domainVerifiedAt?.toISOString(), verifiedAt.toISOString());
+
+      const newDomainEdit = coreConfig("links.northwind-stage.example");
+      await admin("POST", "/workspaces/stage-ws/config/apply", { config: newDomainEdit });
+      const [afterNewDomain] = await t.deps.db
+        .select()
+        .from(linkDomainConfigs)
+        .where(eq(linkDomainConfigs.workspaceId, stageId));
+      assert.equal(afterNewDomain?.domainVerifiedAt, null);
+    } finally {
+      await t.drop();
+    }
+  });
+
+  it("supports optional CDP config-as-code, active-journey version safety, cross-workspace digest parity, and CLI/MCP Decision Card gating", async () => {
+    const t = await createTestApp({
+      cdpEnabled: true,
+      adapters: {
+        fake_marketing: fakeAdapter("fake_marketing", "marketing"),
+        webhook: webhookAdapter,
+      },
+    });
+    const admin = (method: string, path: string, body?: unknown) =>
+      t.call(method, `/admin/v1${path}`, { admin: true, ...(body !== undefined ? { body } : {}) });
+    const tmpDir = mkdtempSync(join(tmpdir(), "conn-cfg-cli-"));
+    try {
+      const wsA = await admin("POST", "/workspaces", { slug: "cdp-stage", name: "CDP Stage" });
+      assert.equal(wsA.status, 201);
+      const stageId = (wsA.json as { id: string }).id;
+      const wsB = await admin("POST", "/workspaces", { slug: "cdp-prod", name: "CDP Prod" });
+      assert.equal(wsB.status, 201);
+
+      const fullDesired: ConnectionsWorkspaceConfigInput = {
+        ...coreConfig(null),
+        cdp: cdpSection(),
+      };
+
+      const fetchViaApp: typeof fetch = async (input, init) => t.app.fetch(new Request(input, init));
+      const client = new ConnectionsAdminClient({
+        baseUrl: "http://127.0.0.1",
+        adminKey: ADMIN_KEY,
+        fetch: fetchViaApp,
+      });
+
+      const applied = (await client.applyWorkspaceConfig("cdp-stage", fullDesired as unknown as Record<string, unknown>)) as {
+        result: { applied: boolean; appliedCounts: Record<string, number> };
+      };
+      assert.equal(applied.result.applied, true);
+      assert.equal(applied.result.appliedCounts.cdpIdrPolicy, 1);
+      assert.equal(applied.result.appliedCounts.cdpComputedTraits, 1);
+      assert.equal(applied.result.appliedCounts.cdpAudiences, 1);
+      assert.equal(applied.result.appliedCounts.cdpJourneys, 1);
+
+      const journeyRows = await t.deps.db.execute<{ journey_id: string; status: string; active_version_id: string }>(sql`
+        SELECT journey_id, status, active_version_id FROM journeys WHERE workspace_id = ${stageId}::uuid
+      `);
+      assert.equal(journeyRows.rows[0]?.status, "draft");
+      const journeyId = journeyRows.rows[0]!.journey_id;
+      const v1Id = journeyRows.rows[0]!.active_version_id;
+
+      const stageExport = (await client.exportWorkspaceConfig("cdp-stage")) as {
+        config: Record<string, unknown>;
+        digest: string;
+        cdp_enabled: boolean;
+      };
+      assert.equal(stageExport.cdp_enabled, true);
+
+      await client.applyWorkspaceConfig("cdp-prod", stageExport.config);
+      const prodExport = (await client.exportWorkspaceConfig("cdp-prod")) as { digest: string };
+      assert.equal(prodExport.digest, stageExport.digest);
+
+      await t.deps.db.execute(sql`
+        UPDATE journeys SET status = 'active' WHERE workspace_id = ${stageId}::uuid AND journey_id = ${journeyId}::uuid
+      `);
+
+      const updatedJourneyConfig: ConnectionsWorkspaceConfigInput = {
+        ...fullDesired,
+        cdp: {
+          ...cdpSection(),
+          journeys: [
+            {
+              name: "Post Purchase Onboarding",
+              graph: {
+                entryNodeId: "n_entry",
+                nodes: [
+                  { id: "n_entry", type: "entry", triggerKind: "event", eventName: "purchase", next: "n_wait" },
+                  { id: "n_wait", type: "time_delay", delaySec: 7200, next: null },
+                ],
+                exitRules: [{ eventName: "order_refunded", matchCorrelationKey: false, reason: "refunded" }],
+              },
+            },
+          ],
+        },
+      };
+      await client.applyWorkspaceConfig("cdp-stage", updatedJourneyConfig as unknown as Record<string, unknown>);
+
+      const afterActiveUpdate = await t.deps.db.execute<{ status: string; active_version_id: string }>(sql`
+        SELECT status, active_version_id FROM journeys WHERE workspace_id = ${stageId}::uuid AND journey_id = ${journeyId}::uuid
+      `);
+      assert.equal(afterActiveUpdate.rows[0]?.status, "active");
+      assert.equal(afterActiveUpdate.rows[0]?.active_version_id, v1Id);
+
+      const versions = await t.deps.db.execute<{ version_num: number; published_at: string | null }>(sql`
+        SELECT version_num, published_at FROM journey_versions WHERE workspace_id = ${stageId}::uuid AND journey_id = ${journeyId}::uuid ORDER BY version_num
+      `);
+      assert.equal(versions.rows.length, 2);
+      assert.equal(versions.rows[1]?.version_num, 2);
+      assert.equal(versions.rows[1]?.published_at, null);
+
+      const postDiff = (await client.diffWorkspaceConfig(
+        "cdp-stage",
+        updatedJourneyConfig as unknown as Record<string, unknown>,
+      )) as { diff: { inSync: boolean } };
+      assert.equal(postDiff.diff.inSync, true);
+
+      const execCli = async (argv: string[], env: Record<string, string> = {}) => {
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        let out = "";
+        let err = "";
+        stdout.on("data", (d) => { out += String(d); });
+        stderr.on("data", (d) => { err += String(d); });
+        const code = await runCli(argv, {
+          stdin: new PassThrough(),
+          stdout,
+          stderr,
+          env,
+          fetch: fetchViaApp,
+        });
+        return { code, out, err };
+      };
+
+      const exportedPath = join(tmpDir, "exported.json");
+      const cliExport = await execCli(
+        ["config", "export", "cdp-stage", "--out", exportedPath],
+        { CONNECTIONS_URL: "http://127.0.0.1", CONNECTIONS_ADMIN_KEY: ADMIN_KEY },
+      );
+      assert.equal(cliExport.code, 0);
+      assert.equal(JSON.parse(readFileSync(exportedPath, "utf8")).schemaVersion, CONNECTIONS_CONFIG_SCHEMA_VERSION);
+
+      const cliValidate = await execCli(["config", "validate", "--config-file", exportedPath]);
+      assert.equal(cliValidate.code, 0);
+      assert.equal(JSON.parse(cliValidate.out).valid, true);
+
+      const cliDryRun = await execCli(
+        ["config", "apply", "cdp-prod", "--config-file", exportedPath, "--dry-run"],
+        { CONNECTIONS_URL: "http://127.0.0.1", CONNECTIONS_ADMIN_KEY: ADMIN_KEY },
+      );
+      assert.equal(cliDryRun.code, 0);
+      assert.equal(JSON.parse(cliDryRun.out).result.dryRun, true);
+
+      const cliProposal = await execCli(
+        ["config", "apply", "cdp-prod", "--config-file", exportedPath],
+        { CONNECTIONS_URL: "http://127.0.0.1", CONNECTIONS_ADMIN_KEY: ADMIN_KEY },
+      );
+      assert.equal(cliProposal.code, 0);
+      const proposalJson = JSON.parse(cliProposal.out) as {
+        status: string;
+        decision_card: { payload: { digest: string } };
+      };
+      assert.equal(proposalJson.status, "proposal_required");
+      const digest = proposalJson.decision_card.payload.digest;
+      assert.equal(digest.length, 64);
+
+      const cliMissingDigest = await execCli(
+        ["config", "apply", "cdp-prod", "--config-file", exportedPath, "--confirm"],
+        { CONNECTIONS_URL: "http://127.0.0.1", CONNECTIONS_ADMIN_KEY: ADMIN_KEY, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" },
+      );
+      assert.equal(cliMissingDigest.code, 1);
+      assert.equal(JSON.parse(cliMissingDigest.out).status, "approval_mismatch");
+
+      const cliExecuted = await execCli(
+        ["config", "apply", "cdp-prod", "--config-file", exportedPath, "--confirm", "--approval-digest", digest],
+        { CONNECTIONS_URL: "http://127.0.0.1", CONNECTIONS_ADMIN_KEY: ADMIN_KEY, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" },
+      );
+      assert.equal(cliExecuted.code, 0);
+      assert.equal(JSON.parse(cliExecuted.out).status, "executed");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+      await t.drop();
+    }
+  });
+});
