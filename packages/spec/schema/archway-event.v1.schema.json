@@ -35,6 +35,11 @@
       "maxLength": 128,
       "pattern": "^[a-z][a-z0-9_]*$"
     },
+    "segment_event": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
     "occurred_at": {
       "type": "string",
       "format": "date-time",
@@ -451,6 +456,33 @@
             "version"
           ]
         }
+      }
+    },
+    "integrations": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "enum": [
+          "All",
+          "segment",
+          "amplitude",
+          "bigquery",
+          "ga4",
+          "meta",
+          "tiktok",
+          "google_ads",
+          "google_ads_data_manager",
+          "klaviyo",
+          "clickhouse",
+          "webhook",
+          "slack",
+          "posthog",
+          "hubspot",
+          "salesforce"
+        ]
+      },
+      "additionalProperties": {
+        "type": "boolean"
       }
     },
     "consent": {

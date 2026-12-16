@@ -162,6 +162,9 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
       const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
       calls.push({ method: init?.method ?? "GET", url: String(input), body });
+      if (String(input).endsWith("/destinations")) {
+        return Response.json([{ id: "dest_1", event_filter: { source_ids: ["018f1483-cc54-716e-bf15-1cb35925ae15"], include: ["page_view"] } }]);
+      }
       if (String(input).endsWith("/run")) {
         return new Response(
           JSON.stringify({
@@ -218,6 +221,13 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
     });
     assert.equal((exec!.result as { structuredContent: { status: string } }).structuredContent.status, "executed");
     assert.equal((calls.at(-1)!.body as { dry_run: boolean }).dry_run, false);
+    await liveServer.handleMessage({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "connections_update_destination_filter", arguments: { workspace: "shop", destination_id: "dest_1", exclude: ["purchase"], confirm: true } },
+    });
+    assert.deepEqual(calls.at(-1)?.body, { event_filter: { include: ["page_view"], exclude: ["purchase"] } });
   });
 
   it("CLI executes offline filter test, SQL validation, and verify-webhook cleanly", async () => {
@@ -251,11 +261,15 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
     assert.equal((JSON.parse(v.out) as { ok: boolean }).ok, true);
 
     // Failed test-send outcome (`outcomes: [{ ok: false }]`) returns exit code 1 in CLI and isError: true in MCP
-    const failedOutcomeFetch = (async () =>
-      new Response(JSON.stringify({ decision: { kind: "pending" }, outcomes: [{ ok: false, class: "drop", message: "HTTP 400" }] }), { status: 200 })) as typeof fetch;
+    const sourceId = "018f1483-cc54-716e-bf15-1cb35925ae15";
+    const requests: unknown[] = [];
+    const failedOutcomeFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      requests.push(JSON.parse(String(init?.body)));
+      return new Response(JSON.stringify({ decision: { kind: "pending" }, outcomes: [{ ok: false, class: "drop", message: "HTTP 400" }] }), { status: 200 });
+    }) as typeof fetch;
     const stdout2 = new PassThrough();
     const stderr2 = new PassThrough();
-    const failedCliCode = await runCli(["test-send", "shop", "dest_1"], {
+    const failedCliCode = await runCli(["test-send", "shop", "dest_1", "--source-id", sourceId], {
       stdin: new PassThrough(),
       stdout: stdout2,
       stderr: stderr2,
@@ -271,9 +285,10 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
       jsonrpc: "2.0",
       id: 99,
       method: "tools/call",
-      params: { name: "connections_test_send", arguments: { workspace: "shop", destination_id: "dest_1" } },
+      params: { name: "connections_test_send", arguments: { workspace: "shop", destination_id: "dest_1", source_id: sourceId } },
     });
     assert.equal((mcpFail!.result as { isError?: boolean }).isError, true);
+    assert.deepEqual(requests, [{ source_id: sourceId, live: false }, { source_id: sourceId, live: false }]);
   });
 
   it("exposes Composable CDP MCP tools and CLI subcommands with Decision Card two-key safety gates", async () => {

@@ -37,6 +37,10 @@ connections.trackOrder({
 await connections.close();
 ```
 
+## Restricting destinations
+
+Every event method accepts an optional boolean `integrations` dictionary. For example, `integrations: { All: false, Klaviyo: true }` makes only Klaviyo eligible. The SDK snapshots normalized flags when queueing the event. Unknown exclusions and non-boolean settings suppress all destinations. Source restrictions and consent still apply. Use a collector that supports [per-message controls](https://github.com/Archway-AI/archway-connections/blob/main/docs/segment-integrations.md) before migrating traffic.
+
 ## Verifying Incoming Archway Webhooks
 
 ```ts

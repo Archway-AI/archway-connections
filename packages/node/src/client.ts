@@ -5,7 +5,7 @@
 //   - Exponential backoff + Retry-After retries on transient 408/425/429/5xx/network faults; manual redirect refusal
 //   - Zero PII and zero writeKey leakage in error messages
 import { randomUUID } from "node:crypto";
-import { parseEvent, toMinor } from "@archwayai/connections-spec";
+import { normalizeIntegrations, parseEvent, toMinor } from "@archwayai/connections-spec";
 import type { ConsentScope, EventSource, PurposeState } from "@archwayai/connections-spec";
 
 export const LIBRARY_NAME = "@archwayai/connections-node";
@@ -47,6 +47,7 @@ export type CommonEventInput = {
   session_id?: string;
   traits?: Record<string, unknown>;
   context?: Record<string, unknown>;
+  integrations?: Readonly<Record<string, boolean>>;
   consent?: ConsentInput;
 };
 
@@ -617,6 +618,7 @@ export class ConnectionsClient {
       ...(Object.keys(identity).length > 0 ? { identity } : {}),
       ...(input.traits ? { traits: input.traits } : {}),
       context,
+      ...(input.integrations !== undefined ? { integrations: normalizeIntegrations(input.integrations) } : {}),
       ...(consent ? { consent } : {}),
       ...(properties && Object.keys(properties).length > 0 ? { properties } : {}),
     };

@@ -40,6 +40,13 @@ export async function depsFromEnv(env: Record<string, string | undefined> = proc
     .filter(Boolean);
   for (const prev of previousSecretKeys) key32(prev);
   const adminKey = need(env, "CONNECTIONS_ADMIN_KEY");
+  const collectorOrigins = (env.CONNECTIONS_COLLECTOR_ORIGINS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  for (const origin of collectorOrigins) {
+    const url = URL.parse(origin);
+    if (!url || !["http:", "https:"].includes(url.protocol) || origin.includes("*") || url.origin !== origin) {
+      throw new Error("CONNECTIONS_COLLECTOR_ORIGINS requires exact HTTP(S) origins without paths or wildcards");
+    }
+  }
   const { db, pool } = createDb(need(env, "DATABASE_URL"), { max: num(env, "DB_POOL_MAX") ?? 10 });
   const cdpEnabled = env.CONNECTIONS_CDP_ENABLED === "1" || env.CONNECTIONS_CDP_ENABLED?.toLowerCase() === "true";
   const trustProxy = env.TRUST_PROXY === "1" || env.TRUST_PROXY?.toLowerCase() === "true";
@@ -50,7 +57,7 @@ export async function depsFromEnv(env: Record<string, string | undefined> = proc
   const deps: Deps = {
     db, adapters: o.adapters ?? ADAPTERS, credentials: new EnvCredentialSource(env, { requireRef: true }), fetch, secretKey,
     ...(previousSecretKeys.length > 0 ? { previousSecretKeys } : {}),
-    adminKey, cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier: notifierFromEnv(env), cdpEnabled, trustProxy, ingressGuard: ingressGuardFromEnv(env),
+    adminKey, cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier: notifierFromEnv(env), cdpEnabled, trustProxy, collectorOrigins, ingressGuard: ingressGuardFromEnv(env),
     ...(num(env, "ENGINE_REPLAY_WINDOW_HOURS") ? { engineReplayWindowMs: num(env, "ENGINE_REPLAY_WINDOW_HOURS")! * 3600_000 } : {}),
     // With CLICKHOUSE_URL set, an erasure also deletes the person from ClickHouse.
     ...(env.CLICKHOUSE_URL ? { erasureSinks: [clickHouseErasureSink(env)] } : {}),

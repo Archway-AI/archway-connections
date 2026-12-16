@@ -4,6 +4,7 @@ import { z } from "zod";
 import { allowsIdentityLinking, ConsentBlock, effectiveScope } from "./consent.ts";
 import { EventEnvelope, LEGACY_PROTOCOL_VERSIONS, PROTOCOL_VERSION, sourceTrust } from "./event.ts";
 import type { ArchwayEvent, EventSource } from "./event.ts";
+import { applyBatchIntegrations, normalizeIntegrations } from "./integrations.ts";
 import { toMinor } from "./money.ts";
 import { PIXEL_EVENT_ALIASES, SEGMENT_EVENT_ALIASES, SHOPIFY_EVENT_ALIASES, toSnakeEventName } from "./names.ts";
 import { convertShopifyData } from "./shopify.ts";
@@ -328,13 +329,18 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   else if (rawType === "consent") canonical = "consent_updated";
   else if (rawName) canonical = canonicalizeName(rawName);
   out.event_name = canonical;
+  delete out.segment_event;
+  if ((!rawType || rawType === "track") && !r.event_name && str(r.event) && str(r.messageId)) {
+    out.segment_event = r.event;
+  }
   delete out.name; delete out.event;
 
   // Time.
   out.occurred_at = str(r.occurred_at) ?? str(r.timestamp) ?? str(r.originalTimestamp) ?? (defaults.now ?? new Date()).toISOString();
   const resolvedSentAt = str(r.sent_at) ?? str(r.sentAt) ?? str(defaults.sentAt);
   if (resolvedSentAt) out.sent_at = resolvedSentAt;
-  delete out.timestamp; delete out.originalTimestamp; delete out.sentAt; delete out.integrations; delete out.writeKey;
+  delete out.timestamp; delete out.originalTimestamp; delete out.sentAt; delete out.writeKey;
+  if (r.integrations !== undefined) out.integrations = normalizeIntegrations(r.integrations);
 
   // Identity (poison-ID string sentinels coerced to null; non-string canonical types preserved so EventEnvelope rejects them).
   const identity = { ...(obj(r.identity) ?? {}) };
@@ -511,6 +517,7 @@ export const BatchBody = z
   .object({
     events: z.array(z.unknown()).min(1).max(100).optional(),
     batch: z.array(z.unknown()).min(1).max(100).optional(),
+    integrations: z.unknown().optional(),
     consent: z.unknown().optional(),
     sentAt: z.string().optional(),
     sent_at: z.string().optional(),
@@ -520,7 +527,7 @@ export const BatchBody = z
     if (!list) ctx.addIssue({ code: "custom", path: ["events"], message: "provide events (or Segment batch) as an array of 1 to 100 items" });
   })
   .transform((data) => ({
-    events: (data.events ?? data.batch)!,
+    events: applyBatchIntegrations((data.events ?? data.batch)!, data.integrations),
     consent: data.consent,
     sentAt: data.sentAt ?? data.sent_at,
   }));

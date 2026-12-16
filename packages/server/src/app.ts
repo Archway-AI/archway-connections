@@ -1,13 +1,16 @@
 import { randomUUID } from "node:crypto";
+import { promisify } from "node:util";
+import { gunzip } from "node:zlib";
 import { isIP } from "node:net";
-import { applyConsentGate, BatchBody, parseEvent, personKeysOf } from "@archwayai/connections-spec";
+import { applyBatchIntegrations, applyConsentGate, BatchBody, parseEvent, personKeysOf } from "@archwayai/connections-spec";
 import { describeAdapter, FilterInputSchema, makeScrubber, MissingCredentials, scrubDeep } from "@archwayai/connections-sdk";
 import type { ActionDestinationAdapter } from "@archwayai/connections-sdk";
-import { and, eq, isNotNull, isNull, or } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { cors } from "hono/cors";
 import { z } from "zod";
 import { destinationHealth, listEngineRejections, listEvents, listLog, traceOrder } from "./admin/inspect.ts";
 import type { Deps } from "./deps.ts";
@@ -42,6 +45,7 @@ export const MAX_BODY_BYTES = 512 * 1024;
 export const MAX_ADMIN_BODY_BYTES = 1024 * 1024;
 export const MAX_BATCH_EVENTS = 100;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const decompress = promisify(gunzip);
 const ENGINE_RATE_LIMIT_PER_MIN = 600;
 const ENGINE_PREAUTH_RATE_LIMIT_PER_MIN = 1200;
 
@@ -85,7 +89,7 @@ export function createApp(deps: Deps) {
   // phone and name. This handler logs the class and code only, never the message, the request body, the query string or any parameter, and answers with no detail.
   app.onError((err, c) => {
     if (err instanceof HTTPException) return err.getResponse();
-    const line = { level: "error", msg: "request failed", method: c.req.method, path: new URL(c.req.url).pathname, ...errorFacts(err) };
+    const line = { level: "error", msg: "request failed", method: c.req.method, path: c.req.path.startsWith("/v1/projects/") ? "/v1/projects/:key/settings" : c.req.path, ...errorFacts(err) };
     if (deps.log) deps.log(line); else process.stderr.write(JSON.stringify(line) + "\n");
     return c.json({ error: "internal_error" }, 500);
   });
@@ -113,6 +117,20 @@ export function createApp(deps: Deps) {
   };
   pub.use("*", bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge }));
   pub.use("*", async (c, next) => {
+    const encoding = c.req.header("content-encoding")?.toLowerCase();
+    if (encoding && encoding !== "identity") {
+      if (encoding !== "gzip" || !["/v1/b", "/v1/batch"].includes(c.req.path)) return c.json({ error: "unsupported_encoding" }, 415);
+      const bytes = await readWebhookBytes(c.req.raw.body, MAX_BODY_BYTES);
+      if (!bytes) return tooLarge(c);
+      try {
+        const decoded = await decompress(bytes, { maxOutputLength: MAX_BODY_BYTES });
+        c.set("parsedBody", JSON.parse(decoded.toString("utf8")));
+        c.set("hasParsedBody", true);
+      } catch (err) {
+        if (err instanceof Error && "code" in err && err.code === "ERR_BUFFER_TOO_LARGE") return tooLarge(c);
+        return c.json({ error: "invalid_batch" }, 400);
+      }
+    }
     let key = writeKeyOf(c);
     if (!key) {
       const body = await readJson(c);
@@ -180,9 +198,11 @@ export function createApp(deps: Deps) {
   const handleTrack = async (c: Context<Env>) => {
     const body = await readJson(c);
     if (!body || typeof body !== "object") return c.json({ error: "invalid_json" }, 400);
-    const one = "event" in body && typeof (body as { event: unknown }).event === "object" && (body as { event: unknown }).event !== null ? (body as { event: unknown }).event : body;
+    const messages = "event" in body && body.event !== null && typeof body.event === "object"
+      ? applyBatchIntegrations([body.event], "integrations" in body ? body.integrations : undefined)
+      : [body];
     const reqMeta = meta(c);
-    const { kept, dropped } = filterWithIngressGuard(c.var.source, [one], reqMeta);
+    const { kept, dropped } = filterWithIngressGuard(c.var.source, messages, reqMeta);
     if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
     const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta));
     return c.json(s.body, s.status);
@@ -223,6 +243,7 @@ export function createApp(deps: Deps) {
   pub.post("/alias", handleTyped("alias", "alias", "alias"));
   pub.post("/a", handleTyped("alias", "alias", "alias"));
   pub.post("/consent", handleTyped("consent", "consent_updated", "consent"));
+  const collectionPaths = pub.routes.filter((r) => r.method === "POST").map((r) => "/v1" + r.path);
   mountPubLinkRoutes(pub, deps);
   const webhookLimiter = new MemoryRateLimiter();
   app.post("/v1/sources/webhooks/:provider/:sourceId", async (c) => {
@@ -306,6 +327,27 @@ export function createApp(deps: Deps) {
     app.all("/v1/inbox/*", cdpOff);
   }
 
+  const settingsPath = "/v1/projects/:writeKey/settings";
+  if (deps.collectorOrigins?.length) {
+    const collectorCors = cors({
+      origin: deps.collectorOrigins,
+      allowMethods: ["POST"],
+      allowHeaders: ["Content-Type", "Authorization", "X-Write-Key", "X-Retry-Count"],
+      exposeHeaders: ["Retry-After"],
+    });
+    for (const path of collectionPaths) app.on(["OPTIONS", "POST"], path, collectorCors);
+    app.on(["OPTIONS", "GET"], settingsPath, cors({ origin: deps.collectorOrigins, allowMethods: ["GET"] }));
+  }
+  app.get(settingsPath, async (c) => {
+    c.header("cache-control", "no-store");
+    const apiKey = c.req.param("writeKey");
+    const [source] = await deps.db.select({ id: sources.id, limit: sources.rateLimitPerMinute }).from(sources)
+      .where(and(eq(sources.kind, "pixel"), eq(sources.keyHash, sha256Hex(apiKey)), isNull(sources.disabledAt)));
+    if (!source) return c.json({ error: "unauthorized" }, 401);
+    const gate = await takeSourceSlot(deps.db, source.id, source.limit, nowOf(deps));
+    if (!gate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
+    return c.json({ integrations: { "Segment.io": { apiKey } }, metrics: { sampleRate: 0 } });
+  });
   app.route("/v1", pub);
 
   // ---- Cron: Vercel cron calls with GET and `Authorization: Bearer $CRON_SECRET`; POST serves other schedulers.
@@ -349,17 +391,37 @@ export function createApp(deps: Deps) {
   });
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+const SourceId = z.uuid().toLowerCase();
+const SourceIds = z.array(SourceId).min(1).transform((ids) => [...new Set(ids)]);
+const EventFilter = z.strictObject({
+  source_ids: SourceIds.optional(),
+  include: z.array(z.string()).optional(),
+  exclude: z.array(z.string()).optional(),
+  when: FilterInputSchema.optional(),
+});
 const DestinationInput = z.object({
   type: z.string().min(1),
   name: z.string().min(1).max(128),
   enabled: z.boolean().optional(),
   config: z.record(z.string(), z.unknown()).optional(),
-  event_filter: z.object({ include: z.array(z.string()).optional(), exclude: z.array(z.string()).optional(), when: FilterInputSchema.optional() }).optional(),
+  event_filter: EventFilter.optional(),
   consent_category: z.enum(["marketing", "analytics"]).nullable().optional(),
   test_mode: z.boolean().optional(),
   credential_ref: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/, "credential_ref must contain only letters, digits, underscores, or hyphens").nullable().optional(),
   retry_window_hours: z.number().int().min(1).max(24 * 14).optional(),
 });
+
+const FilterPatch = EventFilter.extend({ source_ids: SourceIds.nullish() });
+const DestinationPatch = DestinationInput.partial().extend({ event_filter: FilterPatch.optional() });
+
+function replacePredicates({ source_ids, ...predicates }: z.infer<typeof FilterPatch>) {
+  if (source_ids === null) return predicates;
+  if (source_ids) return { ...predicates, source_ids };
+  // Older clients replace predicates without knowing about source restrictions. Preserve the list at write time.
+  return sql`(${destinations.eventFilter} - 'include' - 'exclude' - 'when') || ${JSON.stringify(predicates)}::jsonb`;
+}
 
 const SAMPLE_PURCHASE = (now: Date) => ({
   event_id: `test_${randomUUID()}`, event_name: "purchase", occurred_at: now.toISOString(), source: "server", environment: "test",
@@ -473,11 +535,17 @@ function adminApp(deps: Deps) {
     const problem = changed ? adapter.configProblem?.(r.data as never) : undefined;
     return problem ? { ok: false as const, error: "invalid config", issues: [{ path: "", message: problem }] } : { ok: true as const, data: r.data as Record<string, unknown> };
   };
+  const sourcesInWorkspace = async (workspaceId: string, ids: string[]) => {
+    const rows = await deps.db.select({ id: sources.id }).from(sources).where(and(eq(sources.workspaceId, workspaceId), inArray(sources.id, ids)));
+    return rows.length === ids.length;
+  };
   admin.post("/workspaces/:ws/destinations", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
     const b = DestinationInput.safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
+    const sourceIds = b.data.event_filter?.source_ids;
+    if (sourceIds && !await sourcesInWorkspace(w.id, sourceIds)) return c.json({ error: "invalid_source_ids" }, 400);
     const config = b.data.config ?? {};
     const v = validateConfig(b.data.type, config);
     if (!v.ok) return c.json(v, 400);
@@ -491,14 +559,16 @@ function adminApp(deps: Deps) {
     const w = await workspaceOf(c.req.param("ws"));
     const d = w ? await destOf(w.id, c.req.param("id")) : undefined;
     if (!w || !d) return c.json({ error: "not_found" }, 404);
-    const b = DestinationInput.partial().safeParse(await c.req.json().catch(() => null));
+    const b = DestinationPatch.safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
+    const sourceIds = b.data.event_filter?.source_ids;
+    if (sourceIds && !await sourcesInWorkspace(w.id, sourceIds)) return c.json({ error: "invalid_source_ids" }, 400);
     const config = b.data.config ?? d.config;
     const v = validateConfig(d.type, config, b.data.config !== undefined);
     if (!v.ok) return c.json(v, 400);
     const [u] = await deps.db.update(destinations).set({
       ...(b.data.name !== undefined ? { name: b.data.name } : {}), ...(b.data.enabled !== undefined ? { enabled: b.data.enabled } : {}), config: v.data,
-      ...(b.data.event_filter !== undefined ? { eventFilter: b.data.event_filter } : {}), ...(b.data.consent_category !== undefined ? { consentCategory: b.data.consent_category } : {}),
+      ...(b.data.event_filter !== undefined ? { eventFilter: replacePredicates(b.data.event_filter) } : {}), ...(b.data.consent_category !== undefined ? { consentCategory: b.data.consent_category } : {}),
       ...(b.data.test_mode !== undefined ? { testMode: b.data.test_mode } : {}), ...(b.data.credential_ref !== undefined ? { credentialRef: b.data.credential_ref } : {}),
       ...(b.data.retry_window_hours !== undefined ? { retryWindowHours: b.data.retry_window_hours } : {}), ...(b.data.credential_ref !== undefined ? { needsReauthAt: null } : {}), updatedAt: nowOf(deps),
     }).where(eq(destinations.id, d.id)).returning();
@@ -530,13 +600,15 @@ function adminApp(deps: Deps) {
     if (!w || !d) return c.json({ error: "not_found" }, 404);
     const adapter = adapterOf(d.type);
     if (!adapter) return c.json({ error: "no_adapter" }, 400);
-    const b = z.object({ event: z.unknown().optional(), live: z.boolean().optional() }).safeParse(await c.req.json().catch(() => ({})));
+    const b = z.object({ event: z.unknown().optional(), source_id: SourceId.optional(), live: z.boolean().optional() }).safeParse(await c.req.json().catch(() => ({})));
     if (!b.success) return c.json({ error: "invalid_body" }, 400);
+    if (d.eventFilter.source_ids && !b.data.source_id) return c.json({ error: "source_id_required" }, 400);
+    if (b.data.source_id && !await sourcesInWorkspace(w.id, [b.data.source_id])) return c.json({ error: "invalid_source_id" }, 400);
     const now = nowOf(deps);
     const parsed = parseEvent(b.data.event ?? SAMPLE_PURCHASE(now), { now, consent: { scope: "unknown" } });
     if (!parsed.ok) return c.json({ error: "invalid_event", issues: parsed.issues }, 400);
     const testMode = b.data.live ? d.testMode : true;
-    const decision = decide(adapter, { ...d, testMode }, parsed.event, now);
+    const decision = decide(adapter, { ...d, testMode }, parsed.event, now, b.data.source_id);
     if (decision.kind !== "pending") return c.json({ decision });
     const event = applyConsentGate(parsed.event);
     const config = adapter.configSchema.parse(d.config);

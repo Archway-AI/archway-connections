@@ -1,5 +1,6 @@
 export * from "./consent.ts";
 export * from "./event.ts";
+export { allowsIntegration, applyBatchIntegrations, normalizeIntegrations } from "./integrations.ts";
 export * from "./gate.ts";
 export * from "./money.ts";
 export * from "./names.ts";

@@ -172,7 +172,7 @@ export class ConnectionsAdminClient {
     return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/destinations/${seg(destinationId)}/health`, undefined, { hours });
   }
 
-  testSend(workspace: string, destinationId: string, body: { event?: unknown; live?: boolean } = {}): Promise<unknown> {
+  testSend(workspace: string, destinationId: string, body: { event?: unknown; source_id?: string; live?: boolean } = {}): Promise<unknown> {
     return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/destinations/${seg(destinationId)}/test-send`, { ...body, live: body.live ?? false });
   }
 

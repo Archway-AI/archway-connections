@@ -116,8 +116,15 @@ async function release(deps: Deps, rows: Claimed[], at: Date, now: Date): Promis
  * statement, an erasure either lands first (the row is not returned) or finds the marker (and reports the send as one it could not stop). Returns the ids that may be sent.
  */
 async function markSending(deps: Deps, rows: Claimed[], now: Date): Promise<Set<string>> {
+  // A source may have been disconnected after the claim. Check the current list in the same statement as the send marker.
+  const connected = sql`exists (
+    select 1 from destinations d where d.id = ${deliveries.destinationId}
+      and (d.event_filter->'source_ids' is null or d.event_filter->'source_ids' ? (
+        select e.source_id::text from events e where e.id = ${deliveries.eventRowId}
+      ))
+  )`;
   const done = await retryTransient(() => deps.db.update(deliveries).set({ sendStartedAt: now })
-    .where(and(inArray(deliveries.id, rows.map((r) => r.id)), eq(deliveries.leaseToken, rows[0]!.leaseToken), eq(deliveries.status, "in_flight"))).returning({ id: deliveries.id }));
+    .where(and(inArray(deliveries.id, rows.map((r) => r.id)), eq(deliveries.leaseToken, rows[0]!.leaseToken), eq(deliveries.status, "in_flight"), connected)).returning({ id: deliveries.id }));
   return new Set(done.map((d) => d.id));
 }
 
@@ -368,6 +375,7 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
   const rps = dest.requestsPerSecond ?? adapter.limits.requestsPerSecond;
   let httpSeq = 0;
 
+  const disconnected: Fin[] = [];
   const sendChunk = async (planned: Prepared[]): Promise<void> => {
     // Stop here when shutting down, or when the breaker opened or the destination was throttled during this cycle: the rows go back, uncounted.
     if (state.halted || opts.signal?.aborted) { await handBack(planned.map((c) => c.row), 1000); return; }
@@ -376,6 +384,11 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
     // The last look before the request leaves. A row erased, cancelled or re-claimed since it was claimed is dropped from this send.
     const held = await markSending(deps, planned.map((c) => c.row), nowFn());
     const chunk = planned.filter((c) => held.has(c.row.id));
+    if (chunk.length !== planned.length) {
+      for (const { row } of planned) {
+        if (!held.has(row.id)) disconnected.push({ row, f: { status: "skipped", outcome: "skipped", counter: "skipped", error: "source disconnected", attemptsDelta: -1 } });
+      }
+    }
     if (chunk.length === 0) return;
     const list = chunk.map((c) => c.row);
     const started = performance.now();
@@ -429,6 +442,8 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
   const tasks: (() => Promise<void>)[] = [];
   for (const list of groups.values()) for (const chunk of chunks(list, Math.max(1, adapter.limits.maxBatchSize))) tasks.push(() => sendChunk(chunk));
   await runPool(tasks, Math.max(1, dest.maxConcurrency ?? s.concurrency));
+  // finishMany only updates rows still carrying this claim's lease. A withdrawal or erasure has already revoked it.
+  await flush(disconnected);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------

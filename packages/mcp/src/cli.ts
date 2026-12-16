@@ -27,7 +27,7 @@ Usage:
   archway-connections health <workspace> <destinationId>          Inspect destination delivery health [--hours 24]
   archway-connections events <workspace>                          Inspect masked recent events [--limit 20] [--event-name X]
   archway-connections log <workspace>                             Inspect redacted delivery log [--destination-id ID] [--status X]
-  archway-connections test-send <workspace> <destinationId>       Dry-run test send [--event-json JSON]
+  archway-connections test-send <workspace> <destinationId>       Test send [--source-id UUID] [--event-json JSON]
   archway-connections filter test <expr>                          Offline post-consent filter test [--event-json JSON]
   archway-connections retl validate-sql <sql>                     Offline read-only SQL guard check
   archway-connections retl list <workspace>                       List Reverse ETL syncs
@@ -103,6 +103,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         limit: { type: "string" },
         "event-name": { type: "string" },
         "destination-id": { type: "string" },
+        "source-id": { type: "string" },
         status: { type: "string" },
         "event-json": { type: "string" },
         "max-rows": { type: "string" },
@@ -219,6 +220,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         return await invoke("connections_test_send", {
           workspace: positionals[1],
           destination_id: positionals[2],
+          source_id: values["source-id"],
           event: parseJsonArg("--event-json", values["event-json"]),
         });
       case "filter": {

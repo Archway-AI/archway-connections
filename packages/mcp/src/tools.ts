@@ -282,16 +282,18 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
     },
     {
       name: "connections_test_send",
-      description: "Dry-run a sample or custom event through consent gating, destination `when` filter, and adapter mapping in test mode (never sends live production traffic).",
+      description: "Test a sample or custom event through source filters, consent and mapping. Some adapters transmit test events to vendor endpoints.",
       inputSchema: z.object({
         workspace: WorkspaceRef,
         destination_id: UuidRef,
+        source_id: z.uuid().optional().describe("Workspace source UUID to simulate, required for source-restricted destinations"),
         event: z.record(z.string(), z.unknown()).optional().describe("Optional custom event payload; omits to use the server's sample purchase event"),
       }),
       annotations: READ_API,
       async execute(input, ctx) {
         return requireClient(ctx).testSend(input.workspace, input.destination_id, {
           ...(input.event ? { event: input.event } : {}),
+          ...(input.source_id ? { source_id: input.source_id } : {}),
           live: false,
         });
       },
@@ -384,8 +386,11 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
           if (input.when === null) delete afterFilter.when;
           else afterFilter.when = parsedWhen;
         }
+        // Let the server retain its current source list even if an operator changed it since the read.
+        const predicates = { ...afterFilter };
+        delete predicates.source_ids;
         const patch = {
-          ...(hasFilterChange ? { event_filter: afterFilter } : {}),
+          ...(hasFilterChange ? { event_filter: predicates } : {}),
           ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
         };
         const card = buildDecisionCard({

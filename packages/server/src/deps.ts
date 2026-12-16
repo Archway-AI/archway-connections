@@ -20,6 +20,8 @@ export type Deps = {
   cronSecret?: string;
   /** Trust reverse-proxy IP headers (`X-Forwarded-For` / `X-Real-IP`). Default false (fail closed against IP spoofing). */
   trustProxy?: boolean;
+  /** Exact HTTP(S) origins allowed to read public collector responses. Empty disables CORS. */
+  collectorOrigins?: string[];
   /** Clock override for tests. */
   now?: () => Date;
   random?: () => number;

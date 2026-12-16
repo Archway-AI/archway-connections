@@ -3,7 +3,7 @@
 //   2. consent: the event's scope must satisfy the destination's category, else the delivery is `blocked_consent` and logged
 //   3. map: a skip is recorded as `skipped` with its reason; an item is queued as `pending`
 // The gate (applyConsentGate) runs before the map, so an adapter never sees an identifier the scope does not allow.
-import { applyConsentGate, effectiveScope, personKeys, satisfies } from "@archwayai/connections-spec";
+import { allowsIntegration, applyConsentGate, effectiveScope, personKeys, satisfies } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentCategory, ConsentScope } from "@archwayai/connections-spec";
 import { evaluateFilter } from "@archwayai/connections-sdk";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
@@ -50,7 +50,10 @@ export type RouteDecision =
   | { kind: "pending"; matchInputs: string[]; vendorEventName: string };
 
 /** Pure: what happens to this event at this destination. Used by routing, replay and test-send. */
-export function decide(adapter: AnyAdapter, dest: DestinationRow, event: ArchwayEvent, now: Date): RouteDecision {
+export function decide(adapter: AnyAdapter, dest: DestinationRow, event: ArchwayEvent, now: Date, sourceId?: string): RouteDecision {
+  const allowed = dest.eventFilter.source_ids;
+  if (allowed && (!sourceId || !allowed.includes(sourceId))) return { kind: "filtered" };
+  if (!allowsIntegration(event.integrations, dest.type)) return { kind: "filtered" };
   const scope = effectiveScope(event.consent);
   // Gate before evaluating `when` filter predicates so filters can never branch on unconsented traits or click IDs.
   const gated = applyConsentGate(event, scope);
@@ -74,7 +77,7 @@ function planDelivery(
   adapter: AnyAdapter, dest: DestinationRow, row: EventRow, event: ArchwayEvent, now: Date,
   withdrawn: ConsentScope | null | undefined, pairedShop: boolean | undefined,
 ): { decision: RouteDecision; delivery?: DeliveryInsert } {
-  let decision = decide(adapter, dest, event, now);
+  let decision = decide(adapter, dest, event, now, row.sourceId);
   const category = stricter(adapter.category, dest.consentCategory);
   if (withdrawn && decision.kind !== "filtered" && !satisfies(withdrawn, category)) {
     decision = { kind: "blocked_consent", category, scope: withdrawn, withdrawn: true };

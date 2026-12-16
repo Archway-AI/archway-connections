@@ -93,6 +93,47 @@ describe("@archwayai/connections-node ConnectionsClient", () => {
     if (!afterClose.queued) assert.equal(afterClose.reason, "closed");
   });
 
+  it("snapshots per-event destination restrictions across methods and retries", async () => {
+    const { fetch, requests } = mockFetch([{ status: 503 }, { status: 202, body: { accepted: 9 } }]);
+    const client = new ConnectionsClient({
+      host: "https://collect.example.com", writeKey: "fixture", fetch, flushIntervalMs: 0, retryBaseMs: 10,
+    });
+    const integrations = { All: false, Klaviyo: true };
+    client.identify({ userId: "u_1", integrations });
+    integrations.Klaviyo = false;
+    client.track({ event: "Product Viewed", integrations: { All: false } });
+    client.page({ integrations: { GA4: false } });
+    client.screen({ integrations: { Meta: false } });
+    client.group({ groupId: "team_1", integrations: { All: false } });
+    client.alias({ previousId: "anon_1", userId: "u_1", integrations: { All: false } });
+    client.consent({ scope: "denied", integrations: { All: false } });
+    client.trackOrder({ orderId: "123", currency: "USD", total: 10, integrations: { "Google Ads": false } });
+    client.page({});
+
+    await client.close();
+    assert.equal(requests.length, 2);
+    for (const request of requests) {
+      const events = request.body.events as Record<string, unknown>[];
+      assert.deepEqual(events.map((event) => event.integrations), [
+        { All: false, klaviyo: true }, { All: false }, { ga4: false }, { meta: false },
+        { All: false }, { All: false }, { All: false }, { google_ads: false, google_ads_data_manager: false }, undefined,
+      ]);
+    }
+  });
+
+  it("suppresses delivery without forwarding unsupported settings even with local validation off", async () => {
+    const { fetch, requests } = mockFetch([{ status: 202, body: { accepted: 1 } }]);
+    const client = new ConnectionsClient({
+      host: "https://collect.example.com", writeKey: "fixture", fetch, flushIntervalMs: 0, validateLocally: false,
+    });
+    // @ts-expect-error JavaScript callers can supply non-boolean settings.
+    client.page({ integrations: { Klaviyo: { option: "private-value" } } });
+    await client.close();
+    const events = requests[0]!.body.events as Record<string, unknown>[];
+    assert.deepEqual(events[0]!.integrations, { All: false });
+    assert.doesNotMatch(JSON.stringify(requests), /private-value/);
+  });
+
   it("retries 429/503/network faults honoring Retry-After and refuses 302 redirects without leaking writeKey", async () => {
     const errors: ConnectionsClientError[] = [];
     const { fetch, requests } = mockFetch([

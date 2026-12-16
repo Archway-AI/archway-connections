@@ -3,7 +3,7 @@
 // Re-running is safe at every level: the batch token makes ClickHouse drop an identical batch, and ReplacingMergeTree keeps one row per (workspace_id, event_id) at merge.
 // Row versions come from the stored event (trust and the Postgres received_at), never from the clock, so a re-run is the same row every time.
 // A live row's received_at (and so its version) is the worker's clock at send time, because the worker calls map() with its own `now`; at equal trust a live row is newer than its backfilled twin, which is the right way round.
-import { applyConsentGate, effectiveScope, satisfies } from "@archwayai/connections-spec";
+import { allowsIntegration, applyConsentGate, effectiveScope, satisfies } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { clickhouseAdapter, clickhouseConfig, dbOf } from "@archwayai/connections-destinations";
 import type { ClickHouseTarget } from "@archwayai/connections-destinations";
@@ -30,7 +30,7 @@ export type BackfillOptions = {
   table?: string;
   log?: (line: Record<string, unknown>) => void;
 };
-export type BackfillResult = { read: number; sent: number; skippedConsent: number; skippedMap: number; batches: number };
+export type BackfillResult = { read: number; sent: number; skippedConsent: number; skippedIntegration: number; skippedMap: number; batches: number };
 
 export async function backfillEvents(db: Db, ch: ClickHouseTarget, o: BackfillOptions = {}): Promise<BackfillResult> {
   const batchSize = Math.min(o.batchSize ?? clickhouseAdapter.limits.maxBatchSize, clickhouseAdapter.limits.maxBatchSize);
@@ -40,7 +40,7 @@ export async function backfillEvents(db: Db, ch: ClickHouseTarget, o: BackfillOp
   if (o.workspaceId) filters.push(eq(events.workspaceId, o.workspaceId));
   if (o.from) filters.push(gte(events.occurredAt, o.from));
   if (o.to) filters.push(lt(events.occurredAt, o.to));
-  const result: BackfillResult = { read: 0, sent: 0, skippedConsent: 0, skippedMap: 0, batches: 0 };
+  const result: BackfillResult = { read: 0, sent: 0, skippedConsent: 0, skippedIntegration: 0, skippedMap: 0, batches: 0 };
   let lastId: string | undefined;
   for (;;) {
     const rows = await db.select().from(events).where(and(...filters, lastId ? gt(events.id, lastId) : undefined)).orderBy(asc(events.id)).limit(batchSize);
@@ -65,6 +65,7 @@ export async function backfillEvents(db: Db, ch: ClickHouseTarget, o: BackfillOp
         : undefined;
       const scope = withdrawn ? minScope(effectiveScope(event.consent), withdrawn) : effectiveScope(event.consent);
       if (!satisfies(scope, clickhouseAdapter.category)) { result.skippedConsent++; continue; }
+      if (!allowsIntegration(event.integrations, clickhouseAdapter.type)) { result.skippedIntegration++; continue; }
       const mapped = clickhouseAdapter.map(applyConsentGate(event, scope), { config, testMode: false, now: row.receivedAt });
       if (mapped.kind === "skip") { result.skippedMap++; continue; }
       items.push({ eventId: row.eventId, item: mapped.item, matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName });

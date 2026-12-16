@@ -333,6 +333,15 @@ export async function storeAndRouteBatchIn(
   return storePreparedBatch(tx, source, prepared, opts);
 }
 
+function restrictedReceipt(event: ArchwayEvent): boolean {
+  return Object.entries(event.integrations ?? {}).some(([key, value]) => key !== "salesforce" && !value);
+}
+
+/**
+ * A server event that carries no consent or browser context borrows timely evidence from the same workspace:
+ *  - `purchase`: matches browser events by event_id, order_id, or checkout_id inside [-24h, +5m] of the verified order timestamp (never future grants, and honoring consent withdrawals).
+ *  - `refund`: inherits order consent, identity, traits, and browser context from the stored verified `purchase` of the same order_id (re-checked against withdrawals).
+ */
 export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: ArchwayEvent, ownConsent: boolean): Promise<ArchwayEvent> {
   const orderId = strProp(event.properties, "order_id");
   if (event.event_name === "refund" && orderId) {
@@ -349,6 +358,7 @@ export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: A
       .limit(1);
     if (!purchaseRow) return event;
     const p = storedEvent(purchaseRow.payload);
+    if (restrictedReceipt(p)) return event;
     let consent = event.consent;
     if (!ownConsent && purchaseRow.consentScope !== "unknown") {
       const withdrawn = await withdrawalFor(deps, source.workspaceId, purchaseRow.personKeys, purchaseRow.occurredAt);
@@ -372,6 +382,7 @@ export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: A
   if (checkoutId) matchClauses.push(matchesCommerceId("checkout_id", checkoutId));
 
   const compatibleBrowserForServer = (candPayload: ArchwayEvent): boolean => {
+    if (restrictedReceipt(candPayload)) return false;
     const bCheckout = strProp(candPayload.properties, "checkout_id");
     if (checkoutId && bCheckout && checkoutId !== bCheckout) return false;
     const sUid = event.identity.user_id?.trim();
@@ -448,6 +459,7 @@ async function enrichServerPurchaseFromLateBrowser(
   tx: Deps, source: SourceRow, browserRow: EventRow, browserStated: boolean, dests?: DestinationRow[], batch?: BatchCdpProjection,
 ): Promise<void> {
   const b = storedEvent(browserRow.payload);
+  if (restrictedReceipt(b)) return;
   const orderId = strProp(b.properties, "order_id") ?? (browserRow.eventId.startsWith("purchase_") ? browserRow.eventId.slice("purchase_".length) : undefined);
   const checkoutId = strProp(b.properties, "checkout_id");
   if (!orderId && !checkoutId) return;
@@ -470,6 +482,7 @@ async function enrichServerPurchaseFromLateBrowser(
   if (diffMs < -TIMELY_BROWSER_BEFORE_MS || diffMs > TIMELY_BROWSER_AFTER_MS) return;
 
   const s = storedEvent(serverRow.payload);
+  if (restrictedReceipt(s)) return;
   const sCheckoutId = strProp(s.properties, "checkout_id");
   if (sCheckoutId && checkoutId && sCheckoutId !== checkoutId) return;
   if (s.identity.user_id && b.identity.user_id && s.identity.user_id.trim() !== b.identity.user_id.trim()) return;
