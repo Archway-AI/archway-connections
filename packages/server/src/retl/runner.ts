@@ -9,12 +9,12 @@ import pg from "pg";
 import { z } from "zod";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
-import { destinations, RETL_DRIVERS, retlSyncState, retlSyncs, sources } from "../db/schema.ts";
+import { RETL_DRIVERS, retlSyncState, retlSyncs, sources } from "../db/schema.ts";
 import type { RetlColumnMappingRecord, RetlRowIdentityRecord, RetlRunSummaryRecord } from "../db/schema.ts";
 import { enforceTrackingPlan } from "../contracts/enforce.ts";
 import type { BlockedContract } from "../contracts/enforce.ts";
 import { activeTrackingPlan } from "../contracts/plans.ts";
-import { defaultsFor, prelockEventsBatch, storeAndRouteIn } from "../ingest.ts";
+import { defaultsFor, storeAndRouteBatchIn } from "../ingest.ts";
 import { errorLabel } from "../safe-error.ts";
 import { validateWarehouseSql, WarehouseSafeError } from "../warehouses/common.ts";
 import { queryWarehouseConnection } from "../warehouses/connections.ts";
@@ -581,20 +581,21 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
         await assertAndRenewLease(tx, sync.id, leaseToken!);
         const plan = parsedItems.length > 0 ? await activeTrackingPlan(tx, source.workspaceId) : undefined;
         const items = plan ? await enforceTrackingPlan(tx, source, plan, parsedItems, nowOf(tx)) : parsedItems;
-        if (items.length > 0) await prelockEventsBatch(tx, source, items);
-        const dests =
+        const results =
           items.length > 0
-            ? await tx.db.select().from(destinations).where(and(eq(destinations.workspaceId, source.workspaceId), eq(destinations.enabled, true)))
+            ? await storeAndRouteBatchIn(
+                tx,
+                source,
+                items.map((item) => ({ event: item.event, stated: item.stated, blocked: item.blocked })),
+              )
             : [];
         let accepted = 0;
         let rejected = 0;
         const upserts: StateUpsert[] = [...eventlessUpserts];
-        for (const item of items) {
-          const res = await storeAndRouteIn(tx, source, item.event, item.stated, dests, undefined, {
-            prelocked: true, blocked: item.blocked,
-          });
+        for (let idx = 0; idx < items.length; idx++) {
+          const res = results[idx]!;
           if (res.status === "accepted") accepted++;
-          if (res.status === "accepted" || res.status === "duplicate") upserts.push(toStateUpsert(item.change));
+          if (res.status === "accepted" || res.status === "duplicate") upserts.push(toStateUpsert(items[idx]!.change));
           else rejected++;
         }
         if (upserts.length > 0) {

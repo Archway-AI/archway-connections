@@ -126,6 +126,43 @@ export async function seedWorkspace(t: TestApp, o: { slug?: string; shop?: strin
   return { slug, workspaceId: ws.json.id as string, writeKey: http.json.write_key as string, httpSourceId: http.json.id as string, engineSecret: engine.json.hmac_secret as string, engineSourceId: engine.json.id as string, dests };
 }
 
+export function countPoolSql(pool: pg.Pool) {
+  let count = 0;
+  let active = true;
+  const wrapped = new WeakSet<object>();
+  const wrapClient = (client: pg.PoolClient | undefined) => {
+    if (!client || wrapped.has(client)) return;
+    wrapped.add(client);
+    const orig = client.query.bind(client) as (...args: unknown[]) => unknown;
+    (client as unknown as { query: (...args: unknown[]) => unknown }).query = (...args: unknown[]) => {
+      if (active) count += 1;
+      return orig(...args);
+    };
+  };
+  const origConnect = pool.connect.bind(pool) as (...args: unknown[]) => unknown;
+  (pool as unknown as { connect: (...args: unknown[]) => unknown }).connect = (...args: unknown[]) => {
+    if (typeof args[0] === "function") {
+      const cb = args[0] as (err: Error | undefined, client: pg.PoolClient | undefined, done: unknown) => void;
+      return origConnect((err: Error | undefined, client: pg.PoolClient | undefined, done: unknown) => {
+        wrapClient(client);
+        cb(err, client, done);
+      });
+    }
+    return (origConnect(...args) as Promise<pg.PoolClient>).then((client) => {
+      wrapClient(client);
+      return client;
+    });
+  };
+  return {
+    reset() { count = 0; },
+    get count() { return count; },
+    restore() {
+      active = false;
+      (pool as unknown as { connect: unknown }).connect = origConnect;
+    },
+  };
+}
+
 let counter = 0;
 export const evt = (over: Record<string, unknown> = {}) => ({ event_id: `evt_${String(++counter).padStart(8, "0")}_${Math.random().toString(36).slice(2, 8)}`, event_name: "page_view", occurred_at: "2026-12-06T10:00:00Z", identity: { instance_id: "cid_1" }, ...over });
 export const purchaseEvt = (id: string, over: Record<string, unknown> = {}) => evt({ event_id: `purchase_${id}`, event_name: "purchase", source: "server", properties: { order_id: id, currency: "USD", value_minor: 2500 }, ...over });
