@@ -1,8 +1,3 @@
-// Archway Links HTTP routes:
-// - Public zero-redirect association files: /.well-known/apple-app-site-association, /.well-known/assetlinks.json
-// - Public short-link click router: GET /l/:code (zero covert fingerprinting, canonical `link_clicked` telemetry)
-// - Write-key authenticated app resolvers: GET /v1/links/resolve, POST /v1/links/deferred/resolve
-// - Admin CRUD + QR SVG + SSRF-pinned custom domain verification under /admin/v1/workspaces/:ws/links/*
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { verifyCustomerToken } from "@archwayai/connections-cdp";
@@ -19,7 +14,8 @@ import {
   verifyCustomLinkDomain,
 } from "@archwayai/connections-links";
 import { createPinnedFetch, resolvePublicDns } from "@archwayai/connections-sdk";
-import { isPoisonIdentityId, parseEvent, personKeys } from "@archwayai/connections-spec";
+import { isPoisonIdentityId, parseEvent } from "@archwayai/connections-spec";
+import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { and, desc, eq, gt, isNull, or, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
@@ -35,12 +31,16 @@ import type { DeferredLinkMechanism } from "../db/schema.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { resolveBatchCdpProfileIds, stitchAppInstanceToProfile } from "../cdp/bridge.ts";
-import { storeAndRouteIn } from "../ingest.ts";
+import { storeAndRouteBatchIn, storeAndRouteIn } from "../ingest.ts";
 import type { SourceRow } from "../ingest.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
+import { errorFacts } from "../safe-error.ts";
 import { sha256Hex } from "../secrets.ts";
 
 const LINKS_SYSTEM_SOURCE_NAME = "__archway_links_system";
+const CLICK_FLUSH_INTERVAL_MS = 250;
+const CLICK_FLUSH_THRESHOLD = 100;
+const CLICK_EVENT_CHUNK_SIZE = 500;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SHORT_CODE_RE = /^[A-Za-z0-9_-]{4,64}$/;
 const CUSTOM_DOMAIN_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
@@ -90,8 +90,6 @@ function requestHostname(c: Context): string | null {
 function detectCoarsePlatform(explicit: string | undefined, userAgent: string | undefined): "ios" | "android" | "web" {
   const hint = explicit?.trim().toLowerCase();
   if (hint === "ios" || hint === "android" || hint === "web") return hint;
-  // Coarse OS routing hint ONLY for selecting App Store vs Play Store vs Web fallback.
-  // Never persisted, hashed, or used for probabilistic fingerprinting.
   const ua = userAgent ?? "";
   if (/android/i.test(ua)) return "android";
   if (/iphone|ipad|ipod/i.test(ua)) return "ios";
@@ -218,8 +216,156 @@ async function resolvePublicDnsBounded(hostname: string) {
   }
 }
 
-/** Public zero-redirect `.well-known` association files and short-link click router (`GET /l/:code`). */
-export function mountPublicLinkRoutes(app: Hono<PubEnv>, deps: Deps): void {
+type WorkspaceClickBuffer = {
+  counts: Map<string, { delta: number; lastAt: Date }>;
+  events: ArchwayEvent[];
+};
+
+function createLinkClickBuffer(deps: Deps) {
+  let pending = new Map<string, WorkspaceClickBuffer>();
+  let totalBuffered = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let inFlight: Promise<void> | null = null;
+  const sysSourceCache = new Map<string, SourceRow>();
+
+  const cachedLinksSource = async (tx: Deps, workspaceId: string): Promise<SourceRow> => {
+    const hit = sysSourceCache.get(workspaceId);
+    if (hit) return hit;
+    const resolved = await ensureLinksSystemSource(tx, workspaceId);
+    sysSourceCache.set(workspaceId, resolved);
+    return resolved;
+  };
+
+  const drainOnce = async (): Promise<void> => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    if (pending.size === 0) return;
+
+    const batch = pending;
+    pending = new Map();
+    totalBuffered = 0;
+
+    for (const [workspaceId, bucket] of batch) {
+      try {
+        await inTransaction(deps, async (tx) => {
+          if (bucket.counts.size > 0) {
+            const entries = [...bucket.counts.entries()].sort(([a], [b]) => a.localeCompare(b));
+            const ids: string[] = [];
+            const deltas: number[] = [];
+            const lastAts: string[] = [];
+            for (const [id, entry] of entries) {
+              ids.push(id);
+              deltas.push(entry.delta);
+              lastAts.push(entry.lastAt.toISOString());
+            }
+            await tx.db.execute(
+              sql`UPDATE short_links AS s
+                  SET click_count = s.click_count + v.delta,
+                      updated_at = GREATEST(s.updated_at, v.last_at)
+                  FROM unnest(
+                    ${sql.param(ids)}::uuid[],
+                    ${sql.param(deltas)}::int[],
+                    ${sql.param(lastAts)}::timestamptz[]
+                  ) AS v(id, delta, last_at)
+                  WHERE s.id = v.id`,
+            );
+          }
+
+          if (bucket.events.length > 0) {
+            const sysSource = await cachedLinksSource(tx, workspaceId);
+            for (let i = 0; i < bucket.events.length; i += CLICK_EVENT_CHUNK_SIZE) {
+              const chunk = bucket.events.slice(i, i + CLICK_EVENT_CHUNK_SIZE);
+              await storeAndRouteBatchIn(
+                tx,
+                sysSource,
+                chunk.map((event) => ({ event, stated: false })),
+                { skipCdpProjection: true },
+              );
+            }
+          }
+        });
+      } catch (err) {
+        sysSourceCache.delete(workspaceId);
+        throw err;
+      }
+    }
+  };
+
+  const triggerBackgroundFlush = () => {
+    if (inFlight || pending.size === 0) return;
+    const run = drainOnce()
+      .catch((err) => {
+        const line = { level: "error", msg: "link click flush failed", ...errorFacts(err) };
+        if (deps.log) deps.log(line);
+        else process.stderr.write(JSON.stringify(line) + "\n");
+      })
+      .finally(() => {
+        if (inFlight === run) inFlight = null;
+        if (pending.size >= CLICK_FLUSH_THRESHOLD || totalBuffered >= CLICK_FLUSH_THRESHOLD) {
+          triggerBackgroundFlush();
+        } else if (pending.size > 0 && !timer) {
+          timer = setTimeout(() => {
+            timer = undefined;
+            triggerBackgroundFlush();
+          }, CLICK_FLUSH_INTERVAL_MS);
+          timer.unref?.();
+        }
+      });
+    inFlight = run;
+  };
+
+  const record = (workspaceId: string, linkId: string, now: Date, clickEvent?: ArchwayEvent) => {
+    let bucket = pending.get(workspaceId);
+    if (!bucket) {
+      bucket = { counts: new Map(), events: [] };
+      pending.set(workspaceId, bucket);
+    }
+    const prev = bucket.counts.get(linkId);
+    if (prev) {
+      prev.delta += 1;
+      if (now > prev.lastAt) prev.lastAt = now;
+    } else {
+      bucket.counts.set(linkId, { delta: 1, lastAt: now });
+    }
+    if (clickEvent) bucket.events.push(clickEvent);
+    totalBuffered += 1;
+
+    if (totalBuffered >= CLICK_FLUSH_THRESHOLD) {
+      triggerBackgroundFlush();
+    } else if (!timer && !inFlight) {
+      timer = setTimeout(() => {
+        timer = undefined;
+        triggerBackgroundFlush();
+      }, CLICK_FLUSH_INTERVAL_MS);
+      timer.unref?.();
+    }
+  };
+
+  const flush = async (): Promise<void> => {
+    while (inFlight || pending.size > 0) {
+      if (inFlight) {
+        await inFlight;
+        continue;
+      }
+      const run = drainOnce().finally(() => {
+        if (inFlight === run) inFlight = null;
+      });
+      inFlight = run;
+      await run;
+    }
+  };
+
+  return { record, flush };
+}
+
+export function mountPublicLinkRoutes(
+  app: Hono<PubEnv>,
+  deps: Deps,
+): { readonly flushPendingLinkClicks: () => Promise<void> } {
+  const clickBuffer = createLinkClickBuffer(deps);
+
   app.get("/.well-known/apple-app-site-association", async (c) => {
     const cfg = await resolveDomainConfigForWellKnown(deps, c);
     if (!cfg || !cfg.appleTeamId || cfg.appleBundleIds.length === 0) {
@@ -250,37 +396,30 @@ export function mountPublicLinkRoutes(app: Hono<PubEnv>, deps: Deps): void {
     const code = c.req.param("code");
     if (!SHORT_CODE_RE.test(code)) return c.json({ error: "not_found" }, 404);
     const now = nowOf(deps);
-
     const host = requestHostname(c);
-    let scopedWorkspaceId: string | null = null;
-    if (host) {
-      const [domainRow] = await deps.db
-        .select({ workspaceId: linkDomainConfigs.workspaceId })
-        .from(linkDomainConfigs)
-        .where(eq(linkDomainConfigs.customDomain, host))
-        .limit(1);
-      if (domainRow) scopedWorkspaceId = domainRow.workspaceId;
-    }
 
-    const [link] = await deps.db
-      .select()
+    const [resolved] = await deps.db
+      .select({ link: shortLinks, cfg: linkDomainConfigs })
       .from(shortLinks)
+      .leftJoin(linkDomainConfigs, eq(linkDomainConfigs.workspaceId, shortLinks.workspaceId))
       .where(
         and(
           eq(shortLinks.code, code),
           isNull(shortLinks.disabledAt),
           or(isNull(shortLinks.expiresAt), gt(shortLinks.expiresAt, now)),
-          ...(scopedWorkspaceId ? [eq(shortLinks.workspaceId, scopedWorkspaceId)] : []),
+          ...(host
+            ? [
+                or(
+                  eq(linkDomainConfigs.customDomain, host),
+                  sql`NOT EXISTS (SELECT 1 FROM ${linkDomainConfigs} d WHERE d.custom_domain = ${host})`,
+                ),
+              ]
+            : []),
         ),
       )
       .limit(1);
-    if (!link) return c.json({ error: "not_found" }, 404);
-
-    const [cfg] = await deps.db
-      .select()
-      .from(linkDomainConfigs)
-      .where(eq(linkDomainConfigs.workspaceId, link.workspaceId))
-      .limit(1);
+    if (!resolved) return c.json({ error: "not_found" }, 404);
+    const { link, cfg } = resolved;
 
     const platform = detectCoarsePlatform(c.req.query("platform"), c.req.header("user-agent"));
     const forceWebFallback = c.req.query("fallback") === "web";
@@ -303,7 +442,6 @@ export function mountPublicLinkRoutes(app: Hono<PubEnv>, deps: Deps): void {
       deferredToken = generateShortCode(24);
     }
 
-    // Prepare click-local canonical event BEFORE entering the lock pass (never share `link:<id>` across visitors!).
     const clickUuid = randomUUID();
     const targetHost = new URL(resolvedWebTarget).hostname;
     const parsedClick = parseEvent(
@@ -331,35 +469,36 @@ export function mountPublicLinkRoutes(app: Hono<PubEnv>, deps: Deps): void {
       { now, source: "server", environment: "production", consent: { scope: "analytics" } },
     );
 
-    await inTransaction(deps, async (tx) => {
-      // Acquire complete sorted lock set FIRST (matching lifecycle.ts order to prevent lock inversions/deadlocks).
-      const lockKeys: string[] = [];
-      if (parsedClick.ok) {
-        lockKeys.push(...erasureGuardsForKeys(link.workspaceId, personKeys(parsedClick.event)).lockKeys);
-      }
-      if (verifiedStitch?.ok) {
-        lockKeys.push(profileLockKey(link.workspaceId, verifiedStitch.profileId));
-      }
-      if (lockKeys.length > 0) {
-        await acquireErasureLocks(tx.db, lockKeys);
-      }
+    if (verifiedStitch?.ok || (deferredMechanism && deferredToken)) {
+      await inTransaction(deps, async (tx) => {
+        if (verifiedStitch?.ok) {
+          await acquireErasureLocks(tx.db, [profileLockKey(link.workspaceId, verifiedStitch.profileId)]);
+          const tombstoned = await isProfileTombstoned(tx.db, link.workspaceId, verifiedStitch.profileId);
+          if (!tombstoned) {
+            const stitchRawToken = generateShortCode(24);
+            await tx.db.insert(deferredLinkIntents).values({
+              workspaceId: link.workspaceId,
+              linkId: link.id,
+              tokenHash: sha256Hex(stitchRawToken),
+              mechanism: "cdp_identity_stitch",
+              profileId: verifiedStitch.profileId,
+              targetUrl: resolvedWebTarget,
+              appRoute: link.appRoute,
+              campaignId: link.campaignId,
+              utmParams: link.utmParams,
+              expiresAt,
+              createdAt: now,
+            });
+          }
+        }
 
-      await tx.db
-        .update(shortLinks)
-        .set({ clickCount: sql`${shortLinks.clickCount} + 1`, updatedAt: now })
-        .where(eq(shortLinks.id, link.id));
-
-      // Optional CDP identity stitch (only when CDP is enabled, token verifies for this workspace, and profile is not erased).
-      if (verifiedStitch?.ok) {
-        const tombstoned = await isProfileTombstoned(tx.db, link.workspaceId, verifiedStitch.profileId);
-        if (!tombstoned) {
-          const stitchRawToken = generateShortCode(24);
+        if (deferredMechanism && deferredToken) {
           await tx.db.insert(deferredLinkIntents).values({
             workspaceId: link.workspaceId,
             linkId: link.id,
-            tokenHash: sha256Hex(stitchRawToken),
-            mechanism: "cdp_identity_stitch",
-            profileId: verifiedStitch.profileId,
+            tokenHash: sha256Hex(deferredToken),
+            mechanism: deferredMechanism,
+            profileId: null,
             targetUrl: resolvedWebTarget,
             appRoute: link.appRoute,
             campaignId: link.campaignId,
@@ -368,30 +507,10 @@ export function mountPublicLinkRoutes(app: Hono<PubEnv>, deps: Deps): void {
             createdAt: now,
           });
         }
-      }
+      });
+    }
 
-      if (deferredMechanism && deferredToken) {
-        await tx.db.insert(deferredLinkIntents).values({
-          workspaceId: link.workspaceId,
-          linkId: link.id,
-          tokenHash: sha256Hex(deferredToken),
-          mechanism: deferredMechanism,
-          profileId: null,
-          targetUrl: resolvedWebTarget,
-          appRoute: link.appRoute,
-          campaignId: link.campaignId,
-          utmParams: link.utmParams,
-          expiresAt,
-          createdAt: now,
-        });
-      }
-
-      // Emit canonical privacy-preserving `link_clicked` event with ZERO raw IP, ZERO UA, ZERO device fingerprint.
-      if (parsedClick.ok) {
-        const sysSource = await ensureLinksSystemSource(tx, link.workspaceId);
-        await storeAndRouteIn(tx, sysSource, parsedClick.event, false, undefined, undefined, { prelocked: true });
-      }
-    });
+    clickBuffer.record(link.workspaceId, link.id, now, parsedClick.ok ? parsedClick.event : undefined);
 
     if (!forceWebFallback && platform === "android" && link.androidFallbackUrl) {
       c.header("cache-control", "no-store");
@@ -426,9 +545,10 @@ export function mountPublicLinkRoutes(app: Hono<PubEnv>, deps: Deps): void {
     c.header("referrer-policy", "no-referrer");
     return c.redirect(resolvedWebTarget, 302);
   });
+
+  return { flushPendingLinkClicks: clickBuffer.flush };
 }
 
-/** Write-key authenticated app endpoints (`/v1/links/resolve`, `/v1/links/deferred/resolve`). */
 export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
   pub.get("/links/resolve", async (c) => {
     const code = c.req.query("code")?.trim() ?? "";
@@ -489,7 +609,6 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
         const scope = consent_scope ?? source.defaultConsentScope;
         const canBindInstance = Boolean(cleanInstanceId && !isPoisonIdentityId(cleanInstanceId) && (scope === "analytics" || scope === "marketing"));
 
-        // Acquire the complete sorted identity + profile lock set BEFORE locking or updating deferred_link_intents.
         const candidateKeys = [`uid:${verified.profileId}`, ...(cleanInstanceId ? [`iid:${cleanInstanceId}`] : [])];
         const mappedProfiles = await resolveBatchCdpProfileIds(tx, workspaceId, candidateKeys);
         const allLocks = [
@@ -528,11 +647,8 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
         const row = res.rows[0];
         if (!row) return null;
 
-        // Authoritative profile-reference source keeps verified.profileId exact (never colliding with customer_id).
         const profileRefSource: SourceRow = { ...source, userIdKind: "profile" };
 
-        // When consented and caller supplied an app instance_id, run guarded installation binding (merging an existing
-        // anonymous-only profile onto verified.profileId or inserting a fresh identity link under IDR policy).
         if (canBindInstance && cleanInstanceId) {
           await stitchAppInstanceToProfile(
             tx,
@@ -586,7 +702,6 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
       });
     }
 
-    // Deterministic token mechanisms: play_install_referrer, ios_paste_control, app_clip
     if (!deferred_token) return c.json({ error: "deferred_token_required" }, 400);
     const normalizedToken = normalizeDeferredTokenInput(deferred_token);
     if (!/^[A-Za-z0-9._-]{8,128}$/.test(normalizedToken)) {
@@ -717,7 +832,6 @@ const CreateDeferredIntentSchema = z.object({
   ttl_seconds: z.number().int().min(60).max(7 * 86_400).optional(),
 });
 
-/** Admin CRUD, QR SVG generation, deferred intent minting, and SSRF-safe domain verification. */
 export function mountAdminLinkRoutes(
   admin: Hono,
   deps: Deps,
@@ -899,7 +1013,6 @@ export function mountAdminLinkRoutes(
     let allowLoopback = false;
 
     if (deps.linksLoopbackOrigin) {
-      // Explicit test loopback override (never set from HTTP input or env). Uses node:http so the real Host header is preserved.
       const loopbackUrl = new URL(deps.linksLoopbackOrigin);
       targetOrigin = loopbackUrl.origin;
       allowLoopback = true;

@@ -7,7 +7,7 @@ import { z } from "zod";
 import { events, retlSyncState, retlSyncs } from "../src/db/schema.ts";
 import { runRetlSync } from "../src/retl/runner.ts";
 import { runWorkerOnce } from "../src/worker.ts";
-import { createTestApp, createTestDb, seedWorkspace } from "./helpers.ts";
+import { countPoolSql, createTestApp, createTestDb, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
 const WEBHOOK_SECRET = "whsec_retl_signing_secret_0123456789";
@@ -519,5 +519,79 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     const bulkState = await t.deps.db.select().from(retlSyncState).where(eq(retlSyncState.syncId, syncId));
     assert.equal(bulkEvents.length, 125);
     assert.equal(bulkState.length, 125);
+  });
+
+  it("batches Reverse ETL sync chunks with CDP enabled to project profiles, identities, endpoints, and state in bounded SQL", async () => {
+    const cdpApp = await createTestApp({ cdpEnabled: true, now: () => clock });
+    try {
+      const cdpWs = await seedWorkspace(cdpApp, { slug: "retl-cdp-batch", scope: "marketing" });
+      const created = await cdpApp.call("POST", `/admin/v1/workspaces/${cdpWs.slug}/retl/syncs`, {
+        admin: true,
+        body: {
+          name: "cdp-200-batch",
+          enabled: true,
+          driver: "postgres",
+          connection_ref: "wh",
+          query_sql: "SELECT 1 AS customer_id",
+          primary_key_column: "customer_id",
+          event_name: "identify",
+          event_type: "identify",
+          sync_mode: "upsert",
+          default_consent_scope: "marketing",
+          column_mapping: {
+            user_id: "customer_id",
+            email: "email",
+            phone: "phone",
+            first_name: "first_name",
+            traits: { tier: "tier" },
+          },
+        },
+      });
+      assert.equal(created.status, 201, created.text);
+      const syncId = created.json.id as string;
+
+      const rows200 = Array.from({ length: 200 }, (_, i) => ({
+        customer_id: `retl_u_${i}`,
+        email: `retl${i}@example.test`,
+        phone: `+1555111${String(i).padStart(4, "0")}`,
+        first_name: `First${i}`,
+        tier: i % 2 === 0 ? "vip" : "member",
+      }));
+
+      const counter = countPoolSql(cdpApp.db.$client);
+      try {
+        const res1 = await runRetlSync(cdpApp.deps, syncId, { driver: { async query() { return rows200; } } });
+        assert.equal(res1.added, 200);
+        assert.equal(res1.events_accepted, 200);
+        assert.equal(res1.events_rejected, 0);
+        assert.ok(counter.count <= 60, `200-row CDP rETL sync expected <=60 SQL queries across 2 chunks, got ${counter.count}`);
+
+        const counts = await cdpApp.db.execute<{ profiles: number; identities: number; endpoints: number; cdp_events: number; sync_state: number }>(sql`
+          SELECT
+            (SELECT count(*)::int FROM cdp_profiles WHERE workspace_id = ${cdpWs.workspaceId}::uuid) AS profiles,
+            (SELECT count(*)::int FROM cdp_identities WHERE workspace_id = ${cdpWs.workspaceId}::uuid) AS identities,
+            (SELECT count(*)::int FROM cdp_channel_endpoints WHERE workspace_id = ${cdpWs.workspaceId}::uuid) AS endpoints,
+            (SELECT count(*)::int FROM cdp_events WHERE workspace_id = ${cdpWs.workspaceId}::uuid) AS cdp_events,
+            (SELECT count(*)::int FROM retl_sync_state WHERE sync_id = ${syncId}::uuid) AS sync_state`);
+        assert.deepEqual(counts.rows[0], { profiles: 200, identities: 600, endpoints: 400, cdp_events: 200, sync_state: 200 });
+
+        const updatedRows = rows200.map((r, i) => (i < 100 ? { ...r, first_name: `Updated${i}` } : r));
+        counter.reset();
+        const res2 = await runRetlSync(cdpApp.deps, syncId, { driver: { async query() { return updatedRows; } } });
+        assert.equal(res2.updated, 100);
+        assert.equal(res2.unchanged, 100);
+        assert.equal(res2.events_accepted, 100);
+        assert.ok(counter.count <= 40, `100-row update CDP rETL sync expected <=40 SQL queries, got ${counter.count}`);
+
+        const sampleAttr = await cdpApp.db.execute<{ attributes: Record<string, unknown> }>(sql`
+          SELECT p.attributes FROM cdp_profiles p JOIN cdp_identities i USING (workspace_id, profile_id)
+          WHERE i.workspace_id = ${cdpWs.workspaceId}::uuid AND i.id_type = 'customer_id' AND i.id_value_norm = 'retl_u_0'`);
+        assert.deepEqual(sampleAttr.rows[0]?.attributes, { first_name: "Updated0", tier: "vip" });
+      } finally {
+        counter.restore();
+      }
+    } finally {
+      await cdpApp.drop();
+    }
   });
 });

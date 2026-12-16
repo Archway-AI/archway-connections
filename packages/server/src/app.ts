@@ -1,4 +1,3 @@
-// The HTTP surface: public source endpoints (track, batch, identify, engine, cron) and the admin API.
 import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { applyConsentGate, BatchBody, parseEvent, personKeysOf } from "@archwayai/connections-spec";
@@ -92,15 +91,12 @@ export function createApp(deps: Deps) {
   });
 
   app.get("/healthz", (c) => c.json({ ok: true }));
-  // Owned Universal Links (AASA), Android App Links (assetlinks.json), and public short-link click router.
-  mountPublicLinkRoutes(app, deps);
-  // Prometheus text. Behind the admin key: queue depth by destination is business information. Counters are this process's own (the worker serves the same on its own port).
+  const { flushPendingLinkClicks } = mountPublicLinkRoutes(app, deps);
   app.get("/metrics", async (c) => {
     if (!deps.adminKey || !safeEqual(c.req.header("authorization") ?? "", `Bearer ${deps.adminKey}`)) return c.json({ error: "unauthorized" }, 401);
     return c.text(await renderMetrics(deps.db, deps.metrics ?? new Metrics(), nowOf(deps)), 200, { "content-type": "text/plain; version=0.0.4" });
   });
 
-  // ---- Public track API: per-source write key (Authorization Bearer/Basic, X-Write-Key, or Segment body.writeKey), size limit, rate limit (counted in Postgres, so every API process shares it).
   const pub = new Hono<Env>();
   const readJson = async (c: Context<Env>): Promise<unknown | undefined> => {
     if (c.var.hasParsedBody) return c.var.parsedBody;
@@ -253,11 +249,8 @@ export function createApp(deps: Deps) {
     return c.json(result.status === "duplicate" ? { ...result, status: "deduplicated" } : result, 202);
   });
 
-  // ---- Engine source: the commerce engine's outbox deliveries, signed like Shopify webhooks.
   app.post("/v1/sources/engine", bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge }), async (c) => {
     const nowMs = nowOf(deps).getTime();
-    // Rate-limit unauthenticated/pre-HMAC requests by verified proxy IP (or global bucket) BEFORE DB lookup,
-    // never by caller-supplied shop domain so spoofed headers cannot lock out real shops or evict shop buckets.
     const preAuthKey = `engine:pre:${clientIp(c, trustProxy) ?? "global"}`;
     const preGate = enginePreAuthLimiter.take(preAuthKey, ENGINE_PREAUTH_RATE_LIMIT_PER_MIN, nowMs);
     if (!preGate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(preGate.retryAfterSec) });
@@ -268,7 +261,6 @@ export function createApp(deps: Deps) {
     if (!shop) return unauthorized();
     const [row] = await deps.db.select({ source: sources }).from(sources).innerJoin(workspaces, eq(workspaces.id, sources.workspaceId))
       .where(and(eq(workspaces.shopDomain, shop), eq(sources.kind, "engine"), isNull(sources.disabledAt), isNotNull(sources.hmacSecretSealed))).limit(1);
-    // The same answer for an unknown shop and a bad signature: no way to probe which shops exist.
     if (!row?.source.hmacSecretSealed || !verifyShopifyHmac(raw, c.req.header("x-shopify-hmac-sha256"), unseal(row.source.hmacSecretSealed, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys }))) return unauthorized();
     const source = row.source;
     const shopGate = engineShopLimiter.take(`engine:shop:${source.workspaceId}:${shop}`, ENGINE_RATE_LIMIT_PER_MIN, nowMs);
@@ -290,12 +282,10 @@ export function createApp(deps: Deps) {
     };
     let payload: unknown;
     try { payload = JSON.parse(raw); } catch { return recordRejection("invalid_json", "invalid_json"); }
-    // A captured webhook is signed forever, so its own signed timestamp bounds how long it is believed.
     const stale = replayWindowProblem(payload, now, deps.engineReplayWindowMs ?? DEFAULT_REPLAY_WINDOW_MS);
     if (stale) return recordRejection("replay_window", stale, extractEngineIds(topic, payload));
     const mapped = engineEventFrom(topic, payload, now);
     // Rejections answer 2xx on purpose: the engine retries every non-2xx for days, and a payload that does not map will not map next time either.
-    // Recording a PII-safe row in engine_rejections keeps permanent rejections and pending-settlement holds inspectable via the order trace.
     if (!mapped) return recordRejection("unmapped_payload", "payload does not map to an event", extractEngineIds(topic, payload));
     if ("rejected" in mapped) return recordRejection(mapped.code, mapped.rejected, { orderId: mapped.orderId, refundId: mapped.refundId });
     const parsed = parseEvent(mapped.event, defaultsFor(source, {}, deps));
@@ -307,7 +297,6 @@ export function createApp(deps: Deps) {
     return c.json(await storeEngineEvent(deps, source, parsed.event, mapped.ownConsent), 202);
   });
 
-  // Signed-token shopper endpoints (In-App eligibility & Bell Notification Feed) are mounted ONLY when optional CDP is enabled.
   if (deps.cdpEnabled) {
     mountShopperInAppRoutes(app, deps);
   } else {
@@ -317,7 +306,6 @@ export function createApp(deps: Deps) {
     app.all("/v1/inbox/*", cdpOff);
   }
 
-  // Mounted after the engine route: the write-key middleware covers everything under /v1 that is registered before it.
   app.route("/v1", pub);
 
   // ---- Cron: Vercel cron calls with GET and `Authorization: Bearer $CRON_SECRET`; POST serves other schedulers.
@@ -329,7 +317,6 @@ export function createApp(deps: Deps) {
   app.get("/internal/cron/deliver", cron);
   app.post("/internal/cron/deliver", cron);
 
-  // Retention. Same auth as the delivery cron. Limits come from RETENTION_*_DAYS.
   const prune = async (c: Context) => {
     const auth = c.req.header("authorization") ?? "";
     if (!deps.cronSecret || !safeEqual(auth, `Bearer ${deps.cronSecret}`)) return c.json({ error: "unauthorized" }, 401);
@@ -356,10 +343,11 @@ export function createApp(deps: Deps) {
   }
 
   app.route("/admin/v1", adminApp(deps));
-  return app;
+  return Object.assign(app, {
+    flushLinks: flushPendingLinkClicks,
+    flushPendingLinkClicks,
+  });
 }
-
-// ---------------------------------------------------------------------------------------------------------------------------------------------------------
 
 const DestinationInput = z.object({
   type: z.string().min(1),
@@ -456,8 +444,6 @@ function adminApp(deps: Deps) {
     if (isWebhookProvider(kind)) {
       if (!supplied?.trim()) return c.json({ error: "hmac_secret_required" }, 400);
       sealed = seal(supplied, deps.secretKey, { aad: webhookAad(w.id, id, kind) });
-      // A raw-body signature cannot authenticate the URL or tenant. Never route one key to two receivers.
-      // The unique index enforces this across processes. Write-key lookups only use bare hex digests.
       keyHash = `webhook:${sha256Hex(supplied)}`;
     }
     const [s] = await deps.db.insert(sources).values({
@@ -465,7 +451,6 @@ function adminApp(deps: Deps) {
       defaultConsentScope: b.data.default_consent_scope ?? "unknown", environment: b.data.environment ?? "production", rateLimitPerMinute: b.data.rate_limit_per_minute ?? 600,
     }).onConflictDoNothing().returning();
     if (!s) return c.json({ error: "conflict" }, 409);
-    // Keep the existing one-time engine response. Webhook credentials are never returned.
     return c.json({ id: s.id, kind: s.kind, name: s.name, default_consent_scope: s.defaultConsentScope, ...(key ? { write_key: key.key } : {}), ...(hmac ? { hmac_secret: hmac } : {}) }, 201);
   });
   admin.get("/workspaces/:ws/sources", async (c) => {
@@ -480,7 +465,6 @@ function adminApp(deps: Deps) {
     if (!w) return c.json({ error: "not_found" }, 404);
     return c.json((await deps.db.select().from(destinations).where(eq(destinations.workspaceId, w.id))).map(view));
   });
-  // `changed`: the config is being written now. A stored config is only checked against its schema, so an operator can still disable or rename a destination whose url is no longer allowed.
   const validateConfig = (type: string, config: Record<string, unknown>, changed = true) => {
     const adapter = adapterOf(type);
     if (!adapter) return { ok: false as const, error: `unknown destination type ${type}` };
@@ -540,7 +524,6 @@ function adminApp(deps: Deps) {
     return c.json(await replayRange(deps, d, { from: new Date(b.data.from), to: new Date(b.data.to), mode: b.data.mode }));
   });
 
-  // Test-send: one event through the same consent, mapping and adapter path, in the vendor's test mode unless `live` is true. Returns the request summaries, never a secret.
   admin.post("/workspaces/:ws/destinations/:id/test-send", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     const d = w ? await destOf(w.id, c.req.param("id")) : undefined;
@@ -578,7 +561,6 @@ function adminApp(deps: Deps) {
     return c.json({ decision, test_mode: testMode, dry_run: !!sent.dryRun, vendor_event: mapped.vendorEventName, match_inputs: mapped.matchInputs, http: scrubDeep(sent.http, scrub), outcomes });
   });
 
-  // Dynamic fields: query live choices (e.g. lists, channels, pixels) for a declarative action destination using CredentialSource without exposing credentials.
   admin.post("/workspaces/:ws/destinations/:id/dynamic-fields/:action/:field", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     const d = w ? await destOf(w.id, c.req.param("id")) : undefined;
@@ -615,7 +597,6 @@ function adminApp(deps: Deps) {
     }
   });
 
-  // ---- Reverse ETL SQL diff syncs ----
   const retlView = (s: RetlSyncRow) => ({
     id: s.id,
     source_id: s.sourceId,
@@ -741,7 +722,6 @@ function adminApp(deps: Deps) {
     const now = nowOf(deps);
     await deps.db.transaction(async (tx) => {
       await tx.delete(retlSyncs).where(eq(retlSyncs.id, existing.id));
-      // Keep the retired reverse_etl source row disabled so historical event lineage stays intact while freeing the sync name.
       await tx.update(sources).set({ disabledAt: now, name: `retl:deleted:${existing.id}` }).where(eq(sources.id, existing.sourceId));
     });
     return c.json({ deleted: true, id: existing.id });
@@ -766,7 +746,6 @@ function adminApp(deps: Deps) {
     }
   });
 
-  // Erasure: remove one person (by any of email, phone, user_id, instance_id) from Postgres and from every sink, and keep a receipt with hashes only.
   admin.post("/workspaces/:ws/erasures", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);

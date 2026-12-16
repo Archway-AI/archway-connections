@@ -1,17 +1,14 @@
-// Optional CDP & Unified JourneyEngine projection bridge.
-// Runs inside the ingest transaction ONLY when `tx.cdpEnabled === true`.
-// Projects consented events into `cdp_events` (and verified purchases into `commerce_orders`),
-// atomically exits matching `journey_runs` (including runs freshly claimed by a racing timer worker),
-// retracts open Bell Inbox cards in `in_app_messages`, and leaves unrelated shoppers untouched.
 import { createHash, randomUUID } from "node:crypto";
 import {
   applyProfilePatch,
   DEFAULT_IDENTITY_POLICY,
+  erasurePersonKeyForIdentity,
+  identityConflict,
   identityDenylist,
   extractNormalizedIdentities,
   JourneyGraphSchema,
 } from "@archwayai/connections-cdp";
-import type { IdentityPolicy, ProfilePatchOp } from "@archwayai/connections-cdp";
+import type { IdentityPolicy, IdentityType, JourneyGraph, NormalizedIdentityKey, ProfilePatchOp } from "@archwayai/connections-cdp";
 import { isPoisonIdentityId, reconcileEffectiveAt } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
@@ -73,11 +70,6 @@ function extractSafeAttributeOps(event: ArchwayEvent): ProfilePatchOp[] {
   return ops;
 }
 
-/**
- * Reassigns all CDP state from an anonymous-only profile into a surviving known profile inside the caller's tx.
- * Only called when `fromProfileId` has ZERO known identities (`priority < 40`) so two known shoppers on a shared
- * browser are NEVER merged automatically.
- */
 async function mergeAnonProfileIntoKnown(
   tx: Deps,
   workspaceId: string,
@@ -200,7 +192,6 @@ async function mergeAnonProfileIntoKnown(
   return true;
 }
 
-/** Extracts lookup & lock person keys for Segment-compatible `alias` events carrying `properties.previous_id`. */
 export function aliasPreviousPersonKeys(event: ArchwayEvent): string[] {
   if (event.type !== "alias") return [];
   const rawPrev = typeof event.properties?.previous_id === "string" ? event.properties.previous_id.trim() : "";
@@ -250,10 +241,6 @@ function candidateCorrelationKeys(props: Record<string, unknown> | undefined): s
   return [...out];
 }
 
-/**
- * Resolves all candidate CDP profile IDs matching any incoming person keys for an entire batch so
- * `prelockEventsBatch` can acquire the union of `:key:` and `:profile:` locks in one global sorted order.
- */
 export async function resolveBatchCdpProfileIds(tx: Deps, workspaceId: string, allKeys: readonly string[]): Promise<string[]> {
   if (!tx.cdpEnabled || allKeys.length === 0) return [];
   const lookup = identityPairsFromPersonKeys(allKeys);
@@ -321,7 +308,6 @@ export type BatchCdpProjection = {
   readonly config: () => ReturnType<typeof loadProjectionConfig>;
 };
 
-/** The active definitions are shared across input groups separated by withdrawals and browser purchases. */
 export function prepareBatchCdpProjection(tx: Deps, workspaceId: string, lockedProfileIds: ReadonlySet<string>): BatchCdpProjection {
   let config: ReturnType<typeof loadProjectionConfig> | undefined;
   return { lockedProfileIds, config: () => (config ??= loadProjectionConfig(tx, workspaceId)) };
@@ -369,7 +355,6 @@ async function insertCdpEvents(tx: Deps, workspaceId: string, projections: CdpEv
       ${effectiveAt}::timestamptz, ${JSON.stringify(event.properties ?? {})}::jsonb,
       ${createdAt}::timestamptz, ${sql.param(row.personKeys.map(erasureHashOf))}::text[],
       ${requiresProvenance(row) && trustedSources.has(row.sourceId) ? 2 : 1})`);
-  // Trust and profile ownership move together only when a verified event supersedes the same event name and ID.
   await tx.db.execute(sql`
     INSERT INTO cdp_events AS current_event
       (workspace_id, event_id, profile_id, event_name, effective_at, properties, created_at, erasure_hashes, source_trust)
@@ -387,111 +372,543 @@ function profileTombstoneHashes(id: string): string[] {
   return [erasureHashOf(`profile:${id}`), erasureHashOf(`uid:${id}`)];
 }
 
-async function projectInstanceEvents(
-  tx: Deps, workspaceId: string, batch: readonly BatchProjection[], lockedProfileIds: ReadonlySet<string>, blocked: ReadonlySet<string>,
-): Promise<boolean> {
-  const projected: { row: EventRow; event: ArchwayEvent; iid: string; priority: number }[] = [];
-  for (const { row, withdrawn, poison } of batch) {
-    if (poison || row.type === "group" || row.eventName === "group") return false;
-    if (row.eventName === "consent_updated" && row.consentStated) return false;
-    if (row.consentScope !== "marketing" && row.consentScope !== "analytics" || row.personKeys.length === 0) continue;
-    const scope = withdrawn ? minScope(row.consentScope, withdrawn) : row.consentScope;
-    if (scope !== "marketing" && scope !== "analytics") continue;
-    const event = storedEvent(row.payload);
-    const [identity] = extractNormalizedIdentities({ instanceId: event.identity.instance_id });
-    // A single canonical iid and passive traits-free telemetry need no identity merges, attribute patches,
-    // consent ledger writes or commerce side effects. Other events retain the ordered projector.
-    if (!identity || blocked.has(identity.idValueNorm.toLowerCase()) || row.personKeys.length !== 1 || row.personKeys[0] !== `iid:${identity.idValueNorm}`
-        || row.type === "identify" || row.type === "alias" || PURCHASE_EVENTS.has(row.eventName)
-        || event.traits?.email || event.traits?.phone || extractSafeAttributeOps(event).length > 0) return false;
-    projected.push({ row, event, iid: identity.idValueNorm, priority: identity.priority });
+function liveJourneyTriggerEvents(liveJourneys: readonly JourneyGraph[]): Set<string> {
+  const triggers = new Set<string>();
+  for (const graph of liveJourneys) {
+    const entryNode = graph.nodes.find((n) => n.id === graph.entryNodeId);
+    if (entryNode?.type === "entry" && entryNode.triggerKind === "event" && entryNode.eventName) {
+      triggers.add(entryNode.eventName);
+    }
   }
-  if (projected.length === 0) return true;
+  return triggers;
+}
 
-  const iids = [...new Set(projected.map(({ iid }) => iid))];
-  // Resolve again under the iid locks. Another transaction may have created a mapping while prelock waited.
-  const matches = await tx.db.execute<{ id_value_norm: string; profile_id: string }>(
-    sql`SELECT id_value_norm, profile_id FROM cdp_identities
-        WHERE workspace_id = ${workspaceId}::uuid AND id_type = 'instance_id'
-          AND id_value_norm = ANY(${sql.param(iids)}::text[])`,
-  );
-  const ids = new Map(matches.rows.map((row) => [row.id_value_norm, canonicalUuid(row.profile_id)]));
-  const existing = [...new Set(ids.values())];
-  if (existing.some((id) => !lockedProfileIds.has(id))) return false;
+function canonicalIdentityLookupKey(idType: string, idValueNorm: string): string {
+  if ((idType === "customer_id" || idType === "external_id") && UUID_RE.test(idValueNorm)) {
+    return `${idType}:${canonicalUuid(idValueNorm)}`;
+  }
+  return `${idType}:${idValueNorm}`;
+}
 
-  if (existing.length > 0) {
-    // A timer worker can park a running journey on an event during this transaction. Include every
-    // live run status so the ordered path still reads the status at the point it handles the event.
-    const { rows: [state] } = await tx.db.execute<{ has_runs: boolean; has_subscriptions: boolean }>(
-      sql`SELECT EXISTS (
-            SELECT 1 FROM journey_runs WHERE workspace_id = ${workspaceId}::uuid
-              AND profile_id = ANY(${sql.param(existing)}::uuid[])
-              AND status IN ('running', 'waiting_time', 'waiting_event', 'waiting_delivery', 'awaiting_review')
-          ) AS has_runs, EXISTS (
-            SELECT 1 FROM journey_exit_subscriptions WHERE workspace_id = ${workspaceId}::uuid
-              AND profile_id = ANY(${sql.param(existing)}::uuid[])
-          ) AS has_subscriptions`,
+function extractSafeAttributePatch(event: ArchwayEvent): Record<string, string | number | boolean> | null {
+  const ops = extractSafeAttributeOps(event);
+  if (ops.length === 0) return null;
+  const patch: Record<string, string | number | boolean> = Object.create(null) as Record<string, string | number | boolean>;
+  for (const op of ops) {
+    if (op.op === "set") patch[op.key] = op.value as string | number | boolean;
+  }
+  return patch;
+}
+
+type PreparedBulkEntry = {
+  readonly index: number;
+  readonly row: EventRow;
+  readonly event: ArchwayEvent;
+  readonly normalizedIds: readonly NormalizedIdentityKey[];
+  readonly lookup: { readonly idTypes: string[]; readonly idValues: string[]; readonly directProfileIds: string[] };
+  readonly attrPatch: Record<string, string | number | boolean> | null;
+};
+
+function prepareStaticBulkEntry(
+  item: BatchProjection,
+  index: number,
+  policy: IdentityPolicy,
+  blocked: ReadonlySet<string>,
+  triggerEvents: ReadonlySet<string>,
+): { kind: "skip" } | { kind: "ordered" } | { kind: "bulk"; entry: PreparedBulkEntry } {
+  const { row, withdrawn, poison } = item;
+  if (poison || row.type === "group" || row.eventName === "group" || row.type === "alias") return { kind: "ordered" };
+  if (row.eventName === "consent_updated" && row.consentStated) return { kind: "ordered" };
+  if (PURCHASE_EVENTS.has(row.eventName) || triggerEvents.has(row.eventName)) return { kind: "ordered" };
+  if ((row.consentScope !== "marketing" && row.consentScope !== "analytics") || row.personKeys.length === 0) {
+    return { kind: "skip" };
+  }
+  const scope = withdrawn ? minScope(row.consentScope, withdrawn) : row.consentScope;
+  if (scope !== "marketing" && scope !== "analytics") return { kind: "skip" };
+
+  const event = storedEvent(row.payload);
+  const normalizedIds = extractNormalizedIdentities({
+    customerId: event.identity?.user_id ?? null,
+    email: event.traits?.email ?? null,
+    phone: event.traits?.phone ?? null,
+    instanceId: event.identity?.instance_id ?? null,
+  });
+  if (normalizedIds.length === 0 || identityConflict(policy, normalizedIds, blocked)) return { kind: "ordered" };
+
+  const expectedKeys = new Set<string>();
+  for (const id of normalizedIds) {
+    const pk = erasurePersonKeyForIdentity(id);
+    expectedKeys.add(pk);
+    if ((id.idType === "customer_id" || id.idType === "external_id") && UUID_RE.test(id.idValueNorm)) {
+      expectedKeys.add(`uid:${canonicalUuid(id.idValueNorm)}`);
+    }
+  }
+  if (row.personKeys.some((key) => !expectedKeys.has(key))) return { kind: "ordered" };
+
+  const lookup = identityPairsFromPersonKeys(row.personKeys);
+  if (lookup.idTypes.length === 0 && lookup.directProfileIds.length === 0) return { kind: "skip" };
+
+  return {
+    kind: "bulk",
+    entry: {
+      index,
+      row,
+      event,
+      normalizedIds,
+      lookup,
+      attrPatch: extractSafeAttributePatch(event),
+    },
+  };
+}
+
+async function projectSafeBatchSlice(
+  tx: Deps,
+  workspaceId: string,
+  entries: readonly PreparedBulkEntry[],
+  lockedProfileIds: ReadonlySet<string>,
+  policy: IdentityPolicy,
+  blocked: ReadonlySet<string>,
+): Promise<number> {
+  if (entries.length === 0) return 0;
+
+  const allIdTypes: string[] = [];
+  const allIdValues: string[] = [];
+  const seenLookupPair = new Set<string>();
+  const directProfileIdSet = new Set<string>();
+  for (const entry of entries) {
+    for (let i = 0; i < entry.lookup.idTypes.length; i++) {
+      const idType = entry.lookup.idTypes[i]!;
+      const idValue = entry.lookup.idValues[i]!;
+      const dedupKey = `${idType}\0${idValue}`;
+      if (!seenLookupPair.has(dedupKey)) {
+        seenLookupPair.add(dedupKey);
+        allIdTypes.push(idType);
+        allIdValues.push(idValue);
+      }
+    }
+    for (const pid of entry.lookup.directProfileIds) directProfileIdSet.add(pid);
+  }
+
+  const dbIdentityMap = new Map<string, { profileId: string; priority: number }>();
+  if (allIdTypes.length > 0) {
+    const matches = await tx.db.execute<{ id_type: IdentityType; id_value_norm: string; profile_id: string; priority: number }>(
+      sql`SELECT i.id_type, i.id_value_norm, i.profile_id, i.priority
+          FROM cdp_identities i
+          JOIN unnest(${sql.param(allIdTypes)}::text[], ${sql.param(allIdValues)}::text[]) AS q(id_type, id_value_norm)
+            ON i.id_type = q.id_type
+           AND (
+             i.id_value_norm = q.id_value_norm
+             OR (
+               i.id_type IN ('customer_id', 'external_id')
+               AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+               AND lower(i.id_value_norm) = lower(q.id_value_norm)
+             )
+           )
+          WHERE i.workspace_id = ${workspaceId}::uuid`,
     );
-    if (state?.has_runs || state?.has_subscriptions) return false;
+    for (const r of matches.rows) {
+      dbIdentityMap.set(canonicalIdentityLookupKey(r.id_type, r.id_value_norm), {
+        profileId: canonicalUuid(String(r.profile_id)),
+        priority: Number(r.priority ?? 100),
+      });
+    }
   }
 
-  const fresh = new Set<string>();
-  for (const iid of iids) {
-    if (ids.has(iid)) continue;
-    const id = randomUUID();
-    ids.set(iid, id);
-    fresh.add(id);
+  const dbDirectProfiles = new Set<string>();
+  if (directProfileIdSet.size > 0) {
+    const directRes = await tx.db.execute<{ profile_id: string }>(
+      sql`SELECT profile_id FROM cdp_profiles
+          WHERE workspace_id = ${workspaceId}::uuid
+            AND profile_id = ANY(${sql.param([...directProfileIdSet])}::uuid[])`,
+    );
+    for (const r of directRes.rows) dbDirectProfiles.add(canonicalUuid(String(r.profile_id)));
   }
-  await acquireErasureLocks(tx.db, [...fresh].map((id) => profileLockKey(workspaceId, id)));
-  const erased = await findErasureTombstones(tx.db, workspaceId, [...new Set(ids.values())].flatMap(profileTombstoneHashes));
 
-  const newProfiles = new Map<string, string>();
-  const identities = new Map<string, { iid: string; id: string; priority: number; firstSeen: string; lastSeen: string; eventId: string }>();
+  const existingProfileSet = new Set<string>(dbDirectProfiles);
+  for (const hit of dbIdentityMap.values()) existingProfileSet.add(hit.profileId);
+  const existingProfiles = [...existingProfileSet];
+  const unlockedProfiles = new Set(existingProfiles.filter((id) => !lockedProfileIds.has(id)));
+
+  const journeyBusyProfiles = new Set<string>();
+  if (existingProfiles.length > 0) {
+    const sliceEventNames = [...new Set(entries.map((e) => e.row.eventName))];
+    const activeRes = await tx.db.execute<{ profile_id: string }>(
+      sql`SELECT DISTINCT profile_id FROM (
+            SELECT profile_id FROM journey_runs
+            WHERE workspace_id = ${workspaceId}::uuid
+              AND profile_id = ANY(${sql.param(existingProfiles)}::uuid[])
+              AND (
+                status = 'running'
+                OR (status = 'waiting_event' AND (context_vars -> '__hold_branches') ?| ${sql.param(sliceEventNames)}::text[])
+              )
+            UNION
+            SELECT profile_id FROM journey_exit_subscriptions
+            WHERE workspace_id = ${workspaceId}::uuid
+              AND profile_id = ANY(${sql.param(existingProfiles)}::uuid[])
+              AND event_name = ANY(${sql.param(sliceEventNames)}::text[])
+          ) AS active_j`,
+    );
+    for (const r of activeRes.rows) journeyBusyProfiles.add(canonicalUuid(String(r.profile_id)));
+  }
+
+  const profilesNeedingFullIds = new Set<string>();
+  for (const entry of entries) {
+    const hits = new Set<string>();
+    let matchedKnown = false;
+    for (let i = 0; i < entry.lookup.idTypes.length; i++) {
+      const hit = dbIdentityMap.get(canonicalIdentityLookupKey(entry.lookup.idTypes[i]!, entry.lookup.idValues[i]!));
+      if (hit) {
+        hits.add(hit.profileId);
+        if (hit.priority < 40) matchedKnown = true;
+      }
+    }
+    for (const pid of entry.lookup.directProfileIds) {
+      if (dbDirectProfiles.has(pid)) {
+        hits.add(pid);
+        matchedKnown = true;
+      }
+    }
+    if (hits.size !== 1) continue;
+    const [pid] = hits;
+    const incomingHasKnown = entry.normalizedIds.some((id) => id.priority < 40);
+    const hasNewId = entry.normalizedIds.some((id) => {
+      const hit = dbIdentityMap.get(canonicalIdentityLookupKey(id.idType, id.idValueNorm));
+      return !hit || hit.profileId !== pid;
+    });
+    if (hasNewId || (incomingHasKnown && !matchedKnown)) {
+      profilesNeedingFullIds.add(pid!);
+    }
+  }
+
+  const existingFullIds = new Map<string, Array<{ idType: IdentityType; idValueNorm: string; priority: number }>>();
+  if (profilesNeedingFullIds.size > 0) {
+    const fullRes = await tx.db.execute<{ profile_id: string; id_type: IdentityType; id_value_norm: string; priority: number }>(
+      sql`SELECT profile_id, id_type, id_value_norm, priority
+          FROM cdp_identities
+          WHERE workspace_id = ${workspaceId}::uuid
+            AND profile_id = ANY(${sql.param([...profilesNeedingFullIds])}::uuid[])`,
+    );
+    for (const r of fullRes.rows) {
+      const pid = canonicalUuid(String(r.profile_id));
+      let list = existingFullIds.get(pid);
+      if (!list) {
+        list = [];
+        existingFullIds.set(pid, list);
+      }
+      list.push({ idType: r.id_type, idValueNorm: r.id_value_norm, priority: Number(r.priority ?? 100) });
+    }
+  }
+
+  const inBatchOwner = new Map<string, { profileId: string; priority: number }>();
+  const inBatchProfileIds = new Set<string>();
+  const profileFullIds = new Map<string, Array<{ idType: IdentityType; idValueNorm: string; priority: number }>>();
+  const profileOwnedKeys = new Map<string, Set<string>>();
+  const freshProfileIds = new Set<string>();
+
+  const ensureProfileTracking = (pid: string) => {
+    let list = profileFullIds.get(pid);
+    let owned = profileOwnedKeys.get(pid);
+    if (!list || !owned) {
+      const seed = existingFullIds.get(pid) ?? [];
+      list = [...seed];
+      owned = new Set(seed.map((id) => canonicalIdentityLookupKey(id.idType, id.idValueNorm)));
+      profileFullIds.set(pid, list);
+      profileOwnedKeys.set(pid, owned);
+    }
+    return { list, owned };
+  };
+
+  type ResolvedItem = { readonly entry: PreparedBulkEntry; readonly profileId: string; readonly isFresh: boolean };
+  const resolvedItems: ResolvedItem[] = [];
+
+  for (let idx = 0; idx < entries.length; idx++) {
+    const entry = entries[idx]!;
+    const matchedPids = new Set<string>();
+    let matchedKnown = false;
+
+    for (let i = 0; i < entry.lookup.idTypes.length; i++) {
+      const key = canonicalIdentityLookupKey(entry.lookup.idTypes[i]!, entry.lookup.idValues[i]!);
+      const hit = inBatchOwner.get(key) ?? dbIdentityMap.get(key);
+      if (hit) {
+        matchedPids.add(hit.profileId);
+        if (hit.priority < 40) matchedKnown = true;
+      }
+    }
+    for (const pid of entry.lookup.directProfileIds) {
+      if (inBatchProfileIds.has(pid) || dbDirectProfiles.has(pid)) {
+        matchedPids.add(pid);
+        matchedKnown = true;
+      }
+    }
+
+    let needsFallback = matchedPids.size > 1;
+    if (!needsFallback) {
+      for (const pid of matchedPids) {
+        if (unlockedProfiles.has(pid) || journeyBusyProfiles.has(pid)) {
+          needsFallback = true;
+          break;
+        }
+      }
+    }
+    if (needsFallback) break;
+
+    if (matchedPids.size === 0) {
+      const rawUid = entry.event.identity?.user_id?.trim() ?? "";
+      const newProfileId = UUID_RE.test(rawUid) ? canonicalUuid(rawUid) : randomUUID();
+      if (inBatchProfileIds.has(newProfileId) || dbDirectProfiles.has(newProfileId)) break;
+      freshProfileIds.add(newProfileId);
+      inBatchProfileIds.add(newProfileId);
+      const { list, owned } = ensureProfileTracking(newProfileId);
+      for (const id of entry.normalizedIds) {
+        const key = canonicalIdentityLookupKey(id.idType, id.idValueNorm);
+        inBatchOwner.set(key, { profileId: newProfileId, priority: id.priority });
+        if (!owned.has(key)) {
+          owned.add(key);
+          list.push({ idType: id.idType, idValueNorm: id.idValueNorm, priority: id.priority });
+        }
+      }
+      resolvedItems.push({ entry, profileId: newProfileId, isFresh: true });
+      continue;
+    }
+
+    const [primary] = matchedPids;
+    const targetPid = primary!;
+    const incomingHasKnown = entry.normalizedIds.some((id) => id.priority < 40);
+    const { list, owned } = ensureProfileTracking(targetPid);
+
+    if (incomingHasKnown && !matchedKnown && list.some((id) => id.priority < 40)) {
+      break;
+    }
+
+    const additions: NormalizedIdentityKey[] = [];
+    for (const id of entry.normalizedIds) {
+      const key = canonicalIdentityLookupKey(id.idType, id.idValueNorm);
+      const existingHit = inBatchOwner.get(key) ?? dbIdentityMap.get(key);
+      if (existingHit?.profileId === targetPid || owned.has(key)) continue;
+      additions.push(id);
+    }
+
+    if (additions.length > 0) {
+      const proposed = [...list, ...additions];
+      if (identityConflict(policy, proposed, blocked)) break;
+      for (const id of additions) {
+        const key = canonicalIdentityLookupKey(id.idType, id.idValueNorm);
+        inBatchOwner.set(key, { profileId: targetPid, priority: id.priority });
+        owned.add(key);
+        list.push({ idType: id.idType, idValueNorm: id.idValueNorm, priority: id.priority });
+      }
+    }
+
+    resolvedItems.push({ entry, profileId: targetPid, isFresh: freshProfileIds.has(targetPid) });
+  }
+
+  if (resolvedItems.length === 0) return 0;
+
+  const freshToLock = [...freshProfileIds].filter((id) => !lockedProfileIds.has(id));
+  if (freshToLock.length > 0) {
+    await acquireErasureLocks(tx.db, freshToLock.map((id) => profileLockKey(workspaceId, id)));
+  }
+  const targetProfileIds = [...new Set(resolvedItems.map((r) => r.profileId))];
+  const erased = await findErasureTombstones(tx.db, workspaceId, targetProfileIds.flatMap(profileTombstoneHashes));
+  if (erased.size > 0) return 0;
+
+  const newProfiles = new Map<string, { attrs: Record<string, string | number | boolean>; createdAt: string; updatedAt: string }>();
+  const existingAttrUpdates = new Map<string, { patch: Record<string, string | number | boolean>; updatedAt: string }>();
+  const identities = new Map<
+    string,
+    { idType: IdentityType; idValueNorm: string; profileId: string; priority: number; firstSeen: string; lastSeen: string; eventId: string }
+  >();
+  const endpoints = new Map<
+    string,
+    { endpointId: string; profileId: string; channel: "email" | "sms"; address: string; addressHash: string; lastSeen: string; createdAt: string }
+  >();
   const cdpEvents: CdpEventProjection[] = [];
-  for (const { row, event, iid, priority } of projected) {
-    const id = ids.get(iid)!;
-    if (profileTombstoneHashes(id).some((hash) => erased.has(hash))) continue;
+
+  const recordEndpoint = (channel: "email" | "sms", address: string, addressHash: string, profileId: string, now: string) => {
+    const epKey = `${channel}\0${addressHash}`;
+    const existing = endpoints.get(epKey);
+    if (existing) {
+      if (existing.profileId === profileId) existing.lastSeen = now;
+      return;
+    }
+    endpoints.set(epKey, { endpointId: randomUUID(), profileId, channel, address, addressHash, lastSeen: now, createdAt: now });
+  };
+
+  for (const { entry, profileId, isFresh } of resolvedItems) {
     const now = nowOf(tx).toISOString();
-    if (fresh.has(id) && !newProfiles.has(id)) newProfiles.set(id, now);
-    const identity = identities.get(iid);
-    if (identity) identity.lastSeen = now;
-    else identities.set(iid, { iid, id, priority, firstSeen: now, lastSeen: now, eventId: row.eventId });
-    cdpEvents.push({ row, event, profileId: id, effectiveAt: projectionEffectiveAt(row, event), createdAt: now });
+    if (isFresh) {
+      let prof = newProfiles.get(profileId);
+      if (!prof) {
+        prof = { attrs: Object.create(null) as Record<string, string | number | boolean>, createdAt: now, updatedAt: now };
+        newProfiles.set(profileId, prof);
+      }
+      if (entry.attrPatch) {
+        Object.assign(prof.attrs, entry.attrPatch);
+        prof.updatedAt = now;
+      }
+    } else if (entry.attrPatch) {
+      let upd = existingAttrUpdates.get(profileId);
+      if (!upd) {
+        upd = { patch: Object.create(null) as Record<string, string | number | boolean>, updatedAt: now };
+        existingAttrUpdates.set(profileId, upd);
+      }
+      Object.assign(upd.patch, entry.attrPatch);
+      upd.updatedAt = now;
+    }
+
+    for (const id of entry.normalizedIds) {
+      const dedupKey = `${id.idType}\0${id.idValueNorm}`;
+      const existing = identities.get(dedupKey);
+      if (existing) {
+        if (existing.profileId === profileId) existing.lastSeen = now;
+      } else {
+        identities.set(dedupKey, {
+          idType: id.idType, idValueNorm: id.idValueNorm, profileId, priority: id.priority,
+          firstSeen: now, lastSeen: now, eventId: entry.row.eventId,
+        });
+      }
+    }
+
+    const rawEmail = entry.event.traits?.email?.trim().toLowerCase();
+    if (rawEmail && rawEmail.includes("@")) recordEndpoint("email", rawEmail, sha256Hex(rawEmail), profileId, now);
+
+    const rawPhone = entry.event.traits?.phone?.trim();
+    const phoneDigits = rawPhone?.replace(/\D/g, "") ?? "";
+    if (rawPhone && phoneDigits.length >= 7) recordEndpoint("sms", rawPhone, sha256Hex(phoneDigits), profileId, now);
+
+    cdpEvents.push({ row: entry.row, event: entry.event, profileId, effectiveAt: projectionEffectiveAt(entry.row, entry.event), createdAt: now });
   }
 
   if (newProfiles.size > 0) {
+    const rows = [...newProfiles.entries()];
     await tx.db.execute(
-      sql`INSERT INTO cdp_profiles (workspace_id, profile_id, created_at, updated_at)
-          VALUES ${sql.join([...newProfiles].map(([id, now]) => sql`(${workspaceId}::uuid, ${id}::uuid, ${now}::timestamptz, ${now}::timestamptz)`), sql`, `)}
+      sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, created_at, updated_at)
+          SELECT ${workspaceId}::uuid, v.profile_id, v.attributes, v.created_at, v.updated_at
+          FROM unnest(
+            ${sql.param(rows.map(([id]) => id))}::uuid[],
+            ${sql.param(rows.map(([, p]) => JSON.stringify(p.attrs)))}::jsonb[],
+            ${sql.param(rows.map(([, p]) => p.createdAt))}::timestamptz[],
+            ${sql.param(rows.map(([, p]) => p.updatedAt))}::timestamptz[]
+          ) AS v(profile_id, attributes, created_at, updated_at)
           ON CONFLICT (workspace_id, profile_id) DO NOTHING`,
     );
   }
+
+  if (existingAttrUpdates.size > 0) {
+    const rows = [...existingAttrUpdates.entries()];
+    await tx.db.execute(
+      sql`UPDATE cdp_profiles AS p
+          SET attributes = COALESCE(p.attributes, '{}'::jsonb) || v.patch,
+              updated_at = v.updated_at
+          FROM unnest(
+            ${sql.param(rows.map(([id]) => id))}::uuid[],
+            ${sql.param(rows.map(([, u]) => JSON.stringify(u.patch)))}::jsonb[],
+            ${sql.param(rows.map(([, u]) => u.updatedAt))}::timestamptz[]
+          ) AS v(profile_id, patch, updated_at)
+          WHERE p.workspace_id = ${workspaceId}::uuid
+            AND p.profile_id = v.profile_id`,
+    );
+  }
+
   if (identities.size > 0) {
+    const rows = [...identities.values()];
     await tx.db.execute(
       sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at, source_event_id)
-          VALUES ${sql.join([...identities.values()].map(({ iid, id, priority, firstSeen, lastSeen, eventId }) => sql`(${workspaceId}::uuid, 'instance_id', ${iid}, ${id}::uuid, ${priority}, ${firstSeen}::timestamptz, ${lastSeen}::timestamptz, ${eventId})`), sql`, `)}
+          SELECT ${workspaceId}::uuid, v.id_type, v.id_value_norm, v.profile_id, v.priority, v.first_seen, v.last_seen, v.event_id
+          FROM unnest(
+            ${sql.param(rows.map((r) => r.idType))}::text[],
+            ${sql.param(rows.map((r) => r.idValueNorm))}::text[],
+            ${sql.param(rows.map((r) => r.profileId))}::uuid[],
+            ${sql.param(rows.map((r) => r.priority))}::smallint[],
+            ${sql.param(rows.map((r) => r.firstSeen))}::timestamptz[],
+            ${sql.param(rows.map((r) => r.lastSeen))}::timestamptz[],
+            ${sql.param(rows.map((r) => r.eventId))}::text[]
+          ) AS v(id_type, id_value_norm, profile_id, priority, first_seen, last_seen, event_id)
           ON CONFLICT (workspace_id, id_type, id_value_norm) DO UPDATE
           SET last_seen_at = EXCLUDED.last_seen_at
           WHERE cdp_identities.profile_id = EXCLUDED.profile_id`,
     );
-    await insertCdpEvents(tx, workspaceId, cdpEvents);
   }
-  return true;
+
+  if (endpoints.size > 0) {
+    const rows = [...endpoints.values()];
+    await tx.db.execute(
+      sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
+          SELECT ${workspaceId}::uuid, v.endpoint_id, v.profile_id, v.channel, v.address, v.address_hash, 'active', v.last_seen, v.created_at
+          FROM unnest(
+            ${sql.param(rows.map((r) => r.endpointId))}::uuid[],
+            ${sql.param(rows.map((r) => r.profileId))}::uuid[],
+            ${sql.param(rows.map((r) => r.channel))}::text[],
+            ${sql.param(rows.map((r) => r.address))}::text[],
+            ${sql.param(rows.map((r) => r.addressHash))}::text[],
+            ${sql.param(rows.map((r) => r.lastSeen))}::timestamptz[],
+            ${sql.param(rows.map((r) => r.createdAt))}::timestamptz[]
+          ) AS v(endpoint_id, profile_id, channel, address, address_hash, last_seen, created_at)
+          ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE
+          SET last_seen_at = EXCLUDED.last_seen_at
+          WHERE cdp_channel_endpoints.profile_id = EXCLUDED.profile_id`,
+    );
+  }
+
+  await insertCdpEvents(tx, workspaceId, cdpEvents);
+  return resolvedItems.length;
 }
 
-/** Projects a contiguous group in ingest order when journey or identity transitions need to be observed. */
 export async function projectEventsToCdpAndJourneys(
   tx: Deps, workspaceId: string, events: readonly BatchProjection[], batch: BatchCdpProjection, userIdKind?: "profile",
 ): Promise<void> {
   if (!tx.cdpEnabled || events.length === 0) return;
-  const { liveJourneys, blocked } = await batch.config();
-  if (!userIdKind && liveJourneys.length === 0 && await projectInstanceEvents(tx, workspaceId, events, batch.lockedProfileIds, blocked)) return;
-  for (const { row, withdrawn, poison } of events) {
-    await projectEventToCdpAndJourneys(tx, row, { withdrawn, batch, poison, userIdKind });
+  if (userIdKind) {
+    for (const { row, withdrawn, poison } of events) {
+      await projectEventToCdpAndJourneys(tx, row, { withdrawn, batch, poison, userIdKind });
+    }
+    return;
+  }
+
+  const { liveJourneys, policy, blocked } = await batch.config();
+  const triggerEvents = liveJourneyTriggerEvents(liveJourneys);
+
+  const flushBulkRun = async (run: PreparedBulkEntry[]) => {
+    let offset = 0;
+    while (offset < run.length) {
+      const handled = await projectSafeBatchSlice(tx, workspaceId, run.slice(offset), batch.lockedProfileIds, policy, blocked);
+      offset += handled;
+      if (offset < run.length) {
+        const fallback = events[run[offset]!.index]!;
+        await projectEventToCdpAndJourneys(tx, fallback.row, {
+          withdrawn: fallback.withdrawn,
+          batch,
+          poison: fallback.poison,
+        });
+        offset += 1;
+      }
+    }
+  };
+
+  let bulkRun: PreparedBulkEntry[] = [];
+  for (let i = 0; i < events.length; i++) {
+    const item = events[i]!;
+    const decision = prepareStaticBulkEntry(item, i, policy, blocked, triggerEvents);
+    if (decision.kind === "skip") continue;
+    if (decision.kind === "bulk") {
+      bulkRun.push(decision.entry);
+      continue;
+    }
+    if (bulkRun.length > 0) {
+      await flushBulkRun(bulkRun);
+      bulkRun = [];
+    }
+    await projectEventToCdpAndJourneys(tx, item.row, {
+      withdrawn: item.withdrawn,
+      batch,
+      poison: item.poison,
+    });
+  }
+  if (bulkRun.length > 0) {
+    await flushBulkRun(bulkRun);
   }
 }
 
-/** A contract refusal must not prevent a withdrawal. This path only revokes known owners. */
 export async function recordCdpConsentWithdrawal(tx: Deps, input: {
   workspaceId: string; eventId: string; scope: "denied" | "unknown" | "analytics";
   personKeys: readonly string[]; occurredAt: Date; sentAt?: string; receivedAt: Date;
@@ -522,17 +939,6 @@ export async function recordCdpConsentWithdrawal(tx: Deps, input: {
   if (Date.parse(effectiveAt) <= nowOf(tx).getTime()) await revokeCohorts(tx, workspaceId, profiles);
 }
 
-/**
- * Projects a stored consented router event into optional CDP (`cdp_events`, `commerce_orders`) and
- * atomically fires matching journey exit rules + Bell Inbox card retractions inside the caller's transaction.
- * Preserves global advisory lock ordering (`:key:` acquired in ingest BEFORE sorted `:profile:` locks here).
- */
-/**
- * Guarded installation-stitch operation: attaches an app `instance_id` to a verified canonical profile UUID
- * (absorbing an existing anonymous-only profile via `mergeAnonProfileIntoKnown` or inserting a fresh binding).
- * Caller MUST hold the complete sorted erasure/profile lock set for both `verifiedProfileId` and any current
- * owner of `instanceId` before invoking.
- */
 export async function stitchAppInstanceToProfile(
   tx: Deps,
   workspaceId: string,
@@ -596,9 +1002,6 @@ export async function projectEventToCdpAndJourneys(
   const lockProfiles = (ids: readonly string[]) => acquireErasureLocks(tx.db,
     ids.filter((id) => !options?.batch?.lockedProfileIds.has(id)).map((id) => profileLockKey(row.workspaceId, id)));
 
-  // Handle explicit `/v1/consent` revocations (`denied` / `unknown`) BEFORE the consent-scope early return:
-  // record `unsubscribed` in `cdp_consent_ledger` on EXISTING non-tombstoned profiles without creating profiles,
-  // storing PII, or writing `cdp_events`.
   if (
     row.eventName === "consent_updated" &&
     row.consentStated &&
@@ -622,18 +1025,13 @@ export async function projectEventToCdpAndJourneys(
   const effectiveConsent = withdrawn ? minScope(row.consentScope, withdrawn) : row.consentScope;
   if (effectiveConsent !== "analytics" && effectiveConsent !== "marketing") return EMPTY_RESULT;
 
-  // On a paired shop (active signed engine source), never allow unverified browser purchase observations
-  // to project as revenue or trigger `purchase` journey exits.
   if (row.trust < 2 && PURCHASE_EVENTS.has(row.eventName)) {
     if (options?.pairedShop ?? await hasActiveEngineSource(tx, row.workspaceId)) return EMPTY_RESULT;
   }
 
   const config = await (options?.batch?.config() ?? loadProjectionConfig(tx, row.workspaceId));
   const stored = storedEvent(row.payload);
-  // Organization traits describe the group, never the person joining it.
   const group = row.type === "group" || row.eventName === "group";
-  // Cohort and inbox telemetry address one existing profile. Its UUID on the wire
-  // is neither a new customer identity nor a reason to fall back to another owner.
   const profileRef = options?.userIdKind === "profile";
   const uid = stored.identity?.user_id ?? "";
   if (profileRef && (row.type !== "track" || group || !UUID_RE.test(uid))) return EMPTY_RESULT;
@@ -660,8 +1058,9 @@ export async function projectEventToCdpAndJourneys(
   const pgTextArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}`), sql`, `)}]::text[]`;
   const pgUuidArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}::uuid`), sql`, `)}]::uuid[]`;
 
-  // Rank direct user-ID UUID profile matches alongside authoritative customer_id identities (priority 10),
-  // strictly ahead of weaker shared-browser instance_id / alias previous_id matches (priority 40+).
+const AUTHORITATIVE_IDENTITY_PRIORITY = 10;
+const ANONYMOUS_IDENTITY_PRIORITY = 40;
+
   const candidates: Array<{ profileId: string; priority: number; firstSeenMs: number; fromCurrentKnown: boolean }> = [];
 
   const queryIdentityCandidates = async (
@@ -690,10 +1089,9 @@ export async function projectEventToCdpAndJourneys(
         const prio = Number(r.priority ?? 100);
         candidates.push({
           profileId: canonicalUuid(String(r.profile_id)),
-          // Previous-id alias matches must never outrank the event's current authoritative identity.
-          priority: isCurrentEventKey ? prio : Math.max(prio, 40),
+          priority: isCurrentEventKey ? prio : Math.max(prio, ANONYMOUS_IDENTITY_PRIORITY),
           firstSeenMs: Number.isFinite(ts) ? ts : 0,
-          fromCurrentKnown: isCurrentEventKey && prio < 40,
+          fromCurrentKnown: isCurrentEventKey && prio < ANONYMOUS_IDENTITY_PRIORITY,
         });
       }
     }
@@ -707,7 +1105,7 @@ export async function projectEventToCdpAndJourneys(
         const ts = r.created_at instanceof Date ? r.created_at.getTime() : Date.parse(String(r.created_at));
         candidates.push({
           profileId: canonicalUuid(String(r.profile_id)),
-          priority: isCurrentEventKey ? 10 : 40,
+          priority: isCurrentEventKey ? AUTHORITATIVE_IDENTITY_PRIORITY : ANONYMOUS_IDENTITY_PRIORITY,
           firstSeenMs: Number.isFinite(ts) ? ts : 0,
           fromCurrentKnown: isCurrentEventKey,
         });
@@ -764,13 +1162,11 @@ export async function projectEventToCdpAndJourneys(
   if (matchedProfiles.length === 0) {
     if (profileRef) return EMPTY_RESULT;
     if (await refuseUnsafeLink(tx, row.workspaceId, [], normalizedIds, { policy: config.policy, blocked: config.blocked, eventId: row.eventId })) return EMPTY_RESULT;
-    // Live Auto-IDR: materialize a brand-new CDP profile & identity links for consented incoming events!
     if (normalizedIds.length === 0) return EMPTY_RESULT;
     const created = await materializeFreshProfile();
     if (!created) return EMPTY_RESULT;
     activeProfiles.push(created);
   } else {
-    // Acquire sorted `:profile:` advisory locks strictly after ingest's `:key:` locks (global deadlock-free order).
     await lockProfiles(matchedProfiles);
     for (const pid of matchedProfiles) {
       if (!(await isProfileTombstoned(tx.db, row.workspaceId, pid))) {
@@ -782,7 +1178,6 @@ export async function projectEventToCdpAndJourneys(
     const matchedKnown = candidates.some(c => c.profileId === primary && c.fromCurrentKnown);
     let separate = false;
     if (incomingHasKnownId && !matchedKnown) {
-      // A new shopper using a known shopper's device needs a separate owner, not the union of both profiles.
       const existing = await tx.db.execute(sql`SELECT 1 FROM cdp_identities WHERE workspace_id=${row.workspaceId}::uuid
         AND profile_id=${primary}::uuid AND priority < 40 LIMIT 1`);
       separate = Boolean(existing.rowCount);
@@ -802,8 +1197,6 @@ export async function projectEventToCdpAndJourneys(
   const remainingProfiles = activeProfiles.slice(1);
   const mergedFromProfileIds: string[] = [];
 
-  // Governed anon->known auto-merge: ONLY on explicit `identify` / `alias` events (never on passive `track` /
-  // `orders/paid` webhooks, protecting shared-browser shoppers!), absorb strictly anonymous-only secondary profiles.
   const isIdentityBindingEvent = row.type === "identify" || row.type === "alias";
   const primaryHasKnownId =
     incomingHasKnownId ||
@@ -815,7 +1208,6 @@ export async function projectEventToCdpAndJourneys(
     }
   }
 
-  // Upsert normalized identities onto primaryProfile (never stealing an identity owned by another profile).
   for (const id of normalizedIds) {
     await tx.db.execute(
       sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at, source_event_id)
@@ -828,7 +1220,6 @@ export async function projectEventToCdpAndJourneys(
 
   if (group) await linkGroups(tx, row.workspaceId, primaryProfile, event, config.policy, config.blocked);
 
-  // Auto-patch safe profile attributes from consented traits.
   const attrOps = extractSafeAttributeOps(event);
   if (attrOps.length > 0) {
     const curProf = await tx.db.execute<{ attributes: Record<string, unknown> | null }>(
@@ -841,7 +1232,6 @@ export async function projectEventToCdpAndJourneys(
     );
   }
 
-  // Monotonically upsert email & SMS channel endpoints (preserving suppressed/bounced/revoked status if set).
   const rawEmail = event.traits?.email?.trim().toLowerCase();
   if (rawEmail && rawEmail.includes("@")) {
     const emailHash = sha256Hex(rawEmail);
@@ -866,7 +1256,6 @@ export async function projectEventToCdpAndJourneys(
     );
   }
 
-  // Explicit `/v1/consent` (`consent_updated` with stated consent) appends time-bounded ledger rows.
   if (row.eventName === "consent_updated" && row.consentStated) {
     const mktStatus = effectiveConsent === "marketing" ? "subscribed" : "unsubscribed";
     if (mktStatus === "unsubscribed" && Date.parse(effectiveAtIso) <= nowOf(tx).getTime()) {
@@ -912,8 +1301,6 @@ export async function projectEventToCdpAndJourneys(
   const exitedRunIds: string[] = [];
   const retractedMessageIds: string[] = [];
 
-  // Restrict journey exits to the resolved primary profile plus any profiles explicitly merged into it,
-  // so shared-browser co-occurring instance_ids belonging to another unmerged shopper are never retracted.
   let exitProfiles: string[] = [primaryProfile];
   if (remainingProfiles.length > 0) {
     const others = remainingProfiles;
@@ -996,7 +1383,6 @@ export async function projectEventToCdpAndJourneys(
     for (const id of out?.exited_run_ids ?? []) exitedRunIds.push(String(id));
     for (const id of out?.retracted_message_ids ?? []) retractedMessageIds.push(String(id));
 
-    // Wake any `waiting_event` (`hold_until`) journey runs listening for `row.eventName`.
     await tx.db.execute(
       sql`UPDATE journey_runs
           SET status = 'waiting_time',
@@ -1011,8 +1397,6 @@ export async function projectEventToCdpAndJourneys(
     );
   }
 
-  // Auto-enroll primaryProfile into any LIVE journeys whose entry node triggers on `row.eventName`.
-  // Runs directly inside the caller's already-locked transaction (zero nested BEGIN/COMMIT; atomic with ingest!).
   const enrolledRunIds: string[] = [];
   const { liveJourneys } = config;
   if (liveJourneys.length > 0) {
@@ -1030,7 +1414,6 @@ export async function projectEventToCdpAndJourneys(
       const requiresCorr = graph.exitRules.some((r) => r.matchCorrelationKey);
       if (requiresCorr && !resolvedCorr) continue;
 
-      // Collapse exit rules identically to `PostgresJourneyRunner.enroll()` (uncorrelated "" wins over correlated).
       const collapsedSubs = new Map<string, string>();
       for (const rule of graph.exitRules) {
         const ruleCorr = rule.matchCorrelationKey ? resolvedCorr : "";
