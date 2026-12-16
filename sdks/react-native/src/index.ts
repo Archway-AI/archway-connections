@@ -1,12 +1,20 @@
 import type {
-  ConnectionsOptions, Consent, CryptoAdapter, EligibleCampaign, FlushResult, InboxAction, InboxActionResult,
-  InboxOptions, InboxPage, JsonObject, LinkResolution, PushPermission, StorageAdapter, Subscription,
+  ConnectionsOptions, Consent, CryptoAdapter, DeepLinkEventOptions, DeferredLinkOptions,
+  EligibleCampaign, FlushResult, InboxAction, InboxActionResult, InboxOptions, InboxPage,
+  JsonObject, LinkResolution, OrderInput, PushPermission, StorageAdapter, Subscription,
+  TrackOrderOptions,
 } from "./types.ts";
+import { MAX_SAFE_MINOR_UNITS, currencyExponent, toMajor, toMinor } from "./money.ts";
 export type * from "./types.ts";
+export { MAX_SAFE_MINOR_UNITS, currencyExponent, toMajor, toMinor };
+
+export const LIBRARY_NAME = "@archwayai/connections-react-native";
+export const LIBRARY_VERSION = "0.1.0";
 
 const MAX_BATCH_BYTES = 480 * 1024;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const BATCH_WRAPPER_BYTES = 13;
+const EVENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$/;
 
 type ErrorCode =
   | "invalid_config" | "invalid_event" | "invalid_link" | "invalid_response"
@@ -55,8 +63,9 @@ interface Snapshot {
 
 interface Capture {
   id: string;
+  explicitEventId?: string;
   occurredAt: string;
-  type: "track" | "identify" | "screen" | "consent";
+  type: "track" | "identify" | "screen" | "group" | "alias" | "consent";
   name: string;
   properties: JsonObject;
   traits?: JsonObject;
@@ -242,6 +251,12 @@ export class ConnectionsClient {
     if (!/^[\x21-\x7e]+$/.test(options.writeKey) || !["ios", "android"].includes(options.platform)) {
       throw new ConnectionsError("invalid_config", "a valid source write key and mobile platform are required");
     }
+    if (options.environment !== undefined && !["test", "preview", "production"].includes(options.environment)) {
+      throw new ConnectionsError("invalid_config", "invalid environment");
+    }
+    if (options.build !== undefined && (typeof options.build !== "string" || options.build.length > 128)) {
+      throw new ConnectionsError("invalid_config", "invalid build identifier");
+    }
     if (!options.fetch && globalThis.navigator?.product === "ReactNative") {
       throw new ConnectionsError("invalid_config", "provide a React Native fetch adapter that refuses redirects");
     }
@@ -308,6 +323,102 @@ export class ConnectionsClient {
   async screen(name: string, properties: JsonObject = {}, idempotencyKey?: string): Promise<string> {
     if (!name.trim() || name.length > 256) throw new ConnectionsError("invalid_event", "invalid screen name");
     return this.record(this.capture("screen", "screen_view", { ...properties, name }, idempotencyKey));
+  }
+
+  async group(groupId: string, traits: JsonObject = {}, idempotencyKey?: string): Promise<string> {
+    if (!groupId.trim() || groupId.length > 128) throw new ConnectionsError("invalid_event", "invalid group ID");
+    return this.record({
+      ...this.capture("group", "group", { group_id: groupId }, idempotencyKey),
+      traits: jsonCopy(traits),
+    });
+  }
+
+  async alias(previousId: string, idempotencyKey?: string): Promise<string> {
+    const trimmed = previousId.trim();
+    if (!trimmed || trimmed.length > 128) throw new ConnectionsError("invalid_event", "invalid previous ID");
+    return this.record(this.capture("alias", "alias", { previous_id: trimmed }, idempotencyKey));
+  }
+
+  async trackOrder(order: OrderInput, opts: TrackOrderOptions = {}): Promise<string> {
+    const orderId = typeof order.orderId === "string" ? order.orderId.trim() : "";
+    if (!orderId || orderId.length > 128) {
+      throw new ConnectionsError("invalid_event", "orderId is required");
+    }
+    const currency = typeof order.currency === "string" ? order.currency.trim().toUpperCase() : "";
+    if (!/^[A-Z]{3}$/.test(currency)) {
+      throw new ConnectionsError("invalid_event", "currency must be a 3-letter ISO code");
+    }
+    let valueMinor: number;
+    if (order.valueMinor !== undefined) {
+      if (!Number.isSafeInteger(order.valueMinor) || order.valueMinor < 0 || order.valueMinor > MAX_SAFE_MINOR_UNITS) {
+        throw new ConnectionsError("invalid_event", "valueMinor must be a non-negative safe integer");
+      }
+      valueMinor = order.valueMinor;
+    } else if (order.total !== undefined) {
+      const parsed = toMinor(order.total, currency);
+      if (parsed === null || parsed < 0) {
+        throw new ConnectionsError("invalid_event", "total must be a valid non-negative decimal");
+      }
+      valueMinor = parsed;
+    } else {
+      throw new ConnectionsError("invalid_event", "trackOrder requires valueMinor or total");
+    }
+    if (order.properties !== undefined && !object(order.properties)) {
+      throw new ConnectionsError("invalid_event", "order properties must be a JSON object");
+    }
+    const properties: JsonObject = {
+      ...(order.properties ?? {}),
+      order_id: orderId,
+      currency,
+      value_minor: valueMinor,
+    };
+    if (order.items !== undefined) {
+      if (!Array.isArray(order.items) || order.items.length > 200) {
+        throw new ConnectionsError("invalid_event", "items must be an array of at most 200 entries");
+      }
+      for (const item of order.items) {
+        if (!object(item) || typeof item.item_id !== "string" || !item.item_id.trim() || item.item_id.length > 128) {
+          throw new ConnectionsError("invalid_event", "each order item requires a valid item_id");
+        }
+        if (item.quantity !== undefined && (!Number.isSafeInteger(item.quantity) || item.quantity < 1 || item.quantity > 100_000)) {
+          throw new ConnectionsError("invalid_event", "order item quantity must be between 1 and 100000");
+        }
+        if (item.price_minor !== undefined && (!Number.isSafeInteger(item.price_minor) || item.price_minor < 0 || item.price_minor > MAX_SAFE_MINOR_UNITS)) {
+          throw new ConnectionsError("invalid_event", "order item price_minor must be a non-negative safe integer");
+        }
+      }
+      properties.items = jsonCopy(order.items);
+    }
+    if (order.coupon !== undefined) {
+      properties.coupon = order.coupon;
+    }
+    if (order.shippingMinor !== undefined) {
+      if (!Number.isSafeInteger(order.shippingMinor) || order.shippingMinor < 0 || order.shippingMinor > MAX_SAFE_MINOR_UNITS) {
+        throw new ConnectionsError("invalid_event", "shippingMinor must be a non-negative safe integer");
+      }
+      properties.shipping_minor = order.shippingMinor;
+    }
+    if (order.taxMinor !== undefined) {
+      if (!Number.isSafeInteger(order.taxMinor) || order.taxMinor < 0 || order.taxMinor > MAX_SAFE_MINOR_UNITS) {
+        throw new ConnectionsError("invalid_event", "taxMinor must be a non-negative safe integer");
+      }
+      properties.tax_minor = order.taxMinor;
+    }
+    let explicitEventId: string | undefined;
+    if (opts.eventId !== undefined) {
+      if (typeof opts.eventId !== "string" || !EVENT_ID_RE.test(opts.eventId)) {
+        throw new ConnectionsError("invalid_event", "invalid eventId");
+      }
+      explicitEventId = opts.eventId;
+    } else if (opts.idempotencyKey === undefined) {
+      const derived = `purchase_${orderId}`;
+      if (!EVENT_ID_RE.test(derived)) {
+        throw new ConnectionsError("invalid_event", "orderId produces an invalid eventId");
+      }
+      explicitEventId = derived;
+    }
+    const captured = this.capture("track", "purchase", properties, opts.idempotencyKey);
+    return this.record({ ...captured, explicitEventId });
   }
 
   async getConsent(): Promise<Consent> {
@@ -437,6 +548,75 @@ export class ConnectionsClient {
     return this.linkRequest("/v1/links/deferred/resolve", JSON.stringify({
       mechanism, deferred_token: token, consent_scope: scope,
     }));
+  }
+
+  async resolveDeferredLinkWithIdentity(opts: DeferredLinkOptions = {}): Promise<LinkResolution> {
+    this.ensureOpen();
+    const mechanism = opts.mechanism ?? (this.options.platform === "android" ? "play_install_referrer" : "ios_paste_control");
+    if (!["play_install_referrer", "ios_paste_control", "app_clip", "cdp_identity_stitch"].includes(mechanism)) {
+      throw new ConnectionsError("invalid_link", "invalid deferred link mechanism");
+    }
+    const { scope, instanceId, userId } = await this.serial(async () => {
+      this.ensureConsentPersisted();
+      const state = await this.load();
+      return { scope: state.consent.scope, instanceId: state.instanceId, userId: this.userId };
+    });
+    const payload: JsonObject = {
+      mechanism,
+      consent_scope: scope,
+      instance_id: instanceId,
+      ...(userId ? { user_id: userId } : {}),
+    };
+    if (mechanism === "cdp_identity_stitch") {
+      let customerToken: string | null | undefined;
+      try { customerToken = await this.options.customerToken?.(); }
+      catch { throw new ConnectionsError("token_unavailable", "could not obtain a signed customer token"); }
+      if (!customerToken) throw new ConnectionsError("missing_token", "cdp_identity_stitch requires a signed customer token");
+      if (!/^[\x21-\x7e]+$/.test(customerToken) || customerToken.length < 16 || customerToken.length > 2048) {
+        throw new ConnectionsError("token_unavailable", "invalid signed customer token");
+      }
+      await this.serial(async () => {
+        this.ensureOpen();
+        this.ensureConsentPersisted();
+        payload.consent_scope = (await this.load()).consent.scope;
+      });
+      payload.customer_token = customerToken;
+    } else {
+      const token = opts.token ?? "";
+      if (token.trim().length < 8 || token.length > 256) {
+        throw new ConnectionsError("invalid_link", "invalid deferred link");
+      }
+      payload.deferred_token = token;
+    }
+    return this.linkRequest("/v1/links/deferred/resolve", JSON.stringify(payload));
+  }
+
+  async openUniversalLink(input: string, opts: DeepLinkEventOptions = {}): Promise<LinkResolution> {
+    const resolution = await this.resolveUniversalLink(input);
+    if (opts.trackEvent !== false) {
+      await this.trackDeepLinkOpened(resolution, { deferred: false, idempotencyKey: opts.idempotencyKey });
+    }
+    return resolution;
+  }
+
+  async trackDeepLinkOpened(
+    resolution: LinkResolution,
+    opts: { deferred?: boolean; mechanism?: string; idempotencyKey?: string } = {},
+  ): Promise<string> {
+    const props: JsonObject = {
+      link_id: resolution.link_id,
+      target_url: resolution.target_url,
+      route: resolution.route,
+      deferred: Boolean(opts.deferred),
+    };
+    if (resolution.app_route !== null) props.app_route = resolution.app_route;
+    if (resolution.code) props.link_code = resolution.code;
+    if (resolution.campaign_id) props.campaign_id = resolution.campaign_id;
+    if (opts.mechanism ?? resolution.mechanism) props.mechanism = opts.mechanism ?? resolution.mechanism;
+    if (resolution.utm_params && object(resolution.utm_params)) {
+      props.utm_params = jsonCopy(resolution.utm_params);
+    }
+    return this.track("deep_link_opened", props, opts.idempotencyKey);
   }
 
   private serial<T>(operation: () => Promise<T>): Promise<T> {
@@ -580,7 +760,7 @@ export class ConnectionsClient {
     const queue = [...state.queue];
     const ids: string[] = [];
     for (const event of events) {
-      const id = await this.hash(event.id);
+      const id = event.explicitEventId ?? await this.hash(event.id);
       const json = JSON.stringify({
         protocol_version: "archway.event.v1",
         event_id: id,
@@ -589,10 +769,12 @@ export class ConnectionsClient {
         occurred_at: event.occurredAt,
         source: this.options.platform,
         environment: this.options.environment ?? "production",
+        ...(this.options.build !== undefined ? { build: this.options.build } : {}),
         identity: { instance_id: context.instanceId, user_id: event.userId ?? context.userId },
         traits: event.traits,
         context: {
           locale: this.options.locale, timezone: this.options.timezone,
+          library: { name: LIBRARY_NAME, version: LIBRARY_VERSION },
           device: {
             id: state.installationId, platform: this.options.platform, app_version: this.options.appVersion,
             os_version: this.options.osVersion, ...event.device,

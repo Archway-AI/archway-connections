@@ -182,3 +182,41 @@ test("a failed consent downgrade blocks deferred resolution without consuming th
   assert.equal((await client.resolveDeferredLink(token)).route, "/item");
   assert.deepEqual(scopes, ["denied"]);
 });
+
+test("delivers deduplicated trackOrder, group, alias, and openUniversalLink attribution to live Connections", async (t) => {
+  const { fixture, workspace, host } = await collector(t, true);
+  const linkRes = await fixture.call("POST", `/admin/v1/workspaces/${workspace.slug}/links`, {
+    admin: true,
+    body: {
+      code: "rn_promo_1",
+      target_url: "https://shop.example/promo",
+      app_route: "/promo/spring",
+      campaign_id: "cmp_spring",
+      utm_params: { utm_source: "mobile_push" },
+    },
+  });
+  assert.equal(linkRes.status, 201);
+
+  const client = new ConnectionsClient({
+    host,
+    writeKey: workspace.writeKey,
+    platform: "ios",
+    build: "sha-live-rn",
+    autoFlush: false,
+  });
+  t.after(() => client.dispose());
+
+  await client.setConsent({ scope: "marketing", analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted" });
+  const eid1 = await client.trackOrder({ orderId: "ord_rn_live_1", currency: "usd", total: "39.95" });
+  const eid2 = await client.trackOrder({ orderId: "ord_rn_live_1", currency: "usd", total: "39.95" });
+  assert.equal(eid1, "purchase_ord_rn_live_1");
+  assert.equal(eid1, eid2);
+  await client.group("org_rn_live", { plan: "pro" });
+  await client.alias("anon_rn_live_prev");
+  const opened = await client.openUniversalLink(`${host}/l/rn_promo_1`);
+  assert.equal(opened.route, "/promo/spring");
+  assert.equal(opened.campaign_id, "cmp_spring");
+
+  const flushed = await client.flush();
+  assert.deepEqual(flushed, { accepted: 5, duplicated: 1, rejected: 0, dropped: 0, quarantined: 0 });
+});

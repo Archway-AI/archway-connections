@@ -46,6 +46,7 @@ export interface ConnectionsOptions {
   writeKey: string;
   platform: Platform;
   environment?: "test" | "preview" | "production";
+  build?: string;
   storage?: StorageAdapter;
   crypto?: CryptoAdapter;
   /** The transport must honor abort and reject redirects before following them. */
@@ -140,8 +141,55 @@ export interface EligibleCampaign {
 /** The Links service may return campaign and other application-specific fields. */
 export interface LinkResolution extends JsonObject {
   link_id: string;
+  code?: string;
   app_route: string | null;
   target_url: string;
+  campaign_id?: string | null;
+  utm_params?: Record<string, string>;
+  mechanism?: string;
   /** App route, falling back to the web target when absent. */
   route: string;
+}
+
+export interface OrderItem {
+  item_id: string;
+  name?: string;
+  quantity?: number;
+  price_minor?: number;
+  category?: string;
+  brand?: string;
+  variant?: string;
+}
+
+export interface OrderInput {
+  orderId: string;
+  currency: string;
+  valueMinor?: number;
+  total?: string | number | bigint;
+  items?: OrderItem[];
+  coupon?: string;
+  shippingMinor?: number;
+  taxMinor?: number;
+  properties?: JsonObject;
+}
+
+export interface TrackOrderOptions {
+  eventId?: string;
+  idempotencyKey?: string;
+}
+
+export type DeferredLinkMechanism =
+  | "play_install_referrer"
+  | "ios_paste_control"
+  | "app_clip"
+  | "cdp_identity_stitch";
+
+export interface DeferredLinkOptions {
+  token?: string;
+  mechanism?: DeferredLinkMechanism;
+}
+
+export interface DeepLinkEventOptions {
+  trackEvent?: boolean;
+  idempotencyKey?: string;
 }

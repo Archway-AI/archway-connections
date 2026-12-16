@@ -324,4 +324,172 @@ class ClientTest {
             server.stop(0)
         }
     }
+
+    @Test fun iso4217MoneyHelpersAvoidFloatingPointDrift() {
+        assertEquals(2, Money.currencyExponent("usd"))
+        assertEquals(0, Money.currencyExponent("JPY"))
+        assertEquals(3, Money.currencyExponent("kwd"))
+
+        assertEquals(1234L, Money.toMinor("12.34", "USD"))
+        assertEquals(1235L, Money.toMinor("12.345", "USD"))
+        assertEquals(-1235L, Money.toMinor("-12.345", "USD"))
+        assertEquals(0L, Money.toMinor("-0.00", "USD"))
+        assertEquals(1234L, Money.toMinor("000000000000000012.34", "USD"))
+        assertEquals(1000L, Money.toMinor("1000", "JPY"))
+        assertEquals(1235L, Money.toMinor("1.2345", "KWD"))
+        assertEquals(MAX_SAFE_MINOR_UNITS, Money.toMinor("9007199254740991", "JPY"))
+        assertEquals(null, Money.toMinor("9007199254740992", "JPY"))
+        assertEquals(null, Money.toMinor("9".repeat(500), "USD"))
+        assertEquals(null, Money.toMinor("invalid", "USD"))
+
+        assertEquals("12.34", Money.toMajor(1234L, "USD"))
+        assertEquals("-5.05", Money.toMajor(-505L, "USD"))
+        assertEquals("1000", Money.toMajor(1000L, "JPY"))
+        assertEquals("1.235", Money.toMajor(1235L, "KWD"))
+    }
+
+    @Test fun trackOrderPersistsLiteralEventIdAndConsentRestrictionPurgesQueue() {
+        var capturedUA = ""
+        var capturedBody = ""
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v1/batch") { exchange ->
+            capturedUA = exchange.requestHeaders.getFirst("User-Agent") ?: ""
+            capturedBody = exchange.requestBody.readBytes().decodeToString()
+            val events = JSONObject(capturedBody).getJSONArray("events")
+            val results = JSONArray()
+            for (i in 0 until events.length()) {
+                results.put(JSONObject().put("event_id", events.getJSONObject(i).getString("event_id")).put("status", "accepted"))
+            }
+            val reply = JSONObject().put("results", results).toString().toByteArray()
+            exchange.sendResponseHeaders(202, reply.size.toLong())
+            exchange.responseBody.use { it.write(reply) }
+        }
+        server.start()
+        try {
+            val host = "http://127.0.0.1:${server.address.port}"
+            val queue = MemoryQueue()
+            val client = ConnectionsClient(host, "fixture", queue, environment = "preview", build = "sha-and123")
+            client.setConsent(ConsentBlock(
+                scope = "marketing", policyRevision = "2026-12", analyticsStorage = "granted",
+                adStorage = "granted", adUserData = "granted", gpc = false, region = "US",
+            ))
+            client.track("purged_on_downgrade")
+            client.setConsent(ConsentBlock(scope = "analytics", analyticsStorage = "granted"))
+
+            val orderId = client.trackOrder(OrderEvent(
+                orderId = "ord_and_1001", currency = "usd", total = "49.95",
+                items = listOf(OrderItem("sku_1", quantity = 2, priceMinor = 2498L)),
+                coupon = "VIP10", shippingMinor = 500L, taxMinor = 400L,
+            ))
+            assertEquals("purchase_ord_and_1001", orderId)
+
+            val restarted = ConnectionsClient(host, "fixture", queue, environment = "preview", build = "sha-and123")
+            assertEquals("analytics", restarted.getConsent().scope)
+            assertTrue("purchase_ord_and_1001" in restarted.queuedEventIds())
+            restarted.alias("anon_and_prev")
+            restarted.unregisterFcmToken("fcm-token-1")
+            restarted.flush()
+
+            assertEquals("$LIBRARY_NAME/$LIBRARY_VERSION", capturedUA)
+            val events = JSONObject(capturedBody).getJSONArray("events")
+            assertEquals(4, events.length())
+            assertEquals("consent_updated", events.getJSONObject(0).getString("event_name"))
+            val orderEv = events.getJSONObject(1)
+            assertEquals("purchase_ord_and_1001", orderEv.getString("event_id"))
+            assertEquals("preview", orderEv.getString("environment"))
+            assertEquals("sha-and123", orderEv.getString("build"))
+            assertEquals(LIBRARY_NAME, orderEv.getJSONObject("context").getJSONObject("library").getString("name"))
+            assertEquals(4995L, orderEv.getJSONObject("properties").getLong("value_minor"))
+            assertEquals("alias", events.getJSONObject(2).getString("type"))
+            assertEquals("anon_and_prev", events.getJSONObject(2).getJSONObject("properties").getString("previous_id"))
+            assertEquals("device_token_unregistered", events.getJSONObject(3).getString("event_name"))
+
+            assertFailsWith<IllegalArgumentException> {
+                restarted.trackOrder(OrderEvent(orderId = "bad", currency = "USD", total = "-1.00"))
+            }
+            assertFailsWith<IllegalArgumentException> {
+                restarted.trackOrder(OrderEvent(orderId = "bad_item", currency = "USD", valueMinor = 100L, items = listOf(OrderItem("   ", quantity = 1))))
+            }
+            assertFailsWith<IllegalArgumentException> {
+                restarted.trackOrder(OrderEvent(orderId = "bad_qty", currency = "USD", valueMinor = 100L, items = listOf(OrderItem("sku_1", quantity = 0))))
+            }
+            assertFailsWith<IllegalArgumentException> {
+                restarted.trackOrder(OrderEvent(orderId = "bad_price", currency = "USD", valueMinor = 100L, items = listOf(OrderItem("sku_1", priceMinor = -1L))))
+            }
+        } finally { server.stop(0) }
+    }
+
+    @Test fun failedRestrictiveConsentSaveBlocksSubsequentCaptureAndFlush() {
+        var failSave = false
+        val backing = MemoryQueue()
+        val flakeyQueue = object : EventQueue {
+            override fun load(): String? = backing.load()
+            override fun save(snapshot: String) {
+                if (failSave) throw IllegalStateException("disk full")
+                backing.save(snapshot)
+            }
+        }
+        val client = ConnectionsClient("http://127.0.0.1:1", "fixture", flakeyQueue)
+        client.setConsent(ConsentBlock(scope = "marketing"))
+        client.track("before_downgrade")
+        failSave = true
+        assertFailsWith<IllegalStateException> {
+            client.setConsent(ConsentBlock(scope = "denied"))
+        }
+        assertFailsWith<IllegalStateException> { client.track("must_be_blocked") }
+        assertFailsWith<IllegalStateException> { client.flush() }
+        failSave = false
+        client.setConsent(ConsentBlock(scope = "denied"))
+        assertEquals("denied", client.getConsent().scope)
+        assertEquals(1, client.queuedEventIds().size)
+    }
+
+    @Test fun typedUniversalAndDeferredLinkAttribution() {
+        val requests = java.util.concurrent.LinkedBlockingQueue<Pair<String, String>>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v1/links/") { exchange ->
+            val body = exchange.requestBody.use { it.readBytes().decodeToString() }
+            requests.add(exchange.requestURI.toString() to body)
+            val reply = """{"link_id":"lnk_and_1","code":"vip_and","target_url":"https://shop.example/vip","app_route":"/offers/vip","campaign_id":"cmp_and","utm_params":{"utm_source":"push"}}""".toByteArray()
+            exchange.sendResponseHeaders(200, reply.size.toLong())
+            exchange.responseBody.use { it.write(reply) }
+        }
+        server.start()
+        try {
+            val queue = MemoryQueue()
+            val client = ConnectionsClient(
+                "http://127.0.0.1:${server.address.port}", "fixture", queue, linksHost = "https://go.example",
+            )
+            val opened = client.openUniversalLink("https://go.example/l/vip_and")
+            assertEquals("lnk_and_1", opened.linkId)
+            assertEquals("/offers/vip", opened.route)
+            assertEquals("cmp_and", opened.campaignId)
+            assertEquals(1, client.queuedEventIds().size)
+
+            for (badUrl in listOf(
+                "https://evil.example/l/vip_and",
+                "//go.example/l/vip_and",
+                "https://go.example/l%2Fvip_and",
+                "https://go.example/l/vip_and/",
+            )) {
+                assertFailsWith<IllegalArgumentException> { client.resolveUniversalLink(badUrl) }
+            }
+            assertFailsWith<IllegalArgumentException> {
+                client.resolveDeferredLinkTyped(token = " ".repeat(300) + "abcdefgh")
+            }
+
+            val stitched = client.resolveDeferredLinkTyped(
+                mechanism = "cdp_identity_stitch",
+                customerToken = "signed_customer_token_and_1",
+            )
+            assertEquals("/offers/vip", stitched.route)
+            requests.remove()
+            val deferredReq = requests.remove()
+            assertEquals("/v1/links/deferred/resolve", deferredReq.first)
+            val payload = JSONObject(deferredReq.second)
+            assertEquals("cdp_identity_stitch", payload.getString("mechanism"))
+            assertEquals("signed_customer_token_and_1", payload.getString("customer_token"))
+            assertTrue(payload.has("instance_id"))
+        } finally { server.stop(0) }
+    }
 }
