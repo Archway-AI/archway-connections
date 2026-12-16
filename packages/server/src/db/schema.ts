@@ -48,7 +48,7 @@ export const destinations = pgTable("destinations", {
   /** Non-secret settings, validated by the adapter's configSchema (ids, eventMap, ...). */
   config: jsonb("config").$type<Record<string, unknown>>().notNull().default({}),
   /** Optional authenticated source allowlist, then predicates over post-consent events. */
-  eventFilter: jsonb("event_filter").$type<{ source_ids?: string[]; handoff?: { at: string; relay: string; target: string; owner: "segment" | "direct"; empty?: boolean }; include?: string[]; exclude?: string[]; when?: FilterNode }>().notNull().default({}),
+  eventFilter: jsonb("event_filter").$type<{ source_ids?: string[]; segment_since?: string; handoff?: { at: string; relay: string; target: string; owner: "segment" | "direct"; empty?: boolean }; include?: string[]; exclude?: string[]; when?: FilterNode }>().notNull().default({}),
   /** Can only make the adapter's category stricter (analytics to marketing). */
   consentCategory: text("consent_category", { enum: ["marketing", "analytics"] }),
   testMode: boolean("test_mode").notNull().default(false),

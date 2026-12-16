@@ -32,6 +32,7 @@ async function validateRoutes(tx: Deps, workspaceId: string) {
   if (!relays.length) return;
   // Pausing a route never relinquishes ownership. Only a handoff transfers it.
   for (const direct of rows.filter(d => d.eventFilter.handoff?.owner === "direct" && d.type !== "segment")) {
+    if (direct.enabled && !direct.credentialRef) conflict("credential_ref_required");
     const source = singleSource(direct);
     if (rows.some(d => d.id !== direct.id && d.enabled && d.type === direct.type &&
       (!d.eventFilter.source_ids || d.eventFilter.source_ids.includes(source)))) conflict("overlapping_direct_route");
@@ -42,8 +43,9 @@ async function validateRoutes(tx: Deps, workspaceId: string) {
   for (const relay of relays) {
     const source = singleSource(relay);
     if (!eligible.some(s => s.id === source)) conflict("invalid_collection_source");
+    if (!relay.eventFilter.segment_since) continue;
     if (relay.enabled && !relay.credentialRef) conflict("credential_ref_required");
-    if (relays.some(other => other.id !== relay.id && singleSource(other) === source)) conflict("duplicate_relay");
+    if (relays.some(other => other.id !== relay.id && other.eventFilter.segment_since && singleSource(other) === source)) conflict("duplicate_relay");
     if (relay.eventFilter.handoff?.empty) {
       if (relay.enabled) conflict("handoff_required");
       continue;
@@ -77,7 +79,7 @@ async function lockSource(tx: Deps, d: DestinationRow) {
 const open = ["pending", "in_flight", "maybe_delivered"] as const;
 export async function checkPatch(tx: Deps, before: DestinationRow, after: DestinationRow) {
   const managed = before.eventFilter.handoff;
-  if (before.type !== "segment" && !managed) return;
+  if (!before.eventFilter.segment_since && !managed) return;
   if (singleSource(before) !== singleSource(after)) conflict("fixed_collection_source");
   if (before.type === "segment" && JSON.stringify(before.config.targets) !== JSON.stringify(after.config.targets)) {
     conflict("handoff_required");

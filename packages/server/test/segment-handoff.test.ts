@@ -9,7 +9,7 @@ import { createTestApp, fakeAdapter, seedWorkspace } from "./helpers.ts";
 const base = "/admin/v1/workspaces/shop/destinations";
 const initial = new Date("2026-12-10T11:00:00Z");
 const relay = { credential_ref: "outbound", type: "segment", name: "temporary", enabled: true, config: { targets: ["Klaviyo"] } };
-const native = { type: "klaviyo", name: "direct", enabled: false };
+const native = { credential_ref: "direct", type: "klaviyo", name: "direct", enabled: false };
 
 async function setup(ctx: TestContext) {
   let now = initial;
@@ -275,4 +275,26 @@ it("rejects a Segment grant paired with a conflicting category veto in either co
   }
   await runWorkerOnce(t.deps);
   assert.equal(t.vendor.requests.length, 0);
+});
+
+it("retains a credential reference on the direct owner and checks it again on resume", async ctx => {
+  const { t, pair, patch } = await setup(ctx);
+  t.deps.credentials = new EnvCredentialSource({ CONNECTIONS_LOCAL_KLAVIYO_TOKEN: "fixture" }, { requireRef: true });
+  const { direct, handoff } = await pair();
+  assert.equal((await patch(direct, { credential_ref: "local" })).status, 200);
+  assert.equal((await handoff("direct", (await handoff("direct")).json.revision)).status, 200);
+  assert.equal((await patch(direct, { credential_ref: null })).status, 409);
+  assert.equal((await patch(direct, { enabled: false, credential_ref: null })).status, 200);
+  assert.equal((await patch(direct, { enabled: true })).status, 409);
+  assert.equal((await patch(direct, { enabled: true, credential_ref: "local" })).status, 200);
+});
+
+it("allows correction of a never-enabled draft until activation establishes ownership", async ctx => {
+  const { create, patch } = await setup(ctx);
+  const draft = await create({ ...relay, enabled: false, config: { targets: ["Amplitude"] } });
+  assert.equal(draft.status, 201);
+  assert.equal((await patch(draft.json.id, { config: { targets: ["Klaviyo"] } })).status, 200);
+  assert.equal((await patch(draft.json.id, { enabled: true })).status, 200);
+  assert.equal((await patch(draft.json.id, { enabled: false })).status, 200);
+  assert.equal((await patch(draft.json.id, { config: { targets: ["Amplitude"] } })).status, 409);
 });

@@ -420,7 +420,10 @@ const DestinationPatch = DestinationInput.partial().extend({ event_filter: Filte
 // Older clients replace predicates without knowing about source restrictions or handoffs.
 function replacePredicates(current: DestinationRow["eventFilter"], { source_ids, ...predicates }: z.infer<typeof FilterPatch>) {
   const ids = source_ids === undefined ? current.source_ids : source_ids;
-  return { ...predicates, ...(ids && { source_ids: ids }), ...(current.handoff && { handoff: current.handoff }) };
+  return {
+    ...predicates, ...(ids && { source_ids: ids }), ...(current.handoff && { handoff: current.handoff }),
+    ...(current.segment_since && { segment_since: current.segment_since }),
+  };
 }
 
 const SAMPLE_PURCHASE = (now: Date) => ({
@@ -550,7 +553,9 @@ function adminApp(deps: Deps) {
     const v = validateConfig(b.data.type, config);
     if (!v.ok) return c.json(v, 400);
     const [d] = await changeDestinations(deps, w.id, tx => tx.db.insert(destinations).values({
-      workspaceId: w.id, type: b.data.type, name: b.data.name, enabled: b.data.enabled ?? false, config: v.data, eventFilter: b.data.event_filter ?? {}, consentCategory: b.data.consent_category ?? null,
+      workspaceId: w.id, type: b.data.type, name: b.data.name, enabled: b.data.enabled ?? false, config: v.data,
+      eventFilter: { ...b.data.event_filter, ...(b.data.type === "segment" && b.data.enabled && { segment_since: nowOf(tx).toISOString() }) },
+      consentCategory: b.data.consent_category ?? null,
       testMode: b.data.test_mode ?? false, credentialRef: b.data.credential_ref ?? null, retryWindowHours: b.data.retry_window_hours ?? 24,
     }).onConflictDoNothing().returning());
     return d ? c.json(view(d), 201) : c.json({ error: "conflict" }, 409);
@@ -568,9 +573,11 @@ function adminApp(deps: Deps) {
     if (!v.ok) return c.json(v, 400);
     const u = await changeDestinations(deps, w.id, async (tx, current) => {
       const before = current.find(row => row.id === d.id)!;
+      const filter = b.data.event_filter ? replacePredicates(before.eventFilter, b.data.event_filter) : before.eventFilter;
+      const firstActivation = d.type === "segment" && b.data.enabled && !filter.segment_since;
       const [u] = await tx.db.update(destinations).set({
         ...(b.data.name !== undefined ? { name: b.data.name } : {}), ...(b.data.enabled !== undefined ? { enabled: b.data.enabled } : {}), ...(b.data.config !== undefined ? { config: v.data } : {}),
-        ...(b.data.event_filter !== undefined ? { eventFilter: replacePredicates(before.eventFilter, b.data.event_filter) } : {}), ...(b.data.consent_category !== undefined ? { consentCategory: b.data.consent_category } : {}),
+        eventFilter: firstActivation ? { ...filter, segment_since: nowOf(tx).toISOString() } : filter, ...(b.data.consent_category !== undefined ? { consentCategory: b.data.consent_category } : {}),
         ...(b.data.test_mode !== undefined ? { testMode: b.data.test_mode } : {}), ...(b.data.credential_ref !== undefined ? { credentialRef: b.data.credential_ref } : {}),
         ...(b.data.retry_window_hours !== undefined ? { retryWindowHours: b.data.retry_window_hours } : {}), ...(b.data.credential_ref !== undefined ? { needsReauthAt: null } : {}), updatedAt: nowOf(deps),
       }).where(eq(destinations.id, d.id)).returning();

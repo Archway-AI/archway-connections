@@ -37,6 +37,10 @@ describe("Segment HTTP API forwarding", () => {
       { categoryPreferences, analytics_storage: "denied" },
       { categoryPreferences, ad_storage: "unknown" },
       { categoryPreferences, ad_user_data: "denied" },
+      { analytics: true, marketing: true, ad_personalization: "denied" },
+      { analytics: true, marketing: true, analytics_storage: "denied" },
+      { scope: "marketing", sale_of_data: false },
+      { consent_scope: "marketing", sale_of_data: "denied" },
     ]) {
       assert.equal(map({ ...base, consent: undefined, context: { consent } }).kind, "skip", JSON.stringify(consent));
     }

@@ -19,7 +19,7 @@ async function reservedForHandoff(tx: Deps, dest: DestinationRow) {
   return owners.some(owner => {
     const source = owner.eventFilter.source_ids?.[0];
     if (!source || (dest.eventFilter.source_ids && !dest.eventFilter.source_ids.includes(source))) return false;
-    if (owner.type === "segment") return segmentConfig.parse(owner.config).targets.some(t => SEGMENT_TARGETS[t] === dest.type);
+    if (owner.type === "segment" && owner.eventFilter.segment_since) return segmentConfig.parse(owner.config).targets.some(t => SEGMENT_TARGETS[t] === dest.type);
     return owner.type === dest.type && owner.eventFilter.handoff?.owner === "direct";
   });
 }
@@ -41,7 +41,7 @@ export async function replayRange(deps: Deps, dest: DestinationRow, range: { fro
         return;
       }
       // A route owns only future events. Even deliberate replay cannot send another route's history.
-      const cutoff = current.eventFilter.handoff?.at;
+      const cutoff = current.eventFilter.handoff?.at ?? current.eventFilter.segment_since;
       for (const row of page) {
         result.examined++;
         if (cutoff && row.receivedAt <= new Date(cutoff)) { result.left_alone++; continue; }

@@ -92,20 +92,22 @@ function narrowConsent(primary: ConsentBlock, other: ConsentBlock | undefined): 
 export function consentFromCategories(c: unknown): ConsentBlock | undefined {
   const o = obj(c);
   if (!o) return undefined;
+  const saleOptOut = o.sale_of_data === false || o.sale_of_data === "denied";
   if (o.scope !== undefined || o.consent_scope !== undefined) {
-    const scope = o.scope ?? o.consent_scope;
-    if (o.categoryPreferences !== undefined && (scope === "marketing" || scope === "analytics")) {
-      return narrowConsent({ ...o, scope }, consentFromCategories({ categoryPreferences: o.categoryPreferences, sale_of_data: o.sale_of_data }));
+    const scope = o.scope !== undefined ? o.scope : o.consent_scope;
+    const explicit: Obj = { ...o, scope };
+    delete explicit.consent_scope;
+    if (scope === "marketing" || scope === "analytics") {
+      if (saleOptOut) explicit.ad_user_data = "denied";
+      if (o.categoryPreferences !== undefined || o.analytics !== undefined || o.marketing !== undefined) {
+        return narrowConsent(explicit as ConsentBlock, consentFromCategories({
+          categoryPreferences: o.categoryPreferences, analytics: o.analytics, marketing: o.marketing,
+        }));
+      }
     }
-  }
-  if (o.scope !== undefined) return o as ConsentBlock;
-  if (o.consent_scope !== undefined) {
-    const out: Obj = { ...o, scope: o.consent_scope };
-    delete out.consent_scope;
-    return out as ConsentBlock;
+    return explicit as ConsentBlock;
   }
   const gpcField: Obj = o.gpc !== undefined ? { gpc: o.gpc } : {};
-  const saleOptOut = o.sale_of_data === false || o.sale_of_data === "denied";
   const extraFallbackFields: Obj = {};
   for (const k of [
     "analytics_storage", "ad_storage", "ad_user_data", "ad_personalization",
@@ -114,33 +116,25 @@ export function consentFromCategories(c: unknown): ConsentBlock | undefined {
     if (o[k] !== undefined) extraFallbackFields[k] = o[k];
   }
   const prefs = obj(o.categoryPreferences);
-  if (prefs) {
-    const choices = Object.entries(prefs);
-    if (choices.some(([, v]) => typeof v !== "boolean")) return undefined;
-    const preference = (...names: string[]) => {
-      const matches = choices.filter(([key]) => names.includes(key.trim().toLowerCase()));
-      return matches.length ? matches.every(([, value]) => value === true) : undefined;
-    };
-    const marketing = preference("marketing", "advertising", "targeting", "c0004");
-    const analytics = preference("analytics", "performance", "c0002");
-    if (analytics === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ad_personalization: "denied", ...gpcField } as ConsentBlock;
-    if (marketing === true) {
-      return {
-        scope: "marketing", analytics_storage: analytics === true ? "granted" : undefined, ad_storage: "granted",
-        ad_user_data: "granted", ...extraFallbackFields, ...(saleOptOut && { ad_user_data: "denied" }),
-      } as ConsentBlock;
-    }
-    if (analytics === true) return { scope: "analytics", analytics_storage: "granted", ...extraFallbackFields, ad_storage: "denied", ad_user_data: "denied" } as ConsentBlock;
-    if (marketing === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ...gpcField } as ConsentBlock;
-    return { scope: "unknown", ...extraFallbackFields } as ConsentBlock;
-  }
-  if ((o.analytics !== undefined && typeof o.analytics !== "boolean") || (o.marketing !== undefined && typeof o.marketing !== "boolean")) {
-    return undefined;
-  }
-  const { analytics, marketing } = o;
+  if (o.categoryPreferences !== undefined && !prefs) return undefined;
+  const choices = Object.entries(prefs ?? {});
+  if (o.analytics !== undefined) choices.push(["analytics", o.analytics]);
+  if (o.marketing !== undefined) choices.push(["marketing", o.marketing]);
+  if (choices.some(([, v]) => typeof v !== "boolean")) return undefined;
+  const preference = (...names: string[]) => {
+    const matches = choices.filter(([key]) => names.includes(key.trim().toLowerCase()));
+    return matches.length ? matches.every(([, value]) => value === true) : undefined;
+  };
+  const marketing = preference("marketing", "advertising", "targeting", "c0004");
+  const analytics = preference("analytics", "performance", "c0002");
   if (analytics === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ad_personalization: "denied", ...gpcField } as ConsentBlock;
-  if (marketing === true) return { scope: "marketing", analytics_storage: analytics === true ? "granted" : undefined, ad_storage: "granted", ad_user_data: saleOptOut ? "denied" : "granted", ...gpcField } as ConsentBlock;
-  if (analytics === true) return { scope: "analytics", analytics_storage: "granted", ad_storage: "denied", ad_user_data: "denied", ...gpcField } as ConsentBlock;
+  if (marketing === true) {
+    return {
+      scope: "marketing", analytics_storage: analytics === true ? "granted" : undefined, ad_storage: "granted",
+      ad_user_data: "granted", ...extraFallbackFields, ...(saleOptOut && { ad_user_data: "denied" }),
+    } as ConsentBlock;
+  }
+  if (analytics === true) return { scope: "analytics", analytics_storage: "granted", ...extraFallbackFields, ad_storage: "denied", ad_user_data: "denied" } as ConsentBlock;
   if (marketing === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ...gpcField } as ConsentBlock;
   return { scope: "unknown", ...extraFallbackFields } as ConsentBlock;
 }
