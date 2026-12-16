@@ -1,8 +1,7 @@
 import { createPrivateKey, sign } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 import { setTimeout as pause } from "node:timers/promises";
-import { validateExternalWarehouseSql } from "@archwayai/connections-sdk";
-import { validateReadOnlySql } from "../retl/sql-guard.ts";
+import { validateExternalWarehouseSql, validateReadOnlySql } from "@archwayai/connections-sdk";
 import type { ExternalWarehouseKind, WarehouseParameter, WarehouseQuery } from "@archwayai/connections-cdp";
 
 export const MAX_WAREHOUSE_ROWS = 50_000;
@@ -85,11 +84,8 @@ export function loopbackOrigin(runtime: WarehouseDriverRuntime): string | undefi
   if (!/^http:\/\/(?:127\.0\.0\.1|\[::1\]):[1-9][0-9]{0,4}$/.test(origin)) {
     throw new WarehouseSafeError("invalid warehouse loopback origin");
   }
-  try {
-    if (new URL(origin).origin === origin) return origin;
-  } catch {
-    // Invalid ports or IP syntax.
-  }
+  const parsed = URL.parse(origin);
+  if (parsed?.origin === origin) return origin;
   throw new WarehouseSafeError("invalid warehouse loopback origin");
 }
 

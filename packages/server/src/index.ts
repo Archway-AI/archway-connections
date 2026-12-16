@@ -4,7 +4,7 @@ export type { Deps } from "./deps.ts";
 export { canonicalJson, defaultRetlDriver, RetlColumnMappingSchema, RetlSafeError, RetlSyncInputSchema, runRetlSync } from "./retl/runner.ts";
 export type { RetlQueryDriver, RetlRunOptions, RetlRunResult, RetlSyncRow } from "./retl/runner.ts";
 export { runDueRetlSyncs } from "./retl/scheduler.ts";
-export { validateReadOnlySql } from "./retl/sql-guard.ts";
+export { validateReadOnlySql } from "@archwayai/connections-sdk";
 export { evaluateIngressGuard, ingressGuardFromEnv, isBotUserAgent } from "./ingress-guard.ts";
 export type { IngressGuardConfig, IngressGuardDecision } from "./ingress-guard.ts";
 export { HttpCampaignsChannelActionPort } from "./cdp/campaigns-channel-port.ts";

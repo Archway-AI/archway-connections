@@ -1,4 +1,3 @@
-// Canonical AudienceIR (audience-ir/1) and Dual-Engine WarehouseDriver (Postgres 18 default + optional ClickHouse native).
 import { z } from "zod";
 import { audienceParentModel, DATA_GRAPH_IDENTIFIER, dataGraphModelSchema, isGovernedDataGraph } from "./data-graph.ts";
 import {
@@ -418,6 +417,11 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
 
     const wsParam = push(validated.workspaceId);
     const requiredRefs = new Set<string>();
+    let sharedNowParam: string | undefined;
+    const getNowParam = (): string => (sharedNowParam ??= push(nowIso));
+    const consentCtes = new Map<string, string>();
+    const consentCteSqls: string[] = [];
+    let needsWithdrawals = false;
 
     const jsonScalar = (json: string, key: string, kind: FilterValueKind): string => {
       const param = push(key);
@@ -588,8 +592,6 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
           const convSec = push(node.conversionWindowSec);
           const asOfStepCap = node.window.kind === "last_days" ? ` AND __ALIAS__.effective_at <= ${push(nowIso)}::timestamptz` : "";
 
-          // Recursively nest positive steps so each previous step alias stays in lexical scope (supports 2..5 steps cleanly)
-          // and enforce distinct event_id across every positive step so `[purchase, purchase]` requires two distinct events.
           const compileSteps = (idx: number, prevPosAlias: string, priorPosAliases: readonly string[]): string => {
             if (idx >= node.steps.length) return "TRUE";
             const step = node.steps[idx]!;
@@ -619,25 +621,31 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
           return node.member ? `${expr} = true` : `${expr} = false`;
         }
         case "consent": {
-          const purposeSql = node.purpose ? ` AND c.purpose = ${push(node.purpose)}` : "";
-          const nowParam = push(nowIso);
+          const nowParam = getNowParam();
+          const consentTable = options.reconcileConsentWithdrawals ? "cdp_effective_consent" : "cdp_consent_ledger";
+          const cteKey = `${consentTable}\0${node.channel}\0${node.purpose ?? ""}`;
+          let cteAlias = consentCtes.get(cteKey);
+          if (!cteAlias) {
+            cteAlias = `_cdp_consent_${consentCtes.size + 1}`;
+            const channelParam = push(node.channel);
+            const purposeSql = node.purpose ? ` AND c.purpose = ${push(node.purpose)}` : "";
+            consentCtes.set(cteKey, cteAlias);
+            consentCteSqls.push(
+              `${cteAlias} AS (SELECT DISTINCT ON (c.profile_id, c.channel, c.purpose) c.profile_id, c.channel, c.purpose, c.status, c.effective_at FROM ${consentTable} c WHERE c.workspace_id = ${wsParam}::uuid AND c.channel = ${channelParam}${purposeSql} AND c.effective_at <= ${nowParam}::timestamptz ORDER BY c.profile_id, c.channel, c.purpose, c.effective_at DESC)`,
+            );
+          }
           let withdrawalGuard = "";
           if (options.reconcileConsentWithdrawals && node.status === "subscribed") {
-            let scopePredicate: string;
+            needsWithdrawals = true;
             if (node.purpose === "analytics" || (node.purpose === undefined && node.channel === "analytics")) {
-              const analyticsScopes = push(["denied", "unknown"]);
-              scopePredicate = `cw.effective_at > latest.effective_at AND cw.scope = ANY(${analyticsScopes}::text[])`;
+              withdrawalGuard = ` AND (_pw.max_analytics_withdrawal_at IS NULL OR _pw.max_analytics_withdrawal_at <= latest.effective_at)`;
             } else if (node.purpose !== undefined) {
-              const marketingScopes = push(["denied", "unknown", "analytics"]);
-              scopePredicate = `cw.effective_at >= latest.effective_at AND cw.scope = ANY(${marketingScopes}::text[])`;
+              withdrawalGuard = ` AND (_pw.max_marketing_withdrawal_at IS NULL OR _pw.max_marketing_withdrawal_at < latest.effective_at)`;
             } else {
-              const analyticsScopes = push(["denied", "unknown"]);
-              const marketingScopes = push(["denied", "unknown", "analytics"]);
-              scopePredicate = `((latest.purpose = 'analytics' AND cw.effective_at > latest.effective_at AND cw.scope = ANY(${analyticsScopes}::text[])) OR (latest.purpose <> 'analytics' AND cw.effective_at >= latest.effective_at AND cw.scope = ANY(${marketingScopes}::text[])))`;
+              withdrawalGuard = ` AND ((latest.purpose = 'analytics' AND (_pw.max_analytics_withdrawal_at IS NULL OR _pw.max_analytics_withdrawal_at <= latest.effective_at)) OR (latest.purpose <> 'analytics' AND (_pw.max_marketing_withdrawal_at IS NULL OR _pw.max_marketing_withdrawal_at < latest.effective_at)))`;
             }
-            withdrawalGuard = ` AND NOT EXISTS (SELECT 1 FROM consent_withdrawal_times cw WHERE cw.workspace_id = p.workspace_id AND cw.effective_at <= ${nowParam}::timestamptz AND ${scopePredicate} AND (cw.person_key = 'uid:' || lower(p.profile_id::text) OR EXISTS (SELECT 1 FROM cdp_identities ci WHERE ci.workspace_id = p.workspace_id AND ci.profile_id = p.profile_id AND cw.person_key = CASE ci.id_type WHEN 'email_hash' THEN 'em:' || ci.id_value_norm WHEN 'phone_hash' THEN 'ph:' || ci.id_value_norm WHEN 'instance_id' THEN 'iid:' || ci.id_value_norm ELSE 'uid:' || ci.id_value_norm END)))`;
           }
-          return `EXISTS (SELECT 1 FROM (SELECT DISTINCT ON (channel, purpose) channel, purpose, status, effective_at FROM ${options.reconcileConsentWithdrawals ? "cdp_effective_consent" : "cdp_consent_ledger"} c WHERE c.workspace_id = p.workspace_id AND c.profile_id = p.profile_id AND c.channel = ${push(node.channel)}${purposeSql} AND c.effective_at <= ${nowParam}::timestamptz ORDER BY channel, purpose, effective_at DESC) latest WHERE latest.status = ${push(node.status)}${withdrawalGuard})`;
+          return `EXISTS (SELECT 1 FROM ${cteAlias} latest WHERE latest.profile_id = p.profile_id AND latest.status = ${push(node.status)}${withdrawalGuard})`;
         }
       }
     };
@@ -648,7 +656,6 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
       `(${compileNode(validated.root, rootModel)})`,
     ];
 
-    // Priority List mutual exclusion.
     for (const exclId of options.excludeAudienceIds ?? []) {
       if (access.length > 1) throw new AudienceCompileError("Cached audience membership has no export-use classification.");
       const id = options.audienceMemberships ? exclId.toLowerCase() : exclId;
@@ -666,13 +673,23 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
         if (options.holdout.arm === "holdout") predicates.push("FALSE");
       } else {
         const saltParam = push(options.holdout.salt);
-        const threshold = Math.round(options.holdout.pct * 100); // out of 10,000
+        const threshold = Math.round(options.holdout.pct * 100);
         const bucketExpr = `(('x00000000' || substr(encode(sha256(convert_to(${saltParam} || ':' || p.profile_id::text, 'UTF8')), 'hex'), 1, 8))::bit(64)::bigint % 10000)`;
         predicates.push(options.holdout.arm === "holdout" ? `${bucketExpr} < ${push(threshold)}` : `${bucketExpr} >= ${push(threshold)}`);
       }
     }
 
-    const sql = `SELECT p.profile_id FROM cdp_profiles p WHERE ${predicates.join(" AND ")} ORDER BY p.profile_id ASC`;
+    const ctes: string[] = [];
+    if (needsWithdrawals) {
+      const nowParam = getNowParam();
+      ctes.push(
+        `_cdp_profile_withdrawals AS (SELECT pk.profile_id, max(cw.effective_at) FILTER (WHERE cw.scope IN ('denied', 'unknown', 'analytics')) AS max_marketing_withdrawal_at, max(cw.effective_at) FILTER (WHERE cw.scope IN ('denied', 'unknown')) AS max_analytics_withdrawal_at FROM (SELECT p_pk.profile_id, 'uid:' || lower(p_pk.profile_id::text) AS person_key FROM cdp_profiles p_pk WHERE p_pk.workspace_id = ${wsParam}::uuid UNION ALL SELECT ci.profile_id, CASE ci.id_type WHEN 'email_hash' THEN 'em:' || ci.id_value_norm WHEN 'phone_hash' THEN 'ph:' || ci.id_value_norm WHEN 'instance_id' THEN 'iid:' || ci.id_value_norm ELSE 'uid:' || ci.id_value_norm END AS person_key FROM cdp_identities ci WHERE ci.workspace_id = ${wsParam}::uuid) pk JOIN consent_withdrawal_times cw ON cw.workspace_id = ${wsParam}::uuid AND cw.person_key = pk.person_key AND cw.effective_at <= ${nowParam}::timestamptz AND cw.scope IN ('denied', 'unknown', 'analytics') GROUP BY pk.profile_id)`,
+      );
+    }
+    ctes.push(...consentCteSqls);
+    const withPrefix = ctes.length > 0 ? `WITH ${ctes.join(", ")} ` : "";
+    const joinClause = needsWithdrawals ? " LEFT JOIN _cdp_profile_withdrawals _pw ON _pw.profile_id = p.profile_id" : "";
+    const sql = `${withPrefix}SELECT p.profile_id FROM cdp_profiles p${joinClause} WHERE ${predicates.join(" AND ")} ORDER BY p.profile_id ASC`;
     return {
       dialect: "postgres",
       tier: this.capabilities.tier,
@@ -834,7 +851,6 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
             }
             return compileChJsonFilter("p.attributes", col, node.op, node.value, kind);
           }
-          // Related model columns are physical columns on enclosing relation alias `parentAlias`.
           return compileChValueFilter(`${parentAlias}.${col}`, `${parentAlias}.${col} IS NOT NULL`, node.op, node.value, kind, false);
         }
         case "trait": {
@@ -885,7 +901,6 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
               return ` AND ${compileChJsonFilter("e.properties", pf.key, pf.op, pf.value, eventPropertyValueKind(graph, pf.key, pf.value))}`;
             })
             .join("");
-          // Correlated scalar count preserves zero-count profiles (e.g. `= 0`, `< 1`, `<= 0`, `!= 1`).
           return `(SELECT count() FROM cdp_events e FINAL WHERE e.workspace_id = p.workspace_id AND e.profile_id = p.profile_id AND e.event_name IN (${inList}) AND ${winSql}${propSql}) ${node.quantifier.op} ${node.quantifier.value}`;
         }
         case "completed_sequence": {
@@ -895,10 +910,6 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
           if (node.steps[0]?.negated) {
             throw new AudienceCompileError("completed_sequence step 0 must be a positive anchor event.");
           }
-          // Single-scan ClickHouse query: scans through windowEnd + conversionWindowSec, pre-filters with native
-          // windowFunnel(), hoists per-step (event_id, ts_ms) arrays (anchor step constrained to original time window),
-          // and evaluates an exact nested candidate-chain lambda binding positive steps (distinct event_ids) and
-          // positional negations to the SAME in-window anchor `e0`. Zero correlated subqueries.
           const convSec = node.conversionWindowSec;
           const windowMs = convSec * 1000;
           const scanWinSql = compileWindow("e.effective_at", node.window, convSec);
@@ -941,7 +952,6 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
         }
         case "consent": {
           const purposeSql = node.purpose ? ` AND c.purpose = ${push(node.purpose)}` : "";
-          // Group by (profile_id, purpose) so per-purpose consent matches Postgres DISTINCT ON (channel, purpose), strictly at effective_at <= nowIso.
           return `p.profile_id IN (SELECT c.profile_id FROM cdp_consent_ledger c WHERE c.workspace_id = ${wsParam} AND c.channel = ${push(node.channel)}${purposeSql} AND c.effective_at <= parseDateTime64BestEffort(${push(nowIso)}, 3) GROUP BY c.profile_id, c.purpose HAVING argMax(c.status, c.effective_at) = ${push(node.status)})`;
         }
       }
