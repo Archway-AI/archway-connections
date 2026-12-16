@@ -1,0 +1,13 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.archwayai.compat</groupId>
+  <artifactId>segment-kotlin-collector-probe</artifactId>
+  <version>1.0.0</version>
+  <dependencies>
+    <dependency>
+      <groupId>com.segment.analytics.kotlin</groupId>
+      <artifactId>core</artifactId>
+      <version>1.27.0</version>
+    </dependency>
+  </dependencies>
+</project>
