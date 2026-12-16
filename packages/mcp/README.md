@@ -4,6 +4,7 @@ Agent-first **Model Context Protocol (MCP) server** and **CLI** for [Archway Con
 
 - **Read & Dry-Run by default:** Agents can inspect destination manifests (`DestinationManifest[]`), check delivery health and redacted logs, test subscription Filter AST/DSL rules after the consent gate, run dry-run `test-send`, validate Reverse ETL SQL locally, and preview Reverse ETL diffs (`dry_run: true`) with zero side effects.
 - **Human-in-the-Loop Decision Card gate:** Mutating tools return a structured Decision Card proposal by default and require both `confirm: true` and `CONNECTIONS_MCP_ALLOW_MUTATIONS=1`. The tracking plan, data graph, identity policy, and profile split tools also require the digest from the reviewed proposal.
+- **Destination amounts** require the exact revision returned by a reviewed preview.
 
 ## MCP Server Setup (stdio)
 
@@ -63,6 +64,38 @@ with the installed package and never read workspace data.
   `{"currency":"KWD","exponent":3,"minor":120,"decimal":"0.120"}`.
   The result expresses the same currency in both units. The tool checks the code
   format and uses the spec’s default exponent of two for unlisted codes.
+
+## Choosing amounts for one destination
+
+Use `connections_update_destination_money` to preview the amounts a destination
+will send. Provide both choices, even if you keep one at `legacy`.
+
+```json
+{
+  "workspace": "my-shop",
+  "destination_id": "018f1483-cc54-716e-bf15-1cb35925ae15",
+  "money": { "purchase": "revenue", "refund": "refund" }
+}
+```
+
+- `purchase` accepts `revenue`, `order_total` or `legacy` and also covers `purchase_observed` and `order_completed`.
+- `refund` accepts `refund` or `legacy`. The `refund` choice uses the individual amount on `refund` and `order_refunded`.
+- `legacy` keeps the adapter’s original behavior. Explicit choices skip delivery to
+  this destination when the named amount or currency is missing.
+
+Review `decision_card.preview` for the previous and proposed mappings, sample counts
+and unsettled deliveries. To apply, enable `CONNECTIONS_MCP_ALLOW_MUTATIONS=1`
+and repeat the same request with `confirm: true` and `revision` copied from
+`decision_card.payload.revision`. The CLI uses the same preview and approval steps.
+
+```bash
+archway-connections destination-money my-shop "$DESTINATION_ID" --purchase revenue --refund refund --pretty
+# After reviewing the preview, set REVISION to the exact 64-character lowercase hex value.
+CONNECTIONS_MCP_ALLOW_MUTATIONS=1 archway-connections destination-money my-shop "$DESTINATION_ID" --purchase revenue --refund refund --confirm --revision "$REVISION"
+```
+
+On HTTP 409, check for unsettled deliveries and review a new preview before confirming again.
+To restore the original behavior, preview and confirm `legacy` for both choices.
 
 ## License
 

@@ -5,9 +5,9 @@ import {
   applyConsentGate, ConsentScope, currencyExponent, effectiveScope, EventName, formatMinor,
   lookupEventFields, parseEvent, PROTOCOL_VERSION, toMinor, verifyWebhookSignature,
 } from "@archwayai/connections-spec";
-import { evaluateFilter, FilterInputSchema, formatFilterExpression, validateExternalWarehouseSql, validateReadOnlySql } from "@archwayai/connections-sdk";
+import { evaluateFilter, FilterInputSchema, formatFilterExpression, MoneyMappingSchema, validateExternalWarehouseSql, validateReadOnlySql } from "@archwayai/connections-sdk";
 import { z } from "zod";
-import { isCdpTraitKey } from "./admin-client.ts";
+import { AdminApiError, DestinationMoneyRevision, isCdpTraitKey } from "./admin-client.ts";
 import type { ConnectionsAdminClient } from "./admin-client.ts";
 import { buildDecisionCard, gateMutation } from "./decision.ts";
 
@@ -75,6 +75,14 @@ const MoneyInput = z.strictObject({
   minor: z.int().nonnegative().describe("Amount in integer minor units").optional(),
   decimal: z.string().max(128).regex(/^\d+(?:\.\d+)?$/).describe("Major-unit decimal string, e.g. 12.34").optional(),
 }).refine((input) => (input.minor === undefined) !== (input.decimal === undefined), "Supply exactly one of minor or decimal");
+
+const DestinationMoneyInput = z.strictObject({
+  workspace: WorkspaceRef,
+  destination_id: UuidRef,
+  money: MoneyMappingSchema,
+  revision: DestinationMoneyRevision.optional().describe("Exact revision from the reviewed Decision Card"),
+  confirm: z.boolean().default(false),
+});
 
 const FilterArgSchema = z.union([
   z.string().min(1).max(2048),
@@ -382,6 +390,41 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
     },
 
     // ---- Approval-Gated Mutating Tools (emit Decision Card proposal unless confirm=true + CONNECTIONS_MCP_ALLOW_MUTATIONS=1) ----
+    {
+      name: "connections_update_destination_money",
+      description:
+        "Preview which purchase and refund amounts a destination sends. Review the sample and unsettled deliveries before applying with the same inputs, the preview revision, confirm=true and CONNECTIONS_MCP_ALLOW_MUTATIONS=1.",
+      inputSchema: DestinationMoneyInput,
+      annotations: WRITE_API,
+      async execute(input: z.infer<typeof DestinationMoneyInput>, ctx) {
+        const { workspace, destination_id, money, confirm, revision } = input;
+        const client = requireClient(ctx);
+        const preview = confirm ? undefined : await client.updateDestinationMoney(workspace, destination_id, { money });
+        const card = buildDecisionCard({
+          action: "update_destination_money",
+          title: `Update destination amounts (${destination_id})`,
+          summary: `Use ${money.purchase} for purchases and ${money.refund} for refunds. Explicit choices skip events missing the selected amount or currency.`,
+          risk: "high",
+          workspace,
+          impact: { destination_id, unsettled: preview?.unsettled, sample: preview?.sample },
+          preview,
+          payload: { destination_id, money, revision: preview?.revision },
+        });
+        card.how_to_approve = "Preview without confirm. Review the result and repeat the same inputs with revision set to decision_card.payload.revision, confirm=true and CONNECTIONS_MCP_ALLOW_MUTATIONS=1.";
+        const blocked = gateMutation(confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        if (!revision) return { status: "approval_mismatch", message: "Preview without confirm and supply the reviewed revision to apply." };
+        try {
+          const result = await client.updateDestinationMoney(workspace, destination_id, { money, revision });
+          return { status: "executed", decision_id: card.id, result };
+        } catch (error) {
+          if (error instanceof AdminApiError && error.status === 409) {
+            return { status: "invalid", error: "Destination money conflict (HTTP 409). Check unsettled deliveries and review a fresh preview." };
+          }
+          throw error;
+        }
+      },
+    },
     {
       name: "connections_update_destination_filter",
       description:

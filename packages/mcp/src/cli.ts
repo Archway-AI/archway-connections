@@ -26,6 +26,7 @@ Usage:
   archway-connections workspaces                                  List configured workspaces
   archway-connections sources <workspace>                         List sources in a workspace
   archway-connections destinations <workspace>                    List destinations in a workspace
+  archway-connections destination-money <workspace> <destinationId> --purchase legacy|revenue|order_total --refund legacy|refund [--confirm --revision HEX]
   archway-connections health <workspace> <destinationId>          Inspect destination delivery health [--hours 24]
   archway-connections events <workspace>                          Inspect masked recent events [--limit 20] [--event-name X]
   archway-connections log <workspace>                             Inspect redacted delivery log [--destination-id ID] [--status X]
@@ -93,6 +94,9 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         pretty: { type: "boolean", default: false },
         confirm: { type: "boolean", default: false },
         "approval-digest": { type: "string" },
+        purchase: { type: "string" },
+        refund: { type: "string" },
+        revision: { type: "string" },
         url: { type: "string" },
         "admin-key-env": { type: "string" },
         hours: { type: "string" },
@@ -209,6 +213,14 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         return await invoke("connections_list_sources", { workspace: positionals[1] });
       case "destinations":
         return await invoke("connections_list_destinations", { workspace: positionals[1] });
+      case "destination-money":
+        return await invoke("connections_update_destination_money", {
+          workspace: positionals[1],
+          destination_id: positionals[2],
+          money: { purchase: values.purchase, refund: values.refund },
+          revision: values.revision,
+          confirm: values.confirm,
+        });
       case "health":
         return await invoke("connections_destination_health", {
           workspace: positionals[1],

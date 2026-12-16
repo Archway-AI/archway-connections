@@ -122,7 +122,8 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
 
     // tools/list returns all tools with clean JSON Schemas and annotations
     const tools = (replies[2]!.result as { tools: { name: string; inputSchema: unknown; annotations: { readOnlyHint: boolean } }[] }).tools;
-    assert.equal(tools.length, 54);
+    assert.equal(tools.length, 55);
+    assert.equal(tools.find((t) => t.name === "connections_update_destination_money")?.annotations.readOnlyHint, false);
     for (const name of ["connections_describe_fields", "connections_money"]) {
       assert.deepEqual(tools.find((t) => t.name === name)?.annotations, {
         readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false,
