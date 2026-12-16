@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
 import { and, eq, sql } from "drizzle-orm";
-import { deferredLinkIntents, events } from "../src/db/schema.ts";
+import { deferredLinkIntents, events, shortLinks } from "../src/db/schema.ts";
 import { erasePerson, pruneOnce } from "../src/lifecycle.ts";
 import { createTestApp, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
@@ -255,12 +255,17 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     assert.equal(webLoc.searchParams.get("utm_source"), "qr_insert");
     assert.equal(webLoc.searchParams.get("utm_campaign"), "spring26");
 
+    // Flush coalesced click counts + analytics events via the real production flush handle
+    await t.app.flushLinks();
+
     // Verify canonical link_clicked event stored ZERO IP, ZERO user_agent, and click-local instance_id (never link:<id>)
     const storedClicks = await t.deps.db
       .select()
       .from(events)
       .where(and(eq(events.workspaceId, wsA.workspaceId), eq(events.eventName, "link_clicked")));
     assert.equal(storedClicks.length, 1);
+    const [linkAfterClick] = await t.deps.db.select().from(shortLinks).where(eq(shortLinks.id, linkId)).limit(1);
+    assert.equal(linkAfterClick?.clickCount, 1);
     const payload = storedClicks[0]!.payload as {
       identity?: { instance_id?: string };
       context?: { ip?: unknown; user_agent?: unknown };
@@ -372,6 +377,42 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
       .from(deferredLinkIntents)
       .where(eq(deferredLinkIntents.id, String(expiring.json.id)));
     assert.equal(remaining.length, 0, "pruneOnce must delete expired deferred_link_intents");
+  });
+
+  it("handles 50 concurrent hot-link clicks with exact coalesced click_count and link_clicked events", async () => {
+    const created = await t.call("POST", `/admin/v1/workspaces/${wsA.slug}/links`, {
+      admin: true,
+      body: {
+        code: "hot50",
+        target_url: "https://shop-a.example/drops/hot50",
+        utm_params: { utm_source: "blast" },
+      },
+    });
+    assert.equal(created.status, 201, created.text);
+    const hotLinkId = String(created.json.id);
+
+    const responses = await Promise.all(
+      Array.from({ length: 50 }, () =>
+        t.app.request("http://localhost/l/hot50", { headers: { host: "go.shop-a.example" } }),
+      ),
+    );
+    for (const res of responses) {
+      assert.equal(res.status, 302);
+      assert.equal(res.headers.get("location"), "https://shop-a.example/drops/hot50?utm_source=blast");
+    }
+
+    await t.app.flushLinks();
+
+    const [linkRow] = await t.deps.db.select().from(shortLinks).where(eq(shortLinks.id, hotLinkId)).limit(1);
+    assert.equal(linkRow?.clickCount, 50, "coalesced batch update must record all 50 concurrent clicks");
+
+    const clickEvents = await t.deps.db.execute<{ n: number }>(
+      sql`SELECT count(*)::int AS n FROM events
+          WHERE workspace_id = ${wsA.workspaceId}::uuid
+            AND event_name = 'link_clicked'
+            AND payload -> 'properties' ->> 'link_id' = ${hotLinkId}`,
+    );
+    assert.equal(clickEvents.rows[0]?.n, 50, "all 50 link_clicked analytics events must be persisted");
   });
 });
 
@@ -511,5 +552,49 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
       .from(deferredLinkIntents)
       .where(and(eq(deferredLinkIntents.workspaceId, ws.workspaceId), eq(deferredLinkIntents.profileId, profileId)));
     assert.equal(rowsAfterClick.length, 0, "erased profile must never get a new deferred_link_intent");
+  });
+
+  it("does not synthesize throwaway cdp_profiles rows for un-stitched short-link clicks", async () => {
+    const linkRes = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/links`, {
+      admin: true,
+      body: { code: "noprof", target_url: "https://shop-cdp.example/catalog" },
+    });
+    assert.equal(linkRes.status, 201, linkRes.text);
+    const linkId = String(linkRes.json.id);
+
+    const beforeProfiles = await t.deps.db.execute<{ n: number }>(
+      sql`SELECT count(*)::int AS n FROM cdp_profiles WHERE workspace_id = ${ws.workspaceId}::uuid`,
+    );
+
+    const clicks = await Promise.all(
+      Array.from({ length: 20 }, () => t.app.request("http://localhost/l/noprof")),
+    );
+    for (const r of clicks) assert.equal(r.status, 302);
+    await t.app.flushLinks();
+
+    const afterProfiles = await t.deps.db.execute<{ n: number }>(
+      sql`SELECT count(*)::int AS n FROM cdp_profiles WHERE workspace_id = ${ws.workspaceId}::uuid`,
+    );
+    assert.equal(
+      afterProfiles.rows[0]?.n,
+      beforeProfiles.rows[0]?.n,
+      "un-stitched link clicks must create 0 throwaway cdp_profiles rows",
+    );
+
+    const clickIdentities = await t.deps.db.execute<{ n: number }>(
+      sql`SELECT count(*)::int AS n FROM cdp_identities
+          WHERE workspace_id = ${ws.workspaceId}::uuid AND id_value_norm LIKE 'lnk_clk_%'`,
+    );
+    assert.equal(clickIdentities.rows[0]?.n, 0, "un-stitched link clicks must create 0 throwaway cdp_identities rows");
+
+    const [linkRow] = await t.deps.db.select().from(shortLinks).where(eq(shortLinks.id, linkId)).limit(1);
+    assert.equal(linkRow?.clickCount, 20);
+    const clickEvents = await t.deps.db.execute<{ n: number }>(
+      sql`SELECT count(*)::int AS n FROM events
+          WHERE workspace_id = ${ws.workspaceId}::uuid
+            AND event_name = 'link_clicked'
+            AND payload -> 'properties' ->> 'link_id' = ${linkId}`,
+    );
+    assert.equal(clickEvents.rows[0]?.n, 20);
   });
 });

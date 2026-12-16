@@ -93,7 +93,7 @@ export function createApp(deps: Deps) {
 
   app.get("/healthz", (c) => c.json({ ok: true }));
   // Owned Universal Links (AASA), Android App Links (assetlinks.json), and public short-link click router.
-  mountPublicLinkRoutes(app, deps);
+  const { flushPendingLinkClicks } = mountPublicLinkRoutes(app, deps);
   // Prometheus text. Behind the admin key: queue depth by destination is business information. Counters are this process's own (the worker serves the same on its own port).
   app.get("/metrics", async (c) => {
     if (!deps.adminKey || !safeEqual(c.req.header("authorization") ?? "", `Bearer ${deps.adminKey}`)) return c.json({ error: "unauthorized" }, 401);
@@ -356,7 +356,10 @@ export function createApp(deps: Deps) {
   }
 
   app.route("/admin/v1", adminApp(deps));
-  return app;
+  return Object.assign(app, {
+    flushLinks: flushPendingLinkClicks,
+    flushPendingLinkClicks,
+  });
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------

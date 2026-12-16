@@ -238,22 +238,50 @@ async function applyBlockedWithdrawal(
 
 async function finishEvent(
   tx: Deps, source: SourceRow, item: PreparedEvent, row: EventRow, dests?: DestinationRow[],
-  withdrawals?: WithdrawalSnapshot, batch?: BatchCdpProjection,
+  withdrawals?: WithdrawalSnapshot, batch?: BatchCdpProjection, skipCdpProjection?: boolean,
 ): Promise<IngestResult> {
   dests = await applyEventWithdrawal(tx, item, dests, withdrawals);
   const withdrawn = withdrawals ? withdrawals.forEvent(row.personKeys, row.occurredAt) ?? null : undefined;
   const pairedShop = isBrowserPurchase(row) ? await hasActiveEngineSource(tx, row.workspaceId) : undefined;
   const routed = await routeEvent(tx, row, dests, { withdrawn, pairedShop });
-  await projectEventToCdpAndJourneys(tx, row, { revocationKeys: item.revocationKeys, withdrawn, batch, pairedShop, poison: item.poison, userIdKind: source.userIdKind });
+  if (!skipCdpProjection) {
+    await projectEventToCdpAndJourneys(tx, row, { revocationKeys: item.revocationKeys, withdrawn, batch, pairedShop, poison: item.poison, userIdKind: source.userIdKind });
+  }
   if (isBrowserPurchase(row)) await enrichServerPurchaseFromLateBrowser(tx, source, row, row.consentStated, dests, batch);
   return { event_id: row.eventId, status: "accepted", consent_scope: row.consentScope, routed };
 }
 
-async function storePreparedBatch(tx: Deps, source: SourceRow, items: readonly (PreparedEvent & { blocked?: BlockedContract })[]): Promise<IngestResult[]> {
-  const lockedProfileIds = await prelockPreparedEvents(tx, source.workspaceId, items);
+export type BatchIngestItem = {
+  readonly event: ArchwayEvent;
+  readonly stated?: boolean;
+  readonly raw?: unknown;
+  readonly blocked?: BlockedContract;
+};
+
+type BatchIngestOptions = {
+  readonly prelocked?: boolean;
+  readonly dests?: DestinationRow[];
+  readonly skipCdpProjection?: boolean;
+};
+
+async function storePreparedBatch(
+  tx: Deps,
+  source: SourceRow,
+  items: readonly (PreparedEvent & { blocked?: BlockedContract })[],
+  opts: BatchIngestOptions = {},
+): Promise<IngestResult[]> {
+  let lockedProfileIds: Set<string>;
+  if (opts.prelocked) {
+    lockedProfileIds = new Set<string>();
+  } else if (opts.skipCdpProjection) {
+    await acquireErasureLocks(tx.db, items.flatMap((item) => item.guards.lockKeys));
+    lockedProfileIds = new Set<string>();
+  } else {
+    lockedProfileIds = await prelockPreparedEvents(tx, source.workspaceId, items);
+  }
   const batch = prepareBatchCdpProjection(tx, source.workspaceId, lockedProfileIds);
   const tombstones = await findErasureTombstones(tx.db, source.workspaceId, [...new Set(items.flatMap((item) => item.guards.tombstoneHashes))]);
-  const dests = await tx.db.select().from(destinations).where(and(eq(destinations.workspaceId, source.workspaceId), eq(destinations.enabled, true)));
+  const dests = opts.dests ?? await tx.db.select().from(destinations).where(and(eq(destinations.workspaceId, source.workspaceId), eq(destinations.enabled, true)));
   const withdrawals = await loadWithdrawalSnapshot(tx, source.workspaceId, [...new Set(items.flatMap((item) => item.values.personKeys))]);
   const out: IngestResult[] = new Array<IngestResult>(items.length);
   const pending: { index: number; item: PreparedEvent }[] = [];
@@ -273,7 +301,9 @@ async function storePreparedBatch(tx: Deps, source: SourceRow, items: readonly (
       }
     }
     const routes = await routeEvents(tx, accepted, dests);
-    await projectEventsToCdpAndJourneys(tx, source.workspaceId, accepted, batch, source.userIdKind);
+    if (!opts.skipCdpProjection) {
+      await projectEventsToCdpAndJourneys(tx, source.workspaceId, accepted, batch, source.userIdKind);
+    }
     for (const [i, { index, row }] of accepted.entries()) {
       out[index] = { event_id: row.eventId, status: "accepted", consent_scope: row.consentScope, routed: routes[i]! };
     }
@@ -298,13 +328,28 @@ async function storePreparedBatch(tx: Deps, source: SourceRow, items: readonly (
     if ((consentStated && consentScope !== "marketing") || isBrowserPurchase(item.values)) {
       await flush();
       const [row] = await insertEvents(tx, [item]);
-      out[index] = row ? await finishEvent(tx, source, item, row, dests, withdrawals, batch) : { event_id: eventId, status: "duplicate" };
+      out[index] = row ? await finishEvent(tx, source, item, row, dests, withdrawals, batch, opts.skipCdpProjection) : { event_id: eventId, status: "duplicate" };
     } else {
       pending.push({ index, item });
     }
   }
   await flush();
   return out;
+}
+
+/** Stores and routes a batch of already-parsed events inside an existing transaction. */
+export async function storeAndRouteBatchIn(
+  tx: Deps,
+  source: SourceRow,
+  items: readonly BatchIngestItem[],
+  opts: BatchIngestOptions = {},
+): Promise<IngestResult[]> {
+  if (items.length === 0) return [];
+  const prepared = items.map(({ event, stated, raw, blocked }) => ({
+    ...prepareEvent(tx, source, event, stated ?? false, raw),
+    blocked,
+  }));
+  return storePreparedBatch(tx, source, prepared, opts);
 }
 
 /**

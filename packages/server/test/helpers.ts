@@ -97,7 +97,17 @@ export async function createTestApp(opts: { adapters?: Deps["adapters"]; credent
     try { json = JSON.parse(text); } catch { json = undefined; }
     return { status: res.status, json, text, headers: res.headers };
   };
-  return { ...testDb, deps, app, vendor, call };
+  return {
+    ...testDb,
+    deps,
+    app,
+    vendor,
+    call,
+    async drop() {
+      await app.flushLinks().catch(() => {});
+      await testDb.drop();
+    },
+  };
 }
 
 /** Workspace + http source + engine source + destinations, through the admin API (so the API is exercised too). */
