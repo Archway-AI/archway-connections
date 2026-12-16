@@ -8,20 +8,86 @@ import {
   pickRandomSplitArm,
   PostgresJourneyRunner,
 } from "@archwayai/connections-cdp";
-import type { ChannelActionPort, ColumnAccessContext, JourneyNode, JourneyNodeStatus } from "@archwayai/connections-cdp";
+import type {
+  ChannelActionPort,
+  ClaimedJourneyRun,
+  ColumnAccessContext,
+  JourneyGraph,
+  JourneyNode,
+  JourneyNodeStatus,
+  JourneyRunStatus,
+} from "@archwayai/connections-cdp";
 import { createPinnedFetch, resolvePublicDns } from "@archwayai/connections-sdk";
 import type { ResolvedAddress } from "@archwayai/connections-sdk";
 import { sql } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
-import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
+import {
+  acquireErasureLocks,
+  canonicalUuid,
+  erasureGuardsForKeys,
+  erasureHashOf,
+  findErasureTombstones,
+  isProfileTombstoned,
+  profileLockKey,
+} from "../lifecycle.ts";
 import { deterministicInAppMessageId } from "./campaigns-channel-port.ts";
 import { loadDataGraph } from "./data-graph.ts";
 
 const MAX_NODES_PER_CLAIM = 32;
 const MAX_TOTAL_NODES_PER_RUN = 250;
+const DEFAULT_CONCURRENCY = 16;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+type DataGraphSnapshot = Awaited<ReturnType<typeof loadDataGraph>>;
+
+interface ParsedJourneyVersion {
+  readonly graph: JourneyGraph;
+  readonly nodeMap: Map<string, JourneyNode>;
+}
+
+interface PrefetchedProfile {
+  readonly attributes: Record<string, unknown>;
+  readonly traitsCache: Record<string, unknown>;
+  readonly suppressedAt: Date | string | null;
+}
+
+interface WorkspaceCyclePrefetch {
+  readonly versions: Map<string, ParsedJourneyVersion>;
+  readonly nodeStatusesByJourney: Map<string, Map<string, JourneyNodeStatus>>;
+  readonly profiles: Map<string, PrefetchedProfile>;
+  readonly tombstonedProfiles: Set<string>;
+  readonly dataGraph:
+    | { readonly ok: true; readonly value: DataGraphSnapshot }
+    | { readonly ok: false; readonly error: unknown };
+}
+
+interface PendingStepRow {
+  readonly workspaceId: string;
+  readonly runId: string;
+  readonly nodeId: string;
+  readonly outcome: string;
+  readonly detailJson: string;
+  readonly executedAt: string;
+}
+
+interface PendingTerminalUpdate {
+  readonly workspaceId: string;
+  readonly runId: string;
+  readonly claimToken: string;
+  readonly nextNodeId: string;
+  readonly nextStatus: "completed" | "exited" | "failed";
+  readonly countOnlyIfUpdated: boolean;
+}
+
+interface RunExecutionResult {
+  readonly steps: PendingStepRow[];
+  readonly terminalUpdate: PendingTerminalUpdate | null;
+  readonly waiting: number;
+  readonly deferred: number;
+  readonly messagesSent: number;
+}
 
 async function resolveSafePublicWebhookTarget(
   rawUrl: string,
@@ -73,6 +139,232 @@ function evalSplitOp(op: "eq" | "neq" | "gt" | "gte" | "lt" | "lte" | "exists", 
   }
 }
 
+function profileTombstoneHashes(canonicalProfileId: string): [string, string] {
+  return [erasureHashOf(`profile:${canonicalProfileId}`), erasureHashOf(`uid:${canonicalProfileId}`)];
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = nextIndex++;
+        if (idx >= items.length) return;
+        results[idx] = await worker(items[idx]!, idx);
+      }
+    }),
+  );
+  return results;
+}
+
+async function insertJourneyRunSteps(db: Db, rows: readonly PendingStepRow[]): Promise<void> {
+  if (rows.length === 0) return;
+  await db.execute(
+    sql`INSERT INTO journey_run_steps (workspace_id, run_id, node_id, outcome, detail, executed_at)
+        SELECT t.workspace_id, t.run_id, t.node_id, t.outcome, t.detail, t.executed_at
+        FROM unnest(
+          ${sql.param(rows.map((r) => r.workspaceId))}::uuid[],
+          ${sql.param(rows.map((r) => r.runId))}::uuid[],
+          ${sql.param(rows.map((r) => r.nodeId))}::text[],
+          ${sql.param(rows.map((r) => r.outcome))}::text[],
+          ${sql.param(rows.map((r) => r.detailJson))}::jsonb[],
+          ${sql.param(rows.map((r) => r.executedAt))}::timestamptz[]
+        ) WITH ORDINALITY AS t(workspace_id, run_id, node_id, outcome, detail, executed_at, ord)
+        WHERE EXISTS (
+          SELECT 1 FROM journey_runs r
+          WHERE r.workspace_id = t.workspace_id AND r.run_id = t.run_id
+        )
+        ORDER BY t.ord`,
+  );
+}
+
+async function flushTerminalUpdates(
+  db: Db,
+  updates: readonly PendingTerminalUpdate[],
+  nowIso: string,
+): Promise<{ readonly completed: number; readonly exited: number; readonly failed: number }> {
+  if (updates.length === 0) return { completed: 0, exited: 0, failed: 0 };
+  const res = await db.execute<{ workspace_id: string; run_id: string; status: JourneyRunStatus }>(
+    sql`WITH input_rows AS (
+          SELECT workspace_id, run_id, claim_token, next_node_id, next_status
+          FROM unnest(
+            ${sql.param(updates.map((u) => u.workspaceId))}::uuid[],
+            ${sql.param(updates.map((u) => u.runId))}::uuid[],
+            ${sql.param(updates.map((u) => u.claimToken))}::text[],
+            ${sql.param(updates.map((u) => u.nextNodeId))}::text[],
+            ${sql.param(updates.map((u) => u.nextStatus))}::text[]
+          ) AS t(workspace_id, run_id, claim_token, next_node_id, next_status)
+        ),
+        updated AS (
+          UPDATE journey_runs r
+          SET current_node_id = i.next_node_id,
+              status = i.next_status,
+              next_wake_at = NULL,
+              lease_owner = NULL,
+              lease_expires_at = NULL,
+              updated_at = ${nowIso}::timestamptz
+          FROM input_rows i
+          WHERE r.workspace_id = i.workspace_id
+            AND r.run_id = i.run_id
+            AND r.status = 'running'
+            AND r.lease_owner = i.claim_token
+          RETURNING r.workspace_id, r.run_id, r.status
+        ),
+        cleared_subs AS (
+          DELETE FROM journey_exit_subscriptions s
+          USING updated u
+          WHERE s.workspace_id = u.workspace_id
+            AND s.run_id = u.run_id
+            AND u.status IN ('completed', 'exited', 'failed')
+          RETURNING s.run_id
+        )
+        SELECT workspace_id, run_id, status FROM updated`,
+  );
+
+  const committed = new Map<string, JourneyRunStatus>(
+    res.rows.map((r) => [`${r.workspace_id}:${r.run_id}`, r.status]),
+  );
+  let completed = 0;
+  let exited = 0;
+  let failed = 0;
+  for (const u of updates) {
+    const status = committed.get(`${u.workspaceId}:${u.runId}`);
+    if (status === "completed") completed += 1;
+    else if (status === "exited") exited += 1;
+    else if (status === "failed" || (!status && !u.countOnlyIfUpdated && u.nextStatus === "failed")) failed += 1;
+  }
+  return { completed, exited, failed };
+}
+
+async function prefetchWorkspaces(
+  db: Db,
+  claimed: readonly ClaimedJourneyRun[],
+  concurrency: number,
+): Promise<Map<string, WorkspaceCyclePrefetch>> {
+  const byWorkspace = new Map<
+    string,
+    { versionIds: Set<string>; journeyIds: Set<string>; profileIds: Set<string> }
+  >();
+  for (const item of claimed) {
+    let bucket = byWorkspace.get(item.workspaceId);
+    if (!bucket) {
+      bucket = { versionIds: new Set(), journeyIds: new Set(), profileIds: new Set() };
+      byWorkspace.set(item.workspaceId, bucket);
+    }
+    bucket.versionIds.add(item.journeyVersionId);
+    bucket.journeyIds.add(item.journeyId);
+    bucket.profileIds.add(canonicalUuid(item.profileId));
+  }
+
+  const entries = [...byWorkspace.entries()];
+  const prefetched = await mapWithConcurrency(entries, concurrency, async ([workspaceId, keys]) => {
+    const versionIds = [...keys.versionIds];
+    const journeyIds = [...keys.journeyIds];
+    const profileIds = [...keys.profileIds];
+    const tombstoneHashes: string[] = [];
+    for (const pid of profileIds) {
+      const [h1, h2] = profileTombstoneHashes(pid);
+      tombstoneHashes.push(h1, h2);
+    }
+
+    const [verRes, statusRes, profRes, tombstoneHits, dataGraph] = await Promise.all([
+      db.execute<{ version_id: string; graph_json: unknown }>(
+        sql`SELECT version_id, graph_json FROM journey_versions
+            WHERE workspace_id = ${workspaceId}::uuid AND version_id = ANY(${sql.param(versionIds)}::uuid[])`,
+      ),
+      db.execute<{ journey_id: string; node_id: string; status: JourneyNodeStatus }>(
+        sql`SELECT journey_id, node_id, status FROM journey_node_status
+            WHERE workspace_id = ${workspaceId}::uuid AND journey_id = ANY(${sql.param(journeyIds)}::uuid[])`,
+      ),
+      db.execute<{
+        profile_id: string;
+        attributes: Record<string, unknown>;
+        traits_cache: Record<string, unknown>;
+        suppressed_at: Date | string | null;
+      }>(
+        sql`SELECT profile_id, attributes, traits_cache, suppressed_at FROM cdp_profiles
+            WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${sql.param(profileIds)}::uuid[])`,
+      ),
+      findErasureTombstones(db, workspaceId, tombstoneHashes),
+      loadDataGraph(db, workspaceId).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      ),
+    ]);
+
+    const versions = new Map<string, ParsedJourneyVersion>();
+    for (const row of verRes.rows) {
+      const parsed = JourneyGraphSchema.safeParse(row.graph_json);
+      if (parsed.success) {
+        versions.set(row.version_id, {
+          graph: parsed.data,
+          nodeMap: new Map<string, JourneyNode>(parsed.data.nodes.map((n) => [n.id, n])),
+        });
+      }
+    }
+
+    const nodeStatusesByJourney = new Map<string, Map<string, JourneyNodeStatus>>();
+    for (const row of statusRes.rows) {
+      let map = nodeStatusesByJourney.get(row.journey_id);
+      if (!map) {
+        map = new Map<string, JourneyNodeStatus>();
+        nodeStatusesByJourney.set(row.journey_id, map);
+      }
+      map.set(row.node_id, row.status);
+    }
+
+    const profiles = new Map<string, PrefetchedProfile>();
+    for (const row of profRes.rows) {
+      profiles.set(canonicalUuid(row.profile_id), {
+        attributes: row.attributes ?? {},
+        traitsCache: row.traits_cache ?? {},
+        suppressedAt: row.suppressed_at,
+      });
+    }
+
+    const tombstonedProfiles = new Set<string>();
+    for (const pid of profileIds) {
+      const [h1, h2] = profileTombstoneHashes(pid);
+      if (tombstoneHits.has(h1) || tombstoneHits.has(h2)) {
+        tombstonedProfiles.add(pid);
+      }
+    }
+
+    return [
+      workspaceId,
+      { versions, nodeStatusesByJourney, profiles, tombstonedProfiles, dataGraph },
+    ] as const;
+  });
+
+  return new Map(prefetched);
+}
+
+function makeGraphView(
+  snapshot: DataGraphSnapshot,
+  triggerPayload: Record<string, unknown>,
+  context: ColumnAccessContext,
+) {
+  const { graph: dataGraph, isDefault } = snapshot;
+  return {
+    allowProfileId: isDefault || evaluateColumnAccess(dataGraph, dataGraph.parentModel, "profile_id", context).allowed,
+    attributes: (row: Record<string, unknown>) =>
+      isDefault && context !== "external_sync"
+        ? row
+        : filterRowByPrivacy(dataGraph, dataGraph.parentModel, row, context).row,
+    traits: (row: Record<string, unknown>) => (isDefault ? row : filterTraitsByPrivacy(dataGraph, row, context)),
+    trigger: isDefault
+      ? triggerPayload
+      : filterRowByPrivacy(dataGraph, "events", { properties: triggerPayload }, context).row.properties ?? {},
+  };
+}
+
 export async function runJourneyWorkerCycle(
   deps: Deps,
   options: {
@@ -81,6 +373,7 @@ export async function runJourneyWorkerCycle(
     readonly limit?: number;
     readonly leaseSec?: number;
     readonly deferRetrySec?: number;
+    readonly concurrency?: number;
   },
 ): Promise<JourneyWorkerCycleSummary> {
   if (!deps.cdpEnabled) {
@@ -94,354 +387,247 @@ export async function runJourneyWorkerCycle(
   });
 
   const leaseSec = Math.max(15, options.leaseSec ?? 60);
+  const deferRetrySec = Math.max(10, options.deferRetrySec ?? 60);
+  const concurrency = Math.max(1, Math.floor(options.concurrency ?? DEFAULT_CONCURRENCY));
   const claimed = await runner.claimDueBatch(options.workerId, options.limit ?? 25, leaseSec);
+
   let completed = 0;
   let waiting = 0;
   let deferred = 0;
   let exited = 0;
   let failed = 0;
   let messagesSent = 0;
-  const deferRetrySec = Math.max(10, options.deferRetrySec ?? 60);
 
-  for (const item of claimed) {
-    const now = nowOf(deps);
-    const nowIso = now.toISOString();
-    try {
-      if (await isProfileTombstoned(deps.db, item.workspaceId, item.profileId)) {
-        const ok = await runner.advanceClaimedRun({
+  if (claimed.length > 0) {
+    const workspacePrefetch = await prefetchWorkspaces(deps.db, claimed, concurrency);
+
+    const processRun = async (item: ClaimedJourneyRun): Promise<RunExecutionResult> => {
+      const now = nowOf(deps);
+      const nowIso = now.toISOString();
+      const canonicalProfileId = canonicalUuid(item.profileId);
+      const profileHashes = profileTombstoneHashes(canonicalProfileId);
+      const pendingSteps: PendingStepRow[] = [];
+      let runWaiting = 0;
+      let runDeferred = 0;
+      let runMessagesSent = 0;
+      let terminalUpdate: PendingTerminalUpdate | null = null;
+      let leaseExpiresAtMs = Date.parse(item.leaseExpiresAt);
+      let hasCalledExternal = false;
+
+      const makeTerminal = (
+        nextNodeId: string,
+        nextStatus: "completed" | "exited" | "failed",
+        countOnlyIfUpdated: boolean,
+      ): PendingTerminalUpdate => ({
+        workspaceId: item.workspaceId,
+        runId: item.runId,
+        claimToken: item.claimToken,
+        nextNodeId,
+        nextStatus,
+        countOnlyIfUpdated,
+      });
+
+      const logStep = (nodeId: string, outcome: string, detail: Record<string, unknown> = {}) => {
+        pendingSteps.push({
           workspaceId: item.workspaceId,
           runId: item.runId,
-          claimToken: item.claimToken,
-          nextNodeId: item.currentNodeId,
-          nextStatus: "exited",
-          nextWakeAt: null,
+          nodeId,
+          outcome,
+          detailJson: JSON.stringify(detail),
+          executedAt: nowIso,
         });
-        if (ok) {
-          await deps.db.execute(
-            sql`DELETE FROM journey_exit_subscriptions WHERE workspace_id = ${item.workspaceId}::uuid AND run_id = ${item.runId}::uuid`,
-          );
-          exited += 1;
-        }
-        continue;
-      }
-
-      const [verRes, runRes, statusRes, profRes] = await Promise.all([
-        deps.db.execute<{ graph_json: unknown }>(
-          sql`SELECT graph_json FROM journey_versions
-              WHERE workspace_id = ${item.workspaceId}::uuid AND version_id = ${item.journeyVersionId}::uuid
-              LIMIT 1`,
-        ),
-        deps.db.execute<{ context_vars: Record<string, unknown>; trigger_payload: Record<string, unknown>; correlation_key: string; timeout_at: Date | string | null }>(
-          sql`SELECT context_vars, trigger_payload, correlation_key, timeout_at FROM journey_runs
-              WHERE workspace_id = ${item.workspaceId}::uuid AND run_id = ${item.runId}::uuid
-              LIMIT 1`,
-        ),
-        deps.db.execute<{ node_id: string; status: JourneyNodeStatus }>(
-          sql`SELECT node_id, status FROM journey_node_status
-              WHERE workspace_id = ${item.workspaceId}::uuid AND journey_id = ${item.journeyId}::uuid`,
-        ),
-        deps.db.execute<{ attributes: Record<string, unknown>; traits_cache: Record<string, unknown>; suppressed_at: Date | string | null }>(
-          sql`SELECT attributes, traits_cache, suppressed_at FROM cdp_profiles
-              WHERE workspace_id = ${item.workspaceId}::uuid AND profile_id = ${item.profileId}::uuid
-              LIMIT 1`,
-        ),
-      ]);
-
-      const parsedGraph = JourneyGraphSchema.safeParse(verRes.rows[0]?.graph_json);
-      if (!parsedGraph.success) {
-        await runner.advanceClaimedRun({
-          workspaceId: item.workspaceId,
-          runId: item.runId,
-          claimToken: item.claimToken,
-          nextNodeId: item.currentNodeId,
-          nextStatus: "failed",
-          nextWakeAt: null,
-        });
-        failed += 1;
-        continue;
-      }
-      const graph = parsedGraph.data;
-      const nodeMap = new Map<string, JourneyNode>(graph.nodes.map((n) => [n.id, n]));
-      const nodeStatuses = new Map<string, JourneyNodeStatus>(statusRes.rows.map((r) => [r.node_id, r.status]));
-      const contextVars: Record<string, unknown> = { ...(runRes.rows[0]?.context_vars ?? {}) };
-      const triggerPayload: Record<string, unknown> = runRes.rows[0]?.trigger_payload ?? {};
-      const profileRow = profRes.rows[0];
-      const isSuppressed = !profileRow || profileRow.suppressed_at !== null;
-      const profileAttrs: Record<string, unknown> = profileRow?.attributes ?? {};
-      const profileTraits: Record<string, unknown> = profileRow?.traits_cache ?? {};
-
-      const graphView = async (context: ColumnAccessContext) => {
-        const { graph: dataGraph, isDefault } = await loadDataGraph(deps.db, item.workspaceId);
-        return {
-          allowProfileId: isDefault || evaluateColumnAccess(dataGraph, dataGraph.parentModel, "profile_id", context).allowed,
-          attributes: (row: Record<string, unknown>) => isDefault && context !== "external_sync"
-            ? row : filterRowByPrivacy(dataGraph, dataGraph.parentModel, row, context).row,
-          traits: (row: Record<string, unknown>) => isDefault ? row : filterTraitsByPrivacy(dataGraph, row, context),
-          trigger: isDefault ? triggerPayload : filterRowByPrivacy(dataGraph, "events", { properties: triggerPayload }, context).row.properties ?? {},
-        };
       };
 
-      const logStep = async (nodeId: string, outcome: string, detail: Record<string, unknown> = {}) => {
-        await deps.db.execute(
-          sql`INSERT INTO journey_run_steps (workspace_id, run_id, node_id, outcome, detail, executed_at)
-              VALUES (${item.workspaceId}::uuid, ${item.runId}::uuid, ${nodeId}, ${outcome}, ${JSON.stringify(detail)}::jsonb, ${nowIso}::timestamptz)`,
-        );
-      };
-
-      const renewAndVerifyLease = async (): Promise<boolean> => {
+      const verifyBeforeExternalAction = async (): Promise<"ok" | "erased" | "lost_lease" | "suppressed"> => {
         const leaseNow = nowOf(deps);
-        const leaseUntil = new Date(leaseNow.getTime() + leaseSec * 1000).toISOString();
-        const r = await deps.db.execute<{ run_id: string }>(
-          sql`UPDATE journey_runs
-              SET lease_expires_at = ${leaseUntil}::timestamptz, updated_at = ${leaseNow.toISOString()}::timestamptz
-              WHERE workspace_id = ${item.workspaceId}::uuid
-                AND run_id = ${item.runId}::uuid
-                AND lease_owner = ${item.claimToken}
-                AND status = 'running'
-              RETURNING run_id`,
+        const remainingMs = leaseExpiresAtMs - leaseNow.getTime();
+        const shouldRenew = !Number.isFinite(remainingMs) || remainingMs <= leaseSec * 500 || hasCalledExternal;
+
+        if (!shouldRenew) {
+          const res = await deps.db.execute<{ tombstoned: boolean; suppressed: boolean | null; owns_lease: boolean }>(
+            sql`SELECT
+                  EXISTS (
+                    SELECT 1 FROM privacy_erasure_tombstones
+                    WHERE workspace_id = ${item.workspaceId}::uuid
+                      AND person_key_hash = ANY(${sql.param(profileHashes)}::text[])
+                  ) AS tombstoned,
+                  (
+                    SELECT suppressed_at IS NOT NULL
+                    FROM cdp_profiles
+                    WHERE workspace_id = ${item.workspaceId}::uuid
+                      AND profile_id = ${canonicalProfileId}::uuid
+                    LIMIT 1
+                  ) AS suppressed,
+                  EXISTS (
+                    SELECT 1 FROM journey_runs
+                    WHERE workspace_id = ${item.workspaceId}::uuid
+                      AND run_id = ${item.runId}::uuid
+                      AND lease_owner = ${item.claimToken}
+                      AND status = 'running'
+                  ) AS owns_lease`,
+          );
+          const row = res.rows[0];
+          if (!row || row.tombstoned) return "erased";
+          if (!row.owns_lease) return "lost_lease";
+          if (row.suppressed !== false) return "suppressed";
+          return "ok";
+        }
+
+        const nextLeaseMs = leaseNow.getTime() + leaseSec * 1000;
+        const nextLeaseIso = new Date(nextLeaseMs).toISOString();
+        const res = await deps.db.execute<{ tombstoned: boolean; suppressed: boolean | null; owns_lease: boolean }>(
+          sql`WITH check_state AS (
+                SELECT
+                  EXISTS (
+                    SELECT 1 FROM privacy_erasure_tombstones
+                    WHERE workspace_id = ${item.workspaceId}::uuid
+                      AND person_key_hash = ANY(${sql.param(profileHashes)}::text[])
+                  ) AS tombstoned,
+                  (
+                    SELECT suppressed_at IS NOT NULL
+                    FROM cdp_profiles
+                    WHERE workspace_id = ${item.workspaceId}::uuid
+                      AND profile_id = ${canonicalProfileId}::uuid
+                    LIMIT 1
+                  ) AS suppressed
+              ),
+              renewed AS (
+                UPDATE journey_runs
+                SET lease_expires_at = ${nextLeaseIso}::timestamptz,
+                    updated_at = ${leaseNow.toISOString()}::timestamptz
+                WHERE workspace_id = ${item.workspaceId}::uuid
+                  AND run_id = ${item.runId}::uuid
+                  AND lease_owner = ${item.claimToken}
+                  AND status = 'running'
+                  AND NOT (SELECT tombstoned FROM check_state)
+                RETURNING run_id
+              )
+              SELECT
+                (SELECT tombstoned FROM check_state) AS tombstoned,
+                (SELECT suppressed FROM check_state) AS suppressed,
+                EXISTS (SELECT 1 FROM renewed) AS owns_lease`,
         );
-        return r.rows.length > 0;
+        const row = res.rows[0];
+        if (!row || row.tombstoned) return "erased";
+        if (!row.owns_lease) return "lost_lease";
+        leaseExpiresAtMs = nextLeaseMs;
+        if (row.suppressed !== false) return "suppressed";
+        return "ok";
       };
 
-      let curId: string | null = item.currentNodeId;
-      let steps = 0;
-      let totalSteps =
-        typeof contextVars.__total_steps === "number" && Number.isFinite(contextVars.__total_steps)
-          ? contextVars.__total_steps
-          : 0;
-      let settled = false;
-
-      while (curId && steps < MAX_NODES_PER_CLAIM && totalSteps < MAX_TOTAL_NODES_PER_RUN) {
-        const node = nodeMap.get(curId);
-        if (!node) {
-          await runner.advanceClaimedRun({
-            workspaceId: item.workspaceId,
-            runId: item.runId,
-            claimToken: item.claimToken,
-            nextNodeId: curId,
-            nextStatus: "failed",
-            nextWakeAt: null,
-          });
-          failed += 1;
-          settled = true;
-          break;
-        }
-        steps += 1;
-        totalSteps += 1;
-
-        if (node.type === "entry" || node.type === "path_join") {
-          await logStep(node.id, "advanced");
-          curId = node.next;
-          continue;
-        }
-
-        if (node.type === "time_delay") {
-          const alreadySleptKey = `__slept:${node.id}`;
-          if (contextVars[alreadySleptKey] === true) {
-            delete contextVars[alreadySleptKey];
-            const resumed = await deps.db.execute<{ run_id: string }>(
-              sql`UPDATE journey_runs SET context_vars = ${JSON.stringify(contextVars)}::jsonb
-                  WHERE workspace_id = ${item.workspaceId}::uuid AND run_id = ${item.runId}::uuid AND lease_owner = ${item.claimToken} AND status = 'running'
-                  RETURNING run_id`,
-            );
-            if (!resumed.rows[0]) {
-              settled = true;
-              break;
-            }
-            await logStep(node.id, "delay_resumed");
-            curId = node.next;
-            continue;
-          }
-          const wakeAt = new Date(now.getTime() + node.delaySec * 1000).toISOString();
-          contextVars[alreadySleptKey] = true;
-          contextVars.__total_steps = totalSteps;
-          const parked = await deps.db.execute<{ run_id: string }>(
-            sql`UPDATE journey_runs
-                SET context_vars = ${JSON.stringify(contextVars)}::jsonb,
-                    current_node_id = ${node.id},
-                    status = 'waiting_time',
-                    next_wake_at = ${wakeAt}::timestamptz,
-                    lease_owner = NULL,
-                    lease_expires_at = NULL,
-                    updated_at = ${nowIso}::timestamptz
-                WHERE workspace_id = ${item.workspaceId}::uuid
-                  AND run_id = ${item.runId}::uuid
-                  AND lease_owner = ${item.claimToken}
-                  AND status = 'running'
-                RETURNING run_id`,
-          );
-          if (parked.rows[0]) {
-            await logStep(node.id, "waiting_time", { wake_at: wakeAt });
-            waiting += 1;
-          }
-          settled = true;
-          break;
-        }
-
-        if (node.type === "hold_until") {
-          const waitingKey = `__hold_started:${node.id}`;
-          const matchedKey = `__hold_matched:${node.id}`;
-          const matchedEvent = typeof contextVars[matchedKey] === "string" ? String(contextVars[matchedKey]) : null;
-          if (matchedEvent) {
-            const matchedBranch = node.branches.find((b) => b.eventName === matchedEvent);
-            delete contextVars[matchedKey];
-            delete contextVars[waitingKey];
-            delete contextVars.__hold_branches;
-            const resumed = await deps.db.execute<{ run_id: string }>(
-              sql`UPDATE journey_runs SET context_vars = ${JSON.stringify(contextVars)}::jsonb, timeout_at = NULL
-                  WHERE workspace_id = ${item.workspaceId}::uuid AND run_id = ${item.runId}::uuid AND lease_owner = ${item.claimToken} AND status = 'running'
-                  RETURNING run_id`,
-            );
-            if (!resumed.rows[0]) {
-              settled = true;
-              break;
-            }
-            await logStep(node.id, "hold_matched", { event_name: matchedEvent });
-            curId = matchedBranch ? matchedBranch.next : node.timeoutNext;
-            continue;
-          }
-          if (contextVars[waitingKey] === true) {
-            delete contextVars[waitingKey];
-            delete contextVars.__hold_branches;
-            const resumed = await deps.db.execute<{ run_id: string }>(
-              sql`UPDATE journey_runs SET context_vars = ${JSON.stringify(contextVars)}::jsonb, timeout_at = NULL
-                  WHERE workspace_id = ${item.workspaceId}::uuid AND run_id = ${item.runId}::uuid AND lease_owner = ${item.claimToken} AND status = 'running'
-                  RETURNING run_id`,
-            );
-            if (!resumed.rows[0]) {
-              settled = true;
-              break;
-            }
-            await logStep(node.id, "hold_timed_out");
-            curId = node.timeoutNext;
-            continue;
-          }
-          const wakeAt = new Date(now.getTime() + node.timeoutSec * 1000).toISOString();
-          contextVars[waitingKey] = true;
-          contextVars.__hold_branches = node.branches.map((b) => b.eventName);
-          contextVars.__total_steps = totalSteps;
-          const parked = await deps.db.execute<{ run_id: string }>(
-            sql`UPDATE journey_runs
-                SET context_vars = ${JSON.stringify(contextVars)}::jsonb,
-                    timeout_at = ${wakeAt}::timestamptz,
-                    current_node_id = ${node.id},
-                    status = 'waiting_event',
-                    next_wake_at = ${wakeAt}::timestamptz,
-                    lease_owner = NULL,
-                    lease_expires_at = NULL,
-                    updated_at = ${nowIso}::timestamptz
-                WHERE workspace_id = ${item.workspaceId}::uuid
-                  AND run_id = ${item.runId}::uuid
-                  AND lease_owner = ${item.claimToken}
-                  AND status = 'running'
-                RETURNING run_id`,
-          );
-          if (parked.rows[0]) {
-            await logStep(node.id, "waiting_event", { timeout_at: wakeAt });
-            waiting += 1;
-          }
-          settled = true;
-          break;
-        }
-
-        if (node.type === "conditional_split") {
-          const view = await graphView("segmentation");
-          const attributes = view.attributes(profileAttrs);
-          const evalScope: Record<string, unknown> = {
-            ...attributes,
-            person: attributes,
-            traits: view.traits(profileTraits),
-            trigger: view.trigger,
-            vars: view.attributes(contextVars),
+      try {
+        const ws = workspacePrefetch.get(item.workspaceId)!;
+        if (ws.tombstonedProfiles.has(canonicalProfileId)) {
+          return {
+            steps: [],
+            terminalUpdate: makeTerminal(item.currentNodeId, "exited", true),
+            waiting: 0,
+            deferred: 0,
+            messagesSent: 0,
           };
-          let matchedNext: string | null = node.elseNext;
-          let matchedLabel = "else";
-          for (const br of node.branches) {
-            const actual = readSafePath(evalScope, br.field);
-            if (evalSplitOp(br.op, actual, br.value)) {
-              matchedNext = br.next;
-              matchedLabel = br.label;
-              break;
-            }
-          }
-          await logStep(node.id, "split", { branch: matchedLabel });
-          curId = matchedNext;
-          continue;
         }
 
-        if (node.type === "random_split") {
-          const picked = pickRandomSplitArm(node, item.profileId);
-          await deps.db.execute(
-            sql`INSERT INTO cdp_holdout_logs (workspace_id, audience_id, profile_id, arm, bucket, assigned_at)
-                VALUES (${item.workspaceId}::uuid, ${item.journeyId}::uuid, ${item.profileId}::uuid, ${picked.isHoldout ? "holdout" : "treatment"}, ${picked.bucket}, ${nowIso}::timestamptz)
-                ON CONFLICT DO NOTHING`,
-          );
-          await logStep(node.id, "random_split", { arm: picked.key, is_holdout: picked.isHoldout, bucket: picked.bucket });
-          curId = picked.next;
-          continue;
+        const version = ws.versions.get(item.journeyVersionId);
+        if (!version) {
+          return {
+            steps: [],
+            terminalUpdate: makeTerminal(item.currentNodeId, "failed", false),
+            waiting: 0,
+            deferred: 0,
+            messagesSent: 0,
+          };
         }
 
-        if (node.type === "set_variable") {
-          if (!FORBIDDEN_KEYS.has(node.key)) {
-            contextVars[node.key] = node.value;
-            const updated = await deps.db.execute<{ run_id: string }>(
-              sql`UPDATE journey_runs SET context_vars = ${JSON.stringify(contextVars)}::jsonb
-                  WHERE workspace_id = ${item.workspaceId}::uuid AND run_id = ${item.runId}::uuid AND lease_owner = ${item.claimToken} AND status = 'running'
-                  RETURNING run_id`,
-            );
-            if (!updated.rows[0]) {
-              settled = true;
-              break;
-            }
-          }
-          await logStep(node.id, "set_variable", { key: node.key });
-          curId = node.next;
-          continue;
-        }
+        const { graph, nodeMap } = version;
+        const nodeStatuses = ws.nodeStatusesByJourney.get(item.journeyId) ?? new Map<string, JourneyNodeStatus>();
+        const contextVars: Record<string, unknown> = { ...item.contextVars };
+        const triggerPayload: Record<string, unknown> = item.triggerPayload;
+        const profileRow = ws.profiles.get(canonicalProfileId);
+        let isSuppressed = !profileRow || profileRow.suppressedAt !== null;
+        const profileAttrs: Record<string, unknown> = profileRow?.attributes ?? {};
+        const profileTraits: Record<string, unknown> = profileRow?.traitsCache ?? {};
 
-        if (node.type === "send_message") {
-          const nodeStatus = nodeStatuses.get(node.id) ?? "draft";
-          if (nodeStatus === "draft" || nodeStatus === "disabled") {
-            await logStep(node.id, `skipped_${nodeStatus}`);
-            curId = node.next;
-            continue;
+        const graphView = (context: ColumnAccessContext) => {
+          if (!ws.dataGraph.ok) throw ws.dataGraph.error;
+          return makeGraphView(ws.dataGraph.value, triggerPayload, context);
+        };
+
+        const guardExternalAction = async (
+          nodeId: string,
+          suppressedDetail: Record<string, unknown>,
+        ): Promise<"proceed" | "skip" | "stop"> => {
+          const guard = await verifyBeforeExternalAction();
+          if (guard === "erased") {
+            pendingSteps.length = 0;
+            terminalUpdate = makeTerminal(item.currentNodeId, "exited", true);
+            settled = true;
+            return "stop";
           }
-          if (isSuppressed) {
-            await logStep(node.id, "suppressed", { channel: node.channel, reason: "profile_suppressed" });
-            curId = node.next;
-            continue;
+          if (guard === "lost_lease") {
+            if (!hasCalledExternal) pendingSteps.length = 0;
+            settled = true;
+            return "stop";
           }
-          if ((await isProfileTombstoned(deps.db, item.workspaceId, item.profileId)) || !(await renewAndVerifyLease())) {
+          if (guard === "suppressed") {
+            isSuppressed = true;
+            logStep(nodeId, "suppressed", suppressedDetail);
+            return "skip";
+          }
+          return "proceed";
+        };
+
+        let curId: string | null = item.currentNodeId;
+        let steps = 0;
+        let totalSteps =
+          typeof contextVars.__total_steps === "number" && Number.isFinite(contextVars.__total_steps)
+            ? contextVars.__total_steps
+            : 0;
+        let settled = false;
+
+        while (!settled && curId && steps < MAX_NODES_PER_CLAIM && totalSteps < MAX_TOTAL_NODES_PER_RUN) {
+          const node = nodeMap.get(curId);
+          if (!node) {
+            terminalUpdate = makeTerminal(curId, "failed", false);
             settled = true;
             break;
           }
-          const idempotencyKey = `journey:${item.journeyId}:run:${item.runId}:node:${node.id}`;
-          const view = await graphView("personalization");
-          const personalContext = view.attributes(contextVars);
-          if (nodeStatus === "manual" && (node.channel === "in_app_feed" || node.channel === "in_app_modal")) {
-            const profileId = canonicalUuid(item.profileId);
-            const messageId = deterministicInAppMessageId(item.workspaceId, idempotencyKey);
-            const payloadJson = JSON.stringify({
-              template_version_id: node.templateVersionId,
-              node_id: node.id,
-              ...(typeof personalContext.title === "string" ? { title: personalContext.title } : {}),
-              ...(typeof personalContext.body === "string" ? { body: personalContext.body } : {}),
-            });
-            const lockKeys = [
-              ...new Set([
-                ...erasureGuardsForKeys(item.workspaceId, [`uid:${profileId}`]).lockKeys,
-                profileLockKey(item.workspaceId, profileId),
-              ]),
-            ];
-            const queued = await deps.db.transaction(async (rawTx) => {
-              const txDb = rawTx as unknown as Db;
-              await acquireErasureLocks(txDb, lockKeys);
-              if (await isProfileTombstoned(txDb, item.workspaceId, profileId)) return false;
-              const parked = await txDb.execute<{ run_id: string }>(
+          steps += 1;
+          totalSteps += 1;
+
+          switch (node.type) {
+            case "entry":
+            case "path_join":
+              logStep(node.id, "advanced");
+              curId = node.next;
+              break;
+
+            case "time_delay": {
+              const alreadySleptKey = `__slept:${node.id}`;
+              if (contextVars[alreadySleptKey] === true) {
+                delete contextVars[alreadySleptKey];
+                const resumed = await deps.db.execute<{ run_id: string }>(
+                  sql`UPDATE journey_runs SET context_vars = ${JSON.stringify(contextVars)}::jsonb
+                      WHERE workspace_id = ${item.workspaceId}::uuid AND run_id = ${item.runId}::uuid AND lease_owner = ${item.claimToken} AND status = 'running'
+                      RETURNING run_id`,
+                );
+                if (!resumed.rows[0]) {
+                  if (!hasCalledExternal) pendingSteps.length = 0;
+                  settled = true;
+                  break;
+                }
+                logStep(node.id, "delay_resumed");
+                curId = node.next;
+                break;
+              }
+              const wakeAt = new Date(now.getTime() + node.delaySec * 1000).toISOString();
+              contextVars[alreadySleptKey] = true;
+              contextVars.__total_steps = totalSteps;
+              const parked = await deps.db.execute<{ run_id: string }>(
                 sql`UPDATE journey_runs
-                    SET current_node_id = ${node.id},
-                        status = 'awaiting_review',
-                        next_wake_at = NULL,
+                    SET context_vars = ${JSON.stringify(contextVars)}::jsonb,
+                        current_node_id = ${node.id},
+                        status = 'waiting_time',
+                        next_wake_at = ${wakeAt}::timestamptz,
                         lease_owner = NULL,
                         lease_expires_at = NULL,
                         updated_at = ${nowIso}::timestamptz
@@ -451,207 +637,431 @@ export async function runJourneyWorkerCycle(
                       AND status = 'running'
                     RETURNING run_id`,
               );
-              if (!parked.rows[0]) return false;
-              await txDb.execute(
-                sql`INSERT INTO in_app_messages (
-                      workspace_id, message_id, profile_id, feed_id, source_module, journey_run_id, payload_json, delivery_status, created_at
-                    ) VALUES (
-                      ${item.workspaceId}::uuid, ${messageId}::uuid, ${profileId}::uuid, 'default', 'journeys', ${item.runId}::uuid, ${payloadJson}::jsonb, 'queued', ${nowIso}::timestamptz
-                    )
-                    ON CONFLICT (workspace_id, message_id) DO NOTHING`,
+              if (parked.rows[0]) {
+                logStep(node.id, "waiting_time", { wake_at: wakeAt });
+                runWaiting += 1;
+              } else if (!hasCalledExternal) {
+                pendingSteps.length = 0;
+              }
+              settled = true;
+              break;
+            }
+
+            case "hold_until": {
+              const waitingKey = `__hold_started:${node.id}`;
+              const matchedKey = `__hold_matched:${node.id}`;
+              const matchedEvent = typeof contextVars[matchedKey] === "string" ? String(contextVars[matchedKey]) : null;
+              if (matchedEvent) {
+                const matchedBranch = node.branches.find((b) => b.eventName === matchedEvent);
+                delete contextVars[matchedKey];
+                delete contextVars[waitingKey];
+                delete contextVars.__hold_branches;
+                const resumed = await deps.db.execute<{ run_id: string }>(
+                  sql`UPDATE journey_runs SET context_vars = ${JSON.stringify(contextVars)}::jsonb, timeout_at = NULL
+                      WHERE workspace_id = ${item.workspaceId}::uuid AND run_id = ${item.runId}::uuid AND lease_owner = ${item.claimToken} AND status = 'running'
+                      RETURNING run_id`,
+                );
+                if (!resumed.rows[0]) {
+                  if (!hasCalledExternal) pendingSteps.length = 0;
+                  settled = true;
+                  break;
+                }
+                logStep(node.id, "hold_matched", { event_name: matchedEvent });
+                curId = matchedBranch ? matchedBranch.next : node.timeoutNext;
+                break;
+              }
+              if (contextVars[waitingKey] === true) {
+                delete contextVars[waitingKey];
+                delete contextVars.__hold_branches;
+                const resumed = await deps.db.execute<{ run_id: string }>(
+                  sql`UPDATE journey_runs SET context_vars = ${JSON.stringify(contextVars)}::jsonb, timeout_at = NULL
+                      WHERE workspace_id = ${item.workspaceId}::uuid AND run_id = ${item.runId}::uuid AND lease_owner = ${item.claimToken} AND status = 'running'
+                      RETURNING run_id`,
+                );
+                if (!resumed.rows[0]) {
+                  if (!hasCalledExternal) pendingSteps.length = 0;
+                  settled = true;
+                  break;
+                }
+                logStep(node.id, "hold_timed_out");
+                curId = node.timeoutNext;
+                break;
+              }
+              const wakeAt = new Date(now.getTime() + node.timeoutSec * 1000).toISOString();
+              contextVars[waitingKey] = true;
+              contextVars.__hold_branches = node.branches.map((b) => b.eventName);
+              contextVars.__total_steps = totalSteps;
+              const parked = await deps.db.execute<{ run_id: string }>(
+                sql`UPDATE journey_runs
+                    SET context_vars = ${JSON.stringify(contextVars)}::jsonb,
+                        timeout_at = ${wakeAt}::timestamptz,
+                        current_node_id = ${node.id},
+                        status = 'waiting_event',
+                        next_wake_at = ${wakeAt}::timestamptz,
+                        lease_owner = NULL,
+                        lease_expires_at = NULL,
+                        updated_at = ${nowIso}::timestamptz
+                    WHERE workspace_id = ${item.workspaceId}::uuid
+                      AND run_id = ${item.runId}::uuid
+                      AND lease_owner = ${item.claimToken}
+                      AND status = 'running'
+                    RETURNING run_id`,
               );
-              return true;
-            });
-            if (queued) {
-              await logStep(node.id, "held_for_review", { send_id: `inapp:${messageId}`, channel: node.channel });
-              waiting += 1;
+              if (parked.rows[0]) {
+                logStep(node.id, "waiting_event", { timeout_at: wakeAt });
+                runWaiting += 1;
+              } else if (!hasCalledExternal) {
+                pendingSteps.length = 0;
+              }
+              settled = true;
+              break;
             }
-            settled = true;
-            break;
-          }
-          const sendRes = await options.channelPort.send({
-            workspaceId: item.workspaceId,
-            journeyId: item.journeyId,
-            journeyRunId: item.runId,
-            nodeId: node.id,
-            profileId: item.profileId,
-            channel: node.channel,
-            templateVersionId: node.templateVersionId,
-            idempotencyKey,
-            contextVars: {
-              ...personalContext,
-              trigger: view.trigger,
-              ...(typeof contextVars.__cycle_id === "string" ? { __cycle_id: contextVars.__cycle_id } : {}),
-              __journey_version_id: item.journeyVersionId,
-              __node_mode: nodeStatus,
-              ...(graph.exitRules[0]?.eventName ? { __exit_event: graph.exitRules[0].eventName } : {}),
-            },
-          });
-          if (sendRes.status === "deferred") {
-            const wakeAt = new Date(now.getTime() + deferRetrySec * 1000).toISOString();
-            const ok = await runner.advanceClaimedRun({
-              workspaceId: item.workspaceId,
-              runId: item.runId,
-              claimToken: item.claimToken,
-              nextNodeId: node.id,
-              nextStatus: "waiting_time",
-              nextWakeAt: wakeAt,
-            });
-            if (ok) {
-              await logStep(node.id, "deferred_retry", { wake_at: wakeAt });
-              deferred += 1;
+
+            case "conditional_split": {
+              const view = graphView("segmentation");
+              const attributes = view.attributes(profileAttrs);
+              const evalScope: Record<string, unknown> = {
+                ...attributes,
+                person: attributes,
+                traits: view.traits(profileTraits),
+                trigger: view.trigger,
+                vars: view.attributes(contextVars),
+              };
+              let matchedNext: string | null = node.elseNext;
+              let matchedLabel = "else";
+              for (const br of node.branches) {
+                const actual = readSafePath(evalScope, br.field);
+                if (evalSplitOp(br.op, actual, br.value)) {
+                  matchedNext = br.next;
+                  matchedLabel = br.label;
+                  break;
+                }
+              }
+              logStep(node.id, "split", { branch: matchedLabel });
+              curId = matchedNext;
+              break;
             }
-            settled = true;
-            break;
-          }
-          if (sendRes.status === "held_for_review") {
-            const ok = await runner.advanceClaimedRun({
-              workspaceId: item.workspaceId,
-              runId: item.runId,
-              claimToken: item.claimToken,
-              nextNodeId: node.id,
-              nextStatus: "awaiting_review",
-              nextWakeAt: null,
-            });
-            if (ok) {
-              await logStep(node.id, "held_for_review", { send_id: sendRes.sendId, channel: node.channel });
-              waiting += 1;
+
+            case "random_split": {
+              const picked = pickRandomSplitArm(node, item.profileId);
+              await deps.db.execute(
+                sql`INSERT INTO cdp_holdout_logs (workspace_id, audience_id, profile_id, arm, bucket, assigned_at)
+                    VALUES (${item.workspaceId}::uuid, ${item.journeyId}::uuid, ${item.profileId}::uuid, ${picked.isHoldout ? "holdout" : "treatment"}, ${picked.bucket}, ${nowIso}::timestamptz)
+                    ON CONFLICT DO NOTHING`,
+              );
+              logStep(node.id, "random_split", { arm: picked.key, is_holdout: picked.isHoldout, bucket: picked.bucket });
+              curId = picked.next;
+              break;
             }
-            settled = true;
-            break;
+
+            case "set_variable": {
+              if (!FORBIDDEN_KEYS.has(node.key)) {
+                contextVars[node.key] = node.value;
+                const updated = await deps.db.execute<{ run_id: string }>(
+                  sql`UPDATE journey_runs SET context_vars = ${JSON.stringify(contextVars)}::jsonb
+                      WHERE workspace_id = ${item.workspaceId}::uuid AND run_id = ${item.runId}::uuid AND lease_owner = ${item.claimToken} AND status = 'running'
+                      RETURNING run_id`,
+                );
+                if (!updated.rows[0]) {
+                  if (!hasCalledExternal) pendingSteps.length = 0;
+                  settled = true;
+                  break;
+                }
+              }
+              logStep(node.id, "set_variable", { key: node.key });
+              curId = node.next;
+              break;
+            }
+
+            case "send_message": {
+              const nodeStatus = nodeStatuses.get(node.id) ?? "draft";
+              if (nodeStatus === "draft" || nodeStatus === "disabled") {
+                logStep(node.id, `skipped_${nodeStatus}`);
+                curId = node.next;
+                break;
+              }
+              if (isSuppressed) {
+                logStep(node.id, "suppressed", { channel: node.channel, reason: "profile_suppressed" });
+                curId = node.next;
+                break;
+              }
+              const actionState = await guardExternalAction(node.id, { channel: node.channel, reason: "profile_suppressed" });
+              if (actionState === "stop") break;
+              if (actionState === "skip") {
+                curId = node.next;
+                break;
+              }
+              const idempotencyKey = `journey:${item.journeyId}:run:${item.runId}:node:${node.id}`;
+              const view = graphView("personalization");
+              const personalContext = view.attributes(contextVars);
+              if (nodeStatus === "manual" && (node.channel === "in_app_feed" || node.channel === "in_app_modal")) {
+                const messageId = deterministicInAppMessageId(item.workspaceId, idempotencyKey);
+                const payloadJson = JSON.stringify({
+                  template_version_id: node.templateVersionId,
+                  node_id: node.id,
+                  ...(typeof personalContext.title === "string" ? { title: personalContext.title } : {}),
+                  ...(typeof personalContext.body === "string" ? { body: personalContext.body } : {}),
+                });
+                const lockKeys = [
+                  ...new Set([
+                    ...erasureGuardsForKeys(item.workspaceId, [`uid:${canonicalProfileId}`]).lockKeys,
+                    profileLockKey(item.workspaceId, canonicalProfileId),
+                  ]),
+                ];
+                const reviewStep: PendingStepRow = {
+                  workspaceId: item.workspaceId,
+                  runId: item.runId,
+                  nodeId: node.id,
+                  outcome: "held_for_review",
+                  detailJson: JSON.stringify({ send_id: `inapp:${messageId}`, channel: node.channel }),
+                  executedAt: nowIso,
+                };
+                const stepsToCommit = [...pendingSteps, reviewStep];
+                const queued = await deps.db.transaction(async (rawTx) => {
+                  const txDb = rawTx as unknown as Db;
+                  await acquireErasureLocks(txDb, lockKeys);
+                  if (await isProfileTombstoned(txDb, item.workspaceId, canonicalProfileId)) return false;
+                  const parked = await txDb.execute<{ run_id: string }>(
+                    sql`UPDATE journey_runs
+                        SET current_node_id = ${node.id},
+                            status = 'awaiting_review',
+                            next_wake_at = NULL,
+                            lease_owner = NULL,
+                            lease_expires_at = NULL,
+                            updated_at = ${nowIso}::timestamptz
+                        WHERE workspace_id = ${item.workspaceId}::uuid
+                          AND run_id = ${item.runId}::uuid
+                          AND lease_owner = ${item.claimToken}
+                          AND status = 'running'
+                        RETURNING run_id`,
+                  );
+                  if (!parked.rows[0]) return false;
+                  await txDb.execute(
+                    sql`INSERT INTO in_app_messages (
+                          workspace_id, message_id, profile_id, feed_id, source_module, journey_run_id, payload_json, delivery_status, created_at
+                        ) VALUES (
+                          ${item.workspaceId}::uuid, ${messageId}::uuid, ${canonicalProfileId}::uuid, 'default', 'journeys', ${item.runId}::uuid, ${payloadJson}::jsonb, 'queued', ${nowIso}::timestamptz
+                        )
+                        ON CONFLICT (workspace_id, message_id) DO NOTHING`,
+                  );
+                  await insertJourneyRunSteps(txDb, stepsToCommit);
+                  return true;
+                });
+                if (queued) {
+                  pendingSteps.length = 0;
+                  runWaiting += 1;
+                } else if (!hasCalledExternal) {
+                  pendingSteps.length = 0;
+                }
+                settled = true;
+                break;
+              }
+              const sendRes = await options.channelPort.send({
+                workspaceId: item.workspaceId,
+                journeyId: item.journeyId,
+                journeyRunId: item.runId,
+                nodeId: node.id,
+                profileId: item.profileId,
+                channel: node.channel,
+                templateVersionId: node.templateVersionId,
+                idempotencyKey,
+                contextVars: {
+                  ...personalContext,
+                  trigger: view.trigger,
+                  ...(typeof contextVars.__cycle_id === "string" ? { __cycle_id: contextVars.__cycle_id } : {}),
+                  __journey_version_id: item.journeyVersionId,
+                  __node_mode: nodeStatus,
+                  ...(graph.exitRules[0]?.eventName ? { __exit_event: graph.exitRules[0].eventName } : {}),
+                },
+              });
+              hasCalledExternal = true;
+              if (sendRes.status === "deferred") {
+                const wakeAt = new Date(now.getTime() + deferRetrySec * 1000).toISOString();
+                const ok = await runner.advanceClaimedRun({
+                  workspaceId: item.workspaceId,
+                  runId: item.runId,
+                  claimToken: item.claimToken,
+                  nextNodeId: node.id,
+                  nextStatus: "waiting_time",
+                  nextWakeAt: wakeAt,
+                });
+                if (ok) {
+                  logStep(node.id, "deferred_retry", { wake_at: wakeAt });
+                  runDeferred += 1;
+                }
+                settled = true;
+                break;
+              }
+              if (sendRes.status === "held_for_review") {
+                const ok = await runner.advanceClaimedRun({
+                  workspaceId: item.workspaceId,
+                  runId: item.runId,
+                  claimToken: item.claimToken,
+                  nextNodeId: node.id,
+                  nextStatus: "awaiting_review",
+                  nextWakeAt: null,
+                });
+                if (ok) {
+                  logStep(node.id, "held_for_review", { send_id: sendRes.sendId, channel: node.channel });
+                  await insertJourneyRunSteps(deps.db, pendingSteps);
+                  pendingSteps.length = 0;
+                  runWaiting += 1;
+                }
+                settled = true;
+                break;
+              }
+              if (sendRes.status === "sent" || sendRes.status === "delivered" || sendRes.status === "queued") {
+                runMessagesSent += 1;
+              }
+              logStep(node.id, sendRes.status, { send_id: sendRes.sendId, channel: node.channel });
+              curId = node.next;
+              break;
+            }
+
+            case "webhook": {
+              const nodeStatus = nodeStatuses.get(node.id) ?? "draft";
+              if (nodeStatus === "draft" || nodeStatus === "disabled") {
+                logStep(node.id, `skipped_${nodeStatus}`);
+                curId = node.next;
+                break;
+              }
+              if (nodeStatus === "manual") {
+                logStep(node.id, "skipped_manual_review_required");
+                curId = node.next;
+                break;
+              }
+              if (isSuppressed) {
+                logStep(node.id, "suppressed", { reason: "profile_suppressed" });
+                curId = node.next;
+                break;
+              }
+              const actionState = await guardExternalAction(node.id, { reason: "profile_suppressed" });
+              if (actionState === "stop") break;
+              if (actionState === "skip") {
+                curId = node.next;
+                break;
+              }
+              const target = await resolveSafePublicWebhookTarget(node.url);
+              if (!target) {
+                logStep(node.id, "webhook_blocked_ssrf");
+                curId = node.next;
+                break;
+              }
+              const publicContext: Record<string, unknown> = {};
+              for (const [k, v] of Object.entries(contextVars)) {
+                if (!k.startsWith("__") && !FORBIDDEN_KEYS.has(k)) publicContext[k] = v;
+              }
+              const view = graphView("external_sync");
+              const safeContext = view.attributes(publicContext);
+              const bodyStr = JSON.stringify({
+                workspace_id: item.workspaceId,
+                journey_id: item.journeyId,
+                run_id: item.runId,
+                node_id: node.id,
+                ...(view.allowProfileId ? { profile_id: item.profileId } : {}),
+                occurred_at: nowIso,
+                context: safeContext,
+              });
+              const ts = Math.floor(now.getTime() / 1000);
+              const derivedKey = createHmac("sha256", deps.secretKey)
+                .update(`archway:cdp:journey-webhook-v1:${item.workspaceId}`, "utf8")
+                .digest();
+              const sig = createHmac("sha256", derivedKey).update(`${ts}.${bodyStr}`, "utf8").digest("hex");
+              const webhookHeaders = {
+                "content-type": "application/json",
+                "x-archway-timestamp": String(ts),
+                "x-archway-signature": `t=${ts},v1=${sig}`,
+              };
+              const transport =
+                deps.fetch === globalThis.fetch ? createPinnedFetch(target.url.hostname, target.addresses) : deps.fetch;
+              const resp = await transport(node.url, {
+                method: "POST",
+                redirect: "error",
+                headers: webhookHeaders,
+                body: bodyStr,
+                signal: AbortSignal.timeout(5_000),
+              });
+              await resp.body?.cancel().catch(() => {});
+              hasCalledExternal = true;
+              logStep(node.id, resp.ok ? "webhook_sent" : "webhook_failed", { status: resp.status });
+              curId = node.next;
+              break;
+            }
+
+            case "send_to_destination":
+            case "assign_coupon":
+            case "invoke_governed_action":
+              logStep(node.id, "advanced", { type: node.type });
+              curId = node.next;
+              break;
+
+            default: {
+              const _exhaustive: never = node;
+              throw new Error(`Unsupported journey node type: ${JSON.stringify(_exhaustive)}`);
+            }
           }
-          if (sendRes.status === "sent" || sendRes.status === "delivered" || sendRes.status === "queued") {
-            messagesSent += 1;
-          }
-          await logStep(node.id, sendRes.status, { send_id: sendRes.sendId, channel: node.channel });
-          curId = node.next;
-          continue;
         }
 
-        if (node.type === "webhook") {
-          const nodeStatus = nodeStatuses.get(node.id) ?? "draft";
-          if (nodeStatus === "draft" || nodeStatus === "disabled") {
-            await logStep(node.id, `skipped_${nodeStatus}`);
-            curId = node.next;
-            continue;
-          }
-          if (nodeStatus === "manual") {
-            await logStep(node.id, "skipped_manual_review_required");
-            curId = node.next;
-            continue;
-          }
-          if (isSuppressed) {
-            await logStep(node.id, "suppressed", { reason: "profile_suppressed" });
-            curId = node.next;
-            continue;
-          }
-          if ((await isProfileTombstoned(deps.db, item.workspaceId, item.profileId)) || !(await renewAndVerifyLease())) {
-            settled = true;
-            break;
-          }
-          const target = await resolveSafePublicWebhookTarget(node.url);
-          if (!target) {
-            await logStep(node.id, "webhook_blocked_ssrf");
-            curId = node.next;
-            continue;
-          }
-          const publicContext: Record<string, unknown> = {};
-          for (const [k, v] of Object.entries(contextVars)) {
-            if (!k.startsWith("__") && !FORBIDDEN_KEYS.has(k)) publicContext[k] = v;
-          }
-          const view = await graphView("external_sync");
-          const safeContext = view.attributes(publicContext);
-          const bodyStr = JSON.stringify({
-            workspace_id: item.workspaceId,
-            journey_id: item.journeyId,
-            run_id: item.runId,
-            node_id: node.id,
-            ...(view.allowProfileId ? { profile_id: item.profileId } : {}),
-            occurred_at: nowIso,
-            context: safeContext,
-          });
-          const ts = Math.floor(now.getTime() / 1000);
-          const derivedKey = createHmac("sha256", deps.secretKey)
-            .update(`archway:cdp:journey-webhook-v1:${item.workspaceId}`, "utf8")
-            .digest();
-          const sig = createHmac("sha256", derivedKey).update(`${ts}.${bodyStr}`, "utf8").digest("hex");
-          const webhookHeaders = {
-            "content-type": "application/json",
-            "x-archway-timestamp": String(ts),
-            "x-archway-signature": `t=${ts},v1=${sig}`,
-          };
-          const transport =
-            deps.fetch === globalThis.fetch ? createPinnedFetch(target.url.hostname, target.addresses) : deps.fetch;
-          const resp = await transport(node.url, {
-            method: "POST",
-            redirect: "error",
-            headers: webhookHeaders,
-            body: bodyStr,
-            signal: AbortSignal.timeout(5_000),
-          });
-          await resp.body?.cancel().catch(() => {});
-          await logStep(node.id, resp.ok ? "webhook_sent" : "webhook_failed", { status: resp.status });
-          curId = node.next;
-          continue;
-        }
-
-        await logStep(node.id, "advanced", { type: node.type });
-        curId = node.next;
-      }
-
-      if (!settled) {
-        if (curId !== null && totalSteps < MAX_TOTAL_NODES_PER_RUN) {
-          contextVars.__total_steps = totalSteps;
-          const yielded = await deps.db.execute<{ run_id: string }>(
-            sql`UPDATE journey_runs
-                SET context_vars = ${JSON.stringify(contextVars)}::jsonb,
-                    current_node_id = ${curId},
-                    status = 'waiting_time',
-                    next_wake_at = ${nowIso}::timestamptz,
-                    lease_owner = NULL,
-                    lease_expires_at = NULL,
-                    updated_at = ${nowIso}::timestamptz
-                WHERE workspace_id = ${item.workspaceId}::uuid
-                  AND run_id = ${item.runId}::uuid
-                  AND lease_owner = ${item.claimToken}
-                  AND status = 'running'
-                RETURNING run_id`,
-          );
-          if (yielded.rows[0]) {
-            waiting += 1;
-          }
-        } else {
-          const finalStatus = curId === null ? "completed" : "failed";
-          const ok = await runner.advanceClaimedRun({
-            workspaceId: item.workspaceId,
-            runId: item.runId,
-            claimToken: item.claimToken,
-            nextNodeId: curId ?? item.currentNodeId,
-            nextStatus: finalStatus,
-            nextWakeAt: null,
-          });
-          if (ok) {
-            await deps.db.execute(
-              sql`DELETE FROM journey_exit_subscriptions WHERE workspace_id = ${item.workspaceId}::uuid AND run_id = ${item.runId}::uuid`,
+        if (!settled) {
+          if (curId !== null && totalSteps < MAX_TOTAL_NODES_PER_RUN) {
+            contextVars.__total_steps = totalSteps;
+            const yielded = await deps.db.execute<{ run_id: string }>(
+              sql`UPDATE journey_runs
+                  SET context_vars = ${JSON.stringify(contextVars)}::jsonb,
+                      current_node_id = ${curId},
+                      status = 'waiting_time',
+                      next_wake_at = ${nowIso}::timestamptz,
+                      lease_owner = NULL,
+                      lease_expires_at = NULL,
+                      updated_at = ${nowIso}::timestamptz
+                  WHERE workspace_id = ${item.workspaceId}::uuid
+                    AND run_id = ${item.runId}::uuid
+                    AND lease_owner = ${item.claimToken}
+                    AND status = 'running'
+                  RETURNING run_id`,
             );
-            if (finalStatus === "completed") completed += 1;
-            else failed += 1;
+            if (yielded.rows[0]) {
+              runWaiting += 1;
+            }
+          } else {
+            terminalUpdate = makeTerminal(curId ?? item.currentNodeId, curId === null ? "completed" : "failed", true);
           }
         }
+
+        return {
+          steps: pendingSteps,
+          terminalUpdate,
+          waiting: runWaiting,
+          deferred: runDeferred,
+          messagesSent: runMessagesSent,
+        };
+      } catch {
+        return {
+          steps: pendingSteps,
+          terminalUpdate: makeTerminal(item.currentNodeId, "failed", false),
+          waiting: runWaiting,
+          deferred: runDeferred,
+          messagesSent: runMessagesSent,
+        };
       }
-    } catch {
-      await runner
-        .advanceClaimedRun({
-          workspaceId: item.workspaceId,
-          runId: item.runId,
-          claimToken: item.claimToken,
-          nextNodeId: item.currentNodeId,
-          nextStatus: "failed",
-          nextWakeAt: null,
-        })
-        .catch(() => {});
-      failed += 1;
+    };
+
+    const runResults = await mapWithConcurrency(claimed, concurrency, processRun);
+    const allSteps: PendingStepRow[] = [];
+    const terminalUpdates: PendingTerminalUpdate[] = [];
+    for (const r of runResults) {
+      waiting += r.waiting;
+      deferred += r.deferred;
+      messagesSent += r.messagesSent;
+      for (const s of r.steps) allSteps.push(s);
+      if (r.terminalUpdate) terminalUpdates.push(r.terminalUpdate);
     }
+
+    await insertJourneyRunSteps(deps.db, allSteps);
+    const flushed = await flushTerminalUpdates(deps.db, terminalUpdates, nowOf(deps).toISOString());
+    completed += flushed.completed;
+    exited += flushed.exited;
+    failed += flushed.failed;
   }
 
   const pendingWsRes = await deps.db.execute<{ workspace_id: string }>(

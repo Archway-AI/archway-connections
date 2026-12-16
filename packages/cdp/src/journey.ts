@@ -487,6 +487,27 @@ export function simulateJourney(
   };
 }
 
+export interface ClaimedJourneyRun {
+  readonly workspaceId: string;
+  readonly runId: string;
+  readonly journeyId: string;
+  readonly journeyVersionId: string;
+  readonly profileId: string;
+  readonly currentNodeId: string;
+  readonly claimToken: string;
+  readonly contextVars: Record<string, unknown>;
+  readonly triggerPayload: Record<string, unknown>;
+  readonly correlationKey: string;
+  readonly timeoutAt: string | null;
+  readonly leaseExpiresAt: string;
+}
+
+function asPlainRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? { ...(value as Record<string, unknown>) }
+    : {};
+}
+
 /** Structural single-connection Postgres query executor matching `pg.PoolClient` / `pg.Client`. */
 export interface JourneyQueryExecutor {
   query<R extends Record<string, unknown> = Record<string, unknown>>(
@@ -792,7 +813,7 @@ export class PostgresJourneyRunner {
     workerId: string,
     limit = 50,
     leaseSec = 30,
-  ): Promise<Array<{ workspaceId: string; runId: string; journeyId: string; journeyVersionId: string; profileId: string; currentNodeId: string; claimToken: string }>> {
+  ): Promise<ClaimedJourneyRun[]> {
     const now = this.now();
     const nowIso = now.toISOString();
     const leaseUntil = new Date(now.getTime() + leaseSec * 1000).toISOString();
@@ -804,6 +825,10 @@ export class PostgresJourneyRunner {
       journey_version_id: string;
       profile_id: string;
       current_node_id: string;
+      context_vars: unknown;
+      trigger_payload: unknown;
+      correlation_key: string | null;
+      timeout_at: Date | string | null;
     }>(
       `WITH due AS (
          SELECT workspace_id, run_id FROM journey_runs
@@ -817,7 +842,8 @@ export class PostgresJourneyRunner {
        SET status = 'running', lease_owner = $3, lease_expires_at = $4::timestamptz, updated_at = $1::timestamptz
        FROM due
        WHERE r.workspace_id = due.workspace_id AND r.run_id = due.run_id
-       RETURNING r.workspace_id, r.run_id, r.journey_id, r.journey_version_id, r.profile_id, r.current_node_id`,
+       RETURNING r.workspace_id, r.run_id, r.journey_id, r.journey_version_id, r.profile_id, r.current_node_id,
+                 r.context_vars, r.trigger_payload, r.correlation_key, r.timeout_at`,
       [nowIso, limit, claimToken, leaseUntil],
     );
     return res.rows.map((r) => ({
@@ -828,6 +854,11 @@ export class PostgresJourneyRunner {
       profileId: r.profile_id,
       currentNodeId: r.current_node_id,
       claimToken,
+      contextVars: asPlainRecord(r.context_vars),
+      triggerPayload: asPlainRecord(r.trigger_payload),
+      correlationKey: r.correlation_key ?? "",
+      timeoutAt: r.timeout_at ? new Date(r.timeout_at).toISOString() : null,
+      leaseExpiresAt: leaseUntil,
     }));
   }
 
