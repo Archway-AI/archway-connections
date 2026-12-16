@@ -28,7 +28,7 @@
 // ignores the user data), session attributes and user_ip_address (allowlist only), cart_data.
 // When only gbraid or wbraid is present (no gclid) Google ignores user_identifiers, so none are sent.
 import { z } from "zod";
-import { classifyByStatus, isSha256Hex, makeScrubber, regionOf, request, retryAfterMs, sha256Hex, toE164 } from "@archwayai/connections-sdk";
+import { classifyByStatus, isSha256Hex, makeScrubber, MoneyMappingSchema, regionOf, request, retryAfterMs, selectDestinationMoney, sha256Hex, toE164 } from "@archwayai/connections-sdk";
 import { accessToken, parseJson } from "../google/oauth.ts";
 import type { DeliveryError, DestinationAdapter, ErrorClass, HttpRecord, ItemOutcome, MappedItem, SendResult } from "@archwayai/connections-sdk";
 import { toMajor } from "@archwayai/connections-spec";
@@ -53,6 +53,7 @@ export const GoogleAdsConfig = z.object({
   defaultCountry: z.string().regex(/^[A-Za-z]{2}$/).optional(),
   /** The shared mapping override. Google Ads has conversion actions, not event names, so only a null value (skip the event) has an effect. */
   eventMap: z.record(z.string(), z.string().nullable()).optional(),
+  money: MoneyMappingSchema.optional(),
 });
 export type GoogleAdsConfig = z.infer<typeof GoogleAdsConfig>;
 
@@ -125,15 +126,18 @@ function mapEvent(event: ArchwayEvent, config: GoogleAdsConfig): ReturnType<Dest
   }
   if (matchInputs.length === 0) return { kind: "skip", reason: "no click id or identifier" };
 
+  const money = selectDestinationMoney(event, config.money);
+  if (money.kind === "skip") return money;
+  const { properties } = money.event;
   const conversion: ClickConversion = {
     conversionAction: resourceName(config.customerId, action),
     conversionDateTime: conversionDateTime(event.occurred_at),
-    orderId: typeof event.properties.order_id === "string" ? event.properties.order_id : event.event_id,
+    orderId: typeof properties.order_id === "string" ? properties.order_id : event.event_id,
     ...click,
   };
-  const currency = typeof event.properties.currency === "string" ? event.properties.currency : config.defaultCurrency;
-  if (typeof event.properties.value_minor === "number" && currency) {
-    conversion.conversionValue = toMajor(event.properties.value_minor, currency);
+  const currency = typeof properties.currency === "string" ? properties.currency : config.defaultCurrency;
+  if (typeof properties.value_minor === "number" && currency) {
+    conversion.conversionValue = toMajor(properties.value_minor, currency);
     conversion.currencyCode = currency;
   }
   if (userIdentifiers.length) conversion.userIdentifiers = userIdentifiers;

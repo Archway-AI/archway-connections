@@ -56,7 +56,7 @@ describe("@archwayai/connections-node ConnectionsClient", () => {
     });
 
     assert.equal(client.identify({ userId: "u_1", traits: { email: "ada@example.com" }, consent: { scope: "marketing" } }).queued, true);
-    assert.equal(client.track({ event: "Order Viewed", userId: "u_1", properties: { sku: "mug_1" } }).queued, true);
+    assert.equal(client.track({ event: "Order Viewed", anonymous_id: "anon1", userId: "u_1", properties: { sku: "mug_1" } }).queued, true);
     assert.equal(client.page({ name: "Pricing", anonymousId: "cid_1", properties: { path: "/pricing" } }).queued, true);
     assert.equal(client.group({ groupId: "org_acme", userId: "u_1", traits: { plan: "pro" } }).queued, true);
     assert.equal(client.alias({ userId: "u_1", previousId: "cid_1" }).queued, true);
@@ -87,10 +87,55 @@ describe("@archwayai/connections-node ConnectionsClient", () => {
     assert.deepEqual((events[5]!.properties as Record<string, unknown>).value_minor, 4995);
     assert.deepEqual((events[5]!.properties as Record<string, unknown>).currency, "USD");
 
+    assert.equal((events[1]!.identity as Record<string, unknown>).instance_id, "anon1");
+    assert.equal((events[5]!.properties as Record<string, unknown>).order_total_minor, 4995);
+    assert.equal((events[5]!.properties as Record<string, unknown>).revenue_minor, undefined);
+
     // Post-close calls refuse cleanly
     const afterClose = client.track({ event: "after_close", userId: "u_1" });
     assert.equal(afterClose.queued, false);
     if (!afterClose.queued) assert.equal(afterClose.reason, "closed");
+  });
+
+  it("snapshots per-event destination restrictions across methods and retries", async () => {
+    const { fetch, requests } = mockFetch([{ status: 503 }, { status: 202, body: { accepted: 9 } }]);
+    const client = new ConnectionsClient({
+      host: "https://collect.example.com", writeKey: "fixture", fetch, flushIntervalMs: 0, retryBaseMs: 10,
+    });
+    const integrations = { All: false, Klaviyo: true };
+    client.identify({ userId: "u_1", integrations });
+    integrations.Klaviyo = false;
+    client.track({ event: "Product Viewed", integrations: { All: false } });
+    client.page({ integrations: { GA4: false } });
+    client.screen({ integrations: { Meta: false } });
+    client.group({ groupId: "team_1", integrations: { All: false } });
+    client.alias({ previousId: "anon_1", userId: "u_1", integrations: { All: false } });
+    client.consent({ scope: "denied", integrations: { All: false } });
+    client.trackOrder({ orderId: "123", currency: "USD", total: 10, integrations: { "Google Ads": false } });
+    client.page({});
+
+    await client.close();
+    assert.equal(requests.length, 2);
+    for (const request of requests) {
+      const events = request.body.events as Record<string, unknown>[];
+      assert.deepEqual(events.map((event) => event.integrations), [
+        { All: false, klaviyo: true }, { All: false }, { ga4: false }, { meta: false },
+        { All: false }, { All: false }, { All: false }, { google_ads: false, google_ads_data_manager: false }, undefined,
+      ]);
+    }
+  });
+
+  it("suppresses delivery without forwarding unsupported settings even with local validation off", async () => {
+    const { fetch, requests } = mockFetch([{ status: 202, body: { accepted: 1 } }]);
+    const client = new ConnectionsClient({
+      host: "https://collect.example.com", writeKey: "fixture", fetch, flushIntervalMs: 0, validateLocally: false,
+    });
+    // @ts-expect-error JavaScript callers can supply non-boolean settings.
+    client.page({ integrations: { Klaviyo: { option: "private-value" } } });
+    await client.close();
+    const events = requests[0]!.body.events as Record<string, unknown>[];
+    assert.deepEqual(events[0]!.integrations, { All: false });
+    assert.doesNotMatch(JSON.stringify(requests), /private-value/);
   });
 
   it("retries 429/503/network faults honoring Retry-After and refuses 302 redirects without leaking writeKey", async () => {
@@ -303,4 +348,19 @@ describe("@archwayai/connections-node ConnectionsClient", () => {
     assert.equal(res.failed, 1);
     assert.ok(elapsed < 1000, `close should abort background drain near 40ms, took ${elapsed}ms`);
   });
+});
+
+it("keeps trackOrder revenue, inclusive total and explicit compatibility value independent", async () => {
+  const { fetch, requests } = mockFetch([{ status: 202, body: { accepted: 2 } }]);
+  const client = new ConnectionsClient({ host: "https://collect.example.com", writeKey: "fixture", fetch, flushIntervalMs: 0 });
+  const order = { orderId: "price-1", currency: "KWD", revenue: "11.252" };
+  assert.equal(client.trackOrder({ ...order, total: "12.345", valueMinor: 13000 }).queued, true);
+  assert.equal(client.trackOrder({ ...order, orderId: "price-2" }).queued, true);
+  assert.equal(client.trackOrder({ ...order, total: "12", properties: { order_total_minor: 99 } }).queued, false);
+  assert.equal(client.trackOrder({ ...order, properties: { revenue_minor: 99 } }).queued, false);
+  const flushed = await client.close();
+  assert.equal(flushed.accepted, 2);
+  const events = requests[0]!.body.events as { properties: Record<string, unknown> }[];
+  assert.deepEqual(events.map(({ properties: p }) => [p.revenue_minor, p.order_total_minor, p.value_minor]),
+    [[11252, 12345, 13000], [11252, undefined, 11252]]);
 });

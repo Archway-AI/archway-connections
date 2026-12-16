@@ -4,6 +4,7 @@ Agent-first **Model Context Protocol (MCP) server** and **CLI** for [Archway Con
 
 - **Read & Dry-Run by default:** Agents can inspect destination manifests (`DestinationManifest[]`), check delivery health and redacted logs, test subscription Filter AST/DSL rules after the consent gate, run dry-run `test-send`, validate Reverse ETL SQL locally, and preview Reverse ETL diffs (`dry_run: true`) with zero side effects.
 - **Human-in-the-Loop Decision Card gate:** Mutating tools return a structured Decision Card proposal by default and require both `confirm: true` and `CONNECTIONS_MCP_ALLOW_MUTATIONS=1`. The tracking plan, data graph, identity policy, and profile split tools also require the digest from the reviewed proposal.
+- **Destination amounts** require the exact revision returned by a reviewed preview.
 
 ## MCP Server Setup (stdio)
 
@@ -27,6 +28,10 @@ Agent-first **Model Context Protocol (MCP) server** and **CLI** for [Archway Con
 
 ```bash
 # Offline tools (no server required)
+archway-connections describe-fields anonymous_id
+archway-connections describe-fields total --event-name refund
+archway-connections money --currency USD --decimal 12.34
+archway-connections money --currency KWD --minor 120
 archway-connections filter test 'event_name == "purchase" && properties.value_minor >= 5000'
 archway-connections retl validate-sql "SELECT user_id, ltv_cents FROM customers"
 archway-connections verify-webhook --signature "$SIG" --secret-env WEBHOOK_SECRET --body "$RAW_BODY"
@@ -39,6 +44,58 @@ archway-connections retl preview my-shop <sync-id>
 # Approval-gated execution (prints Decision Card proposal unless --confirm + CONNECTIONS_MCP_ALLOW_MUTATIONS=1)
 archway-connections retl run my-shop <sync-id>
 ```
+
+## Event fields and money
+
+Both tools run locally without credentials. They use the event specification bundled
+with the installed package and never read workspace data.
+
+- `connections_describe_fields` accepts an optional `field` (path, name or alias) and
+  `event_name`. It returns the protocol version and matching field definitions,
+  including units and privacy information. Omit both for the full catalog. An
+  unknown field returns an empty list with a message. An ambiguous alias returns
+  every match. For example, `total` maps to `properties.order_total_minor` on a
+  purchase and `properties.refund_minor` on a refund. Use
+  `archway://connections/spec/event-schema` to read the complete JSON Schema.
+- `connections_money` accepts a three-letter currency code and exactly one of
+  `minor` (a nonnegative safe integer) or `decimal` (a nonnegative major-unit
+  decimal string). It rounds extra decimal places half up, as the spec does.
+  For example, `{"currency":"KWD","minor":120}` returns
+  `{"currency":"KWD","exponent":3,"minor":120,"decimal":"0.120"}`.
+  The result expresses the same currency in both units. The tool checks the code
+  format and uses the spec’s default exponent of two for unlisted codes.
+
+## Choosing amounts for one destination
+
+Use `connections_update_destination_money` to preview the amounts a destination
+will send. Provide both choices, even if you keep one at `legacy`.
+
+```json
+{
+  "workspace": "my-shop",
+  "destination_id": "018f1483-cc54-716e-bf15-1cb35925ae15",
+  "money": { "purchase": "revenue", "refund": "refund" }
+}
+```
+
+- `purchase` accepts `revenue`, `order_total` or `legacy` and also covers `purchase_observed` and `order_completed`.
+- `refund` accepts `refund` or `legacy`. The `refund` choice uses the individual amount on `refund` and `order_refunded`.
+- `legacy` keeps the adapter’s original behavior. Explicit choices skip delivery to
+  this destination when the named amount or currency is missing.
+
+Review `decision_card.preview` for the previous and proposed mappings, sample counts
+and unsettled deliveries. To apply, enable `CONNECTIONS_MCP_ALLOW_MUTATIONS=1`
+and repeat the same request with `confirm: true` and `revision` copied from
+`decision_card.payload.revision`. The CLI uses the same preview and approval steps.
+
+```bash
+archway-connections destination-money my-shop "$DESTINATION_ID" --purchase revenue --refund refund --pretty
+# After reviewing the preview, set REVISION to the exact 64-character lowercase hex value.
+CONNECTIONS_MCP_ALLOW_MUTATIONS=1 archway-connections destination-money my-shop "$DESTINATION_ID" --purchase revenue --refund refund --confirm --revision "$REVISION"
+```
+
+On HTTP 409, check for unsettled deliveries and review a new preview before confirming again.
+To restore the original behavior, preview and confirm `legacy` for both choices.
 
 ## License
 

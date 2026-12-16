@@ -80,7 +80,7 @@ export function convertShopifyData(shopifyName: string, canonicalName: string, d
       const total = moneyOf(checkout.totalPrice, currency);
       const { items } = lineItems(checkout.lineItems, currency ?? total.currency);
       Object.assign(out.properties, {
-        currency: total.currency ?? currency, value_minor: total.minor, items, order_id: bareId(obj(checkout.order)?.id),
+        currency: total.currency ?? currency, value_minor: total.minor, order_total_minor: total.minor, items, order_id: bareId(obj(checkout.order)?.id),
         checkout_id: str(checkout.token), step: shopifyName,
       });
       out.checkoutToken = str(checkout.token);

@@ -1,6 +1,6 @@
 # archway-connections
 
-One event router for every destination. A source sends an event once. The router validates it, applies consent, maps it and delivers it to each enabled destination, with a delivery log, an event inspector and replay. First-party destinations: Meta Conversions API, GA4 Measurement Protocol, Google Ads Data Manager API (plus legacy ClickConversion), Klaviyo (events and profiles), ClickHouse OSS, and Signed Generic HTTP Webhooks (HMAC-SHA256 + SSRF guard). Drop-in compatible with `@archwayai/pixel`, `@archwayai/cmp`, Shopify Customer Events, and Segment HTTP Tracking API SDKs (`analytics-next`, `analytics-swift`, `analytics-kotlin`, server SDKs).
+One event router for every destination. A source sends an event once. The router validates it, applies consent, maps it and delivers it to each enabled destination, with a delivery log, an event inspector and replay. First-party destinations: Meta Conversions API, GA4 Measurement Protocol, Google Ads Data Manager API (plus legacy ClickConversion), Klaviyo (events and profiles), ClickHouse OSS, and Signed Generic HTTP Webhooks (HMAC-SHA256 + SSRF guard). Accepts `@archwayai/pixel`, `@archwayai/cmp`, Shopify Customer Events and [Segment SDK traffic](docs/migrate-from-segment.md). Tested browser, Node, Swift and Kotlin clients can send directly to Archway with optional forwarding to selected Segment destinations.
 
 Apache-2.0. Node 24 LTS / Node 26, pnpm, Hono, Drizzle, Postgres 18.
 
@@ -80,6 +80,7 @@ node scripts/verify-meta.ts    # also verify-ga4, verify-google-ads, verify-goog
 
 ## Docs
 
+- [Destination amounts](docs/destination-money.md) covers choosing and previewing revenue, order total and individual refunds for each destination.
 - [Signed webhook sources](docs/webhook-sources.md) covers Shopify, Stripe, Zendesk, Gorgias and paid mobile attribution postbacks.
 - Server SDKs are available in [Rust](crates/archway-connections-sdk), [Python](sdks/python) and [Go](sdks/go). Mobile clients live in [React Native](sdks/react-native), [Swift](sdks/ios) and [Kotlin](sdks/android).
 - [Read-only warehouses](docs/warehouses.md) covers BigQuery, Snowflake and Databricks connections, Reverse ETL and audience previews.

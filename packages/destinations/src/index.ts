@@ -7,12 +7,14 @@ import { hubspotAdapter } from "./hubspot/index.ts";
 import { klaviyoAdapter } from "./klaviyo/index.ts";
 import { metaAdapter } from "./meta/index.ts";
 import { posthogAdapter } from "./posthog/index.ts";
+import { segmentAdapter } from "./segment/index.ts";
 import { slackAdapter } from "./slack/index.ts";
 import { webhookAdapter } from "./webhook/index.ts";
 
 export * from "./clickhouse/index.ts";
 export * from "./hubspot/index.ts";
 export * from "./posthog/index.ts";
+export * from "./segment/index.ts";
 export * from "./slack/index.ts";
 export * from "./webhook/index.ts";
 export { ga4Adapter, googleAdsAdapter, googleAdsDataManagerAdapter, klaviyoAdapter, metaAdapter };
@@ -27,6 +29,7 @@ export const ADAPTERS: Record<string, DestinationAdapter<any>> = {
   [klaviyoAdapter.type]: klaviyoAdapter,
   [clickhouseAdapter.type]: clickhouseAdapter,
   [webhookAdapter.type]: webhookAdapter,
+  [segmentAdapter.type]: segmentAdapter,
   [slackAdapter.type]: slackAdapter,
   [posthogAdapter.type]: posthogAdapter,
   [hubspotAdapter.type]: hubspotAdapter,

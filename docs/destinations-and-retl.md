@@ -7,10 +7,11 @@ Archway Connections serves **eCommerce**, **SaaS**, **B2B Leadgen**, **Creator**
 | Type | Category | Declarative Actions | Dynamic Fields | Typical Verticals |
 | --- | --- | --- | --- | --- |
 | `meta` | `marketing` | Conversions API | — | eCommerce, Leadgen |
+| `tiktok` | `marketing` | Web Events API | — | eCommerce |
 | `ga4` | `analytics` | Measurement Protocol | — | All Web/App |
 | `google_ads_data_manager` | `marketing` | Offline Conversions | — | eCommerce, Leadgen |
 | `google_ads` | `marketing` | Click Conversions | — | eCommerce, Leadgen |
-| `klaviyo` | `analytics` | Profiles & Events | — | eCommerce, Creator |
+| `klaviyo` | `marketing` | Profiles & Events | — | eCommerce, Creator |
 | `clickhouse` | `analytics` | Warehouse Copy | — | All (Analytics/BI) |
 | `webhook` | `analytics` | `deliver_events` (HMAC-SHA256) | — | All (Custom Integrations) |
 | `slack` | `analytics` | `post_message` (Block Kit) | `channel` | All (Growth/Ops Alerts) |
@@ -33,6 +34,25 @@ Credentials are never stored in destination JSON configs. Provide them via envir
 - **Webhook:** `CONNECTIONS_<REF>_WEBHOOK_SIGNING_SECRET`
 - **Reverse ETL Postgres:** `CONNECTIONS_<REF>_RETL_POSTGRES_URL`
 - **Reverse ETL ClickHouse:** `CONNECTIONS_<REF>_RETL_CLICKHOUSE_URL`, `_USER`, `_PASSWORD`
+
+## Connecting selected sources to a destination
+
+Get source UUIDs from `GET /admin/v1/workspaces/:ws/sources`. To route purchases only from the selected source, include this filter when creating a destination or send it to `PATCH /admin/v1/workspaces/:ws/destinations/:id`.
+
+```json
+{
+  "event_filter": {
+    "source_ids": ["018f1483-cc54-716e-bf15-1cb35925ae15"],
+    "include": ["purchase"]
+  }
+}
+```
+
+Supply one or more source UUIDs from the destination's workspace. The router checks the authenticated source ID stored with each event, including batches and replays. The payload's `source` label cannot select a connection. Event predicates and consent still apply. A worker rechecks the current source list before marking each send started and records a skip if the source was disconnected. Requests already started cannot be recalled.
+
+By default, new destinations accept all workspace sources. A PATCH with `event_filter` replaces the event predicates (`include`, `exclude`, `when`) and preserves the current source list unless you supply a new one. To reconnect all workspace sources, explicitly set `source_ids` to `null` in that PATCH. Include any event predicates you want to keep.
+
+For a restricted destination, pass the simulated source as a top-level `source_id` to `POST /admin/v1/workspaces/:ws/destinations/:id/test-send` or `connections_test_send`, or use `test-send <workspace> <destinationId> --source-id <uuid>`. An excluded workspace source returns `filtered` before any vendor request. Use synthetic data because some adapters contact vendor test endpoints.
 
 ## Post-Consent Subscription Filter DSL (`event_filter.when`)
 

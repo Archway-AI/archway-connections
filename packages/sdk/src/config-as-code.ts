@@ -3,6 +3,7 @@ import { ConsentScope, EventName, firstUnstorable } from "@archwayai/connections
 import { z } from "zod";
 import { FilterInputSchema } from "./filter.ts";
 import type { FilterNode } from "./filter.ts";
+import { MoneyMappingSchema } from "./money.ts";
 import { validateExternalWarehouseSql, validateReadOnlySql } from "./sql-guard.ts";
 import { isBlockedHostname } from "./ssrf.ts";
 
@@ -132,8 +133,17 @@ export const ConnectionsRetlColumnMappingSchema = z.strictObject({
   properties: z.record(safeMapKey, safeColName).optional(),
 });
 
+const RETL_SOURCE_PREFIX = "retl:";
+const sourceReferenceName = z.string().trim().min(1).superRefine((name, ctx) => {
+  const maximum = 128 + (name.startsWith(RETL_SOURCE_PREFIX) ? RETL_SOURCE_PREFIX.length : 0);
+  if (name.length > maximum) {
+    ctx.addIssue({ code: "too_big", origin: "string", maximum, inclusive: true });
+  }
+});
+
 const EventFilterConfigSchema = z
   .strictObject({
+    sourceNames: z.array(sourceReferenceName).min(1).optional(),
     include: z.array(z.string().min(1).max(128)).optional(),
     exclude: z.array(z.string().min(1).max(128)).optional(),
     when: FilterInputSchema.optional(),
@@ -436,8 +446,9 @@ export function assertNoRawSecretsInConfig(config: unknown): void {
 
 function normalizeEventFilter(
   filter: ConnectionsWorkspaceConfig["destinations"][number]["eventFilter"],
-): { include?: string[]; exclude?: string[]; when?: FilterNode } {
-  const out: { include?: string[]; exclude?: string[]; when?: FilterNode } = {};
+) {
+  const out: typeof filter = {};
+  if (filter.sourceNames) out.sourceNames = [...new Set(filter.sourceNames)].sort(compareCodePoints);
   if (filter.include && filter.include.length > 0) out.include = [...new Set(filter.include)].sort(compareCodePoints);
   if (filter.exclude && filter.exclude.length > 0) out.exclude = [...new Set(filter.exclude)].sort(compareCodePoints);
   if (filter.when) out.when = stableSortValue(filter.when) as FilterNode;
@@ -687,7 +698,7 @@ export function validateConnectionsConfig(
   checkUniqueKeys("sources", cfg.sources.map((s) => s.name.trim()), issues);
   for (const s of cfg.sources) {
     const trimmed = s.name.trim();
-    if (trimmed.startsWith("__archway_") || trimmed.startsWith("retl:")) {
+    if (trimmed.startsWith("__archway_") || trimmed.startsWith(RETL_SOURCE_PREFIX)) {
       issues.push({
         path: `sources.${trimmed}.name`,
         severity: "error",
@@ -709,6 +720,25 @@ export function validateConnectionsConfig(
       code: "multiple_active_tracking_plans",
       message: "At most one tracking plan can be active per workspace",
     });
+  }
+
+  for (const dest of cfg.destinations) {
+    if (dest.type === "segment" && ("url" in dest.config || "host" in dest.config || "endpoint" in dest.config)) {
+      issues.push({
+        path: `destinations.${dest.name}.config`,
+        severity: "error",
+        code: "unsafe_destination_url",
+        message: "Segment endpoints are fixed by region",
+      });
+    }
+    if ("money" in dest.config && !MoneyMappingSchema.safeParse(dest.config.money).success) {
+      issues.push({
+        path: `destinations.${dest.name}.config.money`,
+        severity: "error",
+        code: "invalid_destination_config",
+        message: "Invalid purchase or refund amount selection",
+      });
+    }
   }
 
   if (!options.skipAdapterUrlChecks) {

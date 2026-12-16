@@ -49,7 +49,10 @@ describe("clickhouse sinks", { skip: ch ? false : SKIP_MESSAGE }, () => {
       // A December withdrawal also blocks that person's November history. Keep a separate eligible control.
       const withdrawn = { identity: { instance_id: "cid_withdrawn", user_id: "cust_withdrawn" }, traits: {} };
       await track([
-        e("evt_bf_marketing", "marketing"), e("evt_bf_analytics", "analytics"), e("evt_bf_unknown", "unknown", withdrawn),
+        e("evt_bf_marketing", "marketing", { integrations: { All: false, ClickHouse: true } }),
+        e("evt_bf_all_off", "marketing", { integrations: { All: false } }),
+        e("evt_bf_ch_off", "marketing", { integrations: { ClickHouse: false } }),
+        e("evt_bf_analytics", "analytics"), e("evt_bf_unknown", "unknown", withdrawn),
         e("evt_bf_denied", "denied", withdrawn),
         e("evt_bf_nov_withdrawn", "analytics", { ...withdrawn, occurred_at: "2026-11-10T10:00:00Z" }),
         e("evt_bf_nov", "analytics", { occurred_at: "2026-11-10T10:00:00Z" }),
@@ -57,11 +60,12 @@ describe("clickhouse sinks", { skip: ch ? false : SKIP_MESSAGE }, () => {
     });
     const finalIds = async () => (await chRows(target, "SELECT event_id FROM events FINAL ORDER BY event_id")).map((r) => r[0]);
 
-    it("exports only events whose scope satisfies analytics, with no raw personal data", async () => {
+    it("honors consent and Segment destination opt-outs while omitting raw personal data", async () => {
       const r = await backfillEvents(t.db, target, { workspaceId: w.workspaceId });
-      assert.equal(r.read, 6);
+      assert.equal(r.read, 8);
       assert.equal(r.skippedConsent, 3);
       assert.equal(r.sent, 3);
+      assert.equal(r.skippedIntegration, 2);
       assert.deepEqual(await finalIds(), ["evt_bf_analytics", "evt_bf_marketing", "evt_bf_nov"]);
       const stored = await chQuery(target, "SELECT * FROM events FORMAT TSVRaw");
       for (const v of [EMAIL, PHONE, "Sarah", "203.0.113.9"]) assert.ok(!stored.includes(v), `${v} reached ClickHouse`);

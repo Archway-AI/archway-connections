@@ -1,0 +1,45 @@
+{
+  "name": "Exclude opted-out destinations and keep the original event name on the remaining route",
+  "sources": [
+    { "url": "https://www.twilio.com/docs/segment/connections/sources/catalog/libraries/server/http-api", "retrievedOn": "2026-12-16", "note": "Basic auth, US batch URL and documented HTTP 200 response. All values are synthetic." },
+    { "url": "https://www.twilio.com/docs/segment/connections/spec/common", "retrievedOn": "2026-12-16" },
+    { "url": "https://www.twilio.com/docs/segment/connections/destinations/catalog/klaviyo", "retrievedOn": "2026-12-16" },
+    { "url": "https://www.twilio.com/docs/segment/privacy/consent-management/consent-in-segment-connections", "retrievedOn": "2026-12-16" }
+  ],
+  "config": { "targets": ["Klaviyo", "Google Analytics 4"] },
+  "credentials": { "write_key": "fixture-segment" },
+  "events": [
+    {
+      "type": "track",
+      "event": "Book Opened",
+      "messageId": "test_msg_01",
+      "userId": "user_1",
+      "anonymousId": "device_1",
+      "timestamp": "2026-12-15T19:55:00Z",
+      "integrations": { "Google Analytics 4": false },
+      "properties": { "title": "Blue Sky", "edition": 2 },
+      "context": { "consent": { "categoryPreferences": { "Analytics": true, "Advertising": true } } }
+    }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "Book Opened", "matchInputs": ["uid", "iid"] }],
+    "requests": [{
+      "method": "POST",
+      "url": "https://api.segment.io/v1/batch",
+      "headers": { "content-type": "application/json", "authorization": "Basic Zml4dHVyZS1zZWdtZW50Og==" },
+      "body": { "batch": [{
+        "type": "track",
+        "event": "Book Opened",
+        "messageId": "test_msg_01",
+        "userId": "user_1",
+        "anonymousId": "device_1",
+        "timestamp": "2026-12-15T19:55:00Z",
+        "integrations": { "All": false, "Klaviyo": true },
+        "properties": { "title": "Blue Sky", "edition": 2 },
+        "context": { "consent": { "categoryPreferences": { "Analytics": true, "Advertising": true } } }
+      }] }
+    }]
+  },
+  "responses": [{ "status": 200 }],
+  "outcomes": [{ "ok": true }]
+}

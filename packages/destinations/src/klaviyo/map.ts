@@ -30,7 +30,7 @@
 // Every item needs email, phone_number or external_id (= identity.user_id); without one it is skipped. `_kx` (the kx click id) is sent
 // alongside when present, but is not counted as enough on its own (UNVERIFIED whether Klaviyo accepts _kx as the only identifier).
 import { z } from "zod";
-import { regionOf, toE164 } from "@archwayai/connections-sdk";
+import { MoneyMappingSchema, regionOf, selectDestinationMoney, toE164 } from "@archwayai/connections-sdk";
 import type { MapContext, MapResult } from "@archwayai/connections-sdk";
 import { toMajor } from "@archwayai/connections-spec";
 import type { ArchwayEvent, Item } from "@archwayai/connections-spec";
@@ -47,6 +47,7 @@ export const klaviyoConfig = z.object({
   defaultCountry: z.string().regex(/^[A-Za-z]{2}$/).optional(),
   /** Archway event name -> Klaviyo metric name; null skips the event. Overrides the default table. */
   eventMap: z.record(z.string(), z.string().min(1).max(127).nullable()).default({}),
+  money: MoneyMappingSchema.optional(),
 });
 export type KlaviyoConfig = z.infer<typeof klaviyoConfig>;
 
@@ -186,11 +187,13 @@ export function mapKlaviyo(event: ArchwayEvent, ctx: MapContext<KlaviyoConfig>):
     const item: KlaviyoItem = { endpoint: "profile-import", body: { data: { type: "profile", attributes: profile.attributes } } };
     return { kind: "item", item, matchInputs: profile.matchInputs, vendorEventName: PROFILE_IMPORT };
   }
-  const p = event.properties as Props & { value_minor?: number };
+  const money = selectDestinationMoney(event, ctx.config.money);
+  if (money.kind === "skip") return money;
+  const p = money.event.properties as Props & { value_minor?: number };
   const shape = Object.hasOwn(PROPERTY_SHAPES, event.event_name) ? PROPERTY_SHAPES[event.event_name] : undefined;
   const value = major(p.value_minor, p.currency);
   const attributes = compact({
-    properties: shape ? shape(p, event) : scalarProperties(event.properties),
+    properties: shape ? shape(p, money.event) : scalarProperties(money.event.properties),
     time: event.occurred_at,
     value,
     value_currency: value === undefined ? undefined : p.currency,

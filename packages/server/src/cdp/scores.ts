@@ -76,7 +76,15 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
         FROM paid o JOIN denomination d USING (currency)
       ), refund_events AS (
         SELECT DISTINCT ON (o.profile_id, o.order_id, coalesce(nullif(e.properties ->> 'refund_id', ''), e.event_id))
-          o.profile_id, o.order_id, (e.properties ->> 'value_minor')::numeric AS refund_minor
+          o.profile_id, o.order_id,
+          CASE WHEN jsonb_typeof(e.properties -> 'refund_minor') = 'number'
+                    AND (e.properties ->> 'refund_minor') ~ '^[0-9]{1,16}$'
+                    AND (e.properties -> 'refund_minor') <= '9007199254740991'::jsonb
+               THEN (e.properties ->> 'refund_minor')::numeric
+               ELSE (e.properties ->> 'value_minor')::numeric END AS refund_minor,
+          coalesce(jsonb_typeof(e.properties -> 'cumulative_refund_minor') = 'number'
+            AND e.properties -> 'cumulative_refund_minor' = e.properties -> 'value_minor'
+            AND NOT e.properties ? 'refund_minor', false) AS snapshot
         FROM selected_orders o
         JOIN cdp_events e ON e.workspace_id = ${workspaceId}::uuid AND e.profile_id = o.profile_id
           AND e.event_name = 'refund' AND e.effective_at BETWEEN o.created_at AND ${cutoff}::timestamptz
@@ -85,7 +93,11 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
         ORDER BY o.profile_id, o.order_id, coalesce(nullif(e.properties ->> 'refund_id', ''), e.event_id),
           e.effective_at DESC, e.event_id DESC
       ), refunds AS (
-        SELECT profile_id, order_id, sum(greatest(refund_minor, 0)) AS total FROM refund_events GROUP BY profile_id, order_id
+        -- A snapshot can overlap any or all individual refunds. Use the larger confirmed amount once.
+        SELECT profile_id, order_id, greatest(
+          sum(greatest(refund_minor, 0)) FILTER (WHERE NOT snapshot),
+          max(refund_minor) FILTER (WHERE snapshot), 0
+        ) AS total FROM refund_events GROUP BY profile_id, order_id
       ), order_values AS (
         SELECT o.*, greatest(o.total_minor - coalesce(r.total, 0), 0) AS net_minor
         FROM selected_orders o LEFT JOIN refunds r USING (profile_id, order_id)

@@ -143,9 +143,9 @@ try {
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readdirSync } from "node:fs";
-import { parseEvent, applyConsentGate, hasStatedConsent } from "@archwayai/connections-spec";
+import { parseEvent, applyConsentGate, hasStatedConsent, lookupEventFields, EVENT_FIELD_CATALOG, moneyView } from "@archwayai/connections-spec";
 import schema from "@archwayai/connections-spec/schema.json" with { type: "json" };
-import { EnvCredentialSource, sha256Hex, parseFilterExpression, evaluateFilter, describeAdapter, validateReadOnlySql, validateConnectionsConfig } from "@archwayai/connections-sdk";
+import { EnvCredentialSource, MoneyMappingSchema, selectDestinationMoney, sha256Hex, parseFilterExpression, evaluateFilter, describeAdapter, validateReadOnlySql, validateConnectionsConfig } from "@archwayai/connections-sdk";
 import { recordingFetch } from "@archwayai/connections-sdk/testing";
 import { ADAPTERS, SCHEMA_DIR, signWebhookBody, verifyWebhookSignature } from "@archwayai/connections-destinations";
 import { TEST_CLICKHOUSE_URL } from "@archwayai/connections-destinations/clickhouse/testing";
@@ -167,6 +167,15 @@ assert.equal(parsed.ok, true);
 assert.equal(hasStatedConsent({ context: { consent: { categoryPreferences: { Analytics: true } } } }), true);
 assert.equal(applyConsentGate(parsed.event).event_name, "page_view");
 assert.equal(schema.title, "ArchwayEvent");
+assert.deepEqual(schema["x-archway-fields"], EVENT_FIELD_CATALOG);
+assert.equal(lookupEventFields({field:"anonymousId"})[0].path, "identity.instance_id");
+assert.deepEqual(moneyView({event_name:"purchase", properties:{revenue_minor:12345, currency:"KWD"}}), {revenue:"12.345"});
+const money = MoneyMappingSchema.parse({ purchase: "revenue", refund: "refund" });
+const order = { ...parsed.event, event_name: "purchase", properties: { value_minor: 3100, revenue_minor: 2900, currency: "USD" } };
+assert.equal(selectDestinationMoney(order, money).event.properties.value_minor, 2900);
+assert.equal(selectDestinationMoney(order).event.properties.value_minor, 3100);
+assert.deepEqual(Object.keys(ADAPTERS).filter(key => Object.hasOwn(ADAPTERS[key].configSchema.shape ?? {}, "money")).sort(),
+  ["ga4", "google_ads", "google_ads_data_manager", "klaviyo", "meta", "slack"]);
 assert.equal(typeof sha256Hex("test"), "string");
 assert.equal(typeof recordingFetch([]).fetch, "function");
 assert.ok(new EnvCredentialSource({}) instanceof EnvCredentialSource);
@@ -187,9 +196,9 @@ const flushed = await nodeSdk.close();
 assert.equal(flushed.accepted, 1);
 const mcp = new ConnectionsMcpServer({ ctx: { allowMutations: false, env: {}, now: () => new Date("2026-12-11T12:00:00Z") } });
 const listRes = await mcp.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-assert.equal(listRes.result.tools.length, 56);
+assert.equal(listRes.result.tools.length, 59);
 for (const name of [
-  "connections_get_tracking_plan", "connections_list_contract_violations", "connections_put_tracking_plan",
+  "connections_describe_fields", "connections_money", "connections_update_destination_money", "connections_get_tracking_plan", "connections_list_contract_violations", "connections_put_tracking_plan",
   "connections_validate_config", "connections_export_config", "connections_diff_config", "connections_apply_config",
   "cdp_get_data_graph", "cdp_put_data_graph", "cdp_get_idr_policy", "cdp_put_idr_policy",
   "cdp_list_idr_conflicts", "cdp_list_accounts", "cdp_get_account", "cdp_split_profile",

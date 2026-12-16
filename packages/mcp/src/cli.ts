@@ -20,14 +20,17 @@ const HELP = `archway-connections v${MCP_SERVER_VERSION} — Agent-first CLI & M
 
 Usage:
   archway-connections mcp                                         Start MCP JSON-RPC 2.0 stdio server
+  archway-connections describe-fields [field] [--event-name X]    Look up event field paths, aliases and units offline
+  archway-connections money --currency CODE (--minor N | --decimal D)   Convert minor units and decimal amounts offline
   archway-connections catalog                                     List destination adapter manifests & schemas
   archway-connections workspaces                                  List configured workspaces
   archway-connections sources <workspace>                         List sources in a workspace
   archway-connections destinations <workspace>                    List destinations in a workspace
+  archway-connections destination-money <workspace> <destinationId> --purchase legacy|revenue|order_total --refund legacy|refund [--confirm --revision HEX]
   archway-connections health <workspace> <destinationId>          Inspect destination delivery health [--hours 24]
   archway-connections events <workspace>                          Inspect masked recent events [--limit 20] [--event-name X]
   archway-connections log <workspace>                             Inspect redacted delivery log [--destination-id ID] [--status X]
-  archway-connections test-send <workspace> <destinationId>       Dry-run test send [--event-json JSON]
+  archway-connections test-send <workspace> <destinationId>       Test send [--source-id UUID] [--event-json JSON]
   archway-connections filter test <expr>                          Offline post-consent filter test [--event-json JSON]
   archway-connections retl validate-sql <sql>                     Offline read-only SQL guard check
   archway-connections retl list <workspace>                       List Reverse ETL syncs
@@ -95,6 +98,9 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         pretty: { type: "boolean", default: false },
         confirm: { type: "boolean", default: false },
         "approval-digest": { type: "string" },
+        purchase: { type: "string" },
+        refund: { type: "string" },
+        revision: { type: "string" },
         url: { type: "string" },
         "admin-key-env": { type: "string" },
         hours: { type: "string" },
@@ -106,7 +112,11 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         reason: { type: "string" },
         limit: { type: "string" },
         "event-name": { type: "string" },
+        currency: { type: "string" },
+        minor: { type: "string" },
+        decimal: { type: "string" },
         "destination-id": { type: "string" },
+        "source-id": { type: "string" },
         status: { type: "string" },
         "event-json": { type: "string" },
         "max-rows": { type: "string" },
@@ -195,6 +205,14 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
       case "tracking-plans": return await invoke("connections_get_tracking_plan", { workspace: positionals[1] });
       case "tracking-violations": return await invoke("connections_list_contract_violations", { workspace: positionals[1] });
       case "tracking-plan-put": return await invoke("connections_put_tracking_plan", { ...parseJsonArg("--plan-json", values["plan-json"]), workspace: positionals[1], confirm: values.confirm, approval_digest: values["approval-digest"] });
+      case "describe-fields":
+        return await invoke("connections_describe_fields", { field: positionals[1], event_name: values["event-name"] });
+      case "money":
+        return await invoke("connections_money", {
+          currency: values.currency,
+          minor: values.minor !== undefined && /^\d+$/.test(values.minor) ? Number(values.minor) : values.minor,
+          decimal: values.decimal,
+        });
       case "catalog":
         return await invoke("connections_list_catalog", {});
       case "workspaces":
@@ -203,6 +221,14 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         return await invoke("connections_list_sources", { workspace: positionals[1] });
       case "destinations":
         return await invoke("connections_list_destinations", { workspace: positionals[1] });
+      case "destination-money":
+        return await invoke("connections_update_destination_money", {
+          workspace: positionals[1],
+          destination_id: positionals[2],
+          money: { purchase: values.purchase, refund: values.refund },
+          revision: values.revision,
+          confirm: values.confirm,
+        });
       case "health":
         return await invoke("connections_destination_health", {
           workspace: positionals[1],
@@ -227,6 +253,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         return await invoke("connections_test_send", {
           workspace: positionals[1],
           destination_id: positionals[2],
+          source_id: values["source-id"],
           event: parseJsonArg("--event-json", values["event-json"]),
         });
       case "filter": {

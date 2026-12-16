@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
+import { MONEY_EVENT_NAMES } from "@archwayai/connections-sdk";
 import { applyConsentGate, ConsentBlock, consentFromCategories, effectiveScope, firstUnstorable, hasStatedConsent, legacyPersonKeyAliases, parseEvent, personKeys, sourceTrust } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope, NormalizeDefaults } from "@archwayai/connections-spec";
 import { and, desc, eq, gte, lt, lte, ne, or, sql } from "drizzle-orm";
 import { matchesCommerceId } from "./db/commerce.ts";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
-import { destinations, events } from "./db/schema.ts";
-import type { sources } from "./db/schema.ts";
+import { destinations, events, sources, workspaces } from "./db/schema.ts";
 import { errorFacts, isTransient } from "./safe-error.ts";
 import type { WithdrawalSnapshot } from "./consent-withdrawal.ts";
 import { revokeCohorts } from "./cdp/cohort-sync.ts";
@@ -44,9 +44,11 @@ function prepareEvent(tx: Deps, source: SourceRow, event: ArchwayEvent, stated: 
   const gated = applyConsentGate({ ...event, tenant_id: source.workspaceId }, scope);
   const group = gated.type === "group" || gated.event_name === "group";
   const keys = canonicalStoredPersonKeys(group ? { ...gated, traits: {} } : gated, raw);
-  const revocationKeys = gated.event_name === "consent_updated" && stated && (scope === "denied" || scope === "unknown")
-    ? personKeys(group ? { ...event, traits: {} } : event)
+  const revocationKeys = stated && (scope === "denied" || scope === "unknown")
+    ? canonicalStoredPersonKeys(group || gated.event_name !== "consent_updated" ? { ...event, traits: {} } : event)
     : undefined;
+  // A denied user identifier is confined to suppression and erasure checks, never the stored event.
+  // Lock it without letting its tombstone suppress a live device's withdrawal.
   const storedKeys = [...keys, ...aliasPreviousPersonKeys(gated)];
   const guardKeys = [...new Set([...storedKeys, ...(revocationKeys ?? [])])];
   const guards = erasureGuardsForKeys(source.workspaceId, guardKeys);
@@ -192,11 +194,16 @@ const isBrowserPurchase = ({ trust, eventName }: Pick<EventRow, "trust" | "event
 
 async function applyEventWithdrawal(tx: Deps, item: PreparedEvent, dests?: DestinationRow[], snapshot?: WithdrawalSnapshot) {
   const { workspaceId, consentStated, consentScope, personKeys, occurredAt } = item.values;
-  if (!consentStated || consentScope === "marketing" || personKeys.length === 0) return dests;
-  dests ??= await tx.db.select().from(destinations).where(and(eq(destinations.workspaceId, workspaceId), eq(destinations.enabled, true)));
-  await recordWithdrawal(tx, workspaceId, personKeys, consentScope, occurredAt, dests, snapshot);
+  if (!consentStated || consentScope === "marketing") return dests;
+  const uids = item.revocationKeys?.filter(key => key.startsWith("uid:"));
+  const keys = uids?.length && !await hasAnyErasureTombstone(tx.db, workspaceId, erasureGuardsForKeys(workspaceId, uids).tombstoneHashes)
+    ? [...new Set([...personKeys, ...uids])]
+    : personKeys;
+  if (!keys.length) return dests;
+  dests ??= await tx.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId));
+  await recordWithdrawal(tx, workspaceId, keys, consentScope, occurredAt, dests, snapshot);
   if (tx.cdpEnabled && occurredAt <= nowOf(tx)) {
-    await revokeCohorts(tx, workspaceId, await resolveBatchCdpProfileIds(tx, workspaceId, personKeys));
+    await revokeCohorts(tx, workspaceId, await resolveBatchCdpProfileIds(tx, workspaceId, keys));
   }
   return dests;
 }
@@ -264,7 +271,11 @@ async function storePreparedBatch(
   }
   const batch = prepareBatchCdpProjection(tx, source.workspaceId, lockedProfileIds);
   const tombstones = await findErasureTombstones(tx.db, source.workspaceId, [...new Set(items.flatMap((item) => item.guards.tombstoneHashes))]);
-  const dests = opts.dests ?? await tx.db.select().from(destinations).where(and(eq(destinations.workspaceId, source.workspaceId), eq(destinations.enabled, true)));
+  // Batches read destination config before event inserts acquire their workspace FK lock.
+  if (items.some(({ values }) => MONEY_EVENT_NAMES.includes(values.eventName))) {
+    await tx.db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, source.workspaceId)).for("key share");
+  }
+  const dests = opts.dests ?? await tx.db.select().from(destinations).where(eq(destinations.workspaceId, source.workspaceId));
   const withdrawals = await loadWithdrawalSnapshot(tx, source.workspaceId, [...new Set(items.flatMap((item) => item.values.personKeys))]);
   const out: IngestResult[] = new Array<IngestResult>(items.length);
   const pending: { index: number; item: PreparedEvent }[] = [];
@@ -333,6 +344,15 @@ export async function storeAndRouteBatchIn(
   return storePreparedBatch(tx, source, prepared, opts);
 }
 
+function restrictedReceipt(event: ArchwayEvent): boolean {
+  return Object.entries(event.integrations ?? {}).some(([key, value]) => key !== "salesforce" && !value);
+}
+
+/**
+ * A server event that carries no consent or browser context borrows timely evidence from the same workspace:
+ *  - `purchase`: matches browser events by event_id, order_id, or checkout_id inside [-24h, +5m] of the verified order timestamp (never future grants, and honoring consent withdrawals).
+ *  - `refund`: inherits order consent, identity, traits, and browser context from the stored verified `purchase` of the same order_id (re-checked against withdrawals).
+ */
 export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: ArchwayEvent, ownConsent: boolean): Promise<ArchwayEvent> {
   const orderId = strProp(event.properties, "order_id");
   if (event.event_name === "refund" && orderId) {
@@ -349,6 +369,7 @@ export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: A
       .limit(1);
     if (!purchaseRow) return event;
     const p = storedEvent(purchaseRow.payload);
+    if (restrictedReceipt(p)) return event;
     let consent = event.consent;
     if (!ownConsent && purchaseRow.consentScope !== "unknown") {
       const withdrawn = await withdrawalFor(deps, source.workspaceId, purchaseRow.personKeys, purchaseRow.occurredAt);
@@ -372,6 +393,7 @@ export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: A
   if (checkoutId) matchClauses.push(matchesCommerceId("checkout_id", checkoutId));
 
   const compatibleBrowserForServer = (candPayload: ArchwayEvent): boolean => {
+    if (restrictedReceipt(candPayload)) return false;
     const bCheckout = strProp(candPayload.properties, "checkout_id");
     if (checkoutId && bCheckout && checkoutId !== bCheckout) return false;
     const sUid = event.identity.user_id?.trim();
@@ -448,6 +470,7 @@ async function enrichServerPurchaseFromLateBrowser(
   tx: Deps, source: SourceRow, browserRow: EventRow, browserStated: boolean, dests?: DestinationRow[], batch?: BatchCdpProjection,
 ): Promise<void> {
   const b = storedEvent(browserRow.payload);
+  if (restrictedReceipt(b)) return;
   const orderId = strProp(b.properties, "order_id") ?? (browserRow.eventId.startsWith("purchase_") ? browserRow.eventId.slice("purchase_".length) : undefined);
   const checkoutId = strProp(b.properties, "checkout_id");
   if (!orderId && !checkoutId) return;
@@ -470,6 +493,7 @@ async function enrichServerPurchaseFromLateBrowser(
   if (diffMs < -TIMELY_BROWSER_BEFORE_MS || diffMs > TIMELY_BROWSER_AFTER_MS) return;
 
   const s = storedEvent(serverRow.payload);
+  if (restrictedReceipt(s)) return;
   const sCheckoutId = strProp(s.properties, "checkout_id");
   if (sCheckoutId && checkoutId && sCheckoutId !== checkoutId) return;
   if (s.identity.user_id && b.identity.user_id && s.identity.user_id.trim() !== b.identity.user_id.trim()) return;
@@ -554,6 +578,10 @@ type ParsedIngress = { event: ArchwayEvent; stated: boolean; raw: unknown };
 async function storeIngressBatch(
   tx: Deps, source: SourceRow, incoming: readonly ParsedIngress[], plan: TrackingPlan | undefined, receivedAt: Date,
 ): Promise<IngestResult[]> {
+  // A handoff locks only its affected source. Concurrent captures share this lock through outbox insertion.
+  if (source.kind === "pixel" || source.kind === "http") {
+    await tx.db.select({ id: sources.id }).from(sources).where(eq(sources.id, source.id)).for("key share");
+  }
   const items: readonly (ParsedIngress & { blocked?: BlockedContract })[] = plan
     ? await enforceTrackingPlan(tx, source, plan, incoming, receivedAt)
     : incoming;

@@ -22,7 +22,7 @@ export function poisonIdentityFromRaw(raw: unknown): PoisonIdentity | undefined 
   const identity = record(r.identity);
   const keys: [IdentityType, unknown][] = [
     ["customer_id", identity.user_id ?? r.userId ?? r.user_id ?? r.customer_id],
-    ["instance_id", identity.instance_id ?? r.clientId ?? r.client_id ?? r.anonymous_id ?? r.anonymousId ?? r.instance_id],
+    ["instance_id", identity.instance_id ?? r.clientId ?? r.client_id ?? r.anonymous_id ?? r.anonymousId ?? r.instance_id ?? identity.anonymous_id ?? identity.anonymousId],
     ["external_id", r.external_id],
     ["instance_id", record(r.properties).previous_id ?? r.previousId ?? r.previous_id],
   ];

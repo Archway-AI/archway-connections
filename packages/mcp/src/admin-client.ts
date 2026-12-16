@@ -1,6 +1,25 @@
 // Typed HTTP client for the Archway Connections Admin API (zero secret leakage, strict path encoding, manual redirect refusal).
 import { createHmac } from "node:crypto";
-import { makeScrubber, readBoundedText, scrubDeep } from "@archwayai/connections-sdk";
+import { makeScrubber, MoneyMappingSchema, readBoundedText, scrubDeep } from "@archwayai/connections-sdk";
+import type { MoneyMapping } from "@archwayai/connections-sdk";
+import { z } from "zod";
+
+export const DestinationMoneyRevision = z.string().regex(/^[a-f0-9]{64}$/);
+const DestinationMoneyResponse = z.object({
+  destination_id: z.string(),
+  type: z.string().min(1),
+  before: MoneyMappingSchema,
+  after: MoneyMappingSchema,
+  revision: DestinationMoneyRevision,
+  unsettled: z.int().nonnegative(),
+  applied: z.boolean(),
+  sample: z.object({
+    examined: z.int().nonnegative(),
+    changed: z.int().nonnegative(),
+    missing: z.int().nonnegative(),
+    unchanged: z.int().nonnegative(),
+  }),
+});
 
 export type ConnectionsAdminClientOptions = {
   baseUrl: string;
@@ -168,11 +187,27 @@ export class ConnectionsAdminClient {
     return this.call("PATCH", `/admin/v1/workspaces/${seg(workspace)}/destinations/${seg(destinationId)}`, patch);
   }
 
+  async updateDestinationMoney(workspace: string, destinationId: string, body: { money: MoneyMapping; revision?: string }) {
+    const path = `/admin/v1/workspaces/${seg(workspace)}/destinations/${seg(destinationId)}/money`;
+    const result = DestinationMoneyResponse.safeParse(await this.call("POST", path, body, undefined, true));
+    if (
+      !result.success ||
+      result.data.destination_id !== destinationId ||
+      result.data.after.purchase !== body.money.purchase ||
+      result.data.after.refund !== body.money.refund ||
+      result.data.applied !== (body.revision !== undefined) ||
+      (result.data.applied && result.data.revision !== body.revision)
+    ) {
+      throw new Error("Unexpected destination money response. Check the current mapping before proceeding.");
+    }
+    return result.data;
+  }
+
   getDestinationHealth(workspace: string, destinationId: string, hours?: number): Promise<unknown> {
     return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/destinations/${seg(destinationId)}/health`, undefined, { hours });
   }
 
-  testSend(workspace: string, destinationId: string, body: { event?: unknown; live?: boolean } = {}): Promise<unknown> {
+  testSend(workspace: string, destinationId: string, body: { event?: unknown; source_id?: string; live?: boolean } = {}): Promise<unknown> {
     return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/destinations/${seg(destinationId)}/test-send`, { ...body, live: body.live ?? false });
   }
 

@@ -3,7 +3,7 @@
 //   * The withdrawal is remembered in consent_withdrawals (per person key, the strictest scope and the latest time), so an event of the person that occurred before it and arrives later, and a replay,
 //     are blocked at routing too.
 //   * Events after the withdrawal are judged by their own consent. A grant never lifts a withdrawal for the events before it.
-// An event that states nothing (the source default applies) is not a statement and never withdraws. The person is matched by the keys of the gated event: a denied visitor still has the instance key.
+// An event that states nothing (the source default applies) is not a statement and never withdraws. A stated denial can suppress a user by uid even when consent gating removes that id from the stored event.
 import { satisfies } from "@archwayai/connections-spec";
 import type { ConsentCategory, ConsentScope } from "@archwayai/connections-spec";
 import { and, inArray, sql } from "drizzle-orm";

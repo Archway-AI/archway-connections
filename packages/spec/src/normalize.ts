@@ -4,8 +4,10 @@ import { z } from "zod";
 import { allowsIdentityLinking, ConsentBlock, effectiveScope } from "./consent.ts";
 import { EventEnvelope, LEGACY_PROTOCOL_VERSIONS, PROTOCOL_VERSION, sourceTrust } from "./event.ts";
 import type { ArchwayEvent, EventSource } from "./event.ts";
+import { COMMERCE_AMOUNTS, TRAIT_ALIASES } from "./field-definitions.ts";
+import { applyBatchIntegrations, normalizeIntegrations } from "./integrations.ts";
 import { toMinor } from "./money.ts";
-import { PIXEL_EVENT_ALIASES, SEGMENT_EVENT_ALIASES, SHOPIFY_EVENT_ALIASES, toSnakeEventName } from "./names.ts";
+import { familyOf, PIXEL_EVENT_ALIASES, SEGMENT_EVENT_ALIASES, SHOPIFY_EVENT_ALIASES, toSnakeEventName } from "./names.ts";
 import { convertShopifyData } from "./shopify.ts";
 import { firstUnstorable } from "./storable.ts";
 import { sanitizeIdentityId } from "./taxonomy.ts";
@@ -69,6 +71,18 @@ export function isUndecidedConsent(c: ConsentBlock | undefined): boolean {
   );
 }
 
+// Apply the lower effective scope when a producer supplies both Archway and Segment consent.
+// Leave malformed values for the ordinary schema check instead of replacing them with a grant.
+function narrowConsent(primary: ConsentBlock, other: ConsentBlock | undefined): ConsentBlock | undefined {
+  const left = ConsentBlock.safeParse(primary);
+  const right = ConsentBlock.safeParse(other);
+  if (!left.success || !right.success) return undefined;
+  const order = ["denied", "unknown", "analytics", "marketing"];
+  const cap = effectiveScope(right.data);
+  const scope = order.indexOf(cap) < order.indexOf(effectiveScope(left.data)) ? cap : primary.scope;
+  return { ...primary, scope, ...(right.data.gpc && { gpc: true }) };
+}
+
 /**
  * Normalizes consent blocks from:
  *   1. Connections canonical shape (`{ scope, analytics_storage?, ad_storage?, ... }`),
@@ -79,14 +93,22 @@ export function isUndecidedConsent(c: ConsentBlock | undefined): boolean {
 export function consentFromCategories(c: unknown): ConsentBlock | undefined {
   const o = obj(c);
   if (!o) return undefined;
-  if (o.scope !== undefined) return o as ConsentBlock;
-  if (o.consent_scope !== undefined) {
-    const out: Obj = { ...o, scope: o.consent_scope };
-    delete out.consent_scope;
-    return out as ConsentBlock;
+  const saleOptOut = o.sale_of_data === false || o.sale_of_data === "denied";
+  if (o.scope !== undefined || o.consent_scope !== undefined) {
+    const scope = o.scope !== undefined ? o.scope : o.consent_scope;
+    const explicit: Obj = { ...o, scope };
+    delete explicit.consent_scope;
+    if (scope === "marketing" || scope === "analytics") {
+      if (saleOptOut) explicit.ad_user_data = "denied";
+      if (o.categoryPreferences !== undefined || o.analytics !== undefined || o.marketing !== undefined) {
+        return narrowConsent(explicit as ConsentBlock, consentFromCategories({
+          categoryPreferences: o.categoryPreferences, analytics: o.analytics, marketing: o.marketing,
+        }));
+      }
+    }
+    return explicit as ConsentBlock;
   }
   const gpcField: Obj = o.gpc !== undefined ? { gpc: o.gpc } : {};
-  const saleOptOut = o.sale_of_data === false || o.sale_of_data === "denied";
   const extraFallbackFields: Obj = {};
   for (const k of [
     "analytics_storage", "ad_storage", "ad_user_data", "ad_personalization",
@@ -95,25 +117,25 @@ export function consentFromCategories(c: unknown): ConsentBlock | undefined {
     if (o[k] !== undefined) extraFallbackFields[k] = o[k];
   }
   const prefs = obj(o.categoryPreferences);
-  if (prefs) {
-    const lowered = new Map<string, boolean>();
-    for (const [k, v] of Object.entries(prefs)) if (typeof v === "boolean") lowered.set(k.toLowerCase(), v);
-    const marketing = lowered.get("marketing") ?? lowered.get("advertising") ?? lowered.get("targeting") ?? lowered.get("c0004");
-    const analytics = lowered.get("analytics") ?? lowered.get("performance") ?? lowered.get("c0002");
-    // Fail closed when analytics is explicitly denied: the linear scope hierarchy cannot grant marketing without also granting analytics/identity linking.
-    if (analytics === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ad_personalization: "denied", ...gpcField } as ConsentBlock;
-    if (marketing === true) return { scope: "marketing", analytics_storage: analytics === true ? "granted" : undefined, ad_storage: "granted", ad_user_data: saleOptOut ? "denied" : "granted", ...gpcField } as ConsentBlock;
-    if (analytics === true) return { scope: "analytics", analytics_storage: "granted", ad_storage: "denied", ad_user_data: "denied", ...gpcField } as ConsentBlock;
-    if (marketing === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ...gpcField } as ConsentBlock;
-    return { scope: "unknown", ...extraFallbackFields } as ConsentBlock;
-  }
-  if ((o.analytics !== undefined && typeof o.analytics !== "boolean") || (o.marketing !== undefined && typeof o.marketing !== "boolean")) {
-    return undefined;
-  }
-  const { analytics, marketing } = o;
+  if (o.categoryPreferences !== undefined && !prefs) return undefined;
+  const choices = Object.entries(prefs ?? {});
+  if (o.analytics !== undefined) choices.push(["analytics", o.analytics]);
+  if (o.marketing !== undefined) choices.push(["marketing", o.marketing]);
+  if (choices.some(([, v]) => typeof v !== "boolean")) return undefined;
+  const preference = (...names: string[]) => {
+    const matches = choices.filter(([key]) => names.includes(key.trim().toLowerCase()));
+    return matches.length ? matches.every(([, value]) => value === true) : undefined;
+  };
+  const marketing = preference("marketing", "advertising", "targeting", "c0004");
+  const analytics = preference("analytics", "performance", "c0002");
   if (analytics === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ad_personalization: "denied", ...gpcField } as ConsentBlock;
-  if (marketing === true) return { scope: "marketing", analytics_storage: analytics === true ? "granted" : undefined, ad_storage: "granted", ad_user_data: saleOptOut ? "denied" : "granted", ...gpcField } as ConsentBlock;
-  if (analytics === true) return { scope: "analytics", analytics_storage: "granted", ad_storage: "denied", ad_user_data: "denied", ...gpcField } as ConsentBlock;
+  if (marketing === true) {
+    return {
+      scope: "marketing", analytics_storage: analytics === true ? "granted" : undefined, ad_storage: "granted",
+      ad_user_data: "granted", ...extraFallbackFields, ...(saleOptOut && { ad_user_data: "denied" }),
+    } as ConsentBlock;
+  }
+  if (analytics === true) return { scope: "analytics", analytics_storage: "granted", ...extraFallbackFields, ad_storage: "denied", ad_user_data: "denied" } as ConsentBlock;
   if (marketing === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ...gpcField } as ConsentBlock;
   return { scope: "unknown", ...extraFallbackFields } as ConsentBlock;
 }
@@ -139,16 +161,9 @@ function normalizeTraits(rawTraits: Obj): Obj {
     if (str(addr.postal_code) ?? str(addr.postalCode) ?? str(addr.zip)) out.postal_code = str(addr.postal_code) ?? str(addr.postalCode) ?? str(addr.zip);
     if (str(addr.country)) out.country = str(addr.country);
   }
-  const aliases: Record<string, string> = {
-    firstName: "first_name",
-    lastName: "last_name",
-    postalCode: "postal_code",
-    state: "region",
-    birthday: "birthdate",
-  };
   for (const [k, v] of Object.entries(rawTraits)) {
     if (k === "extra" || k === "address" || v === undefined) continue;
-    const mapped = aliases[k] ?? k;
+    const mapped = Object.hasOwn(TRAIT_ALIASES, k) ? TRAIT_ALIASES[k]! : k;
     if (TRAIT_KNOWN_KEYS.has(mapped)) {
       out[mapped] = v;
     } else if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null) {
@@ -168,12 +183,51 @@ function inferSource(ctx: Obj, fallback: EventSource): EventSource {
   return fallback;
 }
 
+// Null intentionally fails the canonical minor-unit schema. Never choose between conflicting
+// spellings of the same amount or put raw values into a validation message.
+function reconcileMinor(current: unknown, incoming: unknown): unknown {
+  if (incoming === undefined || (current !== undefined && current !== incoming)) return null;
+  return incoming;
+}
+
+function normalizeAmounts(properties: Obj, event: string | undefined, currency: string) {
+  let fallbackValue: number | undefined;
+  for (const { key, aliases, events } of COMMERCE_AMOUNTS) {
+    if (!events.some((name) => name === event)) continue;
+    for (const alias of aliases) {
+      const input = properties[alias];
+      if (input === undefined) continue;
+      const minor = typeof input === "number" || typeof input === "string" ? toMinor(input, currency) : undefined;
+      properties[key] = reconcileMinor(properties[key], minor);
+    }
+    if (properties[key] === undefined) continue;
+    properties.currency = currency;
+    if (key === "revenue_minor") fallbackValue = num(properties[key]);
+    if (key === "order_total_minor" || key === "refund_minor") fallbackValue ??= num(properties[key]);
+  }
+
+  // Preserve the v1 value for every existing spelling, including legacy revenue on refunds.
+  if (properties.value_minor !== undefined) return;
+  const decimal = num(properties.revenue) ?? num(properties.total) ?? num(properties.value);
+  if (decimal !== undefined) {
+    properties.currency = currency;
+    properties.value_minor = toMinor(decimal, currency);
+  } else if (fallbackValue !== undefined) {
+    properties.value_minor = fallbackValue;
+  }
+}
+
 function normalizeProductItem(raw: unknown, currency: string | undefined): Obj | undefined {
   const p = obj(raw);
   if (!p) return undefined;
   const itemId = str(p.item_id) ?? str(p.product_id) ?? str(p.sku);
   if (!itemId) return undefined;
-  const priceMinor = num(p.price_minor) ?? (num(p.price) !== undefined ? toMinor(num(p.price)!, currency ?? "USD") : undefined);
+  const price = num(p.price);
+  let priceMinor = p.price_minor;
+  if (p.unit_price_minor !== undefined) priceMinor = reconcileMinor(priceMinor, p.unit_price_minor);
+  if (price !== undefined && (priceMinor === undefined || currency)) {
+    priceMinor = reconcileMinor(priceMinor, toMinor(price, currency ?? "USD"));
+  }
   const out: Obj = { item_id: itemId };
   if (str(p.variant_id)) out.variant_id = str(p.variant_id);
   if (str(p.sku)) out.sku = str(p.sku);
@@ -328,13 +382,18 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   else if (rawType === "consent") canonical = "consent_updated";
   else if (rawName) canonical = canonicalizeName(rawName);
   out.event_name = canonical;
+  delete out.segment_event;
+  if ((!rawType || rawType === "track") && !r.event_name && str(r.event) && str(r.messageId)) {
+    out.segment_event = r.event;
+  }
   delete out.name; delete out.event;
 
   // Time.
   out.occurred_at = str(r.occurred_at) ?? str(r.timestamp) ?? str(r.originalTimestamp) ?? (defaults.now ?? new Date()).toISOString();
   const resolvedSentAt = str(r.sent_at) ?? str(r.sentAt) ?? str(defaults.sentAt);
   if (resolvedSentAt) out.sent_at = resolvedSentAt;
-  delete out.timestamp; delete out.originalTimestamp; delete out.sentAt; delete out.integrations; delete out.writeKey;
+  delete out.timestamp; delete out.originalTimestamp; delete out.sentAt; delete out.writeKey;
+  if (r.integrations !== undefined) out.integrations = normalizeIntegrations(r.integrations);
 
   // Identity (poison-ID string sentinels coerced to null; non-string canonical types preserved so EventEnvelope rejects them).
   const identity = { ...(obj(r.identity) ?? {}) };
@@ -344,11 +403,11 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
     }
     return sanitizeIdentityId(str(canonicalVal) ?? fallbacks.map(str).find((v) => v !== undefined));
   };
-  identity.instance_id = resolveIdentityField(identity.instance_id, r.clientId, r.client_id, r.anonymous_id, r.anonymousId);
+  identity.instance_id = resolveIdentityField(identity.instance_id, r.clientId, r.client_id, r.anonymous_id, r.anonymousId, r.instance_id, identity.anonymous_id, identity.anonymousId);
   identity.session_id = resolveIdentityField(identity.session_id, r.sessionId, r.session_id);
   identity.user_id = resolveIdentityField(identity.user_id, r.userId, r.user_id, archway?.user_id);
   out.identity = identity;
-  for (const k of ["clientId", "client_id", "anonymous_id", "anonymousId", "sessionId", "session_id", "userId", "user_id"]) delete out[k];
+  for (const k of ["instance_id", "clientId", "client_id", "anonymous_id", "anonymousId", "sessionId", "session_id", "userId", "user_id"]) delete out[k];
 
   // Consent: explicit decided per-event consent wins; explicit malformed consent is preserved for schema rejection;
   // schema-valid undecided capture-time `unknown` placeholders (explicit `scope`/`consent_scope: "unknown"`, e.g. Pixel
@@ -370,6 +429,10 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
     }
   } else {
     out.consent = defaults.batchConsent ?? defaults.consent ?? { scope: "unknown" };
+  }
+
+  if (r.consent !== undefined && rawCtx.consent !== undefined) {
+    out.consent = narrowConsent(out.consent as ConsentBlock, consentFromCategories(rawCtx.consent)) ?? { scope: null };
   }
 
   // Properties and traits.
@@ -412,8 +475,9 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   // Segment & @archwayai/pixel commerce property normalization (`orderId`, Shopify GIDs, `conversion_key`, decimal `revenue`/`total`, `product`/`products` -> `items`).
   if (str(properties.orderId)?.trim() && !str(properties.order_id)?.trim()) {
     properties.order_id = str(properties.orderId)!.trim();
-    delete properties.orderId;
   }
+  // Remove the alternate spelling even when a canonical order_id already won.
+  if (str(properties.orderId)?.trim()) delete properties.orderId;
   const convKey = str(properties.conversion_key);
   if (!str(properties.order_id)?.trim() && convKey?.startsWith("order:")) {
     const tail = convKey.slice("order:".length).trim();
@@ -424,14 +488,16 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   }
   const rawCurrency = str(properties.currency);
   const currency = rawCurrency && /^[A-Za-z]{3}$/.test(rawCurrency) ? rawCurrency.toUpperCase() : undefined;
-  if (properties.value_minor === undefined) {
-    const decimalMoney = num(properties.revenue) ?? num(properties.total) ?? num(properties.value);
-    if (decimalMoney !== undefined && currency) {
-      properties.currency = currency;
-      properties.value_minor = toMinor(decimalMoney, currency);
+  if (currency) normalizeAmounts(properties, canonical, currency);
+  if (Array.isArray(properties.items)) {
+    if (canonical && familyOf(canonical) === "commerce") {
+      properties.items = properties.items.map((raw) => {
+        const item = obj(raw);
+        if (item?.unit_price_minor === undefined) return raw;
+        return { ...item, price_minor: reconcileMinor(item.price_minor, item.unit_price_minor) };
+      });
     }
-  }
-  if (!Array.isArray(properties.items)) {
+  } else {
     const productList = Array.isArray(properties.products) ? properties.products : obj(properties.product) ? [properties.product] : undefined;
     if (productList) {
       const items = productList.map((p) => normalizeProductItem(p, currency)).filter((i): i is Obj => i !== undefined);
@@ -511,6 +577,7 @@ export const BatchBody = z
   .object({
     events: z.array(z.unknown()).min(1).max(100).optional(),
     batch: z.array(z.unknown()).min(1).max(100).optional(),
+    integrations: z.unknown().optional(),
     consent: z.unknown().optional(),
     sentAt: z.string().optional(),
     sent_at: z.string().optional(),
@@ -520,7 +587,7 @@ export const BatchBody = z
     if (!list) ctx.addIssue({ code: "custom", path: ["events"], message: "provide events (or Segment batch) as an array of 1 to 100 items" });
   })
   .transform((data) => ({
-    events: (data.events ?? data.batch)!,
+    events: applyBatchIntegrations((data.events ?? data.batch)!, data.integrations),
     consent: data.consent,
     sentAt: data.sentAt ?? data.sent_at,
   }));

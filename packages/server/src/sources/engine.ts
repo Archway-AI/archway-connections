@@ -176,8 +176,10 @@ function mapShopifyRefund(p: Obj, common: Obj, ownConsent: boolean, at: string):
   }
   let totalMinor = 0;
   for (const tx of succeeded) {
-    const amt = minorOf(tx.amountMinor) ?? toMinor(str(tx.amount), currency);
-    if (amt === undefined || amt <= 0) {
+    const minor = minorOf(tx.amountMinor);
+    const converted = toMinor(str(tx.amount), currency);
+    const amt = minor ?? converted;
+    if (amt === undefined || amt <= 0 || (minor !== undefined && converted !== undefined && minor !== converted)) {
       return { rejected: "refund transaction has an invalid amount", code: "refund_invalid_amount", orderId: sanitizeEngineId(orderId), refundId: sanitizeEngineId(refundId) };
     }
     totalMinor += amt;
@@ -193,7 +195,7 @@ function mapShopifyRefund(p: Obj, common: Obj, ownConsent: boolean, at: string):
       occurred_at: at,
       identity: { ...(common.identity as Obj), user_id: str(obj(p.customer)?.id) },
       traits: traitsOf(p),
-      properties: { order_id: orderId, refund_id: refundId, currency, value_minor: totalMinor },
+      properties: { order_id: orderId, refund_id: refundId, currency, value_minor: totalMinor, refund_minor: totalMinor },
     },
   };
 }
@@ -218,8 +220,13 @@ export function engineEventFrom(topic: string, payload: unknown, now: Date): Eng
     const id = str(p.id);
     if (!id) return null;
     const currency = str(p.currency)?.toUpperCase();
-    const value = minorOf(p.totalMinor) ?? (currency ? toMinor(str(p.total_price), currency) : undefined);
-    return { ownConsent, orderId: id, event: { ...common, event_id: `purchase_${id}`, event_name: "purchase", occurred_at: at, identity: { ...common.identity, user_id: str(obj(p.customer)?.id) }, traits: traitsOf(p), properties: { order_id: id, order_number: str(p.number) ?? str(p.order_number), currency, value_minor: value, checkout_id: str(p.checkout_token), items: lineItems(p, currency) } } };
+    const minor = minorOf(p.totalMinor);
+    const converted = currency ? toMinor(str(p.total_price), currency) : undefined;
+    if (minor !== undefined && converted !== undefined && minor !== converted) {
+      return { rejected: "order totals disagree", code: "order_amount_conflict", orderId: sanitizeEngineId(id) };
+    }
+    const value = minor ?? converted;
+    return { ownConsent, orderId: id, event: { ...common, event_id: `purchase_${id}`, event_name: "purchase", occurred_at: at, identity: { ...common.identity, user_id: str(obj(p.customer)?.id) }, traits: traitsOf(p), properties: { order_id: id, order_number: str(p.number) ?? str(p.order_number), currency, value_minor: value, order_total_minor: value, checkout_id: str(p.checkout_token), items: lineItems(p, currency) } } };
   }
   if (topic === "refunds/create") {
     if (isShopifyRefundShape(p)) return mapShopifyRefund(p, common, ownConsent, at);
@@ -227,13 +234,14 @@ export function engineEventFrom(topic: string, payload: unknown, now: Date): Eng
     if (!orderId) return null;
     const signedRefundId = str(p.refundId) ?? str(p.stripeRefundId) ?? str(p.refund_id);
     // Prefer per-refund `amountMinor` over legacy/cumulative `refundedMinor` so two partial refunds ($5 + $7) sum to $12 instead of $17.
-    const perRefundMinor = minorOf(p.amountMinor) ?? minorOf(p.refundedMinor);
+    const perRefundMinor = minorOf(p.amountMinor);
+    const value = perRefundMinor ?? minorOf(p.refundedMinor);
     // An orders/paid body sent under this topic has no refund in it. Without this check its event id would be refund_<order>_<something an attacker picks>.
-    if (!signedRefundId && perRefundMinor === undefined) return { rejected: "a refund needs a refund id or a refunded amount in the body", code: "refund_missing_fields", orderId: sanitizeEngineId(orderId) };
+    if (!signedRefundId && value === undefined) return { rejected: "a refund needs a refund id or a refunded amount in the body", code: "refund_missing_fields", orderId: sanitizeEngineId(orderId) };
     const stamp = str(p.updated_at) ?? str(p.processed_at);
     const refundId = signedRefundId ?? (stamp ? `t${stamp.replace(/[^0-9A-Za-z]/g, "")}` : `h${shortHash(p)}`);
     const currency = str(p.currency)?.toUpperCase();
-    return { ownConsent, orderId, refundId, event: { ...common, event_id: `refund_${orderId}_${refundId}`, event_name: "refund", occurred_at: at, identity: { ...common.identity, user_id: str(obj(p.customer)?.id) }, traits: traitsOf(p), properties: { order_id: orderId, refund_id: refundId, currency, value_minor: perRefundMinor } } };
+    return { ownConsent, orderId, refundId, event: { ...common, event_id: `refund_${orderId}_${refundId}`, event_name: "refund", occurred_at: at, identity: { ...common.identity, user_id: str(obj(p.customer)?.id) }, traits: traitsOf(p), properties: { order_id: orderId, refund_id: refundId, currency, value_minor: value, ...(perRefundMinor !== undefined ? { refund_minor: perRefundMinor } : { cumulative_refund_minor: value }) } } };
   }
   if (topic === "customers/create") {
     const id = str(p.id);

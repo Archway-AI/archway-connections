@@ -138,7 +138,7 @@ export class ConnectionsMcpServer {
             {
               uri: "archway://connections/spec/event-schema",
               name: "ArchwayEvent JSON Schema",
-              description: "Canonical Archway Connections event envelope JSON Schema (measurement.v1-draft.1).",
+              description: `Canonical event JSON Schema (${eventJsonSchema.properties.protocol_version.const}). Use connections_describe_fields to look up aliases, units and privacy.`,
               mimeType: "application/json",
             },
             {

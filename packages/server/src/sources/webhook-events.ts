@@ -90,7 +90,11 @@ function shopify(topic: string, p: Obj, at: string): Mapped | undefined {
     items.push({ item_id: itemId, variant_id: id(l.variant_id), quantity: l.quantity, sku: text(l.sku),
       price_minor: price, name: text(l.title) ?? text(l.name) });
   }
-  const money = { currency: code, value_minor: value, items };
+  const total = code && toMinor(text(p.current_total_price ?? p.total_price), code);
+  const money = {
+    currency: code, value_minor: value, subtotal_minor: value, items,
+    ...(minor(total) ? { order_total_minor: total } : {}),
+  };
   return paid
     ? { ...buyer, key: "order:" + resourceId, name: "order_completed", properties: { ...money, order_id: resourceId } }
     : { ...buyer, key: `checkout:${resourceId}:${revision()}`, name: "checkout_started", properties: { ...money, checkout_id: resourceId } };
@@ -127,13 +131,15 @@ function stripe(p: Obj): Mapped | "ignored" | undefined {
     if (!orderId || record.status !== "succeeded") return;
     // Creation and subsequent updates use distinct event IDs for the same refund.
     return { ...common, key: "refund:" + objectId, name: "order_refunded",
-      properties: { currency: code, order_id: orderId, refund_id: objectId, value_minor: record.amount } };
+      properties: { currency: code, order_id: orderId, refund_id: objectId, value_minor: record.amount, refund_minor: record.amount } };
   }
   const properties = { currency: code, order_id: order ?? objectId };
   if (p.type !== "checkout.session.completed" && p.type !== "invoice.paid") return;
   const amount = p.type === "invoice.paid" ? record.amount_paid : record.amount_total;
   if (!minor(amount)) return;
-  return { ...common, name: "order_completed", properties: { ...properties, value_minor: amount } };
+  return { ...common, name: "order_completed", properties: {
+    ...properties, value_minor: amount, ...(p.type === "checkout.session.completed" ? { order_total_minor: amount } : {}),
+  } };
 }
 
 function helpdesk(p: Obj): Mapped | undefined {

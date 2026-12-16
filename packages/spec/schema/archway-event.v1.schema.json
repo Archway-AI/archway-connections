@@ -7,14 +7,15 @@
     "protocol_version": {
       "default": "archway.event.v1",
       "type": "string",
-      "const": "archway.event.v1"
+      "const": "archway.event.v1",
+      "description": "Wire contract revision."
     },
     "event_id": {
       "type": "string",
       "minLength": 8,
       "maxLength": 128,
       "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
-      "description": "A bare lowercase UUID, or a derived id such as purchase_<order id>. 8 to 128 characters of A-Za-z0-9_.:-."
+      "description": "Unique event identifier used for deduplication within a tenant. Browser and server can share it."
     },
     "type": {
       "default": "track",
@@ -27,27 +28,38 @@
         "alias",
         "group",
         "consent"
-      ]
+      ],
+      "description": "Call kind, such as identify, group or track."
     },
     "event_name": {
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
-      "pattern": "^[a-z][a-z0-9_]*$"
+      "pattern": "^[a-z][a-z0-9_]*$",
+      "description": "Canonical action. Count verified purchase events once. Exclude purchase_observed browser observations from authoritative sales."
+    },
+    "segment_event": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Original Segment track label before event name normalization."
     },
     "occurred_at": {
       "type": "string",
       "format": "date-time",
-      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+      "description": "Producer event time with UTC offset, before collector clock correction."
     },
     "sent_at": {
       "type": "string",
       "format": "date-time",
-      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$"
+      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+      "description": "Time the producer flushed the event."
     },
     "tenant_id": {
       "type": "string",
-      "maxLength": 128
+      "maxLength": 128,
+      "description": "Tenant assigned by the collector from the authenticated source. Producer values are ignored."
     },
     "source": {
       "default": "web",
@@ -58,7 +70,8 @@
         "android",
         "server",
         "shopify_checkout"
-      ]
+      ],
+      "description": "Origin channel, such as server, web, ios or android. Authority also requires trusted ingestion."
     },
     "environment": {
       "default": "production",
@@ -67,12 +80,14 @@
         "test",
         "preview",
         "production"
-      ]
+      ],
+      "description": "Test, preview or production environment."
     },
     "build": {
       "default": "unknown",
       "type": "string",
-      "maxLength": 128
+      "maxLength": 128,
+      "description": "Producer build identifier."
     },
     "identity": {
       "type": "object",
@@ -86,7 +101,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Anonymous visitor identifier for a browser or app installation. Can persist after login. Separate from the device, session and resolved profile."
         },
         "session_id": {
           "anyOf": [
@@ -97,7 +113,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "A single visit or session. Multiple sessions may share an anonymous ID."
         },
         "user_id": {
           "anyOf": [
@@ -108,9 +125,11 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Logged-in user ID from the source application, distinct from the CDP profile ID."
         }
-      }
+      },
+      "description": "Identifiers supplied with this event. Resolved CDP profile IDs are separate."
     },
     "traits": {
       "default": {},
@@ -118,43 +137,53 @@
       "properties": {
         "email": {
           "type": "string",
-          "maxLength": 320
+          "maxLength": 320,
+          "description": "Email address of the person."
         },
         "phone": {
           "type": "string",
-          "maxLength": 40
+          "maxLength": 40,
+          "description": "Telephone number of the person."
         },
         "first_name": {
           "type": "string",
-          "maxLength": 100
+          "maxLength": 100,
+          "description": "Given name of the person."
         },
         "last_name": {
           "type": "string",
-          "maxLength": 100
+          "maxLength": 100,
+          "description": "Family name of the person."
         },
         "city": {
           "type": "string",
-          "maxLength": 100
+          "maxLength": 100,
+          "description": "City of the person."
         },
         "region": {
           "type": "string",
-          "maxLength": 100
+          "maxLength": 100,
+          "description": "State or province of the person."
         },
         "postal_code": {
           "type": "string",
-          "maxLength": 32
+          "maxLength": 32,
+          "description": "Postal code of the person."
         },
         "country": {
           "type": "string",
-          "maxLength": 64
+          "maxLength": 64,
+          "description": "Country of the person."
         },
         "birthdate": {
           "type": "string",
-          "maxLength": 32
+          "maxLength": 32,
+          "description": "Date of birth of the person."
         },
         "gender": {
           "type": "string",
-          "maxLength": 16
+          "maxLength": 16,
+          "description": "Gender of the person."
         },
         "extra": {
           "type": "object",
@@ -178,9 +207,11 @@
                 "type": "null"
               }
             ]
-          }
+          },
+          "description": "Source-defined profile attributes. Classify each key before use."
         }
-      }
+      },
+      "description": "Profile attributes subject to consent."
     },
     "context": {
       "default": {
@@ -197,7 +228,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Page URL at capture."
         },
         "page_path": {
           "anyOf": [
@@ -208,7 +240,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Page path."
         },
         "title": {
           "anyOf": [
@@ -219,7 +252,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Document title."
         },
         "referrer": {
           "anyOf": [
@@ -230,7 +264,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Referring URL."
         },
         "referrer_origin": {
           "anyOf": [
@@ -241,7 +276,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Origin of the referring page."
         },
         "user_agent": {
           "anyOf": [
@@ -252,7 +288,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Client user agent."
         },
         "ip": {
           "anyOf": [
@@ -263,7 +300,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Network address from the server."
         },
         "locale": {
           "anyOf": [
@@ -274,7 +312,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Language and locale."
         },
         "timezone": {
           "anyOf": [
@@ -285,32 +324,39 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Client time zone."
         },
         "campaign": {
           "type": "object",
           "properties": {
             "source": {
               "type": "string",
-              "maxLength": 256
+              "maxLength": 256,
+              "description": "Attribution campaign source."
             },
             "medium": {
               "type": "string",
-              "maxLength": 256
+              "maxLength": 256,
+              "description": "Attribution campaign medium."
             },
             "name": {
               "type": "string",
-              "maxLength": 256
+              "maxLength": 256,
+              "description": "Attribution campaign name."
             },
             "term": {
               "type": "string",
-              "maxLength": 256
+              "maxLength": 256,
+              "description": "Attribution campaign term."
             },
             "content": {
               "type": "string",
-              "maxLength": 256
+              "maxLength": 256,
+              "description": "Attribution campaign content."
             }
-          }
+          },
+          "description": "Campaign attribution parameters."
         },
         "click_ids": {
           "default": {},
@@ -318,89 +364,110 @@
           "properties": {
             "gclid": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Marketing attribution identifier (gclid)."
             },
             "gbraid": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Marketing attribution identifier (gbraid)."
             },
             "wbraid": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Marketing attribution identifier (wbraid)."
             },
             "fbclid": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Marketing attribution identifier (fbclid)."
             },
             "fbp": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Marketing attribution identifier (fbp)."
             },
             "fbc": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Marketing attribution identifier (fbc)."
             },
             "ttclid": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Marketing attribution identifier (ttclid)."
             },
             "msclkid": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Marketing attribution identifier (msclkid)."
             },
             "gcl_aw": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Marketing attribution identifier (gcl_aw)."
             },
             "ga": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Analytics client ID."
             },
             "ttp": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Marketing attribution identifier (ttp)."
             },
             "sclid": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Marketing attribution identifier (sclid)."
             },
             "epik": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Marketing attribution identifier (epik)."
             },
             "rdt_cid": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Marketing attribution identifier (rdt_cid)."
             },
             "twclid": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Marketing attribution identifier (twclid)."
             },
             "kx": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Marketing attribution identifier (kx)."
             },
             "sccid": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Marketing attribution identifier (sccid)."
             },
             "aleid": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Marketing attribution identifier (aleid)."
             },
             "alart": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Marketing attribution identifier (alart)."
             }
           },
-          "additionalProperties": false
+          "additionalProperties": false,
+          "description": "Attribution identifiers filtered by consent."
         },
         "device": {
           "type": "object",
           "properties": {
             "id": {
               "type": "string",
-              "maxLength": 128
+              "maxLength": 128,
+              "description": "Device identifier. Keep distinct from the anonymous visitor ID."
             },
             "platform": {
               "type": "string",
@@ -409,19 +476,23 @@
                 "ios",
                 "android",
                 "other"
-              ]
+              ],
+              "description": "Device platform."
             },
             "os_version": {
               "type": "string",
-              "maxLength": 64
+              "maxLength": 64,
+              "description": "Device operating system version."
             },
             "app_version": {
               "type": "string",
-              "maxLength": 64
+              "maxLength": 64,
+              "description": "Installed application version."
             },
             "push_token": {
               "type": "string",
-              "maxLength": 512
+              "maxLength": 512,
+              "description": "Push routing token. Exclude from analytics."
             },
             "push_permission": {
               "type": "string",
@@ -430,28 +501,62 @@
                 "denied",
                 "provisional",
                 "not_determined"
-              ]
+              ],
+              "description": "Operating system notification permission, separate from marketing consent."
             }
-          }
+          },
+          "description": "Device metadata and push registration."
         },
         "library": {
           "type": "object",
           "properties": {
             "name": {
               "type": "string",
-              "maxLength": 64
+              "maxLength": 64,
+              "description": "SDK name."
             },
             "version": {
               "type": "string",
-              "maxLength": 32
+              "maxLength": 32,
+              "description": "SDK version."
             }
           },
           "required": [
             "name",
             "version"
-          ]
+          ],
+          "description": "Producing SDK."
         }
-      }
+      },
+      "description": "Capture context, which can contain identifiers and personal data."
+    },
+    "integrations": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "enum": [
+          "All",
+          "segment",
+          "amplitude",
+          "bigquery",
+          "ga4",
+          "meta",
+          "tiktok",
+          "google_ads",
+          "google_ads_data_manager",
+          "klaviyo",
+          "clickhouse",
+          "webhook",
+          "slack",
+          "posthog",
+          "hubspot",
+          "salesforce"
+        ]
+      },
+      "additionalProperties": {
+        "type": "boolean"
+      },
+      "description": "Per-event destination restrictions. Cannot grant consent."
     },
     "consent": {
       "default": {
@@ -467,11 +572,13 @@
             "analytics",
             "denied",
             "unknown"
-          ]
+          ],
+          "description": "Captured consent scope before restrictions."
         },
         "policy_revision": {
           "type": "string",
-          "maxLength": 128
+          "maxLength": 128,
+          "description": "Consent policy version."
         },
         "analytics_storage": {
           "type": "string",
@@ -479,7 +586,8 @@
             "granted",
             "denied",
             "unknown"
-          ]
+          ],
+          "description": "Analytics storage permission."
         },
         "ad_storage": {
           "type": "string",
@@ -487,7 +595,8 @@
             "granted",
             "denied",
             "unknown"
-          ]
+          ],
+          "description": "Advertising storage permission."
         },
         "ad_user_data": {
           "type": "string",
@@ -495,7 +604,8 @@
             "granted",
             "denied",
             "unknown"
-          ]
+          ],
+          "description": "Permission to share advertising user data."
         },
         "ad_personalization": {
           "type": "string",
@@ -503,16 +613,20 @@
             "granted",
             "denied",
             "unknown"
-          ]
+          ],
+          "description": "Personalized ads permission."
         },
         "gpc": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Global Privacy Control signal."
         },
         "region": {
           "type": "string",
-          "maxLength": 16
+          "maxLength": 16,
+          "description": "Consent jurisdiction."
         }
-      }
+      },
+      "description": "Capture-time privacy choices."
     },
     "properties": {
       "default": {},
@@ -520,12 +634,2405 @@
       "propertyNames": {
         "type": "string"
       },
-      "additionalProperties": {}
+      "additionalProperties": {},
+      "description": "Event-specific attributes. Custom keys are open and require their own definitions."
     }
   },
   "required": [
     "event_id",
     "event_name",
     "occurred_at"
+  ],
+  "x-archway-money": {
+    "storage": "Nonnegative safe integer minor units. Major aliases are decimals. Multiply by 10 raised to the currency exponent and round half up. Omitted means unknown.",
+    "exponents": {
+      "default": 2,
+      "zero": [
+        "BIF",
+        "CLP",
+        "DJF",
+        "GNF",
+        "ISK",
+        "JPY",
+        "KMF",
+        "KRW",
+        "PYG",
+        "RWF",
+        "UGX",
+        "UYI",
+        "VND",
+        "VUV",
+        "XAF",
+        "XOF",
+        "XPF"
+      ],
+      "three": [
+        "BHD",
+        "IQD",
+        "JOD",
+        "KWD",
+        "LYD",
+        "OMR",
+        "TND"
+      ]
+    }
+  },
+  "x-archway-fields": [
+    {
+      "path": "protocol_version",
+      "name": "protocol_version",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Wire contract revision."
+    },
+    {
+      "path": "event_id",
+      "name": "event_id",
+      "type": "string",
+      "aliases": [
+        "messageId",
+        "id"
+      ],
+      "privacy": "pseudonymous",
+      "description": "Unique event identifier used for deduplication within a tenant. Browser and server can share it.",
+      "role": "identifier"
+    },
+    {
+      "path": "type",
+      "name": "type",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Call kind, such as identify, group or track."
+    },
+    {
+      "path": "event_name",
+      "name": "event_name",
+      "type": "string",
+      "aliases": [
+        "event"
+      ],
+      "privacy": "metadata",
+      "description": "Canonical action. Count verified purchase events once. Exclude purchase_observed browser observations from authoritative sales.",
+      "role": "dimension"
+    },
+    {
+      "path": "segment_event",
+      "name": "segment_event",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Original Segment track label before event name normalization."
+    },
+    {
+      "path": "occurred_at",
+      "name": "occurred_at",
+      "type": "string",
+      "aliases": [
+        "timestamp",
+        "originalTimestamp"
+      ],
+      "privacy": "metadata",
+      "description": "Producer event time with UTC offset, before collector clock correction.",
+      "role": "timestamp"
+    },
+    {
+      "path": "sent_at",
+      "name": "sent_at",
+      "type": "string",
+      "aliases": [
+        "sentAt"
+      ],
+      "privacy": "metadata",
+      "description": "Time the producer flushed the event.",
+      "role": "timestamp"
+    },
+    {
+      "path": "tenant_id",
+      "name": "tenant_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "pseudonymous",
+      "description": "Tenant assigned by the collector from the authenticated source. Producer values are ignored.",
+      "role": "isolation"
+    },
+    {
+      "path": "source",
+      "name": "source",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Origin channel, such as server, web, ios or android. Authority also requires trusted ingestion."
+    },
+    {
+      "path": "environment",
+      "name": "environment",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Test, preview or production environment."
+    },
+    {
+      "path": "build",
+      "name": "build",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Producer build identifier."
+    },
+    {
+      "path": "identity",
+      "name": "identity",
+      "type": "object",
+      "aliases": [],
+      "privacy": "pseudonymous",
+      "description": "Identifiers supplied with this event. Resolved CDP profile IDs are separate.",
+      "role": "identifier"
+    },
+    {
+      "path": "identity.instance_id",
+      "name": "anonymous_id",
+      "type": "string|null",
+      "aliases": [
+        "anonymous_id",
+        "anonymousId",
+        "identity.anonymous_id",
+        "identity.anonymousId",
+        "instance_id",
+        "clientId",
+        "client_id"
+      ],
+      "privacy": "pseudonymous",
+      "description": "Anonymous visitor identifier for a browser or app installation. Can persist after login. Separate from the device, session and resolved profile.",
+      "role": "identifier"
+    },
+    {
+      "path": "identity.user_id",
+      "name": "user_id",
+      "type": "string|null",
+      "aliases": [
+        "userId",
+        "user_id"
+      ],
+      "privacy": "pseudonymous",
+      "description": "Logged-in user ID from the source application, distinct from the CDP profile ID.",
+      "role": "identifier"
+    },
+    {
+      "path": "identity.session_id",
+      "name": "session_id",
+      "type": "string|null",
+      "aliases": [
+        "sessionId",
+        "session_id"
+      ],
+      "privacy": "pseudonymous",
+      "description": "A single visit or session. Multiple sessions may share an anonymous ID.",
+      "role": "identifier"
+    },
+    {
+      "path": "traits",
+      "name": "traits",
+      "type": "object",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Profile attributes subject to consent."
+    },
+    {
+      "path": "traits.email",
+      "name": "email",
+      "type": "string",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Email address of the person."
+    },
+    {
+      "path": "traits.phone",
+      "name": "phone",
+      "type": "string",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Telephone number of the person."
+    },
+    {
+      "path": "traits.first_name",
+      "name": "first_name",
+      "type": "string",
+      "aliases": [
+        "firstName"
+      ],
+      "privacy": "personal",
+      "description": "Given name of the person."
+    },
+    {
+      "path": "traits.last_name",
+      "name": "last_name",
+      "type": "string",
+      "aliases": [
+        "lastName"
+      ],
+      "privacy": "personal",
+      "description": "Family name of the person."
+    },
+    {
+      "path": "traits.city",
+      "name": "city",
+      "type": "string",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "City of the person."
+    },
+    {
+      "path": "traits.region",
+      "name": "region",
+      "type": "string",
+      "aliases": [
+        "state"
+      ],
+      "privacy": "personal",
+      "description": "State or province of the person."
+    },
+    {
+      "path": "traits.postal_code",
+      "name": "postal_code",
+      "type": "string",
+      "aliases": [
+        "postalCode"
+      ],
+      "privacy": "personal",
+      "description": "Postal code of the person."
+    },
+    {
+      "path": "traits.country",
+      "name": "country",
+      "type": "string",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Country of the person."
+    },
+    {
+      "path": "traits.birthdate",
+      "name": "birthdate",
+      "type": "string",
+      "aliases": [
+        "birthday"
+      ],
+      "privacy": "personal",
+      "description": "Date of birth of the person."
+    },
+    {
+      "path": "traits.gender",
+      "name": "gender",
+      "type": "string",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Gender of the person."
+    },
+    {
+      "path": "traits.extra",
+      "name": "extra",
+      "type": "object",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Source-defined profile attributes. Classify each key before use."
+    },
+    {
+      "path": "context",
+      "name": "context",
+      "type": "object",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Capture context, which can contain identifiers and personal data."
+    },
+    {
+      "path": "context.page_url",
+      "name": "page_url",
+      "type": "string|null",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Page URL at capture."
+    },
+    {
+      "path": "context.page_path",
+      "name": "page_path",
+      "type": "string|null",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Page path."
+    },
+    {
+      "path": "context.title",
+      "name": "title",
+      "type": "string|null",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Document title."
+    },
+    {
+      "path": "context.referrer",
+      "name": "referrer",
+      "type": "string|null",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Referring URL."
+    },
+    {
+      "path": "context.referrer_origin",
+      "name": "referrer_origin",
+      "type": "string|null",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Origin of the referring page."
+    },
+    {
+      "path": "context.user_agent",
+      "name": "user_agent",
+      "type": "string|null",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Client user agent."
+    },
+    {
+      "path": "context.ip",
+      "name": "ip",
+      "type": "string|null",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Network address from the server."
+    },
+    {
+      "path": "context.locale",
+      "name": "locale",
+      "type": "string|null",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Language and locale."
+    },
+    {
+      "path": "context.timezone",
+      "name": "timezone",
+      "type": "string|null",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Client time zone."
+    },
+    {
+      "path": "context.campaign",
+      "name": "campaign",
+      "type": "object",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Campaign attribution parameters."
+    },
+    {
+      "path": "context.campaign.source",
+      "name": "source",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Attribution campaign source."
+    },
+    {
+      "path": "context.campaign.medium",
+      "name": "medium",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Attribution campaign medium."
+    },
+    {
+      "path": "context.campaign.name",
+      "name": "name",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Attribution campaign name."
+    },
+    {
+      "path": "context.campaign.term",
+      "name": "term",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Attribution campaign term."
+    },
+    {
+      "path": "context.campaign.content",
+      "name": "content",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Attribution campaign content."
+    },
+    {
+      "path": "context.click_ids",
+      "name": "click_ids",
+      "type": "object",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Attribution identifiers filtered by consent."
+    },
+    {
+      "path": "context.click_ids.gclid",
+      "name": "gclid",
+      "type": "string",
+      "aliases": [],
+      "privacy": "marketing",
+      "description": "Marketing attribution identifier (gclid)."
+    },
+    {
+      "path": "context.click_ids.gbraid",
+      "name": "gbraid",
+      "type": "string",
+      "aliases": [],
+      "privacy": "marketing",
+      "description": "Marketing attribution identifier (gbraid)."
+    },
+    {
+      "path": "context.click_ids.wbraid",
+      "name": "wbraid",
+      "type": "string",
+      "aliases": [],
+      "privacy": "marketing",
+      "description": "Marketing attribution identifier (wbraid)."
+    },
+    {
+      "path": "context.click_ids.fbclid",
+      "name": "fbclid",
+      "type": "string",
+      "aliases": [],
+      "privacy": "marketing",
+      "description": "Marketing attribution identifier (fbclid)."
+    },
+    {
+      "path": "context.click_ids.fbp",
+      "name": "fbp",
+      "type": "string",
+      "aliases": [],
+      "privacy": "marketing",
+      "description": "Marketing attribution identifier (fbp)."
+    },
+    {
+      "path": "context.click_ids.fbc",
+      "name": "fbc",
+      "type": "string",
+      "aliases": [],
+      "privacy": "marketing",
+      "description": "Marketing attribution identifier (fbc)."
+    },
+    {
+      "path": "context.click_ids.ttclid",
+      "name": "ttclid",
+      "type": "string",
+      "aliases": [],
+      "privacy": "marketing",
+      "description": "Marketing attribution identifier (ttclid)."
+    },
+    {
+      "path": "context.click_ids.msclkid",
+      "name": "msclkid",
+      "type": "string",
+      "aliases": [],
+      "privacy": "marketing",
+      "description": "Marketing attribution identifier (msclkid)."
+    },
+    {
+      "path": "context.click_ids.gcl_aw",
+      "name": "gcl_aw",
+      "type": "string",
+      "aliases": [],
+      "privacy": "marketing",
+      "description": "Marketing attribution identifier (gcl_aw)."
+    },
+    {
+      "path": "context.click_ids.ga",
+      "name": "ga",
+      "type": "string",
+      "aliases": [],
+      "privacy": "pseudonymous",
+      "description": "Analytics client ID.",
+      "role": "identifier"
+    },
+    {
+      "path": "context.click_ids.ttp",
+      "name": "ttp",
+      "type": "string",
+      "aliases": [],
+      "privacy": "marketing",
+      "description": "Marketing attribution identifier (ttp)."
+    },
+    {
+      "path": "context.click_ids.sclid",
+      "name": "sclid",
+      "type": "string",
+      "aliases": [],
+      "privacy": "marketing",
+      "description": "Marketing attribution identifier (sclid)."
+    },
+    {
+      "path": "context.click_ids.epik",
+      "name": "epik",
+      "type": "string",
+      "aliases": [],
+      "privacy": "marketing",
+      "description": "Marketing attribution identifier (epik)."
+    },
+    {
+      "path": "context.click_ids.rdt_cid",
+      "name": "rdt_cid",
+      "type": "string",
+      "aliases": [],
+      "privacy": "marketing",
+      "description": "Marketing attribution identifier (rdt_cid)."
+    },
+    {
+      "path": "context.click_ids.twclid",
+      "name": "twclid",
+      "type": "string",
+      "aliases": [],
+      "privacy": "marketing",
+      "description": "Marketing attribution identifier (twclid)."
+    },
+    {
+      "path": "context.click_ids.kx",
+      "name": "kx",
+      "type": "string",
+      "aliases": [],
+      "privacy": "marketing",
+      "description": "Marketing attribution identifier (kx)."
+    },
+    {
+      "path": "context.click_ids.sccid",
+      "name": "sccid",
+      "type": "string",
+      "aliases": [],
+      "privacy": "marketing",
+      "description": "Marketing attribution identifier (sccid)."
+    },
+    {
+      "path": "context.click_ids.aleid",
+      "name": "aleid",
+      "type": "string",
+      "aliases": [],
+      "privacy": "marketing",
+      "description": "Marketing attribution identifier (aleid)."
+    },
+    {
+      "path": "context.click_ids.alart",
+      "name": "alart",
+      "type": "string",
+      "aliases": [],
+      "privacy": "marketing",
+      "description": "Marketing attribution identifier (alart)."
+    },
+    {
+      "path": "context.device",
+      "name": "device",
+      "type": "object",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Device metadata and push registration."
+    },
+    {
+      "path": "context.device.id",
+      "name": "id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "pseudonymous",
+      "description": "Device identifier. Keep distinct from the anonymous visitor ID.",
+      "role": "identifier"
+    },
+    {
+      "path": "context.device.platform",
+      "name": "platform",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Device platform."
+    },
+    {
+      "path": "context.device.os_version",
+      "name": "os_version",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Device operating system version."
+    },
+    {
+      "path": "context.device.app_version",
+      "name": "app_version",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Installed application version."
+    },
+    {
+      "path": "context.device.push_token",
+      "name": "push_token",
+      "type": "string",
+      "aliases": [],
+      "privacy": "sensitive",
+      "description": "Push routing token. Exclude from analytics."
+    },
+    {
+      "path": "context.device.push_permission",
+      "name": "push_permission",
+      "type": "string",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Operating system notification permission, separate from marketing consent."
+    },
+    {
+      "path": "context.library",
+      "name": "library",
+      "type": "object",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Producing SDK."
+    },
+    {
+      "path": "context.library.name",
+      "name": "name",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "SDK name."
+    },
+    {
+      "path": "context.library.version",
+      "name": "version",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "SDK version."
+    },
+    {
+      "path": "integrations",
+      "name": "integrations",
+      "type": "object",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Per-event destination restrictions. Cannot grant consent."
+    },
+    {
+      "path": "consent",
+      "name": "consent",
+      "type": "object",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Capture-time privacy choices."
+    },
+    {
+      "path": "consent.scope",
+      "name": "scope",
+      "type": "string",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Captured consent scope before restrictions."
+    },
+    {
+      "path": "consent.policy_revision",
+      "name": "policy_revision",
+      "type": "string",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Consent policy version."
+    },
+    {
+      "path": "consent.analytics_storage",
+      "name": "analytics_storage",
+      "type": "string",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Analytics storage permission."
+    },
+    {
+      "path": "consent.ad_storage",
+      "name": "ad_storage",
+      "type": "string",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Advertising storage permission."
+    },
+    {
+      "path": "consent.ad_user_data",
+      "name": "ad_user_data",
+      "type": "string",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Permission to share advertising user data."
+    },
+    {
+      "path": "consent.ad_personalization",
+      "name": "ad_personalization",
+      "type": "string",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Personalized ads permission."
+    },
+    {
+      "path": "consent.region",
+      "name": "region",
+      "type": "string",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Consent jurisdiction."
+    },
+    {
+      "path": "consent.gpc",
+      "name": "gpc",
+      "type": "boolean",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Global Privacy Control signal."
+    },
+    {
+      "path": "properties",
+      "name": "properties",
+      "type": "object",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Event-specific attributes. Custom keys are open and require their own definitions."
+    },
+    {
+      "path": "properties.currency",
+      "name": "currency",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Three-letter currency code. Group all monetary sums by currency. Never add different currencies.",
+      "events": [
+        "product_view",
+        "product_list_item_selected",
+        "product_added",
+        "product_removed",
+        "product_added_to_wishlist",
+        "cart_view",
+        "coupon_applied",
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "refund",
+        "checkout_abandoned",
+        "lead"
+      ],
+      "role": "dimension",
+      "webhookEvents": [
+        "order_completed",
+        "order_refunded"
+      ]
+    },
+    {
+      "path": "properties.value_minor",
+      "name": "event_value",
+      "type": "integer",
+      "aliases": [
+        "value"
+      ],
+      "privacy": "metadata",
+      "description": "Legacy event value with source-dependent meaning. Never assume it is merchandise revenue, order total or refund. Do not sum it with named amounts.",
+      "events": [
+        "product_view",
+        "product_list_item_selected",
+        "product_added",
+        "product_removed",
+        "product_added_to_wishlist",
+        "cart_view",
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "refund",
+        "checkout_abandoned",
+        "lead"
+      ],
+      "unit": "minor",
+      "currency": "properties.currency",
+      "role": "legacy",
+      "majorAliases": [
+        "value"
+      ],
+      "sourceMappings": [
+        {
+          "key": "value_minor",
+          "source": "node.trackOrder",
+          "event": "purchase",
+          "path": "valueMinor",
+          "unit": "minor"
+        },
+        {
+          "key": "value_minor",
+          "source": "stripe",
+          "event": "order_completed",
+          "path": "amount_paid",
+          "unit": "minor"
+        }
+      ],
+      "webhookEvents": [
+        "order_completed",
+        "order_refunded"
+      ]
+    },
+    {
+      "path": "properties.revenue_minor",
+      "name": "revenue",
+      "type": "integer",
+      "aliases": [
+        "revenue"
+      ],
+      "privacy": "metadata",
+      "description": "Merchandise revenue after discounts, excluding shipping and tax. Only a verified purchase counts as revenue. Never infer from value_minor, subtotal or order total.",
+      "events": [
+        "purchase_observed",
+        "purchase"
+      ],
+      "unit": "minor",
+      "currency": "properties.currency",
+      "role": "measure",
+      "majorAliases": [
+        "revenue"
+      ],
+      "sourceMappings": [
+        {
+          "key": "revenue_minor",
+          "source": "node.trackOrder",
+          "event": "purchase",
+          "path": "revenue",
+          "unit": "major"
+        }
+      ]
+    },
+    {
+      "path": "properties.order_total_minor",
+      "name": "order_total",
+      "type": "integer",
+      "aliases": [
+        "total",
+        "order_total",
+        "orderTotal"
+      ],
+      "privacy": "metadata",
+      "description": "Full order amount including applicable shipping and tax. For checkout events this is a quote. Never infer merchandise revenue from this amount.",
+      "events": [
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "checkout_abandoned"
+      ],
+      "unit": "minor",
+      "currency": "properties.currency",
+      "role": "measure",
+      "majorAliases": [
+        "total",
+        "order_total",
+        "orderTotal"
+      ],
+      "sourceMappings": [
+        {
+          "key": "order_total_minor",
+          "source": "engine",
+          "event": "purchase",
+          "path": "totalMinor",
+          "unit": "minor"
+        },
+        {
+          "key": "order_total_minor",
+          "source": "engine",
+          "event": "purchase",
+          "path": "total_price",
+          "unit": "major"
+        },
+        {
+          "key": "order_total_minor",
+          "source": "shopify_pixel",
+          "event": "purchase_observed",
+          "path": "data.checkout.totalPrice.amount",
+          "unit": "major"
+        },
+        {
+          "key": "order_total_minor",
+          "source": "shopify_pixel",
+          "event": "checkout_started",
+          "path": "data.checkout.totalPrice.amount",
+          "unit": "major"
+        },
+        {
+          "key": "order_total_minor",
+          "source": "shopify_pixel",
+          "event": "checkout_step",
+          "path": "data.checkout.totalPrice.amount",
+          "unit": "major"
+        },
+        {
+          "key": "order_total_minor",
+          "source": "node.trackOrder",
+          "event": "purchase",
+          "path": "total",
+          "unit": "major"
+        },
+        {
+          "key": "order_total_minor",
+          "source": "stripe",
+          "event": "order_completed",
+          "path": "amount_total",
+          "unit": "minor"
+        },
+        {
+          "key": "order_total_minor",
+          "source": "shopify",
+          "event": "order_completed",
+          "path": "current_total_price",
+          "unit": "major"
+        },
+        {
+          "key": "order_total_minor",
+          "source": "shopify",
+          "event": "order_completed",
+          "path": "total_price",
+          "unit": "major"
+        },
+        {
+          "key": "order_total_minor",
+          "source": "shopify",
+          "event": "checkout_started",
+          "path": "current_total_price",
+          "unit": "major"
+        },
+        {
+          "key": "order_total_minor",
+          "source": "shopify",
+          "event": "checkout_started",
+          "path": "total_price",
+          "unit": "major"
+        }
+      ],
+      "webhookEvents": [
+        "order_completed"
+      ]
+    },
+    {
+      "path": "properties.subtotal_minor",
+      "name": "subtotal",
+      "type": "integer",
+      "aliases": [
+        "subtotal"
+      ],
+      "privacy": "metadata",
+      "description": "Source-reported subtotal after discounts and before shipping and tax. Keep separate from reported revenue.",
+      "events": [
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "checkout_abandoned"
+      ],
+      "unit": "minor",
+      "currency": "properties.currency",
+      "role": "measure",
+      "majorAliases": [
+        "subtotal"
+      ],
+      "sourceMappings": [
+        {
+          "key": "subtotal_minor",
+          "source": "shopify",
+          "event": "order_completed",
+          "path": "current_subtotal_price",
+          "unit": "major"
+        },
+        {
+          "key": "subtotal_minor",
+          "source": "shopify",
+          "event": "order_completed",
+          "path": "subtotal_price",
+          "unit": "major"
+        },
+        {
+          "key": "subtotal_minor",
+          "source": "shopify",
+          "event": "checkout_started",
+          "path": "current_subtotal_price",
+          "unit": "major"
+        },
+        {
+          "key": "subtotal_minor",
+          "source": "shopify",
+          "event": "checkout_started",
+          "path": "subtotal_price",
+          "unit": "major"
+        }
+      ],
+      "webhookEvents": [
+        "order_completed"
+      ]
+    },
+    {
+      "path": "properties.shipping_minor",
+      "name": "shipping",
+      "type": "integer",
+      "aliases": [
+        "shipping"
+      ],
+      "privacy": "metadata",
+      "description": "Shipping charge reported for this checkout or order.",
+      "events": [
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "checkout_abandoned"
+      ],
+      "unit": "minor",
+      "currency": "properties.currency",
+      "role": "measure",
+      "majorAliases": [
+        "shipping"
+      ],
+      "sourceMappings": [
+        {
+          "key": "shipping_minor",
+          "source": "node.trackOrder",
+          "event": "purchase",
+          "path": "shippingMinor",
+          "unit": "minor"
+        }
+      ]
+    },
+    {
+      "path": "properties.tax_minor",
+      "name": "tax",
+      "type": "integer",
+      "aliases": [
+        "tax"
+      ],
+      "privacy": "metadata",
+      "description": "Tax reported on the checkout or order.",
+      "events": [
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "checkout_abandoned"
+      ],
+      "unit": "minor",
+      "currency": "properties.currency",
+      "role": "measure",
+      "majorAliases": [
+        "tax"
+      ],
+      "sourceMappings": [
+        {
+          "key": "tax_minor",
+          "source": "node.trackOrder",
+          "event": "purchase",
+          "path": "taxMinor",
+          "unit": "minor"
+        }
+      ]
+    },
+    {
+      "path": "properties.discount_minor",
+      "name": "discount",
+      "type": "integer",
+      "aliases": [
+        "discount"
+      ],
+      "privacy": "metadata",
+      "description": "Positive amount discounted. Do not subtract it again from reported after-discount revenue.",
+      "events": [
+        "coupon_applied",
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "checkout_abandoned"
+      ],
+      "unit": "minor",
+      "currency": "properties.currency",
+      "role": "measure",
+      "majorAliases": [
+        "discount"
+      ]
+    },
+    {
+      "path": "properties.cumulative_refund_minor",
+      "name": "cumulative_refund",
+      "type": "integer",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Refunds to date on this order when no individual amount is available. Never add snapshots together or to individual refunds.",
+      "events": [
+        "refund"
+      ],
+      "unit": "minor",
+      "currency": "properties.currency",
+      "role": "snapshot",
+      "majorAliases": [],
+      "sourceMappings": [
+        {
+          "key": "cumulative_refund_minor",
+          "source": "engine",
+          "event": "refund",
+          "path": "refundedMinor",
+          "unit": "minor"
+        }
+      ]
+    },
+    {
+      "path": "properties.refund_minor",
+      "name": "refund",
+      "type": "integer",
+      "aliases": [
+        "refund",
+        "refund_amount",
+        "refundAmount",
+        "total"
+      ],
+      "privacy": "metadata",
+      "description": "Positive amount returned to the buyer on a refund. Account for it once, separately from purchase revenue.",
+      "events": [
+        "refund"
+      ],
+      "unit": "minor",
+      "currency": "properties.currency",
+      "role": "measure",
+      "majorAliases": [
+        "refund",
+        "refund_amount",
+        "refundAmount",
+        "total"
+      ],
+      "sourceMappings": [
+        {
+          "key": "refund_minor",
+          "source": "engine",
+          "event": "refund",
+          "path": "amountMinor",
+          "unit": "minor"
+        },
+        {
+          "key": "refund_minor",
+          "source": "shopify",
+          "event": "order_refunded",
+          "path": "transactions[].amount",
+          "unit": "major"
+        },
+        {
+          "key": "refund_minor",
+          "source": "stripe",
+          "event": "order_refunded",
+          "path": "amount",
+          "unit": "minor"
+        }
+      ],
+      "webhookEvents": [
+        "order_refunded"
+      ]
+    },
+    {
+      "path": "properties.items",
+      "name": "items",
+      "type": "array",
+      "aliases": [
+        "products"
+      ],
+      "privacy": "metadata",
+      "description": "Products in the event.",
+      "events": [
+        "product_view",
+        "product_list_item_selected",
+        "product_added",
+        "product_removed",
+        "product_added_to_wishlist",
+        "cart_view",
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "refund",
+        "checkout_abandoned"
+      ],
+      "webhookEvents": [
+        "order_completed"
+      ]
+    },
+    {
+      "path": "properties.items[].price_minor",
+      "name": "unit_price",
+      "type": "integer",
+      "aliases": [
+        "unit_price_minor",
+        "items[].unit_price_minor",
+        "products[].price"
+      ],
+      "privacy": "metadata",
+      "description": "Unit price of one item before multiplying by quantity. Segment products[].price is in major units.",
+      "events": [
+        "product_view",
+        "product_list_item_selected",
+        "product_added",
+        "product_removed",
+        "product_added_to_wishlist",
+        "cart_view",
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "refund",
+        "checkout_abandoned"
+      ],
+      "unit": "minor",
+      "currency": "properties.currency",
+      "role": "measure",
+      "majorAliases": [
+        "products[].price"
+      ],
+      "webhookEvents": [
+        "order_completed"
+      ]
+    },
+    {
+      "path": "properties.items[].quantity",
+      "name": "quantity",
+      "type": "integer",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Count of units of this item. Defaults to one.",
+      "events": [
+        "product_view",
+        "product_list_item_selected",
+        "product_added",
+        "product_removed",
+        "product_added_to_wishlist",
+        "cart_view",
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "refund",
+        "checkout_abandoned"
+      ],
+      "unit": "count",
+      "webhookEvents": [
+        "order_completed"
+      ]
+    },
+    {
+      "path": "properties.items[].item_id",
+      "name": "item_id",
+      "type": "string",
+      "aliases": [
+        "products[].product_id"
+      ],
+      "privacy": "metadata",
+      "description": "Product identifier on a line item.",
+      "events": [
+        "product_view",
+        "product_list_item_selected",
+        "product_added",
+        "product_removed",
+        "product_added_to_wishlist",
+        "cart_view",
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "refund",
+        "checkout_abandoned"
+      ],
+      "webhookEvents": [
+        "order_completed"
+      ]
+    },
+    {
+      "path": "properties.items[].variant_id",
+      "name": "variant_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Product variant identifier on a line item.",
+      "events": [
+        "product_view",
+        "product_list_item_selected",
+        "product_added",
+        "product_removed",
+        "product_added_to_wishlist",
+        "cart_view",
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "refund",
+        "checkout_abandoned"
+      ],
+      "webhookEvents": [
+        "order_completed"
+      ]
+    },
+    {
+      "path": "properties.items[].sku",
+      "name": "sku",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Stock keeping unit.",
+      "events": [
+        "product_view",
+        "product_list_item_selected",
+        "product_added",
+        "product_removed",
+        "product_added_to_wishlist",
+        "cart_view",
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "refund",
+        "checkout_abandoned"
+      ],
+      "webhookEvents": [
+        "order_completed"
+      ]
+    },
+    {
+      "path": "properties.items[].name",
+      "name": "name",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Product display name.",
+      "events": [
+        "product_view",
+        "product_list_item_selected",
+        "product_added",
+        "product_removed",
+        "product_added_to_wishlist",
+        "cart_view",
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "refund",
+        "checkout_abandoned"
+      ],
+      "webhookEvents": [
+        "order_completed"
+      ]
+    },
+    {
+      "path": "properties.items[].brand",
+      "name": "brand",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Product brand.",
+      "events": [
+        "product_view",
+        "product_list_item_selected",
+        "product_added",
+        "product_removed",
+        "product_added_to_wishlist",
+        "cart_view",
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "refund",
+        "checkout_abandoned"
+      ],
+      "webhookEvents": [
+        "order_completed"
+      ]
+    },
+    {
+      "path": "properties.items[].category",
+      "name": "category",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Product category.",
+      "events": [
+        "product_view",
+        "product_list_item_selected",
+        "product_added",
+        "product_removed",
+        "product_added_to_wishlist",
+        "cart_view",
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "refund",
+        "checkout_abandoned"
+      ],
+      "webhookEvents": [
+        "order_completed"
+      ]
+    },
+    {
+      "path": "properties.items[].variant",
+      "name": "variant",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Product variant label.",
+      "events": [
+        "product_view",
+        "product_list_item_selected",
+        "product_added",
+        "product_removed",
+        "product_added_to_wishlist",
+        "cart_view",
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "refund",
+        "checkout_abandoned"
+      ],
+      "webhookEvents": [
+        "order_completed"
+      ]
+    },
+    {
+      "path": "properties.coupon",
+      "name": "coupon",
+      "type": "string",
+      "aliases": [
+        "coupon_id"
+      ],
+      "privacy": "unclassified",
+      "description": "Applied or removed coupon code.",
+      "events": [
+        "coupon_applied",
+        "coupon_removed",
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "checkout_abandoned"
+      ],
+      "aliasEvents": [
+        "coupon_applied",
+        "coupon_removed"
+      ]
+    },
+    {
+      "path": "properties.order_id",
+      "name": "order_id",
+      "type": "string",
+      "aliases": [
+        "orderId"
+      ],
+      "privacy": "pseudonymous",
+      "description": "Order identifier used to reconcile sale and refund events.",
+      "events": [
+        "purchase_observed",
+        "purchase",
+        "refund",
+        "fulfillment_created",
+        "review_submitted",
+        "review_published",
+        "review_rejected",
+        "review_replied",
+        "review_flagged_1star",
+        "review_request_eligible",
+        "review_request_ineligible",
+        "ticket_created",
+        "ticket_replied",
+        "ticket_resolved",
+        "csat_submitted"
+      ],
+      "role": "identifier",
+      "webhookEvents": [
+        "order_completed",
+        "order_refunded"
+      ]
+    },
+    {
+      "path": "properties.group_id",
+      "name": "group_id",
+      "type": "string",
+      "aliases": [
+        "groupId",
+        "group_id"
+      ],
+      "privacy": "pseudonymous",
+      "description": "Account or organization ID associated with the person.",
+      "events": [
+        "group"
+      ],
+      "role": "identifier"
+    },
+    {
+      "path": "properties.previous_id",
+      "name": "previous_id",
+      "type": "string",
+      "aliases": [
+        "previousId",
+        "previous_id"
+      ],
+      "privacy": "pseudonymous",
+      "description": "Previous identifier in an identity alias call.",
+      "events": [
+        "alias"
+      ],
+      "role": "identifier"
+    },
+    {
+      "path": "properties.variant_id",
+      "name": "variant_id",
+      "type": "string",
+      "aliases": [
+        "variation_id"
+      ],
+      "privacy": "metadata",
+      "description": "Assigned experiment variant.",
+      "events": [
+        "experiment_exposed"
+      ]
+    },
+    {
+      "path": "properties.accepts_marketing",
+      "name": "accepts_marketing",
+      "type": "boolean",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Source-reported marketing preference, separate from event consent.",
+      "events": [
+        "customer_created"
+      ]
+    },
+    {
+      "path": "properties.duration_s",
+      "name": "duration_s",
+      "type": "number",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Video duration.",
+      "events": [
+        "video_started",
+        "video_completed"
+      ],
+      "unit": "seconds"
+    },
+    {
+      "path": "properties.percent",
+      "name": "percent",
+      "type": "number",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Video playback progress from zero to 100.",
+      "events": [
+        "video_progress"
+      ],
+      "unit": "percent"
+    },
+    {
+      "path": "properties.rating",
+      "name": "rating",
+      "type": "integer",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Product review rating from one to five.",
+      "events": [
+        "review_submitted",
+        "review_published",
+        "review_rejected",
+        "review_replied",
+        "review_flagged_1star"
+      ],
+      "unit": "stars"
+    },
+    {
+      "path": "properties.score",
+      "name": "score",
+      "type": "integer",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Customer support feedback score.",
+      "events": [
+        "csat_submitted"
+      ]
+    },
+    {
+      "path": "properties.verified_buyer",
+      "name": "verified_buyer",
+      "type": "boolean",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Review author has a verified purchase.",
+      "events": [
+        "review_submitted",
+        "review_published",
+        "review_rejected",
+        "review_replied",
+        "review_flagged_1star"
+      ]
+    },
+    {
+      "path": "properties.is_holdout",
+      "name": "is_holdout",
+      "type": "boolean",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Assignment to the experiment holdout population.",
+      "events": [
+        "experiment_exposed"
+      ]
+    },
+    {
+      "path": "properties.recovery_url",
+      "name": "recovery_url",
+      "type": "string",
+      "aliases": [],
+      "privacy": "sensitive",
+      "description": "Link to resume an abandoned checkout. Exclude from analytics.",
+      "events": [
+        "checkout_abandoned"
+      ]
+    },
+    {
+      "path": "properties.eligible_at",
+      "name": "eligible_at",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Time the review request becomes eligible.",
+      "events": [
+        "review_request_eligible"
+      ],
+      "role": "timestamp"
+    },
+    {
+      "path": "properties.checkout_id",
+      "name": "checkout_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "pseudonymous",
+      "description": "Checkout identifier.",
+      "events": [
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "checkout_abandoned"
+      ],
+      "role": "identifier"
+    },
+    {
+      "path": "properties.cart_id",
+      "name": "cart_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "pseudonymous",
+      "description": "Shopping cart identifier.",
+      "events": [
+        "coupon_applied",
+        "coupon_removed",
+        "checkout_abandoned"
+      ],
+      "role": "identifier"
+    },
+    {
+      "path": "properties.wishlist_id",
+      "name": "wishlist_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "pseudonymous",
+      "description": "Wishlist identifier.",
+      "events": [
+        "product_added_to_wishlist"
+      ],
+      "role": "identifier"
+    },
+    {
+      "path": "properties.refund_id",
+      "name": "refund_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "pseudonymous",
+      "description": "Refund transaction identifier.",
+      "events": [
+        "refund"
+      ],
+      "role": "identifier",
+      "webhookEvents": [
+        "order_refunded"
+      ]
+    },
+    {
+      "path": "properties.customer_id",
+      "name": "customer_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "pseudonymous",
+      "description": "Customer in the source system identifier.",
+      "events": [
+        "customer_created",
+        "review_request_eligible",
+        "review_request_ineligible",
+        "ticket_created",
+        "ticket_replied",
+        "ticket_resolved",
+        "csat_submitted"
+      ],
+      "role": "identifier",
+      "webhookEvents": [
+        "order_completed",
+        "order_refunded"
+      ]
+    },
+    {
+      "path": "properties.message_id",
+      "name": "message_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "pseudonymous",
+      "description": "Delivered message, distinct from the event identifier.",
+      "events": [
+        "message_sent",
+        "message_delivered",
+        "message_impression",
+        "message_opened",
+        "message_clicked",
+        "message_dismissed",
+        "message_bounced",
+        "message_complained",
+        "message_unsubscribed",
+        "message_retracted"
+      ],
+      "role": "identifier"
+    },
+    {
+      "path": "properties.journey_run_id",
+      "name": "journey_run_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "pseudonymous",
+      "description": "Journey execution identifier.",
+      "events": [
+        "message_sent",
+        "message_delivered",
+        "message_impression",
+        "message_opened",
+        "message_clicked",
+        "message_dismissed",
+        "message_bounced",
+        "message_complained",
+        "message_unsubscribed",
+        "message_retracted"
+      ],
+      "role": "identifier"
+    },
+    {
+      "path": "properties.review_id",
+      "name": "review_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "pseudonymous",
+      "description": "Product review identifier.",
+      "events": [
+        "review_submitted",
+        "review_published",
+        "review_rejected",
+        "review_replied",
+        "review_flagged_1star"
+      ],
+      "role": "identifier"
+    },
+    {
+      "path": "properties.question_id",
+      "name": "question_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "pseudonymous",
+      "description": "Product question identifier.",
+      "events": [
+        "question_submitted",
+        "question_answered"
+      ],
+      "role": "identifier"
+    },
+    {
+      "path": "properties.answer_id",
+      "name": "answer_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "pseudonymous",
+      "description": "Product answer identifier.",
+      "events": [
+        "question_answered"
+      ],
+      "role": "identifier"
+    },
+    {
+      "path": "properties.ticket_id",
+      "name": "ticket_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "pseudonymous",
+      "description": "Support ticket identifier.",
+      "events": [
+        "ticket_created",
+        "ticket_replied",
+        "ticket_resolved",
+        "csat_submitted"
+      ],
+      "role": "identifier"
+    },
+    {
+      "path": "properties.name",
+      "name": "name",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Page or screen name.",
+      "events": [
+        "screen_view"
+      ]
+    },
+    {
+      "path": "properties.category",
+      "name": "category",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Page or screen category.",
+      "events": [
+        "screen_view"
+      ]
+    },
+    {
+      "path": "properties.title",
+      "name": "title",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Displayed content title.",
+      "events": [
+        "collection_view",
+        "video_started",
+        "video_progress",
+        "video_completed"
+      ]
+    },
+    {
+      "path": "properties.query",
+      "name": "query",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "User search query.",
+      "events": [
+        "search"
+      ]
+    },
+    {
+      "path": "properties.file_name",
+      "name": "file_name",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Downloaded file name.",
+      "events": [
+        "file_downloaded"
+      ]
+    },
+    {
+      "path": "properties.url",
+      "name": "url",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Clicked or downloaded URL.",
+      "events": [
+        "file_downloaded",
+        "message_clicked"
+      ]
+    },
+    {
+      "path": "properties.comment",
+      "name": "comment",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Customer support feedback.",
+      "events": [
+        "csat_submitted"
+      ]
+    },
+    {
+      "path": "properties.reason",
+      "name": "reason",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Reason supplied for this action.",
+      "events": [
+        "message_dismissed",
+        "message_bounced",
+        "message_unsubscribed",
+        "message_retracted",
+        "push_token_revoked",
+        "review_rejected",
+        "review_request_ineligible"
+      ]
+    },
+    {
+      "path": "properties.collection_id",
+      "name": "collection_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Product collection ID.",
+      "events": [
+        "collection_view"
+      ]
+    },
+    {
+      "path": "properties.list_id",
+      "name": "list_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Product or subscription list ID, depending on event.",
+      "events": [
+        "product_list_item_selected",
+        "message_unsubscribed"
+      ]
+    },
+    {
+      "path": "properties.list_name",
+      "name": "list_name",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Product list name.",
+      "events": [
+        "product_list_item_selected"
+      ]
+    },
+    {
+      "path": "properties.promotion_id",
+      "name": "promotion_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Promotion ID.",
+      "events": [
+        "promotion_viewed",
+        "promotion_selected"
+      ]
+    },
+    {
+      "path": "properties.promotion_name",
+      "name": "promotion_name",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Promotion label.",
+      "events": [
+        "promotion_viewed",
+        "promotion_selected"
+      ]
+    },
+    {
+      "path": "properties.creative",
+      "name": "creative",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Promotion creative.",
+      "events": [
+        "promotion_viewed",
+        "promotion_selected"
+      ]
+    },
+    {
+      "path": "properties.slot",
+      "name": "slot",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Promotion placement.",
+      "events": [
+        "promotion_viewed",
+        "promotion_selected"
+      ]
+    },
+    {
+      "path": "properties.step",
+      "name": "step",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Checkout stage.",
+      "events": [
+        "checkout_started",
+        "checkout_step",
+        "purchase_observed",
+        "purchase",
+        "checkout_abandoned"
+      ]
+    },
+    {
+      "path": "properties.form_id",
+      "name": "form_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Form ID.",
+      "events": [
+        "lead",
+        "form_submitted"
+      ]
+    },
+    {
+      "path": "properties.form_name",
+      "name": "form_name",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Form name.",
+      "events": [
+        "form_submitted"
+      ]
+    },
+    {
+      "path": "properties.method",
+      "name": "method",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Sign-up or login method.",
+      "events": [
+        "sign_up",
+        "user_logged_in"
+      ]
+    },
+    {
+      "path": "properties.content_id",
+      "name": "content_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Content ID.",
+      "events": [
+        "content_view"
+      ]
+    },
+    {
+      "path": "properties.content_type",
+      "name": "content_type",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Content format.",
+      "events": [
+        "content_view"
+      ]
+    },
+    {
+      "path": "properties.video_id",
+      "name": "video_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Video ID.",
+      "events": [
+        "video_started",
+        "video_progress",
+        "video_completed"
+      ]
+    },
+    {
+      "path": "properties.provider",
+      "name": "provider",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Video or messaging service.",
+      "events": [
+        "video_started",
+        "video_progress",
+        "video_completed",
+        "message_sent",
+        "message_delivered",
+        "message_impression",
+        "message_opened",
+        "message_clicked",
+        "message_dismissed",
+        "message_bounced",
+        "message_complained",
+        "message_unsubscribed",
+        "message_retracted"
+      ],
+      "webhookEvents": [
+        "order_completed",
+        "order_refunded"
+      ]
+    },
+    {
+      "path": "properties.file_extension",
+      "name": "file_extension",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Downloaded file extension.",
+      "events": [
+        "file_downloaded"
+      ]
+    },
+    {
+      "path": "properties.channel",
+      "name": "channel",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Messaging or support channel.",
+      "events": [
+        "message_sent",
+        "message_delivered",
+        "message_impression",
+        "message_opened",
+        "message_clicked",
+        "message_dismissed",
+        "message_bounced",
+        "message_complained",
+        "message_unsubscribed",
+        "message_retracted",
+        "ticket_created",
+        "ticket_replied",
+        "ticket_resolved",
+        "csat_submitted"
+      ]
+    },
+    {
+      "path": "properties.campaign_id",
+      "name": "campaign_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Messaging campaign ID.",
+      "events": [
+        "message_sent",
+        "message_delivered",
+        "message_impression",
+        "message_opened",
+        "message_clicked",
+        "message_dismissed",
+        "message_bounced",
+        "message_complained",
+        "message_unsubscribed",
+        "message_retracted"
+      ]
+    },
+    {
+      "path": "properties.flow_id",
+      "name": "flow_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Messaging flow ID.",
+      "events": [
+        "message_sent",
+        "message_delivered",
+        "message_impression",
+        "message_opened",
+        "message_clicked",
+        "message_dismissed",
+        "message_bounced",
+        "message_complained",
+        "message_unsubscribed",
+        "message_retracted"
+      ]
+    },
+    {
+      "path": "properties.journey_id",
+      "name": "journey_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Customer journey ID.",
+      "events": [
+        "message_sent",
+        "message_delivered",
+        "message_impression",
+        "message_opened",
+        "message_clicked",
+        "message_dismissed",
+        "message_bounced",
+        "message_complained",
+        "message_unsubscribed",
+        "message_retracted"
+      ]
+    },
+    {
+      "path": "properties.step_id",
+      "name": "step_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Journey step ID.",
+      "events": [
+        "message_sent",
+        "message_delivered",
+        "message_impression",
+        "message_opened",
+        "message_clicked",
+        "message_dismissed",
+        "message_bounced",
+        "message_complained",
+        "message_unsubscribed",
+        "message_retracted"
+      ]
+    },
+    {
+      "path": "properties.template_id",
+      "name": "template_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Message template ID.",
+      "events": [
+        "message_sent",
+        "message_delivered",
+        "message_impression",
+        "message_opened",
+        "message_clicked",
+        "message_dismissed",
+        "message_bounced",
+        "message_complained",
+        "message_unsubscribed",
+        "message_retracted"
+      ]
+    },
+    {
+      "path": "properties.link_id",
+      "name": "link_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Clicked message link ID.",
+      "events": [
+        "message_clicked"
+      ]
+    },
+    {
+      "path": "properties.bounce_type",
+      "name": "bounce_type",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Delivery failure category.",
+      "events": [
+        "message_bounced"
+      ]
+    },
+    {
+      "path": "properties.platform",
+      "name": "platform",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Push registration platform.",
+      "events": [
+        "push_token_registered",
+        "push_token_revoked"
+      ]
+    },
+    {
+      "path": "properties.app_version",
+      "name": "app_version",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Application version for push registration.",
+      "events": [
+        "push_token_registered"
+      ]
+    },
+    {
+      "path": "properties.experiment_id",
+      "name": "experiment_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Experiment ID.",
+      "events": [
+        "experiment_exposed"
+      ]
+    },
+    {
+      "path": "properties.flag_key",
+      "name": "flag_key",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Feature flag key.",
+      "events": [
+        "experiment_exposed"
+      ]
+    },
+    {
+      "path": "properties.assignment_source",
+      "name": "assignment_source",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Origin of the experiment assignment.",
+      "events": [
+        "experiment_exposed"
+      ]
+    },
+    {
+      "path": "properties.product_id",
+      "name": "product_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Product referenced by a review or question.",
+      "events": [
+        "review_submitted",
+        "review_published",
+        "review_rejected",
+        "review_replied",
+        "review_flagged_1star",
+        "question_submitted",
+        "question_answered"
+      ]
+    },
+    {
+      "path": "properties.status",
+      "name": "status",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Support ticket status.",
+      "events": [
+        "ticket_created",
+        "ticket_replied",
+        "ticket_resolved",
+        "csat_submitted"
+      ]
+    },
+    {
+      "path": "properties.priority",
+      "name": "priority",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Support ticket priority.",
+      "events": [
+        "ticket_created",
+        "ticket_replied",
+        "ticket_resolved",
+        "csat_submitted"
+      ]
+    }
   ]
 }

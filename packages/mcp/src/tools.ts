@@ -1,10 +1,13 @@
 // Transport-agnostic agent tool registry powering both the MCP stdio server and the archway-connections CLI.
 // Read/dry-run tools execute directly; mutating tools emit a structured Decision Card proposal by default
 // and only execute when confirm=true AND allowMutations=true (CONNECTIONS_MCP_ALLOW_MUTATIONS=1).
-import { applyConsentGate, ConsentScope, effectiveScope, EventName, parseEvent, verifyWebhookSignature } from "@archwayai/connections-spec";
-import { evaluateFilter, FilterInputSchema, formatFilterExpression, validateConnectionsConfig, validateExternalWarehouseSql, validateReadOnlySql } from "@archwayai/connections-sdk";
+import {
+  applyConsentGate, ConsentScope, currencyExponent, effectiveScope, EventName, formatMinor,
+  lookupEventFields, parseEvent, PROTOCOL_VERSION, toMinor, verifyWebhookSignature,
+} from "@archwayai/connections-spec";
+import { evaluateFilter, FilterInputSchema, formatFilterExpression, MoneyMappingSchema, validateConnectionsConfig, validateExternalWarehouseSql, validateReadOnlySql } from "@archwayai/connections-sdk";
 import { z } from "zod";
-import { isCdpTraitKey } from "./admin-client.ts";
+import { AdminApiError, DestinationMoneyRevision, isCdpTraitKey } from "./admin-client.ts";
 import type { ConnectionsAdminClient } from "./admin-client.ts";
 import { buildDecisionCard, gateMutation } from "./decision.ts";
 
@@ -62,6 +65,25 @@ function validateRetlSql(query: string, driver: z.infer<typeof RetlDriver>) {
   return driver === "postgres" || driver === "clickhouse" ? validateReadOnlySql(query) : validateExternalWarehouseSql(query);
 }
 
+const DescribeFields = z.strictObject({
+  field: z.string().trim().min(1).max(256).describe("Canonical path, name or alias such as identity.instance_id, anonymous_id or revenue").optional(),
+  event_name: EventName.describe("Canonical event name, e.g. purchase or refund").optional(),
+});
+
+const MoneyInput = z.strictObject({
+  currency: z.string().regex(/^[A-Za-z]{3}$/).toUpperCase().describe("Three-letter currency code, e.g. USD, JPY or KWD"),
+  minor: z.int().nonnegative().describe("Amount in integer minor units").optional(),
+  decimal: z.string().max(128).regex(/^\d+(?:\.\d+)?$/).describe("Major-unit decimal string, e.g. 12.34").optional(),
+}).refine((input) => (input.minor === undefined) !== (input.decimal === undefined), "Supply exactly one of minor or decimal");
+
+const DestinationMoneyInput = z.strictObject({
+  workspace: WorkspaceRef,
+  destination_id: UuidRef,
+  money: MoneyMappingSchema,
+  revision: DestinationMoneyRevision.optional().describe("Exact revision from the reviewed Decision Card"),
+  confirm: z.boolean().default(false),
+});
+
 const FilterArgSchema = z.union([
   z.string().min(1).max(2048),
   z.record(z.string(), z.unknown()),
@@ -106,6 +128,35 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const list: ToolDefinition<any>[] = [
     // ---- Offline / Local Tools (zero network, zero secrets required) ----
+    {
+      name: "connections_describe_fields",
+      description:
+        "Look up event fields, aliases, units, privacy and applicable events offline. Omit both arguments for the full catalog. Use event_name to resolve ambiguous aliases such as total. Returns metadata only.",
+      inputSchema: DescribeFields,
+      annotations: READ_LOCAL,
+      async execute(input: z.infer<typeof DescribeFields>) {
+        const fields = lookupEventFields(input);
+        const result = { version: PROTOCOL_VERSION, fields };
+        if (!fields.length) return { ...result, message: "No matching fields in this catalog. Check the field and event_name." };
+        if (input.field && fields.length > 1) {
+          return { ...result, message: "Ambiguous field. Specify event_name or a canonical path to select one match." };
+        }
+        return result;
+      },
+    },
+    {
+      name: "connections_money",
+      description:
+        "Convert one nonnegative amount offline. Supply currency and exactly one of minor (safe integer) or decimal (major-unit string). Extra decimal digits round half up. Returns minor units, currency exponent and an exact decimal string.",
+      inputSchema: MoneyInput,
+      annotations: READ_LOCAL,
+      async execute(input: z.infer<typeof MoneyInput>) {
+        const { currency } = input;
+        const minor = input.minor ?? toMinor(input.decimal, currency);
+        if (minor === undefined) return { error: "Amount exceeds the safe integer range in minor units." };
+        return { currency, exponent: currencyExponent(currency), minor, decimal: formatMinor(minor, currency) };
+      },
+    },
     {
       name: "connections_evaluate_filter",
       description:
@@ -282,16 +333,18 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
     },
     {
       name: "connections_test_send",
-      description: "Dry-run a sample or custom event through consent gating, destination `when` filter, and adapter mapping in test mode (never sends live production traffic).",
+      description: "Test a sample or custom event through source filters, consent and mapping. Some adapters transmit test events to vendor endpoints.",
       inputSchema: z.object({
         workspace: WorkspaceRef,
         destination_id: UuidRef,
+        source_id: z.uuid().optional().describe("Workspace source UUID to simulate, required for source-restricted destinations"),
         event: z.record(z.string(), z.unknown()).optional().describe("Optional custom event payload; omits to use the server's sample purchase event"),
       }),
       annotations: READ_API,
       async execute(input, ctx) {
         return requireClient(ctx).testSend(input.workspace, input.destination_id, {
           ...(input.event ? { event: input.event } : {}),
+          ...(input.source_id ? { source_id: input.source_id } : {}),
           live: false,
         });
       },
@@ -337,6 +390,41 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
     },
 
     // ---- Approval-Gated Mutating Tools (emit Decision Card proposal unless confirm=true + CONNECTIONS_MCP_ALLOW_MUTATIONS=1) ----
+    {
+      name: "connections_update_destination_money",
+      description:
+        "Preview which purchase and refund amounts a destination sends. Review the sample and unsettled deliveries before applying with the same inputs, the preview revision, confirm=true and CONNECTIONS_MCP_ALLOW_MUTATIONS=1.",
+      inputSchema: DestinationMoneyInput,
+      annotations: WRITE_API,
+      async execute(input: z.infer<typeof DestinationMoneyInput>, ctx) {
+        const { workspace, destination_id, money, confirm, revision } = input;
+        const client = requireClient(ctx);
+        const preview = confirm ? undefined : await client.updateDestinationMoney(workspace, destination_id, { money });
+        const card = buildDecisionCard({
+          action: "update_destination_money",
+          title: `Update destination amounts (${destination_id})`,
+          summary: `Use ${money.purchase} for purchases and ${money.refund} for refunds. Explicit choices skip events missing the selected amount or currency.`,
+          risk: "high",
+          workspace,
+          impact: { destination_id, unsettled: preview?.unsettled, sample: preview?.sample },
+          preview,
+          payload: { destination_id, money, revision: preview?.revision },
+        });
+        card.how_to_approve = "Preview without confirm. Review the result and repeat the same inputs with revision set to decision_card.payload.revision, confirm=true and CONNECTIONS_MCP_ALLOW_MUTATIONS=1.";
+        const blocked = gateMutation(confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        if (!revision) return { status: "approval_mismatch", message: "Preview without confirm and supply the reviewed revision to apply." };
+        try {
+          const result = await client.updateDestinationMoney(workspace, destination_id, { money, revision });
+          return { status: "executed", decision_id: card.id, result };
+        } catch (error) {
+          if (error instanceof AdminApiError && error.status === 409) {
+            return { status: "invalid", error: "Destination money conflict (HTTP 409). Check unsettled deliveries and review a fresh preview." };
+          }
+          throw error;
+        }
+      },
+    },
     {
       name: "connections_update_destination_filter",
       description:
@@ -384,8 +472,11 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
           if (input.when === null) delete afterFilter.when;
           else afterFilter.when = parsedWhen;
         }
+        // Let the server retain its current source list even if an operator changed it since the read.
+        const predicates = { ...afterFilter };
+        delete predicates.source_ids;
         const patch = {
-          ...(hasFilterChange ? { event_filter: afterFilter } : {}),
+          ...(hasFilterChange ? { event_filter: predicates } : {}),
           ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
         };
         const card = buildDecisionCard({
@@ -959,7 +1050,7 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
           config: validation.normalized,
         });
         const preview = !input.confirm
-          ? await client.diffWorkspaceConfig(input.workspace, normalizedPayload).catch(() => undefined)
+          ? await client.diffWorkspaceConfig(input.workspace, normalizedPayload)
           : undefined;
         const card = buildDecisionCard({
           action: "connections_apply_config",

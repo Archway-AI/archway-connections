@@ -33,6 +33,11 @@ import type {
   ConnectionsWorkspaceConfig,
 } from "@archwayai/connections-sdk";
 import { and, eq, ne, sql } from "drizzle-orm";
+import { HTTPException } from "hono/http-exception";
+import { preserveMoney, supportsMoney } from "./admin/destination-money.ts";
+import {
+  changeDestinations, checkPatch, checkRouteChange, destinationFilter, validateRouteOwnership, type Route,
+} from "./admin/segment-bridge.ts";
 import { planWorkspaceAudiences } from "./cdp/audience-plan.ts";
 import type { SavedAudienceRow } from "./cdp/audience-plan.ts";
 import { buildSource, TraitDefinitionError, TraitDefinitionSchema, upsertTrait } from "./cdp/computed-traits.ts";
@@ -40,9 +45,9 @@ import { loadDataGraph, materializerLockKey, validateDataGraph, validateDataGrap
 import { loadPolicy } from "./cdp/idr.ts";
 import { listTrackingPlans, putTrackingPlan } from "./contracts/plans.ts";
 import { parseTrackingPlan } from "./contracts/rules.ts";
-import { destinations, linkDomainConfigs, retlSyncs, sources, workspaces } from "./db/schema.ts";
+import { destinations, linkDomainConfigs, retlSyncs, sources } from "./db/schema.ts";
 import type { Deps } from "./deps.ts";
-import { inTransaction, nowOf } from "./deps.ts";
+import { nowOf } from "./deps.ts";
 import { canonicalUuid } from "./lifecycle.ts";
 import { canonicalJson } from "./retl/runner.ts";
 
@@ -83,6 +88,10 @@ export type ServerConfigValidationResult =
 
 function adapterOf(deps: Deps, type: string) {
   return Object.hasOwn(deps.adapters, type) ? deps.adapters[type] : undefined;
+}
+
+function invalidSourceReference(): never {
+  throw new HTTPException(409, { res: Response.json({ error: "invalid_source_reference" }, { status: 409 }) });
 }
 
 function indexByTrimmedKey<T>(
@@ -185,6 +194,10 @@ export async function exportWorkspaceConfig(
   deps: Deps,
   workspaceId: string,
 ): Promise<ConnectionsConfigExportResult> {
+  return (await readWorkspaceConfig(deps, workspaceId, "export")).exported;
+}
+
+async function readWorkspaceConfig(deps: Deps, workspaceId: string, purpose: "export" | "plan") {
   const sourceRows = await deps.db.select().from(sources).where(eq(sources.workspaceId, workspaceId));
   const destRows = await deps.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId));
   const planRows = await listTrackingPlans(deps, workspaceId);
@@ -205,12 +218,29 @@ export async function exportWorkspaceConfig(
     });
   }
 
+  const syncNames = new Map(retlRows.map(sync => [sync.sourceId, `retl:${sync.name.trim()}`]));
+  const sourceRefs = sourceRows.map(({ id, name, kind }) => ({ id, kind, name: syncNames.get(id) ?? name.trim() }));
+  const unbound = new Set(sourceRefs
+    .filter(s => s.kind === "reverse_etl" && !syncNames.has(s.id))
+    .map(s => s.name));
+  const sourceNames = new Map(sourceRefs.map(s => [s.id, s.name]));
+  const available = indexByTrimmedKey(sourceRefs, s => s.name);
+  const portableName = (id: string) => {
+    const name = sourceNames.get(id);
+    if (!name || available.ambiguous.has(name)) invalidSourceReference();
+    // A deleted sync's source includes a local ID. Planning must still see the old binding to replace it.
+    if (purpose === "export" && name.startsWith("retl:") && unbound.has(name)) invalidSourceReference();
+    return name;
+  };
   const exportedDestinations: ConnectionsWorkspaceConfig["destinations"] = destRows.map((d) => ({
     type: d.type,
     name: d.name,
     enabled: d.enabled,
     config: d.config,
-    eventFilter: d.eventFilter,
+    eventFilter: {
+      ...d.eventFilter,
+      ...(d.eventFilter.source_ids && { sourceNames: d.eventFilter.source_ids.map(portableName) }),
+    },
     consentCategory: d.consentCategory,
     testMode: d.testMode,
     credentialRef: d.credentialRef,
@@ -429,9 +459,14 @@ export async function exportWorkspaceConfig(
   };
 
   return {
-    config: configWithObserved,
-    digest: computeConnectionsConfigDigest(normalized),
-    cdp_enabled: Boolean(deps.cdpEnabled),
+    available,
+    unbound,
+    destRows,
+    exported: {
+      config: configWithObserved,
+      digest: computeConnectionsConfigDigest(normalized),
+      cdp_enabled: Boolean(deps.cdpEnabled),
+    },
   };
 }
 
@@ -461,6 +496,15 @@ export async function validateWorkspaceConfigForServer(
         severity: "error",
         code: "unknown_destination_type",
         message: `Unknown destination adapter type "${dest.type}"`,
+      });
+      continue;
+    }
+    if (Object.hasOwn(dest.config, "money") && !supportsMoney(adapter)) {
+      issues.push({
+        path: `destinations.${dest.name}.config.money`,
+        severity: "error",
+        code: "unsupported_money_destination",
+        message: "This destination does not support amount selection",
       });
       continue;
     }
@@ -850,6 +894,15 @@ export async function validateWorkspaceConfigForServer(
   };
 }
 
+type ConfigDestination = ConnectionsWorkspaceConfig["destinations"][number];
+
+function configuredFilter(dest: ConfigDestination, now: Date, sourceId: (name: string) => string, existing?: Route) {
+  const { sourceNames, ...predicates } = dest.eventFilter;
+  return destinationFilter(dest.type, dest.enabled, now, {
+    ...predicates, source_ids: sourceNames?.map(sourceId),
+  }, existing?.eventFilter);
+}
+
 export async function diffWorkspaceConfig(
   deps: Deps,
   workspaceId: string,
@@ -866,9 +919,59 @@ export async function diffWorkspaceConfig(
 > {
   const checked = await validateWorkspaceConfigForServer(deps, desiredRaw, workspaceId);
   if (!checked.ok) return checked;
-  const { config: current } = await exportWorkspaceConfig(deps, workspaceId);
-  const diff = diffConnectionsConfigs(current, checked.normalized);
-  return { ok: true, diff, validation: checked.validation, normalized: checked.normalized };
+  const { exported: { config: current }, available, unbound, destRows } = await readWorkspaceConfig(deps, workspaceId, "plan");
+  const existing = indexByTrimmedKey(current.destinations, d => d.name);
+
+  // Preview-only keys let new routes share a source without allocating or exposing database IDs.
+  for (const { name, kind } of checked.normalized.sources) {
+    if (!available.byKey.has(name)) available.byKey.set(name, { name, kind, id: `new:${name}` });
+  }
+  for (const sync of checked.normalized.retlSyncs) {
+    const name = `retl:${sync.name}`;
+    const source = available.byKey.get(name);
+    if (unbound.has(name) || (source && source.kind !== "reverse_etl")) invalidSourceReference();
+    if (!source) available.byKey.set(name, { name, kind: "reverse_etl", id: `new:${name}` });
+  }
+  const sourceId = (name: string) => {
+    const source = available.byKey.get(name);
+    if (!source || available.ambiguous.has(name) || unbound.has(name) || name.startsWith("__archway_")) invalidSourceReference();
+    if (name.startsWith("retl:") && source.kind !== "reverse_etl") invalidSourceReference();
+    return source.id;
+  };
+  const eligible = new Set([...available.byKey.values()]
+    .filter(s => s.kind === "http" || s.kind === "pixel").map(s => s.id));
+  const normalized = {
+    ...checked.normalized,
+    destinations: checked.normalized.destinations.map(dest => {
+      const before = existing.byKey.get(dest.name);
+      const updating = before?.type === dest.type && !existing.ambiguous.has(dest.name);
+      const sourceNames = dest.eventFilter.sourceNames ?? (updating ? before.eventFilter.sourceNames : undefined);
+      return {
+        ...dest,
+        config: updating ? preserveMoney(before, dest.config) : dest.config,
+        eventFilter: { ...dest.eventFilter, ...(sourceNames && { sourceNames }) },
+      };
+    }),
+  };
+
+  // Apply leaves omitted destinations intact. Check ownership on the final set, independent of manifest order.
+  const currentRoutes = indexByTrimmedKey(destRows, d => d.name);
+  const projected = new Map<string, Route>(destRows.map(d => [d.id, d]));
+  const now = nowOf(deps);
+  for (const dest of normalized.destinations) {
+    const before = currentRoutes.byKey.get(dest.name);
+    const eventFilter = configuredFilter(dest, now, sourceId, before);
+    const ids = eventFilter.source_ids;
+    if (dest.type === "segment" && (ids?.length !== 1 || !eligible.has(ids[0]!))) invalidSourceReference();
+    if (currentRoutes.ambiguous.has(dest.name) || (before && before.type !== dest.type)) continue;
+    const id = before?.id ?? `new:${dest.name}`;
+    const route = { ...dest, id, eventFilter };
+    if (before) checkRouteChange(before, route);
+    projected.set(id, route);
+  }
+  validateRouteOwnership([...projected.values()], eligible);
+  const diff = diffConnectionsConfigs(current, normalized);
+  return { ok: true, diff, validation: { ...checked.validation, normalized, digest: diff.desiredDigest }, normalized };
 }
 
 /** Applies a validated declarative Connections config idempotently in one serialized workspace transaction; never fabricates/exposes raw secrets, never forges link domain verification, and never auto-activates new journeys or mutates active journey versions. */
@@ -899,8 +1002,7 @@ export async function applyWorkspaceConfig(
     };
   }
 
-  return inTransaction(deps, async (tx) => {
-    await tx.db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, workspaceId)).for("no key update");
+  return changeDestinations(deps, workspaceId, async (tx, currentDestinations) => {
     if (tx.cdpEnabled) {
       await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(workspaceId)}, 0))`);
     }
@@ -930,6 +1032,7 @@ export async function applyWorkspaceConfig(
       await tx.db.select().from(sources).where(eq(sources.workspaceId, workspaceId)),
       (s) => s.name,
     );
+    const sourceIds = new Map([...existingSources.byKey].map(([name, source]) => [name, source.id]));
     for (const src of desired.sources) {
       const action = actionByKey.get(`sources:${src.name}`);
       if (existingSources.ambiguous.has(src.name)) {
@@ -937,8 +1040,10 @@ export async function applyWorkspaceConfig(
         continue;
       }
       if (action === "create") {
+        const id = randomUUID();
+        sourceIds.set(src.name, id);
         await tx.db.insert(sources).values({
-          id: randomUUID(),
+          id,
           workspaceId,
           kind: src.kind,
           name: src.name,
@@ -976,100 +1081,13 @@ export async function applyWorkspaceConfig(
       }
     }
 
-    const existingDests = indexByTrimmedKey(
-      await tx.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId)),
-      (d) => d.name,
-    );
-    for (const dest of desired.destinations) {
-      const action = actionByKey.get(`destinations:${dest.name}`);
-      if (action !== "create" && action !== "update") continue;
-      if (existingDests.ambiguous.has(dest.name)) {
-        warnings.push(`destinations.${dest.name}: skipped ambiguous whitespace-colliding destination names in workspace`);
-        continue;
-      }
-      const adapter = adapterOf(tx, dest.type)!;
-      const parsedConfig = adapter.configSchema.parse(dest.config) as Record<string, unknown>;
-      if (action === "create") {
-        await tx.db.insert(destinations).values({
-          workspaceId,
-          type: dest.type,
-          name: dest.name,
-          enabled: dest.enabled,
-          config: parsedConfig,
-          eventFilter: dest.eventFilter,
-          consentCategory: dest.consentCategory,
-          testMode: dest.testMode,
-          credentialRef: dest.credentialRef,
-          retryWindowHours: dest.retryWindowHours,
-          maxConcurrency: dest.maxConcurrency,
-          requestsPerSecond: dest.requestsPerSecond,
-          updatedAt: now,
-        });
-        appliedCounts.destinations! += 1;
-      } else {
-        const existing = existingDests.byKey.get(dest.name);
-        if (existing) {
-          if (existing.type !== dest.type) {
-            warnings.push(`destinations.${dest.name}: cannot change destination type from "${existing.type}" to "${dest.type}" in place`);
-            continue;
-          }
-          const credChanged = existing.credentialRef !== dest.credentialRef;
-          await tx.db
-            .update(destinations)
-            .set({
-              name: dest.name,
-              enabled: dest.enabled,
-              config: parsedConfig,
-              eventFilter: dest.eventFilter,
-              consentCategory: dest.consentCategory,
-              testMode: dest.testMode,
-              credentialRef: dest.credentialRef,
-              retryWindowHours: dest.retryWindowHours,
-              maxConcurrency: dest.maxConcurrency,
-              requestsPerSecond: dest.requestsPerSecond,
-              ...(credChanged ? { needsReauthAt: null } : {}),
-              updatedAt: now,
-            })
-            .where(and(eq(destinations.id, existing.id), eq(destinations.workspaceId, workspaceId)));
-          appliedCounts.destinations! += 1;
-        }
-      }
-    }
-
-    const existingPlans = indexByTrimmedKey(await listTrackingPlans(tx, workspaceId), (p) => p.name);
-    const orderedPlans = [...desired.trackingPlans].sort((a, b) =>
-      a.status === "active" && b.status !== "active" ? 1 : a.status !== "active" && b.status === "active" ? -1 : a.name.localeCompare(b.name),
-    );
-    for (const plan of orderedPlans) {
-      const action = actionByKey.get(`trackingPlans:${plan.name}`);
-      if (action !== "create" && action !== "update") continue;
-      if (existingPlans.ambiguous.has(plan.name)) {
-        warnings.push(`trackingPlans.${plan.name}: skipped ambiguous whitespace-colliding tracking plan names in workspace`);
-        continue;
-      }
-      const storedPlanName = existingPlans.byKey.get(plan.name)?.name ?? plan.name;
-      const parsed = parseTrackingPlan({
-        name: storedPlanName,
-        status: plan.status,
-        enforcement_mode: plan.enforcementMode,
-        rules: plan.rules,
-      });
-      if (!parsed) {
-        warnings.push(`trackingPlans.${plan.name}: skipped invalid tracking plan`);
-        continue;
-      }
-      const saved = await putTrackingPlan(tx, workspaceId, parsed);
-      if (saved) {
-        appliedCounts.trackingPlans! += 1;
-      } else {
-        warnings.push(`trackingPlans.${plan.name}: workspace tracking plan limit reached`);
-      }
-    }
-
     const existingRetl = indexByTrimmedKey(
       await tx.db.select().from(retlSyncs).where(eq(retlSyncs.workspaceId, workspaceId)),
       (r) => r.name,
     );
+    for (const [name, sync] of existingRetl.byKey) {
+      if (!existingRetl.ambiguous.has(name)) sourceIds.set(`retl:${name}`, sync.sourceId);
+    }
     for (const sync of desired.retlSyncs) {
       const action = actionByKey.get(`retlSyncs:${sync.name}`);
       if (existingRetl.ambiguous.has(sync.name)) {
@@ -1087,6 +1105,7 @@ export async function applyWorkspaceConfig(
             environment: "production",
           })
           .returning();
+        sourceIds.set(src!.name, src!.id);
         await tx.db.insert(retlSyncs).values({
           workspaceId,
           sourceId: src!.id,
@@ -1134,6 +1153,101 @@ export async function applyWorkspaceConfig(
             .where(and(eq(retlSyncs.id, existing.id), eq(retlSyncs.workspaceId, workspaceId)));
           appliedCounts.retlSyncs! += 1;
         }
+      }
+    }
+
+    const existingDests = indexByTrimmedKey(currentDestinations, d => d.name);
+    const sourceId = (name: string) => {
+      const id = sourceIds.get(name);
+      if (!id || existingSources.ambiguous.has(name)) invalidSourceReference();
+      return id;
+    };
+    for (const dest of desired.destinations) {
+      const action = actionByKey.get(`destinations:${dest.name}`);
+      if (action !== "create" && action !== "update") continue;
+      if (existingDests.ambiguous.has(dest.name)) {
+        warnings.push(`destinations.${dest.name}: skipped ambiguous whitespace-colliding destination names in workspace`);
+        continue;
+      }
+      const existing = existingDests.byKey.get(dest.name);
+      const eventFilter = configuredFilter(dest, now, sourceId, existing);
+      const adapter = adapterOf(tx, dest.type)!;
+      const parsedConfig = adapter.configSchema.parse(dest.config) as Record<string, unknown>;
+      if (action === "create") {
+        await tx.db.insert(destinations).values({
+          workspaceId,
+          type: dest.type,
+          name: dest.name,
+          enabled: dest.enabled,
+          config: parsedConfig,
+          eventFilter,
+          consentCategory: dest.consentCategory,
+          testMode: dest.testMode,
+          credentialRef: dest.credentialRef,
+          retryWindowHours: dest.retryWindowHours,
+          maxConcurrency: dest.maxConcurrency,
+          requestsPerSecond: dest.requestsPerSecond,
+          updatedAt: now,
+        });
+        appliedCounts.destinations! += 1;
+      } else {
+        if (existing) {
+          if (existing.type !== dest.type) {
+            warnings.push(`destinations.${dest.name}: cannot change destination type from "${existing.type}" to "${dest.type}" in place`);
+            continue;
+          }
+          const credChanged = existing.credentialRef !== dest.credentialRef;
+          const [updated] = await tx.db
+            .update(destinations)
+            .set({
+              name: dest.name,
+              enabled: dest.enabled,
+              config: parsedConfig,
+              eventFilter,
+              consentCategory: dest.consentCategory,
+              testMode: dest.testMode,
+              credentialRef: dest.credentialRef,
+              retryWindowHours: dest.retryWindowHours,
+              maxConcurrency: dest.maxConcurrency,
+              requestsPerSecond: dest.requestsPerSecond,
+              ...(credChanged ? { needsReauthAt: null } : {}),
+              updatedAt: now,
+            })
+            .where(and(eq(destinations.id, existing.id), eq(destinations.workspaceId, workspaceId)))
+            .returning();
+          await checkPatch(tx, existing, updated!);
+          appliedCounts.destinations! += 1;
+        }
+      }
+    }
+
+    const existingPlans = indexByTrimmedKey(await listTrackingPlans(tx, workspaceId), (p) => p.name);
+    const orderedPlans = [...desired.trackingPlans].sort((a, b) =>
+      a.status === "active" && b.status !== "active" ? 1 : a.status !== "active" && b.status === "active" ? -1 : a.name.localeCompare(b.name),
+    );
+    for (const plan of orderedPlans) {
+      const action = actionByKey.get(`trackingPlans:${plan.name}`);
+      if (action !== "create" && action !== "update") continue;
+      if (existingPlans.ambiguous.has(plan.name)) {
+        warnings.push(`trackingPlans.${plan.name}: skipped ambiguous whitespace-colliding tracking plan names in workspace`);
+        continue;
+      }
+      const storedPlanName = existingPlans.byKey.get(plan.name)?.name ?? plan.name;
+      const parsed = parseTrackingPlan({
+        name: storedPlanName,
+        status: plan.status,
+        enforcement_mode: plan.enforcementMode,
+        rules: plan.rules,
+      });
+      if (!parsed) {
+        warnings.push(`trackingPlans.${plan.name}: skipped invalid tracking plan`);
+        continue;
+      }
+      const saved = await putTrackingPlan(tx, workspaceId, parsed);
+      if (saved) {
+        appliedCounts.trackingPlans! += 1;
+      } else {
+        warnings.push(`trackingPlans.${plan.name}: workspace tracking plan limit reached`);
       }
     }
 
@@ -1485,7 +1599,7 @@ export async function applyWorkspaceConfig(
       }
     }
 
-    const { digest: afterDigest } = await exportWorkspaceConfig(tx, workspaceId);
+    const { exported: { digest: afterDigest } } = await readWorkspaceConfig(tx, workspaceId, "plan");
     return {
       ok: true,
       result: {

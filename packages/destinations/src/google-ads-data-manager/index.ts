@@ -52,7 +52,7 @@
 import { z } from "zod";
 import { toMajor } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
-import { classifyByStatus, isSha256Hex, makeScrubber, regionOf, request, retryAfterMs, sha256Hex, trimLower } from "@archwayai/connections-sdk";
+import { classifyByStatus, isSha256Hex, makeScrubber, MoneyMappingSchema, regionOf, request, retryAfterMs, selectDestinationMoney, sha256Hex, trimLower } from "@archwayai/connections-sdk";
 import type { DeliveryError, DestinationAdapter, ErrorClass, HttpRecord, ItemOutcome, MappedItem, MapResult, SendResult } from "@archwayai/connections-sdk";
 import { accessToken, parseJson } from "../google/oauth.ts";
 import { normalizeEmail, normalizePhone } from "../google-ads/index.ts";
@@ -76,6 +76,7 @@ export const GoogleAdsDataManagerConfig = z.object({
   defaultCountry: z.string().regex(/^[A-Za-z]{2}$/).optional(),
   /** The shared mapping override. Only a null value (skip the event) has an effect: the destination is a conversion action, not an event name. */
   eventMap: z.record(z.string(), z.string().nullable()).optional(),
+  money: MoneyMappingSchema.optional(),
 });
 export type GoogleAdsDataManagerConfig = z.infer<typeof GoogleAdsDataManagerConfig>;
 
@@ -138,14 +139,17 @@ function mapEvent(event: ArchwayEvent, config: GoogleAdsDataManagerConfig): MapR
   }
   if (matchInputs.length === 0) return { kind: "skip", reason: "no click id or identifier" };
 
+  const money = selectDestinationMoney(event, config.money);
+  if (money.kind === "skip") return money;
+  const { properties } = money.event;
   const out: DataManagerEvent = {
     eventTimestamp: new Date(event.occurred_at).toISOString(),
     eventSource: config.eventSource,
-    transactionId: typeof event.properties.order_id === "string" ? event.properties.order_id : event.event_id,
+    transactionId: typeof properties.order_id === "string" ? properties.order_id : event.event_id,
   };
-  const currency = typeof event.properties.currency === "string" ? event.properties.currency : config.defaultCurrency;
-  if (typeof event.properties.value_minor === "number" && currency) {
-    out.conversionValue = toMajor(event.properties.value_minor, currency);
+  const currency = typeof properties.currency === "string" ? properties.currency : config.defaultCurrency;
+  if (typeof properties.value_minor === "number" && currency) {
+    out.conversionValue = toMajor(properties.value_minor, currency);
     out.currency = currency;
   }
   if (adIdentifiers) out.adIdentifiers = adIdentifiers;

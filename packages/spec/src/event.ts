@@ -6,6 +6,7 @@
 //   * `traits` holds raw identity data (email, phone, name, address) for destinations that need it. The router hashes it per vendor.
 //   * `context` also carries ip, user agent, click ids, and optional mobile/push device metadata; `type` names track, page, screen, identify, alias, group or consent.
 import { z } from "zod";
+import { Integrations } from "./integrations.ts";
 import { ConsentBlock } from "./consent.ts";
 import { PROPERTY_SCHEMAS } from "./names.ts";
 import { sanitizeIdentityId } from "./taxonomy.ts";
@@ -89,6 +90,7 @@ export const EventEnvelope = z.object({
   event_id: EventId,
   type: EventType.default("track"),
   event_name: EventName,
+  segment_event: z.string().min(1).max(256).optional(),
   occurred_at: z.iso.datetime({ offset: true }),
   /** Optional client flush time (`sentAt`), used alongside `occurred_at` and collector `received_at` for 4-clock skew reconciliation. */
   sent_at: z.iso.datetime({ offset: true }).optional(),
@@ -100,6 +102,7 @@ export const EventEnvelope = z.object({
   identity: Identity,
   traits: Traits.default({}),
   context: Context,
+  integrations: Integrations.optional(),
   consent: ConsentBlock.default({ scope: "unknown" }),
   properties: z.record(z.string(), z.unknown()).default({}),
 }).transform((event, ctx) => {
