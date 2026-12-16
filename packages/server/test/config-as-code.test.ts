@@ -9,8 +9,8 @@ import { webhookAdapter } from "@archwayai/connections-destinations";
 import { ConnectionsAdminClient, runCli } from "@archwayai/connections-mcp";
 import { CONNECTIONS_CONFIG_SCHEMA_VERSION } from "@archwayai/connections-sdk";
 import type { ConnectionsWorkspaceConfigInput } from "@archwayai/connections-sdk";
-import { eq, sql } from "drizzle-orm";
-import { linkDomainConfigs, sources } from "../src/db/schema.ts";
+import { and, eq, sql } from "drizzle-orm";
+import { destinations, linkDomainConfigs, sources } from "../src/db/schema.ts";
 import { hasActiveEngineSource } from "../src/router.ts";
 import { ADMIN_KEY, createTestApp, fakeAdapter } from "./helpers.ts";
 
@@ -295,6 +295,15 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
       assert.equal(provHttp.status, 200);
       assert.ok((provHttp.json as { write_key?: string }).write_key);
 
+      const [beforeBadRotate] = await t.deps.db.select().from(sources).where(eq(sources.id, httpSrc.id));
+      const badJsonRotate = await t.call("POST", `/admin/v1/workspaces/stage-ws/sources/${httpSrc.id}/credentials`, {
+        admin: true,
+        raw: "{malformed",
+      });
+      assert.equal(badJsonRotate.status, 400);
+      const [afterBadRotate] = await t.deps.db.select().from(sources).where(eq(sources.id, httpSrc.id));
+      assert.equal(afterBadRotate?.keyHash, beforeBadRotate?.keyHash);
+
       const postDiff = await admin("POST", "/workspaces/stage-ws/config/diff", { config: withWebhookSource });
       assert.equal(postDiff.status, 200);
       const diffBody = (postDiff.json as { diff: { inSync: boolean; counts: { create: number; update: number } } }).diff;
@@ -342,6 +351,14 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
         .from(linkDomainConfigs)
         .where(eq(linkDomainConfigs.workspaceId, stageId));
       assert.equal(afterAasaEdit?.domainVerifiedAt, null);
+
+      await t.deps.db
+        .update(destinations)
+        .set({ config: { url: "https://hooks.northwind-example.test/v1/events", headers: { "X-API-Key": "leaked-header-val" } } })
+        .where(and(eq(destinations.workspaceId, stageId), eq(destinations.name, "Partner Webhook")));
+      const blockedExport = await admin("GET", "/workspaces/stage-ws/config");
+      assert.equal(blockedExport.status, 409);
+      assert.equal((blockedExport.json as { error: string }).error, "export_blocked_raw_secret");
     } finally {
       await t.drop();
     }
@@ -370,6 +387,20 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
         cdp: {
           ...cdpSection(),
           dataGraph: DEFAULT_COMMERCE_SCHEMA_GRAPH as unknown as Record<string, unknown>,
+          computedTraits: [
+            ...cdpSection().computedTraits!,
+            {
+              key: "legacy_disabled_trait",
+              name: "Legacy Disabled Trait",
+              sourceKind: "events",
+              eventName: "purchase",
+              propertyPath: "nonexistent_removed_prop",
+              aggregation: "sum",
+              window: "30d",
+              filterJson: {},
+              enabled: false,
+            },
+          ],
           audiences: [
             ...cdpSection().audiences!,
             {
@@ -381,6 +412,20 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
                   kind: "group",
                   op: "and",
                   children: [{ kind: "trait", trait: "purchases_30d", op: "gte", value: 2 }],
+                },
+              },
+              holdoutPct: 0,
+              holdoutSalt: null,
+            },
+            {
+              name: "VIP Dependent Segment",
+              ir: {
+                version: "audience-ir/1",
+                workspaceId: "00000000-0000-4000-8000-000000000001",
+                root: {
+                  kind: "group",
+                  op: "and",
+                  children: [{ kind: "audience_ref", audienceId: "name:Repeat Buyers", member: true }],
                 },
               },
               holdoutPct: 0,
@@ -402,15 +447,39 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
       };
       assert.equal(applied.result.applied, true);
       assert.equal(applied.result.appliedCounts.cdpIdrPolicy, 1);
-      assert.equal(applied.result.appliedCounts.cdpComputedTraits, 1);
-      assert.equal(applied.result.appliedCounts.cdpAudiences, 2);
+      assert.equal(applied.result.appliedCounts.cdpComputedTraits, 2);
+      assert.equal(applied.result.appliedCounts.cdpAudiences, 3);
       assert.equal(applied.result.appliedCounts.cdpJourneys, 1);
       assert.ok(applied.result.warnings.some((w) => w.includes("Frequent Trait Buyers") && w.includes("pending trait computation")));
 
+      const prodId = (wsB.json as { id: string }).id;
       const traitAudRow = await t.deps.db.execute<{ graph_usable: boolean }>(sql`
         SELECT graph_usable FROM cdp_audiences WHERE workspace_id = ${stageId}::uuid AND name = 'Frequent Trait Buyers'
       `);
       assert.equal(traitAudRow.rows[0]?.graph_usable, false);
+
+      const audienceOnlyDiff = await admin("POST", "/workspaces/cdp-stage/config/diff", {
+        config: {
+          schemaVersion: CONNECTIONS_CONFIG_SCHEMA_VERSION,
+          cdp: {
+            audiences: [
+              {
+                name: "Existing Trait Dependent",
+                ir: {
+                  version: "audience-ir/1",
+                  workspaceId: "00000000-0000-4000-8000-000000000001",
+                  root: {
+                    kind: "group",
+                    op: "and",
+                    children: [{ kind: "trait", trait: "purchases_30d", op: "gte", value: 1 }],
+                  },
+                },
+              },
+            ],
+          },
+        },
+      });
+      assert.equal(audienceOnlyDiff.status, 200);
 
       const journeyRows = await t.deps.db.execute<{ journey_id: string; status: string; active_version_id: string }>(sql`
         SELECT journey_id, status, active_version_id FROM journeys WHERE workspace_id = ${stageId}::uuid
@@ -429,6 +498,13 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
       await client.applyWorkspaceConfig("cdp-prod", stageExport.config);
       const prodExport = (await client.exportWorkspaceConfig("cdp-prod")) as { digest: string };
       assert.equal(prodExport.digest, stageExport.digest);
+
+      const prodAuds = await t.deps.db.execute<{ audience_id: string; name: string; ir_json: { root: { children: { audienceId?: string }[] } } }>(sql`
+        SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id = ${prodId}::uuid
+      `);
+      const prodRepeat = prodAuds.rows.find((a) => a.name === "Repeat Buyers")!;
+      const prodDependent = prodAuds.rows.find((a) => a.name === "VIP Dependent Segment")!;
+      assert.equal(prodDependent.ir_json.root.children[0]?.audienceId, prodRepeat.audience_id);
 
       await t.deps.db.execute(sql`
         UPDATE journeys SET status = 'active' WHERE workspace_id = ${stageId}::uuid AND journey_id = ${journeyId}::uuid

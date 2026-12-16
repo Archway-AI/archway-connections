@@ -37,7 +37,7 @@ import { mountAdminLinkRoutes, mountPubLinkRoutes, mountPublicLinkRoutes } from 
 import { evaluateIngressGuard } from "./ingress-guard.ts";
 import { listTrackingPlans, listTrackingViolations, MAX_TRACKING_VIOLATIONS, putTrackingPlan } from "./contracts/plans.ts";
 import { parseTrackingPlan } from "./contracts/rules.ts";
-import { applyWorkspaceConfig, diffWorkspaceConfig, exportWorkspaceConfig } from "./config-as-code.ts";
+import { applyWorkspaceConfig, ConfigExportSecretError, diffWorkspaceConfig, exportWorkspaceConfig } from "./config-as-code.ts";
 
 export const MAX_BODY_BYTES = 512 * 1024;
 export const MAX_ADMIN_BODY_BYTES = 1024 * 1024;
@@ -469,7 +469,16 @@ function adminApp(deps: Deps) {
     if (existing.kind === "reverse_etl" || existing.name.startsWith("__archway_")) {
       return c.json({ error: "system_source_not_rotatable" }, 400);
     }
-    const body = z.strictObject({ hmac_secret: z.string().min(16).max(4096).optional() }).safeParse(await c.req.json().catch(() => ({})));
+    const rawBody = await c.req.text();
+    let parsedJson: unknown = {};
+    if (rawBody.trim().length > 0) {
+      try {
+        parsedJson = JSON.parse(rawBody);
+      } catch {
+        return c.json({ error: "invalid_json" }, 400);
+      }
+    }
+    const body = z.strictObject({ hmac_secret: z.string().min(16).max(4096).optional() }).safeParse(parsedJson);
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
     const key = existing.kind === "http" || existing.kind === "pixel" ? newWriteKey() : null;
     const hmac = existing.kind === "engine" ? body.data.hmac_secret ?? newWriteKey().key : null;
@@ -841,19 +850,33 @@ function adminApp(deps: Deps) {
   admin.get("/workspaces/:ws/config", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
-    return c.json(await exportWorkspaceConfig(deps, w.id));
+    try {
+      return c.json(await exportWorkspaceConfig(deps, w.id));
+    } catch (err) {
+      if (err instanceof ConfigExportSecretError) {
+        return c.json({ error: "export_blocked_raw_secret", path: err.fieldPath, detail: err.message }, 409);
+      }
+      throw err;
+    }
   });
   admin.post("/workspaces/:ws/config/diff", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
     const body = await c.req.json().catch(() => null);
     const desired = body && typeof body === "object" && "config" in body ? (body as { config: unknown }).config : body;
-    const res = await diffWorkspaceConfig(deps, w.id, desired);
-    if (!res.ok) {
-      if (res.cdpDisabled) return c.json({ error: "cdp_disabled" }, 404);
-      return c.json({ error: "invalid_config", validation: res.validation }, 400);
+    try {
+      const res = await diffWorkspaceConfig(deps, w.id, desired);
+      if (!res.ok) {
+        if (res.cdpDisabled) return c.json({ error: "cdp_disabled" }, 404);
+        return c.json({ error: "invalid_config", validation: res.validation }, 400);
+      }
+      return c.json({ ok: true, diff: res.diff, validation: res.validation });
+    } catch (err) {
+      if (err instanceof ConfigExportSecretError) {
+        return c.json({ error: "export_blocked_raw_secret", path: err.fieldPath, detail: err.message }, 409);
+      }
+      throw err;
     }
-    return c.json({ ok: true, diff: res.diff, validation: res.validation });
   });
   admin.post("/workspaces/:ws/config/apply", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
@@ -875,12 +898,19 @@ function adminApp(deps: Deps) {
     } else {
       desired = rec;
     }
-    const res = await applyWorkspaceConfig(deps, w.id, desired, { dryRun });
-    if (!res.ok) {
-      if (res.cdpDisabled) return c.json({ error: "cdp_disabled" }, 404);
-      return c.json({ error: "invalid_config", validation: res.validation }, 400);
+    try {
+      const res = await applyWorkspaceConfig(deps, w.id, desired, { dryRun });
+      if (!res.ok) {
+        if (res.cdpDisabled) return c.json({ error: "cdp_disabled" }, 404);
+        return c.json({ error: "invalid_config", validation: res.validation }, 400);
+      }
+      return c.json({ ok: true, result: res.result });
+    } catch (err) {
+      if (err instanceof ConfigExportSecretError) {
+        return c.json({ error: "export_blocked_raw_secret", path: err.fieldPath, detail: err.message }, 409);
+      }
+      throw err;
     }
-    return c.json({ ok: true, result: res.result });
   });
 
   mountAdminLinkRoutes(admin, deps, workspaceOf);

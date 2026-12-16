@@ -945,7 +945,7 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       }),
       annotations: WRITE_API,
       async execute(input, ctx) {
-        const validation = validateConnectionsConfig(input.config);
+        const validation = validateConnectionsConfig(input.config, { skipAdapterUrlChecks: true });
         if (!validation.valid || !validation.normalized) {
           return { status: "invalid", validation };
         }

@@ -380,10 +380,17 @@ async function withTraitLock<T>(deps: Deps, workspaceId: string, work: (db: Db) 
   });
 }
 
-export async function upsertTrait(deps: Deps, workspaceId: string, def: TraitDefinition) {
+export async function upsertTrait(
+  deps: Deps,
+  workspaceId: string,
+  def: TraitDefinition,
+  options: { readonly allowDisabledUncompiled?: boolean } = {},
+) {
   return withTraitLock(deps, workspaceId, async (db) => {
     const now = nowOf(deps).toISOString();
-    buildSource(await loadDataGraph(db, workspaceId, false), def, now);
+    if (def.enabled || !options.allowDisabledUncompiled) {
+      buildSource(await loadDataGraph(db, workspaceId, false), def, now);
+    }
     const existing = await db.execute<TraitRow>(sql`
       SELECT ${traitColumns} FROM cdp_computed_traits WHERE workspace_id = ${workspaceId}::uuid AND key = ${def.key}
     `);
