@@ -9,7 +9,7 @@
 //   Rate limit: ~1 message/second per channel (Tier 1); HTTP 429 carries `Retry-After`.
 //   Slack has no sandbox endpoint, so `ctx.testMode` performs a dry run (`dryRun: true`).
 import { currencyExponent, toMajor } from "@archwayai/connections-spec";
-import { classifyByStatus, defineActionDestination, httpError, okAll, readBoundedText, request, retryAfterMs } from "@archwayai/connections-sdk";
+import { classifyByStatus, defineActionDestination, httpError, MoneyMappingSchema, okAll, readBoundedText, request, retryAfterMs, selectDestinationMoney } from "@archwayai/connections-sdk";
 import type { ActionDestinationAdapter, DeliveryError } from "@archwayai/connections-sdk";
 import { z } from "zod";
 
@@ -47,6 +47,7 @@ export const slackConfig = z.object({
   includeProperties: z.array(z.string().min(1).max(64)).max(12).optional(),
   /** Optional event name overrides; map an event name to `null` to skip it. */
   eventMap: z.record(z.string(), z.string().nullable()).optional(),
+  money: MoneyMappingSchema.optional(),
 });
 
 export type SlackConfig = z.infer<typeof slackConfig>;
@@ -179,6 +180,8 @@ export const slackAdapter: ActionDestinationAdapter<SlackConfig> = defineActionD
           return { kind: "skip", reason: "event skipped by eventMap" };
         }
 
+        const money = selectDestinationMoney(event, config.money);
+        if (money.kind === "skip") return money;
         const safeName = escapeSlackMrkdwn(mappedName);
         const prefix = config.titlePrefix ? `${escapeSlackMrkdwn(config.titlePrefix)} ` : "";
         const headline = `${prefix}${safeName}`;
@@ -196,7 +199,7 @@ export const slackAdapter: ActionDestinationAdapter<SlackConfig> = defineActionD
           fields.push(makeMrkdwnField("Email", event.traits.email));
         }
 
-        const props = event.properties as Record<string, unknown>;
+        const props = money.event.properties;
         if (typeof props.order_id === "string" && props.order_id) {
           fields.push(makeMrkdwnField("Order", props.order_id, true));
         }

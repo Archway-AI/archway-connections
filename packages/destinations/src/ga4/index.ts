@@ -38,7 +38,7 @@
 import { z } from "zod";
 import { toMajor } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
-import { failAll, httpError, makeScrubber, regionOf, request, sha256Hex } from "@archwayai/connections-sdk";
+import { failAll, httpError, makeScrubber, MoneyMappingSchema, regionOf, request, selectDestinationMoney, sha256Hex } from "@archwayai/connections-sdk";
 import type { DeliveryError, DestinationAdapter, ErrorClass, ItemOutcome, MappedItem, MapResult, SendResult } from "@archwayai/connections-sdk";
 import { buildUserData } from "./user-data.ts";
 import type { Ga4UserData } from "./user-data.ts";
@@ -46,6 +46,7 @@ import type { Ga4UserData } from "./user-data.ts";
 export const ga4ConfigSchema = z.object({
   measurementId: z.string().regex(/^G-[A-Z0-9]+$/),
   eventMap: z.record(z.string(), z.string().nullable()).default({}),
+  money: MoneyMappingSchema.optional(),
   /** "eu" sends production traffic to region1.google-analytics.com [ref]. */
   regionalEndpoint: z.literal("eu").optional(),
   /** Send hashed email, phone, name and address as user_data [uid]. Off by default. */
@@ -207,7 +208,9 @@ function map(event: ArchwayEvent, { config }: { config: Ga4Config }): MapResult 
   if (RESERVED_EVENT_NAMES.has(name)) return { kind: "skip", reason: `GA4 event name ${name} is reserved` };
   const client = clientId(event);
   if (!client) return { kind: "skip", reason: `no ga client id: GA4 needs the _ga cookie value as client_id and ${event.context.click_ids.ga ? "this one is not <number>.<number>" : "this event has none"}; the instance id is never sent in its place` };
-  const eventParams = params(event, name);
+  const money = selectDestinationMoney(event, config.money);
+  if (money.kind === "skip") return money;
+  const eventParams = params(money.event, name);
   const missing = (REQUIRED_PARAMS[name] ?? []).filter((k) => eventParams[k] === undefined);
   if (missing.length) return { kind: "skip", reason: `GA4 ${name} needs ${missing.join(", ")}` };
 

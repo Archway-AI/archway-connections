@@ -20,7 +20,7 @@
 // user_data (customer-information-parameters page): em ph fn ln db ge ct st zp country external_id are normalised and SHA-256 hashed;
 // client_ip_address, client_user_agent, fbc, fbp are sent raw. external_id = hash(user_id) else hash(instance_id).
 import { z } from "zod";
-import { classifyByStatus, failAll, httpError, makeScrubber, okAll, regionOf, request } from "@archwayai/connections-sdk";
+import { classifyByStatus, failAll, httpError, makeScrubber, MoneyMappingSchema, okAll, regionOf, request, selectDestinationMoney } from "@archwayai/connections-sdk";
 import type { DeliveryError, DestinationAdapter, EventMap, ItemOutcome, MapResult } from "@archwayai/connections-sdk";
 import { Item, toMajor } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
@@ -41,6 +41,7 @@ export const MetaConfig = z.object({
   /** From Events Manager > Test Events. Sent only when the delivery is in test mode. */
   testEventCode: z.string().min(1).optional(),
   eventMap: z.record(z.string(), z.string().nullable()).default({}),
+  money: MoneyMappingSchema.optional(),
   /** The shop's country (ISO 3166-1 alpha-2). Completes a phone number written without a country code when the event names no country. */
   defaultCountry: z.string().regex(/^[A-Za-z]{2}$/).optional(),
 });
@@ -202,7 +203,9 @@ export const metaAdapter: DestinationAdapter<MetaConfig> = {
     const matchInputs = Object.keys(user_data);
     if (tooBroad(matchInputs)) return { kind: "skip", reason: `user_data (${matchInputs.join(", ") || "empty"}) is below Meta's baseline for matching` };
     const referrer_url = absoluteUrl(event.context.referrer);
-    const custom_data = customData(event, name);
+    const money = selectDestinationMoney(event, config.money);
+    if (money.kind === "skip") return money;
+    const custom_data = customData(money.event, name);
     const item: MetaServerEvent = {
       event_name: name,
       event_time: eventTime,
