@@ -103,7 +103,7 @@ export type IngestResult =
 export type RequestMeta = { ip?: string; userAgent?: string; origin?: string; sentAt?: string };
 
 export function defaultsFor(source: SourceRow, meta: RequestMeta, deps: Pick<Deps, "now">): NormalizeDefaults {
-  const serverKind = source.kind === "engine" || source.kind === "reverse_etl";
+  const serverKind = source.kind !== "http" && source.kind !== "pixel";
   return {
     source: serverKind ? "server" : "web",
     environment: source.environment,

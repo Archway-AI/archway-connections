@@ -1,0 +1,17 @@
+[package]
+name = "archway-connections-sdk"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Typed event capture and batch delivery for Archway Connections"
+repository = "https://github.com/Archway-AI/archway-connections"
+include = ["src/**", "tests/delivery.rs", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "NOTICE"]
+
+[dependencies]
+chrono = { version = "0.4.46", default-features = false, features = ["std"] }
+getrandom = "0.4.4"
+httpdate = "1.0.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.10.9"
+httparse = "1.10.1"
