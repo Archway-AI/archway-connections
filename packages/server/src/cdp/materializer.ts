@@ -125,6 +125,32 @@ export async function materializeWorkspaceCdp(
            AND effective_at <= $2::timestamptz
          ORDER BY profile_id, effective_at DESC
        ),
+       profile_withdrawals AS (
+         SELECT pk.profile_id,
+                max(cw.effective_at) FILTER (WHERE cw.scope IN ('denied', 'unknown', 'analytics')) AS max_marketing_withdrawal_at,
+                max(cw.effective_at) FILTER (WHERE cw.scope IN ('denied', 'unknown')) AS max_analytics_withdrawal_at
+         FROM (
+           SELECT p_pk.profile_id, 'uid:' || lower(p_pk.profile_id::text) AS person_key
+           FROM cdp_profiles p_pk
+           WHERE p_pk.workspace_id = $1::uuid
+           UNION ALL
+           SELECT ci.profile_id,
+                  CASE ci.id_type
+                    WHEN 'email_hash' THEN 'em:' || ci.id_value_norm
+                    WHEN 'phone_hash' THEN 'ph:' || ci.id_value_norm
+                    WHEN 'instance_id' THEN 'iid:' || ci.id_value_norm
+                    ELSE 'uid:' || ci.id_value_norm
+                  END AS person_key
+           FROM cdp_identities ci
+           WHERE ci.workspace_id = $1::uuid
+         ) pk
+         JOIN consent_withdrawal_times cw
+           ON cw.workspace_id = $1::uuid
+          AND cw.person_key = pk.person_key
+          AND cw.effective_at <= $2::timestamptz
+          AND cw.scope IN ('denied', 'unknown', 'analytics')
+         GROUP BY pk.profile_id
+       ),
        reconciled AS (
          SELECT p2.profile_id,
                 coalesce(o.orders_count, 0) AS orders_count,
@@ -134,59 +160,20 @@ export async function materializeWorkspaceCdp(
                 coalesce(
                   p2.suppressed_at IS NULL
                   AND coalesce(c.status = 'subscribed', false)
-                  AND NOT EXISTS (
-                    SELECT 1 FROM consent_withdrawal_times cw
-                    WHERE cw.workspace_id = p2.workspace_id
-                      AND cw.effective_at <= $2::timestamptz
-                      AND cw.effective_at >= c.effective_at
-                      AND cw.scope IN ('denied', 'unknown', 'analytics')
-                      AND (
-                        cw.person_key = 'uid:' || lower(p2.profile_id::text)
-                        OR EXISTS (
-                          SELECT 1 FROM cdp_identities ci
-                          WHERE ci.workspace_id = p2.workspace_id
-                            AND ci.profile_id = p2.profile_id
-                            AND cw.person_key = CASE ci.id_type
-                              WHEN 'email_hash' THEN 'em:' || ci.id_value_norm
-                              WHEN 'phone_hash' THEN 'ph:' || ci.id_value_norm
-                              WHEN 'instance_id' THEN 'iid:' || ci.id_value_norm
-                              ELSE 'uid:' || ci.id_value_norm
-                            END
-                        )
-                      )
-                  ),
+                  AND (pw.max_marketing_withdrawal_at IS NULL OR pw.max_marketing_withdrawal_at < c.effective_at),
                   false
                 ) AS email_subscribed,
                 coalesce(
                   p2.suppressed_at IS NULL
                   AND coalesce(ac.status = 'subscribed', false)
-                  AND NOT EXISTS (
-                    SELECT 1 FROM consent_withdrawal_times cw
-                    WHERE cw.workspace_id = p2.workspace_id
-                      AND cw.effective_at <= $2::timestamptz
-                      AND cw.effective_at > ac.effective_at
-                      AND cw.scope IN ('denied', 'unknown')
-                      AND (
-                        cw.person_key = 'uid:' || lower(p2.profile_id::text)
-                        OR EXISTS (
-                          SELECT 1 FROM cdp_identities ci
-                          WHERE ci.workspace_id = p2.workspace_id
-                            AND ci.profile_id = p2.profile_id
-                            AND cw.person_key = CASE ci.id_type
-                              WHEN 'email_hash' THEN 'em:' || ci.id_value_norm
-                              WHEN 'phone_hash' THEN 'ph:' || ci.id_value_norm
-                              WHEN 'instance_id' THEN 'iid:' || ci.id_value_norm
-                              ELSE 'uid:' || ci.id_value_norm
-                            END
-                        )
-                      )
-                  ),
+                  AND (pw.max_analytics_withdrawal_at IS NULL OR pw.max_analytics_withdrawal_at <= ac.effective_at),
                   false
                 ) AS analytics_subscribed
          FROM cdp_profiles p2
          LEFT JOIN order_agg o ON o.profile_id = p2.profile_id
          LEFT JOIN email_consent c ON c.profile_id = p2.profile_id
          LEFT JOIN analytics_consent ac ON ac.profile_id = p2.profile_id
+         LEFT JOIN profile_withdrawals pw ON pw.profile_id = p2.profile_id
          WHERE p2.workspace_id = $1::uuid
        )
        UPDATE cdp_profiles p
