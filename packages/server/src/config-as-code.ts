@@ -35,7 +35,9 @@ import type {
 import { and, eq, ne, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import { preserveMoney, supportsMoney } from "./admin/destination-money.ts";
-import { changeDestinations, checkPatch, destinationFilter } from "./admin/segment-bridge.ts";
+import {
+  changeDestinations, checkPatch, checkRouteChange, destinationFilter, validateRouteOwnership, type Route,
+} from "./admin/segment-bridge.ts";
 import { planWorkspaceAudiences } from "./cdp/audience-plan.ts";
 import type { SavedAudienceRow } from "./cdp/audience-plan.ts";
 import { buildSource, TraitDefinitionError, TraitDefinitionSchema, upsertTrait } from "./cdp/computed-traits.ts";
@@ -192,6 +194,10 @@ export async function exportWorkspaceConfig(
   deps: Deps,
   workspaceId: string,
 ): Promise<ConnectionsConfigExportResult> {
+  return (await readWorkspaceConfig(deps, workspaceId, "export")).exported;
+}
+
+async function readWorkspaceConfig(deps: Deps, workspaceId: string, purpose: "export" | "plan") {
   const sourceRows = await deps.db.select().from(sources).where(eq(sources.workspaceId, workspaceId));
   const destRows = await deps.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId));
   const planRows = await listTrackingPlans(deps, workspaceId);
@@ -212,11 +218,18 @@ export async function exportWorkspaceConfig(
     });
   }
 
-  const sourceNames = new Map(sourceRows.map(s => [s.id, s.name.trim()]));
-  const { ambiguous } = indexByTrimmedKey(sourceRows, s => s.name);
+  const syncNames = new Map(retlRows.map(sync => [sync.sourceId, `retl:${sync.name.trim()}`]));
+  const sourceRefs = sourceRows.map(({ id, name, kind }) => ({ id, kind, name: syncNames.get(id) ?? name.trim() }));
+  const unbound = new Set(sourceRefs
+    .filter(s => s.kind === "reverse_etl" && !syncNames.has(s.id))
+    .map(s => s.name));
+  const sourceNames = new Map(sourceRefs.map(s => [s.id, s.name]));
+  const available = indexByTrimmedKey(sourceRefs, s => s.name);
   const portableName = (id: string) => {
     const name = sourceNames.get(id);
-    if (!name || ambiguous.has(name)) invalidSourceReference();
+    if (!name || available.ambiguous.has(name)) invalidSourceReference();
+    // A deleted sync's source includes a local ID. Planning must still see the old binding to replace it.
+    if (purpose === "export" && name.startsWith("retl:") && unbound.has(name)) invalidSourceReference();
     return name;
   };
   const exportedDestinations: ConnectionsWorkspaceConfig["destinations"] = destRows.map((d) => ({
@@ -446,9 +459,14 @@ export async function exportWorkspaceConfig(
   };
 
   return {
-    config: configWithObserved,
-    digest: computeConnectionsConfigDigest(normalized),
-    cdp_enabled: Boolean(deps.cdpEnabled),
+    available,
+    unbound,
+    destRows,
+    exported: {
+      config: configWithObserved,
+      digest: computeConnectionsConfigDigest(normalized),
+      cdp_enabled: Boolean(deps.cdpEnabled),
+    },
   };
 }
 
@@ -876,6 +894,15 @@ export async function validateWorkspaceConfigForServer(
   };
 }
 
+type ConfigDestination = ConnectionsWorkspaceConfig["destinations"][number];
+
+function configuredFilter(dest: ConfigDestination, now: Date, sourceId: (name: string) => string, existing?: Route) {
+  const { sourceNames, ...predicates } = dest.eventFilter;
+  return destinationFilter(dest.type, dest.enabled, now, {
+    ...predicates, source_ids: sourceNames?.map(sourceId),
+  }, existing?.eventFilter);
+}
+
 export async function diffWorkspaceConfig(
   deps: Deps,
   workspaceId: string,
@@ -892,24 +919,33 @@ export async function diffWorkspaceConfig(
 > {
   const checked = await validateWorkspaceConfigForServer(deps, desiredRaw, workspaceId);
   if (!checked.ok) return checked;
-  const { config: current } = await exportWorkspaceConfig(deps, workspaceId);
-  // Older manifests omit source restrictions and money choices. Diff exactly what apply will keep.
+  const { exported: { config: current }, available, unbound, destRows } = await readWorkspaceConfig(deps, workspaceId, "plan");
   const existing = indexByTrimmedKey(current.destinations, d => d.name);
-  const available = indexByTrimmedKey(current.sources, s => s.name);
-  for (const source of checked.normalized.sources) {
-    if (!available.byKey.has(source.name)) available.byKey.set(source.name, source);
+
+  // Preview-only keys let new routes share a source without allocating or exposing database IDs.
+  for (const { name, kind } of checked.normalized.sources) {
+    if (!available.byKey.has(name)) available.byKey.set(name, { name, kind, id: `new:${name}` });
   }
+  for (const sync of checked.normalized.retlSyncs) {
+    const name = `retl:${sync.name}`;
+    const source = available.byKey.get(name);
+    if (unbound.has(name) || (source && source.kind !== "reverse_etl")) invalidSourceReference();
+    if (!source) available.byKey.set(name, { name, kind: "reverse_etl", id: `new:${name}` });
+  }
+  const sourceId = (name: string) => {
+    const source = available.byKey.get(name);
+    if (!source || available.ambiguous.has(name) || unbound.has(name) || name.startsWith("__archway_")) invalidSourceReference();
+    if (name.startsWith("retl:") && source.kind !== "reverse_etl") invalidSourceReference();
+    return source.id;
+  };
+  const eligible = new Set([...available.byKey.values()]
+    .filter(s => s.kind === "http" || s.kind === "pixel").map(s => s.id));
   const normalized = {
     ...checked.normalized,
     destinations: checked.normalized.destinations.map(dest => {
       const before = existing.byKey.get(dest.name);
       const updating = before?.type === dest.type && !existing.ambiguous.has(dest.name);
       const sourceNames = dest.eventFilter.sourceNames ?? (updating ? before.eventFilter.sourceNames : undefined);
-      if (sourceNames?.some(name => !available.byKey.has(name) || available.ambiguous.has(name))) invalidSourceReference();
-      if (dest.type === "segment") {
-        const source = sourceNames?.length === 1 && available.byKey.get(sourceNames[0]!);
-        if (!source || (source.kind !== "http" && source.kind !== "pixel")) invalidSourceReference();
-      }
       return {
         ...dest,
         config: updating ? preserveMoney(before, dest.config) : dest.config,
@@ -917,6 +953,23 @@ export async function diffWorkspaceConfig(
       };
     }),
   };
+
+  // Apply leaves omitted destinations intact. Check ownership on the final set, independent of manifest order.
+  const currentRoutes = indexByTrimmedKey(destRows, d => d.name);
+  const projected = new Map<string, Route>(destRows.map(d => [d.id, d]));
+  const now = nowOf(deps);
+  for (const dest of normalized.destinations) {
+    const before = currentRoutes.byKey.get(dest.name);
+    const eventFilter = configuredFilter(dest, now, sourceId, before);
+    const ids = eventFilter.source_ids;
+    if (dest.type === "segment" && (ids?.length !== 1 || !eligible.has(ids[0]!))) invalidSourceReference();
+    if (currentRoutes.ambiguous.has(dest.name) || (before && before.type !== dest.type)) continue;
+    const id = before?.id ?? `new:${dest.name}`;
+    const route = { ...dest, id, eventFilter };
+    if (before) checkRouteChange(before, route);
+    projected.set(id, route);
+  }
+  validateRouteOwnership([...projected.values()], eligible);
   const diff = diffConnectionsConfigs(current, normalized);
   return { ok: true, diff, validation: { ...checked.validation, normalized, digest: diff.desiredDigest }, normalized };
 }
@@ -1028,6 +1081,81 @@ export async function applyWorkspaceConfig(
       }
     }
 
+    const existingRetl = indexByTrimmedKey(
+      await tx.db.select().from(retlSyncs).where(eq(retlSyncs.workspaceId, workspaceId)),
+      (r) => r.name,
+    );
+    for (const [name, sync] of existingRetl.byKey) {
+      if (!existingRetl.ambiguous.has(name)) sourceIds.set(`retl:${name}`, sync.sourceId);
+    }
+    for (const sync of desired.retlSyncs) {
+      const action = actionByKey.get(`retlSyncs:${sync.name}`);
+      if (existingRetl.ambiguous.has(sync.name)) {
+        warnings.push(`retlSyncs.${sync.name}: skipped ambiguous whitespace-colliding Reverse ETL sync names in workspace`);
+        continue;
+      }
+      if (action === "create") {
+        const [src] = await tx.db
+          .insert(sources)
+          .values({
+            workspaceId,
+            kind: "reverse_etl",
+            name: `retl:${sync.name}`,
+            defaultConsentScope: sync.defaultConsentScope,
+            environment: "production",
+          })
+          .returning();
+        sourceIds.set(src!.name, src!.id);
+        await tx.db.insert(retlSyncs).values({
+          workspaceId,
+          sourceId: src!.id,
+          name: sync.name,
+          enabled: sync.enabled,
+          driver: sync.driver,
+          connectionRef: sync.connectionRef,
+          querySql: sync.querySql,
+          primaryKeyColumn: sync.primaryKeyColumn,
+          eventName: sync.eventName,
+          eventType: sync.eventType,
+          syncMode: sync.syncMode,
+          removedEventName: sync.removedEventName,
+          columnMapping: sync.columnMapping,
+          defaultConsentScope: sync.defaultConsentScope,
+          scheduleMinutes: sync.scheduleMinutes,
+          updatedAt: now,
+        });
+        appliedCounts.retlSyncs! += 1;
+      } else if (action === "update") {
+        const existing = existingRetl.byKey.get(sync.name);
+        if (existing) {
+          await tx.db
+            .update(sources)
+            .set({ name: `retl:${sync.name}`, defaultConsentScope: sync.defaultConsentScope })
+            .where(eq(sources.id, existing.sourceId));
+          await tx.db
+            .update(retlSyncs)
+            .set({
+              name: sync.name,
+              enabled: sync.enabled,
+              driver: sync.driver,
+              connectionRef: sync.connectionRef,
+              querySql: sync.querySql,
+              primaryKeyColumn: sync.primaryKeyColumn,
+              eventName: sync.eventName,
+              eventType: sync.eventType,
+              syncMode: sync.syncMode,
+              removedEventName: sync.removedEventName,
+              columnMapping: sync.columnMapping,
+              defaultConsentScope: sync.defaultConsentScope,
+              scheduleMinutes: sync.scheduleMinutes,
+              updatedAt: now,
+            })
+            .where(and(eq(retlSyncs.id, existing.id), eq(retlSyncs.workspaceId, workspaceId)));
+          appliedCounts.retlSyncs! += 1;
+        }
+      }
+    }
+
     const existingDests = indexByTrimmedKey(currentDestinations, d => d.name);
     const sourceId = (name: string) => {
       const id = sourceIds.get(name);
@@ -1042,10 +1170,7 @@ export async function applyWorkspaceConfig(
         continue;
       }
       const existing = existingDests.byKey.get(dest.name);
-      const { sourceNames, ...predicates } = dest.eventFilter;
-      const eventFilter = destinationFilter(dest.type, dest.enabled, now, {
-        ...predicates, source_ids: sourceNames?.map(sourceId),
-      }, existing?.eventFilter);
+      const eventFilter = configuredFilter(dest, now, sourceId, existing);
       const adapter = adapterOf(tx, dest.type)!;
       const parsedConfig = adapter.configSchema.parse(dest.config) as Record<string, unknown>;
       if (action === "create") {
@@ -1123,77 +1248,6 @@ export async function applyWorkspaceConfig(
         appliedCounts.trackingPlans! += 1;
       } else {
         warnings.push(`trackingPlans.${plan.name}: workspace tracking plan limit reached`);
-      }
-    }
-
-    const existingRetl = indexByTrimmedKey(
-      await tx.db.select().from(retlSyncs).where(eq(retlSyncs.workspaceId, workspaceId)),
-      (r) => r.name,
-    );
-    for (const sync of desired.retlSyncs) {
-      const action = actionByKey.get(`retlSyncs:${sync.name}`);
-      if (existingRetl.ambiguous.has(sync.name)) {
-        warnings.push(`retlSyncs.${sync.name}: skipped ambiguous whitespace-colliding Reverse ETL sync names in workspace`);
-        continue;
-      }
-      if (action === "create") {
-        const [src] = await tx.db
-          .insert(sources)
-          .values({
-            workspaceId,
-            kind: "reverse_etl",
-            name: `retl:${sync.name}`,
-            defaultConsentScope: sync.defaultConsentScope,
-            environment: "production",
-          })
-          .returning();
-        await tx.db.insert(retlSyncs).values({
-          workspaceId,
-          sourceId: src!.id,
-          name: sync.name,
-          enabled: sync.enabled,
-          driver: sync.driver,
-          connectionRef: sync.connectionRef,
-          querySql: sync.querySql,
-          primaryKeyColumn: sync.primaryKeyColumn,
-          eventName: sync.eventName,
-          eventType: sync.eventType,
-          syncMode: sync.syncMode,
-          removedEventName: sync.removedEventName,
-          columnMapping: sync.columnMapping,
-          defaultConsentScope: sync.defaultConsentScope,
-          scheduleMinutes: sync.scheduleMinutes,
-          updatedAt: now,
-        });
-        appliedCounts.retlSyncs! += 1;
-      } else if (action === "update") {
-        const existing = existingRetl.byKey.get(sync.name);
-        if (existing) {
-          await tx.db
-            .update(sources)
-            .set({ name: `retl:${sync.name}`, defaultConsentScope: sync.defaultConsentScope })
-            .where(eq(sources.id, existing.sourceId));
-          await tx.db
-            .update(retlSyncs)
-            .set({
-              name: sync.name,
-              enabled: sync.enabled,
-              driver: sync.driver,
-              connectionRef: sync.connectionRef,
-              querySql: sync.querySql,
-              primaryKeyColumn: sync.primaryKeyColumn,
-              eventName: sync.eventName,
-              eventType: sync.eventType,
-              syncMode: sync.syncMode,
-              removedEventName: sync.removedEventName,
-              columnMapping: sync.columnMapping,
-              defaultConsentScope: sync.defaultConsentScope,
-              scheduleMinutes: sync.scheduleMinutes,
-              updatedAt: now,
-            })
-            .where(and(eq(retlSyncs.id, existing.id), eq(retlSyncs.workspaceId, workspaceId)));
-          appliedCounts.retlSyncs! += 1;
-        }
       }
     }
 
@@ -1545,7 +1599,7 @@ export async function applyWorkspaceConfig(
       }
     }
 
-    const { digest: afterDigest } = await exportWorkspaceConfig(tx, workspaceId);
+    const { exported: { digest: afterDigest } } = await readWorkspaceConfig(tx, workspaceId, "plan");
     return {
       ok: true,
       result: {

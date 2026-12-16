@@ -122,9 +122,10 @@ In an `archway.connections.config/1` manifest, use the **source name** so each w
   "type": "segment",
   "name": "Temporary forwarding",
   "enabled": false,
+  "testMode": true,
   "eventFilter": { "sourceNames": ["App"] },
   "config": { "region": "eu", "targets": ["Klaviyo"] },
-  "credentialRef": "migration_segment"
+  "credentialRef": "migration"
 }
 ```
 

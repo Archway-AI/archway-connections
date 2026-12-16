@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import {
   computeConnectionsConfigDigest,
@@ -7,6 +8,7 @@ import {
   validateConnectionsConfig,
 } from "./config-as-code.ts";
 import type { ConnectionsWorkspaceConfigInput } from "./config-as-code.ts";
+import { EnvCredentialSource } from "./credentials.ts";
 
 function sampleConfig(): ConnectionsWorkspaceConfigInput {
   return {
@@ -332,6 +334,56 @@ it("rejects Segment endpoint overrides and inline keys offline and includes sour
   assert.equal(checked.valid, true);
   assert.notEqual(checked.digest, validate(relay, ["App"]).digest);
   assert.equal(validate(relay, []).valid, false);
+});
+
+it("allows the retl: prefix in addition to the 128-character source reference limit", () => {
+  const reference = (name: string) => validateConnectionsConfig({
+    schemaVersion: CONNECTIONS_CONFIG_SCHEMA_VERSION,
+    destinations: [{ type: "klaviyo", name: "Direct", eventFilter: { sourceNames: [name] } }],
+  });
+  const source = (name: string) => validateConnectionsConfig({
+    schemaVersion: CONNECTIONS_CONFIG_SCHEMA_VERSION,
+    sources: [{ kind: "http", name }],
+  });
+  const name = "a".repeat(128);
+  const generated = `retl:${name}`;
+  assert.equal(source(name).valid, true);
+  assert.equal(source(name + "x").valid, false);
+  assert.equal(reference(name).valid, true);
+  assert.equal(reference(name + "x").valid, false);
+  assert.equal(reference(generated + "x").valid, false);
+  const checked = reference(generated);
+  assert.equal(checked.valid, true, JSON.stringify(checked.issues));
+  assert.deepEqual(checked.normalized?.destinations[0]?.eventFilter.sourceNames, [generated]);
+});
+
+it("checks both Segment migration guide examples against the documented test setup", async (t) => {
+  const guide = readFileSync(new URL("../../../docs/migrate-from-segment.md", import.meta.url), "utf8");
+  const example = (heading: string) => {
+    const json = guide.split(heading)[1]?.split("```json")[1]?.split("```")[0];
+    assert.ok(json, `Missing JSON example under ${heading}`);
+    return JSON.parse(json);
+  };
+  const rest = example("## Set up temporary forwarding");
+  const checked = validateConnectionsConfig({
+    schemaVersion: CONNECTIONS_CONFIG_SCHEMA_VERSION,
+    destinations: [example("### Config-as-Code")],
+  });
+  assert.equal(checked.valid, true);
+  const config = checked.normalized!.destinations[0]!;
+  await t.test("both start disabled in test mode", () => {
+    assert.equal(rest.enabled, false);
+    assert.equal(rest.test_mode, true);
+    assert.equal(config.enabled, false);
+    assert.equal(config.testMode, true);
+  });
+  await t.test("both resolve the migration write key", async () => {
+    const credentials = new EnvCredentialSource({ CONNECTIONS_MIGRATION_SEGMENT_WRITE_KEY: "fixture" });
+    for (const ref of [rest.credential_ref, config.credentialRef]) {
+      const keys = await credentials.get({ workspaceId: "test", destinationId: "relay", type: "segment", ref, keys: ["write_key"] });
+      assert.equal(keys.write_key, "fixture");
+    }
+  });
 });
 
 it("validates money settings offline and normalizes source names as a set", () => {

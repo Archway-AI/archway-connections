@@ -1050,7 +1050,7 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
           config: validation.normalized,
         });
         const preview = !input.confirm
-          ? await client.diffWorkspaceConfig(input.workspace, normalizedPayload).catch(() => undefined)
+          ? await client.diffWorkspaceConfig(input.workspace, normalizedPayload)
           : undefined;
         const card = buildDecisionCard({
           action: "connections_apply_config",

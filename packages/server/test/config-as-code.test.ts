@@ -6,7 +6,7 @@ import { PassThrough } from "node:stream";
 import { describe, it, type TestContext } from "node:test";
 import { DEFAULT_COMMERCE_SCHEMA_GRAPH } from "@archwayai/connections-cdp";
 import { klaviyoAdapter, segmentAdapter, webhookAdapter } from "@archwayai/connections-destinations";
-import { ConnectionsAdminClient, runCli } from "@archwayai/connections-mcp";
+import { ConnectionsAdminClient, ConnectionsMcpServer, runCli } from "@archwayai/connections-mcp";
 import { CONNECTIONS_CONFIG_SCHEMA_VERSION } from "@archwayai/connections-sdk";
 import type { ConnectionsWorkspaceConfigInput } from "@archwayai/connections-sdk";
 import { and, eq, sql } from "drizzle-orm";
@@ -632,14 +632,132 @@ describe("Config-as-Code with Segment and destination amounts", () => {
     const t = await createTestApp({ adapters: { segment: segmentAdapter, klaviyo: klaviyoAdapter, webhook: webhookAdapter } });
     ctx.after(() => t.drop());
     const root = "/admin/v1/workspaces";
+    const get = (path: string) => t.call("GET", root + path, { admin: true });
     const post = (path: string, body: object) => t.call("POST", root + path, { admin: true, body });
     const shop = await post("", { slug: "shop", name: "shop" });
     assert.equal(shop.status, 201);
     assert.equal((await post("", { slug: "copy", name: "copy" })).status, 201);
     const apply = (config: object, slug = "shop") => post("/" + slug + "/config/apply", { config });
-    const read = (slug = "shop") => t.call("GET", root + "/" + slug + "/config", { admin: true });
-    return { t, post, apply, read, shopId: shop.json.id as string };
+    const read = (slug = "shop") => get("/" + slug + "/config");
+    const conflict = (name: string, config: object, error: string) => ctx.test(name, async () => {
+      const before = await read();
+      assert.equal(before.status, 200);
+      const diff = await post("/shop/config/diff", { config });
+      const preview = await post("/shop/config/apply", { config, dry_run: true });
+      assert.deepEqual((await read()).json, before.json);
+      const write = await apply(config);
+      assert.deepEqual((await read()).json, before.json);
+      const client = new ConnectionsAdminClient({
+        baseUrl: "http://127.0.0.1", adminKey: ADMIN_KEY,
+        fetch: async (input, init) => t.app.fetch(new Request(input, init)),
+      });
+      const mcp = new ConnectionsMcpServer({ ctx: { client, allowMutations: false, env: {}, now: () => new Date() } });
+      const proposal = await mcp.handleMessage({
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "connections_apply_config", arguments: { workspace: "shop", config } },
+      });
+      const outcome = (res: typeof diff) => [res.status, res.json.error];
+      const expected = [409, error];
+      assert.deepEqual({ diff: outcome(diff), preview: outcome(preview), write: outcome(write) },
+        { diff: expected, preview: expected, write: expected });
+      assert.equal((proposal?.result as { isError?: boolean }).isError, true);
+      assert.ok(JSON.stringify(proposal).includes(error));
+    });
+    return { t, get, post, apply, read, conflict, shopId: shop.json.id as string };
   }
+
+  for (const name of ["vip", "v".repeat(128)]) {
+    it(`round-trips a generated source for a ${name.length}-character sync name`, async ctx => {
+      const { get, post, apply, read } = await setup(ctx);
+      const sync = { ...coreConfig().retlSyncs![0], name };
+      assert.equal((await apply({ ...version, retlSyncs: [sync] })).status, 200);
+      const [source] = (await get("/shop/sources")).json;
+      const created = await post("/shop/destinations", {
+        type: direct.type, name: direct.name, enabled: false, test_mode: true,
+        credential_ref: direct.credentialRef, event_filter: { source_ids: [source.id] },
+      });
+      assert.equal(created.status, 201, created.text);
+      const { config, digest } = (await read()).json;
+      assert.deepEqual(config.sources, []);
+      assert.equal(config.retlSyncs[0].name, name);
+      assert.deepEqual(config.destinations[0].eventFilter, { sourceNames: [`retl:${name}`] });
+      for (const slug of ["shop", "copy"]) {
+        await ctx.test(slug, async () => {
+          const path = `/${slug}/config`;
+          const before = (await read(slug)).json;
+          const diff = await post(path + "/diff", { config });
+          const preview = await post(path + "/apply", { config, dry_run: true });
+          assert.deepEqual((await read(slug)).json, before);
+          const write = await apply(config, slug);
+          for (const res of [diff, preview, write]) assert.equal(res.status, 200, res.text);
+          assert.equal(diff.json.diff.inSync, slug === "shop");
+          assert.equal(preview.json.result.dryRun, true);
+          assert.equal(write.json.result.appliedCounts.destinations, slug === "shop" ? 0 : 1);
+          assert.equal(write.json.result.appliedCounts.retlSyncs, slug === "shop" ? 0 : 1);
+          const [local] = (await get(`/${slug}/sources`)).json;
+          const [route] = (await get(`/${slug}/destinations`)).json;
+          assert.equal(local.kind, "reverse_etl");
+          assert.equal(local.id === source.id, slug === "shop");
+          assert.deepEqual(route.event_filter.source_ids, [local.id]);
+          assert.equal((await read(slug)).json.digest, digest);
+          assert.equal((await post(path + "/diff", { config })).json.diff.inSync, true);
+          const patch = { ...config.destinations[0], retryWindowHours: 12 };
+          assert.equal((await apply({ ...version, destinations: [patch] }, slug)).status, 200);
+          assert.deepEqual((await get(`/${slug}/destinations`)).json[0].event_filter.source_ids, [local.id]);
+        });
+      }
+    });
+  }
+
+  it("rejects missing, ineligible and ambiguous generated sources", async ctx => {
+    const { t, shopId, apply, conflict } = await setup(ctx);
+    const eventFilter = { sourceNames: ["retl:vip"] };
+    const config = { ...version, destinations: [{ ...direct, eventFilter }] };
+    const sync = { ...version, retlSyncs: [{ ...coreConfig().retlSyncs![0], name: "vip" }] };
+    await conflict("missing sync", config, "invalid_source_reference");
+    await conflict("Segment cannot use a generated source", {
+      ...sync, destinations: [{ ...relay, eventFilter }],
+    }, "invalid_source_reference");
+    assert.equal((await apply(sync)).status, 200);
+    await conflict("Segment cannot use an existing generated source", {
+      ...version, destinations: [{ ...relay, eventFilter }],
+    }, "invalid_source_reference");
+    await t.deps.db.insert(sources).values({ workspaceId: shopId, kind: "http", name: " retl:vip " });
+    await conflict("ambiguous name", config, "invalid_source_reference");
+  });
+
+  it("does not bind a destination or a new sync to a retained source from a deleted sync", async ctx => {
+    const { t, shopId, conflict } = await setup(ctx);
+    const name = "deleted:00000000-0000-4000-8000-000000000001";
+    const ref = `retl:${name}`;
+    await t.deps.db.insert(sources).values({ workspaceId: shopId, kind: "reverse_etl", name: ref, disabledAt: new Date() });
+    await conflict("retired source", {
+      ...version, destinations: [{ ...direct, eventFilter: { sourceNames: [ref] } }],
+    }, "invalid_source_reference");
+    await conflict("reserved generated name", {
+      ...version, retlSyncs: [{ ...coreConfig().retlSyncs![0], name }],
+    }, "invalid_source_reference");
+  });
+
+  it("can repair an existing route after its sync is deleted without exporting a retired source ID", async ctx => {
+    const { t, get, post, apply, read } = await setup(ctx);
+    const sync = { ...coreConfig().retlSyncs![0], name: "vip" };
+    const route = { ...direct, eventFilter: { sourceNames: ["retl:vip"] } };
+    assert.equal((await apply({ ...version, retlSyncs: [sync], destinations: [route] })).status, 200);
+    const [created] = (await get("/shop/retl/syncs")).json;
+    const removed = await t.call("DELETE", "/admin/v1/workspaces/shop/retl/syncs/" + created.id, { admin: true });
+    assert.equal(removed.status, 200);
+    const stale = await read();
+    assert.equal(stale.status, 409);
+    assert.ok(!stale.text.includes(created.id));
+    assert.equal((await apply({ ...version, sources: [{ kind: "http", name: "App" }] })).status, 200);
+    const repair = { ...version, destinations: [{ ...direct, eventFilter: { sourceNames: ["App"] } }] };
+    assert.equal((await post("/shop/config/diff", { config: repair })).status, 200);
+    assert.equal((await post("/shop/config/apply", { config: repair, dry_run: true })).status, 200);
+    assert.equal((await apply(repair)).status, 200);
+    assert.deepEqual((await read()).json.config.destinations[0].eventFilter.sourceNames, ["App"]);
+    assert.equal((await post("/shop/config/diff", { config: repair })).json.diff.inSync, true);
+  });
 
   it("preserves the approved amount during unrelated edits and requires a preview to change it", async ctx => {
     const { apply, read } = await setup(ctx);
@@ -657,7 +775,7 @@ describe("Config-as-Code with Segment and destination amounts", () => {
   });
 
   it("maps source names to local IDs, keeps activation and handoff state private, and rejects overlapping writers", async ctx => {
-    const { t, post, apply, read, shopId } = await setup(ctx);
+    const { t, post, apply, read, conflict, shopId } = await setup(ctx);
     const config = { ...version, sources: [{ kind: "http", name: "App" }], destinations: [relay, { ...direct, eventFilter: relay.eventFilter }] };
     const first = await apply(config);
     assert.equal(first.status, 200, first.text);
@@ -678,13 +796,16 @@ describe("Config-as-Code with Segment and destination amounts", () => {
       assert.deepEqual(row.eventFilter.source_ids, [localSources.find(s => s.workspaceId === row.workspaceId)!.id]);
       if (row.type === "segment") assert.ok(row.eventFilter.segment_since);
     }
-    const overlap = await apply({ ...version, destinations: [{ ...routes[0], enabled: true }] });
-    assert.equal(overlap.status, 409);
-    assert.equal(overlap.json.error, "overlapping_segment_route");
-    assert.equal((await read()).json.digest, exported.json.digest);
-    const changed = await apply({ ...version, destinations: [{ ...relay, config: { targets: ["Amplitude"] } }] });
-    assert.equal(changed.status, 409);
-    assert.equal(changed.json.error, "handoff_required");
+    assert.equal((await post("/shop/sources", { kind: "http", name: "Web" })).status, 201);
+    const change = (item: object) => ({ ...version, destinations: [item] });
+    await conflict("unknown source on a skipped type change", change({
+      ...direct, name: relay.name, eventFilter: { sourceNames: ["missing"] },
+    }), "invalid_source_reference");
+    await conflict("move activated relay", change({ ...relay, eventFilter: { sourceNames: ["Web"] } }), "fixed_collection_source");
+    await conflict("change activated targets", change({ ...relay, config: { targets: ["Amplitude"] } }), "handoff_required");
+    await conflict("enable overlapping direct writer", change({ ...routes[0], enabled: true }), "overlapping_segment_route");
+    await conflict("remove relay credential", change({ ...relay, credentialRef: null }), "credential_ref_required");
+    await conflict("add a second relay", change({ ...relay, name: "Other" }), "duplicate_relay");
     const route = rows.find(d => d.type === "segment" && d.workspaceId === shopId)!;
     const peer = rows.find(d => d.type === "klaviyo" && d.workspaceId === shopId)!;
     const path = "/shop/destinations/" + route.id + "/segment-handoff";
@@ -694,6 +815,7 @@ describe("Config-as-Code with Segment and destination amounts", () => {
     assert.equal((await post(path, { ...request, revision: preview.json.revision })).status, 200);
     const after = (await read()).json.config;
     assert.deepEqual(after.destinations[1].eventFilter, relay.eventFilter);
+    await conflict("restore pre-handoff manifest", portable, "handoff_required");
     const update = { ...after.destinations[1], retryWindowHours: 12, eventFilter: { include: ["purchase"] } };
     assert.equal((await apply({ ...version, destinations: [update] })).status, 200);
     const [saved] = await t.deps.db.select().from(destinations).where(eq(destinations.id, route.id));
@@ -701,6 +823,20 @@ describe("Config-as-Code with Segment and destination amounts", () => {
     assert.equal(saved!.eventFilter.segment_since, route.eventFilter.segment_since);
     assert.equal(saved!.eventFilter.handoff?.empty, true);
     assert.equal((await apply({ ...version, destinations: [{ ...update, enabled: true }] })).status, 409);
+  });
+
+  it("can activate a relay and move the direct writer to another source in the same plan", async ctx => {
+    const { apply, post, read } = await setup(ctx);
+    const writer = { ...direct, name: "Writer", enabled: true, eventFilter: relay.eventFilter };
+    const initial = { ...version, sources: [{ kind: "http", name: "App" }], destinations: [writer] };
+    assert.equal((await apply(initial)).status, 200);
+    const moved = { ...writer, eventFilter: { sourceNames: ["Web"] } };
+    const config = { ...version, sources: [{ kind: "pixel", name: "Web" }], destinations: [relay, moved] };
+    assert.equal((await post("/shop/config/diff", { config })).status, 200);
+    assert.equal((await post("/shop/config/apply", { config, dry_run: true })).status, 200);
+    assert.equal((await apply(config)).status, 200);
+    const routes = (await read()).json.config.destinations;
+    assert.deepEqual(routes.map((d: { eventFilter: object }) => d.eventFilter), [relay.eventFilter, moved.eventFilter]);
   });
 
   it("rejects unscoped relays and unresolved names in dry runs and live applies", async ctx => {

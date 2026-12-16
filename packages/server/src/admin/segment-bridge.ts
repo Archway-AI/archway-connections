@@ -20,6 +20,7 @@ function conflict(error: string): never {
   throw new HTTPException(409, { res: Response.json({ error }, { status: 409 }) });
 }
 
+export type Route = Pick<DestinationRow, "id" | "type" | "enabled" | "testMode" | "config" | "credentialRef" | "eventFilter">;
 type Filter = DestinationRow["eventFilter"];
 type FilterInput = Pick<Filter, "include" | "exclude" | "when"> & { source_ids?: string[] | null };
 
@@ -36,7 +37,7 @@ export function destinationFilter(type: string, enabled: boolean, now: Date, inp
   };
 }
 
-function singleSource(d: DestinationRow): string {
+function singleSource(d: Route): string {
   const ids = d.eventFilter.source_ids;
   if (ids?.length !== 1) conflict("one_collection_source_required");
   return ids[0]!;
@@ -44,6 +45,14 @@ function singleSource(d: DestinationRow): string {
 
 async function validateRoutes(tx: Deps, workspaceId: string) {
   const rows = await tx.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId));
+  if (!rows.some(d => d.type === "segment")) return;
+  const eligible = await tx.db.select({ id: sources.id }).from(sources).where(and(
+    eq(sources.workspaceId, workspaceId), inArray(sources.kind, ["http", "pixel"]),
+  ));
+  validateRouteOwnership(rows, new Set(eligible.map(s => s.id)));
+}
+
+export function validateRouteOwnership(rows: readonly Route[], eligible: ReadonlySet<string>) {
   const relays = rows.filter(d => d.type === "segment");
   if (!relays.length) return;
   // Pausing a route never relinquishes ownership. Only a handoff transfers it.
@@ -53,12 +62,9 @@ async function validateRoutes(tx: Deps, workspaceId: string) {
     if (rows.some(d => d.id !== direct.id && d.enabled && d.type === direct.type &&
       (!d.eventFilter.source_ids || d.eventFilter.source_ids.includes(source)))) conflict("overlapping_direct_route");
   }
-  const eligible = await tx.db.select({ id: sources.id }).from(sources).where(and(
-    eq(sources.workspaceId, workspaceId), inArray(sources.kind, ["http", "pixel"]),
-  ));
   for (const relay of relays) {
     const source = singleSource(relay);
-    if (!eligible.some(s => s.id === source)) conflict("invalid_collection_source");
+    if (!eligible.has(source)) conflict("invalid_collection_source");
     if (!relay.eventFilter.segment_since) continue;
     if (relay.enabled && !relay.credentialRef) conflict("credential_ref_required");
     if (relays.some(other => other.id !== relay.id && other.eventFilter.segment_since && singleSource(other) === source)) conflict("duplicate_relay");
@@ -93,15 +99,19 @@ async function lockSource(tx: Deps, d: DestinationRow) {
 }
 
 const open = ["pending", "in_flight", "maybe_delivered"] as const;
-export async function checkPatch(tx: Deps, before: DestinationRow, after: DestinationRow) {
-  const managed = before.eventFilter.handoff;
-  if (!before.eventFilter.segment_since && !managed) return;
+export function checkRouteChange(before: Route, after: Route) {
+  if (!before.eventFilter.segment_since && !before.eventFilter.handoff) return { requiresDrain: false };
   if (singleSource(before) !== singleSource(after)) conflict("fixed_collection_source");
   if (before.type === "segment" && JSON.stringify(before.config.targets) !== JSON.stringify(after.config.targets)) {
     conflict("handoff_required");
   }
-  if (before.testMode === after.testMode && before.credentialRef === after.credentialRef &&
-    JSON.stringify(before.config) === JSON.stringify(after.config)) return;
+  const requiresDrain = before.testMode !== after.testMode || before.credentialRef !== after.credentialRef ||
+    JSON.stringify(before.config) !== JSON.stringify(after.config);
+  return { requiresDrain };
+}
+
+export async function checkPatch(tx: Deps, before: DestinationRow, after: DestinationRow) {
+  if (!checkRouteChange(before, after).requiresDrain) return;
   await lockSource(tx, before);
   const [busy] = await tx.db.select({ id: deliveries.id }).from(deliveries)
     .where(and(eq(deliveries.destinationId, before.id), inArray(deliveries.status, [...open]))).limit(1);

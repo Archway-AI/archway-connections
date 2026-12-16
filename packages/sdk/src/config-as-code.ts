@@ -133,9 +133,17 @@ export const ConnectionsRetlColumnMappingSchema = z.strictObject({
   properties: z.record(safeMapKey, safeColName).optional(),
 });
 
+const RETL_SOURCE_PREFIX = "retl:";
+const sourceReferenceName = z.string().trim().min(1).superRefine((name, ctx) => {
+  const maximum = 128 + (name.startsWith(RETL_SOURCE_PREFIX) ? RETL_SOURCE_PREFIX.length : 0);
+  if (name.length > maximum) {
+    ctx.addIssue({ code: "too_big", origin: "string", maximum, inclusive: true });
+  }
+});
+
 const EventFilterConfigSchema = z
   .strictObject({
-    sourceNames: z.array(z.string().trim().min(1).max(128)).min(1).optional(),
+    sourceNames: z.array(sourceReferenceName).min(1).optional(),
     include: z.array(z.string().min(1).max(128)).optional(),
     exclude: z.array(z.string().min(1).max(128)).optional(),
     when: FilterInputSchema.optional(),
@@ -690,7 +698,7 @@ export function validateConnectionsConfig(
   checkUniqueKeys("sources", cfg.sources.map((s) => s.name.trim()), issues);
   for (const s of cfg.sources) {
     const trimmed = s.name.trim();
-    if (trimmed.startsWith("__archway_") || trimmed.startsWith("retl:")) {
+    if (trimmed.startsWith("__archway_") || trimmed.startsWith(RETL_SOURCE_PREFIX)) {
       issues.push({
         path: `sources.${trimmed}.name`,
         severity: "error",
