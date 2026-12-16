@@ -62,9 +62,11 @@ impl Transport for LoopbackHttp {
         let mut stream = TcpStream::connect_timeout(&self.address, request.timeout)
             .map_err(|_| TransportError::Transient)?;
         let headers = format!(
-            "POST /v1/batch HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST /v1/batch HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nUser-Agent: {}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.address,
             request.write_key,
+            crate::LIBRARY_NAME,
+            crate::LIBRARY_VERSION,
             request.body.len(),
         );
         for mut bytes in [headers.as_bytes(), request.body] {

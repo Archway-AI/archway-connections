@@ -22,20 +22,60 @@ import (
 	"time"
 )
 
-const maxBatchBytes = 480 * 1024
+const (
+	LibraryName    = "archway-connections-go"
+	LibraryVersion = "0.1.0"
+	maxBatchBytes  = 480 * 1024
+)
 
 type Config struct {
 	Host, WriteKey                              string
+	Environment, Build                          string
+	DefaultConsent                              map[string]any
 	MaxQueueSize, MaxBatchSize, MaxRetries      int
 	FlushInterval, Timeout, RetryBase, RetryMax time.Duration
 	DisableTimer, DisableRetries                bool
+	DryRun, Disabled                            bool
 }
 type EventOptions struct {
+	EventID             string
 	IdempotencyKey      string
+	OccurredAt          time.Time
 	Properties          map[string]any
 	Traits              map[string]any
+	Context             map[string]any
 	UserID, AnonymousID string
+	SessionID           string
 	Consent             map[string]any
+}
+type ConsentBlock struct {
+	Scope             string
+	PolicyRevision    string
+	AnalyticsStorage  string
+	AdStorage         string
+	AdUserData        string
+	AdPersonalization string
+	GPC               *bool
+	Region            string
+}
+type OrderItem struct {
+	ItemID     string `json:"item_id"`
+	Name       string `json:"name,omitempty"`
+	Quantity   int    `json:"quantity,omitempty"`
+	PriceMinor *int64 `json:"price_minor,omitempty"`
+	Category   string `json:"category,omitempty"`
+	Brand      string `json:"brand,omitempty"`
+	Variant    string `json:"variant,omitempty"`
+}
+type OrderOptions struct {
+	OrderID       string
+	Currency      string
+	ValueMinor    *int64
+	Total         string
+	Items         []OrderItem
+	Coupon        string
+	ShippingMinor *int64
+	TaxMinor      *int64
 }
 type FlushResult struct{ Accepted, Duplicated, Rejected, Failed int }
 type DeliveryError struct {
@@ -60,8 +100,87 @@ type Client struct {
 	stopOnce         sync.Once
 }
 
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
+func cloneAndValidateConsent(m map[string]any) (map[string]any, error) {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if v == nil {
+			continue
+		}
+		switch k {
+		case "scope":
+			s, ok := v.(string)
+			if !ok || (s != "unknown" && s != "denied" && s != "analytics" && s != "marketing") {
+				return nil, errors.New("invalid consent scope")
+			}
+			out[k] = s
+		case "policy_revision":
+			s, ok := v.(string)
+			if !ok || utf16Len(s) > 128 {
+				return nil, errors.New("invalid consent policy_revision")
+			}
+			out[k] = s
+		case "region":
+			s, ok := v.(string)
+			if !ok || utf16Len(s) > 16 {
+				return nil, errors.New("invalid consent region")
+			}
+			out[k] = s
+		case "analytics_storage", "ad_storage", "ad_user_data", "ad_personalization":
+			s, ok := v.(string)
+			if !ok || (s != "granted" && s != "denied" && s != "unknown") {
+				return nil, fmt.Errorf("invalid %s", k)
+			}
+			out[k] = s
+		case "gpc":
+			b, ok := v.(bool)
+			if !ok {
+				return nil, errors.New("invalid consent gpc")
+			}
+			out[k] = b
+		default:
+			return nil, fmt.Errorf("unknown consent field: %s", k)
+		}
+	}
+	return out, nil
+}
+
+func isValidEventID(id string) bool {
+	if len(id) < 8 || len(id) > 128 {
+		return false
+	}
+	b0 := id[0]
+	if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || (b0 >= '0' && b0 <= '9')) {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == ':' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func NewClient(cfg Config) (*Client, error) {
-	u, err := url.Parse(cfg.Host)
+	requireNetwork := !cfg.DryRun && !cfg.Disabled
+	effectiveHost := cfg.Host
+	if effectiveHost == "" && !requireNetwork {
+		effectiveHost = "https://dry-run.invalid"
+	}
+	u, err := url.Parse(effectiveHost)
 	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return nil, errors.New("invalid host")
 	}
@@ -71,8 +190,24 @@ func NewClient(cfg Config) (*Client, error) {
 			return nil, errors.New("plaintext HTTP requires a loopback host")
 		}
 	}
-	if cfg.WriteKey == "" {
+	if requireNetwork && cfg.WriteKey == "" {
 		return nil, errors.New("write key required")
+	}
+	if cfg.Environment == "" {
+		cfg.Environment = "production"
+	}
+	if cfg.Environment != "test" && cfg.Environment != "preview" && cfg.Environment != "production" {
+		return nil, errors.New("invalid environment")
+	}
+	if utf16Len(cfg.Build) > 128 {
+		return nil, errors.New("invalid build")
+	}
+	if cfg.DefaultConsent != nil {
+		cloned, err := cloneAndValidateConsent(cfg.DefaultConsent)
+		if err != nil {
+			return nil, err
+		}
+		cfg.DefaultConsent = cloned
 	}
 	if cfg.MaxRetries == 0 && !cfg.DisableRetries {
 		cfg.MaxRetries = 3
@@ -101,9 +236,9 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.MaxBatchSize < 1 || cfg.MaxBatchSize > 100 || cfg.MaxQueueSize < cfg.MaxBatchSize || cfg.MaxRetries < 0 || cfg.MaxRetries > 10 || cfg.Timeout < 0 || cfg.FlushInterval < 0 || cfg.RetryBase < 0 || cfg.RetryMax < cfg.RetryBase {
 		return nil, errors.New("invalid configuration")
 	}
-	c := &Client{cfg: cfg, endpoint: strings.TrimRight(cfg.Host, "/") + "/v1/batch", http: &http.Client{Timeout: cfg.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, drain: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
+	c := &Client{cfg: cfg, endpoint: strings.TrimRight(effectiveHost, "/") + "/v1/batch", http: &http.Client{Timeout: cfg.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, drain: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
 	c.drain <- struct{}{}
-	if cfg.DisableTimer {
+	if cfg.DisableTimer || cfg.Disabled {
 		close(c.done)
 	} else {
 		go c.worker()
@@ -136,17 +271,49 @@ func (c *Client) enqueue(ctx context.Context, kind, name string, opts EventOptio
 	if name == "" {
 		return "", errors.New("event name required")
 	}
-	key := opts.IdempotencyKey
-	if key == "" {
-		nonce := make([]byte, 32)
-		if _, err := rand.Read(nonce); err != nil {
-			return "", err
+	var id string
+	if opts.EventID != "" {
+		if !isValidEventID(opts.EventID) {
+			return "", errors.New("invalid event ID")
 		}
-		key = hex.EncodeToString(nonce)
+		id = opts.EventID
+	} else {
+		key := opts.IdempotencyKey
+		if key == "" {
+			nonce := make([]byte, 32)
+			if _, err := rand.Read(nonce); err != nil {
+				return "", err
+			}
+			key = hex.EncodeToString(nonce)
+		}
+		hash := sha256.Sum256([]byte(key))
+		id = hex.EncodeToString(hash[:])
 	}
-	hash := sha256.Sum256([]byte(key))
-	id := hex.EncodeToString(hash[:])
-	event := map[string]any{"protocol_version": "archway.event.v1", "event_id": id, "type": kind, "event_name": name, "source": "server", "occurred_at": time.Now().UTC().Format(time.RFC3339Nano), "properties": opts.Properties}
+	ts := time.Now().UTC()
+	if !opts.OccurredAt.IsZero() {
+		ts = opts.OccurredAt.UTC()
+	}
+	ctxMap := make(map[string]any, len(opts.Context)+1)
+	for k, v := range opts.Context {
+		ctxMap[k] = v
+	}
+	if v, exists := ctxMap["library"]; !exists || v == nil {
+		ctxMap["library"] = map[string]string{"name": LibraryName, "version": LibraryVersion}
+	}
+	event := map[string]any{
+		"protocol_version": "archway.event.v1",
+		"event_id":         id,
+		"type":             kind,
+		"event_name":       name,
+		"source":           "server",
+		"environment":      c.cfg.Environment,
+		"occurred_at":      ts.Format(time.RFC3339Nano),
+		"context":          ctxMap,
+		"properties":       opts.Properties,
+	}
+	if c.cfg.Build != "" {
+		event["build"] = c.cfg.Build
+	}
 	if opts.Properties == nil {
 		event["properties"] = map[string]any{}
 	}
@@ -157,6 +324,9 @@ func (c *Client) enqueue(ctx context.Context, kind, name string, opts EventOptio
 	if opts.AnonymousID != "" {
 		identity["instance_id"] = opts.AnonymousID
 	}
+	if opts.SessionID != "" {
+		identity["session_id"] = opts.SessionID
+	}
 	if len(identity) > 0 {
 		event["identity"] = identity
 	}
@@ -164,7 +334,13 @@ func (c *Client) enqueue(ctx context.Context, kind, name string, opts EventOptio
 		event["traits"] = opts.Traits
 	}
 	if opts.Consent != nil {
-		event["consent"] = opts.Consent
+		validatedConsent, err := cloneAndValidateConsent(opts.Consent)
+		if err != nil {
+			return "", err
+		}
+		event["consent"] = validatedConsent
+	} else if c.cfg.DefaultConsent != nil {
+		event["consent"] = c.cfg.DefaultConsent
 	}
 	data, err := json.Marshal(event)
 	if err != nil {
@@ -181,6 +357,9 @@ func (c *Client) enqueue(ctx context.Context, kind, name string, opts EventOptio
 	if c.closed {
 		return "", errors.New("client closed")
 	}
+	if c.cfg.Disabled {
+		return id, nil
+	}
 	if len(c.queue) >= c.cfg.MaxQueueSize {
 		return "", errors.New("queue full")
 	}
@@ -196,6 +375,20 @@ func (c *Client) Identify(ctx context.Context, o EventOptions) (string, error) {
 func (c *Client) Page(ctx context.Context, o EventOptions) (string, error) {
 	return c.enqueue(ctx, "page", "page_view", o)
 }
+func (c *Client) Screen(ctx context.Context, name, category string, o EventOptions) (string, error) {
+	props := make(map[string]any, len(o.Properties)+2)
+	for k, v := range o.Properties {
+		props[k] = v
+	}
+	if name != "" {
+		props["name"] = name
+	}
+	if category != "" {
+		props["category"] = category
+	}
+	o.Properties = props
+	return c.enqueue(ctx, "screen", "screen_view", o)
+}
 func (c *Client) Group(ctx context.Context, groupID string, o EventOptions) (string, error) {
 	if groupID == "" {
 		return "", errors.New("group ID required")
@@ -207,6 +400,111 @@ func (c *Client) Group(ctx context.Context, groupID string, o EventOptions) (str
 	props["group_id"] = groupID
 	o.Properties = props
 	return c.enqueue(ctx, "group", "group", o)
+}
+func (c *Client) Alias(ctx context.Context, previousID string, o EventOptions) (string, error) {
+	prev := strings.TrimSpace(previousID)
+	if prev == "" {
+		return "", errors.New("previous ID required")
+	}
+	props := make(map[string]any, len(o.Properties)+1)
+	for k, v := range o.Properties {
+		props[k] = v
+	}
+	props["previous_id"] = prev
+	o.Properties = props
+	return c.enqueue(ctx, "alias", "alias", o)
+}
+func (c *Client) Consent(ctx context.Context, block ConsentBlock, o EventOptions) (string, error) {
+	switch block.Scope {
+	case "unknown", "denied", "analytics", "marketing":
+	default:
+		return "", errors.New("invalid consent scope")
+	}
+	consentMap := map[string]any{"scope": block.Scope}
+	if block.PolicyRevision != "" {
+		consentMap["policy_revision"] = block.PolicyRevision
+	}
+	for k, v := range map[string]string{
+		"analytics_storage":  block.AnalyticsStorage,
+		"ad_storage":         block.AdStorage,
+		"ad_user_data":       block.AdUserData,
+		"ad_personalization": block.AdPersonalization,
+	} {
+		if v != "" {
+			if v != "granted" && v != "denied" && v != "unknown" {
+				return "", fmt.Errorf("invalid %s", k)
+			}
+			consentMap[k] = v
+		}
+	}
+	if block.GPC != nil {
+		consentMap["gpc"] = *block.GPC
+	}
+	if block.Region != "" {
+		consentMap["region"] = block.Region
+	}
+	o.Consent = consentMap
+	return c.enqueue(ctx, "consent", "consent_updated", o)
+}
+func (c *Client) TrackOrder(ctx context.Context, order OrderOptions, o EventOptions) (string, error) {
+	orderID := strings.TrimSpace(order.OrderID)
+	if orderID == "" || utf16Len(orderID) > 128 {
+		return "", errors.New("order ID required")
+	}
+	currency := strings.ToUpper(strings.TrimSpace(order.Currency))
+	if len(currency) != 3 {
+		return "", errors.New("3-letter ISO currency required")
+	}
+	for i := 0; i < 3; i++ {
+		if currency[i] < 'A' || currency[i] > 'Z' {
+			return "", errors.New("3-letter ISO currency required")
+		}
+	}
+	var valueMinor int64
+	if order.ValueMinor != nil {
+		if *order.ValueMinor < 0 || *order.ValueMinor > MaxSafeMinorUnits {
+			return "", errors.New("value_minor must be non-negative")
+		}
+		valueMinor = *order.ValueMinor
+	} else if order.Total != "" {
+		parsed, ok := ToMinor(order.Total, currency)
+		if !ok || parsed < 0 {
+			return "", errors.New("total must be a valid non-negative decimal")
+		}
+		valueMinor = parsed
+	} else {
+		return "", errors.New("order requires ValueMinor or Total")
+	}
+	props := make(map[string]any, len(o.Properties)+7)
+	for k, v := range o.Properties {
+		props[k] = v
+	}
+	props["order_id"] = orderID
+	props["currency"] = currency
+	props["value_minor"] = valueMinor
+	if len(order.Items) > 0 {
+		props["items"] = order.Items
+	}
+	if order.Coupon != "" {
+		props["coupon"] = order.Coupon
+	}
+	if order.ShippingMinor != nil {
+		if *order.ShippingMinor < 0 || *order.ShippingMinor > MaxSafeMinorUnits {
+			return "", errors.New("shipping_minor must be non-negative")
+		}
+		props["shipping_minor"] = *order.ShippingMinor
+	}
+	if order.TaxMinor != nil {
+		if *order.TaxMinor < 0 || *order.TaxMinor > MaxSafeMinorUnits {
+			return "", errors.New("tax_minor must be non-negative")
+		}
+		props["tax_minor"] = *order.TaxMinor
+	}
+	o.Properties = props
+	if o.EventID == "" && o.IdempotencyKey == "" {
+		o.EventID = "purchase_" + orderID
+	}
+	return c.enqueue(ctx, "track", "purchase", o)
 }
 func (c *Client) Flush(ctx context.Context) (FlushResult, error) {
 	return c.flush(ctx, false)
@@ -268,6 +566,9 @@ func (c *Client) flush(ctx context.Context, background bool) (FlushResult, error
 	return total, nil
 }
 func (c *Client) send(ctx context.Context, events [][]byte) (FlushResult, error) {
+	if c.cfg.DryRun {
+		return FlushResult{Accepted: len(events)}, nil
+	}
 	body := append([]byte(`{"events":[`), bytes.Join(events, []byte(","))...)
 	body = append(body, ']', '}')
 	failed := FlushResult{Failed: len(events)}
@@ -278,6 +579,7 @@ func (c *Client) send(ctx context.Context, events [][]byte) (FlushResult, error)
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+c.cfg.WriteKey)
+		req.Header.Set("User-Agent", LibraryName+"/"+LibraryVersion)
 		res, err := c.http.Do(req)
 		var retryAfter string
 		retry := false

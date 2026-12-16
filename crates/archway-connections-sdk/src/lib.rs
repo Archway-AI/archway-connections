@@ -1,7 +1,11 @@
 mod event;
+mod money;
 mod transport;
+mod webhook;
 pub use event::*;
+pub use money::*;
 pub use transport::{BatchRequest, BatchResponse, Transport, TransportError};
+pub use webhook::*;
 
 use event::FrozenEvent;
 use serde::Deserialize;
@@ -27,6 +31,10 @@ pub struct Config {
     host: String,
     write_key: String,
     pub environment: Environment,
+    pub build: Option<String>,
+    pub default_consent: Option<ConsentBlock>,
+    pub dry_run: bool,
+    pub disabled: bool,
     pub max_batch_size: usize,
     pub max_queue_size: usize,
     pub max_queue_bytes: usize,
@@ -44,6 +52,10 @@ impl Config {
             host: host.into(),
             write_key: write_key.into(),
             environment: Environment::default(),
+            build: None,
+            default_consent: None,
+            dry_run: false,
+            disabled: false,
             max_batch_size: 100,
             max_queue_size: 1000,
             max_queue_bytes: 8 * 1024 * 1024,
@@ -140,24 +152,57 @@ pub struct Client {
     max_queue_size: usize,
     max_queue_bytes: usize,
     environment: Environment,
+    build: Option<String>,
+    default_consent: Option<ConsentBlock>,
+    disabled: bool,
+}
+
+struct DryRunTransport;
+
+impl Transport for DryRunTransport {
+    fn send(&self, _request: BatchRequest<'_>) -> Result<BatchResponse, TransportError> {
+        Ok(BatchResponse {
+            status: 202,
+            retry_after: None,
+            body: Vec::new(),
+        })
+    }
 }
 
 impl Client {
     /// The built-in transport permits plaintext HTTP to a literal loopback address.
     pub fn new(config: Config) -> Result<Self, Error> {
+        if config.dry_run || config.disabled {
+            return Self::with_transport(config, DryRunTransport);
+        }
         let transport = transport::LoopbackHttp::new(&config.host)?;
         Self::with_transport(config, transport)
     }
 
     /// Supply an HTTP transport for HTTPS or to integrate with an existing HTTP stack.
     pub fn with_transport(config: Config, transport: impl Transport) -> Result<Self, Error> {
+        let raw_host_empty = config.host.is_empty();
         let host = config.host.trim_end_matches('/');
-        if !(host.starts_with("https://") || host.starts_with("http://"))
-            || host
-                .bytes()
-                .any(|b| b <= b' ' || matches!(b, b'?' | b'#' | b'@' | b'\\'))
-            || config.write_key.is_empty()
-            || !config.write_key.bytes().all(|b| b.is_ascii_graphic())
+        let require_network = !config.dry_run && !config.disabled;
+        let bad_host = !raw_host_empty
+            && (!(host.starts_with("https://") || host.starts_with("http://"))
+                || host
+                    .bytes()
+                    .any(|b| b <= b' ' || matches!(b, b'?' | b'#' | b'@' | b'\\')));
+        if (require_network
+            && (raw_host_empty
+                || bad_host
+                || config.write_key.is_empty()
+                || !config.write_key.bytes().all(|b| b.is_ascii_graphic())))
+            || bad_host
+            || config
+                .build
+                .as_deref()
+                .is_some_and(|b| b.encode_utf16().count() > 128)
+            || config
+                .default_consent
+                .as_ref()
+                .is_some_and(|c| c.validate().is_err())
             || !(1..=MAX_BATCH_EVENTS).contains(&config.max_batch_size)
             || config.max_queue_size == 0
             || config.max_queue_bytes == 0
@@ -169,7 +214,11 @@ impl Client {
         {
             return Err(Error::InvalidConfig);
         }
-        let endpoint = format!("{host}/v1/batch");
+        let endpoint = if raw_host_empty {
+            "https://dry-run.invalid/v1/batch".to_owned()
+        } else {
+            format!("{host}/v1/batch")
+        };
         let mut client = Self {
             shared: Arc::default(),
             worker: None,
@@ -177,17 +226,22 @@ impl Client {
             max_queue_size: config.max_queue_size,
             max_queue_bytes: config.max_queue_bytes,
             environment: config.environment,
+            build: config.build.clone(),
+            default_consent: config.default_consent.clone(),
+            disabled: config.disabled,
         };
-        let shared = Arc::clone(&client.shared);
-        client.worker = Some(
-            thread::Builder::new()
-                .name("connections-delivery".into())
-                .spawn(move || {
-                    let _stop_marker = WorkerStop(&shared);
-                    drain(&shared, &config, &endpoint, &transport);
-                })
-                .map_err(|_| Error::WorkerUnavailable)?,
-        );
+        if !config.disabled {
+            let shared = Arc::clone(&client.shared);
+            client.worker = Some(
+                thread::Builder::new()
+                    .name("connections-delivery".into())
+                    .spawn(move || {
+                        let _stop_marker = WorkerStop(&shared);
+                        drain(&shared, &config, &endpoint, &transport);
+                    })
+                    .map_err(|_| Error::WorkerUnavailable)?,
+            );
+        }
         Ok(client)
     }
 
@@ -203,11 +257,36 @@ impl Client {
     pub fn page(&self, event: PageEvent) -> Result<Capture, Error> {
         self.capture(Event::Page(event))
     }
+    pub fn screen(&self, event: ScreenEvent) -> Result<Capture, Error> {
+        self.capture(Event::Screen(event))
+    }
+    pub fn alias(&self, event: AliasEvent) -> Result<Capture, Error> {
+        self.capture(Event::Alias(event))
+    }
+    pub fn consent(&self, event: ConsentEvent) -> Result<Capture, Error> {
+        self.capture(Event::Consent(event))
+    }
+    pub fn track_order(&self, event: OrderEvent) -> Result<Capture, Error> {
+        self.capture(Event::Order(event))
+    }
 
     pub fn capture(&self, event: Event) -> Result<Capture, Error> {
-        let FrozenEvent { id, json } = event.freeze(self.environment)?.encode()?;
+        let FrozenEvent { id, json } = event
+            .freeze(
+                self.environment,
+                self.build.as_deref(),
+                self.default_consent.as_ref(),
+            )?
+            .encode()?;
         if json.len() + BATCH_WRAPPER_BYTES > MAX_BATCH_BYTES || json.len() > self.max_queue_bytes {
             return Err(Error::InvalidEvent);
+        }
+        if self.disabled {
+            let queue = self.shared.queue.lock().unwrap();
+            if queue.closing {
+                return Err(Error::Closed);
+            }
+            return Ok(Capture::Dropped { event_id: id });
         }
         let mut queue = self.shared.queue.lock().unwrap();
         loop {
@@ -353,6 +432,13 @@ fn deliver(
     ids: &[String],
 ) -> DeliveryStats {
     let count = ids.len();
+    if config.dry_run {
+        return DeliveryStats {
+            accepted: count,
+            last_status: Some(202),
+            ..DeliveryStats::default()
+        };
+    }
     for attempt in 0..=config.max_retries {
         let reply = transport.send(BatchRequest {
             endpoint,
