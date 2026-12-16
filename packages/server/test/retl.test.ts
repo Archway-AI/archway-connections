@@ -5,12 +5,11 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { eq, sql } from "drizzle-orm";
-import { defineActionDestination, EnvCredentialSource, classifyByStatus, okAll } from "@archwayai/connections-sdk";
+import { defineActionDestination, EnvCredentialSource, classifyByStatus, okAll, validateReadOnlySql } from "@archwayai/connections-sdk";
 import { ADAPTERS, verifyWebhookSignature } from "@archwayai/connections-destinations";
 import { z } from "zod";
 import { events, retlSyncState, retlSyncs } from "../src/db/schema.ts";
 import { runRetlSync } from "../src/retl/runner.ts";
-import { validateReadOnlySql } from "../src/retl/sql-guard.ts";
 import { runWorkerOnce } from "../src/worker.ts";
 import { createTestApp, createTestDb, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";

@@ -1,8 +1,7 @@
 import { createPrivateKey, sign } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 import { setTimeout as pause } from "node:timers/promises";
-import { validateExternalWarehouseSql } from "@archwayai/connections-sdk";
-import { validateReadOnlySql } from "../retl/sql-guard.ts";
+import { validateExternalWarehouseSql, validateReadOnlySql } from "@archwayai/connections-sdk";
 import type { ExternalWarehouseKind, WarehouseParameter, WarehouseQuery } from "@archwayai/connections-cdp";
 
 export const MAX_WAREHOUSE_ROWS = 50_000;

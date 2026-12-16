@@ -1,10 +1,10 @@
 // Reverse ETL SQL diff runner: executes read-only Postgres or ClickHouse SQL queries, diffs rows by SHA-256 hash
 // against `retl_sync_state` (zero raw PII stored in diff state), and emits canonical server events into Connections ingestion.
 import { createHash, randomUUID } from "node:crypto";
-import { EXTERNAL_WAREHOUSE_KINDS, hashRetlRowsBatch } from "@archwayai/connections-cdp";
+import { EXTERNAL_WAREHOUSE_KINDS } from "@archwayai/connections-cdp";
 import { ConsentScope, EventName, parseEvent, satisfies } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
-import { MissingCredentials } from "@archwayai/connections-sdk";
+import { MissingCredentials, validateReadOnlySql } from "@archwayai/connections-sdk";
 import { chQuery, clickhouseUrlProblem } from "@archwayai/connections-destinations";
 import { and, eq, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import pg from "pg";
@@ -18,7 +18,6 @@ import type { BlockedContract } from "../contracts/enforce.ts";
 import { activeTrackingPlan } from "../contracts/plans.ts";
 import { defaultsFor, prelockEventsBatch, storeAndRouteIn } from "../ingest.ts";
 import { errorLabel } from "../safe-error.ts";
-import { validateReadOnlySql } from "./sql-guard.ts";
 import { validateWarehouseSql, WarehouseSafeError } from "../warehouses/common.ts";
 import { queryWarehouseConnection } from "../warehouses/connections.ts";
 
@@ -110,6 +109,7 @@ export function canonicalJson(value: unknown): string {
 }
 
 const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
+const hashRetlRowsBatch = (rows: readonly unknown[]): string[] => rows.map((row) => sha256(canonicalJson(row)));
 const asString = (v: unknown): string | undefined => {
   if (v === null || v === undefined) return undefined;
   if (typeof v === "string") return v.trim() || undefined;
@@ -387,7 +387,6 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
     const projected = new Map<string, ProjectedRow>();
     for (let offset = 0; offset < rawRows.length; offset += INGEST_CHUNK_SIZE) {
       const rows = rawRows.slice(offset, offset + INGEST_CHUNK_SIZE).map((raw) => projectRow(raw, sync));
-      // These are already mapped JS objects. Re-encoding them as NDJSON can change decimal rounding.
       const hashes = hashRetlRowsBatch(rows.map(({ identity, traits, properties, effectiveConsentScope }) =>
         ({ identity, traits, properties, consent: { scope: effectiveConsentScope } }),
       ));
