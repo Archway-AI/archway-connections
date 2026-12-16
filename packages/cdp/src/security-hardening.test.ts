@@ -45,9 +45,16 @@ describe("CDP adversarial security hardening", () => {
       "http://hooks.example.com/event",
       "file:///etc/passwd",
       "javascript:alert(1)",
+      "https://user:pass@hooks.example.com/event",
       "https://127.0.0.1/internal",
+      "https://93.184.216.34/raw-ip",
+      "https://[::1]/internal",
+      "https://[2606:4700:4700::1111]/raw-ip6",
       "https://169.254.169.254/latest/meta-data",
       "https://metadata.google.internal/",
+      "https://app.localhost/hook",
+      "https://printer.local/hook",
+      "https://router.home.arpa/hook",
     ]) {
       const parsed = JourneyGraphSchema.safeParse({
         journeyId: "j1",

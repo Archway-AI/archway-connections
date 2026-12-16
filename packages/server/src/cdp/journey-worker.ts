@@ -4,19 +4,18 @@
 // overlays, dispatches channel actions via `ChannelActionPort` (Campaigns HTTP + local Bell Inbox),
 // handles deferred retries, and retries any pending exit retractions.
 import { createHmac, randomUUID } from "node:crypto";
-import { lookup as dnsLookup } from "node:dns/promises";
-import { request as httpsRequest } from "node:https";
-import { isIP } from "node:net";
-import type { LookupFunction } from "node:net";
 import {
   evaluateColumnAccess,
   filterRowByPrivacy,
   filterTraitsByPrivacy,
+  isSafeJourneyWebhookUrl,
   JourneyGraphSchema,
   pickRandomSplitArm,
   PostgresJourneyRunner,
 } from "@archwayai/connections-cdp";
 import type { ChannelActionPort, ColumnAccessContext, JourneyNode, JourneyNodeStatus } from "@archwayai/connections-cdp";
+import { createPinnedFetch, resolvePublicDns } from "@archwayai/connections-sdk";
+import type { ResolvedAddress } from "@archwayai/connections-sdk";
 import { sql } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
@@ -29,127 +28,13 @@ const MAX_NODES_PER_CLAIM = 32;
 const MAX_TOTAL_NODES_PER_RUN = 250;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
-function isPublicIpv4(ip: string): boolean {
-  const parts = ip.split(".").map((p) => Number(p));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-  const [a, b, c] = parts as [number, number, number, number];
-  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
-  if (a === 100 && b >= 64 && b <= 127) return false;
-  if (a === 169 && b === 254) return false;
-  if (a === 172 && b >= 16 && b <= 31) return false;
-  if (a === 192 && b === 0 && (c === 0 || c === 2)) return false;
-  if (a === 192 && b === 168) return false;
-  if (a === 198 && (b === 18 || b === 19)) return false;
-  if (a === 198 && b === 51 && c === 100) return false;
-  if (a === 203 && b === 0 && c === 113) return false;
-  return true;
-}
-
-function isPublicIpAddress(raw: string): boolean {
-  const ip = raw.toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
-  const v = isIP(ip);
-  if (v === 4) return isPublicIpv4(ip);
-  if (v !== 6) return false;
-  if (ip === "::" || ip === "::1") return false;
-  const mappedDotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
-  if (mappedDotted) return isPublicIpv4(mappedDotted[1]!);
-  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ip);
-  if (mappedHex) {
-    const hi = parseInt(mappedHex[1]!, 16);
-    const lo = parseInt(mappedHex[2]!, 16);
-    return isPublicIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
-  }
-  const firstHextet = parseInt(ip.split(":")[0] || "0", 16);
-  if (!Number.isFinite(firstHextet)) return false;
-  if ((firstHextet & 0xfe00) === 0xfc00) return false; // fc00::/7 ULA
-  if ((firstHextet & 0xffc0) === 0xfe80) return false; // fe80::/10 link-local
-  if ((firstHextet & 0xff00) === 0xff00) return false; // ff00::/8 multicast
-  if (ip.startsWith("2001:db8:") || ip.startsWith("2001:0db8:")) return false;
-  if (ip.startsWith("64:ff9b:")) return false; // NAT64 well-known prefix
-  return true;
-}
-
-interface PinnedWebhookTarget {
-  readonly url: URL;
-  readonly pinnedAddress: string;
-  readonly pinnedFamily: 4 | 6;
-}
-
-async function resolveSafePublicWebhookTarget(rawUrl: string): Promise<PinnedWebhookTarget | null> {
-  let u: URL;
-  try {
-    u = new URL(rawUrl);
-  } catch {
-    return null;
-  }
-  if (u.protocol !== "https:" || u.username || u.password || u.origin === "null") return null;
-  const host = u.hostname.toLowerCase().replace(/\.+$/, "");
-  if (!host || host === "localhost" || host === "metadata" || host === "metadata.google.internal") return null;
-  if (host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".home.arpa")) return null;
-  const unbracketed = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
-  if (isIP(unbracketed) !== 0) return null;
-  try {
-    const records = await dnsLookup(host, { all: true });
-    if (records.length === 0 || !records.every((r) => isPublicIpAddress(r.address))) return null;
-    const first = records[0]!;
-    return {
-      url: u,
-      pinnedAddress: first.address,
-      pinnedFamily: first.family === 6 ? 6 : 4,
-    };
-  } catch {
-    return null;
-  }
-}
-
-/** Pins the exact DNS-validated public IP in the TLS/TCP dial while retaining original SNI + Host validation. */
-async function postPinnedWebhook(
-  target: PinnedWebhookTarget,
-  headers: Record<string, string>,
-  bodyStr: string,
-  timeoutMs: number,
-): Promise<{ ok: boolean; status: number }> {
-  return new Promise((resolve, reject) => {
-    const req = httpsRequest(
-      {
-        protocol: "https:",
-        hostname: target.url.hostname,
-        port: target.url.port ? Number(target.url.port) : 443,
-        path: `${target.url.pathname}${target.url.search}`,
-        method: "POST",
-        servername: target.url.hostname,
-        headers: {
-          ...headers,
-          host: target.url.host,
-          "content-length": String(Buffer.byteLength(bodyStr, "utf8")),
-        },
-        lookup: ((
-          _hostname: string,
-          opts: unknown,
-          cb?: (err: NodeJS.ErrnoException | null, address: string | { address: string; family: number }[], family?: number) => void,
-        ) => {
-          const callback = typeof opts === "function" ? (opts as NonNullable<typeof cb>) : cb!;
-          const wantAll = typeof opts === "object" && opts !== null && (opts as { all?: boolean }).all === true;
-          if (wantAll) {
-            callback(null, [{ address: target.pinnedAddress, family: target.pinnedFamily }]);
-          } else {
-            callback(null, target.pinnedAddress, target.pinnedFamily);
-          }
-        }) as unknown as LookupFunction,
-        timeout: timeoutMs,
-      },
-      (res) => {
-        const status = res.statusCode ?? 0;
-        res.resume();
-        resolve({ ok: status >= 200 && status < 300, status });
-      },
-    );
-    req.on("timeout", () => {
-      req.destroy(new Error("webhook request timed out"));
-    });
-    req.on("error", reject);
-    req.end(bodyStr);
-  });
+async function resolveSafePublicWebhookTarget(
+  rawUrl: string,
+): Promise<{ readonly url: URL; readonly addresses: readonly ResolvedAddress[] } | null> {
+  if (!isSafeJourneyWebhookUrl(rawUrl)) return null;
+  const url = new URL(rawUrl);
+  const resolved = await resolvePublicDns(url.hostname);
+  return resolved.ok ? { url, addresses: resolved.addresses } : null;
 }
 
 export interface JourneyWorkerCycleSummary {
@@ -705,21 +590,17 @@ export async function runJourneyWorkerCycle(
             "x-archway-timestamp": String(ts),
             "x-archway-signature": `t=${ts},v1=${sig}`,
           };
-          let webhookResp: { ok: boolean; status: number };
-          if (deps.fetch === globalThis.fetch) {
-            webhookResp = await postPinnedWebhook(target, webhookHeaders, bodyStr, 5_000);
-          } else {
-            const resp = await deps.fetch(node.url, {
-              method: "POST",
-              redirect: "error",
-              headers: webhookHeaders,
-              body: bodyStr,
-              signal: AbortSignal.timeout(5_000),
-            });
-            await resp.body?.cancel().catch(() => {});
-            webhookResp = { ok: resp.ok, status: resp.status };
-          }
-          await logStep(node.id, webhookResp.ok ? "webhook_sent" : "webhook_failed", { status: webhookResp.status });
+          const transport =
+            deps.fetch === globalThis.fetch ? createPinnedFetch(target.url.hostname, target.addresses) : deps.fetch;
+          const resp = await transport(node.url, {
+            method: "POST",
+            redirect: "error",
+            headers: webhookHeaders,
+            body: bodyStr,
+            signal: AbortSignal.timeout(5_000),
+          });
+          await resp.body?.cancel().catch(() => {});
+          await logStep(node.id, resp.ok ? "webhook_sent" : "webhook_failed", { status: resp.status });
           curId = node.next;
           continue;
         }

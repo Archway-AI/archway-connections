@@ -2,6 +2,7 @@
 // deterministic holdouts, 30-day virtual-clock Dry-Run Simulator, and Postgres 18 SKIP LOCKED runner.
 import { createHash, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
+import { isBlockedHostname } from "@archwayai/connections-sdk";
 import { z } from "zod";
 import { erasureTombstoneHash } from "./profiles.ts";
 
@@ -12,7 +13,7 @@ const SafeKey = z
   .max(128)
   .refine((k) => !FORBIDDEN_KEYS.has(k), { message: "forbidden key name" });
 
-function isSafeJourneyWebhookUrl(raw: string): boolean {
+export function isSafeJourneyWebhookUrl(raw: string): boolean {
   let u: URL;
   try {
     u = new URL(raw);
@@ -21,11 +22,9 @@ function isSafeJourneyWebhookUrl(raw: string): boolean {
   }
   if (u.protocol !== "https:" || u.username || u.password || u.origin === "null") return false;
   const host = u.hostname.toLowerCase().replace(/\.+$/, "");
-  if (!host || host === "localhost" || host === "metadata" || host === "metadata.google.internal") return false;
-  if (host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".home.arpa")) return false;
   const unbracketed = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
-  if (isIP(unbracketed) !== 0) return false; // Refuse raw IP literals in journey webhooks; use public HTTPS hostnames.
-  return true;
+  if (isIP(unbracketed) !== 0) return false;
+  return !isBlockedHostname(host);
 }
 
 export type MessagingChannel = "email" | "sms" | "push" | "in_app_modal" | "in_app_feed";

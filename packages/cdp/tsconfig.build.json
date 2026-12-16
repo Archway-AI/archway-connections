@@ -9,6 +9,7 @@
     "sourceMap": true,
     "rewriteRelativeImportExtensions": true,
     "paths": {
+      "@archwayai/connections-sdk": ["../sdk/dist/index.d.ts"],
       "@archwayai/connections-spec": ["../spec/dist/index.d.ts"]
     }
   },
