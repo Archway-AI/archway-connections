@@ -31,7 +31,7 @@ const filter = z.strictObject({
   op: z.enum(["eq", "neq", "gt", "gte", "lt", "lte", "exists", "not_exists"]),
   value: scalar.optional(),
 });
-const TraitDefinitionSchema = z.strictObject({
+export const TraitDefinitionSchema = z.strictObject({
   key: identifier,
   name: z.string().trim().min(1).max(128).refine((value) => !value.includes("\0")),
   source_kind: z.enum(["events", "data_graph"]),
@@ -62,7 +62,7 @@ type ValueType = SchemaColumn["valueType"];
 type Field = { type: ValueType; expression: SQL };
 type RelationPath = readonly SchemaRelation[];
 
-class TraitDefinitionError extends Error {}
+export class TraitDefinitionError extends Error {}
 
 function getField(fields: SchemaModel["columns"] | undefined, key: string) {
   return fields && Object.hasOwn(fields, key) ? fields[key] : undefined;
@@ -140,7 +140,7 @@ function buildFilter(field: Field, predicate: z.output<typeof filter>): SQL {
   return sql`(${field.expression}) ${comparisons[op]} ${value}::${pgTypes[field.type]}`;
 }
 
-function buildSource(snapshot: GraphSnapshot, def: TraitDefinition, cutoff: string) {
+export function buildSource(snapshot: GraphSnapshot, def: TraitDefinition, cutoff: string) {
   const { graph, isDefault } = snapshot;
   const parent = graph.models[graph.parentModel]!;
   if (reservedKeys.has(def.key) || getField(parent.columns, def.key)) {
@@ -380,10 +380,17 @@ async function withTraitLock<T>(deps: Deps, workspaceId: string, work: (db: Db) 
   });
 }
 
-async function upsertTrait(deps: Deps, workspaceId: string, def: TraitDefinition) {
+export async function upsertTrait(
+  deps: Deps,
+  workspaceId: string,
+  def: TraitDefinition,
+  options: { readonly allowDisabledUncompiled?: boolean } = {},
+) {
   return withTraitLock(deps, workspaceId, async (db) => {
     const now = nowOf(deps).toISOString();
-    buildSource(await loadDataGraph(db, workspaceId, false), def, now);
+    if (def.enabled || !options.allowDisabledUncompiled) {
+      buildSource(await loadDataGraph(db, workspaceId, false), def, now);
+    }
     const existing = await db.execute<TraitRow>(sql`
       SELECT ${traitColumns} FROM cdp_computed_traits WHERE workspace_id = ${workspaceId}::uuid AND key = ${def.key}
     `);

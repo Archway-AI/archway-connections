@@ -14,3 +14,5 @@ export { drain, runWorkerOnce, workerLoop } from "./worker.ts";
 export { BigQueryWarehouseDriver, SnowflakeWarehouseDriver, DatabricksWarehouseDriver } from "./warehouses/drivers.ts";
 export type { BigQueryWarehouseConfig, SnowflakeWarehouseConfig, DatabricksWarehouseConfig } from "./warehouses/drivers.ts";
 export { sealWarehouseConnection, WarehouseAudienceExecutor } from "./warehouses/connections.ts";
+export { applyWorkspaceConfig, ConfigExportSecretError, diffWorkspaceConfig, exportWorkspaceConfig, validateWorkspaceConfigForServer } from "./config-as-code.ts";
+export type { ConnectionsConfigApplyResult, ConnectionsConfigExportResult, ServerConfigValidationResult } from "./config-as-code.ts";

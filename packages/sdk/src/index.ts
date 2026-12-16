@@ -1,4 +1,5 @@
 export * from "./actions.ts";
+export * from "./config-as-code.ts";
 export * from "./credentials.ts";
 export * from "./filter.ts";
 export * from "./hashing.ts";

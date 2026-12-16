@@ -37,6 +37,7 @@ import { mountAdminLinkRoutes, mountPubLinkRoutes, mountPublicLinkRoutes } from 
 import { evaluateIngressGuard } from "./ingress-guard.ts";
 import { listTrackingPlans, listTrackingViolations, MAX_TRACKING_VIOLATIONS, putTrackingPlan } from "./contracts/plans.ts";
 import { parseTrackingPlan } from "./contracts/rules.ts";
+import { applyWorkspaceConfig, ConfigExportSecretError, diffWorkspaceConfig, exportWorkspaceConfig } from "./config-as-code.ts";
 
 export const MAX_BODY_BYTES = 512 * 1024;
 export const MAX_ADMIN_BODY_BYTES = 1024 * 1024;
@@ -459,6 +460,55 @@ function adminApp(deps: Deps) {
     const rows = await deps.db.select().from(sources).where(eq(sources.workspaceId, w.id));
     return c.json(rows.map((s) => ({ id: s.id, kind: s.kind, name: s.name, key_prefix: s.keyPrefix, default_consent_scope: s.defaultConsentScope, environment: s.environment, rate_limit_per_minute: s.rateLimitPerMinute, disabled: s.disabledAt !== null })));
   });
+  admin.post("/workspaces/:ws/sources/:id/credentials", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const sourceId = c.req.param("id");
+    if (!w || !UUID_RE.test(sourceId)) return c.json({ error: "not_found" }, 404);
+    const [existing] = await deps.db.select().from(sources).where(and(eq(sources.id, sourceId), eq(sources.workspaceId, w.id))).limit(1);
+    if (!existing) return c.json({ error: "not_found" }, 404);
+    if (existing.kind === "reverse_etl" || existing.name.startsWith("__archway_")) {
+      return c.json({ error: "system_source_not_rotatable" }, 400);
+    }
+    const rawBody = await c.req.text();
+    let parsedJson: unknown = {};
+    if (rawBody.trim().length > 0) {
+      try {
+        parsedJson = JSON.parse(rawBody);
+      } catch {
+        return c.json({ error: "invalid_json" }, 400);
+      }
+    }
+    const body = z.strictObject({ hmac_secret: z.string().min(16).max(4096).optional() }).safeParse(parsedJson);
+    if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
+    const key = existing.kind === "http" || existing.kind === "pixel" ? newWriteKey() : null;
+    const hmac = existing.kind === "engine" ? body.data.hmac_secret ?? newWriteKey().key : null;
+    let sealed = hmac ? seal(hmac, deps.secretKey) : null;
+    let keyHash = key?.hash ?? null;
+    if (isWebhookProvider(existing.kind)) {
+      if (!body.data.hmac_secret?.trim()) return c.json({ error: "hmac_secret_required" }, 400);
+      sealed = seal(body.data.hmac_secret, deps.secretKey, { aad: webhookAad(w.id, existing.id, existing.kind) });
+      keyHash = `webhook:${sha256Hex(body.data.hmac_secret)}`;
+    }
+    try {
+      const [updated] = await deps.db.update(sources).set({
+        keyPrefix: key?.prefix ?? null,
+        keyHash,
+        hmacSecretSealed: sealed,
+      }).where(and(eq(sources.id, existing.id), eq(sources.workspaceId, w.id))).returning();
+      return c.json({
+        id: updated!.id,
+        kind: updated!.kind,
+        name: updated!.name,
+        key_prefix: updated!.keyPrefix,
+        ...(key ? { write_key: key.key } : {}),
+        ...(hmac ? { hmac_secret: hmac } : {}),
+      });
+    } catch (err) {
+      const pgCode = errorFacts(err).code ?? errorFacts(err).cause_code;
+      if (pgCode === "23505") return c.json({ error: "conflict" }, 409);
+      throw err;
+    }
+  });
 
   admin.get("/workspaces/:ws/destinations", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
@@ -797,6 +847,72 @@ function adminApp(deps: Deps) {
     if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 200" }, 400);
     return c.json(await listEngineRejections(deps, w.id, { orderId: q.order_id, limit: limit.value }));
   });
+  admin.get("/workspaces/:ws/config", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    try {
+      return c.json(await exportWorkspaceConfig(deps, w.id));
+    } catch (err) {
+      if (err instanceof ConfigExportSecretError) {
+        return c.json({ error: "export_blocked_raw_secret", path: err.fieldPath, detail: err.message }, 409);
+      }
+      throw err;
+    }
+  });
+  admin.post("/workspaces/:ws/config/diff", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const body = await c.req.json().catch(() => null);
+    const desired = body && typeof body === "object" && "config" in body ? (body as { config: unknown }).config : body;
+    try {
+      const res = await diffWorkspaceConfig(deps, w.id, desired);
+      if (!res.ok) {
+        if (res.cdpDisabled) return c.json({ error: "cdp_disabled" }, 404);
+        return c.json({ error: "invalid_config", validation: res.validation }, 400);
+      }
+      return c.json({ ok: true, diff: res.diff, validation: res.validation });
+    } catch (err) {
+      if (err instanceof ConfigExportSecretError) {
+        return c.json({ error: "export_blocked_raw_secret", path: err.fieldPath, detail: err.message }, 409);
+      }
+      throw err;
+    }
+  });
+  admin.post("/workspaces/:ws/config/apply", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return c.json({ error: "invalid_body" }, 400);
+    }
+    const rec = body as Record<string, unknown>;
+    let desired: unknown;
+    let dryRun = false;
+    if ("config" in rec || "dry_run" in rec || "dryRun" in rec) {
+      const envParsed = z.strictObject({ config: z.unknown(), dry_run: z.boolean().optional() }).safeParse(rec);
+      if (!envParsed.success) {
+        return c.json({ error: "invalid_body", issues: envParsed.error.issues }, 400);
+      }
+      desired = envParsed.data.config;
+      dryRun = envParsed.data.dry_run === true;
+    } else {
+      desired = rec;
+    }
+    try {
+      const res = await applyWorkspaceConfig(deps, w.id, desired, { dryRun });
+      if (!res.ok) {
+        if (res.cdpDisabled) return c.json({ error: "cdp_disabled" }, 404);
+        return c.json({ error: "invalid_config", validation: res.validation }, 400);
+      }
+      return c.json({ ok: true, result: res.result });
+    } catch (err) {
+      if (err instanceof ConfigExportSecretError) {
+        return c.json({ error: "export_blocked_raw_secret", path: err.fieldPath, detail: err.message }, 409);
+      }
+      throw err;
+    }
+  });
+
   mountAdminLinkRoutes(admin, deps, workspaceOf);
   if (deps.cdpEnabled) {
     mountAdminCdpRoutes(admin, deps, workspaceOf);
