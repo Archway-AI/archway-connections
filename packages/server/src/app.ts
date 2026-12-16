@@ -5,13 +5,14 @@ import { isIP } from "node:net";
 import { applyBatchIntegrations, applyConsentGate, BatchBody, parseEvent, personKeysOf } from "@archwayai/connections-spec";
 import { describeAdapter, FilterInputSchema, makeScrubber, MissingCredentials, scrubDeep } from "@archwayai/connections-sdk";
 import type { ActionDestinationAdapter } from "@archwayai/connections-sdk";
-import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
 import { z } from "zod";
+import { changeDestinations, checkPatch, Handoff, segmentHandoff } from "./admin/segment-bridge.ts";
 import { destinationHealth, listEngineRejections, listEvents, listLog, traceOrder } from "./admin/inspect.ts";
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
@@ -416,11 +417,10 @@ const DestinationInput = z.object({
 const FilterPatch = EventFilter.extend({ source_ids: SourceIds.nullish() });
 const DestinationPatch = DestinationInput.partial().extend({ event_filter: FilterPatch.optional() });
 
-function replacePredicates({ source_ids, ...predicates }: z.infer<typeof FilterPatch>) {
-  if (source_ids === null) return predicates;
-  if (source_ids) return { ...predicates, source_ids };
-  // Older clients replace predicates without knowing about source restrictions. Preserve the list at write time.
-  return sql`(${destinations.eventFilter} - 'include' - 'exclude' - 'when') || ${JSON.stringify(predicates)}::jsonb`;
+// Older clients replace predicates without knowing about source restrictions or handoffs.
+function replacePredicates(current: DestinationRow["eventFilter"], { source_ids, ...predicates }: z.infer<typeof FilterPatch>) {
+  const ids = source_ids === undefined ? current.source_ids : source_ids;
+  return { ...predicates, ...(ids && { source_ids: ids }), ...(current.handoff && { handoff: current.handoff }) };
 }
 
 const SAMPLE_PURCHASE = (now: Date) => ({
@@ -549,10 +549,10 @@ function adminApp(deps: Deps) {
     const config = b.data.config ?? {};
     const v = validateConfig(b.data.type, config);
     if (!v.ok) return c.json(v, 400);
-    const [d] = await deps.db.insert(destinations).values({
+    const [d] = await changeDestinations(deps, w.id, tx => tx.db.insert(destinations).values({
       workspaceId: w.id, type: b.data.type, name: b.data.name, enabled: b.data.enabled ?? false, config: v.data, eventFilter: b.data.event_filter ?? {}, consentCategory: b.data.consent_category ?? null,
       testMode: b.data.test_mode ?? false, credentialRef: b.data.credential_ref ?? null, retryWindowHours: b.data.retry_window_hours ?? 24,
-    }).onConflictDoNothing().returning();
+    }).onConflictDoNothing().returning());
     return d ? c.json(view(d), 201) : c.json({ error: "conflict" }, 409);
   });
   admin.patch("/workspaces/:ws/destinations/:id", async (c) => {
@@ -566,13 +566,26 @@ function adminApp(deps: Deps) {
     const config = b.data.config ?? d.config;
     const v = validateConfig(d.type, config, b.data.config !== undefined);
     if (!v.ok) return c.json(v, 400);
-    const [u] = await deps.db.update(destinations).set({
-      ...(b.data.name !== undefined ? { name: b.data.name } : {}), ...(b.data.enabled !== undefined ? { enabled: b.data.enabled } : {}), config: v.data,
-      ...(b.data.event_filter !== undefined ? { eventFilter: replacePredicates(b.data.event_filter) } : {}), ...(b.data.consent_category !== undefined ? { consentCategory: b.data.consent_category } : {}),
-      ...(b.data.test_mode !== undefined ? { testMode: b.data.test_mode } : {}), ...(b.data.credential_ref !== undefined ? { credentialRef: b.data.credential_ref } : {}),
-      ...(b.data.retry_window_hours !== undefined ? { retryWindowHours: b.data.retry_window_hours } : {}), ...(b.data.credential_ref !== undefined ? { needsReauthAt: null } : {}), updatedAt: nowOf(deps),
-    }).where(eq(destinations.id, d.id)).returning();
-    return c.json(view(u!));
+    const u = await changeDestinations(deps, w.id, async (tx, current) => {
+      const before = current.find(row => row.id === d.id)!;
+      const [u] = await tx.db.update(destinations).set({
+        ...(b.data.name !== undefined ? { name: b.data.name } : {}), ...(b.data.enabled !== undefined ? { enabled: b.data.enabled } : {}), ...(b.data.config !== undefined ? { config: v.data } : {}),
+        ...(b.data.event_filter !== undefined ? { eventFilter: replacePredicates(before.eventFilter, b.data.event_filter) } : {}), ...(b.data.consent_category !== undefined ? { consentCategory: b.data.consent_category } : {}),
+        ...(b.data.test_mode !== undefined ? { testMode: b.data.test_mode } : {}), ...(b.data.credential_ref !== undefined ? { credentialRef: b.data.credential_ref } : {}),
+        ...(b.data.retry_window_hours !== undefined ? { retryWindowHours: b.data.retry_window_hours } : {}), ...(b.data.credential_ref !== undefined ? { needsReauthAt: null } : {}), updatedAt: nowOf(deps),
+      }).where(eq(destinations.id, d.id)).returning();
+      await checkPatch(tx, before, u!);
+      return u!;
+    });
+    return c.json(view(u));
+  });
+
+  admin.post("/workspaces/:ws/destinations/:id/segment-handoff", async c => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const input = Handoff.safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return c.json({ error: "invalid_body" }, 400);
+    return c.json(await segmentHandoff(deps, w.id, c.req.param("id"), input.data));
   });
 
   admin.get("/workspaces/:ws/destinations/:id/health", async (c) => {

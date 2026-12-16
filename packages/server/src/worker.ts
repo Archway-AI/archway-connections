@@ -143,7 +143,13 @@ async function claim(deps: Deps, dest: DestinationRow, adapter: AnyAdapter, s: S
   const token = randomUUID();
   return deps.db.transaction(async (tx) => {
     const db = tx as unknown as Db;
-    await db.execute(sql`select pg_advisory_xact_lock(hashtextextended(${dest.id}, 0))`);
+    // A worker that resolved credentials before a handoff must never claim the new route's events.
+    const [current] = await db.select({ lock: sql`pg_advisory_xact_lock(hashtextextended(${dest.id}, 0))` })
+      .from(destinations).where(and(
+        eq(destinations.id, dest.id), eq(destinations.enabled, true), eq(destinations.config, dest.config),
+        eq(destinations.testMode, dest.testMode), sql`${destinations.credentialRef} is not distinct from ${dest.credentialRef}`,
+      )).for("share");
+    if (!current) return { rows: [], token };
     const batch = Math.max(1, adapter.limits.maxBatchSize);
     const conc = Math.max(1, dest.maxConcurrency ?? s.concurrency);
     const rps = dest.requestsPerSecond ?? adapter.limits.requestsPerSecond;

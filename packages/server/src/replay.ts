@@ -4,8 +4,8 @@
 //                  (past_retention): its delivery may have been delivered and pruned. Delivery rows are pruned after RETENTION_DELIVERIES_DAYS (30), events after 90.
 //   mode "all":    the same, plus deliveries that were delivered or maybe_delivered (a deliberate re-send).
 import { and, asc, eq, gt, gte, lte } from "drizzle-orm";
-import type { Deps } from "./deps.ts";
-import { deliveries, events } from "./db/schema.ts";
+import { inTransaction, type Deps } from "./deps.ts";
+import { deliveries, destinations, events } from "./db/schema.ts";
 import { routeToDestination } from "./router.ts";
 import type { DestinationRow } from "./router.ts";
 
@@ -20,21 +20,32 @@ export async function replayRange(deps: Deps, dest: DestinationRow, range: { fro
       .orderBy(asc(events.id)).limit(500);
     if (page.length === 0) return result;
     after = page.at(-1)!.id;
-    for (const row of page) {
-      result.examined++;
-      const [existing] = await deps.db.select({ status: deliveries.status }).from(deliveries).where(and(eq(deliveries.destinationId, dest.id), eq(deliveries.eventId, row.eventId)));
-      // No delivery row, but finished deliveries of this destination were pruned back past this event (and the destination existed then): the event may have been delivered, so mode "failed" cannot tell.
-      // Mode "all" asked for a deliberate resend and goes ahead.
-      if (!existing && range.mode === "failed" && dest.deliveriesPrunedThrough && row.receivedAt < dest.deliveriesPrunedThrough && row.receivedAt >= dest.createdAt) { result.past_retention++; continue; }
-      if (existing) {
-        const redo = ["dead", "dropped", "skipped", "blocked_consent"].includes(existing.status) || (range.mode === "all" && (existing.status === "delivered" || existing.status === "maybe_delivered"));
-        if (!redo) { result.left_alone++; continue; }
+    await inTransaction(deps, async tx => {
+      const [current] = await tx.db.select().from(destinations).where(eq(destinations.id, dest.id)).for("share");
+      if (!current || (!current.enabled && (current.type === "segment" || current.eventFilter.handoff))) {
+        result.examined += page.length;
+        result.left_alone += page.length;
+        return;
       }
-      const d = await routeToDestination(deps, dest, row, { force: true });
-      if (d.kind === "pending") result.requeued++;
-      else if (d.kind === "blocked_consent") result.blocked_consent++;
-      else if (d.kind === "skipped") result.skipped++;
-      else result.filtered++;
-    }
+      // A route owns only future events. Even deliberate replay cannot send another route's history.
+      const cutoff = current.eventFilter.handoff?.at;
+      for (const row of page) {
+        result.examined++;
+        if (cutoff && row.receivedAt <= new Date(cutoff)) { result.left_alone++; continue; }
+        const [existing] = await tx.db.select({ status: deliveries.status }).from(deliveries).where(and(eq(deliveries.destinationId, current.id), eq(deliveries.eventId, row.eventId)));
+        // No delivery row, but finished deliveries of this destination were pruned back past this event (and the destination existed then): the event may have been delivered, so mode "failed" cannot tell.
+        // Mode "all" asked for a deliberate resend and goes ahead.
+        if (!existing && range.mode === "failed" && current.deliveriesPrunedThrough && row.receivedAt < current.deliveriesPrunedThrough && row.receivedAt >= current.createdAt) { result.past_retention++; continue; }
+        if (existing) {
+          const redo = ["dead", "dropped", "skipped", "blocked_consent"].includes(existing.status) || (range.mode === "all" && (existing.status === "delivered" || existing.status === "maybe_delivered"));
+          if (!redo) { result.left_alone++; continue; }
+        }
+        const d = await routeToDestination(tx, current, row, { force: true });
+        if (d.kind === "pending") result.requeued++;
+        else if (d.kind === "blocked_consent") result.blocked_consent++;
+        else if (d.kind === "skipped") result.skipped++;
+        else result.filtered++;
+      }
+    });
   }
 }

@@ -73,7 +73,7 @@ type DeliveryInsert = typeof deliveries.$inferInsert;
 type RouteOptions = { force?: boolean; allowSkippedUpgrade?: boolean };
 type EventRouteOptions = RouteOptions & { withdrawn?: ConsentScope | null; pairedShop?: boolean };
 
-function planDelivery(
+export function planDelivery(
   adapter: AnyAdapter, dest: DestinationRow, row: EventRow, event: ArchwayEvent, now: Date,
   withdrawn: ConsentScope | null | undefined, pairedShop: boolean | undefined,
 ): { decision: RouteDecision; delivery?: DeliveryInsert } {
@@ -159,6 +159,7 @@ export async function routeEvents(deps: Deps, eventsToRoute: readonly EventToRou
     const out: Record<string, RouteDecision["kind"]> = {};
     const event = storedEvent(row.payload);
     for (const dest of dests) {
+      if (!dest.enabled) continue;
       const adapter = deps.adapters[dest.type];
       if (!adapter) {
         out[dest.id] = "skipped";
