@@ -949,14 +949,18 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
         if (!validation.valid || !validation.normalized) {
           return { status: "invalid", validation };
         }
+        const normalizedPayload = validation.normalized as unknown as Record<string, unknown>;
         const client = requireClient(ctx);
         if (input.dry_run) {
-          return client.applyWorkspaceConfig(input.workspace, input.config, { dryRun: true });
+          return client.applyWorkspaceConfig(input.workspace, normalizedPayload, { dryRun: true });
         }
         const digest = client.approvalDigest("connections_apply_config", {
           workspace: input.workspace,
           config: validation.normalized,
         });
+        const preview = !input.confirm
+          ? await client.diffWorkspaceConfig(input.workspace, normalizedPayload).catch(() => undefined)
+          : undefined;
         const card = buildDecisionCard({
           action: "connections_apply_config",
           title: `Apply declarative config (${input.workspace})`,
@@ -969,12 +973,23 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
             destinations: validation.normalized.destinations.length,
             tracking_plans: validation.normalized.trackingPlans.length,
             retl_syncs: validation.normalized.retlSyncs.length,
+            link_domain: validation.normalized.linkDomain !== null,
+            ...(validation.normalized.cdp
+              ? {
+                  cdp_idr_policy: Boolean(validation.normalized.cdp.idrPolicy),
+                  cdp_data_graph: validation.normalized.cdp.dataGraph !== undefined,
+                  cdp_computed_traits: validation.normalized.cdp.computedTraits.length,
+                  cdp_audiences: validation.normalized.cdp.audiences.length,
+                  cdp_journeys: validation.normalized.cdp.journeys.length,
+                }
+              : {}),
           },
+          ...(preview && typeof preview === "object" ? { preview: preview as Record<string, unknown> } : {}),
           payload: { digest, config_digest: validation.digest },
         });
         const blocked = gateComposableMutation(input, ctx, card);
         if (blocked) return blocked;
-        const result = await client.applyWorkspaceConfig(input.workspace, input.config, { dryRun: false });
+        const result = await client.applyWorkspaceConfig(input.workspace, normalizedPayload, { dryRun: false });
         return { status: "executed", decision_id: card.id, result };
       },
     },

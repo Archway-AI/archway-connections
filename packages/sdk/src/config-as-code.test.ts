@@ -279,5 +279,43 @@ describe("Connections Config-as-Code (Pure SDK Validation, Secret Guard & Diff)"
     const r8 = validateConnectionsConfig(polluted);
     assert.equal(r8.valid, false);
     assert.ok(r8.issues.some((i) => i.code === "forbidden_key"));
+
+    const secretOnUnknownField = sampleConfig();
+    (secretOnUnknownField.sources![0] as Record<string, unknown>).hmac_secret = "super-secret-value";
+    const r9 = validateConnectionsConfig(secretOnUnknownField);
+    assert.equal(r9.valid, false);
+    assert.ok(r9.issues.some((i) => i.code === "raw_secret_forbidden"));
+
+    const sealedEnvelope = sampleConfig();
+    sealedEnvelope.destinations![0]!.config = {
+      url: "https://hooks.northwind-example.test/events",
+      note: "v2.abcdefghijklmnop.abcdefghijklmnopqrstuv.ciphertext1234",
+    };
+    const r10 = validateConnectionsConfig(sealedEnvelope);
+    assert.equal(r10.valid, false);
+    assert.ok(r10.issues.some((i) => i.code === "raw_secret_forbidden"));
+
+    const reservedSource = sampleConfig();
+    reservedSource.sources![0]!.name = "__archway_in_app_system";
+    const r11 = validateConnectionsConfig(reservedSource);
+    assert.equal(r11.valid, false);
+    assert.ok(r11.issues.some((i) => i.code === "reserved_source_name"));
+
+    const httpWebhook = sampleConfig();
+    httpWebhook.destinations![0]!.config = { url: "http://hooks.northwind-example.test/events" };
+    assert.equal(validateConnectionsConfig(httpWebhook).valid, false);
+    assert.equal(validateConnectionsConfig(httpWebhook, { skipAdapterUrlChecks: true }).valid, true);
+
+    const nulByte = sampleConfig();
+    nulByte.sources![0]!.name = "Storefront\u0000Web";
+    const r12 = validateConnectionsConfig(nulByte);
+    assert.equal(r12.valid, false);
+    assert.ok(r12.issues.some((i) => i.code === "unstorable_value"));
+
+    let deep: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 40; i++) deep = { nested: deep };
+    const r13 = validateConnectionsConfig({ schemaVersion: CONNECTIONS_CONFIG_SCHEMA_VERSION, destinations: [{ type: "webhook", name: "Deep", config: deep }] });
+    assert.equal(r13.valid, false);
+    assert.ok(r13.issues.some((i) => i.code === "config_too_deep"));
   });
 });

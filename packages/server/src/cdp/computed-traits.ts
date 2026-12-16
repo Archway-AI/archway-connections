@@ -140,7 +140,7 @@ function buildFilter(field: Field, predicate: z.output<typeof filter>): SQL {
   return sql`(${field.expression}) ${comparisons[op]} ${value}::${pgTypes[field.type]}`;
 }
 
-function buildSource(snapshot: GraphSnapshot, def: TraitDefinition, cutoff: string) {
+export function buildSource(snapshot: GraphSnapshot, def: TraitDefinition, cutoff: string) {
   const { graph, isDefault } = snapshot;
   const parent = graph.models[graph.parentModel]!;
   if (reservedKeys.has(def.key) || getField(parent.columns, def.key)) {

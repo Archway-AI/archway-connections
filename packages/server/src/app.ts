@@ -460,6 +460,46 @@ function adminApp(deps: Deps) {
     const rows = await deps.db.select().from(sources).where(eq(sources.workspaceId, w.id));
     return c.json(rows.map((s) => ({ id: s.id, kind: s.kind, name: s.name, key_prefix: s.keyPrefix, default_consent_scope: s.defaultConsentScope, environment: s.environment, rate_limit_per_minute: s.rateLimitPerMinute, disabled: s.disabledAt !== null })));
   });
+  admin.post("/workspaces/:ws/sources/:id/credentials", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const sourceId = c.req.param("id");
+    if (!w || !UUID_RE.test(sourceId)) return c.json({ error: "not_found" }, 404);
+    const [existing] = await deps.db.select().from(sources).where(and(eq(sources.id, sourceId), eq(sources.workspaceId, w.id))).limit(1);
+    if (!existing) return c.json({ error: "not_found" }, 404);
+    if (existing.kind === "reverse_etl" || existing.name.startsWith("__archway_")) {
+      return c.json({ error: "system_source_not_rotatable" }, 400);
+    }
+    const body = z.strictObject({ hmac_secret: z.string().min(16).max(4096).optional() }).safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
+    const key = existing.kind === "http" || existing.kind === "pixel" ? newWriteKey() : null;
+    const hmac = existing.kind === "engine" ? body.data.hmac_secret ?? newWriteKey().key : null;
+    let sealed = hmac ? seal(hmac, deps.secretKey) : null;
+    let keyHash = key?.hash ?? null;
+    if (isWebhookProvider(existing.kind)) {
+      if (!body.data.hmac_secret?.trim()) return c.json({ error: "hmac_secret_required" }, 400);
+      sealed = seal(body.data.hmac_secret, deps.secretKey, { aad: webhookAad(w.id, existing.id, existing.kind) });
+      keyHash = `webhook:${sha256Hex(body.data.hmac_secret)}`;
+    }
+    try {
+      const [updated] = await deps.db.update(sources).set({
+        keyPrefix: key?.prefix ?? null,
+        keyHash,
+        hmacSecretSealed: sealed,
+      }).where(and(eq(sources.id, existing.id), eq(sources.workspaceId, w.id))).returning();
+      return c.json({
+        id: updated!.id,
+        kind: updated!.kind,
+        name: updated!.name,
+        key_prefix: updated!.keyPrefix,
+        ...(key ? { write_key: key.key } : {}),
+        ...(hmac ? { hmac_secret: hmac } : {}),
+      });
+    } catch (err) {
+      const pgCode = errorFacts(err).code ?? errorFacts(err).cause_code;
+      if (pgCode === "23505") return c.json({ error: "conflict" }, 409);
+      throw err;
+    }
+  });
 
   admin.get("/workspaces/:ws/destinations", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
@@ -819,9 +859,22 @@ function adminApp(deps: Deps) {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
     const body = await c.req.json().catch(() => null);
-    const isEnvelope = body && typeof body === "object" && "config" in body;
-    const desired = isEnvelope ? (body as { config: unknown }).config : body;
-    const dryRun = isEnvelope ? (body as { dry_run?: unknown }).dry_run === true : false;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return c.json({ error: "invalid_body" }, 400);
+    }
+    const rec = body as Record<string, unknown>;
+    let desired: unknown;
+    let dryRun = false;
+    if ("config" in rec || "dry_run" in rec || "dryRun" in rec) {
+      const envParsed = z.strictObject({ config: z.unknown(), dry_run: z.boolean().optional() }).safeParse(rec);
+      if (!envParsed.success) {
+        return c.json({ error: "invalid_body", issues: envParsed.error.issues }, 400);
+      }
+      desired = envParsed.data.config;
+      dryRun = envParsed.data.dry_run === true;
+    } else {
+      desired = rec;
+    }
     const res = await applyWorkspaceConfig(deps, w.id, desired, { dryRun });
     if (!res.ok) {
       if (res.cdpDisabled) return c.json({ error: "cdp_disabled" }, 404);

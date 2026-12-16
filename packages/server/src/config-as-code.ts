@@ -8,9 +8,10 @@ import {
   DEFAULT_IDENTITY_POLICY,
   JourneyGraphSchema,
   PostgresWarehouseDriver,
+  SCORE_KEYS,
   validateJourneyGraph,
 } from "@archwayai/connections-cdp";
-import type { AudienceIR, JourneyGraph } from "@archwayai/connections-cdp";
+import type { AudienceIR, JourneyGraph, SchemaColumn, SchemaGraph } from "@archwayai/connections-cdp";
 import {
   buildAndroidAssetLinks,
   buildAppleAppSiteAssociation,
@@ -29,24 +30,20 @@ import type {
   ConnectionsConfigValidationResult,
   ConnectionsWorkspaceConfig,
 } from "@archwayai/connections-sdk";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { planWorkspaceAudiences } from "./cdp/audience-plan.ts";
 import type { SavedAudienceRow } from "./cdp/audience-plan.ts";
-import { TraitDefinitionError, TraitDefinitionSchema, upsertTrait } from "./cdp/computed-traits.ts";
+import { buildSource, TraitDefinitionError, TraitDefinitionSchema, upsertTrait } from "./cdp/computed-traits.ts";
 import { loadDataGraph, materializerLockKey, validateDataGraph, validateDataGraphStorage } from "./cdp/data-graph.ts";
 import { loadPolicy } from "./cdp/idr.ts";
 import { listTrackingPlans, putTrackingPlan } from "./contracts/plans.ts";
 import { parseTrackingPlan } from "./contracts/rules.ts";
-import { destinations, linkDomainConfigs, retlSyncs, sources } from "./db/schema.ts";
+import { destinations, linkDomainConfigs, retlSyncs, sources, workspaces } from "./db/schema.ts";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
 import { canonicalUuid } from "./lifecycle.ts";
 import { canonicalJson } from "./retl/runner.ts";
-import { errorFacts } from "./safe-error.ts";
-import { newWriteKey, seal } from "./secrets.ts";
-import { isWebhookProvider } from "./sources/providers.ts";
 
-const LINKS_SYSTEM_SOURCE_NAME = "__archway_links_system";
 const PLACEHOLDER_UUID = "00000000-0000-4000-8000-000000000001";
 
 export interface ConnectionsConfigExportResult {
@@ -74,21 +71,72 @@ function adapterOf(deps: Deps, type: string) {
   return Object.hasOwn(deps.adapters, type) ? deps.adapters[type] : undefined;
 }
 
+type DeclaredTraitInput = {
+  readonly key: string;
+  readonly sourceKind: "events" | "data_graph";
+  readonly entityName: string | null;
+  readonly aggregation: string;
+  readonly propertyPath: string | null;
+  readonly enabled: boolean;
+};
+
+function withDeclaredTraits(
+  baseSnapshot: { readonly graph: SchemaGraph; readonly isDefault: boolean },
+  declaredTraits: readonly DeclaredTraitInput[],
+): SchemaGraph {
+  const { graph, isDefault } = baseSnapshot;
+  if (!isDefault) return graph;
+  const traits: Record<string, SchemaColumn> = { ...graph.traits };
+  for (const name of SCORE_KEYS) {
+    const valueType = name === "rfm_segment" || name === "engagement_status" ? "string"
+      : name === "send_time_distribution" ? "jsonb" : "number";
+    traits[name] = { name, valueType, privacy: "sync_blocked" };
+  }
+  for (const t of declaredTraits) {
+    if (!t.enabled) continue;
+    const fields = t.sourceKind === "events" ? graph.eventProperties : graph.models[t.entityName ?? ""]?.columns;
+    const property = t.propertyPath?.split(".").at(-1);
+    const valueType = t.aggregation === "exists" ? "boolean"
+      : ["count", "sum", "avg"].includes(t.aggregation) ? "number"
+        : property && fields?.[property]?.valueType;
+    if (valueType) traits[t.key] = { name: t.key, valueType, privacy: "sync_blocked" };
+  }
+  return { ...graph, traits };
+}
+
+function linkAssociationKey(ld: {
+  customDomain: string | null;
+  appleTeamId: string | null;
+  appleBundleIds: readonly string[];
+  appleAppClipIds: readonly string[];
+  applePaths: readonly string[];
+  androidPackageName: string | null;
+  androidSha256Fingerprints: readonly string[];
+}): string {
+  return canonicalJson({
+    customDomain: ld.customDomain,
+    appleTeamId: ld.appleTeamId,
+    appleBundleIds: [...ld.appleBundleIds].sort(),
+    appleAppClipIds: [...ld.appleAppClipIds].sort(),
+    applePaths: [...ld.applePaths],
+    androidPackageName: ld.androidPackageName,
+    androidSha256Fingerprints: [...ld.androidSha256Fingerprints].map((f) => f.toUpperCase()).sort(),
+  });
+}
+
 export async function exportWorkspaceConfig(
   deps: Deps,
   workspaceId: string,
 ): Promise<ConnectionsConfigExportResult> {
-  const [sourceRows, destRows, planRows, retlRows, linkRows] = await Promise.all([
-    deps.db.select().from(sources).where(eq(sources.workspaceId, workspaceId)),
-    deps.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId)),
-    listTrackingPlans(deps, workspaceId),
-    deps.db.select().from(retlSyncs).where(eq(retlSyncs.workspaceId, workspaceId)),
-    deps.db.select().from(linkDomainConfigs).where(eq(linkDomainConfigs.workspaceId, workspaceId)).limit(1),
-  ]);
+  const sourceRows = await deps.db.select().from(sources).where(eq(sources.workspaceId, workspaceId));
+  const destRows = await deps.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId));
+  const planRows = await listTrackingPlans(deps, workspaceId);
+  const retlRows = await deps.db.select().from(retlSyncs).where(eq(retlSyncs.workspaceId, workspaceId));
+  const linkRows = await deps.db.select().from(linkDomainConfigs).where(eq(linkDomainConfigs.workspaceId, workspaceId)).limit(1);
 
   const exportedSources: ConnectionsWorkspaceConfig["sources"] = [];
   for (const s of sourceRows) {
-    if (s.kind === "reverse_etl" || s.name === LINKS_SYSTEM_SOURCE_NAME) continue;
+    if (s.kind === "reverse_etl" || s.name.startsWith("__archway_")) continue;
     exportedSources.push({
       kind: s.kind,
       name: s.name,
@@ -161,55 +209,53 @@ export async function exportWorkspaceConfig(
   const journeyStatusByName = new Map<string, "draft" | "active" | "paused" | "archived">();
 
   if (deps.cdpEnabled) {
-    const [policy, graphSnapshot, traitsRes, audRes, journeyRes] = await Promise.all([
-      loadPolicy(deps, workspaceId),
-      loadDataGraph(deps.db, workspaceId, false),
-      deps.db.execute<{
-        key: string;
-        name: string;
-        source_kind: "events" | "data_graph";
-        event_name: string | null;
-        entity_name: string | null;
-        property_path: string | null;
-        aggregation: "count" | "sum" | "avg" | "min" | "max" | "first" | "last" | "most_frequent" | "exists";
-        window: "7d" | "30d" | "90d" | "365d" | "lifetime";
-        filter_json: Record<string, unknown>;
-        enabled: boolean;
-      }>(sql`
-        SELECT key, name, source_kind, event_name, entity_name, property_path, aggregation, "window", filter_json, enabled
-        FROM cdp_computed_traits
-        WHERE workspace_id = ${workspaceId}::uuid
-        ORDER BY key
-      `),
-      deps.db.execute<{
-        name: string;
-        ir_json: Record<string, unknown>;
-        holdout_pct: number;
-        holdout_salt: string | null;
-      }>(sql`
-        SELECT name, ir_json, holdout_pct, holdout_salt
-        FROM cdp_audiences
-        WHERE workspace_id = ${workspaceId}::uuid
-        ORDER BY name
-      `),
-      deps.db.execute<{
-        name: string;
-        status: "draft" | "active" | "paused" | "archived";
-        graph_json: Record<string, unknown> | null;
-      }>(sql`
-        SELECT j.name, j.status, lv.graph_json
-        FROM journeys j
-        LEFT JOIN LATERAL (
-          SELECT v.graph_json
-          FROM journey_versions v
-          WHERE v.workspace_id = j.workspace_id AND v.journey_id = j.journey_id
-          ORDER BY v.version_num DESC
-          LIMIT 1
-        ) lv ON true
-        WHERE j.workspace_id = ${workspaceId}::uuid
-        ORDER BY j.name
-      `),
-    ]);
+    const policy = await loadPolicy(deps, workspaceId);
+    const graphSnapshot = await loadDataGraph(deps.db, workspaceId, false);
+    const traitsRes = await deps.db.execute<{
+      key: string;
+      name: string;
+      source_kind: "events" | "data_graph";
+      event_name: string | null;
+      entity_name: string | null;
+      property_path: string | null;
+      aggregation: "count" | "sum" | "avg" | "min" | "max" | "first" | "last" | "most_frequent" | "exists";
+      window: "7d" | "30d" | "90d" | "365d" | "lifetime";
+      filter_json: Record<string, unknown>;
+      enabled: boolean;
+    }>(sql`
+      SELECT key, name, source_kind, event_name, entity_name, property_path, aggregation, "window", filter_json, enabled
+      FROM cdp_computed_traits
+      WHERE workspace_id = ${workspaceId}::uuid
+      ORDER BY key
+    `);
+    const audRes = await deps.db.execute<{
+      name: string;
+      ir_json: Record<string, unknown>;
+      holdout_pct: number;
+      holdout_salt: string | null;
+    }>(sql`
+      SELECT name, ir_json, holdout_pct, holdout_salt
+      FROM cdp_audiences
+      WHERE workspace_id = ${workspaceId}::uuid
+      ORDER BY name
+    `);
+    const journeyRes = await deps.db.execute<{
+      name: string;
+      status: "draft" | "active" | "paused" | "archived";
+      graph_json: Record<string, unknown> | null;
+    }>(sql`
+      SELECT j.name, j.status, lv.graph_json
+      FROM journeys j
+      LEFT JOIN LATERAL (
+        SELECT v.graph_json
+        FROM journey_versions v
+        WHERE v.workspace_id = j.workspace_id AND v.journey_id = j.journey_id
+        ORDER BY v.version_num DESC
+        LIMIT 1
+      ) lv ON true
+      WHERE j.workspace_id = ${workspaceId}::uuid
+      ORDER BY j.name
+    `);
 
     const exportedJourneys: NonNullable<ConnectionsWorkspaceConfig["cdp"]>["journeys"] = [];
     for (const j of journeyRes.rows) {
@@ -317,8 +363,9 @@ export async function exportWorkspaceConfig(
 export async function validateWorkspaceConfigForServer(
   deps: Deps,
   raw: unknown,
+  workspaceId?: string,
 ): Promise<ServerConfigValidationResult> {
-  const offline = validateConnectionsConfig(raw);
+  const offline = validateConnectionsConfig(raw, { skipAdapterUrlChecks: true });
   if (!offline.valid || !offline.normalized) {
     return { ok: false, cdpDisabled: false, validation: offline };
   }
@@ -393,8 +440,11 @@ export async function validateWorkspaceConfigForServer(
     });
   }
 
+  let normalizedLinkDomain: ConnectionsWorkspaceConfig["linkDomain"] = normalized.linkDomain;
   if (normalized.linkDomain) {
     const ld = normalized.linkDomain;
+    let iosAppStoreUrl = ld.iosAppStoreUrl;
+    let defaultFallbackUrl = ld.defaultFallbackUrl;
     if (ld.iosAppStoreUrl !== null) {
       const check = validateSafeLinkUrl(ld.iosAppStoreUrl);
       if (!check.ok) {
@@ -404,6 +454,8 @@ export async function validateWorkspaceConfigForServer(
           code: check.error,
           message: `Invalid iosAppStoreUrl: ${check.error}`,
         });
+      } else {
+        iosAppStoreUrl = check.url;
       }
     }
     if (ld.defaultFallbackUrl !== null) {
@@ -415,6 +467,8 @@ export async function validateWorkspaceConfigForServer(
           code: check.error,
           message: `Invalid defaultFallbackUrl: ${check.error}`,
         });
+      } else {
+        defaultFallbackUrl = check.url;
       }
     }
     if (ld.appleTeamId && ld.appleBundleIds.length > 0) {
@@ -449,11 +503,25 @@ export async function validateWorkspaceConfigForServer(
         });
       }
     }
+    normalizedLinkDomain = {
+      ...ld,
+      iosAppStoreUrl,
+      defaultFallbackUrl,
+    };
   }
 
   let normalizedCdp: ConnectionsWorkspaceConfig["cdp"] | undefined;
   if (normalized.cdp) {
-    if (normalized.cdp.dataGraph) {
+    let targetGraphSnapshot: { graph: SchemaGraph; version: number; isDefault: boolean } =
+      workspaceId
+        ? await loadDataGraph(deps.db, workspaceId, false)
+        : { graph: DEFAULT_COMMERCE_SCHEMA_GRAPH, version: 0, isDefault: true };
+    let normalizedDataGraph: Record<string, unknown> | null | undefined = normalized.cdp.dataGraph;
+
+    if (normalized.cdp.dataGraph === null) {
+      targetGraphSnapshot = { graph: DEFAULT_COMMERCE_SCHEMA_GRAPH, version: 0, isDefault: true };
+      normalizedDataGraph = null;
+    } else if (normalized.cdp.dataGraph) {
       const graphCheck = validateDataGraph(normalized.cdp.dataGraph);
       if (!graphCheck.success) {
         issues.push({
@@ -469,9 +537,15 @@ export async function validateWorkspaceConfigForServer(
           code: "invalid_data_graph_storage",
           message: "Data Graph references unsupported or mismatched PostgreSQL storage tables/columns",
         });
+      } else {
+        targetGraphSnapshot = { graph: graphCheck.graph, version: 0, isDefault: graphCheck.isDefault };
+        normalizedDataGraph = graphCheck.isDefault
+          ? null
+          : (graphCheck.graph as unknown as Record<string, unknown>);
       }
     }
 
+    const nowIso = nowOf(deps).toISOString();
     for (const trait of normalized.cdp.computedTraits) {
       const parsedTrait = TraitDefinitionSchema.safeParse({
         key: trait.key,
@@ -492,12 +566,28 @@ export async function validateWorkspaceConfigForServer(
           code: "invalid_trait_definition",
           message: parsedTrait.error.issues.map((i) => i.message).join("; "),
         });
+        continue;
+      }
+      try {
+        buildSource(targetGraphSnapshot, parsedTrait.data, nowIso);
+      } catch (err) {
+        if (err instanceof TraitDefinitionError) {
+          issues.push({
+            path: `cdp.computedTraits.${trait.key}`,
+            severity: "error",
+            code: "invalid_trait_definition",
+            message: err.message,
+          });
+        } else {
+          throw err;
+        }
       }
     }
 
+    const compileGraph = withDeclaredTraits(targetGraphSnapshot, normalized.cdp.computedTraits);
     const normalizedAudiences: NonNullable<ConnectionsWorkspaceConfig["cdp"]>["audiences"] = [];
     for (const aud of normalized.cdp.audiences) {
-      const candidate = { ...aud.ir, workspaceId: PLACEHOLDER_UUID };
+      const candidate = { ...aud.ir, workspaceId: workspaceId ?? PLACEHOLDER_UUID };
       try {
         assertAudienceIrBounds(candidate);
       } catch (err) {
@@ -518,6 +608,24 @@ export async function validateWorkspaceConfigForServer(
           message: parsedIr.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "),
         });
         continue;
+      }
+      try {
+        new PostgresWarehouseDriver().compileAudience(parsedIr.data, compileGraph, {
+          context: "internal_personalization",
+          nowIso,
+          reconcileConsentWithdrawals: true,
+        });
+      } catch (err) {
+        if (err instanceof AudienceCompileError) {
+          issues.push({
+            path: `cdp.audiences.${aud.name}.ir`,
+            severity: "error",
+            code: "invalid_audience_ir",
+            message: err.message,
+          });
+          continue;
+        }
+        throw err;
       }
       normalizedAudiences.push({
         ...aud,
@@ -562,6 +670,7 @@ export async function validateWorkspaceConfigForServer(
 
     normalizedCdp = {
       ...normalized.cdp,
+      ...(normalizedDataGraph !== undefined ? { dataGraph: normalizedDataGraph } : {}),
       audiences: normalizedAudiences,
       journeys: normalizedJourneys,
     };
@@ -579,6 +688,7 @@ export async function validateWorkspaceConfigForServer(
     ...normalized,
     destinations: normalizedDestinations,
     trackingPlans: normalizedPlans,
+    linkDomain: normalizedLinkDomain,
     ...(normalizedCdp ? { cdp: normalizedCdp } : {}),
   });
 
@@ -608,14 +718,14 @@ export async function diffWorkspaceConfig(
   | { readonly ok: false; readonly cdpDisabled: true }
   | { readonly ok: false; readonly cdpDisabled: false; readonly validation: ConnectionsConfigValidationResult }
 > {
-  const checked = await validateWorkspaceConfigForServer(deps, desiredRaw);
+  const checked = await validateWorkspaceConfigForServer(deps, desiredRaw, workspaceId);
   if (!checked.ok) return checked;
   const { config: current } = await exportWorkspaceConfig(deps, workspaceId);
   const diff = diffConnectionsConfigs(current, checked.normalized);
   return { ok: true, diff, validation: checked.validation, normalized: checked.normalized };
 }
 
-/** Applies a validated declarative Connections config idempotently; never exposes raw secrets, never forges link domain verification, and never auto-activates new journeys or mutates active journey versions. */
+/** Applies a validated declarative Connections config idempotently in one serialized workspace transaction; never fabricates/exposes raw secrets, never forges link domain verification, and never auto-activates new journeys or mutates active journey versions. */
 export async function applyWorkspaceConfig(
   deps: Deps,
   workspaceId: string,
@@ -626,12 +736,9 @@ export async function applyWorkspaceConfig(
   | { readonly ok: false; readonly cdpDisabled: true }
   | { readonly ok: false; readonly cdpDisabled: false; readonly validation: ConnectionsConfigValidationResult }
 > {
-  const diffed = await diffWorkspaceConfig(deps, workspaceId, desiredRaw);
-  if (!diffed.ok) return diffed;
-  const desired = diffed.normalized;
-  const warnings = [...diffed.diff.warnings];
-
   if (options.dryRun === true) {
+    const diffed = await diffWorkspaceConfig(deps, workspaceId, desiredRaw);
+    if (!diffed.ok) return diffed;
     return {
       ok: true,
       result: {
@@ -641,162 +748,166 @@ export async function applyWorkspaceConfig(
         afterDigest: diffed.diff.currentDigest,
         diff: diffed.diff,
         appliedCounts: {},
-        warnings,
+        warnings: [...diffed.diff.warnings],
       },
     };
   }
 
-  const now = nowOf(deps);
-  const nowIso = now.toISOString();
-  const actionByKey = new Map(diffed.diff.changes.map((c) => [`${c.section}:${c.key}`, c.action]));
-  const appliedCounts: Record<string, number> = {
-    sources: 0,
-    destinations: 0,
-    trackingPlans: 0,
-    retlSyncs: 0,
-    linkDomain: 0,
-    cdpIdrPolicy: 0,
-    cdpDataGraph: 0,
-    cdpComputedTraits: 0,
-    cdpAudiences: 0,
-    cdpJourneys: 0,
-  };
+  return inTransaction(deps, async (tx) => {
+    await tx.db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, workspaceId)).for("no key update");
+    if (tx.cdpEnabled) {
+      await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(workspaceId)}, 0))`);
+    }
 
-  const existingSources = new Map(
-    (await deps.db.select().from(sources).where(eq(sources.workspaceId, workspaceId))).map((s) => [s.name, s]),
-  );
-  for (const src of desired.sources) {
-    const action = actionByKey.get(`sources:${src.name}`);
-    if (action === "create") {
-      if (isWebhookProvider(src.kind)) {
+    const diffed = await diffWorkspaceConfig(tx, workspaceId, desiredRaw);
+    if (!diffed.ok) return diffed;
+
+    const desired = diffed.normalized;
+    const warnings = [...diffed.diff.warnings];
+    const now = nowOf(tx);
+    const nowIso = now.toISOString();
+    const actionByKey = new Map(diffed.diff.changes.map((c) => [`${c.section}:${c.key}`, c.action]));
+    const appliedCounts: Record<string, number> = {
+      sources: 0,
+      destinations: 0,
+      trackingPlans: 0,
+      retlSyncs: 0,
+      linkDomain: 0,
+      cdpIdrPolicy: 0,
+      cdpDataGraph: 0,
+      cdpComputedTraits: 0,
+      cdpAudiences: 0,
+      cdpJourneys: 0,
+    };
+
+    const existingSources = new Map(
+      (await tx.db.select().from(sources).where(eq(sources.workspaceId, workspaceId))).map((s) => [s.name, s]),
+    );
+    for (const src of desired.sources) {
+      const action = actionByKey.get(`sources:${src.name}`);
+      if (action === "create") {
+        await tx.db.insert(sources).values({
+          id: randomUUID(),
+          workspaceId,
+          kind: src.kind,
+          name: src.name,
+          keyPrefix: null,
+          keyHash: null,
+          hmacSecretSealed: null,
+          defaultConsentScope: src.defaultConsentScope,
+          environment: src.environment,
+          rateLimitPerMinute: src.rateLimitPerMinute,
+          disabledAt: src.disabled ? now : null,
+        });
         warnings.push(
-          `sources.${src.name}: webhook source (${src.kind}) requires initial provisioning via POST /sources with hmac_secret`,
+          `sources.${src.name}: created unprovisioned (${src.kind}); call POST /admin/v1/workspaces/:ws/sources/:id/credentials before ingesting`,
         );
+        appliedCounts.sources! += 1;
+      } else if (action === "update") {
+        const existing = existingSources.get(src.name);
+        if (existing) {
+          if (existing.kind !== src.kind) {
+            warnings.push(`sources.${src.name}: cannot change source kind from "${existing.kind}" to "${src.kind}" in place`);
+            continue;
+          }
+          await tx.db
+            .update(sources)
+            .set({
+              defaultConsentScope: src.defaultConsentScope,
+              environment: src.environment,
+              rateLimitPerMinute: src.rateLimitPerMinute,
+              disabledAt: src.disabled ? existing.disabledAt ?? now : null,
+            })
+            .where(and(eq(sources.id, existing.id), eq(sources.workspaceId, workspaceId)));
+          appliedCounts.sources! += 1;
+        }
+      }
+    }
+
+    const existingDests = new Map(
+      (await tx.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId))).map((d) => [d.name, d]),
+    );
+    for (const dest of desired.destinations) {
+      const action = actionByKey.get(`destinations:${dest.name}`);
+      if (action !== "create" && action !== "update") continue;
+      const adapter = adapterOf(tx, dest.type)!;
+      const parsedConfig = adapter.configSchema.parse(dest.config) as Record<string, unknown>;
+      if (action === "create") {
+        await tx.db.insert(destinations).values({
+          workspaceId,
+          type: dest.type,
+          name: dest.name,
+          enabled: dest.enabled,
+          config: parsedConfig,
+          eventFilter: dest.eventFilter,
+          consentCategory: dest.consentCategory,
+          testMode: dest.testMode,
+          credentialRef: dest.credentialRef,
+          retryWindowHours: dest.retryWindowHours,
+          maxConcurrency: dest.maxConcurrency,
+          requestsPerSecond: dest.requestsPerSecond,
+          updatedAt: now,
+        });
+        appliedCounts.destinations! += 1;
+      } else {
+        const existing = existingDests.get(dest.name);
+        if (existing) {
+          if (existing.type !== dest.type) {
+            warnings.push(`destinations.${dest.name}: cannot change destination type from "${existing.type}" to "${dest.type}" in place`);
+            continue;
+          }
+          const credChanged = existing.credentialRef !== dest.credentialRef;
+          await tx.db
+            .update(destinations)
+            .set({
+              enabled: dest.enabled,
+              config: parsedConfig,
+              eventFilter: dest.eventFilter,
+              consentCategory: dest.consentCategory,
+              testMode: dest.testMode,
+              credentialRef: dest.credentialRef,
+              retryWindowHours: dest.retryWindowHours,
+              maxConcurrency: dest.maxConcurrency,
+              requestsPerSecond: dest.requestsPerSecond,
+              ...(credChanged ? { needsReauthAt: null } : {}),
+              updatedAt: now,
+            })
+            .where(and(eq(destinations.id, existing.id), eq(destinations.workspaceId, workspaceId)));
+          appliedCounts.destinations! += 1;
+        }
+      }
+    }
+
+    const orderedPlans = [...desired.trackingPlans].sort((a, b) =>
+      a.status === "active" && b.status !== "active" ? 1 : a.status !== "active" && b.status === "active" ? -1 : a.name.localeCompare(b.name),
+    );
+    for (const plan of orderedPlans) {
+      const action = actionByKey.get(`trackingPlans:${plan.name}`);
+      if (action !== "create" && action !== "update") continue;
+      const parsed = parseTrackingPlan({
+        name: plan.name,
+        status: plan.status,
+        enforcement_mode: plan.enforcementMode,
+        rules: plan.rules,
+      });
+      if (!parsed) {
+        warnings.push(`trackingPlans.${plan.name}: skipped invalid tracking plan`);
         continue;
       }
-      const key = src.kind === "http" || src.kind === "pixel" ? newWriteKey() : null;
-      const hmac = src.kind === "engine" ? newWriteKey().key : null;
-      const sealed = hmac ? seal(hmac, deps.secretKey) : null;
-      await deps.db.insert(sources).values({
-        id: randomUUID(),
-        workspaceId,
-        kind: src.kind,
-        name: src.name,
-        keyPrefix: key?.prefix ?? null,
-        keyHash: key?.hash ?? null,
-        hmacSecretSealed: sealed,
-        defaultConsentScope: src.defaultConsentScope,
-        environment: src.environment,
-        rateLimitPerMinute: src.rateLimitPerMinute,
-        disabledAt: src.disabled ? now : null,
-      });
-      appliedCounts.sources! += 1;
-    } else if (action === "update") {
-      const existing = existingSources.get(src.name);
-      if (existing) {
-        if (existing.kind !== src.kind) {
-          warnings.push(`sources.${src.name}: cannot change source kind from "${existing.kind}" to "${src.kind}" in place`);
-          continue;
-        }
-        await deps.db
-          .update(sources)
-          .set({
-            defaultConsentScope: src.defaultConsentScope,
-            environment: src.environment,
-            rateLimitPerMinute: src.rateLimitPerMinute,
-            disabledAt: src.disabled ? existing.disabledAt ?? now : null,
-          })
-          .where(and(eq(sources.id, existing.id), eq(sources.workspaceId, workspaceId)));
-        appliedCounts.sources! += 1;
+      const saved = await putTrackingPlan(tx, workspaceId, parsed);
+      if (saved) {
+        appliedCounts.trackingPlans! += 1;
+      } else {
+        warnings.push(`trackingPlans.${plan.name}: workspace tracking plan limit reached`);
       }
     }
-  }
 
-  const existingDests = new Map(
-    (await deps.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId))).map((d) => [d.name, d]),
-  );
-  for (const dest of desired.destinations) {
-    const action = actionByKey.get(`destinations:${dest.name}`);
-    if (action !== "create" && action !== "update") continue;
-    const adapter = adapterOf(deps, dest.type)!;
-    const parsedConfig = adapter.configSchema.parse(dest.config) as Record<string, unknown>;
-    if (action === "create") {
-      await deps.db.insert(destinations).values({
-        workspaceId,
-        type: dest.type,
-        name: dest.name,
-        enabled: dest.enabled,
-        config: parsedConfig,
-        eventFilter: dest.eventFilter,
-        consentCategory: dest.consentCategory,
-        testMode: dest.testMode,
-        credentialRef: dest.credentialRef,
-        retryWindowHours: dest.retryWindowHours,
-        maxConcurrency: dest.maxConcurrency,
-        requestsPerSecond: dest.requestsPerSecond,
-        updatedAt: now,
-      });
-      appliedCounts.destinations! += 1;
-    } else {
-      const existing = existingDests.get(dest.name);
-      if (existing) {
-        if (existing.type !== dest.type) {
-          warnings.push(`destinations.${dest.name}: cannot change destination type from "${existing.type}" to "${dest.type}" in place`);
-          continue;
-        }
-        const credChanged = existing.credentialRef !== dest.credentialRef;
-        await deps.db
-          .update(destinations)
-          .set({
-            enabled: dest.enabled,
-            config: parsedConfig,
-            eventFilter: dest.eventFilter,
-            consentCategory: dest.consentCategory,
-            testMode: dest.testMode,
-            credentialRef: dest.credentialRef,
-            retryWindowHours: dest.retryWindowHours,
-            maxConcurrency: dest.maxConcurrency,
-            requestsPerSecond: dest.requestsPerSecond,
-            ...(credChanged ? { needsReauthAt: null } : {}),
-            updatedAt: now,
-          })
-          .where(and(eq(destinations.id, existing.id), eq(destinations.workspaceId, workspaceId)));
-        appliedCounts.destinations! += 1;
-      }
-    }
-  }
-
-  const orderedPlans = [...desired.trackingPlans].sort((a, b) =>
-    a.status === "active" && b.status !== "active" ? 1 : a.status !== "active" && b.status === "active" ? -1 : a.name.localeCompare(b.name),
-  );
-  for (const plan of orderedPlans) {
-    const action = actionByKey.get(`trackingPlans:${plan.name}`);
-    if (action !== "create" && action !== "update") continue;
-    const parsed = parseTrackingPlan({
-      name: plan.name,
-      status: plan.status,
-      enforcement_mode: plan.enforcementMode,
-      rules: plan.rules,
-    });
-    if (!parsed) {
-      warnings.push(`trackingPlans.${plan.name}: skipped invalid tracking plan`);
-      continue;
-    }
-    const saved = await putTrackingPlan(deps, workspaceId, parsed);
-    if (saved) {
-      appliedCounts.trackingPlans! += 1;
-    } else {
-      warnings.push(`trackingPlans.${plan.name}: workspace tracking plan limit reached`);
-    }
-  }
-
-  const existingRetl = new Map(
-    (await deps.db.select().from(retlSyncs).where(eq(retlSyncs.workspaceId, workspaceId))).map((r) => [r.name, r]),
-  );
-  for (const sync of desired.retlSyncs) {
-    const action = actionByKey.get(`retlSyncs:${sync.name}`);
-    if (action === "create") {
-      await inTransaction(deps, async (tx) => {
+    const existingRetl = new Map(
+      (await tx.db.select().from(retlSyncs).where(eq(retlSyncs.workspaceId, workspaceId))).map((r) => [r.name, r]),
+    );
+    for (const sync of desired.retlSyncs) {
+      const action = actionByKey.get(`retlSyncs:${sync.name}`);
+      if (action === "create") {
         const [src] = await tx.db
           .insert(sources)
           .values({
@@ -825,12 +936,10 @@ export async function applyWorkspaceConfig(
           scheduleMinutes: sync.scheduleMinutes,
           updatedAt: now,
         });
-      });
-      appliedCounts.retlSyncs! += 1;
-    } else if (action === "update") {
-      const existing = existingRetl.get(sync.name);
-      if (existing) {
-        await inTransaction(deps, async (tx) => {
+        appliedCounts.retlSyncs! += 1;
+      } else if (action === "update") {
+        const existing = existingRetl.get(sync.name);
+        if (existing) {
           await tx.db
             .update(sources)
             .set({ defaultConsentScope: sync.defaultConsentScope })
@@ -853,43 +962,35 @@ export async function applyWorkspaceConfig(
               updatedAt: now,
             })
             .where(and(eq(retlSyncs.id, existing.id), eq(retlSyncs.workspaceId, workspaceId)));
-        });
-        appliedCounts.retlSyncs! += 1;
+          appliedCounts.retlSyncs! += 1;
+        }
       }
     }
-  }
 
-  const linkAction = actionByKey.get("linkDomain:workspace");
-  if (desired.linkDomain && (linkAction === "create" || linkAction === "update")) {
-    const ld = desired.linkDomain;
-    const [existingLink] = await deps.db
-      .select()
-      .from(linkDomainConfigs)
-      .where(eq(linkDomainConfigs.workspaceId, workspaceId))
-      .limit(1);
-    const sameDomain = existingLink !== undefined && existingLink.customDomain === ld.customDomain;
-    try {
-      await deps.db
-        .insert(linkDomainConfigs)
-        .values({
-          workspaceId,
-          customDomain: ld.customDomain,
-          brandName: ld.brandName,
-          appleTeamId: ld.appleTeamId,
-          appleBundleIds: ld.appleBundleIds,
-          appleAppClipIds: ld.appleAppClipIds,
-          applePaths: ld.applePaths,
-          iosAppStoreUrl: ld.iosAppStoreUrl,
-          androidPackageName: ld.androidPackageName,
-          androidSha256Fingerprints: ld.androidSha256Fingerprints,
-          defaultFallbackUrl: ld.defaultFallbackUrl,
-          domainVerifiedAt: null,
-          createdAt: now,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: linkDomainConfigs.workspaceId,
-          set: {
+    const linkAction = actionByKey.get("linkDomain:workspace");
+    if (desired.linkDomain && (linkAction === "create" || linkAction === "update")) {
+      const ld = desired.linkDomain;
+      const domainOwner = ld.customDomain
+        ? await tx.db
+            .select({ workspaceId: linkDomainConfigs.workspaceId })
+            .from(linkDomainConfigs)
+            .where(and(eq(linkDomainConfigs.customDomain, ld.customDomain), ne(linkDomainConfigs.workspaceId, workspaceId)))
+            .limit(1)
+        : [];
+      if (domainOwner.length > 0) {
+        warnings.push(`linkDomain.workspace: customDomain "${ld.customDomain}" is already claimed by another workspace`);
+      } else {
+        const [existingLink] = await tx.db
+          .select()
+          .from(linkDomainConfigs)
+          .where(eq(linkDomainConfigs.workspaceId, workspaceId))
+          .limit(1);
+        const associationsUnchanged =
+          existingLink !== undefined && linkAssociationKey(existingLink) === linkAssociationKey(ld);
+        await tx.db
+          .insert(linkDomainConfigs)
+          .values({
+            workspaceId,
             customDomain: ld.customDomain,
             brandName: ld.brandName,
             appleTeamId: ld.appleTeamId,
@@ -900,25 +1001,34 @@ export async function applyWorkspaceConfig(
             androidPackageName: ld.androidPackageName,
             androidSha256Fingerprints: ld.androidSha256Fingerprints,
             defaultFallbackUrl: ld.defaultFallbackUrl,
-            domainVerifiedAt: sameDomain ? existingLink.domainVerifiedAt : null,
+            domainVerifiedAt: null,
+            createdAt: now,
             updatedAt: now,
-          },
-        });
-      appliedCounts.linkDomain! += 1;
-    } catch (err) {
-      const code = errorFacts(err).code ?? errorFacts(err).cause_code;
-      if (code === "23505") {
-        warnings.push(`linkDomain.workspace: customDomain "${ld.customDomain}" is already claimed by another workspace`);
-      } else {
-        throw err;
+          })
+          .onConflictDoUpdate({
+            target: linkDomainConfigs.workspaceId,
+            set: {
+              customDomain: ld.customDomain,
+              brandName: ld.brandName,
+              appleTeamId: ld.appleTeamId,
+              appleBundleIds: ld.appleBundleIds,
+              appleAppClipIds: ld.appleAppClipIds,
+              applePaths: ld.applePaths,
+              iosAppStoreUrl: ld.iosAppStoreUrl,
+              androidPackageName: ld.androidPackageName,
+              androidSha256Fingerprints: ld.androidSha256Fingerprints,
+              defaultFallbackUrl: ld.defaultFallbackUrl,
+              domainVerifiedAt: associationsUnchanged ? existingLink.domainVerifiedAt : null,
+              updatedAt: now,
+            },
+          });
+        appliedCounts.linkDomain! += 1;
       }
     }
-  }
 
-  if (deps.cdpEnabled && desired.cdp) {
-    if (desired.cdp.idrPolicy && actionByKey.get("cdp.idrPolicy:workspace") === "update") {
-      const p = desired.cdp.idrPolicy;
-      await inTransaction(deps, async (tx) => {
+    if (tx.cdpEnabled && desired.cdp) {
+      if (desired.cdp.idrPolicy && actionByKey.get("cdp.idrPolicy:workspace") === "update") {
+        const p = desired.cdp.idrPolicy;
         const merged = {
           ...DEFAULT_IDENTITY_POLICY,
           strict_auth: p.strictAuth,
@@ -945,24 +1055,20 @@ export async function applyWorkspaceConfig(
             enable_household_graph = EXCLUDED.enable_household_graph,
             updated_at = now()
         `);
-      });
-      appliedCounts.cdpIdrPolicy! += 1;
-    }
+        appliedCounts.cdpIdrPolicy! += 1;
+      }
 
-    if (desired.cdp.dataGraph !== undefined && actionByKey.get("cdp.dataGraph:workspace") === "update") {
-      const targetGraph = desired.cdp.dataGraph === null
-        ? DEFAULT_COMMERCE_SCHEMA_GRAPH
-        : validateDataGraph(desired.cdp.dataGraph);
-      const graphToSave =
-        "success" in targetGraph ? (targetGraph.success ? targetGraph.graph : null) : targetGraph;
-      if (graphToSave) {
-        await inTransaction(deps, async (tx) => {
-          await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(workspaceId)}, 0))`);
+      let dataGraphChanged = false;
+      if (desired.cdp.dataGraph !== undefined && actionByKey.get("cdp.dataGraph:workspace") === "update") {
+        const graphCheck = desired.cdp.dataGraph === null
+          ? { success: true as const, graph: DEFAULT_COMMERCE_SCHEMA_GRAPH, isDefault: true }
+          : validateDataGraph(desired.cdp.dataGraph);
+        if (graphCheck.success && (graphCheck.isDefault || (await validateDataGraphStorage(tx.db, graphCheck.graph)))) {
           const prev = await loadDataGraph(tx.db, workspaceId, false);
-          const changed = canonicalJson(prev.graph) !== canonicalJson(graphToSave);
+          dataGraphChanged = canonicalJson(prev.graph) !== canonicalJson(graphCheck.graph);
           await tx.db.execute(sql`
             INSERT INTO cdp_data_graphs (workspace_id, version, graph_json, updated_at, updated_by, audiences_ready)
-            VALUES (${workspaceId}::uuid, 1, ${JSON.stringify(graphToSave)}::jsonb, ${nowIso}::timestamptz, 'config_apply', ${!changed})
+            VALUES (${workspaceId}::uuid, 1, ${JSON.stringify(graphCheck.graph)}::jsonb, ${nowIso}::timestamptz, 'config_apply', ${!dataGraphChanged})
             ON CONFLICT (workspace_id) DO UPDATE SET
               version = cdp_data_graphs.version + 1,
               graph_json = EXCLUDED.graph_json,
@@ -970,8 +1076,17 @@ export async function applyWorkspaceConfig(
               updated_by = EXCLUDED.updated_by,
               audiences_ready = cdp_data_graphs.audiences_ready AND EXCLUDED.audiences_ready
           `);
-          if (changed) {
-            await tx.db.execute(sql`UPDATE cdp_computed_traits SET enabled = false, updated_at = now() WHERE workspace_id = ${workspaceId} AND enabled`);
+          if (dataGraphChanged) {
+            await tx.db.execute(sql`UPDATE cdp_computed_traits SET enabled = false, updated_at = now() WHERE workspace_id = ${workspaceId}::uuid AND enabled`);
+            await tx.db.execute(sql`
+              WITH stale AS (
+                DELETE FROM cdp_profile_computed_traits WHERE workspace_id = ${workspaceId}::uuid RETURNING profile_id, trait_key
+              ), keys AS (
+                SELECT profile_id, array_agg(trait_key) AS names FROM stale GROUP BY profile_id
+              )
+              UPDATE cdp_profiles p SET traits_cache = p.traits_cache - keys.names FROM keys
+              WHERE p.workspace_id = ${workspaceId}::uuid AND p.profile_id = keys.profile_id
+            `);
             const definitions = await tx.db.execute<SavedAudienceRow>(sql`
               SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id = ${workspaceId}::uuid
             `);
@@ -982,102 +1097,150 @@ export async function applyWorkspaceConfig(
               UPDATE cdp_audiences SET graph_usable = audience_id = ANY(${sql.param(validIds)}::uuid[])
               WHERE workspace_id = ${workspaceId}::uuid AND graph_usable <> (audience_id = ANY(${sql.param(validIds)}::uuid[]))
             `);
+            await tx.db.execute(sql`
+              UPDATE cdp_profiles
+              SET previous_audiences_cache = coalesce(previous_audiences_cache, audiences_cache), audiences_cache = '{}'::jsonb
+              WHERE workspace_id = ${workspaceId}::uuid AND audiences_cache <> '{}'::jsonb
+            `);
+            await tx.db.execute(sql`
+              SELECT cdp_revoke_members(${workspaceId}, ARRAY(
+                SELECT DISTINCT profile_id FROM cdp_sync_members WHERE workspace_id = ${workspaceId}::uuid
+              ), ${nowIso})
+            `);
           }
-        });
-        appliedCounts.cdpDataGraph! += 1;
-      }
-    }
-
-    for (const trait of desired.cdp.computedTraits) {
-      const action = actionByKey.get(`cdp.computedTraits:${trait.key}`);
-      if (action !== "create" && action !== "update") continue;
-      const parsed = TraitDefinitionSchema.parse({
-        key: trait.key,
-        name: trait.name,
-        source_kind: trait.sourceKind,
-        event_name: trait.eventName,
-        entity_name: trait.entityName,
-        property_path: trait.propertyPath,
-        aggregation: trait.aggregation,
-        window: trait.window,
-        filter_json: trait.filterJson,
-        enabled: trait.enabled,
-      });
-      try {
-        await upsertTrait(deps, workspaceId, parsed);
-        appliedCounts.cdpComputedTraits! += 1;
-      } catch (err) {
-        if (err instanceof TraitDefinitionError) {
-          warnings.push(`cdp.computedTraits.${trait.key}: skipped (${err.message})`);
-        } else {
-          throw err;
+          appliedCounts.cdpDataGraph! += 1;
         }
       }
-    }
 
-    const existingAudiences = new Map(
-      (
-        await deps.db.execute<{ audience_id: string; name: string }>(sql`
-          SELECT audience_id, name FROM cdp_audiences WHERE workspace_id = ${workspaceId}::uuid
-        `)
-      ).rows.map((r) => [r.name, canonicalUuid(r.audience_id)]),
-    );
-    for (const aud of desired.cdp.audiences) {
-      const action = actionByKey.get(`cdp.audiences:${aud.name}`);
-      if (action !== "create" && action !== "update") continue;
-      const parsedIr = AudienceIRSchema.parse({ ...aud.ir, workspaceId }) as AudienceIR;
-      const tier = classifyPortabilityTier(parsedIr);
-      const audienceId = existingAudiences.get(aud.name) ?? canonicalUuid(randomUUID());
-      try {
-        await inTransaction(deps, async (tx) => {
-          await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(workspaceId)}, 0))`);
-          const { graph, version } = await loadDataGraph(tx.db, workspaceId);
-          new PostgresWarehouseDriver().compileAudience(parsedIr, graph, {
+      for (const trait of desired.cdp.computedTraits) {
+        const action = actionByKey.get(`cdp.computedTraits:${trait.key}`);
+        if (!dataGraphChanged && action !== "create" && action !== "update") continue;
+        const parsed = TraitDefinitionSchema.parse({
+          key: trait.key,
+          name: trait.name,
+          source_kind: trait.sourceKind,
+          event_name: trait.eventName,
+          entity_name: trait.entityName,
+          property_path: trait.propertyPath,
+          aggregation: trait.aggregation,
+          window: trait.window,
+          filter_json: trait.filterJson,
+          enabled: trait.enabled,
+        });
+        try {
+          await upsertTrait(tx, workspaceId, parsed);
+          appliedCounts.cdpComputedTraits! += 1;
+        } catch (err) {
+          if (err instanceof TraitDefinitionError) {
+            warnings.push(`cdp.computedTraits.${trait.key}: skipped (${err.message})`);
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      const existingAudiences = new Map(
+        (
+          await tx.db.execute<{ audience_id: string; name: string }>(sql`
+            SELECT audience_id, name FROM cdp_audiences WHERE workspace_id = ${workspaceId}::uuid
+          `)
+        ).rows.map((r) => [r.name, canonicalUuid(r.audience_id)]),
+      );
+      const baseGraphSnapshot = await loadDataGraph(tx.db, workspaceId, false);
+      const effectiveGraphSnapshot = await loadDataGraph(tx.db, workspaceId, true);
+      const declaredTraitsRes = await tx.db.execute<{
+        key: string;
+        source_kind: "events" | "data_graph";
+        entity_name: string | null;
+        aggregation: string;
+        property_path: string | null;
+        enabled: boolean;
+      }>(sql`
+        SELECT key, source_kind, entity_name, aggregation, property_path, enabled
+        FROM cdp_computed_traits
+        WHERE workspace_id = ${workspaceId}::uuid AND enabled
+      `);
+      const pendingGraph = withDeclaredTraits(
+        baseGraphSnapshot,
+        declaredTraitsRes.rows.map((r) => ({
+          key: r.key,
+          sourceKind: r.source_kind,
+          entityName: r.entity_name,
+          aggregation: r.aggregation,
+          propertyPath: r.property_path,
+          enabled: r.enabled,
+        })),
+      );
+
+      for (const aud of desired.cdp.audiences) {
+        const action = actionByKey.get(`cdp.audiences:${aud.name}`);
+        if (action !== "create" && action !== "update") continue;
+        const parsedIr = AudienceIRSchema.parse({ ...aud.ir, workspaceId }) as AudienceIR;
+        const tier = classifyPortabilityTier(parsedIr);
+        const audienceId = existingAudiences.get(aud.name) ?? canonicalUuid(randomUUID());
+        let graphUsable = true;
+        try {
+          new PostgresWarehouseDriver().compileAudience(parsedIr, effectiveGraphSnapshot.graph, {
             context: "internal_personalization",
             nowIso,
             reconcileConsentWithdrawals: true,
           });
-          await tx.db.execute(sql`
-            INSERT INTO cdp_audiences (workspace_id, audience_id, name, portability_tier, ir_json, holdout_pct, holdout_salt, created_at, updated_at)
-            VALUES (${workspaceId}::uuid, ${audienceId}::uuid, ${aud.name}, ${tier}, ${JSON.stringify(parsedIr)}::jsonb,
-              ${aud.holdoutPct}, ${aud.holdoutSalt}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-            ON CONFLICT (workspace_id, audience_id) DO UPDATE SET
-              name = EXCLUDED.name,
-              portability_tier = EXCLUDED.portability_tier,
-              ir_json = EXCLUDED.ir_json,
-              holdout_pct = EXCLUDED.holdout_pct,
-              holdout_salt = EXCLUDED.holdout_salt,
-              updated_at = EXCLUDED.updated_at
-          `);
-          if (version > 0) {
-            await tx.db.execute(sql`
-              UPDATE cdp_data_graphs SET audiences_ready = false WHERE workspace_id = ${workspaceId}::uuid AND audiences_ready
-            `);
+        } catch (err) {
+          if (!(err instanceof AudienceCompileError)) throw err;
+          try {
+            new PostgresWarehouseDriver().compileAudience(parsedIr, pendingGraph, {
+              context: "internal_personalization",
+              nowIso,
+              reconcileConsentWithdrawals: true,
+            });
+            graphUsable = false;
+            warnings.push(
+              `cdp.audiences.${aud.name}: saved pending trait computation; run cdp/traits/compute and cdp/materialize to activate`,
+            );
+          } catch (pendingErr) {
+            if (pendingErr instanceof AudienceCompileError) {
+              warnings.push(`cdp.audiences.${aud.name}: skipped (${pendingErr.message})`);
+              continue;
+            }
+            throw pendingErr;
           }
-        });
-        appliedCounts.cdpAudiences! += 1;
-      } catch (err) {
-        if (err instanceof AudienceCompileError) {
-          warnings.push(`cdp.audiences.${aud.name}: skipped (${err.message})`);
-        } else {
-          throw err;
         }
+        await tx.db.execute(sql`
+          INSERT INTO cdp_audiences (workspace_id, audience_id, name, portability_tier, ir_json, holdout_pct, holdout_salt, graph_usable, created_at, updated_at)
+          VALUES (${workspaceId}::uuid, ${audienceId}::uuid, ${aud.name}, ${tier}, ${JSON.stringify(parsedIr)}::jsonb,
+            ${aud.holdoutPct}, ${aud.holdoutSalt}, ${graphUsable}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+          ON CONFLICT (workspace_id, audience_id) DO UPDATE SET
+            name = EXCLUDED.name,
+            portability_tier = EXCLUDED.portability_tier,
+            ir_json = EXCLUDED.ir_json,
+            holdout_pct = EXCLUDED.holdout_pct,
+            holdout_salt = EXCLUDED.holdout_salt,
+            graph_usable = EXCLUDED.graph_usable,
+            updated_at = EXCLUDED.updated_at
+        `);
+        if (effectiveGraphSnapshot.version > 0) {
+          await tx.db.execute(sql`
+            UPDATE cdp_data_graphs SET audiences_ready = false WHERE workspace_id = ${workspaceId}::uuid AND audiences_ready
+          `);
+        }
+        appliedCounts.cdpAudiences! += 1;
       }
-    }
 
-    const existingJourneys = new Map(
-      (
-        await deps.db.execute<{ journey_id: string; name: string; status: string }>(sql`
-          SELECT journey_id, name, status FROM journeys WHERE workspace_id = ${workspaceId}::uuid
-        `)
-      ).rows.map((r) => [r.name, { journeyId: canonicalUuid(r.journey_id), status: r.status }]),
-    );
-    for (const journey of desired.cdp.journeys) {
-      const action = actionByKey.get(`cdp.journeys:${journey.name}`);
-      if (action !== "create" && action !== "update") continue;
-      await inTransaction(deps, async (tx) => {
-        const existing = existingJourneys.get(journey.name);
-        const journeyId = existing?.journeyId ?? canonicalUuid(randomUUID());
+      for (const journey of desired.cdp.journeys) {
+        const action = actionByKey.get(`cdp.journeys:${journey.name}`);
+        if (action !== "create" && action !== "update") continue;
+        const lockedRes = await tx.db.execute<{ journey_id: string; status: string; active_version_id: string | null }>(sql`
+          SELECT journey_id, status, active_version_id
+          FROM journeys
+          WHERE workspace_id = ${workspaceId}::uuid AND name = ${journey.name}
+          FOR UPDATE
+        `);
+        const existing = lockedRes.rows[0];
+        if (existing && existing.status !== "draft" && !existing.active_version_id) {
+          warnings.push(`cdp.journeys.${journey.name}: skipped update on non-draft journey with no active version`);
+          continue;
+        }
+        const journeyId = existing ? canonicalUuid(existing.journey_id) : canonicalUuid(randomUUID());
         const maxRes = await tx.db.execute<{ max_num: number }>(sql`
           SELECT COALESCE(MAX(version_num), 0)::int AS max_num
           FROM journey_versions
@@ -1101,7 +1264,7 @@ export async function applyWorkspaceConfig(
         } else if (existing.status === "draft") {
           await tx.db.execute(sql`
             UPDATE journeys SET active_version_id = ${versionId}::uuid, updated_at = ${nowIso}::timestamptz
-            WHERE workspace_id = ${workspaceId}::uuid AND journey_id = ${journeyId}::uuid
+            WHERE workspace_id = ${workspaceId}::uuid AND journey_id = ${journeyId}::uuid AND status = 'draft'
           `);
         } else {
           await tx.db.execute(sql`
@@ -1124,22 +1287,22 @@ export async function applyWorkspaceConfig(
             ON CONFLICT (workspace_id, journey_id, node_id) DO NOTHING
           `);
         }
-      });
-      appliedCounts.cdpJourneys! += 1;
+        appliedCounts.cdpJourneys! += 1;
+      }
     }
-  }
 
-  const { digest: afterDigest } = await exportWorkspaceConfig(deps, workspaceId);
-  return {
-    ok: true,
-    result: {
-      applied: true,
-      dryRun: false,
-      beforeDigest: diffed.diff.currentDigest,
-      afterDigest,
-      diff: diffed.diff,
-      appliedCounts,
-      warnings,
-    },
-  };
+    const { digest: afterDigest } = await exportWorkspaceConfig(tx, workspaceId);
+    return {
+      ok: true,
+      result: {
+        applied: true,
+        dryRun: false,
+        beforeDigest: diffed.diff.currentDigest,
+        afterDigest,
+        diff: diffed.diff,
+        appliedCounts,
+        warnings,
+      },
+    };
+  });
 }

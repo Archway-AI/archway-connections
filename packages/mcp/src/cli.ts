@@ -2,7 +2,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import type { Readable, Writable } from "node:stream";
 import { parseArgs } from "node:util";
-import { ConnectionsAdminClient } from "./admin-client.ts";
+import { AdminApiError, ConnectionsAdminClient } from "./admin-client.ts";
 import { ConnectionsMcpServer, MCP_SERVER_VERSION } from "./mcp-server.ts";
 import { createConnectionsTools, isToolResultFailure } from "./tools.ts";
 import type { ToolContext } from "./tools.ts";
@@ -348,8 +348,15 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
       case "config": {
         const sub = positionals[1];
         const readConfigArg = (): Record<string, unknown> | undefined => {
-          const raw = values["config-file"] ? readFileSync(values["config-file"], "utf8") : values["config-json"];
-          return parseJsonArg(values["config-file"] ? "--config-file" : "--config-json", raw);
+          if (values["config-file"] !== undefined && values["config-json"] !== undefined) {
+            throw new Error("Pass either --config-file or --config-json, not both");
+          }
+          if (values["config-file"] !== undefined) {
+            const raw = readFileSync(values["config-file"], "utf8");
+            if (!raw.trim()) throw new Error("invalid --config-file: file is empty");
+            return parseJsonArg("--config-file", raw);
+          }
+          return parseJsonArg("--config-json", values["config-json"]);
         };
         if (sub === "validate") {
           return await invoke("connections_validate_config", { config: readConfigArg() });
@@ -362,11 +369,12 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
             return 2;
           }
           const res = await tool!.execute(check.data, ctx);
-          if (values.out && res && typeof res === "object" && "config" in res) {
+          const failed = isToolResultFailure(res);
+          if (!failed && values.out && res && typeof res === "object" && "config" in res) {
             writeFileSync(values.out, `${JSON.stringify((res as { config: unknown }).config, null, 2)}\n`, "utf8");
           }
           emit(res);
-          return isToolResultFailure(res) ? 1 : 0;
+          return failed ? 1 : 0;
         }
         if (sub === "diff") {
           return await invoke("connections_diff_config", {
@@ -391,7 +399,11 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         return 2;
     }
   } catch (e) {
-    io.stderr.write(`${(e as Error).message}\n`);
+    if (e instanceof AdminApiError && e.body !== undefined) {
+      io.stderr.write(`${e.message}\n${JSON.stringify(e.body, null, values.pretty ? 2 : 0)}\n`);
+    } else {
+      io.stderr.write(`${(e as Error).message}\n`);
+    }
     return 1;
   }
 }

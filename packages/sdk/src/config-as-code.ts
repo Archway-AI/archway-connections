@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { ConsentScope, EventName } from "@archwayai/connections-spec";
+import { ConsentScope, EventName, firstUnstorable } from "@archwayai/connections-spec";
 import { z } from "zod";
 import { FilterInputSchema } from "./filter.ts";
 import type { FilterNode } from "./filter.ts";
@@ -30,6 +30,7 @@ export const CONFIG_RETL_DRIVERS = [
   "databricks",
 ] as const;
 
+const MAX_CONFIG_DEPTH = 32;
 const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const CREDENTIAL_REF_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const CUSTOM_DOMAIN_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
@@ -38,10 +39,10 @@ const IDENTIFIER_RE = /^[a-z_][a-z0-9_]{0,62}$/;
 const PROPERTY_NAME_RE = /^[a-z_][a-z0-9_]{0,63}$/i;
 
 const FORBIDDEN_SECRET_KEY_RE =
-  /^(?:api_?key|access_?token|client_?secret|private_?key|signing_?secret|hmac_?secret|write_?key|password|passwd|secret|bearer_?token|auth_?token|refresh_?token|sealed_?credentials|webhook_?secret|service_?account_?key)$/i;
+  /^(?:api_?key|project_?api_?key|private_?api_?key|api_?secret|access_?token|client_?secret|private_?key|signing_?secret|hmac_?secret|write_?key|password|passwd|secret|bearer_?token|auth_?token|refresh_?token|bot_?token|sealed_?credentials|webhook_?secret|service_?account_?key|x-api-key|authorization|cookie)$/i;
 
 const FORBIDDEN_SECRET_VALUE_RE =
-  /(?:^|\b)(?:re_[A-Za-z0-9]{12,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|pk_(?:live|test)_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|v2\.[A-Za-z0-9+/=_-]{24,})/;
+  /(?:^|\b)(?:re_[A-Za-z0-9]{12,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|pk_(?:live|test)_[A-Za-z0-9]{12,}|whsec_[A-Za-z0-9]{12,}|wk_[A-Za-z0-9_-]{12,}|phc_[A-Za-z0-9_-]{12,}|pat-[A-Za-z0-9_-]{12,}|shpss_[A-Za-z0-9_-]{12,}|shpat_[A-Za-z0-9_-]{12,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|v[12]\.[A-Za-z0-9+/=_-]{12,}\.[A-Za-z0-9+/=_-]{16,}\.[A-Za-z0-9+/=_-]+)/;
 
 export class ConfigSecretRejectedError extends Error {
   readonly fieldPath: string;
@@ -52,6 +53,8 @@ export class ConfigSecretRejectedError extends Error {
     this.fieldPath = fieldPath;
   }
 }
+
+const compareCodePoints = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 const safeColName = z
   .string()
@@ -77,11 +80,29 @@ const trackingPropertyName = z
   .regex(PROPERTY_NAME_RE)
   .refine((n) => !FORBIDDEN_OBJECT_KEYS.has(n));
 
-const TrackingPropertyRuleSchema = z.strictObject({
-  type: trackingPropertyType.optional(),
-  required: z.boolean().default(false),
-  enum: z.array(trackingPrimitive).min(1).max(20).optional(),
-});
+function matchesTrackingPropertyType(value: unknown, type: z.infer<typeof trackingPropertyType>): boolean {
+  switch (type) {
+    case "null":
+      return value === null;
+    case "number":
+      return typeof value === "number" && Number.isFinite(value);
+    case "integer":
+      return Number.isSafeInteger(value);
+    default:
+      return typeof value === type;
+  }
+}
+
+const TrackingPropertyRuleSchema = z
+  .strictObject({
+    type: trackingPropertyType.optional(),
+    required: z.boolean().default(false),
+    enum: z.array(trackingPrimitive).min(1).max(20).optional(),
+  })
+  .refine(
+    ({ type, enum: values }) => !type || !values || values.every((value) => matchesTrackingPropertyType(value, type)),
+    "enum values must match the declared property type",
+  );
 
 const TrackingEventRuleSchema = z.strictObject({
   max_per_minute: z.number().int().min(1).max(100_000).optional(),
@@ -112,7 +133,7 @@ export const ConnectionsRetlColumnMappingSchema = z.strictObject({
 });
 
 const EventFilterConfigSchema = z
-  .object({
+  .strictObject({
     include: z.array(z.string().min(1).max(128)).optional(),
     exclude: z.array(z.string().min(1).max(128)).optional(),
     when: FilterInputSchema.optional(),
@@ -125,9 +146,9 @@ const CdpTraitFilterSchema = z.strictObject({
   value: z.union([z.string().max(1024), z.number().finite(), z.boolean()]).optional(),
 });
 
-export const ConnectionsCdpConfigSchema = z.object({
+export const ConnectionsCdpConfigSchema = z.strictObject({
   idrPolicy: z
-    .object({
+    .strictObject({
       strictAuth: z.boolean().default(false),
       maxInstanceIds: z.number().int().min(1).max(10_000).default(50),
       maxEmailHashes: z.number().int().min(1).max(10_000).default(10),
@@ -140,7 +161,7 @@ export const ConnectionsCdpConfigSchema = z.object({
   dataGraph: z.record(z.string(), z.unknown()).nullable().optional(),
   computedTraits: z
     .array(
-      z.object({
+      z.strictObject({
         key: safeIdentifier,
         name: z.string().trim().min(1).max(128),
         sourceKind: z.enum(["events", "data_graph"]),
@@ -156,7 +177,7 @@ export const ConnectionsCdpConfigSchema = z.object({
     .default([]),
   audiences: z
     .array(
-      z.object({
+      z.strictObject({
         name: z.string().trim().min(1).max(200),
         ir: z.record(z.string(), z.unknown()),
         holdoutPct: z.number().int().min(0).max(50).default(0),
@@ -166,7 +187,7 @@ export const ConnectionsCdpConfigSchema = z.object({
     .default([]),
   journeys: z
     .array(
-      z.object({
+      z.strictObject({
         name: z.string().trim().min(1).max(200),
         graph: z.record(z.string(), z.unknown()),
         observedStatus: z.enum(["draft", "active", "paused", "archived"]).optional(),
@@ -175,11 +196,11 @@ export const ConnectionsCdpConfigSchema = z.object({
     .default([]),
 });
 
-export const ConnectionsWorkspaceConfigSchema = z.object({
+export const ConnectionsWorkspaceConfigSchema = z.strictObject({
   schemaVersion: z.literal(CONNECTIONS_CONFIG_SCHEMA_VERSION),
   sources: z
     .array(
-      z.object({
+      z.strictObject({
         kind: z.enum(CONFIG_SOURCE_KINDS),
         name: z.string().trim().min(1).max(128),
         defaultConsentScope: ConsentScope.default("unknown"),
@@ -192,7 +213,7 @@ export const ConnectionsWorkspaceConfigSchema = z.object({
     .default([]),
   destinations: z
     .array(
-      z.object({
+      z.strictObject({
         type: z.string().trim().min(1).max(64),
         name: z.string().trim().min(1).max(128),
         enabled: z.boolean().default(false),
@@ -211,7 +232,7 @@ export const ConnectionsWorkspaceConfigSchema = z.object({
     .default([]),
   trackingPlans: z
     .array(
-      z.object({
+      z.strictObject({
         name: z.string().min(1).max(80).regex(TRACKING_PLAN_NAME_RE),
         status: z.enum(["draft", "active", "disabled"]).default("draft"),
         enforcementMode: z.enum(["observe", "quarantine", "drop"]),
@@ -221,7 +242,7 @@ export const ConnectionsWorkspaceConfigSchema = z.object({
     .default([]),
   retlSyncs: z
     .array(
-      z.object({
+      z.strictObject({
         name: z.string().trim().min(1).max(128),
         enabled: z.boolean().default(false),
         driver: z.enum(CONFIG_RETL_DRIVERS),
@@ -240,7 +261,7 @@ export const ConnectionsWorkspaceConfigSchema = z.object({
     )
     .default([]),
   linkDomain: z
-    .object({
+    .strictObject({
       customDomain: z.string().trim().min(1).max(253).nullable().default(null),
       brandName: z.string().trim().min(1).max(128).default("Archway"),
       appleTeamId: z.string().trim().min(1).max(32).nullable().default(null),
@@ -276,6 +297,10 @@ export interface ConnectionsConfigValidationResult {
   readonly issues: readonly ConnectionsConfigValidationIssue[];
 }
 
+export interface ConnectionsConfigValidateOptions {
+  readonly skipAdapterUrlChecks?: boolean;
+}
+
 export type ConnectionsConfigDiffAction = "create" | "update" | "unchanged";
 
 export interface ConnectionsConfigDiffItem {
@@ -297,13 +322,55 @@ export interface ConnectionsConfigDiffResult {
   readonly warnings: readonly string[];
 }
 
-function stableSortValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stableSortValue);
+function checkTreeBoundsAndKeys(
+  root: unknown,
+): { readonly ok: true } | { readonly ok: false; readonly code: "config_too_deep" | "forbidden_key"; readonly path: string; readonly message: string } {
+  const stack: { value: unknown; path: string; depth: number }[] = [{ value: root, path: "config", depth: 0 }];
+  while (stack.length > 0) {
+    const { value, path, depth } = stack.pop()!;
+    if (depth > MAX_CONFIG_DEPTH) {
+      return {
+        ok: false,
+        code: "config_too_deep",
+        path,
+        message: `Configuration exceeds maximum nesting depth of ${MAX_CONFIG_DEPTH}`,
+      };
+    }
+    if (Array.isArray(value)) {
+      for (let i = value.length - 1; i >= 0; i--) {
+        stack.push({ value: value[i], path: `${path}[${i}]`, depth: depth + 1 });
+      }
+      continue;
+    }
+    if (value && typeof value === "object") {
+      const keys = Object.keys(value as Record<string, unknown>);
+      for (let i = keys.length - 1; i >= 0; i--) {
+        const k = keys[i]!;
+        if (FORBIDDEN_OBJECT_KEYS.has(k)) {
+          return {
+            ok: false,
+            code: "forbidden_key",
+            path: `${path}.${k}`,
+            message: `Forbidden prototype key at "${path}.${k}"`,
+          };
+        }
+        stack.push({ value: (value as Record<string, unknown>)[k], path: `${path}.${k}`, depth: depth + 1 });
+      }
+    }
+  }
+  return { ok: true };
+}
+
+function stableSortValue(value: unknown, depth = 0): unknown {
+  if (depth > MAX_CONFIG_DEPTH) {
+    throw new Error(`Configuration exceeds maximum nesting depth of ${MAX_CONFIG_DEPTH}`);
+  }
+  if (Array.isArray(value)) return value.map((v) => stableSortValue(v, depth + 1));
   if (value && typeof value === "object") {
     const out: Record<string, unknown> = {};
-    for (const k of Object.keys(value as Record<string, unknown>).sort()) {
+    for (const k of Object.keys(value as Record<string, unknown>).sort(compareCodePoints)) {
       const v = (value as Record<string, unknown>)[k];
-      if (v !== undefined) out[k] = stableSortValue(v);
+      if (v !== undefined) out[k] = stableSortValue(v, depth + 1);
     }
     return out;
   }
@@ -318,6 +385,14 @@ function normalizeDomain(domain: string): string {
   return domain.trim().toLowerCase().replace(/\.+$/, "");
 }
 
+function canonicalizeUrl(raw: string): string {
+  try {
+    return new URL(raw.trim()).toString();
+  } catch {
+    return raw.trim();
+  }
+}
+
 function stripKeys(record: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
   const drop = new Set(keys);
   const out: Record<string, unknown> = {};
@@ -327,58 +402,44 @@ function stripKeys(record: Record<string, unknown>, keys: readonly string[]): Re
   return out;
 }
 
-function findForbiddenObjectKey(value: unknown, path = "config"): string | null {
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      const hit = findForbiddenObjectKey(value[i], `${path}[${i}]`);
-      if (hit) return hit;
-    }
-    return null;
-  }
-  if (value && typeof value === "object") {
-    for (const k of Object.keys(value as Record<string, unknown>)) {
-      if (FORBIDDEN_OBJECT_KEYS.has(k)) return `${path}.${k}`;
-      const hit = findForbiddenObjectKey((value as Record<string, unknown>)[k], `${path}.${k}`);
-      if (hit) return hit;
-    }
-  }
-  return null;
-}
-
-function scanConfigForSecrets(path: string, value: unknown): void {
-  if (typeof value === "string") {
-    if (FORBIDDEN_SECRET_VALUE_RE.test(value)) {
-      throw new ConfigSecretRejectedError(path);
-    }
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) {
-      scanConfigForSecrets(`${path}[${i}]`, value[i]);
-    }
-    return;
-  }
-  if (value && typeof value === "object") {
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (FORBIDDEN_SECRET_KEY_RE.test(k)) {
-        throw new ConfigSecretRejectedError(`${path}.${k}`);
-      }
-      scanConfigForSecrets(`${path}.${k}`, v);
-    }
-  }
-}
-
-/** Rejects raw secret keys and secret-like token values anywhere in a declarative Connections config tree. */
 export function assertNoRawSecretsInConfig(config: unknown): void {
-  scanConfigForSecrets("config", config);
+  const stack: { value: unknown; path: string; depth: number }[] = [{ value: config, path: "config", depth: 0 }];
+  while (stack.length > 0) {
+    const { value, path, depth } = stack.pop()!;
+    if (depth > MAX_CONFIG_DEPTH) {
+      throw new ConfigSecretRejectedError(path, `Configuration exceeds maximum nesting depth of ${MAX_CONFIG_DEPTH}`);
+    }
+    if (typeof value === "string") {
+      if (FORBIDDEN_SECRET_VALUE_RE.test(value)) {
+        throw new ConfigSecretRejectedError(path);
+      }
+      continue;
+    }
+    if (Array.isArray(value)) {
+      for (let i = value.length - 1; i >= 0; i--) {
+        stack.push({ value: value[i], path: `${path}[${i}]`, depth: depth + 1 });
+      }
+      continue;
+    }
+    if (value && typeof value === "object") {
+      const entries = Object.entries(value as Record<string, unknown>);
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const [k, v] = entries[i]!;
+        if (FORBIDDEN_SECRET_KEY_RE.test(k)) {
+          throw new ConfigSecretRejectedError(`${path}.${k}`);
+        }
+        stack.push({ value: v, path: `${path}.${k}`, depth: depth + 1 });
+      }
+    }
+  }
 }
 
 function normalizeEventFilter(
   filter: ConnectionsWorkspaceConfig["destinations"][number]["eventFilter"],
 ): { include?: string[]; exclude?: string[]; when?: FilterNode } {
   const out: { include?: string[]; exclude?: string[]; when?: FilterNode } = {};
-  if (filter.include && filter.include.length > 0) out.include = [...new Set(filter.include)].sort();
-  if (filter.exclude && filter.exclude.length > 0) out.exclude = [...new Set(filter.exclude)].sort();
+  if (filter.include && filter.include.length > 0) out.include = [...new Set(filter.include)].sort(compareCodePoints);
+  if (filter.exclude && filter.exclude.length > 0) out.exclude = [...new Set(filter.exclude)].sort(compareCodePoints);
   if (filter.when) out.when = stableSortValue(filter.when) as FilterNode;
   return out;
 }
@@ -394,7 +455,7 @@ function normalizeCdpConfig(
             maxInstanceIds: cdp.idrPolicy.maxInstanceIds,
             maxEmailHashes: cdp.idrPolicy.maxEmailHashes,
             maxPhoneHashes: cdp.idrPolicy.maxPhoneHashes,
-            denylistValues: [...new Set(cdp.idrPolicy.denylistValues.map((v) => v.trim()))].sort(),
+            denylistValues: [...new Set(cdp.idrPolicy.denylistValues.map((v) => v.trim()))].sort(compareCodePoints),
             enableAccountGraph: cdp.idrPolicy.enableAccountGraph,
             enableHouseholdGraph: cdp.idrPolicy.enableHouseholdGraph,
           },
@@ -418,7 +479,7 @@ function normalizeCdpConfig(
         filterJson: stableSortValue(t.filterJson ?? {}) as { conditions?: z.output<typeof CdpTraitFilterSchema>[] },
         enabled: t.enabled,
       }))
-      .sort((a, b) => a.key.localeCompare(b.key)),
+      .sort((a, b) => compareCodePoints(a.key, b.key)),
     audiences: [...cdp.audiences]
       .map((a) => ({
         name: a.name.trim(),
@@ -426,13 +487,13 @@ function normalizeCdpConfig(
         holdoutPct: a.holdoutPct,
         holdoutSalt: a.holdoutSalt ?? null,
       }))
-      .sort((a, b) => a.name.localeCompare(b.name)),
+      .sort((a, b) => compareCodePoints(a.name, b.name)),
     journeys: [...cdp.journeys]
       .map((j) => ({
         name: j.name.trim(),
         graph: stableSortValue(stripKeys(j.graph, ["journeyId", "versionId", "versionNum"])) as Record<string, unknown>,
       }))
-      .sort((a, b) => a.name.localeCompare(b.name)),
+      .sort((a, b) => compareCodePoints(a.name, b.name)),
   };
 }
 
@@ -448,7 +509,7 @@ export function normalizeConnectionsConfig(config: ConnectionsWorkspaceConfig): 
         rateLimitPerMinute: s.rateLimitPerMinute,
         disabled: s.disabled,
       }))
-      .sort((a, b) => a.name.localeCompare(b.name)),
+      .sort((a, b) => compareCodePoints(a.name, b.name)),
     destinations: [...config.destinations]
       .map((d) => ({
         type: d.type.trim(),
@@ -463,7 +524,7 @@ export function normalizeConnectionsConfig(config: ConnectionsWorkspaceConfig): 
         maxConcurrency: d.maxConcurrency ?? null,
         requestsPerSecond: d.requestsPerSecond ?? null,
       }))
-      .sort((a, b) => a.name.localeCompare(b.name)),
+      .sort((a, b) => compareCodePoints(a.name, b.name)),
     trackingPlans: [...config.trackingPlans]
       .map((p) => ({
         name: p.name.trim(),
@@ -471,7 +532,7 @@ export function normalizeConnectionsConfig(config: ConnectionsWorkspaceConfig): 
         enforcementMode: p.enforcementMode,
         rules: stableSortValue(p.rules) as z.output<typeof ConnectionsTrackingRulesSchema>,
       }))
-      .sort((a, b) => a.name.localeCompare(b.name)),
+      .sort((a, b) => compareCodePoints(a.name, b.name)),
     retlSyncs: [...config.retlSyncs]
       .map((r) => ({
         name: r.name.trim(),
@@ -488,21 +549,21 @@ export function normalizeConnectionsConfig(config: ConnectionsWorkspaceConfig): 
         defaultConsentScope: r.defaultConsentScope,
         scheduleMinutes: r.scheduleMinutes ?? null,
       }))
-      .sort((a, b) => a.name.localeCompare(b.name)),
+      .sort((a, b) => compareCodePoints(a.name, b.name)),
     linkDomain: config.linkDomain
       ? {
           customDomain: config.linkDomain.customDomain ? normalizeDomain(config.linkDomain.customDomain) : null,
           brandName: config.linkDomain.brandName.trim(),
           appleTeamId: config.linkDomain.appleTeamId ? config.linkDomain.appleTeamId.trim().toUpperCase() : null,
-          appleBundleIds: [...new Set(config.linkDomain.appleBundleIds.map((v) => v.trim()))].sort(),
-          appleAppClipIds: [...new Set(config.linkDomain.appleAppClipIds.map((v) => v.trim()))].sort(),
+          appleBundleIds: [...new Set(config.linkDomain.appleBundleIds.map((v) => v.trim()))].sort(compareCodePoints),
+          appleAppClipIds: [...new Set(config.linkDomain.appleAppClipIds.map((v) => v.trim()))].sort(compareCodePoints),
           applePaths: [...config.linkDomain.applePaths.map((v) => v.trim())],
-          iosAppStoreUrl: config.linkDomain.iosAppStoreUrl ? config.linkDomain.iosAppStoreUrl.trim() : null,
+          iosAppStoreUrl: config.linkDomain.iosAppStoreUrl ? canonicalizeUrl(config.linkDomain.iosAppStoreUrl) : null,
           androidPackageName: config.linkDomain.androidPackageName ? config.linkDomain.androidPackageName.trim() : null,
           androidSha256Fingerprints: [
             ...new Set(config.linkDomain.androidSha256Fingerprints.map((v) => v.trim().toUpperCase())),
-          ].sort(),
-          defaultFallbackUrl: config.linkDomain.defaultFallbackUrl ? config.linkDomain.defaultFallbackUrl.trim() : null,
+          ].sort(compareCodePoints),
+          defaultFallbackUrl: config.linkDomain.defaultFallbackUrl ? canonicalizeUrl(config.linkDomain.defaultFallbackUrl) : null,
         }
       : null,
     ...(config.cdp ? { cdp: normalizeCdpConfig(config.cdp) } : {}),
@@ -546,23 +607,63 @@ function validatePublicHttpsUrl(raw: string): string | null {
   return null;
 }
 
-/** Validates a declarative Connections config offline for schema conformance, secret safety, read-only SQL, SSRF URL safety, and uniqueness constraints. */
-export function validateConnectionsConfig(raw: unknown): ConnectionsConfigValidationResult {
-  const polluted = findForbiddenObjectKey(raw);
-  if (polluted) {
+export function validateConnectionsConfig(
+  raw: unknown,
+  options: ConnectionsConfigValidateOptions = {},
+): ConnectionsConfigValidationResult {
+  const treeCheck = checkTreeBoundsAndKeys(raw);
+  if (!treeCheck.ok) {
     return {
       valid: false,
       normalized: null,
       digest: null,
       issues: [
         {
-          path: polluted,
+          path: treeCheck.path,
           severity: "error",
-          code: "forbidden_key",
-          message: `Forbidden prototype key at "${polluted}"`,
+          code: treeCheck.code,
+          message: treeCheck.message,
         },
       ],
     };
+  }
+
+  const unstorable = firstUnstorable(raw);
+  if (unstorable) {
+    return {
+      valid: false,
+      normalized: null,
+      digest: null,
+      issues: [
+        {
+          path: unstorable.path || "config",
+          severity: "error",
+          code: "unstorable_value",
+          message: unstorable.message,
+        },
+      ],
+    };
+  }
+
+  try {
+    assertNoRawSecretsInConfig(raw);
+  } catch (err) {
+    if (err instanceof ConfigSecretRejectedError) {
+      return {
+        valid: false,
+        normalized: null,
+        digest: null,
+        issues: [
+          {
+            path: err.fieldPath,
+            severity: "error",
+            code: "raw_secret_forbidden",
+            message: err.message,
+          },
+        ],
+      };
+    }
+    throw err;
   }
 
   const parsed = ConnectionsWorkspaceConfigSchema.safeParse(raw);
@@ -583,22 +684,19 @@ export function validateConnectionsConfig(raw: unknown): ConnectionsConfigValida
   const issues: ConnectionsConfigValidationIssue[] = [];
   const cfg = parsed.data;
 
-  try {
-    assertNoRawSecretsInConfig(cfg);
-  } catch (err) {
-    if (err instanceof ConfigSecretRejectedError) {
+  checkUniqueKeys("sources", cfg.sources.map((s) => s.name.trim()), issues);
+  for (const s of cfg.sources) {
+    const trimmed = s.name.trim();
+    if (trimmed.startsWith("__archway_") || trimmed.startsWith("retl:")) {
       issues.push({
-        path: err.fieldPath,
+        path: `sources.${trimmed}.name`,
         severity: "error",
-        code: "raw_secret_forbidden",
-        message: err.message,
+        code: "reserved_source_name",
+        message: `Source name "${trimmed}" uses a reserved system prefix ("__archway_" or "retl:")`,
       });
-    } else {
-      throw err;
     }
   }
 
-  checkUniqueKeys("sources", cfg.sources.map((s) => s.name.trim()), issues);
   checkUniqueKeys("destinations", cfg.destinations.map((d) => d.name.trim()), issues);
   checkUniqueKeys("trackingPlans", cfg.trackingPlans.map((p) => p.name.trim()), issues);
   checkUniqueKeys("retlSyncs", cfg.retlSyncs.map((r) => r.name.trim()), issues);
@@ -613,32 +711,40 @@ export function validateConnectionsConfig(raw: unknown): ConnectionsConfigValida
     });
   }
 
-  for (const dest of cfg.destinations) {
-    if (dest.type === "webhook" && typeof dest.config.url === "string") {
-      try {
-        const u = new URL(dest.config.url);
-        if (u.protocol !== "https:" && u.protocol !== "http:") {
+  if (!options.skipAdapterUrlChecks) {
+    for (const dest of cfg.destinations) {
+      if (dest.type === "webhook" && typeof dest.config.url === "string") {
+        const problem = validatePublicHttpsUrl(dest.config.url);
+        if (problem) {
           issues.push({
             path: `destinations.${dest.name}.config.url`,
             severity: "error",
             code: "unsafe_destination_url",
-            message: "Webhook destination URL must use http: or https:",
-          });
-        } else if (u.username || u.password || isBlockedHostname(u.hostname)) {
-          issues.push({
-            path: `destinations.${dest.name}.config.url`,
-            severity: "error",
-            code: "unsafe_destination_url",
-            message: `Webhook destination host "${u.hostname}" is private, reserved, or embeds credentials`,
+            message: `Webhook destination URL ${problem}`,
           });
         }
-      } catch {
-        issues.push({
-          path: `destinations.${dest.name}.config.url`,
-          severity: "error",
-          code: "unsafe_destination_url",
-          message: "Webhook destination URL is invalid",
-        });
+      }
+      if (dest.type === "posthog" && typeof dest.config.host === "string") {
+        const problem = validatePublicHttpsUrl(dest.config.host);
+        if (problem) {
+          issues.push({
+            path: `destinations.${dest.name}.config.host`,
+            severity: "error",
+            code: "unsafe_destination_url",
+            message: `PostHog destination host ${problem}`,
+          });
+        }
+      }
+      if (dest.type === "clickhouse" && typeof dest.config.url === "string") {
+        const problem = validatePublicHttpsUrl(dest.config.url);
+        if (problem) {
+          issues.push({
+            path: `destinations.${dest.name}.config.url`,
+            severity: "error",
+            code: "unsafe_destination_url",
+            message: `ClickHouse destination URL ${problem}`,
+          });
+        }
       }
     }
   }
@@ -723,6 +829,27 @@ export function validateConnectionsConfig(raw: unknown): ConnectionsConfigValida
     checkUniqueKeys("cdp.computedTraits", cfg.cdp.computedTraits.map((t) => t.key.trim()), issues);
     checkUniqueKeys("cdp.audiences", cfg.cdp.audiences.map((a) => a.name.trim()), issues);
     checkUniqueKeys("cdp.journeys", cfg.cdp.journeys.map((j) => j.name.trim()), issues);
+
+    for (const journey of cfg.cdp.journeys) {
+      const nodes = journey.graph.nodes;
+      if (!Array.isArray(nodes)) continue;
+      for (const node of nodes) {
+        if (node && typeof node === "object" && (node as { type?: unknown }).type === "webhook") {
+          const url = (node as { url?: unknown }).url;
+          if (typeof url === "string") {
+            const problem = validatePublicHttpsUrl(url);
+            if (problem) {
+              issues.push({
+                path: `cdp.journeys.${journey.name}.graph.nodes`,
+                severity: "error",
+                code: "unsafe_journey_webhook_url",
+                message: `Journey webhook URL ${problem}`,
+              });
+            }
+          }
+        }
+      }
+    }
   }
 
   const hasErrors = issues.some((i) => i.severity === "error");

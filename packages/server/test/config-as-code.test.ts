@@ -4,12 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
+import { DEFAULT_COMMERCE_SCHEMA_GRAPH } from "@archwayai/connections-cdp";
 import { webhookAdapter } from "@archwayai/connections-destinations";
 import { ConnectionsAdminClient, runCli } from "@archwayai/connections-mcp";
 import { CONNECTIONS_CONFIG_SCHEMA_VERSION } from "@archwayai/connections-sdk";
 import type { ConnectionsWorkspaceConfigInput } from "@archwayai/connections-sdk";
 import { eq, sql } from "drizzle-orm";
-import { linkDomainConfigs } from "../src/db/schema.ts";
+import { linkDomainConfigs, sources } from "../src/db/schema.ts";
+import { hasActiveEngineSource } from "../src/router.ts";
 import { ADMIN_KEY, createTestApp, fakeAdapter } from "./helpers.ts";
 
 function coreConfig(customDomain: string | null = "go.northwind-stage.example"): ConnectionsWorkspaceConfigInput {
@@ -228,6 +230,17 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
       assert.equal(unknownAdapter.status, 400);
 
       const desired = coreConfig(null);
+      const badDryRunString = await admin("POST", "/workspaces/stage-ws/config/apply", {
+        config: desired,
+        dry_run: "true",
+      });
+      assert.equal(badDryRunString.status, 400);
+      const badDryRunCamel = await admin("POST", "/workspaces/stage-ws/config/apply", {
+        config: desired,
+        dryRun: true,
+      });
+      assert.equal(badDryRunCamel.status, 400);
+
       const dryRun = await admin("POST", "/workspaces/stage-ws/config/apply", {
         config: desired,
         dry_run: true,
@@ -240,7 +253,15 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
       const sourcesAfterDry = await admin("GET", "/workspaces/stage-ws/sources");
       assert.equal((sourcesAfterDry.json as unknown[]).length, 0);
 
-      const withUnprovisionedWebhook: ConnectionsWorkspaceConfigInput = {
+      await t.deps.db.insert(sources).values({
+        workspaceId: stageId,
+        kind: "engine",
+        name: "__archway_in_app_system",
+        defaultConsentScope: "analytics",
+        environment: "production",
+      });
+
+      const withWebhookSource: ConnectionsWorkspaceConfigInput = {
         ...desired,
         sources: [
           ...desired.sources!,
@@ -255,32 +276,40 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
         ],
       };
       const firstApply = await admin("POST", "/workspaces/stage-ws/config/apply", {
-        config: withUnprovisionedWebhook,
+        config: withWebhookSource,
       });
       assert.equal(firstApply.status, 200);
       const firstRes = (firstApply.json as { result: { applied: boolean; appliedCounts: Record<string, number>; warnings: string[] } }).result;
       assert.equal(firstRes.applied, true);
-      assert.equal(firstRes.appliedCounts.sources, 3);
+      assert.equal(firstRes.appliedCounts.sources, 4);
       assert.equal(firstRes.appliedCounts.destinations, 2);
       assert.equal(firstRes.appliedCounts.trackingPlans, 2);
       assert.equal(firstRes.appliedCounts.retlSyncs, 1);
       assert.equal(firstRes.appliedCounts.linkDomain, 1);
-      assert.ok(firstRes.warnings.some((w) => w.includes("sources.Shopify Store") && w.includes("hmac_secret")));
+      assert.ok(firstRes.warnings.some((w) => w.includes("sources.Shopify Store") && w.includes("/credentials")));
+      assert.equal(await hasActiveEngineSource(t.deps, stageId), false);
 
-      const postDiff = await admin("POST", "/workspaces/stage-ws/config/diff", { config: desired });
+      const listedSources = (await admin("GET", "/workspaces/stage-ws/sources")).json as { id: string; name: string; kind: string }[];
+      const httpSrc = listedSources.find((s) => s.name === "Storefront Web")!;
+      const provHttp = await admin("POST", `/workspaces/stage-ws/sources/${httpSrc.id}/credentials`, {});
+      assert.equal(provHttp.status, 200);
+      assert.ok((provHttp.json as { write_key?: string }).write_key);
+
+      const postDiff = await admin("POST", "/workspaces/stage-ws/config/diff", { config: withWebhookSource });
       assert.equal(postDiff.status, 200);
       const diffBody = (postDiff.json as { diff: { inSync: boolean; counts: { create: number; update: number } } }).diff;
       assert.equal(diffBody.inSync, true);
       assert.equal(diffBody.counts.create, 0);
       assert.equal(diffBody.counts.update, 0);
 
-      const secondApply = await admin("POST", "/workspaces/stage-ws/config/apply", { config: desired });
+      const secondApply = await admin("POST", "/workspaces/stage-ws/config/apply", { config: withWebhookSource });
       const secondRes = (secondApply.json as { result: { beforeDigest: string; afterDigest: string; appliedCounts: Record<string, number> } }).result;
       assert.equal(secondRes.beforeDigest, secondRes.afterDigest);
       assert.equal(Object.values(secondRes.appliedCounts).reduce((a, b) => a + b, 0), 0);
 
       const stageExport = await admin("GET", "/workspaces/stage-ws/config");
-      const stageExportBody = stageExport.json as { config: Record<string, unknown>; digest: string };
+      const stageExportBody = stageExport.json as { config: { sources: { name: string }[] }; digest: string };
+      assert.equal(stageExportBody.config.sources.some((s) => s.name === "__archway_in_app_system"), false);
       const prodApply = await admin("POST", "/workspaces/prod-ws/config/apply", {
         config: stageExportBody.config,
       });
@@ -305,13 +334,14 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
         .where(eq(linkDomainConfigs.workspaceId, stageId));
       assert.equal(afterSameDomain?.domainVerifiedAt?.toISOString(), verifiedAt.toISOString());
 
-      const newDomainEdit = coreConfig("links.northwind-stage.example");
-      await admin("POST", "/workspaces/stage-ws/config/apply", { config: newDomainEdit });
-      const [afterNewDomain] = await t.deps.db
+      const sameDomainAasaEdit = coreConfig("go.northwind-stage.example");
+      sameDomainAasaEdit.linkDomain!.appleBundleIds = ["com.northwind.app", "com.northwind.beta"];
+      await admin("POST", "/workspaces/stage-ws/config/apply", { config: sameDomainAasaEdit });
+      const [afterAasaEdit] = await t.deps.db
         .select()
         .from(linkDomainConfigs)
         .where(eq(linkDomainConfigs.workspaceId, stageId));
-      assert.equal(afterNewDomain?.domainVerifiedAt, null);
+      assert.equal(afterAasaEdit?.domainVerifiedAt, null);
     } finally {
       await t.drop();
     }
@@ -337,7 +367,27 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
 
       const fullDesired: ConnectionsWorkspaceConfigInput = {
         ...coreConfig(null),
-        cdp: cdpSection(),
+        cdp: {
+          ...cdpSection(),
+          dataGraph: DEFAULT_COMMERCE_SCHEMA_GRAPH as unknown as Record<string, unknown>,
+          audiences: [
+            ...cdpSection().audiences!,
+            {
+              name: "Frequent Trait Buyers",
+              ir: {
+                version: "audience-ir/1",
+                workspaceId: "00000000-0000-4000-8000-000000000001",
+                root: {
+                  kind: "group",
+                  op: "and",
+                  children: [{ kind: "trait", trait: "purchases_30d", op: "gte", value: 2 }],
+                },
+              },
+              holdoutPct: 0,
+              holdoutSalt: null,
+            },
+          ],
+        },
       };
 
       const fetchViaApp: typeof fetch = async (input, init) => t.app.fetch(new Request(input, init));
@@ -348,13 +398,19 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
       });
 
       const applied = (await client.applyWorkspaceConfig("cdp-stage", fullDesired as unknown as Record<string, unknown>)) as {
-        result: { applied: boolean; appliedCounts: Record<string, number> };
+        result: { applied: boolean; appliedCounts: Record<string, number>; warnings: string[] };
       };
       assert.equal(applied.result.applied, true);
       assert.equal(applied.result.appliedCounts.cdpIdrPolicy, 1);
       assert.equal(applied.result.appliedCounts.cdpComputedTraits, 1);
-      assert.equal(applied.result.appliedCounts.cdpAudiences, 1);
+      assert.equal(applied.result.appliedCounts.cdpAudiences, 2);
       assert.equal(applied.result.appliedCounts.cdpJourneys, 1);
+      assert.ok(applied.result.warnings.some((w) => w.includes("Frequent Trait Buyers") && w.includes("pending trait computation")));
+
+      const traitAudRow = await t.deps.db.execute<{ graph_usable: boolean }>(sql`
+        SELECT graph_usable FROM cdp_audiences WHERE workspace_id = ${stageId}::uuid AND name = 'Frequent Trait Buyers'
+      `);
+      assert.equal(traitAudRow.rows[0]?.graph_usable, false);
 
       const journeyRows = await t.deps.db.execute<{ journey_id: string; status: string; active_version_id: string }>(sql`
         SELECT journey_id, status, active_version_id FROM journeys WHERE workspace_id = ${stageId}::uuid
@@ -381,7 +437,7 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
       const updatedJourneyConfig: ConnectionsWorkspaceConfigInput = {
         ...fullDesired,
         cdp: {
-          ...cdpSection(),
+          ...fullDesired.cdp!,
           journeys: [
             {
               name: "Post Purchase Onboarding",

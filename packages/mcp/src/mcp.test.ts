@@ -119,7 +119,7 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
     // ping
     assert.deepEqual(replies[1], { jsonrpc: "2.0", id: 1, result: {} });
 
-    // tools/list returns all 52 tools with clean JSON Schemas and annotations
+    // tools/list returns all 56 tools with clean JSON Schemas and annotations
     const tools = (replies[2]!.result as { tools: { name: string; inputSchema: unknown; annotations: { readOnlyHint: boolean } }[] }).tools;
     assert.equal(tools.length, 56);
     assert.ok(tools.every((t) => t.inputSchema && typeof t.inputSchema === "object"));
