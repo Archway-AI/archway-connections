@@ -1,5 +1,3 @@
-// Reverse ETL SQL diff runner: executes read-only Postgres or ClickHouse SQL queries, diffs rows by SHA-256 hash
-// against `retl_sync_state` (zero raw PII stored in diff state), and emits canonical server events into Connections ingestion.
 import { createHash, randomUUID } from "node:crypto";
 import { EXTERNAL_WAREHOUSE_KINDS } from "@archwayai/connections-cdp";
 import { ConsentScope, EventName, parseEvent, satisfies } from "@archwayai/connections-spec";
@@ -251,7 +249,6 @@ function projectRow(row: Record<string, unknown>, sync: RetlSyncRow): Omit<Proje
   }
 
   const effectiveConsentScope: ConsentScopeValue = consent?.scope ?? sync.defaultConsentScope;
-  // Retain only opaque non-PII identity fields, and only while consent permits identity linking.
   const storedIdentity: RetlRowIdentityRecord = satisfies(effectiveConsentScope, "analytics")
     ? {
         ...(identity.user_id ? { user_id: identity.user_id } : {}),
@@ -280,7 +277,6 @@ export type RetlRunResult = RetlRunSummaryRecord & {
 
 const safeErrorText = (err: unknown): string => {
   if (err instanceof RetlSafeError || err instanceof MissingCredentials) return err.message.slice(0, 300);
-  // Never store raw database driver messages (they may include SQL parameters or connection strings).
   return `warehouse query failed (${errorLabel(err)})`;
 };
 
@@ -381,7 +377,6 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
       throw new RetlSafeError(`Reverse ETL query returned more than maxRows (${maxRows}); add a filter or raise maxRows`);
     }
 
-    // Re-verify & extend lease after potentially long warehouse query before reading diff state.
     if (!dryRun) await assertAndRenewLease(deps, sync.id, leaseToken!);
 
     const projected = new Map<string, ProjectedRow>();
@@ -561,7 +556,6 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
     let eventsRejected = 0;
     const parseDefaults = defaultsFor(source, {}, deps);
 
-    // Commit each chunk's lease verification, event ingestion/routing, and diff state upsert in ONE Postgres transaction.
     for (let i = 0; i < changes.length; i += INGEST_CHUNK_SIZE) {
       const slice = changes.slice(i, i + INGEST_CHUNK_SIZE);
       const parsedItems: { change: Change; event: ArchwayEvent; stated: boolean; blocked?: BlockedContract }[] = [];
@@ -584,11 +578,9 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
       }
 
       const chunk = await inTransaction(deps, async (tx) => {
-        // Locks the retl_syncs row, verifies lease ownership, and renews running_until for this chunk.
         await assertAndRenewLease(tx, sync.id, leaseToken!);
         const plan = parsedItems.length > 0 ? await activeTrackingPlan(tx, source.workspaceId) : undefined;
         const items = plan ? await enforceTrackingPlan(tx, source, plan, parsedItems, nowOf(tx)) : parsedItems;
-        // Acquire the sorted union of all chunk lock keys upfront so concurrent rETL chunks and erasures never deadlock.
         if (items.length > 0) await prelockEventsBatch(tx, source, items);
         const dests =
           items.length > 0

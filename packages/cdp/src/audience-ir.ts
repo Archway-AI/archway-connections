@@ -1,4 +1,3 @@
-// Canonical AudienceIR (audience-ir/1) and Dual-Engine WarehouseDriver (Postgres 18 default + optional ClickHouse native).
 import { z } from "zod";
 import { audienceParentModel, DATA_GRAPH_IDENTIFIER, dataGraphModelSchema, isGovernedDataGraph } from "./data-graph.ts";
 import {
@@ -593,8 +592,6 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
           const convSec = push(node.conversionWindowSec);
           const asOfStepCap = node.window.kind === "last_days" ? ` AND __ALIAS__.effective_at <= ${push(nowIso)}::timestamptz` : "";
 
-          // Recursively nest positive steps so each previous step alias stays in lexical scope (supports 2..5 steps cleanly)
-          // and enforce distinct event_id across every positive step so `[purchase, purchase]` requires two distinct events.
           const compileSteps = (idx: number, prevPosAlias: string, priorPosAliases: readonly string[]): string => {
             if (idx >= node.steps.length) return "TRUE";
             const step = node.steps[idx]!;
@@ -659,7 +656,6 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
       `(${compileNode(validated.root, rootModel)})`,
     ];
 
-    // Priority List mutual exclusion.
     for (const exclId of options.excludeAudienceIds ?? []) {
       if (access.length > 1) throw new AudienceCompileError("Cached audience membership has no export-use classification.");
       const id = options.audienceMemberships ? exclId.toLowerCase() : exclId;
@@ -677,7 +673,7 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
         if (options.holdout.arm === "holdout") predicates.push("FALSE");
       } else {
         const saltParam = push(options.holdout.salt);
-        const threshold = Math.round(options.holdout.pct * 100); // out of 10,000
+        const threshold = Math.round(options.holdout.pct * 100);
         const bucketExpr = `(('x00000000' || substr(encode(sha256(convert_to(${saltParam} || ':' || p.profile_id::text, 'UTF8')), 'hex'), 1, 8))::bit(64)::bigint % 10000)`;
         predicates.push(options.holdout.arm === "holdout" ? `${bucketExpr} < ${push(threshold)}` : `${bucketExpr} >= ${push(threshold)}`);
       }
@@ -855,7 +851,6 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
             }
             return compileChJsonFilter("p.attributes", col, node.op, node.value, kind);
           }
-          // Related model columns are physical columns on enclosing relation alias `parentAlias`.
           return compileChValueFilter(`${parentAlias}.${col}`, `${parentAlias}.${col} IS NOT NULL`, node.op, node.value, kind, false);
         }
         case "trait": {
@@ -906,7 +901,6 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
               return ` AND ${compileChJsonFilter("e.properties", pf.key, pf.op, pf.value, eventPropertyValueKind(graph, pf.key, pf.value))}`;
             })
             .join("");
-          // Correlated scalar count preserves zero-count profiles (e.g. `= 0`, `< 1`, `<= 0`, `!= 1`).
           return `(SELECT count() FROM cdp_events e FINAL WHERE e.workspace_id = p.workspace_id AND e.profile_id = p.profile_id AND e.event_name IN (${inList}) AND ${winSql}${propSql}) ${node.quantifier.op} ${node.quantifier.value}`;
         }
         case "completed_sequence": {
@@ -916,10 +910,6 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
           if (node.steps[0]?.negated) {
             throw new AudienceCompileError("completed_sequence step 0 must be a positive anchor event.");
           }
-          // Single-scan ClickHouse query: scans through windowEnd + conversionWindowSec, pre-filters with native
-          // windowFunnel(), hoists per-step (event_id, ts_ms) arrays (anchor step constrained to original time window),
-          // and evaluates an exact nested candidate-chain lambda binding positive steps (distinct event_ids) and
-          // positional negations to the SAME in-window anchor `e0`. Zero correlated subqueries.
           const convSec = node.conversionWindowSec;
           const windowMs = convSec * 1000;
           const scanWinSql = compileWindow("e.effective_at", node.window, convSec);
@@ -962,7 +952,6 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
         }
         case "consent": {
           const purposeSql = node.purpose ? ` AND c.purpose = ${push(node.purpose)}` : "";
-          // Group by (profile_id, purpose) so per-purpose consent matches Postgres DISTINCT ON (channel, purpose), strictly at effective_at <= nowIso.
           return `p.profile_id IN (SELECT c.profile_id FROM cdp_consent_ledger c WHERE c.workspace_id = ${wsParam} AND c.channel = ${push(node.channel)}${purposeSql} AND c.effective_at <= parseDateTime64BestEffort(${push(nowIso)}, 3) GROUP BY c.profile_id, c.purpose HAVING argMax(c.status, c.effective_at) = ${push(node.status)})`;
         }
       }

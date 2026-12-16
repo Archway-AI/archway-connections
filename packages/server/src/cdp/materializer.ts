@@ -1,7 +1,3 @@
-// Set-Based SQL Computed Traits & Audience Materializer + Real-Time Cohort Diff Sync (`audience_entered` / `audience_exited`).
-// Keeps set operations directly in Postgres 18 (zero per-profile N+1 round trips), serializes per workspace via
-// transaction-scoped advisory locks, topologically orders dependent `audience_ref` segments, reconciles router
-// `consent_withdrawals` alongside `cdp_consent_ledger`, and chunks cohort diff events cleanly into Connections' router.
 import { randomUUID } from "node:crypto";
 import { planWorkspaceAudiences } from "./audience-plan.ts";
 import type { SavedAudienceRow } from "./audience-plan.ts";
@@ -85,11 +81,9 @@ export async function materializeWorkspaceCdp(
   try {
     await client.query("BEGIN");
     inTx = true;
-    // Serialize concurrent materializer invocations for the same workspace cleanly.
     await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [materializerLockKey(workspaceId)]);
     const { graph, version } = await loadDataGraphSnapshot(client, workspaceId);
 
-    // 1. Set-based SQL Computed Traits update directly inside Postgres 18, reconciling router `consent_withdrawals`!
     const traitsRes = await client.query<{
       profile_id: string;
       email_subscribed: boolean;
@@ -192,7 +186,6 @@ export async function materializeWorkspaceCdp(
       [workspaceId, nowIso, d30Iso, d90Iso],
     );
 
-    // Track ONLY positive opt-in consent per profile: never fabricate `analytics` for suppressed or zero-ledger profiles!
     const marketingSubscribed = new Set<string>();
     const analyticsSubscribed = new Set<string>();
     for (const r of traitsRes.rows) {
@@ -201,7 +194,6 @@ export async function materializeWorkspaceCdp(
       if (r.analytics_subscribed) analyticsSubscribed.add(pid);
     }
 
-    // 2. Evaluate all saved audiences in topological dependency order and compute exact per-profile diffs!
     const audRes = await client.query<SavedAudienceRow>(
       "SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id = $1::uuid ORDER BY created_at ASC",
       [workspaceId],
@@ -245,7 +237,6 @@ export async function materializeWorkspaceCdp(
       }
 
       if (activateIds.length > 0) {
-        // Single `uuid[]` bound parameter avoids PostgreSQL's 65,535-parameter limit on large cohorts.
         await client.query(
           `UPDATE cdp_profiles
            SET audiences_cache = coalesce(audiences_cache, '{}'::jsonb) || jsonb_build_object($1::text, true),
@@ -308,8 +299,6 @@ export async function materializeWorkspaceCdp(
 
     await reconcileCohorts(client, deps, workspaceId, graph, nowIso);
 
-    // Persist cohort diff events into transactional `cdp_cohort_outbox` INSIDE the same transaction
-    // as `audiences_cache` updates so a crash or ingestion outage after COMMIT never loses cohort events.
     if (options.emitCohortEvents && cohortEventsToEmit.length > 0) {
       const evIds = cohortEventsToEmit.map((e) => String(e.event_id));
       const evPayloads = cohortEventsToEmit.map((e) => JSON.stringify(e));
@@ -350,11 +339,6 @@ export async function materializeWorkspaceCdp(
   };
 }
 
-/**
- * Drains pending `cdp_cohort_outbox` rows into Connections' router via `ingestRaw` in idempotent chunks.
- * Safe to retry after crashes or transient DB/source outages: `events` deduplicates by `(source_id, event_id)`,
- * and rows remain pending until confirmed processed.
- */
 export async function flushCohortOutbox(deps: Deps, workspaceId: string, limit = 500): Promise<number> {
   const pendingRes = await deps.db.execute<{ event_id: string; payload_json: Record<string, unknown> }>(
     sql`SELECT event_id, payload_json
@@ -378,7 +362,6 @@ export async function flushCohortOutbox(deps: Deps, workspaceId: string, limit =
       const r = results[j];
       if (!r) continue;
       if (r.status === "accepted") emitted += 1;
-      // Accepted, duplicate, and permanent rejections (e.g. person_erased) are terminal; mark delivered.
       deliveredIds.push(String(slice[j]!.event_id));
     }
     if (deliveredIds.length > 0) {

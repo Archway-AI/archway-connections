@@ -1,5 +1,3 @@
-// Live Postgres 18 tests for set-based CDP consent withdrawal reconciliation CTE across
-// PostgresWarehouseDriver.compileAudience, /cdp/audiences/resolve, /explain, and materializeWorkspaceCdp.
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
@@ -88,18 +86,15 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
       `);
     };
 
-    // 1. Clean baseline subscribed profile (both email:marketing and analytics:analytics)
     const cleanId = await addProfile();
     await addConsent(cleanId, "email", "marketing", "subscribed", "2026-12-10T10:00:00Z");
     await addConsent(cleanId, "analytics", "analytics", "subscribed", "2026-12-10T10:00:00Z");
 
-    // 2. Direct profile_id (uid:<profile_id>) withdrawal AFTER grant -> excluded from both
     const directUidWithdrawnId = await addProfile();
     await addConsent(directUidWithdrawnId, "email", "marketing", "subscribed", "2026-12-10T10:00:00Z");
     await addConsent(directUidWithdrawnId, "analytics", "analytics", "subscribed", "2026-12-10T10:00:00Z");
     await addWithdrawal(`uid:${directUidWithdrawnId}`, "denied", "2026-12-11T10:00:00Z");
 
-    // 3. Linked identity withdrawals for EVERY cdp_identities.id_type
     const emailWithdrawnId = await addProfile();
     const emHash = sha256("em-withdrawn@example.com");
     await addIdentity(emailWithdrawnId, "email_hash", emHash, 20);
@@ -132,7 +127,6 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
     await addConsent(extWithdrawnId, "analytics", "analytics", "subscribed", "2026-12-10T10:00:00Z");
     await addWithdrawal("uid:ext_withdrawn_1", "denied", "2026-12-11T10:00:00Z");
 
-    // 4. Re-grant AFTER withdrawal -> MUST re-admit to both marketing & analytics!
     const regrantedId = await addProfile();
     const regrantHash = sha256("regrant@example.com");
     await addIdentity(regrantedId, "email_hash", regrantHash, 20);
@@ -142,20 +136,17 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
     await addConsent(regrantedId, "email", "marketing", "subscribed", "2026-12-12T10:00:00Z");
     await addConsent(regrantedId, "analytics", "analytics", "subscribed", "2026-12-12T10:00:00Z");
 
-    // 5. Exact timestamp tie: marketing uses >= (excluded), analytics uses > (admitted)
     const tieId = await addProfile();
     await addConsent(tieId, "email", "marketing", "subscribed", "2026-12-11T10:00:00Z");
     await addConsent(tieId, "analytics", "analytics", "subscribed", "2026-12-11T10:00:00Z");
     await addWithdrawal(`uid:${tieId}`, "denied", "2026-12-11T10:00:00Z");
 
-    // 6. Analytics-only downgrade (`scope = 'analytics'`): excludes marketing, keeps analytics subscribed
     const analyticsDowngradeId = await addProfile();
     await addIdentity(analyticsDowngradeId, "instance_id", "cid_an_only", 40);
     await addConsent(analyticsDowngradeId, "email", "marketing", "subscribed", "2026-12-10T10:00:00Z");
     await addConsent(analyticsDowngradeId, "analytics", "analytics", "subscribed", "2026-12-10T10:00:00Z");
     await addWithdrawal("iid:cid_an_only", "analytics", "2026-12-11T10:00:00Z");
 
-    // 7. Multi-identity shared withdrawal: older withdrawal on email (T1), re-grant at T2, newer withdrawal on instance_id (T3) -> STILL excluded!
     const multiIdStillBlocked = await addProfile();
     const multiHash1 = sha256("multi1@example.com");
     await addIdentity(multiIdStillBlocked, "email_hash", multiHash1, 20);
@@ -166,7 +157,6 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
     await addConsent(multiIdStillBlocked, "analytics", "analytics", "subscribed", "2026-12-10T10:00:00Z");
     await addWithdrawal("iid:cid_multi_1", "denied", "2026-12-11T10:00:00Z");
 
-    // 8. Multi-identity withdrawal where re-grant is AFTER all identity withdrawals -> re-admitted!
     const multiIdRegranted = await addProfile();
     const multiHash2 = sha256("multi2@example.com");
     await addIdentity(multiIdRegranted, "email_hash", multiHash2, 20);
@@ -176,8 +166,6 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
     await addConsent(multiIdRegranted, "email", "marketing", "subscribed", "2026-12-12T10:00:00Z");
     await addConsent(multiIdRegranted, "analytics", "analytics", "subscribed", "2026-12-12T10:00:00Z");
 
-    // 9. live_withdrawals JSONB history: denied at Dec 9, re-granted at Dec 10, analytics downgrade at Dec 11
-    //    -> marketing excluded (Dec 11 >= Dec 10), analytics admitted (denied was Dec 9 <= Dec 10)!
     const liveHistId = await addProfile();
     await addConsent(liveHistId, "email", "marketing", "subscribed", "2026-12-10T10:00:00Z");
     await addConsent(liveHistId, "analytics", "analytics", "subscribed", "2026-12-10T10:00:00Z");
@@ -186,13 +174,11 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
       { scope: "analytics", effective_at: "2026-12-11T10:00:00Z" },
     ]);
 
-    // 10. Future withdrawal (after asOf) -> MUST NOT exclude today!
     const futureWithdrawalId = await addProfile();
     await addConsent(futureWithdrawalId, "email", "marketing", "subscribed", "2026-12-10T10:00:00Z");
     await addConsent(futureWithdrawalId, "analytics", "analytics", "subscribed", "2026-12-10T10:00:00Z");
     await addWithdrawal(`uid:${futureWithdrawalId}`, "denied", "2026-12-16T10:00:00Z");
 
-    // 11. Missing consent default (no ledger rows), explicit unsubscribed, suppressed profile, split-grant invalidated
     const missingConsentId = await addProfile();
     const unsubLedgerId = await addProfile();
     await addConsent(unsubLedgerId, "email", "marketing", "subscribed", "2026-12-09T10:00:00Z");
@@ -208,7 +194,6 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
       INSERT INTO cdp_split_grants (consent_id, audit_id) VALUES (${splitConsentId}::uuid, ${randomUUID()}::uuid)
     `);
 
-    // 12. Erased / tombstoned profile via real erasures endpoint -> excluded everywhere and /explain returns profile_erased
     const erasedEmail = "erased-cte@example.com";
     const erasedCreate = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles`, {
       admin: true,
@@ -240,7 +225,6 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
       futureWithdrawalId,
     ].sort();
 
-    // Verify PostgresWarehouseDriver.compileAudience directly on PG18
     const driver = new PostgresWarehouseDriver();
     const emailIr: AudienceIR = {
       version: "audience-ir/1",
@@ -311,7 +295,6 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
     assert.equal(negatedMatched.includes(suppressedId), false, "suppressed profiles remain excluded even under negated consent");
     assert.equal(negatedMatched.includes(erasedProfileId), false, "erased profiles remain excluded");
 
-    // Verify exact equivalence against the legacy correlated NOT EXISTS ... OR EXISTS query on PG18
     const legacyEmailRows = await pool.query<{ profile_id: string }>(
       `SELECT p.profile_id FROM cdp_profiles p
        WHERE p.workspace_id = $1::uuid AND p.suppressed_at IS NULL
@@ -345,7 +328,6 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
     );
     assert.deepEqual(emailMatched, legacyEmailRows.rows.map((r) => String(r.profile_id)));
 
-    // Verify POST /cdp/audiences/resolve matches bit-for-bit
     const resolveEmail = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/audiences/resolve`, {
       admin: true,
       body: { ir: emailIr },
@@ -360,7 +342,6 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
     assert.equal(resolveAnalytics.status, 200, resolveAnalytics.text);
     assert.deepEqual(resolveAnalytics.json.profile_ids, expectedAnalyticsSubscribed);
 
-    // Save audiences, run materializeWorkspaceCdp, and assert exact equivalence across traits_cache, audiences_cache, and /explain
     const createEmailAud = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/audiences`, {
       admin: true,
       body: { name: "email_mkt_cte", ir: emailIr },
@@ -378,7 +359,6 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
     const mat = await materializeWorkspaceCdp(t.deps, ws, { emitCohortEvents: true });
     assert.equal(mat.audiences_evaluated, 2);
 
-    // Verify materializer analytics_subscribed & email_subscribed reconciliation via emitted cohort event consent scopes
     const cohortEvents = await pool.query<{ profile_id: string; consent_scope: string; audience_id: string }>(
       `SELECT payload -> 'identity' ->> 'user_id' AS profile_id,
               consent_scope,
@@ -421,7 +401,6 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
     assert.deepEqual(matEmailAudIds, expectedEmailSubscribed, "materializer email audience cache must equal compileAudience");
     assert.deepEqual(matAnalyticsAudIds, expectedAnalyticsSubscribed, "materializer analytics audience cache must equal compileAudience");
 
-    // Verify /explain works cleanly when wrapping the WITH CTE query
     const expRegranted = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/audiences/${emailAudId}/explain`, {
       admin: true,
       body: { profile_id: regrantedId },
@@ -452,7 +431,6 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
       $client: { query: <T>(text: string, values?: readonly unknown[]) => Promise<{ rows: T[] }> };
     }).$client;
 
-    // Seed 500 profiles, 1,000 identities, 500 consents, and 50 withdrawals, then ANALYZE
     const pids = Array.from({ length: 500 }, () => randomUUID());
     await pool.query(
       `INSERT INTO cdp_profiles (workspace_id, profile_id)

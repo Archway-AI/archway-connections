@@ -1,7 +1,3 @@
-// Batch 3 end-to-end tests:
-//   1. Read-only SQL guard (validateReadOnlySql).
-//   2. Live Postgres 18 Reverse ETL SQL diff (BEGIN TRANSACTION READ ONLY) -> dry_run preview -> added / unchanged / updated / removed / re-entered monotonic versions -> consent gate -> destination `when` Filter AST -> Signed Webhook (HMAC verified).
-//   3. Declarative Action Kit catalog manifest & dynamic-fields admin endpoint.
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { eq, sql } from "drizzle-orm";
@@ -102,7 +98,6 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
   });
 
   before(async () => {
-    // Real Postgres 18 database standing in as the customer's analytics warehouse.
     whDb = await createTestDb();
     await whDb.db.execute(sql`
       create table warehouse_customers (
@@ -157,7 +152,6 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
       ],
     });
 
-    // Attach a Filter AST DSL expression (`when`) to vip-webhook: route VIPs (ltv >= 10000) or audience exits!
     const patchDest = await t.call("PATCH", `/admin/v1/workspaces/${w.slug}/destinations/${w.dests["vip-webhook"]!}`, {
       admin: true,
       body: { event_filter: { when: 'properties.ltv_cents >= 10000 || event_name == "audience_exited"' } },
@@ -185,12 +179,10 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     assert.deepEqual(dyn.json.choices, [{ label: "#growth (tok)", value: "C_GROWTH" }]);
     assert.equal(dyn.text.includes("tok_secret_dyn_999"), false);
 
-    // Inherited Object.prototype keys must be rejected cleanly (never invoke constructor or expose credentials).
     const protoDyn = await t.call("POST", `/admin/v1/workspaces/${w.slug}/destinations/${w.dests["action-dest"]!}/dynamic-fields/notify/constructor`, { admin: true });
     assert.equal(protoDyn.status, 400);
     assert.equal(protoDyn.text.includes("tok_secret_dyn_999"), false);
 
-    // Even if a custom resolver echoes a credential in label/value/description, the response must be scrubbed.
     const leakyDyn = await t.call("POST", `/admin/v1/workspaces/${w.slug}/destinations/${w.dests["action-dest"]!}/dynamic-fields/notify/leaky`, { admin: true });
     assert.equal(leakyDyn.status, 200, leakyDyn.text);
     assert.equal(leakyDyn.text.includes("tok_secret_dyn_999"), false);
@@ -200,7 +192,6 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
   });
 
   it("runs dry_run preview, live Postgres SQL diff, update, exit tombstone, re-entry monotonic version, Filter AST, and consent gating", async () => {
-    // Reject write SQL at creation time
     const badCreate = await t.call("POST", `/admin/v1/workspaces/${w.slug}/retl/syncs`, {
       admin: true,
       body: {
@@ -213,7 +204,6 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     });
     assert.equal(badCreate.status, 400);
 
-    // Create diff-mode Reverse ETL sync against real Postgres 18 warehouse (with trailing semicolon + line comment!)
     const created = await t.call("POST", `/admin/v1/workspaces/${w.slug}/retl/syncs`, {
       admin: true,
       body: {
@@ -240,7 +230,6 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     assert.equal(created.status, 201, created.text);
     const syncId = created.json.id as string;
 
-    // 1. Dry-run preview: counts 3 added, mutates ZERO state and ZERO events!
     const preview = await t.call("POST", `/admin/v1/workspaces/${w.slug}/retl/syncs/${syncId}/run`, { admin: true, body: { dry_run: true } });
     assert.equal(preview.status, 200, preview.text);
     assert.equal(preview.json.dry_run, true);
@@ -250,7 +239,6 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     assert.equal((await t.deps.db.select().from(retlSyncState)).length, 0);
     assert.equal((await t.deps.db.select().from(events)).length, 0);
 
-    // 2. Live Run #1: emits 3 events (trust = 2); state stores ONLY hashes (no raw emails!).
     const run1 = await t.call("POST", `/admin/v1/workspaces/${w.slug}/retl/syncs/${syncId}/run`, { admin: true, body: {} });
     assert.equal(run1.status, 200, run1.text);
     assert.equal(run1.json.added, 3);
@@ -259,8 +247,6 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     assert.equal(stateRows.length, 3);
     assert.equal(JSON.stringify(stateRows).includes("vip1@example.com"), false, "retl_sync_state must never store raw PII");
 
-    // Run worker: ONLY cust_vip_1 (ltv=25000, marketing) passes BOTH the Filter AST AND consent gate!
-    // cust_std_2 (ltv=2000) is filtered by `when`; cust_den_3 (ltv=50000, denied) is blocked by consent!
     await runWorkerOnce(t.deps);
     assert.equal(outbound.length, 1);
     const ts = Math.floor(clock.getTime() / 1000);
@@ -270,14 +256,12 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     assert.equal(batch1.events[0]?.identity.user_id, "cust_vip_1");
     assert.equal(batch1.events[0]?.traits?.email, "vip1@example.com");
 
-    // 3. Live Run #2 (no warehouse changes): zero events emitted!
     outbound.length = 0;
     const run2 = await t.call("POST", `/admin/v1/workspaces/${w.slug}/retl/syncs/${syncId}/run`, { admin: true, body: {} });
     assert.equal(run2.status, 200);
     assert.equal(run2.json.unchanged, 3);
     assert.equal(run2.json.events_emitted, 0);
 
-    // 4. Live Run #3: update cust_vip_1 LTV and delete cust_std_2 -> emits 1 updated (v2) + 1 audience_exited (v2)!
     await whDb.db.execute(sql`update warehouse_customers set ltv_cents = 35000 where customer_id = 'cust_vip_1'`);
     await whDb.db.execute(sql`delete from warehouse_customers where customer_id = 'cust_std_2'`);
     const run3 = await t.call("POST", `/admin/v1/workspaces/${w.slug}/retl/syncs/${syncId}/run`, { admin: true, body: {} });
@@ -294,7 +278,6 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     assert.ok(batch3.events.some((e) => e.identity.user_id === "cust_vip_1" && e.properties.ltv_cents === 35000 && e.properties.retl_change === "updated"));
     assert.ok(batch3.events.some((e) => e.event_name === "audience_exited" && e.identity.user_id === "cust_std_2" && e.properties.retl_change === "removed"));
 
-    // 5. Live Run #4: re-add cust_std_2 as a VIP -> tombstone preserved v2, so re-entry emits v3 cleanly with ZERO v1 collision!
     outbound.length = 0;
     await whDb.db.execute(sql`insert into warehouse_customers values ('cust_std_2', 'std2@example.com', 15000, 'vip', 'analytics')`);
     const run4 = await t.call("POST", `/admin/v1/workspaces/${w.slug}/retl/syncs/${syncId}/run`, { admin: true, body: {} });
@@ -310,7 +293,6 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     assert.match(batch4.events[0]!.event_id, /_v3$/);
     assert.equal(batch4.events[0]!.identity.user_id, "cust_std_2");
 
-    // 5b. Deleting a denied row (cust_den_3) must preserve its stored `denied` consent scope instead of inheriting sync default (`analytics`)!
     outbound.length = 0;
     await whDb.db.execute(sql`delete from warehouse_customers where customer_id = 'cust_den_3'`);
     const run5 = await t.call("POST", `/admin/v1/workspaces/${w.slug}/retl/syncs/${syncId}/run`, { admin: true, body: {} });
@@ -322,7 +304,6 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     const deniedExitEvents = (await t.deps.db.select().from(events)).filter((e) => e.eventName === "audience_exited" && e.consentScope === "denied");
     assert.equal(deniedExitEvents.length, 1);
 
-    // 6. PATCH & DELETE sync while verifying historical events stay preserved.
     const patched = await t.call("PATCH", `/admin/v1/workspaces/${w.slug}/retl/syncs/${syncId}`, { admin: true, body: { schedule_minutes: 15 } });
     assert.equal(patched.status, 200, patched.text);
     assert.equal(patched.json.schedule_minutes, 15);
@@ -359,7 +340,6 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
       },
     });
     assert.equal(r.status, 202, r.text);
-    // Filtered (never matched on stripped email), NOT pending!
     assert.equal(r.json.results[0].routed[dest.json.id], "filtered");
   });
 
@@ -457,14 +437,12 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     const r1 = await t.call("POST", `/admin/v1/workspaces/${w.slug}/retl/syncs/${syncId}/run`, { admin: true, body: {} });
     assert.equal(r1.status, 200, r1.text);
 
-    // State must never hold emails, and denied rows must store empty lastIdentity `{}`.
     const states = await t.deps.db.select().from(retlSyncState).where(eq(retlSyncState.syncId, syncId));
     assert.equal(JSON.stringify(states).includes("alice@example.com"), false);
     assert.equal(JSON.stringify(states).includes("bob@example.com"), false);
     const deniedState = states.find((s) => s.rowKey === "row_2");
     assert.deepEqual(deniedState?.lastIdentity, {});
 
-    // Delete both rows: row_1 keeps marketing consent + mapped user_id/instance_id/group_id; row_2 stays denied + empty identity.
     await whDb.db.execute(sql`delete from warehouse_memberships`);
     const r2 = await t.call("POST", `/admin/v1/workspaces/${w.slug}/retl/syncs/${syncId}/run`, { admin: true, body: {} });
     assert.equal(r2.status, 200, r2.text);
@@ -508,8 +486,6 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     const [syncRow] = await t.deps.db.select().from(retlSyncs).where(eq(retlSyncs.id, syncId));
     assert.ok(syncRow);
 
-    // Simulate another claimant superseding the lease while `driver.query` is in flight:
-    // the stale runner must abort with zero events and zero retl_sync_state rows written, and must not clear the newer claimant's token!
     const newerToken = "00000000-0000-4000-8000-000000000099";
     await assert.rejects(
       () =>
@@ -534,7 +510,6 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     const [afterSync] = await t.deps.db.select().from(retlSyncs).where(eq(retlSyncs.id, syncId));
     assert.equal(afterSync?.runningToken, newerToken, "stale runner must not clobber newer claimant's lease token");
 
-    // Clear the simulated lease and verify multi-chunk (>100 rows) atomic ingestion commits matching event & state counts.
     await t.deps.db.update(retlSyncs).set({ runningToken: null, runningUntil: null }).where(eq(retlSyncs.id, syncId));
     const bulkRows = Array.from({ length: 125 }, (_, i) => ({ customer_id: `bulk_u_${i}` }));
     const okRun = await runRetlSync(t.deps, syncId, { driver: { async query() { return bulkRows; } } });

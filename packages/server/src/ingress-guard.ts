@@ -1,6 +1,3 @@
-// Edge Ingress Volume & Bot Guardrails:
-// Opt-in pre-storage protection against automated crawler traffic, runaway noisy event bursts,
-// and configurable deterministic SHA-256 event sampling (retries always yield the identical keep/drop decision).
 import { createHash } from "node:crypto";
 
 const BOT_UA_RE =
@@ -19,6 +16,29 @@ export type IngressGuardDecision =
   | { readonly allow: true }
   | { readonly allow: false; readonly reason: "bot_user_agent" | "dropped_event_name" | "sampled_out" };
 
+function parseSampleRatesJson(rawSamples: string | undefined): Record<string, number> {
+  const sampleRates: Record<string, number> = {};
+  if (!rawSamples) return sampleRates;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawSamples);
+  } catch {
+    return sampleRates;
+  }
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1) {
+        sampleRates[k] = v;
+      }
+    }
+  }
+  return sampleRates;
+}
+
+function isConsentExemptEvent(eventType?: string | null, eventName?: string | null): boolean {
+  return eventType === "consent" || eventName === "consent_updated";
+}
+
 export function ingressGuardFromEnv(env: Record<string, string | undefined> = process.env): IngressGuardConfig {
   const dropBotUserAgents = env.CONNECTIONS_DROP_BOT_UA === "1" || env.CONNECTIONS_DROP_BOT_UA === "true";
   const dropEventNames = new Set(
@@ -27,22 +47,7 @@ export function ingressGuardFromEnv(env: Record<string, string | undefined> = pr
       .map((s) => s.trim())
       .filter(Boolean),
   );
-  const sampleRates: Record<string, number> = {};
-  const rawSamples = env.CONNECTIONS_EVENT_SAMPLE_RATES_JSON?.trim();
-  if (rawSamples) {
-    try {
-      const parsed = JSON.parse(rawSamples) as Record<string, unknown>;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        for (const [k, v] of Object.entries(parsed)) {
-          if (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1) {
-            sampleRates[k] = v;
-          }
-        }
-      }
-    } catch {
-      // Ignore malformed optional env JSON rather than crashing server startup.
-    }
-  }
+  const sampleRates = parseSampleRatesJson(env.CONNECTIONS_EVENT_SAMPLE_RATES_JSON?.trim());
   return { dropBotUserAgents, dropEventNames, sampleRates };
 }
 
@@ -51,7 +56,6 @@ export function isBotUserAgent(ua: string | null | undefined): boolean {
   return BOT_UA_RE.test(ua);
 }
 
-/** Deterministic SHA-256 sample bucket in `[0, 1)` so retried events get the exact same keep/drop verdict. */
 export function deterministicSampleUnit(seed: string): number {
   const digest = createHash("sha256").update(`ingress_sample:${seed}`, "utf8").digest();
   return (digest.readUInt32BE(0) % 10_000) / 10_000;
@@ -69,8 +73,7 @@ export function evaluateIngressGuard(
 ): IngressGuardDecision {
   if (!config) return { allow: true };
   const evName = params.eventName?.trim() ?? "";
-  // Consent transitions & opt-outs MUST NEVER be dropped by bot-UA filters, drop-lists, or sampling.
-  if (params.eventType === "consent" || evName === "consent_updated") {
+  if (isConsentExemptEvent(params.eventType, evName)) {
     return { allow: true };
   }
   if (config.dropBotUserAgents && params.sourceKind !== "engine" && params.sourceKind !== "reverse_etl") {

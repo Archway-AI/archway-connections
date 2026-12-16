@@ -84,11 +84,8 @@ export function loopbackOrigin(runtime: WarehouseDriverRuntime): string | undefi
   if (!/^http:\/\/(?:127\.0\.0\.1|\[::1\]):[1-9][0-9]{0,4}$/.test(origin)) {
     throw new WarehouseSafeError("invalid warehouse loopback origin");
   }
-  try {
-    if (new URL(origin).origin === origin) return origin;
-  } catch {
-    // Invalid ports or IP syntax.
-  }
+  const parsed = URL.parse(origin);
+  if (parsed?.origin === origin) return origin;
   throw new WarehouseSafeError("invalid warehouse loopback origin");
 }
 
