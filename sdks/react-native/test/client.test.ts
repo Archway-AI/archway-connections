@@ -5,7 +5,10 @@ import type { RequestListener } from "node:http";
 import { once } from "node:events";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { ConnectionsClient, ConnectionsError, MemoryStorage } from "../src/index.ts";
+import {
+  ConnectionsClient, ConnectionsError, LIBRARY_NAME, LIBRARY_VERSION,
+  MAX_SAFE_MINOR_UNITS, MemoryStorage, currencyExponent, toMajor, toMinor,
+} from "../src/index.ts";
 import type { Subscription } from "../src/index.ts";
 
 async function receiver(t: TestContext, handler: RequestListener) {
@@ -559,5 +562,127 @@ test("a first consent grant while flushing preserves the acknowledgment of the o
   await client.track("before_grant");
   assert.equal((await client.flush()).accepted, 2);
   assert.deepEqual(events.map((e) => e.event_name), ["before_grant", "consent_changed"]);
+  await client.dispose();
+});
+
+test("ISO-4217 money helpers convert exact minor units without floating-point drift", () => {
+  assert.equal(currencyExponent("usd"), 2);
+  assert.equal(currencyExponent("JPY"), 0);
+  assert.equal(currencyExponent("kwd"), 3);
+
+  assert.equal(toMinor("12.34", "USD"), 1234);
+  assert.equal(toMinor("12.345", "USD"), 1235);
+  assert.equal(toMinor("-12.345", "USD"), -1235);
+  assert.equal(toMinor("-0.00", "USD"), 0);
+  assert.equal(toMinor("000000000000000012.34", "USD"), 1234);
+  assert.equal(toMinor(1e-9, "USD"), 0);
+  assert.equal(toMinor(1000, "JPY"), 1000);
+  assert.equal(toMinor("1.2345", "KWD"), 1235);
+  assert.equal(toMinor(9007199254740991n, "JPY"), MAX_SAFE_MINOR_UNITS);
+  assert.equal(toMinor(9007199254740992n, "JPY"), null);
+  assert.equal(toMinor(10n ** 5000n, "USD"), null);
+  assert.equal(toMinor("9".repeat(500), "USD"), null);
+  assert.equal(toMinor(Number.NaN, "USD"), null);
+  assert.equal(toMinor("bad", "USD"), null);
+
+  assert.equal(toMajor(1234, "USD"), "12.34");
+  assert.equal(toMajor(-505, "USD"), "-5.05");
+  assert.equal(toMajor(1000, "JPY"), "1000");
+  assert.equal(toMajor(1235, "KWD"), "1.235");
+});
+
+test("trackOrder, group, alias, library metadata, openUniversalLink, and cdp_identity_stitch", async (t) => {
+  const requests: { path?: string; body: string }[] = [];
+  const host = await receiver(t, async (req, res) => {
+    let body = "";
+    for await (const part of req) body += part;
+    requests.push({ path: req.url, body });
+    if (req.url?.startsWith("/v1/links/resolve")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        link_id: "lnk_1",
+        code: "vip20",
+        app_route: "/offers/vip20",
+        target_url: "https://shop.example/offers/vip20",
+        campaign_id: "cmp_vip",
+        utm_params: { utm_source: "push" },
+      }));
+      return;
+    }
+    if (req.url === "/v1/links/deferred/resolve") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        link_id: "lnk_2",
+        app_route: "/welcome",
+        target_url: "https://shop.example/welcome",
+        mechanism: "cdp_identity_stitch",
+      }));
+      return;
+    }
+    const { events } = JSON.parse(body);
+    res.writeHead(202, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      results: events.map((e: { event_id: string }) => ({ event_id: e.event_id, status: "accepted" })),
+    }));
+  });
+
+  const client = new ConnectionsClient({
+    host,
+    linksHost: "https://go.example",
+    writeKey: "app-source-key",
+    platform: "ios",
+    environment: "preview",
+    build: "sha-rn123",
+    customerToken: () => "signed_customer_token_0001",
+    autoFlush: false,
+  });
+  await client.setConsent({ scope: "marketing", ad_storage: "granted", ad_user_data: "granted" });
+  const orderEventId = await client.trackOrder({
+    orderId: "ord_rn_1001",
+    currency: "usd",
+    total: "49.95",
+    coupon: "VIP10",
+    shippingMinor: 500,
+    taxMinor: 400,
+    items: [{ item_id: "sku_1", quantity: 2, price_minor: 2498 }],
+  });
+  assert.equal(orderEventId, "purchase_ord_rn_1001");
+  await client.group("org_rn_1", { seats: 5 });
+  await client.alias("anon_rn_prev");
+  const opened = await client.openUniversalLink("https://go.example/l/vip20");
+  assert.equal(opened.route, "/offers/vip20");
+  const stitched = await client.resolveDeferredLinkWithIdentity({ mechanism: "cdp_identity_stitch" });
+  assert.equal(stitched.route, "/welcome");
+
+  const flushRes = await client.flush();
+  assert.equal(flushRes.accepted, 5);
+
+  const stitchReq = requests.find((r) => r.path === "/v1/links/deferred/resolve")!;
+  const stitchBody = JSON.parse(stitchReq.body);
+  assert.equal(stitchBody.mechanism, "cdp_identity_stitch");
+  assert.equal(stitchBody.customer_token, "signed_customer_token_0001");
+  assert.equal(stitchBody.consent_scope, "marketing");
+  assert.equal(typeof stitchBody.instance_id, "string");
+
+  const batchReq = requests.find((r) => r.path === "/v1/batch")!;
+  const batchEvents = JSON.parse(batchReq.body).events;
+  assert.equal(batchEvents[1].event_id, "purchase_ord_rn_1001");
+  assert.equal(batchEvents[1].event_name, "purchase");
+  assert.equal(batchEvents[1].build, "sha-rn123");
+  assert.deepEqual(batchEvents[1].context.library, { name: LIBRARY_NAME, version: LIBRARY_VERSION });
+  assert.equal(batchEvents[1].properties.value_minor, 4995);
+  assert.equal(batchEvents[2].type, "group");
+  assert.equal(batchEvents[2].properties.group_id, "org_rn_1");
+  assert.equal(batchEvents[3].type, "alias");
+  assert.equal(batchEvents[3].properties.previous_id, "anon_rn_prev");
+  assert.equal(batchEvents[4].event_name, "deep_link_opened");
+  assert.equal(batchEvents[4].properties.campaign_id, "cmp_vip");
+
+  await assert.rejects(client.trackOrder({ orderId: "ord_bad", currency: "USD", total: "-5.00" }), { code: "invalid_event" });
+  await assert.rejects(client.trackOrder({ orderId: "ord_big", currency: "JPY", valueMinor: MAX_SAFE_MINOR_UNITS + 1 }), { code: "invalid_event" });
+  await assert.rejects(client.trackOrder({ orderId: "ord_item", currency: "USD", valueMinor: 100, items: [{ item_id: "   ", quantity: 1 }] }), { code: "invalid_event" });
+  await assert.rejects(client.trackOrder({ orderId: "ord_qty", currency: "USD", valueMinor: 100, items: [{ item_id: "sku_1", quantity: 0 }] }), { code: "invalid_event" });
+  await assert.rejects(client.trackOrder({ orderId: "ord_neg", currency: "USD", valueMinor: 100, items: [{ item_id: "sku_1", price_minor: -1 }] }), { code: "invalid_event" });
+  assert.throws(() => new ConnectionsClient({ host, writeKey: "k", platform: "ios", build: "b".repeat(129) }), { code: "invalid_config" });
   await client.dispose();
 });
