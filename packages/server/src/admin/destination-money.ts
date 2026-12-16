@@ -18,7 +18,7 @@ export function supportsMoney(adapter: AnyAdapter | undefined) {
   return adapter?.configSchema instanceof z.ZodObject && Object.hasOwn(adapter.configSchema.shape, "money");
 }
 
-function currentMoney(d: DestinationRow): MoneyMapping {
+function currentMoney(d: Pick<DestinationRow, "config">): MoneyMapping {
   return d.config.money === undefined ? LEGACY_MONEY : MoneyMappingSchema.parse(d.config.money);
 }
 
@@ -27,7 +27,7 @@ function fail(status: 400 | 404 | 409, error: string): never {
 }
 
 // A settings edit from an older client must neither reset a live mapping nor bypass preview.
-export function preserveMoney(before: DestinationRow, config: Record<string, unknown>) {
+export function preserveMoney(before: Pick<DestinationRow, "config">, config: Record<string, unknown>) {
   const previous = currentMoney(before);
   if (config.money !== undefined) {
     const next = MoneyMappingSchema.parse(config.money);

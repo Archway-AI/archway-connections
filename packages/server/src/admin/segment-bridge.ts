@@ -20,6 +20,22 @@ function conflict(error: string): never {
   throw new HTTPException(409, { res: Response.json({ error }, { status: 409 }) });
 }
 
+type Filter = DestinationRow["eventFilter"];
+type FilterInput = Pick<Filter, "include" | "exclude" | "when"> & { source_ids?: string[] | null };
+
+// Predicates are replaceable. Only handoff may change ownership or move a replay boundary.
+export function destinationFilter(type: string, enabled: boolean, now: Date, input: FilterInput, current: Filter = {}): Filter {
+  const { source_ids, ...predicates } = input;
+  const ids = source_ids === undefined ? current.source_ids : source_ids;
+  const since = current.segment_since ?? (type === "segment" && enabled ? now.toISOString() : undefined);
+  return {
+    ...predicates,
+    ...(ids && { source_ids: ids }),
+    ...(current.handoff && { handoff: current.handoff }),
+    ...(since && { segment_since: since }),
+  };
+}
+
 function singleSource(d: DestinationRow): string {
   const ids = d.eventFilter.source_ids;
   if (ids?.length !== 1) conflict("one_collection_source_required");

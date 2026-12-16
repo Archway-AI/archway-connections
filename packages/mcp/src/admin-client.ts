@@ -369,4 +369,23 @@ export class ConnectionsAdminClient {
   materializeCdp(workspace: string, body: { emit_cohort_events?: boolean } = {}): Promise<unknown> {
     return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/materialize`, body);
   }
+
+  exportWorkspaceConfig(workspace: string): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/config`);
+  }
+
+  diffWorkspaceConfig(workspace: string, config: Record<string, unknown>): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/config/diff`, { config });
+  }
+
+  applyWorkspaceConfig(
+    workspace: string,
+    config: Record<string, unknown>,
+    opts: { dryRun?: boolean } = {},
+  ): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/config/apply`, {
+      config,
+      ...(opts.dryRun ? { dry_run: true } : {}),
+    });
+  }
 }

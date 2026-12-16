@@ -5,7 +5,7 @@ import {
   applyConsentGate, ConsentScope, currencyExponent, effectiveScope, EventName, formatMinor,
   lookupEventFields, parseEvent, PROTOCOL_VERSION, toMinor, verifyWebhookSignature,
 } from "@archwayai/connections-spec";
-import { evaluateFilter, FilterInputSchema, formatFilterExpression, MoneyMappingSchema, validateExternalWarehouseSql, validateReadOnlySql } from "@archwayai/connections-sdk";
+import { evaluateFilter, FilterInputSchema, formatFilterExpression, MoneyMappingSchema, validateConnectionsConfig, validateExternalWarehouseSql, validateReadOnlySql } from "@archwayai/connections-sdk";
 import { z } from "zod";
 import { AdminApiError, DestinationMoneyRevision, isCdpTraitKey } from "./admin-client.ts";
 import type { ConnectionsAdminClient } from "./admin-client.ts";
@@ -986,6 +986,101 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
         const blocked = gateMutation(input.confirm, ctx.allowMutations, card);
         if (blocked) return blocked;
         const result = await requireClient(ctx).materializeCdp(input.workspace, body);
+        return { status: "executed", decision_id: card.id, result };
+      },
+    },
+    {
+      name: "connections_validate_config",
+      description:
+        "Validate an archway.connections.config/1 declarative workspace configuration offline for schema conformance, raw secret rejection, read-only SQL safety, SSRF URL safety, and key uniqueness.",
+      inputSchema: z.object({
+        config: z.record(z.string(), z.unknown()).describe("Declarative archway.connections.config/1 JSON object"),
+      }),
+      annotations: READ_LOCAL,
+      async execute(input) {
+        return validateConnectionsConfig(input.config);
+      },
+    },
+    {
+      name: "connections_export_config",
+      description:
+        "Export a workspace's portable, secret-free archway.connections.config/1 declarative configuration and deterministic SHA-256 digest.",
+      inputSchema: z.object({ workspace: WorkspaceRef }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return requireClient(ctx).exportWorkspaceConfig(input.workspace);
+      },
+    },
+    {
+      name: "connections_diff_config",
+      description:
+        "Compare a desired archway.connections.config/1 declarative configuration against live workspace state without writing any changes.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        config: z.record(z.string(), z.unknown()).describe("Desired archway.connections.config/1 JSON object"),
+      }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return requireClient(ctx).diffWorkspaceConfig(input.workspace, input.config);
+      },
+    },
+    {
+      name: "connections_apply_config",
+      description:
+        "Preview (dry_run=true) or apply a declarative archway.connections.config/1 configuration idempotently. Non-dry-run execution requires the reviewed approval_digest, confirm=true, and CONNECTIONS_MCP_ALLOW_MUTATIONS=1.",
+      inputSchema: z.object({
+        workspace: WorkspaceRef,
+        config: z.record(z.string(), z.unknown()).describe("Desired archway.connections.config/1 JSON object"),
+        dry_run: z.boolean().optional().default(false),
+        ...v11Confirmation,
+      }),
+      annotations: WRITE_API,
+      async execute(input, ctx) {
+        const validation = validateConnectionsConfig(input.config, { skipAdapterUrlChecks: true });
+        if (!validation.valid || !validation.normalized) {
+          return { status: "invalid", validation };
+        }
+        const normalizedPayload = validation.normalized as unknown as Record<string, unknown>;
+        const client = requireClient(ctx);
+        if (input.dry_run) {
+          return client.applyWorkspaceConfig(input.workspace, normalizedPayload, { dryRun: true });
+        }
+        const digest = client.approvalDigest("connections_apply_config", {
+          workspace: input.workspace,
+          config: validation.normalized,
+        });
+        const preview = !input.confirm
+          ? await client.diffWorkspaceConfig(input.workspace, normalizedPayload).catch(() => undefined)
+          : undefined;
+        const card = buildDecisionCard({
+          action: "connections_apply_config",
+          title: `Apply declarative config (${input.workspace})`,
+          summary: `Apply archway.connections.config/1 (digest ${validation.digest?.slice(0, 12)}) to workspace ${input.workspace}.`,
+          risk: "high",
+          workspace: input.workspace,
+          impact: {
+            config_digest: validation.digest,
+            sources: validation.normalized.sources.length,
+            destinations: validation.normalized.destinations.length,
+            tracking_plans: validation.normalized.trackingPlans.length,
+            retl_syncs: validation.normalized.retlSyncs.length,
+            link_domain: validation.normalized.linkDomain !== null,
+            ...(validation.normalized.cdp
+              ? {
+                  cdp_idr_policy: Boolean(validation.normalized.cdp.idrPolicy),
+                  cdp_data_graph: validation.normalized.cdp.dataGraph !== undefined,
+                  cdp_computed_traits: validation.normalized.cdp.computedTraits.length,
+                  cdp_audiences: validation.normalized.cdp.audiences.length,
+                  cdp_journeys: validation.normalized.cdp.journeys.length,
+                }
+              : {}),
+          },
+          ...(preview && typeof preview === "object" ? { preview: preview as Record<string, unknown> } : {}),
+          payload: { digest, config_digest: validation.digest },
+        });
+        const blocked = gateComposableMutation(input, ctx, card);
+        if (blocked) return blocked;
+        const result = await client.applyWorkspaceConfig(input.workspace, normalizedPayload, { dryRun: false });
         return { status: "executed", decision_id: card.id, result };
       },
     },

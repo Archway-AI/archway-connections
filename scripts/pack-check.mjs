@@ -145,7 +145,7 @@ import { execFileSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { parseEvent, applyConsentGate, hasStatedConsent, lookupEventFields, EVENT_FIELD_CATALOG, moneyView } from "@archwayai/connections-spec";
 import schema from "@archwayai/connections-spec/schema.json" with { type: "json" };
-import { EnvCredentialSource, MoneyMappingSchema, selectDestinationMoney, sha256Hex, parseFilterExpression, evaluateFilter, describeAdapter, validateReadOnlySql } from "@archwayai/connections-sdk";
+import { EnvCredentialSource, MoneyMappingSchema, selectDestinationMoney, sha256Hex, parseFilterExpression, evaluateFilter, describeAdapter, validateReadOnlySql, validateConnectionsConfig } from "@archwayai/connections-sdk";
 import { recordingFetch } from "@archwayai/connections-sdk/testing";
 import { ADAPTERS, SCHEMA_DIR, signWebhookBody, verifyWebhookSignature } from "@archwayai/connections-destinations";
 import { TEST_CLICKHOUSE_URL } from "@archwayai/connections-destinations/clickhouse/testing";
@@ -186,6 +186,7 @@ const filterAst = parseFilterExpression('event_name == "page_view" && consent.sc
 assert.equal(evaluateFilter(filterAst, parsed.event), true);
 assert.equal(describeAdapter(ADAPTERS.webhook).actions.length, 1);
 assert.equal(validateReadOnlySql("SELECT 1; -- ok").ok, true);
+assert.equal(validateConnectionsConfig({ schemaVersion: "archway.connections.config/1" }).valid, true);
 const sig = signWebhookBody("{}", "whsec_smoke_secret", 1797000000);
 assert.equal(verifyWebhookSignature("{}", sig, "whsec_smoke_secret", { nowSec: 1797000010 }).ok, true);
 assert.equal(verifyFromNode("{}", sig, "whsec_smoke_secret", { nowSec: 1797000010 }).ok, true);
@@ -195,9 +196,10 @@ const flushed = await nodeSdk.close();
 assert.equal(flushed.accepted, 1);
 const mcp = new ConnectionsMcpServer({ ctx: { allowMutations: false, env: {}, now: () => new Date("2026-12-11T12:00:00Z") } });
 const listRes = await mcp.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-assert.equal(listRes.result.tools.length, 55);
+assert.equal(listRes.result.tools.length, 59);
 for (const name of [
   "connections_describe_fields", "connections_money", "connections_update_destination_money", "connections_get_tracking_plan", "connections_list_contract_violations", "connections_put_tracking_plan",
+  "connections_validate_config", "connections_export_config", "connections_diff_config", "connections_apply_config",
   "cdp_get_data_graph", "cdp_put_data_graph", "cdp_get_idr_policy", "cdp_put_idr_policy",
   "cdp_list_idr_conflicts", "cdp_list_accounts", "cdp_get_account", "cdp_split_profile",
   "cdp_list_traits", "cdp_upsert_trait", "cdp_delete_trait", "cdp_compute_traits", "cdp_compute_scores",

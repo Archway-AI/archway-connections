@@ -14,7 +14,7 @@ import { cors } from "hono/cors";
 import { z } from "zod";
 import { MoneyRequest, destinationMoney, listMoneyDestinations, preserveMoney, supportsMoney } from "./admin/destination-money.ts";
 import { moneyPage } from "./admin/money-page.ts";
-import { changeDestinations, checkPatch, Handoff, segmentHandoff } from "./admin/segment-bridge.ts";
+import { changeDestinations, checkPatch, destinationFilter, Handoff, segmentHandoff } from "./admin/segment-bridge.ts";
 import { destinationHealth, listEngineRejections, listEvents, listLog, traceOrder } from "./admin/inspect.ts";
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
@@ -43,6 +43,7 @@ import { mountAdminLinkRoutes, mountPubLinkRoutes, mountPublicLinkRoutes } from 
 import { evaluateIngressGuard } from "./ingress-guard.ts";
 import { listTrackingPlans, listTrackingViolations, MAX_TRACKING_VIOLATIONS, putTrackingPlan } from "./contracts/plans.ts";
 import { parseTrackingPlan } from "./contracts/rules.ts";
+import { applyWorkspaceConfig, ConfigExportSecretError, diffWorkspaceConfig, exportWorkspaceConfig } from "./config-as-code.ts";
 
 export const MAX_BODY_BYTES = 512 * 1024;
 export const MAX_ADMIN_BODY_BYTES = 1024 * 1024;
@@ -420,15 +421,6 @@ const DestinationInput = z.object({
 const FilterPatch = EventFilter.extend({ source_ids: SourceIds.nullish() });
 const DestinationPatch = DestinationInput.partial().extend({ event_filter: FilterPatch.optional() });
 
-// Older clients replace predicates without knowing about source restrictions or handoffs.
-function replacePredicates(current: DestinationRow["eventFilter"], { source_ids, ...predicates }: z.infer<typeof FilterPatch>) {
-  const ids = source_ids === undefined ? current.source_ids : source_ids;
-  return {
-    ...predicates, ...(ids && { source_ids: ids }), ...(current.handoff && { handoff: current.handoff }),
-    ...(current.segment_since && { segment_since: current.segment_since }),
-  };
-}
-
 const SAMPLE_PURCHASE = (now: Date) => ({
   event_id: `test_${randomUUID()}`, event_name: "purchase", occurred_at: now.toISOString(), source: "server", environment: "test",
   identity: { instance_id: "test-client", user_id: "test-customer" }, traits: { email: "test.shopper@example.com", phone: "+15555550123", first_name: "Test", last_name: "Shopper", country: "US", postal_code: "10001" },
@@ -527,6 +519,55 @@ function adminApp(deps: Deps) {
     const rows = await deps.db.select().from(sources).where(eq(sources.workspaceId, w.id));
     return c.json(rows.map((s) => ({ id: s.id, kind: s.kind, name: s.name, key_prefix: s.keyPrefix, default_consent_scope: s.defaultConsentScope, environment: s.environment, rate_limit_per_minute: s.rateLimitPerMinute, disabled: s.disabledAt !== null })));
   });
+  admin.post("/workspaces/:ws/sources/:id/credentials", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const sourceId = c.req.param("id");
+    if (!w || !UUID_RE.test(sourceId)) return c.json({ error: "not_found" }, 404);
+    const [existing] = await deps.db.select().from(sources).where(and(eq(sources.id, sourceId), eq(sources.workspaceId, w.id))).limit(1);
+    if (!existing) return c.json({ error: "not_found" }, 404);
+    if (existing.kind === "reverse_etl" || existing.name.startsWith("__archway_")) {
+      return c.json({ error: "system_source_not_rotatable" }, 400);
+    }
+    const rawBody = await c.req.text();
+    let parsedJson: unknown = {};
+    if (rawBody.trim().length > 0) {
+      try {
+        parsedJson = JSON.parse(rawBody);
+      } catch {
+        return c.json({ error: "invalid_json" }, 400);
+      }
+    }
+    const body = z.strictObject({ hmac_secret: z.string().min(16).max(4096).optional() }).safeParse(parsedJson);
+    if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
+    const key = existing.kind === "http" || existing.kind === "pixel" ? newWriteKey() : null;
+    const hmac = existing.kind === "engine" ? body.data.hmac_secret ?? newWriteKey().key : null;
+    let sealed = hmac ? seal(hmac, deps.secretKey) : null;
+    let keyHash = key?.hash ?? null;
+    if (isWebhookProvider(existing.kind)) {
+      if (!body.data.hmac_secret?.trim()) return c.json({ error: "hmac_secret_required" }, 400);
+      sealed = seal(body.data.hmac_secret, deps.secretKey, { aad: webhookAad(w.id, existing.id, existing.kind) });
+      keyHash = `webhook:${sha256Hex(body.data.hmac_secret)}`;
+    }
+    try {
+      const [updated] = await deps.db.update(sources).set({
+        keyPrefix: key?.prefix ?? null,
+        keyHash,
+        hmacSecretSealed: sealed,
+      }).where(and(eq(sources.id, existing.id), eq(sources.workspaceId, w.id))).returning();
+      return c.json({
+        id: updated!.id,
+        kind: updated!.kind,
+        name: updated!.name,
+        key_prefix: updated!.keyPrefix,
+        ...(key ? { write_key: key.key } : {}),
+        ...(hmac ? { hmac_secret: hmac } : {}),
+      });
+    } catch (err) {
+      const pgCode = errorFacts(err).code ?? errorFacts(err).cause_code;
+      if (pgCode === "23505") return c.json({ error: "conflict" }, 409);
+      throw err;
+    }
+  });
 
   admin.get("/workspaces/:ws/destinations", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
@@ -558,7 +599,7 @@ function adminApp(deps: Deps) {
     if (!v.ok) return c.json(v, 400);
     const [d] = await changeDestinations(deps, w.id, tx => tx.db.insert(destinations).values({
       workspaceId: w.id, type: b.data.type, name: b.data.name, enabled: b.data.enabled ?? false, config: v.data,
-      eventFilter: { ...b.data.event_filter, ...(b.data.type === "segment" && b.data.enabled && { segment_since: nowOf(tx).toISOString() }) },
+      eventFilter: destinationFilter(b.data.type, b.data.enabled ?? false, nowOf(tx), b.data.event_filter ?? {}),
       consentCategory: b.data.consent_category ?? null,
       testMode: b.data.test_mode ?? false, credentialRef: b.data.credential_ref ?? null, retryWindowHours: b.data.retry_window_hours ?? 24,
     }).onConflictDoNothing().returning());
@@ -577,11 +618,10 @@ function adminApp(deps: Deps) {
     if (!v.ok) return c.json(v, 400);
     const u = await changeDestinations(deps, w.id, async (tx, current) => {
       const before = current.find(row => row.id === d.id)!;
-      const filter = b.data.event_filter ? replacePredicates(before.eventFilter, b.data.event_filter) : before.eventFilter;
-      const firstActivation = d.type === "segment" && b.data.enabled && !filter.segment_since;
+      const filter = destinationFilter(before.type, b.data.enabled ?? before.enabled, nowOf(tx), b.data.event_filter ?? before.eventFilter, before.eventFilter);
       const [u] = await tx.db.update(destinations).set({
         ...(b.data.name !== undefined ? { name: b.data.name } : {}), ...(b.data.enabled !== undefined ? { enabled: b.data.enabled } : {}), ...(b.data.config !== undefined ? { config: preserveMoney(before, v.data) } : {}),
-        eventFilter: firstActivation ? { ...filter, segment_since: nowOf(tx).toISOString() } : filter, ...(b.data.consent_category !== undefined ? { consentCategory: b.data.consent_category } : {}),
+        eventFilter: filter, ...(b.data.consent_category !== undefined ? { consentCategory: b.data.consent_category } : {}),
         ...(b.data.test_mode !== undefined ? { testMode: b.data.test_mode } : {}), ...(b.data.credential_ref !== undefined ? { credentialRef: b.data.credential_ref } : {}),
         ...(b.data.retry_window_hours !== undefined ? { retryWindowHours: b.data.retry_window_hours } : {}), ...(b.data.credential_ref !== undefined ? { needsReauthAt: null } : {}), updatedAt: nowOf(deps),
       }).where(eq(destinations.id, d.id)).returning();
@@ -909,6 +949,72 @@ function adminApp(deps: Deps) {
     if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 200" }, 400);
     return c.json(await listEngineRejections(deps, w.id, { orderId: q.order_id, limit: limit.value }));
   });
+  admin.get("/workspaces/:ws/config", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    try {
+      return c.json(await exportWorkspaceConfig(deps, w.id));
+    } catch (err) {
+      if (err instanceof ConfigExportSecretError) {
+        return c.json({ error: "export_blocked_raw_secret", path: err.fieldPath, detail: err.message }, 409);
+      }
+      throw err;
+    }
+  });
+  admin.post("/workspaces/:ws/config/diff", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const body = await c.req.json().catch(() => null);
+    const desired = body && typeof body === "object" && "config" in body ? (body as { config: unknown }).config : body;
+    try {
+      const res = await diffWorkspaceConfig(deps, w.id, desired);
+      if (!res.ok) {
+        if (res.cdpDisabled) return c.json({ error: "cdp_disabled" }, 404);
+        return c.json({ error: "invalid_config", validation: res.validation }, 400);
+      }
+      return c.json({ ok: true, diff: res.diff, validation: res.validation });
+    } catch (err) {
+      if (err instanceof ConfigExportSecretError) {
+        return c.json({ error: "export_blocked_raw_secret", path: err.fieldPath, detail: err.message }, 409);
+      }
+      throw err;
+    }
+  });
+  admin.post("/workspaces/:ws/config/apply", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return c.json({ error: "invalid_body" }, 400);
+    }
+    const rec = body as Record<string, unknown>;
+    let desired: unknown;
+    let dryRun = false;
+    if ("config" in rec || "dry_run" in rec || "dryRun" in rec) {
+      const envParsed = z.strictObject({ config: z.unknown(), dry_run: z.boolean().optional() }).safeParse(rec);
+      if (!envParsed.success) {
+        return c.json({ error: "invalid_body", issues: envParsed.error.issues }, 400);
+      }
+      desired = envParsed.data.config;
+      dryRun = envParsed.data.dry_run === true;
+    } else {
+      desired = rec;
+    }
+    try {
+      const res = await applyWorkspaceConfig(deps, w.id, desired, { dryRun });
+      if (!res.ok) {
+        if (res.cdpDisabled) return c.json({ error: "cdp_disabled" }, 404);
+        return c.json({ error: "invalid_config", validation: res.validation }, 400);
+      }
+      return c.json({ ok: true, result: res.result });
+    } catch (err) {
+      if (err instanceof ConfigExportSecretError) {
+        return c.json({ error: "export_blocked_raw_secret", path: err.fieldPath, detail: err.message }, 409);
+      }
+      throw err;
+    }
+  });
+
   mountAdminLinkRoutes(admin, deps, workspaceOf);
   if (deps.cdpEnabled) {
     mountAdminCdpRoutes(admin, deps, workspaceOf);

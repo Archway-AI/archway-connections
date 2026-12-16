@@ -113,6 +113,23 @@ Forwarding requires effective marketing consent and no explicit unresolved or de
 
 One relay can be activated for each collection source. Correct the draft before enabling it. Activation fixes the source and target list. Pausing retains ownership and stops new routing to that destination. Prepare a disabled direct destination with its own reference, the same single source and the same test mode. Configure the actual metric mapping, for example `{"eventMap":{"trial_started":"Trial Started"}}` for Klaviyo.
 
+### Config-as-Code
+
+In an `archway.connections.config/1` manifest, use the **source name** so each workspace resolves its own ID. This example assumes an HTTP or pixel source named `App` in the workspace or the same manifest.
+
+```json
+{
+  "type": "segment",
+  "name": "Temporary forwarding",
+  "enabled": false,
+  "eventFilter": { "sourceNames": ["App"] },
+  "config": { "region": "eu", "targets": ["Klaviyo"] },
+  "credentialRef": "migration_segment"
+}
+```
+
+The region determines the endpoint. Keep the write key in the credential provider. Exports omit local IDs, activation timestamps and handoff history. Existing source restrictions and money choices survive edits that omit them. Set `config.money` on a new supported direct destination, for example `{"purchase":"revenue","refund":"refund"}`. To change an existing amount selection, use the destination-money preview and its revision. Use the handoff below to move a live target.
+
 ## Preview, switch and roll back
 
 1. Preview with `POST /admin/v1/workspaces/:ws/destinations/:relayId/segment-handoff` and the body below. Omit `revision` for a read-only comparison.
