@@ -52,3 +52,21 @@ jobs:
       - run: pnpm build
       - run: pnpm test
       - run: pnpm pack:check
+
+  server-sdks:
+    name: Verify (Server SDKs - Rust, Python, Go)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify Rust SDK
+        working-directory: crates/archway-connections-sdk
+        run: cargo test --locked && cargo clippy --locked --all-targets -- -D warnings
+      - name: Verify Python SDK
+        working-directory: sdks/python
+        run: python3 -m unittest discover -s tests -v
+      - name: Verify Go SDK
+        working-directory: sdks/go
+        run: go vet ./... && go test -race -v ./...

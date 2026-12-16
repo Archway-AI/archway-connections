@@ -474,3 +474,177 @@ class DeliveryTests(unittest.TestCase):
             with self.subTest(option=option):
                 with self.assertRaises(ValueError):
                     ArchwayClient('http://127.0.0.1:1', 'key', **{option: float('nan')})
+
+    def test_iso4217_money_and_webhook_signature_parity(self):
+        from decimal import Decimal
+        from archway_connections import (
+            currency_exponent,
+            sign_webhook_body,
+            to_major,
+            to_minor,
+            verify_webhook_signature,
+        )
+
+        self.assertEqual(currency_exponent('usd'), 2)
+        self.assertEqual(currency_exponent('JPY'), 0)
+        self.assertEqual(currency_exponent('kwd'), 3)
+        self.assertEqual(to_minor('12.34', 'USD'), 1234)
+        self.assertEqual(to_minor('12.345', 'USD'), 1235)
+        self.assertEqual(to_minor('-12.345', 'USD'), -1235)
+        self.assertEqual(to_minor('-0.00', 'USD'), 0)
+        self.assertEqual(to_minor('0000000000000000000012.34', 'USD'), 1234)
+        self.assertEqual(to_minor(Decimal('1.2345'), 'KWD'), 1235)
+        self.assertEqual(to_minor(Decimal('1e-100000000'), 'USD'), 0)
+        self.assertIsNone(to_minor(Decimal('1e100000000'), 'USD'))
+        self.assertIsNone(to_minor('١٢.٣٤', 'USD'))
+        self.assertIsNone(to_minor('9' * 5000, 'USD'))
+        self.assertIsNone(to_minor(10 ** 5000, 'USD'))
+        self.assertEqual(to_minor('9007199254740991', 'JPY'), 9007199254740991)
+        self.assertIsNone(to_minor('9007199254740992', 'JPY'))
+        self.assertEqual(to_minor('1000', 'JPY'), 1000)
+        self.assertIsNone(to_minor('bad', 'USD'))
+        self.assertIsNone(to_minor(True, 'USD'))
+        self.assertEqual(to_major(1234, 'USD'), '12.34')
+        self.assertEqual(to_major(1000, 'JPY'), '1000')
+        self.assertEqual(to_major(1235, 'KWD'), '1.235')
+
+        body = '{"event_id":"purchase_1001","value_minor":4995}'
+        secret = 'whsec_test_signing_secret_0001'
+        sig = sign_webhook_body(body, secret, 1765900000)
+        ok = verify_webhook_signature(body, sig, secret, now_sec=1765900100)
+        self.assertTrue(ok.ok)
+        self.assertEqual(ok.timestamp_sec, 1765900000)
+
+        self.assertTrue(verify_webhook_signature(body, sig, secret, now_sec=1765900000, tolerance_sec=0).ok)
+        self.assertFalse(verify_webhook_signature(body, sig, secret, now_sec=1765900001, tolerance_sec=0).ok)
+        neg_tol = verify_webhook_signature(body, sig, secret, now_sec=1765900000, tolerance_sec=-1)
+        self.assertFalse(neg_tol.ok)
+        self.assertEqual(neg_tol.reason, 'invalid tolerance')
+
+        sig_hex = sig.split('v1=', 1)[1]
+        huge_t = f't={"9" * 4301},v1={sig_hex}'
+        self.assertEqual(verify_webhook_signature(body, huge_t, secret, now_sec=1765900000).reason, 'missing or invalid timestamp')
+        dup_t = f't=1765900000,t=99999999999999999999,v1={sig_hex}'
+        self.assertEqual(verify_webhook_signature(body, dup_t, secret, now_sec=1765900000).reason, 'missing or invalid timestamp')
+        from archway_connections import _HEX64_RE
+        self.assertIsNone(_HEX64_RE.match(sig_hex + '\n'))
+        newline_sig = f't=1765900000,v1={sig_hex[:32]}\n{sig_hex[32:]}'
+        self.assertFalse(verify_webhook_signature(body, newline_sig, secret, now_sec=1765900000).ok)
+
+        rotated = f't=1765900000,v1={"0" * 64},v1={sig_hex}'
+        self.assertTrue(verify_webhook_signature(body, rotated, secret, now_sec=1765900050).ok)
+
+        expired = verify_webhook_signature(body, sig, secret, now_sec=1765900301, tolerance_sec=300)
+        self.assertFalse(expired.ok)
+        self.assertEqual(expired.reason, 'signature timestamp outside tolerance window')
+
+        tampered = verify_webhook_signature('{"tampered":true}', sig, secret, now_sec=1765900010)
+        self.assertFalse(tampered.ok)
+        self.assertEqual(tampered.reason, 'signature mismatch')
+
+    def test_screen_alias_consent_order_library_and_dry_run_disabled(self):
+        from archway_connections import LIBRARY_NAME, LIBRARY_VERSION
+
+        received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers['Content-Length']))
+                received.append((self.headers.get('User-Agent'), json.loads(raw)))
+                self.send_response(202)
+                self.end_headers()
+                self.wfile.write(b'{"results":[{"status":"accepted"},{"status":"accepted"},{"status":"accepted"},{"status":"accepted"}]}')
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            c = ArchwayClient(
+                f'http://127.0.0.1:{server.server_port}',
+                'key',
+                flush_interval=0,
+                environment='preview',
+                build='sha-py123',
+                default_consent={'scope': 'analytics'},
+            )
+            c.screen('Home', category='Store', session_id='sess_1')
+            c.alias('anon_py_1', user_id='user_py_1')
+            c.consent('marketing', policy_revision='2026-12', analytics_storage='granted', ad_storage='granted', gpc=False, region='US')
+            order_eid = c.track_order('ord_py_1001', 'usd', total='49.95', coupon='VIP10', shipping_minor=500, tax_minor=400)
+            self.assertEqual(order_eid, 'purchase_ord_py_1001')
+            res = c.shutdown()
+            self.assertEqual(res.accepted, 4)
+
+            ua, payload = received[0]
+            self.assertEqual(ua, f'{LIBRARY_NAME}/{LIBRARY_VERSION}')
+            events = payload['events']
+            self.assertEqual(events[0]['type'], 'screen')
+            self.assertEqual(events[0]['event_name'], 'screen_view')
+            self.assertEqual(events[0]['environment'], 'preview')
+            self.assertEqual(events[0]['build'], 'sha-py123')
+            self.assertEqual(events[0]['identity']['session_id'], 'sess_1')
+            self.assertEqual(events[0]['consent'], {'scope': 'analytics'})
+            self.assertEqual(events[0]['context']['library']['name'], LIBRARY_NAME)
+            self.assertEqual(events[1]['type'], 'alias')
+            self.assertEqual(events[1]['properties']['previous_id'], 'anon_py_1')
+            self.assertEqual(events[2]['type'], 'consent')
+            self.assertEqual(events[2]['event_name'], 'consent_updated')
+            self.assertEqual(events[2]['consent']['ad_storage'], 'granted')
+            self.assertEqual(events[3]['event_id'], 'purchase_ord_py_1001')
+            self.assertEqual(events[3]['event_name'], 'purchase')
+            self.assertEqual(events[3]['properties']['currency'], 'USD')
+            self.assertEqual(events[3]['properties']['value_minor'], 4995)
+
+            dry = ArchwayClient('', '', flush_interval=0, dry_run=True)
+            dry.track('dry_event', context={'library': None})
+            none_eid = dry.track_order('ord_none_1', 'USD', value_minor=100, event_id=None, idempotency_key=None)
+            self.assertEqual(none_eid, 'purchase_ord_none_1')
+            with self.assertRaises(ValueError):
+                dry.track('bad_newline', event_id='purchase_1234\n')
+            with self.assertRaises(ValueError):
+                dry.consent('marketing', policy_revision='p' * 129)
+            with self.assertRaises(ValueError):
+                dry.consent('marketing', region='r' * 17)
+            with self.assertRaises(ValueError):
+                dry.track('bad_consent', consent={'scope': 'analytics', 'gpc': 'yes'})
+            with self.assertRaises(ValueError):
+                dry.track_order('ord_unsafe', 'JPY', value_minor=9007199254740992)
+            with self.assertRaises(ValueError):
+                ArchwayClient('', '', flush_interval=0, dry_run=True, build='b' * 129)
+            with self.assertRaises(ValueError):
+                ArchwayClient('', '', flush_interval=0, dry_run=True, default_consent={'region': 'r' * 17})
+            self.assertEqual(dry.shutdown().accepted, 2)
+
+            dis = ArchwayClient('', '', flush_interval=0, disabled=True)
+            dis.track('ignored_event')
+            self.assertEqual(dis.shutdown().accepted, 0)
+            with self.assertRaises(RuntimeError):
+                dis.track('after_close')
+
+            with self.assertRaises(ValueError):
+                dry.track_order('ord_bad', 'USD', total='-5.00')
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_real_connections_loopback_when_configured(self):
+        import os
+
+        host = os.environ.get('CONNECTIONS_SDK_TEST_HOST')
+        key = os.environ.get('CONNECTIONS_SDK_TEST_WRITE_KEY')
+        if not host or not key:
+            self.skipTest('requires live Connections loopback harness')
+        c = ArchwayClient(host, key, flush_interval=0)
+        eid1 = c.track_order('ord_py_live_1', 'usd', total='34.50', user_id='user_py_live', consent={'scope': 'marketing'})
+        eid2 = c.track_order('ord_py_live_1', 'usd', total='34.50', user_id='user_py_live', consent={'scope': 'marketing'})
+        self.assertEqual(eid1, 'purchase_ord_py_live_1')
+        self.assertEqual(eid1, eid2)
+        c.screen('Catalog', category='Shop', consent={'scope': 'analytics'})
+        c.alias('anon_py_live', user_id='user_py_live', consent={'scope': 'analytics'})
+        c.consent('marketing', analytics_storage='granted', ad_storage='granted', ad_user_data='granted')
+        res = c.shutdown()
+        self.assertEqual((res.accepted, res.duplicated, res.rejected, res.failed), (4, 1, 0, 0))
