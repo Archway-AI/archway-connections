@@ -12,7 +12,6 @@ const ADMIN_URL = process.env.TEST_DATABASE_ADMIN_URL ?? "postgresql://postgres:
 export const ADMIN_KEY = "test-admin-key-0123456789";
 export const SECRET_KEY = randomBytes(32).toString("base64");
 
-/** A fresh database for one test file, dropped at the end. Real Postgres 18, real migrations. */
 export async function createTestDb(opts: { cdpEnabled?: boolean } = {}) {
   const name = `${process.env.TEST_DB_PREFIX ?? "connections_test"}_${randomBytes(5).toString("hex")}`;
   const admin = new pg.Client({ connectionString: ADMIN_URL });
@@ -33,12 +32,10 @@ export async function createTestDb(opts: { cdpEnabled?: boolean } = {}) {
 }
 
 export type VendorRequest = { url: string; headers: Record<string, string>; body: string };
-/** An in-process fake vendor. It counts what it RECEIVED per item id, which is what "no double delivery" is judged on, not database status. */
 export function fakeVendor() {
   const state = {
     requests: [] as VendorRequest[],
     received: new Map<string, number>(),
-    /** Decide the answer for a request. Default: 200. */
     respond: (_req: VendorRequest, _items: { id: string }[]): { status: number; body?: unknown; headers?: Record<string, string> } => ({ status: 200, body: { ok: true } }),
   };
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -54,7 +51,6 @@ export function fakeVendor() {
   return Object.assign(state, { fetch: fetchImpl });
 }
 
-/** A destination adapter that talks to the fake vendor. Its item holds the raw email (as Klaviyo's would) so the leak tests have something to find. */
 export function fakeAdapter(type: string, category: ConsentCategory, limits = { maxBatchSize: 10, requestsPerSecond: 1000 }, extra: { idempotent?: DestinationAdapter["idempotent"] } = {}): DestinationAdapter<{ eventMap?: Record<string, string | null> }> {
   return {
     type, label: type, category, limits, credentialKeys: ["token"], ...extra,
@@ -93,9 +89,14 @@ export async function createTestApp(opts: { adapters?: Deps["adapters"]; credent
     if (body !== undefined && !headers["content-type"]) headers["content-type"] = "application/json";
     const res = await app.request(path, { method, headers, body });
     const text = await res.text();
-    let json: any; // eslint-disable-line @typescript-eslint/no-explicit-any
-    try { json = JSON.parse(text); } catch { json = undefined; }
-    return { status: res.status, json, text, headers: res.headers };
+    const parseJson = () => {
+      try {
+        return JSON.parse(text);
+      } catch {
+        return undefined;
+      }
+    };
+    return { status: res.status, json: parseJson(), text, headers: res.headers };
   };
   return {
     ...testDb,
@@ -110,7 +111,6 @@ export async function createTestApp(opts: { adapters?: Deps["adapters"]; credent
   };
 }
 
-/** Workspace + http source + engine source + destinations, through the admin API (so the API is exercised too). */
 export async function seedWorkspace(t: TestApp, o: { slug?: string; shop?: string; scope?: "marketing" | "analytics" | "unknown" | "denied"; destinations?: { type: string; name: string; config?: Record<string, unknown>; enabled?: boolean; filter?: { include?: string[]; exclude?: string[] }; credentialRef?: string }[] } = {}) {
   const slug = o.slug ?? "shop";
   const ws = await t.call("POST", "/admin/v1/workspaces", { admin: true, body: { slug, name: slug, shop_domain: o.shop ?? `${slug}.example.com` } });

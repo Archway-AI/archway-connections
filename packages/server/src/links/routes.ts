@@ -1,8 +1,3 @@
-// Archway Links HTTP routes:
-// - Public zero-redirect association files: /.well-known/apple-app-site-association, /.well-known/assetlinks.json
-// - Public short-link click router: GET /l/:code (zero covert fingerprinting, canonical `link_clicked` telemetry)
-// - Write-key authenticated app resolvers: GET /v1/links/resolve, POST /v1/links/deferred/resolve
-// - Admin CRUD + QR SVG + SSRF-pinned custom domain verification under /admin/v1/workspaces/:ws/links/*
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { verifyCustomerToken } from "@archwayai/connections-cdp";
@@ -95,8 +90,6 @@ function requestHostname(c: Context): string | null {
 function detectCoarsePlatform(explicit: string | undefined, userAgent: string | undefined): "ios" | "android" | "web" {
   const hint = explicit?.trim().toLowerCase();
   if (hint === "ios" || hint === "android" || hint === "web") return hint;
-  // Coarse OS routing hint ONLY for selecting App Store vs Play Store vs Web fallback.
-  // Never persisted, hashed, or used for probabilistic fingerprinting.
   const ua = userAgent ?? "";
   if (/android/i.test(ua)) return "android";
   if (/iphone|ipad|ipod/i.test(ua)) return "ios";
@@ -367,7 +360,6 @@ function createLinkClickBuffer(deps: Deps) {
   return { record, flush };
 }
 
-/** Public zero-redirect `.well-known` association files and short-link click router (`GET /l/:code`). */
 export function mountPublicLinkRoutes(
   app: Hono<PubEnv>,
   deps: Deps,
@@ -450,7 +442,6 @@ export function mountPublicLinkRoutes(
       deferredToken = generateShortCode(24);
     }
 
-    // Prepare click-local canonical event (never share `link:<id>` across visitors!).
     const clickUuid = randomUUID();
     const targetHost = new URL(resolvedWebTarget).hostname;
     const parsedClick = parseEvent(
@@ -558,7 +549,6 @@ export function mountPublicLinkRoutes(
   return { flushPendingLinkClicks: clickBuffer.flush };
 }
 
-/** Write-key authenticated app endpoints (`/v1/links/resolve`, `/v1/links/deferred/resolve`). */
 export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
   pub.get("/links/resolve", async (c) => {
     const code = c.req.query("code")?.trim() ?? "";
@@ -619,7 +609,6 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
         const scope = consent_scope ?? source.defaultConsentScope;
         const canBindInstance = Boolean(cleanInstanceId && !isPoisonIdentityId(cleanInstanceId) && (scope === "analytics" || scope === "marketing"));
 
-        // Acquire the complete sorted identity + profile lock set BEFORE locking or updating deferred_link_intents.
         const candidateKeys = [`uid:${verified.profileId}`, ...(cleanInstanceId ? [`iid:${cleanInstanceId}`] : [])];
         const mappedProfiles = await resolveBatchCdpProfileIds(tx, workspaceId, candidateKeys);
         const allLocks = [
@@ -658,11 +647,8 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
         const row = res.rows[0];
         if (!row) return null;
 
-        // Authoritative profile-reference source keeps verified.profileId exact (never colliding with customer_id).
         const profileRefSource: SourceRow = { ...source, userIdKind: "profile" };
 
-        // When consented and caller supplied an app instance_id, run guarded installation binding (merging an existing
-        // anonymous-only profile onto verified.profileId or inserting a fresh identity link under IDR policy).
         if (canBindInstance && cleanInstanceId) {
           await stitchAppInstanceToProfile(
             tx,
@@ -716,7 +702,6 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
       });
     }
 
-    // Deterministic token mechanisms: play_install_referrer, ios_paste_control, app_clip
     if (!deferred_token) return c.json({ error: "deferred_token_required" }, 400);
     const normalizedToken = normalizeDeferredTokenInput(deferred_token);
     if (!/^[A-Za-z0-9._-]{8,128}$/.test(normalizedToken)) {
@@ -847,7 +832,6 @@ const CreateDeferredIntentSchema = z.object({
   ttl_seconds: z.number().int().min(60).max(7 * 86_400).optional(),
 });
 
-/** Admin CRUD, QR SVG generation, deferred intent minting, and SSRF-safe domain verification. */
 export function mountAdminLinkRoutes(
   admin: Hono,
   deps: Deps,
@@ -1029,7 +1013,6 @@ export function mountAdminLinkRoutes(
     let allowLoopback = false;
 
     if (deps.linksLoopbackOrigin) {
-      // Explicit test loopback override (never set from HTTP input or env). Uses node:http so the real Host header is preserved.
       const loopbackUrl = new URL(deps.linksLoopbackOrigin);
       targetOrigin = loopbackUrl.origin;
       allowLoopback = true;

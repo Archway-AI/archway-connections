@@ -62,14 +62,12 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     });
     assert.equal(putB.status, 200, putB.text);
 
-    // Duplicate custom domain across workspaces must return 409
     const dup = await t.call("PUT", `/admin/v1/workspaces/${wsB.slug}/links/config`, {
       admin: true,
       body: { custom_domain: "go.shop-a.example", brand_name: "Hijack" },
     });
     assert.equal(dup.status, 409, dup.text);
 
-    // Zero-redirect AASA matched by Host header
     const aasaHost = await t.app.request("http://localhost/.well-known/apple-app-site-association", {
       headers: { host: "go.shop-a.example" },
     });
@@ -79,14 +77,12 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     assert.deepEqual(aasaBody.applinks.details[0]?.appIDs, ["AB12CD34EF.com.shopalpha.app"]);
     assert.deepEqual(aasaBody.appclips.apps, ["AB12CD34EF.com.shopalpha.app.Clip"]);
 
-    // Zero-redirect assetlinks.json matched by ?workspace= query param
     const androidRes = await t.app.request(`http://localhost/.well-known/assetlinks.json?workspace=${wsA.slug}`);
     assert.equal(androidRes.status, 200);
     const androidBody = (await androidRes.json()) as { target: { package_name: string; sha256_cert_fingerprints: string[] } }[];
     assert.equal(androidBody[0]?.target.package_name, "com.shopalpha.app");
     assert.deepEqual(androidBody[0]?.target.sha256_cert_fingerprints, [SAMPLE_FP]);
 
-    // Live custom-domain verification via explicit test loopback server serving this Hono app
     const server = createServer(async (req, res) => {
       const url = `http://127.0.0.1${req.url ?? "/"}`;
       const headers = new Headers();
@@ -109,7 +105,6 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
       const cfgAfter = await t.call("GET", `/admin/v1/workspaces/${wsA.slug}/links/config`, { admin: true });
       assert.ok(cfgAfter.json.domain_verified_at, "domain_verified_at should be set after successful verification");
 
-      // Optimistic concurrency: if config changes mid-flight while verify-domain is fetching, return 409 and keep domain_verified_at null!
       let mutTriggered = false;
       const raceServer = createServer(async (req, res) => {
         if (!mutTriggered) {
@@ -152,7 +147,6 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
 
-    // Without linksLoopbackOrigin, SSRF-blocked domain (localhost / .internal) must fail closed
     const badCfg = await t.call("PUT", `/admin/v1/workspaces/${wsB.slug}/links/config`, {
       admin: true,
       body: {
@@ -167,7 +161,6 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     assert.equal(ssrfRes.json.ok, false);
     assert.equal(ssrfRes.json.error, "ssrf_blocked_domain");
 
-    // Restore wsB custom domain for cross-tenant Host isolation test
     const restoreB = await t.call("PUT", `/admin/v1/workspaces/${wsB.slug}/links/config`, {
       admin: true,
       body: { custom_domain: "go.shop-b.example", brand_name: "Shop Beta" },
@@ -176,7 +169,6 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
   });
 
   it("handles short links, QR SVG, zero-PII link_clicked, single-use Android/iOS/App-Clip deferred resolution, and tenant isolation", async () => {
-    // Reject unsafe target_url & app_route
     const unsafeUrl = await t.call("POST", `/admin/v1/workspaces/${wsA.slug}/links`, {
       admin: true,
       body: { target_url: "javascript:alert(1)" },
@@ -188,7 +180,6 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     });
     assert.equal(unsafeRoute.status, 400);
 
-    // Create valid short link
     const created = await t.call("POST", `/admin/v1/workspaces/${wsA.slug}/links`, {
       admin: true,
       body: {
@@ -203,7 +194,6 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     const linkId = String(created.json.id);
     assert.equal(created.json.short_url, "https://go.shop-a.example/l/spring26");
 
-    // QR SVG endpoint
     const qrRes = await t.app.request(`http://localhost/admin/v1/workspaces/${wsA.slug}/links/${linkId}/qr.svg`, {
       headers: { authorization: `Bearer ${t.deps.adminKey}` },
     });
@@ -212,7 +202,6 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     const qrSvg = await qrRes.text();
     assert.ok(qrSvg.startsWith("<svg ") && qrSvg.includes("</svg>"));
 
-    // QR endpoint rejects >213-byte short URLs with clean 400 (not 500) and requires configured domain or base_url
     const overlongBase = `https://${"a".repeat(60)}.${"b".repeat(60)}.${"c".repeat(60)}.${"d".repeat(30)}.example`;
     const qrTooLong = await t.app.request(
       `http://localhost/admin/v1/workspaces/${wsA.slug}/links/${linkId}/qr.svg?base_url=${encodeURIComponent(overlongBase)}`,
@@ -222,7 +211,6 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     const qrTooLongJson = (await qrTooLong.json()) as { error: string };
     assert.equal(qrTooLongJson.error, "qr_url_too_long");
 
-    // Workspace without custom_domain must get 400 link_origin_required on QR without base_url
     const wsNoDomain = await seedWorkspace(t, { slug: "links-nodomain" });
     const noDomLink = await t.call("POST", `/admin/v1/workspaces/${wsNoDomain.slug}/links`, {
       admin: true,
@@ -237,13 +225,11 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     const qrMissingJson = (await qrMissingOrigin.json()) as { error: string };
     assert.equal(qrMissingJson.error, "link_origin_required");
 
-    // Cross-workspace custom-domain host isolation: Shop B's host must NOT resolve Shop A's short code
     const wrongHost = await t.app.request("http://localhost/l/spring26", {
       headers: { host: "go.shop-b.example" },
     });
     assert.equal(wrongHost.status, 404);
 
-    // Web click -> 302 with UTM params, Referrer-Policy: no-referrer, Cache-Control: no-store
     const webClick = await t.app.request("http://localhost/l/spring26", {
       headers: { host: "go.shop-a.example", "user-agent": "Mozilla/5.0 (Macintosh)", "x-forwarded-for": "198.51.100.42" },
     });
@@ -255,10 +241,8 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     assert.equal(webLoc.searchParams.get("utm_source"), "qr_insert");
     assert.equal(webLoc.searchParams.get("utm_campaign"), "spring26");
 
-    // Flush coalesced click counts + analytics events via the real production flush handle
     await t.app.flushLinks();
 
-    // Verify canonical link_clicked event stored ZERO IP, ZERO user_agent, and click-local instance_id (never link:<id>)
     const storedClicks = await t.deps.db
       .select()
       .from(events)
@@ -277,14 +261,12 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     assert.notEqual(payload.identity?.instance_id, `link:${linkId}`);
     assert.equal(payload.properties?.campaign_id, "cmp_spring_launch");
 
-    // Installed-app universal link resolver (write-key authenticated, workspace-scoped)
     const appResolve = await t.call("GET", "/v1/links/resolve?code=spring26", { key: wsA.writeKey });
     assert.equal(appResolve.status, 200, appResolve.text);
     assert.equal(appResolve.json.app_route, "/products/rocket-book");
     const appResolveWrongWs = await t.call("GET", "/v1/links/resolve?code=spring26", { key: wsB.writeKey });
     assert.equal(appResolveWrongWs.status, 404);
 
-    // Android click -> Play Store Install Referrer redirect -> single-use resolve -> replay rejected
     const androidClick = await t.app.request("http://localhost/l/spring26?platform=android", {
       headers: { host: "go.shop-a.example" },
     });
@@ -295,14 +277,12 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     const referrerParam = playUrl.searchParams.get("referrer")!;
     assert.ok(referrerParam.startsWith("archway_dl="));
 
-    // Cross-workspace write key must fail to resolve Shop A's deferred token
     const crossResolve = await t.call("POST", "/v1/links/deferred/resolve", {
       key: wsB.writeKey,
       body: { mechanism: "play_install_referrer", deferred_token: referrerParam },
     });
     assert.equal(crossResolve.status, 404);
 
-    // Valid resolve consumes token atomically
     const playResolved = await t.call("POST", "/v1/links/deferred/resolve", {
       key: wsA.writeKey,
       body: { mechanism: "play_install_referrer", deferred_token: referrerParam, instance_id: "android_dev_1" },
@@ -312,14 +292,12 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     assert.equal(playResolved.json.app_route, "/products/rocket-book");
     assert.equal(playResolved.json.campaign_id, "cmp_spring_launch");
 
-    // Replay must return 404
     const playReplay = await t.call("POST", "/v1/links/deferred/resolve", {
       key: wsA.writeKey,
       body: { mechanism: "play_install_referrer", deferred_token: referrerParam },
     });
     assert.equal(playReplay.status, 404);
 
-    // iOS click -> App Store 5.1.2 HTML fallback with explicit paste token & strict CSP (zero fingerprinting!)
     const iosClick = await t.app.request("http://localhost/l/spring26?platform=ios", {
       headers: { host: "go.shop-a.example" },
     });
@@ -343,7 +321,6 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     });
     assert.equal(iosReplay.status, 404);
 
-    // App Clip server-minted deferred intent + single-use resolution
     const mintedClip = await t.call("POST", `/admin/v1/workspaces/${wsA.slug}/links/${linkId}/deferred-intents`, {
       admin: true,
       body: { mechanism: "app_clip", ttl_seconds: 300 },
@@ -356,7 +333,6 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     assert.equal(clipRes.status, 200, clipRes.text);
     assert.equal(clipRes.json.mechanism, "app_clip");
 
-    // cdp_identity_stitch returns 404 cdp_disabled when CDP=0
     const stitchOff = await t.call("POST", "/v1/links/deferred/resolve", {
       key: wsA.writeKey,
       body: { mechanism: "cdp_identity_stitch", customer_token: "a".repeat(32) },
@@ -364,7 +340,6 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     assert.equal(stitchOff.status, 404);
     assert.equal(stitchOff.json.error, "cdp_disabled");
 
-    // Expired deferred intent is cleaned up by pruneOnce
     const expiring = await t.call("POST", `/admin/v1/workspaces/${wsA.slug}/links/${linkId}/deferred-intents`, {
       admin: true,
       body: { mechanism: "app_clip", ttl_seconds: 60 },
@@ -429,7 +404,6 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
   });
 
   it("stitches verified CDP customer token across click->install and purges intents on GDPR erasure", async () => {
-    // Ingest an identify event to create a canonical CDP profile
     const idRes = await t.call("POST", "/v1/identify", {
       key: ws.writeKey,
       body: {
@@ -440,7 +414,6 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
     });
     assert.equal(idRes.status, 202, idRes.text);
 
-    // Resolve profile UUID and mint a signed customer token
     const profRes = await t.deps.db.execute<{ profile_id: string }>(
       sql`SELECT profile_id FROM cdp_identities WHERE workspace_id = ${ws.workspaceId}::uuid AND id_value_norm = 'shopper_stitch_1' LIMIT 1`,
     );
@@ -453,7 +426,6 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
     assert.equal(tokRes.status, 201, tokRes.text);
     const customerToken = String(tokRes.json.token);
 
-    // Create short link
     const linkRes = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/links`, {
       admin: true,
       body: {
@@ -466,7 +438,6 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
     assert.equal(linkRes.status, 201, linkRes.text);
     const linkId = String(linkRes.json.id);
 
-    // Emit a pre-stitch anonymous app startup event so `ios_anon_install_99` already belongs to an anonymous CDP profile
     const anonStartup = await t.call("POST", "/v1/track", {
       key: ws.writeKey,
       body: {
@@ -483,13 +454,11 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
     assert.equal(beforeOwner.rows.length, 1);
     assert.notEqual(String(beforeOwner.rows[0]!.profile_id), profileId, "pre-stitch app instance should start on an anonymous profile");
 
-    // Click link carrying signed stitch_token
     const click = await t.app.request(
       `http://localhost/l/vipstitch?stitch_token=${encodeURIComponent(customerToken)}`,
     );
     assert.equal(click.status, 302);
 
-    // Resolve via cdp_identity_stitch using signed customer token + anonymous instance_id (single-use + real anon->known merge!)
     const stitched = await t.call("POST", "/v1/links/deferred/resolve", {
       key: ws.writeKey,
       body: {
@@ -512,14 +481,12 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
       "consented cdp_identity_stitch must merge pre-existing anonymous app instance_id onto the verified profile",
     );
 
-    // Second resolve must return 404 (consumed)
     const replay = await t.call("POST", "/v1/links/deferred/resolve", {
       key: ws.writeKey,
       body: { mechanism: "cdp_identity_stitch", customer_token: customerToken },
     });
     assert.equal(replay.status, 404);
 
-    // Create another stitch intent, then erase the person -> intent must be deleted & future mints rejected
     const mint2 = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/links/${linkId}/deferred-intents`, {
       admin: true,
       body: { mechanism: "cdp_identity_stitch", profile_id: profileId },
@@ -534,7 +501,6 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
       .where(and(eq(deferredLinkIntents.workspaceId, ws.workspaceId), eq(deferredLinkIntents.profileId, profileId)));
     assert.equal(rowsAfterErase.length, 0, "erasure must delete all deferred_link_intents bound to erased profile");
 
-    // Admin mint for erased profile must fail closed with 409
     const mintAfterErase = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/links/${linkId}/deferred-intents`, {
       admin: true,
       body: { mechanism: "cdp_identity_stitch", profile_id: profileId },
@@ -542,7 +508,6 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
     assert.equal(mintAfterErase.status, 409);
     assert.equal(mintAfterErase.json.error, "profile_erased");
 
-    // Click with stitch_token for erased profile must still redirect safely without creating any intent
     const clickAfterErase = await t.app.request(
       `http://localhost/l/vipstitch?stitch_token=${encodeURIComponent(customerToken)}`,
     );

@@ -1,5 +1,3 @@
-// Unified JourneyEngine: 11 tile types, version pinning, per-node live/manual/draft overlay, continuous Exit Rules,
-// deterministic holdouts, 30-day virtual-clock Dry-Run Simulator, and Postgres 18 SKIP LOCKED runner.
 import { createHash, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { isBlockedHostname } from "@archwayai/connections-sdk";
@@ -538,7 +536,6 @@ export class PostgresJourneyRunner {
     const nowIso = this.now().toISOString();
     const canonicalWs = params.workspaceId.toLowerCase();
     const canonicalProfile = params.profileId.toLowerCase();
-    // Same sorted lock ordering as erasure and inbox mutations (`:key:uid:...` before `:profile:...`).
     const lockKeys = [
       `${canonicalWs}:key:uid:${canonicalProfile}`,
       `${canonicalWs}:profile:${canonicalProfile}`,
@@ -547,7 +544,6 @@ export class PostgresJourneyRunner {
       erasureTombstoneHash(`profile:${canonicalProfile}`),
       erasureTombstoneHash(`uid:${canonicalProfile}`),
     ];
-    // Collapse multiple exit rules for the same eventName so an uncorrelated rule ("") takes precedence over a correlated rule.
     const collapsedSubs = new Map<string, string>();
     for (const rule of params.graph.exitRules) {
       const ruleCorr = rule.matchCorrelationKey ? corr : "";
@@ -583,7 +579,6 @@ export class PostgresJourneyRunner {
       if (tombCheck.rows.length > 0) {
         throw new Error("profile_erased: cannot enroll tombstoned profile into journey.");
       }
-      // 3. Insert run + exit subscriptions atomically within the locked transaction.
       await client.query(
         `WITH inserted_run AS (
            INSERT INTO journey_runs (
@@ -645,8 +640,6 @@ export class PostgresJourneyRunner {
     const reason = params.reason ?? `exit_event:${params.eventName}`;
     const canonicalWs = params.workspaceId.toLowerCase();
     const canonicalProfile = params.profileId.toLowerCase();
-    // Acquire the exact same sorted UID + profile advisory locks as erasePerson/enroll before modifying runs & inbox messages
-    // so concurrent exit handling and erasure can never deadlock, then commit BEFORE external channelPort.retract() calls.
     const lockKeys = [
       `${canonicalWs}:key:uid:${canonicalProfile}`,
       `${canonicalWs}:profile:${canonicalProfile}`,

@@ -1,4 +1,3 @@
-// The long-running API process: `node packages/server/src/main.ts`. Set RUN_WORKER=1 to run the delivery loop in the same process (then /metrics on the API port serves its counters).
 import { serve } from "@hono/node-server";
 import { createApp } from "./app.ts";
 import { depsFromEnv, workerOptionsFromEnv } from "./config.ts";

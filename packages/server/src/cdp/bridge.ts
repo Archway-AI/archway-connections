@@ -1,8 +1,3 @@
-// Optional CDP & Unified JourneyEngine projection bridge.
-// Runs inside the ingest transaction ONLY when `tx.cdpEnabled === true`.
-// Projects consented events into `cdp_events` (and verified purchases into `commerce_orders`),
-// atomically exits matching `journey_runs` (including runs freshly claimed by a racing timer worker),
-// retracts open Bell Inbox cards in `in_app_messages`, and leaves unrelated shoppers untouched.
 import { createHash, randomUUID } from "node:crypto";
 import {
   applyProfilePatch,
@@ -75,11 +70,6 @@ function extractSafeAttributeOps(event: ArchwayEvent): ProfilePatchOp[] {
   return ops;
 }
 
-/**
- * Reassigns all CDP state from an anonymous-only profile into a surviving known profile inside the caller's tx.
- * Only called when `fromProfileId` has ZERO known identities (`priority < 40`) so two known shoppers on a shared
- * browser are NEVER merged automatically.
- */
 async function mergeAnonProfileIntoKnown(
   tx: Deps,
   workspaceId: string,
@@ -202,7 +192,6 @@ async function mergeAnonProfileIntoKnown(
   return true;
 }
 
-/** Extracts lookup & lock person keys for Segment-compatible `alias` events carrying `properties.previous_id`. */
 export function aliasPreviousPersonKeys(event: ArchwayEvent): string[] {
   if (event.type !== "alias") return [];
   const rawPrev = typeof event.properties?.previous_id === "string" ? event.properties.previous_id.trim() : "";
@@ -252,10 +241,6 @@ function candidateCorrelationKeys(props: Record<string, unknown> | undefined): s
   return [...out];
 }
 
-/**
- * Resolves all candidate CDP profile IDs matching any incoming person keys for an entire batch so
- * `prelockEventsBatch` can acquire the union of `:key:` and `:profile:` locks in one global sorted order.
- */
 export async function resolveBatchCdpProfileIds(tx: Deps, workspaceId: string, allKeys: readonly string[]): Promise<string[]> {
   if (!tx.cdpEnabled || allKeys.length === 0) return [];
   const lookup = identityPairsFromPersonKeys(allKeys);
@@ -323,7 +308,6 @@ export type BatchCdpProjection = {
   readonly config: () => ReturnType<typeof loadProjectionConfig>;
 };
 
-/** The active definitions are shared across input groups separated by withdrawals and browser purchases. */
 export function prepareBatchCdpProjection(tx: Deps, workspaceId: string, lockedProfileIds: ReadonlySet<string>): BatchCdpProjection {
   let config: ReturnType<typeof loadProjectionConfig> | undefined;
   return { lockedProfileIds, config: () => (config ??= loadProjectionConfig(tx, workspaceId)) };
@@ -371,7 +355,6 @@ async function insertCdpEvents(tx: Deps, workspaceId: string, projections: CdpEv
       ${effectiveAt}::timestamptz, ${JSON.stringify(event.properties ?? {})}::jsonb,
       ${createdAt}::timestamptz, ${sql.param(row.personKeys.map(erasureHashOf))}::text[],
       ${requiresProvenance(row) && trustedSources.has(row.sourceId) ? 2 : 1})`);
-  // Trust and profile ownership move together only when a verified event supersedes the same event name and ID.
   await tx.db.execute(sql`
     INSERT INTO cdp_events AS current_event
       (workspace_id, event_id, profile_id, event_name, effective_at, properties, created_at, erasure_hashes, source_trust)
@@ -452,7 +435,6 @@ function prepareStaticBulkEntry(
   });
   if (normalizedIds.length === 0 || identityConflict(policy, normalizedIds, blocked)) return { kind: "ordered" };
 
-  // Any legacy person key alias not represented in normalizedIds stays on the ordered projector.
   const expectedKeys = new Set<string>();
   for (const id of normalizedIds) {
     const pk = erasurePersonKeyForIdentity(id);
@@ -479,12 +461,6 @@ function prepareStaticBulkEntry(
   };
 }
 
-/**
- * Bulk-projects a contiguous run of eligible anonymous or known-user events (including traits, `identify`,
- * and email/SMS channel endpoints) using set-based `unnest` queries. Stops right before the first event
- * requiring per-event IDR merge, shared-device separation, policy conflict logging, active journey
- * exit/hold wakeup, or tombstone handling, returning how many prefix entries were projected.
- */
 async function projectSafeBatchSlice(
   tx: Deps,
   workspaceId: string,
@@ -878,7 +854,6 @@ async function projectSafeBatchSlice(
   return resolvedItems.length;
 }
 
-/** Projects a contiguous group in ingest order, bulk-projecting safe slices while running merges, conflicts, and journey triggers per-event. */
 export async function projectEventsToCdpAndJourneys(
   tx: Deps, workspaceId: string, events: readonly BatchProjection[], batch: BatchCdpProjection, userIdKind?: "profile",
 ): Promise<void> {
@@ -934,7 +909,6 @@ export async function projectEventsToCdpAndJourneys(
   }
 }
 
-/** A contract refusal must not prevent a withdrawal. This path only revokes known owners. */
 export async function recordCdpConsentWithdrawal(tx: Deps, input: {
   workspaceId: string; eventId: string; scope: "denied" | "unknown" | "analytics";
   personKeys: readonly string[]; occurredAt: Date; sentAt?: string; receivedAt: Date;
@@ -965,17 +939,6 @@ export async function recordCdpConsentWithdrawal(tx: Deps, input: {
   if (Date.parse(effectiveAt) <= nowOf(tx).getTime()) await revokeCohorts(tx, workspaceId, profiles);
 }
 
-/**
- * Projects a stored consented router event into optional CDP (`cdp_events`, `commerce_orders`) and
- * atomically fires matching journey exit rules + Bell Inbox card retractions inside the caller's transaction.
- * Preserves global advisory lock ordering (`:key:` acquired in ingest BEFORE sorted `:profile:` locks here).
- */
-/**
- * Guarded installation-stitch operation: attaches an app `instance_id` to a verified canonical profile UUID
- * (absorbing an existing anonymous-only profile via `mergeAnonProfileIntoKnown` or inserting a fresh binding).
- * Caller MUST hold the complete sorted erasure/profile lock set for both `verifiedProfileId` and any current
- * owner of `instanceId` before invoking.
- */
 export async function stitchAppInstanceToProfile(
   tx: Deps,
   workspaceId: string,
@@ -1039,9 +1002,6 @@ export async function projectEventToCdpAndJourneys(
   const lockProfiles = (ids: readonly string[]) => acquireErasureLocks(tx.db,
     ids.filter((id) => !options?.batch?.lockedProfileIds.has(id)).map((id) => profileLockKey(row.workspaceId, id)));
 
-  // Handle explicit `/v1/consent` revocations (`denied` / `unknown`) BEFORE the consent-scope early return:
-  // record `unsubscribed` in `cdp_consent_ledger` on EXISTING non-tombstoned profiles without creating profiles,
-  // storing PII, or writing `cdp_events`.
   if (
     row.eventName === "consent_updated" &&
     row.consentStated &&
@@ -1065,18 +1025,13 @@ export async function projectEventToCdpAndJourneys(
   const effectiveConsent = withdrawn ? minScope(row.consentScope, withdrawn) : row.consentScope;
   if (effectiveConsent !== "analytics" && effectiveConsent !== "marketing") return EMPTY_RESULT;
 
-  // On a paired shop (active signed engine source), never allow unverified browser purchase observations
-  // to project as revenue or trigger `purchase` journey exits.
   if (row.trust < 2 && PURCHASE_EVENTS.has(row.eventName)) {
     if (options?.pairedShop ?? await hasActiveEngineSource(tx, row.workspaceId)) return EMPTY_RESULT;
   }
 
   const config = await (options?.batch?.config() ?? loadProjectionConfig(tx, row.workspaceId));
   const stored = storedEvent(row.payload);
-  // Organization traits describe the group, never the person joining it.
   const group = row.type === "group" || row.eventName === "group";
-  // Cohort and inbox telemetry address one existing profile. Its UUID on the wire
-  // is neither a new customer identity nor a reason to fall back to another owner.
   const profileRef = options?.userIdKind === "profile";
   const uid = stored.identity?.user_id ?? "";
   if (profileRef && (row.type !== "track" || group || !UUID_RE.test(uid))) return EMPTY_RESULT;
@@ -1103,8 +1058,9 @@ export async function projectEventToCdpAndJourneys(
   const pgTextArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}`), sql`, `)}]::text[]`;
   const pgUuidArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}::uuid`), sql`, `)}]::uuid[]`;
 
-  // Rank direct user-ID UUID profile matches alongside authoritative customer_id identities (priority 10),
-  // strictly ahead of weaker shared-browser instance_id / alias previous_id matches (priority 40+).
+const AUTHORITATIVE_IDENTITY_PRIORITY = 10;
+const ANONYMOUS_IDENTITY_PRIORITY = 40;
+
   const candidates: Array<{ profileId: string; priority: number; firstSeenMs: number; fromCurrentKnown: boolean }> = [];
 
   const queryIdentityCandidates = async (
@@ -1133,10 +1089,9 @@ export async function projectEventToCdpAndJourneys(
         const prio = Number(r.priority ?? 100);
         candidates.push({
           profileId: canonicalUuid(String(r.profile_id)),
-          // Previous-id alias matches must never outrank the event's current authoritative identity.
-          priority: isCurrentEventKey ? prio : Math.max(prio, 40),
+          priority: isCurrentEventKey ? prio : Math.max(prio, ANONYMOUS_IDENTITY_PRIORITY),
           firstSeenMs: Number.isFinite(ts) ? ts : 0,
-          fromCurrentKnown: isCurrentEventKey && prio < 40,
+          fromCurrentKnown: isCurrentEventKey && prio < ANONYMOUS_IDENTITY_PRIORITY,
         });
       }
     }
@@ -1150,7 +1105,7 @@ export async function projectEventToCdpAndJourneys(
         const ts = r.created_at instanceof Date ? r.created_at.getTime() : Date.parse(String(r.created_at));
         candidates.push({
           profileId: canonicalUuid(String(r.profile_id)),
-          priority: isCurrentEventKey ? 10 : 40,
+          priority: isCurrentEventKey ? AUTHORITATIVE_IDENTITY_PRIORITY : ANONYMOUS_IDENTITY_PRIORITY,
           firstSeenMs: Number.isFinite(ts) ? ts : 0,
           fromCurrentKnown: isCurrentEventKey,
         });
@@ -1207,13 +1162,11 @@ export async function projectEventToCdpAndJourneys(
   if (matchedProfiles.length === 0) {
     if (profileRef) return EMPTY_RESULT;
     if (await refuseUnsafeLink(tx, row.workspaceId, [], normalizedIds, { policy: config.policy, blocked: config.blocked, eventId: row.eventId })) return EMPTY_RESULT;
-    // Live Auto-IDR: materialize a brand-new CDP profile & identity links for consented incoming events!
     if (normalizedIds.length === 0) return EMPTY_RESULT;
     const created = await materializeFreshProfile();
     if (!created) return EMPTY_RESULT;
     activeProfiles.push(created);
   } else {
-    // Acquire sorted `:profile:` advisory locks strictly after ingest's `:key:` locks (global deadlock-free order).
     await lockProfiles(matchedProfiles);
     for (const pid of matchedProfiles) {
       if (!(await isProfileTombstoned(tx.db, row.workspaceId, pid))) {
@@ -1225,7 +1178,6 @@ export async function projectEventToCdpAndJourneys(
     const matchedKnown = candidates.some(c => c.profileId === primary && c.fromCurrentKnown);
     let separate = false;
     if (incomingHasKnownId && !matchedKnown) {
-      // A new shopper using a known shopper's device needs a separate owner, not the union of both profiles.
       const existing = await tx.db.execute(sql`SELECT 1 FROM cdp_identities WHERE workspace_id=${row.workspaceId}::uuid
         AND profile_id=${primary}::uuid AND priority < 40 LIMIT 1`);
       separate = Boolean(existing.rowCount);
@@ -1245,8 +1197,6 @@ export async function projectEventToCdpAndJourneys(
   const remainingProfiles = activeProfiles.slice(1);
   const mergedFromProfileIds: string[] = [];
 
-  // Governed anon->known auto-merge: ONLY on explicit `identify` / `alias` events (never on passive `track` /
-  // `orders/paid` webhooks, protecting shared-browser shoppers!), absorb strictly anonymous-only secondary profiles.
   const isIdentityBindingEvent = row.type === "identify" || row.type === "alias";
   const primaryHasKnownId =
     incomingHasKnownId ||
@@ -1258,7 +1208,6 @@ export async function projectEventToCdpAndJourneys(
     }
   }
 
-  // Upsert normalized identities onto primaryProfile (never stealing an identity owned by another profile).
   for (const id of normalizedIds) {
     await tx.db.execute(
       sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at, source_event_id)
@@ -1271,7 +1220,6 @@ export async function projectEventToCdpAndJourneys(
 
   if (group) await linkGroups(tx, row.workspaceId, primaryProfile, event, config.policy, config.blocked);
 
-  // Auto-patch safe profile attributes from consented traits.
   const attrOps = extractSafeAttributeOps(event);
   if (attrOps.length > 0) {
     const curProf = await tx.db.execute<{ attributes: Record<string, unknown> | null }>(
@@ -1284,7 +1232,6 @@ export async function projectEventToCdpAndJourneys(
     );
   }
 
-  // Monotonically upsert email & SMS channel endpoints (preserving suppressed/bounced/revoked status if set).
   const rawEmail = event.traits?.email?.trim().toLowerCase();
   if (rawEmail && rawEmail.includes("@")) {
     const emailHash = sha256Hex(rawEmail);
@@ -1309,7 +1256,6 @@ export async function projectEventToCdpAndJourneys(
     );
   }
 
-  // Explicit `/v1/consent` (`consent_updated` with stated consent) appends time-bounded ledger rows.
   if (row.eventName === "consent_updated" && row.consentStated) {
     const mktStatus = effectiveConsent === "marketing" ? "subscribed" : "unsubscribed";
     if (mktStatus === "unsubscribed" && Date.parse(effectiveAtIso) <= nowOf(tx).getTime()) {
@@ -1355,8 +1301,6 @@ export async function projectEventToCdpAndJourneys(
   const exitedRunIds: string[] = [];
   const retractedMessageIds: string[] = [];
 
-  // Restrict journey exits to the resolved primary profile plus any profiles explicitly merged into it,
-  // so shared-browser co-occurring instance_ids belonging to another unmerged shopper are never retracted.
   let exitProfiles: string[] = [primaryProfile];
   if (remainingProfiles.length > 0) {
     const others = remainingProfiles;
@@ -1439,7 +1383,6 @@ export async function projectEventToCdpAndJourneys(
     for (const id of out?.exited_run_ids ?? []) exitedRunIds.push(String(id));
     for (const id of out?.retracted_message_ids ?? []) retractedMessageIds.push(String(id));
 
-    // Wake any `waiting_event` (`hold_until`) journey runs listening for `row.eventName`.
     await tx.db.execute(
       sql`UPDATE journey_runs
           SET status = 'waiting_time',
@@ -1454,8 +1397,6 @@ export async function projectEventToCdpAndJourneys(
     );
   }
 
-  // Auto-enroll primaryProfile into any LIVE journeys whose entry node triggers on `row.eventName`.
-  // Runs directly inside the caller's already-locked transaction (zero nested BEGIN/COMMIT; atomic with ingest!).
   const enrolledRunIds: string[] = [];
   const { liveJourneys } = config;
   if (liveJourneys.length > 0) {
@@ -1473,7 +1414,6 @@ export async function projectEventToCdpAndJourneys(
       const requiresCorr = graph.exitRules.some((r) => r.matchCorrelationKey);
       if (requiresCorr && !resolvedCorr) continue;
 
-      // Collapse exit rules identically to `PostgresJourneyRunner.enroll()` (uncorrelated "" wins over correlated).
       const collapsedSubs = new Map<string, string>();
       for (const rule of graph.exitRules) {
         const ruleCorr = rule.matchCorrelationKey ? resolvedCorr : "";

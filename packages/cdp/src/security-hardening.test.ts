@@ -69,7 +69,6 @@ describe("CDP adversarial security hardening", () => {
       assert.equal(parsed.success, false, `expected journey webhook url to be rejected: ${badUrl}`);
     }
 
-    // Forbidden prototype keys rejected in JourneyGraph & applyProfilePatch
     assert.throws(() => applyProfilePatch({}, [{ op: "set", key: "__proto__", value: { admin: true } }]), /Forbidden profile patch key/);
     assert.throws(() => applyProfilePatch({}, [{ op: "set", key: "constructor", value: "bad" }]), /Forbidden profile patch key/);
 
@@ -85,7 +84,6 @@ describe("CDP adversarial security hardening", () => {
     });
     assert.equal(protoNode.success, false);
 
-    // Safe simulation with node named "toString" does not corrupt tileArrivals or nodeStatuses
     const sim = simulateJourney(
       {
         journeyId: "j1",
@@ -100,7 +98,6 @@ describe("CDP adversarial security hardening", () => {
     );
     assert.equal(sim.tileArrivals.toString, 1);
 
-    // Prototype keys in requiredAudienceIds do NOT bypass eligibility checks
     const elig = evaluateInAppEligibility({
       campaigns: [
         {
@@ -127,7 +124,6 @@ describe("CDP adversarial security hardening", () => {
     const pg = new PostgresWarehouseDriver();
     const ch = new ClickHouseWarehouseDriver();
 
-    // Depth > 8
     let deep: AudienceCondition = { kind: "property", property: "country", op: "eq", value: "US" };
     for (let i = 0; i < 10; i++) deep = { kind: "group", op: "and", children: [deep] };
     assert.throws(
@@ -135,7 +131,6 @@ describe("CDP adversarial security hardening", () => {
       AudienceCompileError,
     );
 
-    // IN-list > 100
     const hugeIn: AudienceIR = {
       version: "audience-ir/1",
       workspaceId: ws,
@@ -145,7 +140,6 @@ describe("CDP adversarial security hardening", () => {
     assert.throws(() => pg.compileAudience(hugeIn, DEFAULT_COMMERCE_SCHEMA_GRAPH), AudienceCompileError);
     assert.throws(() => ch.compileAudience(hugeIn, DEFAULT_COMMERCE_SCHEMA_GRAPH), AudienceCompileError);
 
-    // eventName = "constructor" with aliases does not crash with TypeError
     const ctorEv: AudienceIR = {
       version: "audience-ir/1",
       workspaceId: ws,
@@ -155,7 +149,6 @@ describe("CDP adversarial security hardening", () => {
     const compiled = pg.compileAudience(ctorEv, DEFAULT_COMMERCE_SCHEMA_GRAPH, { aliases: { eventAliases: { purchase: ["order_completed"] } } });
     assert.ok(compiled.sql.includes("cdp_events"));
 
-    // Non-finite holdout pct refused
     const okIr: AudienceIR = {
       version: "audience-ir/1",
       workspaceId: ws,
@@ -167,7 +160,6 @@ describe("CDP adversarial security hardening", () => {
       AudienceCompileError,
     );
 
-    // PG last_days completed_sequence caps subsequent steps at nowIso (matching ClickHouse)
     const seqIr: AudienceIR = {
       version: "audience-ir/1",
       workspaceId: ws,
@@ -182,7 +174,6 @@ describe("CDP adversarial security hardening", () => {
     const pgSeq = pg.compileAudience(seqIr, DEFAULT_COMMERCE_SCHEMA_GRAPH, { nowIso: "2026-12-14T12:00:00.000Z" });
     assert.match(pgSeq.sql, /e1\.effective_at <= \$\d+::timestamptz/);
 
-    // ClickHouse contains on numeric & boolean JSON properties converts typed extractions cleanly
     const numContainsIr: AudienceIR = {
       version: "audience-ir/1",
       workspaceId: ws,
@@ -223,18 +214,15 @@ describe("CDP adversarial security hardening", () => {
     const nowSec = 1_797_000_000;
 
     const tok = signCustomerToken({ workspaceId: ws, profileId: ws, ttlSec: 600, nowSec }, oldSecret);
-    // Single new secret fails; keyring [newSecret, oldSecret] succeeds!
     assert.equal(verifyCustomerToken(tok, newSecret, { expectedWorkspaceId: ws, nowSec: nowSec + 10 }).ok, false);
     const rotated = verifyCustomerToken(tok, [newSecret, oldSecret], { expectedWorkspaceId: ws.toUpperCase(), nowSec: nowSec + 10 });
     assert.equal(rotated.ok, true);
 
-    // Future iat rejected
     const futureTok = signCustomerToken({ workspaceId: ws, profileId: ws, ttlSec: 600, nowSec: nowSec + 3600 }, newSecret);
     const futureRes = verifyCustomerToken(futureTok, newSecret, { nowSec });
     assert.equal(futureRes.ok, false);
     if (!futureRes.ok) assert.equal(futureRes.error, "token_not_yet_valid");
 
-    // Excessive TTL rejected at sign time
     assert.throws(() => signCustomerToken({ workspaceId: ws, profileId: ws, ttlSec: 999_999, nowSec }, newSecret), /ttlSec/);
   });
 });

@@ -1,4 +1,3 @@
-// Ingest: raw producer input -> validated, consent-gated, stored once, routed. The same function serves the track API, the engine source and the pixel forward.
 import { createHash } from "node:crypto";
 import { applyConsentGate, ConsentBlock, consentFromCategories, effectiveScope, firstUnstorable, hasStatedConsent, legacyPersonKeyAliases, parseEvent, personKeys, sourceTrust } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope, NormalizeDefaults } from "@archwayai/connections-spec";
@@ -24,7 +23,6 @@ import { groupLockKeys, poisonIdentityFromRaw } from "./cdp/idr.ts";
 import type { PoisonIdentity } from "./cdp/idr.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-/** Timely attribution/consent correlation bounds around the verified commerce timestamp: up to 24h before (checkout session) and 5m after (thank-you page latency; never retroactive future grants). */
 const TIMELY_BROWSER_BEFORE_MS = 24 * 3600_000;
 const TIMELY_BROWSER_AFTER_MS = 5 * 60_000;
 const PURCHASE_EVENTS = new Set(["purchase", "purchase_observed"]);
@@ -49,8 +47,6 @@ function prepareEvent(tx: Deps, source: SourceRow, event: ArchwayEvent, stated: 
   const revocationKeys = gated.event_name === "consent_updated" && stated && (scope === "denied" || scope === "unknown")
     ? personKeys(group ? { ...event, traits: {} } : event)
     : undefined;
-  // A denied user identifier is only used to find existing owners for revocation.
-  // Lock it without letting its tombstone suppress a live device's withdrawal.
   const storedKeys = [...keys, ...aliasPreviousPersonKeys(gated)];
   const guardKeys = [...new Set([...storedKeys, ...(revocationKeys ?? [])])];
   const guards = erasureGuardsForKeys(source.workspaceId, guardKeys);
@@ -80,7 +76,6 @@ async function prelockPreparedEvents(tx: Deps, workspaceId: string, items: reado
   return new Set(lockKeys.filter((key) => key.startsWith(profilePrefix)).map((key) => key.slice(profilePrefix.length)));
 }
 
-/** Acquires the sorted union of group, erasure and mapped CDP profile locks for a batch/chunk transaction before storing any event. */
 export async function prelockEventsBatch(
   tx: Deps,
   source: SourceRow,
@@ -89,8 +84,6 @@ export async function prelockEventsBatch(
   await prelockPreparedEvents(tx, source.workspaceId, items.map(({ event, stated, raw }) => prepareEvent(tx, source, event, stated ?? false, raw)));
 }
 
-// Only internal emitters set userIdKind in memory. A persisted source, its kind and the
-// event payload never confer authority to reference a profile instead of a customer ID.
 export type SourceRow = typeof sources.$inferSelect & { readonly userIdKind?: "profile" };
 
 export type IngestResult =
@@ -99,7 +92,6 @@ export type IngestResult =
   | { event_id: string | null; status: "duplicate" }
   | { event_id: string | null; status: "rejected"; issues: { path: string; message: string }[] };
 
-/** What the request, not the body, says: used for ip, user agent, origin, batch sentAt, and the source's own defaults. */
 export type RequestMeta = { ip?: string; userAgent?: string; origin?: string; sentAt?: string };
 
 export function defaultsFor(source: SourceRow, meta: RequestMeta, deps: Pick<Deps, "now">): NormalizeDefaults {
@@ -119,7 +111,6 @@ const strProp = (props: Record<string, unknown> | undefined, key: string): strin
   return typeof v === "string" && v.trim() ? v.trim() : undefined;
 };
 
-/** Sorted correlation keys shared between concurrent browser and engine transactions for the same order/checkout. */
 function correlationKeysFor(event: ArchwayEvent): string[] {
   const keys = new Set<string>();
   const orderId = strProp(event.properties, "order_id") ?? (event.event_id.startsWith("purchase_") ? event.event_id.slice("purchase_".length) : undefined);
@@ -129,7 +120,6 @@ function correlationKeysFor(event: ArchwayEvent): string[] {
   return [...keys].sort();
 }
 
-/** Acquires transaction-scoped Postgres advisory locks in global sorted key order so overlapping engine/browser arrivals serialize without deadlocking. */
 async function acquireCorrelationLocks(tx: Deps, workspaceId: string, keys: readonly string[]): Promise<void> {
   if (keys.length === 0) return;
   const first: number[] = [];
@@ -146,11 +136,6 @@ async function acquireCorrelationLocks(tx: Deps, workspaceId: string, keys: read
   );
 }
 
-/**
- * Store and route one parsed event. Gate first: nothing the scope forbids is stored or queued.
- * The event row and one delivery row per destination are written in ONE transaction: a crash or a database restart leaves either both or neither, and a producer's
- * retry after a failure re-sends the event and gets the full fan-out. (A retry after a commit is a duplicate, and the fan-out already exists.)
- */
 export const storeAndRoute = (deps: Deps, source: SourceRow, parsed: ArchwayEvent, stated = false, raw?: unknown): Promise<IngestResult> =>
   inTransaction(deps, async (tx) => {
     const plan = await activeTrackingPlan(tx, source.workspaceId);
@@ -158,7 +143,6 @@ export const storeAndRoute = (deps: Deps, source: SourceRow, parsed: ArchwayEven
     return result!;
   });
 
-/** Atomically correlates a verified engine event against browser observations and stores/routes it inside one serialized transaction. */
 export const storeEngineEvent = (deps: Deps, source: SourceRow, parsed: ArchwayEvent, ownConsent: boolean): Promise<IngestResult> =>
   inTransaction(deps, async (tx) => {
     const plan = await activeTrackingPlan(tx, source.workspaceId);
@@ -173,7 +157,6 @@ export const storeEngineEvent = (deps: Deps, source: SourceRow, parsed: ArchwayE
     return storeAndRouteIn(tx, source, inherited, ownConsent, undefined, undefined, { blocked: result.blocked });
   });
 
-/** The body of `storeAndRoute`, for a caller that already holds the transaction (a batch writes all its events in one). `dests` saves one lookup per event. */
 export async function storeAndRouteIn(
   tx: Deps,
   source: SourceRow,
@@ -324,7 +307,6 @@ async function storePreparedBatch(
       out[index] = item.blocked;
       continue;
     }
-    // Publish all prior deliveries before withdrawing consent or enriching a previously stored server purchase.
     if ((consentStated && consentScope !== "marketing") || isBrowserPurchase(item.values)) {
       await flush();
       const [row] = await insertEvents(tx, [item]);
@@ -337,7 +319,6 @@ async function storePreparedBatch(
   return out;
 }
 
-/** Stores and routes a batch of already-parsed events inside an existing transaction. */
 export async function storeAndRouteBatchIn(
   tx: Deps,
   source: SourceRow,
@@ -352,11 +333,6 @@ export async function storeAndRouteBatchIn(
   return storePreparedBatch(tx, source, prepared, opts);
 }
 
-/**
- * A server event that carries no consent or browser context borrows timely evidence from the same workspace:
- *  - `purchase`: matches browser events by event_id, order_id, or checkout_id inside [-24h, +5m] of the verified order timestamp (never future grants, and honoring consent withdrawals).
- *  - `refund`: inherits order consent, identity, traits, and browser context from the stored verified `purchase` of the same order_id (re-checked against withdrawals).
- */
 export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: ArchwayEvent, ownConsent: boolean): Promise<ArchwayEvent> {
   const orderId = strProp(event.properties, "order_id");
   if (event.event_name === "refund" && orderId) {
@@ -431,7 +407,6 @@ export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: A
     }
   }
 
-  // Merge permitted missing attribution across eligible timely browser candidates in priority order (highest-ranked candidate wins on conflicts).
   let instanceId = event.identity.instance_id;
   let sessionId = event.identity.session_id;
   let userId = event.identity.user_id;
@@ -469,13 +444,6 @@ export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: A
   };
 }
 
-/**
- * When a timely browser purchase observation arrives AFTER Commerce's verified `orders/paid`:
- *  - keeps Commerce's verified amount, currency, items, source and trust=2 untouched;
- *  - merges allowed missing attribution context (`_ga`, click IDs, UA, URL) — and timely stated consent ONLY when Commerce arrived with unstated `unknown` scope;
- *  - never applies a future consent grant retroactively (> 5m after the verified purchase) and never overrides an explicit server consent or withdrawal;
- *  - re-routes ONLY `skipped` or `blocked_consent` deliveries of the trust=2 server purchase so already-delivered destinations never duplicate.
- */
 async function enrichServerPurchaseFromLateBrowser(
   tx: Deps, source: SourceRow, browserRow: EventRow, browserStated: boolean, dests?: DestinationRow[], batch?: BatchCdpProjection,
 ): Promise<void> {
@@ -532,7 +500,6 @@ async function enrichServerPurchaseFromLateBrowser(
   await routeEvent(tx, updated, dests, { allowSkippedUpgrade: true });
   await projectEventToCdpAndJourneys(tx, updated, { batch });
 
-  // Reconcile previously stored server refunds for this order (occurred_at >= purchase.occurred_at) that were blocked on unknown consent or skipped for missing attribution.
   const enrichedOrderId = strProp(gatedMerged.properties, "order_id") ?? orderId;
   if (!enrichedOrderId) return;
   const refundRows = await tx.db.select().from(events)
@@ -591,7 +558,6 @@ async function storeIngressBatch(
     ? await enforceTrackingPlan(tx, source, plan, incoming, receivedAt)
     : incoming;
   const keys = items.flatMap(({ event, blocked }) => blocked ? [] : correlationKeysFor(event));
-  // Correlation locks precede erasure locks on every ingress path.
   await acquireCorrelationLocks(tx, source.workspaceId, keys);
   if (items.length === 1) {
     const item = items[0]!;
@@ -625,7 +591,6 @@ export async function ingestRaw(deps: Deps, source: SourceRow, raw: unknown[], m
     const id = typeof rec?.event_id === "string" ? rec.event_id : typeof rec?.messageId === "string" ? rec.messageId : null;
     if (!parsed.ok) results[at] = { event_id: id, status: "rejected", issues: parsed.issues };
     else {
-      // A public pixel write key can never elevate itself to server/checkout trust.
       const event = source.kind === "pixel" && parsed.event.source !== "web" && parsed.event.source !== "ios" && parsed.event.source !== "android"
         ? { ...parsed.event, source: "web" as const }
         : parsed.event;
@@ -633,7 +598,6 @@ export async function ingestRaw(deps: Deps, source: SourceRow, raw: unknown[], m
     }
   }
   if (todo.length === 0) return results;
-  // Keep the same workspace plan and received minute if the transaction has to fall back to individual events.
   const plan = await activeTrackingPlan(deps, source.workspaceId);
   const receivedAt = nowOf(deps);
   try {
@@ -641,7 +605,6 @@ export async function ingestRaw(deps: Deps, source: SourceRow, raw: unknown[], m
     for (const [i, { at }] of todo.entries()) results[at] = stored[i]!;
     return results;
   } catch (e) {
-    // A failure a retry may cure (the connection, a restart) is the producer's to retry as a whole. Anything else may belong to one event, and one event must not fail its neighbours.
     if (isTransient(e) || todo.length === 1) throw e;
     deps.log?.({ level: "warn", msg: "batch could not be stored as one; storing its events one by one", events: todo.length, ...errorFacts(e) });
   }
@@ -657,7 +620,6 @@ export async function ingestRaw(deps: Deps, source: SourceRow, raw: unknown[], m
       failed.push(item.at);
     }
   }
-  // Every event failing is a fault of ours (a migration, a constraint), not of the events: answer 5xx so the producer keeps them and retries.
   if (failed.length === todo.length) throw firstError;
   for (const at of failed) results[at] = { event_id: todo.find((x) => x.at === at)!.event.event_id, status: "rejected", issues: [{ path: "", message: "the event could not be stored" }] };
   return results;

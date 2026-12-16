@@ -161,7 +161,6 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
         (SELECT count(*)::int FROM journey_runs WHERE workspace_id = ${w.workspaceId}::uuid) AS runs`);
     assert.deepEqual(counts.rows[0], { profiles: 1000, events: 1000, runs: 0 });
 
-    // A matching cart_updated event mixed into a batch still enrolls the journey accurately.
     await sendBatch(w.writeKey, [
       evt({ event_id: "mix_pv_1", event_name: "page_view", identity: { instance_id: "mix_dev_1" } }),
       evt({ event_id: "mix_cart_1", event_name: "cart_updated", identity: { instance_id: "mix_dev_cart" } }),
@@ -174,7 +173,6 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
 
   it("bulk-projects known-user + traits + identify batches while preserving merges, shared-device isolation, and tombstones", async () => {
     const w = await workspace("batch-known-users");
-    // Pre-seed an anonymous profile that will merge on identify, an existing known profile with attributes, and an erased user.
     await sendBatch(w.writeKey, [
       evt({ event_id: "seed_anon_merge", event_name: "page_view", identity: { instance_id: "merge_dev_1" } }),
       evt({
@@ -188,7 +186,6 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
     ]);
     await erasePerson(t.deps, w.workspaceId, { user_id: "erased_u_1" });
 
-    // 1. Pure 100-event known-user + traits + identify batch stays on the bulk fast path (<=25 SQL queries).
     const pureBatch = Array.from({ length: 100 }, (_, i) =>
       evt({
         event_id: `ku_bulk_${i}`,
@@ -212,7 +209,6 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
       counter.restore();
     }
 
-    // 2. Mixed edge-case batch: attribute JSONB merge on existing profile, anon->known merge fallback, tombstone rejection, and shared-device separation.
     const mixedResults = await sendBatch(w.writeKey, [
       evt({
         event_id: "upd_existing_known",
@@ -246,14 +242,12 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
     assert.deepEqual(mixedResults.map((r: { status: string }) => r.status), ["accepted", "accepted", "rejected", "accepted"]);
     assert.deepEqual(mixedResults[2].issues, [{ path: "identity", message: "person_erased" }]);
 
-    // Verify existing profile preserved `country: "US"` while updating `first_name` and adding `city`.
     const existingProf = await t.db.execute<{ profile_id: string; attributes: Record<string, unknown> }>(sql`
       SELECT p.profile_id, p.attributes
       FROM cdp_profiles p JOIN cdp_identities i USING (workspace_id, profile_id)
       WHERE i.workspace_id = ${w.workspaceId}::uuid AND i.id_type = 'customer_id' AND i.id_value_norm = 'existing_u_1'`);
     assert.deepEqual(existingProf.rows[0]?.attributes, { first_name: "Updated", country: "US", city: "Austin" });
 
-    // Verify shared-device other user got a SEPARATE profile (not merged with existing_u_1).
     const otherProf = await t.db.execute<{ profile_id: string; attributes: Record<string, unknown> }>(sql`
       SELECT p.profile_id, p.attributes
       FROM cdp_profiles p JOIN cdp_identities i USING (workspace_id, profile_id)
@@ -262,7 +256,6 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
     assert.notEqual(otherProf.rows[0]?.profile_id, existingProf.rows[0]?.profile_id);
     assert.deepEqual(otherProf.rows[0]?.attributes, { first_name: "Other" });
 
-    // Verify anon profile absorbed merge_dev_1 + merge_known_1 with endpoints & attributes intact.
     const mergedProf = await t.db.execute<{ profile_id: string; attributes: Record<string, unknown> }>(sql`
       SELECT p.profile_id, p.attributes
       FROM cdp_profiles p JOIN cdp_identities i USING (workspace_id, profile_id)
@@ -273,7 +266,6 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
       SELECT event_id FROM cdp_events WHERE workspace_id = ${w.workspaceId}::uuid AND profile_id = ${mergedProf.rows[0]!.profile_id}::uuid ORDER BY event_id`);
     assert.deepEqual(mergedEvents.rows.map((r) => r.event_id), ["merge_into_known", "seed_anon_merge"]);
 
-    // Verify bulk endpoints & attributes created for the 100 pure known-user events.
     const bulkSummary = await t.db.execute<{ email_eps: number; sms_eps: number; erased_ids: number }>(sql`
       SELECT
         (SELECT count(*)::int FROM cdp_channel_endpoints WHERE workspace_id = ${w.workspaceId}::uuid AND channel = 'email') AS email_eps,

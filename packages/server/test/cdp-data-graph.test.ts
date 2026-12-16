@@ -333,7 +333,6 @@ it("applies workspace privacy to journey personalization and outbound webhook co
   assert.deepEqual(payloads, [{ nickname: "allowed name" }]);
   assert.deepEqual(templated, [{ nickname: "allowed name", label: "personalized only", trigger: {} }]);
 
-  // DNS rebinding to SIIT IPv4-translated IPv6 loopback must be blocked by shared SDK SSRF guard.
   lookup.mock.mockImplementationOnce(async () => [{ address: "::ffff:0:7f00:1", family: 6 }]);
   const enrolledSsrf = await t.call("POST", `${base}/journeys/${journeyId}/enroll`, { admin: true, body: {
     profile_id: profile.json.profile_id, correlation_key: "ssrf_rebind",

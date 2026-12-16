@@ -1,8 +1,3 @@
-// Live Postgres 18 JourneyEngine Timer & Execution Worker:
-// Claims due `journey_runs` via `PostgresJourneyRunner.claimDueBatch()` (`FOR UPDATE SKIP LOCKED` + fenced claimToken),
-// advances each run through its pinned `journey_versions.graph_json` respecting per-node `draft|live|manual|disabled`
-// overlays, dispatches channel actions via `ChannelActionPort` (Campaigns HTTP + local Bell Inbox),
-// handles deferred retries, and retries any pending exit retractions.
 import { createHmac, randomUUID } from "node:crypto";
 import {
   evaluateColumnAccess,
@@ -112,7 +107,6 @@ export async function runJourneyWorkerCycle(
     const now = nowOf(deps);
     const nowIso = now.toISOString();
     try {
-      // Re-check erasure tombstone fail-closed before executing any step!
       if (await isProfileTombstoned(deps.db, item.workspaceId, item.profileId)) {
         const ok = await runner.advanceClaimedRun({
           workspaceId: item.workspaceId,
@@ -261,7 +255,6 @@ export async function runJourneyWorkerCycle(
           const wakeAt = new Date(now.getTime() + node.delaySec * 1000).toISOString();
           contextVars[alreadySleptKey] = true;
           contextVars.__total_steps = totalSteps;
-          // Persist sleep marker, target node, waiting status, wake time, and lease release in ONE fenced atomic update.
           const parked = await deps.db.execute<{ run_id: string }>(
             sql`UPDATE journey_runs
                 SET context_vars = ${JSON.stringify(contextVars)}::jsonb,
@@ -327,7 +320,6 @@ export async function runJourneyWorkerCycle(
           contextVars[waitingKey] = true;
           contextVars.__hold_branches = node.branches.map((b) => b.eventName);
           contextVars.__total_steps = totalSteps;
-          // Register hold context and transition to waiting_event in ONE fenced atomic update (zero missed wake window).
           const parked = await deps.db.execute<{ run_id: string }>(
             sql`UPDATE journey_runs
                 SET context_vars = ${JSON.stringify(contextVars)}::jsonb,
@@ -408,7 +400,6 @@ export async function runJourneyWorkerCycle(
         }
 
         if (node.type === "send_message") {
-          // Fail closed: unconfigured send nodes default to `draft` until explicitly promoted to `live` or `manual`.
           const nodeStatus = nodeStatuses.get(node.id) ?? "draft";
           if (nodeStatus === "draft" || nodeStatus === "disabled") {
             await logStep(node.id, `skipped_${nodeStatus}`);
@@ -420,7 +411,6 @@ export async function runJourneyWorkerCycle(
             curId = node.next;
             continue;
           }
-          // Renew and verify lease ownership + tombstone fresh right before any send side effect.
           if ((await isProfileTombstoned(deps.db, item.workspaceId, item.profileId)) || !(await renewAndVerifyLease())) {
             settled = true;
             break;
@@ -605,15 +595,12 @@ export async function runJourneyWorkerCycle(
           continue;
         }
 
-        // Remaining action tiles (`send_to_destination`, `assign_coupon`, `invoke_governed_action`): log cleanly & advance.
         await logStep(node.id, "advanced", { type: node.type });
         curId = node.next;
       }
 
       if (!settled) {
         if (curId !== null && totalSteps < MAX_TOTAL_NODES_PER_RUN) {
-          // Per-claim step budget reached on a valid multi-node graph (>32 immediate nodes):
-          // checkpoint current_node_id + total step count and yield immediately for the next worker cycle.
           contextVars.__total_steps = totalSteps;
           const yielded = await deps.db.execute<{ run_id: string }>(
             sql`UPDATE journey_runs
@@ -667,7 +654,6 @@ export async function runJourneyWorkerCycle(
     }
   }
 
-  // Retry any pending exit retractions across workspaces with pending rows.
   const pendingWsRes = await deps.db.execute<{ workspace_id: string }>(
     sql`SELECT DISTINCT workspace_id FROM journey_run_steps WHERE outcome = 'retraction_pending' LIMIT 25`,
   );
@@ -689,5 +675,4 @@ export async function runJourneyWorkerCycle(
   };
 }
 
-/** Convenience helper returning a fresh workerId for a Connections Journey worker process. */
 export const newJourneyWorkerId = (prefix = "conn-journey"): string => `${prefix}:${process.pid}:${randomUUID().slice(0, 8)}`;

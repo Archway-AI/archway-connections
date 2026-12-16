@@ -575,7 +575,6 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
             (SELECT count(*)::int FROM retl_sync_state WHERE sync_id = ${syncId}::uuid) AS sync_state`);
         assert.deepEqual(counts.rows[0], { profiles: 200, identities: 600, endpoints: 400, cdp_events: 200, sync_state: 200 });
 
-        // Update 100 rows and verify incremental diff + JSONB attribute merge stays bounded.
         const updatedRows = rows200.map((r, i) => (i < 100 ? { ...r, first_name: `Updated${i}` } : r));
         counter.reset();
         const res2 = await runRetlSync(cdpApp.deps, syncId, { driver: { async query() { return updatedRows; } } });
