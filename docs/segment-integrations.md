@@ -22,17 +22,22 @@ Use the exact adapter type or a listed alias. When aliases disagree, false wins.
 
 | Adapter type | Accepted aliases |
 | --- | --- |
-| `ga4` | GA4, Google Analytics 4, Google Analytics 4 (Actions) |
+| `segment` | Segment.io, Segment |
+| `amplitude` | Amplitude, Amplitude (Actions), Actions Amplitude |
+| `bigquery` | BigQuery, Google BigQuery |
+| `ga4` | GA4, Google Analytics 4, Google Analytics 4 (Actions), Actions Google Analytics 4, Google Analytics 4 Cloud |
 | `meta` | Meta, Facebook Conversions API, Facebook Conversions API (Actions) |
 | `tiktok` | TikTok, TikTok Conversions, TikTok Conversions (Actions) |
 | `google_ads_data_manager` | Google Ads Data Manager |
 | `google_ads` | Use the adapter type for this legacy transport |
 | `klaviyo` | Klaviyo, Klaviyo (Actions) |
 | `clickhouse` | ClickHouse |
-| `webhook` | Webhooks, Webhooks (Actions) |
-| `slack` | Slack |
+| `webhook` | Webhook, Webhooks, Webhooks (Actions) |
+| `slack` | Slack, Slack (Actions), Actions Slack |
 | `posthog` | PostHog |
 | `hubspot` | HubSpot |
+
+Recognition of an integration name does not imply a direct adapter exists. [Temporary forwarding](migrate-from-segment.md) requires permission for both the Segment transport and the intended vendor.
 
 The names Google Ads, Google Ads (Actions) and Google Ads (Gtag) can suppress both Google Ads transports. TikTok Pixel can suppress `tiktok` and Facebook Pixel can suppress `meta`. A positive flag on any of these names cannot enable a related transport over `All: false`. Segment’s default Salesforce exclusion is recognized without requiring a Salesforce adapter.
 
