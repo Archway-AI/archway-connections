@@ -24,7 +24,12 @@ export type Item = z.infer<typeof Item>;
 const money = { currency: currency.optional(), value_minor: minor.optional() };
 const base = z.object({}).passthrough();
 const withItems = base.extend({ ...money, items: z.array(Item).max(200).optional() });
-const checkout = withItems.extend({ checkout_id: id.optional(), coupon: z.string().max(128).optional(), step: z.string().max(64).optional() });
+const checkout = withItems.extend({
+  checkout_id: id.optional(), coupon: z.string().max(128).optional(), step: z.string().max(64).optional(),
+  order_total_minor: minor.optional(), subtotal_minor: minor.optional(), shipping_minor: minor.optional(),
+  tax_minor: minor.optional(), discount_minor: minor.optional(),
+});
+const order = checkout.extend({ order_id: id, currency, value_minor: minor, revenue_minor: minor.optional() });
 const promotion = base.extend({ promotion_id: id.optional(), promotion_name: z.string().max(256).optional(), creative: z.string().max(256).optional(), slot: z.string().max(128).optional() });
 const messaging = base.extend({
   channel: z.enum(["email", "sms", "push", "in_app", "feed"]).optional(),
@@ -76,10 +81,10 @@ export const EVENT_REGISTRY = {
   checkout_started: { family: "commerce", properties: checkout },
   checkout_step: { family: "commerce", properties: checkout },
   /** The browser's report that an order completed. Not authoritative for money. */
-  purchase_observed: { family: "commerce", properties: checkout.extend({ order_id: id, currency, value_minor: minor }) },
+  purchase_observed: { family: "commerce", properties: order },
   /** The server's verified paid order. Authoritative. */
-  purchase: { family: "commerce", properties: checkout.extend({ order_id: id, currency, value_minor: minor, shipping_minor: minor.optional(), tax_minor: minor.optional() }) },
-  refund: { family: "commerce", properties: withItems.extend({ order_id: id, currency, value_minor: minor, refund_id: id.optional() }) },
+  purchase: { family: "commerce", properties: order },
+  refund: { family: "commerce", properties: withItems.extend({ order_id: id, currency, value_minor: minor, refund_id: id.optional(), refund_minor: minor.optional(), cumulative_refund_minor: minor.optional() }) },
   checkout_abandoned: { family: "commerce", properties: checkout.extend({ cart_id: id.optional(), recovery_url: z.string().max(2048).optional() }) },
   fulfillment_created: { family: "commerce", properties: base.extend({ order_id: id }) },
   // Lifecycle (5)

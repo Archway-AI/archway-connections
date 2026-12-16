@@ -161,6 +161,9 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
     const h = hooks.shopify!;
     const event = await accept(h, order, "order_completed", "orders/create");
     assert.equal(event.properties.value_minor, 3001);
+    assert.equal(event.properties.subtotal_minor, 3001);
+    assert.equal(event.properties.order_total_minor, 3400);
+    assert.equal(event.properties.revenue_minor, undefined);
     assert.equal(event.properties.currency, "USD");
     assert.equal(event.traits.email, "buyer@example.test");
     assert.equal(event.identity.user_id, `shopify:${h.id}:819`);
@@ -172,6 +175,7 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
     const refunded = await accept(h, refund, "order_refunded", "refunds/create");
     assert.equal(refunded.properties.order_id, "512");
     assert.equal(refunded.properties.value_minor, 310);
+    assert.equal(refunded.properties.refund_minor, 310);
     for (const invalid of [{ ...tx, status: "pending" }, { ...tx, currency: "EUR" }]) {
       assert.equal((await send(h, { ...refund, transactions: [tx, invalid] }, { headers: { "x-shopify-topic": "refunds/create" } })).code, 400);
     }
@@ -322,6 +326,7 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
     const next = { id: "re_two", amount: 150, payment_intent: { id: "pi_order" } };
     const second = await accept(h, refund("evt_next", "charge.refund.updated", next), "order_refunded");
     assert.equal(second.properties.value_minor, 150);
+    assert.equal(second.properties.refund_minor, 150);
     assert.equal(second.properties.order_id, "pi_order");
     assert.notEqual(first.event_id, second.event_id);
     for (const type of ["refund.created", "refund.updated", "charge.refund.updated"]) {
@@ -373,6 +378,8 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
       const body = stripe("evt_" + kind, kind, fields);
       const event = await accept(h, body, name);
       assert.equal(event.properties.value_minor, amount);
+      assert.equal(event.properties.order_total_minor, kind === "checkout.session.completed" ? amount : undefined);
+      assert.equal(event.properties.revenue_minor, undefined);
       assert.equal(event.identity.user_id, `stripe:${h.id}:cus_921`);
     }
   });

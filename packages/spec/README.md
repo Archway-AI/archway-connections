@@ -36,6 +36,36 @@ if (parsed.ok) {
 - `@archwayai/connections-spec` — `PROTOCOL_VERSION` (`"archway.event.v1"`), `EventEnvelope`, `BatchBody`, `EVENT_REGISTRY`, `CANONICAL_EVENT_NAMES`, `parseEvent`, `hasStatedConsent`, `applyConsentGate`, `effectiveScope`, `satisfies`, `personKeys`, `personKeysOf`, `reconcileEffectiveAt`, `sanitizeIdentityId`, `POISON_ID_SENTINELS`, `ColumnPrivacy`, `CanonicalEventDef`, `CanonicalPropertyDef`, `toMajor`, `toMinor`, `SHOPIFY_EVENT_ALIASES`, `PIXEL_EVENT_ALIASES`, `SEGMENT_EVENT_ALIASES`, `toSnakeEventName`, and TypeScript types.
 - `@archwayai/connections-spec/schema.json` — JSON Schema (draft 2020-12) generated from `EventEnvelope`.
 
+## Look up event fields
+
+Use `lookupEventFields({ field: "anonymousId" })` to get the v1 path `identity.instance_id`. Use `lookupEventFields({ field: "total", event_name: "refund" })` to disambiguate a refund from a purchase. Omit both arguments for the full `EVENT_FIELD_CATALOG`.
+
+The packaged JSON Schema contains the same catalog under `x-archway-fields` and the decimal scale rules under `x-archway-money`. These extensions describe the event. Call `parseEvent` for normalization and event-specific validation. Custom properties, integration names and extra traits are open dictionaries. A match describes a known field and does not grant permission to read or send it. Apply the consent gate and workspace taxonomy before use.
+
+- The visitor alias `anonymous_id` refers to the browser or installation. The v1 wire ID wins over conflicting aliases. Only the surviving identifier participates in matching. The source user ID, session ID, device ID, group ID and resolved profile ID serve different purposes. The authenticated tenant determines workspace scope.
+- `aliases` lists alternate spellings for canonical events, narrowed by `aliasEvents` when present. Signed webhook events have their own source mappings. `majorAliases` identifies decimal inputs. `sourceMappings` applies only inside the named adapter. `webhookEvents` identifies extra events emitted by signed source adapters. An agent writing a filter should select the exact canonical path, event and currency.
+- Keep stored amounts in integer minor units and use `moneyView(event)` for exact decimal strings. A missing amount is unknown. `formatMinor(12345, "KWD")` returns `"12.345"`. For this protocol, three-letter codes outside the listed zero- and three-decimal sets default to two places. Supply the currency explicitly.
+- Count trusted `purchase` events once. A `purchase_observed` can carry the same amounts as the server event. Only `revenue_minor` means reported merchandise revenue after discounts and before shipping and tax. Keep `order_total_minor`, `subtotal_minor`, `shipping_minor`, `tax_minor` and `discount_minor` separate. A discount is already reflected in revenue. A positive `refund_minor` can include tax or shipping. Subtract it once from the corresponding order total for net order value. Item `price_minor` is a unit price.
+- `value_minor` retains its legacy source-specific meaning for existing mappings. Do not add it to named amounts or infer revenue from it. The CDP uses explicit order totals and refund amounts first for order-based scoring and falls back to legacy values for older records. For new cumulative-only engine reports it uses the larger of the highest snapshot and the sum of individual refunds. This conservative rule can undercount when feeds overlap only partially. Historical records are unchanged. Older unmarked snapshots cannot be distinguished from individual refunds.
+
+For example, this PostgreSQL query counts known merchandise revenue from the consented CDP projection in each currency. It takes the latest explicit amount per order and excludes historical purchases without recorded trust. Bind the authenticated workspace as the first parameter.
+
+```sql
+WITH orders AS (
+  SELECT DISTINCT ON (properties->>'order_id')
+         properties->>'currency' AS currency,
+         (properties->>'revenue_minor')::numeric AS revenue_minor
+  FROM cdp_events
+  WHERE workspace_id = $1 AND event_name = 'purchase' AND source_trust >= 2
+    AND jsonb_typeof(properties->'revenue_minor') = 'number'
+    AND properties->>'order_id' IS NOT NULL AND properties->>'currency' IS NOT NULL
+  ORDER BY properties->>'order_id', effective_at DESC, event_id DESC
+)
+SELECT currency, sum(revenue_minor) AS revenue_minor FROM orders GROUP BY currency;
+```
+
+In ClickHouse, use `instance_id AS anonymous_id` and read named amounts from `properties_json` with `JSONExtract(properties_json, 'revenue_minor', 'Nullable(Int64)')`. Keep missing fields nullable. Use the trusted CDP projection for authoritative revenue unless your warehouse also records verified source authority.
+
 ## License
 
 Apache-2.0. See [LICENSE](./LICENSE) and [NOTICE](./NOTICE).

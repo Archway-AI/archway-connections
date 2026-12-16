@@ -1,7 +1,10 @@
 // Transport-agnostic agent tool registry powering both the MCP stdio server and the archway-connections CLI.
 // Read/dry-run tools execute directly; mutating tools emit a structured Decision Card proposal by default
 // and only execute when confirm=true AND allowMutations=true (CONNECTIONS_MCP_ALLOW_MUTATIONS=1).
-import { applyConsentGate, ConsentScope, effectiveScope, EventName, parseEvent, verifyWebhookSignature } from "@archwayai/connections-spec";
+import {
+  applyConsentGate, ConsentScope, currencyExponent, effectiveScope, EventName, formatMinor,
+  lookupEventFields, parseEvent, PROTOCOL_VERSION, toMinor, verifyWebhookSignature,
+} from "@archwayai/connections-spec";
 import { evaluateFilter, FilterInputSchema, formatFilterExpression, validateExternalWarehouseSql, validateReadOnlySql } from "@archwayai/connections-sdk";
 import { z } from "zod";
 import { isCdpTraitKey } from "./admin-client.ts";
@@ -62,6 +65,17 @@ function validateRetlSql(query: string, driver: z.infer<typeof RetlDriver>) {
   return driver === "postgres" || driver === "clickhouse" ? validateReadOnlySql(query) : validateExternalWarehouseSql(query);
 }
 
+const DescribeFields = z.strictObject({
+  field: z.string().trim().min(1).max(256).describe("Canonical path, name or alias such as identity.instance_id, anonymous_id or revenue").optional(),
+  event_name: EventName.describe("Canonical event name, e.g. purchase or refund").optional(),
+});
+
+const MoneyInput = z.strictObject({
+  currency: z.string().regex(/^[A-Za-z]{3}$/).toUpperCase().describe("Three-letter currency code, e.g. USD, JPY or KWD"),
+  minor: z.int().nonnegative().describe("Amount in integer minor units").optional(),
+  decimal: z.string().max(128).regex(/^\d+(?:\.\d+)?$/).describe("Major-unit decimal string, e.g. 12.34").optional(),
+}).refine((input) => (input.minor === undefined) !== (input.decimal === undefined), "Supply exactly one of minor or decimal");
+
 const FilterArgSchema = z.union([
   z.string().min(1).max(2048),
   z.record(z.string(), z.unknown()),
@@ -106,6 +120,35 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const list: ToolDefinition<any>[] = [
     // ---- Offline / Local Tools (zero network, zero secrets required) ----
+    {
+      name: "connections_describe_fields",
+      description:
+        "Look up event fields, aliases, units, privacy and applicable events offline. Omit both arguments for the full catalog. Use event_name to resolve ambiguous aliases such as total. Returns metadata only.",
+      inputSchema: DescribeFields,
+      annotations: READ_LOCAL,
+      async execute(input: z.infer<typeof DescribeFields>) {
+        const fields = lookupEventFields(input);
+        const result = { version: PROTOCOL_VERSION, fields };
+        if (!fields.length) return { ...result, message: "No matching fields in this catalog. Check the field and event_name." };
+        if (input.field && fields.length > 1) {
+          return { ...result, message: "Ambiguous field. Specify event_name or a canonical path to select one match." };
+        }
+        return result;
+      },
+    },
+    {
+      name: "connections_money",
+      description:
+        "Convert one nonnegative amount offline. Supply currency and exactly one of minor (safe integer) or decimal (major-unit string). Extra decimal digits round half up. Returns minor units, currency exponent and an exact decimal string.",
+      inputSchema: MoneyInput,
+      annotations: READ_LOCAL,
+      async execute(input: z.infer<typeof MoneyInput>) {
+        const { currency } = input;
+        const minor = input.minor ?? toMinor(input.decimal, currency);
+        if (minor === undefined) return { error: "Amount exceeds the safe integer range in minor units." };
+        return { currency, exponent: currencyExponent(currency), minor, decimal: formatMinor(minor, currency) };
+      },
+    },
     {
       name: "connections_evaluate_filter",
       description:

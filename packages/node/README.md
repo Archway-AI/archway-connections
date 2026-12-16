@@ -53,3 +53,21 @@ if (!verified.ok) throw new Error(verified.reason);
 ## License
 
 Apache-2.0 — see [LICENSE](./LICENSE) and [NOTICE](./NOTICE).
+
+### Visitor and order fields
+
+`anonymous_id` and `anonymousId` identify the same visitor as `instance_id`. The SDK sends one `identity.instance_id`. Use `userId` for the logged-in account and `sessionId` for the visit.
+
+```ts
+client.trackOrder({
+  orderId: "ord_1001",
+  anonymous_id: "visitor_5",
+  currency: "USD",
+  revenue: "29.00",
+  total: "34.00",
+  taxMinor: 200,
+  shippingMinor: 300,
+});
+```
+
+`revenue` is the merchandise amount after discounts, excluding shipping and tax. `total` includes both. These decimal inputs become separate integer amounts. Supply only the amounts you know. The compatibility field `value_minor` takes an explicit `valueMinor` first, then the order total, then reported revenue.

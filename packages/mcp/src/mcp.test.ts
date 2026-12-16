@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
 import { signWebhookBody } from "@archwayai/connections-spec";
@@ -119,9 +120,14 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
     // ping
     assert.deepEqual(replies[1], { jsonrpc: "2.0", id: 1, result: {} });
 
-    // tools/list returns all 52 tools with clean JSON Schemas and annotations
+    // tools/list returns all tools with clean JSON Schemas and annotations
     const tools = (replies[2]!.result as { tools: { name: string; inputSchema: unknown; annotations: { readOnlyHint: boolean } }[] }).tools;
-    assert.equal(tools.length, 52);
+    assert.equal(tools.length, 54);
+    for (const name of ["connections_describe_fields", "connections_money"]) {
+      assert.deepEqual(tools.find((t) => t.name === name)?.annotations, {
+        readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false,
+      });
+    }
     assert.ok(tools.every((t) => t.inputSchema && typeof t.inputSchema === "object"));
     assert.equal(tools.find((t) => t.name === "connections_list_catalog")?.annotations.readOnlyHint, true);
     assert.equal(tools.find((t) => t.name === "connections_run_retl_sync")?.annotations.readOnlyHint, false);
@@ -155,6 +161,75 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
     assert.equal((replies[8]!.error as { code: number }).code, -32600);
     // Malformed JSON returns -32700
     assert.equal((replies[9]!.error as { code: number }).code, -32700);
+  });
+
+  it("describes canonical fields over real stdio, without a workspace or credentials", () => {
+    const call = (args: object) => ({ method: "tools/call", params: { name: "connections_describe_fields", arguments: args } });
+    const messages = [
+      { method: "resources/list" },
+      { method: "resources/read", params: { uri: "archway://connections/spec/event-schema" } },
+      call({ field: "anonymous_id" }),
+      call({ field: "revenue", event_name: "purchase" }),
+      call({ field: "revenue", event_name: "page_view" }),
+      call({ field: "unknown_field" }),
+      call({ field: "a".repeat(257) }),
+      call({ field: "anonymous_id", event: { user_id: "example" } }),
+      { method: "tools/call", params: { name: "connections_money", arguments: { currency: "usd", decimal: "1.005" } } },
+    ];
+    const input = messages.map((msg, id) => JSON.stringify({ jsonrpc: "2.0", id, ...msg })).join("\n") + "\n";
+    const proc = spawnSync(process.execPath, ["mcp-main.ts"], { cwd: import.meta.dirname, env: {}, input, encoding: "utf8" });
+    assert.equal(proc.status, 0, proc.stderr);
+    const replies = proc.stdout.trim().split("\n").map((line) => JSON.parse(line).result);
+    assert.equal(replies.length, messages.length);
+    assert.match(replies[0].resources[0].description, /archway\.event\.v1/);
+    const schema = JSON.parse(replies[1].contents[0].text);
+    const catalog = schema["x-archway-fields"];
+    assert.ok(Array.isArray(catalog));
+    const identity = replies[2].structuredContent;
+    assert.equal(identity.version, "archway.event.v1");
+    assert.equal(identity.fields.length, 1);
+    assert.equal(identity.fields[0].path, "identity.instance_id");
+    assert.ok(identity.fields[0].privacy);
+    assert.ok(identity.fields[0].aliases.includes("anonymous_id"));
+    const purchase = replies[3].structuredContent;
+    assert.equal(purchase.fields.length, 1);
+    assert.equal(purchase.fields[0].path, "properties.revenue_minor");
+    assert.ok(purchase.fields[0].unit);
+    assert.equal(purchase.fields[0].currency, "properties.currency");
+    for (const field of [identity.fields[0], purchase.fields[0]]) {
+      assert.deepEqual(catalog.find((item) => item.path === field.path), field);
+    }
+    for (const reply of replies.slice(4, 6)) {
+      assert.deepEqual(reply.structuredContent.fields, []);
+      assert.match(reply.structuredContent.message, /no .*match/i);
+    }
+    for (const reply of replies.slice(6, 8)) assert.equal(reply.isError, true);
+    assert.deepEqual(replies[8].structuredContent, { currency: "USD", exponent: 2, minor: 101, decimal: "1.01" });
+  });
+
+  it("converts exactly one explicit money amount offline, including the safe integer limit", async () => {
+    const server = new ConnectionsMcpServer({ ctx: { allowMutations: false, env: {}, now: () => FIXED_NOW } });
+    const call = async (args: object) => {
+      const reply = await server.handleMessage({
+        jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "connections_money", arguments: args },
+      });
+      return reply?.result as { structuredContent?: unknown; isError?: boolean };
+    };
+    for (const result of [
+      { currency: "USD", exponent: 2, minor: Number.MAX_SAFE_INTEGER, decimal: "90071992547409.91" },
+      { currency: "KWD", exponent: 3, minor: 120, decimal: "0.120" },
+      { currency: "JPY", exponent: 0, minor: 0, decimal: "0" },
+    ]) {
+      assert.deepEqual((await call({ currency: result.currency, minor: result.minor })).structuredContent, result);
+      assert.deepEqual((await call({ currency: result.currency, decimal: result.decimal })).structuredContent, result);
+    }
+    for (const invalid of [
+      {}, { minor: 1, decimal: "0.01" }, { minor: 1.1 }, { minor: -1 }, { minor: Number.MAX_SAFE_INTEGER + 1 },
+      { decimal: "90071992547409.92" }, { decimal: 12.34 }, { decimal: "1e2" }, { decimal: "-1" },
+      { currency: "US", minor: 1 }, { currency: undefined, minor: 1 },
+    ]) {
+      assert.equal((await call({ currency: "USD", ...invalid })).isError, true, JSON.stringify(invalid));
+    }
   });
 
   it("enforces two-key Decision Card gate on mutating tools (confirm=false -> proposal, confirm=true without env -> mutations_disabled, both -> executes)", async () => {
@@ -230,7 +305,7 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
     assert.deepEqual(calls.at(-1)?.body, { event_filter: { include: ["page_view"], exclude: ["purchase"] } });
   });
 
-  it("CLI executes offline filter test, SQL validation, and verify-webhook cleanly", async () => {
+  it("CLI supports offline lookup, conversion, filtering, SQL validation and webhook verification", async () => {
     const run = async (argv: string[], env: Record<string, string> = {}) => {
       const stdout = new PassThrough();
       const stderr = new PassThrough();
@@ -241,6 +316,26 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
       const code = await runCli(argv, { stdin: new PassThrough(), stdout, stderr, env, now: () => FIXED_NOW });
       return { code, out, err };
     };
+
+    const fields = await run(["describe-fields", "revenue", "--event-name", "purchase"]);
+    assert.equal(fields.code, 0, fields.err);
+    assert.equal(JSON.parse(fields.out).fields[0].path, "properties.revenue_minor");
+    const ambiguous = await run(["describe-fields", "total"]);
+    assert.equal(ambiguous.code, 0, ambiguous.err);
+    const { fields: matches, message } = JSON.parse(ambiguous.out);
+    assert.deepEqual(matches.map((field: { path: string }) => field.path).sort(), ["properties.order_total_minor", "properties.refund_minor"]);
+    assert.match(message, /event_name/);
+    const refund = await run(["describe-fields", "total", "--event-name", "refund"]);
+    assert.equal(JSON.parse(refund.out).fields[0].path, "properties.refund_minor");
+    const money = await run(["money", "--currency", "USD", "--decimal", "12.34"]);
+    assert.equal(money.code, 0, money.err);
+    assert.equal(JSON.parse(money.out).minor, 1234);
+    const yen = await run(["money", "--currency", "JPY", "--minor", "1234"]);
+    assert.equal(yen.code, 0, yen.err);
+    assert.equal(JSON.parse(yen.out).decimal, "1234");
+    for (const invalid of ["", "1e2", "0x01", "9007199254740990.1"]) {
+      assert.equal((await run(["money", "--currency", "USD", "--minor", invalid])).code, 2);
+    }
 
     const f = await run(["filter", "test", 'event_name == "purchase" && properties.value_minor >= 5000']);
     assert.equal(f.code, 0, f.err);

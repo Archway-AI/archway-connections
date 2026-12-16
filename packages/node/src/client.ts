@@ -42,6 +42,7 @@ export type CommonEventInput = {
   userId?: string;
   user_id?: string;
   anonymousId?: string;
+  anonymous_id?: string;
   instance_id?: string;
   sessionId?: string;
   session_id?: string;
@@ -112,7 +113,9 @@ export type OrderItemInput = {
 export type TrackOrderInput = CommonEventInput & {
   orderId: string;
   currency: string;
-  /** Exact decimal amount (converted via `toMinor(total, currency)`). Mutually exclusive with `valueMinor`. */
+  /** Merchandise revenue after discounts, excluding tax and shipping, in major units. */
+  revenue?: number | string;
+  /** Full order total including tax and shipping, in major units. */
   total?: number | string;
   /** Exact integer minor units (e.g. cents for USD, yen for JPY). Takes precedence if both provided. */
   valueMinor?: number;
@@ -472,20 +475,21 @@ export class ConnectionsClient {
     if (!currency || currency.length !== 3) {
       return this.rejectInvalid(input, "purchase", [{ path: "properties.currency", message: "trackOrder requires a 3-letter ISO currency code" }]);
     }
-    let valueMinor: number;
-    if (input.valueMinor !== undefined) {
-      if (typeof input.valueMinor !== "number" || !Number.isSafeInteger(input.valueMinor) || input.valueMinor < 0) {
-        return this.rejectInvalid(input, "purchase", [{ path: "properties.value_minor", message: "trackOrder valueMinor must be a non-negative safe integer" }]);
+    const total = toMinor(input.total, currency);
+    const revenue = toMinor(input.revenue, currency);
+    for (const [key, raw, minor] of [
+      ["order_total_minor", input.total, total],
+      ["revenue_minor", input.revenue, revenue],
+    ] as const) {
+      if (raw === undefined) continue;
+      const existing = input.properties?.[key];
+      if (minor === undefined || minor < 0 || (existing !== undefined && existing !== minor)) {
+        return this.rejectInvalid(input, "purchase", [{ path: "properties." + key, message: "Invalid or conflicting trackOrder amount" }]);
       }
-      valueMinor = input.valueMinor;
-    } else if (input.total !== undefined) {
-      const minor = toMinor(input.total, currency);
-      if (minor === undefined || minor < 0) {
-        return this.rejectInvalid(input, "purchase", [{ path: "properties.value_minor", message: "trackOrder total must be a valid non-negative decimal" }]);
-      }
-      valueMinor = minor;
-    } else {
-      return this.rejectInvalid(input, "purchase", [{ path: "properties.value_minor", message: "trackOrder requires valueMinor or total" }]);
+    }
+    const valueMinor = input.valueMinor ?? total ?? revenue;
+    if (valueMinor === undefined || !Number.isSafeInteger(valueMinor) || valueMinor < 0) {
+      return this.rejectInvalid(input, "purchase", [{ path: "properties.value_minor", message: "trackOrder requires a valid valueMinor, total or revenue" }]);
     }
     const eventId = input.event_id ?? input.eventId ?? input.messageId ?? `purchase_${orderId}`;
     const props: Record<string, unknown> = {
@@ -493,6 +497,8 @@ export class ConnectionsClient {
       order_id: orderId,
       currency,
       value_minor: valueMinor,
+      ...(total !== undefined ? { order_total_minor: total } : {}),
+      ...(revenue !== undefined ? { revenue_minor: revenue } : {}),
       ...(input.items ? { items: input.items } : {}),
       ...(input.coupon ? { coupon: input.coupon } : {}),
       ...(input.shippingMinor !== undefined ? { shipping_minor: input.shippingMinor } : {}),
@@ -594,7 +600,7 @@ export class ConnectionsClient {
     const eventId = this.resolveEventId(input, prefix);
     const occurredAt = isoOf(input.occurred_at ?? input.occurredAt ?? input.timestamp, now);
     const userId = input.user_id ?? input.userId;
-    const instanceId = input.instance_id ?? input.anonymousId;
+    const instanceId = input.instance_id ?? input.anonymousId ?? input.anonymous_id;
     const sessionId = input.session_id ?? input.sessionId;
     const identity: Record<string, string> = {};
     if (userId) identity.user_id = userId;

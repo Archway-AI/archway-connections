@@ -27,6 +27,10 @@ Agent-first **Model Context Protocol (MCP) server** and **CLI** for [Archway Con
 
 ```bash
 # Offline tools (no server required)
+archway-connections describe-fields anonymous_id
+archway-connections describe-fields total --event-name refund
+archway-connections money --currency USD --decimal 12.34
+archway-connections money --currency KWD --minor 120
 archway-connections filter test 'event_name == "purchase" && properties.value_minor >= 5000'
 archway-connections retl validate-sql "SELECT user_id, ltv_cents FROM customers"
 archway-connections verify-webhook --signature "$SIG" --secret-env WEBHOOK_SECRET --body "$RAW_BODY"
@@ -39,6 +43,26 @@ archway-connections retl preview my-shop <sync-id>
 # Approval-gated execution (prints Decision Card proposal unless --confirm + CONNECTIONS_MCP_ALLOW_MUTATIONS=1)
 archway-connections retl run my-shop <sync-id>
 ```
+
+## Event fields and money
+
+Both tools run locally without credentials. They use the event specification bundled
+with the installed package and never read workspace data.
+
+- `connections_describe_fields` accepts an optional `field` (path, name or alias) and
+  `event_name`. It returns the protocol version and matching field definitions,
+  including units and privacy information. Omit both for the full catalog. An
+  unknown field returns an empty list with a message. An ambiguous alias returns
+  every match. For example, `total` maps to `properties.order_total_minor` on a
+  purchase and `properties.refund_minor` on a refund. Use
+  `archway://connections/spec/event-schema` to read the complete JSON Schema.
+- `connections_money` accepts a three-letter currency code and exactly one of
+  `minor` (a nonnegative safe integer) or `decimal` (a nonnegative major-unit
+  decimal string). It rounds extra decimal places half up, as the spec does.
+  For example, `{"currency":"KWD","minor":120}` returns
+  `{"currency":"KWD","exponent":3,"minor":120,"decimal":"0.120"}`.
+  The result expresses the same currency in both units. The tool checks the code
+  format and uses the spec’s default exponent of two for unlisted codes.
 
 ## License
 

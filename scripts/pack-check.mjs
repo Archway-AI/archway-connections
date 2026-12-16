@@ -143,7 +143,7 @@ try {
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readdirSync } from "node:fs";
-import { parseEvent, applyConsentGate, hasStatedConsent } from "@archwayai/connections-spec";
+import { parseEvent, applyConsentGate, hasStatedConsent, lookupEventFields, EVENT_FIELD_CATALOG, moneyView } from "@archwayai/connections-spec";
 import schema from "@archwayai/connections-spec/schema.json" with { type: "json" };
 import { EnvCredentialSource, sha256Hex, parseFilterExpression, evaluateFilter, describeAdapter, validateReadOnlySql } from "@archwayai/connections-sdk";
 import { recordingFetch } from "@archwayai/connections-sdk/testing";
@@ -167,6 +167,9 @@ assert.equal(parsed.ok, true);
 assert.equal(hasStatedConsent({ context: { consent: { categoryPreferences: { Analytics: true } } } }), true);
 assert.equal(applyConsentGate(parsed.event).event_name, "page_view");
 assert.equal(schema.title, "ArchwayEvent");
+assert.deepEqual(schema["x-archway-fields"], EVENT_FIELD_CATALOG);
+assert.equal(lookupEventFields({field:"anonymousId"})[0].path, "identity.instance_id");
+assert.deepEqual(moneyView({event_name:"purchase", properties:{revenue_minor:12345, currency:"KWD"}}), {revenue:"12.345"});
 assert.equal(typeof sha256Hex("test"), "string");
 assert.equal(typeof recordingFetch([]).fetch, "function");
 assert.ok(new EnvCredentialSource({}) instanceof EnvCredentialSource);
@@ -186,9 +189,9 @@ const flushed = await nodeSdk.close();
 assert.equal(flushed.accepted, 1);
 const mcp = new ConnectionsMcpServer({ ctx: { allowMutations: false, env: {}, now: () => new Date("2026-12-11T12:00:00Z") } });
 const listRes = await mcp.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-assert.equal(listRes.result.tools.length, 52);
+assert.equal(listRes.result.tools.length, 54);
 for (const name of [
-  "connections_get_tracking_plan", "connections_list_contract_violations", "connections_put_tracking_plan",
+  "connections_describe_fields", "connections_money", "connections_get_tracking_plan", "connections_list_contract_violations", "connections_put_tracking_plan",
   "cdp_get_data_graph", "cdp_put_data_graph", "cdp_get_idr_policy", "cdp_put_idr_policy",
   "cdp_list_idr_conflicts", "cdp_list_accounts", "cdp_get_account", "cdp_split_profile",
   "cdp_list_traits", "cdp_upsert_trait", "cdp_delete_trait", "cdp_compute_traits", "cdp_compute_scores",

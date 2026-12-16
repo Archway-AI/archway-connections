@@ -20,6 +20,8 @@ const HELP = `archway-connections v${MCP_SERVER_VERSION} — Agent-first CLI & M
 
 Usage:
   archway-connections mcp                                         Start MCP JSON-RPC 2.0 stdio server
+  archway-connections describe-fields [field] [--event-name X]    Look up event field paths, aliases and units offline
+  archway-connections money --currency CODE (--minor N | --decimal D)   Convert minor units and decimal amounts offline
   archway-connections catalog                                     List destination adapter manifests & schemas
   archway-connections workspaces                                  List configured workspaces
   archway-connections sources <workspace>                         List sources in a workspace
@@ -102,6 +104,9 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         reason: { type: "string" },
         limit: { type: "string" },
         "event-name": { type: "string" },
+        currency: { type: "string" },
+        minor: { type: "string" },
+        decimal: { type: "string" },
         "destination-id": { type: "string" },
         "source-id": { type: "string" },
         status: { type: "string" },
@@ -188,6 +193,14 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
       case "tracking-plans": return await invoke("connections_get_tracking_plan", { workspace: positionals[1] });
       case "tracking-violations": return await invoke("connections_list_contract_violations", { workspace: positionals[1] });
       case "tracking-plan-put": return await invoke("connections_put_tracking_plan", { ...parseJsonArg("--plan-json", values["plan-json"]), workspace: positionals[1], confirm: values.confirm, approval_digest: values["approval-digest"] });
+      case "describe-fields":
+        return await invoke("connections_describe_fields", { field: positionals[1], event_name: values["event-name"] });
+      case "money":
+        return await invoke("connections_money", {
+          currency: values.currency,
+          minor: values.minor !== undefined && /^\d+$/.test(values.minor) ? Number(values.minor) : values.minor,
+          decimal: values.decimal,
+        });
       case "catalog":
         return await invoke("connections_list_catalog", {});
       case "workspaces":

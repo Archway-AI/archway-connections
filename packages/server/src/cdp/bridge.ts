@@ -332,7 +332,7 @@ function projectionEffectiveAt(row: EventRow, event: ArchwayEvent): string {
   }).effectiveAt;
 }
 
-const PROVENANCE_EVENTS = new Set(["refund", "message_opened", "message_clicked"]);
+const PROVENANCE_EVENTS = new Set(["purchase", "refund", "message_opened", "message_clicked"]);
 
 type CdpEventProjection = {
   row: EventRow; event: ArchwayEvent; profileId: string; effectiveAt: string; createdAt: string;
@@ -1282,12 +1282,14 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
 
   if (row.eventName === "purchase" && row.trust >= 2) {
     const orderId = typeof event.properties?.order_id === "string" ? event.properties.order_id.trim() : "";
-    const valueMinor = typeof event.properties?.value_minor === "number" && Number.isFinite(event.properties.value_minor) ? Math.trunc(event.properties.value_minor) : 0;
+    // The compatibility value can be merchandise revenue even when an inclusive order total was sent.
+    const total = event.properties.order_total_minor ?? event.properties.value_minor;
+    const totalMinor = typeof total === "number" && Number.isSafeInteger(total) ? total : 0;
     const currency = typeof event.properties?.currency === "string" && event.properties.currency.trim() ? event.properties.currency.trim().toUpperCase() : "USD";
     if (orderId) {
       await tx.db.execute(
         sql`INSERT INTO commerce_orders (workspace_id, order_id, profile_id, total_minor, currency, status, created_at)
-            VALUES (${row.workspaceId}::uuid, ${orderId}, ${primaryProfile}::uuid, ${valueMinor}, ${currency}, 'paid', ${effectiveAtIso}::timestamptz)
+            VALUES (${row.workspaceId}::uuid, ${orderId}, ${primaryProfile}::uuid, ${totalMinor}, ${currency}, 'paid', ${effectiveAtIso}::timestamptz)
             ON CONFLICT (workspace_id, order_id) DO NOTHING`,
       );
     }

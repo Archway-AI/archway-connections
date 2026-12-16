@@ -55,6 +55,6 @@ export function legacyPersonKeyAliases(raw: unknown, gated: Pick<ArchwayEvent, "
     }
   };
   check("uid", gated.identity.user_id, [idObj?.user_id, r.userId, r.user_id]);
-  check("iid", gated.identity.instance_id, [idObj?.instance_id, r.clientId, r.client_id, r.anonymous_id, r.anonymousId]);
+  check("iid", gated.identity.instance_id, [idObj?.instance_id, r.clientId, r.client_id, r.anonymous_id, r.anonymousId, r.instance_id, idObj?.anonymous_id, idObj?.anonymousId]);
   return aliases;
 }

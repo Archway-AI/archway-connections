@@ -4,9 +4,10 @@ import { z } from "zod";
 import { allowsIdentityLinking, ConsentBlock, effectiveScope } from "./consent.ts";
 import { EventEnvelope, LEGACY_PROTOCOL_VERSIONS, PROTOCOL_VERSION, sourceTrust } from "./event.ts";
 import type { ArchwayEvent, EventSource } from "./event.ts";
+import { COMMERCE_AMOUNTS, TRAIT_ALIASES } from "./field-definitions.ts";
 import { applyBatchIntegrations, normalizeIntegrations } from "./integrations.ts";
 import { toMinor } from "./money.ts";
-import { PIXEL_EVENT_ALIASES, SEGMENT_EVENT_ALIASES, SHOPIFY_EVENT_ALIASES, toSnakeEventName } from "./names.ts";
+import { familyOf, PIXEL_EVENT_ALIASES, SEGMENT_EVENT_ALIASES, SHOPIFY_EVENT_ALIASES, toSnakeEventName } from "./names.ts";
 import { convertShopifyData } from "./shopify.ts";
 import { firstUnstorable } from "./storable.ts";
 import { sanitizeIdentityId } from "./taxonomy.ts";
@@ -160,16 +161,9 @@ function normalizeTraits(rawTraits: Obj): Obj {
     if (str(addr.postal_code) ?? str(addr.postalCode) ?? str(addr.zip)) out.postal_code = str(addr.postal_code) ?? str(addr.postalCode) ?? str(addr.zip);
     if (str(addr.country)) out.country = str(addr.country);
   }
-  const aliases: Record<string, string> = {
-    firstName: "first_name",
-    lastName: "last_name",
-    postalCode: "postal_code",
-    state: "region",
-    birthday: "birthdate",
-  };
   for (const [k, v] of Object.entries(rawTraits)) {
     if (k === "extra" || k === "address" || v === undefined) continue;
-    const mapped = aliases[k] ?? k;
+    const mapped = Object.hasOwn(TRAIT_ALIASES, k) ? TRAIT_ALIASES[k]! : k;
     if (TRAIT_KNOWN_KEYS.has(mapped)) {
       out[mapped] = v;
     } else if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null) {
@@ -189,12 +183,51 @@ function inferSource(ctx: Obj, fallback: EventSource): EventSource {
   return fallback;
 }
 
+// Null intentionally fails the canonical minor-unit schema. Never choose between conflicting
+// spellings of the same amount or put raw values into a validation message.
+function reconcileMinor(current: unknown, incoming: unknown): unknown {
+  if (incoming === undefined || (current !== undefined && current !== incoming)) return null;
+  return incoming;
+}
+
+function normalizeAmounts(properties: Obj, event: string | undefined, currency: string) {
+  let fallbackValue: number | undefined;
+  for (const { key, aliases, events } of COMMERCE_AMOUNTS) {
+    if (!events.some((name) => name === event)) continue;
+    for (const alias of aliases) {
+      const input = properties[alias];
+      if (input === undefined) continue;
+      const minor = typeof input === "number" || typeof input === "string" ? toMinor(input, currency) : undefined;
+      properties[key] = reconcileMinor(properties[key], minor);
+    }
+    if (properties[key] === undefined) continue;
+    properties.currency = currency;
+    if (key === "revenue_minor") fallbackValue = num(properties[key]);
+    if (key === "order_total_minor" || key === "refund_minor") fallbackValue ??= num(properties[key]);
+  }
+
+  // Preserve the v1 value for every existing spelling, including legacy revenue on refunds.
+  if (properties.value_minor !== undefined) return;
+  const decimal = num(properties.revenue) ?? num(properties.total) ?? num(properties.value);
+  if (decimal !== undefined) {
+    properties.currency = currency;
+    properties.value_minor = toMinor(decimal, currency);
+  } else if (fallbackValue !== undefined) {
+    properties.value_minor = fallbackValue;
+  }
+}
+
 function normalizeProductItem(raw: unknown, currency: string | undefined): Obj | undefined {
   const p = obj(raw);
   if (!p) return undefined;
   const itemId = str(p.item_id) ?? str(p.product_id) ?? str(p.sku);
   if (!itemId) return undefined;
-  const priceMinor = num(p.price_minor) ?? (num(p.price) !== undefined ? toMinor(num(p.price)!, currency ?? "USD") : undefined);
+  const price = num(p.price);
+  let priceMinor = p.price_minor;
+  if (p.unit_price_minor !== undefined) priceMinor = reconcileMinor(priceMinor, p.unit_price_minor);
+  if (price !== undefined && (priceMinor === undefined || currency)) {
+    priceMinor = reconcileMinor(priceMinor, toMinor(price, currency ?? "USD"));
+  }
   const out: Obj = { item_id: itemId };
   if (str(p.variant_id)) out.variant_id = str(p.variant_id);
   if (str(p.sku)) out.sku = str(p.sku);
@@ -370,11 +403,11 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
     }
     return sanitizeIdentityId(str(canonicalVal) ?? fallbacks.map(str).find((v) => v !== undefined));
   };
-  identity.instance_id = resolveIdentityField(identity.instance_id, r.clientId, r.client_id, r.anonymous_id, r.anonymousId);
+  identity.instance_id = resolveIdentityField(identity.instance_id, r.clientId, r.client_id, r.anonymous_id, r.anonymousId, r.instance_id, identity.anonymous_id, identity.anonymousId);
   identity.session_id = resolveIdentityField(identity.session_id, r.sessionId, r.session_id);
   identity.user_id = resolveIdentityField(identity.user_id, r.userId, r.user_id, archway?.user_id);
   out.identity = identity;
-  for (const k of ["clientId", "client_id", "anonymous_id", "anonymousId", "sessionId", "session_id", "userId", "user_id"]) delete out[k];
+  for (const k of ["instance_id", "clientId", "client_id", "anonymous_id", "anonymousId", "sessionId", "session_id", "userId", "user_id"]) delete out[k];
 
   // Consent: explicit decided per-event consent wins; explicit malformed consent is preserved for schema rejection;
   // schema-valid undecided capture-time `unknown` placeholders (explicit `scope`/`consent_scope: "unknown"`, e.g. Pixel
@@ -442,8 +475,9 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   // Segment & @archwayai/pixel commerce property normalization (`orderId`, Shopify GIDs, `conversion_key`, decimal `revenue`/`total`, `product`/`products` -> `items`).
   if (str(properties.orderId)?.trim() && !str(properties.order_id)?.trim()) {
     properties.order_id = str(properties.orderId)!.trim();
-    delete properties.orderId;
   }
+  // Remove the alternate spelling even when a canonical order_id already won.
+  if (str(properties.orderId)?.trim()) delete properties.orderId;
   const convKey = str(properties.conversion_key);
   if (!str(properties.order_id)?.trim() && convKey?.startsWith("order:")) {
     const tail = convKey.slice("order:".length).trim();
@@ -454,14 +488,16 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   }
   const rawCurrency = str(properties.currency);
   const currency = rawCurrency && /^[A-Za-z]{3}$/.test(rawCurrency) ? rawCurrency.toUpperCase() : undefined;
-  if (properties.value_minor === undefined) {
-    const decimalMoney = num(properties.revenue) ?? num(properties.total) ?? num(properties.value);
-    if (decimalMoney !== undefined && currency) {
-      properties.currency = currency;
-      properties.value_minor = toMinor(decimalMoney, currency);
+  if (currency) normalizeAmounts(properties, canonical, currency);
+  if (Array.isArray(properties.items)) {
+    if (canonical && familyOf(canonical) === "commerce") {
+      properties.items = properties.items.map((raw) => {
+        const item = obj(raw);
+        if (item?.unit_price_minor === undefined) return raw;
+        return { ...item, price_minor: reconcileMinor(item.price_minor, item.unit_price_minor) };
+      });
     }
-  }
-  if (!Array.isArray(properties.items)) {
+  } else {
     const productList = Array.isArray(properties.products) ? properties.products : obj(properties.product) ? [properties.product] : undefined;
     if (productList) {
       const items = productList.map((p) => normalizeProductItem(p, currency)).filter((i): i is Obj => i !== undefined);
