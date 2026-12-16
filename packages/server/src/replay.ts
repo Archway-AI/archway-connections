@@ -3,6 +3,7 @@
 //   mode "failed": events with no delivery yet, and deliveries that ended dead, dropped, skipped or blocked. An event older than the destination's pruned-delivery horizon with no delivery row is left alone
 //                  (past_retention): its delivery may have been delivered and pruned. Delivery rows are pruned after RETENTION_DELIVERIES_DAYS (30), events after 90.
 //   mode "all":    the same, plus deliveries that were delivered or maybe_delivered (a deliberate re-send).
+import { SEGMENT_TARGETS, segmentConfig } from "@archwayai/connections-destinations";
 import { and, asc, eq, gt, gte, lte } from "drizzle-orm";
 import { inTransaction, type Deps } from "./deps.ts";
 import { deliveries, destinations, events } from "./db/schema.ts";
@@ -10,6 +11,18 @@ import { routeToDestination } from "./router.ts";
 import type { DestinationRow } from "./router.ts";
 
 export type ReplayResult = { examined: number; requeued: number; blocked_consent: number; skipped: number; filtered: number; left_alone: number; past_retention: number };
+
+// Preserve replay for ordinary disabled destinations. A disabled migration candidate cannot drain a queue.
+async function reservedForHandoff(tx: Deps, dest: DestinationRow) {
+  if (dest.type === "segment" || dest.eventFilter.handoff) return true;
+  const owners = await tx.db.select().from(destinations).where(eq(destinations.workspaceId, dest.workspaceId));
+  return owners.some(owner => {
+    const source = owner.eventFilter.source_ids?.[0];
+    if (!source || (dest.eventFilter.source_ids && !dest.eventFilter.source_ids.includes(source))) return false;
+    if (owner.type === "segment") return segmentConfig.parse(owner.config).targets.some(t => SEGMENT_TARGETS[t] === dest.type);
+    return owner.type === dest.type && owner.eventFilter.handoff?.owner === "direct";
+  });
+}
 
 export async function replayRange(deps: Deps, dest: DestinationRow, range: { from: Date; to: Date; mode: "failed" | "all" }): Promise<ReplayResult> {
   const result: ReplayResult = { examined: 0, requeued: 0, blocked_consent: 0, skipped: 0, filtered: 0, left_alone: 0, past_retention: 0 };
@@ -22,7 +35,7 @@ export async function replayRange(deps: Deps, dest: DestinationRow, range: { fro
     after = page.at(-1)!.id;
     await inTransaction(deps, async tx => {
       const [current] = await tx.db.select().from(destinations).where(eq(destinations.id, dest.id)).for("share");
-      if (!current || (!current.enabled && (current.type === "segment" || current.eventFilter.handoff))) {
+      if (!current || (!current.enabled && await reservedForHandoff(tx, current))) {
         result.examined += page.length;
         result.left_alone += page.length;
         return;

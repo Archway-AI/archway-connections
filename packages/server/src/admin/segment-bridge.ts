@@ -30,8 +30,8 @@ async function validateRoutes(tx: Deps, workspaceId: string) {
   const rows = await tx.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId));
   const relays = rows.filter(d => d.type === "segment");
   if (!relays.length) return;
-  // A managed direct destination also has exclusive ownership while it is active.
-  for (const direct of rows.filter(d => d.enabled && d.eventFilter.handoff && d.type !== "segment")) {
+  // Pausing a route never relinquishes ownership. Only a handoff transfers it.
+  for (const direct of rows.filter(d => d.eventFilter.handoff?.owner === "direct" && d.type !== "segment")) {
     const source = singleSource(direct);
     if (rows.some(d => d.id !== direct.id && d.enabled && d.type === direct.type &&
       (!d.eventFilter.source_ids || d.eventFilter.source_ids.includes(source)))) conflict("overlapping_direct_route");
@@ -42,9 +42,13 @@ async function validateRoutes(tx: Deps, workspaceId: string) {
   for (const relay of relays) {
     const source = singleSource(relay);
     if (!eligible.some(s => s.id === source)) conflict("invalid_collection_source");
-    if (!relay.enabled) continue;
+    if (relay.enabled && !relay.credentialRef) conflict("credential_ref_required");
+    if (relays.some(other => other.id !== relay.id && singleSource(other) === source)) conflict("duplicate_relay");
+    if (relay.eventFilter.handoff?.empty) {
+      if (relay.enabled) conflict("handoff_required");
+      continue;
+    }
     const types = new Set<string>(segmentConfig.parse(relay.config).targets.map(target => SEGMENT_TARGETS[target]));
-    types.add("segment");
     if (rows.some(d => d.id !== relay.id && d.enabled && types.has(d.type)
       && (!d.eventFilter.source_ids || d.eventFilter.source_ids.includes(source)))) conflict("overlapping_segment_route");
   }
@@ -75,6 +79,9 @@ export async function checkPatch(tx: Deps, before: DestinationRow, after: Destin
   const managed = before.eventFilter.handoff;
   if (before.type !== "segment" && !managed) return;
   if (singleSource(before) !== singleSource(after)) conflict("fixed_collection_source");
+  if (before.type === "segment" && JSON.stringify(before.config.targets) !== JSON.stringify(after.config.targets)) {
+    conflict("handoff_required");
+  }
   if (before.testMode === after.testMode && before.credentialRef === after.credentialRef &&
     JSON.stringify(before.config) === JSON.stringify(after.config)) return;
   await lockSource(tx, before);
@@ -144,7 +151,7 @@ export function segmentHandoff(deps: Deps, workspaceId: string, id: string, inpu
       }
       const targets = toDirect ? config.targets.filter(t => t !== input.target) : [...(relay.enabled ? config.targets : []), input.target];
       const updatedAt = nowOf(tx);
-      const handoff = { at: updatedAt.toISOString(), relay: relay.id, target: input.target };
+      const handoff = { at: updatedAt.toISOString(), relay: relay.id, target: input.target, owner: input.to };
       await tx.db.update(destinations).set({
         enabled: targets.length > 0, config: targets.length ? { ...config, targets } : config, updatedAt,
         eventFilter: { ...relay.eventFilter, handoff: { ...handoff, empty: targets.length === 0 } },

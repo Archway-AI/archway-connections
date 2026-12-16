@@ -35,7 +35,10 @@ const RANK: Record<ConsentScope, number> = { denied: 0, unknown: 1, analytics: 2
 export function scopeFromPurposes(c: Pick<ConsentBlock, "analytics_storage" | "ad_storage" | "ad_user_data" | "ad_personalization">): ConsentScope | undefined {
   const states = [c.analytics_storage, c.ad_storage, c.ad_user_data, c.ad_personalization].filter((s): s is PurposeState => s !== undefined);
   if (states.length === 0) return undefined;
-  if (c.ad_storage === "granted" && c.ad_user_data === "granted") return "marketing";
+  // The scope also governs withdrawal of queued messages. A grant cannot override an explicit veto.
+  if (c.analytics_storage === "denied") return "denied";
+  if (c.ad_storage === "granted" && c.ad_user_data === "granted" && c.analytics_storage !== "unknown"
+    && (c.ad_personalization === undefined || c.ad_personalization === "granted")) return "marketing";
   if (c.analytics_storage === "granted") return "analytics";
   return states.every((s) => s === "denied") ? "denied" : "unknown";
 }

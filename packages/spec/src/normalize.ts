@@ -70,6 +70,18 @@ export function isUndecidedConsent(c: ConsentBlock | undefined): boolean {
   );
 }
 
+// Apply the lower effective scope when a producer supplies both Archway and Segment consent.
+// Leave malformed values for the ordinary schema check instead of replacing them with a grant.
+function narrowConsent(primary: ConsentBlock, other: ConsentBlock | undefined): ConsentBlock | undefined {
+  const left = ConsentBlock.safeParse(primary);
+  const right = ConsentBlock.safeParse(other);
+  if (!left.success || !right.success) return undefined;
+  const order = ["denied", "unknown", "analytics", "marketing"];
+  const cap = effectiveScope(right.data);
+  const scope = order.indexOf(cap) < order.indexOf(effectiveScope(left.data)) ? cap : primary.scope;
+  return { ...primary, scope, ...(right.data.gpc && { gpc: true }) };
+}
+
 /**
  * Normalizes consent blocks from:
  *   1. Connections canonical shape (`{ scope, analytics_storage?, ad_storage?, ... }`),
@@ -80,6 +92,12 @@ export function isUndecidedConsent(c: ConsentBlock | undefined): boolean {
 export function consentFromCategories(c: unknown): ConsentBlock | undefined {
   const o = obj(c);
   if (!o) return undefined;
+  if (o.scope !== undefined || o.consent_scope !== undefined) {
+    const scope = o.scope ?? o.consent_scope;
+    if (o.categoryPreferences !== undefined && (scope === "marketing" || scope === "analytics")) {
+      return narrowConsent({ ...o, scope }, consentFromCategories({ categoryPreferences: o.categoryPreferences, sale_of_data: o.sale_of_data }));
+    }
+  }
   if (o.scope !== undefined) return o as ConsentBlock;
   if (o.consent_scope !== undefined) {
     const out: Obj = { ...o, scope: o.consent_scope };
@@ -97,14 +115,22 @@ export function consentFromCategories(c: unknown): ConsentBlock | undefined {
   }
   const prefs = obj(o.categoryPreferences);
   if (prefs) {
-    const lowered = new Map<string, boolean>();
-    for (const [k, v] of Object.entries(prefs)) if (typeof v === "boolean") lowered.set(k.toLowerCase(), v);
-    const marketing = lowered.get("marketing") ?? lowered.get("advertising") ?? lowered.get("targeting") ?? lowered.get("c0004");
-    const analytics = lowered.get("analytics") ?? lowered.get("performance") ?? lowered.get("c0002");
-    // Fail closed when analytics is explicitly denied: the linear scope hierarchy cannot grant marketing without also granting analytics/identity linking.
+    const choices = Object.entries(prefs);
+    if (choices.some(([, v]) => typeof v !== "boolean")) return undefined;
+    const preference = (...names: string[]) => {
+      const matches = choices.filter(([key]) => names.includes(key.trim().toLowerCase()));
+      return matches.length ? matches.every(([, value]) => value === true) : undefined;
+    };
+    const marketing = preference("marketing", "advertising", "targeting", "c0004");
+    const analytics = preference("analytics", "performance", "c0002");
     if (analytics === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ad_personalization: "denied", ...gpcField } as ConsentBlock;
-    if (marketing === true) return { scope: "marketing", analytics_storage: analytics === true ? "granted" : undefined, ad_storage: "granted", ad_user_data: saleOptOut ? "denied" : "granted", ...gpcField } as ConsentBlock;
-    if (analytics === true) return { scope: "analytics", analytics_storage: "granted", ad_storage: "denied", ad_user_data: "denied", ...gpcField } as ConsentBlock;
+    if (marketing === true) {
+      return {
+        scope: "marketing", analytics_storage: analytics === true ? "granted" : undefined, ad_storage: "granted",
+        ad_user_data: "granted", ...extraFallbackFields, ...(saleOptOut && { ad_user_data: "denied" }),
+      } as ConsentBlock;
+    }
+    if (analytics === true) return { scope: "analytics", analytics_storage: "granted", ...extraFallbackFields, ad_storage: "denied", ad_user_data: "denied" } as ConsentBlock;
     if (marketing === false) return { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ...gpcField } as ConsentBlock;
     return { scope: "unknown", ...extraFallbackFields } as ConsentBlock;
   }
@@ -376,6 +402,10 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
     }
   } else {
     out.consent = defaults.batchConsent ?? defaults.consent ?? { scope: "unknown" };
+  }
+
+  if (r.consent !== undefined && rawCtx.consent !== undefined) {
+    out.consent = narrowConsent(out.consent as ConsentBlock, consentFromCategories(rawCtx.consent)) ?? { scope: null };
   }
 
   // Properties and traits.

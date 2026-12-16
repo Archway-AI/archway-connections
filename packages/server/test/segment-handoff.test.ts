@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { it, type TestContext } from "node:test";
+import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { segmentAdapter, klaviyoAdapter } from "@archwayai/connections-destinations";
 import { deliveries, events } from "../src/db/schema.ts";
 import { runWorkerOnce } from "../src/worker.ts";
@@ -7,7 +8,7 @@ import { createTestApp, fakeAdapter, seedWorkspace } from "./helpers.ts";
 
 const base = "/admin/v1/workspaces/shop/destinations";
 const initial = new Date("2026-12-10T11:00:00Z");
-const relay = { type: "segment", name: "temporary", enabled: true, config: { targets: ["Klaviyo"] } };
+const relay = { credential_ref: "outbound", type: "segment", name: "temporary", enabled: true, config: { targets: ["Klaviyo"] } };
 const native = { type: "klaviyo", name: "direct", enabled: false };
 
 async function setup(ctx: TestContext) {
@@ -200,6 +201,78 @@ it("applies an explicit consent denial on track even when the server has no devi
   await track("prior_user_only", { anonymousId: undefined });
   advance();
   await track("denial_user_only", { anonymousId: undefined, consent: { scope: "denied" } });
+  await runWorkerOnce(t.deps);
+  assert.equal(t.vendor.requests.length, 0);
+});
+
+it("reserves the writer through a pause, including ordinary creates, config changes and rollback", async ctx => {
+  const { t, pair, create, patch, track } = await setup(ctx);
+  const { segment, direct, handoff } = await pair();
+  await track("before_pause");
+  await runWorkerOnce(t.deps);
+  assert.equal((await patch(segment, { enabled: false })).status, 200);
+  assert.equal((await patch(direct, { enabled: true })).status, 409);
+  assert.equal((await create({ ...native, name: "another", enabled: true })).status, 409);
+  assert.equal((await patch(segment, { config: { targets: ["Amplitude"] } })).status, 409);
+  assert.equal((await patch(segment, { enabled: true })).status, 200);
+  assert.equal((await handoff("direct", (await handoff("direct")).json.revision)).status, 200);
+  assert.equal((await patch(direct, { enabled: false })).status, 200);
+  assert.equal((await patch(segment, { enabled: true })).status, 409);
+  assert.equal((await create({ ...native, name: "replacement", enabled: true })).status, 409);
+  assert.equal((await patch(direct, { enabled: true })).status, 200);
+  assert.equal((await handoff("segment", (await handoff("segment")).json.revision)).status, 200);
+});
+
+it("prevents replay into a disabled candidate before the first handoff", async ctx => {
+  const { t, pair, track, advance } = await setup(ctx);
+  const { direct, handoff } = await pair();
+  await track("already_sent");
+  await runWorkerOnce(t.deps);
+  advance();
+  const repeat = await t.call("POST", base + "/" + direct + "/replay", { admin: true, body: {
+    mode: "failed", from: initial.toISOString(), to: new Date(initial.getTime() + 60_000).toISOString(),
+  } });
+  assert.equal(repeat.json.requeued, 0);
+  assert.equal((await handoff("direct", (await handoff("direct")).json.revision)).status, 200);
+});
+
+it("a new explicit purpose veto withdraws queued marketing and persists through replay", async ctx => {
+  const { t, pair, track, advance } = await setup(ctx);
+  const { segment } = await pair();
+  await track("prior_ad_grant");
+  advance();
+  const narrowed = await track("ad_veto_001", { consent: { scope: "marketing", analytics_storage: "granted",
+    ad_storage: "granted", ad_user_data: "granted", ad_personalization: "denied" } });
+  assert.equal(narrowed.json.results[0].consent_scope, "analytics", narrowed.text);
+  await runWorkerOnce(t.deps);
+  assert.equal(t.vendor.requests.length, 0);
+  const replay = await t.call("POST", base + "/" + segment + "/replay", { admin: true, body: {
+    from: initial.toISOString(), to: new Date(initial.getTime() + 60_000).toISOString(), mode: "all",
+  } });
+  assert.equal(replay.json.requeued, 0);
+});
+
+it("requires a credential reference for live forwarding before the first capture can queue", async ctx => {
+  const { t, create, patch, track } = await setup(ctx);
+  t.deps.credentials = new EnvCredentialSource({ CONNECTIONS_LOCAL_SEGMENT_WRITE_KEY: "fixture" }, { requireRef: true });
+  assert.equal((await create({ ...relay, credential_ref: undefined })).status, 409);
+  const draft = await create({ ...relay, enabled: false, credential_ref: undefined });
+  assert.equal(draft.status, 201);
+  assert.equal((await patch(draft.json.id, { enabled: true })).status, 409);
+  assert.equal((await patch(draft.json.id, { enabled: true, credential_ref: "local" })).status, 200);
+  await track("live_after_setup");
+  await runWorkerOnce(t.deps);
+  assert.equal(t.vendor.requests.length, 1);
+});
+
+it("rejects a Segment grant paired with a conflicting category veto in either consent field", async ctx => {
+  const { t, pair, track } = await setup(ctx);
+  const { segment } = await pair();
+  const context = { consent: { categoryPreferences: { Advertising: false, Analytics: true } } };
+  for (const [index, extra] of [{ context }, { consent: { scope: "marketing", ...context.consent } }].entries()) {
+    const response = await track("conflicting_grant_" + index, extra);
+    assert.equal(response.json.results[0].routed[segment], "blocked_consent");
+  }
   await runWorkerOnce(t.deps);
   assert.equal(t.vendor.requests.length, 0);
 });

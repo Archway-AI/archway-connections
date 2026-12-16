@@ -4,7 +4,7 @@ import { eq, sql } from "drizzle-orm";
 import { defineActionDestination, EnvCredentialSource, classifyByStatus, okAll, validateReadOnlySql } from "@archwayai/connections-sdk";
 import { ADAPTERS, verifyWebhookSignature } from "@archwayai/connections-destinations";
 import { z } from "zod";
-import { events, retlSyncState, retlSyncs } from "../src/db/schema.ts";
+import { deliveries, events, retlSyncState, retlSyncs } from "../src/db/schema.ts";
 import { runRetlSync } from "../src/retl/runner.ts";
 import { runWorkerOnce } from "../src/worker.ts";
 import { countPoolSql, createTestApp, createTestDb, seedWorkspace } from "./helpers.ts";
@@ -341,6 +341,34 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     });
     assert.equal(r.status, 202, r.text);
     assert.equal(r.json.results[0].routed[dest.json.id], "filtered");
+  });
+
+  it("withdraws a paused collector delivery when the warehouse supplies an explicit denial", async () => {
+    const workspace = await seedWorkspace(t, { slug: "retl-paused" });
+    const admin = `/admin/v1/workspaces/${workspace.slug}`;
+    const destination = await t.call("POST", admin + "/destinations", { admin: true, body: {
+      type: "segment", name: "paused", enabled: true, credential_ref: "test",
+      event_filter: { source_ids: [workspace.httpSourceId] }, config: { targets: ["Klaviyo"] },
+    } });
+    assert.equal(destination.status, 201, destination.text);
+    const sent = await t.call("POST", "/v1/t", { key: workspace.writeKey, body: {
+      messageId: "warehouse_prior", event: "Started", userId: "retl_user", consent: { scope: "marketing" },
+      timestamp: new Date(clock.getTime() - 60_000).toISOString(),
+    } });
+    assert.equal(sent.json.results[0].routed[destination.json.id], "pending");
+    assert.equal((await t.call("PATCH", admin + "/destinations/" + destination.json.id,
+      { admin: true, body: { enabled: false } })).status, 200);
+    const sync = await t.call("POST", admin + "/retl/syncs", { admin: true, body: {
+      name: "withdrawals", driver: "postgres", connection_ref: "wh",
+      query_sql: "SELECT 'retl_user' AS customer_id, 'denied' AS consent_scope",
+      primary_key_column: "customer_id", event_name: "withdrawn", event_type: "track",
+      column_mapping: { user_id: "customer_id", consent_scope: "consent_scope" },
+    } });
+    assert.equal(sync.status, 201, sync.text);
+    const run = await t.call("POST", admin + "/retl/syncs/" + sync.json.id + "/run", { admin: true, body: {} });
+    assert.equal(run.json.events_accepted, 1, run.text);
+    const [row] = await t.db.select().from(deliveries).where(eq(deliveries.destinationId, destination.json.id));
+    assert.equal(row?.status, "blocked_consent");
   });
 
   it("enforces the workspace plan on real Postgres syncs and retries contract-blocked changes", async () => {

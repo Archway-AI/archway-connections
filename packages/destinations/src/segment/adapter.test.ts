@@ -26,6 +26,22 @@ describe("Segment HTTP API forwarding", () => {
     messageId: "fixture_msg_1", userId: "user1", anonymousId: "device1", type: "track",
     event: "test_message", consent: { scope: "marketing" },
   };
+  it("never turns a category veto or denied purpose into a Segment grant", () => {
+    const categoryPreferences = { Advertising: true, Analytics: true };
+    for (const consent of [
+      { categoryPreferences: { ...categoryPreferences, Performance: false } },
+      { categoryPreferences: { ...categoryPreferences, Marketing: true, Advertising: false } },
+      { categoryPreferences: { ...categoryPreferences, C0004: false } },
+      { categoryPreferences: { analytics: false, ...categoryPreferences } },
+      { categoryPreferences, ad_personalization: "denied" },
+      { categoryPreferences, analytics_storage: "denied" },
+      { categoryPreferences, ad_storage: "unknown" },
+      { categoryPreferences, ad_user_data: "denied" },
+    ]) {
+      assert.equal(map({ ...base, consent: undefined, context: { consent } }).kind, "skip", JSON.stringify(consent));
+    }
+  });
+
   function map(raw: object, config = options) {
     const r = parseEvent(raw, { now });
     assert.ok(r.ok);
