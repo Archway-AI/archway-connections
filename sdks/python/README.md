@@ -1,6 +1,6 @@
 # Python SDK
 
-Python 3.11 or later; no runtime dependencies. Add this directory to your import path or install the package using your own packaging process.
+Python 3.11 or later; zero external runtime dependencies. Install with `pip install archway-connections` (once published) or from `sdks/python`.
 
 ```python
 from archway_connections import ArchwayClient

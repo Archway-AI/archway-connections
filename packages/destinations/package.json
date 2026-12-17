@@ -1,6 +1,6 @@
 {
   "name": "@archwayai/connections-destinations",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "First-party destination adapters for Archway Connections: Meta CAPI, GA4 Measurement Protocol, Google Ads Data Manager & ClickConversions, Klaviyo, ClickHouse, Slack, PostHog, HubSpot, and signed HTTP Webhooks",
   "keywords": [
     "archway",

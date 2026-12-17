@@ -1,6 +1,6 @@
 {
   "name": "@archwayai/connections-sdk",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Destination adapter contract, credential sources, secret-scrubbing HTTP helper, phone/email normalizers, and contract-test harness for Archway Connections",
   "keywords": [
     "archway",

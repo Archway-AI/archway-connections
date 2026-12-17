@@ -1,6 +1,6 @@
 {
   "name": "@archwayai/connections-node",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Server-side Node.js / Fetch SDK for Archway Connections with batching, retries, consent-first helpers, Segment-compatible ergonomics, and HMAC webhook verification",
   "keywords": [
     "archway",
