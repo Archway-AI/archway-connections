@@ -13,6 +13,8 @@ on:
           - node
           - mcp
           - cdp
+          - links
+          - react-native
           - all
         default: all
       dry_run:
@@ -71,4 +73,11 @@ jobs:
           fi
           if [ "${{ inputs.package }}" = "cdp" ] || [ "${{ inputs.package }}" = "all" ]; then
             publish_one packages/cdp
+          fi
+          if [ "${{ inputs.package }}" = "links" ] || [ "${{ inputs.package }}" = "all" ]; then
+            publish_one packages/links
+          fi
+          if [ "${{ inputs.package }}" = "react-native" ] || [ "${{ inputs.package }}" = "all" ]; then
+            (cd sdks/react-native && node scripts/build.mjs)
+            publish_one sdks/react-native
           fi

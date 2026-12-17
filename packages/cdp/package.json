@@ -1,6 +1,6 @@
 {
   "name": "@archwayai/connections-cdp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Composable CDP core for Archway Connections: Postgres 18 / ClickHouse WarehouseDriver, AudienceIR, 5-level Privacy Firewall, Profiles/IDR, JourneyEngine, and Signed-Token In-App APIs",
   "keywords": [
     "archway",

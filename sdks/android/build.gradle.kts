@@ -1,9 +1,11 @@
 import org.gradle.api.publish.maven.MavenPublication
+import org.gradle.api.tasks.bundling.Jar
 
 plugins {
     kotlin("jvm") version "2.1.20"
     `java-library`
     `maven-publish`
+    signing
 }
 
 group = "com.archwayai.connections"
@@ -16,7 +18,19 @@ java {
     withJavadocJar()
 }
 
+tasks.withType<Jar>().configureEach {
+    metaInf {
+        from(layout.projectDirectory.file("LICENSE"), layout.projectDirectory.file("NOTICE"))
+    }
+}
+
 publishing {
+    repositories {
+        maven {
+            name = "staging"
+            url = uri(layout.buildDirectory.dir("staging-repo"))
+        }
+    }
     publications {
         create<MavenPublication>("release") {
             from(components["java"])
@@ -37,9 +51,29 @@ publishing {
                 scm {
                     url.set("https://github.com/Archway-AI/archway-connections")
                     connection.set("scm:git:https://github.com/Archway-AI/archway-connections.git")
+                    developerConnection.set("scm:git:https://github.com/Archway-AI/archway-connections.git")
                 }
             }
         }
+    }
+}
+
+signing {
+    val signingKeyId = (findProperty("signingKeyId") as String?)?.takeUnless { it.isBlank() }
+        ?: System.getenv("SIGNING_KEY_ID")?.takeUnless { it.isBlank() }
+    val signingKey = (findProperty("signingKey") as String?)?.takeUnless { it.isBlank() }
+        ?: System.getenv("SIGNING_KEY")?.takeUnless { it.isBlank() }
+    val signingPassword = (findProperty("signingPassword") as String?)?.takeUnless { it.isBlank() }
+        ?: System.getenv("SIGNING_PASSWORD")
+        ?: ""
+    isRequired = signingKey != null
+    if (signingKey != null) {
+        if (signingKeyId != null) {
+            useInMemoryPgpKeys(signingKeyId, signingKey, signingPassword)
+        } else {
+            useInMemoryPgpKeys(signingKey, signingPassword)
+        }
+        sign(publishing.publications["release"])
     }
 }
 

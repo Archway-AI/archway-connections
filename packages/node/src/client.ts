@@ -9,7 +9,7 @@ import { normalizeIntegrations, parseEvent, toMinor } from "@archwayai/connectio
 import type { ConsentScope, EventSource, PurposeState } from "@archwayai/connections-spec";
 
 export const LIBRARY_NAME = "@archwayai/connections-node";
-export const LIBRARY_VERSION = "0.1.1";
+export const LIBRARY_VERSION = "0.2.0";
 export const MAX_BATCH_SIZE = 100;
 
 export type ConsentInput = {

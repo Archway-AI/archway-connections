@@ -92,6 +92,9 @@ try {
       assert.equal(manifest.mcpName, "io.github.Archway-AI/connections-mcp");
       assert.equal(manifest.bin?.["archway-connections"], "./dist/cli-main.js");
       assert.equal(manifest.bin?.["archway-connections-mcp"], "./dist/mcp-main.js");
+      const mcpServerMeta = JSON.parse(readFileSync(join(pkgDir, "server.json"), "utf8"));
+      assert.equal(mcpServerMeta.version, manifest.version, "packages/mcp/server.json version mismatch");
+      assert.equal(mcpServerMeta.packages?.[0]?.version, manifest.version, "packages/mcp/server.json package version mismatch");
     }
     for (const [dep, range] of Object.entries(manifest.dependencies ?? {})) {
       assert.ok(!String(range).startsWith("workspace:"), `${pkg.name} leaked workspace protocol for ${dep}: ${range}`);
@@ -142,14 +145,14 @@ try {
     `
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { parseEvent, applyConsentGate, hasStatedConsent, lookupEventFields, EVENT_FIELD_CATALOG, moneyView } from "@archwayai/connections-spec";
 import schema from "@archwayai/connections-spec/schema.json" with { type: "json" };
 import { EnvCredentialSource, MoneyMappingSchema, selectDestinationMoney, sha256Hex, parseFilterExpression, evaluateFilter, describeAdapter, validateReadOnlySql, validateConnectionsConfig } from "@archwayai/connections-sdk";
 import { recordingFetch } from "@archwayai/connections-sdk/testing";
 import { ADAPTERS, SCHEMA_DIR, signWebhookBody, verifyWebhookSignature } from "@archwayai/connections-destinations";
 import { TEST_CLICKHOUSE_URL } from "@archwayai/connections-destinations/clickhouse/testing";
-import { ConnectionsClient, verifyWebhookSignature as verifyFromNode } from "@archwayai/connections-node";
+import { ConnectionsClient, LIBRARY_VERSION, verifyWebhookSignature as verifyFromNode } from "@archwayai/connections-node";
 import { ConnectionsMcpServer, MCP_SERVER_VERSION } from "@archwayai/connections-mcp";
 import { scoreProfilesBatch, PostgresWarehouseDriver, ClickHouseWarehouseDriver, DEFAULT_COMMERCE_SCHEMA_GRAPH, DataGraphSchema, signCustomerToken, verifyCustomerToken } from "@archwayai/connections-cdp";
 import { buildAppleAppSiteAssociation, buildAndroidAssetLinks, generateShortCode, renderQrSvg, buildPlayStoreDeferredUrl, validateSafeLinkUrl } from "@archwayai/connections-links";
@@ -208,6 +211,10 @@ for (const name of [
 assert.equal(DataGraphSchema.safeParse({}).success, false);
 const cliVer = execFileSync(process.execPath, ["./node_modules/@archwayai/connections-mcp/dist/cli-main.js", "--version"], { encoding: "utf8" }).trim();
 assert.equal(cliVer, MCP_SERVER_VERSION);
+const mcpPkgVer = JSON.parse(readFileSync("./node_modules/@archwayai/connections-mcp/package.json", "utf8")).version;
+const nodePkgVer = JSON.parse(readFileSync("./node_modules/@archwayai/connections-node/package.json", "utf8")).version;
+assert.equal(MCP_SERVER_VERSION, mcpPkgVer);
+assert.equal(LIBRARY_VERSION, nodePkgVer);
 const sqlFiles = readdirSync(SCHEMA_DIR).filter((f) => f.endsWith(".sql")).sort();
 assert.deepEqual(sqlFiles, ["delivery_log.sql", "events.sql"]);
 assert.ok(TEST_CLICKHOUSE_URL.startsWith("http"));
@@ -300,6 +307,23 @@ export const runtimeRef = {
   );
   execFileSync(TSC, ["-p", join(consumerDir, "tsconfig.json")], { cwd: consumerDir, stdio: "inherit" });
   console.log("✔ unpacked npm tarballs TypeScript .d.ts consumer check passed");
+
+  // Standalone SDK license & publish metadata checks
+  const rnManifest = JSON.parse(readFileSync(join(ROOT, "sdks", "react-native", "package.json"), "utf8"));
+  assert.equal(rnManifest.publishConfig?.access, "public", "sdks/react-native missing publishConfig.access=public");
+  for (const sdkDir of [
+    join("crates", "archway-connections-sdk"),
+    join("sdks", "react-native"),
+    join("sdks", "python"),
+    join("sdks", "go"),
+    join("sdks", "ios"),
+    join("sdks", "android"),
+  ]) {
+    for (const file of ["LICENSE", "NOTICE", "README.md"]) {
+      assert.ok(existsSync(join(ROOT, sdkDir, file)), `${sdkDir} missing ${file}`);
+    }
+  }
+  console.log("✔ standalone SDK license and publish metadata checks passed");
 } finally {
   rmSync(workDir, { recursive: true, force: true });
 }

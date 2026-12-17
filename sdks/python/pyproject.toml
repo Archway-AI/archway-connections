@@ -1,10 +1,31 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "archway-connections"
 version = "0.1.0"
 description = "Python client for Archway Connections"
+readme = "README.md"
 requires-python = ">=3.11"
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{name = "Archway AI"}]
+keywords = ["archway", "connections", "analytics", "cdp", "events", "webhooks"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+
+[project.urls]
+Homepage = "https://github.com/Archway-AI/archway-connections/tree/main/sdks/python"
+Repository = "https://github.com/Archway-AI/archway-connections"
+Issues = "https://github.com/Archway-AI/archway-connections/issues"
+
+[tool.setuptools.packages.find]
+include = ["archway_connections*"]

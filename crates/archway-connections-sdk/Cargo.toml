@@ -4,7 +4,11 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Typed event capture and batch delivery for Archway Connections"
+readme = "README.md"
+homepage = "https://github.com/Archway-AI/archway-connections/tree/main/crates/archway-connections-sdk"
 repository = "https://github.com/Archway-AI/archway-connections"
+keywords = ["archway", "analytics", "cdp", "events", "telemetry"]
+categories = ["api-bindings", "web-programming::http-client"]
 include = ["src/**", "tests/delivery.rs", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "NOTICE"]
 
 [dependencies]
