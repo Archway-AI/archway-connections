@@ -1,5 +1,7 @@
 // Zero-dependency CLI for Archway Connections (`archway-connections`), sharing the exact tool registry & safety gates as MCP.
-import { readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { parseArgs } from "node:util";
 import { AdminApiError, CDP_ASSET_KINDS, ConnectionsAdminClient } from "./admin-client.ts";
@@ -95,6 +97,22 @@ export function buildContextFromEnv(env: Record<string, string | undefined>, ove
     env,
     now: overrides.now ?? (() => new Date()),
   };
+}
+
+function writeExport(path: string, document: unknown) {
+  const temporary = join(dirname(path), `.connections-${randomUUID()}.tmp`);
+  const fd = openSync(temporary, "wx", 0o600);
+  try {
+    try {
+      writeFileSync(fd, `${JSON.stringify(document, null, 2)}\n`);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temporary, path);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
 }
 
 export async function runCli(argv: string[], io: CliIo): Promise<number> {
@@ -210,7 +228,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
     const failed = isToolResultFailure(res);
     if (output && values.out && !failed && res && typeof res === "object" && output in res) {
       const document = output === "config" && "config" in res ? res.config : res;
-      writeFileSync(values.out, `${JSON.stringify(document, null, 2)}\n`, { mode: 0o600 });
+      writeExport(values.out, document);
     }
     emit(res);
     return failed ? 1 : 0;

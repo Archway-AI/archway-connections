@@ -494,7 +494,7 @@ export function assertNoRawSecretsInConfig(config: unknown): void {
           throw new ConfigSecretRejectedError(`${path}.${k}`);
         }
         const childAsset = asset || (depth === 0 && ["list", "segment", "journey"].includes(k)) ||
-          (depth === 1 && ["lists", "audiences", "journeys"].includes(k));
+          (path === "config.cdp" && k === "lists");
         stack.push({ value: v, path: `${path}.${k}`, depth: depth + 1, asset: childAsset });
       }
     }
@@ -783,18 +783,23 @@ function checkJourneyWebhooks(
 
 const PROFILE_FIELD = /^(?:id|uid|(?:profile|customer|user|external|instance|client|anonymous|device|session|person|contact)_?id|(?:email|phone|mobile)(?:_?(?:address|number|hash|sha256))?)$/i;
 
-function hasPrivateLiteral(value: unknown): boolean {
+function isPrivateField(field: unknown): boolean {
+  if (typeof field !== "string") return false;
+  const key = field.split(".").filter(Boolean).at(-1)?.trim();
+  return key !== undefined && (PROFILE_FIELD.test(key) || isAssetSecretKey(key));
+}
+
+function hasPrivateLiteral(value: unknown, inLiteral = false): boolean {
   if (!value || typeof value !== "object") return false;
-  if (Array.isArray(value)) return value.some(hasPrivateLiteral);
+  if (Array.isArray(value)) return value.some(item => hasPrivateLiteral(item, inLiteral));
   const record = value as Record<string, unknown>;
-  if (record.value !== undefined && record.value !== null) {
-    for (const field of [record.property, record.trait, record.key, record.field]) {
-      if (typeof field !== "string") continue;
-      const key = field.slice(field.lastIndexOf(".") + 1).trim();
-      if (PROFILE_FIELD.test(key) || isAssetSecretKey(key)) return true;
-    }
+  if (record.value != null && [record.property, record.trait, record.key, record.field].some(isPrivateField)) {
+    return true;
   }
-  return Object.values(record).some(hasPrivateLiteral);
+  return Object.entries(record).some(([key, item]) => {
+    if (inLiteral && item != null && isPrivateField(key)) return true;
+    return hasPrivateLiteral(item, inLiteral || key === "value");
+  });
 }
 
 export function validateConnectionsAsset(raw: unknown): ConnectionsAssetValidationResult {

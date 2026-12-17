@@ -151,7 +151,18 @@ const ListReceipt = z.object({
   deleted: z.boolean().optional(),
 });
 
-function listWrite<I extends { workspace: string; confirm: boolean; approval_digest?: string; profile_ids?: string[] }>(
+function listTarget(id?: string | null, name?: string) {
+  return { ...(id ? { list_id: id } : {}), ...(name ? { name } : {}) };
+}
+
+function listWrite<I extends {
+  workspace: string;
+  confirm: boolean;
+  approval_digest?: string;
+  list_id?: string;
+  name?: string;
+  profile_ids?: string[];
+}>(
   name: string,
   title: string,
   inputSchema: z.ZodType<I>,
@@ -168,7 +179,10 @@ function listWrite<I extends { workspace: string; confirm: boolean; approval_dig
       const card = buildDecisionCard({
         action: name, title, summary: `${title} in workspace ${input.workspace}.`,
         risk: "high", workspace: input.workspace,
-        impact: input.profile_ids ? { submitted_profiles: input.profile_ids.length } : {},
+        impact: {
+          ...listTarget(input.list_id, input.name),
+          ...(input.profile_ids ? { submitted_profiles: input.profile_ids.length } : {}),
+        },
         payload: { digest },
       });
       const blocked = gateComposableMutation(input, ctx, card);
@@ -1165,7 +1179,11 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
             const card = buildDecisionCard({
               action, title: `Import CDP ${kind}`, risk: "high", workspace,
               summary: `Upsert the ${version} definition by name in workspace ${workspace}.`,
-              impact: { asset_digest: checked.digest },
+              impact: {
+                asset_digest: checked.digest,
+                ...(checked.normalized.schemaVersion === "archway.list/1"
+                  ? listTarget(preview.data.id, checked.normalized.list.name) : {}),
+              },
               preview: reviewed,
               payload: { digest: client.approvalDigest(action, { workspace, ...envelope, reviewed }) },
             });
