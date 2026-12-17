@@ -2,7 +2,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import type { Readable, Writable } from "node:stream";
 import { parseArgs } from "node:util";
-import { AdminApiError, ConnectionsAdminClient } from "./admin-client.ts";
+import { AdminApiError, CDP_ASSET_KINDS, ConnectionsAdminClient } from "./admin-client.ts";
 import { ConnectionsMcpServer, MCP_SERVER_VERSION } from "./mcp-server.ts";
 import { createConnectionsTools, isToolResultFailure } from "./tools.ts";
 import type { ToolContext } from "./tools.ts";
@@ -49,6 +49,18 @@ Usage:
   archway-connections cdp profiles <workspace>                    List privacy-filtered CDP profiles [--search Q] [--audience-id ID] [--limit N]
   archway-connections cdp profile <workspace> <profileId>         Inspect complete Profile 360 view
   archway-connections cdp audiences <workspace>                   List saved CDP audiences
+  archway-connections cdp lists <workspace>                      List static CDP lists
+  archway-connections cdp list|list-members|resolve-list <workspace> <listId>
+  archway-connections cdp create-list <workspace> --name NAME [--description TEXT]
+  archway-connections cdp update-list <workspace> <listId> [--name NAME] [--description TEXT | --clear-description]
+  archway-connections cdp delete-list <workspace> <listId>
+  archway-connections cdp add-list-members|remove-list-members <workspace> <listId> --profile-ids IDS | --profile-ids-file PATH
+  archway-connections cdp resolve-audiences <workspace> [--include-list-ids IDS] [--exclude-list-ids IDS] [--include-audience-ids IDS] [--exclude-audience-ids IDS]
+  archway-connections cdp export-list|export-segment|export-journey <workspace> <id> [--out PATH]
+  archway-connections cdp import-list|import-segment|import-journey <workspace> --asset-json JSON|--asset-file PATH [--dry-run]
+  Member and resolution reads accept --context USE (default internal_personalization).
+  IDS are comma-separated UUIDs. A profile ID file contains a JSON array of UUIDs.
+  List edits and imports require --confirm and --approval-digest HEX to execute.
   archway-connections cdp explain <workspace> <audId> <profileId> Explain per-clause audience qualification
   archway-connections cdp journeys <workspace>                    List CDP journeys & per-node statuses
   archway-connections cdp journey-runs <workspace> <journeyId>    List journey execution runs [--status X] [--limit N]
@@ -132,6 +144,18 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         "audience-id": { type: "string" },
         offset: { type: "string" },
         "emit-cohort-events": { type: "boolean", default: false },
+        name: { type: "string" },
+        description: { type: "string" },
+        "clear-description": { type: "boolean" },
+        "profile-ids": { type: "string" },
+        "profile-ids-file": { type: "string" },
+        context: { type: "string" },
+        "include-list-ids": { type: "string" },
+        "exclude-list-ids": { type: "string" },
+        "include-audience-ids": { type: "string" },
+        "exclude-audience-ids": { type: "string" },
+        "asset-file": { type: "string" },
+        "asset-json": { type: "string" },
         "config-json": { type: "string" },
         "config-file": { type: "string" },
         out: { type: "string" },
@@ -171,7 +195,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
   const emit = (data: unknown) => {
     io.stdout.write(`${JSON.stringify(data, null, values.pretty ? 2 : 0)}\n`);
   };
-  const invoke = async (toolName: string, rawArgs: unknown): Promise<number> => {
+  const invoke = async (toolName: string, rawArgs: unknown, output?: "config" | "asset"): Promise<number> => {
     const tool = tools.get(toolName);
     if (!tool) {
       io.stderr.write(`unknown tool: ${toolName}\n`);
@@ -183,8 +207,13 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
       return 2;
     }
     const res = await tool.execute(check.data, ctx);
+    const failed = isToolResultFailure(res);
+    if (output && values.out && !failed && res && typeof res === "object" && output in res) {
+      const document = output === "config" && "config" in res ? res.config : res;
+      writeFileSync(values.out, `${JSON.stringify(document, null, 2)}\n`, { mode: 0o600 });
+    }
     emit(res);
-    return isToolResultFailure(res) ? 1 : 0;
+    return failed ? 1 : 0;
   };
 
   const parseJsonArg = (flag: string, raw: string | undefined): Record<string, unknown> | undefined => {
@@ -196,6 +225,16 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
     } catch (e) {
       throw new Error(`invalid ${flag}: expected a JSON object`, { cause: e });
     }
+  };
+
+  const readDocument = (kind: "config" | "asset") => {
+    const file = values[`${kind}-file`];
+    const json = values[`${kind}-json`];
+    if (file !== undefined && json !== undefined) throw new Error(`Pass either --${kind}-file or --${kind}-json, not both`);
+    if (file === undefined) return parseJsonArg(`--${kind}-json`, json);
+    const raw = readFileSync(file, "utf8");
+    if (!raw.trim()) throw new Error(`invalid --${kind}-file: file is empty`);
+    return parseJsonArg(`--${kind}-file`, raw);
   };
 
   const numArg = (raw: string | undefined): number | undefined => (raw !== undefined ? Number(raw) : undefined);
@@ -330,6 +369,72 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         if (sub === "profile") {
           return await invoke("cdp_get_profile", { workspace: positionals[2], profile_id: positionals[3] });
         }
+        const workspace = positionals[2];
+        const list_id = positionals[3];
+        const approval = { confirm: values.confirm, approval_digest: values["approval-digest"] };
+        const ids = (raw?: string) => raw?.split(",").map(id => id.trim());
+        if (sub === "lists") return await invoke("cdp_list_lists", { workspace });
+        if (sub === "list") return await invoke("cdp_get_list", { workspace, list_id });
+        if (sub === "list-members") return await invoke("cdp_list_members", { workspace, list_id, context: values.context });
+        if (sub === "resolve-list") return await invoke("cdp_resolve_list", { workspace, list_id, context: values.context });
+        if (sub === "resolve-audiences") {
+          return await invoke("cdp_resolve_audiences", {
+            workspace,
+            context: values.context,
+            include_list_ids: ids(values["include-list-ids"]),
+            exclude_list_ids: ids(values["exclude-list-ids"]),
+            include_audience_ids: ids(values["include-audience-ids"]),
+            exclude_audience_ids: ids(values["exclude-audience-ids"]),
+          });
+        }
+        for (const kind of CDP_ASSET_KINDS) {
+          if (sub === `export-${kind}`) {
+            return await invoke(`cdp_export_${kind}`, { workspace, [`${kind}_id`]: positionals[3] }, "asset");
+          }
+          if (sub === `import-${kind}`) {
+            const document = readDocument("asset");
+            const wrapped = document && Object.hasOwn(document, "asset");
+            if (wrapped && (!Object.hasOwn(document, "digest") || Object.keys(document).length !== 2)) {
+              throw new Error("Expected an asset or an exported asset and digest");
+            }
+            return await invoke(`cdp_import_${kind}`, {
+              workspace,
+              asset: wrapped ? document.asset : document,
+              digest: wrapped ? document.digest : undefined,
+              dry_run: values["dry-run"],
+              ...approval,
+            });
+          }
+        }
+        const writeList = (tool: string, payload: object) => {
+          if (values["dry-run"]) throw new Error("Omit --confirm to preview list changes");
+          return invoke(tool, { workspace, ...payload, ...approval });
+        };
+        if (sub === "create-list" || sub === "update-list") {
+          const create = sub === "create-list";
+          if (values["clear-description"] && (create || values.description !== undefined)) {
+            throw new Error("Use --clear-description only when updating a list without --description");
+          }
+          return await writeList(create ? "cdp_create_list" : "cdp_update_list", {
+            ...(create ? {} : { list_id }),
+            name: values.name, description: values["clear-description"] ? null : values.description,
+          });
+        }
+        if (sub === "delete-list") return await writeList("cdp_delete_list", { list_id });
+        if (sub === "add-list-members" || sub === "remove-list-members") {
+          const file = values["profile-ids-file"];
+          if (file !== undefined && values["profile-ids"] !== undefined) throw new Error("Choose one profile ID input");
+          let profile_ids: unknown = ids(values["profile-ids"]);
+          if (file !== undefined) {
+            try {
+              profile_ids = JSON.parse(readFileSync(file, "utf8"));
+            } catch {
+              throw new Error("Expected a JSON array of profile IDs in --profile-ids-file");
+            }
+          }
+          return await writeList(sub === "add-list-members" ? "cdp_add_list_members" : "cdp_remove_list_members",
+            { list_id, profile_ids });
+        }
         if (sub === "audiences") {
           return await invoke("cdp_list_audiences", { workspace: positionals[2] });
         }
@@ -367,52 +472,27 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
             confirm: values.confirm,
           });
         }
-        io.stderr.write(
-          "Usage: archway-connections cdp <profiles|profile|audiences|explain|journeys|journey-runs|node-status|materialize> ...\n",
-        );
+        io.stderr.write("Unknown CDP command. See archway-connections --help.\n");
         return 2;
       }
       case "config": {
         const sub = positionals[1];
-        const readConfigArg = (): Record<string, unknown> | undefined => {
-          if (values["config-file"] !== undefined && values["config-json"] !== undefined) {
-            throw new Error("Pass either --config-file or --config-json, not both");
-          }
-          if (values["config-file"] !== undefined) {
-            const raw = readFileSync(values["config-file"], "utf8");
-            if (!raw.trim()) throw new Error("invalid --config-file: file is empty");
-            return parseJsonArg("--config-file", raw);
-          }
-          return parseJsonArg("--config-json", values["config-json"]);
-        };
         if (sub === "validate") {
-          return await invoke("connections_validate_config", { config: readConfigArg() });
+          return await invoke("connections_validate_config", { config: readDocument("config") });
         }
         if (sub === "export") {
-          const tool = tools.get("connections_export_config");
-          const check = tool!.inputSchema.safeParse({ workspace: positionals[2] });
-          if (!check.success) {
-            io.stderr.write(`invalid arguments: ${check.error.issues.map((i) => `${i.path.join(".") || "input"}: ${i.message}`).join("; ")}\n`);
-            return 2;
-          }
-          const res = await tool!.execute(check.data, ctx);
-          const failed = isToolResultFailure(res);
-          if (!failed && values.out && res && typeof res === "object" && "config" in res) {
-            writeFileSync(values.out, `${JSON.stringify((res as { config: unknown }).config, null, 2)}\n`, "utf8");
-          }
-          emit(res);
-          return failed ? 1 : 0;
+          return await invoke("connections_export_config", { workspace: positionals[2] }, "config");
         }
         if (sub === "diff") {
           return await invoke("connections_diff_config", {
             workspace: positionals[2],
-            config: readConfigArg(),
+            config: readDocument("config"),
           });
         }
         if (sub === "apply") {
           return await invoke("connections_apply_config", {
             workspace: positionals[2],
-            config: readConfigArg(),
+            config: readDocument("config"),
             dry_run: values["dry-run"],
             confirm: values.confirm,
             approval_digest: values["approval-digest"],

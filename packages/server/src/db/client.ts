@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { CDP_OPTIONAL_SQL } from "@archwayai/connections-cdp";
+import { CDP_BASE_SQL, CDP_LISTS_SQL } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
@@ -35,16 +35,17 @@ export async function runCdpMigrations(db: Db): Promise<void> {
       name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
     )`);
     const migrations = [
-      "0011_cdp_v1_1a_composable_core.sql",
-      "0012_cdp_v1_1b_traits_and_cohort_outbox.sql",
-      "0013_cdp_cohort_consent.sql",
+      { migration: "0011_cdp_v1_1a_composable_core.sql", ddl: CDP_BASE_SQL },
+      { migration: "0012_cdp_v1_1b_traits_and_cohort_outbox.sql" },
+      { migration: "0013_cdp_cohort_consent.sql" },
+      { migration: "0014_cdp_lists.sql", ddl: CDP_LISTS_SQL },
     ];
-    for (const migration of migrations) {
+    for (const { migration, ddl } of migrations) {
       const claimed = await tx.execute(sql`INSERT INTO cdp_schema_migrations(name) VALUES (${migration})
         ON CONFLICT DO NOTHING RETURNING name`);
       if (!claimed.rowCount) continue;
-      if (migration === migrations[0]) {
-        const statements = CDP_OPTIONAL_SQL.split(/;\s*(?:\n|$)/).map(s => s.trim()).filter(Boolean);
+      if (ddl) {
+        const statements = ddl.split(/;\s*(?:\n|$)/).map(s => s.trim()).filter(Boolean);
         for (const stmt of statements) await tx.execute(sql.raw(stmt));
       }
       await tx.execute(sql.raw(readFileSync(new URL(`../../migrations/${migration}`, import.meta.url), "utf8")));

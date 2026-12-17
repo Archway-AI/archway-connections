@@ -18,6 +18,7 @@ import {
   validateJourneyGraph,
 } from "@archwayai/connections-cdp";
 import type { AudienceCondition, AudienceIR, ConsentLedgerEntry, ProfilePatchOp } from "@archwayai/connections-cdp";
+import { CdpListSchema } from "@archwayai/connections-sdk";
 import { sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
@@ -769,6 +770,113 @@ export function mountAdminCdpCrudRoutes(
     if (out.status === "conflict") return c.json({ error: "endpoint_owned_by_another_profile" }, 409);
     return c.json({ endpoint_id: out.endpointId, profile_id: profileId, channel: body.data.channel, status: body.data.status }, 201);
   });
+
+  const listFields = sql`list_id, name, description, created_at, updated_at`;
+  admin.get("/workspaces/:ws/cdp/lists", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const { rows } = await deps.db.execute(sql`
+      SELECT ${listFields} FROM cdp_lists WHERE workspace_id = ${w.id}::uuid
+      ORDER BY updated_at DESC, list_id LIMIT 200`);
+    return c.json({ workspace_id: w.id, lists: rows });
+  });
+
+  admin.post("/workspaces/:ws/cdp/lists", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const body = CdpListSchema.safeParse(await c.req.json().catch(() => null));
+    if (!body.success) return c.json({ error: "invalid_body" }, 400);
+    const now = nowOf(deps).toISOString();
+    const { rows } = await deps.db.execute(sql`
+      INSERT INTO cdp_lists (workspace_id, name, description, created_at, updated_at)
+      VALUES (${w.id}::uuid, ${body.data.name}, ${body.data.description}, ${now}, ${now})
+      ON CONFLICT (workspace_id, name) DO NOTHING RETURNING ${listFields}`);
+    if (!rows[0]) return c.json({ error: "list_name_exists" }, 409);
+    return c.json(rows[0], 201);
+  });
+
+  admin.get("/workspaces/:ws/cdp/lists/:listId", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const id = c.req.param("listId");
+    if (!w || !UUID_RE.test(id)) return c.json({ error: "not_found" }, 404);
+    const { rows } = await deps.db.execute(sql`
+      SELECT ${listFields} FROM cdp_lists WHERE workspace_id = ${w.id}::uuid AND list_id = ${id}::uuid`);
+    if (!rows[0]) return c.json({ error: "list_not_found" }, 404);
+    return c.json(rows[0]);
+  });
+
+  const listPatch = CdpListSchema.extend({ description: CdpListSchema.shape.description.removeDefault() })
+    .partial();
+  admin.patch("/workspaces/:ws/cdp/lists/:listId", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const id = c.req.param("listId");
+    if (!w || !UUID_RE.test(id)) return c.json({ error: "not_found" }, 404);
+    const body = listPatch.safeParse(await c.req.json().catch(() => null));
+    if (!body.success || !Object.keys(body.data).length) return c.json({ error: "invalid_body" }, 400);
+    const { name, description } = body.data;
+    try {
+      const { rows } = await deps.db.execute(sql`
+        UPDATE cdp_lists SET name = ${name ?? sql`name`},
+          description = ${description === undefined ? sql`description` : description},
+          updated_at = ${nowOf(deps).toISOString()}
+        WHERE workspace_id = ${w.id}::uuid AND list_id = ${id}::uuid RETURNING ${listFields}`);
+      if (!rows[0]) return c.json({ error: "list_not_found" }, 404);
+      return c.json(rows[0]);
+    } catch (err) {
+      const facts = errorFacts(err);
+      if ((facts.code ?? facts.cause_code) === "23505") return c.json({ error: "list_name_exists" }, 409);
+      throw err;
+    }
+  });
+
+  admin.delete("/workspaces/:ws/cdp/lists/:listId", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const id = c.req.param("listId");
+    if (!w || !UUID_RE.test(id)) return c.json({ error: "not_found" }, 404);
+    const result = await deps.db.execute(sql`
+      DELETE FROM cdp_lists WHERE workspace_id = ${w.id}::uuid AND list_id = ${id}::uuid`);
+    if (!result.rowCount) return c.json({ error: "list_not_found" }, 404);
+    return c.json({ list_id: canonicalUuid(id), deleted: true });
+  });
+
+  const listMembers = z.strictObject({ profile_ids: z.array(z.string().uuid()).min(1).max(1000) });
+  for (const operation of ["add", "remove"] as const) {
+    admin.post(`/workspaces/:ws/cdp/lists/:listId/members/${operation}`, async (c) => {
+      const w = await workspaceOf(c.req.param("ws"));
+      const rawId = c.req.param("listId");
+      if (!w || !UUID_RE.test(rawId)) return c.json({ error: "not_found" }, 404);
+      const listId = canonicalUuid(rawId);
+      const body = listMembers.safeParse(await c.req.json().catch(() => null));
+      if (!body.success) return c.json({ error: "invalid_body" }, 400);
+      const ids = [...new Set(body.data.profile_ids.map(canonicalUuid))].sort();
+      const guards = erasureGuardsForKeys(w.id, ids.map(id => `uid:${id}`));
+      return inTransaction(deps, async tx => {
+        await acquireErasureLocks(tx.db, guards.lockKeys);
+        const list = await tx.db.execute(sql`
+          SELECT 1 FROM cdp_lists WHERE workspace_id = ${w.id}::uuid AND list_id = ${listId}::uuid FOR KEY SHARE`);
+        if (!list.rowCount) return c.json({ error: "list_not_found" }, 404);
+        if (operation === "remove") {
+          const deleted = await tx.db.execute(sql`
+            DELETE FROM cdp_list_memberships WHERE workspace_id = ${w.id}::uuid AND list_id = ${listId}::uuid
+            AND profile_id = ANY(${sql.param(ids)}::uuid[])`);
+          return c.json({ list_id: listId, removed: deleted.rowCount });
+        }
+        if (await hasAnyErasureTombstone(tx.db, w.id, guards.tombstoneHashes)) {
+          return c.json({ error: "profile_erased" }, 409);
+        }
+        const profiles = await tx.db.execute(sql`
+          SELECT profile_id FROM cdp_profiles
+          WHERE workspace_id = ${w.id}::uuid AND profile_id = ANY(${sql.param(ids)}::uuid[]) FOR KEY SHARE`);
+        if (profiles.rowCount !== ids.length) return c.json({ error: "profile_not_found" }, 404);
+        const inserted = await tx.db.execute(sql`
+          INSERT INTO cdp_list_memberships (workspace_id, list_id, profile_id, linked_at)
+          SELECT ${w.id}::uuid, ${listId}::uuid, pid, ${nowOf(deps).toISOString()}::timestamptz
+          FROM unnest(${sql.param(ids)}::uuid[]) AS profiles(pid)
+          ON CONFLICT DO NOTHING`);
+        return c.json({ list_id: listId, added: inserted.rowCount });
+      });
+    });
+  }
 
   // ---------------------------------------------------------------------------
   // 2. Saved Audiences CRUD & Per-Profile Clause-by-Clause Explainability

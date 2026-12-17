@@ -138,3 +138,61 @@ The tools `cdp_upsert_trait`, `cdp_delete_trait`, `cdp_compute_traits`, `cdp_com
 `cdp_create_audience_sync`, `cdp_patch_audience_sync`, `cdp_delete_audience_sync` and
 `cdp_run_audience_sync` require the reviewed proposal digest, confirmation and enabled mutations.
 Use the identical workspace and inputs at execution. Proposals and success replies omit credentials.
+
+### Static lists and portable assets
+
+A static list keeps the same members until you add or remove profiles or a
+profile is erased. A segment uses a saved audience rule. To combine them, use
+`cdp_resolve_audiences`. It returns the union of included lists and audiences
+after subtracting exclusions. Each selector accepts up to 50 UUIDs. A response
+to a request with static list IDs must include `lists_resolved: true`. Older
+servers may silently ignore list exclusions, so the client rejects unmarked
+results without showing profile IDs. Audience-only requests remain compatible.
+
+For `list-members`, `resolve-list` and `resolve-audiences`, pass `--context` in the
+CLI or `context` in MCP. Supported uses are `internal_personalization` (default),
+`analytics`, `external_sync`, `segmentation`, `personalization`, `warehouse_export`
+and `external_destination`.
+
+| CLI after `archway-connections cdp` | MCP tool |
+| --- | --- |
+| `lists <ws>` | `cdp_list_lists` |
+| `list <ws> <listId>` | `cdp_get_list` |
+| `create-list <ws> --name NAME [--description TEXT]` | `cdp_create_list` |
+| `update-list <ws> <listId> [--name NAME] [--description TEXT]` | `cdp_update_list` |
+| `delete-list <ws> <listId>` | `cdp_delete_list` |
+| `list-members <ws> <listId>` | `cdp_list_members` |
+| `add-list-members <ws> <listId> --profile-ids-file PATH` | `cdp_add_list_members` |
+| `remove-list-members <ws> <listId> --profile-ids-file PATH` | `cdp_remove_list_members` |
+| `resolve-list <ws> <listId>` | `cdp_resolve_list` |
+| `resolve-audiences <ws> --include-list-ids IDS --exclude-audience-ids IDS` | `cdp_resolve_audiences` |
+
+Use `--clear-description` or `description: null` to clear the description.
+For membership changes, provide a JSON array of 1–1,000 profile UUIDs in the
+file or in the MCP `profile_ids` argument. The CLI also accepts comma-separated
+`--profile-ids` on private systems. Treat resolution results and member files
+as sensitive. List writes follow the approval process above.
+
+Export, preview and propose an import with the following commands.
+
+```bash
+archway-connections cdp export-list source "$LIST_ID" --out newsletter.json
+archway-connections cdp import-list target --asset-file newsletter.json --dry-run
+archway-connections cdp import-list target --asset-file newsletter.json
+```
+
+Use `export-segment`, `import-segment`, `export-journey` and `import-journey`
+the same way. MCP uses `cdp_export_list`, `cdp_import_list`, `cdp_export_segment`,
+`cdp_import_segment`, `cdp_export_journey` and `cdp_import_journey`. Exports
+contain `asset` and its SHA-256 `digest`. List exports contain only metadata.
+Imports accept this envelope or a bare definition via `--asset-file` or
+`--asset-json`. For MCP, pass `workspace`, `asset` and optionally `digest`.
+
+Preview with `--dry-run` or `dry_run: true` to see the proposed action, target
+revision and effective digest after server defaults. A proposal also makes one
+read-only preview call. Review `decision_card.preview`, then repeat the command
+with the separate approval digest, confirmation and enabled mutations.
+Confirmation previews again to check for drift before submitting a write with
+the reviewed revision. If the target changes, request and review a fresh proposal.
+Servers must support revision-aware previews. Import matches by name and preserves
+existing list memberships.

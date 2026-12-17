@@ -5,9 +5,12 @@ import {
   applyConsentGate, ConsentScope, currencyExponent, effectiveScope, EventName, formatMinor,
   lookupEventFields, parseEvent, PROTOCOL_VERSION, toMinor, verifyWebhookSignature,
 } from "@archwayai/connections-spec";
-import { evaluateFilter, FilterInputSchema, formatFilterExpression, MoneyMappingSchema, validateConnectionsConfig, validateExternalWarehouseSql, validateReadOnlySql } from "@archwayai/connections-sdk";
+import {
+  CdpListSchema, evaluateFilter, FilterInputSchema, formatFilterExpression, MoneyMappingSchema,
+  validateConnectionsAsset, validateConnectionsConfig, validateExternalWarehouseSql, validateReadOnlySql,
+} from "@archwayai/connections-sdk";
 import { z } from "zod";
-import { AdminApiError, DestinationMoneyRevision, isCdpTraitKey } from "./admin-client.ts";
+import { AdminApiError, CDP_ASSET_KINDS, CdpUseContext, DestinationMoneyRevision, isCdpTraitKey } from "./admin-client.ts";
 import type { ConnectionsAdminClient } from "./admin-client.ts";
 import { buildDecisionCard, gateMutation } from "./decision.ts";
 
@@ -122,6 +125,59 @@ function redactCdpResult(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(redactCdpResult);
   if (!value || typeof value !== "object") return value;
   return Object.fromEntries(Object.entries(value).filter(([key]) => !/credential|secret|token/i.test(key)).map(([key, item]) => [key, redactCdpResult(item)]));
+}
+
+const AssetDigest = z.string().regex(/^[a-f0-9]{64}$/);
+const AssetExport = z.object({ asset: z.unknown(), digest: AssetDigest });
+const AssetReceipt = z.object({
+  revision: AssetDigest,
+  id: z.uuid().nullable(),
+  digest: AssetDigest,
+  action: z.enum(["create", "update", "unchanged"]),
+  applied: z.boolean(),
+  dry_run: z.boolean(),
+});
+
+const ListName = CdpListSchema.shape.name;
+const ListDescription = CdpListSchema.shape.description.removeDefault().optional();
+const ListRef = z.strictObject({ workspace: WorkspaceRef, list_id: z.uuid() });
+const MemberChange = ListRef.extend({ profile_ids: z.array(z.uuid()).min(1).max(1000), ...v11Confirmation });
+const ListRead = ListRef.extend({ context: CdpUseContext.optional() });
+const ListSelector = z.array(z.uuid()).max(50).optional();
+const ListReceipt = z.object({
+  list_id: z.uuid(),
+  added: z.int().nonnegative().optional(),
+  removed: z.int().nonnegative().optional(),
+  deleted: z.boolean().optional(),
+});
+
+function listWrite<I extends { workspace: string; confirm: boolean; approval_digest?: string; profile_ids?: string[] }>(
+  name: string,
+  title: string,
+  inputSchema: z.ZodType<I>,
+  send: (client: ConnectionsAdminClient, input: I) => Promise<unknown>,
+  annotations: ToolAnnotations = WRITE_API,
+): ToolDefinition<I> {
+  return {
+    name, inputSchema, annotations,
+    description: `${title}. Requires confirmation and the reviewed approval digest.`,
+    async execute(input, ctx) {
+      const { confirm: _confirm, approval_digest: _approval, ...approved } = input;
+      const client = requireClient(ctx);
+      const digest = client.approvalDigest(name, approved);
+      const card = buildDecisionCard({
+        action: name, title, summary: `${title} in workspace ${input.workspace}.`,
+        risk: "high", workspace: input.workspace,
+        impact: input.profile_ids ? { submitted_profiles: input.profile_ids.length } : {},
+        payload: { digest },
+      });
+      const blocked = gateComposableMutation(input, ctx, card);
+      if (blocked) return blocked;
+      const receipt = ListReceipt.safeParse(await send(client, input));
+      if (!receipt.success) throw new Error("Invalid list operation response");
+      return { status: "executed", decision_id: card.id, result: receipt.data };
+    },
+  };
 }
 
 export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
@@ -670,6 +726,72 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       },
     },
     {
+      name: "cdp_list_lists",
+      description: "List static CDP lists in a workspace.",
+      inputSchema: z.strictObject({ workspace: WorkspaceRef }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return redactCdpResult(await requireClient(ctx).listCdpLists(input.workspace));
+      },
+    },
+    {
+      name: "cdp_get_list",
+      description: "Read one static CDP list definition without its membership.",
+      inputSchema: ListRef,
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return redactCdpResult(await requireClient(ctx).getCdpList(input.workspace, input.list_id));
+      },
+    },
+    {
+      name: "cdp_list_members",
+      description: "Read the profile IDs in one static CDP list.",
+      inputSchema: ListRead,
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return redactCdpResult(await requireClient(ctx).listCdpListMembers(input.workspace, input.list_id, input.context));
+      },
+    },
+    {
+      name: "cdp_resolve_list",
+      description: "Resolve the current profile IDs for a static CDP list.",
+      inputSchema: ListRead,
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return redactCdpResult(await requireClient(ctx).resolveCdpList(input.workspace, input.list_id, input.context));
+      },
+    },
+    {
+      name: "cdp_resolve_audiences",
+      description: "Resolve the union of included static lists and dynamic audiences, then subtract exclusions.",
+      inputSchema: z.strictObject({
+        workspace: WorkspaceRef,
+        context: CdpUseContext.optional(),
+        include_audience_ids: ListSelector,
+        exclude_audience_ids: ListSelector,
+        include_list_ids: ListSelector,
+        exclude_list_ids: ListSelector,
+      }),
+      annotations: READ_API,
+      async execute({ workspace, ...selectors }, ctx) {
+        return redactCdpResult(await requireClient(ctx).resolveCdpAudiences(workspace, selectors));
+      },
+    },
+    listWrite("cdp_create_list", "Create a static CDP list",
+      z.strictObject({ workspace: WorkspaceRef, name: ListName, description: ListDescription, ...v11Confirmation }),
+      (client, { workspace, name, description }) => client.createCdpList(workspace, { name, description })),
+    listWrite("cdp_update_list", "Update static list metadata",
+      ListRef.extend({ name: ListName.optional(), description: ListDescription, ...v11Confirmation })
+        .refine(input => input.name !== undefined || input.description !== undefined, "Provide a name or description"),
+      (client, { workspace, list_id, name, description }) => client.updateCdpList(workspace, list_id, { name, description })),
+    listWrite("cdp_delete_list", "Delete a static CDP list and its memberships",
+      ListRef.extend(v11Confirmation),
+      (client, { workspace, list_id }) => client.deleteCdpList(workspace, list_id), DELETE_API),
+    listWrite("cdp_add_list_members", "Add profiles to a static CDP list", MemberChange,
+      (client, { workspace, list_id, profile_ids }) => client.changeCdpListMembers(workspace, list_id, "add", profile_ids)),
+    listWrite("cdp_remove_list_members", "Remove profiles from a static CDP list", MemberChange,
+      (client, { workspace, list_id, profile_ids }) => client.changeCdpListMembers(workspace, list_id, "remove", profile_ids), DELETE_API),
+    {
       name: "cdp_list_audiences",
       description: "List all saved Composable CDP audiences and their AudienceIR definitions in a workspace.",
       inputSchema: z.object({ workspace: WorkspaceRef }),
@@ -989,6 +1111,79 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
         return { status: "executed", decision_id: card.id, result };
       },
     },
+    ...CDP_ASSET_KINDS.flatMap(kind => {
+      const idField = `${kind}_id`;
+      const version = `archway.${kind}/1`;
+      const action = `cdp_import_${kind}`;
+      const importSchema = z.strictObject({
+        workspace: WorkspaceRef,
+        asset: z.strictObject({
+          schemaVersion: z.literal(version),
+          [kind]: z.unknown().describe(`Portable ${kind} definition`),
+        }),
+        digest: AssetDigest.optional().describe("Optional SHA-256 from the exported asset"),
+        dry_run: z.boolean().default(false),
+        ...v11Confirmation,
+      });
+      return [
+        {
+          name: `cdp_export_${kind}`,
+          description: `Export a portable ${version} definition and its canonical SHA-256 digest.`,
+          inputSchema: z.strictObject({ workspace: WorkspaceRef, [idField]: z.uuid() }),
+          annotations: READ_API,
+          async execute(input: { workspace: string } & Record<string, string>, ctx: ToolContext) {
+            const response = await requireClient(ctx).exportCdpAsset(input.workspace, kind, input[idField]!);
+            const parsed = AssetExport.safeParse(response);
+            if (!parsed.success) throw new Error("Invalid asset export response");
+            const checked = validateConnectionsAsset(parsed.data.asset);
+            if (!checked.valid || checked.normalized.schemaVersion !== version || checked.digest !== parsed.data.digest) {
+              throw new Error("Invalid asset export or digest mismatch");
+            }
+            return { asset: checked.normalized, digest: checked.digest };
+          },
+        },
+        {
+          name: action,
+          description: `Preview (dry_run=true) or import a ${version} definition by name. Writes require confirmation and the reviewed approval digest.`,
+          inputSchema: importSchema,
+          annotations: WRITE_API,
+          async execute(input: z.output<typeof importSchema>, ctx: ToolContext) {
+            const checked = validateConnectionsAsset(input.asset);
+            if (!checked.valid || checked.normalized.schemaVersion !== version) return { error: "invalid_asset" };
+            if (input.digest !== undefined && checked.digest !== input.digest) return { error: "asset_digest_mismatch" };
+            const client = requireClient(ctx);
+            const { workspace, dry_run } = input;
+            const envelope = { asset: checked.normalized, digest: checked.digest };
+            const preview = AssetReceipt.safeParse(await client.importCdpAsset(workspace, kind, { ...envelope, dry_run: true }));
+            if (!preview.success || !preview.data.dry_run || preview.data.applied) {
+              throw new Error("Invalid asset preview response");
+            }
+            if (dry_run) return preview.data;
+
+            const { revision, action: change, digest } = preview.data;
+            const reviewed = { revision, action: change, digest };
+            const card = buildDecisionCard({
+              action, title: `Import CDP ${kind}`, risk: "high", workspace,
+              summary: `Upsert the ${version} definition by name in workspace ${workspace}.`,
+              impact: { asset_digest: checked.digest },
+              preview: reviewed,
+              payload: { digest: client.approvalDigest(action, { workspace, ...envelope, reviewed }) },
+            });
+            const blocked = gateComposableMutation(input, ctx, card);
+            if (blocked) return blocked;
+            const receipt = AssetReceipt.safeParse(await client.importCdpAsset(workspace, kind, {
+              ...envelope, dry_run: false, expected_revision: revision,
+            }));
+            if (!receipt.success || receipt.data.dry_run || !receipt.data.applied || !receipt.data.id ||
+                receipt.data.revision !== revision || receipt.data.action !== change || receipt.data.digest !== digest ||
+                (preview.data.id && preview.data.id !== receipt.data.id)) {
+              throw new Error("Invalid asset import response");
+            }
+            return { status: "executed", decision_id: card.id, result: receipt.data };
+          },
+        },
+      ];
+    }),
     {
       name: "connections_validate_config",
       description:
@@ -1071,6 +1266,7 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
                   cdp_data_graph: validation.normalized.cdp.dataGraph !== undefined,
                   cdp_computed_traits: validation.normalized.cdp.computedTraits.length,
                   cdp_audiences: validation.normalized.cdp.audiences.length,
+                  cdp_lists: validation.normalized.cdp.lists?.length ?? 0,
                   cdp_journeys: validation.normalized.cdp.journeys.length,
                 }
               : {}),

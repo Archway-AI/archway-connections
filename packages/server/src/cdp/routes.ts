@@ -8,7 +8,9 @@ import {
   buildInboxEvent,
   ClickHouseWarehouseDriver,
   DATA_GRAPH_USES,
+  evaluateColumnAccess,
   evaluateInAppEligibility,
+  isGovernedDataGraph,
   isSafeActionUrl,
   JourneyGraphSchema,
   PostgresWarehouseDriver,
@@ -40,6 +42,7 @@ import { mountWarehouseRoutes } from "../warehouses/routes.ts";
 import { mountTraitRoutes } from "./computed-traits.ts";
 import { mountCohortRoutes } from "./cohort-sync.ts";
 import { mountIdrRoutes } from "./idr-routes.ts";
+import { mountAdminCdpAssetRoutes } from "./assets.ts";
 import { mountAdminCdpCrudRoutes } from "./admin-crud.ts";
 import { loadDataGraph, loadDataGraphSnapshot } from "./data-graph.ts";
 import { errorFacts } from "../safe-error.ts";
@@ -935,10 +938,9 @@ export function mountAdminCdpRoutes(
   });
 
   // Live audience resolution (evaluates stored cdp_audiences or ad-hoc AudienceIR as-of now, honoring suppression and effective_at <= now).
-  admin.post("/workspaces/:ws/cdp/audiences/resolve", async (c) => {
-    const w = await workspaceOf(c.req.param("ws"));
+  const resolveAudience = async (c: Context, workspace: string, rawJson: unknown) => {
+    const w = await workspaceOf(workspace);
     if (!w) return c.json({ error: "not_found" }, 404);
-    const rawJson = await c.req.json().catch(() => null);
     if (rawJson && typeof rawJson === "object" && "ir" in rawJson) {
       try {
         assertAudienceIrBounds((rawJson as { ir?: unknown }).ir);
@@ -947,7 +949,10 @@ export function mountAdminCdpRoutes(
       }
     }
     const body = z
-      .object({
+      .strictObject({
+        now_iso: z.iso.datetime({ offset: true }).optional(),
+        include_list_ids: z.array(z.string().uuid()).max(50).default([]),
+        exclude_list_ids: z.array(z.string().uuid()).max(50).default([]),
         include_audience_ids: z.array(z.string().uuid()).max(50).default([]),
         exclude_audience_ids: z.array(z.string().uuid()).max(50).default([]),
         ir: AudienceIRSchema.optional(),
@@ -1041,12 +1046,56 @@ export function mountAdminCdpRoutes(
       for (const incId of incIds) {
         for (const pid of await evalIr(byId.get(incId)!)) included.add(pid);
       }
+      const { include_list_ids, exclude_list_ids } = body.data;
+      const listIds = [...new Set([...include_list_ids, ...exclude_list_ids].map(canonicalUuid))];
+      if (listIds.length) {
+        if (isGovernedDataGraph(graph)) {
+          const use = body.data.context;
+          if (use === "external_sync" || use === "external_destination" || use === "warehouse_export") {
+            throw new AudienceCompileError("Static list membership has no export-use classification.");
+          }
+          const access = evaluateColumnAccess(graph, graph.parentModel, "profile_id", "segmentation");
+          if (!access.allowed) throw new AudienceCompileError(access.reason ?? "Profile segmentation is blocked.");
+        }
+        const lists = await client.query<{ list_id: string }>(
+          "SELECT list_id FROM cdp_lists WHERE workspace_id = $1::uuid AND list_id = ANY($2::uuid[])",
+          [w.id, listIds],
+        );
+        if (lists.rows.length !== listIds.length) {
+          await client.query("COMMIT");
+          inReadTx = false;
+          return c.json({ error: "list_not_found" }, 404);
+        }
+        const members = await client.query<{ profile_id: string }>(`
+          WITH candidates AS (
+            SELECT unnest($2::uuid[]) AS profile_id
+            UNION
+            SELECT profile_id FROM cdp_list_memberships WHERE workspace_id = $1::uuid AND list_id = ANY($3::uuid[])
+          )
+          SELECT p.profile_id FROM candidates JOIN cdp_profiles p USING (profile_id)
+          WHERE p.workspace_id = $1::uuid AND p.suppressed_at IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM cdp_list_memberships m WHERE m.workspace_id = p.workspace_id
+                AND m.profile_id = p.profile_id AND m.list_id = ANY($4::uuid[])
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM privacy_erasure_tombstones t WHERE t.workspace_id = p.workspace_id
+                AND t.person_key_hash IN (encode(sha256(convert_to('erasure:profile:' || p.profile_id, 'UTF8')), 'hex'),
+                                          encode(sha256(convert_to('erasure:uid:' || p.profile_id, 'UTF8')), 'hex'))
+            )
+          LIMIT $5`, [w.id, [...included], include_list_ids, exclude_list_ids, AUDIENCE_RESOLVE_MAX_PROFILES + 1]);
+        if (members.rows.length > AUDIENCE_RESOLVE_MAX_PROFILES) {
+          throw new AudienceCompileError(`audience resolution exceeded maximum of ${AUDIENCE_RESOLVE_MAX_PROFILES} profiles`);
+        }
+        included.clear();
+        for (const row of members.rows) included.add(row.profile_id);
+      }
       for (const exclId of exclIds) {
         for (const pid of await evalIr(byId.get(exclId)!)) included.delete(pid);
       }
       await client.query("COMMIT");
       inReadTx = false;
-      return c.json({ as_of: nowIso, profile_ids: [...included].sort() });
+      return c.json({ as_of: nowIso, profile_ids: [...included].sort(), ...(listIds.length ? { lists_resolved: true } : {}) });
     } catch (err) {
       if (inReadTx) await client.query("ROLLBACK").catch(() => {});
       if (err instanceof AudienceCompileError) {
@@ -1061,6 +1110,24 @@ export function mountAdminCdpRoutes(
     } finally {
       client.release();
     }
+  };
+
+  admin.post("/workspaces/:ws/cdp/audiences/resolve", async (c) =>
+    resolveAudience(c, c.req.param("ws"), await c.req.json().catch(() => null)));
+  admin.get("/workspaces/:ws/cdp/lists/:listId/members", (c) =>
+    resolveAudience(c, c.req.param("ws"), { include_list_ids: [c.req.param("listId")], context: c.req.query("context") }));
+  admin.post("/workspaces/:ws/cdp/lists/:listId/resolve", async (c) => {
+    const raw = await c.req.text();
+    const body = z.strictObject({ context: audienceContext.optional() }).safeParse(
+      raw ? await c.req.json().catch(() => null) : {},
+    );
+    const query = c.req.query("context");
+    if (!body.success || (query !== undefined && body.data.context !== undefined && body.data.context !== query)) {
+      return c.json({ error: "invalid_body" }, 400);
+    }
+    return resolveAudience(c, c.req.param("ws"), {
+      include_list_ids: [c.req.param("listId")], context: body.data.context ?? query,
+    });
   });
 
   const recipientChannel = z.enum(["email", "sms", "push", "in_app"]).default("email");
@@ -1114,6 +1181,7 @@ export function mountAdminCdpRoutes(
     }
   });
 
+  mountAdminCdpAssetRoutes(admin, deps, workspaceOf);
   mountAdminCdpCrudRoutes(admin, deps, workspaceOf);
   mountIdrRoutes(admin, deps, workspaceOf);
   mountCohortRoutes(admin, deps, workspaceOf);

@@ -1,0 +1,353 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { PassThrough } from "node:stream";
+import { it, type TestContext } from "node:test";
+import { ConnectionsAdminClient, ConnectionsMcpServer, runCli } from "@archwayai/connections-mcp";
+import { sql } from "drizzle-orm";
+import { ADMIN_KEY, createTestApp, seedWorkspace } from "./helpers.ts";
+
+const list = { schemaVersion: "archway.list/1", list: { name: "Preview", description: "Early access" } };
+const segment = {
+  schemaVersion: "archway.segment/1",
+  segment: {
+    name: "Repeat buyers", holdoutPct: 5, holdoutSalt: "cohort",
+    ir: {
+      version: "audience-ir/1", parentModel: "customers",
+      root: { kind: "group", op: "and", children: [
+        { kind: "event", eventName: "purchase", quantifier: { op: ">=", value: 2 }, window: { kind: "last_days", days: 30 } },
+      ] },
+    },
+  },
+};
+const journey = {
+  schemaVersion: "archway.journey/1",
+  journey: {
+    name: "Welcome",
+    graph: {
+      entryNodeId: "entry",
+      nodes: [{ id: "entry", type: "entry", triggerKind: "event", eventName: "signup", next: null }],
+      exitRules: [],
+    },
+  },
+};
+
+async function setup(ctx: TestContext, cdpEnabled = true) {
+  const t = await createTestApp({ cdpEnabled });
+  ctx.after(() => t.drop());
+  const a = await seedWorkspace(t, { slug: "alpha" });
+  const b = await seedWorkspace(t, { slug: "beta" });
+  const request = (ws: string, path: string, body?: unknown) =>
+    t.call(body === undefined ? "GET" : "POST", `/admin/v1/workspaces/${ws}/${path}`, { admin: true, body });
+  const ok = async (ws: string, path: string, body?: unknown) => {
+    const res = await request(ws, path, body);
+    assert.equal(res.status, 200, res.text);
+    return res.json;
+  };
+  return { ...t, a, b, request, ok };
+}
+
+it("workspace config upserts metadata without including, replacing or pruning static memberships", async ctx => {
+  const { ok, a, deps } = await setup(ctx);
+  const config = { schemaVersion: "archway.connections.config/1", cdp: { lists: [list.list, { name: "Keep" }] } };
+  const before = await ok("alpha", "config");
+  const preview = await ok("alpha", "config/apply", { config, dry_run: true });
+  assert.equal(preview.result.diff.changes.filter((x: { section: string }) => x.section === "cdp.lists").length, 2);
+  assert.deepEqual(await ok("alpha", "config"), before);
+  const applied = await ok("alpha", "config/apply", { config });
+  assert.equal(applied.result.appliedCounts.cdpLists, 2);
+  const lists = await ok("alpha", "cdp/lists");
+  const id = lists.lists.find((l: { name: string }) => l.name === "Preview").list_id;
+  const profile = randomUUID();
+  await deps.db.execute(sql`INSERT INTO cdp_profiles (workspace_id,profile_id) VALUES (${a.workspaceId},${profile})`);
+  await ok("alpha", `cdp/lists/${id}/members/add`, { profile_ids: [profile] });
+  const exported = await ok("alpha", "config");
+  assert.equal(exported.digest, applied.result.afterDigest);
+  assert.deepEqual(exported.config.cdp.lists, [{ name: "Keep", description: null }, list.list]);
+  assert.ok(!JSON.stringify(exported).includes(profile));
+  const next = { ...config, cdp: { lists: [{ ...list.list, description: "Revised" }] } };
+  assert.equal((await ok("alpha", "config/apply", next)).result.appliedCounts.cdpLists, 1);
+  assert.equal((await ok("alpha", "config/apply", next)).result.appliedCounts.cdpLists, 0);
+  await ok("alpha", "config/apply", { ...config, cdp: {} });
+  assert.equal((await ok("alpha", "cdp/lists")).lists.length, 2);
+  assert.deepEqual((await ok("alpha", `cdp/lists/${id}/resolve`, {})).profile_ids, [profile]);
+  const file = await ok("alpha", `cdp/lists/${id}/export`);
+  assert.deepEqual(file.asset.list, next.cdp.lists[0]);
+  assert.equal((await ok("alpha", "cdp/lists/import", { asset: list })).id, id);
+  assert.deepEqual((await ok("alpha", `cdp/lists/${id}/resolve`, {})).profile_ids, [profile]);
+  const target = await ok("beta", "cdp/lists/import", file);
+  assert.deepEqual((await ok("beta", `cdp/lists/${target.id}/resolve`, {})).profile_ids, []);
+});
+
+for (const [resource, asset] of [["lists", list], ["segments", segment], ["journeys", journey]] as const) {
+  it(`${resource} import is scoped, previewable, repeatable and portable across workspaces`, async ctx => {
+    const { ok, request, call, a } = await setup(ctx);
+    const path = `cdp/${resource}/import`;
+    const preview = await ok("alpha", path, { asset, dry_run: true });
+    assert.deepEqual([preview.action, preview.applied, preview.id], ["create", false, null]);
+    const first = await ok("alpha", path, asset);
+    assert.equal(first.action, "create");
+    assert.equal(first.digest, preview.digest);
+    assert.equal(first.applied, true);
+    const exportPath = `cdp/${resource}/${first.id}/export`;
+    const file = await ok("alpha", exportPath);
+    assert.deepEqual(file, { asset, digest: first.digest });
+    assert.match(file.digest, /^[a-f0-9]{64}$/);
+    assert.ok(!JSON.stringify(file).includes(a.workspaceId));
+    assert.equal((await request("beta", exportPath)).status, 404);
+    assert.equal((await request("beta", `cdp/${resource}/bad/export`)).status, 400);
+    assert.equal((await call("GET", `/admin/v1/workspaces/alpha/${exportPath}`)).status, 401);
+    assert.equal((await request("beta", path, { ...file, digest: "0".repeat(64) })).status, 409);
+    const copy = await ok("beta", path, file);
+    assert.equal(copy.action, "create");
+    assert.notEqual(copy.id, first.id);
+    assert.deepEqual(await ok("beta", `cdp/${resource}/${copy.id}/export`), file);
+    const replay = await ok("beta", path, file);
+    assert.equal(replay.action, "unchanged");
+    assert.equal(replay.id, copy.id);
+  });
+}
+
+it("rejects metadata-only violations, incorrect asset kinds, broken graphs and secrets without reflecting them", async ctx => {
+  const { request, ok, deps, a } = await setup(ctx);
+  const marker = "private-fixture-value";
+  for (const [path, body] of [
+    ["lists", { ...list, list: { ...list.list, members: [randomUUID()] } }],
+    ["segments", { ...segment, segment: { ...segment.segment, ir: {} } }],
+    ["segments", { asset: list }],
+    ["lists", { asset: list, dry_run: "true" }],
+    ["lists", { asset: list, dryRun: true }],
+    ["journeys", { ...journey, journey: { ...journey.journey, graph: { ...journey.journey.graph, entryNodeId: "missing" } } }],
+    ["journeys", { ...journey, journey: { ...journey.journey, graph: { ...journey.journey.graph, password: marker } } }],
+  ] as const) {
+    const bad = await request("alpha", `cdp/${path}/import`, body);
+    assert.equal(bad.status, 400);
+    assert.ok(!bad.text.includes(marker));
+  }
+  const saved = await ok("alpha", "cdp/journeys/import", journey);
+  await deps.db.execute(sql`
+    UPDATE journey_versions SET graph_json = graph_json || jsonb_build_object('apiKey', ${marker}::text)
+    WHERE workspace_id = ${a.workspaceId} AND journey_id = ${saved.id}
+  `);
+  const blocked = await request("alpha", `cdp/journeys/${saved.id}/export`);
+  assert.equal(blocked.status, 409);
+  assert.ok(!blocked.text.includes(marker));
+  assert.equal((await ok("alpha", "cdp/lists/import", list)).action, "create");
+});
+
+it("serializes concurrent journey imports, preserves the active graph and never starts a run", async ctx => {
+  const { ok, deps, a } = await setup(ctx);
+  const save = (asset: unknown) => ok("alpha", "cdp/journeys/import", { asset });
+  const created = await Promise.all([save(journey), save(journey)]);
+  assert.deepEqual(created.map(r => r.action).sort(), ["create", "unchanged"]);
+  const id = created[0].id;
+  const active = await deps.db.execute(sql`
+    UPDATE journeys SET status = 'active' WHERE workspace_id = ${a.workspaceId} AND journey_id = ${id} RETURNING active_version_id
+  `);
+  const revised = { ...journey, journey: { ...journey.journey, graph: {
+    ...journey.journey.graph, nodes: [{ ...journey.journey.graph.nodes[0], eventName: "registered" }],
+  } } };
+  assert.equal((await save(revised)).action, "update");
+  assert.equal((await save(revised)).action, "unchanged");
+  assert.deepEqual((await ok("alpha", `cdp/journeys/${id}/export`)).asset, revised);
+  const state = await deps.db.execute(sql`
+    SELECT j.active_version_id, j.status, v.version_num, v.published_at IS NULL AS unpublished,
+      (SELECT count(*)::int FROM journey_runs WHERE workspace_id = j.workspace_id) AS runs
+    FROM journeys j JOIN journey_versions v USING (workspace_id, journey_id)
+    WHERE j.workspace_id = ${a.workspaceId} AND j.journey_id = ${id} ORDER BY v.version_num
+  `);
+  assert.deepEqual(state.rows, [1, 2].map(version_num => ({
+    ...active.rows[0], status: "active", version_num, unpublished: version_num === 2, runs: 0,
+  })));
+});
+
+it("keeps portable CDP routes and tables out of routing-only installations", async ctx => {
+  const { request, deps } = await setup(ctx, false);
+  for (const resource of ["lists", "segments", "journeys"]) {
+    assert.equal((await request("alpha", `cdp/${resource}/import`, list)).status, 404);
+    assert.equal((await request("alpha", `cdp/${resource}/${randomUUID()}/export`)).status, 404);
+  }
+  assert.equal((await deps.db.execute(sql`SELECT to_regclass('cdp_lists') AS name`)).rows[0]?.name, null);
+});
+
+function dependentSegment(name: string, ref: string) {
+  return { ...segment, segment: { ...segment.segment, name, ir: { ...segment.segment.ir, root: {
+    kind: "group", op: "and", children: [{ kind: "audience_ref", audienceId: ref, member: true }],
+  } } } };
+}
+
+it("rebinds saved segment dependencies by name, including names up to 200 characters", async ctx => {
+  const { ok, request, deps, b } = await setup(ctx);
+  const path = "cdp/segments/import";
+  const base = { ...segment, segment: { ...segment.segment, name: "B".repeat(200) } };
+  const source = await ok("alpha", path, base);
+  const child = dependentSegment("Dependent", `name:${base.segment.name}`);
+  const saved = await ok("alpha", path, child);
+  const file = await ok("alpha", `cdp/segments/${saved.id}/export`);
+  assert.deepEqual(file.asset, child);
+  assert.equal((await request("beta", path, file)).status, 400);
+  assert.equal((await request("beta", path, dependentSegment("Dependent", source.id))).status, 400);
+  const local = await ok("beta", path, base);
+  const imported = await ok("beta", path, file);
+  const ir = await deps.db.execute(sql`
+    SELECT ir_json FROM cdp_audiences WHERE workspace_id = ${b.workspaceId} AND audience_id = ${imported.id}
+  `);
+  assert.deepEqual(ir.rows[0]?.ir_json, { ...dependentSegment("Dependent", local.id).segment.ir, workspaceId: b.workspaceId });
+});
+
+it("shares the approval and export contract across CLI, MCP and the PostgreSQL-backed admin API", async ctx => {
+  const { app, ok } = await setup(ctx);
+  const env = { CONNECTIONS_URL: "http://127.0.0.1", CONNECTIONS_ADMIN_KEY: ADMIN_KEY, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" };
+  const fetch: typeof globalThis.fetch = async (input, init) => app.fetch(new Request(input, init));
+  const client = new ConnectionsAdminClient({ baseUrl: env.CONNECTIONS_URL, adminKey: ADMIN_KEY, fetch });
+  const server = new ConnectionsMcpServer({ ctx: { client, allowMutations: true, env, now: () => new Date() } });
+  async function cli(...args: string[]) {
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let result = "";
+    let diagnostic = "";
+    stdout.on("data", chunk => { result += String(chunk); });
+    stderr.on("data", chunk => { diagnostic += String(chunk); });
+    const code = await runCli(["cdp", ...args], { stdin: new PassThrough(), stdout, stderr, env, fetch });
+    assert.equal(code, 0, diagnostic || result);
+    return JSON.parse(result);
+  }
+  for (const [kind, asset] of [["list", list], ["segment", segment], ["journey", journey]] as const) {
+    const saved = await ok("alpha", `cdp/${kind}s/import`, asset);
+    const file = await cli(`export-${kind}`, "alpha", saved.id);
+    assert.deepEqual(file.asset, asset);
+    const command = [`import-${kind}`, "beta", "--asset-json", JSON.stringify(file)];
+    assert.equal((await cli(...command, "--dry-run")).action, "create");
+    const proposal = await cli(...command);
+    const response = await server.handleMessage({
+      jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+        name: `cdp_import_${kind}`,
+        arguments: { workspace: "beta", ...file, confirm: true, approval_digest: proposal.decision_card.payload.digest },
+      },
+    });
+    const executed = response?.result as { structuredContent: { status: string; result: { id: string } } };
+    assert.equal(executed.structuredContent.status, "executed");
+    assert.deepEqual(await cli(`export-${kind}`, "beta", executed.structuredContent.result.id), file);
+    assert.equal((await cli(...command, "--dry-run")).action, "unchanged");
+  }
+});
+
+it("binds journey destinations in the receiving workspace and rejects unresolved references", async ctx => {
+  const { ok, request, deps, a, b } = await setup(ctx);
+  const name = "Order follow-up";
+  const routed = {
+    ...journey, journey: { ...journey.journey, graph: {
+      ...journey.journey.graph,
+      nodes: [
+        { ...journey.journey.graph.nodes[0], next: "notify" },
+        { id: "notify", type: "send_to_destination", destinationId: `name:${name}`, mode: "message", next: null },
+      ],
+    } },
+  };
+  const createDestination = async (workspaceId: string) => {
+    const { rows } = await deps.db.execute<{ id: string }>(sql`
+      INSERT INTO destinations (workspace_id, type, name) VALUES (${workspaceId}, 'webhook', ${name}) RETURNING id
+    `);
+    return rows[0]!.id;
+  };
+  const src = await createDestination(a.workspaceId);
+  const saved = await ok("alpha", "cdp/journeys/import", routed);
+  const file = await ok("alpha", `cdp/journeys/${saved.id}/export`);
+  assert.deepEqual(file.asset, routed);
+  assert.equal((await request("beta", "cdp/journeys/import", file)).status, 400);
+  const dst = await createDestination(b.workspaceId);
+  await ok("beta", "cdp/journeys/import", file);
+  const { rows } = await deps.db.execute<{ workspace_id: string; destination: string }>(sql`
+    SELECT workspace_id, graph_json #>> '{nodes,1,destinationId}' AS destination FROM journey_versions
+  `);
+  assert.deepEqual(Object.fromEntries(rows.map(r => [r.workspace_id, r.destination])), {
+    [a.workspaceId]: src, [b.workspaceId]: dst,
+  });
+});
+
+it("refuses personal segment literals on export and import without disclosing values", async ctx => {
+  const { request, call, a } = await setup(ctx);
+  const profile = randomUUID();
+  const ir = { ...segment.segment.ir, root: { kind: "property", property: "profile_id", op: "eq", value: profile } };
+  const saved = await call("POST", "/admin/v1/workspaces/alpha/cdp/audiences", {
+    admin: true, body: { name: "Local", ir: { ...ir, workspaceId: a.workspaceId } },
+  });
+  assert.equal(saved.status, 201);
+  const exported = await request("alpha", `cdp/segments/${saved.json.audience_id}/export`);
+  assert.equal(exported.status, 409);
+  const rejected = await request("beta", "cdp/segments/import", { ...segment, segment: { name: "Local", ir } });
+  assert.equal(rejected.status, 400);
+  assert.ok(!(exported.text + rejected.text).includes(profile));
+  assert.deepEqual((await request("beta", "cdp/audiences")).json.audiences, []);
+});
+
+it("refuses a transitive dependency cycle in preview and apply, preserving the saved rules", async ctx => {
+  const { ok, request } = await setup(ctx);
+  const path = "cdp/segments/import";
+  const first = await ok("alpha", path, segment);
+  await ok("alpha", path, dependentSegment("Second", "name:Repeat buyers"));
+  await ok("alpha", path, dependentSegment("Third", "name:Second"));
+  const cycle = dependentSegment(segment.segment.name, "name:Third");
+  for (const dry_run of [true, false]) {
+    assert.equal((await request("alpha", path, { asset: cycle, dry_run })).status, 400);
+    assert.deepEqual((await ok("alpha", `cdp/segments/${first.id}/export`)).asset, segment);
+  }
+});
+
+it("can repair a segment after its referenced audience is deleted", async ctx => {
+  const { ok, request, call } = await setup(ctx);
+  const path = "cdp/segments/import";
+  const first = await ok("alpha", path, segment);
+  const second = await ok("alpha", path, dependentSegment("Second", "name:Repeat buyers"));
+  const removed = await call("DELETE", `/admin/v1/workspaces/alpha/cdp/audiences/${first.id}`, { admin: true });
+  assert.equal(removed.status, 200);
+  assert.equal((await request("alpha", `cdp/segments/${second.id}/export`)).status, 409);
+  const repair = { ...segment, segment: { ...segment.segment, name: "Second" } };
+  assert.equal((await ok("alpha", path, { asset: repair, dry_run: true })).action, "update");
+  assert.equal((await ok("alpha", path, repair)).id, second.id);
+  assert.deepEqual((await ok("alpha", `cdp/segments/${second.id}/export`)).asset, repair);
+});
+
+it("rejects stale create and update previews without reverting another operator's work", async ctx => {
+  const { ok, request } = await setup(ctx);
+  const path = "cdp/lists/import";
+  const preview = await ok("alpha", path, { asset: list, dry_run: true });
+  assert.match(preview.revision, /^[a-f0-9]{64}$/);
+  const changed = (description: string) => ({ ...list, list: { ...list.list, description } });
+  const first = await ok("alpha", path, changed("Another operator"));
+  const propose = () => ok("alpha", path, { asset: list, dry_run: true });
+  const apply = (expected_revision: string) => request("alpha", path, { asset: list, expected_revision });
+  assert.equal((await apply(preview.revision)).status, 409);
+  const update = await propose();
+  assert.equal(update.action, "update");
+  await ok("alpha", path, changed("New revision"));
+  assert.equal((await apply(update.revision)).status, 409);
+  assert.equal((await ok("alpha", `cdp/lists/${first.id}`)).description, "New revision");
+  const latest = await propose();
+  assert.equal((await apply(latest.revision)).json.action, "update");
+  assert.equal((await apply(latest.revision)).json.action, "unchanged");
+});
+
+it("acknowledges static selectors explicitly and rejects misspelled exclusions", async ctx => {
+  const { ok, request } = await setup(ctx);
+  const { id } = await ok("alpha", "cdp/lists/import", list);
+  const path = "cdp/audiences/resolve";
+  const historical = "2000-01-01T00:00:00.000Z";
+  const resolved = await ok("alpha", path, { exclude_list_ids: [id], now_iso: historical });
+  assert.equal(resolved.lists_resolved, true);
+  assert.notEqual(resolved.as_of, historical);
+  assert.equal((await request("alpha", path, { include_list_ids: [id], exclude_lists_ids: [id] })).status, 400);
+});
+
+it("reports unapplicable definitions at preview time", async ctx => {
+  const { call, request, ok } = await setup(ctx);
+  const created = await call("POST", "/admin/v1/workspaces/alpha/cdp/journeys", {
+    admin: true, body: { name: journey.journey.name, status: "paused" },
+  });
+  assert.equal(created.status, 201, created.text);
+  await ok("alpha", "cdp/segments/import", segment);
+  for (const dry_run of [true, false]) {
+    assert.equal((await request("alpha", "cdp/journeys/import", { asset: journey, dry_run })).status, 409);
+    const asset = dependentSegment("Second", "name: Repeat buyers ");
+    assert.equal((await request("alpha", "cdp/segments/import", { asset, dry_run })).status, 400);
+  }
+});

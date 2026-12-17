@@ -200,7 +200,7 @@ export const AudienceConditionSchema: z.ZodType<AudienceCondition> = z.lazy(() =
     }),
     z.object({
       kind: z.literal("audience_ref"),
-      audienceId: z.string().min(1).max(128),
+      audienceId: z.union([z.string().min(1).max(128), z.string().startsWith("name:").max(205)]),
       member: z.boolean(),
     }),
     z.object({

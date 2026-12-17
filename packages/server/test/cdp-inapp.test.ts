@@ -44,8 +44,8 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     const optionalTables = extract(CDP_OPTIONAL_SQL, tableRe);
     const pkgTables = extract(CDP_JOURNEYS_INAPP_SQL, tableRe);
     assert.deepEqual(privacyTables, ["privacy_erasure_pending_sinks", "privacy_erasure_tombstones"]);
-    assert.equal(optionalTables.length, 18);
-    assert.equal(pkgTables.length, 20);
+    assert.equal(optionalTables.length, 20);
+    assert.equal(pkgTables.length, 22);
     assert.deepEqual(extract(combinedSql, tableRe), pkgTables);
     assert.deepEqual(extract(combinedSql, indexRe), extract(CDP_JOURNEYS_INAPP_SQL, indexRe));
   });
