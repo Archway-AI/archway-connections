@@ -430,13 +430,43 @@ describe("Static list configuration", () => {
     const journey = { name: "Welcome", graph: { nodes: [{ id: "hook", type: "webhook", url, next: null }] } };
     const segment = { name: "Visitors", ir: { root: { kind: "property", property: "page_url", op: "eq", value: url } } };
     const cdp = { journeys: [journey], audiences: [segment] };
-    assert.equal(config(cdp).valid, true);
+    const normalized = config(cdp).normalized?.cdp;
+    assert.deepEqual(normalized?.journeys[0]?.graph, journey.graph);
+    assert.deepEqual(normalized?.audiences[0]?.ir, segment.ir);
     assert.equal(config({ ...cdp, lists: [{ name: "Beta" }] }).valid, true);
     assert.equal(config({ ...cdp, lists: [{ name: "Beta", description: url }] }).valid, false);
     assert.equal(validateConnectionsAsset({ schemaVersion: "archway.journey/1", journey }).valid, false);
     assert.equal(validateConnectionsAsset({ schemaVersion: "archway.segment/1", segment }).valid, false);
     const blocked = config({ journeys: [{ name: "Welcome", graph: { access_token: "sensitive-value" } }] });
     assert.equal(blocked.issues[0]?.code, "raw_secret_forbidden");
+  });
+
+  const sensitive = "opaque-sensitive-value";
+  const journeyWith = (node: object) => ({ journeys: [{ name: "Welcome", graph: { nodes: [node] } }] });
+  const audienceWith = (root: object) => ({ audiences: [{ name: "Visitors", ir: { root } }] });
+  for (const [label, cdp] of Object.entries({
+    "journey variables": journeyWith({ type: "set_variable", key: "password", value: sensitive }),
+    "journey branches": journeyWith({ type: "conditional_split", branches: [{ field: "vars.api_key", op: "eq", value: sensitive }] }),
+    "audience properties": audienceWith({ kind: "property", property: "token", op: "eq", value: sensitive }),
+    "audience traits": audienceWith({ kind: "trait", trait: "password", op: "eq", value: sensitive }),
+    "audience filters": audienceWith({ kind: "event", propertyFilters: [{ key: "write_key", op: "eq", value: sensitive }] }),
+    "nested audience values": audienceWith({ credentials: sensitive }),
+    "webhook queries": journeyWith({ type: "webhook", url: `https://hooks.example.test/?key=home&api_key=${sensitive}` }),
+    "audience URL queries": audienceWith({ kind: "property", property: "url", op: "eq", value: `https://example.test/?token=${sensitive}` }),
+    "audience URL user info": audienceWith({ kind: "property", property: "url", op: "eq", value: `https://actor:${sensitive}@example.test/` }),
+  })) {
+    it(`rejects credentials in v1 ${label} before normalization`, () => {
+      const result = config(cdp);
+      assert.equal(result.valid, false);
+      assert.equal(result.issues[0]?.code, "raw_secret_forbidden");
+      assert.equal(result.normalized, null);
+      assert.equal(result.digest, null);
+      assert.equal(JSON.stringify(result).includes(sensitive), false);
+    });
+  }
+
+  it("keeps existence checks without a credential literal valid in v1", () => {
+    assert.equal(config(audienceWith({ kind: "property", property: "token", op: "exists" })).valid, true);
   });
 
   it("canonicalizes and compares list metadata by name, preserving omitted lists", () => {

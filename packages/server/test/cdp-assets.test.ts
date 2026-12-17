@@ -445,3 +445,87 @@ it("matches journey names with the same whitespace rules in export, preview and 
     assert.equal(res.json.error, "ambiguous_asset_name");
   }
 });
+
+it("rejects credential variables in workspace preview, apply and export but preserves public URL parameters", async ctx => {
+  const { a, deps, ok, request } = await setup(ctx);
+  const value = "fixture-only-value";
+  const url = "https://hooks.example.test/notify?key=home";
+  const config = (step: object) => ({
+    schemaVersion: "archway.connections.config/1",
+    cdp: { journeys: [{ name: "Alerts", graph: {
+      ...journey.journey.graph,
+      nodes: [{ ...journey.journey.graph.nodes[0], next: "step" }, { id: "step", next: null, ...step }],
+    } }] },
+  });
+  const safe = config({ type: "webhook", url });
+  await ok("alpha", "config/apply", { config: safe });
+  const before = await ok("alpha", "config");
+  assert.equal(before.config.cdp.journeys[0].graph.nodes[1].url, url);
+  const unsafe = config({ type: "set_variable", key: "password", value });
+  for (const [path, body] of [
+    ["config/diff", unsafe],
+    ["config/apply", { config: unsafe, dry_run: true }],
+    ["config/apply", { config: unsafe }],
+  ] as const) {
+    const denied = await request("alpha", path, body);
+    assert.equal(denied.status, 400, path);
+    assert.equal(denied.json.validation.issues[0].code, "raw_secret_forbidden");
+    assert.ok(!denied.text.includes(value));
+  }
+  assert.deepEqual(await ok("alpha", "config"), before);
+  await deps.db.execute(sql`
+    UPDATE journey_versions SET graph_json = jsonb_set(graph_json, '{nodes,1}',
+      ${JSON.stringify(unsafe.cdp.journeys[0]!.graph.nodes[1])}::jsonb)
+    WHERE workspace_id = ${a.workspaceId}
+  `);
+  const blocked = await request("alpha", "config");
+  assert.equal(blocked.status, 409);
+  assert.equal(blocked.json.error, "export_blocked_raw_secret");
+  assert.ok(!blocked.text.includes(value));
+});
+
+it("serializes journey preview and import with a workspace apply already waiting on the destination", async ctx => {
+  const { db, request, ok, a } = await setup(ctx);
+  const asset = routedJourney("Alerts");
+  await db.$client.query(
+    "INSERT INTO destinations (workspace_id, type, name) VALUES ($1, 'fake_marketing', 'Alerts')", [a.workspaceId],
+  );
+  const gate = await db.$client.connect();
+  async function waitForBlockedRequest(blockers: number[]) {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const { rows } = await gate.query<{ pid: number }>(`
+        SELECT pid FROM pg_locks WHERE NOT granted
+          AND pid <> ALL($1::int[]) AND pg_blocking_pids(pid) && $1::int[]`, [blockers]);
+      if (rows[0]) return rows[0].pid;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.fail("Expected a request waiting for the locked destination");
+  }
+  try {
+    const owner = (await gate.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+    for (const dry_run of [true, false]) {
+      await gate.query("BEGIN");
+      await gate.query("SELECT id FROM destinations WHERE workspace_id = $1 FOR NO KEY UPDATE", [a.workspaceId]);
+      const apply = request("alpha", "config/apply", {
+        config: { schemaVersion: "archway.connections.config/1", cdp: { lists: [list.list] } },
+      });
+      const writer = await waitForBlockedRequest([owner]);
+      const importing = request("alpha", "cdp/journeys/import", { asset, dry_run });
+      await waitForBlockedRequest([owner, writer]);
+      await gate.query("COMMIT");
+      const [workspace, imported] = await Promise.all([apply, importing]);
+      assert.equal(workspace.status, 200, workspace.text);
+      assert.equal(imported.status, 200, imported.text);
+      assert.equal(imported.json.action, "create");
+      assert.equal(imported.json.applied, !dry_run);
+      if (!dry_run) {
+        const file = await ok("alpha", `cdp/journeys/${imported.json.id}/export`);
+        assert.deepEqual(file.asset, asset);
+      }
+    }
+  } finally {
+    await gate.query("ROLLBACK");
+    gate.release();
+  }
+});
