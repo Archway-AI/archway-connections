@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -88,6 +88,9 @@ it("binds each approval to the list operation, members, and workspace across MCP
     const before = calls.length;
     const proposal = (await invoke(name, input)).structuredContent!;
     assert.equal(proposal.status, "proposal_required");
+    if ("list_id" in input) assert.equal(proposal.decision_card.impact.list_id, listId);
+    if ("name" in input) assert.equal(proposal.decision_card.impact.name, metadata.name);
+    if ("profile_ids" in input) assert.equal(proposal.decision_card.impact.submitted_profiles, 1);
     assert.doesNotMatch(JSON.stringify(proposal), new RegExp(profileId));
     const digest = proposal.decision_card.payload.digest;
     const approved = { ...input, confirm: true, approval_digest: digest };
@@ -106,6 +109,16 @@ it("binds each approval to the list operation, members, and workspace across MCP
     assert.ok(!result.out.includes(profileId));
     assert.deepEqual(calls.at(-1), { path, method, body });
   }
+});
+
+it("identifies distinct list deletion targets without fetching members", async () => {
+  const { cli, calls } = harness();
+  for (const id of [listId, "13b5c3db-9756-43f6-b285-0d6bdd4f5752"]) {
+    const result = await cli("delete-list", "ws", id);
+    assert.equal(result.code, 0, result.err);
+    assert.equal(JSON.parse(result.out).decision_card.impact.list_id, id);
+  }
+  assert.equal(calls.length, 0);
 });
 
 it("rejects malformed list operations before HTTP and suppresses sensitive failure details", async () => {
@@ -143,6 +156,7 @@ it("round-trips all portable asset files with a separate approval digest and rea
     const file = join(dir, `${kind}.json`);
     const exported = await cli(`export-${kind}`, "ws", listId, "--out", file);
     assert.equal(exported.code, 0, exported.err);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
     assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), envelope);
     assert.deepEqual(calls.shift(), { path: `/${kind}s/${listId}/export`, method: "GET", body: undefined });
     const command = [`import-${kind}`, "ws", "--asset-file", file];
@@ -169,6 +183,34 @@ it("round-trips all portable asset files with a separate approval digest and rea
       path: `/${kind}s/import`, method: "POST", body: { ...envelope, dry_run: false, expected_revision: revision },
     }]);
   }
+});
+
+it("privately replaces public exports without modifying other links to the old file", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "connections-overwrite-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const parsed = validateConnectionsAsset(listAsset);
+  assert.ok(parsed.valid);
+  const envelope = { asset: parsed.normalized, digest: parsed.digest };
+  const { cli } = harness(() => Response.json(envelope));
+  const file = join(dir, "list.json");
+  const original = join(dir, "previous.json");
+  writeFileSync(file, "old");
+  chmodSync(file, 0o644);
+  linkSync(file, original);
+
+  const result = await cli("export-list", "ws", listId, "--out", file);
+  assert.equal(result.code, 0, result.err);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), envelope);
+  assert.equal(readFileSync(original, "utf8"), "old");
+  assert.equal(statSync(original).mode & 0o777, 0o644);
+
+  const folder = join(dir, "folder");
+  mkdirSync(folder);
+  const failed = await cli("export-list", "ws", listId, "--out", folder);
+  assert.equal(failed.code, 1);
+  assert.equal(failed.out, "");
+  assert.deepEqual(readdirSync(dir).sort(), ["folder", "list.json", "previous.json"]);
 });
 
 it("rejects wrong kinds, exposed secrets and tampered payloads before import or file output", async t => {
@@ -216,6 +258,7 @@ it("keeps omitted list fields unchanged and rejects conflicting description flag
   const rename = ["update-list", "ws", listId, "--name", "Rename"];
   const proposal = await cli(...rename);
   assert.equal(proposal.code, 0);
+  assert.deepEqual(JSON.parse(proposal.out).decision_card.impact, { list_id: listId, name: "Rename" });
   const digest = JSON.parse(proposal.out).decision_card.payload.digest;
   assert.equal((await cli(...rename, "--confirm", "--approval-digest", digest)).code, 0);
   assert.deepEqual(calls.shift()?.body, { name: "Rename" });
@@ -252,7 +295,9 @@ it("preserves plain config file round-trips for older workspaces and new lists",
     const { run } = harness(() => Response.json({ config, digest: "0".repeat(64) }));
     const exported = await run("config", "export", "ws", "--out", file);
     assert.equal(exported.code, 0);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
     assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), config);
+    chmodSync(file, 0o644);
     const checked = await run("config", "validate", "--config-file", file);
     assert.equal(checked.code, 0, checked.err);
     assert.equal(JSON.parse(checked.out).valid, true);
@@ -261,6 +306,17 @@ it("preserves plain config file round-trips for older workspaces and new lists",
 
 const previewReceipt = { revision, id: null, action: "create", digest: "1".repeat(64), applied: false, dry_run: true };
 const importList = ["import-list", "ws", "--asset-json", JSON.stringify(listAsset)];
+
+it("shows the proposed list name and any existing target ID on import cards", async () => {
+  for (const id of [null, listId]) {
+    const { invoke } = harness(() => Response.json({ ...previewReceipt, id, action: id ? "update" : "create" }));
+    const proposal = (await invoke("cdp_import_list", { asset: listAsset })).structuredContent!;
+    const { impact } = proposal.decision_card;
+    assert.equal(impact.name, metadata.name);
+    assert.equal(impact.list_id, id ?? undefined);
+    assert.ok(impact.asset_digest);
+  }
+});
 
 it("does not report unconfirmed writes as executed when the receipt contradicts the request", async () => {
   const live = { ...previewReceipt, applied: true, dry_run: false, id: listId };

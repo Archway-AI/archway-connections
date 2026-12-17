@@ -425,6 +425,20 @@ describe("Static list configuration", () => {
     assert.equal(validateConnectionsConfig(legacy).valid, true);
   });
 
+  it("keeps public key parameters valid in v1 journeys and audiences while guarding standalone files and lists", () => {
+    const url = "https://hooks.example.test/app?key=home";
+    const journey = { name: "Welcome", graph: { nodes: [{ id: "hook", type: "webhook", url, next: null }] } };
+    const segment = { name: "Visitors", ir: { root: { kind: "property", property: "page_url", op: "eq", value: url } } };
+    const cdp = { journeys: [journey], audiences: [segment] };
+    assert.equal(config(cdp).valid, true);
+    assert.equal(config({ ...cdp, lists: [{ name: "Beta" }] }).valid, true);
+    assert.equal(config({ ...cdp, lists: [{ name: "Beta", description: url }] }).valid, false);
+    assert.equal(validateConnectionsAsset({ schemaVersion: "archway.journey/1", journey }).valid, false);
+    assert.equal(validateConnectionsAsset({ schemaVersion: "archway.segment/1", segment }).valid, false);
+    const blocked = config({ journeys: [{ name: "Welcome", graph: { access_token: "sensitive-value" } }] });
+    assert.equal(blocked.issues[0]?.code, "raw_secret_forbidden");
+  });
+
   it("canonicalizes and compares list metadata by name, preserving omitted lists", () => {
     const current = config({ lists: [{ name: " Zero " }, { name: " Beta ", description: " Early access " }] });
     assert.ok(current.normalized);
@@ -462,6 +476,42 @@ describe("Portable CDP assets", () => {
   const segment = { schemaVersion: "archway.segment/1", segment: sampleConfig().cdp!.audiences![0]! };
   const { name, graph } = sampleConfig().cdp!.journeys![0]!;
   const journey = { schemaVersion: "archway.journey/1", journey: { name, graph } };
+
+  it("checks the last nonempty field the journey worker reads in conditional splits", () => {
+    const split = (field: string, op: string, value?: unknown) => validateConnectionsAsset({
+      schemaVersion: journey.schemaVersion,
+      journey: { name, graph: { nodes: [{
+        id: "split", type: "conditional_split", elseNext: null,
+        branches: [{ label: "match", field, op, value, next: null }],
+      }] } },
+    });
+    for (const field of ["person.email.", ".traits..user_id...", "vars.api_key.."]) {
+      const result = split(field, "eq", "private-literal");
+      assert.equal(result.issues[0]?.code, "private_literal");
+      assert.equal(result.digest, null);
+      assert.doesNotMatch(JSON.stringify(result), /private-literal/);
+      assert.equal(split(field, "exists").valid, true);
+    }
+    assert.equal(split("person..email_subscribed.", "eq", true).valid, true);
+  });
+
+  it("rejects identity literals in variable objects and arrays without treating node IDs as identities", () => {
+    const variable = (value: unknown) => validateConnectionsAsset({
+      schemaVersion: journey.schemaVersion,
+      journey: { name, graph: { nodes: [{ id: "set", type: "set_variable", key: "options", value, next: null }] } },
+    });
+    for (const value of [
+      { recipient: { email: "private-literal" } },
+      [{ recipients: [[{ phoneHash: "private-literal" }]] }],
+      { choices: [{ profile_id: 0 }] },
+    ]) {
+      const result = variable(value);
+      assert.equal(result.issues[0]?.code, "private_literal");
+      assert.equal(result.digest, null);
+      assert.doesNotMatch(JSON.stringify(result), /private-literal/);
+    }
+    assert.equal(variable({ choices: [{ email_subscribed: true }] }).valid, true);
+  });
 
   it("round-trips definitions without workspace bindings or runtime version IDs", () => {
     for (const input of [list, segment, journey]) {

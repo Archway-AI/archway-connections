@@ -231,10 +231,8 @@ it("shares the approval and export contract across CLI, MCP and the PostgreSQL-b
   }
 });
 
-it("binds journey destinations in the receiving workspace and rejects unresolved references", async ctx => {
-  const { ok, request, deps, a, b } = await setup(ctx);
-  const name = "Order follow-up";
-  const routed = {
+function routedJourney(name: string) {
+  return {
     ...journey, journey: { ...journey.journey, graph: {
       ...journey.journey.graph,
       nodes: [
@@ -243,6 +241,12 @@ it("binds journey destinations in the receiving workspace and rejects unresolved
       ],
     } },
   };
+}
+
+it("binds journey destinations in the receiving workspace and rejects unresolved references", async ctx => {
+  const { ok, request, deps, a, b } = await setup(ctx);
+  const name = "Order follow-up";
+  const routed = routedJourney(name);
   const createDestination = async (workspaceId: string) => {
     const { rows } = await deps.db.execute<{ id: string }>(sql`
       INSERT INTO destinations (workspace_id, type, name) VALUES (${workspaceId}, 'webhook', ${name}) RETURNING id
@@ -349,5 +353,95 @@ it("reports unapplicable definitions at preview time", async ctx => {
     assert.equal((await request("alpha", "cdp/journeys/import", { asset: journey, dry_run })).status, 409);
     const asset = dependentSegment("Second", "name: Repeat buyers ");
     assert.equal((await request("alpha", "cdp/segments/import", { asset, dry_run })).status, 400);
+  }
+});
+
+it("invalidates a journey create preview when its destination is replaced under the same name", async ctx => {
+  const { ok, request, deps, a } = await setup(ctx);
+  const path = "cdp/journeys/import";
+  const asset = routedJourney("Alerts");
+  const add = async () => {
+    const { rows } = await deps.db.execute<{ id: string }>(sql`
+      INSERT INTO destinations (workspace_id, type, name) VALUES (${a.workspaceId}, 'webhook', 'Alerts') RETURNING id
+    `);
+    return rows[0]!.id;
+  };
+  const original = await add();
+  const preview = () => ok("alpha", path, { asset, dry_run: true });
+  const before = await preview();
+  await deps.db.execute(sql`UPDATE destinations SET name = 'Former' WHERE id = ${original}`);
+  const replacement = await add();
+  const after = await preview();
+  assert.equal(before.digest, after.digest);
+  const stale = await request("alpha", path, { asset, expected_revision: before.revision });
+  assert.equal(stale.status, 409, stale.text);
+  assert.equal(stale.json.error, "asset_revision_conflict");
+  assert.notEqual(before.revision, after.revision);
+  assert.deepEqual(await preview(), after);
+  const saved = await ok("alpha", path, { asset, expected_revision: after.revision });
+  assert.equal(saved.action, "create");
+  const { rows } = await deps.db.execute(sql`
+    SELECT graph_json #>> '{nodes,1,destinationId}' AS destination FROM journey_versions
+    WHERE workspace_id = ${a.workspaceId} AND journey_id = ${saved.id}
+  `);
+  assert.deepEqual(rows, [{ destination: replacement }]);
+  assert.deepEqual(await ok("alpha", `cdp/journeys/${saved.id}/export`), { asset, digest: before.digest });
+});
+
+it("invalidates a segment update preview when a referenced segment is recreated", async ctx => {
+  const { ok, call, request, deps, a } = await setup(ctx);
+  const path = "cdp/segments/import";
+  const base = await ok("alpha", path, segment);
+  const target = { ...segment, segment: { ...segment.segment, name: "Dependent" } };
+  const saved = await ok("alpha", path, target);
+  const asset = dependentSegment("Dependent", "name:Repeat buyers");
+  const preview = () => ok("alpha", path, { asset, dry_run: true });
+  const before = await preview();
+  assert.equal(before.action, "update");
+  const removed = await call("DELETE", `/admin/v1/workspaces/alpha/cdp/audiences/${base.id}`, { admin: true });
+  assert.equal(removed.status, 200);
+  const replacement = await ok("alpha", path, segment);
+  assert.notEqual(replacement.id, base.id);
+  const after = await preview();
+  assert.equal(after.digest, before.digest);
+  const stale = await request("alpha", path, { asset, expected_revision: before.revision });
+  assert.equal(stale.status, 409, stale.text);
+  assert.equal(stale.json.error, "asset_revision_conflict");
+  assert.notEqual(after.revision, before.revision);
+  assert.deepEqual((await ok("alpha", `cdp/segments/${saved.id}/export`)).asset, target);
+  assert.equal((await ok("alpha", path, { asset, expected_revision: after.revision })).id, saved.id);
+  const { rows } = await deps.db.execute(sql`
+    SELECT ir_json #>> '{root,children,0,audienceId}' AS ref FROM cdp_audiences
+    WHERE workspace_id = ${a.workspaceId} AND audience_id = ${saved.id}
+  `);
+  assert.deepEqual(rows, [{ ref: replacement.id }]);
+});
+
+it("matches journey names with the same whitespace rules in export, preview and locked apply", async ctx => {
+  const { call, ok, request } = await setup(ctx);
+  const path = "cdp/journeys/import";
+  const { id } = await ok("alpha", path, journey);
+  const patch = async (name: string) => {
+    const res = await call("PATCH", `/admin/v1/workspaces/alpha/cdp/journeys/${id}`, { admin: true, body: { name } });
+    assert.equal(res.status, 200, res.text);
+  };
+  await patch("\t\uFEFFWelcome\u00a0\n");
+  const file = await ok("alpha", `cdp/journeys/${id}/export`);
+  assert.deepEqual(file.asset, journey);
+  const preview = await ok("alpha", path, { ...file, dry_run: true });
+  assert.equal(preview.action, "unchanged");
+  assert.equal(preview.id, id);
+  const updated = await ok("alpha", path, { ...journey, journey: { name: "Welcome", graph: {
+    ...journey.journey.graph, nodes: [{ ...journey.journey.graph.nodes[0], eventName: "registered" }],
+  } } });
+  assert.equal(updated.action, "update");
+  assert.equal(updated.id, id);
+  await ok("alpha", path, { ...journey, journey: { ...journey.journey, name: "Other" } });
+  await patch("\tOther\u2028");
+  const ambiguous = { ...journey, journey: { ...journey.journey, name: "Other" } };
+  for (const dry_run of [true, false]) {
+    const res = await request("alpha", path, { asset: ambiguous, dry_run });
+    assert.equal(res.status, 409);
+    assert.equal(res.json.error, "ambiguous_asset_name");
   }
 });
