@@ -29,7 +29,7 @@
 // When only gbraid or wbraid is present (no gclid) Google ignores user_identifiers, so none are sent.
 import { z } from "zod";
 import { classifyByStatus, isSha256Hex, makeScrubber, MoneyMappingSchema, regionOf, request, retryAfterMs, selectDestinationMoney, sha256Hex, toE164 } from "@archwayai/connections-sdk";
-import { accessToken, parseJson } from "../google/oauth.ts";
+import { accessToken, invalidateAccessToken, parseJson } from "../google/oauth.ts";
 import type { DeliveryError, DestinationAdapter, ErrorClass, HttpRecord, ItemOutcome, MappedItem, SendResult } from "@archwayai/connections-sdk";
 import { toMajor } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
@@ -216,17 +216,31 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Goog
   });
 
   const { config } = ctx;
-  const r = await request({
+  const postConversions = (token: string) => request({
     fetch: ctx.fetch, method: "POST", signal: ctx.signal,
     url: `https://googleads.googleapis.com/${config.apiVersion}/customers/${config.customerId}:uploadClickConversions`,
-    headers: { authorization: `Bearer ${auth.token}`, ...(config.loginCustomerId ? { "login-customer-id": config.loginCustomerId } : {}) },
+    headers: { authorization: `Bearer ${token}`, ...(config.loginCustomerId ? { "login-customer-id": config.loginCustomerId } : {}) },
     json: { conversions, partialFailure: true, ...(ctx.testMode ? { validateOnly: true } : {}) },
     summary: { customerId: config.customerId, conversions: conversions.length, items: items.length, eventIds: items.map((i) => i.eventId), conversionActions: [...new Set(conversions.map((c) => c.conversionAction))], validateOnly: ctx.testMode },
   });
-  const http = [auth.record, r.record];
+
+  let r = await postConversions(auth.token);
+  const http: HttpRecord[] = [auth.record, r.record];
+  const tokensUsed: string[] = [auth.token];
+  if (auth.cached && r.status === 401) {
+    // Discard any un-scrubbed upstream 401 body before retrying with a fresh OAuth token.
+    r.record.responseExcerpt = "";
+    invalidateAccessToken(ctx, auth.token);
+    const refreshed = await accessToken({ ...ctx, forceRefresh: true, staleToken: auth.token });
+    http.push(refreshed.record);
+    if (!refreshed.token) return fail(http, refreshed.error!);
+    tokensUsed.push(refreshed.token);
+    r = await postConversions(refreshed.token);
+    http.push(r.record);
+  }
   if (r.error) return fail(http, r.error);
 
-  const scrub = makeScrubber([auth.token, ...Object.values(ctx.credentials), ...conversions.flatMap((c) => [c.gclid, c.wbraid, c.gbraid, c.orderId, ...(c.userIdentifiers ?? []).map((u) => ("hashedEmail" in u ? u.hashedEmail : u.hashedPhoneNumber))])]);
+  const scrub = makeScrubber([...tokensUsed, ...Object.values(ctx.credentials), ...conversions.flatMap((c) => [c.gclid, c.wbraid, c.gbraid, c.orderId, ...(c.userIdentifiers ?? []).map((u) => ("hashedEmail" in u ? u.hashedEmail : u.hashedPhoneNumber))])]);
   const body = parseJson(r.text);
   const ok2xx = r.status !== undefined && r.status >= 200 && r.status < 300;
   const found = ok2xx ? (body?.partialFailureError ? failures(body.partialFailureError) : []) : failures(body ?? { status: `HTTP_${r.status}`, message: "" });

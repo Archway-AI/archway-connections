@@ -64,36 +64,65 @@ function derivedGraph(snapshot: ReturnType<typeof readDataGraphRow>, managed: Ma
   return { ...snapshot, graph: { ...graph, traits } };
 }
 
+type DataGraphBundleRow = {
+  graph_row: DataGraphRow | null;
+  managed: ManagedTrait[] | null;
+};
+
+const DATA_GRAPH_BUNDLE_SQL = `
+  SELECT
+    (SELECT jsonb_build_object('version', version, 'graph_json', graph_json)
+     FROM cdp_data_graphs WHERE workspace_id = $1::uuid LIMIT 1) AS graph_row,
+    coalesce((
+      SELECT jsonb_agg(jsonb_build_object(
+        'key', m.key,
+        'ready', coalesce(m.ready AND d.enabled, false),
+        'source_kind', d.source_kind,
+        'entity_name', d.entity_name,
+        'aggregation', d.aggregation,
+        'property_path', d.property_path
+      ))
+      FROM cdp_managed_trait_keys m
+      LEFT JOIN cdp_computed_traits d USING (workspace_id, key)
+      WHERE m.workspace_id = $1::uuid
+    ), '[]'::jsonb) AS managed`;
+
 export async function loadDataGraph(db: Db, workspaceId: string, includeDerived = true) {
-  const result = await db.execute<DataGraphRow>(sql`
-    SELECT version, graph_json FROM cdp_data_graphs WHERE workspace_id = ${workspaceId}::uuid
+  if (!includeDerived) {
+    const result = await db.execute<DataGraphRow>(sql`
+      SELECT version, graph_json FROM cdp_data_graphs WHERE workspace_id = ${workspaceId}::uuid
+    `);
+    return readDataGraphRow(result.rows[0]);
+  }
+  const result = await db.execute<DataGraphBundleRow>(sql`
+    SELECT
+      (SELECT jsonb_build_object('version', version, 'graph_json', graph_json)
+       FROM cdp_data_graphs WHERE workspace_id = ${workspaceId}::uuid LIMIT 1) AS graph_row,
+      coalesce((
+        SELECT jsonb_agg(jsonb_build_object(
+          'key', m.key,
+          'ready', coalesce(m.ready AND d.enabled, false),
+          'source_kind', d.source_kind,
+          'entity_name', d.entity_name,
+          'aggregation', d.aggregation,
+          'property_path', d.property_path
+        ))
+        FROM cdp_managed_trait_keys m
+        LEFT JOIN cdp_computed_traits d USING (workspace_id, key)
+        WHERE m.workspace_id = ${workspaceId}::uuid
+      ), '[]'::jsonb) AS managed
   `);
-  const snapshot = readDataGraphRow(result.rows[0]);
-  if (!includeDerived) return snapshot;
-  const managed = await db.execute<ManagedTrait>(sql`
-    SELECT m.key, coalesce(m.ready AND d.enabled, false) AS ready,
-      d.source_kind, d.entity_name, d.aggregation, d.property_path
-    FROM cdp_managed_trait_keys m
-    LEFT JOIN cdp_computed_traits d USING (workspace_id, key)
-    WHERE m.workspace_id = ${workspaceId}::uuid
-  `);
-  return derivedGraph(snapshot, managed.rows);
+  const row = result.rows[0];
+  return derivedGraph(readDataGraphRow(row?.graph_row ?? undefined), row?.managed ?? []);
 }
 
 export async function loadDataGraphSnapshot(
   client: { query: <T>(text: string, values?: readonly unknown[]) => Promise<{ rows: T[] }> },
   workspaceId: string,
 ) {
-  const result = await client.query<DataGraphRow>("SELECT version, graph_json FROM cdp_data_graphs WHERE workspace_id = $1::uuid", [workspaceId]);
-  const snapshot = readDataGraphRow(result.rows[0]);
-  const managed = await client.query<ManagedTrait>(`
-    SELECT m.key, coalesce(m.ready AND d.enabled, false) AS ready,
-      d.source_kind, d.entity_name, d.aggregation, d.property_path
-    FROM cdp_managed_trait_keys m
-    LEFT JOIN cdp_computed_traits d USING (workspace_id, key)
-    WHERE m.workspace_id = $1::uuid
-  `, [workspaceId]);
-  return derivedGraph(snapshot, managed.rows);
+  const result = await client.query<DataGraphBundleRow>(DATA_GRAPH_BUNDLE_SQL, [workspaceId]);
+  const row = result.rows[0];
+  return derivedGraph(readDataGraphRow(row?.graph_row ?? undefined), row?.managed ?? []);
 }
 
 export function materializerLockKey(workspaceId: string): string {

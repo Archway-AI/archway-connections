@@ -199,5 +199,19 @@ describe("SDK adversarial security hardening", () => {
     assert.equal(scrub(`raw=${secretWithQuotes}&enc=${encodeURIComponent(secretWithQuotes)}`), "raw=[redacted]&enc=[redacted]");
     const cleaned = scrubDeep({ nested: [{ msg: `leak ${secretWithQuotes}` }] }, scrub);
     assert.deepEqual(cleaned, { nested: [{ msg: "leak [redacted]" }] });
+
+    // Multi-bucket longest-first parity: a shorter PII prefix overlapping a longer credential must never eat the prefix and expose the credential suffix.
+    const manyNeedles = [
+      "Bearer tok",
+      "tok_marketing_secret_1234567890",
+      "regex[meta].*+?^$()|\\",
+      "José_Ümlaut_東京",
+      ...Array.from({ length: 300 }, (_, i) => `user_${i}@example.com`),
+    ];
+    const largeScrub = makeScrubber(manyNeedles);
+    assert.equal(largeScrub("Authorization: Bearer tok_marketing_secret_1234567890"), "Authorization: Bearer [redacted]");
+    assert.equal(largeScrub("escaped regex[meta].*+?^$()|\\ and user_299@example.com and José_Ümlaut_東京"), "escaped [redacted] and [redacted] and [redacted]");
+    assert.equal(largeScrub("clean string with no secrets"), "clean string with no secrets");
+    assert.equal(largeScrub("hi"), "hi");
   });
 });

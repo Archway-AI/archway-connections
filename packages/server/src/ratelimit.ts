@@ -2,16 +2,27 @@
 import { sql } from "drizzle-orm";
 import type { Db } from "./db/client.ts";
 
-/** Takes one token. Returns 0 when granted, else the milliseconds to wait. */
+/** Takes one token in one atomic upsert. Returns 0 when granted, else the milliseconds to wait. */
 export async function takeToken(db: Db, destinationId: string, requestsPerSecond: number): Promise<number> {
   const cap = Math.max(1, requestsPerSecond);
-  await db.execute(sql`insert into rate_buckets (destination_id, tokens, updated_at) values (${destinationId}, ${cap}, clock_timestamp()) on conflict do nothing`);
   const res = await db.execute<{ granted: boolean; t: number }>(sql`
-    with b as (
-      select destination_id, least(${cap}::float8, tokens + extract(epoch from (clock_timestamp() - updated_at)) * ${requestsPerSecond}::float8) as t
-      from rate_buckets where destination_id = ${destinationId} for update)
-    update rate_buckets r set tokens = case when b.t >= 1 then b.t - 1 else b.t end, updated_at = clock_timestamp()
-    from b where r.destination_id = b.destination_id returning (b.t >= 1) as granted, b.t as t`);
+    with ts as (select clock_timestamp() as now)
+    insert into rate_buckets as r (destination_id, tokens, updated_at)
+    select ${destinationId}, ${cap - 1}::float8, ts.now from ts
+    on conflict (destination_id) do update set
+      tokens = case
+        when least(${cap}::float8, r.tokens + greatest(0::float8, extract(epoch from ((select now from ts) - r.updated_at))) * ${requestsPerSecond}::float8) >= 1
+        then least(${cap}::float8, r.tokens + greatest(0::float8, extract(epoch from ((select now from ts) - r.updated_at))) * ${requestsPerSecond}::float8) - 1
+        else least(${cap}::float8, r.tokens + greatest(0::float8, extract(epoch from ((select now from ts) - r.updated_at))) * ${requestsPerSecond}::float8)
+      end,
+      updated_at = greatest(r.updated_at, (select now from ts))
+    returning
+      (old.destination_id is null
+       or least(${cap}::float8, old.tokens + greatest(0::float8, extract(epoch from ((select now from ts) - old.updated_at))) * ${requestsPerSecond}::float8) >= 1) as granted,
+      case
+        when old.destination_id is null then ${cap}::float8
+        else least(${cap}::float8, old.tokens + greatest(0::float8, extract(epoch from ((select now from ts) - old.updated_at))) * ${requestsPerSecond}::float8)
+      end as t`);
   const row = res.rows[0];
   if (!row || row.granted) return 0;
   return Math.ceil(((1 - row.t) / requestsPerSecond) * 1000);

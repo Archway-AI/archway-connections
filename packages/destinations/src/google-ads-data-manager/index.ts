@@ -54,7 +54,7 @@ import { toMajor } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { classifyByStatus, isSha256Hex, makeScrubber, MoneyMappingSchema, regionOf, request, retryAfterMs, selectDestinationMoney, sha256Hex, trimLower } from "@archwayai/connections-sdk";
 import type { DeliveryError, DestinationAdapter, ErrorClass, HttpRecord, ItemOutcome, MappedItem, MapResult, SendResult } from "@archwayai/connections-sdk";
-import { accessToken, parseJson } from "../google/oauth.ts";
+import { accessToken, invalidateAccessToken, parseJson } from "../google/oauth.ts";
 import { normalizeEmail, normalizePhone } from "../google-ads/index.ts";
 
 export const INGEST_URL = "https://datamanager.googleapis.com/v1/events:ingest";
@@ -240,16 +240,30 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Goog
     return slot.get(i.event.transactionId)!;
   });
 
-  const r = await request({
+  const postIngest = (token: string) => request({
     fetch: ctx.fetch, method: "POST", url: INGEST_URL, signal: ctx.signal,
-    headers: { authorization: `Bearer ${auth.token}` },
+    headers: { authorization: `Bearer ${token}` },
     json: { destinations: [destination], events, encoding: "HEX", ...(ctx.testMode ? { validateOnly: true } : {}) },
     summary: { customerId: destination.operatingAccount.accountId, conversionActionId: destination.productDestinationId, events: events.length, items: items.length, eventIds: items.map((i) => i.eventId), validateOnly: ctx.testMode },
   });
-  const http = [auth.record, r.record];
+
+  let r = await postIngest(auth.token);
+  const http: HttpRecord[] = [auth.record, r.record];
+  const tokensUsed: string[] = [auth.token];
+  if (auth.cached && r.status === 401) {
+    // Discard any un-scrubbed upstream 401 body before retrying with a fresh OAuth token.
+    r.record.responseExcerpt = "";
+    invalidateAccessToken(ctx, auth.token);
+    const refreshed = await accessToken({ ...ctx, forceRefresh: true, staleToken: auth.token });
+    http.push(refreshed.record);
+    if (!refreshed.token) return fail(http, refreshed.error!);
+    tokensUsed.push(refreshed.token);
+    r = await postIngest(refreshed.token);
+    http.push(r.record);
+  }
   if (r.error) return fail(http, r.error);
 
-  const scrub = makeScrubber([auth.token, ...Object.values(ctx.credentials), ...dm.flatMap((i) => [i.event.transactionId, ...Object.values(i.event.adIdentifiers ?? {}), ...(i.event.userData?.userIdentifiers ?? []).flatMap((u) => ("address" in u ? [u.address.givenName, u.address.familyName, u.address.postalCode] : Object.values(u)))])]);
+  const scrub = makeScrubber([...tokensUsed, ...Object.values(ctx.credentials), ...dm.flatMap((i) => [i.event.transactionId, ...Object.values(i.event.adIdentifiers ?? {}), ...(i.event.userData?.userIdentifiers ?? []).flatMap((u) => ("address" in u ? [u.address.givenName, u.address.familyName, u.address.postalCode] : Object.values(u)))])]);
   const body = parseJson(r.text);
   const ok2xx = r.status !== undefined && r.status >= 200 && r.status < 300;
 

@@ -1,5 +1,5 @@
 // Read side of the admin API: the event inspector, the delivery log and per-destination health. Nothing here returns a secret or a raw personal value.
-import { and, asc, desc, eq, gte, inArray, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, lt, or, sql } from "drizzle-orm";
 import { matchesCommerceId } from "../db/commerce.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
@@ -47,29 +47,78 @@ export async function listLog(deps: Deps, workspaceId: string, q: { destinationI
 }
 
 export async function destinationHealth(deps: Deps, workspaceId: string, destinationId: string, hours: number) {
-  const since = new Date(nowOf(deps).getTime() - hours * 3_600_000);
-  const [dest] = await deps.db.select().from(destinations).where(and(eq(destinations.id, destinationId), eq(destinations.workspaceId, workspaceId)));
-  if (!dest) return null;
-  const counts = await deps.db.select({ status: deliveries.status, n: sql<number>`count(*)::int` }).from(deliveries)
-    .where(and(eq(deliveries.destinationId, destinationId), gte(deliveries.createdAt, since))).groupBy(deliveries.status);
-  const by = Object.fromEntries(counts.map((c) => [c.status, c.n])) as Record<string, number>;
+  const sinceIso = new Date(nowOf(deps).getTime() - hours * 3_600_000).toISOString();
+  const res = await deps.db.execute<{
+    type: string;
+    enabled: boolean;
+    test_mode: boolean;
+    needs_reauth_at: string | Date | null;
+    paused_reason: string | null;
+    counts: Record<string, number> | null;
+    match_inputs_present: Record<string, number> | null;
+    last_error: { at: string; outcome: string; message: string | null; http_status: number | null } | null;
+    last_success_at: string | Date | null;
+  }>(sql`
+    with dest as (
+      select id, type, enabled, test_mode, needs_reauth_at, paused_reason
+      from destinations
+      where id = ${destinationId}::uuid and workspace_id = ${workspaceId}::uuid
+      limit 1
+    ),
+    window_rows as (
+      select d.status, d.match_inputs
+      from deliveries d
+      join dest on dest.id = d.destination_id
+      where d.created_at >= ${sinceIso}::timestamptz
+    ),
+    status_counts as (
+      select status, count(*)::int as n from window_rows group by status
+    ),
+    input_counts as (
+      select name, count(*)::int as n
+      from window_rows w, unnest(w.match_inputs) as name
+      where w.status in ('delivered', 'pending', 'in_flight')
+      group by name
+      order by name
+    )
+    select
+      dest.type, dest.enabled, dest.test_mode, dest.needs_reauth_at, dest.paused_reason,
+      coalesce((select jsonb_object_agg(status, n) from status_counts), '{}'::jsonb) as counts,
+      coalesce((select jsonb_object_agg(name, n order by name) from input_counts), '{}'::jsonb) as match_inputs_present,
+      (select jsonb_build_object('at', l.created_at, 'outcome', l.outcome, 'message', l.error, 'http_status', l.response_status)
+       from delivery_log l
+       where l.destination_id = dest.id and l.outcome in ('retry', 'dropped', 'dead', 'reauth')
+       order by l.id desc limit 1) as last_error,
+      (select d.delivered_at
+       from deliveries d
+       where d.destination_id = dest.id and d.status = 'delivered'
+       order by d.delivered_at desc limit 1) as last_success_at
+    from dest`);
+  const row = res.rows[0];
+  if (!row) return null;
+  const by = row.counts ?? {};
   const delivered = by.delivered ?? 0;
   const failed = (by.dead ?? 0) + (by.dropped ?? 0);
-  const [lastErr] = await deps.db.select({ at: deliveryLog.createdAt, outcome: deliveryLog.outcome, error: deliveryLog.error, status: deliveryLog.responseStatus }).from(deliveryLog)
-    .where(and(eq(deliveryLog.destinationId, destinationId), sql`${deliveryLog.outcome} in ('retry','dropped','dead','reauth')`)).orderBy(desc(deliveryLog.id)).limit(1);
-  const [lastOk] = await deps.db.select({ at: deliveries.deliveredAt }).from(deliveries).where(and(eq(deliveries.destinationId, destinationId), eq(deliveries.status, "delivered"))).orderBy(desc(deliveries.deliveredAt)).limit(1);
-  const inputs = await deps.db.execute<{ name: string; n: number }>(sql`
-    select name, count(*)::int as n from deliveries d, unnest(d.match_inputs) as name
-    where d.destination_id = ${destinationId} and d.created_at >= ${since} and d.status in ('delivered', 'pending', 'in_flight') group by name order by name`);
   const withInputs = delivered + (by.pending ?? 0) + (by.in_flight ?? 0);
+  const presentEntries = Object.entries(row.match_inputs_present ?? {}).sort(([a], [b]) => a.localeCompare(b));
   return {
-    destination_id: destinationId, type: dest.type, enabled: dest.enabled, test_mode: dest.testMode, window_hours: hours, needs_reauth: dest.needsReauthAt !== null, paused: dest.pausedReason !== null, paused_reason: dest.pausedReason,
-    counts: by, success_rate: delivered + failed === 0 ? null : delivered / (delivered + failed),
+    destination_id: destinationId,
+    type: row.type,
+    enabled: row.enabled,
+    test_mode: row.test_mode,
+    window_hours: hours,
+    needs_reauth: row.needs_reauth_at !== null,
+    paused: row.paused_reason !== null,
+    paused_reason: row.paused_reason,
+    counts: by,
+    success_rate: delivered + failed === 0 ? null : delivered / (delivered + failed),
     queue: { pending: by.pending ?? 0, in_flight: by.in_flight ?? 0 },
-    last_error: lastErr ? { at: lastErr.at, outcome: lastErr.outcome, message: lastErr.error, http_status: lastErr.status } : null,
-    last_success_at: lastOk?.at ?? null,
+    last_error: row.last_error
+      ? { at: new Date(row.last_error.at), outcome: row.last_error.outcome, message: row.last_error.message, http_status: row.last_error.http_status }
+      : null,
+    last_success_at: row.last_success_at ? new Date(row.last_success_at) : null,
     /** Per identity input (for Meta: em, ph, fn, ln, ct, st, zp, country, external_id, client_ip_address, client_user_agent, fbc, fbp): how many sendable events carried it. */
-    match_inputs: { events: withInputs, present: Object.fromEntries(inputs.rows.map((r) => [r.name, r.n])) },
+    match_inputs: { events: withInputs, present: Object.fromEntries(presentEntries) },
   };
 }
 

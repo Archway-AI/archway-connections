@@ -56,8 +56,61 @@ export function makeScrubber(values: Iterable<string | undefined | null>): (text
     const encoded = encodeURIComponent(raw);
     if (encoded !== raw && encoded.length >= 4) expanded.add(encoded);
   }
+  if (expanded.size === 0) return (text) => text;
   const list = [...expanded].sort((a, b) => b.length - a.length);
-  return (text) => list.reduce((acc, v) => acc.split(v).join("[redacted]"), text);
+  const minLen = list[list.length - 1]!.length;
+
+  if (list.length <= 8) {
+    return (text) => {
+      if (text.length < minLen) return text;
+      let acc = text;
+      for (const v of list) {
+        if (acc.includes(v)) acc = acc.replaceAll(v, "[redacted]");
+      }
+      return acc;
+    };
+  }
+
+  // Every needle has length >= 4: index an 8 KiB 2-char L1 prefilter bitset (masked to the low byte so all UTF-16
+  // code units stay sound with zero false negatives) plus an exact 4-char prefix map. Non-matching strings scan in
+  // O(text.length) with zero allocations and no RegExp compilation; matched needles run longest-first for exact
+  // overlapping-needle parity.
+  const pairBits = new Uint8Array(8192);
+  const byPrefix4 = new Map<string, string[]>();
+  for (const v of list) {
+    const pair = ((v.charCodeAt(0) & 0xff) << 8) | (v.charCodeAt(1) & 0xff);
+    pairBits[pair >> 3]! |= 1 << (pair & 7);
+    const p4 = v.slice(0, 4);
+    let bucket = byPrefix4.get(p4);
+    if (!bucket) { bucket = []; byPrefix4.set(p4, bucket); }
+    bucket.push(v);
+  }
+
+  return (text) => {
+    const n = text.length;
+    if (n < minLen) return text;
+    let hits: Set<string> | undefined;
+    const limit = n - 3;
+    for (let i = 0; i < limit; i++) {
+      const pair = ((text.charCodeAt(i) & 0xff) << 8) | (text.charCodeAt(i + 1) & 0xff);
+      if ((pairBits[pair >> 3]! & (1 << (pair & 7))) === 0) continue;
+      const bucket = byPrefix4.get(text.slice(i, i + 4));
+      if (!bucket) continue;
+      for (const v of bucket) {
+        if (i + v.length <= n && text.startsWith(v, i)) {
+          if (!hits) hits = new Set();
+          hits.add(v);
+        }
+      }
+    }
+    if (!hits) return text;
+    const ordered = hits.size > 1 ? [...hits].sort((a, b) => b.length - a.length) : [...hits];
+    let acc = text;
+    for (const v of ordered) {
+      if (acc.includes(v)) acc = acc.replaceAll(v, "[redacted]");
+    }
+    return acc;
+  };
 }
 
 /** Recursively scrubs string values (and object keys) without corrupting JSON structure when secrets contain quotes or braces. */
