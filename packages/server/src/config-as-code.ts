@@ -94,6 +94,10 @@ function invalidSourceReference(): never {
   throw new HTTPException(409, { res: Response.json({ error: "invalid_source_reference" }, { status: 409 }) });
 }
 
+// PostgreSQL btrim(name) only strips spaces. Use the same characters as String.trim() on export.
+const trimCharacters = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff";
+export const trimmedCdpName = sql`btrim(name, ${trimCharacters})`;
+
 function indexByTrimmedKey<T>(
   rows: readonly T[],
   keyOf: (row: T) => string,
@@ -1742,7 +1746,7 @@ export async function applyCdpAssets(
     const lockedRes = await tx.db.execute<{ journey_id: string; name: string; status: string; active_version_id: string | null }>(sql`
       SELECT journey_id, name, status, active_version_id
       FROM journeys
-      WHERE workspace_id = ${workspaceId}::uuid AND btrim(name) = ${journey.name}
+      WHERE workspace_id = ${workspaceId}::uuid AND ${trimmedCdpName} = ${journey.name}
       FOR UPDATE
     `);
     if (lockedRes.rows.length > 1) {

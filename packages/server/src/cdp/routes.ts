@@ -1066,11 +1066,22 @@ export function mountAdminCdpRoutes(
           inReadTx = false;
           return c.json({ error: "list_not_found" }, 404);
         }
+      }
+      const excluded = new Set<string>();
+      for (const exclId of exclIds) {
+        for (const pid of await evalIr(byId.get(exclId)!)) {
+          if (listIds.length) excluded.add(pid);
+          else included.delete(pid);
+        }
+      }
+      if (listIds.length) {
         const members = await client.query<{ profile_id: string }>(`
           WITH candidates AS (
             SELECT unnest($2::uuid[]) AS profile_id
-            UNION
+            UNION ALL
             SELECT profile_id FROM cdp_list_memberships WHERE workspace_id = $1::uuid AND list_id = ANY($3::uuid[])
+            EXCEPT
+            SELECT unnest($5::uuid[])
           )
           SELECT p.profile_id FROM candidates JOIN cdp_profiles p USING (profile_id)
           WHERE p.workspace_id = $1::uuid AND p.suppressed_at IS NULL
@@ -1083,15 +1094,12 @@ export function mountAdminCdpRoutes(
                 AND t.person_key_hash IN (encode(sha256(convert_to('erasure:profile:' || p.profile_id, 'UTF8')), 'hex'),
                                           encode(sha256(convert_to('erasure:uid:' || p.profile_id, 'UTF8')), 'hex'))
             )
-          LIMIT $5`, [w.id, [...included], include_list_ids, exclude_list_ids, AUDIENCE_RESOLVE_MAX_PROFILES + 1]);
+          LIMIT $6`, [w.id, [...included], include_list_ids, exclude_list_ids, [...excluded], AUDIENCE_RESOLVE_MAX_PROFILES + 1]);
         if (members.rows.length > AUDIENCE_RESOLVE_MAX_PROFILES) {
           throw new AudienceCompileError(`audience resolution exceeded maximum of ${AUDIENCE_RESOLVE_MAX_PROFILES} profiles`);
         }
         included.clear();
         for (const row of members.rows) included.add(row.profile_id);
-      }
-      for (const exclId of exclIds) {
-        for (const pid of await evalIr(byId.get(exclId)!)) included.delete(pid);
       }
       await client.query("COMMIT");
       inReadTx = false;

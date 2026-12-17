@@ -448,13 +448,18 @@ function stripKeys(record: Record<string, unknown>, keys: readonly string[]): Re
   return out;
 }
 
-function containsUrlCredential(value: string): boolean {
+type AssetScope = "workspace" | "portable";
+const CREDENTIAL_QUERY_SUFFIX = /(?:^|[_-])(?:auth|token|sig|signature|jwt|(?:api|access|private|secret|signing|write|clickhouse)[_-]key)$/i;
+
+function containsUrlCredential(value: string, scope: AssetScope = "portable"): boolean {
   if (!/^\s*https?:/i.test(value)) return false;
   const url = URL.parse(value);
   if (!url) return false;
   if (url.username || url.password) return true;
   for (const key of url.searchParams.keys()) {
-    if (FORBIDDEN_SECRET_KEY_RE.test(key) || /(?:^|[_-])(?:auth|token|key|sig|signature|jwt)$/i.test(key)) return true;
+    if (isAssetSecretKey(key) || CREDENTIAL_QUERY_SUFFIX.test(key)) return true;
+    // Existing workspace URLs may use public parameters such as key or sort_key.
+    if (scope === "portable" && /(?:^|[_-])key$/i.test(key)) return true;
   }
   return false;
 }
@@ -463,15 +468,25 @@ function isAssetSecretKey(key: string): boolean {
   return FORBIDDEN_SECRET_KEY_RE.test(key) || /^(?:credentials|token)$/i.test(key);
 }
 
+function fieldName(field: unknown): string {
+  return typeof field === "string" ? field.split(".").filter(Boolean).at(-1)?.trim() ?? "" : "";
+}
+
+function hasKeyedLiteral(record: Record<string, unknown>, matches: (key: string) => boolean): boolean {
+  return record.value != null && [record.property, record.trait, record.key, record.field].some(field => matches(fieldName(field)));
+}
+
 export function assertNoRawSecretsInConfig(config: unknown): void {
-  const stack = [{ value: config, path: "config", depth: 0, asset: false }];
+  const stack: { value: unknown; path: string; depth: number; asset?: AssetScope }[] = [
+    { value: config, path: "config", depth: 0 },
+  ];
   while (stack.length > 0) {
     const { value, path, depth, asset } = stack.pop()!;
     if (depth > MAX_CONFIG_DEPTH) {
       throw new ConfigSecretRejectedError(path, `Configuration exceeds maximum nesting depth of ${MAX_CONFIG_DEPTH}`);
     }
     if (typeof value === "string") {
-      if (FORBIDDEN_SECRET_VALUE_RE.test(value) || (asset && containsUrlCredential(value))) {
+      if (FORBIDDEN_SECRET_VALUE_RE.test(value) || (asset && containsUrlCredential(value, asset))) {
         throw new ConfigSecretRejectedError(path);
       }
       continue;
@@ -487,14 +502,21 @@ export function assertNoRawSecretsInConfig(config: unknown): void {
       if (asset && record.type === "set_variable" && typeof record.key === "string" && isAssetSecretKey(record.key)) {
         throw new ConfigSecretRejectedError(`${path}.value`);
       }
+      if (asset === "workspace" && hasKeyedLiteral(record, isAssetSecretKey)) {
+        throw new ConfigSecretRejectedError(`${path}.value`);
+      }
       const entries = Object.entries(record);
       for (let i = entries.length - 1; i >= 0; i--) {
         const [k, v] = entries[i]!;
         if (asset ? isAssetSecretKey(k) : FORBIDDEN_SECRET_KEY_RE.test(k)) {
           throw new ConfigSecretRejectedError(`${path}.${k}`);
         }
-        const childAsset = asset || (depth === 0 && ["list", "segment", "journey"].includes(k)) ||
-          (depth === 1 && ["lists", "audiences", "journeys"].includes(k));
+        let childAsset = asset;
+        if ((depth === 0 && ["list", "segment", "journey"].includes(k)) || (path === "config.cdp" && k === "lists")) {
+          childAsset = "portable";
+        } else if (path === "config.cdp" && (k === "audiences" || k === "journeys")) {
+          childAsset = "workspace";
+        }
         stack.push({ value: v, path: `${path}.${k}`, depth: depth + 1, asset: childAsset });
       }
     }
@@ -783,18 +805,19 @@ function checkJourneyWebhooks(
 
 const PROFILE_FIELD = /^(?:id|uid|(?:profile|customer|user|external|instance|client|anonymous|device|session|person|contact)_?id|(?:email|phone|mobile)(?:_?(?:address|number|hash|sha256))?)$/i;
 
-function hasPrivateLiteral(value: unknown): boolean {
+function isPrivateField(key: string): boolean {
+  return PROFILE_FIELD.test(key) || isAssetSecretKey(key);
+}
+
+function hasPrivateLiteral(value: unknown, inLiteral = false): boolean {
   if (!value || typeof value !== "object") return false;
-  if (Array.isArray(value)) return value.some(hasPrivateLiteral);
+  if (Array.isArray(value)) return value.some(item => hasPrivateLiteral(item, inLiteral));
   const record = value as Record<string, unknown>;
-  if (record.value !== undefined && record.value !== null) {
-    for (const field of [record.property, record.trait, record.key, record.field]) {
-      if (typeof field !== "string") continue;
-      const key = field.slice(field.lastIndexOf(".") + 1).trim();
-      if (PROFILE_FIELD.test(key) || isAssetSecretKey(key)) return true;
-    }
-  }
-  return Object.values(record).some(hasPrivateLiteral);
+  if (hasKeyedLiteral(record, isPrivateField)) return true;
+  return Object.entries(record).some(([key, item]) => {
+    if (inLiteral && item != null && isPrivateField(fieldName(key))) return true;
+    return hasPrivateLiteral(item, inLiteral || key === "value");
+  });
 }
 
 export function validateConnectionsAsset(raw: unknown): ConnectionsAssetValidationResult {

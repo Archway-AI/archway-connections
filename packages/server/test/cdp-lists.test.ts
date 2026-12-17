@@ -137,6 +137,7 @@ describe("Static CDP lists", () => {
     assert.deepEqual((await resolve({ ...query, exclude_list_ids: [included] })).json.profile_ids, [a]);
     await change(included, "add", a);
     assert.deepEqual((await resolve({ ...query, exclude_audience_ids: [segmentId] })).json.profile_ids, [b, c].sort());
+    assert.deepEqual((await resolve({ ir: ir(a), exclude_audience_ids: [segmentId] })).json.profile_ids, []);
     assert.equal((await resolve({ ...query, exclude_list_ids: [foreign] })).status, 404);
     assert.equal((await resolve({ include_list_ids: [foreign] })).status, 404);
     assert.equal((await resolve({ ...query, exclude_list_ids: ["invalid"] })).status, 400);
@@ -234,5 +235,42 @@ describe("Static CDP lists", () => {
     await setGraph(["personalization"]);
     assert.equal((await call("GET", path + "/members")).status, 400);
     assert.equal((await call("POST", path + "/resolve")).status, 400);
+  });
+
+  it("applies saved exclusions before the mixed result limit and still bounds each audience", async () => {
+    const list = await createList("Full list");
+    const excluded = await profile();
+    assert.equal((await change(list, "add", excluded)).json.added, 1);
+    await t.db.$client.query(`
+      WITH people AS (
+        INSERT INTO cdp_profiles (workspace_id, profile_id)
+        SELECT $1, gen_random_uuid() FROM generate_series(1, 50000)
+        RETURNING workspace_id, profile_id
+      )
+      INSERT INTO cdp_list_memberships (workspace_id, list_id, profile_id)
+      SELECT workspace_id, $2, profile_id FROM people`, [w.workspaceId, list]);
+    const segment = async (name: string, filter: { op: "exists" } | { op: "eq"; value: string }) => {
+      const result = await api("POST", "/audiences", {
+        name,
+        ir: {
+          version: "audience-ir/1", workspaceId: w.workspaceId, parentModel: "customers",
+          root: { kind: "property", property: "profile_id", ...filter },
+        },
+      });
+      assert.equal(result.status, 201, result.text);
+      return result.json.audience_id;
+    };
+    const all = await segment("All profiles", { op: "exists" });
+    const one = await segment("Exclude one", { op: "eq", value: excluded });
+    const query = { include_list_ids: [list] };
+    for (const exclude_audience_ids of [[], [all]]) {
+      const over = await resolve({ ...query, exclude_audience_ids });
+      assert.equal(over.status, 400);
+      assert.equal(over.json.error, "resolve_refused");
+    }
+    const result = await resolve({ ...query, exclude_audience_ids: [one] });
+    assert.equal(result.status, 200, result.text);
+    assert.equal(result.json.profile_ids.length, 50_000);
+    assert.ok(!result.json.profile_ids.includes(excluded));
   });
 });

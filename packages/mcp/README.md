@@ -171,7 +171,9 @@ Use `--clear-description` or `description: null` to clear the description.
 For membership changes, provide a JSON array of 1–1,000 profile UUIDs in the
 file or in the MCP `profile_ids` argument. The CLI also accepts comma-separated
 `--profile-ids` on private systems. Treat resolution results and member files
-as sensitive. List writes follow the approval process above.
+as sensitive. List writes follow the approval process above. Review the list ID,
+proposed name and submitted profile count in `decision_card.impact` when present.
+Approval cards omit individual member IDs.
 
 Export, preview and propose an import with the following commands.
 
@@ -185,6 +187,8 @@ Use `export-segment`, `import-segment`, `export-journey` and `import-journey`
 the same way. MCP uses `cdp_export_list`, `cdp_import_list`, `cdp_export_segment`,
 `cdp_import_segment`, `cdp_export_journey` and `cdp_import_journey`. Exports
 contain `asset` and its SHA-256 `digest`. List exports contain only metadata.
+The CLI replaces `--out` files atomically. On POSIX systems, new and replaced
+files grant access only to their owner (mode `0600`).
 Imports accept this envelope or a bare definition via `--asset-file` or
 `--asset-json`. For MCP, pass `workspace`, `asset` and optionally `digest`.
 
@@ -193,6 +197,7 @@ revision and effective digest after server defaults. A proposal also makes one
 read-only preview call. Review `decision_card.preview`, then repeat the command
 with the separate approval digest, confirmation and enabled mutations.
 Confirmation previews again to check for drift before submitting a write with
-the reviewed revision. If the target changes, request and review a fresh proposal.
+the reviewed revision. Request a fresh proposal if the target changes or a
+directly referenced destination or segment is replaced under the same name.
 Servers must support revision-aware previews. Import matches by name and preserves
 existing list memberships.
