@@ -1,6 +1,14 @@
 # Archway Connections for iOS
 
-Add this Swift package to the app, then import `ArchwayConnections`.
+Install via Swift Package Manager from [Archway-AI/archway-connections-swift](https://github.com/Archway-AI/archway-connections-swift):
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/Archway-AI/archway-connections-swift.git", from: "0.1.0")
+]
+```
+
+Then import `ArchwayConnections`.
 Use one client per app-private file under Application Support. Pass the
 consent scope from your app's current settings. It defaults to `.unknown`.
 
