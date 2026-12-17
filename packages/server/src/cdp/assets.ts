@@ -205,7 +205,9 @@ async function importAsset(
 ) {
   const { name, section, cdp } = definition(asset);
   return inTransaction(deps, async tx => {
-    await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(ws)}, 0))`);
+    const materializerLock = sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(ws)}, 0))`;
+    // Segment binding needs the validation snapshot under lock. Journeys lock destinations first, like workspace apply.
+    if (resource !== "journeys") await tx.db.execute(materializerLock);
     const checked = await validateWorkspaceConfigForServer(tx, { schemaVersion: CONNECTIONS_CONFIG_SCHEMA_VERSION, cdp }, ws);
     if (!checked.ok || !checked.normalized.cdp) refuse(400, "invalid_asset_definition");
     const desired = checked.normalized.cdp;
@@ -220,6 +222,7 @@ async function importAsset(
       bindings = bound.bindings;
     } else if (journey) {
       const bound = await journeyDestinations(tx, ws, journey.graph, "import");
+      await tx.db.execute(materializerLock);
       journey.graph = bound.graph;
       bindings = bound.bindings;
     }

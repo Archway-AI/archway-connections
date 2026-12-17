@@ -449,7 +449,7 @@ it("matches journey names with the same whitespace rules in export, preview and 
 it("rejects credential variables in workspace preview, apply and export but preserves public URL parameters", async ctx => {
   const { a, deps, ok, request } = await setup(ctx);
   const value = "fixture-only-value";
-  const url = "https://hooks.example.test/notify?key=home";
+  const url = "https://hooks.example.test/notify?key=home&sort_key=price&page-key=products";
   const config = (step: object) => ({
     schemaVersion: "archway.connections.config/1",
     cdp: { journeys: [{ name: "Alerts", graph: {

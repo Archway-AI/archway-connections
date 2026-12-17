@@ -426,7 +426,7 @@ describe("Static list configuration", () => {
   });
 
   it("keeps public key parameters valid in v1 journeys and audiences while guarding standalone files and lists", () => {
-    const url = "https://hooks.example.test/app?key=home";
+    const url = "https://hooks.example.test/app?key=home&sort_key=price&page-key=products";
     const journey = { name: "Welcome", graph: { nodes: [{ id: "hook", type: "webhook", url, next: null }] } };
     const segment = { name: "Visitors", ir: { root: { kind: "property", property: "page_url", op: "eq", value: url } } };
     const cdp = { journeys: [journey], audiences: [segment] };
@@ -452,6 +452,8 @@ describe("Static list configuration", () => {
     "audience filters": audienceWith({ kind: "event", propertyFilters: [{ key: "write_key", op: "eq", value: sensitive }] }),
     "nested audience values": audienceWith({ credentials: sensitive }),
     "webhook queries": journeyWith({ type: "webhook", url: `https://hooks.example.test/?key=home&api_key=${sensitive}` }),
+    "hyphenated API keys": journeyWith({ type: "webhook", url: `https://hooks.example.test/?sort_key=price&api-key=${sensitive}` }),
+    "prefixed API keys": journeyWith({ type: "webhook", url: `https://hooks.example.test/?service_api_key=${sensitive}` }),
     "audience URL queries": audienceWith({ kind: "property", property: "url", op: "eq", value: `https://example.test/?token=${sensitive}` }),
     "audience URL user info": audienceWith({ kind: "property", property: "url", op: "eq", value: `https://actor:${sensitive}@example.test/` }),
   })) {
