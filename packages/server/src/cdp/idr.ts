@@ -112,7 +112,11 @@ export async function profileConsentKeys(tx: Deps, workspaceId: string, profileI
 
 export async function moveMemberships(tx: Deps, workspaceId: string, from: string, to: string) {
   // Deleting the absorbed profile cascades only its old membership rows.
-  for (const [table, key] of [["cdp_account_memberships", "account_id"], ["cdp_household_memberships", "household_id"]] as const) {
+  for (const [table, key] of [
+    ["cdp_account_memberships", "account_id"],
+    ["cdp_household_memberships", "household_id"],
+    ["cdp_list_memberships", "list_id"],
+  ] as const) {
     await tx.db.execute(sql`INSERT INTO ${sql.identifier(table)} (workspace_id, ${sql.identifier(key)}, profile_id, linked_at)
       SELECT workspace_id, ${sql.identifier(key)}, ${to}::uuid, linked_at FROM ${sql.identifier(table)}
       WHERE workspace_id=${workspaceId}::uuid AND profile_id=${from}::uuid ON CONFLICT DO NOTHING`);

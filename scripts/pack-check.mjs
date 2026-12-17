@@ -148,7 +148,7 @@ import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { parseEvent, applyConsentGate, hasStatedConsent, lookupEventFields, EVENT_FIELD_CATALOG, moneyView } from "@archwayai/connections-spec";
 import schema from "@archwayai/connections-spec/schema.json" with { type: "json" };
-import { EnvCredentialSource, MoneyMappingSchema, selectDestinationMoney, sha256Hex, parseFilterExpression, evaluateFilter, describeAdapter, validateReadOnlySql, validateConnectionsConfig } from "@archwayai/connections-sdk";
+import { EnvCredentialSource, MoneyMappingSchema, selectDestinationMoney, sha256Hex, parseFilterExpression, evaluateFilter, describeAdapter, validateReadOnlySql, validateConnectionsConfig, validateConnectionsAsset } from "@archwayai/connections-sdk";
 import { recordingFetch } from "@archwayai/connections-sdk/testing";
 import { ADAPTERS, SCHEMA_DIR, signWebhookBody, verifyWebhookSignature } from "@archwayai/connections-destinations";
 import { TEST_CLICKHOUSE_URL } from "@archwayai/connections-destinations/clickhouse/testing";
@@ -199,10 +199,17 @@ const flushed = await nodeSdk.close();
 assert.equal(flushed.accepted, 1);
 const mcp = new ConnectionsMcpServer({ ctx: { allowMutations: false, env: {}, now: () => new Date("2026-12-11T12:00:00Z") } });
 const listRes = await mcp.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-assert.equal(listRes.result.tools.length, 59);
+assert.equal(listRes.result.tools.length, 75);
+for (const kind of ["list", "segment", "journey"]) {
+  assert.equal(listRes.result.tools.find(t => t.name === "cdp_export_" + kind)?.annotations.readOnlyHint, true);
+  assert.equal(listRes.result.tools.find(t => t.name === "cdp_import_" + kind)?.annotations.readOnlyHint, false);
+}
+assert.equal(validateConnectionsAsset({ schemaVersion: "archway.list/1", list: { name: "Newsletter" } }).valid, true);
 for (const name of [
   "connections_describe_fields", "connections_money", "connections_update_destination_money", "connections_get_tracking_plan", "connections_list_contract_violations", "connections_put_tracking_plan",
   "connections_validate_config", "connections_export_config", "connections_diff_config", "connections_apply_config",
+  "cdp_list_lists", "cdp_get_list", "cdp_list_members", "cdp_resolve_list", "cdp_resolve_audiences",
+  "cdp_create_list", "cdp_update_list", "cdp_delete_list", "cdp_add_list_members", "cdp_remove_list_members",
   "cdp_get_data_graph", "cdp_put_data_graph", "cdp_get_idr_policy", "cdp_put_idr_policy",
   "cdp_list_idr_conflicts", "cdp_list_accounts", "cdp_get_account", "cdp_split_profile",
   "cdp_list_traits", "cdp_upsert_trait", "cdp_delete_trait", "cdp_compute_traits", "cdp_compute_scores",

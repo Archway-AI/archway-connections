@@ -129,7 +129,7 @@ function rewriteAudienceConditionRefs(
   return rec;
 }
 
-function rewriteAudienceIrRefs(
+export function rewriteAudienceIrRefs(
   ir: Record<string, unknown>,
   mapAudienceId: (audienceId: string) => string,
 ): Record<string, unknown> {
@@ -327,6 +327,9 @@ async function readWorkspaceConfig(deps: Deps, workspaceId: string, purpose: "ex
       WHERE workspace_id = ${workspaceId}::uuid
       ORDER BY name
     `);
+    const lists = await deps.db.execute<{ name: string; description: string | null }>(sql`
+      SELECT name, description FROM cdp_lists WHERE workspace_id = ${workspaceId}::uuid ORDER BY name
+    `);
     const journeyRes = await deps.db.execute<{
       name: string;
       status: "draft" | "active" | "paused" | "archived";
@@ -393,6 +396,7 @@ async function readWorkspaceConfig(deps: Deps, workspaceId: string, purpose: "ex
         holdoutPct: Number(a.holdout_pct ?? 0),
         holdoutSalt: a.holdout_salt,
       })),
+      lists: lists.rows,
       journeys: exportedJourneys,
     };
   }
@@ -744,11 +748,14 @@ export async function validateWorkspaceConfigForServer(
     const compileGraph = withDeclaredTraits(targetGraphSnapshot, [...mergedTraitsByKey.values()]);
 
     const knownAudienceNames = new Set(normalized.cdp.audiences.map((a) => a.name.trim()));
+    const ambiguousAudienceNames = new Set<string>();
     if (workspaceId) {
       const existingAudNames = await deps.db.execute<{ name: string }>(sql`
         SELECT name FROM cdp_audiences WHERE workspace_id = ${workspaceId}::uuid
       `);
-      for (const row of existingAudNames.rows) knownAudienceNames.add(row.name.trim());
+      const existingNames = indexByTrimmedKey(existingAudNames.rows, row => row.name);
+      for (const name of existingNames.byKey.keys()) knownAudienceNames.add(name);
+      for (const name of existingNames.ambiguous) ambiguousAudienceNames.add(name);
     }
 
     const normalizedAudiences: NonNullable<ConnectionsWorkspaceConfig["cdp"]>["audiences"] = [];
@@ -782,7 +789,7 @@ export async function validateWorkspaceConfigForServer(
         (id) => {
           if (!id.startsWith(AUDIENCE_REF_NAME_PREFIX)) return id;
           const refName = id.slice(AUDIENCE_REF_NAME_PREFIX.length).trim();
-          if (!refName || !knownAudienceNames.has(refName)) {
+          if (!refName || !knownAudienceNames.has(refName) || ambiguousAudienceNames.has(refName)) {
             unresolvedRefs.push(refName || id);
             return id;
           }
@@ -1024,6 +1031,7 @@ export async function applyWorkspaceConfig(
       cdpIdrPolicy: 0,
       cdpDataGraph: 0,
       cdpComputedTraits: 0,
+      cdpLists: 0,
       cdpAudiences: 0,
       cdpJourneys: 0,
     };
@@ -1423,180 +1431,7 @@ export async function applyWorkspaceConfig(
         }
       }
 
-      const existingAudIndex = indexByTrimmedKey(
-        (
-          await tx.db.execute<{ audience_id: string; name: string }>(sql`
-            SELECT audience_id, name FROM cdp_audiences WHERE workspace_id = ${workspaceId}::uuid
-          `)
-        ).rows,
-        (r) => r.name,
-      );
-      const targetAudienceIdByName = new Map<string, string>();
-      for (const [key, row] of existingAudIndex.byKey) {
-        targetAudienceIdByName.set(key, canonicalUuid(row.audience_id));
-      }
-      for (const aud of desired.cdp.audiences) {
-        if (!targetAudienceIdByName.has(aud.name)) {
-          targetAudienceIdByName.set(aud.name, canonicalUuid(randomUUID()));
-        }
-      }
-
-      const baseGraphSnapshot = await loadDataGraph(tx.db, workspaceId, false);
-      const effectiveGraphSnapshot = await loadDataGraph(tx.db, workspaceId, true);
-      const declaredTraitsRes = await tx.db.execute<{
-        key: string;
-        source_kind: "events" | "data_graph";
-        entity_name: string | null;
-        aggregation: string;
-        property_path: string | null;
-        enabled: boolean;
-      }>(sql`
-        SELECT key, source_kind, entity_name, aggregation, property_path, enabled
-        FROM cdp_computed_traits
-        WHERE workspace_id = ${workspaceId}::uuid AND enabled
-      `);
-      const pendingGraph = withDeclaredTraits(
-        baseGraphSnapshot,
-        declaredTraitsRes.rows.map((r) => ({
-          key: r.key,
-          sourceKind: r.source_kind,
-          entityName: r.entity_name,
-          aggregation: r.aggregation,
-          propertyPath: r.property_path,
-          enabled: r.enabled,
-        })),
-      );
-
-      for (const aud of desired.cdp.audiences) {
-        const action = actionByKey.get(`cdp.audiences:${aud.name}`);
-        if (action !== "create" && action !== "update") continue;
-        if (existingAudIndex.ambiguous.has(aud.name)) {
-          warnings.push(`cdp.audiences.${aud.name}: skipped ambiguous whitespace-colliding audience names in workspace`);
-          continue;
-        }
-        const reboundIr = rewriteAudienceIrRefs(aud.ir, (id) => {
-          if (!id.startsWith(AUDIENCE_REF_NAME_PREFIX)) return id;
-          const refName = id.slice(AUDIENCE_REF_NAME_PREFIX.length).trim();
-          return targetAudienceIdByName.get(refName) ?? id;
-        });
-        const parsedIr = AudienceIRSchema.parse({ ...reboundIr, workspaceId }) as AudienceIR;
-        const tier = classifyPortabilityTier(parsedIr);
-        const audienceId = targetAudienceIdByName.get(aud.name)!;
-        let graphUsable = true;
-        try {
-          new PostgresWarehouseDriver().compileAudience(parsedIr, effectiveGraphSnapshot.graph, {
-            context: "internal_personalization",
-            nowIso,
-            reconcileConsentWithdrawals: true,
-          });
-        } catch (err) {
-          if (!(err instanceof AudienceCompileError)) throw err;
-          try {
-            new PostgresWarehouseDriver().compileAudience(parsedIr, pendingGraph, {
-              context: "internal_personalization",
-              nowIso,
-              reconcileConsentWithdrawals: true,
-            });
-            graphUsable = false;
-            warnings.push(
-              `cdp.audiences.${aud.name}: saved pending trait computation; run cdp/traits/compute and cdp/materialize to activate`,
-            );
-          } catch (pendingErr) {
-            if (pendingErr instanceof AudienceCompileError) {
-              warnings.push(`cdp.audiences.${aud.name}: skipped (${pendingErr.message})`);
-              continue;
-            }
-            throw pendingErr;
-          }
-        }
-        await tx.db.execute(sql`
-          INSERT INTO cdp_audiences (workspace_id, audience_id, name, portability_tier, ir_json, holdout_pct, holdout_salt, graph_usable, created_at, updated_at)
-          VALUES (${workspaceId}::uuid, ${audienceId}::uuid, ${aud.name}, ${tier}, ${JSON.stringify(parsedIr)}::jsonb,
-            ${aud.holdoutPct}, ${aud.holdoutSalt}, ${graphUsable}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-          ON CONFLICT (workspace_id, audience_id) DO UPDATE SET
-            name = EXCLUDED.name,
-            portability_tier = EXCLUDED.portability_tier,
-            ir_json = EXCLUDED.ir_json,
-            holdout_pct = EXCLUDED.holdout_pct,
-            holdout_salt = EXCLUDED.holdout_salt,
-            graph_usable = EXCLUDED.graph_usable,
-            updated_at = EXCLUDED.updated_at
-        `);
-        if (effectiveGraphSnapshot.version > 0) {
-          await tx.db.execute(sql`
-            UPDATE cdp_data_graphs SET audiences_ready = false WHERE workspace_id = ${workspaceId}::uuid AND audiences_ready
-          `);
-        }
-        appliedCounts.cdpAudiences! += 1;
-      }
-
-      for (const journey of desired.cdp.journeys) {
-        const action = actionByKey.get(`cdp.journeys:${journey.name}`);
-        if (action !== "create" && action !== "update") continue;
-        const lockedRes = await tx.db.execute<{ journey_id: string; name: string; status: string; active_version_id: string | null }>(sql`
-          SELECT journey_id, name, status, active_version_id
-          FROM journeys
-          WHERE workspace_id = ${workspaceId}::uuid AND btrim(name) = ${journey.name}
-          FOR UPDATE
-        `);
-        if (lockedRes.rows.length > 1) {
-          warnings.push(`cdp.journeys.${journey.name}: skipped ambiguous whitespace-colliding journey names in workspace`);
-          continue;
-        }
-        const existing = lockedRes.rows[0];
-        if (existing && existing.status !== "draft" && !existing.active_version_id) {
-          warnings.push(`cdp.journeys.${journey.name}: skipped update on non-draft journey with no active version`);
-          continue;
-        }
-        const journeyId = existing ? canonicalUuid(existing.journey_id) : canonicalUuid(randomUUID());
-        const maxRes = await tx.db.execute<{ max_num: number }>(sql`
-          SELECT COALESCE(MAX(version_num), 0)::int AS max_num
-          FROM journey_versions
-          WHERE workspace_id = ${workspaceId}::uuid AND journey_id = ${journeyId}::uuid
-        `);
-        const nextVersionNum = Number(maxRes.rows[0]?.max_num ?? 0) + 1;
-        const versionId = canonicalUuid(randomUUID());
-        const boundGraph: JourneyGraph = JourneyGraphSchema.parse({
-          ...journey.graph,
-          journeyId,
-          versionId,
-          versionNum: nextVersionNum,
-        });
-        validateJourneyGraph(boundGraph);
-
-        if (!existing) {
-          await tx.db.execute(sql`
-            INSERT INTO journeys (workspace_id, journey_id, name, status, active_version_id, created_at, updated_at)
-            VALUES (${workspaceId}::uuid, ${journeyId}::uuid, ${journey.name}, 'draft', ${versionId}::uuid, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-          `);
-        } else if (existing.status === "draft") {
-          await tx.db.execute(sql`
-            UPDATE journeys SET name = ${journey.name}, active_version_id = ${versionId}::uuid, updated_at = ${nowIso}::timestamptz
-            WHERE workspace_id = ${workspaceId}::uuid AND journey_id = ${journeyId}::uuid AND status = 'draft'
-          `);
-        } else {
-          await tx.db.execute(sql`
-            UPDATE journeys SET name = ${journey.name}, updated_at = ${nowIso}::timestamptz
-            WHERE workspace_id = ${workspaceId}::uuid AND journey_id = ${journeyId}::uuid
-          `);
-        }
-
-        await tx.db.execute(sql`
-          INSERT INTO journey_versions (workspace_id, version_id, journey_id, version_num, graph_json, exit_rules, actor_kind, actor_id, published_at)
-          VALUES (${workspaceId}::uuid, ${versionId}::uuid, ${journeyId}::uuid, ${nextVersionNum},
-            ${JSON.stringify(boundGraph)}::jsonb, ${JSON.stringify(boundGraph.exitRules)}::jsonb, 'system', 'config_apply',
-            ${!existing || existing.status === "draft" ? nowIso : null}::timestamptz)
-        `);
-
-        for (const node of boundGraph.nodes) {
-          await tx.db.execute(sql`
-            INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
-            VALUES (${workspaceId}::uuid, ${journeyId}::uuid, ${node.id}, 'draft', ${nowIso}::timestamptz)
-            ON CONFLICT (workspace_id, journey_id, node_id) DO NOTHING
-          `);
-        }
-        appliedCounts.cdpJourneys! += 1;
-      }
+      await applyCdpAssets(tx, workspaceId, desired.cdp, { actionByKey, nowIso, warnings, appliedCounts });
     }
 
     const { exported: { digest: afterDigest } } = await readWorkspaceConfig(tx, workspaceId, "plan");
@@ -1613,4 +1448,213 @@ export async function applyWorkspaceConfig(
       },
     };
   });
+}
+
+type AssetChanges = {
+  createOnly?: boolean;
+  actionByKey: ReadonlyMap<string, "create" | "update" | "unchanged">;
+  nowIso: string;
+  warnings: string[];
+  appliedCounts: Record<string, number>;
+};
+
+export async function applyCdpAssets(
+  tx: Deps,
+  workspaceId: string,
+  cdp: NonNullable<ConnectionsWorkspaceConfig["cdp"]>,
+  { actionByKey, nowIso, warnings, appliedCounts, createOnly }: AssetChanges,
+) {
+  const lists = cdp.lists?.filter(({ name }) => {
+    const action = actionByKey.get(`cdp.lists:${name}`);
+    return action === "create" || action === "update";
+  });
+  if (lists?.length) {
+    const result = await tx.db.execute(sql`
+      INSERT INTO cdp_lists (workspace_id, name, description, created_at, updated_at)
+      SELECT ${workspaceId}::uuid, name, description, ${nowIso}::timestamptz, ${nowIso}::timestamptz
+      FROM jsonb_to_recordset(${JSON.stringify(lists)}::jsonb) AS l(name text, description text)
+      ON CONFLICT (workspace_id, name) DO UPDATE SET
+        description = EXCLUDED.description, updated_at = EXCLUDED.updated_at
+      WHERE ${!createOnly} AND cdp_lists.description IS DISTINCT FROM EXCLUDED.description
+    `);
+    appliedCounts.cdpLists = result.rowCount ?? 0;
+  }
+
+  if (cdp.audiences.length) {
+    const existingAudIndex = indexByTrimmedKey(
+      (
+        await tx.db.execute<{ audience_id: string; name: string }>(sql`
+          SELECT audience_id, name FROM cdp_audiences WHERE workspace_id = ${workspaceId}::uuid
+        `)
+      ).rows,
+      (r) => r.name,
+    );
+    const targetAudienceIdByName = new Map<string, string>();
+    for (const [key, row] of existingAudIndex.byKey) {
+      targetAudienceIdByName.set(key, canonicalUuid(row.audience_id));
+    }
+    for (const aud of cdp.audiences) {
+      if (!targetAudienceIdByName.has(aud.name)) {
+        targetAudienceIdByName.set(aud.name, canonicalUuid(randomUUID()));
+      }
+    }
+
+    const baseGraphSnapshot = await loadDataGraph(tx.db, workspaceId, false);
+    const effectiveGraphSnapshot = await loadDataGraph(tx.db, workspaceId, true);
+    const declaredTraitsRes = await tx.db.execute<{
+      key: string;
+      source_kind: "events" | "data_graph";
+      entity_name: string | null;
+      aggregation: string;
+      property_path: string | null;
+      enabled: boolean;
+    }>(sql`
+      SELECT key, source_kind, entity_name, aggregation, property_path, enabled
+      FROM cdp_computed_traits
+      WHERE workspace_id = ${workspaceId}::uuid AND enabled
+    `);
+    const pendingGraph = withDeclaredTraits(
+      baseGraphSnapshot,
+      declaredTraitsRes.rows.map((r) => ({
+        key: r.key,
+        sourceKind: r.source_kind,
+        entityName: r.entity_name,
+        aggregation: r.aggregation,
+        propertyPath: r.property_path,
+        enabled: r.enabled,
+      })),
+    );
+
+    for (const aud of cdp.audiences) {
+      const action = actionByKey.get(`cdp.audiences:${aud.name}`);
+      if (action !== "create" && action !== "update") continue;
+      if (existingAudIndex.ambiguous.has(aud.name)) {
+        warnings.push(`cdp.audiences.${aud.name}: skipped ambiguous whitespace-colliding audience names in workspace`);
+        continue;
+      }
+      const reboundIr = rewriteAudienceIrRefs(aud.ir, (id) => {
+        if (!id.startsWith(AUDIENCE_REF_NAME_PREFIX)) return id;
+        const refName = id.slice(AUDIENCE_REF_NAME_PREFIX.length).trim();
+        return targetAudienceIdByName.get(refName) ?? id;
+      });
+      const parsedIr = AudienceIRSchema.parse({ ...reboundIr, workspaceId }) as AudienceIR;
+      const tier = classifyPortabilityTier(parsedIr);
+      const audienceId = targetAudienceIdByName.get(aud.name)!;
+      let graphUsable = true;
+      try {
+        new PostgresWarehouseDriver().compileAudience(parsedIr, effectiveGraphSnapshot.graph, {
+          context: "internal_personalization",
+          nowIso,
+          reconcileConsentWithdrawals: true,
+        });
+      } catch (err) {
+        if (!(err instanceof AudienceCompileError)) throw err;
+        try {
+          new PostgresWarehouseDriver().compileAudience(parsedIr, pendingGraph, {
+            context: "internal_personalization",
+            nowIso,
+            reconcileConsentWithdrawals: true,
+          });
+          graphUsable = false;
+          warnings.push(
+            `cdp.audiences.${aud.name}: saved pending trait computation; run cdp/traits/compute and cdp/materialize to activate`,
+          );
+        } catch (pendingErr) {
+          if (pendingErr instanceof AudienceCompileError) {
+            warnings.push(`cdp.audiences.${aud.name}: skipped (${pendingErr.message})`);
+            continue;
+          }
+          throw pendingErr;
+        }
+      }
+      await tx.db.execute(sql`
+        INSERT INTO cdp_audiences (workspace_id, audience_id, name, portability_tier, ir_json, holdout_pct, holdout_salt, graph_usable, created_at, updated_at)
+        VALUES (${workspaceId}::uuid, ${audienceId}::uuid, ${aud.name}, ${tier}, ${JSON.stringify(parsedIr)}::jsonb,
+          ${aud.holdoutPct}, ${aud.holdoutSalt}, ${graphUsable}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+        ON CONFLICT (workspace_id, audience_id) DO UPDATE SET
+          name = EXCLUDED.name,
+          portability_tier = EXCLUDED.portability_tier,
+          ir_json = EXCLUDED.ir_json,
+          holdout_pct = EXCLUDED.holdout_pct,
+          holdout_salt = EXCLUDED.holdout_salt,
+          graph_usable = EXCLUDED.graph_usable,
+          updated_at = EXCLUDED.updated_at
+      `);
+      if (effectiveGraphSnapshot.version > 0) {
+        await tx.db.execute(sql`
+          UPDATE cdp_data_graphs SET audiences_ready = false WHERE workspace_id = ${workspaceId}::uuid AND audiences_ready
+        `);
+      }
+      appliedCounts.cdpAudiences! += 1;
+    }
+  }
+
+  for (const journey of cdp.journeys) {
+    const action = actionByKey.get(`cdp.journeys:${journey.name}`);
+    if (action !== "create" && action !== "update") continue;
+    const lockedRes = await tx.db.execute<{ journey_id: string; name: string; status: string; active_version_id: string | null }>(sql`
+      SELECT journey_id, name, status, active_version_id
+      FROM journeys
+      WHERE workspace_id = ${workspaceId}::uuid AND btrim(name) = ${journey.name}
+      FOR UPDATE
+    `);
+    if (lockedRes.rows.length > 1) {
+      warnings.push(`cdp.journeys.${journey.name}: skipped ambiguous whitespace-colliding journey names in workspace`);
+      continue;
+    }
+    const existing = lockedRes.rows[0];
+    if (existing && createOnly) continue;
+    if (existing && existing.status !== "draft" && !existing.active_version_id) {
+      warnings.push(`cdp.journeys.${journey.name}: skipped update on non-draft journey with no active version`);
+      continue;
+    }
+    const journeyId = existing ? canonicalUuid(existing.journey_id) : canonicalUuid(randomUUID());
+    const maxRes = await tx.db.execute<{ max_num: number }>(sql`
+      SELECT COALESCE(MAX(version_num), 0)::int AS max_num
+      FROM journey_versions
+      WHERE workspace_id = ${workspaceId}::uuid AND journey_id = ${journeyId}::uuid
+    `);
+    const nextVersionNum = Number(maxRes.rows[0]?.max_num ?? 0) + 1;
+    const versionId = canonicalUuid(randomUUID());
+    const boundGraph: JourneyGraph = JourneyGraphSchema.parse({
+      ...journey.graph,
+      journeyId,
+      versionId,
+      versionNum: nextVersionNum,
+    });
+    validateJourneyGraph(boundGraph);
+
+    if (!existing) {
+      await tx.db.execute(sql`
+        INSERT INTO journeys (workspace_id, journey_id, name, status, active_version_id, created_at, updated_at)
+        VALUES (${workspaceId}::uuid, ${journeyId}::uuid, ${journey.name}, 'draft', ${versionId}::uuid, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+      `);
+    } else if (existing.status === "draft") {
+      await tx.db.execute(sql`
+        UPDATE journeys SET name = ${journey.name}, active_version_id = ${versionId}::uuid, updated_at = ${nowIso}::timestamptz
+        WHERE workspace_id = ${workspaceId}::uuid AND journey_id = ${journeyId}::uuid AND status = 'draft'
+      `);
+    } else {
+      await tx.db.execute(sql`
+        UPDATE journeys SET name = ${journey.name}, updated_at = ${nowIso}::timestamptz
+        WHERE workspace_id = ${workspaceId}::uuid AND journey_id = ${journeyId}::uuid
+      `);
+    }
+
+    await tx.db.execute(sql`
+      INSERT INTO journey_versions (workspace_id, version_id, journey_id, version_num, graph_json, exit_rules, actor_kind, actor_id, published_at)
+      VALUES (${workspaceId}::uuid, ${versionId}::uuid, ${journeyId}::uuid, ${nextVersionNum},
+        ${JSON.stringify(boundGraph)}::jsonb, ${JSON.stringify(boundGraph.exitRules)}::jsonb, 'system', 'config_apply',
+        ${!existing || existing.status === "draft" ? nowIso : null}::timestamptz)
+    `);
+
+    for (const node of boundGraph.nodes) {
+      await tx.db.execute(sql`
+        INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
+        VALUES (${workspaceId}::uuid, ${journeyId}::uuid, ${node.id}, 'draft', ${nowIso}::timestamptz)
+        ON CONFLICT (workspace_id, journey_id, node_id) DO NOTHING
+      `);
+    }
+    appliedCounts.cdpJourneys! += 1;
+  }
 }

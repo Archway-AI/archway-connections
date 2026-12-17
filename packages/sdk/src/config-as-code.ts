@@ -156,6 +156,36 @@ const CdpTraitFilterSchema = z.strictObject({
   value: z.union([z.string().max(1024), z.number().finite(), z.boolean()]).optional(),
 });
 
+function isListText(value: string): boolean {
+  return !firstUnstorable(value) && !FORBIDDEN_SECRET_VALUE_RE.test(value) && !containsUrlCredential(value);
+}
+
+export const CdpListSchema = z.strictObject({
+  name: z.string().trim().min(1).max(200).refine(isListText),
+  description: z.string().trim().min(1).max(1000).refine(isListText).nullable().default(null),
+});
+
+const CdpSegmentSchema = z.strictObject({
+  name: z.string().trim().min(1).max(200),
+  ir: z.record(z.string(), z.unknown()),
+  holdoutPct: z.number().int().min(0).max(50).default(0),
+  holdoutSalt: z.string().min(1).max(128).nullable().default(null),
+});
+
+const CdpJourneySchema = z.strictObject({
+  name: z.string().trim().min(1).max(200),
+  graph: z.record(z.string(), z.unknown()),
+});
+
+export const ConnectionsAssetSchema = z.discriminatedUnion("schemaVersion", [
+  z.strictObject({ schemaVersion: z.literal("archway.segment/1"), segment: CdpSegmentSchema }),
+  z.strictObject({ schemaVersion: z.literal("archway.list/1"), list: CdpListSchema }),
+  z.strictObject({ schemaVersion: z.literal("archway.journey/1"), journey: CdpJourneySchema }),
+]);
+
+export type ConnectionsAsset = z.output<typeof ConnectionsAssetSchema>;
+export type ConnectionsAssetInput = z.input<typeof ConnectionsAssetSchema>;
+
 export const ConnectionsCdpConfigSchema = z.strictObject({
   idrPolicy: z
     .strictObject({
@@ -185,25 +215,11 @@ export const ConnectionsCdpConfigSchema = z.strictObject({
       }),
     )
     .default([]),
-  audiences: z
-    .array(
-      z.strictObject({
-        name: z.string().trim().min(1).max(200),
-        ir: z.record(z.string(), z.unknown()),
-        holdoutPct: z.number().int().min(0).max(50).default(0),
-        holdoutSalt: z.string().min(1).max(128).nullable().optional().default(null),
-      }),
-    )
-    .default([]),
-  journeys: z
-    .array(
-      z.strictObject({
-        name: z.string().trim().min(1).max(200),
-        graph: z.record(z.string(), z.unknown()),
-        observedStatus: z.enum(["draft", "active", "paused", "archived"]).optional(),
-      }),
-    )
-    .default([]),
+  lists: z.array(CdpListSchema).optional(),
+  audiences: z.array(CdpSegmentSchema).default([]),
+  journeys: z.array(CdpJourneySchema.extend({
+    observedStatus: z.enum(["draft", "active", "paused", "archived"]).optional(),
+  })).default([]),
 });
 
 export const ConnectionsWorkspaceConfigSchema = z.strictObject({
@@ -307,6 +323,22 @@ export interface ConnectionsConfigValidationResult {
   readonly issues: readonly ConnectionsConfigValidationIssue[];
 }
 
+type InvalidConfig = {
+  readonly valid: false;
+  readonly normalized: null;
+  readonly digest: null;
+  readonly issues: readonly ConnectionsConfigValidationIssue[];
+};
+
+export type ConnectionsAssetValidationResult =
+  | InvalidConfig
+  | {
+      readonly valid: true;
+      readonly normalized: ConnectionsAsset;
+      readonly digest: string;
+      readonly issues: readonly ConnectionsConfigValidationIssue[];
+    };
+
 export interface ConnectionsConfigValidateOptions {
   readonly skipAdapterUrlChecks?: boolean;
 }
@@ -334,7 +366,7 @@ export interface ConnectionsConfigDiffResult {
 
 function checkTreeBoundsAndKeys(
   root: unknown,
-): { readonly ok: true } | { readonly ok: false; readonly code: "config_too_deep" | "forbidden_key"; readonly path: string; readonly message: string } {
+): { readonly ok: true } | { readonly ok: false; readonly code: "config_too_deep" | "forbidden_key" | "non_json_value"; readonly path: string; readonly message: string } {
   const stack: { value: unknown; path: string; depth: number }[] = [{ value: root, path: "config", depth: 0 }];
   while (stack.length > 0) {
     const { value, path, depth } = stack.pop()!;
@@ -345,6 +377,10 @@ function checkTreeBoundsAndKeys(
         path,
         message: `Configuration exceeds maximum nesting depth of ${MAX_CONFIG_DEPTH}`,
       };
+    }
+    if (typeof value === "bigint" || typeof value === "symbol" || typeof value === "function" ||
+        (typeof value === "number" && !Number.isFinite(value))) {
+      return { ok: false, code: "non_json_value", path, message: "Configuration must contain JSON values" };
     }
     if (Array.isArray(value)) {
       for (let i = value.length - 1; i >= 0; i--) {
@@ -412,33 +448,54 @@ function stripKeys(record: Record<string, unknown>, keys: readonly string[]): Re
   return out;
 }
 
+function containsUrlCredential(value: string): boolean {
+  if (!/^\s*https?:/i.test(value)) return false;
+  const url = URL.parse(value);
+  if (!url) return false;
+  if (url.username || url.password) return true;
+  for (const key of url.searchParams.keys()) {
+    if (FORBIDDEN_SECRET_KEY_RE.test(key) || /(?:^|[_-])(?:auth|token|key|sig|signature|jwt)$/i.test(key)) return true;
+  }
+  return false;
+}
+
+function isAssetSecretKey(key: string): boolean {
+  return FORBIDDEN_SECRET_KEY_RE.test(key) || /^(?:credentials|token)$/i.test(key);
+}
+
 export function assertNoRawSecretsInConfig(config: unknown): void {
-  const stack: { value: unknown; path: string; depth: number }[] = [{ value: config, path: "config", depth: 0 }];
+  const stack = [{ value: config, path: "config", depth: 0, asset: false }];
   while (stack.length > 0) {
-    const { value, path, depth } = stack.pop()!;
+    const { value, path, depth, asset } = stack.pop()!;
     if (depth > MAX_CONFIG_DEPTH) {
       throw new ConfigSecretRejectedError(path, `Configuration exceeds maximum nesting depth of ${MAX_CONFIG_DEPTH}`);
     }
     if (typeof value === "string") {
-      if (FORBIDDEN_SECRET_VALUE_RE.test(value)) {
+      if (FORBIDDEN_SECRET_VALUE_RE.test(value) || (asset && containsUrlCredential(value))) {
         throw new ConfigSecretRejectedError(path);
       }
       continue;
     }
     if (Array.isArray(value)) {
       for (let i = value.length - 1; i >= 0; i--) {
-        stack.push({ value: value[i], path: `${path}[${i}]`, depth: depth + 1 });
+        stack.push({ value: value[i], path: `${path}[${i}]`, depth: depth + 1, asset });
       }
       continue;
     }
     if (value && typeof value === "object") {
-      const entries = Object.entries(value as Record<string, unknown>);
+      const record = value as Record<string, unknown>;
+      if (asset && record.type === "set_variable" && typeof record.key === "string" && isAssetSecretKey(record.key)) {
+        throw new ConfigSecretRejectedError(`${path}.value`);
+      }
+      const entries = Object.entries(record);
       for (let i = entries.length - 1; i >= 0; i--) {
         const [k, v] = entries[i]!;
-        if (FORBIDDEN_SECRET_KEY_RE.test(k)) {
+        if (asset ? isAssetSecretKey(k) : FORBIDDEN_SECRET_KEY_RE.test(k)) {
           throw new ConfigSecretRejectedError(`${path}.${k}`);
         }
-        stack.push({ value: v, path: `${path}.${k}`, depth: depth + 1 });
+        const childAsset = asset || (depth === 0 && ["list", "segment", "journey"].includes(k)) ||
+          (depth === 1 && ["lists", "audiences", "journeys"].includes(k));
+        stack.push({ value: v, path: `${path}.${k}`, depth: depth + 1, asset: childAsset });
       }
     }
   }
@@ -453,6 +510,26 @@ function normalizeEventFilter(
   if (filter.exclude && filter.exclude.length > 0) out.exclude = [...new Set(filter.exclude)].sort(compareCodePoints);
   if (filter.when) out.when = stableSortValue(filter.when) as FilterNode;
   return out;
+}
+
+function normalizeList(list: z.output<typeof CdpListSchema>) {
+  return { name: list.name.trim(), description: list.description?.trim() ?? null };
+}
+
+function normalizeSegment(segment: z.output<typeof CdpSegmentSchema>) {
+  return {
+    name: segment.name.trim(),
+    ir: stableSortValue(stripKeys(segment.ir, ["workspaceId"])) as Record<string, unknown>,
+    holdoutPct: segment.holdoutPct,
+    holdoutSalt: segment.holdoutSalt ?? null,
+  };
+}
+
+function normalizeJourney(journey: z.output<typeof CdpJourneySchema>) {
+  return {
+    name: journey.name.trim(),
+    graph: stableSortValue(stripKeys(journey.graph, ["journeyId", "versionId", "versionNum"])) as Record<string, unknown>,
+  };
 }
 
 function normalizeCdpConfig(
@@ -491,20 +568,11 @@ function normalizeCdpConfig(
         enabled: t.enabled,
       }))
       .sort((a, b) => compareCodePoints(a.key, b.key)),
-    audiences: [...cdp.audiences]
-      .map((a) => ({
-        name: a.name.trim(),
-        ir: stableSortValue(stripKeys(a.ir, ["workspaceId"])) as Record<string, unknown>,
-        holdoutPct: a.holdoutPct,
-        holdoutSalt: a.holdoutSalt ?? null,
-      }))
-      .sort((a, b) => compareCodePoints(a.name, b.name)),
-    journeys: [...cdp.journeys]
-      .map((j) => ({
-        name: j.name.trim(),
-        graph: stableSortValue(stripKeys(j.graph, ["journeyId", "versionId", "versionNum"])) as Record<string, unknown>,
-      }))
-      .sort((a, b) => compareCodePoints(a.name, b.name)),
+    ...(cdp.lists?.length
+      ? { lists: cdp.lists.map(normalizeList).sort((a, b) => compareCodePoints(a.name, b.name)) }
+      : {}),
+    audiences: cdp.audiences.map(normalizeSegment).sort((a, b) => compareCodePoints(a.name, b.name)),
+    journeys: cdp.journeys.map(normalizeJourney).sort((a, b) => compareCodePoints(a.name, b.name)),
   };
 }
 
@@ -618,10 +686,7 @@ function validatePublicHttpsUrl(raw: string): string | null {
   return null;
 }
 
-export function validateConnectionsConfig(
-  raw: unknown,
-  options: ConnectionsConfigValidateOptions = {},
-): ConnectionsConfigValidationResult {
+function parsePortableConfig<T>(raw: unknown, schema: z.ZodType<T>): InvalidConfig | { valid: true; data: T } {
   const treeCheck = checkTreeBoundsAndKeys(raw);
   if (!treeCheck.ok) {
     return {
@@ -677,7 +742,7 @@ export function validateConnectionsConfig(
     throw err;
   }
 
-  const parsed = ConnectionsWorkspaceConfigSchema.safeParse(raw);
+  const parsed = schema.safeParse(raw);
   if (!parsed.success) {
     return {
       valid: false,
@@ -692,6 +757,83 @@ export function validateConnectionsConfig(
     };
   }
 
+  return { valid: true, data: parsed.data };
+}
+
+function checkJourneyWebhooks(
+  journey: z.output<typeof CdpJourneySchema>,
+  path: string,
+  issues: ConnectionsConfigValidationIssue[],
+): void {
+  const nodes = journey.graph.nodes;
+  if (!Array.isArray(nodes)) return;
+  for (const node of nodes) {
+    if (node?.type !== "webhook" || typeof node.url !== "string") continue;
+    const problem = validatePublicHttpsUrl(node.url);
+    if (problem) {
+      issues.push({
+        path,
+        severity: "error",
+        code: "unsafe_journey_webhook_url",
+        message: `Journey webhook URL ${problem}`,
+      });
+    }
+  }
+}
+
+const PROFILE_FIELD = /^(?:id|uid|(?:profile|customer|user|external|instance|client|anonymous|device|session|person|contact)_?id|(?:email|phone|mobile)(?:_?(?:address|number|hash|sha256))?)$/i;
+
+function hasPrivateLiteral(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some(hasPrivateLiteral);
+  const record = value as Record<string, unknown>;
+  if (record.value !== undefined && record.value !== null) {
+    for (const field of [record.property, record.trait, record.key, record.field]) {
+      if (typeof field !== "string") continue;
+      const key = field.slice(field.lastIndexOf(".") + 1).trim();
+      if (PROFILE_FIELD.test(key) || isAssetSecretKey(key)) return true;
+    }
+  }
+  return Object.values(record).some(hasPrivateLiteral);
+}
+
+export function validateConnectionsAsset(raw: unknown): ConnectionsAssetValidationResult {
+  const parsed = parsePortableConfig(raw, ConnectionsAssetSchema);
+  if (!parsed.valid) return parsed;
+  const asset = parsed.data;
+  if (hasPrivateLiteral(asset)) {
+    return {
+      valid: false,
+      normalized: null,
+      digest: null,
+      issues: [{ path: "asset", severity: "error", code: "private_literal", message: "Portable assets cannot contain identity or credential literals" }],
+    };
+  }
+  const issues: ConnectionsConfigValidationIssue[] = [];
+  let normalized: ConnectionsAsset;
+  switch (asset.schemaVersion) {
+    case "archway.segment/1":
+      normalized = { schemaVersion: asset.schemaVersion, segment: normalizeSegment(asset.segment) };
+      break;
+    case "archway.list/1":
+      normalized = { schemaVersion: asset.schemaVersion, list: normalizeList(asset.list) };
+      break;
+    case "archway.journey/1":
+      checkJourneyWebhooks(asset.journey, "journey.graph.nodes", issues);
+      if (issues.length) return { valid: false, normalized: null, digest: null, issues };
+      normalized = { schemaVersion: asset.schemaVersion, journey: normalizeJourney(asset.journey) };
+      break;
+  }
+  const digest = createHash("sha256").update(canonicalJson(normalized), "utf8").digest("hex");
+  return { valid: true, normalized, digest, issues };
+}
+
+export function validateConnectionsConfig(
+  raw: unknown,
+  options: ConnectionsConfigValidateOptions = {},
+): ConnectionsConfigValidationResult {
+  const parsed = parsePortableConfig(raw, ConnectionsWorkspaceConfigSchema);
+  if (!parsed.valid) return parsed;
   const issues: ConnectionsConfigValidationIssue[] = [];
   const cfg = parsed.data;
 
@@ -857,28 +999,12 @@ export function validateConnectionsConfig(
 
   if (cfg.cdp) {
     checkUniqueKeys("cdp.computedTraits", cfg.cdp.computedTraits.map((t) => t.key.trim()), issues);
+    checkUniqueKeys("cdp.lists", (cfg.cdp.lists ?? []).map((list) => list.name), issues);
     checkUniqueKeys("cdp.audiences", cfg.cdp.audiences.map((a) => a.name.trim()), issues);
     checkUniqueKeys("cdp.journeys", cfg.cdp.journeys.map((j) => j.name.trim()), issues);
 
     for (const journey of cfg.cdp.journeys) {
-      const nodes = journey.graph.nodes;
-      if (!Array.isArray(nodes)) continue;
-      for (const node of nodes) {
-        if (node && typeof node === "object" && (node as { type?: unknown }).type === "webhook") {
-          const url = (node as { url?: unknown }).url;
-          if (typeof url === "string") {
-            const problem = validatePublicHttpsUrl(url);
-            if (problem) {
-              issues.push({
-                path: `cdp.journeys.${journey.name}.graph.nodes`,
-                severity: "error",
-                code: "unsafe_journey_webhook_url",
-                message: `Journey webhook URL ${problem}`,
-              });
-            }
-          }
-        }
-      }
+      checkJourneyWebhooks(journey, `cdp.journeys.${journey.name}.graph.nodes`, issues);
     }
   }
 
@@ -969,6 +1095,14 @@ export function diffConnectionsConfigs(
       curCdp?.computedTraits ?? [],
       desired.cdp.computedTraits,
       (t) => t.key,
+      changes,
+      warnings,
+    );
+    diffKeyedSection(
+      "cdp.lists",
+      curCdp?.lists ?? [],
+      desired.cdp.lists ?? [],
+      (list) => list.name,
       changes,
       warnings,
     );

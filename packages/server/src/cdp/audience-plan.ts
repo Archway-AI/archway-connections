@@ -25,7 +25,7 @@ interface ParsedAudienceRow {
   readonly ir: AudienceIR;
 }
 
-function topoSortAudiences(rows: readonly ParsedAudienceRow[]): ParsedAudienceRow[] {
+export function topoSortAudiences(rows: readonly ParsedAudienceRow[]): ParsedAudienceRow[] {
   const byId = new Map<string, ParsedAudienceRow>();
   const orderIdx = new Map<string, number>();
   rows.forEach((r, i) => {

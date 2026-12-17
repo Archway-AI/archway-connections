@@ -1,8 +1,17 @@
 // Typed HTTP client for the Archway Connections Admin API (zero secret leakage, strict path encoding, manual redirect refusal).
 import { createHmac } from "node:crypto";
 import { makeScrubber, MoneyMappingSchema, readBoundedText, scrubDeep } from "@archwayai/connections-sdk";
-import type { MoneyMapping } from "@archwayai/connections-sdk";
+import type { ConnectionsAsset, MoneyMapping } from "@archwayai/connections-sdk";
 import { z } from "zod";
+
+export const CdpUseContext = z.enum([
+  "analytics", "internal_personalization", "external_sync", "segmentation",
+  "personalization", "warehouse_export", "external_destination",
+]);
+type CdpUseContext = z.output<typeof CdpUseContext>;
+export const CDP_ASSET_KINDS = ["list", "segment", "journey"] as const;
+type CdpAssetKind = (typeof CDP_ASSET_KINDS)[number];
+type ListMetadata = { name: string; description?: string | null };
 
 export const DestinationMoneyRevision = z.string().regex(/^[a-f0-9]{64}$/);
 const DestinationMoneyResponse = z.object({
@@ -306,8 +315,63 @@ export class ConnectionsAdminClient {
     });
   }
 
-  resolveCdpAudiences(workspace: string, body: { include_audience_ids: string[]; exclude_audience_ids?: string[] }): Promise<unknown> {
-    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/audiences/resolve`, body);
+  async resolveCdpAudiences(workspace: string, body: {
+    context?: CdpUseContext;
+    include_audience_ids?: string[];
+    exclude_audience_ids?: string[];
+    include_list_ids?: string[];
+    exclude_list_ids?: string[];
+  }): Promise<unknown> {
+    const usesLists = body.include_list_ids?.length || body.exclude_list_ids?.length;
+    const result = await this.cdpV11b(workspace, "POST", ["audiences", "resolve"], body);
+    if (usesLists && (!result || typeof result !== "object" || !("lists_resolved" in result) || result.lists_resolved !== true)) {
+      throw new Error("Server did not confirm list resolution. Upgrade the server before using list selectors.");
+    }
+    return result;
+  }
+
+  listCdpLists(workspace: string): Promise<unknown> {
+    return this.cdpV11b(workspace, "GET", ["lists"]);
+  }
+
+  getCdpList(workspace: string, listId: string): Promise<unknown> {
+    return this.cdpV11b(workspace, "GET", ["lists", listId]);
+  }
+
+  createCdpList(workspace: string, body: ListMetadata): Promise<unknown> {
+    return this.cdpV11b(workspace, "POST", ["lists"], body);
+  }
+
+  updateCdpList(workspace: string, listId: string, body: Partial<ListMetadata>): Promise<unknown> {
+    return this.cdpV11b(workspace, "PATCH", ["lists", listId], body);
+  }
+
+  deleteCdpList(workspace: string, listId: string): Promise<unknown> {
+    return this.cdpV11b(workspace, "DELETE", ["lists", listId]);
+  }
+
+  listCdpListMembers(workspace: string, listId: string, context?: CdpUseContext): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/cdp/lists/${seg(listId)}/members`, undefined, { context }, true);
+  }
+
+  changeCdpListMembers(workspace: string, listId: string, operation: "add" | "remove", profileIds: string[]): Promise<unknown> {
+    return this.cdpV11b(workspace, "POST", ["lists", listId, "members", operation], { profile_ids: profileIds });
+  }
+
+  resolveCdpList(workspace: string, listId: string, context?: CdpUseContext): Promise<unknown> {
+    return this.cdpV11b(workspace, "POST", ["lists", listId, "resolve"], context ? { context } : undefined);
+  }
+
+  exportCdpAsset(workspace: string, kind: CdpAssetKind, id: string): Promise<unknown> {
+    return this.cdpV11b(workspace, "GET", [`${kind}s`, id, "export"]);
+  }
+
+  importCdpAsset(
+    workspace: string,
+    kind: CdpAssetKind,
+    body: { asset: ConnectionsAsset; digest: string } & ({ dry_run: true } | { dry_run: false; expected_revision: string }),
+  ): Promise<unknown> {
+    return this.cdpV11b(workspace, "POST", [`${kind}s`, "import"], body);
   }
 
   compileCdpAudience(workspace: string, body: Record<string, unknown>): Promise<unknown> {

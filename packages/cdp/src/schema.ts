@@ -1,7 +1,7 @@
 // Postgres 18 DDL split cleanly between:
 //   - PRIVACY_TOMBSTONES_SQL: 2 always-on privacy tables required in every Connections installation (even with CDP off)
-//   - CDP_OPTIONAL_SQL:       18 optional CDP, Unified JourneyEngine, and Signed-Token In-App / Bell Inbox tables (opt-in via CONNECTIONS_CDP_ENABLED)
-//   - CDP_JOURNEYS_INAPP_SQL: combined 20-table DDL preserved for standalone `@archwayai/connections-cdp` consumers
+//   - CDP_OPTIONAL_SQL:       20 optional CDP, Unified JourneyEngine, and Signed-Token In-App / Bell Inbox tables (opt-in via CONNECTIONS_CDP_ENABLED)
+//   - CDP_JOURNEYS_INAPP_SQL: combined 22-table DDL preserved for standalone `@archwayai/connections-cdp` consumers
 
 export const PRIVACY_TOMBSTONES_SQL = `
 CREATE TABLE IF NOT EXISTS privacy_erasure_tombstones (
@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS privacy_erasure_pending_sinks (
 );
 `;
 
-export const CDP_OPTIONAL_SQL = `
+export const CDP_BASE_SQL = `
 CREATE TABLE IF NOT EXISTS cdp_profiles (
   workspace_id    UUID NOT NULL,
   profile_id      UUID NOT NULL,
@@ -310,6 +310,33 @@ CREATE INDEX IF NOT EXISTS cdp_cohort_outbox_pending_ix
   WHERE delivered_at IS NULL;
 `;
 
+export const CDP_LISTS_SQL = `
+CREATE TABLE IF NOT EXISTS cdp_lists (
+  workspace_id UUID NOT NULL,
+  list_id      UUID NOT NULL DEFAULT uuidv7(),
+  name         TEXT NOT NULL CHECK (name = btrim(name) AND length(name) BETWEEN 1 AND 200),
+  description  TEXT CHECK (length(description) BETWEEN 1 AND 1000),
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (workspace_id, list_id),
+  UNIQUE (workspace_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS cdp_list_memberships (
+  workspace_id UUID NOT NULL,
+  list_id      UUID NOT NULL,
+  profile_id   UUID NOT NULL,
+  linked_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (workspace_id, list_id, profile_id),
+  FOREIGN KEY (workspace_id, list_id) REFERENCES cdp_lists (workspace_id, list_id) ON DELETE CASCADE,
+  FOREIGN KEY (workspace_id, profile_id) REFERENCES cdp_profiles (workspace_id, profile_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS cdp_list_memberships_profile_ix
+  ON cdp_list_memberships (workspace_id, profile_id);
+`;
+
+export const CDP_OPTIONAL_SQL = `${CDP_BASE_SQL}\n${CDP_LISTS_SQL}`;
 export const CDP_JOURNEYS_INAPP_SQL = `${PRIVACY_TOMBSTONES_SQL}\n${CDP_OPTIONAL_SQL}`;
 
 // Persisted workspace schema validation shares the public CDP schema entrypoint.

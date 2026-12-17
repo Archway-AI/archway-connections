@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import {
   computeConnectionsConfigDigest,
+  CdpListSchema,
+  ConnectionsAssetSchema,
+  validateConnectionsAsset,
   CONNECTIONS_CONFIG_SCHEMA_VERSION,
   diffConnectionsConfigs,
   validateConnectionsConfig,
@@ -397,4 +401,176 @@ it("validates money settings offline and normalizes source names as a set", () =
   const checked = validate("order_total", ["Web", "App", "App"]);
   assert.equal(checked.valid, true);
   assert.equal(checked.digest, validate("order_total", ["App", "Web"]).digest);
+});
+
+describe("Static list configuration", () => {
+  const config = (cdp: object) => validateConnectionsConfig({ schemaVersion: CONNECTIONS_CONFIG_SCHEMA_VERSION, cdp });
+
+  it("guards list name and description directly on create and patch", () => {    for (const value of ["wk_" + "x".repeat(20), "https://example.test/?access_token=sensitive-value"]) {
+      assert.equal(CdpListSchema.shape.name.safeParse(value).success, false);
+      assert.equal(CdpListSchema.shape.description.removeDefault().safeParse(value).success, false);
+    }
+  });
+
+  it("preserves the original v1 digest with omitted or empty lists", () => {
+    const original = config({});
+    assert.equal(original.digest, "51b8375fb1d292b6551014bc21939c4d7f24219a465f10962e6e014d58b8e5bf");
+    assert.deepEqual(config({ lists: [] }), original);
+  });
+
+  it("preserves non-CDP column mappings and public fallback URL parameters in v1", () => {
+    const legacy = sampleConfig();
+    legacy.retlSyncs![0]!.columnMapping = { properties: { token: "token_category" } };
+    legacy.linkDomain!.defaultFallbackUrl = "https://example.test/article?key=home";
+    assert.equal(validateConnectionsConfig(legacy).valid, true);
+  });
+
+  it("canonicalizes and compares list metadata by name, preserving omitted lists", () => {
+    const current = config({ lists: [{ name: " Zero " }, { name: " Beta ", description: " Early access " }] });
+    assert.ok(current.normalized);
+    const lists = [{ name: "Beta", description: "Early access" }, { name: "Zero", description: null }];
+    assert.deepEqual(current.normalized.cdp?.lists, lists);
+    assert.equal(config({ lists }).digest, current.digest);
+    const desired = config({ lists: [{ name: "Beta", description: "Limited" }, { name: "Alpha" }] });
+    assert.ok(desired.normalized);
+    assert.notEqual(desired.digest, current.digest);
+    const diff = diffConnectionsConfigs(current.normalized, desired.normalized);
+    assert.deepEqual(diff.changes, [
+      { section: "cdp.lists", key: "Alpha", action: "create" },
+      { section: "cdp.lists", key: "Beta", action: "update" },
+    ]);
+    assert.ok(diff.warnings.some((warning) => warning.includes("cdp.lists.Zero")));
+    const again = diffConnectionsConfigs(desired.normalized, desired.normalized);
+    assert.equal(again.inSync, true);
+    assert.equal(again.counts.unchanged, 2);
+  });
+
+  it("rejects duplicate names, invalid metadata, runtime IDs, and membership data", () => {
+    const duplicate = config({ lists: [{ name: "Beta" }, { name: " Beta " }] });
+    assert.ok(duplicate.issues.some((i) => i.code === "duplicate_key" && i.path === "cdp.lists"));
+    for (const field of [
+      { name: " " }, { name: "x".repeat(201) }, { description: " " }, { description: "x".repeat(1001) },
+      { list_id: "fixed" }, { members: [] }, { profile_ids: [] },
+    ]) {
+      assert.equal(config({ lists: [{ name: "Beta", ...field }] }).valid, false);
+    }
+  });
+});
+
+describe("Portable CDP assets", () => {
+  const list = { schemaVersion: "archway.list/1", list: { name: " Early access " } };
+  const segment = { schemaVersion: "archway.segment/1", segment: sampleConfig().cdp!.audiences![0]! };
+  const { name, graph } = sampleConfig().cdp!.journeys![0]!;
+  const journey = { schemaVersion: "archway.journey/1", journey: { name, graph } };
+
+  it("round-trips definitions without workspace bindings or runtime version IDs", () => {
+    for (const input of [list, segment, journey]) {
+      const result = validateConnectionsAsset(input);
+      assert.equal(result.valid, true);
+      const json = JSON.stringify(result.normalized);
+      assert.doesNotMatch(json, /workspaceId|journeyId|versionId|versionNum|observedStatus/);
+      assert.match(result.digest, /^[a-f\d]{64}$/);
+      assert.deepEqual(validateConnectionsAsset(JSON.parse(json)), result);
+    }
+    const normalized = { schemaVersion: "archway.list/1", list: { name: "Early access", description: null } };
+    assert.deepEqual(validateConnectionsAsset(list).normalized, normalized);
+    const canonical = '{"list":{"description":null,"name":"Early access"},"schemaVersion":"archway.list/1"}';
+    assert.equal(validateConnectionsAsset(list).digest, createHash("sha256").update(canonical).digest("hex"));
+    assert.notEqual(validateConnectionsAsset(list).digest,
+      validateConnectionsAsset({ ...list, list: { ...list.list, description: "Invite only" } }).digest);
+  });
+
+  it("ignores object key order and bound IDs without losing authored settings", () => {
+    const ir = Object.fromEntries(Object.entries(segment.segment.ir).reverse());
+    const rebound = { ...segment, segment: { ...segment.segment, ir: { ...ir, workspaceId: "another" } } };
+    assert.deepEqual(validateConnectionsAsset(rebound), validateConnectionsAsset(segment));
+    assert.notEqual(validateConnectionsAsset({ ...segment, segment: { ...segment.segment, holdoutPct: 25 } }).digest,
+      validateConnectionsAsset(segment).digest);
+    const changed = { ...journey, journey: { name, graph: { ...graph, versionNum: 44, journeyId: "different" } } };
+    assert.deepEqual(validateConnectionsAsset(changed), validateConnectionsAsset(journey));
+  });
+
+  it("requires one correctly versioned definition and excludes status and membership", () => {
+    for (const input of [
+      { ...list, schemaVersion: "archway.list/2" },
+      { ...list, schemaVersion: segment.schemaVersion },
+      { ...list, segment: segment.segment },
+      { ...list, list: { ...list.list, members: ["member"] } },
+      { ...journey, journey: { name, graph, observedStatus: "active" } },
+      { ...segment, segment: { ...segment.segment, holdoutPct: 51 } },
+    ]) {
+      assert.equal(ConnectionsAssetSchema.safeParse(input).success, false);
+      assert.equal(validateConnectionsAsset(input).valid, false);
+    }
+  });
+
+  it("rejects forbidden keys, non-JSON data, secrets and unsafe webhook URLs before digesting", () => {
+    const withGraph = (value: object) => ({ ...journey, journey: { name, graph: { ...graph, ...value } } });
+    const webhook = (url: string) => withGraph({ nodes: [{ id: "hook", type: "webhook", url, next: null }] });
+    let deep: object = {};
+    for (let i = 0; i < 40; i++) deep = { nested: deep };
+    for (const input of [
+      withGraph({ data: JSON.parse('{"__proto__":{"x":true}}') }),
+      withGraph({ nested: { constructor: {} } }),
+      withGraph({ nested: { access_token: "sensitive-value" } }),
+      withGraph({ nested: { credentials: "sensitive-value" } }),
+      withGraph({ nodes: [{ type: "set_variable", key: "password", value: "sensitive-value" }] }),
+      withGraph({ deep }),
+      withGraph({ value: 42n }),
+      withGraph({ value: Infinity }),
+      { ...list, list: { name: "invalid\u0000" } },
+      { ...list, list: { name: "Beta", description: "sk_live_" + "x".repeat(16) } },
+      webhook("https://actor:sensitive-value@hooks.example.test/"),
+      webhook("https://hooks.example.test/path?api_key=sensitive-value"),
+      webhook("https://hooks.example.test/path?auth=sensitive-value"),
+      webhook("https://127.0.0.1/"),
+    ]) {
+      const result = validateConnectionsAsset(input);
+      assert.equal(result.valid, false);
+      assert.equal(result.normalized, null);
+      assert.equal(result.digest, null);
+      assert.doesNotMatch(JSON.stringify(result.issues), /sensitive-value/);
+    }
+  });
+});
+
+it("rejects personal literal predicates in portable files, including nested conditions and event filters", () => {
+  for (const condition of [
+    { kind: "property", property: "profile_id", op: "in", value: ["local"] },
+    { kind: "trait", trait: "customer_id", op: "eq", value: "local" },
+    { kind: "relation", where: { kind: "property", property: "email", op: "eq", value: "local" } },
+    { kind: "event", propertyFilters: [{ key: "phone_hash", op: "eq", value: "local" }] },
+  ]) {
+    const ir = { root: { kind: "group", children: [condition] } };
+    const result = validateConnectionsAsset({ schemaVersion: "archway.segment/1", segment: { name: "Local", ir } });
+    assert.equal(result.valid, false);
+    assert.ok(!JSON.stringify(result.issues).includes("local"));
+  }
+});
+
+it("blocks keyed personal and credential values in journey branches, variables and segment filters", () => {
+  const asset = (node: object) => validateConnectionsAsset({
+    schemaVersion: "archway.journey/1", journey: { name: "Welcome", graph: { nodes: [node] } },
+  });
+  const branch = (field: string, op: string, value?: unknown) => asset({
+    type: "conditional_split", branches: [{ field, op, value }],
+  });
+  for (const field of ["profile.id", "profile.userId", "profile.phone_number", "profile.emailHash", "context_vars.api_key"]) {
+    const result = branch(field, "eq", "private-literal");
+    assert.equal(result.valid, false);
+    assert.equal(result.digest, null);
+    assert.doesNotMatch(JSON.stringify(result.issues), /private-literal/);
+    assert.equal(branch(field, "exists").valid, true);
+  }
+  assert.equal(branch("profile.email_subscribed", "eq", true).valid, true);
+  assert.equal(asset({ type: "set_variable", key: "anonymousId", value: "private-literal" }).valid, false);
+  const filtered = { kind: "event", propertyFilters: [{ key: "write_key", op: "eq", value: "private-literal" }] };
+  const segment = (root: object) => ({ name: "Trial", ir: { root } });
+  assert.equal(validateConnectionsAsset({ schemaVersion: "archway.segment/1", segment: segment(filtered) }).valid, false);
+  const present = segment({ kind: "property", property: "email", op: "exists" });
+  assert.equal(validateConnectionsAsset({ schemaVersion: "archway.segment/1", segment: present }).valid, true);
+  const legacy = segment({ kind: "property", property: "customer_id", op: "eq", value: "legacy" });
+  assert.equal(validateConnectionsConfig({
+    schemaVersion: CONNECTIONS_CONFIG_SCHEMA_VERSION, cdp: { audiences: [legacy] },
+  }).valid, true);
 });
