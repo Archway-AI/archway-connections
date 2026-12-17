@@ -84,12 +84,8 @@ export async function materializeWorkspaceCdp(
     await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [materializerLockKey(workspaceId)]);
     const { graph, version } = await loadDataGraphSnapshot(client, workspaceId);
 
-    const traitsRes = await client.query<{
-      profile_id: string;
-      email_subscribed: boolean;
-      analytics_subscribed: boolean;
-    }>(
-      `WITH order_agg AS (
+    const emitEvents = options.emitCohortEvents === true;
+    const traitsBaseSql = `WITH order_agg AS (
          SELECT profile_id,
                 count(*)::int AS orders_count,
                 coalesce(sum(total_minor), 0)::bigint AS ltv_minor,
@@ -147,10 +143,6 @@ export async function materializeWorkspaceCdp(
        ),
        reconciled AS (
          SELECT p2.profile_id,
-                coalesce(o.orders_count, 0) AS orders_count,
-                coalesce(o.ltv_minor, 0) AS ltv_minor,
-                coalesce(o.ltv_90d_minor, 0) AS ltv_90d_minor,
-                coalesce(o.orders_30d, 0) AS orders_30d,
                 coalesce(
                   p2.suppressed_at IS NULL
                   AND coalesce(c.status = 'subscribed', false)
@@ -162,36 +154,73 @@ export async function materializeWorkspaceCdp(
                   AND coalesce(ac.status = 'subscribed', false)
                   AND (pw.max_analytics_withdrawal_at IS NULL OR pw.max_analytics_withdrawal_at <= ac.effective_at),
                   false
-                ) AS analytics_subscribed
+                ) AS analytics_subscribed,
+                coalesce(p2.traits_cache, '{}'::jsonb) || jsonb_build_object(
+                  'orders_count', coalesce(o.orders_count, 0),
+                  'ltv_minor', coalesce(o.ltv_minor, 0),
+                  'ltv_90d_minor', coalesce(o.ltv_90d_minor, 0),
+                  'orders_30d', coalesce(o.orders_30d, 0),
+                  'email_subscribed', coalesce(
+                    p2.suppressed_at IS NULL
+                    AND coalesce(c.status = 'subscribed', false)
+                    AND (pw.max_marketing_withdrawal_at IS NULL OR pw.max_marketing_withdrawal_at < c.effective_at),
+                    false
+                  )
+                ) AS next_traits_cache
          FROM cdp_profiles p2
          LEFT JOIN order_agg o ON o.profile_id = p2.profile_id
          LEFT JOIN email_consent c ON c.profile_id = p2.profile_id
          LEFT JOIN analytics_consent ac ON ac.profile_id = p2.profile_id
          LEFT JOIN profile_withdrawals pw ON pw.profile_id = p2.profile_id
          WHERE p2.workspace_id = $1::uuid
-       )
-       UPDATE cdp_profiles p
-       SET traits_cache = coalesce(p.traits_cache, '{}'::jsonb) || jsonb_build_object(
-             'orders_count', r.orders_count,
-             'ltv_minor', r.ltv_minor,
-             'ltv_90d_minor', r.ltv_90d_minor,
-             'orders_30d', r.orders_30d,
-             'email_subscribed', r.email_subscribed
-           ),
-           updated_at = $2::timestamptz
-       FROM reconciled r
-       WHERE p.workspace_id = $1::uuid
-         AND p.profile_id = r.profile_id
-       RETURNING p.profile_id, r.email_subscribed, r.analytics_subscribed`,
-      [workspaceId, nowIso, d30Iso, d90Iso],
-    );
+       ),
+       updated AS (
+         UPDATE cdp_profiles p
+         SET traits_cache = r.next_traits_cache,
+             updated_at = $2::timestamptz
+         FROM reconciled r
+         WHERE p.workspace_id = $1::uuid
+           AND p.profile_id = r.profile_id
+           AND p.traits_cache IS DISTINCT FROM r.next_traits_cache
+         RETURNING p.profile_id
+       )`;
 
     const marketingSubscribed = new Set<string>();
     const analyticsSubscribed = new Set<string>();
-    for (const r of traitsRes.rows) {
-      const pid = String(r.profile_id);
-      if (r.email_subscribed) marketingSubscribed.add(pid);
-      if (r.analytics_subscribed) analyticsSubscribed.add(pid);
+    let profilesTraitsUpdated = 0;
+
+    if (emitEvents) {
+      const traitsRes = await client.query<{
+        updated_count: number;
+        subscribed: Array<{ profile_id: string; email_subscribed: boolean; analytics_subscribed: boolean }> | null;
+      }>(
+        `${traitsBaseSql}
+         SELECT
+           (SELECT count(*)::int FROM updated) AS updated_count,
+           coalesce((
+             SELECT jsonb_agg(jsonb_build_object(
+               'profile_id', r.profile_id,
+               'email_subscribed', r.email_subscribed,
+               'analytics_subscribed', r.analytics_subscribed
+             ))
+             FROM reconciled r
+             WHERE r.email_subscribed OR r.analytics_subscribed
+           ), '[]'::jsonb) AS subscribed`,
+        [workspaceId, nowIso, d30Iso, d90Iso],
+      );
+      profilesTraitsUpdated = traitsRes.rows[0]?.updated_count ?? 0;
+      for (const r of traitsRes.rows[0]?.subscribed ?? []) {
+        const pid = String(r.profile_id);
+        if (r.email_subscribed) marketingSubscribed.add(pid);
+        if (r.analytics_subscribed) analyticsSubscribed.add(pid);
+      }
+    } else {
+      const traitsRes = await client.query<{ updated_count: number }>(
+        `${traitsBaseSql}
+         SELECT count(*)::int AS updated_count FROM updated`,
+        [workspaceId, nowIso, d30Iso, d90Iso],
+      );
+      profilesTraitsUpdated = traitsRes.rows[0]?.updated_count ?? 0;
     }
 
     const audRes = await client.query<SavedAudienceRow>(
@@ -209,46 +238,49 @@ export async function materializeWorkspaceCdp(
     let audienceExits = 0;
 
     for (const aud of orderedAudiences) {
-      const matchedSet = new Set<string>();
-      if (aud.compiled) {
-        const matched = await client.query<{ profile_id: string }>(aud.compiled.sql, [...aud.compiled.params]);
-        for (const row of matched.rows) matchedSet.add(String(row.profile_id));
-      }
+      const baseParams = aud.compiled ? [...aud.compiled.params] : [];
+      const pWs = baseParams.length + 1;
+      const pAud = baseParams.length + 2;
+      const pNow = baseParams.length + 3;
+      const matchedSql = aud.compiled ? aud.compiled.sql : "SELECT NULL::uuid AS profile_id WHERE FALSE";
 
-      const prevRes = await client.query<{ profile_id: string; prev_member: boolean; active_member: boolean }>(
-        `SELECT profile_id,
-                coalesce((previous_audiences_cache ->> $2)::boolean, (audiences_cache ->> $2)::boolean, false) AS prev_member,
-                coalesce((audiences_cache ->> $2)::boolean, false) AS active_member
-         FROM cdp_profiles
-         WHERE workspace_id = $1::uuid`,
-        [workspaceId, aud.audienceId],
+      // Compute membership diff and update only changed `audiences_cache` rows inside one Postgres CTE,
+      // returning only entered/exited transitions instead of streaming all workspace profiles to Node.
+      const diffRes = await client.query<{ profile_id: string; is_now: boolean }>(
+        `WITH matched AS (${matchedSql}),
+         delta AS (
+           SELECT p.profile_id,
+                  (m.profile_id IS NOT NULL) AS is_now,
+                  coalesce((p.previous_audiences_cache ->> $${pAud})::boolean, (p.audiences_cache ->> $${pAud})::boolean, false) AS was_before,
+                  coalesce((p.audiences_cache ->> $${pAud})::boolean, false) AS is_active
+           FROM cdp_profiles p
+           LEFT JOIN matched m ON m.profile_id = p.profile_id
+           WHERE p.workspace_id = $${pWs}::uuid
+             AND (
+               ((m.profile_id IS NOT NULL) <> coalesce((p.previous_audiences_cache ->> $${pAud})::boolean, (p.audiences_cache ->> $${pAud})::boolean, false))
+               OR ((m.profile_id IS NOT NULL) AND NOT coalesce((p.audiences_cache ->> $${pAud})::boolean, false))
+             )
+         ),
+         updated AS (
+           UPDATE cdp_profiles p
+           SET audiences_cache = coalesce(p.audiences_cache, '{}'::jsonb) || jsonb_build_object($${pAud}::text, d.is_now),
+               updated_at = $${pNow}::timestamptz
+           FROM delta d
+           WHERE p.workspace_id = $${pWs}::uuid
+             AND p.profile_id = d.profile_id
+             AND ((d.is_now AND NOT d.is_active) OR (NOT d.is_now AND d.was_before))
+         )
+         SELECT profile_id, is_now
+         FROM delta
+         WHERE is_now <> was_before`,
+        [...baseParams, workspaceId, aud.audienceId, nowIso],
       );
 
-      const enteredIds: string[] = [];
-      const exitedIds: string[] = [];
-      const activateIds: string[] = [];
-      for (const row of prevRes.rows) {
+      for (const row of diffRes.rows) {
         const pid = String(row.profile_id);
-        const isNow = matchedSet.has(pid);
-        const wasBefore = Boolean(row.prev_member);
-        if (isNow && !wasBefore) enteredIds.push(pid);
-        else if (!isNow && wasBefore) exitedIds.push(pid);
-        if (isNow && !row.active_member) activateIds.push(pid);
-      }
-
-      if (activateIds.length > 0) {
-        await client.query(
-          `UPDATE cdp_profiles
-           SET audiences_cache = coalesce(audiences_cache, '{}'::jsonb) || jsonb_build_object($1::text, true),
-               updated_at = $2::timestamptz
-           WHERE workspace_id = $3::uuid AND profile_id = ANY($4::uuid[])`,
-          [aud.audienceId, nowIso, workspaceId, activateIds],
-        );
-      }
-      if (enteredIds.length > 0) {
-        audienceEntries += enteredIds.length;
-        if (options.emitCohortEvents) {
-          for (const pid of enteredIds) {
+        if (row.is_now) {
+          audienceEntries += 1;
+          if (emitEvents) {
             const scope = marketingSubscribed.has(pid) ? "marketing" : analyticsSubscribed.has(pid) ? "analytics" : null;
             if (!scope) continue;
             cohortEventsToEmit.push({
@@ -261,20 +293,9 @@ export async function materializeWorkspaceCdp(
               properties: { audience_id: aud.audienceId, audience_name: aud.name },
             });
           }
-        }
-      }
-
-      if (exitedIds.length > 0) {
-        await client.query(
-          `UPDATE cdp_profiles
-           SET audiences_cache = coalesce(audiences_cache, '{}'::jsonb) || jsonb_build_object($1::text, false),
-               updated_at = $2::timestamptz
-           WHERE workspace_id = $3::uuid AND profile_id = ANY($4::uuid[])`,
-          [aud.audienceId, nowIso, workspaceId, exitedIds],
-        );
-        audienceExits += exitedIds.length;
-        if (options.emitCohortEvents) {
-          for (const pid of exitedIds) {
+        } else {
+          audienceExits += 1;
+          if (emitEvents) {
             const scope = marketingSubscribed.has(pid) ? "marketing" : analyticsSubscribed.has(pid) ? "analytics" : null;
             if (!scope) continue;
             cohortEventsToEmit.push({
@@ -314,7 +335,7 @@ export async function materializeWorkspaceCdp(
     await client.query("COMMIT");
     inTx = false;
     summary = {
-      profilesTraitsUpdated: traitsRes.rows.length,
+      profilesTraitsUpdated,
       audiencesEvaluated: orderedAudiences.length,
       audienceEntries,
       audienceExits,

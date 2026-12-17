@@ -271,6 +271,15 @@ export interface CompileAudienceOptions {
   readonly audienceMemberships?: "published" | "rebuilding";
   /** Reconcile router `consent_withdrawals` alongside `cdp_consent_ledger` (enabled inside Connections server). */
   readonly reconcileConsentWithdrawals?: boolean;
+  /** Restrict compilation to a single profile UUID so point queries avoid workspace-wide CTE scans. */
+  readonly targetProfileId?: string;
+  /** Skip trailing ORDER BY when the caller consumes the result set in a join or set diff. */
+  readonly omitOrderBy?: boolean;
+}
+
+export interface CompiledExplainSql {
+  readonly sql: string;
+  readonly params: readonly unknown[];
 }
 
 export interface CompiledSql {
@@ -388,7 +397,7 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
   readonly kind = "postgres" as const;
   readonly capabilities = POSTGRES_CAPABILITIES;
 
-  compileAudience(ir: AudienceIR, graph: SchemaGraph, options: CompileAudienceOptions = {}): CompiledSql {
+  private buildContext(ir: AudienceIR, graph: SchemaGraph, options: CompileAudienceOptions) {
     assertAudienceIrBounds(ir);
     assertCompileOptions(options);
     const validated = AudienceIRSchema.parse(ir);
@@ -416,6 +425,7 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
     };
 
     const wsParam = push(validated.workspaceId);
+    const targetParam = options.targetProfileId ? push(options.targetProfileId) : undefined;
     const requiredRefs = new Set<string>();
     let sharedNowParam: string | undefined;
     const getNowParam = (): string => (sharedNowParam ??= push(nowIso));
@@ -500,11 +510,11 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
     };
 
     let relCounter = 0;
-    const compileNode = (node: AudienceCondition, modelName: string, parentAlias = "p"): string => {
+    const compileNode = (node: AudienceCondition, modelName: string, parentAlias = "p", refsOut: Set<string> = requiredRefs): string => {
       switch (node.kind) {
         case "group": {
           const joiner = node.op === "and" ? " AND " : " OR ";
-          const inner = node.children.map((c) => `(${compileNode(c, modelName, parentAlias)})`).join(joiner);
+          const inner = node.children.map((c) => `(${compileNode(c, modelName, parentAlias, refsOut)})`).join(joiner);
           return node.negated ? `NOT (${inner})` : inner;
         }
         case "property": {
@@ -555,7 +565,7 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
           } else {
             association = `${joinColumn(rel.targetModel, childAlias, rel.foreignKey, jsonJoin)} = ${source}`;
           }
-          const whereClause = node.where ? ` AND (${compileNode(node.where, rel.targetModel, childAlias)})` : "";
+          const whereClause = node.where ? ` AND (${compileNode(node.where, rel.targetModel, childAlias, refsOut)})` : "";
           const cmp = node.quantifier.op === "at_least" ? ">=" : node.quantifier.op === "at_most" ? "<=" : "=";
           return `(SELECT count(*) FROM ${table} ${childAlias} WHERE ${childAlias}.workspace_id = ${parentAlias}.workspace_id AND ${association}${whereClause}) ${cmp} ${push(node.quantifier.count)}`;
         }
@@ -616,7 +626,7 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
         case "audience_ref": {
           if (access.length > 1) throw new AudienceCompileError("Cached audience membership has no export-use classification.");
           const id = options.audienceMemberships ? node.audienceId.toLowerCase() : node.audienceId;
-          if (options.audienceMemberships === "published") requiredRefs.add(id);
+          if (options.audienceMemberships === "published") refsOut.add(id);
           const expr = `COALESCE((p.audiences_cache ->> ${push(id)})::boolean, false)`;
           return node.member ? `${expr} = true` : `${expr} = false`;
         }
@@ -629,9 +639,10 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
             cteAlias = `_cdp_consent_${consentCtes.size + 1}`;
             const channelParam = push(node.channel);
             const purposeSql = node.purpose ? ` AND c.purpose = ${push(node.purpose)}` : "";
+            const profileScopeSql = targetParam ? ` AND c.profile_id = ${targetParam}::uuid` : "";
             consentCtes.set(cteKey, cteAlias);
             consentCteSqls.push(
-              `${cteAlias} AS (SELECT DISTINCT ON (c.profile_id, c.channel, c.purpose) c.profile_id, c.channel, c.purpose, c.status, c.effective_at FROM ${consentTable} c WHERE c.workspace_id = ${wsParam}::uuid AND c.channel = ${channelParam}${purposeSql} AND c.effective_at <= ${nowParam}::timestamptz ORDER BY c.profile_id, c.channel, c.purpose, c.effective_at DESC)`,
+              `${cteAlias} AS (SELECT DISTINCT ON (c.profile_id, c.channel, c.purpose) c.profile_id, c.channel, c.purpose, c.status, c.effective_at FROM ${consentTable} c WHERE c.workspace_id = ${wsParam}::uuid${profileScopeSql} AND c.channel = ${channelParam}${purposeSql} AND c.effective_at <= ${nowParam}::timestamptz ORDER BY c.profile_id, c.channel, c.purpose, c.effective_at DESC)`,
             );
           }
           let withdrawalGuard = "";
@@ -650,8 +661,50 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
       }
     };
 
+    const refsGuardSql = (refs: ReadonlySet<string>): string | null => {
+      if (refs.size === 0) return null;
+      return `(EXISTS (SELECT 1 FROM cdp_data_graphs g WHERE g.workspace_id = ${wsParam}::uuid AND g.audiences_ready) AND (SELECT count(*) FROM cdp_audiences a WHERE a.workspace_id = ${wsParam}::uuid AND a.graph_usable AND a.audience_id::text = ANY(${push([...refs])}::text[])) = ${push(refs.size)})`;
+    };
+
+    const buildWithAndJoin = () => {
+      const ctes: string[] = [];
+      if (needsWithdrawals) {
+        const nowParam = getNowParam();
+        const pkFilter = targetParam ? ` AND p_pk.profile_id = ${targetParam}::uuid` : "";
+        const ciFilter = targetParam ? ` AND ci.profile_id = ${targetParam}::uuid` : "";
+        ctes.push(
+          `_cdp_profile_withdrawals AS (SELECT pk.profile_id, max(cw.effective_at) FILTER (WHERE cw.scope IN ('denied', 'unknown', 'analytics')) AS max_marketing_withdrawal_at, max(cw.effective_at) FILTER (WHERE cw.scope IN ('denied', 'unknown')) AS max_analytics_withdrawal_at FROM (SELECT p_pk.profile_id, 'uid:' || lower(p_pk.profile_id::text) AS person_key FROM cdp_profiles p_pk WHERE p_pk.workspace_id = ${wsParam}::uuid${pkFilter} UNION ALL SELECT ci.profile_id, CASE ci.id_type WHEN 'email_hash' THEN 'em:' || ci.id_value_norm WHEN 'phone_hash' THEN 'ph:' || ci.id_value_norm WHEN 'instance_id' THEN 'iid:' || ci.id_value_norm ELSE 'uid:' || ci.id_value_norm END AS person_key FROM cdp_identities ci WHERE ci.workspace_id = ${wsParam}::uuid${ciFilter}) pk JOIN consent_withdrawal_times cw ON cw.workspace_id = ${wsParam}::uuid AND cw.person_key = pk.person_key AND cw.effective_at <= ${nowParam}::timestamptz AND cw.scope IN ('denied', 'unknown', 'analytics') GROUP BY pk.profile_id)`,
+        );
+      }
+      ctes.push(...consentCteSqls);
+      const withPrefix = ctes.length > 0 ? `WITH ${ctes.join(", ")} ` : "";
+      const joinClause = needsWithdrawals ? " LEFT JOIN _cdp_profile_withdrawals _pw ON _pw.profile_id = p.profile_id" : "";
+      return { withPrefix, joinClause };
+    };
+
+    return {
+      validated,
+      rootModel,
+      access,
+      params,
+      guardrails,
+      push,
+      wsParam,
+      targetParam,
+      requiredRefs,
+      compileNode,
+      refsGuardSql,
+      buildWithAndJoin,
+    };
+  }
+
+  compileAudience(ir: AudienceIR, graph: SchemaGraph, options: CompileAudienceOptions = {}): CompiledSql {
+    const ctx = this.buildContext(ir, graph, options);
+    const { validated, rootModel, access, params, guardrails, push, wsParam, targetParam, requiredRefs, compileNode, buildWithAndJoin } = ctx;
+
     const predicates: string[] = [
       `p.workspace_id = ${wsParam}::uuid`,
+      ...(targetParam ? [`p.profile_id = ${targetParam}::uuid`] : []),
       `p.suppressed_at IS NULL`,
       `(${compileNode(validated.root, rootModel)})`,
     ];
@@ -679,17 +732,9 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
       }
     }
 
-    const ctes: string[] = [];
-    if (needsWithdrawals) {
-      const nowParam = getNowParam();
-      ctes.push(
-        `_cdp_profile_withdrawals AS (SELECT pk.profile_id, max(cw.effective_at) FILTER (WHERE cw.scope IN ('denied', 'unknown', 'analytics')) AS max_marketing_withdrawal_at, max(cw.effective_at) FILTER (WHERE cw.scope IN ('denied', 'unknown')) AS max_analytics_withdrawal_at FROM (SELECT p_pk.profile_id, 'uid:' || lower(p_pk.profile_id::text) AS person_key FROM cdp_profiles p_pk WHERE p_pk.workspace_id = ${wsParam}::uuid UNION ALL SELECT ci.profile_id, CASE ci.id_type WHEN 'email_hash' THEN 'em:' || ci.id_value_norm WHEN 'phone_hash' THEN 'ph:' || ci.id_value_norm WHEN 'instance_id' THEN 'iid:' || ci.id_value_norm ELSE 'uid:' || ci.id_value_norm END AS person_key FROM cdp_identities ci WHERE ci.workspace_id = ${wsParam}::uuid) pk JOIN consent_withdrawal_times cw ON cw.workspace_id = ${wsParam}::uuid AND cw.person_key = pk.person_key AND cw.effective_at <= ${nowParam}::timestamptz AND cw.scope IN ('denied', 'unknown', 'analytics') GROUP BY pk.profile_id)`,
-      );
-    }
-    ctes.push(...consentCteSqls);
-    const withPrefix = ctes.length > 0 ? `WITH ${ctes.join(", ")} ` : "";
-    const joinClause = needsWithdrawals ? " LEFT JOIN _cdp_profile_withdrawals _pw ON _pw.profile_id = p.profile_id" : "";
-    const sql = `${withPrefix}SELECT p.profile_id FROM cdp_profiles p${joinClause} WHERE ${predicates.join(" AND ")} ORDER BY p.profile_id ASC`;
+    const { withPrefix, joinClause } = buildWithAndJoin();
+    const orderSql = options.omitOrderBy || targetParam ? "" : " ORDER BY p.profile_id ASC";
+    const sql = `${withPrefix}SELECT p.profile_id FROM cdp_profiles p${joinClause} WHERE ${predicates.join(" AND ")}${orderSql}`;
     return {
       dialect: "postgres",
       tier: this.capabilities.tier,
@@ -698,6 +743,53 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
       portabilityTier: classifyPortabilityTier(validated),
       guardrails,
     };
+  }
+
+  /** Evaluates the root audience predicate and every top-level clause for one profile in ONE point-lookup SQL query. */
+  compileAudienceExplain(
+    ir: AudienceIR,
+    graph: SchemaGraph,
+    targetProfileId: string,
+    options: Omit<CompileAudienceOptions, "excludeAudienceIds" | "holdout" | "targetProfileId" | "omitOrderBy"> = {},
+  ): CompiledExplainSql {
+    if (typeof targetProfileId !== "string" || !targetProfileId.trim()) {
+      throw new AudienceCompileError("targetProfileId must be a non-empty UUID.");
+    }
+    const rawOpts = options as CompileAudienceOptions;
+    if ((rawOpts.excludeAudienceIds?.length ?? 0) > 0 || rawOpts.holdout !== undefined) {
+      throw new AudienceCompileError("compileAudienceExplain does not support excludeAudienceIds or holdout.");
+    }
+    const ctx = this.buildContext(ir, graph, { ...options, targetProfileId });
+    const { validated, rootModel, params, wsParam, targetParam, compileNode, refsGuardSql, buildWithAndJoin } = ctx;
+    const root = validated.root;
+    const topClauses: readonly AudienceCondition[] = root.kind === "group" ? root.children : [root];
+
+    const lateralCols: string[] = [];
+    const clauseChecks: string[] = [];
+    const rootRefs = new Set<string>();
+    for (let i = 0; i < topClauses.length; i++) {
+      const clauseRefs = new Set<string>();
+      const expr = compileNode(topClauses[i]!, rootModel, "p", clauseRefs);
+      for (const r of clauseRefs) rootRefs.add(r);
+      lateralCols.push(`(${expr}) AS c${i}`);
+      const guard = refsGuardSql(clauseRefs);
+      clauseChecks.push(guard ? `(_cl.c${i} AND ${guard}) IS TRUE` : `(_cl.c${i}) IS TRUE`);
+    }
+
+    let rootExpr: string;
+    if (root.kind === "group") {
+      const joiner = root.op === "and" ? " AND " : " OR ";
+      const inner = topClauses.map((_, i) => `(_cl.c${i})`).join(joiner);
+      rootExpr = root.negated ? `NOT (${inner})` : inner;
+    } else {
+      rootExpr = "_cl.c0";
+    }
+    const rootGuard = refsGuardSql(rootRefs);
+    const rootCheck = rootGuard ? `((${rootExpr}) AND ${rootGuard}) IS TRUE` : `(${rootExpr}) IS TRUE`;
+
+    const { withPrefix, joinClause } = buildWithAndJoin();
+    const sql = `${withPrefix}SELECT ${rootCheck} AS root_matched, ARRAY[${clauseChecks.join(", ")}] AS clause_matches FROM cdp_profiles p${joinClause} CROSS JOIN LATERAL (SELECT ${lateralCols.join(", ")}) _cl WHERE p.workspace_id = ${wsParam}::uuid AND p.profile_id = ${targetParam}::uuid AND p.suppressed_at IS NULL LIMIT 1`;
+    return { sql, params };
   }
 }
 

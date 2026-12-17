@@ -18,21 +18,37 @@ const at = (v: string | Date | null): Date | null => (v === null ? null : new Da
 
 export type Gate = { go: false; reason: "paused" | "breaker_open" | "probing"; until: Date | null } | { go: true; probe: boolean };
 
+/** Pure evaluation of a `destination_runtime` row so callers that already loaded it in a combined claim query avoid a second read. */
+export function evaluateRuntimeRow(
+  row: RuntimeRow | undefined,
+  now: Date,
+): { go: false; reason: "paused" | "breaker_open" | "probing"; until: Date | null } | { go: true; probe: boolean; needsHalfOpenWrite: boolean } {
+  if (!row) return { go: true, probe: false, needsHalfOpenWrite: false };
+  const rt = { ...row, open_until: at(row.open_until), probe_until: at(row.probe_until), paused_until: at(row.paused_until) };
+  if (rt.paused_until && rt.paused_until > now) return { go: false, reason: "paused", until: rt.paused_until };
+  if (rt.breaker_state === "closed") return { go: true, probe: false, needsHalfOpenWrite: false };
+  const due = rt.breaker_state === "open" ? rt.open_until === null || rt.open_until <= now : rt.probe_until === null || rt.probe_until <= now;
+  if (!due) return { go: false, reason: rt.breaker_state === "open" ? "breaker_open" : "probing", until: (rt.breaker_state === "open" ? rt.open_until : rt.probe_until) };
+  return { go: true, probe: true, needsHalfOpenWrite: true };
+}
+
+/** Transitions an open/expired-probe breaker to `half_open` under the destination's advisory claim lock. */
+export async function markHalfOpen(db: Db, destinationId: string, now: Date, opts: BreakerOptions = DEFAULT_BREAKER): Promise<void> {
+  const nowIso = now.toISOString();
+  const probeUntilIso = new Date(now.getTime() + opts.probeMs).toISOString();
+  await db.execute(sql`update destination_runtime set breaker_state = 'half_open', probe_until = ${probeUntilIso}::timestamptz, updated_at = ${nowIso}::timestamptz where destination_id = ${destinationId}`);
+}
+
 /**
  * Decides whether this worker may claim for the destination, and moves open to half open when it may probe. Call it inside the claim transaction,
  * holding the destination's advisory lock, so that two workers never both become the prober.
  */
 export async function gateDestination(db: Db, destinationId: string, now: Date, opts: BreakerOptions = DEFAULT_BREAKER): Promise<Gate> {
   const res = await db.execute<RuntimeRow>(sql`select breaker_state, consecutive_failures, open_until, probe_until, paused_until from destination_runtime where destination_id = ${destinationId}`);
-  const row = res.rows[0];
-  if (!row) return { go: true, probe: false };
-  const rt = { ...row, open_until: at(row.open_until), probe_until: at(row.probe_until), paused_until: at(row.paused_until) };
-  if (rt.paused_until && rt.paused_until > now) return { go: false, reason: "paused", until: rt.paused_until };
-  if (rt.breaker_state === "closed") return { go: true, probe: false };
-  const due = rt.breaker_state === "open" ? rt.open_until === null || rt.open_until <= now : rt.probe_until === null || rt.probe_until <= now;
-  if (!due) return { go: false, reason: rt.breaker_state === "open" ? "breaker_open" : "probing", until: (rt.breaker_state === "open" ? rt.open_until : rt.probe_until) };
-  await db.execute(sql`update destination_runtime set breaker_state = 'half_open', probe_until = ${new Date(now.getTime() + opts.probeMs)}, updated_at = ${now} where destination_id = ${destinationId}`);
-  return { go: true, probe: true };
+  const evald = evaluateRuntimeRow(res.rows[0], now);
+  if (!evald.go) return evald;
+  if (evald.needsHalfOpenWrite) await markHalfOpen(db, destinationId, now, opts);
+  return { go: true, probe: evald.probe };
 }
 
 export type RequestVerdict = "ok" | "failure" | "throttled";
@@ -47,40 +63,38 @@ export function verdictOf(outcomes: ({ ok: true } | { ok: false; error: { status
   return "ok";
 }
 
-/** Records one request's verdict. Returns the breaker state afterwards, so the caller can stop sending the rest of its chunks when it opened. */
+/** Records one request's verdict in a single SQL statement. Returns the breaker state afterwards, so the caller can stop sending the rest of its chunks when it opened. */
 export async function recordRequest(db: Db, destinationId: string, verdict: RequestVerdict, now: Date, o: { retryAfterMs?: number; breaker?: BreakerOptions } = {}): Promise<{ state: "closed" | "open" | "half_open"; opened: boolean }> {
   const b = o.breaker ?? DEFAULT_BREAKER;
+  const nowIso = now.toISOString();
   if (verdict === "ok") {
-    const res = await db.execute<{ breaker_state: "closed" | "open" | "half_open" }>(sql`
-      update destination_runtime set breaker_state = 'closed', consecutive_failures = 0, open_count = 0, open_until = null, probe_until = null, updated_at = ${now}
-      where destination_id = ${destinationId} and (breaker_state <> 'closed' or consecutive_failures > 0) returning breaker_state`);
-    return { state: res.rows[0] ? "closed" : await stateOf(db, destinationId), opened: false };
+    await db.execute(sql`
+      update destination_runtime set breaker_state = 'closed', consecutive_failures = 0, open_count = 0, open_until = null, probe_until = null, updated_at = ${nowIso}::timestamptz
+      where destination_id = ${destinationId} and (breaker_state <> 'closed' or consecutive_failures > 0)`);
+    return { state: "closed", opened: false };
   }
   if (verdict === "throttled") {
-    const until = new Date(now.getTime() + Math.min(Math.max(o.retryAfterMs ?? 1000, 250), 6 * 3_600_000));
-    await db.execute(sql`
-      insert into destination_runtime (destination_id, paused_until, updated_at) values (${destinationId}, ${until}, ${now})
-      on conflict (destination_id) do update set paused_until = greatest(coalesce(destination_runtime.paused_until, ${until}::timestamptz), ${until}::timestamptz), updated_at = ${now}`);
-    return { state: await stateOf(db, destinationId), opened: false };
+    const untilIso = new Date(now.getTime() + Math.min(Math.max(o.retryAfterMs ?? 1000, 250), 6 * 3_600_000)).toISOString();
+    const res = await db.execute<{ breaker_state: "closed" | "open" | "half_open" }>(sql`
+      insert into destination_runtime (destination_id, paused_until, updated_at) values (${destinationId}, ${untilIso}::timestamptz, ${nowIso}::timestamptz)
+      on conflict (destination_id) do update set paused_until = greatest(coalesce(destination_runtime.paused_until, ${untilIso}::timestamptz), ${untilIso}::timestamptz), updated_at = ${nowIso}::timestamptz
+      returning breaker_state`);
+    return { state: res.rows[0]?.breaker_state ?? "closed", opened: false };
   }
   // A failure. Closed: count it and open at the threshold. Half open: the probe failed, open again for longer. Open: just count.
+  const openUntilIso = new Date(now.getTime() + b.openMs).toISOString();
   const res = await db.execute<{ breaker_state: "closed" | "open" | "half_open"; opened: boolean }>(sql`
     insert into destination_runtime as r (destination_id, consecutive_failures, last_failure_at, breaker_state, open_count, open_until, updated_at)
-    values (${destinationId}, 1, ${now}, case when ${b.threshold} <= 1 then 'open' else 'closed' end, case when ${b.threshold} <= 1 then 1 else 0 end,
-      case when ${b.threshold} <= 1 then ${new Date(now.getTime() + b.openMs)}::timestamptz end, ${now})
+    values (${destinationId}, 1, ${nowIso}::timestamptz, case when ${b.threshold} <= 1 then 'open' else 'closed' end, case when ${b.threshold} <= 1 then 1 else 0 end,
+      case when ${b.threshold} <= 1 then ${openUntilIso}::timestamptz end, ${nowIso}::timestamptz)
     on conflict (destination_id) do update set
-      consecutive_failures = r.consecutive_failures + 1, last_failure_at = ${now}, updated_at = ${now},
+      consecutive_failures = r.consecutive_failures + 1, last_failure_at = ${nowIso}::timestamptz, updated_at = ${nowIso}::timestamptz,
       breaker_state = case when r.breaker_state = 'half_open' or (r.breaker_state = 'closed' and r.consecutive_failures + 1 >= ${b.threshold}) then 'open' else r.breaker_state end,
       open_until = case when r.breaker_state = 'half_open' or (r.breaker_state = 'closed' and r.consecutive_failures + 1 >= ${b.threshold})
-        then ${now}::timestamptz + (least(${b.capMs}::float8, ${b.openMs}::float8 * power(2, r.open_count)) * interval '1 millisecond') else r.open_until end,
+        then ${nowIso}::timestamptz + (least(${b.capMs}::float8, ${b.openMs}::float8 * power(2, r.open_count)) * interval '1 millisecond') else r.open_until end,
       open_count = case when r.breaker_state = 'half_open' or (r.breaker_state = 'closed' and r.consecutive_failures + 1 >= ${b.threshold}) then r.open_count + 1 else r.open_count end,
       probe_until = case when r.breaker_state = 'half_open' then null else r.probe_until end
     returning new.breaker_state as breaker_state, (new.breaker_state = 'open' and coalesce(old.breaker_state, 'closed') <> 'open') as opened`);
   const row = res.rows[0]!;
   return { state: row.breaker_state, opened: row.opened };
-}
-
-async function stateOf(db: Db, destinationId: string): Promise<"closed" | "open" | "half_open"> {
-  const res = await db.execute<{ breaker_state: "closed" | "open" | "half_open" }>(sql`select breaker_state from destination_runtime where destination_id = ${destinationId}`);
-  return res.rows[0]?.breaker_state ?? "closed";
 }

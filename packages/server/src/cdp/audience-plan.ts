@@ -92,6 +92,7 @@ export function planWorkspaceAudiences(
         nowIso,
         reconcileConsentWithdrawals: true,
         audienceMemberships: "rebuilding",
+        omitOrderBy: true,
       });
       compiledById.set(row.audience_id, compiled);
       parsedRows.push({ audienceId: row.audience_id, name: row.name, ir: parsed.data });

@@ -41,11 +41,11 @@ import {
 import { planWorkspaceAudiences } from "./cdp/audience-plan.ts";
 import type { SavedAudienceRow } from "./cdp/audience-plan.ts";
 import { buildSource, TraitDefinitionError, TraitDefinitionSchema, upsertTrait } from "./cdp/computed-traits.ts";
-import { loadDataGraph, materializerLockKey, validateDataGraph, validateDataGraphStorage } from "./cdp/data-graph.ts";
-import { loadPolicy } from "./cdp/idr.ts";
-import { listTrackingPlans, putTrackingPlan } from "./contracts/plans.ts";
+import { loadDataGraph, materializerLockKey, readDataGraphRow, validateDataGraph, validateDataGraphStorage } from "./cdp/data-graph.ts";
+import { listTrackingPlans, MAX_TRACKING_PLANS, putTrackingPlan } from "./contracts/plans.ts";
 import { parseTrackingPlan } from "./contracts/rules.ts";
 import { destinations, linkDomainConfigs, retlSyncs, sources } from "./db/schema.ts";
+import type { trackingPlans } from "./db/schema.ts";
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
 import { canonicalUuid } from "./lifecycle.ts";
@@ -190,6 +190,91 @@ function linkAssociationKey(ld: {
   });
 }
 
+type CdpConfigSnapshot = {
+  policy: {
+    strict_auth: boolean;
+    max_instance_ids: number;
+    max_email_hashes: number;
+    max_phone_hashes: number;
+    denylist_values: string[];
+    enable_account_graph: boolean;
+    enable_household_graph: boolean;
+  } | null;
+  graph_row: { version: number; graph_json: unknown } | null;
+  traits: Array<{
+    key: string;
+    name: string;
+    source_kind: "events" | "data_graph";
+    event_name: string | null;
+    entity_name: string | null;
+    property_path: string | null;
+    aggregation: "count" | "sum" | "avg" | "min" | "max" | "first" | "last" | "most_frequent" | "exists";
+    window: "7d" | "30d" | "90d" | "365d" | "lifetime";
+    filter_json: Record<string, unknown>;
+    enabled: boolean;
+  }>;
+  audiences: Array<{
+    audience_id: string;
+    name: string;
+    ir_json: Record<string, unknown>;
+    holdout_pct: number;
+    holdout_salt: string | null;
+  }>;
+  lists: Array<{ name: string; description: string | null }>;
+  journeys: Array<{
+    name: string;
+    status: "draft" | "active" | "paused" | "archived";
+    graph_json: Record<string, unknown> | null;
+  }>;
+};
+
+/** Loads all six CDP config-as-code tables in ONE Postgres query so export/diff avoid 6 serial RTTs and duplicate reads. */
+async function loadCdpConfigSnapshot(deps: Deps, workspaceId: string): Promise<CdpConfigSnapshot> {
+  const res = await deps.db.execute<CdpConfigSnapshot>(sql`
+    SELECT
+      (SELECT jsonb_build_object(
+        'strict_auth', strict_auth, 'max_instance_ids', max_instance_ids, 'max_email_hashes', max_email_hashes,
+        'max_phone_hashes', max_phone_hashes, 'denylist_values', denylist_values,
+        'enable_account_graph', enable_account_graph, 'enable_household_graph', enable_household_graph
+      ) FROM cdp_idr_policies WHERE workspace_id = ${workspaceId}::uuid LIMIT 1) AS policy,
+      (SELECT jsonb_build_object('version', version, 'graph_json', graph_json)
+       FROM cdp_data_graphs WHERE workspace_id = ${workspaceId}::uuid LIMIT 1) AS graph_row,
+      coalesce((SELECT jsonb_agg(r) FROM (
+        SELECT key, name, source_kind, event_name, entity_name, property_path, aggregation, "window", filter_json, enabled
+        FROM cdp_computed_traits WHERE workspace_id = ${workspaceId}::uuid ORDER BY key
+      ) r), '[]'::jsonb) AS traits,
+      coalesce((SELECT jsonb_agg(r) FROM (
+        SELECT audience_id, name, ir_json, holdout_pct, holdout_salt
+        FROM cdp_audiences WHERE workspace_id = ${workspaceId}::uuid ORDER BY name
+      ) r), '[]'::jsonb) AS audiences,
+      coalesce((SELECT jsonb_agg(r) FROM (
+        SELECT name, description FROM cdp_lists WHERE workspace_id = ${workspaceId}::uuid ORDER BY name
+      ) r), '[]'::jsonb) AS lists,
+      coalesce((SELECT jsonb_agg(r) FROM (
+        SELECT j.name, j.status, lv.graph_json
+        FROM journeys j
+        LEFT JOIN LATERAL (
+          SELECT v.graph_json
+          FROM journey_versions v
+          WHERE v.workspace_id = j.workspace_id AND v.journey_id = j.journey_id
+          ORDER BY v.version_num DESC
+          LIMIT 1
+        ) lv ON true
+        WHERE j.workspace_id = ${workspaceId}::uuid
+        ORDER BY j.name
+      ) r), '[]'::jsonb) AS journeys
+  `);
+  const row = res.rows[0];
+  return {
+    policy: row?.policy ?? null,
+    graph_row: row?.graph_row ?? null,
+    traits: row?.traits ?? [],
+    audiences: row?.audiences ?? [],
+    lists: row?.lists ?? [],
+    journeys: row?.journeys ?? [],
+  };
+}
+
 export async function exportWorkspaceConfig(
   deps: Deps,
   workspaceId: string,
@@ -197,12 +282,133 @@ export async function exportWorkspaceConfig(
   return (await readWorkspaceConfig(deps, workspaceId, "export")).exported;
 }
 
-async function readWorkspaceConfig(deps: Deps, workspaceId: string, purpose: "export" | "plan") {
-  const sourceRows = await deps.db.select().from(sources).where(eq(sources.workspaceId, workspaceId));
-  const destRows = await deps.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId));
-  const planRows = await listTrackingPlans(deps, workspaceId);
-  const retlRows = await deps.db.select().from(retlSyncs).where(eq(retlSyncs.workspaceId, workspaceId));
-  const linkRows = await deps.db.select().from(linkDomainConfigs).where(eq(linkDomainConfigs.workspaceId, workspaceId)).limit(1);
+type CoreConfigSnapshot = {
+  sources: Array<{
+    id: string;
+    kind: typeof sources.$inferSelect.kind;
+    name: string;
+    default_consent_scope: typeof sources.$inferSelect.defaultConsentScope;
+    environment: typeof sources.$inferSelect.environment;
+    rate_limit_per_minute: number;
+    disabled_at: string | null;
+    key_prefix: string | null;
+  }>;
+  destinations: Array<{
+    id: string;
+    type: string;
+    name: string;
+    enabled: boolean;
+    config: Record<string, unknown>;
+    event_filter: typeof destinations.$inferSelect.eventFilter;
+    consent_category: typeof destinations.$inferSelect.consentCategory;
+    test_mode: boolean;
+    credential_ref: string | null;
+    retry_window_hours: number;
+    max_concurrency: number | null;
+    requests_per_second: number | null;
+    needs_reauth_at: string | null;
+    paused_reason: string | null;
+  }>;
+  tracking_plans: Array<{
+    name: string;
+    status: typeof trackingPlans.$inferSelect.status;
+    enforcement_mode: typeof trackingPlans.$inferSelect.enforcementMode;
+    rules_json: unknown;
+  }>;
+  retl_syncs: Array<{
+    source_id: string;
+    name: string;
+    enabled: boolean;
+    driver: typeof retlSyncs.$inferSelect.driver;
+    connection_ref: string;
+    query_sql: string;
+    primary_key_column: string;
+    event_name: string;
+    event_type: typeof retlSyncs.$inferSelect.eventType;
+    sync_mode: typeof retlSyncs.$inferSelect.syncMode;
+    removed_event_name: string | null;
+    column_mapping: typeof retlSyncs.$inferSelect.columnMapping;
+    default_consent_scope: typeof retlSyncs.$inferSelect.defaultConsentScope;
+    schedule_minutes: typeof retlSyncs.$inferSelect.scheduleMinutes;
+    last_run_status: typeof retlSyncs.$inferSelect.lastRunStatus;
+  }>;
+  link_domain: {
+    custom_domain: typeof linkDomainConfigs.$inferSelect.customDomain;
+    brand_name: typeof linkDomainConfigs.$inferSelect.brandName;
+    apple_team_id: typeof linkDomainConfigs.$inferSelect.appleTeamId;
+    apple_bundle_ids: typeof linkDomainConfigs.$inferSelect.appleBundleIds;
+    apple_app_clip_ids: typeof linkDomainConfigs.$inferSelect.appleAppClipIds;
+    apple_paths: typeof linkDomainConfigs.$inferSelect.applePaths;
+    ios_app_store_url: typeof linkDomainConfigs.$inferSelect.iosAppStoreUrl;
+    android_package_name: typeof linkDomainConfigs.$inferSelect.androidPackageName;
+    android_sha256_fingerprints: typeof linkDomainConfigs.$inferSelect.androidSha256Fingerprints;
+    default_fallback_url: typeof linkDomainConfigs.$inferSelect.defaultFallbackUrl;
+    domain_verified_at: string | null;
+  } | null;
+};
+
+/** Loads all five core config-as-code tables in ONE single SQL query (safe both on pool and inside single-client transactions). */
+async function loadCoreConfigSnapshot(deps: Deps, workspaceId: string): Promise<CoreConfigSnapshot> {
+  const res = await deps.db.execute<CoreConfigSnapshot>(sql`
+    SELECT
+      coalesce((SELECT jsonb_agg(r) FROM (
+        SELECT id, kind, name, default_consent_scope, environment, rate_limit_per_minute, disabled_at, key_prefix
+        FROM sources WHERE workspace_id = ${workspaceId}::uuid
+      ) r), '[]'::jsonb) AS sources,
+      coalesce((SELECT jsonb_agg(r) FROM (
+        SELECT id, type, name, enabled, config, event_filter, consent_category, test_mode, credential_ref,
+               retry_window_hours, max_concurrency, requests_per_second, needs_reauth_at, paused_reason
+        FROM destinations WHERE workspace_id = ${workspaceId}::uuid
+      ) r), '[]'::jsonb) AS destinations,
+      coalesce((SELECT jsonb_agg(r) FROM (
+        SELECT name, status, enforcement_mode, rules_json
+        FROM tracking_plans WHERE workspace_id = ${workspaceId}::uuid
+        ORDER BY updated_at DESC, id DESC LIMIT ${MAX_TRACKING_PLANS}
+      ) r), '[]'::jsonb) AS tracking_plans,
+      coalesce((SELECT jsonb_agg(r) FROM (
+        SELECT source_id, name, enabled, driver, connection_ref, query_sql, primary_key_column, event_name,
+               event_type, sync_mode, removed_event_name, column_mapping, default_consent_scope, schedule_minutes, last_run_status
+        FROM retl_syncs WHERE workspace_id = ${workspaceId}::uuid
+      ) r), '[]'::jsonb) AS retl_syncs,
+      (SELECT row_to_json(ld) FROM (
+        SELECT custom_domain, brand_name, apple_team_id, apple_bundle_ids, apple_app_clip_ids, apple_paths,
+               ios_app_store_url, android_package_name, android_sha256_fingerprints, default_fallback_url, domain_verified_at
+        FROM link_domain_configs WHERE workspace_id = ${workspaceId}::uuid LIMIT 1
+      ) ld) AS link_domain
+  `);
+  const row = res.rows[0];
+  return {
+    sources: row?.sources ?? [],
+    destinations: row?.destinations ?? [],
+    tracking_plans: row?.tracking_plans ?? [],
+    retl_syncs: row?.retl_syncs ?? [],
+    link_domain: row?.link_domain ?? null,
+  };
+}
+
+async function readWorkspaceConfig(deps: Deps, workspaceId: string, purpose: "export" | "plan", preloadedCdp?: CdpConfigSnapshot) {
+  const core = await loadCoreConfigSnapshot(deps, workspaceId);
+  const cdpSnapshot = deps.cdpEnabled ? (preloadedCdp ?? (await loadCdpConfigSnapshot(deps, workspaceId))) : undefined;
+  const sourceRows = core.sources;
+  const destRows = core.destinations.map((d) => ({
+    id: d.id,
+    type: d.type,
+    name: d.name,
+    enabled: d.enabled,
+    config: d.config,
+    eventFilter: d.event_filter,
+    consentCategory: d.consent_category,
+    testMode: d.test_mode,
+    credentialRef: d.credential_ref,
+    retryWindowHours: d.retry_window_hours,
+    maxConcurrency: d.max_concurrency,
+    requestsPerSecond: d.requests_per_second,
+    needsReauthAt: d.needs_reauth_at,
+    pausedReason: d.paused_reason,
+  }));
+  const planRows = core.tracking_plans;
+  const retlRows = core.retl_syncs;
+  const ld = core.link_domain;
 
   const exportedSources: ConnectionsWorkspaceConfig["sources"] = [];
   for (const s of sourceRows) {
@@ -210,15 +416,15 @@ async function readWorkspaceConfig(deps: Deps, workspaceId: string, purpose: "ex
     exportedSources.push({
       kind: s.kind,
       name: s.name,
-      defaultConsentScope: s.defaultConsentScope,
+      defaultConsentScope: s.default_consent_scope,
       environment: s.environment,
-      rateLimitPerMinute: s.rateLimitPerMinute,
-      disabled: s.disabledAt !== null,
-      observedKeyPrefix: s.keyPrefix,
+      rateLimitPerMinute: s.rate_limit_per_minute,
+      disabled: s.disabled_at !== null,
+      observedKeyPrefix: s.key_prefix,
     });
   }
 
-  const syncNames = new Map(retlRows.map(sync => [sync.sourceId, `retl:${sync.name.trim()}`]));
+  const syncNames = new Map(retlRows.map(sync => [sync.source_id, `retl:${sync.name.trim()}`]));
   const sourceRefs = sourceRows.map(({ id, name, kind }) => ({ id, kind, name: syncNames.get(id) ?? name.trim() }));
   const unbound = new Set(sourceRefs
     .filter(s => s.kind === "reverse_etl" && !syncNames.has(s.id))
@@ -255,105 +461,54 @@ async function readWorkspaceConfig(deps: Deps, workspaceId: string, purpose: "ex
     name: p.name,
     status: p.status,
     enforcementMode: p.enforcement_mode,
-    rules: p.rules as ConnectionsWorkspaceConfig["trackingPlans"][number]["rules"],
+    rules: p.rules_json as ConnectionsWorkspaceConfig["trackingPlans"][number]["rules"],
   }));
 
   const exportedRetl: ConnectionsWorkspaceConfig["retlSyncs"] = retlRows.map((r) => ({
     name: r.name,
     enabled: r.enabled,
     driver: r.driver,
-    connectionRef: r.connectionRef,
-    querySql: r.querySql,
-    primaryKeyColumn: r.primaryKeyColumn,
-    eventName: r.eventName,
-    eventType: r.eventType,
-    syncMode: r.syncMode,
-    removedEventName: r.removedEventName,
-    columnMapping: r.columnMapping,
-    defaultConsentScope: r.defaultConsentScope,
-    scheduleMinutes: r.scheduleMinutes,
-    observedLastRunStatus: r.lastRunStatus,
+    connectionRef: r.connection_ref,
+    querySql: r.query_sql,
+    primaryKeyColumn: r.primary_key_column,
+    eventName: r.event_name,
+    eventType: r.event_type,
+    syncMode: r.sync_mode,
+    removedEventName: r.removed_event_name,
+    columnMapping: r.column_mapping,
+    defaultConsentScope: r.default_consent_scope,
+    scheduleMinutes: r.schedule_minutes,
+    observedLastRunStatus: r.last_run_status,
   }));
 
-  const ld = linkRows[0];
   const exportedLinkDomain: ConnectionsWorkspaceConfig["linkDomain"] = ld
     ? {
-        customDomain: ld.customDomain,
-        brandName: ld.brandName,
-        appleTeamId: ld.appleTeamId,
-        appleBundleIds: ld.appleBundleIds,
-        appleAppClipIds: ld.appleAppClipIds,
-        applePaths: ld.applePaths,
-        iosAppStoreUrl: ld.iosAppStoreUrl,
-        androidPackageName: ld.androidPackageName,
-        androidSha256Fingerprints: ld.androidSha256Fingerprints,
-        defaultFallbackUrl: ld.defaultFallbackUrl,
-        observedDomainVerified: ld.domainVerifiedAt !== null,
+        customDomain: ld.custom_domain,
+        brandName: ld.brand_name,
+        appleTeamId: ld.apple_team_id,
+        appleBundleIds: ld.apple_bundle_ids,
+        appleAppClipIds: ld.apple_app_clip_ids,
+        applePaths: ld.apple_paths,
+        iosAppStoreUrl: ld.ios_app_store_url,
+        androidPackageName: ld.android_package_name,
+        androidSha256Fingerprints: ld.android_sha256_fingerprints,
+        defaultFallbackUrl: ld.default_fallback_url,
+        observedDomainVerified: ld.domain_verified_at !== null,
       }
     : null;
 
   let exportedCdp: ConnectionsWorkspaceConfig["cdp"] | undefined;
   const journeyStatusByName = new Map<string, "draft" | "active" | "paused" | "archived">();
 
-  if (deps.cdpEnabled) {
-    const policy = await loadPolicy(deps, workspaceId);
-    const graphSnapshot = await loadDataGraph(deps.db, workspaceId, false);
-    const traitsRes = await deps.db.execute<{
-      key: string;
-      name: string;
-      source_kind: "events" | "data_graph";
-      event_name: string | null;
-      entity_name: string | null;
-      property_path: string | null;
-      aggregation: "count" | "sum" | "avg" | "min" | "max" | "first" | "last" | "most_frequent" | "exists";
-      window: "7d" | "30d" | "90d" | "365d" | "lifetime";
-      filter_json: Record<string, unknown>;
-      enabled: boolean;
-    }>(sql`
-      SELECT key, name, source_kind, event_name, entity_name, property_path, aggregation, "window", filter_json, enabled
-      FROM cdp_computed_traits
-      WHERE workspace_id = ${workspaceId}::uuid
-      ORDER BY key
-    `);
-    const audRes = await deps.db.execute<{
-      audience_id: string;
-      name: string;
-      ir_json: Record<string, unknown>;
-      holdout_pct: number;
-      holdout_salt: string | null;
-    }>(sql`
-      SELECT audience_id, name, ir_json, holdout_pct, holdout_salt
-      FROM cdp_audiences
-      WHERE workspace_id = ${workspaceId}::uuid
-      ORDER BY name
-    `);
-    const lists = await deps.db.execute<{ name: string; description: string | null }>(sql`
-      SELECT name, description FROM cdp_lists WHERE workspace_id = ${workspaceId}::uuid ORDER BY name
-    `);
-    const journeyRes = await deps.db.execute<{
-      name: string;
-      status: "draft" | "active" | "paused" | "archived";
-      graph_json: Record<string, unknown> | null;
-    }>(sql`
-      SELECT j.name, j.status, lv.graph_json
-      FROM journeys j
-      LEFT JOIN LATERAL (
-        SELECT v.graph_json
-        FROM journey_versions v
-        WHERE v.workspace_id = j.workspace_id AND v.journey_id = j.journey_id
-        ORDER BY v.version_num DESC
-        LIMIT 1
-      ) lv ON true
-      WHERE j.workspace_id = ${workspaceId}::uuid
-      ORDER BY j.name
-    `);
-
+  if (deps.cdpEnabled && cdpSnapshot) {
+    const policy = cdpSnapshot.policy ?? DEFAULT_IDENTITY_POLICY;
+    const graphSnapshot = readDataGraphRow(cdpSnapshot.graph_row ?? undefined);
     const audienceNameById = new Map(
-      audRes.rows.map((a) => [canonicalUuid(a.audience_id), a.name.trim()]),
+      cdpSnapshot.audiences.map((a) => [canonicalUuid(a.audience_id), a.name.trim()]),
     );
 
     const exportedJourneys: NonNullable<ConnectionsWorkspaceConfig["cdp"]>["journeys"] = [];
-    for (const j of journeyRes.rows) {
+    for (const j of cdpSnapshot.journeys) {
       if (!j.graph_json) continue;
       journeyStatusByName.set(j.name.trim(), j.status);
       exportedJourneys.push({
@@ -374,7 +529,7 @@ async function readWorkspaceConfig(deps: Deps, workspaceId: string, purpose: "ex
         enableHouseholdGraph: policy.enable_household_graph,
       },
       dataGraph: graphSnapshot.isDefault ? null : (graphSnapshot.graph as unknown as Record<string, unknown>),
-      computedTraits: traitsRes.rows.map((t) => ({
+      computedTraits: cdpSnapshot.traits.map((t) => ({
         key: t.key,
         name: t.name,
         sourceKind: t.source_kind,
@@ -386,7 +541,7 @@ async function readWorkspaceConfig(deps: Deps, workspaceId: string, purpose: "ex
         filterJson: t.filter_json as NonNullable<ConnectionsWorkspaceConfig["cdp"]>["computedTraits"][number]["filterJson"],
         enabled: t.enabled,
       })),
-      audiences: audRes.rows.map((a) => ({
+      audiences: cdpSnapshot.audiences.map((a) => ({
         name: a.name,
         ir: rewriteAudienceIrRefs(a.ir_json, (id) => {
           if (!UUID_RE.test(id)) return id;
@@ -396,7 +551,7 @@ async function readWorkspaceConfig(deps: Deps, workspaceId: string, purpose: "ex
         holdoutPct: Number(a.holdout_pct ?? 0),
         holdoutSalt: a.holdout_salt,
       })),
-      lists: lists.rows,
+      lists: cdpSnapshot.lists,
       journeys: exportedJourneys,
     };
   }
@@ -478,7 +633,8 @@ export async function validateWorkspaceConfigForServer(
   deps: Deps,
   raw: unknown,
   workspaceId?: string,
-): Promise<ServerConfigValidationResult> {
+  preloadedCdp?: CdpConfigSnapshot,
+): Promise<ServerConfigValidationResult & { readonly cdpSnapshot?: CdpConfigSnapshot }> {
   const offline = validateConnectionsConfig(raw, { skipAdapterUrlChecks: true });
   if (!offline.valid || !offline.normalized) {
     return { ok: false, cdpDisabled: false, validation: offline };
@@ -634,10 +790,14 @@ export async function validateWorkspaceConfigForServer(
   }
 
   let normalizedCdp: ConnectionsWorkspaceConfig["cdp"] | undefined;
+  let loadedCdpSnapshot: CdpConfigSnapshot | undefined = preloadedCdp;
   if (normalized.cdp) {
+    if (workspaceId && !loadedCdpSnapshot) {
+      loadedCdpSnapshot = await loadCdpConfigSnapshot(deps, workspaceId);
+    }
     const currentGraphSnapshot: { graph: SchemaGraph; version: number; isDefault: boolean } =
-      workspaceId
-        ? await loadDataGraph(deps.db, workspaceId, false)
+      loadedCdpSnapshot
+        ? readDataGraphRow(loadedCdpSnapshot.graph_row ?? undefined)
         : { graph: DEFAULT_COMMERCE_SCHEMA_GRAPH, version: 0, isDefault: true };
     let targetGraphSnapshot = currentGraphSnapshot;
     let normalizedDataGraph: Record<string, unknown> | null | undefined = normalized.cdp.dataGraph;
@@ -714,20 +874,9 @@ export async function validateWorkspaceConfigForServer(
     }
 
     const mergedTraitsByKey = new Map<string, DeclaredTraitInput>();
-    if (workspaceId && !graphReplacing) {
-      const existingTraitsRes = await deps.db.execute<{
-        key: string;
-        source_kind: "events" | "data_graph";
-        entity_name: string | null;
-        aggregation: string;
-        property_path: string | null;
-        enabled: boolean;
-      }>(sql`
-        SELECT key, source_kind, entity_name, aggregation, property_path, enabled
-        FROM cdp_computed_traits
-        WHERE workspace_id = ${workspaceId}::uuid AND enabled
-      `);
-      for (const row of existingTraitsRes.rows) {
+    if (loadedCdpSnapshot && !graphReplacing) {
+      for (const row of loadedCdpSnapshot.traits) {
+        if (!row.enabled) continue;
         mergedTraitsByKey.set(row.key, {
           key: row.key,
           sourceKind: row.source_kind,
@@ -749,11 +898,8 @@ export async function validateWorkspaceConfigForServer(
 
     const knownAudienceNames = new Set(normalized.cdp.audiences.map((a) => a.name.trim()));
     const ambiguousAudienceNames = new Set<string>();
-    if (workspaceId) {
-      const existingAudNames = await deps.db.execute<{ name: string }>(sql`
-        SELECT name FROM cdp_audiences WHERE workspace_id = ${workspaceId}::uuid
-      `);
-      const existingNames = indexByTrimmedKey(existingAudNames.rows, row => row.name);
+    if (loadedCdpSnapshot) {
+      const existingNames = indexByTrimmedKey(loadedCdpSnapshot.audiences, row => row.name);
       for (const name of existingNames.byKey.keys()) knownAudienceNames.add(name);
       for (const name of existingNames.ambiguous) ambiguousAudienceNames.add(name);
     }
@@ -892,6 +1038,7 @@ export async function validateWorkspaceConfigForServer(
   return {
     ok: true,
     normalized: serverNormalized,
+    cdpSnapshot: loadedCdpSnapshot,
     validation: {
       valid: true,
       normalized: serverNormalized,
@@ -926,7 +1073,7 @@ export async function diffWorkspaceConfig(
 > {
   const checked = await validateWorkspaceConfigForServer(deps, desiredRaw, workspaceId);
   if (!checked.ok) return checked;
-  const { exported: { config: current }, available, unbound, destRows } = await readWorkspaceConfig(deps, workspaceId, "plan");
+  const { exported: { config: current }, available, unbound, destRows } = await readWorkspaceConfig(deps, workspaceId, "plan", checked.cdpSnapshot);
   const existing = indexByTrimmedKey(current.destinations, d => d.name);
 
   // Preview-only keys let new routes share a source without allocating or exposing database IDs.

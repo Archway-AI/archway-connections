@@ -12,8 +12,9 @@ import { and, asc, eq, gt, gte, lt } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import { events } from "../db/schema.ts";
-import { withdrawalFor } from "../consent-withdrawal.ts";
-import { erasureGuardsForKeys, hasAnyErasureTombstone } from "../lifecycle.ts";
+import { loadWithdrawalSnapshot } from "../consent-withdrawal.ts";
+import type { WithdrawalSnapshot } from "../consent-withdrawal.ts";
+import { erasureGuardsForKeys, findErasureTombstones } from "../lifecycle.ts";
 import { eraseFromClickHouse } from "./clickhouse-log.ts";
 
 const SCOPE_RANK: Record<ConsentScope, number> = { denied: 0, unknown: 1, analytics: 2, marketing: 3 };
@@ -48,12 +49,40 @@ export async function backfillEvents(db: Db, ch: ClickHouseTarget, o: BackfillOp
     lastId = rows.at(-1)!.id;
     result.read += rows.length;
     const items: MappedItem[] = [];
-    const sentRecords: Array<{ workspaceId: string; eventId: string; personKeys: string[] }> = [];
+    const sentRecords: Array<{ workspaceId: string; eventId: string; personKeys: string[]; tombstoneHashes: string[] }> = [];
+
+    // Pre-fetch erasure tombstones and active consent withdrawals once per workspace in this batch instead of 2 queries per row.
+    const rowGuards = new Map<string, string[]>();
+    const preBatchByWs = new Map<string, { hashes: Set<string>; keys: Set<string> }>();
+    for (const row of rows) {
+      if (row.personKeys.length === 0) continue;
+      const guards = erasureGuardsForKeys(row.workspaceId, row.personKeys);
+      rowGuards.set(row.id, guards.tombstoneHashes);
+      let wsEntry = preBatchByWs.get(row.workspaceId);
+      if (!wsEntry) {
+        wsEntry = { hashes: new Set<string>(), keys: new Set<string>() };
+        preBatchByWs.set(row.workspaceId, wsEntry);
+      }
+      for (const h of guards.tombstoneHashes) wsEntry.hashes.add(h);
+      for (const k of row.personKeys) wsEntry.keys.add(k);
+    }
+    const preTombstonesByWs = new Map<string, Set<string>>();
+    const withdrawalsByWs = new Map<string, WithdrawalSnapshot>();
+    for (const [wsId, { hashes, keys }] of preBatchByWs) {
+      const [tombstones, snapshot] = await Promise.all([
+        findErasureTombstones(db, wsId, [...hashes]),
+        loadWithdrawalSnapshot({ db } as Parameters<typeof loadWithdrawalSnapshot>[0], wsId, [...keys]),
+      ]);
+      preTombstonesByWs.set(wsId, tombstones);
+      withdrawalsByWs.set(wsId, snapshot);
+    }
+
     for (const row of rows) {
       // Honor erasure tombstones and active consent withdrawals before backfilling historical rows into ClickHouse.
-      if (row.personKeys.length > 0) {
-        const guards = erasureGuardsForKeys(row.workspaceId, row.personKeys);
-        if (await hasAnyErasureTombstone(db, row.workspaceId, guards.tombstoneHashes)) {
+      const hashes = rowGuards.get(row.id) ?? [];
+      if (hashes.length > 0) {
+        const wsTombstones = preTombstonesByWs.get(row.workspaceId);
+        if (wsTombstones && hashes.some((h) => wsTombstones.has(h))) {
           result.skippedConsent++;
           continue;
         }
@@ -61,7 +90,7 @@ export async function backfillEvents(db: Db, ch: ClickHouseTarget, o: BackfillOp
       // The stored payload already went through the gate at ingest; the router applies it again before mapping, and so does this.
       const event = { ...(row.payload as unknown as ArchwayEvent), tenant_id: row.workspaceId };
       const withdrawn = row.personKeys.length > 0
-        ? await withdrawalFor({ db } as Parameters<typeof withdrawalFor>[0], row.workspaceId, row.personKeys, row.occurredAt)
+        ? withdrawalsByWs.get(row.workspaceId)?.forEvent(row.personKeys, row.occurredAt)
         : undefined;
       const scope = withdrawn ? minScope(effectiveScope(event.consent), withdrawn) : effectiveScope(event.consent);
       if (!satisfies(scope, clickhouseAdapter.category)) { result.skippedConsent++; continue; }
@@ -69,7 +98,7 @@ export async function backfillEvents(db: Db, ch: ClickHouseTarget, o: BackfillOp
       const mapped = clickhouseAdapter.map(applyConsentGate(event, scope), { config, testMode: false, now: row.receivedAt });
       if (mapped.kind === "skip") { result.skippedMap++; continue; }
       items.push({ eventId: row.eventId, item: mapped.item, matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName });
-      sentRecords.push({ workspaceId: row.workspaceId, eventId: row.eventId, personKeys: row.personKeys });
+      sentRecords.push({ workspaceId: row.workspaceId, eventId: row.eventId, personKeys: row.personKeys, tombstoneHashes: hashes });
     }
     if (items.length > 0) {
       const sent = await clickhouseAdapter.send(items, { config, credentials, testMode: false, fetch: ch.fetch ?? fetch, now: new Date() });
@@ -77,11 +106,22 @@ export async function backfillEvents(db: Db, ch: ClickHouseTarget, o: BackfillOp
       if (failed && !failed.ok) throw new Error(`backfill stopped after ${result.sent} rows; re-run to continue: ${failed.error.message}`);
       // Post-send erasure reconciliation: if any person in this batch was erased concurrently while the HTTP insert was in flight,
       // immediately purge their resurrected rows from ClickHouse so backfill can never leave an erased person behind.
+      const postHashesByWs = new Map<string, Set<string>>();
+      for (const rec of sentRecords) {
+        if (rec.tombstoneHashes.length === 0) continue;
+        let set = postHashesByWs.get(rec.workspaceId);
+        if (!set) { set = new Set<string>(); postHashesByWs.set(rec.workspaceId, set); }
+        for (const h of rec.tombstoneHashes) set.add(h);
+      }
+      const postTombstonesByWs = new Map<string, Set<string>>();
+      for (const [wsId, hashes] of postHashesByWs) {
+        postTombstonesByWs.set(wsId, await findErasureTombstones(db, wsId, [...hashes]));
+      }
       const byWs = new Map<string, { personKeys: Set<string>; eventIds: Set<string> }>();
       for (const rec of sentRecords) {
-        if (rec.personKeys.length === 0) continue;
-        const guards = erasureGuardsForKeys(rec.workspaceId, rec.personKeys);
-        if (await hasAnyErasureTombstone(db, rec.workspaceId, guards.tombstoneHashes)) {
+        if (rec.tombstoneHashes.length === 0) continue;
+        const wsTombstones = postTombstonesByWs.get(rec.workspaceId);
+        if (wsTombstones && rec.tombstoneHashes.some((h) => wsTombstones.has(h))) {
           let entry = byWs.get(rec.workspaceId);
           if (!entry) {
             entry = { personKeys: new Set<string>(), eventIds: new Set<string>() };

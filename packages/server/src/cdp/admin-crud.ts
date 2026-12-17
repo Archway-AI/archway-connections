@@ -24,7 +24,7 @@ import type { Hono } from "hono";
 import { z } from "zod";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
-import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
+import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, erasureHashOf, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
 import { errorFacts } from "../safe-error.ts";
 import { canonicalJson } from "../retl/runner.ts";
 import { loadDataGraph, loadDataGraphSnapshot, materializerLockKey, validateDataGraph, validateDataGraphStorage } from "./data-graph.ts";
@@ -256,81 +256,94 @@ export function mountAdminCdpCrudRoutes(
     const rawPid = c.req.param("profileId");
     if (!UUID_RE.test(rawPid)) return c.json({ error: "not_found" }, 404);
     const profileId = canonicalUuid(rawPid);
-    if (await isProfileTombstoned(deps.db, w.id, profileId)) {
-      return c.json({ error: "profile_erased" }, 404);
-    }
+    const tombstoneHashes = [erasureHashOf(`profile:${profileId}`), erasureHashOf(`uid:${profileId}`)];
 
-    const profRes = await deps.db.execute<{
+    type ProfileBundle = {
       profile_id: string;
       collection: string;
-      attributes: Record<string, unknown>;
-      traits_cache: Record<string, unknown>;
-      audiences_cache: Record<string, unknown>;
-      suppressed_at: Date | string | null;
-      created_at: Date | string;
-      updated_at: Date | string;
-    }>(
-      sql`SELECT profile_id, collection, attributes, traits_cache,
-            CASE WHEN ${membershipsReady(w.id)} THEN audiences_cache ELSE '{}'::jsonb END AS audiences_cache,
-            suppressed_at, created_at, updated_at
-          FROM cdp_profiles
-          WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid
-          LIMIT 1`,
-    );
-    const prof = profRes.rows[0];
+      attributes: Record<string, unknown> | null;
+      traits_cache: Record<string, unknown> | null;
+      audiences_cache: Record<string, unknown> | null;
+      suppressed_at: string | null;
+      created_at: string;
+      updated_at: string;
+      identities: Array<{ id_type: string; id_value_norm: string; priority: number; first_seen_at: string; last_seen_at: string }>;
+      endpoints: Array<{ endpoint_id: string; channel: string; address_or_token: string; status: string; locale: string | null; timezone: string | null; last_seen_at: string }>;
+      consent: Array<{ channel: string; purpose: string; status: string; source: string; effective_at: string }>;
+      recent_events: Array<{ event_id: string; event_name: string; effective_at: string; properties: Record<string, unknown> }>;
+      orders: Array<{ order_id: string; total_minor: string | number; currency: string; status: string; created_at: string }>;
+      merges: Array<{ merge_id: string; from_profile_id: string; to_profile_id: string; reason: string; merged_at: string }>;
+      journey_runs: Array<{ run_id: string; journey_id: string; current_node_id: string; status: string; next_wake_at: string | null; updated_at: string }>;
+    };
+
+    const [bundleRes, graphSnapshot] = await Promise.all([
+      deps.db.execute<{ tombstoned: boolean; profile: ProfileBundle | null }>(
+        sql`SELECT
+              EXISTS (
+                SELECT 1 FROM privacy_erasure_tombstones
+                WHERE workspace_id = ${w.id}::uuid AND person_key_hash = ANY(${sql.param(tombstoneHashes)}::text[])
+              ) AS tombstoned,
+              (SELECT row_to_json(pr) FROM (
+                SELECT p.profile_id, p.collection, p.attributes, p.traits_cache,
+                       CASE WHEN ${membershipsReady(w.id)} THEN p.audiences_cache ELSE '{}'::jsonb END AS audiences_cache,
+                       p.suppressed_at, p.created_at, p.updated_at,
+                       coalesce((SELECT jsonb_agg(r) FROM (
+                         SELECT id_type, id_value_norm, priority, first_seen_at, last_seen_at
+                         FROM cdp_identities WHERE workspace_id = p.workspace_id AND profile_id = p.profile_id
+                         ORDER BY priority ASC, first_seen_at ASC
+                       ) r), '[]'::jsonb) AS identities,
+                       coalesce((SELECT jsonb_agg(r) FROM (
+                         SELECT endpoint_id, channel, address_or_token, status, locale, timezone, last_seen_at
+                         FROM cdp_channel_endpoints WHERE workspace_id = p.workspace_id AND profile_id = p.profile_id
+                         ORDER BY last_seen_at DESC
+                       ) r), '[]'::jsonb) AS endpoints,
+                       coalesce((SELECT jsonb_agg(r) FROM (
+                         SELECT channel, purpose, status, source, effective_at
+                         FROM cdp_effective_consent WHERE workspace_id = p.workspace_id AND profile_id = p.profile_id
+                         ORDER BY effective_at ASC
+                       ) r), '[]'::jsonb) AS consent,
+                       coalesce((SELECT jsonb_agg(r) FROM (
+                         SELECT event_id, event_name, effective_at, properties
+                         FROM cdp_events WHERE workspace_id = p.workspace_id AND profile_id = p.profile_id
+                         ORDER BY effective_at DESC LIMIT 50
+                       ) r), '[]'::jsonb) AS recent_events,
+                       coalesce((SELECT jsonb_agg(r) FROM (
+                         SELECT order_id, total_minor, currency, status, created_at
+                         FROM commerce_orders WHERE workspace_id = p.workspace_id AND profile_id = p.profile_id
+                         ORDER BY created_at DESC LIMIT 25
+                       ) r), '[]'::jsonb) AS orders,
+                       coalesce((SELECT jsonb_agg(r) FROM (
+                         SELECT merge_id, from_profile_id, to_profile_id, reason, merged_at
+                         FROM cdp_profile_merges WHERE workspace_id = p.workspace_id AND (to_profile_id = p.profile_id OR from_profile_id = p.profile_id)
+                         ORDER BY merged_at DESC LIMIT 25
+                       ) r), '[]'::jsonb) AS merges,
+                       coalesce((SELECT jsonb_agg(r) FROM (
+                         SELECT run_id, journey_id, current_node_id, status, next_wake_at, updated_at
+                         FROM journey_runs WHERE workspace_id = p.workspace_id AND profile_id = p.profile_id
+                         ORDER BY updated_at DESC LIMIT 25
+                       ) r), '[]'::jsonb) AS journey_runs
+                FROM cdp_profiles p
+                WHERE p.workspace_id = ${w.id}::uuid AND p.profile_id = ${profileId}::uuid
+                LIMIT 1
+              ) pr) AS profile`,
+      ),
+      loadDataGraph(deps.db, w.id),
+    ]);
+
+    const bundle = bundleRes.rows[0];
+    if (bundle?.tombstoned) return c.json({ error: "profile_erased" }, 404);
+    const prof = bundle?.profile;
     if (!prof) return c.json({ error: "not_found" }, 404);
 
     const nowIso = nowOf(deps).toISOString();
-    const [idsRes, epsRes, consentRes, eventsRes, ordersRes, mergesRes, runsRes] = await Promise.all([
-      deps.db.execute<{ id_type: string; id_value_norm: string; priority: number; first_seen_at: Date | string; last_seen_at: Date | string }>(
-        sql`SELECT id_type, id_value_norm, priority, first_seen_at, last_seen_at FROM cdp_identities
-            WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid
-            ORDER BY priority ASC, first_seen_at ASC`,
-      ),
-      deps.db.execute<{ endpoint_id: string; channel: string; address_or_token: string; status: string; locale: string | null; timezone: string | null; last_seen_at: Date | string }>(
-        sql`SELECT endpoint_id, channel, address_or_token, status, locale, timezone, last_seen_at FROM cdp_channel_endpoints
-            WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid
-            ORDER BY last_seen_at DESC`,
-      ),
-      deps.db.execute<{ channel: string; purpose: string; status: string; source: string; effective_at: Date | string }>(
-        sql`SELECT channel, purpose, status, source, effective_at FROM cdp_effective_consent
-            WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid
-            ORDER BY effective_at ASC`,
-      ),
-      deps.db.execute<{ event_id: string; event_name: string; effective_at: Date | string; properties: Record<string, unknown> }>(
-        sql`SELECT event_id, event_name, effective_at, properties FROM cdp_events
-            WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid
-            ORDER BY effective_at DESC
-            LIMIT 50`,
-      ),
-      deps.db.execute<{ order_id: string; total_minor: string | number; currency: string; status: string; created_at: Date | string }>(
-        sql`SELECT order_id, total_minor, currency, status, created_at FROM commerce_orders
-            WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid
-            ORDER BY created_at DESC
-            LIMIT 25`,
-      ),
-      deps.db.execute<{ merge_id: string; from_profile_id: string; to_profile_id: string; reason: string; merged_at: Date | string }>(
-        sql`SELECT merge_id, from_profile_id, to_profile_id, reason, merged_at FROM cdp_profile_merges
-            WHERE workspace_id = ${w.id}::uuid AND (to_profile_id = ${profileId}::uuid OR from_profile_id = ${profileId}::uuid)
-            ORDER BY merged_at DESC
-            LIMIT 25`,
-      ),
-      deps.db.execute<{ run_id: string; journey_id: string; current_node_id: string; status: string; next_wake_at: Date | string | null; updated_at: Date | string }>(
-        sql`SELECT run_id, journey_id, current_node_id, status, next_wake_at, updated_at FROM journey_runs
-            WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid
-            ORDER BY updated_at DESC
-            LIMIT 25`,
-      ),
-    ]);
-
-    const consentEntries: ConsentLedgerEntry[] = consentRes.rows.map((r) => ({
+    const consentEntries: ConsentLedgerEntry[] = prof.consent.map((r) => ({
       channel: r.channel as ConsentLedgerEntry["channel"],
       purpose: String(r.purpose),
       status: r.status as ConsentLedgerEntry["status"],
-      effectiveAt: r.effective_at instanceof Date ? r.effective_at.toISOString() : String(r.effective_at),
+      effectiveAt: new Date(r.effective_at).toISOString(),
     }));
 
-    const { graph, isDefault } = await loadDataGraph(deps.db, w.id);
+    const { graph, isDefault } = graphSnapshot;
     return c.json({
       profile_id: profileId,
       collection: String(prof.collection),
@@ -339,18 +352,18 @@ export function mountAdminCdpCrudRoutes(
       attributes: filterRowByPrivacy(graph, graph.parentModel, prof.attributes ?? {}, "internal_personalization").row,
       traits: isDefault ? prof.traits_cache ?? {} : filterTraitsByPrivacy(graph, prof.traits_cache ?? {}, "personalization"),
       audiences: prof.audiences_cache ?? {},
-      identities: idsRes.rows,
-      endpoints: epsRes.rows,
+      identities: prof.identities,
+      endpoints: prof.endpoints,
       consent_state: resolveConsentState(consentEntries, nowIso),
-      recent_events: isDefault ? eventsRes.rows : eventsRes.rows.map((row) => filterRowByPrivacy(graph, "events", row, "personalization").row),
-      orders: (isDefault || graph.models.orders?.tableName === "commerce_orders" ? ordersRes.rows : []).map((order) => {
+      recent_events: isDefault ? prof.recent_events : prof.recent_events.map((row) => filterRowByPrivacy(graph, "events", row, "personalization").row),
+      orders: (isDefault || graph.models.orders?.tableName === "commerce_orders" ? prof.orders : []).map((order) => {
         const row = { ...order, total_minor: Number(order.total_minor) };
         return isDefault ? row : filterRowByPrivacy(graph, "orders", row, "personalization").row;
       }),
-      merges: mergesRes.rows,
-      journey_runs: runsRes.rows,
-      created_at: prof.created_at instanceof Date ? prof.created_at.toISOString() : String(prof.created_at),
-      updated_at: prof.updated_at instanceof Date ? prof.updated_at.toISOString() : String(prof.updated_at),
+      merges: prof.merges,
+      journey_runs: prof.journey_runs,
+      created_at: new Date(prof.created_at).toISOString(),
+      updated_at: new Date(prof.updated_at).toISOString(),
     });
   });
 
@@ -998,23 +1011,38 @@ export function mountAdminCdpCrudRoutes(
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
     const profileId = canonicalUuid(body.data.profile_id);
 
-    const audRes = await deps.db.execute<{ name: string; ir_json: unknown }>(
-      sql`SELECT name, ir_json FROM cdp_audiences WHERE workspace_id = ${w.id}::uuid AND audience_id = ${audienceId}::uuid LIMIT 1`,
-    );
-    if (!audRes.rows[0]) return c.json({ error: "audience_not_found" }, 404);
-    const parsedIr = AudienceIRSchema.safeParse(audRes.rows[0].ir_json);
+    const tombstoneHashes = [erasureHashOf(`profile:${profileId}`), erasureHashOf(`uid:${profileId}`)];
+    const preRes = await deps.db.execute<{
+      aud_name: string | null;
+      ir_json: unknown;
+      tombstoned: boolean;
+      profile_exists: boolean;
+      suppressed: boolean;
+    }>(sql`
+      SELECT
+        a.name AS aud_name,
+        a.ir_json,
+        EXISTS (
+          SELECT 1 FROM privacy_erasure_tombstones
+          WHERE workspace_id = ${w.id}::uuid AND person_key_hash = ANY(${sql.param(tombstoneHashes)}::text[])
+        ) AS tombstoned,
+        (p.profile_id IS NOT NULL) AS profile_exists,
+        (p.suppressed_at IS NOT NULL) AS suppressed
+      FROM (SELECT 1) _
+      LEFT JOIN cdp_audiences a ON a.workspace_id = ${w.id}::uuid AND a.audience_id = ${audienceId}::uuid
+      LEFT JOIN cdp_profiles p ON p.workspace_id = ${w.id}::uuid AND p.profile_id = ${profileId}::uuid
+    `);
+    const pre = preRes.rows[0];
+    if (!pre || pre.aud_name === null) return c.json({ error: "audience_not_found" }, 404);
+    const parsedIr = AudienceIRSchema.safeParse(pre.ir_json);
     if (!parsedIr.success) return c.json({ error: "invalid_audience_ir" }, 400);
-    if (await isProfileTombstoned(deps.db, w.id, profileId)) {
+    if (pre.tombstoned) {
       return c.json({ audience_id: audienceId, profile_id: profileId, matched: false, reason: "profile_erased", clauses: [] });
     }
-
-    const profRes = await deps.db.execute<{ suppressed_at: Date | string | null }>(
-      sql`SELECT suppressed_at FROM cdp_profiles WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid LIMIT 1`,
-    );
-    if (!profRes.rows[0]) {
+    if (!pre.profile_exists) {
       return c.json({ audience_id: audienceId, profile_id: profileId, matched: false, reason: "profile_not_found", clauses: [] });
     }
-    const suppressed = profRes.rows[0].suppressed_at !== null;
+    const suppressed = pre.suppressed;
     const nowIso = nowOf(deps).toISOString();
     const driver = new PostgresWarehouseDriver();
     type PgClientLike = {
@@ -1027,47 +1055,40 @@ export function mountAdminCdpCrudRoutes(
     try {
       await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
       inReadTx = true;
-      await client.query("SET LOCAL statement_timeout = '5000'");
-      await client.query("SET LOCAL lock_timeout = '2000'");
+      await client.query("SELECT set_config('statement_timeout', '5000', true), set_config('lock_timeout', '2000', true)");
       const { graph, version } = await loadDataGraphSnapshot(client, w.id);
       const audience = await client.query<{ graph_usable: boolean }>(
         "SELECT graph_usable FROM cdp_audiences WHERE workspace_id = $1::uuid AND audience_id = $2::uuid", [w.id, audienceId],
       );
       if (!audience.rows[0]?.graph_usable) throw new AudienceCompileError("Audience definition is unavailable under the current Data Graph.");
       const options = { context: "internal_personalization", nowIso, reconcileConsentWithdrawals: true, audienceMemberships: version > 0 ? "published" : undefined } as const;
-      const { sql: rootSql, params: rootParams } = driver.compileAudience({ ...parsedIr.data, workspaceId: w.id }, graph, options);
-
-      const evalCompiled = async (text: string, params: readonly unknown[]): Promise<boolean> => {
-        const wrapped = `SELECT 1 AS hit FROM (${text}) _q WHERE _q.profile_id = $${params.length + 1}::uuid LIMIT 1`;
-        const query = await client.query<{ hit: number }>(wrapped, [...params, profileId]);
-        return query.rows.length > 0;
-      };
-
-      const evalSingleNode = async (node: AudienceCondition): Promise<boolean> => {
-        const compiled = driver.compileAudience(
-          { ...parsedIr.data, workspaceId: w.id, root: node },
-          graph,
-          options,
-        );
-        return evalCompiled(compiled.sql, compiled.params);
-      };
+      const compiledExplain = driver.compileAudienceExplain({ ...parsedIr.data, workspaceId: w.id }, graph, profileId, options);
 
       const root = parsedIr.data.root;
       const topClauses: AudienceCondition[] = root.kind === "group" ? [...root.children] : [root];
-      const clauses: Array<{ readonly kind: string; readonly description: string; readonly matched: boolean }> = [];
-      for (const clause of topClauses) {
-        clauses.push({
-          kind: clause.kind,
-          description: describeNode(clause),
-          matched: suppressed ? false : await evalSingleNode(clause),
-        });
+      let matched = false;
+      let clauseMatches: boolean[] = topClauses.map(() => false);
+      if (!suppressed) {
+        const res = await client.query<{ root_matched: boolean; clause_matches: boolean[] }>(
+          compiledExplain.sql,
+          [...compiledExplain.params],
+        );
+        const row = res.rows[0];
+        if (row) {
+          matched = Boolean(row.root_matched);
+          clauseMatches = topClauses.map((_, idx) => Boolean(row.clause_matches?.[idx]));
+        }
       }
-      const matched = suppressed ? false : await evalCompiled(rootSql, rootParams);
+      const clauses = topClauses.map((clause, idx) => ({
+        kind: clause.kind,
+        description: describeNode(clause),
+        matched: clauseMatches[idx] ?? false,
+      }));
       await client.query("COMMIT");
       inReadTx = false;
       return c.json({
         audience_id: audienceId,
-        audience_name: audRes.rows[0].name,
+        audience_name: pre.aud_name,
         profile_id: profileId,
         as_of: nowIso,
         suppressed,
