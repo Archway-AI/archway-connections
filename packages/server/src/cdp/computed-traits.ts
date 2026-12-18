@@ -357,7 +357,7 @@ async function setTraitReady(db: Db, workspaceId: string, key: string, ready: bo
   `);
 }
 
-async function invalidateTrait(db: Db, workspaceId: string, key: string, now: string) {
+export async function invalidateTrait(db: Db, workspaceId: string, key: string, now: string) {
   await setTraitReady(db, workspaceId, key, false);
   await db.execute(sql`
     WITH deleted AS (

@@ -3,7 +3,7 @@ import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
 import { isIP } from "node:net";
 import { applyBatchIntegrations, applyConsentGate, BatchBody, parseEvent, personKeysOf } from "@archwayai/connections-spec";
-import { describeAdapter, FilterInputSchema, makeScrubber, MissingCredentials, scrubDeep } from "@archwayai/connections-sdk";
+import { buildConnectionsMcpManifest, CONFIG_V1_REVISION_PATTERN, describeAdapter, FilterInputSchema, getConnectionsConfigJsonSchema, makeScrubber, MissingCredentials, scrubDeep } from "@archwayai/connections-sdk";
 import type { ActionDestinationAdapter } from "@archwayai/connections-sdk";
 import { and, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
 import { Hono } from "hono";
@@ -43,7 +43,17 @@ import { mountAdminLinkRoutes, mountPubLinkRoutes, mountPublicLinkRoutes } from 
 import { evaluateIngressGuard } from "./ingress-guard.ts";
 import { listTrackingPlans, listTrackingViolations, MAX_TRACKING_VIOLATIONS, putTrackingPlan } from "./contracts/plans.ts";
 import { parseTrackingPlan } from "./contracts/rules.ts";
-import { applyWorkspaceConfig, ConfigExportSecretError, diffWorkspaceConfig, exportWorkspaceConfig } from "./config-as-code.ts";
+import {
+  applyWorkspaceConfig,
+  applyWorkspaceConfigV1,
+  ConfigExportSecretError,
+  ConfigV1ApplyError,
+  diffWorkspaceConfig,
+  diffWorkspaceConfigV1,
+  exportWorkspaceConfig,
+  exportWorkspaceConfigV1,
+  validateWorkspaceConfigV1,
+} from "./config-as-code.ts";
 
 export const MAX_BODY_BYTES = 512 * 1024;
 export const MAX_ADMIN_BODY_BYTES = 1024 * 1024;
@@ -86,6 +96,339 @@ function writeKeyOf(c: Context): string | undefined {
   return c.req.header("x-write-key");
 }
 
+function parseIfMatchHeader(
+  raw: string | undefined,
+):
+  | { readonly present: false }
+  | { readonly present: true; readonly ok: true; readonly revision: string }
+  | { readonly present: true; readonly ok: false } {
+  if (raw === undefined) return { present: false };
+  const trimmed = raw.trim();
+  if (!trimmed) return { present: true, ok: false };
+  const noWeak = trimmed.replace(/^W\//i, "");
+  const unwrapped =
+    noWeak.startsWith('"') && noWeak.endsWith('"') && noWeak.length >= 2
+      ? noWeak.slice(1, -1).trim()
+      : noWeak;
+  if (!CONFIG_V1_REVISION_PATTERN.test(unwrapped)) {
+    return { present: true, ok: false };
+  }
+  return { present: true, ok: true, revision: unwrapped };
+}
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+
+const RequiredConfigPayload = z.unknown().refine((v) => v !== undefined, "config is required");
+const StrictRevisionToken = z
+  .string()
+  .transform((s) => s.trim())
+  .refine((s) => CONFIG_V1_REVISION_PATTERN.test(s), "must match sha256:<64-hex>");
+const StrictIdempotencyKey = z
+  .string()
+  .transform((s) => s.trim())
+  .refine((s) => s.length >= 1 && s.length <= 256, "must be a non-empty string (max 256 chars)");
+
+const V1DiffWrapperSchema = z.strictObject({
+  config: RequiredConfigPayload,
+  overlay: z.unknown().optional(),
+  prune: z.boolean().optional(),
+});
+
+const V1ValidateWrapperSchema = z.strictObject({
+  config: RequiredConfigPayload,
+  overlay: z.unknown().optional(),
+});
+
+const V1ApplyWrapperSchema = z.strictObject({
+  config: RequiredConfigPayload,
+  overlay: z.unknown().optional(),
+  dry_run: z.boolean().optional(),
+  prune: z.boolean().optional(),
+  plan_hash: StrictRevisionToken.optional(),
+  expected_plan_hash: StrictRevisionToken.optional(),
+  expected_revision: StrictRevisionToken.optional(),
+  idempotency_key: StrictIdempotencyKey.optional(),
+});
+
+function hasV1DiffSignals(body: unknown): boolean {
+  if (!isPlainRecord(body)) return false;
+  if ("overlay" in body || "prune" in body) return true;
+  const inner = "config" in body ? body.config : body;
+  return isPlainRecord(inner) && "schema" in inner;
+}
+
+function hasV1ApplySignals(c: Context, body: unknown): boolean {
+  if (c.req.header("if-match") !== undefined || c.req.header("idempotency-key") !== undefined) return true;
+  if (!isPlainRecord(body)) return false;
+  if (
+    "overlay" in body ||
+    "prune" in body ||
+    "plan_hash" in body ||
+    "expected_plan_hash" in body ||
+    "expected_revision" in body ||
+    "idempotency_key" in body
+  ) {
+    return true;
+  }
+  const inner = "config" in body ? body.config : body;
+  return isPlainRecord(inner) && "schema" in inner;
+}
+
+async function resolveWorkspaceByRef(deps: Deps, ref: string) {
+  const isUuid = UUID_RE.test(ref);
+  if (!isUuid && !/^[a-z0-9][a-z0-9-]{1,62}$/.test(ref)) return undefined;
+  const matches = await deps.db
+    .select()
+    .from(workspaces)
+    .where(isUuid ? or(eq(workspaces.id, ref), eq(workspaces.slug, ref)) : eq(workspaces.slug, ref))
+    .limit(2);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+async function handleConfigV1Export(c: Context, deps: Deps, workspaceId: string) {
+  try {
+    const exported = await exportWorkspaceConfigV1(deps, workspaceId);
+    c.header("etag", `"${exported.revision}"`);
+    c.header("x-archway-config-sha256", exported.content_sha256);
+    c.header("cache-control", "no-store");
+    return c.json(exported);
+  } catch (err) {
+    if (err instanceof ConfigExportSecretError) {
+      return c.json({ error: { code: "EXPORT_BLOCKED_RAW_SECRET", message: err.message }, path: err.fieldPath }, 409);
+    }
+    throw err;
+  }
+}
+
+async function handleConfigV1Validate(c: Context, deps: Deps, workspaceId?: string) {
+  const body = await c.req.json().catch(() => null);
+  if (!isPlainRecord(body)) {
+    return c.json({ error: { code: "INVALID_BODY", message: "Request body must be a JSON object" } }, 400);
+  }
+  let config: unknown;
+  let overlay: unknown;
+  if ("config" in body || "overlay" in body) {
+    const parsed = V1ValidateWrapperSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: { code: "INVALID_BODY", message: "Invalid validate request envelope" }, issues: parsed.error.issues }, 400);
+    }
+    config = parsed.data.config;
+    overlay = parsed.data.overlay;
+  } else {
+    config = body;
+  }
+  const res = await validateWorkspaceConfigV1(deps, config, { overlay, workspaceId });
+  c.header("cache-control", "no-store");
+  if (!res.ok) {
+    if (res.cdpDisabled) return c.json({ error: { code: "CDP_DISABLED", message: "CDP is disabled on this server" } }, 404);
+    return c.json({
+      valid: false,
+      schema: res.schema,
+      schema_version: res.schema_version,
+      content_sha256: null,
+      revision: null,
+      ...(res.adapted_from ? { adapted_from: res.adapted_from } : {}),
+      issues: res.issues,
+      warnings: res.warnings,
+    });
+  }
+  return c.json({
+    valid: true,
+    schema: res.schema,
+    schema_version: res.schema_version,
+    content_sha256: res.content_sha256,
+    revision: res.revision,
+    ...(res.adapted_from ? { adapted_from: res.adapted_from } : {}),
+    issues: res.issues,
+    warnings: res.warnings,
+  });
+}
+
+async function handleConfigV1Diff(c: Context, deps: Deps, workspaceId: string, preParsedBody?: unknown) {
+  const body = preParsedBody !== undefined ? preParsedBody : await c.req.json().catch(() => null);
+  if (!isPlainRecord(body)) {
+    return c.json({ error: { code: "INVALID_BODY", message: "Request body must be a JSON object" } }, 400);
+  }
+  let config: unknown;
+  let overlay: unknown;
+  let prune = false;
+  if ("config" in body || "overlay" in body || "prune" in body) {
+    const parsed = V1DiffWrapperSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: { code: "INVALID_BODY", message: "Invalid diff request envelope" }, issues: parsed.error.issues }, 400);
+    }
+    config = parsed.data.config;
+    overlay = parsed.data.overlay;
+    prune = parsed.data.prune === true;
+  } else {
+    config = body;
+  }
+  c.header("cache-control", "no-store");
+  try {
+    const res = await diffWorkspaceConfigV1(deps, workspaceId, config, { overlay, prune });
+    if (!res.ok) {
+      if (res.cdpDisabled) return c.json({ error: { code: "CDP_DISABLED", message: "CDP is disabled on this server" } }, 404);
+      return c.json(
+        {
+          error: { code: "CONFIG_INVALID", message: "Desired config failed validation" },
+          issues: res.issues,
+          warnings: res.warnings,
+          ...(res.adapted_from ? { adapted_from: res.adapted_from } : {}),
+        },
+        400,
+      );
+    }
+    return c.json({
+      ok: true,
+      ...res.plan,
+      ...(res.adapted_from ? { adapted_from: res.adapted_from } : {}),
+    });
+  } catch (err) {
+    if (err instanceof ConfigExportSecretError) {
+      return c.json({ error: { code: "EXPORT_BLOCKED_RAW_SECRET", message: err.message }, path: err.fieldPath }, 409);
+    }
+    if (err instanceof ConfigV1ApplyError) {
+      return c.json({ error: { code: err.code, message: err.message }, code: err.code }, err.status);
+    }
+    throw err;
+  }
+}
+
+async function handleConfigV1Apply(c: Context, deps: Deps, workspaceId: string, preParsedBody?: unknown) {
+  const body = preParsedBody !== undefined ? preParsedBody : await c.req.json().catch(() => null);
+  if (!isPlainRecord(body)) {
+    return c.json({ error: { code: "INVALID_BODY", message: "Request body must be a JSON object" } }, 400);
+  }
+  let config: unknown;
+  let overlay: unknown;
+  let dryRun = true;
+  let prune = false;
+  let bodyExpectedRevision: string | undefined;
+  let bodyPlanHash: string | undefined;
+  let bodyExpectedPlanHash: string | undefined;
+  let bodyIdempotencyKey: string | undefined;
+
+  if (
+    "config" in body ||
+    "overlay" in body ||
+    "dry_run" in body ||
+    "prune" in body ||
+    "plan_hash" in body ||
+    "expected_plan_hash" in body ||
+    "expected_revision" in body ||
+    "idempotency_key" in body
+  ) {
+    const parsed = V1ApplyWrapperSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: { code: "INVALID_BODY", message: "Invalid apply request envelope" }, issues: parsed.error.issues }, 400);
+    }
+    config = parsed.data.config;
+    overlay = parsed.data.overlay;
+    dryRun = parsed.data.dry_run !== false;
+    prune = parsed.data.prune === true;
+    bodyExpectedRevision = parsed.data.expected_revision;
+    bodyPlanHash = parsed.data.plan_hash;
+    bodyExpectedPlanHash = parsed.data.expected_plan_hash;
+    bodyIdempotencyKey = parsed.data.idempotency_key;
+  } else {
+    config = body;
+  }
+
+  const ifMatch = parseIfMatchHeader(c.req.header("if-match"));
+  if (ifMatch.present && !ifMatch.ok) {
+    return c.json(
+      {
+        error: { code: "INVALID_BODY", message: "If-Match header must be a valid revision token matching sha256:<64-hex>" },
+      },
+      400,
+    );
+  }
+  const headerIfMatch = ifMatch.present ? ifMatch.revision : undefined;
+  if (headerIfMatch !== undefined && bodyExpectedRevision !== undefined && headerIfMatch !== bodyExpectedRevision) {
+    return c.json(
+      {
+        error: { code: "REVISION_MISMATCH", message: "If-Match header disagrees with expected_revision" },
+        code: "REVISION_MISMATCH",
+      },
+      409,
+    );
+  }
+  const expectedRevision = bodyExpectedRevision ?? headerIfMatch;
+
+  if (bodyPlanHash !== undefined && bodyExpectedPlanHash !== undefined && bodyPlanHash !== bodyExpectedPlanHash) {
+    return c.json(
+      {
+        error: { code: "PLAN_HASH_MISMATCH", message: "plan_hash disagrees with expected_plan_hash" },
+        code: "PLAN_HASH_MISMATCH",
+      },
+      409,
+    );
+  }
+  const expectedPlanHash = bodyPlanHash ?? bodyExpectedPlanHash;
+
+  const rawHeaderIdem = c.req.header("idempotency-key");
+  let headerIdem: string | undefined;
+  if (rawHeaderIdem !== undefined) {
+    const trimmed = rawHeaderIdem.trim();
+    if (!trimmed || trimmed.length > 256) {
+      return c.json(
+        {
+          error: { code: "INVALID_BODY", message: "Idempotency-Key header must be a non-empty string (max 256 chars)" },
+        },
+        400,
+      );
+    }
+    headerIdem = trimmed;
+  }
+  if (headerIdem !== undefined && bodyIdempotencyKey !== undefined && headerIdem !== bodyIdempotencyKey) {
+    return c.json(
+      {
+        error: { code: "IDEMPOTENCY_CONFLICT", message: "Idempotency-Key header disagrees with body idempotency_key" },
+        code: "IDEMPOTENCY_CONFLICT",
+      },
+      409,
+    );
+  }
+  const idempotencyKey = headerIdem ?? bodyIdempotencyKey;
+
+  c.header("cache-control", "no-store");
+  try {
+    const res = await applyWorkspaceConfigV1(deps, workspaceId, config, {
+      overlay,
+      dryRun,
+      prune,
+      expectedRevision,
+      expectedPlanHash,
+      idempotencyKey,
+    });
+    if (!res.ok) {
+      if (res.cdpDisabled) return c.json({ error: { code: "CDP_DISABLED", message: "CDP is disabled on this server" } }, 404);
+      return c.json(
+        {
+          error: { code: "CONFIG_INVALID", message: "Desired config failed validation" },
+          issues: res.issues,
+          warnings: res.warnings,
+          ...(res.adapted_from ? { adapted_from: res.adapted_from } : {}),
+        },
+        400,
+      );
+    }
+    c.header("etag", `"${res.receipt.revision}"`);
+    c.header("x-archway-config-sha256", res.receipt.content_sha256);
+    return c.json({ ok: true, ...res.receipt });
+  } catch (err) {
+    if (err instanceof ConfigExportSecretError) {
+      return c.json({ error: { code: "EXPORT_BLOCKED_RAW_SECRET", message: err.message }, path: err.fieldPath }, 409);
+    }
+    if (err instanceof ConfigV1ApplyError) {
+      return c.json({ error: { code: err.code, message: err.message }, code: err.code }, err.status);
+    }
+    throw err;
+  }
+}
+
 export function createApp(deps: Deps) {
   const app = new Hono<Env>();
 
@@ -99,6 +442,119 @@ export function createApp(deps: Deps) {
   });
 
   app.get("/healthz", (c) => c.json({ ok: true }));
+  app.get("/v1/config/schema.json", (c) => {
+    c.header("cache-control", "no-store");
+    return c.json(getConnectionsConfigJsonSchema());
+  });
+  app.get("/mcp/manifest", (c) => {
+    c.header("cache-control", "no-store");
+    return c.json(buildConnectionsMcpManifest());
+  });
+
+  const requireV1AdminAuth = (c: Context): Response | null => {
+    const auth = c.req.header("authorization") ?? "";
+    if (!deps.adminKey || !safeEqual(auth, `Bearer ${deps.adminKey}`)) {
+      return c.json({ error: "unauthorized" }, 401);
+    }
+    return null;
+  };
+  const resolveV1WorkspaceHeaderOrQuery = async (
+    c: Context,
+    required: boolean,
+  ): Promise<{ readonly ok: true; readonly workspaceId?: string } | { readonly ok: false; readonly res: Response }> => {
+    const headerWsRaw = c.req.header("x-archway-workspace");
+    if (headerWsRaw !== undefined && !headerWsRaw.trim()) {
+      return {
+        ok: false,
+        res: c.json(
+          { error: { code: "WORKSPACE_CONFLICT", message: "X-Archway-Workspace header must not be empty" } },
+          400,
+        ),
+      };
+    }
+    const headerWs = headerWsRaw?.trim() || undefined;
+    const rawQueryValues = c.req.queries("workspace") ?? [];
+    const trimmedQueryValues: string[] = [];
+    for (const val of rawQueryValues) {
+      const trimmed = val.trim();
+      if (!trimmed) {
+        return {
+          ok: false,
+          res: c.json(
+            { error: { code: "WORKSPACE_CONFLICT", message: "workspace query parameter must not be empty" } },
+            400,
+          ),
+        };
+      }
+      trimmedQueryValues.push(trimmed);
+    }
+    const distinctQueryValues = [...new Set(trimmedQueryValues)];
+    if (distinctQueryValues.length > 1) {
+      return {
+        ok: false,
+        res: c.json(
+          { error: { code: "WORKSPACE_CONFLICT", message: "Multiple distinct workspace query parameters are not allowed" } },
+          400,
+        ),
+      };
+    }
+    const queryWs = distinctQueryValues[0];
+    if (headerWs && queryWs && headerWs !== queryWs) {
+      return {
+        ok: false,
+        res: c.json(
+          { error: { code: "WORKSPACE_CONFLICT", message: "X-Archway-Workspace header and workspace query parameter must match" } },
+          400,
+        ),
+      };
+    }
+    const ref = headerWs ?? queryWs;
+    if (!ref) {
+      if (required) {
+        return {
+          ok: false,
+          res: c.json(
+            { error: { code: "WORKSPACE_REQUIRED", message: "Provide target workspace via X-Archway-Workspace header or workspace query parameter" } },
+            400,
+          ),
+        };
+      }
+      return { ok: true, workspaceId: undefined };
+    }
+    const ws = await resolveWorkspaceByRef(deps, ref);
+    if (!ws) return { ok: false, res: c.json({ error: "not_found" }, 404) };
+    return { ok: true, workspaceId: ws.id };
+  };
+
+  app.get("/v1/config/export", async (c) => {
+    const denied = requireV1AdminAuth(c);
+    if (denied) return denied;
+    const target = await resolveV1WorkspaceHeaderOrQuery(c, true);
+    if (!target.ok) return target.res;
+    return handleConfigV1Export(c, deps, target.workspaceId!);
+  });
+  app.post("/v1/config/validate", bodyLimit({ maxSize: MAX_ADMIN_BODY_BYTES, onError: adminTooLarge }), async (c) => {
+    const denied = requireV1AdminAuth(c);
+    if (denied) return denied;
+    const target = await resolveV1WorkspaceHeaderOrQuery(c, false);
+    if (!target.ok) return target.res;
+    return handleConfigV1Validate(c, deps, target.workspaceId);
+  });
+  app.post("/v1/config/diff", bodyLimit({ maxSize: MAX_ADMIN_BODY_BYTES, onError: adminTooLarge }), async (c) => {
+    const denied = requireV1AdminAuth(c);
+    if (denied) return denied;
+    const target = await resolveV1WorkspaceHeaderOrQuery(c, true);
+    if (!target.ok) return target.res;
+    return handleConfigV1Diff(c, deps, target.workspaceId!);
+  });
+  app.post("/v1/config/apply", bodyLimit({ maxSize: MAX_ADMIN_BODY_BYTES, onError: adminTooLarge }), async (c) => {
+    const denied = requireV1AdminAuth(c);
+    if (denied) return denied;
+    const target = await resolveV1WorkspaceHeaderOrQuery(c, true);
+    if (!target.ok) return target.res;
+    return handleConfigV1Apply(c, deps, target.workspaceId!);
+  });
+
   const { flushPendingLinkClicks } = mountPublicLinkRoutes(app, deps);
   app.get("/metrics", async (c) => {
     if (!deps.adminKey || !safeEqual(c.req.header("authorization") ?? "", `Bearer ${deps.adminKey}`)) return c.json({ error: "unauthorized" }, 401);
@@ -438,13 +894,7 @@ function adminApp(deps: Deps) {
   });
 
   const adapterOf = (type: string) => (Object.hasOwn(deps.adapters, type) ? deps.adapters[type] : undefined);
-  const workspaceOf = async (ref: string) => {
-    const isUuid = UUID_RE.test(ref);
-    if (!isUuid && !/^[a-z0-9][a-z0-9-]{1,62}$/.test(ref)) return undefined;
-    const matches = await deps.db.select().from(workspaces)
-      .where(isUuid ? or(eq(workspaces.id, ref), eq(workspaces.slug, ref)) : eq(workspaces.slug, ref)).limit(2);
-    return matches.length === 1 ? matches[0] : undefined;
-  };
+  const workspaceOf = (ref: string) => resolveWorkspaceByRef(deps, ref);
   const destOf = async (workspaceId: string, id: string): Promise<DestinationRow | undefined> => {
     if (!UUID_RE.test(id)) return undefined;
     const [d] = await deps.db.select().from(destinations).where(and(eq(destinations.id, id), eq(destinations.workspaceId, workspaceId)));
@@ -452,6 +902,14 @@ function adminApp(deps: Deps) {
   };
   const view = (d: DestinationRow) => ({ id: d.id, type: d.type, name: d.name, enabled: d.enabled, config: d.config, event_filter: d.eventFilter, consent_category: d.consentCategory, test_mode: d.testMode, credential_ref: d.credentialRef, needs_reauth: d.needsReauthAt !== null, paused_reason: d.pausedReason, retry_window_hours: d.retryWindowHours, updated_at: d.updatedAt });
 
+  admin.get("/config/schema.json", (c) => {
+    c.header("cache-control", "no-store");
+    return c.json(getConnectionsConfigJsonSchema());
+  });
+  admin.get("/mcp/manifest", (c) => {
+    c.header("cache-control", "no-store");
+    return c.json(buildConnectionsMcpManifest());
+  });
   admin.get("/destinations/catalog", (c) => c.json({ destinations: Object.values(deps.adapters).map((a) => describeAdapter(a)) }));
 
   admin.post("/workspaces", async (c) => {
@@ -949,6 +1407,22 @@ function adminApp(deps: Deps) {
     if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 200" }, 400);
     return c.json(await listEngineRejections(deps, w.id, { orderId: q.order_id, limit: limit.value }));
   });
+  admin.get("/workspaces/:ws/config/schema.json", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    c.header("cache-control", "no-store");
+    return c.json(getConnectionsConfigJsonSchema());
+  });
+  admin.get("/workspaces/:ws/config/export", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    return handleConfigV1Export(c, deps, w.id);
+  });
+  admin.post("/workspaces/:ws/config/validate", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    return handleConfigV1Validate(c, deps, w.id);
+  });
   admin.get("/workspaces/:ws/config", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
@@ -965,6 +1439,9 @@ function adminApp(deps: Deps) {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
     const body = await c.req.json().catch(() => null);
+    if (hasV1DiffSignals(body)) {
+      return handleConfigV1Diff(c, deps, w.id, body);
+    }
     const desired = body && typeof body === "object" && "config" in body ? (body as { config: unknown }).config : body;
     try {
       const res = await diffWorkspaceConfig(deps, w.id, desired);
@@ -984,6 +1461,9 @@ function adminApp(deps: Deps) {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
     const body = await c.req.json().catch(() => null);
+    if (hasV1ApplySignals(c, body)) {
+      return handleConfigV1Apply(c, deps, w.id, body);
+    }
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       return c.json({ error: "invalid_body" }, 400);
     }

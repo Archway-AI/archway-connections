@@ -1,0 +1,44 @@
+{
+  "schema": "archway.agent_pack.v1",
+  "package": "@archwayai/connections-mcp",
+  "package_version": "0.2.0",
+  "config_schema": "archway.connections.config.v1",
+  "files": {
+    "AGENTS.md": {
+      "sha256": "sha256:db354458db3b5e175980e5bc3218226399a63f708be884e5dcaf41426fa1f787",
+      "bytes": 1140
+    },
+    "config.json": {
+      "sha256": "sha256:3cc11e85495955296ad4461ec19f7a1e2b918e7fe7a14376342dd976b3a0fc53",
+      "bytes": 3470
+    },
+    "evals/config-pack-evals.json": {
+      "sha256": "sha256:64f8cde71a0a3f8185b7a8e16d5f98dbe6580f89f4df8cad1b798c1ec0993948",
+      "bytes": 5087
+    },
+    "mcp.json": {
+      "sha256": "sha256:395540b4587d2f9370a86d60e33b342a4ae216e4a1571ab371afff2e2d4fdb29",
+      "bytes": 373
+    },
+    "overlays/production.json": {
+      "sha256": "sha256:b782cc4705e7afe8aeb98bd99acf5482aca0f53e6e592285780b6d040ca5b677",
+      "bytes": 612
+    },
+    "overlays/staging.json": {
+      "sha256": "sha256:dcad6f5f6919e86417543aff86961b9e22df46300a0b7af5c01507a511fa2bcf",
+      "bytes": 661
+    },
+    "permissions.json": {
+      "sha256": "sha256:af9207d4c0603164e8ec9dcf93ca61019e62c6be6852ceeb48b4cbde7e3096b6",
+      "bytes": 660
+    },
+    "skills/connections-config-ops/SKILL.md": {
+      "sha256": "sha256:b60e2dd6d556a517dfa41c438ea2ecb1adb69dda12ddecc916c086039c143366",
+      "bytes": 1223
+    },
+    "templates/tracking-plan-policy.md": {
+      "sha256": "sha256:90ac64f8f3d0f3cb6bc0c94bfec1283003d041fbb1417047b96a14f3a1cd0714",
+      "bytes": 649
+    }
+  }
+}

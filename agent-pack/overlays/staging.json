@@ -1,0 +1,28 @@
+{
+  "resources": {
+    "sources": [
+      {
+        "name": "Storefront Web",
+        "environment": "preview",
+        "rateLimitPerMinute": 300
+      }
+    ],
+    "destinations": [
+      {
+        "name": "Orders Webhook",
+        "enabled": false,
+        "testMode": true,
+        "config": {
+          "url": "https://staging-hooks.northwind-goods.example/v1/events"
+        },
+        "credentialRef": {
+          "$secretRef": "env:northwind_goods_orders_wh_staging"
+        }
+      }
+    ],
+    "linkDomain": {
+      "customDomain": "go.staging.northwind-goods.example",
+      "defaultFallbackUrl": "https://staging.northwind-goods.example"
+    }
+  }
+}

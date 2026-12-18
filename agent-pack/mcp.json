@@ -1,0 +1,18 @@
+{
+  "schema": "archway.mcp_client.v1",
+  "mcpServers": {
+    "archway-connections": {
+      "transport": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@archwayai/connections-mcp",
+        "mcp"
+      ],
+      "env": {
+        "CONNECTIONS_URL": "https://connections.example.com",
+        "CONNECTIONS_MCP_ALLOW_MUTATIONS": "0"
+      }
+    }
+  }
+}

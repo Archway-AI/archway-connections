@@ -1,9 +1,23 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
 import { signWebhookBody } from "@archwayai/connections-spec";
-import { AdminApiError, ConnectionsAdminClient, ConnectionsMcpServer, runCli } from "./index.ts";
+import {
+  AdminApiError,
+  auditConnectionsPermissions,
+  ConnectionsAdminClient,
+  ConnectionsMcpServer,
+  createConnectionsTools,
+  initConnectionsAgentPack,
+  KNOWN_CONNECTIONS_MCP_TOOLS,
+  MUTATING_CONNECTIONS_MCP_TOOLS,
+  runCli,
+  verifyConnectionsAgentPack,
+} from "./index.ts";
 
 const FIXED_NOW = new Date("2026-12-11T16:30:00Z");
 
@@ -122,12 +136,24 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
 
     // tools/list returns all tools with clean JSON Schemas and annotations
     const tools = (replies[2]!.result as { tools: { name: string; inputSchema: unknown; annotations: { readOnlyHint: boolean } }[] }).tools;
-    assert.equal(tools.length, 75);
-    assert.equal(new Set(tools.map(t => t.name)).size, 75);
-    for (const name of ["connections_validate_config", "connections_export_config", "connections_diff_config"]) {
-      assert.equal(tools.find(t => t.name === name)?.annotations.readOnlyHint, true);
+    assert.equal(tools.length, 82);
+    assert.equal(new Set(tools.map(t => t.name)).size, 82);
+    assert.deepEqual([...new Set(tools.map((t) => t.name))].sort(), [...KNOWN_CONNECTIONS_MCP_TOOLS].sort());
+    for (const name of [
+      "connections_validate_config",
+      "connections_export_config",
+      "connections_diff_config",
+      "connections_config_schema",
+      "connections_config_export",
+      "connections_config_validate",
+      "connections_config_diff",
+      "connections_permissions_audit",
+      "connections_pack_verify",
+    ]) {
+      assert.equal(tools.find(t => t.name === name)?.annotations.readOnlyHint, true, name);
     }
     assert.equal(tools.find(t => t.name === "connections_apply_config")?.annotations.readOnlyHint, false);
+    assert.equal(tools.find(t => t.name === "connections_config_apply")?.annotations.readOnlyHint, false);
     assert.equal(tools.find((t) => t.name === "connections_update_destination_money")?.annotations.readOnlyHint, false);
     for (const name of ["connections_describe_fields", "connections_money"]) {
       assert.deepEqual(tools.find((t) => t.name === name)?.annotations, {
@@ -450,5 +476,511 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
     assert.equal(execMat.code, 0, execMat.err);
     assert.equal((JSON.parse(execMat.out) as { status: string }).status, "executed");
     assert.equal((calls.at(-1)!.body as { emit_cohort_events: boolean }).emit_cohort_events, true);
+  });
+
+  it("exposes Estate Config-as-Code v1 MCP tools, resource URI, CLI commands, drift exit codes, and invocation logging", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "connections-mcp-v1-"));
+    try {
+      assert.equal(createConnectionsTools().size, 82);
+      const packDir = resolve(import.meta.dirname, "..", "..", "..", "agent-pack");
+      const configPath = join(packDir, "config.json");
+      const stagingPath = join(packDir, "overlays", "staging.json");
+      const baseConfig = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
+      const stagingOverlay = JSON.parse(readFileSync(stagingPath, "utf8")) as Record<string, unknown>;
+
+      const planHashClean = `sha256:${"a".repeat(64)}`;
+      const planHashDrift = `sha256:${"b".repeat(64)}`;
+      const rev1 = `sha256:${"1".repeat(64)}`;
+      const rev2 = `sha256:${"2".repeat(64)}`;
+
+      const requests: Array<{ method: string; url: string; headers: Record<string, string>; body?: unknown }> = [];
+      let simulateDrift = false;
+      const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        const headers: Record<string, string> = {};
+        new Headers(init?.headers).forEach((v, k) => { headers[k.toLowerCase()] = v; });
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+        requests.push({ method, url, headers, body });
+
+        if (url.endsWith("/config/export")) {
+          return Response.json({
+            schema: "archway.connections.config.v1",
+            schema_version: "1",
+            revision: rev1,
+            content_sha256: "1".repeat(64),
+            config: baseConfig,
+            cdp_enabled: false,
+          });
+        }
+        if (url.endsWith("/config/diff")) {
+          return Response.json({
+            ok: true,
+            schema: "archway.connections.config.v1",
+            schema_version: "1",
+            current_revision: rev1,
+            desired_revision: simulateDrift ? rev2 : rev1,
+            plan_hash: simulateDrift ? planHashDrift : planHashClean,
+            prune: Boolean((body as { prune?: boolean } | undefined)?.prune),
+            has_changes: simulateDrift,
+            summary: { create: simulateDrift ? 1 : 0, update: 0, delete: 0, unchanged: 1 },
+            risk: { level: simulateDrift ? "low" : "none", reasons: [] },
+            changes: [],
+            unmanaged: [],
+            warnings: [],
+          });
+        }
+        if (url.endsWith("/config/apply")) {
+          const b = body as { dry_run?: boolean };
+          return Response.json({
+            ok: true,
+            schema: "archway.connections.config.v1",
+            schema_version: "1",
+            dry_run: b.dry_run !== false,
+            applied: b.dry_run === false,
+            idempotent_replay: false,
+            previous_revision: rev1,
+            revision: b.dry_run === false ? rev2 : rev1,
+            content_sha256: b.dry_run === false ? "2".repeat(64) : "1".repeat(64),
+            plan_hash: planHashDrift,
+            plan: { has_changes: true, summary: { create: 1, update: 0, delete: 0, unchanged: 0 } },
+            config: baseConfig,
+            rollback_snapshot: baseConfig,
+            applied_counts: b.dry_run === false ? { destinations: 1 } : {},
+            warnings: [],
+          });
+        }
+        return Response.json({ error: { code: "NOT_FOUND", message: "missing" } }, { status: 404 });
+      }) as typeof fetch;
+
+      const client = new ConnectionsAdminClient({
+        baseUrl: "https://api.example.com",
+        adminKey: "adm_v1_secret_token",
+        fetch: mockFetch,
+      });
+
+      // MCP resources/list and resources/read include archway://connections/config/schema
+      const mcp = new ConnectionsMcpServer({
+        ctx: { client, allowMutations: false, env: {}, now: () => FIXED_NOW },
+      });
+      const resList = (await mcp.handleMessage({ jsonrpc: "2.0", id: 1, method: "resources/list" }))?.result as {
+        resources: Array<{ uri: string }>;
+      };
+      assert.ok(resList.resources.some((r) => r.uri === "archway://connections/config/schema"));
+      const resRead = (await mcp.handleMessage({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "resources/read",
+        params: { uri: "archway://connections/config/schema" },
+      }))?.result as { contents: Array<{ text: string }> };
+      assert.equal(JSON.parse(resRead.contents[0]!.text).$schema, "https://json-schema.org/draft/2020-12/schema");
+
+      // MCP connections_config_validate offline with overlay
+      const valRes = (await mcp.handleMessage({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "connections_config_validate", arguments: { config: baseConfig, overlay: stagingOverlay } },
+      }))?.result as { isError?: boolean; structuredContent: { valid: boolean; content_sha256: string } };
+      assert.equal(valRes.isError, undefined);
+      assert.equal(valRes.structuredContent.valid, true);
+      assert.match(valRes.structuredContent.content_sha256, /^[0-9a-f]{64}$/);
+
+      // MCP connections_config_apply defaults dry_run=true!
+      const defaultApply = (await mcp.handleMessage({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "connections_config_apply", arguments: { workspace: "shop", config: baseConfig } },
+      }))?.result as { structuredContent: { dry_run: boolean; applied: boolean } };
+      assert.equal(defaultApply.structuredContent.dry_run, true);
+      assert.equal(defaultApply.structuredContent.applied, false);
+
+      // MCP live apply without confirm -> Decision Card proposal_required
+      simulateDrift = true;
+      const proposal = (await mcp.handleMessage({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "connections_config_apply", arguments: { workspace: "shop", config: baseConfig, dry_run: false } },
+      }))?.result as { structuredContent: { status: string; decision_card: { payload: { plan_hash: string } } } };
+      assert.equal(proposal.structuredContent.status, "proposal_required");
+      assert.equal(proposal.structuredContent.decision_card.payload.plan_hash, planHashDrift);
+
+      // MCP live apply with confirm=true & allowMutations=false -> mutations_disabled
+      const denied = (await mcp.handleMessage({
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: {
+          name: "connections_config_apply",
+          arguments: { workspace: "shop", config: baseConfig, dry_run: false, confirm: true, plan_hash: planHashDrift },
+        },
+      }))?.result as { isError?: boolean; structuredContent: { status: string } };
+      assert.equal(denied.isError, true);
+      assert.equal(denied.structuredContent.status, "mutations_disabled");
+
+      // MCP live apply with confirm=true & allowMutations=true but missing plan_hash -> approval_mismatch
+      const liveMcp = new ConnectionsMcpServer({
+        ctx: { client, allowMutations: true, env: {}, now: () => FIXED_NOW },
+      });
+      const noHash = (await liveMcp.handleMessage({
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "connections_config_apply", arguments: { workspace: "shop", config: baseConfig, dry_run: false, confirm: true } },
+      }))?.result as { isError?: boolean; structuredContent: { status: string; error: string } };
+      assert.equal(noHash.isError, true);
+      assert.equal(noHash.structuredContent.error, "PLAN_HASH_REQUIRED");
+
+      // MCP live apply with confirm=true + plan_hash + expected_revision + idempotency_key -> executes & sends headers!
+      const executed = (await liveMcp.handleMessage({
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: {
+          name: "connections_config_apply",
+          arguments: {
+            workspace: "shop",
+            config: baseConfig,
+            overlay: stagingOverlay,
+            dry_run: false,
+            confirm: true,
+            plan_hash: planHashDrift,
+            expected_revision: rev1,
+            idempotency_key: "idem-mcp-1",
+          },
+        },
+      }))?.result as { isError?: boolean; structuredContent: { status: string; applied: boolean } };
+      assert.equal(executed.isError, undefined);
+      assert.equal(executed.structuredContent.status, "executed");
+      assert.equal(executed.structuredContent.applied, true);
+      const lastReq = requests.at(-1)!;
+      assert.equal(new URL(lastReq.url).pathname, "/v1/config/apply");
+      assert.equal(lastReq.headers["x-archway-workspace"], "shop");
+      assert.equal(lastReq.headers["if-match"], `"${rev1}"`);
+      assert.equal(lastReq.headers["idempotency-key"], "idem-mcp-1");
+      assert.ok(requests.some((r) => new URL(r.url).pathname === "/v1/config/diff" && r.headers["x-archway-workspace"] === "shop"));
+
+      // P2-2: connections_config_validate with explicit workspace fails when no client is configured (no silent offline downgrade)
+      const offlineMcp = new ConnectionsMcpServer({
+        ctx: { client: undefined, allowMutations: false, env: {}, now: () => FIXED_NOW },
+      });
+      const missingClientVal = (await offlineMcp.handleMessage({
+        jsonrpc: "2.0",
+        id: 81,
+        method: "tools/call",
+        params: { name: "connections_config_validate", arguments: { workspace: "shop", config: baseConfig } },
+      }))?.result as { isError?: boolean };
+      assert.equal(missingClientVal.isError, true);
+
+      // CLI helper
+      const run = async (argv: string[], env: Record<string, string> = {}) => {
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        let out = "";
+        let err = "";
+        stdout.on("data", (d) => { out += String(d); });
+        stderr.on("data", (d) => { err += String(d); });
+        const code = await runCli(argv, { stdin: new PassThrough(), stdout, stderr, env, fetch: mockFetch, now: () => FIXED_NOW });
+        return { code, out, err };
+      };
+      const apiEnv = { CONNECTIONS_URL: "https://api.example.com", CONNECTIONS_ADMIN_KEY: "adm_v1_secret_token" };
+
+      // CLI config schema + --compact
+      const schemaRes = await run(["config", "schema", "--json", "--compact"]);
+      assert.equal(schemaRes.code, 0, schemaRes.err);
+      assert.equal(schemaRes.out.trim().includes("\n"), false);
+      assert.equal(JSON.parse(schemaRes.out).$schema, "https://json-schema.org/draft/2020-12/schema");
+
+      // CLI config drift: exit 0 clean, exit 2 drift detected, exit 1 on typed error
+      simulateDrift = false;
+      const driftClean = await run(["config", "drift", "shop", "--config-file", configPath, "--overlay", stagingPath], apiEnv);
+      assert.equal(driftClean.code, 0, driftClean.err);
+      assert.equal(JSON.parse(driftClean.out).has_changes, false);
+
+      simulateDrift = true;
+      const driftDetected = await run(["config", "drift", "shop", "--config-file", configPath, "--overlay", stagingPath], apiEnv);
+      assert.equal(driftDetected.code, 2, driftDetected.err);
+      assert.equal(JSON.parse(driftDetected.out).has_changes, true);
+
+      const driftMissingFile = await run(["config", "drift", "shop", "--config-file", join(tmpDir, "missing.json")], apiEnv);
+      assert.equal(driftMissingFile.code, 1);
+      assert.equal(typeof JSON.parse(driftMissingFile.err).error.code, "string");
+
+      // P2-3: config drift parse/usage errors return exit 1 (so exit 2 exclusively means drift!)
+      const driftUnknownFlag = await run(["config", "drift", "shop", "--unknown-flag-xyz"], apiEnv);
+      assert.equal(driftUnknownFlag.code, 1);
+
+      // P2-3: dry-run config apply without --confirm that errors early does NOT write to ARCHWAY_CLI_LOG_PATH
+      const earlyErrLogPath = join(tmpDir, "early-err-invocations.jsonl");
+      const earlyErrApply = await run(
+        ["config", "apply", "shop", "--config-file", join(tmpDir, "missing.json")],
+        { ...apiEnv, ARCHWAY_CLI_LOG_PATH: earlyErrLogPath, AGENT_TOOL_CALL_ID: "tc_early_dry" },
+      );
+      assert.equal(earlyErrApply.code, 1);
+      assert.equal(existsSync(earlyErrLogPath), false);
+
+      // CLI invocation logging: dry-run logs to stderr ONLY (zero writes to ARCHWAY_CLI_LOG_PATH, zero secrets/args)
+      const logPath = join(tmpDir, "cli-invocations.jsonl");
+      const dryRunApply = await run(
+        ["config", "apply", "shop", "--config-file", configPath, "--dry-run"],
+        { ...apiEnv, ARCHWAY_CLI_LOG_PATH: logPath, AGENT_TOOL_CALL_ID: "tc_dry_001" },
+      );
+      assert.equal(dryRunApply.code, 0);
+      assert.equal(existsSync(logPath), false);
+      const dryLogLine = JSON.parse(dryRunApply.err.trim()) as Record<string, unknown>;
+      assert.equal(dryLogLine.command, "config.apply");
+      assert.equal(dryLogLine.tool_call_id, "tc_dry_001");
+      assert.equal(dryLogLine.mutated, false);
+      assert.equal(dryLogLine.exit_code, 0);
+      assert.equal(dryRunApply.err.includes("adm_v1_secret_token"), false);
+      assert.equal(dryRunApply.err.includes(configPath), false);
+
+      // Live apply appends to ARCHWAY_CLI_LOG_PATH with mutated: true and zero secrets/args
+      const liveApply = await run(
+        [
+          "config", "apply", "shop",
+          "--config-file", configPath,
+          "--confirm",
+          "--plan-hash", planHashDrift,
+          "--expected-revision", rev1,
+          "--idempotency-key", "idem-cli-1",
+        ],
+        {
+          ...apiEnv,
+          CONNECTIONS_MCP_ALLOW_MUTATIONS: "1",
+          ARCHWAY_CLI_LOG_PATH: logPath,
+          AGENT_TOOL_CALL_ID: "tc_live_002",
+        },
+      );
+      assert.equal(liveApply.code, 0, liveApply.err);
+      assert.equal(existsSync(logPath), true);
+      const liveLog = JSON.parse(readFileSync(logPath, "utf8").trim()) as Record<string, unknown>;
+      assert.equal(liveLog.command, "config.apply");
+      assert.equal(liveLog.tool_call_id, "tc_live_002");
+      assert.equal(liveLog.mutated, true);
+      assert.equal(liveLog.exit_code, 0);
+      assert.equal(readFileSync(logPath, "utf8").includes("adm_v1_secret_token"), false);
+      assert.equal(readFileSync(logPath, "utf8").includes("idem-cli-1"), false);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies committed agent-pack and fails closed on tamper, byte mismatch, symlink, wildcard, SKILL escalation, or raw secret", async () => {
+    const committedPack = resolve(import.meta.dirname, "..", "..", "..", "agent-pack");
+    const verified = verifyConnectionsAgentPack(committedPack);
+    assert.equal(verified.ok, true, JSON.stringify(verified.issues));
+    assert.equal(verified.evals_passed >= 5, true);
+    const audited = auditConnectionsPermissions(committedPack);
+    assert.equal(audited.ok, true, JSON.stringify(audited.issues));
+
+    const tmpDir = mkdtempSync(join(tmpdir(), "connections-pack-test-"));
+    try {
+      // init creates a verified pack and refuses overwriting without --force
+      const initDir = join(tmpDir, "scaffolded");
+      const initRes = initConnectionsAgentPack(initDir, { brand: "Acme Commerce" });
+      assert.equal(initRes.ok, true);
+      assert.equal(verifyConnectionsAgentPack(initDir).ok, true);
+      assert.equal(initConnectionsAgentPack(initDir, { brand: "Acme Commerce" }).code, "TARGET_NOT_EMPTY");
+      assert.equal(initConnectionsAgentPack(initDir, { brand: "Acme Commerce", force: true }).ok, true);
+
+      // 1. Tampered file fails checksum & byte-size check
+      const tampered = join(tmpDir, "tampered");
+      cpSync(committedPack, tampered, { recursive: true });
+      writeFileSync(join(tampered, "AGENTS.md"), `${readFileSync(join(tampered, "AGENTS.md"), "utf8")}\nextra\n`);
+      const tamperRes = verifyConnectionsAgentPack(tampered);
+      assert.equal(tamperRes.ok, false);
+      assert.ok(tamperRes.issues.some((i) => i.code === "CHECKSUM_MISMATCH"));
+      assert.ok(tamperRes.issues.some((i) => i.code === "BYTE_SIZE_MISMATCH"));
+
+      // 2. Unlisted extra file fails
+      const extra = join(tmpDir, "extra");
+      cpSync(committedPack, extra, { recursive: true });
+      writeFileSync(join(extra, "stray.txt"), "unlisted");
+      const extraRes = verifyConnectionsAgentPack(extra);
+      assert.equal(extraRes.ok, false);
+      assert.ok(extraRes.issues.some((i) => i.code === "UNLISTED_FILE"));
+
+      // 3. Symlink fails closed
+      const sym = join(tmpDir, "symlinked");
+      cpSync(committedPack, sym, { recursive: true });
+      symlinkSync(join(sym, "AGENTS.md"), join(sym, "link.md"));
+      const symRes = verifyConnectionsAgentPack(sym);
+      assert.equal(symRes.ok, false);
+      assert.ok(symRes.issues.some((i) => i.code === "SYMLINK_FORBIDDEN"));
+
+      // 4. Wildcard permission & non-deny default_policy fail audit
+      const wild = join(tmpDir, "wildcard");
+      cpSync(committedPack, wild, { recursive: true });
+      const perms = JSON.parse(readFileSync(join(wild, "permissions.json"), "utf8")) as Record<string, unknown>;
+      perms.default_policy = "allow";
+      perms.allow = ["connections_*"];
+      writeFileSync(join(wild, "permissions.json"), JSON.stringify(perms, null, 2));
+      const wildAudit = auditConnectionsPermissions(wild);
+      assert.equal(wildAudit.ok, false);
+      assert.ok(wildAudit.issues.some((i) => i.code === "DEFAULT_POLICY_NOT_DENY"));
+      assert.ok(wildAudit.issues.some((i) => i.code === "WILDCARD_PERMISSION_FORBIDDEN"));
+
+      // 5. SKILL.md requesting a tool outside permissions.json allow fails
+      const esc = join(tmpDir, "skill-escalation");
+      cpSync(committedPack, esc, { recursive: true });
+      const skillPath = join(esc, "skills", "connections-config-ops", "SKILL.md");
+      writeFileSync(
+        skillPath,
+        readFileSync(skillPath, "utf8").replace(
+          "  - connections_pack_verify",
+          "  - connections_pack_verify\n  - connections_config_apply",
+        ),
+      );
+      const escRes = verifyConnectionsAgentPack(esc);
+      assert.equal(escRes.ok, false);
+      assert.ok(escRes.issues.some((i) => i.code === "SKILL_TOOL_NOT_ALLOWED"));
+
+      // 6. Raw secret injected into pack file fails
+      const leak = join(tmpDir, "raw-secret");
+      cpSync(committedPack, leak, { recursive: true });
+      const synthToken = ["sk", "live", "9876543210abcdef"].join("_");
+      writeFileSync(join(leak, "AGENTS.md"), `${readFileSync(join(leak, "AGENTS.md"), "utf8")}\n${synthToken}\n`);
+      const leakRes = verifyConnectionsAgentPack(leak);
+      assert.equal(leakRes.ok, false);
+      assert.ok(leakRes.issues.some((i) => i.code === "RAW_SECRET_FORBIDDEN"));
+
+      // CLI pack verify & permissions audit commands
+      const runPackCli = async (argv: string[]) => {
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        let out = "";
+        let err = "";
+        stdout.on("data", (d) => { out += String(d); });
+        stderr.on("data", (d) => { err += String(d); });
+        const code = await runCli(argv, { stdin: new PassThrough(), stdout, stderr, env: {}, now: () => FIXED_NOW });
+        return { code, out, err };
+      };
+      assert.equal((await runPackCli(["pack", "verify", committedPack])).code, 0);
+      assert.equal((await runPackCli(["permissions", "audit", committedPack])).code, 0);
+      assert.equal((await runPackCli(["pack", "verify", tampered])).code, 1);
+      assert.equal((await runPackCli(["permissions", "audit", wild])).code, 1);
+
+      // P1-3: mcp.json rejects literal secrets, unsafe CONNECTIONS_MCP_ALLOW_MUTATIONS=1, and URL credentials; accepts ${ENV_VAR} placeholders
+      const badMcp = join(tmpDir, "bad-mcp");
+      cpSync(committedPack, badMcp, { recursive: true });
+      writeFileSync(
+        join(badMcp, "mcp.json"),
+        JSON.stringify(
+          {
+            schema: "archway.mcp_client.v1",
+            mcpServers: {
+              "archway-connections": {
+                transport: "http",
+                url: `https://${["usr", "pw123"].join(":")}@connections.example.com/mcp`,
+                env: {
+                  CONNECTIONS_ADMIN_KEY: "literal-admin-key-not-placeholder",
+                  CONNECTIONS_MCP_ALLOW_MUTATIONS: "1",
+                },
+                headers: {
+                  Authorization: "Bearer literal-bearer-token",
+                },
+              },
+            },
+          },
+          null,
+          2,
+        ),
+      );
+      const badMcpAudit = auditConnectionsPermissions(badMcp);
+      assert.equal(badMcpAudit.ok, false);
+      assert.ok(badMcpAudit.issues.some((i) => i.code === "UNSAFE_MCP_MUTATIONS_ENABLED"));
+      assert.ok(badMcpAudit.issues.some((i) => i.code === "RAW_SECRET_FORBIDDEN" && i.path.includes("CONNECTIONS_ADMIN_KEY")));
+      assert.ok(badMcpAudit.issues.some((i) => i.code === "RAW_SECRET_FORBIDDEN" && i.path.includes("Authorization")));
+      assert.ok(badMcpAudit.issues.some((i) => i.code === "RAW_SECRET_FORBIDDEN" && i.path.includes("url")));
+
+      const goodPlaceholderMcp = join(tmpDir, "good-placeholder-mcp");
+      cpSync(committedPack, goodPlaceholderMcp, { recursive: true });
+      writeFileSync(
+        join(goodPlaceholderMcp, "mcp.json"),
+        JSON.stringify(
+          {
+            schema: "archway.mcp_client.v1",
+            mcpServers: {
+              "archway-connections": {
+                transport: "http",
+                url: "https://connections.example.com/mcp",
+                env: {
+                  CONNECTIONS_ADMIN_KEY: "${CONNECTIONS_ADMIN_KEY}",
+                  CONNECTIONS_MCP_ALLOW_MUTATIONS: "0",
+                },
+                headers: {
+                  Authorization: "Bearer ${CONNECTIONS_ADMIN_KEY}",
+                },
+              },
+            },
+          },
+          null,
+          2,
+        ),
+      );
+      const goodMcpAudit = auditConnectionsPermissions(goodPlaceholderMcp);
+      assert.equal(goodMcpAudit.ok, true, JSON.stringify(goodMcpAudit.issues));
+
+      // P1-6: verifyConnectionsAgentPack returns immediately on symlink WITHOUT reading files; auditConnectionsPermissions rejects symlinked files/root
+      const symTarget = join(tmpDir, "dangling-symlink-pack");
+      cpSync(committedPack, symTarget, { recursive: true });
+      rmSync(join(symTarget, "permissions.json"));
+      symlinkSync(join(tmpDir, "does-not-exist-anywhere"), join(symTarget, "permissions.json"));
+      const symVerify = verifyConnectionsAgentPack(symTarget);
+      assert.equal(symVerify.ok, false);
+      assert.deepEqual(
+        symVerify.issues.map((i) => i.code),
+        ["SYMLINK_FORBIDDEN"],
+      );
+      const symAudit = auditConnectionsPermissions(symTarget);
+      assert.equal(symAudit.ok, false);
+      assert.ok(symAudit.issues.some((i) => i.code === "SYMLINK_FORBIDDEN" && i.path === "permissions.json"));
+
+      const symRoot = join(tmpDir, "symlink-root");
+      symlinkSync(committedPack, symRoot);
+      const symRootAudit = auditConnectionsPermissions(symRoot);
+      assert.equal(symRootAudit.ok, false);
+      assert.equal(symRootAudit.issues[0]?.code, "SYMLINK_FORBIDDEN");
+
+      // P2-7: column-0 YAML list in SKILL.md, nested skills/a/b/SKILL.md, and mutating tool approval gate audit
+      const nestedSkillPack = join(tmpDir, "nested-skill-pack");
+      cpSync(committedPack, nestedSkillPack, { recursive: true });
+      mkdirSync(join(nestedSkillPack, "skills", "nested", "ops"), { recursive: true });
+      writeFileSync(
+        join(nestedSkillPack, "skills", "nested", "ops", "SKILL.md"),
+        "---\nname: nested-ops\ndescription: Nested skill\nallowed-tools:\n- connections_config_export\n- connections_config_apply\n---\n# Nested\n",
+      );
+      const nestedVerify = verifyConnectionsAgentPack(nestedSkillPack);
+      assert.equal(nestedVerify.ok, false);
+      assert.ok(
+        nestedVerify.issues.some(
+          (i) => i.code === "SKILL_TOOL_NOT_ALLOWED" && i.path === "skills/nested/ops/SKILL.md",
+        ),
+      );
+
+      // P2-7: MUTATING_CONNECTIONS_MCP_TOOLS matches every write tool in createConnectionsTools(), and ungated mutating tool in allow fails audit
+      const registryTools = createConnectionsTools();
+      const writeToolNames = [...registryTools.values()]
+        .filter((t) => !t.annotations.readOnlyHint)
+        .map((t) => t.name)
+        .sort();
+      assert.deepEqual([...MUTATING_CONNECTIONS_MCP_TOOLS].sort(), writeToolNames);
+
+      const ungatedMut = join(tmpDir, "ungated-mutation");
+      cpSync(committedPack, ungatedMut, { recursive: true });
+      const mutPerms = JSON.parse(readFileSync(join(ungatedMut, "permissions.json"), "utf8")) as {
+        allow: string[];
+      };
+      mutPerms.allow.push("connections_apply_config");
+      writeFileSync(join(ungatedMut, "permissions.json"), JSON.stringify(mutPerms, null, 2));
+      const mutAudit = auditConnectionsPermissions(ungatedMut);
+      assert.equal(mutAudit.ok, false);
+      assert.ok(mutAudit.issues.some((i) => i.code === "MISSING_MUTATION_APPROVAL_GATE"));
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

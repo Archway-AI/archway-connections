@@ -6,12 +6,16 @@ import {
   lookupEventFields, parseEvent, PROTOCOL_VERSION, toMinor, verifyWebhookSignature,
 } from "@archwayai/connections-spec";
 import {
-  CdpListSchema, evaluateFilter, FilterInputSchema, formatFilterExpression, MoneyMappingSchema,
-  validateConnectionsAsset, validateConnectionsConfig, validateExternalWarehouseSql, validateReadOnlySql,
+  CdpListSchema, CONFIG_V1_REVISION_PATTERN, CONNECTIONS_CONFIG_V1_SCHEMA_ID, CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+  ConnectionsConfigOverlayError, evaluateFilter, FilterInputSchema, formatFilterExpression,
+  getConnectionsConfigJsonSchema, mergeConnectionsConfigOverlay, MoneyMappingSchema,
+  validateConnectionsAsset, validateConnectionsConfig, validateConnectionsConfigV1,
+  validateExternalWarehouseSql, validateReadOnlySql,
 } from "@archwayai/connections-sdk";
 import { z } from "zod";
 import { AdminApiError, CDP_ASSET_KINDS, CdpUseContext, DestinationMoneyRevision, isCdpTraitKey } from "./admin-client.ts";
 import type { ConnectionsAdminClient } from "./admin-client.ts";
+import { auditConnectionsPermissions, verifyConnectionsAgentPack } from "./agent-pack.ts";
 import { buildDecisionCard, gateMutation } from "./decision.ts";
 
 export type ToolAnnotations = {
@@ -1296,6 +1300,230 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
         if (blocked) return blocked;
         const result = await client.applyWorkspaceConfig(input.workspace, normalizedPayload, { dryRun: false });
         return { status: "executed", decision_id: card.id, result };
+      },
+    },
+    // ---- Estate Config-as-Code v1 (`archway.connections.config.v1`) & Agent Pack Tools ----
+    {
+      name: "connections_config_schema",
+      description: "Return the Draft 2020-12 JSON Schema for archway.connections.config.v1.",
+      inputSchema: z.strictObject({}),
+      annotations: READ_LOCAL,
+      async execute() {
+        return getConnectionsConfigJsonSchema();
+      },
+    },
+    {
+      name: "connections_config_export",
+      description:
+        "Export a workspace's canonical, secret-free archway.connections.config.v1 configuration with deterministic content_sha256 and revision.",
+      inputSchema: z.strictObject({ workspace: WorkspaceRef }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return requireClient(ctx).exportWorkspaceConfigV1(input.workspace);
+      },
+    },
+    {
+      name: "connections_config_validate",
+      description:
+        "Validate an archway.connections.config.v1 (or legacy archway.connections.config/1) document with an optional overlay and zero side effects.",
+      inputSchema: z.strictObject({
+        config: z.record(z.string(), z.unknown()).describe("Config document to validate"),
+        overlay: z.record(z.string(), z.unknown()).optional().describe("Optional environment overlay"),
+        workspace: WorkspaceRef.optional().describe("Optional workspace for live server adapter & CDP validation"),
+      }),
+      annotations: READ_LOCAL,
+      async execute(input, ctx) {
+        if (input.workspace !== undefined) {
+          return requireClient(ctx).validateWorkspaceConfigV1(input.workspace, input.config, { overlay: input.overlay });
+        }
+        let candidate: unknown = input.config;
+        let adaptedFrom: string | undefined;
+        if (input.overlay !== undefined) {
+          const base = validateConnectionsConfigV1(input.config);
+          adaptedFrom = base.adapted_from;
+          if (!base.valid || !base.canonical) return base;
+          try {
+            candidate = mergeConnectionsConfigOverlay(base.canonical, input.overlay);
+          } catch (err) {
+            if (err instanceof ConnectionsConfigOverlayError) {
+              return {
+                valid: false,
+                schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+                schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+                canonical: null,
+                content_sha256: null,
+                revision: null,
+                ...(adaptedFrom ? { adapted_from: adaptedFrom } : {}),
+                issues: [{ path: err.path, severity: "error", code: err.code, message: err.message }],
+                warnings: [],
+              };
+            }
+            throw err;
+          }
+        }
+        const checked = validateConnectionsConfigV1(candidate);
+        return adaptedFrom && !checked.adapted_from ? { ...checked, adapted_from: adaptedFrom } : checked;
+      },
+    },
+    {
+      name: "connections_config_diff",
+      description:
+        "Diff desired archway.connections.config.v1 configuration (plus optional overlay) against live workspace state, returning plan_hash, summary, and risk.",
+      inputSchema: z.strictObject({
+        workspace: WorkspaceRef,
+        config: z.record(z.string(), z.unknown()).describe("Desired config document"),
+        overlay: z.record(z.string(), z.unknown()).optional().describe("Optional environment overlay"),
+        prune: z.boolean().optional().default(false).describe("Include safe deletes for unmanaged workspace resources"),
+      }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return requireClient(ctx).diffWorkspaceConfigV1(input.workspace, input.config, {
+          overlay: input.overlay,
+          prune: input.prune,
+        });
+      },
+    },
+    {
+      name: "connections_config_apply",
+      description:
+        "Preview (dry_run=true default) or transactionally apply archway.connections.config.v1. Live apply requires dry_run=false, confirm=true, matching plan_hash, and CONNECTIONS_MCP_ALLOW_MUTATIONS=1.",
+      inputSchema: z.strictObject({
+        workspace: WorkspaceRef,
+        config: z.record(z.string(), z.unknown()).describe("Desired config document"),
+        overlay: z.record(z.string(), z.unknown()).optional().describe("Optional environment overlay"),
+        dry_run: z.boolean().optional().default(true),
+        prune: z.boolean().optional().default(false),
+        confirm: z.boolean().optional().default(false),
+        plan_hash: z.string().regex(CONFIG_V1_REVISION_PATTERN, "plan_hash must match sha256:<64-hex>").optional(),
+        expected_revision: z.string().regex(CONFIG_V1_REVISION_PATTERN, "expected_revision must match sha256:<64-hex>").optional(),
+        idempotency_key: z.string().min(1).max(256).optional(),
+      }),
+      annotations: WRITE_API,
+      async execute(input, ctx) {
+        let localCandidate: unknown = input.config;
+        if (input.overlay !== undefined) {
+          const base = validateConnectionsConfigV1(input.config, { skipAdapterUrlChecks: true });
+          if (!base.valid || !base.canonical) {
+            return { status: "invalid", validation: base };
+          }
+          try {
+            localCandidate = mergeConnectionsConfigOverlay(base.canonical, input.overlay);
+          } catch (err) {
+            if (err instanceof ConnectionsConfigOverlayError) {
+              return {
+                status: "invalid",
+                validation: {
+                  valid: false,
+                  issues: [{ path: err.path, severity: "error", code: err.code, message: err.message }],
+                  warnings: [],
+                },
+              };
+            }
+            throw err;
+          }
+        }
+        const validation = validateConnectionsConfigV1(localCandidate, { skipAdapterUrlChecks: true });
+        if (!validation.valid || !validation.canonical) {
+          return { status: "invalid", validation };
+        }
+        const client = requireClient(ctx);
+        if (input.dry_run) {
+          return client.applyWorkspaceConfigV1(input.workspace, input.config, {
+            overlay: input.overlay,
+            dryRun: true,
+            prune: input.prune,
+            expectedRevision: input.expected_revision,
+            expectedPlanHash: input.plan_hash,
+          });
+        }
+
+        const preview = !input.confirm
+          ? await client.diffWorkspaceConfigV1(input.workspace, input.config, {
+              overlay: input.overlay,
+              prune: input.prune,
+            })
+          : undefined;
+        const previewRec = preview && typeof preview === "object" ? (preview as Record<string, unknown>) : undefined;
+        const previewRisk =
+          previewRec && typeof previewRec.risk === "object" && previewRec.risk !== null
+            ? (previewRec.risk as { level?: string }).level
+            : undefined;
+        const cardRisk =
+          previewRisk === "low" || previewRisk === "medium" || previewRisk === "high"
+            ? previewRisk
+            : "high";
+
+        const card = buildDecisionCard({
+          action: "connections_config_apply",
+          title: `Apply ${CONNECTIONS_CONFIG_V1_SCHEMA_ID} (${input.workspace})`,
+          summary: `Apply ${CONNECTIONS_CONFIG_V1_SCHEMA_ID} (sha256 ${validation.content_sha256?.slice(0, 12)}) to workspace ${input.workspace}${input.prune ? " with prune=true" : ""}.`,
+          risk: cardRisk,
+          workspace: input.workspace,
+          impact: {
+            content_sha256: validation.content_sha256,
+            prune: input.prune,
+            ...(previewRec?.summary ? { summary: previewRec.summary } : {}),
+            ...(previewRec?.risk ? { risk: previewRec.risk } : {}),
+          },
+          ...(previewRec ? { preview: previewRec } : {}),
+          payload: {
+            plan_hash: input.plan_hash ?? (typeof previewRec?.plan_hash === "string" ? previewRec.plan_hash : null),
+            expected_revision:
+              input.expected_revision ??
+              (typeof previewRec?.current_revision === "string" ? previewRec.current_revision : null),
+            content_sha256: validation.content_sha256,
+          },
+        });
+        card.how_to_approve =
+          "Review the plan_hash and risk assessment. Re-invoke connections_config_apply with dry_run=false, confirm=true, plan_hash set to the reviewed plan_hash, and CONNECTIONS_MCP_ALLOW_MUTATIONS=1.";
+
+        const blocked = gateMutation(input.confirm, ctx.allowMutations, card);
+        if (blocked) return blocked;
+        if (!input.plan_hash) {
+          return {
+            status: "approval_mismatch",
+            error: "PLAN_HASH_REQUIRED",
+            message: "Live connections_config_apply requires plan_hash matching the reviewed diff.",
+          };
+        }
+
+        const receipt = await client.applyWorkspaceConfigV1(input.workspace, input.config, {
+          overlay: input.overlay,
+          dryRun: false,
+          prune: input.prune,
+          expectedRevision: input.expected_revision,
+          expectedPlanHash: input.plan_hash,
+          idempotencyKey: input.idempotency_key,
+        });
+        return {
+          status: "executed",
+          decision_id: card.id,
+          ...(receipt && typeof receipt === "object" ? (receipt as Record<string, unknown>) : { result: receipt }),
+        };
+      },
+    },
+    {
+      name: "connections_permissions_audit",
+      description:
+        "Audit an agent pack directory's permissions.json (default-deny, known allowlist, zero wildcards, apply approval gates) and mcp.json.",
+      inputSchema: z.strictObject({
+        dir: z.string().trim().min(1).max(1024).describe("Path to agent-pack directory"),
+      }),
+      annotations: READ_LOCAL,
+      async execute(input) {
+        return auditConnectionsPermissions(input.dir);
+      },
+    },
+    {
+      name: "connections_pack_verify",
+      description:
+        "Verify a self-contained Archway Connections agent pack for zero symlinks, manifest SHA-256 + byte-size integrity, valid config + overlays, SKILL.md tool subset, permissions audit, and eval cases.",
+      inputSchema: z.strictObject({
+        dir: z.string().trim().min(1).max(1024).describe("Path to agent-pack directory"),
+      }),
+      annotations: READ_LOCAL,
+      async execute(input) {
+        return verifyConnectionsAgentPack(input.dir);
       },
     },
   ];

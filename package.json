@@ -13,6 +13,7 @@
     "test": "node --test --test-concurrency=1 \"packages/*/src/**/*.test.ts\" \"packages/*/test/**/*.test.ts\"",
     "test:unit": "node --test \"packages/spec/src/**/*.test.ts\" \"packages/sdk/src/**/*.test.ts\" \"packages/destinations/src/**/*.test.ts\" \"packages/node/src/**/*.test.ts\" \"packages/mcp/src/**/*.test.ts\" \"packages/cdp/src/**/*.test.ts\" \"packages/links/src/**/*.test.ts\"",
     "pack:check": "node scripts/pack-check.mjs",
+    "pack:verify": "node packages/mcp/dist/cli-main.js pack verify agent-pack",
     "dogfood:smoke": "node scripts/dogfood-smoke.mjs",
     "db:generate": "drizzle-kit generate --config packages/server/drizzle.config.ts",
     "spec:schema": "node packages/spec/scripts/emit-json-schema.ts",
@@ -23,7 +24,7 @@
     "prune": "node packages/server/src/prune-main.ts",
     "sink:backfill": "node packages/server/src/sinks/backfill-main.ts",
     "sink:export-log": "node packages/server/src/sinks/export-log-main.ts",
-    "check": "pnpm typecheck && pnpm lint && pnpm build && pnpm test && pnpm pack:check"
+    "check": "pnpm typecheck && pnpm lint && pnpm build && pnpm pack:verify && pnpm test && pnpm pack:check"
   },
   "devDependencies": {
     "@archwayai/connections-cdp": "workspace:*",

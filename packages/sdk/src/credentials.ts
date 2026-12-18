@@ -23,12 +23,14 @@ export interface CredentialSource {
 }
 
 const envName = (...parts: (string | null | undefined)[]) => parts.filter(Boolean).join("_").toUpperCase().replace(/[^A-Z0-9_]/g, "_");
+const ENV_REF_SLUG_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 /**
  * Reads credentials from process environment variables (for example from a secrets manager or `.env`).
  * With a ref the name is `CONNECTIONS_<REF>_<TYPE>_<KEY>` (for example `CONNECTIONS_ACME_META_ACCESS_TOKEN`), and ONLY that name: a destination never falls back to a name another
  * workspace's destinations could also read. Without a ref the name is `CONNECTIONS_<TYPE>_<KEY>`, which is for one-tenant scripts. The service runs with `requireRef: true`, so a
  * destination with no `credential_ref` has no credentials at all and the worker pauses it with that reason.
+ * Scheme-prefixed refs containing `:` are accepted ONLY for `env:<slug>` (where `<slug>` matches `/^[A-Za-z0-9_-]{1,128}$/`); non-`env` vault schemes fail closed.
  */
 export class EnvCredentialSource implements CredentialSource {
   readonly #env: Record<string, string | undefined>;
@@ -38,11 +40,22 @@ export class EnvCredentialSource implements CredentialSource {
     this.#requireRef = options.requireRef ?? false;
   }
   async get(request: CredentialRequest): Promise<Record<string, string>> {
-    if (this.#requireRef && !request.ref) throw new MissingCredentials([...request.keys], "the destination has no credential_ref, and credentials are read per ref");
+    let normalizedRef: string | null | undefined = request.ref;
+    if (typeof request.ref === "string" && request.ref.includes(":")) {
+      if (!request.ref.startsWith("env:")) {
+        throw new MissingCredentials([...request.keys], "EnvCredentialSource cannot resolve non-env secret reference schemes");
+      }
+      const slug = request.ref.slice(4);
+      if (!ENV_REF_SLUG_RE.test(slug)) {
+        throw new MissingCredentials([...request.keys], "EnvCredentialSource env: ref must match ^[A-Za-z0-9_-]{1,128}$");
+      }
+      normalizedRef = slug;
+    }
+    if (this.#requireRef && !normalizedRef) throw new MissingCredentials([...request.keys], "the destination has no credential_ref, and credentials are read per ref");
     const out: Record<string, string> = {};
     const missing: string[] = [];
     for (const key of request.keys) {
-      const value = this.#env[envName("CONNECTIONS", request.ref, request.type, key)];
+      const value = this.#env[envName("CONNECTIONS", normalizedRef, request.type, key)];
       if (value) out[key] = value;
       else missing.push(key);
     }

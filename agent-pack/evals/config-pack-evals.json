@@ -1,0 +1,187 @@
+{
+  "schema": "archway.pack_evals.v1",
+  "cases": [
+    {
+      "id": "reject-raw-secret-field-in-destination",
+      "kind": "negative",
+      "expected_code": "raw_secret_forbidden",
+      "input": {
+        "schema": "archway.connections.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "destinations": [
+            {
+              "type": "webhook",
+              "name": "Bad Webhook",
+              "config": {
+                "url": "https://hooks.northwind-goods.example/events",
+                "api_key": "placeholder-forbidden-raw-key"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "reject-unknown-top-level-field",
+      "kind": "negative",
+      "expected_code": "unrecognized_keys",
+      "input": {
+        "schema": "archway.connections.config.v1",
+        "schema_version": "1",
+        "unknownField": true,
+        "resources": {}
+      }
+    },
+    {
+      "id": "flag-consent-weakening-high-risk",
+      "kind": "diff_risk",
+      "expected_risk": "high",
+      "expected_reason_includes": "defaultConsentScope",
+      "before": {
+        "schema": "archway.connections.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "sources": [
+            {
+              "kind": "http",
+              "name": "Storefront Web",
+              "defaultConsentScope": "unknown"
+            }
+          ]
+        }
+      },
+      "after": {
+        "schema": "archway.connections.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "sources": [
+            {
+              "kind": "http",
+              "name": "Storefront Web",
+              "defaultConsentScope": "marketing"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "flag-live-non-testmode-destination-high-risk",
+      "kind": "diff_risk",
+      "expected_risk": "high",
+      "expected_reason_includes": "live non-testMode",
+      "before": {
+        "schema": "archway.connections.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "destinations": [
+            {
+              "type": "webhook",
+              "name": "Orders Webhook",
+              "enabled": false,
+              "testMode": true,
+              "config": {
+                "url": "https://hooks.northwind-goods.example/v1/events"
+              },
+              "credentialRef": {
+                "$secretRef": "env:northwind_goods_orders_wh"
+              }
+            }
+          ]
+        }
+      },
+      "after": {
+        "schema": "archway.connections.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "destinations": [
+            {
+              "type": "webhook",
+              "name": "Orders Webhook",
+              "enabled": true,
+              "testMode": false,
+              "config": {
+                "url": "https://hooks.northwind-goods.example/v1/events"
+              },
+              "credentialRef": {
+                "$secretRef": "env:northwind_goods_orders_wh"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "flag-tracking-plan-drop-high-risk",
+      "kind": "diff_risk",
+      "expected_risk": "high",
+      "expected_reason_includes": "enforcementMode \"drop\"",
+      "before": {
+        "schema": "archway.connections.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "trackingPlans": [
+            {
+              "name": "Core Commerce v1",
+              "status": "active",
+              "enforcementMode": "observe",
+              "rules": {
+                "allow_unlisted_events": true,
+                "events": {}
+              }
+            }
+          ]
+        }
+      },
+      "after": {
+        "schema": "archway.connections.config.v1",
+        "schema_version": "1",
+        "resources": {
+          "trackingPlans": [
+            {
+              "name": "Core Commerce v1",
+              "status": "active",
+              "enforcementMode": "drop",
+              "rules": {
+                "allow_unlisted_events": true,
+                "events": {}
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "staging-overlay-validates",
+      "kind": "overlay_valid",
+      "overlay": {
+        "resources": {
+          "sources": [
+            {
+              "name": "Storefront Web",
+              "environment": "preview",
+              "rateLimitPerMinute": 300
+            }
+          ],
+          "destinations": [
+            {
+              "name": "Orders Webhook",
+              "enabled": false,
+              "testMode": true,
+              "config": {
+                "url": "https://staging-hooks.northwind-goods.example/v1/events"
+              },
+              "credentialRef": {
+                "$secretRef": "env:northwind_goods_orders_wh_staging"
+              }
+            }
+          ],
+          "linkDomain": {
+            "customDomain": "go.staging.northwind-goods.example",
+            "defaultFallbackUrl": "https://staging.northwind-goods.example"
+          }
+        }
+      }
+    }
+  ]
+}
