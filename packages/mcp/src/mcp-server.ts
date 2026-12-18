@@ -2,7 +2,7 @@
 // Implements initialize, notifications/initialized, ping, tools/list, tools/call, resources/list, and resources/read.
 import type { Readable, Writable } from "node:stream";
 import eventJsonSchema from "@archwayai/connections-spec/schema.json" with { type: "json" };
-import { makeScrubber } from "@archwayai/connections-sdk";
+import { CONNECTIONS_CONFIG_V1_SCHEMA_ID, getConnectionsConfigJsonSchema, makeScrubber } from "@archwayai/connections-sdk";
 import { z } from "zod";
 import { createConnectionsTools, isToolResultFailure } from "./tools.ts";
 import type { ToolContext, ToolDefinition } from "./tools.ts";
@@ -142,6 +142,12 @@ export class ConnectionsMcpServer {
               mimeType: "application/json",
             },
             {
+              uri: "archway://connections/config/schema",
+              name: "Archway Connections Config v1 JSON Schema",
+              description: `Draft 2020-12 JSON Schema for ${CONNECTIONS_CONFIG_V1_SCHEMA_ID} declarative tenant configuration.`,
+              mimeType: "application/json",
+            },
+            {
               uri: "archway://connections/catalog",
               name: "Destination Adapter Catalog",
               description: "Live machine-readable destination manifests, action schemas, and dynamic fields from the configured Connections server.",
@@ -155,6 +161,11 @@ export class ConnectionsMcpServer {
         if (uri === "archway://connections/spec/event-schema") {
           return ok({
             contents: [{ uri, mimeType: "application/json", text: JSON.stringify(eventJsonSchema, null, 2) }],
+          });
+        }
+        if (uri === "archway://connections/config/schema") {
+          return ok({
+            contents: [{ uri, mimeType: "application/json", text: JSON.stringify(getConnectionsConfigJsonSchema(), null, 2) }],
           });
         }
         if (uri === "archway://connections/catalog") {

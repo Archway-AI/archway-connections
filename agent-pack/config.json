@@ -1,0 +1,132 @@
+{
+  "schema": "archway.connections.config.v1",
+  "schema_version": "1",
+  "content_sha256": "2f04bbd71cde7765ebaf96f147ecad184b9ef311557b4f33e5cfb14daac344a0",
+  "resources": {
+    "sources": [
+      {
+        "kind": "pixel",
+        "name": "Checkout Pixel",
+        "defaultConsentScope": "unknown",
+        "environment": "production",
+        "rateLimitPerMinute": 600,
+        "disabled": false
+      },
+      {
+        "kind": "http",
+        "name": "Storefront Web",
+        "defaultConsentScope": "unknown",
+        "environment": "production",
+        "rateLimitPerMinute": 1200,
+        "disabled": false
+      }
+    ],
+    "destinations": [
+      {
+        "type": "webhook",
+        "name": "Orders Webhook",
+        "enabled": false,
+        "config": {
+          "url": "https://hooks.northwind-goods.example/v1/events"
+        },
+        "eventFilter": {
+          "sourceNames": [
+            "Storefront Web"
+          ],
+          "include": [
+            "checkout_started",
+            "purchase"
+          ],
+          "when": {
+            "children": [
+              {
+                "op": "eq",
+                "path": "event_name",
+                "value": "purchase"
+              },
+              {
+                "op": "gte",
+                "path": "properties.value_minor",
+                "value": 1000
+              }
+            ],
+            "op": "and"
+          }
+        },
+        "consentCategory": "analytics",
+        "testMode": true,
+        "credentialRef": {
+          "$secretRef": "env:northwind_goods_orders_wh"
+        },
+        "retryWindowHours": 24,
+        "maxConcurrency": 4,
+        "requestsPerSecond": 20
+      }
+    ],
+    "trackingPlans": [
+      {
+        "name": "Core Commerce v1",
+        "status": "active",
+        "enforcementMode": "observe",
+        "rules": {
+          "allow_unlisted_events": true,
+          "events": {
+            "purchase": {
+              "properties": {
+                "currency": {
+                  "required": true,
+                  "type": "string"
+                },
+                "order_id": {
+                  "required": true,
+                  "type": "string"
+                }
+              },
+              "strip_unknown_properties": false
+            }
+          }
+        }
+      }
+    ],
+    "retlSyncs": [
+      {
+        "name": "VIP Profiles",
+        "enabled": false,
+        "driver": "postgres",
+        "connectionRef": {
+          "$secretRef": "env:northwind_goods_warehouse_ro"
+        },
+        "querySql": "SELECT user_id, email, ltv_tier FROM analytics.vip_customers",
+        "primaryKeyColumn": "user_id",
+        "eventName": "identify",
+        "eventType": "identify",
+        "syncMode": "diff",
+        "removedEventName": "vip_exited",
+        "columnMapping": {
+          "email": "email",
+          "traits": {
+            "ltv_tier": "ltv_tier"
+          },
+          "user_id": "user_id"
+        },
+        "defaultConsentScope": "unknown",
+        "scheduleMinutes": 60
+      }
+    ],
+    "linkDomain": {
+      "customDomain": "go.northwind-goods.example",
+      "brandName": "Northwind Goods",
+      "appleTeamId": null,
+      "appleBundleIds": [],
+      "appleAppClipIds": [],
+      "applePaths": [
+        "/l/*",
+        "/go/*"
+      ],
+      "iosAppStoreUrl": null,
+      "androidPackageName": null,
+      "androidSha256Fingerprints": [],
+      "defaultFallbackUrl": "https://northwind-goods.example/"
+    }
+  }
+}

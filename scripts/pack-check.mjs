@@ -148,7 +148,7 @@ import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { parseEvent, applyConsentGate, hasStatedConsent, lookupEventFields, EVENT_FIELD_CATALOG, moneyView } from "@archwayai/connections-spec";
 import schema from "@archwayai/connections-spec/schema.json" with { type: "json" };
-import { EnvCredentialSource, MoneyMappingSchema, selectDestinationMoney, sha256Hex, parseFilterExpression, evaluateFilter, describeAdapter, validateReadOnlySql, validateConnectionsConfig, validateConnectionsAsset } from "@archwayai/connections-sdk";
+import { EnvCredentialSource, MoneyMappingSchema, selectDestinationMoney, sha256Hex, parseFilterExpression, evaluateFilter, describeAdapter, validateReadOnlySql, validateConnectionsConfig, validateConnectionsConfigV1, getConnectionsConfigJsonSchema, validateConnectionsAsset } from "@archwayai/connections-sdk";
 import { recordingFetch } from "@archwayai/connections-sdk/testing";
 import { ADAPTERS, SCHEMA_DIR, signWebhookBody, verifyWebhookSignature } from "@archwayai/connections-destinations";
 import { TEST_CLICKHOUSE_URL } from "@archwayai/connections-destinations/clickhouse/testing";
@@ -190,6 +190,8 @@ assert.equal(evaluateFilter(filterAst, parsed.event), true);
 assert.equal(describeAdapter(ADAPTERS.webhook).actions.length, 1);
 assert.equal(validateReadOnlySql("SELECT 1; -- ok").ok, true);
 assert.equal(validateConnectionsConfig({ schemaVersion: "archway.connections.config/1" }).valid, true);
+assert.equal(validateConnectionsConfigV1({ schema: "archway.connections.config.v1", schema_version: "1", resources: {} }).valid, true);
+assert.equal(getConnectionsConfigJsonSchema().$schema, "https://json-schema.org/draft/2020-12/schema");
 const sig = signWebhookBody("{}", "whsec_smoke_secret", 1797000000);
 assert.equal(verifyWebhookSignature("{}", sig, "whsec_smoke_secret", { nowSec: 1797000010 }).ok, true);
 assert.equal(verifyFromNode("{}", sig, "whsec_smoke_secret", { nowSec: 1797000010 }).ok, true);
@@ -199,7 +201,7 @@ const flushed = await nodeSdk.close();
 assert.equal(flushed.accepted, 1);
 const mcp = new ConnectionsMcpServer({ ctx: { allowMutations: false, env: {}, now: () => new Date("2026-12-11T12:00:00Z") } });
 const listRes = await mcp.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-assert.equal(listRes.result.tools.length, 75);
+assert.equal(listRes.result.tools.length, 82);
 for (const kind of ["list", "segment", "journey"]) {
   assert.equal(listRes.result.tools.find(t => t.name === "cdp_export_" + kind)?.annotations.readOnlyHint, true);
   assert.equal(listRes.result.tools.find(t => t.name === "cdp_import_" + kind)?.annotations.readOnlyHint, false);
@@ -208,6 +210,7 @@ assert.equal(validateConnectionsAsset({ schemaVersion: "archway.list/1", list: {
 for (const name of [
   "connections_describe_fields", "connections_money", "connections_update_destination_money", "connections_get_tracking_plan", "connections_list_contract_violations", "connections_put_tracking_plan",
   "connections_validate_config", "connections_export_config", "connections_diff_config", "connections_apply_config",
+  "connections_config_schema", "connections_config_export", "connections_config_validate", "connections_config_diff", "connections_config_apply", "connections_permissions_audit", "connections_pack_verify",
   "cdp_list_lists", "cdp_get_list", "cdp_list_members", "cdp_resolve_list", "cdp_resolve_audiences",
   "cdp_create_list", "cdp_update_list", "cdp_delete_list", "cdp_add_list_members", "cdp_remove_list_members",
   "cdp_get_data_graph", "cdp_put_data_graph", "cdp_get_idr_policy", "cdp_put_idr_policy",

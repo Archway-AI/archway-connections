@@ -72,6 +72,14 @@ const seg = (value: string): string => {
   return encodeURIComponent(value);
 };
 
+const workspaceHeader = (workspace: string): string => {
+  const trimmed = workspace.trim();
+  if (!trimmed || trimmed === "." || trimmed === ".." || /[\r\n\0\s/]/.test(trimmed)) {
+    throw new Error("Invalid workspace reference");
+  }
+  return trimmed;
+};
+
 // Keep keys compatible with the CDP Data Graph identifier and reserved-name rules.
 export function isCdpTraitKey(value: unknown): value is string {
   return typeof value === "string" && /^[a-z_][a-z0-9_]{0,62}$/.test(value) &&
@@ -109,7 +117,14 @@ export class ConnectionsAdminClient {
     return scrubDeep(val, this.scrub);
   }
 
-  private async call<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown, query?: Record<string, string | number | undefined>, sensitive = false): Promise<T> {
+  private async call<T>(
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
+    path: string,
+    body?: unknown,
+    query?: Record<string, string | number | undefined>,
+    sensitive = false,
+    extraHeaders?: Record<string, string | undefined>,
+  ): Promise<T> {
     const qs = new URLSearchParams();
     if (query) {
       for (const [k, v] of Object.entries(query)) {
@@ -119,14 +134,21 @@ export class ConnectionsAdminClient {
     const suffix = qs.size > 0 ? `?${qs.toString()}` : "";
     const url = `${this.baseUrl}${path}${suffix}`;
 
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${this.adminKey}`,
+      ...(body !== undefined ? { "content-type": "application/json" } : {}),
+    };
+    if (extraHeaders) {
+      for (const [k, v] of Object.entries(extraHeaders)) {
+        if (v !== undefined && v !== "") headers[k] = v;
+      }
+    }
+
     let res: Response;
     try {
       res = await this.fetchImpl(url, {
         method,
-        headers: {
-          authorization: `Bearer ${this.adminKey}`,
-          ...(body !== undefined ? { "content-type": "application/json" } : {}),
-        },
+        headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
         redirect: "manual",
         signal: AbortSignal.timeout(this.timeoutMs),
@@ -451,5 +473,92 @@ export class ConnectionsAdminClient {
       config,
       ...(opts.dryRun ? { dry_run: true } : {}),
     });
+  }
+
+  // ---- Estate Config-as-Code v1 (`archway.connections.config.v1`) Admin APIs ----
+
+  getConfigSchema(): Promise<Record<string, unknown>> {
+    return this.call("GET", "/v1/config/schema.json");
+  }
+
+  getMcpManifest(): Promise<Record<string, unknown>> {
+    return this.call("GET", "/mcp/manifest");
+  }
+
+  exportWorkspaceConfigV1(workspace: string): Promise<unknown> {
+    return this.call("GET", "/v1/config/export", undefined, undefined, false, {
+      "x-archway-workspace": workspaceHeader(workspace),
+    });
+  }
+
+  validateWorkspaceConfigV1(
+    workspace: string,
+    config: Record<string, unknown>,
+    opts: { overlay?: Record<string, unknown> } = {},
+  ): Promise<unknown> {
+    return this.call(
+      "POST",
+      "/v1/config/validate",
+      {
+        config,
+        ...(opts.overlay !== undefined ? { overlay: opts.overlay } : {}),
+      },
+      undefined,
+      false,
+      { "x-archway-workspace": workspaceHeader(workspace) },
+    );
+  }
+
+  diffWorkspaceConfigV1(
+    workspace: string,
+    config: Record<string, unknown>,
+    opts: { overlay?: Record<string, unknown>; prune?: boolean } = {},
+  ): Promise<unknown> {
+    return this.call(
+      "POST",
+      "/v1/config/diff",
+      {
+        config,
+        ...(opts.overlay !== undefined ? { overlay: opts.overlay } : {}),
+        ...(opts.prune !== undefined ? { prune: opts.prune } : {}),
+      },
+      undefined,
+      false,
+      { "x-archway-workspace": workspaceHeader(workspace) },
+    );
+  }
+
+  applyWorkspaceConfigV1(
+    workspace: string,
+    config: Record<string, unknown>,
+    opts: {
+      overlay?: Record<string, unknown>;
+      dryRun?: boolean;
+      prune?: boolean;
+      expectedRevision?: string;
+      expectedPlanHash?: string;
+      idempotencyKey?: string;
+    } = {},
+  ): Promise<unknown> {
+    return this.call(
+      "POST",
+      "/v1/config/apply",
+      {
+        config,
+        dry_run: opts.dryRun !== false,
+        ...(opts.overlay !== undefined ? { overlay: opts.overlay } : {}),
+        ...(opts.prune !== undefined ? { prune: opts.prune } : {}),
+        ...(opts.expectedRevision !== undefined ? { expected_revision: opts.expectedRevision } : {}),
+        ...(opts.expectedPlanHash !== undefined ? { plan_hash: opts.expectedPlanHash } : {}),
+        ...(opts.idempotencyKey !== undefined ? { idempotency_key: opts.idempotencyKey } : {}),
+      },
+      undefined,
+      false,
+      {
+        "x-archway-workspace": workspaceHeader(workspace),
+        ...(opts.expectedRevision !== undefined ? { "if-match": `"${opts.expectedRevision}"` } : {}),
+        ...(opts.idempotencyKey !== undefined ? { "idempotency-key": opts.idempotencyKey } : {}),
+      },
+    );
   }
 }

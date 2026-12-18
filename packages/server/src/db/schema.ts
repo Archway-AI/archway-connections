@@ -437,3 +437,18 @@ export const deferredLinkIntents = pgTable("deferred_link_intents", {
   index("deferred_link_intents_ws_profile_ix").on(t.workspaceId, t.profileId).where(sql`profile_id IS NOT NULL`),
   index("deferred_link_intents_expires_ix").on(t.expiresAt),
 ]);
+
+/** Durable idempotency receipts for transactional `archway.connections.config.v1` applies. */
+export const configApplyReceipts = pgTable("config_apply_receipts", {
+  workspaceId: workspaceFk(),
+  idempotencyKey: text("idempotency_key").notNull(),
+  requestFingerprint: text("request_fingerprint").notNull(),
+  planHash: text("plan_hash").notNull(),
+  previousRevision: text("previous_revision").notNull(),
+  revision: text("revision").notNull(),
+  receiptJson: jsonb("receipt_json").$type<Record<string, unknown>>().notNull(),
+  createdAt: ts("created_at").notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.workspaceId, t.idempotencyKey] }),
+  index("config_apply_receipts_created_ix").on(t.workspaceId, t.createdAt.desc()),
+]);

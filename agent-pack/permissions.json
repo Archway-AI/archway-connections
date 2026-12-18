@@ -1,0 +1,27 @@
+{
+  "schema": "archway.permissions.v1",
+  "default_policy": "deny",
+  "allow": [
+    "connections_config_schema",
+    "connections_config_export",
+    "connections_config_validate",
+    "connections_config_diff",
+    "connections_permissions_audit",
+    "connections_pack_verify",
+    "connections_describe_fields",
+    "connections_evaluate_filter",
+    "connections_validate_retl_sql"
+  ],
+  "approval_gates": {
+    "connections_config_apply": {
+      "require_confirm": true,
+      "require_plan_hash": true,
+      "require_human_approval_on_high_risk": true
+    }
+  },
+  "forbidden_patterns": [
+    "*",
+    "raw_secrets",
+    "unverified_host_sync"
+  ]
+}

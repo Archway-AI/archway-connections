@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -7,9 +7,14 @@ import { describe, it, type TestContext } from "node:test";
 import { DEFAULT_COMMERCE_SCHEMA_GRAPH } from "@archwayai/connections-cdp";
 import { klaviyoAdapter, segmentAdapter, webhookAdapter } from "@archwayai/connections-destinations";
 import { ConnectionsAdminClient, ConnectionsMcpServer, runCli } from "@archwayai/connections-mcp";
-import { CONNECTIONS_CONFIG_SCHEMA_VERSION } from "@archwayai/connections-sdk";
-import type { ConnectionsWorkspaceConfigInput } from "@archwayai/connections-sdk";
+import {
+  CONNECTIONS_CONFIG_SCHEMA_VERSION,
+  CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+  CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+} from "@archwayai/connections-sdk";
+import type { ConnectionsConfigV1Input, ConnectionsWorkspaceConfigInput } from "@archwayai/connections-sdk";
 import { and, eq, sql } from "drizzle-orm";
+import { applyWorkspaceConfigV1, ConfigV1ApplyError, validateWorkspaceConfigV1 } from "../src/config-as-code.ts";
 import { destinations, linkDomainConfigs, sources } from "../src/db/schema.ts";
 import { hasActiveEngineSource } from "../src/router.ts";
 import { ADMIN_KEY, createTestApp, fakeAdapter } from "./helpers.ts";
@@ -569,7 +574,7 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
 
       const exportedPath = join(tmpDir, "exported.json");
       const cliExport = await execCli(
-        ["config", "export", "cdp-stage", "--out", exportedPath],
+        ["config", "export", "cdp-stage", "--legacy", "--out", exportedPath],
         { CONNECTIONS_URL: "http://127.0.0.1", CONNECTIONS_ADMIN_KEY: ADMIN_KEY },
       );
       assert.equal(cliExport.code, 0);
@@ -859,5 +864,931 @@ describe("Config-as-Code with Segment and destination amounts", () => {
       assert.ok(!res.text.includes("fixture"));
     }
     assert.deepEqual((await read()).json.config.destinations, []);
+  });
+});
+
+describe("Estate Config-as-Code v1 (4-surface HTTP, JSON+overlay, CLI, MCP, durable receipts & safe prune)", () => {
+  function v1CoreFixture(customDomain: string | null = "go.v1-northwind.example"): ConnectionsConfigV1Input {
+    return {
+      schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+      schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+      resources: {
+        sources: [
+          {
+            kind: "http",
+            name: "Storefront Web",
+            defaultConsentScope: "analytics",
+            environment: "production",
+            rateLimitPerMinute: 1200,
+            disabled: false,
+          },
+          {
+            kind: "pixel",
+            name: "Checkout Pixel",
+            defaultConsentScope: "unknown",
+            environment: "production",
+            rateLimitPerMinute: 600,
+            disabled: false,
+          },
+        ],
+        destinations: [
+          {
+            type: "fake_marketing",
+            name: "Paid Media Mock",
+            enabled: true,
+            config: { eventMap: { purchase: "OrderCompleted" } },
+            eventFilter: {
+              sourceNames: ["Storefront Web"],
+              include: ["purchase"],
+              when: 'event_name == "purchase" && properties.value_minor >= 1000',
+            },
+            consentCategory: "marketing",
+            testMode: true,
+            credentialRef: { $secretRef: "env:northwind_mkt" },
+            retryWindowHours: 48,
+            maxConcurrency: 4,
+            requestsPerSecond: 25,
+          },
+          {
+            type: "webhook",
+            name: "Partner Webhook",
+            enabled: false,
+            config: { url: "https://hooks.northwind-example.test/v1/events" },
+            eventFilter: {},
+            consentCategory: "analytics",
+            testMode: true,
+            credentialRef: { $secretRef: "custody:northwind/webhook" },
+            retryWindowHours: 24,
+          },
+        ],
+        trackingPlans: [
+          {
+            name: "Core Commerce v1",
+            status: "active",
+            enforcementMode: "observe",
+            rules: {
+              allow_unlisted_events: true,
+              events: {
+                purchase: {
+                  strip_unknown_properties: false,
+                  properties: { order_id: { type: "string", required: true } },
+                },
+              },
+            },
+          },
+        ],
+        retlSyncs: [
+          {
+            name: "VIP Tier Sync",
+            enabled: false,
+            driver: "postgres",
+            connectionRef: { $secretRef: "env:warehouse_ro" },
+            querySql: "SELECT user_id, email FROM analytics.vip_users",
+            primaryKeyColumn: "user_id",
+            eventName: "identify",
+            eventType: "identify",
+            syncMode: "diff",
+            removedEventName: "vip_removed",
+            columnMapping: { user_id: "user_id", email: "email" },
+            defaultConsentScope: "analytics",
+            scheduleMinutes: 60,
+          },
+        ],
+        linkDomain: {
+          customDomain,
+          brandName: "Northwind",
+          appleTeamId: null,
+          appleBundleIds: [],
+          appleAppClipIds: [],
+          applePaths: ["/l/*", "/go/*"],
+          iosAppStoreUrl: null,
+          androidPackageName: null,
+          androidSha256Fingerprints: [],
+          defaultFallbackUrl: "https://northwind-example.test",
+        },
+      },
+    };
+  }
+
+  function v1CdpOverlay(): Record<string, unknown> {
+    return {
+      resources: {
+        cdp: {
+          idrPolicy: {
+            strictAuth: true,
+            maxInstanceIds: 25,
+            maxEmailHashes: 5,
+            maxPhoneHashes: 5,
+            denylistValues: ["unknown@example.com"],
+            enableAccountGraph: true,
+            enableHouseholdGraph: false,
+          },
+          dataGraph: null,
+          computedTraits: [
+            {
+              key: "purchases_30d",
+              name: "Purchases 30d",
+              sourceKind: "events",
+              eventName: "purchase",
+              propertyPath: null,
+              aggregation: "count",
+              window: "30d",
+              filterJson: {},
+              enabled: true,
+            },
+          ],
+          lists: [{ name: "VIP List", description: "Early access shoppers" }],
+          audiences: [
+            {
+              name: "Repeat Buyers",
+              ir: {
+                version: "audience-ir/1",
+                root: {
+                  kind: "group",
+                  op: "and",
+                  children: [{ kind: "trait", trait: "purchases_30d", op: "gte", value: 2 }],
+                },
+              },
+              holdoutPct: 10,
+              holdoutSalt: "repeat_v1",
+            },
+          ],
+          journeys: [
+            {
+              name: "Welcome Flow",
+              graph: {
+                entryNodeId: "n_entry",
+                nodes: [
+                  { id: "n_entry", type: "entry", triggerKind: "event", eventName: "purchase", next: "n_wait" },
+                  { id: "n_wait", type: "time_delay", delaySec: 3600, next: null },
+                ],
+                exitRules: [],
+              },
+            },
+          ],
+        },
+      },
+    };
+  }
+
+  it("proves identical fixture across HTTP (/v1/config/* & /admin/v1/*), JSON+overlay, CLI, and MCP with durable idempotency, CAS, isolation, rollback, and safe prune", async () => {
+    const t = await createTestApp({
+      cdpEnabled: true,
+      adapters: {
+        fake_marketing: fakeAdapter("fake_marketing", "marketing"),
+        webhook: webhookAdapter,
+        segment: segmentAdapter,
+        klaviyo: klaviyoAdapter,
+      },
+    });
+    const tmpDir = mkdtempSync(join(tmpdir(), "connections-v1-4surface-"));
+    try {
+      // Create workspaces ws-a (source), ws-b (clean target), ws-c (isolated tenant)
+      for (const slug of ["ws-a", "ws-b", "ws-c"]) {
+        const created = await t.call("POST", "/admin/v1/workspaces", { admin: true, body: { slug, name: slug } });
+        assert.equal(created.status, 201, created.text);
+      }
+
+      // 1. Discovery endpoints: schema.json & MCP manifest
+      for (const path of ["/v1/config/schema.json", "/mcp/manifest"]) {
+        const res = await t.call("GET", path);
+        assert.equal(res.status, 200, `${path}: ${res.text}`);
+      }
+      for (const path of ["/admin/v1/config/schema.json", "/admin/v1/workspaces/ws-a/config/schema.json"]) {
+        const res = await t.call("GET", path, { admin: true });
+        assert.equal(res.status, 200, res.text);
+        assert.equal(res.json.$schema, "https://json-schema.org/draft/2020-12/schema");
+      }
+      const manifestRes = await t.call("GET", "/admin/v1/mcp/manifest", { admin: true });
+      assert.equal(manifestRes.status, 200);
+      assert.equal(manifestRes.json.schema, "archway.mcp.v1");
+      assert.ok(manifestRes.json.tools.some((tool: { name: string }) => tool.name === "connections_config_apply"));
+
+      // 2. /v1/config/* requires Admin Bearer auth and explicit X-Archway-Workspace or ?workspace= (never body!)
+      assert.equal((await t.call("GET", "/v1/config/export", { headers: { "x-archway-workspace": "ws-a" } })).status, 401);
+      assert.equal((await t.call("GET", "/v1/config/export", { admin: true })).status, 400);
+      assert.equal(
+        (
+          await t.call("GET", "/v1/config/export?workspace=ws-b", {
+            admin: true,
+            headers: { "x-archway-workspace": "ws-a" },
+          })
+        ).status,
+        400,
+      );
+
+      const baseFixture = v1CoreFixture(null);
+      const cdpOverlay = v1CdpOverlay();
+
+      // Baseline export on ws-a and ws-c (isolated tenant)
+      const wsABaseline = await t.call("GET", "/v1/config/export", {
+        admin: true,
+        headers: { "x-archway-workspace": "ws-a" },
+      });
+      assert.equal(wsABaseline.status, 200, wsABaseline.text);
+      assert.equal(wsABaseline.headers.get("cache-control"), "no-store");
+      assert.equal(wsABaseline.headers.get("etag"), `"${wsABaseline.json.revision}"`);
+      assert.equal(wsABaseline.headers.get("x-archway-config-sha256"), wsABaseline.json.content_sha256);
+
+      const wsCBaseline = await t.call("GET", "/admin/v1/workspaces/ws-c/config/export", { admin: true });
+      assert.equal(wsCBaseline.status, 200);
+      const wsCInitialHash = wsCBaseline.json.content_sha256 as string;
+
+      // 3. Validate endpoint: accepts v1 + overlay, adapts legacy config/1, rejects unknown fields & raw secrets
+      const valOk = await t.call("POST", "/v1/config/validate", {
+        admin: true,
+        headers: { "x-archway-workspace": "ws-a" },
+        body: { config: baseFixture, overlay: cdpOverlay },
+      });
+      assert.equal(valOk.status, 200, valOk.text);
+      assert.equal(valOk.json.valid, true, valOk.text);
+      assert.match(valOk.json.content_sha256, /^[0-9a-f]{64}$/);
+
+      const legacyAdapt = await t.call("POST", "/v1/config/validate", {
+        admin: true,
+        headers: { "x-archway-workspace": "ws-a" },
+        body: { config: coreConfig(null) },
+      });
+      assert.equal(legacyAdapt.status, 200, legacyAdapt.text);
+      assert.equal(legacyAdapt.json.valid, true);
+      assert.equal(legacyAdapt.json.adapted_from, CONNECTIONS_CONFIG_SCHEMA_VERSION);
+
+      const badUnknown = await t.call("POST", "/v1/config/validate", {
+        admin: true,
+        body: { config: { ...baseFixture, unexpected: 1 } },
+      });
+      assert.equal(badUnknown.status, 200);
+      assert.equal(badUnknown.json.valid, false);
+
+      const synthSecret = ["sk", "live", "abcdef1234567890"].join("_");
+      const badSecretInRef = structuredClone(baseFixture);
+      badSecretInRef.resources.destinations![0]!.credentialRef = { $secretRef: `env:${synthSecret}` };
+      const valSecret = await t.call("POST", "/v1/config/validate", {
+        admin: true,
+        body: { config: badSecretInRef },
+      });
+      assert.equal(valSecret.status, 200);
+      assert.equal(valSecret.json.valid, false);
+      assert.ok(valSecret.json.issues.some((i: { code: string }) => i.code === "raw_secret_forbidden"));
+
+      // 4. HTTP Diff & Default Dry-Run Apply on ws-a
+      const diffA = await t.call("POST", "/v1/config/diff", {
+        admin: true,
+        headers: { "x-archway-workspace": "ws-a" },
+        body: { config: baseFixture, overlay: cdpOverlay },
+      });
+      assert.equal(diffA.status, 200, diffA.text);
+      assert.equal(diffA.json.has_changes, true);
+      assert.match(diffA.json.plan_hash, /^sha256:[0-9a-f]{64}$/);
+      const planHashA = diffA.json.plan_hash as string;
+      const revA0 = diffA.json.current_revision as string;
+
+      // Apply defaults to dry_run: true (zero writes!)
+      const defaultDryApply = await t.call("POST", "/v1/config/apply", {
+        admin: true,
+        headers: { "x-archway-workspace": "ws-a" },
+        body: { config: baseFixture, overlay: cdpOverlay },
+      });
+      assert.equal(defaultDryApply.status, 200, defaultDryApply.text);
+      assert.equal(defaultDryApply.json.dry_run, true);
+      assert.equal(defaultDryApply.json.applied, false);
+
+      // Stale If-Match / expected_revision -> 409 REVISION_MISMATCH
+      const staleRev = await t.call("POST", "/v1/config/apply", {
+        admin: true,
+        headers: {
+          "x-archway-workspace": "ws-a",
+          "if-match": `"sha256:${"0".repeat(64)}"`,
+        },
+        body: { config: baseFixture, overlay: cdpOverlay, dry_run: false, plan_hash: planHashA },
+      });
+      assert.equal(staleRev.status, 409, staleRev.text);
+      assert.equal(staleRev.json.code, "REVISION_MISMATCH");
+
+      // Stale plan_hash -> 409 PLAN_HASH_MISMATCH
+      const stalePlan = await t.call("POST", "/v1/config/apply", {
+        admin: true,
+        headers: {
+          "x-archway-workspace": "ws-a",
+          "if-match": `"${revA0}"`,
+        },
+        body: {
+          config: baseFixture,
+          overlay: cdpOverlay,
+          dry_run: false,
+          plan_hash: `sha256:${"f".repeat(64)}`,
+        },
+      });
+      assert.equal(stalePlan.status, 409, stalePlan.text);
+      assert.equal(stalePlan.json.code, "PLAN_HASH_MISMATCH");
+
+      // 5. Live HTTP Apply on ws-a with If-Match + plan_hash + Idempotency-Key
+      const liveApplyA = await t.call("POST", "/v1/config/apply", {
+        admin: true,
+        headers: {
+          "x-archway-workspace": "ws-a",
+          "if-match": `"${revA0}"`,
+          "idempotency-key": "idem-ws-a-001",
+        },
+        body: {
+          config: baseFixture,
+          overlay: cdpOverlay,
+          dry_run: false,
+          plan_hash: planHashA,
+        },
+      });
+      assert.equal(liveApplyA.status, 200, liveApplyA.text);
+      assert.equal(liveApplyA.json.applied, true);
+      assert.equal(liveApplyA.json.dry_run, false);
+      assert.equal(liveApplyA.json.idempotent_replay, false);
+      const revA1 = liveApplyA.json.revision as string;
+      const hashA1 = liveApplyA.json.content_sha256 as string;
+      const rollbackSnapshotA0 = liveApplyA.json.rollback_snapshot as Record<string, unknown>;
+      assert.equal(rollbackSnapshotA0.content_sha256, wsABaseline.json.content_sha256);
+
+      // Durable Idempotency-Key replay returns stored receipt with idempotent_replay: true (even though rev is now revA1!)
+      const replayApplyA = await t.call("POST", "/v1/config/apply", {
+        admin: true,
+        headers: {
+          "x-archway-workspace": "ws-a",
+          "if-match": `"${revA0}"`,
+          "idempotency-key": "idem-ws-a-001",
+        },
+        body: {
+          config: baseFixture,
+          overlay: cdpOverlay,
+          dry_run: false,
+          plan_hash: planHashA,
+        },
+      });
+      assert.equal(replayApplyA.status, 200, replayApplyA.text);
+      assert.equal(replayApplyA.json.idempotent_replay, true);
+      assert.equal(replayApplyA.json.revision, revA1);
+
+      // Reusing same Idempotency-Key with different payload -> 409 IDEMPOTENCY_CONFLICT
+      const conflictIdem = await t.call("POST", "/v1/config/apply", {
+        admin: true,
+        headers: {
+          "x-archway-workspace": "ws-a",
+          "idempotency-key": "idem-ws-a-001",
+        },
+        body: {
+          config: { ...baseFixture, resources: { sources: [] } },
+          dry_run: false,
+        },
+      });
+      assert.equal(conflictIdem.status, 409, conflictIdem.text);
+      assert.equal(conflictIdem.json.code, "IDEMPOTENCY_CONFLICT");
+
+      // Second diff on ws-a is empty!
+      const secondDiffA = await t.call("POST", "/v1/config/diff", {
+        admin: true,
+        headers: { "x-archway-workspace": "ws-a" },
+        body: { config: baseFixture, overlay: cdpOverlay },
+      });
+      assert.equal(secondDiffA.status, 200);
+      assert.equal(secondDiffA.json.has_changes, false);
+      assert.equal(secondDiffA.json.risk.level, "none");
+
+      // Tenant isolation: ws-c is untouched
+      const wsCAfter = await t.call("GET", "/admin/v1/workspaces/ws-c/config/export", { admin: true });
+      assert.equal(wsCAfter.json.content_sha256, wsCInitialHash);
+
+      // 6. Export from ws-a -> Apply to clean tenant ws-b via CLI & MCP -> Identical content_sha256!
+      const fetchViaApp: typeof fetch = async (input, init) => t.app.fetch(new Request(input, init));
+      const execCli = async (argv: string[], env: Record<string, string> = {}) => {
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        let out = "";
+        let err = "";
+        stdout.on("data", (d) => { out += String(d); });
+        stderr.on("data", (d) => { err += String(d); });
+        const code = await runCli(argv, { stdin: new PassThrough(), stdout, stderr, env, fetch: fetchViaApp });
+        return { code, out, err };
+      };
+      const cliEnv = {
+        CONNECTIONS_URL: "http://127.0.0.1",
+        CONNECTIONS_ADMIN_KEY: ADMIN_KEY,
+        CONNECTIONS_MCP_ALLOW_MUTATIONS: "1",
+      };
+
+      const exportedFile = join(tmpDir, "ws-a-export.json");
+      const cliExportRes = await execCli(["config", "export", "ws-a", "--out", exportedFile], cliEnv);
+      assert.equal(cliExportRes.code, 0, cliExportRes.err);
+      const exportedDoc = JSON.parse(readFileSync(exportedFile, "utf8")) as Record<string, unknown>;
+      assert.equal(exportedDoc.schema, CONNECTIONS_CONFIG_V1_SCHEMA_ID);
+      assert.equal(exportedDoc.content_sha256, hashA1);
+
+      // CLI drift on clean ws-b exits 2 (drift detected)
+      const cliDriftB = await execCli(["config", "drift", "ws-b", "--config-file", exportedFile], cliEnv);
+      assert.equal(cliDriftB.code, 2, cliDriftB.err);
+      const planHashB = (JSON.parse(cliDriftB.out) as { plan_hash: string; current_revision: string }).plan_hash;
+      const revB0 = (JSON.parse(cliDriftB.out) as { current_revision: string }).current_revision;
+
+      // Apply exported file to clean ws-b via CLI with --confirm --plan-hash --expected-revision --idempotency-key
+      const cliApplyB = await execCli(
+        [
+          "config", "apply", "ws-b",
+          "--config-file", exportedFile,
+          "--confirm",
+          "--plan-hash", planHashB,
+          "--expected-revision", revB0,
+          "--idempotency-key", "idem-cli-ws-b-1",
+        ],
+        cliEnv,
+      );
+      assert.equal(cliApplyB.code, 0, cliApplyB.err);
+      const cliApplyJson = JSON.parse(cliApplyB.out) as { status: string; content_sha256: string };
+      assert.equal(cliApplyJson.status, "executed");
+      assert.equal(cliApplyJson.content_sha256, hashA1);
+
+      // Export ws-b via MCP and verify identical content_sha256 & zero CLI drift!
+      const mcpClient = new ConnectionsAdminClient({
+        baseUrl: "http://127.0.0.1",
+        adminKey: ADMIN_KEY,
+        fetch: fetchViaApp,
+      });
+      const mcp = new ConnectionsMcpServer({
+        ctx: { client: mcpClient, allowMutations: true, env: { CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" }, now: () => new Date() },
+      });
+      const mcpExportB = (await mcp.handleMessage({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: { name: "connections_config_export", arguments: { workspace: "ws-b" } },
+      }))?.result as { structuredContent: { content_sha256: string; config: Record<string, unknown> } };
+      assert.equal(mcpExportB.structuredContent.content_sha256, hashA1);
+
+      const cliDriftClean = await execCli(["config", "drift", "ws-b", "--config-file", exportedFile], cliEnv);
+      assert.equal(cliDriftClean.code, 0, cliDriftClean.err);
+      assert.equal(JSON.parse(cliDriftClean.out).has_changes, false);
+
+      // 7. Partial edit via MCP preserves all unmentioned sources, trackingPlans, retlSyncs, linkDomain, and CDP!
+      const partialUpdate: ConnectionsConfigV1Input = {
+        schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+        schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+        resources: {
+          destinations: [
+            {
+              ...baseFixture.resources.destinations![1]!,
+              retryWindowHours: 72,
+            },
+          ],
+        },
+      };
+      const partialDiffMcp = (await mcp.handleMessage({
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: { name: "connections_config_diff", arguments: { workspace: "ws-b", config: partialUpdate } },
+      }))?.result as { structuredContent: { plan_hash: string; current_revision: string; summary: { update: number; delete: number } } };
+      assert.equal(partialDiffMcp.structuredContent.summary.update, 1);
+      assert.equal(partialDiffMcp.structuredContent.summary.delete, 0);
+
+      const partialApplyMcp = (await mcp.handleMessage({
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: {
+          name: "connections_config_apply",
+          arguments: {
+            workspace: "ws-b",
+            config: partialUpdate,
+            dry_run: false,
+            confirm: true,
+            plan_hash: partialDiffMcp.structuredContent.plan_hash,
+            expected_revision: partialDiffMcp.structuredContent.current_revision,
+            idempotency_key: "idem-mcp-partial-1",
+          },
+        },
+      }))?.result as { isError?: boolean; structuredContent: { status: string; config: { resources: { sources: unknown[]; trackingPlans: unknown[]; retlSyncs: unknown[]; cdp: { lists: unknown[] }; destinations: Array<{ name: string; retryWindowHours: number }> } } } };
+      assert.equal(partialApplyMcp.isError, undefined);
+      assert.equal(partialApplyMcp.structuredContent.status, "executed");
+      assert.equal(partialApplyMcp.structuredContent.config.resources.sources.length, 2);
+      assert.equal(partialApplyMcp.structuredContent.config.resources.trackingPlans.length, 1);
+      assert.equal(partialApplyMcp.structuredContent.config.resources.retlSyncs.length, 1);
+      assert.equal(partialApplyMcp.structuredContent.config.resources.cdp.lists.length, 1);
+      assert.equal(
+        partialApplyMcp.structuredContent.config.resources.destinations.find((d) => d.name === "Partner Webhook")?.retryWindowHours,
+        72,
+      );
+
+      // 8. Rollback via rollback_snapshot restores pre-apply content_sha256 on ws-a (with prune: true!)
+      const rollbackDiff = await t.call("POST", "/v1/config/diff", {
+        admin: true,
+        headers: { "x-archway-workspace": "ws-a" },
+        body: { config: rollbackSnapshotA0, prune: true },
+      });
+      assert.equal(rollbackDiff.status, 200, rollbackDiff.text);
+      assert.equal(rollbackDiff.json.has_changes, true);
+      assert.equal(rollbackDiff.json.risk.level, "high");
+
+      const rollbackApply = await t.call("POST", "/v1/config/apply", {
+        admin: true,
+        headers: {
+          "x-archway-workspace": "ws-a",
+          "if-match": `"${revA1}"`,
+          "idempotency-key": "idem-ws-a-rollback",
+        },
+        body: {
+          config: rollbackSnapshotA0,
+          dry_run: false,
+          prune: true,
+          plan_hash: rollbackDiff.json.plan_hash,
+        },
+      });
+      assert.equal(rollbackApply.status, 200, rollbackApply.text);
+      assert.equal(rollbackApply.json.content_sha256, wsABaseline.json.content_sha256);
+
+      // 9. Safe prune refuses active journey AND unhanded-off Segment relay!
+      // Activate Welcome Flow on ws-b
+      const wsBRow = await t.call("GET", "/admin/v1/workspaces", { admin: true });
+      const wsBId = (wsBRow.json as Array<{ id: string; slug: string }>).find((w) => w.slug === "ws-b")!.id;
+      await t.deps.db.execute(sql`
+        UPDATE journeys SET status = 'active' WHERE workspace_id = ${wsBId}::uuid AND name = 'Welcome Flow'
+      `);
+      const pruneActiveJourney = await t.call("POST", "/v1/config/diff", {
+        admin: true,
+        headers: { "x-archway-workspace": "ws-b" },
+        body: { config: rollbackSnapshotA0, prune: true },
+      });
+      assert.equal(pruneActiveJourney.status, 409, pruneActiveJourney.text);
+      assert.equal(pruneActiveJourney.json.code, "PRUNE_REFUSED_ACTIVE_JOURNEY");
+
+      // Create an activated Segment relay on ws-c and verify prune refuses removing it before handoff
+      const segSetup: ConnectionsConfigV1Input = {
+        schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+        schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+        resources: {
+          sources: [{ kind: "http", name: "App" }],
+          destinations: [
+            {
+              type: "segment",
+              name: "Segment Relay",
+              enabled: true,
+              testMode: true,
+              credentialRef: { $secretRef: "env:seg_relay" },
+              config: { region: "us", targets: ["Klaviyo"] },
+              eventFilter: { sourceNames: ["App"] },
+            },
+          ],
+        },
+      };
+      const segDiff = await t.call("POST", "/v1/config/diff", {
+        admin: true,
+        headers: { "x-archway-workspace": "ws-c" },
+        body: { config: segSetup },
+      });
+      assert.equal(segDiff.status, 200, segDiff.text);
+      const segApply = await t.call("POST", "/v1/config/apply", {
+        admin: true,
+        headers: { "x-archway-workspace": "ws-c" },
+        body: { config: segSetup, dry_run: false, plan_hash: segDiff.json.plan_hash },
+      });
+      assert.equal(segApply.status, 200, segApply.text);
+
+      const pruneSegRelay = await t.call("POST", "/v1/config/diff", {
+        admin: true,
+        headers: { "x-archway-workspace": "ws-c" },
+        body: {
+          config: { schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID, schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION, resources: { destinations: [] } },
+          prune: true,
+        },
+      });
+      assert.equal(pruneSegRelay.status, 409, pruneSegRelay.text);
+      assert.equal(pruneSegRelay.json.code, "PRUNE_REFUSED_UNHANDED_OFF_SEGMENT_RELAY");
+
+      // Verify CLI overlay support end-to-end against real server
+      const basePath = join(tmpDir, "base.json");
+      const overlayPath = join(tmpDir, "overlay.json");
+      writeFileSync(basePath, JSON.stringify(baseFixture, null, 2));
+      writeFileSync(overlayPath, JSON.stringify(cdpOverlay, null, 2));
+      const cliValidateOverlay = await execCli(["config", "validate", "--config-file", basePath, "--overlay", overlayPath, "--workspace", "ws-a"], cliEnv);
+      assert.equal(cliValidateOverlay.code, 0, cliValidateOverlay.err);
+      assert.equal(JSON.parse(cliValidateOverlay.out).valid, true);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+      await t.drop();
+    }
+  });
+
+  it("round-trips core-only Estate v1 config with cdpEnabled=false and rejects resources.cdp with 404 CDP_DISABLED", async () => {
+    const t = await createTestApp({
+      cdpEnabled: false,
+      adapters: {
+        fake_marketing: fakeAdapter("fake_marketing", "marketing"),
+        webhook: webhookAdapter,
+      },
+    });
+    try {
+      for (const slug of ["core-a", "core-b"]) {
+        assert.equal((await t.call("POST", "/admin/v1/workspaces", { admin: true, body: { slug, name: slug } })).status, 201);
+      }
+      const fixture = v1CoreFixture(null);
+
+      // cdp block rejected with 404 when cdpEnabled=false
+      const cdpRejected = await t.call("POST", "/v1/config/validate", {
+        admin: true,
+        headers: { "x-archway-workspace": "core-a" },
+        body: { config: fixture, overlay: v1CdpOverlay() },
+      });
+      assert.equal(cdpRejected.status, 404, cdpRejected.text);
+
+      // Apply core-only fixture to core-a, export, apply to clean core-b, verify identical content_sha256
+      const diffA = await t.call("POST", "/v1/config/diff", {
+        admin: true,
+        headers: { "x-archway-workspace": "core-a" },
+        body: { config: fixture },
+      });
+      assert.equal(diffA.status, 200, diffA.text);
+      const applyA = await t.call("POST", "/v1/config/apply", {
+        admin: true,
+        headers: { "x-archway-workspace": "core-a", "idempotency-key": "idem-core-a" },
+        body: { config: fixture, dry_run: false, plan_hash: diffA.json.plan_hash },
+      });
+      assert.equal(applyA.status, 200, applyA.text);
+
+      const exportA = await t.call("GET", "/v1/config/export?workspace=core-a", { admin: true });
+      assert.equal(exportA.status, 200);
+      assert.equal(exportA.json.cdp_enabled, false);
+      assert.equal(exportA.json.config.resources.cdp, undefined);
+
+      const diffB = await t.call("POST", "/v1/config/diff?workspace=core-b", {
+        admin: true,
+        body: { config: exportA.json.config },
+      });
+      assert.equal(diffB.status, 200, diffB.text);
+      const applyB = await t.call("POST", "/v1/config/apply?workspace=core-b", {
+        admin: true,
+        body: { config: exportA.json.config, dry_run: false, plan_hash: diffB.json.plan_hash },
+      });
+      assert.equal(applyB.status, 200, applyB.text);
+
+      const exportB = await t.call("GET", "/v1/config/export?workspace=core-b", { admin: true });
+      assert.equal(exportB.status, 200);
+      assert.equal(exportB.json.content_sha256, exportA.json.content_sha256);
+    } finally {
+      await t.drop();
+    }
+  });
+
+  it("enforces security review hardening across HTTP, DB prune invalidation, ambiguous names, and legacy-on-v1 client routing", async () => {
+    const t = await createTestApp({
+      cdpEnabled: true,
+      adapters: {
+        fake_marketing: fakeAdapter("fake_marketing", "marketing"),
+        webhook: webhookAdapter,
+      },
+    });
+    try {
+      for (const slug of ["sec-a", "sec-b"]) {
+        assert.equal((await t.call("POST", "/admin/v1/workspaces", { admin: true, body: { slug, name: slug } })).status, 201);
+      }
+      const wsRows = (await t.call("GET", "/admin/v1/workspaces", { admin: true })).json as Array<{ id: string; slug: string }>;
+      const secAId = wsRows.find((w) => w.slug === "sec-a")!.id;
+
+      const fixture = v1CoreFixture(null);
+      const overlay = v1CdpOverlay();
+
+      // P1-1: empty/malformed If-Match, expected_revision, plan_hash, idempotency_key fail closed with 400 INVALID_BODY
+      for (const badIfMatch of ["", "   ", '""', 'W/""', "*", "not-a-revision"]) {
+        const res = await t.call("POST", "/v1/config/apply", {
+          admin: true,
+          headers: { "x-archway-workspace": "sec-a", "if-match": badIfMatch },
+          body: { config: fixture, dry_run: true },
+        });
+        assert.equal(res.status, 400, `If-Match=${JSON.stringify(badIfMatch)} got ${res.status}: ${res.text}`);
+        assert.equal(res.json.error.code, "INVALID_BODY");
+      }
+
+      // P1-1 on dual-mode /admin/v1/workspaces/:ws/config/apply with empty If-Match header also fails closed (400)
+      const emptyIfMatchAdmin = await t.call("POST", "/admin/v1/workspaces/sec-a/config/apply", {
+        admin: true,
+        headers: { "if-match": "" },
+        body: { config: coreConfig(null), dry_run: true },
+      });
+      assert.equal(emptyIfMatchAdmin.status, 400, emptyIfMatchAdmin.text);
+
+      for (const badBody of [
+        { config: fixture, expected_revision: "" },
+        { config: fixture, expected_revision: "   " },
+        { config: fixture, plan_hash: "" },
+        { config: fixture, expected_plan_hash: "bad" },
+        { config: fixture, idempotency_key: "   " },
+        { dry_run: false }, // P2-5: missing config
+      ]) {
+        const res = await t.call("POST", "/v1/config/apply", {
+          admin: true,
+          headers: { "x-archway-workspace": "sec-a" },
+          body: badBody,
+        });
+        assert.equal(res.status, 400, `body=${JSON.stringify(badBody)} got ${res.status}: ${res.text}`);
+        assert.equal(res.json.error.code, "INVALID_BODY");
+      }
+
+      // P2-5: whitespace-only Idempotency-Key header returns 400 INVALID_BODY
+      const wsIdemHeader = await t.call("POST", "/v1/config/apply", {
+        admin: true,
+        headers: { "x-archway-workspace": "sec-a", "idempotency-key": "   " },
+        body: { config: fixture, dry_run: false },
+      });
+      assert.equal(wsIdemHeader.status, 400, wsIdemHeader.text);
+      assert.equal(wsIdemHeader.json.error.code, "INVALID_BODY");
+
+      // P1-1: direct applyWorkspaceConfigV1 fails closed on empty string expectedRevision / expectedPlanHash
+      await assert.rejects(
+        () => applyWorkspaceConfigV1(t.deps, secAId, fixture, { dryRun: true, expectedRevision: "" }),
+        (err: unknown) => err instanceof ConfigV1ApplyError && err.code === "REVISION_MISMATCH",
+      );
+      await assert.rejects(
+        () => applyWorkspaceConfigV1(t.deps, secAId, fixture, { dryRun: true, expectedPlanHash: "" }),
+        (err: unknown) => err instanceof ConfigV1ApplyError && err.code === "PLAN_HASH_MISMATCH",
+      );
+
+      // P2-4: multiple distinct ?workspace= query parameters return 400 WORKSPACE_CONFLICT
+      const multiWs = await t.call("GET", "/v1/config/export?workspace=sec-a&workspace=sec-b", { admin: true });
+      assert.equal(multiWs.status, 400, multiWs.text);
+      assert.equal(multiWs.json.error.code, "WORKSPACE_CONFLICT");
+
+      // P1-4: depth-35 payload and __proto__ payload on live POST /v1/config/apply return 400 (never 500!)
+      let deepObj: Record<string, unknown> = { leaf: true };
+      for (let i = 0; i < 35; i++) deepObj = { next: deepObj };
+      const deepRes = await t.call("POST", "/v1/config/apply", {
+        admin: true,
+        headers: { "x-archway-workspace": "sec-a" },
+        body: { config: deepObj, dry_run: false },
+      });
+      assert.equal(deepRes.status, 400, deepRes.text);
+
+      const protoRes = await t.app.fetch(
+        new Request("http://127.0.0.1/v1/config/apply", {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${ADMIN_KEY}`,
+            "content-type": "application/json",
+            "x-archway-workspace": "sec-a",
+          },
+          body: '{"config":{"schema":"archway.connections.config.v1","schema_version":"1","resources":{"__proto__":{"polluted":true}}},"dry_run":false}',
+        }),
+      );
+      assert.equal(protoRes.status, 400);
+
+      // P1-7: ConnectionsAdminClient.*V1 with a LEGACY archway.connections.config/1 payload executes the v1 engine via /v1/config/*
+      const fetchViaApp: typeof fetch = async (input, init) => t.app.fetch(new Request(input, init));
+      const v1Client = new ConnectionsAdminClient({
+        baseUrl: "http://127.0.0.1",
+        adminKey: ADMIN_KEY,
+        fetch: fetchViaApp,
+      });
+      const legacyPayload = coreConfig(null) as unknown as Record<string, unknown>;
+      const legacyDiff = (await v1Client.diffWorkspaceConfigV1("sec-b", legacyPayload)) as Record<string, unknown>;
+      assert.equal(legacyDiff.schema, CONNECTIONS_CONFIG_V1_SCHEMA_ID);
+      assert.equal(legacyDiff.adapted_from, CONNECTIONS_CONFIG_SCHEMA_VERSION);
+      const legacyDryApply = (await v1Client.applyWorkspaceConfigV1("sec-b", legacyPayload, {
+        dryRun: true,
+      })) as Record<string, unknown>;
+      assert.equal(legacyDryApply.schema, CONNECTIONS_CONFIG_V1_SCHEMA_ID);
+      assert.equal(legacyDryApply.adapted_from, CONNECTIONS_CONFIG_SCHEMA_VERSION);
+      assert.equal(legacyDryApply.dry_run, true);
+
+      // P2-5: trimmed Idempotency-Key header matches body idempotency_key cleanly
+      const diffA = await t.call("POST", "/v1/config/diff", {
+        admin: true,
+        headers: { "x-archway-workspace": "sec-a" },
+        body: { config: fixture, overlay },
+      });
+      assert.equal(diffA.status, 200, diffA.text);
+      const applyA = await t.call("POST", "/v1/config/apply", {
+        admin: true,
+        headers: { "x-archway-workspace": "sec-a", "idempotency-key": "  idem-trim-001  " },
+        body: {
+          config: fixture,
+          overlay,
+          dry_run: false,
+          plan_hash: diffA.json.plan_hash,
+          idempotency_key: "idem-trim-001",
+        },
+      });
+      assert.equal(applyA.status, 200, applyA.text);
+
+      // P1-5: prune: true refuses pruning a computedTrait referenced by a surviving audience (409 PRUNE_REFUSED_REFERENCED_TRAIT)
+      const traitRefConfig: ConnectionsConfigV1Input = {
+        schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+        schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+        resources: {
+          ...fixture.resources,
+          cdp: {
+            computedTraits: [],
+            audiences: (overlay.resources as { cdp: { audiences: NonNullable<ConnectionsConfigV1Input["resources"]["cdp"]>["audiences"] } }).cdp.audiences,
+          },
+        },
+      };
+      const valPruneTrait = await validateWorkspaceConfigV1(t.deps, traitRefConfig, { workspaceId: secAId, prune: true });
+      assert.equal(valPruneTrait.ok, false);
+
+      const pruneRefTraitDiff = await t.call("POST", "/v1/config/diff", {
+        admin: true,
+        headers: { "x-archway-workspace": "sec-a" },
+        body: { config: traitRefConfig, prune: true },
+      });
+      assert.equal(pruneRefTraitDiff.status, 409, pruneRefTraitDiff.text);
+      assert.equal(pruneRefTraitDiff.json.code, "PRUNE_REFUSED_REFERENCED_TRAIT");
+
+      // P1-5: seed profile caches, ready flags, and prune BOTH audience + computedTrait -> verify complete CDP cache & readiness invalidation!
+      const audRow = (
+        await t.deps.db.execute<{ audience_id: string }>(sql`
+          SELECT audience_id FROM cdp_audiences WHERE workspace_id = ${secAId}::uuid AND name = 'Repeat Buyers' LIMIT 1
+        `)
+      ).rows[0]!;
+      const profileId = "11111111-1111-4111-8111-111111111111";
+      await t.deps.db.execute(sql`
+        INSERT INTO cdp_data_graphs (workspace_id, version, graph_json, updated_at, updated_by, audiences_ready)
+        VALUES (${secAId}::uuid, 1, ${JSON.stringify(DEFAULT_COMMERCE_SCHEMA_GRAPH)}::jsonb, now(), 'test', true)
+        ON CONFLICT (workspace_id) DO UPDATE SET audiences_ready = true
+      `);
+      await t.deps.db.execute(sql`
+        INSERT INTO cdp_managed_trait_keys (workspace_id, key, ready)
+        VALUES (${secAId}::uuid, 'purchases_30d', true)
+        ON CONFLICT (workspace_id, key) DO UPDATE SET ready = true
+      `);
+      await t.deps.db.execute(sql`
+        INSERT INTO cdp_profiles (workspace_id, profile_id, traits_cache, audiences_cache, previous_audiences_cache)
+        VALUES (
+          ${secAId}::uuid,
+          ${profileId}::uuid,
+          '{"purchases_30d": 5, "other": 1}'::jsonb,
+          ${JSON.stringify({ [audRow.audience_id]: true })}::jsonb,
+          ${JSON.stringify({ [audRow.audience_id]: true })}::jsonb
+        )
+      `);
+
+      const pruneBothCfg: ConnectionsConfigV1Input = {
+        schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+        schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+        resources: {
+          ...fixture.resources,
+          cdp: { computedTraits: [], audiences: [], lists: [], journeys: [] },
+        },
+      };
+      const pruneBothDiff = await t.call("POST", "/v1/config/diff", {
+        admin: true,
+        headers: { "x-archway-workspace": "sec-a" },
+        body: { config: pruneBothCfg, prune: true },
+      });
+      assert.equal(pruneBothDiff.status, 200, pruneBothDiff.text);
+      const pruneBothApply = await t.call("POST", "/v1/config/apply", {
+        admin: true,
+        headers: { "x-archway-workspace": "sec-a" },
+        body: { config: pruneBothCfg, dry_run: false, prune: true, plan_hash: pruneBothDiff.json.plan_hash },
+      });
+      assert.equal(pruneBothApply.status, 200, pruneBothApply.text);
+
+      const traitReadyRow = (
+        await t.deps.db.execute<{ ready: boolean }>(sql`
+          SELECT ready FROM cdp_managed_trait_keys WHERE workspace_id = ${secAId}::uuid AND key = 'purchases_30d'
+        `)
+      ).rows[0]!;
+      assert.equal(traitReadyRow.ready, false);
+
+      const graphReadyRow = (
+        await t.deps.db.execute<{ audiences_ready: boolean }>(sql`
+          SELECT audiences_ready FROM cdp_data_graphs WHERE workspace_id = ${secAId}::uuid
+        `)
+      ).rows[0]!;
+      assert.equal(graphReadyRow.audiences_ready, false);
+
+      const profRow = (
+        await t.deps.db.execute<{
+          traits_cache: Record<string, unknown>;
+          audiences_cache: Record<string, unknown>;
+          previous_audiences_cache: Record<string, unknown>;
+        }>(sql`
+          SELECT traits_cache, audiences_cache, previous_audiences_cache
+          FROM cdp_profiles WHERE workspace_id = ${secAId}::uuid AND profile_id = ${profileId}::uuid
+        `)
+      ).rows[0]!;
+      assert.equal("purchases_30d" in profRow.traits_cache, false);
+      assert.equal(profRow.traits_cache.other, 1);
+      assert.equal(audRow.audience_id in profRow.audiences_cache, false);
+      assert.equal(audRow.audience_id in profRow.previous_audiences_cache, false);
+
+      // P2-8: whitespace-colliding duplicate names refuse prune (409 PRUNE_REFUSED_AMBIGUOUS_NAME) instead of deleting arbitrarily
+      await t.deps.db.insert(destinations).values([
+        { workspaceId: secAId, type: "fake_marketing", name: "Dup Dest", enabled: false, config: {}, eventFilter: {}, testMode: true },
+        { workspaceId: secAId, type: "fake_marketing", name: " Dup Dest ", enabled: false, config: {}, eventFilter: {}, testMode: true },
+      ]);
+      const ambigPrune = await t.call("POST", "/v1/config/diff", {
+        admin: true,
+        headers: { "x-archway-workspace": "sec-a" },
+        body: {
+          config: { schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID, schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION, resources: { destinations: [] } },
+          prune: true,
+        },
+      });
+      assert.equal(ambigPrune.status, 409, ambigPrune.text);
+      assert.equal(ambigPrune.json.code, "PRUNE_REFUSED_AMBIGUOUS_NAME");
+    } finally {
+      await t.drop();
+    }
   });
 });

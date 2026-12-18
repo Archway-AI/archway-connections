@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   assertAudienceIrBounds,
   AudienceCompileError,
@@ -19,17 +19,39 @@ import {
 } from "@archwayai/connections-links";
 import {
   assertNoRawSecretsInConfig,
+  assertNoRawSecretsInConfigV1,
+  canonicalizeConnectionsConfigV1,
+  canonicalJsonV1,
+  checkConnectionsConfigTreeBounds,
   computeConnectionsConfigDigest,
   ConfigSecretRejectedError,
   CONNECTIONS_CONFIG_SCHEMA_VERSION,
+  CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+  CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+  ConnectionsConfigOverlayError,
+  dbRefToSecretRef,
   diffConnectionsConfigs,
+  diffConnectionsConfigV1,
+  mergeConnectionsConfigOverlay,
   normalizeConnectionsConfig,
+  revisionForConnectionsConfigV1,
+  secretRefToDbRef,
   validateConnectionsConfig,
+  validateConnectionsConfigV1,
 } from "@archwayai/connections-sdk";
 import type {
+  CdpAudienceIrV1,
+  CdpJourneyGraphV1,
+  ConnectionsCdpConfigV1,
   ConnectionsConfigDiffResult,
+  ConnectionsConfigV1DiffPlan,
+  ConnectionsConfigV1Document,
+  ConnectionsConfigV1Resources,
   ConnectionsConfigValidationIssue,
   ConnectionsConfigValidationResult,
+  ConnectionsDestinationV1,
+  ConnectionsLinkDomainV1,
+  ConnectionsTrackingPlanV1,
   ConnectionsWorkspaceConfig,
 } from "@archwayai/connections-sdk";
 import { and, eq, ne, sql } from "drizzle-orm";
@@ -40,12 +62,11 @@ import {
 } from "./admin/segment-bridge.ts";
 import { planWorkspaceAudiences } from "./cdp/audience-plan.ts";
 import type { SavedAudienceRow } from "./cdp/audience-plan.ts";
-import { buildSource, TraitDefinitionError, TraitDefinitionSchema, upsertTrait } from "./cdp/computed-traits.ts";
+import { buildSource, invalidateTrait, TraitDefinitionError, TraitDefinitionSchema, upsertTrait } from "./cdp/computed-traits.ts";
 import { loadDataGraph, materializerLockKey, readDataGraphRow, validateDataGraph, validateDataGraphStorage } from "./cdp/data-graph.ts";
 import { listTrackingPlans, MAX_TRACKING_PLANS, putTrackingPlan } from "./contracts/plans.ts";
 import { parseTrackingPlan } from "./contracts/rules.ts";
-import { destinations, linkDomainConfigs, retlSyncs, sources } from "./db/schema.ts";
-import type { trackingPlans } from "./db/schema.ts";
+import { configApplyReceipts, destinations, linkDomainConfigs, retlSyncs, sources, trackingPlans } from "./db/schema.ts";
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
 import { canonicalUuid } from "./lifecycle.ts";
@@ -1603,7 +1624,7 @@ export async function applyWorkspaceConfig(
 
 type AssetChanges = {
   createOnly?: boolean;
-  actionByKey: ReadonlyMap<string, "create" | "update" | "unchanged">;
+  actionByKey: ReadonlyMap<string, "create" | "update" | "delete" | "unchanged">;
   nowIso: string;
   warnings: string[];
   appliedCounts: Record<string, number>;
@@ -1808,4 +1829,2054 @@ export async function applyCdpAssets(
     }
     appliedCounts.cdpJourneys! += 1;
   }
+}
+
+// =================================================================================================
+// Estate Config-as-Code v1 (`archway.connections.config.v1`) Engine + Durable Idempotency Receipts
+// =================================================================================================
+
+export class ConfigV1ApplyError extends Error {
+  readonly status: 400 | 409;
+  readonly code: string;
+
+  constructor(status: 400 | 409, code: string, message: string) {
+    super(message);
+    this.name = "ConfigV1ApplyError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface ConnectionsConfigV1ExportResult {
+  readonly schema: typeof CONNECTIONS_CONFIG_V1_SCHEMA_ID;
+  readonly schema_version: typeof CONNECTIONS_CONFIG_V1_SCHEMA_VERSION;
+  readonly revision: string;
+  readonly content_sha256: string;
+  readonly config: ConnectionsConfigV1Document;
+  readonly cdp_enabled: boolean;
+}
+
+export type ServerConfigV1ValidationResult =
+  | {
+      readonly ok: true;
+      readonly valid: true;
+      readonly schema: typeof CONNECTIONS_CONFIG_V1_SCHEMA_ID;
+      readonly schema_version: typeof CONNECTIONS_CONFIG_V1_SCHEMA_VERSION;
+      readonly config: ConnectionsConfigV1Document;
+      readonly content_sha256: string;
+      readonly revision: string;
+      readonly adapted_from?: typeof CONNECTIONS_CONFIG_SCHEMA_VERSION;
+      readonly issues: readonly ConnectionsConfigValidationIssue[];
+      readonly warnings: readonly ConnectionsConfigValidationIssue[];
+      readonly cdpSnapshot?: CdpConfigSnapshot;
+    }
+  | { readonly ok: false; readonly cdpDisabled: true }
+  | {
+      readonly ok: false;
+      readonly cdpDisabled: false;
+      readonly valid: false;
+      readonly schema: typeof CONNECTIONS_CONFIG_V1_SCHEMA_ID;
+      readonly schema_version: typeof CONNECTIONS_CONFIG_V1_SCHEMA_VERSION;
+      readonly content_sha256: null;
+      readonly revision: null;
+      readonly adapted_from?: typeof CONNECTIONS_CONFIG_SCHEMA_VERSION;
+      readonly issues: readonly ConnectionsConfigValidationIssue[];
+      readonly warnings: readonly ConnectionsConfigValidationIssue[];
+    };
+
+export interface ConnectionsConfigV1ApplyReceipt {
+  readonly schema: typeof CONNECTIONS_CONFIG_V1_SCHEMA_ID;
+  readonly schema_version: typeof CONNECTIONS_CONFIG_V1_SCHEMA_VERSION;
+  readonly dry_run: boolean;
+  readonly applied: boolean;
+  readonly idempotent_replay: boolean;
+  readonly previous_revision: string;
+  readonly revision: string;
+  readonly content_sha256: string;
+  readonly plan_hash: string;
+  readonly plan: ConnectionsConfigV1DiffPlan;
+  readonly config: ConnectionsConfigV1Document;
+  readonly rollback_snapshot: ConnectionsConfigV1Document;
+  readonly applied_counts: Readonly<Record<string, number>>;
+  readonly warnings: readonly string[];
+  readonly adapted_from?: typeof CONNECTIONS_CONFIG_SCHEMA_VERSION;
+}
+
+function sha256V1(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function collectAudienceIrRefs(node: unknown, out: Set<string>, traits?: Set<string>): void {
+  if (!node || typeof node !== "object" || Array.isArray(node)) return;
+  const rec = node as Record<string, unknown>;
+  if (rec.kind === "trait" && typeof rec.trait === "string") {
+    traits?.add(rec.trait);
+    return;
+  }
+  if (rec.kind === "audience_ref" && typeof rec.audienceId === "string") {
+    out.add(rec.audienceId);
+    return;
+  }
+  if (rec.kind === "group" && Array.isArray(rec.children)) {
+    for (const child of rec.children) collectAudienceIrRefs(child, out, traits);
+  }
+  if (rec.kind === "relation" && rec.where !== undefined) {
+    collectAudienceIrRefs(rec.where, out, traits);
+  }
+}
+
+async function readWorkspaceConfigV1(
+  deps: Deps,
+  workspaceId: string,
+  purpose: "export" | "plan",
+  preloadedCdp?: CdpConfigSnapshot,
+) {
+  const core = await loadCoreConfigSnapshot(deps, workspaceId);
+  const cdpSnapshot = deps.cdpEnabled ? (preloadedCdp ?? (await loadCdpConfigSnapshot(deps, workspaceId))) : undefined;
+  const sourceRows = core.sources;
+  const destRows = core.destinations.map((d) => ({
+    id: d.id,
+    type: d.type,
+    name: d.name,
+    enabled: d.enabled,
+    config: d.config,
+    eventFilter: d.event_filter,
+    consentCategory: d.consent_category,
+    testMode: d.test_mode,
+    credentialRef: d.credential_ref,
+    retryWindowHours: d.retry_window_hours,
+    maxConcurrency: d.max_concurrency,
+    requestsPerSecond: d.requests_per_second,
+    needsReauthAt: d.needs_reauth_at,
+    pausedReason: d.paused_reason,
+  }));
+  const planRows = core.tracking_plans;
+  const retlRows = core.retl_syncs;
+  const ld = core.link_domain;
+
+  const exportedSources: NonNullable<ConnectionsConfigV1Resources["sources"]>[number][] = [];
+  for (const s of sourceRows) {
+    if (s.kind === "reverse_etl" || s.name.startsWith("__archway_")) continue;
+    exportedSources.push({
+      kind: s.kind,
+      name: s.name,
+      defaultConsentScope: s.default_consent_scope,
+      environment: s.environment,
+      rateLimitPerMinute: s.rate_limit_per_minute,
+      disabled: s.disabled_at !== null,
+    });
+  }
+
+  const syncNames = new Map(retlRows.map((sync) => [sync.source_id, `retl:${sync.name.trim()}`]));
+  const sourceRefs = sourceRows.map(({ id, name, kind }) => ({ id, kind, name: syncNames.get(id) ?? name.trim() }));
+  const unbound = new Set(
+    sourceRefs.filter((s) => s.kind === "reverse_etl" && !syncNames.has(s.id)).map((s) => s.name),
+  );
+  const sourceNames = new Map(sourceRefs.map((s) => [s.id, s.name]));
+  const available = indexByTrimmedKey(sourceRefs, (s) => s.name);
+  const portableName = (id: string) => {
+    const name = sourceNames.get(id);
+    if (!name || available.ambiguous.has(name)) invalidSourceReference();
+    if (purpose === "export" && name.startsWith("retl:") && unbound.has(name)) invalidSourceReference();
+    return name;
+  };
+
+  const exportedDestinations: ConnectionsDestinationV1[] = destRows.map((d) => {
+    const { source_ids: sourceIds, segment_since: _since, handoff: _handoff, ...predicates } = d.eventFilter;
+    return {
+      type: d.type,
+      name: d.name,
+      enabled: d.enabled,
+      config: d.config,
+      eventFilter: {
+        ...predicates,
+        ...(sourceIds ? { sourceNames: sourceIds.map(portableName) } : {}),
+      },
+      consentCategory: d.consentCategory,
+      testMode: d.testMode,
+      credentialRef: dbRefToSecretRef(d.credentialRef),
+      retryWindowHours: d.retryWindowHours,
+      maxConcurrency: d.maxConcurrency,
+      requestsPerSecond: d.requestsPerSecond,
+    };
+  });
+
+  const exportedPlans: ConnectionsTrackingPlanV1[] = planRows.map((p) => ({
+    name: p.name,
+    status: p.status,
+    enforcementMode: p.enforcement_mode,
+    rules: p.rules_json as ConnectionsTrackingPlanV1["rules"],
+  }));
+
+  const exportedRetl: NonNullable<ConnectionsConfigV1Resources["retlSyncs"]>[number][] = retlRows.map((r) => ({
+    name: r.name,
+    enabled: r.enabled,
+    driver: r.driver,
+    connectionRef: dbRefToSecretRef(r.connection_ref)!,
+    querySql: r.query_sql,
+    primaryKeyColumn: r.primary_key_column,
+    eventName: r.event_name,
+    eventType: r.event_type,
+    syncMode: r.sync_mode,
+    removedEventName: r.removed_event_name,
+    columnMapping: r.column_mapping,
+    defaultConsentScope: r.default_consent_scope,
+    scheduleMinutes: r.schedule_minutes,
+  }));
+
+  const exportedLinkDomain: ConnectionsLinkDomainV1 | null = ld
+    ? {
+        customDomain: ld.custom_domain,
+        brandName: ld.brand_name,
+        appleTeamId: ld.apple_team_id,
+        appleBundleIds: ld.apple_bundle_ids,
+        appleAppClipIds: ld.apple_app_clip_ids,
+        applePaths: ld.apple_paths,
+        iosAppStoreUrl: ld.ios_app_store_url,
+        androidPackageName: ld.android_package_name,
+        androidSha256Fingerprints: ld.android_sha256_fingerprints,
+        defaultFallbackUrl: ld.default_fallback_url,
+      }
+    : null;
+
+  let exportedCdp: ConnectionsCdpConfigV1 | undefined;
+  if (deps.cdpEnabled && cdpSnapshot) {
+    const policy = cdpSnapshot.policy ?? DEFAULT_IDENTITY_POLICY;
+    const graphSnapshot = readDataGraphRow(cdpSnapshot.graph_row ?? undefined);
+    const audienceNameById = new Map(
+      cdpSnapshot.audiences.map((a) => [canonicalUuid(a.audience_id), a.name.trim()]),
+    );
+
+    exportedCdp = {
+      idrPolicy: {
+        strictAuth: policy.strict_auth,
+        maxInstanceIds: policy.max_instance_ids,
+        maxEmailHashes: policy.max_email_hashes,
+        maxPhoneHashes: policy.max_phone_hashes,
+        denylistValues: [...policy.denylist_values],
+        enableAccountGraph: policy.enable_account_graph,
+        enableHouseholdGraph: policy.enable_household_graph,
+      },
+      dataGraph: graphSnapshot.isDefault ? null : (graphSnapshot.graph as unknown as Record<string, unknown>),
+      computedTraits: cdpSnapshot.traits.map((t) => ({
+        key: t.key,
+        name: t.name,
+        sourceKind: t.source_kind,
+        eventName: t.event_name,
+        entityName: t.entity_name,
+        propertyPath: t.property_path,
+        aggregation: t.aggregation,
+        window: t.window,
+        filterJson: t.filter_json as NonNullable<ConnectionsCdpConfigV1["computedTraits"]>[number]["filterJson"],
+        enabled: t.enabled,
+      })),
+      lists: cdpSnapshot.lists.map((l) => ({ name: l.name, description: l.description })),
+      audiences: cdpSnapshot.audiences.map((a) => ({
+        name: a.name,
+        ir: rewriteAudienceIrRefs(a.ir_json, (id) => {
+          if (!UUID_RE.test(id)) return id;
+          const refName = audienceNameById.get(canonicalUuid(id));
+          return refName ? `${AUDIENCE_REF_NAME_PREFIX}${refName}` : id;
+        }) as CdpAudienceIrV1,
+        holdoutPct: Number(a.holdout_pct ?? 0),
+        holdoutSalt: a.holdout_salt,
+      })),
+      journeys: cdpSnapshot.journeys
+        .filter((j) => j.graph_json !== null)
+        .map((j) => ({
+          name: j.name,
+          graph: j.graph_json! as CdpJourneyGraphV1,
+        })),
+    };
+  }
+
+  const canonical = canonicalizeConnectionsConfigV1({
+    schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+    schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+    resources: {
+      sources: exportedSources,
+      destinations: exportedDestinations,
+      trackingPlans: exportedPlans,
+      retlSyncs: exportedRetl,
+      linkDomain: exportedLinkDomain,
+      ...(exportedCdp ? { cdp: exportedCdp } : {}),
+    },
+  });
+
+  try {
+    assertNoRawSecretsInConfigV1(canonical);
+  } catch (err) {
+    if (err instanceof ConfigSecretRejectedError) {
+      throw new ConfigExportSecretError(err.fieldPath, err.message);
+    }
+    throw err;
+  }
+
+  return {
+    core,
+    cdpSnapshot,
+    available,
+    unbound,
+    destRows,
+    exported: {
+      schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+      schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+      revision: revisionForConnectionsConfigV1(canonical),
+      content_sha256: canonical.content_sha256,
+      config: canonical,
+      cdp_enabled: Boolean(deps.cdpEnabled),
+    } satisfies ConnectionsConfigV1ExportResult,
+  };
+}
+
+export async function exportWorkspaceConfigV1(
+  deps: Deps,
+  workspaceId: string,
+): Promise<ConnectionsConfigV1ExportResult> {
+  return (await readWorkspaceConfigV1(deps, workspaceId, "export")).exported;
+}
+
+export async function validateWorkspaceConfigV1(
+  deps: Deps,
+  raw: unknown,
+  options: {
+    readonly overlay?: unknown;
+    readonly workspaceId?: string;
+    readonly preloadedCdp?: CdpConfigSnapshot;
+    readonly prune?: boolean;
+    readonly throwOnPrunedTraitRef?: boolean;
+  } = {},
+): Promise<ServerConfigV1ValidationResult> {
+  let adaptedFrom: typeof CONNECTIONS_CONFIG_SCHEMA_VERSION | undefined;
+  let candidate: unknown = raw;
+
+  if (options.overlay !== undefined) {
+    const overlayBounds = checkConnectionsConfigTreeBounds(options.overlay, "overlay");
+    if (!overlayBounds.ok) {
+      return {
+        ok: false,
+        cdpDisabled: false,
+        valid: false,
+        schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+        schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+        content_sha256: null,
+        revision: null,
+        issues: [{ path: overlayBounds.path, severity: "error", code: overlayBounds.code, message: overlayBounds.message }],
+        warnings: [],
+      };
+    }
+    try {
+      assertNoRawSecretsInConfigV1(options.overlay);
+    } catch (err) {
+      if (err instanceof ConfigSecretRejectedError) {
+        return {
+          ok: false,
+          cdpDisabled: false,
+          valid: false,
+          schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+          schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+          content_sha256: null,
+          revision: null,
+          issues: [{ path: err.fieldPath.replace(/^config(?=\.|$)/, "overlay"), severity: "error", code: "raw_secret_forbidden", message: err.message }],
+          warnings: [],
+        };
+      }
+      throw err;
+    }
+    const baseChecked = validateConnectionsConfigV1(raw, { skipAdapterUrlChecks: true });
+    adaptedFrom = baseChecked.adapted_from;
+    if (!baseChecked.valid || !baseChecked.canonical) {
+      return {
+        ok: false,
+        cdpDisabled: false,
+        valid: false,
+        schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+        schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+        content_sha256: null,
+        revision: null,
+        ...(adaptedFrom ? { adapted_from: adaptedFrom } : {}),
+        issues: baseChecked.issues,
+        warnings: baseChecked.warnings,
+      };
+    }
+    try {
+      candidate = mergeConnectionsConfigOverlay(baseChecked.canonical, options.overlay);
+    } catch (err) {
+      if (err instanceof ConnectionsConfigOverlayError) {
+        return {
+          ok: false,
+          cdpDisabled: false,
+          valid: false,
+          schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+          schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+          content_sha256: null,
+          revision: null,
+          ...(adaptedFrom ? { adapted_from: adaptedFrom } : {}),
+          issues: [{ path: err.path, severity: "error", code: err.code, message: err.message }],
+          warnings: [],
+        };
+      }
+      throw err;
+    }
+  }
+
+  const offline = validateConnectionsConfigV1(candidate, { skipAdapterUrlChecks: true });
+  adaptedFrom = adaptedFrom ?? offline.adapted_from;
+  if (!offline.valid || !offline.canonical) {
+    return {
+      ok: false,
+      cdpDisabled: false,
+      valid: false,
+      schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+      schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+      content_sha256: null,
+      revision: null,
+      ...(adaptedFrom ? { adapted_from: adaptedFrom } : {}),
+      issues: offline.issues,
+      warnings: offline.warnings,
+    };
+  }
+
+  const res = offline.canonical.resources;
+  if (res.cdp && !deps.cdpEnabled) {
+    return { ok: false, cdpDisabled: true };
+  }
+
+  const issues: ConnectionsConfigValidationIssue[] = [...offline.issues];
+  const warnings: ConnectionsConfigValidationIssue[] = [...offline.warnings];
+
+  let normalizedDestinations: ConnectionsDestinationV1[] | undefined;
+  if (res.destinations !== undefined) {
+    normalizedDestinations = [];
+    for (const dest of res.destinations) {
+      const adapter = adapterOf(deps, dest.type);
+      if (!adapter) {
+        issues.push({
+          path: `resources.destinations.${dest.name}.type`,
+          severity: "error",
+          code: "unknown_destination_type",
+          message: `Unknown destination adapter type "${dest.type}"`,
+        });
+        continue;
+      }
+      if (Object.hasOwn(dest.config, "money") && !supportsMoney(adapter)) {
+        issues.push({
+          path: `resources.destinations.${dest.name}.config.money`,
+          severity: "error",
+          code: "unsupported_money_destination",
+          message: "This destination does not support amount selection",
+        });
+        continue;
+      }
+      const parsedCfg = adapter.configSchema.safeParse(dest.config);
+      if (!parsedCfg.success) {
+        for (const issue of parsedCfg.error.issues) {
+          issues.push({
+            path: `resources.destinations.${dest.name}.config${issue.path.length ? `.${issue.path.join(".")}` : ""}`,
+            severity: "error",
+            code: "invalid_destination_config",
+            message: issue.message,
+          });
+        }
+        continue;
+      }
+      const problem = adapter.configProblem?.(parsedCfg.data as never);
+      if (problem) {
+        issues.push({
+          path: `resources.destinations.${dest.name}.config`,
+          severity: "error",
+          code: "invalid_destination_config",
+          message: problem,
+        });
+        continue;
+      }
+      normalizedDestinations.push({
+        ...dest,
+        config: parsedCfg.data as Record<string, unknown>,
+      });
+    }
+  }
+
+  let normalizedPlans: ConnectionsTrackingPlanV1[] | undefined;
+  if (res.trackingPlans !== undefined) {
+    normalizedPlans = [];
+    for (const plan of res.trackingPlans) {
+      const parsedPlan = parseTrackingPlan({
+        name: plan.name,
+        status: plan.status,
+        enforcement_mode: plan.enforcementMode,
+        rules: plan.rules,
+      });
+      if (!parsedPlan) {
+        issues.push({
+          path: `resources.trackingPlans.${plan.name}`,
+          severity: "error",
+          code: "invalid_tracking_plan",
+          message: `Tracking plan "${plan.name}" failed strict contract validation`,
+        });
+        continue;
+      }
+      normalizedPlans.push({
+        ...plan,
+        rules: parsedPlan.rules as ConnectionsTrackingPlanV1["rules"],
+      });
+    }
+  }
+
+  let normalizedLinkDomain: ConnectionsLinkDomainV1 | null | undefined = res.linkDomain;
+  if (res.linkDomain) {
+    const ld = res.linkDomain;
+    let iosAppStoreUrl = ld.iosAppStoreUrl;
+    let defaultFallbackUrl = ld.defaultFallbackUrl;
+    if (ld.iosAppStoreUrl !== null) {
+      const check = validateSafeLinkUrl(ld.iosAppStoreUrl);
+      if (!check.ok) {
+        issues.push({
+          path: "resources.linkDomain.iosAppStoreUrl",
+          severity: "error",
+          code: check.error,
+          message: `Invalid iosAppStoreUrl: ${check.error}`,
+        });
+      } else {
+        iosAppStoreUrl = check.url;
+      }
+    }
+    if (ld.defaultFallbackUrl !== null) {
+      const check = validateSafeLinkUrl(ld.defaultFallbackUrl);
+      if (!check.ok) {
+        issues.push({
+          path: "resources.linkDomain.defaultFallbackUrl",
+          severity: "error",
+          code: check.error,
+          message: `Invalid defaultFallbackUrl: ${check.error}`,
+        });
+      } else {
+        defaultFallbackUrl = check.url;
+      }
+    }
+    if (ld.appleTeamId && ld.appleBundleIds.length > 0) {
+      try {
+        buildAppleAppSiteAssociation({
+          teamId: ld.appleTeamId,
+          bundleIds: ld.appleBundleIds,
+          appClipIds: ld.appleAppClipIds,
+          paths: ld.applePaths,
+        });
+      } catch (err) {
+        issues.push({
+          path: "resources.linkDomain.appleTeamId",
+          severity: "error",
+          code: "invalid_apple_config",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    if (ld.androidPackageName && ld.androidSha256Fingerprints.length > 0) {
+      try {
+        buildAndroidAssetLinks({
+          packageName: ld.androidPackageName,
+          sha256CertFingerprints: ld.androidSha256Fingerprints,
+        });
+      } catch (err) {
+        issues.push({
+          path: "resources.linkDomain.androidPackageName",
+          severity: "error",
+          code: "invalid_android_config",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    normalizedLinkDomain = { ...ld, iosAppStoreUrl, defaultFallbackUrl };
+  }
+
+  let normalizedCdp: ConnectionsCdpConfigV1 | undefined;
+  let loadedCdpSnapshot: CdpConfigSnapshot | undefined = options.preloadedCdp;
+  if (res.cdp) {
+    if (options.workspaceId && !loadedCdpSnapshot) {
+      loadedCdpSnapshot = await loadCdpConfigSnapshot(deps, options.workspaceId);
+    }
+    const currentGraphSnapshot: { graph: SchemaGraph; version: number; isDefault: boolean } = loadedCdpSnapshot
+      ? readDataGraphRow(loadedCdpSnapshot.graph_row ?? undefined)
+      : { graph: DEFAULT_COMMERCE_SCHEMA_GRAPH, version: 0, isDefault: true };
+    let targetGraphSnapshot = currentGraphSnapshot;
+    let normalizedDataGraph: Record<string, unknown> | null | undefined = res.cdp.dataGraph;
+
+    if (res.cdp.dataGraph === null) {
+      targetGraphSnapshot = { graph: DEFAULT_COMMERCE_SCHEMA_GRAPH, version: 0, isDefault: true };
+      normalizedDataGraph = null;
+    } else if (res.cdp.dataGraph) {
+      const graphCheck = validateDataGraph(res.cdp.dataGraph);
+      if (!graphCheck.success) {
+        issues.push({
+          path: "resources.cdp.dataGraph",
+          severity: "error",
+          code: "invalid_data_graph",
+          message: graphCheck.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") || "Invalid Data Graph",
+        });
+      } else if (!graphCheck.isDefault && !(await validateDataGraphStorage(deps.db, graphCheck.graph))) {
+        issues.push({
+          path: "resources.cdp.dataGraph",
+          severity: "error",
+          code: "invalid_data_graph_storage",
+          message: "Data Graph references unsupported or mismatched PostgreSQL storage tables/columns",
+        });
+      } else {
+        targetGraphSnapshot = { graph: graphCheck.graph, version: 0, isDefault: graphCheck.isDefault };
+        normalizedDataGraph = graphCheck.isDefault ? null : (graphCheck.graph as unknown as Record<string, unknown>);
+      }
+    }
+
+    const graphReplacing =
+      res.cdp.dataGraph !== undefined &&
+      canonicalJson(currentGraphSnapshot.graph) !== canonicalJson(targetGraphSnapshot.graph);
+    const nowIso = nowOf(deps).toISOString();
+    const declaredTraits = res.cdp.computedTraits ?? [];
+
+    for (const trait of declaredTraits) {
+      const parsedTrait = TraitDefinitionSchema.safeParse({
+        key: trait.key,
+        name: trait.name,
+        source_kind: trait.sourceKind,
+        event_name: trait.eventName,
+        entity_name: trait.entityName,
+        property_path: trait.propertyPath,
+        aggregation: trait.aggregation,
+        window: trait.window,
+        filter_json: trait.filterJson,
+        enabled: trait.enabled,
+      });
+      if (!parsedTrait.success) {
+        issues.push({
+          path: `resources.cdp.computedTraits.${trait.key}`,
+          severity: "error",
+          code: "invalid_trait_definition",
+          message: parsedTrait.error.issues.map((i) => i.message).join("; "),
+        });
+        continue;
+      }
+      if (!parsedTrait.data.enabled) continue;
+      try {
+        buildSource(targetGraphSnapshot, parsedTrait.data, nowIso);
+      } catch (err) {
+        if (err instanceof TraitDefinitionError) {
+          issues.push({
+            path: `resources.cdp.computedTraits.${trait.key}`,
+            severity: "error",
+            code: "invalid_trait_definition",
+            message: err.message,
+          });
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    const mergedTraitsByKey = new Map<string, DeclaredTraitInput>();
+    const declaredTraitKeys = new Set(declaredTraits.map((t) => t.key));
+    const prunedTraitKeys = new Set<string>();
+    if (loadedCdpSnapshot && !graphReplacing) {
+      for (const row of loadedCdpSnapshot.traits) {
+        if (options.prune && !declaredTraitKeys.has(row.key)) {
+          prunedTraitKeys.add(row.key);
+          continue;
+        }
+        if (!row.enabled) continue;
+        mergedTraitsByKey.set(row.key, {
+          key: row.key,
+          sourceKind: row.source_kind,
+          entityName: row.entity_name,
+          aggregation: row.aggregation,
+          propertyPath: row.property_path,
+          enabled: row.enabled,
+        });
+      }
+    }
+    for (const t of declaredTraits) {
+      if (t.enabled) mergedTraitsByKey.set(t.key, t);
+      else mergedTraitsByKey.delete(t.key);
+    }
+    const compileGraph = withDeclaredTraits(targetGraphSnapshot, [...mergedTraitsByKey.values()]);
+
+    let normalizedAudiences: NonNullable<ConnectionsCdpConfigV1["audiences"]>[number][] | undefined;
+    if (res.cdp.audiences !== undefined) {
+      const knownAudienceNames = new Set(res.cdp.audiences.map((a) => a.name.trim()));
+      const ambiguousAudienceNames = new Set<string>();
+      if (loadedCdpSnapshot) {
+        const existingNames = indexByTrimmedKey(loadedCdpSnapshot.audiences, (row) => row.name);
+        for (const name of existingNames.byKey.keys()) knownAudienceNames.add(name);
+        for (const name of existingNames.ambiguous) ambiguousAudienceNames.add(name);
+      }
+      normalizedAudiences = [];
+      for (const aud of res.cdp.audiences) {
+        const candidateIr = { ...aud.ir, workspaceId: options.workspaceId ?? PLACEHOLDER_UUID };
+        try {
+          assertAudienceIrBounds(candidateIr);
+        } catch (err) {
+          issues.push({
+            path: `resources.cdp.audiences.${aud.name}.ir`,
+            severity: "error",
+            code: "invalid_audience_ir",
+            message: err instanceof Error ? err.message : String(err),
+          });
+          continue;
+        }
+        const parsedIr = AudienceIRSchema.safeParse(candidateIr);
+        if (!parsedIr.success) {
+          issues.push({
+            path: `resources.cdp.audiences.${aud.name}.ir`,
+            severity: "error",
+            code: "invalid_audience_ir",
+            message: parsedIr.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "),
+          });
+          continue;
+        }
+        const unresolvedRefs: string[] = [];
+        const resolvedForCompile = rewriteAudienceIrRefs(
+          parsedIr.data as unknown as Record<string, unknown>,
+          (id) => {
+            if (!id.startsWith(AUDIENCE_REF_NAME_PREFIX)) return id;
+            const refName = id.slice(AUDIENCE_REF_NAME_PREFIX.length).trim();
+            if (!refName || !knownAudienceNames.has(refName) || ambiguousAudienceNames.has(refName)) {
+              unresolvedRefs.push(refName || id);
+              return id;
+            }
+            return PLACEHOLDER_UUID;
+          },
+        );
+        if (unresolvedRefs.length > 0) {
+          issues.push({
+            path: `resources.cdp.audiences.${aud.name}.ir`,
+            severity: "error",
+            code: "unresolved_audience_ref",
+            message: `Audience "${aud.name}" references unknown audience(s): ${unresolvedRefs.join(", ")}`,
+          });
+          continue;
+        }
+        if (options.prune && options.throwOnPrunedTraitRef && prunedTraitKeys.size > 0) {
+          const referencedTraits = new Set<string>();
+          collectAudienceIrRefs(parsedIr.data.root, new Set<string>(), referencedTraits);
+          for (const traitKey of referencedTraits) {
+            if (prunedTraitKeys.has(traitKey)) {
+              throw new ConfigV1ApplyError(
+                409,
+                "PRUNE_REFUSED_REFERENCED_TRAIT",
+                `Refusing to prune computed trait "${traitKey}" referenced by surviving audience "${aud.name}"`,
+              );
+            }
+          }
+        }
+        try {
+          new PostgresWarehouseDriver().compileAudience(resolvedForCompile as unknown as AudienceIR, compileGraph, {
+            context: "internal_personalization",
+            nowIso,
+            reconcileConsentWithdrawals: true,
+          });
+        } catch (err) {
+          if (err instanceof AudienceCompileError) {
+            issues.push({
+              path: `resources.cdp.audiences.${aud.name}.ir`,
+              severity: "error",
+              code: "invalid_audience_ir",
+              message: err.message,
+            });
+            continue;
+          }
+          throw err;
+        }
+        normalizedAudiences.push({
+          ...aud,
+          ir: parsedIr.data as unknown as CdpAudienceIrV1,
+        });
+      }
+    }
+
+    let normalizedJourneys: NonNullable<ConnectionsCdpConfigV1["journeys"]>[number][] | undefined;
+    if (res.cdp.journeys !== undefined) {
+      normalizedJourneys = [];
+      for (const journey of res.cdp.journeys) {
+        const candidateGraph = {
+          ...journey.graph,
+          journeyId: PLACEHOLDER_UUID,
+          versionId: PLACEHOLDER_UUID,
+          versionNum: 1,
+        };
+        const parsedGraph = JourneyGraphSchema.safeParse(candidateGraph);
+        if (!parsedGraph.success) {
+          issues.push({
+            path: `resources.cdp.journeys.${journey.name}.graph`,
+            severity: "error",
+            code: "invalid_journey_graph",
+            message: parsedGraph.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "),
+          });
+          continue;
+        }
+        try {
+          validateJourneyGraph(parsedGraph.data);
+        } catch (err) {
+          issues.push({
+            path: `resources.cdp.journeys.${journey.name}.graph`,
+            severity: "error",
+            code: "invalid_journey_graph",
+            message: err instanceof Error ? err.message : String(err),
+          });
+          continue;
+        }
+        normalizedJourneys.push({
+          ...journey,
+          graph: parsedGraph.data as unknown as CdpJourneyGraphV1,
+        });
+      }
+    }
+
+    normalizedCdp = {
+      ...(res.cdp.idrPolicy !== undefined ? { idrPolicy: res.cdp.idrPolicy } : {}),
+      ...(normalizedDataGraph !== undefined ? { dataGraph: normalizedDataGraph } : {}),
+      ...(res.cdp.computedTraits !== undefined ? { computedTraits: res.cdp.computedTraits } : {}),
+      ...(res.cdp.lists !== undefined ? { lists: res.cdp.lists } : {}),
+      ...(normalizedAudiences !== undefined ? { audiences: normalizedAudiences } : {}),
+      ...(normalizedJourneys !== undefined ? { journeys: normalizedJourneys } : {}),
+    };
+  }
+
+  if (issues.some((i) => i.severity === "error")) {
+    return {
+      ok: false,
+      cdpDisabled: false,
+      valid: false,
+      schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+      schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+      content_sha256: null,
+      revision: null,
+      ...(adaptedFrom ? { adapted_from: adaptedFrom } : {}),
+      issues,
+      warnings,
+    };
+  }
+
+  const serverNormalized = canonicalizeConnectionsConfigV1({
+    schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+    schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+    resources: {
+      ...(res.sources !== undefined ? { sources: res.sources } : {}),
+      ...(normalizedDestinations !== undefined ? { destinations: normalizedDestinations } : {}),
+      ...(normalizedPlans !== undefined ? { trackingPlans: normalizedPlans } : {}),
+      ...(res.retlSyncs !== undefined ? { retlSyncs: res.retlSyncs } : {}),
+      ...(normalizedLinkDomain !== undefined ? { linkDomain: normalizedLinkDomain } : {}),
+      ...(normalizedCdp !== undefined ? { cdp: normalizedCdp } : {}),
+    },
+  });
+
+  return {
+    ok: true,
+    valid: true,
+    schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+    schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+    config: serverNormalized,
+    content_sha256: serverNormalized.content_sha256,
+    revision: revisionForConnectionsConfigV1(serverNormalized),
+    ...(adaptedFrom ? { adapted_from: adaptedFrom } : {}),
+    issues,
+    warnings,
+    cdpSnapshot: loadedCdpSnapshot,
+  };
+}
+
+async function planWorkspaceConfigV1(
+  deps: Deps,
+  workspaceId: string,
+  desiredRaw: unknown,
+  options: { readonly overlay?: unknown; readonly prune?: boolean } = {},
+) {
+  const prune = options.prune === true;
+  const checked = await validateWorkspaceConfigV1(deps, desiredRaw, {
+    overlay: options.overlay,
+    workspaceId,
+    prune,
+    throwOnPrunedTraitRef: prune,
+  });
+  if (!checked.ok) return checked;
+
+  const state = await readWorkspaceConfigV1(deps, workspaceId, "plan", checked.cdpSnapshot);
+  const current = state.exported.config;
+  const { available, unbound, destRows, core, cdpSnapshot } = state;
+
+  const existingDestsV1 = indexByTrimmedKey(current.resources.destinations ?? [], (d) => d.name);
+
+  for (const { name, kind } of checked.config.resources.sources ?? []) {
+    if (!available.byKey.has(name)) available.byKey.set(name, { name, kind, id: `new:${name}` });
+  }
+  for (const sync of checked.config.resources.retlSyncs ?? []) {
+    const name = `retl:${sync.name}`;
+    const source = available.byKey.get(name);
+    if (unbound.has(name) || (source && source.kind !== "reverse_etl")) invalidSourceReference();
+    if (!source) available.byKey.set(name, { name, kind: "reverse_etl", id: `new:${name}` });
+  }
+
+  const sourceId = (name: string) => {
+    const source = available.byKey.get(name);
+    if (!source || available.ambiguous.has(name) || unbound.has(name) || name.startsWith("__archway_")) {
+      invalidSourceReference();
+    }
+    if (name.startsWith("retl:") && source.kind !== "reverse_etl") invalidSourceReference();
+    return source.id;
+  };
+
+  const normalizedDesired = canonicalizeConnectionsConfigV1({
+    schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+    schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+    resources: {
+      ...checked.config.resources,
+      ...(checked.config.resources.destinations !== undefined
+        ? {
+            destinations: checked.config.resources.destinations.map((dest) => {
+              const before = existingDestsV1.byKey.get(dest.name);
+              const updating = before?.type === dest.type && !existingDestsV1.ambiguous.has(dest.name);
+              const sourceNames = dest.eventFilter.sourceNames ?? (updating ? before.eventFilter.sourceNames : undefined);
+              return {
+                ...dest,
+                config: updating ? preserveMoney(before, dest.config) : dest.config,
+                eventFilter: { ...dest.eventFilter, ...(sourceNames ? { sourceNames } : {}) },
+              };
+            }),
+          }
+        : {}),
+    },
+  });
+
+  const plan = diffConnectionsConfigV1(current, normalizedDesired, { prune });
+
+  // Validate Segment route ownership and safe prune constraints
+  const eligible = new Set(
+    [...available.byKey.values()].filter((s) => s.kind === "http" || s.kind === "pixel").map((s) => s.id),
+  );
+  const currentRoutes = indexByTrimmedKey(destRows, (d) => d.name);
+  const currentNonRetlSources = indexByTrimmedKey(
+    core.sources.filter((s) => s.kind !== "reverse_etl" && !s.name.startsWith("__archway_")),
+    (s) => s.name,
+  );
+  const currentRetlSyncs = indexByTrimmedKey(core.retl_syncs, (r) => r.name);
+  const currentPlansIdx = indexByTrimmedKey(core.tracking_plans, (p) => p.name);
+  const projected = new Map<string, Route>(destRows.map((d) => [d.id, d]));
+  const deletedSourceIds = new Set<string>();
+
+  if (prune) {
+    for (const change of plan.changes) {
+      if (change.action !== "delete") continue;
+      if (change.section === "destinations") {
+        if (currentRoutes.ambiguous.has(change.key)) {
+          throw new ConfigV1ApplyError(
+            409,
+            "PRUNE_REFUSED_AMBIGUOUS_NAME",
+            `Refusing to prune ambiguous whitespace-colliding destination "${change.key}"`,
+          );
+        }
+        const row = currentRoutes.byKey.get(change.key);
+        if (row) {
+          if (row.type === "segment" && row.eventFilter.segment_since && !row.eventFilter.handoff?.empty) {
+            throw new ConfigV1ApplyError(
+              409,
+              "PRUNE_REFUSED_UNHANDED_OFF_SEGMENT_RELAY",
+              `Refusing to prune Segment relay "${row.name}" before completing segment-handoff`,
+            );
+          }
+          if (row.eventFilter.handoff?.owner === "direct") {
+            throw new ConfigV1ApplyError(
+              409,
+              "PRUNE_REFUSED_HANDOFF_ROUTE",
+              `Refusing to prune direct handoff destination "${row.name}" while handoff ownership is active`,
+            );
+          }
+          projected.delete(row.id);
+        }
+      } else if (change.section === "trackingPlans") {
+        if (currentPlansIdx.ambiguous.has(change.key)) {
+          throw new ConfigV1ApplyError(
+            409,
+            "PRUNE_REFUSED_AMBIGUOUS_NAME",
+            `Refusing to prune ambiguous whitespace-colliding tracking plan "${change.key}"`,
+          );
+        }
+      } else if (change.section === "sources") {
+        if (currentNonRetlSources.ambiguous.has(change.key)) {
+          throw new ConfigV1ApplyError(
+            409,
+            "PRUNE_REFUSED_AMBIGUOUS_NAME",
+            `Refusing to prune ambiguous whitespace-colliding source "${change.key}"`,
+          );
+        }
+        const src = currentNonRetlSources.byKey.get(change.key);
+        if (src) {
+          deletedSourceIds.add(src.id);
+          eligible.delete(src.id);
+        }
+      } else if (change.section === "retlSyncs") {
+        if (currentRetlSyncs.ambiguous.has(change.key)) {
+          throw new ConfigV1ApplyError(
+            409,
+            "PRUNE_REFUSED_AMBIGUOUS_NAME",
+            `Refusing to prune ambiguous whitespace-colliding Reverse ETL sync "${change.key}"`,
+          );
+        }
+        const sync = currentRetlSyncs.byKey.get(change.key);
+        if (sync) deletedSourceIds.add(sync.source_id);
+      }
+    }
+  }
+
+  const now = nowOf(deps);
+  for (const dest of normalizedDesired.resources.destinations ?? []) {
+    const before = currentRoutes.byKey.get(dest.name);
+    const { sourceNames, ...predicates } = dest.eventFilter;
+    const eventFilter = destinationFilter(
+      dest.type,
+      dest.enabled,
+      now,
+      { ...predicates, source_ids: sourceNames?.map(sourceId) },
+      before?.eventFilter,
+    );
+    const ids = eventFilter.source_ids;
+    if (dest.type === "segment" && (ids?.length !== 1 || !eligible.has(ids[0]!))) invalidSourceReference();
+    if (currentRoutes.ambiguous.has(dest.name) || (before && before.type !== dest.type)) continue;
+    const id = before?.id ?? `new:${dest.name}`;
+    const route: Route = {
+      id,
+      type: dest.type,
+      enabled: dest.enabled,
+      testMode: dest.testMode,
+      config: dest.config,
+      credentialRef: secretRefToDbRef(dest.credentialRef),
+      eventFilter,
+    };
+    if (before) checkRouteChange(before, route);
+    projected.set(id, route);
+  }
+
+  if (deletedSourceIds.size > 0) {
+    for (const route of projected.values()) {
+      for (const sid of route.eventFilter.source_ids ?? []) {
+        if (deletedSourceIds.has(sid)) {
+          throw new ConfigV1ApplyError(
+            409,
+            "PRUNE_REFUSED_REFERENCED_SOURCE",
+            `Refusing to prune source still referenced by destination "${route.id}"`,
+          );
+        }
+      }
+    }
+  }
+
+  validateRouteOwnership([...projected.values()], eligible);
+
+  if (prune && deps.cdpEnabled && cdpSnapshot) {
+    const existingJourneysIdx = indexByTrimmedKey(cdpSnapshot.journeys, (j) => j.name);
+    const existingAudiencesIdx = indexByTrimmedKey(cdpSnapshot.audiences, (a) => a.name);
+    const existingListsIdx = indexByTrimmedKey(cdpSnapshot.lists, (l) => l.name);
+
+    const journeysToDelete = plan.changes
+      .filter((c) => c.section === "cdp.journeys" && c.action === "delete")
+      .map((c) => c.key);
+    if (journeysToDelete.length > 0) {
+      for (const name of journeysToDelete) {
+        if (existingJourneysIdx.ambiguous.has(name)) {
+          throw new ConfigV1ApplyError(
+            409,
+            "PRUNE_REFUSED_AMBIGUOUS_NAME",
+            `Refusing to prune ambiguous whitespace-colliding journey "${name}"`,
+          );
+        }
+        const matchingRows = cdpSnapshot.journeys.filter((j) => j.name.trim() === name);
+        if (matchingRows.some((j) => j.status === "active")) {
+          throw new ConfigV1ApplyError(
+            409,
+            "PRUNE_REFUSED_ACTIVE_JOURNEY",
+            `Refusing to prune active journey "${name}"; pause or archive it before pruning`,
+          );
+        }
+      }
+      const openRuns = await deps.db.execute<{ name: string }>(sql`
+        SELECT j.name
+        FROM journey_runs r
+        JOIN journeys j ON j.workspace_id = r.workspace_id AND j.journey_id = r.journey_id
+        WHERE r.workspace_id = ${workspaceId}::uuid
+          AND btrim(j.name, ${trimCharacters}) = ANY(${sql.param(journeysToDelete)}::text[])
+          AND r.status IN ('running', 'waiting_time', 'waiting_event', 'waiting_delivery', 'awaiting_review')
+        LIMIT 1
+      `);
+      if (openRuns.rows.length > 0) {
+        throw new ConfigV1ApplyError(
+          409,
+          "PRUNE_REFUSED_ACTIVE_JOURNEY",
+          `Refusing to prune journey "${openRuns.rows[0]!.name}" with active runs in progress`,
+        );
+      }
+    }
+
+    const listsToDelete = plan.changes
+      .filter((c) => c.section === "cdp.lists" && c.action === "delete")
+      .map((c) => c.key);
+    for (const name of listsToDelete) {
+      if (existingListsIdx.ambiguous.has(name)) {
+        throw new ConfigV1ApplyError(
+          409,
+          "PRUNE_REFUSED_AMBIGUOUS_NAME",
+          `Refusing to prune ambiguous whitespace-colliding list "${name}"`,
+        );
+      }
+    }
+
+    const audiencesToDelete = plan.changes
+      .filter((c) => c.section === "cdp.audiences" && c.action === "delete")
+      .map((c) => c.key);
+    if (audiencesToDelete.length > 0) {
+      for (const name of audiencesToDelete) {
+        if (existingAudiencesIdx.ambiguous.has(name)) {
+          throw new ConfigV1ApplyError(
+            409,
+            "PRUNE_REFUSED_AMBIGUOUS_NAME",
+            `Refusing to prune ambiguous whitespace-colliding audience "${name}"`,
+          );
+        }
+      }
+      const deletedSet = new Set(audiencesToDelete);
+      const deletedAudienceIds = cdpSnapshot.audiences
+        .filter((a) => deletedSet.has(a.name.trim()))
+        .map((a) => canonicalUuid(a.audience_id));
+      const deletedIdSet = new Set(deletedAudienceIds);
+
+      const survivingAudiences = normalizedDesired.resources.cdp?.audiences ?? [];
+      for (const aud of survivingAudiences) {
+        const refs = new Set<string>();
+        if ("root" in aud.ir) collectAudienceIrRefs(aud.ir.root, refs);
+        for (const ref of refs) {
+          const refName = ref.startsWith(AUDIENCE_REF_NAME_PREFIX)
+            ? ref.slice(AUDIENCE_REF_NAME_PREFIX.length).trim()
+            : null;
+          if ((refName && deletedSet.has(refName)) || (UUID_RE.test(ref) && deletedIdSet.has(canonicalUuid(ref)))) {
+            throw new ConfigV1ApplyError(
+              409,
+              "PRUNE_REFUSED_REFERENCED_AUDIENCE",
+              `Refusing to prune audience referenced by surviving audience "${aud.name}"`,
+            );
+          }
+        }
+      }
+      if (deletedAudienceIds.length > 0) {
+        const syncRefs = await deps.db.execute<{ audience_id: string }>(sql`
+          SELECT audience_id FROM cdp_audience_syncs
+          WHERE workspace_id = ${workspaceId}::uuid
+            AND audience_id = ANY(${sql.param(deletedAudienceIds)}::uuid[])
+          LIMIT 1
+        `);
+        if (syncRefs.rows.length > 0) {
+          throw new ConfigV1ApplyError(
+            409,
+            "PRUNE_REFUSED_REFERENCED_AUDIENCE",
+            "Refusing to prune audience referenced by an active cohort sync",
+          );
+        }
+      }
+    }
+
+    const traitsToDelete = plan.changes
+      .filter((c) => c.section === "cdp.computedTraits" && c.action === "delete")
+      .map((c) => c.key);
+    if (traitsToDelete.length > 0) {
+      const deletedTraits = new Set(traitsToDelete);
+      const survivingAudiences = normalizedDesired.resources.cdp?.audiences ?? [];
+      for (const aud of survivingAudiences) {
+        const traitRefs = new Set<string>();
+        if ("root" in aud.ir) collectAudienceIrRefs(aud.ir.root, new Set<string>(), traitRefs);
+        for (const traitKey of traitRefs) {
+          if (deletedTraits.has(traitKey)) {
+            throw new ConfigV1ApplyError(
+              409,
+              "PRUNE_REFUSED_REFERENCED_TRAIT",
+              `Refusing to prune computed trait "${traitKey}" referenced by surviving audience "${aud.name}"`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    ok: true as const,
+    plan,
+    current,
+    desired: normalizedDesired,
+    validation: checked,
+    ...(checked.adapted_from ? { adapted_from: checked.adapted_from } : {}),
+  };
+}
+
+export async function diffWorkspaceConfigV1(
+  deps: Deps,
+  workspaceId: string,
+  desiredRaw: unknown,
+  options: { readonly overlay?: unknown; readonly prune?: boolean } = {},
+) {
+  return planWorkspaceConfigV1(deps, workspaceId, desiredRaw, options);
+}
+
+/**
+ * Applies an `archway.connections.config.v1` (or adapted legacy) configuration transactionally.
+ * Defaults to `dryRun: true` and `prune: false`. Enforces `expectedRevision`, `expectedPlanHash`,
+ * and durable PostgreSQL idempotency receipts (`config_apply_receipts`) inside one serialized transaction.
+ */
+export async function applyWorkspaceConfigV1(
+  deps: Deps,
+  workspaceId: string,
+  desiredRaw: unknown,
+  options: {
+    readonly overlay?: unknown;
+    readonly dryRun?: boolean;
+    readonly prune?: boolean;
+    readonly expectedRevision?: string;
+    readonly expectedPlanHash?: string;
+    readonly idempotencyKey?: string;
+  } = {},
+): Promise<
+  | { readonly ok: true; readonly receipt: ConnectionsConfigV1ApplyReceipt }
+  | { readonly ok: false; readonly cdpDisabled: true }
+  | Extract<ServerConfigV1ValidationResult, { readonly ok: false; readonly cdpDisabled: false }>
+> {
+  const dryRun = options.dryRun !== false;
+  const prune = options.prune === true;
+  if (options.idempotencyKey !== undefined && !options.idempotencyKey.trim()) {
+    throw new ConfigV1ApplyError(400, "INVALID_BODY", "idempotencyKey must be a non-empty string");
+  }
+  const idempotencyKey = options.idempotencyKey?.trim();
+
+  if (dryRun) {
+    const planned = await planWorkspaceConfigV1(deps, workspaceId, desiredRaw, {
+      overlay: options.overlay,
+      prune,
+    });
+    if (!planned.ok) return planned;
+
+    if (options.expectedRevision !== undefined && options.expectedRevision !== planned.plan.current_revision) {
+      throw new ConfigV1ApplyError(
+        409,
+        "REVISION_MISMATCH",
+        `Expected revision ${options.expectedRevision} but current workspace revision is ${planned.plan.current_revision}`,
+      );
+    }
+    if (options.expectedPlanHash !== undefined && options.expectedPlanHash !== planned.plan.plan_hash) {
+      throw new ConfigV1ApplyError(
+        409,
+        "PLAN_HASH_MISMATCH",
+        `Expected plan_hash ${options.expectedPlanHash} but computed ${planned.plan.plan_hash}`,
+      );
+    }
+
+    return {
+      ok: true,
+      receipt: {
+        schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+        schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+        dry_run: true,
+        applied: false,
+        idempotent_replay: false,
+        previous_revision: planned.plan.current_revision,
+        revision: planned.plan.current_revision,
+        content_sha256: planned.current.content_sha256,
+        plan_hash: planned.plan.plan_hash,
+        plan: planned.plan,
+        config: planned.current,
+        rollback_snapshot: planned.current,
+        applied_counts: {},
+        warnings: [...planned.plan.warnings],
+        ...(planned.adapted_from ? { adapted_from: planned.adapted_from } : {}),
+      },
+    };
+  }
+
+  const desiredBounds = checkConnectionsConfigTreeBounds(desiredRaw, "config");
+  if (!desiredBounds.ok) {
+    return {
+      ok: false,
+      cdpDisabled: false,
+      valid: false,
+      schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+      schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+      content_sha256: null,
+      revision: null,
+      issues: [{ path: desiredBounds.path, severity: "error", code: desiredBounds.code, message: desiredBounds.message }],
+      warnings: [],
+    };
+  }
+  if (options.overlay !== undefined) {
+    const overlayBounds = checkConnectionsConfigTreeBounds(options.overlay, "overlay");
+    if (!overlayBounds.ok) {
+      return {
+        ok: false,
+        cdpDisabled: false,
+        valid: false,
+        schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+        schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+        content_sha256: null,
+        revision: null,
+        issues: [{ path: overlayBounds.path, severity: "error", code: overlayBounds.code, message: overlayBounds.message }],
+        warnings: [],
+      };
+    }
+  }
+
+  const desiredHash = sha256V1(canonicalJsonV1(desiredRaw));
+  const overlayHash = options.overlay !== undefined ? sha256V1(canonicalJsonV1(options.overlay)) : "none";
+  const requestFingerprint = sha256V1(
+    canonicalJsonV1({
+      workspaceId,
+      desiredHash,
+      overlayHash,
+      prune,
+      expectedRevision: options.expectedRevision ?? null,
+      expectedPlanHash: options.expectedPlanHash ?? null,
+    }),
+  );
+
+  return changeDestinations(deps, workspaceId, async (tx, currentDestinations) => {
+    if (tx.cdpEnabled) {
+      await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(workspaceId)}, 0))`);
+    }
+
+    // Durable idempotency pre-check inside the serialized transaction BEFORE revision/plan gates!
+    if (idempotencyKey) {
+      const [existingReceipt] = await tx.db
+        .select()
+        .from(configApplyReceipts)
+        .where(
+          and(
+            eq(configApplyReceipts.workspaceId, workspaceId),
+            eq(configApplyReceipts.idempotencyKey, idempotencyKey),
+          ),
+        )
+        .limit(1);
+      if (existingReceipt) {
+        if (existingReceipt.requestFingerprint !== requestFingerprint) {
+          throw new ConfigV1ApplyError(
+            409,
+            "IDEMPOTENCY_CONFLICT",
+            `Idempotency-Key "${idempotencyKey}" was already used with a different request payload`,
+          );
+        }
+        const stored = existingReceipt.receiptJson as unknown as ConnectionsConfigV1ApplyReceipt;
+        return {
+          ok: true as const,
+          receipt: {
+            ...stored,
+            idempotent_replay: true,
+          },
+        };
+      }
+    }
+
+    const planned = await planWorkspaceConfigV1(tx, workspaceId, desiredRaw, {
+      overlay: options.overlay,
+      prune,
+    });
+    if (!planned.ok) return planned;
+
+    if (options.expectedRevision !== undefined && options.expectedRevision !== planned.plan.current_revision) {
+      throw new ConfigV1ApplyError(
+        409,
+        "REVISION_MISMATCH",
+        `Expected revision ${options.expectedRevision} but current workspace revision is ${planned.plan.current_revision}`,
+      );
+    }
+    if (options.expectedPlanHash !== undefined && options.expectedPlanHash !== planned.plan.plan_hash) {
+      throw new ConfigV1ApplyError(
+        409,
+        "PLAN_HASH_MISMATCH",
+        `Expected plan_hash ${options.expectedPlanHash} but computed ${planned.plan.plan_hash}`,
+      );
+    }
+
+    const desired = planned.desired.resources;
+    const warnings = [...planned.plan.warnings];
+    const now = nowOf(tx);
+    const nowIso = now.toISOString();
+    const actionByKey = new Map(planned.plan.changes.map((c) => [`${c.section}:${c.key}`, c.action]));
+    const appliedCounts: Record<string, number> = {
+      sources: 0,
+      destinations: 0,
+      trackingPlans: 0,
+      retlSyncs: 0,
+      linkDomain: 0,
+      cdpIdrPolicy: 0,
+      cdpDataGraph: 0,
+      cdpComputedTraits: 0,
+      cdpLists: 0,
+      cdpAudiences: 0,
+      cdpJourneys: 0,
+      pruned: 0,
+    };
+
+    // 1. Sources (create / update)
+    const existingSources = indexByTrimmedKey(
+      await tx.db.select().from(sources).where(eq(sources.workspaceId, workspaceId)),
+      (s) => s.name,
+    );
+    const sourceIds = new Map([...existingSources.byKey].map(([name, source]) => [name, source.id]));
+    for (const src of desired.sources ?? []) {
+      const action = actionByKey.get(`sources:${src.name}`);
+      if (existingSources.ambiguous.has(src.name)) {
+        warnings.push(`sources.${src.name}: skipped ambiguous whitespace-colliding source names in workspace`);
+        continue;
+      }
+      if (action === "create") {
+        const id = randomUUID();
+        sourceIds.set(src.name, id);
+        await tx.db.insert(sources).values({
+          id,
+          workspaceId,
+          kind: src.kind,
+          name: src.name,
+          keyPrefix: null,
+          keyHash: null,
+          hmacSecretSealed: null,
+          defaultConsentScope: src.defaultConsentScope,
+          environment: src.environment,
+          rateLimitPerMinute: src.rateLimitPerMinute,
+          disabledAt: src.disabled ? now : null,
+        });
+        warnings.push(
+          `sources.${src.name}: created unprovisioned (${src.kind}); call POST /admin/v1/workspaces/:ws/sources/:id/credentials before ingesting`,
+        );
+        appliedCounts.sources! += 1;
+      } else if (action === "update") {
+        const existing = existingSources.byKey.get(src.name);
+        if (existing) {
+          if (existing.kind !== src.kind) {
+            warnings.push(`sources.${src.name}: cannot change source kind from "${existing.kind}" to "${src.kind}" in place`);
+            continue;
+          }
+          await tx.db
+            .update(sources)
+            .set({
+              name: src.name,
+              defaultConsentScope: src.defaultConsentScope,
+              environment: src.environment,
+              rateLimitPerMinute: src.rateLimitPerMinute,
+              disabledAt: src.disabled ? (existing.disabledAt ?? now) : null,
+            })
+            .where(and(eq(sources.id, existing.id), eq(sources.workspaceId, workspaceId)));
+          appliedCounts.sources! += 1;
+        }
+      }
+    }
+
+    // 2. Reverse ETL syncs (create / update)
+    const existingRetl = indexByTrimmedKey(
+      await tx.db.select().from(retlSyncs).where(eq(retlSyncs.workspaceId, workspaceId)),
+      (r) => r.name,
+    );
+    for (const [name, sync] of existingRetl.byKey) {
+      if (!existingRetl.ambiguous.has(name)) sourceIds.set(`retl:${name}`, sync.sourceId);
+    }
+    for (const sync of desired.retlSyncs ?? []) {
+      const action = actionByKey.get(`retlSyncs:${sync.name}`);
+      if (existingRetl.ambiguous.has(sync.name)) {
+        warnings.push(`retlSyncs.${sync.name}: skipped ambiguous whitespace-colliding Reverse ETL sync names in workspace`);
+        continue;
+      }
+      const dbConnRef = secretRefToDbRef(sync.connectionRef) ?? sync.connectionRef.$secretRef;
+      if (action === "create") {
+        const [src] = await tx.db
+          .insert(sources)
+          .values({
+            workspaceId,
+            kind: "reverse_etl",
+            name: `retl:${sync.name}`,
+            defaultConsentScope: sync.defaultConsentScope,
+            environment: "production",
+          })
+          .returning();
+        sourceIds.set(src!.name, src!.id);
+        await tx.db.insert(retlSyncs).values({
+          workspaceId,
+          sourceId: src!.id,
+          name: sync.name,
+          enabled: sync.enabled,
+          driver: sync.driver,
+          connectionRef: dbConnRef,
+          querySql: sync.querySql,
+          primaryKeyColumn: sync.primaryKeyColumn,
+          eventName: sync.eventName,
+          eventType: sync.eventType,
+          syncMode: sync.syncMode,
+          removedEventName: sync.removedEventName,
+          columnMapping: sync.columnMapping,
+          defaultConsentScope: sync.defaultConsentScope,
+          scheduleMinutes: sync.scheduleMinutes,
+          updatedAt: now,
+        });
+        appliedCounts.retlSyncs! += 1;
+      } else if (action === "update") {
+        const existing = existingRetl.byKey.get(sync.name);
+        if (existing) {
+          await tx.db
+            .update(sources)
+            .set({ name: `retl:${sync.name}`, defaultConsentScope: sync.defaultConsentScope })
+            .where(eq(sources.id, existing.sourceId));
+          await tx.db
+            .update(retlSyncs)
+            .set({
+              name: sync.name,
+              enabled: sync.enabled,
+              driver: sync.driver,
+              connectionRef: dbConnRef,
+              querySql: sync.querySql,
+              primaryKeyColumn: sync.primaryKeyColumn,
+              eventName: sync.eventName,
+              eventType: sync.eventType,
+              syncMode: sync.syncMode,
+              removedEventName: sync.removedEventName,
+              columnMapping: sync.columnMapping,
+              defaultConsentScope: sync.defaultConsentScope,
+              scheduleMinutes: sync.scheduleMinutes,
+              updatedAt: now,
+            })
+            .where(and(eq(retlSyncs.id, existing.id), eq(retlSyncs.workspaceId, workspaceId)));
+          appliedCounts.retlSyncs! += 1;
+        }
+      }
+    }
+
+    // 3. Destinations (create / update, plus prune deletes BEFORE source pruning)
+    const existingDests = indexByTrimmedKey(currentDestinations, (d) => d.name);
+    const sourceId = (name: string) => {
+      const id = sourceIds.get(name);
+      if (!id || existingSources.ambiguous.has(name)) invalidSourceReference();
+      return id;
+    };
+    for (const dest of desired.destinations ?? []) {
+      const action = actionByKey.get(`destinations:${dest.name}`);
+      if (action !== "create" && action !== "update") continue;
+      if (existingDests.ambiguous.has(dest.name)) {
+        warnings.push(`destinations.${dest.name}: skipped ambiguous whitespace-colliding destination names in workspace`);
+        continue;
+      }
+      const existing = existingDests.byKey.get(dest.name);
+      const { sourceNames, ...predicates } = dest.eventFilter;
+      const eventFilter = destinationFilter(
+        dest.type,
+        dest.enabled,
+        now,
+        { ...predicates, source_ids: sourceNames?.map(sourceId) },
+        existing?.eventFilter,
+      );
+      const adapter = adapterOf(tx, dest.type)!;
+      const parsedConfig = adapter.configSchema.parse(dest.config) as Record<string, unknown>;
+      const dbCredRef = secretRefToDbRef(dest.credentialRef);
+      if (action === "create") {
+        await tx.db.insert(destinations).values({
+          workspaceId,
+          type: dest.type,
+          name: dest.name,
+          enabled: dest.enabled,
+          config: parsedConfig,
+          eventFilter,
+          consentCategory: dest.consentCategory,
+          testMode: dest.testMode,
+          credentialRef: dbCredRef,
+          retryWindowHours: dest.retryWindowHours,
+          maxConcurrency: dest.maxConcurrency,
+          requestsPerSecond: dest.requestsPerSecond,
+          updatedAt: now,
+        });
+        appliedCounts.destinations! += 1;
+      } else if (existing) {
+        if (existing.type !== dest.type) {
+          warnings.push(`destinations.${dest.name}: cannot change destination type from "${existing.type}" to "${dest.type}" in place`);
+          continue;
+        }
+        const credChanged = existing.credentialRef !== dbCredRef;
+        const [updated] = await tx.db
+          .update(destinations)
+          .set({
+            name: dest.name,
+            enabled: dest.enabled,
+            config: parsedConfig,
+            eventFilter,
+            consentCategory: dest.consentCategory,
+            testMode: dest.testMode,
+            credentialRef: dbCredRef,
+            retryWindowHours: dest.retryWindowHours,
+            maxConcurrency: dest.maxConcurrency,
+            requestsPerSecond: dest.requestsPerSecond,
+            ...(credChanged ? { needsReauthAt: null } : {}),
+            updatedAt: now,
+          })
+          .where(and(eq(destinations.id, existing.id), eq(destinations.workspaceId, workspaceId)))
+          .returning();
+        await checkPatch(tx, existing, updated!);
+        appliedCounts.destinations! += 1;
+      }
+    }
+
+    if (prune) {
+      for (const change of planned.plan.changes) {
+        if (change.section === "destinations" && change.action === "delete") {
+          if (existingDests.ambiguous.has(change.key)) {
+            throw new ConfigV1ApplyError(
+              409,
+              "PRUNE_REFUSED_AMBIGUOUS_NAME",
+              `Refusing to prune ambiguous whitespace-colliding destination "${change.key}"`,
+            );
+          }
+          const existing = existingDests.byKey.get(change.key);
+          if (existing) {
+            await tx.db
+              .delete(destinations)
+              .where(and(eq(destinations.id, existing.id), eq(destinations.workspaceId, workspaceId)));
+            appliedCounts.pruned! += 1;
+          }
+        }
+      }
+    }
+
+    // 4. Tracking plans (prune deleted first so active unique index never collides)
+    const existingPlans = indexByTrimmedKey(await listTrackingPlans(tx, workspaceId), (p) => p.name);
+    if (prune) {
+      for (const change of planned.plan.changes) {
+        if (change.section === "trackingPlans" && change.action === "delete") {
+          if (existingPlans.ambiguous.has(change.key)) {
+            throw new ConfigV1ApplyError(
+              409,
+              "PRUNE_REFUSED_AMBIGUOUS_NAME",
+              `Refusing to prune ambiguous whitespace-colliding tracking plan "${change.key}"`,
+            );
+          }
+          const existing = existingPlans.byKey.get(change.key);
+          if (existing) {
+            await tx.db
+              .delete(trackingPlans)
+              .where(and(eq(trackingPlans.id, existing.id), eq(trackingPlans.workspaceId, workspaceId)));
+            appliedCounts.pruned! += 1;
+          }
+        }
+      }
+    }
+    const orderedPlans = [...(desired.trackingPlans ?? [])].sort((a, b) =>
+      a.status === "active" && b.status !== "active" ? 1 : a.status !== "active" && b.status === "active" ? -1 : a.name.localeCompare(b.name),
+    );
+    for (const plan of orderedPlans) {
+      const action = actionByKey.get(`trackingPlans:${plan.name}`);
+      if (action !== "create" && action !== "update") continue;
+      if (existingPlans.ambiguous.has(plan.name)) {
+        warnings.push(`trackingPlans.${plan.name}: skipped ambiguous whitespace-colliding tracking plan names in workspace`);
+        continue;
+      }
+      const storedPlanName = existingPlans.byKey.get(plan.name)?.name ?? plan.name;
+      const parsed = parseTrackingPlan({
+        name: storedPlanName,
+        status: plan.status,
+        enforcement_mode: plan.enforcementMode,
+        rules: plan.rules,
+      });
+      if (!parsed) {
+        warnings.push(`trackingPlans.${plan.name}: skipped invalid tracking plan`);
+        continue;
+      }
+      const saved = await putTrackingPlan(tx, workspaceId, parsed);
+      if (saved) appliedCounts.trackingPlans! += 1;
+      else warnings.push(`trackingPlans.${plan.name}: workspace tracking plan limit reached`);
+    }
+
+    // 5. Link domain
+    const linkAction = actionByKey.get("linkDomain:workspace");
+    if (linkAction === "delete" && prune) {
+      await tx.db.delete(linkDomainConfigs).where(eq(linkDomainConfigs.workspaceId, workspaceId));
+      appliedCounts.pruned! += 1;
+    } else if (desired.linkDomain && (linkAction === "create" || linkAction === "update")) {
+      const ld = desired.linkDomain;
+      const domainOwner = ld.customDomain
+        ? await tx.db
+            .select({ workspaceId: linkDomainConfigs.workspaceId })
+            .from(linkDomainConfigs)
+            .where(and(eq(linkDomainConfigs.customDomain, ld.customDomain), ne(linkDomainConfigs.workspaceId, workspaceId)))
+            .limit(1)
+        : [];
+      if (domainOwner.length > 0) {
+        warnings.push(`linkDomain.workspace: customDomain "${ld.customDomain}" is already claimed by another workspace`);
+      } else {
+        const [existingLink] = await tx.db
+          .select()
+          .from(linkDomainConfigs)
+          .where(eq(linkDomainConfigs.workspaceId, workspaceId))
+          .limit(1);
+        const associationsUnchanged =
+          existingLink !== undefined && linkAssociationKey(existingLink) === linkAssociationKey(ld);
+        await tx.db
+          .insert(linkDomainConfigs)
+          .values({
+            workspaceId,
+            customDomain: ld.customDomain,
+            brandName: ld.brandName,
+            appleTeamId: ld.appleTeamId,
+            appleBundleIds: [...ld.appleBundleIds],
+            appleAppClipIds: [...ld.appleAppClipIds],
+            applePaths: [...ld.applePaths],
+            iosAppStoreUrl: ld.iosAppStoreUrl,
+            androidPackageName: ld.androidPackageName,
+            androidSha256Fingerprints: [...ld.androidSha256Fingerprints],
+            defaultFallbackUrl: ld.defaultFallbackUrl,
+            domainVerifiedAt: null,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: linkDomainConfigs.workspaceId,
+            set: {
+              customDomain: ld.customDomain,
+              brandName: ld.brandName,
+              appleTeamId: ld.appleTeamId,
+              appleBundleIds: [...ld.appleBundleIds],
+              appleAppClipIds: [...ld.appleAppClipIds],
+              applePaths: [...ld.applePaths],
+              iosAppStoreUrl: ld.iosAppStoreUrl,
+              androidPackageName: ld.androidPackageName,
+              androidSha256Fingerprints: [...ld.androidSha256Fingerprints],
+              defaultFallbackUrl: ld.defaultFallbackUrl,
+              domainVerifiedAt: associationsUnchanged ? existingLink.domainVerifiedAt : null,
+              updatedAt: now,
+            },
+          });
+        appliedCounts.linkDomain! += 1;
+      }
+    }
+
+    // 6. Prune unmanaged rETL syncs and sources (after destination deletes freed source references)
+    if (prune) {
+      for (const change of planned.plan.changes) {
+        if (change.section === "retlSyncs" && change.action === "delete") {
+          if (existingRetl.ambiguous.has(change.key)) {
+            throw new ConfigV1ApplyError(
+              409,
+              "PRUNE_REFUSED_AMBIGUOUS_NAME",
+              `Refusing to prune ambiguous whitespace-colliding Reverse ETL sync "${change.key}"`,
+            );
+          }
+          const existing = existingRetl.byKey.get(change.key);
+          if (existing) {
+            await tx.db
+              .delete(retlSyncs)
+              .where(and(eq(retlSyncs.id, existing.id), eq(retlSyncs.workspaceId, workspaceId)));
+            await tx.db
+              .update(sources)
+              .set({ disabledAt: now, name: `retl:deleted:${existing.id}` })
+              .where(eq(sources.id, existing.sourceId));
+            appliedCounts.pruned! += 1;
+          }
+        }
+      }
+      for (const change of planned.plan.changes) {
+        if (change.section === "sources" && change.action === "delete") {
+          if (existingSources.ambiguous.has(change.key)) {
+            throw new ConfigV1ApplyError(
+              409,
+              "PRUNE_REFUSED_AMBIGUOUS_NAME",
+              `Refusing to prune ambiguous whitespace-colliding source "${change.key}"`,
+            );
+          }
+          const existing = existingSources.byKey.get(change.key);
+          if (existing && existing.kind !== "reverse_etl" && !existing.name.startsWith("__archway_")) {
+            await tx.db
+              .delete(sources)
+              .where(and(eq(sources.id, existing.id), eq(sources.workspaceId, workspaceId)));
+            appliedCounts.pruned! += 1;
+          }
+        }
+      }
+    }
+
+    // 7. Optional CDP resources (create / update / safe prune)
+    if (tx.cdpEnabled && (desired.cdp || prune)) {
+      const desiredCdp = desired.cdp;
+      if (desiredCdp?.idrPolicy && actionByKey.get("cdp.idrPolicy:workspace") === "update") {
+        const p = desiredCdp.idrPolicy;
+        const merged = {
+          ...DEFAULT_IDENTITY_POLICY,
+          strict_auth: p.strictAuth,
+          max_instance_ids: p.maxInstanceIds,
+          max_email_hashes: p.maxEmailHashes,
+          max_phone_hashes: p.maxPhoneHashes,
+          denylist_values: p.denylistValues,
+          enable_account_graph: p.enableAccountGraph,
+          enable_household_graph: p.enableHouseholdGraph,
+        };
+        await tx.db.execute(sql`
+          INSERT INTO cdp_idr_policies
+            (workspace_id, strict_auth, max_instance_ids, max_email_hashes, max_phone_hashes, denylist_values, enable_account_graph, enable_household_graph)
+          VALUES (${workspaceId}::uuid, ${merged.strict_auth}, ${merged.max_instance_ids}, ${merged.max_email_hashes},
+            ${merged.max_phone_hashes}, ${JSON.stringify(merged.denylist_values)}::jsonb,
+            ${merged.enable_account_graph}, ${merged.enable_household_graph})
+          ON CONFLICT (workspace_id) DO UPDATE SET
+            strict_auth = EXCLUDED.strict_auth,
+            max_instance_ids = EXCLUDED.max_instance_ids,
+            max_email_hashes = EXCLUDED.max_email_hashes,
+            max_phone_hashes = EXCLUDED.max_phone_hashes,
+            denylist_values = EXCLUDED.denylist_values,
+            enable_account_graph = EXCLUDED.enable_account_graph,
+            enable_household_graph = EXCLUDED.enable_household_graph,
+            updated_at = now()
+        `);
+        appliedCounts.cdpIdrPolicy! += 1;
+      }
+
+      let dataGraphChanged = false;
+      const desiredGraph = desiredCdp?.dataGraph !== undefined ? desiredCdp.dataGraph : (prune ? null : undefined);
+      if (desiredGraph !== undefined && actionByKey.get("cdp.dataGraph:workspace") === "update") {
+        const graphCheck =
+          desiredGraph === null
+            ? { success: true as const, graph: DEFAULT_COMMERCE_SCHEMA_GRAPH, isDefault: true }
+            : validateDataGraph(desiredGraph);
+        if (graphCheck.success && (graphCheck.isDefault || (await validateDataGraphStorage(tx.db, graphCheck.graph)))) {
+          const prev = await loadDataGraph(tx.db, workspaceId, false);
+          dataGraphChanged = canonicalJson(prev.graph) !== canonicalJson(graphCheck.graph);
+          await tx.db.execute(sql`
+            INSERT INTO cdp_data_graphs (workspace_id, version, graph_json, updated_at, updated_by, audiences_ready)
+            VALUES (${workspaceId}::uuid, 1, ${JSON.stringify(graphCheck.graph)}::jsonb, ${nowIso}::timestamptz, 'config_apply', ${!dataGraphChanged})
+            ON CONFLICT (workspace_id) DO UPDATE SET
+              version = cdp_data_graphs.version + 1,
+              graph_json = EXCLUDED.graph_json,
+              updated_at = EXCLUDED.updated_at,
+              updated_by = EXCLUDED.updated_by,
+              audiences_ready = cdp_data_graphs.audiences_ready AND EXCLUDED.audiences_ready
+          `);
+          if (dataGraphChanged) {
+            await tx.db.execute(sql`UPDATE cdp_computed_traits SET enabled = false, updated_at = now() WHERE workspace_id = ${workspaceId}::uuid AND enabled`);
+            await tx.db.execute(sql`
+              WITH stale AS (
+                DELETE FROM cdp_profile_computed_traits WHERE workspace_id = ${workspaceId}::uuid RETURNING profile_id, trait_key
+              ), keys AS (
+                SELECT profile_id, array_agg(trait_key) AS names FROM stale GROUP BY profile_id
+              )
+              UPDATE cdp_profiles p SET traits_cache = p.traits_cache - keys.names FROM keys
+              WHERE p.workspace_id = ${workspaceId}::uuid AND p.profile_id = keys.profile_id
+            `);
+            const definitions = await tx.db.execute<SavedAudienceRow>(sql`
+              SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id = ${workspaceId}::uuid
+            `);
+            const effective = await loadDataGraph(tx.db, workspaceId);
+            const audPlan = planWorkspaceAudiences(definitions.rows, effective.graph, workspaceId, nowIso);
+            const validIds = audPlan.filter((a) => a.compiled).map((a) => a.audienceId);
+            await tx.db.execute(sql`
+              UPDATE cdp_audiences SET graph_usable = audience_id = ANY(${sql.param(validIds)}::uuid[])
+              WHERE workspace_id = ${workspaceId}::uuid AND graph_usable <> (audience_id = ANY(${sql.param(validIds)}::uuid[]))
+            `);
+            await tx.db.execute(sql`
+              UPDATE cdp_profiles
+              SET previous_audiences_cache = coalesce(previous_audiences_cache, audiences_cache), audiences_cache = '{}'::jsonb
+              WHERE workspace_id = ${workspaceId}::uuid AND audiences_cache <> '{}'::jsonb
+            `);
+            await tx.db.execute(sql`
+              SELECT cdp_revoke_members(${workspaceId}, ARRAY(
+                SELECT DISTINCT profile_id FROM cdp_sync_members WHERE workspace_id = ${workspaceId}::uuid
+              ), ${nowIso})
+            `);
+          }
+          appliedCounts.cdpDataGraph! += 1;
+        }
+      }
+
+      for (const trait of desiredCdp?.computedTraits ?? []) {
+        const action = actionByKey.get(`cdp.computedTraits:${trait.key}`);
+        if (!dataGraphChanged && action !== "create" && action !== "update") continue;
+        const parsed = TraitDefinitionSchema.parse({
+          key: trait.key,
+          name: trait.name,
+          source_kind: trait.sourceKind,
+          event_name: trait.eventName,
+          entity_name: trait.entityName,
+          property_path: trait.propertyPath,
+          aggregation: trait.aggregation,
+          window: trait.window,
+          filter_json: trait.filterJson,
+          enabled: trait.enabled,
+        });
+        try {
+          await upsertTrait(tx, workspaceId, parsed, { allowDisabledUncompiled: true });
+          appliedCounts.cdpComputedTraits! += 1;
+        } catch (err) {
+          if (err instanceof TraitDefinitionError) {
+            warnings.push(`cdp.computedTraits.${trait.key}: skipped (${err.message})`);
+          } else {
+            throw err;
+          }
+        }
+      }
+
+      if (desiredCdp) {
+        await applyCdpAssets(
+          tx,
+          workspaceId,
+          {
+            computedTraits: [...(desiredCdp.computedTraits ?? [])],
+            lists: desiredCdp.lists ? [...desiredCdp.lists] : undefined,
+            audiences: [...(desiredCdp.audiences ?? [])],
+            journeys: [...(desiredCdp.journeys ?? [])],
+          },
+          { actionByKey, nowIso, warnings, appliedCounts },
+        );
+      }
+
+      if (prune) {
+        for (const change of planned.plan.changes) {
+          if (change.action !== "delete") continue;
+          if (change.section === "cdp.journeys") {
+            const locked = await tx.db.execute<{ journey_id: string; status: string }>(sql`
+              SELECT journey_id, status FROM journeys
+              WHERE workspace_id = ${workspaceId}::uuid AND ${trimmedCdpName} = ${change.key}
+              FOR UPDATE
+            `);
+            if (locked.rows.length > 1) {
+              throw new ConfigV1ApplyError(
+                409,
+                "PRUNE_REFUSED_AMBIGUOUS_NAME",
+                `Refusing to prune ambiguous whitespace-colliding journey "${change.key}"`,
+              );
+            }
+            for (const row of locked.rows) {
+              if (row.status === "active") {
+                throw new ConfigV1ApplyError(
+                  409,
+                  "PRUNE_REFUSED_ACTIVE_JOURNEY",
+                  `Refusing to prune active journey "${change.key}"`,
+                );
+              }
+              const openRuns = await tx.db.execute<{ run_id: string }>(sql`
+                SELECT run_id FROM journey_runs
+                WHERE workspace_id = ${workspaceId}::uuid
+                  AND journey_id = ${row.journey_id}::uuid
+                  AND status IN ('running', 'waiting_time', 'waiting_event', 'waiting_delivery', 'awaiting_review')
+                LIMIT 1
+              `);
+              if (openRuns.rows.length > 0) {
+                throw new ConfigV1ApplyError(
+                  409,
+                  "PRUNE_REFUSED_ACTIVE_JOURNEY",
+                  `Refusing to prune journey "${change.key}" with active runs in progress`,
+                );
+              }
+              await tx.db.execute(sql`DELETE FROM journey_node_status WHERE workspace_id = ${workspaceId}::uuid AND journey_id = ${row.journey_id}::uuid`);
+              await tx.db.execute(sql`DELETE FROM journey_versions WHERE workspace_id = ${workspaceId}::uuid AND journey_id = ${row.journey_id}::uuid`);
+              await tx.db.execute(sql`DELETE FROM journeys WHERE workspace_id = ${workspaceId}::uuid AND journey_id = ${row.journey_id}::uuid`);
+              appliedCounts.pruned! += 1;
+            }
+          } else if (change.section === "cdp.audiences") {
+            const locked = await tx.db.execute<{ audience_id: string }>(sql`
+              SELECT audience_id FROM cdp_audiences
+              WHERE workspace_id = ${workspaceId}::uuid AND ${trimmedCdpName} = ${change.key}
+              FOR UPDATE
+            `);
+            if (locked.rows.length > 1) {
+              throw new ConfigV1ApplyError(
+                409,
+                "PRUNE_REFUSED_AMBIGUOUS_NAME",
+                `Refusing to prune ambiguous whitespace-colliding audience "${change.key}"`,
+              );
+            }
+            const row = locked.rows[0];
+            if (row) {
+              const syncRef = await tx.db.execute(sql`
+                SELECT 1 FROM cdp_audience_syncs
+                WHERE workspace_id = ${workspaceId}::uuid AND audience_id = ${row.audience_id}::uuid
+                LIMIT 1
+              `);
+              if (syncRef.rows.length > 0) {
+                throw new ConfigV1ApplyError(
+                  409,
+                  "PRUNE_REFUSED_REFERENCED_AUDIENCE",
+                  `Refusing to prune audience "${change.key}" referenced by an active cohort sync`,
+                );
+              }
+              await tx.db.execute(sql`
+                DELETE FROM cdp_audiences
+                WHERE workspace_id = ${workspaceId}::uuid AND audience_id = ${row.audience_id}::uuid
+              `);
+              await tx.db.execute(sql`
+                UPDATE cdp_data_graphs SET audiences_ready = false
+                WHERE workspace_id = ${workspaceId}::uuid AND audiences_ready
+              `);
+              await tx.db.execute(sql`
+                UPDATE cdp_profiles
+                SET audiences_cache = audiences_cache - ${row.audience_id}::text,
+                    previous_audiences_cache = previous_audiences_cache - ${row.audience_id}::text
+                WHERE workspace_id = ${workspaceId}::uuid
+                  AND (audiences_cache ? ${row.audience_id}::text OR previous_audiences_cache ? ${row.audience_id}::text)
+              `);
+              appliedCounts.pruned! += 1;
+            }
+          } else if (change.section === "cdp.lists") {
+            const locked = await tx.db.execute<{ list_id: string }>(sql`
+              SELECT list_id FROM cdp_lists
+              WHERE workspace_id = ${workspaceId}::uuid AND ${trimmedCdpName} = ${change.key}
+              FOR UPDATE
+            `);
+            if (locked.rows.length > 1) {
+              throw new ConfigV1ApplyError(
+                409,
+                "PRUNE_REFUSED_AMBIGUOUS_NAME",
+                `Refusing to prune ambiguous whitespace-colliding list "${change.key}"`,
+              );
+            }
+            const row = locked.rows[0];
+            if (row) {
+              await tx.db.execute(sql`
+                DELETE FROM cdp_lists
+                WHERE workspace_id = ${workspaceId}::uuid AND list_id = ${row.list_id}::uuid
+              `);
+              appliedCounts.pruned! += 1;
+            }
+          } else if (change.section === "cdp.computedTraits") {
+            const deleted = await tx.db.execute<{ key: string }>(sql`
+              DELETE FROM cdp_computed_traits
+              WHERE workspace_id = ${workspaceId}::uuid AND key = ${change.key}
+              RETURNING key
+            `);
+            if (deleted.rows.length > 0) {
+              await invalidateTrait(tx.db, workspaceId, change.key, nowIso);
+              appliedCounts.pruned! += 1;
+            }
+          }
+        }
+      }
+    }
+
+    const afterState = await readWorkspaceConfigV1(tx, workspaceId, "plan");
+    const receipt: ConnectionsConfigV1ApplyReceipt = {
+      schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
+      schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+      dry_run: false,
+      applied: true,
+      idempotent_replay: false,
+      previous_revision: planned.plan.current_revision,
+      revision: afterState.exported.revision,
+      content_sha256: afterState.exported.content_sha256,
+      plan_hash: planned.plan.plan_hash,
+      plan: planned.plan,
+      config: afterState.exported.config,
+      rollback_snapshot: planned.current,
+      applied_counts: appliedCounts,
+      warnings,
+      ...(planned.adapted_from ? { adapted_from: planned.adapted_from } : {}),
+    };
+
+    if (idempotencyKey) {
+      await tx.db.insert(configApplyReceipts).values({
+        workspaceId,
+        idempotencyKey,
+        requestFingerprint,
+        planHash: planned.plan.plan_hash,
+        previousRevision: planned.plan.current_revision,
+        revision: afterState.exported.revision,
+        receiptJson: receipt as unknown as Record<string, unknown>,
+        createdAt: now,
+      });
+    }
+
+    return { ok: true as const, receipt };
+  });
 }

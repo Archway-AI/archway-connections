@@ -1,0 +1,27 @@
+{
+  "resources": {
+    "sources": [
+      {
+        "name": "Storefront Web",
+        "environment": "production",
+        "rateLimitPerMinute": 1200
+      }
+    ],
+    "destinations": [
+      {
+        "name": "Orders Webhook",
+        "testMode": true,
+        "config": {
+          "url": "https://hooks.northwind-goods.example/v1/events"
+        },
+        "credentialRef": {
+          "$secretRef": "env:northwind_goods_orders_wh_prod"
+        }
+      }
+    ],
+    "linkDomain": {
+      "customDomain": "go.northwind-goods.example",
+      "defaultFallbackUrl": "https://northwind-goods.example"
+    }
+  }
+}

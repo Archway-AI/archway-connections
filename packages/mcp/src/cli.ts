@@ -1,10 +1,12 @@
 // Zero-dependency CLI for Archway Connections (`archway-connections`), sharing the exact tool registry & safety gates as MCP.
 import { randomUUID } from "node:crypto";
-import { closeSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { parseArgs } from "node:util";
+import { isLegacyConnectionsConfig } from "@archwayai/connections-sdk";
 import { AdminApiError, CDP_ASSET_KINDS, ConnectionsAdminClient } from "./admin-client.ts";
+import { initConnectionsAgentPack } from "./agent-pack.ts";
 import { ConnectionsMcpServer, MCP_SERVER_VERSION } from "./mcp-server.ts";
 import { createConnectionsTools, isToolResultFailure } from "./tools.ts";
 import type { ToolContext } from "./tools.ts";
@@ -68,16 +70,26 @@ Usage:
   archway-connections cdp journey-runs <workspace> <journeyId>    List journey execution runs [--status X] [--limit N]
   archway-connections cdp node-status <ws> <journeyId> <nodeId>   Propose/set node mode --status draft|manual|live|disabled [--confirm]
   archway-connections cdp materialize <workspace>                 Propose/run SQL traits & audience refresh [--emit-cohort-events] [--confirm]
-  archway-connections config validate --config-json JSON|--config-file PATH
-  archway-connections config export <workspace> [--out PATH]
-  archway-connections config diff <workspace> --config-json JSON|--config-file PATH
-  archway-connections config apply <workspace> --config-json JSON|--config-file PATH [--dry-run] [--confirm --approval-digest HEX]
+  archway-connections config schema                               Print Draft 2020-12 JSON Schema for archway.connections.config.v1
+  archway-connections config export <workspace> [--out PATH] [--legacy]
+  archway-connections config validate (--config-json JSON|--config-file PATH) [--overlay PATH] [--workspace WS]
+  archway-connections config diff <workspace> (--config-json JSON|--config-file PATH) [--overlay PATH] [--prune]
+  archway-connections config drift <workspace> (--config-json JSON|--config-file PATH) [--overlay PATH] [--prune]
+  archway-connections config apply <workspace> (--config-json JSON|--config-file PATH) [--overlay PATH] [--dry-run] [--confirm --plan-hash HASH] [--expected-revision REV] [--idempotency-key KEY] [--prune]
+  archway-connections permissions audit <dir>                     Audit agent-pack permissions.json & mcp.json
+  archway-connections pack verify <dir>                           Verify agent-pack checksums, symlinks, config, skills, and evals
+  archway-connections init <dir> [--brand NAME] [--force]         Scaffold a checksum-pinned Connections agent pack
 
 Global flags:
   --url <url>             Connections server base URL (default: env CONNECTIONS_URL)
   --admin-key-env <var>   Env var holding Admin API key (default: CONNECTIONS_ADMIN_KEY)
+  --json                  Emit JSON output (default)
   --pretty                Pretty-print JSON output
-  --approval-digest <hex> Digest from the reviewed composable write proposal
+  --compact               Emit compact single-line JSON output
+  --approval-digest <hex> Digest from the reviewed legacy/composable write proposal
+  --plan-hash <hash>      Reviewed sha256 plan_hash for config apply
+  --expected-revision <r> Optimistic concurrency sha256 revision (If-Match)
+  --idempotency-key <key> Client-supplied Idempotency-Key for config apply
   --confirm               Confirm an approval-gated write (also requires CONNECTIONS_MCP_ALLOW_MUTATIONS=1)
   -h, --help              Show this help
   -v, --version           Print version
@@ -115,7 +127,42 @@ function writeExport(path: string, document: unknown) {
   }
 }
 
+function writeInvocationLog(
+  io: CliIo,
+  opts: {
+    readonly command: string;
+    readonly exitCode: number;
+    readonly durationMs: number;
+    readonly mutated: boolean;
+    readonly dryRun: boolean;
+  },
+): void {
+  const logPath = io.env.ARCHWAY_CLI_LOG_PATH?.trim();
+  if (!logPath) return;
+  const record = {
+    invocation_id: randomUUID(),
+    tool_call_id: io.env.AGENT_TOOL_CALL_ID?.trim() || null,
+    command: opts.command,
+    exit_code: opts.exitCode,
+    duration_ms: opts.durationMs,
+    mutated: opts.mutated,
+    timestamp: (io.now ? io.now() : new Date()).toISOString(),
+  };
+  const line = `${JSON.stringify(record)}\n`;
+  if (opts.dryRun) {
+    io.stderr.write(line);
+    return;
+  }
+  try {
+    mkdirSync(dirname(logPath), { recursive: true });
+    appendFileSync(logPath, line, { encoding: "utf8", mode: 0o600 });
+  } catch {
+    // Best-effort local invocation log; never fail a completed CLI command.
+  }
+}
+
 export async function runCli(argv: string[], io: CliIo): Promise<number> {
+  const startedAt = performance.now();
   let parsed;
   try {
     parsed = parseArgs({
@@ -125,9 +172,20 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
       options: {
         help: { type: "boolean", short: "h", default: false },
         version: { type: "boolean", short: "v", default: false },
+        json: { type: "boolean", default: false },
         pretty: { type: "boolean", default: false },
+        compact: { type: "boolean", default: false },
         confirm: { type: "boolean", default: false },
         "approval-digest": { type: "string" },
+        "plan-hash": { type: "string" },
+        "expected-revision": { type: "string" },
+        "idempotency-key": { type: "string" },
+        overlay: { type: "string" },
+        prune: { type: "boolean", default: false },
+        legacy: { type: "boolean", default: false },
+        workspace: { type: "string" },
+        brand: { type: "string" },
+        force: { type: "boolean", default: false },
         purchase: { type: "string" },
         refund: { type: "string" },
         revision: { type: "string" },
@@ -181,13 +239,19 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
       },
     });
   } catch (e) {
-    io.stderr.write(`${(e as Error).message}\n`);
-    return 2;
+    const envelope = { error: { code: "INVALID_ARGUMENTS", message: (e as Error).message } };
+    io.stderr.write(`${JSON.stringify(envelope)}\n`);
+    return argv[0] === "config" && argv[1] === "drift" ? 1 : 2;
   }
 
   const { values, positionals } = parsed;
+  const indent = values.compact ? 0 : values.pretty ? 2 : 0;
   if (values.version) {
-    io.stdout.write(`${MCP_SERVER_VERSION}\n`);
+    if (values.json) {
+      io.stdout.write(`${JSON.stringify({ version: MCP_SERVER_VERSION, schema_version: "1" }, null, indent)}\n`);
+    } else {
+      io.stdout.write(`${MCP_SERVER_VERSION}\n`);
+    }
     return 0;
   }
   if (values.help || positionals.length === 0) {
@@ -209,23 +273,48 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
     return 0;
   }
 
+  const commandPath =
+    positionals.length >= 2 && ["config", "permissions", "pack", "retl", "cdp", "filter"].includes(cmd)
+      ? `${cmd}.${positionals[1]}`
+      : cmd;
+  let mutated = false;
+  let effectiveDryRun =
+    values["dry-run"] === true ||
+    (cmd === "config" && positionals[1] === "apply" && !values.confirm);
+
   const tools = createConnectionsTools();
   const emit = (data: unknown) => {
-    io.stdout.write(`${JSON.stringify(data, null, values.pretty ? 2 : 0)}\n`);
+    io.stdout.write(`${JSON.stringify(data, null, indent)}\n`);
   };
-  const invoke = async (toolName: string, rawArgs: unknown, output?: "config" | "asset"): Promise<number> => {
+  const emitError = (code: string, message: string, extra?: Record<string, unknown>) => {
+    io.stderr.write(`${JSON.stringify({ error: { code, message, ...extra } }, null, indent)}\n`);
+  };
+  const invoke = async (
+    toolName: string,
+    rawArgs: unknown,
+    output?: "config" | "asset",
+  ): Promise<number> => {
     const tool = tools.get(toolName);
     if (!tool) {
-      io.stderr.write(`unknown tool: ${toolName}\n`);
+      emitError("UNKNOWN_TOOL", `unknown tool: ${toolName}`);
       return 2;
     }
     const check = tool.inputSchema.safeParse(rawArgs);
     if (!check.success) {
-      io.stderr.write(`invalid arguments: ${check.error.issues.map((i) => `${i.path.join(".") || "input"}: ${i.message}`).join("; ")}\n`);
+      emitError(
+        "INVALID_ARGUMENTS",
+        `invalid arguments: ${check.error.issues.map((i) => `${i.path.join(".") || "input"}: ${i.message}`).join("; ")}`,
+      );
       return 2;
     }
     const res = await tool.execute(check.data, ctx);
     const failed = isToolResultFailure(res);
+    if (!tool.annotations.readOnlyHint && !failed && !effectiveDryRun) {
+      const rec = res && typeof res === "object" ? (res as Record<string, unknown>) : null;
+      if (rec?.status === "executed" || rec?.applied === true) {
+        mutated = true;
+      }
+    }
     if (output && values.out && !failed && res && typeof res === "object" && output in res) {
       const document = output === "config" && "config" in res ? res.config : res;
       writeExport(values.out, document);
@@ -245,20 +334,31 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
     }
   };
 
-  const readDocument = (kind: "config" | "asset") => {
-    const file = values[`${kind}-file`];
+  const readDocument = (kind: "config" | "asset", positionalPath?: string) => {
+    const file = values[`${kind}-file`] ?? (values[`${kind}-json`] === undefined ? positionalPath : undefined);
     const json = values[`${kind}-json`];
-    if (file !== undefined && json !== undefined) throw new Error(`Pass either --${kind}-file or --${kind}-json, not both`);
+    if (values[`${kind}-file`] !== undefined && json !== undefined) {
+      throw new Error(`Pass either --${kind}-file or --${kind}-json, not both`);
+    }
     if (file === undefined) return parseJsonArg(`--${kind}-json`, json);
     const raw = readFileSync(file, "utf8");
     if (!raw.trim()) throw new Error(`invalid --${kind}-file: file is empty`);
     return parseJsonArg(`--${kind}-file`, raw);
   };
 
+  const readOverlay = (): Record<string, unknown> | undefined => {
+    if (!values.overlay) return undefined;
+    const raw = readFileSync(values.overlay, "utf8");
+    if (!raw.trim()) throw new Error("invalid --overlay: file is empty");
+    return parseJsonArg("--overlay", raw);
+  };
+
   const numArg = (raw: string | undefined): number | undefined => (raw !== undefined ? Number(raw) : undefined);
 
+  let exitCode = 1;
   try {
-    switch (cmd) {
+    exitCode = await (async (): Promise<number> => {
+      switch (cmd) {
       case "tracking-plans": return await invoke("connections_get_tracking_plan", { workspace: positionals[1] });
       case "tracking-violations": return await invoke("connections_list_contract_violations", { workspace: positionals[1] });
       case "tracking-plan-put": return await invoke("connections_put_tracking_plan", { ...parseJsonArg("--plan-json", values["plan-json"]), workspace: positionals[1], confirm: values.confirm, approval_digest: values["approval-digest"] });
@@ -495,40 +595,156 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
       }
       case "config": {
         const sub = positionals[1];
-        if (sub === "validate") {
-          return await invoke("connections_validate_config", { config: readDocument("config") });
+        if (sub === "schema") {
+          return await invoke("connections_config_schema", {});
         }
         if (sub === "export") {
-          return await invoke("connections_export_config", { workspace: positionals[2] }, "config");
+          const toolName = values.legacy ? "connections_export_config" : "connections_config_export";
+          return await invoke(toolName, { workspace: positionals[2] }, "config");
+        }
+        if (sub === "validate") {
+          const doc = readDocument("config", positionals[2]);
+          const overlay = readOverlay();
+          if (doc && isLegacyConnectionsConfig(doc) && !overlay && !values.workspace) {
+            return await invoke("connections_validate_config", { config: doc });
+          }
+          return await invoke("connections_config_validate", {
+            config: doc,
+            ...(overlay ? { overlay } : {}),
+            ...(values.workspace ? { workspace: values.workspace } : {}),
+          });
         }
         if (sub === "diff") {
-          return await invoke("connections_diff_config", {
+          const doc = readDocument("config", positionals[3]);
+          const overlay = readOverlay();
+          if (doc && isLegacyConnectionsConfig(doc) && !overlay && !values.prune) {
+            return await invoke("connections_diff_config", { workspace: positionals[2], config: doc });
+          }
+          return await invoke("connections_config_diff", {
             workspace: positionals[2],
-            config: readDocument("config"),
+            config: doc,
+            ...(overlay ? { overlay } : {}),
+            prune: values.prune,
           });
+        }
+        if (sub === "drift") {
+          const doc = readDocument("config", positionals[3]);
+          const overlay = readOverlay();
+          const tool = tools.get("connections_config_diff")!;
+          const check = tool.inputSchema.safeParse({
+            workspace: positionals[2],
+            config: doc,
+            ...(overlay ? { overlay } : {}),
+            prune: values.prune,
+          });
+          if (!check.success) {
+            emitError(
+              "INVALID_ARGUMENTS",
+              `invalid arguments: ${check.error.issues.map((i) => `${i.path.join(".") || "input"}: ${i.message}`).join("; ")}`,
+            );
+            return 1;
+          }
+          const plan = (await tool.execute(check.data, ctx)) as Record<string, unknown>;
+          emit(plan);
+          if (isToolResultFailure(plan)) return 1;
+          return plan.has_changes === true ? 2 : 0;
         }
         if (sub === "apply") {
-          return await invoke("connections_apply_config", {
+          const doc = readDocument("config", positionals[3]);
+          const overlay = readOverlay();
+          const hasV1Flags = Boolean(
+            overlay ||
+              values.prune ||
+              values["plan-hash"] ||
+              values["expected-revision"] ||
+              values["idempotency-key"],
+          );
+          if (doc && isLegacyConnectionsConfig(doc) && !hasV1Flags) {
+            return await invoke("connections_apply_config", {
+              workspace: positionals[2],
+              config: doc,
+              dry_run: values["dry-run"],
+              confirm: values.confirm,
+              approval_digest: values["approval-digest"],
+            });
+          }
+          const dryRun = values["dry-run"] ? true : !values.confirm;
+          effectiveDryRun = dryRun;
+          return await invoke("connections_config_apply", {
             workspace: positionals[2],
-            config: readDocument("config"),
-            dry_run: values["dry-run"],
-            confirm: values.confirm,
-            approval_digest: values["approval-digest"],
+            config: doc,
+            ...(overlay ? { overlay } : {}),
+            dry_run: dryRun,
+            prune: values.prune,
+            confirm: values.confirm && !values["dry-run"],
+            ...(values["plan-hash"] ? { plan_hash: values["plan-hash"] } : {}),
+            ...(values["expected-revision"] ? { expected_revision: values["expected-revision"] } : {}),
+            ...(values["idempotency-key"] ? { idempotency_key: values["idempotency-key"] } : {}),
           });
         }
-        io.stderr.write("Usage: archway-connections config <validate|export|diff|apply> ...\n");
+        emitError("USAGE_ERROR", "Usage: archway-connections config <schema|export|validate|diff|drift|apply> ...");
         return 2;
       }
-      default:
-        io.stderr.write(`unknown command: ${cmd}\nRun 'archway-connections --help' for usage.\n`);
+      case "permissions": {
+        if (positionals[1] === "audit" && positionals[2]) {
+          return await invoke("connections_permissions_audit", { dir: positionals[2] });
+        }
+        emitError("USAGE_ERROR", "Usage: archway-connections permissions audit <dir>");
         return 2;
-    }
+      }
+      case "pack": {
+        if (positionals[1] === "verify" && positionals[2]) {
+          return await invoke("connections_pack_verify", { dir: positionals[2] });
+        }
+        emitError("USAGE_ERROR", "Usage: archway-connections pack verify <dir>");
+        return 2;
+      }
+      case "init": {
+        const targetDir = positionals[1];
+        if (!targetDir) {
+          emitError("USAGE_ERROR", "Usage: archway-connections init <dir> [--brand NAME] [--force]");
+          return 2;
+        }
+        const res = initConnectionsAgentPack(targetDir, {
+          brand: values.brand,
+          force: values.force,
+          packageVersion: MCP_SERVER_VERSION,
+        });
+        emit(res);
+        if (res.ok) mutated = true;
+        return res.ok ? 0 : 1;
+      }
+      default:
+        emitError("UNKNOWN_COMMAND", `unknown command: ${cmd}. Run 'archway-connections --help' for usage.`);
+        return 2;
+      }
+    })();
   } catch (e) {
-    if (e instanceof AdminApiError && e.body !== undefined) {
-      io.stderr.write(`${e.message}\n${JSON.stringify(e.body, null, values.pretty ? 2 : 0)}\n`);
+    if (e instanceof AdminApiError) {
+      const bodyObj = e.body && typeof e.body === "object" ? (e.body as Record<string, unknown>) : null;
+      const nestedErr = bodyObj?.error && typeof bodyObj.error === "object" ? (bodyObj.error as Record<string, unknown>) : null;
+      const code =
+        typeof nestedErr?.code === "string"
+          ? nestedErr.code
+          : typeof bodyObj?.code === "string"
+            ? bodyObj.code
+            : `HTTP_${e.status}`;
+      emitError(code, e.message, {
+        status: e.status,
+        ...(e.body !== undefined ? { details: e.body } : {}),
+      });
     } else {
-      io.stderr.write(`${(e as Error).message}\n`);
+      emitError("CLI_ERROR", e instanceof Error ? e.message : String(e));
     }
-    return 1;
+    exitCode = 1;
+  } finally {
+    writeInvocationLog(io, {
+      command: commandPath,
+      exitCode,
+      durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+      mutated,
+      dryRun: effectiveDryRun,
+    });
   }
+  return exitCode;
 }
