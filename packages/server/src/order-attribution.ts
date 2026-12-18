@@ -223,17 +223,20 @@ function effectiveAtOf(event: ArchwayEvent, receivedAt: Date): Date {
   }
 }
 
+const laterOf = (x: Date, y: Date): Date => (y.getTime() > x.getTime() ? y : x);
+
 /**
  * The refusals a message states: every order and checkout that it names, for good, its visitors from the time it took effect. The cart's consent speaks for the orders only. A body that was not read in
  * full (`overflow`) refuses the orders and checkouts that it names, and states nothing of its visitors.
  */
 function statementsOf(deps: Deps, m: Message, source: string, visitors: readonly string[], receivedAt: Date, orders: readonly string[], checkouts: readonly string[]): Refusal[] {
-  // A message that has a part that cannot be read states a denied consent, from the time of receipt: what it cannot say, it refuses.
+  // A message that has a part that cannot be read states a denied consent: what it cannot say, it refuses. It covers its visitor until the later of the time of receipt and the time that the message took
+  // effect (when that time can be read), so a block that is wrongly called unreadable never ends earlier than the same block read as a decision below analytics.
   const unreadable = m.unreadable === true;
   const own = unreadable ? "analytics" : withdrawn(m.scope);
   const order = unreadable ? "analytics" : withdrawn(strictest(m.scope, m.cart?.consentScope ?? "marketing"));
   // A message that cannot say when it took effect took effect when it arrived, exactly: no correction by the time that it was sent. The test switch "doublecorrect" corrects the time of receipt again.
-  const at = own && visitors.length > 0 ? (unreadable || (m.receiptOnly && deps.attributionBreak !== "doublecorrect") ? receivedAt : effectiveAtOf(m.event, receivedAt)) : undefined;
+  const at = own && visitors.length > 0 ? (unreadable ? (m.receiptOnly ? receivedAt : laterOf(receivedAt, effectiveAtOf(m.event, receivedAt))) : m.receiptOnly && deps.attributionBreak !== "doublecorrect" ? receivedAt : effectiveAtOf(m.event, receivedAt)) : undefined;
   return [
     ...(m.overflow ? [...orders.map((id) => permanent("order", erasureHashOf(`order:${id}`))), ...checkouts.map((id) => permanent("checkout", erasureHashOf(`checkout:${id}`)))] : []),
     ...(order ? orders.map((id) => permanent("order", erasureHashOf(`order:${id}`), order)) : []),
