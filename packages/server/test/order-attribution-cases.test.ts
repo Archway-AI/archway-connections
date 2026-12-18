@@ -226,7 +226,9 @@ describe("cases of order attribution, group 2", () => {
   });
 
   it("withdrawals and retained events recorded before the migration become refusals, and a visitor with only an email or customer id withdrawal is not copied", async () => {
-    const withdraw = (key: string, scope: string, when: string) => db().execute(sql`insert into consent_withdrawals (workspace_id, person_key, scope, effective_at) values (${w.workspaceId}::uuid, ${key}, ${scope}, ${when}::timestamptz)`);
+    // `updated` is the time at which the record was last written. The migration covers a record that no retained event backs until the later of its effective time and that time (see the backfill paragraph of the docs).
+    const withdraw = (key: string, scope: string, when: string, updated = at("11:00")) => db().execute(sql`insert into consent_withdrawals (workspace_id, person_key, scope, effective_at, updated_at) values (${w.workspaceId}::uuid, ${key}, ${scope}, ${when}::timestamptz, ${updated}::timestamptz)`);
+    await withdraw("iid:v_before_late", "denied", at("11:30"), at("12:00"));
     await withdraw("iid:v_before_denied", "denied", at("11:30")); await withdraw("iid:v_before_analytics", "analytics", at("11:30"));
     await withdraw("iid: v_before_spaced ", "unknown", at("11:30")); await withdraw("iid:v_before_marketing", "marketing", at("11:30")); await withdraw("em:shared", "denied", at("11:30"));
     await a.track(a.browserPurchase("9650", DENIED, { identity: { instance_id: "v_event" } }));
@@ -235,10 +237,11 @@ describe("cases of order attribution, group 2", () => {
     const rows = (await db().execute<{ kind: string; subject_hash: string; scope: string; covers_until: string }>(sql`select kind, subject_hash, scope, covers_until::text as covers_until from attribution_refusals order by kind, subject_hash`)).rows;
     const has = (kind: string, key: string, scope: string, until: string) => rows.some((r) => r.kind === kind && r.subject_hash === erasureHashOf(key) && r.scope === scope && (until === "infinity" ? r.covers_until === "infinity" : new Date(r.covers_until).toISOString() === new Date(until).toISOString()));
     assert.ok(has("visitor", "iid:v_before_denied", "analytics", at("11:30")));
+    assert.ok(has("visitor", "iid:v_before_late", "analytics", at("12:00")), "a record that was written after its effective time covers until the time that it was written");
     assert.ok(has("visitor", "iid:v_before_analytics", "marketing", at("11:30")));
     assert.ok(has("visitor", "iid:v_before_spaced", "analytics", at("11:30")), "a key with spaces is hashed trimmed, as ingest does");
     assert.ok(has("order", "order:9650", "analytics", "infinity") && has("order", "order:9651", "marketing", "infinity") && has("checkout", "checkout:co_9651", "marketing", "infinity"));
-    assert.equal(rows.length, 3 + 2 + 3, "three recorded visitor withdrawals, two from the stored events' own consent, and three order or checkout refusals; a marketing withdrawal and an email withdrawal are not copied");
+    assert.equal(rows.length, 4 + 2 + 3, "four recorded visitor withdrawals, two from the stored events' own consent, and three order or checkout refusals; a marketing withdrawal and an email withdrawal are not copied");
     await a.postOrder("9602", attrs("marketing", { cid: "v_before_denied" }));
     await a.postOrder("9603", attrs("marketing", { cid: "v_before_analytics" }));
     await a.postOrder("9604", attrs("marketing", { cid: "v_before_denied" }), { processed_at: at("12:00") });

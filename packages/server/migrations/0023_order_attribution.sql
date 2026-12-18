@@ -61,13 +61,51 @@ CREATE INDEX "attribution_refusals_compact_ix" ON "attribution_refusals" USING b
 -- Refusals that exist before this migration. An order of a visitor who withdrew before the upgrade must stay hidden, whenever its fact arrives.
 -- Erasure tombstones are not copied: the view reads them. Recorded withdrawals of a visitor ('iid:' keys) keep each scope with its own time (the view consent_withdrawal_times: a denial at 10:00 and an
 -- analytics yes at noon must not hide an 11:00 order completely). A withdrawal of an email or customer id is not copied: two shoppers can share an email.
+-- The time of a withdrawal is never earlier than the time that the live step gives it. The live step dates a withdrawal with the time that the sender's clock gives it, corrected with the time it was sent and
+-- the time of receipt (`reconcileEffectiveAt`: when the two differ by more than 60 seconds, the time of the event is shifted by that difference). Main stores the time as the sender wrote it. So the time here is
+-- the latest of three: the recorded time; for a visitor whose record holds one scope only and has no retained event of that scope, the time at which the record was last written; and, for every retained event that
+-- stated a withdrawal, the time that the live step computes from the stored time of the event, its stored sent time and its time of receipt. The last one is exact where the event is still retained. Where it is not,
+-- the first two are all that remain, and a withdrawal of a visitor whose record holds several scopes is not corrected for a sender clock that was behind by more than a minute (the docs name this limit).
+CREATE FUNCTION "attribution_instant"("value" text) RETURNS timestamptz LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+  RETURN "value"::timestamptz;
+EXCEPTION WHEN OTHERS THEN
+  RETURN NULL;
+END
+$$;
+--> statement-breakpoint
+-- The withdrawals of visitors. Each source below gives a visitor key (trimmed), the scope that the refusal covers (a withdrawal of analytics takes the click ids, anything below it takes the fact) and a time;
+-- one row for each key and scope is written, with the latest of the times.
+--   recorded  `consent_withdrawal_times`, joined to the record for the time at which it was last written. That time is used only when the record holds one scope (`live_withdrawals` is empty) and no retained event
+--             of the same scope holds the key: a retained event gives the exact time below, and the time of the last write could be later than it.
+--   events    every retained event that stated a consent below marketing, for each `iid:` key that it holds, and for the previous identity of an alias (the live step refuses it as a visitor too), with the time
+--             that the live step computes: the stored time of the event, shifted by the difference between its time of receipt and its sent time when they differ by more than 60 seconds.
 INSERT INTO "attribution_refusals" ("workspace_id", "kind", "subject_hash", "scope", "source", "covers_until")
-SELECT w."workspace_id", 'visitor', encode(sha256(convert_to('erasure:iid:' || btrim(substring(w."person_key" from 5)), 'UTF8')), 'hex'),
-       CASE WHEN w."scope" = 'analytics' THEN 'marketing' ELSE 'analytics' END, 'backfill', max(w."effective_at")
-FROM "consent_withdrawal_times" w
-WHERE w."person_key" LIKE 'iid:%' AND w."scope" <> 'marketing' AND btrim(substring(w."person_key" from 5)) <> ''
-GROUP BY w."workspace_id", 2, 3, 4
+SELECT x."workspace_id", 'visitor', encode(sha256(convert_to('erasure:iid:' || x."visitor", 'UTF8')), 'hex'), x."scope", 'backfill', max(x."until")
+FROM (
+  SELECT w."workspace_id", btrim(substring(w."person_key" from 5)) AS "visitor", CASE WHEN w."scope" = 'analytics' THEN 'marketing' ELSE 'analytics' END AS "scope",
+         GREATEST(w."effective_at", CASE WHEN c."live_withdrawals" = '[]'::jsonb AND NOT EXISTS (
+           SELECT 1 FROM "events" r WHERE r."workspace_id" = w."workspace_id" AND r."person_keys" @> ARRAY[w."person_key"] AND r."consent_stated" AND r."consent_scope" <> 'marketing'
+             AND (r."consent_scope" = 'analytics') = (w."scope" = 'analytics')) THEN c."updated_at" END) AS "until"
+  FROM "consent_withdrawal_times" w
+  JOIN "consent_withdrawals" c ON c."workspace_id" = w."workspace_id" AND c."person_key" = w."person_key"
+  WHERE w."person_key" LIKE 'iid:%' AND w."scope" <> 'marketing' AND btrim(substring(w."person_key" from 5)) <> ''
+  UNION ALL
+  SELECT e."workspace_id", k."visitor", CASE WHEN e."consent_scope" = 'analytics' THEN 'marketing' ELSE 'analytics' END,
+         CASE WHEN s."sent" IS NOT NULL AND abs(extract(epoch FROM (e."received_at" - s."sent"))) > 60 THEN e."occurred_at" + (e."received_at" - s."sent") ELSE e."occurred_at" END
+  FROM "events" e
+  CROSS JOIN LATERAL (SELECT "attribution_instant"(e."payload" ->> 'sent_at') AS "sent") s
+  CROSS JOIN LATERAL (
+    SELECT btrim(substring(pk from 5)) AS "visitor" FROM unnest(e."person_keys") AS pk WHERE pk LIKE 'iid:%'
+    UNION
+    SELECT btrim(e."payload" -> 'properties' ->> 'previous_id') WHERE e."payload" ->> 'type' = 'alias' AND jsonb_typeof(e."payload" -> 'properties' -> 'previous_id') = 'string'
+  ) k
+  WHERE e."consent_stated" AND e."consent_scope" <> 'marketing' AND k."visitor" <> ''
+) x
+GROUP BY x."workspace_id", x."visitor", x."scope"
 ON CONFLICT DO NOTHING;
+--> statement-breakpoint
+DROP FUNCTION "attribution_instant"(text);
 --> statement-breakpoint
 -- Orders and checkouts that a retained event stated a consent below marketing for. A later cart for the same order or checkout, whatever its visitor, stays covered. A stated analytics consent keeps
 -- the order and checkout ids in the stored event (the gate removes them below analytics, but a purchase event id still names its order).
@@ -133,13 +171,20 @@ CROSS JOIN LATERAL unnest(s."hashes") AS b("hash")
 WHERE a."hash" <> b."hash"
 ON CONFLICT DO NOTHING;
 --> statement-breakpoint
--- Links of a retained event from every form of its order and checkout to the hash of every person key that the stored event holds (its `person_keys`), as the step does for a new message: it links each order and
--- checkout that a message names to every key that it names. The hash is the one of `erasureGuardsForKeys` (lifecycle.ts): the hash of `erasure:` and the key, and for a `uid:` key that is a UUID also the hash of
--- its lower-case form (`uid:` and `profile:`). Only the direction from the anchor to the key is written, as the step writes it. A stored event holds only the keys that its consent let it keep, so an event whose
+-- Links of a retained event from every form of its order and checkout to the hash of every person key that the stored event holds (its `person_keys`) and, for an alias, of the keys of its previous identity
+-- (`aliasPreviousPersonKeys` in cdp/bridge.ts: `iid:` and `uid:` of the trimmed previous id, and `uid:` of its lower-case form when it is a UUID; the stored event keeps the previous id in its properties, not in
+-- its person keys), as the step does for a new message: it links each order and checkout that a message names to every key that it names. The hash is the one of `erasureGuardsForKeys` (lifecycle.ts): the hash of
+-- `erasure:` and the key, and for a `uid:` key that is a UUID also the hash of its lower-case form (`uid:` and `profile:`). A previous id that the live step reads as no id (a sentinel such as `anonymous`) is
+-- linked here too, which can only hide more. Only the direction from the anchor to the key is written, as the step writes it. A stored event holds only the keys that its consent let it keep, so an event whose
 -- consent removed the keys (or the ids of its order and checkout) writes none.
 INSERT INTO "attribution_links" ("workspace_id", "anchor_hash", "key_hash", "day")
 SELECT DISTINCT e."workspace_id", a."hash", p."hash", e."day"
-FROM (SELECT "workspace_id", ("received_at" AT TIME ZONE 'UTC')::date AS "day", "event_id", "payload", "person_keys" FROM "events" WHERE cardinality("person_keys") > 0) e
+FROM (
+  SELECT "workspace_id", ("received_at" AT TIME ZONE 'UTC')::date AS "day", "event_id", "payload",
+         "person_keys" || CASE WHEN "payload" ->> 'type' = 'alias' AND jsonb_typeof("payload" -> 'properties' -> 'previous_id') = 'string' AND btrim("payload" -> 'properties' ->> 'previous_id') <> ''
+                               THEN ARRAY['iid:' || btrim("payload" -> 'properties' ->> 'previous_id'), 'uid:' || btrim("payload" -> 'properties' ->> 'previous_id')]
+                               ELSE '{}'::text[] END AS "person_keys"
+  FROM "events") e
 CROSS JOIN LATERAL (
   SELECT array_agg(DISTINCT encode(sha256(convert_to('erasure:' || k."kind" || ':' || f."form", 'UTF8')), 'hex')) AS "hashes"
   FROM (VALUES
