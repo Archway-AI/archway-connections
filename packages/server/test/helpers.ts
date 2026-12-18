@@ -126,7 +126,8 @@ export async function seedWorkspace(t: TestApp, o: { slug?: string; shop?: strin
   return { slug, workspaceId: ws.json.id as string, writeKey: http.json.write_key as string, httpSourceId: http.json.id as string, engineSecret: engine.json.hmac_secret as string, engineSourceId: engine.json.id as string, dests };
 }
 
-export function countPoolSql(pool: pg.Pool) {
+/** Counts the statements sent through the pool. With `only`, counts the statements whose text matches it. */
+export function countPoolSql(pool: pg.Pool, only?: RegExp) {
   let count = 0;
   let active = true;
   const wrapped = new WeakSet<object>();
@@ -135,7 +136,8 @@ export function countPoolSql(pool: pg.Pool) {
     wrapped.add(client);
     const orig = client.query.bind(client) as (...args: unknown[]) => unknown;
     (client as unknown as { query: (...args: unknown[]) => unknown }).query = (...args: unknown[]) => {
-      if (active) count += 1;
+      const text = typeof args[0] === "string" ? args[0] : (args[0] as { text?: string } | undefined)?.text ?? "";
+      if (active && (!only || only.test(text))) count += 1;
       return orig(...args);
     };
   };

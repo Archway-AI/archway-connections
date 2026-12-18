@@ -27,7 +27,7 @@ const TIMELY_BROWSER_BEFORE_MS = 24 * 3600_000;
 const TIMELY_BROWSER_AFTER_MS = 5 * 60_000;
 const PURCHASE_EVENTS = new Set(["purchase", "purchase_observed"]);
 
-function canonicalStoredPersonKeys(gated: ArchwayEvent, raw?: unknown): string[] {
+export function canonicalStoredPersonKeys(gated: ArchwayEvent, raw?: unknown): string[] {
   const base = [...personKeys(gated), ...legacyPersonKeyAliases(raw, gated)];
   const out = new Set<string>(base);
   for (const k of base) {
@@ -39,7 +39,17 @@ function canonicalStoredPersonKeys(gated: ArchwayEvent, raw?: unknown): string[]
   return [...out];
 }
 
-function prepareEvent(tx: Deps, source: SourceRow, event: ArchwayEvent, stated: boolean, raw?: unknown) {
+/**
+ * Every person key that `prepareEvent` guards for an event (its `guardKeys`), computed from the event as it was received, before the consent gate: the keys of its identity and traits (a group's traits
+ * are not its own), the legacy spellings of its ids in the raw message, and the previous identity of an alias. The consent gate only removes keys, and the revocation keys of a denied or unknown consent
+ * are keys of the event as received, so this set holds every key that ingest guards, whatever the consent. Order attribution links an order to these keys.
+ */
+export function guardKeysOf(event: ArchwayEvent, raw?: unknown): string[] {
+  const group = event.type === "group" || event.event_name === "group";
+  return [...new Set([...canonicalStoredPersonKeys(group ? { ...event, traits: {} } : event, raw), ...aliasPreviousPersonKeys(event)])];
+}
+
+export function prepareEvent(tx: Deps, source: SourceRow, event: ArchwayEvent, stated: boolean, raw?: unknown) {
   const scope = effectiveScope(event.consent);
   const gated = applyConsentGate({ ...event, tenant_id: source.workspaceId }, scope);
   const group = gated.type === "group" || gated.event_name === "group";
@@ -595,21 +605,24 @@ async function storeIngressBatch(
   return storePreparedBatch(tx, source, items.map(({ event, stated, raw, blocked }) => ({ ...prepareEvent(tx, source, event, stated, raw), blocked })));
 }
 
+/** The consent a batch states, as events are parsed with it. `invalid` when it cannot be read or stored. */
+export function normalizeBatchConsent(batchConsent: unknown): ConsentBlock | undefined | "invalid" {
+  if (batchConsent === undefined) return undefined;
+  const candidate = consentFromCategories(batchConsent);
+  const parsedBatch = candidate ? ConsentBlock.safeParse(candidate) : undefined;
+  return !parsedBatch?.success || firstUnstorable(parsedBatch.data) ? "invalid" : candidate;
+}
+
 export async function ingestRaw(deps: Deps, source: SourceRow, raw: unknown[], meta: RequestMeta, batchConsent?: unknown): Promise<IngestResult[]> {
   const results: IngestResult[] = new Array<IngestResult>(raw.length);
   const todo: (ParsedIngress & { at: number })[] = [];
-  let normalizedBatchConsent: ConsentBlock | undefined;
-  if (batchConsent !== undefined) {
-    const candidate = consentFromCategories(batchConsent);
-    const parsedBatch = candidate ? ConsentBlock.safeParse(candidate) : undefined;
-    if (!parsedBatch?.success || firstUnstorable(parsedBatch.data)) {
-      return raw.map((item) => {
-        const rec = item as { event_id?: unknown; messageId?: unknown } | null | undefined;
-        const id = typeof rec?.event_id === "string" ? rec.event_id : typeof rec?.messageId === "string" ? rec.messageId : null;
-        return { event_id: id, status: "rejected", issues: [{ path: "consent", message: "invalid batch consent" }] };
-      });
-    }
-    normalizedBatchConsent = candidate;
+  const normalizedBatchConsent = normalizeBatchConsent(batchConsent);
+  if (normalizedBatchConsent === "invalid") {
+    return raw.map((item) => {
+      const rec = item as { event_id?: unknown; messageId?: unknown } | null | undefined;
+      const id = typeof rec?.event_id === "string" ? rec.event_id : typeof rec?.messageId === "string" ? rec.messageId : null;
+      return { event_id: id, status: "rejected", issues: [{ path: "consent", message: "invalid batch consent" }] };
+    });
   }
   const baseDefaults = defaultsFor(source, meta, deps);
   const parseDefaults = normalizedBatchConsent ? { ...baseDefaults, batchConsent: normalizedBatchConsent } : baseDefaults;
