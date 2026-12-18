@@ -77,7 +77,19 @@ const KINDS: Record<string, (consent: Consent, ids: Ids | undefined, clock: Cloc
 };
 
 /** The new messages. */
-const order = (ids: Ids, visitor: string, at: string): Send => () => a.post("orders/paid", a.order(ids.newOrder, attrs("marketing", { cid: visitor }), { checkout_token: ids.newCheckout, processed_at: at }));
+/** The engine route answers 429 for the 601st post of a shop in a minute, and the clock of the tests does not move, so the app is replaced before that (`rotate`) and every post must be accepted. */
+let posts = 0;
+const order = (ids: Ids, visitor: string, at: string): Send => async () => {
+  posts += 1;
+  const r = await a.post("orders/paid", a.order(ids.newOrder, attrs("marketing", { cid: visitor }), { checkout_token: ids.newCheckout, processed_at: at }));
+  assert.notEqual(r.status, 429, "a post of the corpus was refused by the allowance of the shop: the corpus would be empty from here on");
+};
+async function rotate(): Promise<void> {
+  await h.t.drop();
+  h = await startAttribution();
+  a = api(h.t, h.w);
+  posts = 0;
+}
 const WHO: Record<string, { instance_id?: string; user_id?: string; email?: string; phone?: string }> = { visitor: { instance_id: V }, user: { user_id: U }, email: { email: E }, phone: { phone: P }, previous: { instance_id: PV } };
 const denial = (who: keyof typeof WHO): Send => () => {
   const w = WHO[who]!;
@@ -87,16 +99,17 @@ const erasure = (who: keyof typeof WHO): Send => () => erasePerson(h.t.deps, h.w
 
 /** What a case is made of, to name the limit that explains a difference. */
 type Tags = { kind: string; consent: Consent; ids: Ids | undefined; clock: Clock };
-type Case = { name: string; tags: Tags; old: Send; next: Send[] };
+type Case = { name: string; tags: Tags; old: Send; oldWithoutIds: Send; next: Send[] };
 
 /** One world: the old messages, the migration if `upgrade`, then the new messages. The readable rows at the end. */
-async function world(c: Case, upgrade: boolean): Promise<ReadRow[]> {
+async function world(c: Case, upgrade: boolean, old: Send = c.old): Promise<ReadRow[]> {
   await reset(h.t);
-  await c.old();
+  await old();
   if (upgrade) await reapplyMigration();
   for (const message of c.next) await message();
   return a.read();
 }
+const nothing: Send = async () => undefined;
 
 const keyOf = (r: ReadRow): string => `${r.order_id}@${r.consent_scope}`;
 /** What world 2 shows that world 1 hides: a row, a more generous scope, or a click id. */
@@ -120,17 +133,19 @@ function shownLess(live: readonly ReadRow[], upgraded: readonly ReadRow[]): stri
 }
 
 /**
- * The limits that the docs name (docs/engine-source.md, "Before this migration" and "Known limits"). A difference with no label here is a failure.
- *  ids-lost-by-gate     main stores an event after the consent gate, which removes the order id and the checkout id of an event below analytics (the order of a `purchase_<id>` event id stays). The backfill cannot refuse
- *                       or link what it was never given. World 2 shows more.
- *  never-stored         main rejects an event whose sent time is no time (400) and stores nothing, so the retained events hold no trace of it. The live step reads such a message as received. World 2 shows more.
- *  unknown-placeholder  main records `{ "scope": "unknown" }` as a stated consent; the live step reads it as no statement. The backfill copies the withdrawal that main recorded and refuses the order of the event id
- *                       `purchase_<id>`. World 2 hides more.
+ * The limits that the docs name (docs/engine-source.md, "Before this migration"). A difference with no limit is a failure. A limit is a reason that the test proves for the case, and not a name for a group of cases:
+ *  ids-lost-by-gate     main stores an event after the consent gate, which removes the order id and the checkout id of an event below analytics (the order of a `purchase_<id>` event id stays), so the backfill cannot
+ *                       refuse or link what it was never given. World 2 shows more. The test proves the reason: the same old event sent with no ids at all, live, must show everything that world 2 shows.
+ *  never-stored         main rejects an event whose sent time is no time, and a purchase whose event id (`purchase_<id>`) holds a character that an event id cannot hold (a gid has `/`, an id with spaces has spaces): 400, and
+ *                       it stores nothing. World 2 shows more. The test proves the reason: with no old event at all, the live world must show everything
+ *                       that world 2 shows.
+ *  unknown-placeholder  main records `{ "scope": "unknown" }` as a stated consent; the live step reads it as no statement. The backfill copies the withdrawal that main recorded (and, for a purchase, refuses the
+ *                       order of the event id `purchase_<id>`). World 2 hides more.
  *  sender-clock-ahead   the stored time of a withdrawal that a sender dated after its receipt is kept as written; the live step corrects it with the sent time. World 2 hides more.
  */
 function labelOf(t: Tags, direction: "more" | "less"): string | undefined {
   if (direction === "more" && t.ids !== undefined && (t.consent === "denied" || t.consent === "unknown") && t.kind !== "purchase") return "ids-lost-by-gate";
-  if (direction === "more" && t.clock === GARBAGE_SENT) return "never-stored";
+  if (direction === "more" && (t.clock === GARBAGE_SENT || (t.kind === "purchase" && t.ids !== undefined && t.ids !== PLAIN))) return "never-stored";
   if (direction === "less" && t.consent === "unknown") return "unknown-placeholder";
   if (direction === "less" && t.clock === AHEAD) return "sender-clock-ahead";
   return undefined;
@@ -139,15 +154,36 @@ function labelOf(t: Tags, direction: "more" | "less"): string | undefined {
 /** The differences that no limit explains, and those that a limit explains (by label). */
 const unexplained: string[] = [];
 const explained = new Map<string, number>();
+/** How many cases the corpus ran, and in how many the live world and the upgraded world read a row: a corpus whose worlds are empty proves nothing. */
+const ran = { cases: 0, liveRows: 0, upgradedRows: 0 };
 async function check(c: Case): Promise<void> {
+  if (posts > 150) await rotate();
   const live = await world(c, false);
   const upgraded = await world(c, true);
-  for (const [direction, found] of [["more", shownMore(live, upgraded)], ["less", shownLess(live, upgraded)]] as const) {
-    for (const problem of found) {
-      const label = labelOf(c.tags, direction);
-      if (label) explained.set(`${label}: ${direction}`, (explained.get(`${label}: ${direction}`) ?? 0) + 1);
-      else unexplained.push(`${c.name}: ${problem}`);
-    }
+  // A world holds nothing of the world before it: the same case, run again, reads the same rows.
+  const again = JSON.stringify(await world(c, true));
+  if (again !== JSON.stringify(upgraded)) unexplained.push(`${c.name}: the upgraded world reads other rows when it is run again`);
+  ran.cases += 1;
+  if (live.length > 0) ran.liveRows += 1;
+  if (upgraded.length > 0) ran.upgradedRows += 1;
+  const more = shownMore(live, upgraded);
+  const less = shownLess(live, upgraded);
+  // The reason of a limit that shows more is proved against the world that holds what main stored.
+  const proof = new Map<string, string[]>();
+  const proofOf = async (label: string): Promise<string[]> => {
+    if (!proof.has(label)) proof.set(label, shownMore(await world(c, false, label === "ids-lost-by-gate" ? c.oldWithoutIds : nothing), upgraded));
+    return proof.get(label)!;
+  };
+  const accept = (label: string, direction: string) => explained.set(`${label}: ${direction}`, (explained.get(`${label}: ${direction}`) ?? 0) + 1);
+  for (const problem of more) {
+    const label = labelOf(c.tags, "more");
+    if (label && !(await proofOf(label)).includes(problem)) accept(label, "more");
+    else unexplained.push(`${c.name}: ${problem}${label ? ` (the limit ${label} does not explain it: the world that holds what main stored hides it)` : ""}`);
+  }
+  for (const problem of less) {
+    const label = labelOf(c.tags, "less");
+    if (label) accept(label, "less");
+    else unexplained.push(`${c.name}: ${problem}`);
   }
 }
 
@@ -174,7 +210,7 @@ const CONSENT_NAMES = Object.keys(CONSENTS) as Consent[];
 const run = async (kind: string, consent: Consent, ids: Ids | undefined, clock: Clock, label: string, level: "full" | "basic" | "clock"): Promise<void> => {
   const build = KINDS[kind]!;
   for (const s of sequences(ids ?? PLAIN, clock, level)) {
-    await check({ name: `${kind} ${consent}, ${label}, ${s.name}`, tags: { kind, consent, ids, clock }, old: build(consent, ids, clock), next: s.next });
+    await check({ name: `${kind} ${consent}, ${label}, ${s.name}`, tags: { kind, consent, ids, clock }, old: build(consent, ids, clock), oldWithoutIds: build(consent, undefined, clock), next: s.next });
   }
 };
 
@@ -198,6 +234,8 @@ describe("the backfill never shows more than the live step", () => {
   }
   it("every difference that the test accepted, by limit", () => {
     for (const [label, count] of [...explained].sort()) console.log(`ACCEPTED ${label}: ${count}`);
+    console.log(`CASES: ${ran.cases}, live world reads a row in ${ran.liveRows}, upgraded world in ${ran.upgradedRows}`);
+    assert.ok(ran.liveRows > ran.cases / 4 && ran.upgradedRows > ran.cases / 4, "most of the corpus must read a row, or it proves nothing");
     console.log(`UNEXPLAINED: ${unexplained.length}`);
     for (const line of unexplained) console.log(`  ${line}`);
     assert.deepEqual(unexplained, []);
