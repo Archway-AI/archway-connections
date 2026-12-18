@@ -495,7 +495,8 @@ export const orderAttribution = pgTable("order_attribution", {
  */
 export const attributionRefusals = pgTable("attribution_refusals", {
   workspaceId: workspaceFk(),
-  kind: text("kind", { enum: ["order", "checkout", "visitor"] }).notNull(),
+  /** `closed` is the system's own refusal of one order (a later copy that differs, and prune before it empties or removes a fact); the view matches it against the order of the fact alone. */
+  kind: text("kind", { enum: ["order", "checkout", "visitor", "closed"] }).notNull(),
   subjectHash: text("subject_hash").notNull(),
   scope: text("scope", { enum: ["analytics", "marketing"] }).notNull(),
   source: text("source").notNull(),
