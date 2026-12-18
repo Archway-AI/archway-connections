@@ -1,3 +1,4 @@
+export * from "./ad-fields.ts";
 export * from "./consent.ts";
 export * from "./event.ts";
 export { allowsIntegration, applyBatchIntegrations, normalizeIntegrations } from "./integrations.ts";

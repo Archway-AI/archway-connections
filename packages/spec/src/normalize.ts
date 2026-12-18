@@ -2,6 +2,7 @@
 // are rewritten to the canonical envelope here, then parsed once. Nothing else in the service knows the aliases.
 import { z } from "zod";
 import { allowsIdentityLinking, ConsentBlock, effectiveScope } from "./consent.ts";
+import type { ConsentScope } from "./consent.ts";
 import { EventEnvelope, LEGACY_PROTOCOL_VERSIONS, PROTOCOL_VERSION, sourceTrust } from "./event.ts";
 import type { ArchwayEvent, EventSource } from "./event.ts";
 import { COMMERCE_AMOUNTS, TRAIT_ALIASES } from "./field-definitions.ts";
@@ -9,6 +10,7 @@ import { applyBatchIntegrations, normalizeIntegrations } from "./integrations.ts
 import { toMinor } from "./money.ts";
 import { familyOf, PIXEL_EVENT_ALIASES, SEGMENT_EVENT_ALIASES, SHOPIFY_EVENT_ALIASES, toSnakeEventName } from "./names.ts";
 import { convertShopifyData } from "./shopify.ts";
+import { mergeArchwayAd } from "./ad-fields.ts";
 import { firstUnstorable } from "./storable.ts";
 import { sanitizeIdentityId } from "./taxonomy.ts";
 
@@ -69,6 +71,17 @@ export function isUndecidedConsent(c: ConsentBlock | undefined): boolean {
     (ad_user_data === undefined || ad_user_data === "unknown") &&
     (ad_personalization === undefined || ad_personalization === "unknown")
   );
+}
+
+/**
+ * True when the consent block that a sender wrote for an event is an undecided placeholder: it states an unknown scope (as `scope`, or as `consent_scope` in the spelling of `@archwayai/pixel`) and its
+ * canonical form is undecided (`isUndecidedConsent`). It is the one test for both readers of such a block: `toCanonicalInput` replaces it by a batch consent that has decided, and `consentStatement`
+ * reads it as no statement when its event is sent alone, so the two never differ for one block.
+ */
+function isSentPlaceholder(sent: unknown): boolean {
+  const o = obj(sent);
+  if (!o || (o.scope !== "unknown" && o.consent_scope !== "unknown")) return false;
+  return isUndecidedConsent(consentFromCategories(o));
 }
 
 // Apply the lower effective scope when a producer supplies both Archway and Segment consent.
@@ -140,6 +153,62 @@ export function consentFromCategories(c: unknown): ConsentBlock | undefined {
   return { scope: "unknown", ...extraFallbackFields } as ConsentBlock;
 }
 
+/** The consent block that the Pixel nests in `context.archway.consent`, as it is read from the raw context. It may be undecided or invalid. */
+function archwayNestedConsent(ctx: unknown): ConsentBlock | undefined {
+  const raw = obj(obj(ctx)?.archway)?.consent;
+  return raw === undefined ? undefined : consentFromCategories(raw);
+}
+
+/**
+ * A consent block that has decided: it is valid and it is not an undecided placeholder (`isUndecidedConsent`). Its scope is `effectiveScope` of the block, so a block that vetoes one purpose
+ * (`ad_storage: "denied"`) under a scope that says nothing states what `effectiveScope` gives: `denied` when every purpose that it names is denied, else `unknown`. Either way it is below `analytics`,
+ * and a refusal that follows from it is explicit.
+ */
+function decidedConsent(block: ConsentBlock | undefined): { block: ConsentBlock; scope: ConsentScope } | undefined {
+  const parsed = ConsentBlock.safeParse(block);
+  return block && parsed.success && !isUndecidedConsent(block) ? { block, scope: effectiveScope(parsed.data) } : undefined;
+}
+
+/**
+ * True when the block, as the sender wrote it, holds only members that a consent has, and one of the two members that the parse removes (`sale_of_data`, `functionality_storage`) has a value that decides:
+ * `sale_of_data` as `"denied"`, `false` or `"granted"`, `functionality_storage` as `"denied"` or `"granted"`. The Pixel sends `sale_of_data: "denied"` as a veto. The parse removes the member, so the stored block
+ * looks undecided, but the sender decided, and the decision takes effect at the time of its event. A block with a member that no consent has is not read so: it cannot be read.
+ */
+function decidedByRemovedMember(o: Obj): boolean {
+  if (!Object.keys(o).every((key) => key === "consent_scope" || UNDECIDED_CONSENT_KEYS.has(key))) return false;
+  const sale = o.sale_of_data;
+  const functionality = o.functionality_storage;
+  return sale === "denied" || sale === "granted" || sale === false || functionality === "denied" || functionality === "granted";
+}
+
+/**
+ * True when the consent block that a sender wrote is an object that the normalizer reads as an undecided placeholder although it is none: it holds no member that a consent has, or only members that no
+ * consent has (`{ "a": 1 }`), or a placeholder with such a member (`{ "scope": "unknown", "note": "x" }`), or a Segment shape that names no category that a consent has. The normalizer rebuilds such a block as `{ scope: "unknown" }`, so it passes the parse, and it is a consent that
+ * cannot be read. Nothing else is: not the empty block `{}` and not a placeholder in either spelling (they state nothing), not a block that decided as it was sent (`{ "scope": "marketing", "a": 1 }` decided
+ * marketing and its extra member is ignored; `{ "scope": "unknown", "sale_of_data": "denied" }` decided by a member that the parse removes, see `decidedByRemovedMember`), not a value that is no object. It is the one test for the
+ * consent of an event, the consent that the Pixel nests in `context.archway.consent`, and the consent of a batch. (The Segment place, `context.consent`, is read for the scope and the categories that it
+ * names, and a block there that names none has decided nothing: it is not asked this.)
+ */
+export function isUnreadableConsent(sent: unknown): boolean {
+  const o = obj(sent);
+  if (!o) return false;
+  // As the event is stored: rebuilt by the normalizer, then parsed (the parse removes the members that no consent has).
+  const stored = ConsentBlock.safeParse(consentFromCategories(o));
+  return stored.success && isUndecidedConsent(stored.data) && !isUndecidedConsent(o as ConsentBlock) && !isSentPlaceholder(o) && !decidedByRemovedMember(o);
+}
+
+/**
+ * The consent that the stored event states for itself, when it has decided. An event whose consent is a placeholder states nothing, but only when the sender sent a placeholder (in either spelling of its
+ * scope, see `isSentPlaceholder`) or no consent block of its own:
+ * a block that the sender sent with members that no consent has (`{ "a": 1 }`) is stripped to a placeholder by the parse, and it is a consent that cannot be read (`isUnreadableConsent`), which states `unknown` and refuses.
+ */
+function ownConsent(raw: unknown, block: ConsentBlock | undefined): { block: ConsentBlock; scope: ConsentScope } | undefined {
+  const parsed = ConsentBlock.safeParse(block);
+  if (!block || !parsed.success) return undefined;
+  if (isUndecidedConsent(block) && !isUnreadableConsent(obj(raw)?.consent)) return undefined;
+  return { block, scope: effectiveScope(parsed.data) };
+}
+
 /** True when the raw payload explicitly stated consent (top-level `consent` or Segment `context.consent`), as opposed to relying on source defaults. */
 export function hasStatedConsent(raw: unknown): boolean {
   const r = obj(raw);
@@ -147,6 +216,44 @@ export function hasStatedConsent(raw: unknown): boolean {
   if (r.consent !== undefined) return true;
   const ctx = obj(r.context);
   return ctx?.consent !== undefined;
+}
+
+const SCOPE_RANK: Record<ConsentScope, number> = { denied: 0, unknown: 1, analytics: 2, marketing: 3 };
+
+/**
+ * What a message states about consent, for order attribution only. It is never the consent of the stored event: the event keeps its own consent, as before, and this reading can be stricter.
+ * `scope` is the strictest of: the consent that the stored event states (its own, or the batch's when the batch has decided and the event has none or an undecided placeholder), a decided consent that the Pixel nests in
+ * `context.archway.consent`, a decided consent in the Segment place (`context.consent`), which is read on its own and not only through the consent of the stored event (an own placeholder beside it would hide it when the event is sent
+ * alone), and a decided batch consent, which also lowers an event whose own consent is higher. A consent has decided when it is valid and is not an undecided placeholder (`isUndecidedConsent`):
+ * a veto of one purpose with no scope (`ad_storage: "denied"` under `scope: "unknown"`) is a decision, and it states `unknown`. An undecided placeholder states nothing, wherever it sits: the event's own consent, the
+ * Pixel's nested block and the batch's. (An own placeholder in a batch that has decided is replaced by the batch's consent before this function reads the event, as it is in the stored event.) Global Privacy Control
+ * (the event's, the nested one's, the Segment block's or the batch's) lowers the statement to `analytics`, also when no scope was stated and also on a placeholder. A consent that nothing stated is `marketing` (nothing to refuse).
+ * `stated` is true when any consent that has decided was stated. A consent that is present and cannot be read is no placeholder: the caller refuses what the message names.
+ */
+export function consentStatement(raw: unknown, event: Pick<ArchwayEvent, "consent">, batch?: ConsentBlock): { stated: boolean; scope: ConsentScope } {
+  const nested = decidedConsent(archwayNestedConsent(obj(obj(raw)?.context)));
+  const nestedGpc = obj(obj(obj(obj(raw)?.context)?.archway)?.consent)?.gpc === true;
+  // The Segment place of a consent, read as received: the stored event holds it only through its own consent, which an own placeholder replaces.
+  const segmentBlock = consentFromCategories(obj(obj(raw)?.context)?.consent);
+  const segment = decidedConsent(segmentBlock);
+  const decidedBatch = decidedConsent(batch);
+  // A batch that decided nothing states nothing: an undecided placeholder is what a Pixel sends before the shopper chooses, and it must not refuse the orders of a visitor who decided before.
+  // The event's own consent counts only when it has decided, by the same test as the nested and the batch consent: a placeholder that the Pixel buffers before the shopper answers states nothing.
+  const own = hasStatedConsent(raw) || decidedBatch !== undefined ? ownConsent(raw, event.consent) : undefined;
+  // The own block as the sender wrote it, read on its own, as the nested block and the Segment block are: the stored consent can have lost its decision (an empty Segment block beside `{ scope: "analytics" }` lowers
+  // it to a placeholder, and the parse removes `sale_of_data`). It only adds a scope, so it can make the statement stricter and never more generous.
+  const sentOwn = decidedConsent(consentFromCategories(obj(raw)?.consent));
+  const stated = own !== undefined || sentOwn !== undefined || nested !== undefined || segment !== undefined || decidedBatch !== undefined;
+  const scopes: ConsentScope[] = [
+    ...(own ? [own.scope] : []),
+    ...(sentOwn ? [sentOwn.scope] : []),
+    ...(nested ? [nested.scope] : []),
+    ...(segment ? [segment.scope] : []),
+    ...(decidedBatch ? [decidedBatch.scope] : []),
+  ];
+  const strictest = scopes.reduce<ConsentScope>((a, b) => (SCOPE_RANK[b] < SCOPE_RANK[a] ? b : a), "marketing");
+  const gpc = event.consent?.gpc === true || batch?.gpc === true || nestedGpc || segmentBlock?.gpc === true;
+  return { stated, scope: gpc && SCOPE_RANK[strictest] > SCOPE_RANK.analytics ? "analytics" : strictest };
 }
 
 const TRAIT_KNOWN_KEYS = new Set(["email", "phone", "first_name", "last_name", "city", "region", "postal_code", "country", "birthdate", "gender", "extra"]);
@@ -261,6 +368,40 @@ export type NormalizeDefaults = {
   origin?: string;
 };
 
+/** A place in a raw message, as the names of the members from the message down to the value. */
+export type RawPath = readonly string[];
+
+/**
+ * Every place in a raw message from which the normalizer reads an id, in the order in which it reads them. The normalizer keeps the first one that holds a text, so another alias (or a value that is no text)
+ * is dropped from the canonical event. A reader that must know every id that a message names (order attribution) reads all of these itself, with the reading of an id of its own.
+ */
+export const ALIAS_PATHS = {
+  instance_id: [["identity", "instance_id"], ["clientId"], ["client_id"], ["anonymous_id"], ["anonymousId"], ["instance_id"], ["identity", "anonymous_id"], ["identity", "anonymousId"]],
+  user_id: [["identity", "user_id"], ["userId"], ["user_id"], ["context", "archway", "user_id"]],
+  previous_id: [["properties", "previous_id"], ["previousId"], ["previous_id"]],
+  event_id: [["event_id"], ["id"], ["messageId"]],
+  order_id: [["properties", "order_id"], ["properties", "orderId"]],
+  /** A text `order:<id>` names the order `<id>`. */
+  conversion_key: [["properties", "conversion_key"]],
+  email: [["traits", "email"], ["properties", "traits", "email"]],
+  phone: [["traits", "phone"], ["properties", "traits", "phone"]],
+} as const satisfies Record<string, readonly RawPath[]>;
+
+/** The value that a raw message holds at a path, or undefined. */
+export function valueAtPath(raw: unknown, path: RawPath): unknown {
+  let node: unknown = raw;
+  for (const name of path) {
+    if (!node || typeof node !== "object" || Array.isArray(node) || !Object.hasOwn(node, name)) return undefined;
+    node = (node as Obj)[name];
+  }
+  return node;
+}
+
+/** Every value that a raw message holds at any of the paths, in the order of the paths. A value that is absent or null is left out. */
+export function valuesAtPaths(raw: unknown, paths: readonly RawPath[]): unknown[] {
+  return paths.flatMap((path) => { const v = valueAtPath(raw, path); return v === undefined || v === null ? [] : [v]; });
+}
+
 /** Rewrites one raw object to the canonical envelope shape (no validation). */
 export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {}): Obj {
   const r = obj(raw) ?? {};
@@ -313,6 +454,14 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
       if (Object.keys(camp).length > 0) ctx.campaign = camp;
     }
   }
+  // The Pixel's ad fields and touch need analytics. They are not read when the Pixel's nested consent has decided below analytics (`denied`, or `unknown` by a veto of one purpose), so they never reach the stored
+  // event under a default that allows them. A placeholder, or a block that cannot be read, has decided nothing and does not stop them. Only these fields read the nested consent: the consent of the stored event does not.
+  // A nested block that cannot be examined (a value inside it nested so deep that the walk of it throws) is not read as one that allows them: the ad fields and the touch are not read, and the request goes on as it
+  // did before this reading existed.
+  let nestedConsent: ReturnType<typeof decidedConsent> = undefined;
+  let nestedExamined = true;
+  try { nestedConsent = decidedConsent(archwayNestedConsent(rawCtx)); } catch { nestedExamined = false; }
+  if (nestedExamined && (!nestedConsent || SCOPE_RANK[nestedConsent.scope] >= SCOPE_RANK.analytics)) mergeArchwayAd(ctx, archway, hasOwnCampaign);
   const rawDevice = obj(ctx.device);
   const rawOs = obj(ctx.os);
   const rawApp = obj(ctx.app);
@@ -403,9 +552,9 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
     }
     return sanitizeIdentityId(str(canonicalVal) ?? fallbacks.map(str).find((v) => v !== undefined));
   };
-  identity.instance_id = resolveIdentityField(identity.instance_id, r.clientId, r.client_id, r.anonymous_id, r.anonymousId, r.instance_id, identity.anonymous_id, identity.anonymousId);
+  identity.instance_id = resolveIdentityField(identity.instance_id, ...ALIAS_PATHS.instance_id.slice(1).map((path) => valueAtPath(r, path)));
   identity.session_id = resolveIdentityField(identity.session_id, r.sessionId, r.session_id);
-  identity.user_id = resolveIdentityField(identity.user_id, r.userId, r.user_id, archway?.user_id);
+  identity.user_id = resolveIdentityField(identity.user_id, ...ALIAS_PATHS.user_id.slice(1).map((path) => valueAtPath(r, path)));
   out.identity = identity;
   for (const k of ["instance_id", "clientId", "client_id", "anonymous_id", "anonymousId", "sessionId", "session_id", "userId", "user_id"]) delete out[k];
 
@@ -417,10 +566,9 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   if (rawEventConsent !== undefined) {
     const eventConsent = consentFromCategories(rawEventConsent);
     const rawConsentObj = obj(rawEventConsent);
-    const explicitUnknownScope = rawConsentObj?.scope === "unknown" || rawConsentObj?.consent_scope === "unknown";
     if (!eventConsent) {
       out.consent = rawConsentObj ? { ...rawConsentObj, scope: null } : rawEventConsent;
-    } else if (explicitUnknownScope && isUndecidedConsent(eventConsent) && defaults.batchConsent) {
+    } else if (isSentPlaceholder(rawEventConsent) && defaults.batchConsent) {
       const promoted: ConsentBlock = eventConsent.gpc === true ? { ...defaults.batchConsent, gpc: true } : defaults.batchConsent;
       const parsedPromoted = ConsentBlock.safeParse(promoted);
       out.consent = parsedPromoted.success && effectiveScope(parsedPromoted.data) !== "unknown" ? promoted : eventConsent;
