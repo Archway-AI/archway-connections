@@ -47,7 +47,8 @@ import { sql } from "drizzle-orm";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
 import { bodyReadings, idForms, idText, readableTime, stableHash, testReading } from "./attribution-id.ts";
-import { dataPlaceNamesOf, mergeNames, rawNamesOf } from "./attribution-names.ts";
+import { dataPlaceNamesOf, mergeNames, rawNamesOf, shopifyAnchorsOf } from "./attribution-names.ts";
+import type { RawNames } from "./attribution-names.ts";
 import { canonicalStoredPersonKeys, defaultsFor, guardKeysOf, normalizeBatchConsent } from "./ingest.ts";
 import type { RequestMeta, SourceRow } from "./ingest.ts";
 import { erasureGuardsForKeys, erasureHashOf } from "./lifecycle.ts";
@@ -480,31 +481,40 @@ function messageOf(raw: unknown, defaults: Parameters<typeof parseEvent>[1], bat
   // The test switches "aliases" and "gated" read no names from the message as received (the second reads the message as ingest stores it).
   const own = o.old === "aliases" || !o.projection ? undefined : attempt(() => rawNamesOf(raw, aliasEvent));
   // The normalizer reads the Shopify `data` of an event only when it has no `properties`: a message that holds both names more in the place that it does not read (its own attempt: it throws as the normalizer does).
-  const dataPlace = own ? attempt(() => dataPlaceNamesOf(raw, aliasEvent, defaults ?? {})) : undefined;
+  let dataPlaceThrew = false;
+  const dataPlace = own ? ((): RawNames | undefined => { try { return dataPlaceNamesOf(raw, aliasEvent, defaults ?? {}); } catch { dataPlaceThrew = true; return undefined; } })() : undefined;
   const names = own && dataPlace ? mergeNames(own, dataPlace) : own;
+  // When the reading of the Shopify `data` threw, or the normalizer threw, what the `data` names is read from the raw message by its two fixed paths.
+  const withAnchors = (read: RawNames | undefined, normalizerThrew: boolean): RawNames | undefined => {
+    if (!read || !(normalizerThrew || dataPlaceThrew)) return read;
+    const anchors = attempt(() => shopifyAnchorsOf(raw));
+    return anchors ? mergeNames(read, anchors) : read;
+  };
   const scopeOf = (event: ArchwayEvent): ConsentScope | undefined => attempt(() => {
     const scope = consentStatement(raw, event, batch).scope;
     // The test switch "placeholder": an own consent that is an undecided placeholder states a refusal, as it did before.
     return o.old === "placeholder" && hasStatedConsent(raw) && isUndecidedConsent(event.consent) ? strictest(scope, "unknown") : scope;
   });
-  const common = { raw, ...(id ? { id } : {}), ...(names ? { names } : {}) };
+  const commonWith = (named: RawNames | undefined) => ({ raw, ...(id ? { id } : {}), ...(named ? { names: named } : {}) });
+  const common = commonWith(withAnchors(names, false));
   const parsed = o.old === "throws" ? parseEvent(raw, defaults) : attempt(() => parseEvent(raw, defaults));
   if (parsed?.ok) {
     const scope = scopeOf(parsed.event);
     return { event: parsed.event, scope: scope ?? "denied", ...common, ...(bad || scope === undefined ? { unreadable: true } : {}), ...(timeBad ? { receiptOnly: true } : {}) };
   }
   if (!o.projection) return undefined;
-  const canonical = attempt(() => toCanonicalInput(raw, defaults)) ?? shallowCanonical(raw, defaults, o.receivedAt);
+  const normalized = attempt(() => toCanonicalInput(raw, defaults));
+  const canonical = normalized ?? shallowCanonical(raw, defaults, o.receivedAt);
   if (o.old === "projection") {
     const projected = EventEnvelope.safeParse(strictProjectionOf(canonical));
-    return projected.success ? { event: projected.data, scope: consentStatement(raw, projected.data, batch).scope, ...common } : undefined;
+    return projected.success ? { event: projected.data, scope: consentStatement(raw, projected.data, batch).scope, ...commonWith(names) } : undefined;
   }
   const lenient = lenientEvent(raw, canonical, o.receivedAt);
   // The test switch "unreadable": a message whose consent cannot be read states nothing.
   if (o.old === "unreadable" && lenient.unreadable) return undefined;
   const scope = scopeOf(lenient.event);
   const unreadable = bad || lenient.unreadable || scope === undefined;
-  return { event: lenient.event, scope: scope ?? "denied", ...common, ...(unreadable ? { unreadable: true } : {}), ...(lenient.receiptOnly || timeBad ? { receiptOnly: true } : {}) };
+  return { event: lenient.event, scope: scope ?? "denied", ...commonWith(withAnchors(names, normalized === undefined)), ...(unreadable ? { unreadable: true } : {}), ...(lenient.receiptOnly || timeBad ? { receiptOnly: true } : {}) };
 }
 
 /**
@@ -513,7 +523,10 @@ function messageOf(raw: unknown, defaults: Parameters<typeof parseEvent>[1], bat
 function lastResort(raw: unknown, defaults: Parameters<typeof parseEvent>[1], receivedAt: Date): Message | undefined {
   return attempt(() => {
     const lenient = lenientEvent(raw, shallowCanonical(raw, defaults, receivedAt), receivedAt);
-    const names = attempt(() => rawNamesOf(raw, text(obj(raw)?.type)?.trim() === "alias"));
+    const read = attempt(() => rawNamesOf(raw, text(obj(raw)?.type)?.trim() === "alias"));
+    // Every other reading threw: the order and the checkout of a Shopify `data` place are read from the raw message by two fixed paths.
+    const anchors = attempt(() => shopifyAnchorsOf(raw));
+    const names = read && anchors ? mergeNames(read, anchors) : read ?? anchors;
     return { event: lenient.event, raw, scope: "denied" as ConsentScope, unreadable: true, receiptOnly: true, ...(names ? { names } : {}) };
   });
 }

@@ -32,12 +32,23 @@ export function rawNamesOf(raw: unknown, alias: boolean, first = false): RawName
   for (const value of only(valuesAtPaths(raw, ALIAS_PATHS.phone))) for (const input of inputsOf(value)) keys.push(...personKeysOf({ phone: input }));
   // A Shopify pixel checkout names every email and phone that it holds, whatever `properties` holds and whichever the normalizer keeps (each when it is a text).
   for (const value of valuesAtPaths(raw, CHECKOUT_EMAIL_PATHS)) if (typeof value === "string") keys.push(...personKeysOf({ email: value }));
-  for (const value of valuesAtPaths(raw, CHECKOUT_PHONE_PATHS)) if (typeof value === "string") keys.push(...personKeysOf({ phone: value }));
+  // Each place on its own, as the other phone paths are read: a number is named as the normalizer names it (its text).
+  for (const value of valuesAtPaths(raw, CHECKOUT_PHONE_PATHS)) for (const input of inputsOf(value)) keys.push(...personKeysOf({ phone: input }));
   if (alias) for (const value of only(valuesAtPaths(raw, ALIAS_PATHS.previous_id))) for (const input of inputsOf(value)) keys.push(...aliasPreviousPersonKeys({ type: "alias", properties: { previous_id: input } } as unknown as ArchwayEvent));
   const conversion = valuesAtPaths(raw, ALIAS_PATHS.conversion_key).flatMap((v) => (typeof v === "string" && v.startsWith("order:") ? idForms(v.slice("order:".length)) : []));
   const orders = [...valuesAtPaths(raw, ALIAS_PATHS.order_id).flatMap(idForms), ...conversion, ...valuesAtPaths(raw, ALIAS_PATHS.event_id).flatMap(purchaseOrders)];
   const checkouts = valuesAtPaths(raw, [["properties", "checkout_id"]]).flatMap(idForms);
   return { keys: unique(keys), orders: unique(orders), checkouts: unique(checkouts) };
+}
+
+/**
+ * The order and the checkout that the Shopify `data` of a message names (`data.checkout.order.id` and `data.checkout.token`), read from the raw message by two fixed paths. It never throws, never recurses and needs no
+ * normalizer, so it is what a message names in its `data` when every other reading of the message threw.
+ */
+export function shopifyAnchorsOf(raw: unknown): RawNames {
+  const orders = valuesAtPaths(raw, [["data", "checkout", "order", "id"]]).flatMap((value) => [...idForms(value), ...(typeof value === "string" && value.includes("/") ? idForms(value.split("/").pop()) : [])]);
+  const checkouts = valuesAtPaths(raw, [["data", "checkout", "token"]]).flatMap(idForms);
+  return { keys: [], orders: unique(orders), checkouts: unique(checkouts) };
 }
 
 /** The names of two readings of one message, together. */

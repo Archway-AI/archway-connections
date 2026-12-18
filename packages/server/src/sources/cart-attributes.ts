@@ -112,7 +112,8 @@ const REFUSED: CartAttributes = { consentScope: "denied", unreadable: true };
  */
 export function readCartAttributes(payload: Obj, orderMs: number, limit?: number): CartAttributes {
   const list = payload.note_attributes;
-  if (list === undefined || list === null) return {};
+  // Only an absent member states nothing. One that is present and is no list, null too, cannot be read.
+  if (list === undefined) return {};
   if (!Array.isArray(list)) return limit === undefined ? REFUSED : {};
   const found = new Map<string, string>();
   const consents: string[] = [];
