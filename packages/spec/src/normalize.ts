@@ -442,19 +442,6 @@ const ownAlias = (map: Readonly<Record<string, string>>, key: string): string | 
 
 const SNAKE_NAME_RE = /^[a-z][a-z0-9_]*$/;
 
-// The fallback places of an instance id and of a user id come from `ALIAS_PATHS`, the one list that the normalizer reads, so no array is built for an event.
-const INSTANCE_ID_FALLBACK_PATHS: readonly RawPath[] = ALIAS_PATHS.instance_id.slice(1);
-const USER_ID_FALLBACK_PATHS: readonly RawPath[] = ALIAS_PATHS.user_id.slice(1);
-
-/** The first text that the raw message holds at one of the paths. A later path is read only when an earlier one holds no text. */
-function firstTextAt(raw: Obj, paths: readonly RawPath[]): string | undefined {
-  for (const path of paths) {
-    const text = str(valueAtPath(raw, path));
-    if (text !== undefined) return text;
-  }
-  return undefined;
-}
-
 /** Rewrites one raw object to the canonical envelope shape (no validation). */
 export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {}): Obj {
   const r = obj(raw) ?? {};
@@ -624,7 +611,7 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   const instRes = resolveCanonicalId(identity.instance_id);
   identity.instance_id = instRes.done
     ? instRes.value
-    : sanitizeIdentityId(firstTextAt(r, INSTANCE_ID_FALLBACK_PATHS));
+    : sanitizeIdentityId(str(r.clientId) ?? str(r.client_id) ?? str(r.anonymous_id) ?? str(r.anonymousId) ?? str(r.instance_id) ?? str(identity.anonymous_id) ?? str(identity.anonymousId));
   const sessRes = resolveCanonicalId(identity.session_id);
   identity.session_id = sessRes.done
     ? sessRes.value
@@ -632,7 +619,7 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   const userRes = resolveCanonicalId(identity.user_id);
   identity.user_id = userRes.done
     ? userRes.value
-    : sanitizeIdentityId(firstTextAt(r, USER_ID_FALLBACK_PATHS));
+    : sanitizeIdentityId(str(r.userId) ?? str(r.user_id) ?? str(archway?.user_id));
   out.identity = identity;
 
   // Consent: explicit decided per-event consent wins; explicit malformed consent is preserved for schema rejection;
