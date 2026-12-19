@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { after, before, describe, it } from "node:test";
 import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { parseEvent } from "@archwayai/connections-spec";
@@ -778,5 +779,199 @@ describe("Connections Wave 2 runtime performance & parity (Live Postgres 18)", (
       }
       wrappedClients.clear();
     }
+  });
+
+  it("revokes synced cohort membership when a waiting 1-event denied withdrawal completes after a concurrent post-lock identity stitch", async () => {
+    const tCdp = await createTestApp({ cdpEnabled: true, now: () => clock });
+    const server = createServer((_req, res) => {
+      res.writeHead(200).end("{}");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    tCdp.deps.cohortLoopbackOrigin = `http://127.0.0.1:${addr.port}`;
+
+    let held: ReturnType<typeof holdClientSql> | undefined;
+    try {
+      const wCdp = await seedWorkspace(tCdp, {
+        slug: "perf-wave2-cdp-stitch-revoke",
+        shop: "perf-wave2-cdp-stitch-revoke.example.com",
+        scope: "marketing",
+      });
+      const cdpApi = (method: string, path: string, body?: unknown) =>
+        tCdp.call(method, `/admin/v1/workspaces/${wCdp.slug}/cdp${path}`, { admin: true, body });
+
+      const profRes = await cdpApi("POST", "/profiles", {
+        email: "stitch-revoke@example.com",
+        attributes: { country: "US" },
+        consent: [{ channel: "email", purpose: "marketing", status: "subscribed" }],
+      });
+      assert.equal(profRes.status, 201, profRes.text);
+      const profileId = profRes.json.profile_id as string;
+
+      const audRes = await cdpApi("POST", "/audiences", {
+        name: "US-Revoke-Race",
+        ir: {
+          version: "audience-ir/1",
+          workspaceId: wCdp.workspaceId,
+          parentModel: "customers",
+          root: { kind: "property", property: "country", op: "eq", value: "US" },
+        },
+      });
+      assert.equal(audRes.status, 201, audRes.text);
+
+      const syncRes = await cdpApi("POST", "/audience-syncs", {
+        audience_id: audRes.json.audience_id,
+        name: "local-sync",
+        destination_type: "signed_webhook",
+        config: { url: `${tCdp.deps.cohortLoopbackOrigin}/diff` },
+        credentials: { secret: "test-cohort-signing-secret-0123456789" },
+      });
+      assert.equal(syncRes.status, 201, syncRes.text);
+      const syncId = syncRes.json.sync_id as string;
+
+      const matRes = await cdpApi("POST", "/materialize", { emit_cohort_events: true });
+      assert.equal(matRes.status, 200, matRes.text);
+
+      const beforeMembers = await tCdp.db.execute<{ profile_id: string }>(
+        sql`SELECT profile_id FROM cdp_sync_members WHERE workspace_id = ${wCdp.workspaceId}::uuid AND sync_id = ${syncId}::uuid`,
+      );
+      assert.deepEqual(beforeMembers.rows.map((r) => r.profile_id), [profileId]);
+
+      // Hold Tx 1 (marketing stitch of iid_stitch_race_1 -> profileId) after it acquires the exclusive lock on iid_stitch_race_1,
+      // BEFORE it writes the event or stitches cdp_identities.
+      held = holdClientSql(tCdp.db.$client, "INSERT INTO events", "before");
+      const stitchTx = tCdp.call("POST", "/v1/track", {
+        key: wCdp.writeKey,
+        body: evt({
+          event_id: "w2_p1_stitch_01",
+          occurred_at: "2026-12-19T05:58:00Z",
+          identity: { instance_id: "iid_stitch_race_1" },
+          traits: { email: "stitch-revoke@example.com" },
+          consent: { scope: "marketing" },
+        }),
+      });
+      await held.reached;
+
+      // Launch Tx 2 (1-event denied withdrawal on iid_stitch_race_1): its pre-lock lookup sees 0 profiles,
+      // then it blocks on acquireIngestLocks waiting for Tx 1 to commit the stitch.
+      let withdrawDone = false;
+      const withdrawTx = tCdp.call("POST", "/v1/track", {
+        key: wCdp.writeKey,
+        body: evt({
+          event_id: "w2_p1_withdraw_01",
+          occurred_at: "2026-12-19T05:59:00Z",
+          identity: { instance_id: "iid_stitch_race_1" },
+          consent: { scope: "denied" },
+        }),
+      }).then((r) => {
+        withdrawDone = true;
+        return r;
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(withdrawDone, false, "waiting withdrawal tx must block on iid advisory lock while stitch tx is in flight");
+
+      // Release Tx 1 -> stitch commits -> Tx 2 acquires lock, sees stitched profile post-lock, and MUST revoke its cohort membership!
+      held.release();
+      const [stitchRes, withdrawRes] = await Promise.all([stitchTx, withdrawTx]);
+      assert.equal(stitchRes.status, 202, stitchRes.text);
+      assert.equal(withdrawRes.status, 202, withdrawRes.text);
+
+      const afterMembers = await tCdp.db.execute<{ profile_id: string }>(
+        sql`SELECT profile_id FROM cdp_sync_members WHERE workspace_id = ${wCdp.workspaceId}::uuid AND sync_id = ${syncId}::uuid`,
+      );
+      assert.equal(afterMembers.rows.length, 0, "post-lock withdrawal must revoke cohort membership for concurrently stitched profile");
+
+      const removals = await tCdp.db.execute<{ action: string; priority: string; profile_id: string }>(
+        sql`SELECT action, priority, profile_id FROM cdp_cohort_outbox WHERE workspace_id = ${wCdp.workspaceId}::uuid AND sync_id = ${syncId}::uuid AND action = 'remove'`,
+      );
+      assert.equal(removals.rows.length, 1);
+      assert.equal(removals.rows[0]?.profile_id, profileId);
+      assert.equal(removals.rows[0]?.priority, "urgent");
+    } finally {
+      held?.release();
+      held?.restore();
+      server.closeAllConnections();
+      server.close();
+      await tCdp.drop();
+    }
+  });
+
+  it("flushes late-enriching browser purchase before subsequent withdrawals in the same batch to preserve consent metadata parity", async () => {
+    const [srcRow] = await t.db
+      .execute<Parameters<typeof storeEngineEvent>[1]>(sql`SELECT id, workspace_id AS "workspaceId", kind, name, key_prefix AS "keyPrefix", key_hash AS "keyHash", hmac_secret_sealed AS "hmacSecretSealed", default_consent_scope AS "defaultConsentScope", environment, rate_limit_per_minute AS "rateLimitPerMinute", disabled_at AS "disabledAt", created_at AS "createdAt" FROM sources WHERE id = ${w.engineSourceId}::uuid`)
+      .then((r) => r.rows);
+    assert.ok(srcRow);
+
+    const serverPurchase = {
+      protocol_version: "archway.event.v1" as const,
+      event_id: "purchase_ord_p2_meta",
+      type: "track" as const,
+      event_name: "purchase",
+      occurred_at: "2026-12-19T05:50:00Z",
+      source: "server" as const,
+      environment: "production" as const,
+      build: "engine",
+      identity: { instance_id: null, session_id: null, user_id: null },
+      traits: { email: "p2meta@example.com" },
+      context: { click_ids: {} },
+      consent: { scope: "unknown" as const },
+      properties: { order_id: "ord_p2_meta", currency: "USD", value_minor: 6400 },
+    };
+    const spRes = await storeEngineEvent(t.deps, srcRow, serverPurchase, false);
+    assert.equal(spRes.status, "accepted");
+
+    // Event 0: late-enriching browser purchase with rich analytics consent metadata.
+    // Event 1: later monotonic analytics withdrawal for the same person in the same batch.
+    // Event 0 MUST enrich purchase_ord_p2_meta BEFORE Event 1's withdrawal is recorded so Event 0's rich consent metadata is preserved.
+    const res = await t.call("POST", "/v1/batch", {
+      key: w.writeKey,
+      body: {
+        events: [
+          evt({
+            event_id: "w2_p2_late_browser_0",
+            event_name: "purchase",
+            occurred_at: "2026-12-19T05:50:30Z",
+            identity: { instance_id: "iid_p2_meta_1" },
+            traits: { email: "p2meta@example.com" },
+            context: { click_ids: { ga: "ga_p2_meta" } },
+            consent: {
+              scope: "analytics",
+              policy_revision: "v2026-rev9",
+              analytics_storage: "granted",
+              ad_storage: "denied",
+              region: "US-CA",
+              gpc: true,
+            },
+            properties: { order_id: "ord_p2_meta", currency: "USD", value_minor: 6400 },
+          }),
+          evt({
+            event_id: "w2_p2_later_withdrawal_1",
+            event_name: "page_view",
+            occurred_at: "2026-12-19T05:55:00Z",
+            identity: { instance_id: "iid_p2_meta_1" },
+            consent: { scope: "analytics" },
+          }),
+        ],
+      },
+    });
+    assert.equal(res.status, 202, res.text);
+    assert.equal(res.json.accepted, 2);
+
+    const [spRow] = await t.db.select().from(events).where(eq(events.eventId, "purchase_ord_p2_meta"));
+    assert.equal(spRow?.consentScope, "analytics");
+    const consent = (spRow?.payload as { consent?: Record<string, unknown> }).consent;
+    assert.equal(consent?.scope, "analytics");
+    assert.equal(consent?.policy_revision, "v2026-rev9");
+    assert.equal(consent?.analytics_storage, "granted");
+    assert.equal(consent?.ad_storage, "denied");
+    assert.equal(consent?.region, "US-CA");
+    assert.equal(consent?.gpc, true);
+
+    const [anaDel] = await t.db
+      .select()
+      .from(deliveries)
+      .where(and(eq(deliveries.eventId, "purchase_ord_p2_meta"), eq(deliveries.destinationId, w.dests.analytics!)));
+    assert.equal(anaDel?.status, "pending");
   });
 });

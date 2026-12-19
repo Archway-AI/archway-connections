@@ -44,6 +44,24 @@ export type Ga4UserData = { sha256_email_address?: string[]; sha256_phone_number
 const hashed = (value: string | undefined): string | undefined => (value ? sha256Hex(value) : undefined);
 const opt = <T>(raw: string | undefined, f: (s: string) => T | undefined): T | undefined => (raw ? f(raw) : undefined);
 
+/** The `user_data` input names without computing SHA-256 hashes (for routing). */
+export function userDataInputs(traits: Traits, region?: string): string[] {
+  const inputs: string[] = [];
+  if (opt(traits.email, normalizeEmail)) inputs.push("sha256_email_address");
+  if (opt(traits.phone, (p) => normalizePhone(p, region))) inputs.push("sha256_phone_number");
+  if (
+    opt(traits.first_name, normalizeNamePart) ||
+    opt(traits.last_name, normalizeNamePart) ||
+    opt(traits.city, normalizeNamePart) ||
+    opt(traits.region, normalizeNamePart) ||
+    opt(traits.postal_code, normalizePostalCode) ||
+    opt(traits.country, normalizeCountry)
+  ) {
+    inputs.push("address");
+  }
+  return inputs;
+}
+
 /** The `user_data` block and the names of the inputs it holds. Undefined when the traits give nothing usable. */
 export function buildUserData(traits: Traits, region?: string): { userData: Ga4UserData; inputs: string[] } | undefined {
   const email = hashed(opt(traits.email, normalizeEmail));

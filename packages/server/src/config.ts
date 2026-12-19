@@ -1,6 +1,14 @@
 import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { ADAPTERS } from "@archwayai/connections-destinations";
 import { notifierFromEnv } from "./alerts.ts";
+import { CONNECTIONS_STATIC_ADMIN_SECRET_ENV_KEYS } from "./console-app-manifest.ts";
+import {
+  assertUnambiguousAdminAuthMode,
+  createStaticOrgScopeAuthorizer,
+  validateConsoleOidcConfig,
+  type ConsoleOidcConfig,
+  type ConsoleOidcVerifierOptions,
+} from "./console-oidc.ts";
 import { createDb, runCdpMigrations, runMigrations } from "./db/client.ts";
 import type { Deps, ErasureSink } from "./deps.ts";
 import { Metrics } from "./metrics.ts";
@@ -31,7 +39,48 @@ export const clickHouseErasureSink = (env: Record<string, string | undefined>): 
 });
 
 /** Reads configuration from the process environment. */
-export async function depsFromEnv(env: Record<string, string | undefined> = process.env, o: { adapters?: Deps["adapters"] } = {}): Promise<{ deps: Deps; close: () => Promise<void> }> {
+export async function depsFromEnv(
+  env: Record<string, string | undefined> = process.env,
+  o: { adapters?: Deps["adapters"]; consoleOidcOptions?: ConsoleOidcVerifierOptions } = {},
+): Promise<{ deps: Deps; close: () => Promise<void> }> {
+  // Validate auth mode, Console OIDC configuration, secrets, origins, and required env BEFORE opening any DB pool.
+  const authMode = assertUnambiguousAdminAuthMode(env, CONNECTIONS_STATIC_ADMIN_SECRET_ENV_KEYS);
+  let adminKey: string | undefined;
+  let consoleOidc: ConsoleOidcConfig | undefined;
+  let consoleOidcOptions: ConsoleOidcVerifierOptions | undefined = o.consoleOidcOptions;
+
+  if (authMode.mode === "oidc") {
+    const hasProgrammaticScope = Boolean(
+      o.consoleOidcOptions?.resolveBinding || o.consoleOidcOptions?.authorizeOrgScope,
+    );
+    const validated = validateConsoleOidcConfig(env, {
+      storeScope: "optional",
+      requireStaticBindings: !hasProgrammaticScope,
+    });
+    if (!validated.ok) {
+      throw new Error(
+        "CONSOLE_OIDC_ENABLED=true requires valid Console OIDC configuration (CONSOLE_OIDC_ISSUER, CONSOLE_OIDC_AUDIENCE, CONSOLE_OIDC_CLIENT_ID, and CONSOLE_STORE_BINDINGS_JSON or CONSOLE_ORG_GRANTS_JSON).",
+      );
+    }
+    consoleOidc = validated.config;
+    if (
+      validated.config.orgGrants &&
+      validated.config.orgGrants.size > 0 &&
+      !o.consoleOidcOptions?.authorizeOrgScope
+    ) {
+      consoleOidcOptions = {
+        ...o.consoleOidcOptions,
+        authorizeOrgScope: createStaticOrgScopeAuthorizer(validated.config.orgGrants),
+      };
+    }
+  } else {
+    const rawAdminKey = env.CONNECTIONS_ADMIN_KEY;
+    if (typeof rawAdminKey !== "string" || rawAdminKey.trim().length === 0) {
+      throw new Error("CONNECTIONS_ADMIN_KEY is required");
+    }
+    adminKey = rawAdminKey;
+  }
+
   const secretKey = need(env, "CONNECTIONS_SECRET_KEY");
   key32(secretKey);
   const previousSecretKeys = (env.CONNECTIONS_PREVIOUS_SECRET_KEYS ?? "")
@@ -39,7 +88,6 @@ export async function depsFromEnv(env: Record<string, string | undefined> = proc
     .map((s) => s.trim())
     .filter(Boolean);
   for (const prev of previousSecretKeys) key32(prev);
-  const adminKey = need(env, "CONNECTIONS_ADMIN_KEY");
   const collectorOrigins = (env.CONNECTIONS_COLLECTOR_ORIGINS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   for (const origin of collectorOrigins) {
     const url = URL.parse(origin);
@@ -47,20 +95,35 @@ export async function depsFromEnv(env: Record<string, string | undefined> = proc
       throw new Error("CONNECTIONS_COLLECTOR_ORIGINS requires exact HTTP(S) origins without paths or wildcards");
     }
   }
-  const { db, pool } = createDb(need(env, "DATABASE_URL"), { max: num(env, "DB_POOL_MAX") ?? 10 });
+  const databaseUrl = need(env, "DATABASE_URL");
+  const dbPoolMax = num(env, "DB_POOL_MAX") ?? 10;
+  const replayHours = num(env, "ENGINE_REPLAY_WINDOW_HOURS");
+  const notifier = notifierFromEnv(env);
+  const ingressGuard = ingressGuardFromEnv(env);
+  const erasureSinks = env.CLICKHOUSE_URL ? [clickHouseErasureSink(env)] : undefined;
   const cdpEnabled = env.CONNECTIONS_CDP_ENABLED === "1" || env.CONNECTIONS_CDP_ENABLED?.toLowerCase() === "true";
   const trustProxy = env.TRUST_PROXY === "1" || env.TRUST_PROXY?.toLowerCase() === "true";
-  if (env.CONNECTIONS_MIGRATE !== "0") {
-    await runMigrations(db);
-    if (cdpEnabled) await runCdpMigrations(db);
+
+  const { db, pool } = createDb(databaseUrl, { max: dbPoolMax });
+  try {
+    if (env.CONNECTIONS_MIGRATE !== "0") {
+      await runMigrations(db);
+      if (cdpEnabled) await runCdpMigrations(db);
+    }
+  } catch (err) {
+    await pool.end().catch(() => {});
+    throw err;
   }
   const deps: Deps = {
-    db, adapters: o.adapters ?? ADAPTERS, credentials: new EnvCredentialSource(env, { requireRef: true }), fetch, secretKey,
+    db, pool, adapters: o.adapters ?? ADAPTERS, credentials: new EnvCredentialSource(env, { requireRef: true }), fetch, secretKey,
     ...(previousSecretKeys.length > 0 ? { previousSecretKeys } : {}),
-    adminKey, cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier: notifierFromEnv(env), cdpEnabled, trustProxy, collectorOrigins, ingressGuard: ingressGuardFromEnv(env),
-    ...(num(env, "ENGINE_REPLAY_WINDOW_HOURS") ? { engineReplayWindowMs: num(env, "ENGINE_REPLAY_WINDOW_HOURS")! * 3600_000 } : {}),
+    ...(adminKey !== undefined ? { adminKey } : {}),
+    ...(consoleOidc !== undefined ? { consoleOidc } : {}),
+    ...(consoleOidcOptions !== undefined ? { consoleOidcOptions } : {}),
+    cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier, cdpEnabled, trustProxy, collectorOrigins, ingressGuard,
+    ...(replayHours ? { engineReplayWindowMs: replayHours * 3600_000 } : {}),
     // With CLICKHOUSE_URL set, an erasure also deletes the person from ClickHouse.
-    ...(env.CLICKHOUSE_URL ? { erasureSinks: [clickHouseErasureSink(env)] } : {}),
+    ...(erasureSinks ? { erasureSinks } : {}),
     // One JSON line per event. Never request bodies, never credentials.
     log: (line) => process.stdout.write(JSON.stringify(line) + "\n"),
   };

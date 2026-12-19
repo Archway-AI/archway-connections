@@ -245,14 +245,12 @@ export async function resolveBatchCdpProfileIds(tx: Deps, workspaceId: string, a
   if (!tx.cdpEnabled || allKeys.length === 0) return [];
   const lookup = identityPairsFromPersonKeys(allKeys);
   if (lookup.idTypes.length === 0 && lookup.directProfileIds.length === 0) return [];
-  const pgTextArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}`), sql`, `)}]::text[]`;
-  const pgUuidArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}::uuid`), sql`, `)}]::uuid[]`;
   const found = new Set<string>();
   if (lookup.idTypes.length > 0) {
     const res = await tx.db.execute<{ profile_id: string }>(
       sql`SELECT DISTINCT i.profile_id
           FROM cdp_identities i
-          JOIN unnest(${pgTextArray(lookup.idTypes)}, ${pgTextArray(lookup.idValues)}) AS q(id_type, id_value_norm)
+          JOIN unnest(${sql.param(lookup.idTypes)}::text[], ${sql.param(lookup.idValues)}::text[]) AS q(id_type, id_value_norm)
             ON i.id_type = q.id_type
            AND (
              i.id_value_norm = q.id_value_norm
@@ -270,7 +268,7 @@ export async function resolveBatchCdpProfileIds(tx: Deps, workspaceId: string, a
     const res = await tx.db.execute<{ profile_id: string }>(
       sql`SELECT profile_id FROM cdp_profiles
           WHERE workspace_id = ${workspaceId}::uuid
-            AND profile_id = ANY(${pgUuidArray(lookup.directProfileIds)})`,
+            AND profile_id = ANY(${sql.param(lookup.directProfileIds)}::uuid[])`,
     );
     for (const r of res.rows) found.add(canonicalUuid(String(r.profile_id)));
   }

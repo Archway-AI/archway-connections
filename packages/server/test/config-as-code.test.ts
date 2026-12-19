@@ -1086,7 +1086,7 @@ describe("Estate Config-as-Code v1 (4-surface HTTP, JSON+overlay, CLI, MCP, dura
         headers: { "x-archway-workspace": "ws-a" },
       });
       assert.equal(wsABaseline.status, 200, wsABaseline.text);
-      assert.equal(wsABaseline.headers.get("cache-control"), "no-store");
+      assert.equal(wsABaseline.headers.get("cache-control"), "private, no-store");
       assert.equal(wsABaseline.headers.get("etag"), `"${wsABaseline.json.revision}"`);
       assert.equal(wsABaseline.headers.get("x-archway-config-sha256"), wsABaseline.json.content_sha256);
 

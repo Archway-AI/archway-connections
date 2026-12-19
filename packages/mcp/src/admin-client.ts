@@ -198,6 +198,10 @@ export class ConnectionsAdminClient {
     return this.call("GET", "/healthz");
   }
 
+  readyz(): Promise<{ ready: boolean }> {
+    return this.call("GET", "/readyz");
+  }
+
   getCatalog(): Promise<{ destinations: unknown[] }> {
     return this.call("GET", "/admin/v1/destinations/catalog");
   }

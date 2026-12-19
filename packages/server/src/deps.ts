@@ -1,4 +1,9 @@
 import type { CredentialSource, DestinationAdapter } from "@archwayai/connections-sdk";
+import type {
+  ConsoleOidcConfig,
+  ConsoleOidcVerifier,
+  ConsoleOidcVerifierOptions,
+} from "./console-oidc.ts";
 import type { Db } from "./db/client.ts";
 import type { Metrics } from "./metrics.ts";
 import type { Notifier } from "./alerts.ts";
@@ -7,16 +12,35 @@ import type { IngressGuardConfig } from "./ingress-guard.ts";
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type AnyAdapter = DestinationAdapter<any>;
 
+export type PgReadinessPool = {
+  connect: () => Promise<{
+    query(q: string, p?: readonly unknown[]): Promise<unknown>;
+    release(destroy?: boolean): void;
+  }>;
+};
+
 /** Everything the service needs from outside, in one place, so tests and the end-to-end run replace it. */
 export type Deps = {
   db: Db;
+  /** Optional PG pool handle used by bounded single-flight `/readyz` checks (`BEGIN READ ONLY` + `statement_timeout`). */
+  pool?: PgReadinessPool;
+  /** Optional custom readiness probe overriding the default database check on `GET /readyz`. */
+  readinessCheck?: () => Promise<boolean> | boolean;
+  /** Optional bounded timeout in milliseconds for `GET /readyz` (default 1500ms, bounds 100..15000ms). */
+  readinessTimeoutMs?: number;
   adapters: Record<string, AnyAdapter>;
   credentials: CredentialSource;
   fetch: typeof fetch;
   secretKey: string;
   /** Optional retired base64 32-byte keys accepted during zero-downtime rotation for unseal() and shopper inbox tokens. */
   previousSecretKeys?: string[];
-  adminKey: string;
+  adminKey?: string;
+  /** Console OIDC config (cannot coexist with static `adminKey` or `consoleOidcVerifier`). */
+  consoleOidc?: ConsoleOidcConfig;
+  /** Optional Console OIDC verifier options (JWKS override, DNS resolver, DB binding resolver, org-scope authorizer). */
+  consoleOidcOptions?: ConsoleOidcVerifierOptions;
+  /** Pre-built Console OIDC verifier (cannot coexist with static `adminKey` or `consoleOidc`). */
+  consoleOidcVerifier?: ConsoleOidcVerifier;
   cronSecret?: string;
   /** Trust reverse-proxy IP headers (`X-Forwarded-For` / `X-Real-IP`). Default false (fail closed against IP spoofing). */
   trustProxy?: boolean;

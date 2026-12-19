@@ -53,7 +53,7 @@ import { z } from "zod";
 import { toMajor } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { classifyByStatus, isSha256Hex, makeScrubber, MoneyMappingSchema, regionOf, request, retryAfterMs, selectDestinationMoney, sha256Hex, trimLower } from "@archwayai/connections-sdk";
-import type { DeliveryError, DestinationAdapter, ErrorClass, HttpRecord, ItemOutcome, MappedItem, MapResult, SendResult } from "@archwayai/connections-sdk";
+import type { DeliveryError, DestinationAdapter, ErrorClass, HttpRecord, ItemOutcome, MappedItem, MapResult, RouteCheckResult, SendResult } from "@archwayai/connections-sdk";
 import { accessToken, invalidateAccessToken, parseJson } from "../google/oauth.ts";
 import { normalizeEmail, normalizePhone } from "../google-ads/index.ts";
 
@@ -116,6 +116,37 @@ function address(event: ArchwayEvent): { address: { givenName: string; familyNam
 }
 
 const consentStatus = (state: string | undefined): ConsentStatus | undefined => (state === "granted" ? "CONSENT_GRANTED" : state === "denied" ? "CONSENT_DENIED" : undefined);
+
+function hasAddress(event: ArchwayEvent): boolean {
+  const t = event.traits;
+  const given = t.first_name ? trimLower(t.first_name) : "";
+  const family = t.last_name ? trimLower(t.last_name) : "";
+  const region = t.country?.trim().toUpperCase() ?? "";
+  const postal = t.postal_code?.trim() ?? "";
+  return Boolean(given && family && /^[A-Z]{2}$/.test(region) && postal);
+}
+
+function routeEvent(event: ArchwayEvent, config: GoogleAdsDataManagerConfig): RouteCheckResult {
+  if (config.eventMap && Object.hasOwn(config.eventMap, event.event_name) && config.eventMap[event.event_name] === null) {
+    return { kind: "skip", reason: `eventMap skips ${event.event_name}` };
+  }
+  const action = Object.hasOwn(config.conversionActions, event.event_name) ? config.conversionActions[event.event_name] : undefined;
+  if (!action) return { kind: "skip", reason: `no conversion action configured for ${event.event_name}` };
+
+  const { gclid, wbraid, gbraid } = event.context.click_ids;
+  const matchInputs: string[] = gclid ? ["gclid"] : wbraid ? ["wbraid"] : gbraid ? ["gbraid"] : [];
+
+  if (event.consent.ad_user_data !== "denied") {
+    if (event.traits.email && normalizeDataManagerEmail(event.traits.email)) matchInputs.push("hashed_email");
+    if (event.traits.phone && normalizePhone(event.traits.phone, regionOf(event.traits.country, config.defaultCountry))) matchInputs.push("hashed_phone_number");
+    if (hasAddress(event)) matchInputs.push("hashed_address");
+  }
+  if (matchInputs.length === 0) return { kind: "skip", reason: "no click id or identifier" };
+
+  const money = selectDestinationMoney(event, config.money);
+  if (money.kind === "skip") return money;
+  return { kind: "item", matchInputs, vendorEventName: `customers/${config.customerId}/conversionActions/${actionId(action)}` };
+}
 
 function mapEvent(event: ArchwayEvent, config: GoogleAdsDataManagerConfig): MapResult {
   if (config.eventMap && Object.hasOwn(config.eventMap, event.event_name) && config.eventMap[event.event_name] === null) {
@@ -319,6 +350,7 @@ export const googleAdsDataManagerAdapter: DestinationAdapter<GoogleAdsDataManage
   configSchema: GoogleAdsDataManagerConfig,
   /** The destination is request-level: events for different conversion actions never share a request. */
   groupKey: (item) => sha256Hex(JSON.stringify((item.item as DataManagerItem).destination)),
+  route: (event, ctx) => routeEvent(event, ctx.config),
   map: (event, ctx) => mapEvent(event, ctx.config),
   send,
   classify,

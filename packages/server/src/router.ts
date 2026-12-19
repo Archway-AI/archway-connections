@@ -9,8 +9,8 @@ import { evaluateFilter } from "@archwayai/connections-sdk";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import type { AnyAdapter, Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
-import { deliveries, deliveryLog, destinations, sources } from "./db/schema.ts";
-import type { events } from "./db/schema.ts";
+import { destinations, sources } from "./db/schema.ts";
+import type { deliveries, events } from "./db/schema.ts";
 import type { DeliveryStatus } from "./db/schema.ts";
 import { WITHDRAWN, stricter, withdrawalFor } from "./consent-withdrawal.ts";
 
@@ -49,28 +49,31 @@ export type RouteDecision =
   | { kind: "skipped"; reason: string }
   | { kind: "pending"; matchInputs: string[]; vendorEventName: string };
 
-type ConfigParseResult = ReturnType<AnyAdapter["configSchema"]["safeParse"]>;
+type ParsedDestConfig = { ok: true; data: unknown } | { ok: false };
 
-function decideGated(
+function parseDestConfig(adapter: AnyAdapter, rawConfig: unknown): ParsedDestConfig {
+  const parsed = adapter.configSchema.safeParse(rawConfig);
+  return parsed.success ? { ok: true, data: parsed.data } : { ok: false };
+}
+
+function decideWithGated(
   adapter: AnyAdapter,
   dest: DestinationRow,
-  gated: ArchwayEvent,
   scope: ConsentScope,
-  category: ConsentCategory,
+  gated: ArchwayEvent,
   now: Date,
-  sourceId?: string,
-  parsedConfig?: ConfigParseResult,
+  category = stricter(adapter.category, dest.consentCategory),
+  getParsedConfig?: () => ParsedDestConfig,
 ): RouteDecision {
-  const allowed = dest.eventFilter.source_ids;
-  if (allowed && (!sourceId || !allowed.includes(sourceId))) return { kind: "filtered" };
-  if (!allowsIntegration(gated.integrations, dest.type)) return { kind: "filtered" };
   if (!wantsEvent(dest.eventFilter, gated)) return { kind: "filtered" };
   if (!satisfies(scope, category)) return { kind: "blocked_consent", category, scope };
-  const parsed = parsedConfig ?? adapter.configSchema.safeParse(dest.config);
-  if (!parsed.success) return { kind: "skipped", reason: "invalid destination config" };
-  const mapped = adapter.map(gated, { config: parsed.data, testMode: dest.testMode, now });
-  if (mapped.kind === "skip") return { kind: "skipped", reason: mapped.reason.slice(0, 300) };
-  return { kind: "pending", matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName };
+  const parsed = getParsedConfig ? getParsedConfig() : parseDestConfig(adapter, dest.config);
+  if (!parsed.ok) return { kind: "skipped", reason: "invalid destination config" };
+  const checked = adapter.route
+    ? adapter.route(gated, { config: parsed.data, testMode: dest.testMode, now })
+    : adapter.map(gated, { config: parsed.data, testMode: dest.testMode, now });
+  if (checked.kind === "skip") return { kind: "skipped", reason: checked.reason.slice(0, 300) };
+  return { kind: "pending", matchInputs: checked.matchInputs, vendorEventName: checked.vendorEventName };
 }
 
 /** Pure: what happens to this event at this destination. Used by routing, replay and test-send. */
@@ -81,14 +84,7 @@ export function decide(adapter: AnyAdapter, dest: DestinationRow, event: Archway
   const scope = effectiveScope(event.consent);
   // Gate before evaluating `when` filter predicates so filters can never branch on unconsented traits or click IDs.
   const gated = applyConsentGate(event, scope);
-  if (!wantsEvent(dest.eventFilter, gated)) return { kind: "filtered" };
-  const category = stricter(adapter.category, dest.consentCategory);
-  if (!satisfies(scope, category)) return { kind: "blocked_consent", category, scope };
-  const parsed = adapter.configSchema.safeParse(dest.config);
-  if (!parsed.success) return { kind: "skipped", reason: "invalid destination config" };
-  const mapped = adapter.map(gated, { config: parsed.data, testMode: dest.testMode, now });
-  if (mapped.kind === "skip") return { kind: "skipped", reason: mapped.reason.slice(0, 300) };
-  return { kind: "pending", matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName };
+  return decideWithGated(adapter, dest, scope, gated, now);
 }
 
 const STATUS_FOR: Record<Exclude<RouteDecision["kind"], "filtered">, DeliveryStatus> = { blocked_consent: "blocked_consent", skipped: "skipped", pending: "pending" };
@@ -152,9 +148,7 @@ export function planDelivery(
   withdrawn: ConsentScope | null | undefined, pairedShop: boolean | undefined,
 ): { decision: RouteDecision; delivery?: DeliveryInsert } {
   const category = stricter(adapter.category, dest.consentCategory);
-  const scope = effectiveScope(event.consent);
-  const gated = applyConsentGate(event, scope);
-  const rawDecision = decideGated(adapter, dest, gated, scope, category, now, row.sourceId);
+  const rawDecision = decide(adapter, dest, event, now, row.sourceId);
   const planned = finalizePlannedDecision(adapter, dest, category, rawDecision, event, row.personKeys, withdrawn, pairedShop);
   if (!planned.status) return { decision: planned.decision };
   return {
@@ -167,7 +161,7 @@ export function planDelivery(
   };
 }
 
-/** Pre-plans deliveries for a batch of events across all enabled destinations, parsing each destination config at most once. */
+/** Pre-plans deliveries for a batch of events across all enabled destinations, parsing each destination config at most once and using hash-free adapter.route when available. */
 export function planBatchDeliveries(
   deps: Pick<Deps, "adapters">,
   eventsToPlan: readonly EventToPlan[],
@@ -178,7 +172,7 @@ export function planBatchDeliveries(
     readonly dest: DestinationRow;
     readonly adapter?: AnyAdapter;
     readonly category?: ConsentCategory;
-    parsedConfig?: ConfigParseResult;
+    parsedConfig?: ParsedDestConfig;
   }> = [];
   for (const dest of dests) {
     if (!dest.enabled) continue;
@@ -192,9 +186,10 @@ export function planBatchDeliveries(
   const plannedDeliveries: PlannedBatchDelivery[] = [];
   const routed = eventsToPlan.map((item) => {
     const out: Record<string, RouteDecision["kind"]> = {};
+    if (activeDests.length === 0) return out;
     const event = item.preGated?.event ?? storedEvent(item.payload);
-    const scope = item.preGated?.scope ?? effectiveScope(event.consent);
-    const gated = item.preGated ? event : applyConsentGate(event, scope);
+    let scope: ConsentScope | undefined = item.preGated?.scope;
+    let gated: ArchwayEvent | undefined = item.preGated?.event;
     for (const entry of activeDests) {
       if (!entry.adapter || !entry.category) {
         out[entry.dest.id] = "skipped";
@@ -205,24 +200,23 @@ export function planBatchDeliveries(
         out[entry.dest.id] = "filtered";
         continue;
       }
-      if (!allowsIntegration(gated.integrations, entry.dest.type) || !wantsEvent(entry.dest.eventFilter, gated)) {
+      if (!allowsIntegration(event.integrations, entry.dest.type)) {
         out[entry.dest.id] = "filtered";
         continue;
       }
-      let rawDecision: RouteDecision;
-      if (!satisfies(scope, entry.category)) {
-        rawDecision = { kind: "blocked_consent", category: entry.category, scope };
-      } else {
-        entry.parsedConfig ??= entry.adapter.configSchema.safeParse(entry.dest.config);
-        if (!entry.parsedConfig.success) {
-          rawDecision = { kind: "skipped", reason: "invalid destination config" };
-        } else {
-          const mapped = entry.adapter.map(gated, { config: entry.parsedConfig.data, testMode: entry.dest.testMode, now });
-          rawDecision = mapped.kind === "skip"
-            ? { kind: "skipped", reason: mapped.reason.slice(0, 300) }
-            : { kind: "pending", matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName };
-        }
+      if (!gated) {
+        scope = effectiveScope(event.consent);
+        gated = applyConsentGate(event, scope);
       }
+      const rawDecision = decideWithGated(
+        entry.adapter,
+        entry.dest,
+        scope!,
+        gated,
+        now,
+        entry.category,
+        () => (entry.parsedConfig ??= parseDestConfig(entry.adapter!, entry.dest.config)),
+      );
       const planned = finalizePlannedDecision(entry.adapter, entry.dest, entry.category, rawDecision, event, item.personKeys, item.withdrawn, item.pairedShop);
       out[entry.dest.id] = planned.decision.kind;
       if (planned.status) {
@@ -243,37 +237,85 @@ export function planBatchDeliveries(
 }
 
 async function persistDeliveries(deps: Deps, values: DeliveryInsert[], opts: RouteOptions = {}): Promise<void> {
+  if (values.length === 0) return;
   // A lower-trust observation must never overwrite a verified server delivery. Enrichment updates and re-routes the verified row.
   const resettable = opts.force
-    ? sql`${deliveries.status} <> 'in_flight' and ${deliveries.trust} <= excluded.trust`
+    ? sql`deliveries.status <> 'in_flight' and deliveries.trust <= excluded.trust`
     : opts.allowSkippedUpgrade
-      ? sql`${deliveries.trust} <= excluded.trust and ${deliveries.status} in ('skipped', 'blocked_consent') and excluded.status = 'pending'`
-      : sql`(${deliveries.trust} < excluded.trust and (${deliveries.status} in ('skipped', 'blocked_consent') or (${deliveries.status} = 'pending' and excluded.status in ('pending', 'blocked_consent')))) or (${deliveries.trust} <= excluded.trust and ${deliveries.status} = 'blocked_consent' and excluded.status = 'pending')`;
-  // Workspaces can configure many destinations. Bound each statement well below Postgres's parameter limit.
+      ? sql`deliveries.trust <= excluded.trust and deliveries.status in ('skipped', 'blocked_consent') and excluded.status = 'pending'`
+      : sql`(deliveries.trust < excluded.trust and (deliveries.status in ('skipped', 'blocked_consent') or (deliveries.status = 'pending' and excluded.status in ('pending', 'blocked_consent')))) or (deliveries.trust <= excluded.trust and deliveries.status = 'blocked_consent' and excluded.status = 'pending')`;
+  // Workspaces can configure many destinations. Sort deterministically by (destination_id, event_id),
+  // bound each statement to a fixed-size JSONB batch, and log skips/blocks in the same round-trip.
+  const ordered = [...values].sort((a, b) =>
+    a.destinationId < b.destinationId
+      ? -1
+      : a.destinationId > b.destinationId
+        ? 1
+        : a.eventId < b.eventId
+          ? -1
+          : a.eventId > b.eventId
+            ? 1
+            : 0,
+  );
   const chunkSize = 1000;
-  for (let start = 0; start < values.length; start += chunkSize) {
-    const changed = await deps.db.insert(deliveries).values(values.slice(start, start + chunkSize)).onConflictDoUpdate({
-      target: [deliveries.destinationId, deliveries.eventId],
-      set: {
-        eventRowId: sql`excluded.event_row_id`, status: sql`excluded.status`, trust: sql`excluded.trust`, matchInputs: sql`excluded.match_inputs`,
-        orderingKey: sql`excluded.ordering_key`, lastError: sql`excluded.last_error`, attempts: 0, isolate: false, leaseToken: null,
-        lockedUntil: null, sendStartedAt: null, nextAttemptAt: sql`excluded.next_attempt_at`, updatedAt: sql`excluded.updated_at`,
-        deliveredAt: null, lastErrorClass: null,
-      },
-      setWhere: resettable,
-    }).returning({
-      id: deliveries.id, workspaceId: deliveries.workspaceId, destinationId: deliveries.destinationId,
-      eventId: deliveries.eventId, status: deliveries.status, error: deliveries.lastError, updatedAt: deliveries.updatedAt,
-    });
-    const log = changed.flatMap((row) => {
-      const outcome = row.status;
-      if (outcome !== "skipped" && outcome !== "blocked_consent") return [];
-      return [{
-        workspaceId: row.workspaceId, destinationId: row.destinationId, deliveryId: row.id, eventId: row.eventId,
-        attempt: 0, outcome, error: row.error, createdAt: row.updatedAt,
-      }];
-    });
-    if (log.length > 0) await deps.db.insert(deliveryLog).values(log);
+  for (let start = 0; start < ordered.length; start += chunkSize) {
+    const chunk = ordered.slice(start, start + chunkSize).map((v) => ({
+      workspace_id: v.workspaceId,
+      destination_id: v.destinationId,
+      event_row_id: v.eventRowId,
+      event_id: v.eventId,
+      status: v.status,
+      trust: v.trust,
+      match_inputs: v.matchInputs ?? null,
+      ordering_key: v.orderingKey ?? null,
+      last_error: v.lastError ?? null,
+      next_attempt_at: v.nextAttemptAt instanceof Date ? v.nextAttemptAt.toISOString() : v.nextAttemptAt,
+      created_at: v.createdAt instanceof Date ? v.createdAt.toISOString() : v.createdAt,
+      updated_at: v.updatedAt instanceof Date ? v.updatedAt.toISOString() : v.updatedAt,
+    }));
+    await deps.db.execute(sql`
+      WITH changed AS (
+        INSERT INTO deliveries (
+          workspace_id, destination_id, event_row_id, event_id, status, trust,
+          match_inputs, ordering_key, last_error, next_attempt_at, created_at, updated_at
+        )
+        SELECT
+          v.workspace_id, v.destination_id, v.event_row_id, v.event_id, v.status, v.trust,
+          CASE WHEN v.match_inputs IS NULL THEN NULL ELSE COALESCE(ARRAY(SELECT jsonb_array_elements_text(v.match_inputs)), '{}'::text[]) END,
+          v.ordering_key, v.last_error, v.next_attempt_at, v.created_at, v.updated_at
+        FROM jsonb_to_recordset(${JSON.stringify(chunk)}::jsonb) AS v(
+          workspace_id uuid, destination_id uuid, event_row_id uuid, event_id text, status text, trust smallint,
+          match_inputs jsonb, ordering_key text, last_error text, next_attempt_at timestamptz, created_at timestamptz, updated_at timestamptz
+        )
+        ORDER BY v.destination_id, v.event_id
+        ON CONFLICT (destination_id, event_id) DO UPDATE SET
+          event_row_id = excluded.event_row_id,
+          status = excluded.status,
+          trust = excluded.trust,
+          match_inputs = excluded.match_inputs,
+          ordering_key = excluded.ordering_key,
+          last_error = excluded.last_error,
+          attempts = 0,
+          isolate = false,
+          lease_token = NULL,
+          locked_until = NULL,
+          send_started_at = NULL,
+          next_attempt_at = excluded.next_attempt_at,
+          updated_at = excluded.updated_at,
+          delivered_at = NULL,
+          last_error_class = NULL
+        WHERE ${resettable}
+        RETURNING id, workspace_id, destination_id, event_id, status, last_error, updated_at
+      ),
+      logged AS (
+        INSERT INTO delivery_log (workspace_id, destination_id, delivery_id, event_id, attempt, outcome, error, created_at)
+        SELECT c.workspace_id, c.destination_id, c.id, c.event_id, 0, c.status, c.last_error, c.updated_at
+        FROM changed c
+        WHERE c.status IN ('skipped', 'blocked_consent')
+        RETURNING 1
+      )
+      SELECT count(*)::int AS logged_count FROM logged
+    `);
   }
 }
 

@@ -20,8 +20,9 @@ import {
 import type { AudienceCondition, AudienceIR, ConsentLedgerEntry, ProfilePatchOp } from "@archwayai/connections-cdp";
 import { CdpListSchema } from "@archwayai/connections-sdk";
 import { sql } from "drizzle-orm";
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
 import { z } from "zod";
+import type { ConfigAuditActor } from "../config-as-code.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, erasureHashOf, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
@@ -101,6 +102,7 @@ export function mountAdminCdpCrudRoutes(
   admin: Hono,
   deps: Deps,
   workspaceOf: (ref: string) => Promise<{ id: string } | undefined>,
+  getAuditActor?: (c: Context) => ConfigAuditActor | undefined,
 ): void {
   admin.get("/workspaces/:ws/cdp/data-graph", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
@@ -122,9 +124,10 @@ export function mountAdminCdpCrudRoutes(
       const prev = await loadDataGraph(tx.db, w.id, false);
       const changed = canonicalJson(prev.graph) !== canonicalJson(graph);
       const nowIso = nowOf(deps).toISOString();
+      const updatedBy = getAuditActor?.(c)?.actorId ?? "admin";
       const result = await tx.db.execute<{ version: number }>(sql`
         INSERT INTO cdp_data_graphs (workspace_id, version, graph_json, updated_at, updated_by, audiences_ready)
-        VALUES (${w.id}::uuid, 1, ${JSON.stringify(graph)}::jsonb, ${nowIso}::timestamptz, 'admin', ${!changed})
+        VALUES (${w.id}::uuid, 1, ${JSON.stringify(graph)}::jsonb, ${nowIso}::timestamptz, ${updatedBy}, ${!changed})
         ON CONFLICT (workspace_id) DO UPDATE SET version = cdp_data_graphs.version + 1,
           graph_json = EXCLUDED.graph_json, updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by,
           audiences_ready = cdp_data_graphs.audiences_ready AND EXCLUDED.audiences_ready
@@ -1177,9 +1180,12 @@ export function mountAdminCdpCrudRoutes(
                 ON CONFLICT (workspace_id, journey_id) DO UPDATE SET name = EXCLUDED.name, status = EXCLUDED.status, active_version_id = EXCLUDED.active_version_id, updated_at = EXCLUDED.updated_at`,
           );
           if (!existingVer.rows[0]) {
+            const auditActor = getAuditActor?.(c);
+            const actorKind = auditActor?.actorKind ?? "person";
+            const actorId = auditActor?.actorId ?? null;
             const verIns = await tx.db.execute<{ version_id: string }>(
-              sql`INSERT INTO journey_versions (workspace_id, version_id, journey_id, version_num, graph_json, published_at)
-                  VALUES (${w.id}::uuid, ${versionId}::uuid, ${journeyId}::uuid, ${normalizedGraph.versionNum}, ${JSON.stringify(normalizedGraph)}::jsonb, ${nowIso}::timestamptz)
+              sql`INSERT INTO journey_versions (workspace_id, version_id, journey_id, version_num, graph_json, actor_kind, actor_id, published_at)
+                  VALUES (${w.id}::uuid, ${versionId}::uuid, ${journeyId}::uuid, ${normalizedGraph.versionNum}, ${JSON.stringify(normalizedGraph)}::jsonb, ${actorKind}, ${actorId}, ${nowIso}::timestamptz)
                   ON CONFLICT (workspace_id, version_id) DO NOTHING
                   RETURNING version_id`,
             );
