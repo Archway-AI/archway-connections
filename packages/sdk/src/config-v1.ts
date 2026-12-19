@@ -9,6 +9,8 @@ import {
   CONNECTIONS_CONFIG_SCHEMA_VERSION,
   ConnectionsRetlColumnMappingSchema,
   ConnectionsTrackingRulesSchema,
+  DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE,
+  MAX_SOURCE_RATE_LIMIT_PER_MINUTE,
   validateConnectionsConfig,
 } from "./config-as-code.ts";
 import type {
@@ -242,7 +244,7 @@ export const ConnectionsSourceV1Schema = z.strictObject({
   name: z.string().trim().min(1).max(128),
   defaultConsentScope: ConsentScope.default("unknown"),
   environment: z.enum(["test", "preview", "production"]).default("production"),
-  rateLimitPerMinute: z.number().int().min(1).max(100_000).default(600),
+  rateLimitPerMinute: z.number().int().min(1).max(MAX_SOURCE_RATE_LIMIT_PER_MINUTE).default(DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE),
   disabled: z.boolean().default(false),
   observedKeyPrefix: z.string().nullable().optional(),
 });
@@ -2071,7 +2073,7 @@ export function getConnectionsConfigJsonSchema(): Record<string, unknown> {
           name: { type: "string", minLength: 1, maxLength: 128 },
           defaultConsentScope: { $ref: "#/$defs/ConsentScope" },
           environment: { type: "string", enum: ["test", "preview", "production"] },
-          rateLimitPerMinute: { type: "integer", minimum: 1, maximum: 100000 },
+          rateLimitPerMinute: { type: "integer", minimum: 1, maximum: MAX_SOURCE_RATE_LIMIT_PER_MINUTE },
           disabled: { type: "boolean" },
           observedKeyPrefix: { type: ["string", "null"] },
         },

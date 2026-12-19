@@ -8,6 +8,8 @@ import { validateExternalWarehouseSql, validateReadOnlySql } from "./sql-guard.t
 import { isBlockedHostname } from "./ssrf.ts";
 
 export const CONNECTIONS_CONFIG_SCHEMA_VERSION = "archway.connections.config/1" as const;
+export const DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE = 60_000;
+export const MAX_SOURCE_RATE_LIMIT_PER_MINUTE = 10_000_000;
 
 export const CONFIG_SOURCE_KINDS = [
   "http",
@@ -106,7 +108,7 @@ const TrackingPropertyRuleSchema = z
   );
 
 const TrackingEventRuleSchema = z.strictObject({
-  max_per_minute: z.number().int().min(1).max(100_000).optional(),
+  max_per_minute: z.number().int().min(1).max(MAX_SOURCE_RATE_LIMIT_PER_MINUTE).optional(),
   strip_unknown_properties: z.boolean().default(false),
   properties: z.record(trackingPropertyName, TrackingPropertyRuleSchema).default({}),
 });
@@ -231,7 +233,7 @@ export const ConnectionsWorkspaceConfigSchema = z.strictObject({
         name: z.string().trim().min(1).max(128),
         defaultConsentScope: ConsentScope.default("unknown"),
         environment: z.enum(["test", "preview", "production"]).default("production"),
-        rateLimitPerMinute: z.number().int().min(1).max(100_000).default(600),
+        rateLimitPerMinute: z.number().int().min(1).max(MAX_SOURCE_RATE_LIMIT_PER_MINUTE).default(DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE),
         disabled: z.boolean().default(false),
         observedKeyPrefix: z.string().nullable().optional(),
       }),

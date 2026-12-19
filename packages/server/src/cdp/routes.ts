@@ -44,6 +44,7 @@ import { mountCohortRoutes } from "./cohort-sync.ts";
 import { mountIdrRoutes } from "./idr-routes.ts";
 import { mountAdminCdpAssetRoutes } from "./assets.ts";
 import { mountAdminCdpCrudRoutes } from "./admin-crud.ts";
+import type { ConfigAuditActor } from "../config-as-code.ts";
 import { loadDataGraph, loadDataGraphSnapshot } from "./data-graph.ts";
 import { errorFacts } from "../safe-error.ts";
 
@@ -713,6 +714,7 @@ export function mountAdminCdpRoutes(
   admin: Hono,
   deps: Deps,
   workspaceOf: (ref: string) => Promise<{ id: string } | undefined>,
+  getAuditActor?: (c: Context) => ConfigAuditActor | undefined,
 ): void {
   const secret = () => inboxSigningSecret(deps);
   const audienceContext = z.enum(["analytics", "internal_personalization", "external_sync", ...DATA_GRAPH_USES]);
@@ -1146,12 +1148,14 @@ export function mountAdminCdpRoutes(
   });
 
   admin.get("/workspaces/:ws/cdp/profiles/:profileId/recipient", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
     const id = c.req.param("profileId");
     if (!UUID_RE.test(id)) return c.json({ error: "not_found" }, 404);
     const channel = recipientChannel.safeParse(c.req.query("channel"));
     if (!channel.success) return c.json({ error: "invalid_channel" }, 400);
     const as_of = nowOf(deps).toISOString();
-    const [row] = await lookupRecipients(deps.db, c.req.param("ws"), [id], channel.data, c.req.query("purpose") ?? "marketing", as_of);
+    const [row] = await lookupRecipients(deps.db, w.id, [id], channel.data, c.req.query("purpose") ?? "marketing", as_of);
     if (!row || row.status === "not_found") return c.json({ error: "not_found" }, 404);
     if (row.status === "erased") return c.json({ error: "profile_erased" }, 404);
     const { status: _status, ...recipient } = row;
@@ -1159,11 +1163,13 @@ export function mountAdminCdpRoutes(
   });
 
   admin.post("/workspaces/:ws/cdp/profiles/recipients/batch", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
     const body = batchSchema.safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_batch" }, 400);
     const { profile_ids, channel, purpose } = body.data;
     const as_of = nowOf(deps).toISOString();
-    const rows = await lookupRecipients(deps.db, c.req.param("ws"), profile_ids, channel, purpose, as_of);
+    const rows = await lookupRecipients(deps.db, w.id, profile_ids, channel, purpose, as_of);
     if (!rows.length) return c.json({ error: "not_found" }, 404);
     const recipients = rows.map((row) => {
       if (row.status !== "ok" || row.address) return row;
@@ -1189,8 +1195,8 @@ export function mountAdminCdpRoutes(
     }
   });
 
-  mountAdminCdpAssetRoutes(admin, deps, workspaceOf);
-  mountAdminCdpCrudRoutes(admin, deps, workspaceOf);
+  mountAdminCdpAssetRoutes(admin, deps, workspaceOf, getAuditActor);
+  mountAdminCdpCrudRoutes(admin, deps, workspaceOf, getAuditActor);
   mountIdrRoutes(admin, deps, workspaceOf);
   mountCohortRoutes(admin, deps, workspaceOf);
   mountTraitRoutes(admin, deps, workspaceOf);

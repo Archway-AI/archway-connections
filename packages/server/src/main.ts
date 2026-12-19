@@ -1,27 +1,26 @@
-import { serve } from "@hono/node-server";
-import { createApp } from "./app.ts";
-import { depsFromEnv, workerOptionsFromEnv } from "./config.ts";
+import { workerOptionsFromEnv } from "./config.ts";
+import { startConnectionsServer } from "./http-server.ts";
 import { newWorkerState, workerLoop } from "./worker.ts";
 
-const { deps, close } = await depsFromEnv();
+const started = await startConnectionsServer();
 const state = newWorkerState();
-const host = process.env.HOST ?? "127.0.0.1";
-const app = createApp(deps);
-const server = serve({ fetch: app.fetch, port: Number(process.env.PORT ?? 8787), hostname: host });
 const abort = new AbortController();
 const sendAbort = new AbortController();
-const loop = process.env.RUN_WORKER === "1" ? workerLoop(deps, { ...workerOptionsFromEnv(), state, signal: abort.signal, sendSignal: sendAbort.signal }) : Promise.resolve();
+const loop = process.env.RUN_WORKER === "1"
+  ? workerLoop(started.deps, { ...workerOptionsFromEnv(), state, signal: abort.signal, sendSignal: sendAbort.signal })
+  : Promise.resolve();
+
 const stop = async () => {
   state.stopping = true;
   abort.abort();
   const grace = setTimeout(() => sendAbort.abort(), Number(process.env.WORKER_SHUTDOWN_GRACE_MS ?? 30_000));
-  server.close();
-  await app.flushPendingLinkClicks().catch(() => {});
+  started.server.close();
+  await started.app.flushPendingLinkClicks().catch(() => {});
   await loop;
   clearTimeout(grace);
-  await close();
+  await started.close();
   process.exit(0);
 };
 process.once("SIGTERM", stop);
 process.once("SIGINT", stop);
-console.log(JSON.stringify({ msg: "archway-connections listening", port: process.env.PORT ?? 8787, worker: process.env.RUN_WORKER === "1" }));
+console.log(JSON.stringify({ msg: "archway-connections listening", port: started.port, worker: process.env.RUN_WORKER === "1" }));

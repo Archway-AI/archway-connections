@@ -45,17 +45,21 @@ function consentStatus(row: LookupRow, purpose: string) {
   return row.status ?? "not_subscribed";
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /** A single statement gives all recipients the same workspace, privacy and consent snapshot. */
 export async function lookupRecipients(
   db: Db, workspace: string, profileIds: string[], channel: Channel, purpose: string, asOf: string,
 ) {
   const forbidden = purpose === "marketing" ? ["denied", "unknown", "analytics"] : ["denied", "unknown"];
   const grants = purpose === "marketing" ? ["marketing"] : ["marketing", "analytics"];
+  const isUuid = UUID_RE.test(workspace);
+  const candidateWorkspace = isUuid
+    ? sql`SELECT id FROM workspaces WHERE id = ${workspace.toLowerCase()}::uuid`
+    : sql`SELECT id FROM workspaces WHERE slug = ${workspace}`;
   const result = await db.execute<LookupRow>(sql`
     WITH candidates AS (
-      SELECT id FROM workspaces
-      WHERE slug = ${workspace} OR id = CASE WHEN ${workspace} ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-        THEN ${workspace}::text::uuid END
+      ${candidateWorkspace}
     ), tenant AS (
       SELECT id FROM candidates WHERE (SELECT count(*) FROM candidates) = 1
     ), recipients AS MATERIALIZED (
