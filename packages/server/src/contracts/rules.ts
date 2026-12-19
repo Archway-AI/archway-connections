@@ -1,8 +1,9 @@
 import { EventName, firstUnstorable, PROPERTY_SCHEMAS } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
+import { MAX_SOURCE_RATE_LIMIT_PER_MINUTE } from "@archwayai/connections-sdk";
 import { z } from "zod";
 
-export const MAX_MINUTE_LIMIT = 100_000;
+export const MAX_MINUTE_LIMIT = MAX_SOURCE_RATE_LIMIT_PER_MINUTE;
 const MAX_RULE_BYTES = 64 * 1024;
 const MAX_EVENTS = 100;
 const MAX_PROPERTIES = 50;

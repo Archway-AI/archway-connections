@@ -16,10 +16,12 @@ import {
   CONNECTIONS_CONFIG_V1_SCHEMA_ID,
   CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
   dbRefToSecretRef,
+  DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE,
   diffConnectionsConfigs,
   diffConnectionsConfigV1,
   fromLegacyConnectionsConfig,
   getConnectionsConfigJsonSchema,
+  MAX_SOURCE_RATE_LIMIT_PER_MINUTE,
   mergeConnectionsConfigOverlay,
   MissingCredentials,
   revisionForConnectionsConfigV1,
@@ -1051,5 +1053,34 @@ describe("Estate archway.connections.config.v1 engine, overlays, adapters, diff 
       },
     });
     assert.equal(badJourneyGraph.valid, false);
+  });
+});
+
+describe("source and tracking-rule minute limits", () => {
+  const source = (rateLimitPerMinute?: number) => ({ kind: "http", name: "web", ...(rateLimitPerMinute === undefined ? {} : { rateLimitPerMinute }) });
+  const plan = (max_per_minute: number) => ({ name: "core", status: "active", enforcementMode: "observe", rules: { events: { purchase: { max_per_minute } } } });
+  const legacy = (rate?: number, rule = 1) => validateConnectionsConfig({ schemaVersion: CONNECTIONS_CONFIG_SCHEMA_VERSION, sources: [source(rate)], trackingPlans: [plan(rule)] });
+  const v1 = (rate?: number, rule = 1) => validateConnectionsConfigV1({ schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID, schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION, resources: { sources: [source(rate)], trackingPlans: [plan(rule)] } });
+
+  it("defaults an omitted source limit to 60,000 per minute in both formats", () => {
+    assert.equal(DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE, 60_000);
+    assert.equal(legacy().normalized?.sources[0]?.rateLimitPerMinute, 60_000);
+    assert.equal(v1().canonical?.resources.sources?.[0]?.rateLimitPerMinute, 60_000);
+  });
+
+  it("accepts limits up to 10,000,000 per minute and rejects zero, negative, fractional and larger values", () => {
+    assert.equal(MAX_SOURCE_RATE_LIMIT_PER_MINUTE, 10_000_000);
+    for (const value of [600_000, 10_000_000]) {
+      assert.equal(legacy(value, value).valid, true, `legacy ${value}`);
+      assert.equal(v1(value, value).valid, true, `v1 ${value}`);
+    }
+    for (const value of [0, -1, 1.5, 10_000_001]) {
+      for (const result of [legacy(value), legacy(600, value), v1(value), v1(600, value)]) assert.equal(result.valid, false, `${value}`);
+    }
+  });
+
+  it("publishes the same ceiling in the JSON Schema", () => {
+    const defs = getConnectionsConfigJsonSchema().$defs as { Source: { properties: { rateLimitPerMinute: { maximum: number } } } };
+    assert.equal(defs.Source.properties.rateLimitPerMinute.maximum, 10_000_000);
   });
 });

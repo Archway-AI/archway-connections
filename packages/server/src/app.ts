@@ -3,9 +3,9 @@ import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
 import { isIP } from "node:net";
 import { applyBatchIntegrations, applyConsentGate, BatchBody, parseEvent, personKeysOf } from "@archwayai/connections-spec";
-import { buildConnectionsMcpManifest, CONFIG_V1_REVISION_PATTERN, describeAdapter, FilterInputSchema, getConnectionsConfigJsonSchema, makeScrubber, MissingCredentials, scrubDeep } from "@archwayai/connections-sdk";
+import { buildConnectionsMcpManifest, CONFIG_V1_REVISION_PATTERN, DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE, describeAdapter, FilterInputSchema, getConnectionsConfigJsonSchema, makeScrubber, MAX_SOURCE_RATE_LIMIT_PER_MINUTE, MissingCredentials, scrubDeep } from "@archwayai/connections-sdk";
 import type { ActionDestinationAdapter } from "@archwayai/connections-sdk";
-import { and, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { Context } from "hono";
@@ -24,7 +24,7 @@ import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
 import { defaultsFor, ingestRaw, storeEngineEvent } from "./ingest.ts";
 import type { SourceRow } from "./ingest.ts";
-import { MemoryRateLimiter, takeSourceSlot } from "./ratelimit.ts";
+import { MemoryRateLimiter, SourceRateLimiter } from "./ratelimit.ts";
 import { erasePerson, listErasures, pruneOnce, retentionFromEnv } from "./lifecycle.ts";
 import { replayRange } from "./replay.ts";
 import { decide } from "./router.ts";
@@ -576,6 +576,7 @@ export function createApp(deps: Deps) {
     }
   };
   pub.use("*", bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge }));
+  const sourceLimiter = new SourceRateLimiter();
   pub.use("*", async (c, next) => {
     const encoding = c.req.header("content-encoding")?.toLowerCase();
     if (encoding && encoding !== "identity") {
@@ -601,7 +602,8 @@ export function createApp(deps: Deps) {
     if (!key) return c.json({ error: "unauthorized" }, 401);
     const [source] = await deps.db.select().from(sources).where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt)));
     if (!source || (source.kind !== "http" && source.kind !== "pixel")) return c.json({ error: "unauthorized" }, 401);
-    const gate = await takeSourceSlot(deps.db, source.id, source.rateLimitPerMinute, nowOf(deps));
+    const gate = await sourceLimiter.take(deps.db, source.id, source.rateLimitPerMinute, nowOf(deps));
+    if (gate.disabled) return c.json({ error: "unauthorized" }, 401);
     if (!gate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
     c.set("source", source);
     await next();
@@ -718,7 +720,8 @@ export function createApp(deps: Deps) {
     const verified = await authenticateWebhook(deps, provider, sourceId, c.req.raw.headers, raw, now);
     if (!verified) return unauthorized();
     const { source, payload, occurredAt } = verified;
-    const slot = await takeSourceSlot(deps.db, source.id, source.rateLimitPerMinute, now);
+    const slot = await sourceLimiter.take(deps.db, source.id, source.rateLimitPerMinute, nowOf(deps));
+    if (slot.disabled) return unauthorized();
     if (!slot.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(slot.retryAfterSec) });
     const mapped = mapWebhook(provider, c.req.header("x-shopify-topic") ?? "", payload, occurredAt, source.id, source.defaultConsentScope);
     if (!mapped) return c.json({ error: "invalid_webhook" }, 400);
@@ -804,7 +807,8 @@ export function createApp(deps: Deps) {
     const [source] = await deps.db.select({ id: sources.id, limit: sources.rateLimitPerMinute }).from(sources)
       .where(and(eq(sources.kind, "pixel"), eq(sources.keyHash, sha256Hex(apiKey)), isNull(sources.disabledAt)));
     if (!source) return c.json({ error: "unauthorized" }, 401);
-    const gate = await takeSourceSlot(deps.db, source.id, source.limit, nowOf(deps));
+    const gate = await sourceLimiter.take(deps.db, source.id, source.limit, nowOf(deps));
+    if (gate.disabled) return c.json({ error: "unauthorized" }, 401);
     if (!gate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
     return c.json({ integrations: { "Segment.io": { apiKey } }, metrics: { sampleRate: 0 } });
   });
@@ -949,7 +953,7 @@ function adminApp(deps: Deps) {
       name: z.string().min(1),
       default_consent_scope: z.enum(["marketing", "analytics", "denied", "unknown"]).optional(),
       environment: z.enum(["test", "preview", "production"]).optional(),
-      rate_limit_per_minute: z.number().int().min(1).max(100000).optional(),
+      rate_limit_per_minute: z.number().int().min(1).max(MAX_SOURCE_RATE_LIMIT_PER_MINUTE).optional(),
       hmac_secret: z.string().min(16).max(4096).optional(),
     }).safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
@@ -966,7 +970,7 @@ function adminApp(deps: Deps) {
     }
     const [s] = await deps.db.insert(sources).values({
       id, workspaceId: w.id, kind, name: b.data.name, keyPrefix: key?.prefix ?? null, keyHash, hmacSecretSealed: sealed,
-      defaultConsentScope: b.data.default_consent_scope ?? "unknown", environment: b.data.environment ?? "production", rateLimitPerMinute: b.data.rate_limit_per_minute ?? 600,
+      defaultConsentScope: b.data.default_consent_scope ?? "unknown", environment: b.data.environment ?? "production", rateLimitPerMinute: b.data.rate_limit_per_minute ?? DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE,
     }).onConflictDoNothing().returning();
     if (!s) return c.json({ error: "conflict" }, 409);
     return c.json({ id: s.id, kind: s.kind, name: s.name, default_consent_scope: s.defaultConsentScope, ...(key ? { write_key: key.key } : {}), ...(hmac ? { hmac_secret: hmac } : {}) }, 201);
@@ -976,6 +980,32 @@ function adminApp(deps: Deps) {
     if (!w) return c.json({ error: "not_found" }, 404);
     const rows = await deps.db.select().from(sources).where(eq(sources.workspaceId, w.id));
     return c.json(rows.map((s) => ({ id: s.id, kind: s.kind, name: s.name, key_prefix: s.keyPrefix, default_consent_scope: s.defaultConsentScope, environment: s.environment, rate_limit_per_minute: s.rateLimitPerMinute, disabled: s.disabledAt !== null })));
+  });
+  admin.patch("/workspaces/:ws/sources/:id", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const sourceId = c.req.param("id");
+    if (!w || !UUID_RE.test(sourceId)) return c.json({ error: "not_found" }, 404);
+    const [existing] = await deps.db.select().from(sources).where(and(eq(sources.id, sourceId), eq(sources.workspaceId, w.id))).limit(1);
+    if (!existing) return c.json({ error: "not_found" }, 404);
+    if (existing.kind === "reverse_etl" || existing.name.startsWith("__archway_")) return c.json({ error: "system_source_not_mutable" }, 400);
+    const b = z.strictObject({
+      rate_limit_per_minute: z.number().int().min(1).max(MAX_SOURCE_RATE_LIMIT_PER_MINUTE).optional(),
+      default_consent_scope: z.enum(["marketing", "analytics", "denied", "unknown"]).optional(),
+      environment: z.enum(["test", "preview", "production"]).optional(),
+      disabled: z.boolean().optional(),
+    }).safeParse(await c.req.json().catch(() => null));
+    if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
+    if (Object.keys(b.data).length === 0) return c.json({ error: "invalid_body" }, 400);
+    const { disabled } = b.data;
+    const disableAt = deps.now ? sql`${nowOf(deps).toISOString()}::timestamptz` : sql`clock_timestamp()`;
+    const [s] = await deps.db.update(sources).set({
+      rateLimitPerMinute: b.data.rate_limit_per_minute,
+      defaultConsentScope: b.data.default_consent_scope,
+      environment: b.data.environment,
+      disabledAt: disabled === undefined ? undefined : disabled ? sql`coalesce(${sources.disabledAt}, ${disableAt})` : null,
+    }).where(and(eq(sources.id, existing.id), eq(sources.workspaceId, w.id))).returning();
+    if (!s) return c.json({ error: "not_found" }, 404);
+    return c.json({ id: s.id, kind: s.kind, name: s.name, key_prefix: s.keyPrefix, default_consent_scope: s.defaultConsentScope, environment: s.environment, rate_limit_per_minute: s.rateLimitPerMinute, disabled: s.disabledAt !== null });
   });
   admin.post("/workspaces/:ws/sources/:id/credentials", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
