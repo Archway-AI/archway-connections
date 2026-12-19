@@ -39,8 +39,8 @@ import { z } from "zod";
 import { toMajor } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { failAll, httpError, makeScrubber, MoneyMappingSchema, regionOf, request, selectDestinationMoney, sha256Hex } from "@archwayai/connections-sdk";
-import type { DeliveryError, DestinationAdapter, ErrorClass, ItemOutcome, MappedItem, MapResult, SendResult } from "@archwayai/connections-sdk";
-import { buildUserData } from "./user-data.ts";
+import type { DeliveryError, DestinationAdapter, ErrorClass, ItemOutcome, MappedItem, MapResult, RouteCheckResult, SendResult } from "@archwayai/connections-sdk";
+import { buildUserData, userDataInputs } from "./user-data.ts";
 import type { Ga4UserData } from "./user-data.ts";
 
 export const ga4ConfigSchema = z.object({
@@ -200,6 +200,44 @@ function consent(event: ArchwayEvent): Ga4RequestPart["consent"] {
   return Object.keys(out).length ? out : undefined;
 }
 
+function missingRequiredParams(event: ArchwayEvent, name: string): string[] {
+  const required = REQUIRED_PARAMS[name];
+  if (!required) return [];
+  const p = event.properties;
+  const currency = str(p.currency);
+  const valueMinor = num(p.value_minor);
+  const money = Boolean(currency && valueMinor !== undefined);
+  const missing: string[] = [];
+  for (const k of required) {
+    const present =
+      k === "transaction_id" ? str(p.order_id) !== undefined
+        : k === "value" || k === "currency" ? money
+          : k === "search_term" ? str(p.query) !== undefined
+            : false;
+    if (!present) missing.push(k);
+  }
+  return missing;
+}
+
+function route(event: ArchwayEvent, { config }: { config: Ga4Config }): RouteCheckResult {
+  const resolved = vendorName(event, config.eventMap);
+  if ("skip" in resolved) return { kind: "skip", reason: resolved.skip };
+  const name = resolved.name;
+  if (!EVENT_NAME.test(name)) return { kind: "skip", reason: `GA4 event name ${name} is invalid (letters, digits, underscore, starts with a letter, 40 chars at most)` };
+  if (RESERVED_EVENT_NAMES.has(name)) return { kind: "skip", reason: `GA4 event name ${name} is reserved` };
+  const client = clientId(event);
+  if (!client) return { kind: "skip", reason: `no ga client id: GA4 needs the _ga cookie value as client_id and ${event.context.click_ids.ga ? "this one is not <number>.<number>" : "this event has none"}; the instance id is never sent in its place` };
+  const money = selectDestinationMoney(event, config.money);
+  if (money.kind === "skip") return money;
+  const missing = missingRequiredParams(money.event, name);
+  if (missing.length) return { kind: "skip", reason: `GA4 ${name} needs ${missing.join(", ")}` };
+  const inputs = config.includeUserData && event.consent.ad_user_data !== "denied"
+    ? userDataInputs(event.traits, regionOf(event.traits.country, config.defaultCountry))
+    : [];
+  const matchInputs = [client.input, ...(event.identity.user_id ? ["user_id"] : []), ...inputs];
+  return { kind: "item", matchInputs, vendorEventName: name };
+}
+
 function map(event: ArchwayEvent, { config }: { config: Ga4Config }): MapResult {
   const resolved = vendorName(event, config.eventMap);
   if ("skip" in resolved) return { kind: "skip", reason: resolved.skip };
@@ -343,6 +381,7 @@ export const ga4Adapter: DestinationAdapter<Ga4Config> = {
   configSchema: ga4ConfigSchema,
   /** client_id, user_id, consent and user_data are request-level, so all of them form the key. Hashed: the key holds no readable id. */
   groupKey: (item) => sha256Hex(JSON.stringify((item.item as Ga4Item).request)),
+  route: (event, ctx) => route(event, ctx),
   map: (event, ctx) => map(event, ctx),
   /**
    * GA4 dedups only a purchase with the same transaction_id (same user). Every other event has no dedup key, so a resend counts twice. The worker therefore never resends one of those after a lost

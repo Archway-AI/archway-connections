@@ -60,6 +60,9 @@ export type MappedItem = {
 
 export type MapResult = ({ kind: "item" } & Omit<MappedItem, "eventId">) | { kind: "skip"; reason: string };
 
+/** Routing-only outcome (match inputs + vendor event name or skip reason) without building or hashing outbound vendor payloads. */
+export type RouteCheckResult = { kind: "item"; matchInputs: string[]; vendorEventName: string } | { kind: "skip"; reason: string };
+
 export type MapContext<C> = { config: C; testMode: boolean; now: Date };
 
 export type SendContext<C> = {
@@ -107,6 +110,8 @@ export interface DestinationAdapter<C = Record<string, unknown>> {
   idempotent?(item: MappedItem): boolean;
   /** Items with different keys never share a request (GA4: one client id per request). Default: one group. */
   groupKey?(item: MappedItem): string;
+  /** Optional lightweight routing check returning identical `{ kind, matchInputs, vendorEventName, reason }` to `map()` without hashing or constructing vendor bodies. */
+  route?(event: ArchwayEvent, ctx: MapContext<C>): RouteCheckResult;
   map(event: ArchwayEvent, ctx: MapContext<C>): MapResult;
   send(items: MappedItem[], ctx: SendContext<C>): Promise<SendResult>;
   classify(error: DeliveryError): ErrorClass;

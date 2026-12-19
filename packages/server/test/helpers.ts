@@ -22,7 +22,7 @@ export async function createTestDb(opts: { cdpEnabled?: boolean } = {}) {
   await runMigrations(db);
   if (opts.cdpEnabled) await runCdpMigrations(db);
   return {
-    db, url,
+    db, pool, url,
     async drop() {
       await pool.end();
       await admin.query(`drop database ${name} with (force)`);
@@ -75,8 +75,8 @@ export type TestApp = Awaited<ReturnType<typeof createTestApp>>;
 export async function createTestApp(opts: { adapters?: Deps["adapters"]; credentials?: CredentialSource; fetch?: typeof fetch; now?: () => Date; cdpEnabled?: boolean; trustProxy?: boolean; previousSecretKeys?: string[]; ingressGuard?: Deps["ingressGuard"] } = {}) {
   const testDb = await createTestDb({ cdpEnabled: opts.cdpEnabled });
   const vendor = fakeVendor();
-  const deps: Deps = {
-    db: testDb.db, adapters: opts.adapters ?? {}, credentials: opts.credentials ?? new EnvCredentialSource({ CONNECTIONS_FAKE_MARKETING_TOKEN: "tok_marketing_secret_123", CONNECTIONS_FAKE_ANALYTICS_TOKEN: "tok_analytics_secret_456" }),
+  const deps: Deps & { adminKey: string } = {
+    db: testDb.db, pool: testDb.pool, adapters: opts.adapters ?? {}, credentials: opts.credentials ?? new EnvCredentialSource({ CONNECTIONS_FAKE_MARKETING_TOKEN: "tok_marketing_secret_123", CONNECTIONS_FAKE_ANALYTICS_TOKEN: "tok_analytics_secret_456" }),
     fetch: opts.fetch ?? vendor.fetch, secretKey: SECRET_KEY,
     ...(opts.previousSecretKeys ? { previousSecretKeys: opts.previousSecretKeys } : {}),
     ...(opts.ingressGuard ? { ingressGuard: opts.ingressGuard } : {}),

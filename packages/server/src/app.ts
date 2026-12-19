@@ -3,9 +3,9 @@ import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
 import { isIP } from "node:net";
 import { applyBatchIntegrations, applyConsentGate, BatchBody, parseEvent, personKeysOf } from "@archwayai/connections-spec";
-import { buildConnectionsMcpManifest, CONFIG_V1_REVISION_PATTERN, describeAdapter, FilterInputSchema, getConnectionsConfigJsonSchema, makeScrubber, MissingCredentials, scrubDeep } from "@archwayai/connections-sdk";
+import { buildConnectionsMcpManifest, CONFIG_V1_REVISION_PATTERN, DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE, describeAdapter, FilterInputSchema, getConnectionsConfigJsonSchema, makeScrubber, MAX_SOURCE_RATE_LIMIT_PER_MINUTE, MissingCredentials, scrubDeep } from "@archwayai/connections-sdk";
 import type { ActionDestinationAdapter } from "@archwayai/connections-sdk";
-import { and, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { Context } from "hono";
@@ -18,14 +18,14 @@ import { changeDestinations, checkPatch, destinationFilter, Handoff, segmentHand
 import { destinationHealth, listEngineRejections, listEvents, listLog, traceOrder } from "./admin/inspect.ts";
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
-import { destinations, engineRejections, retlSyncs, sources, workspaces } from "./db/schema.ts";
+import { destinations, engineRejections, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
 import { RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
 import { defaultsFor, ingestRaw, storeEngineEvent } from "./ingest.ts";
-import type { SourceRow } from "./ingest.ts";
+import type { PreloadedTrackingPlan, SourceRow } from "./ingest.ts";
 import { AttributionPending, attributeRequest, attributeWebhook, engineRequestMessage, listOrderAttribution, readBatch, recordAttribution } from "./order-attribution.ts";
-import { MemoryRateLimiter, takeSourceSlot } from "./ratelimit.ts";
+import { MemoryRateLimiter, SourceRateLimiter } from "./ratelimit.ts";
 import { erasePerson, listErasures, pruneOnce, retentionFromEnv } from "./lifecycle.ts";
 import { replayRange } from "./replay.ts";
 import { decide } from "./router.ts";
@@ -45,6 +45,22 @@ import { evaluateIngressGuard } from "./ingress-guard.ts";
 import { listTrackingPlans, listTrackingViolations, MAX_TRACKING_VIOLATIONS, putTrackingPlan } from "./contracts/plans.ts";
 import { parseTrackingPlan } from "./contracts/rules.ts";
 import {
+  applyAdminSecurityHeadersToResponse,
+  normalizeUuidLower,
+  PROBE_SECURITY_HEADERS,
+} from "./console-http.ts";
+import {
+  canAccessConnectionsWorkspace,
+  createConnectionsConsoleOidcResolver,
+  createConsoleOidcVerifier,
+  extractBearerToken,
+  isConnectionsAdminDenial,
+  rejectDualCredentials,
+  type ConnectionsAdminPrincipal,
+  type ConnectionsAdminSessionResolver,
+  type ConsoleOidcVerifier,
+} from "./console-oidc.ts";
+import {
   applyWorkspaceConfig,
   applyWorkspaceConfigV1,
   ConfigExportSecretError,
@@ -54,17 +70,86 @@ import {
   exportWorkspaceConfig,
   exportWorkspaceConfigV1,
   validateWorkspaceConfigV1,
+  type ConfigAuditActor,
 } from "./config-as-code.ts";
 
 export const MAX_BODY_BYTES = 512 * 1024;
 export const MAX_ADMIN_BODY_BYTES = 1024 * 1024;
 export const MAX_BATCH_EVENTS = 100;
+export const DEFAULT_READINESS_TIMEOUT_MS = 1_500;
+const READY_STATEMENT_TIMEOUT_MS = 1_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const READ_ONLY_ADMIN_POST_RE = /^\/admin\/v1\/workspaces\/[^/]+\/config\/(?:validate|diff)$/;
+const STATIC_ADMIN_PRINCIPAL: ConnectionsAdminPrincipal = Object.freeze({
+  authSource: "static_key",
+  actor: "admin_api",
+  localRole: "operator",
+  scope: "all",
+  allowedTenantIds: "all",
+  tenantId: null,
+});
+
+function normalizePathNoTrailingSlash(rawPath: string): string {
+  return rawPath.length > 1 ? rawPath.replace(/\/+$/, "") || "/" : rawPath;
+}
+
+export function isProbeSurfacePath(rawPath: string): boolean {
+  const path = normalizePathNoTrailingSlash(rawPath);
+  return (
+    path === "/healthz" ||
+    path === "/readyz" ||
+    path === "/v1/config/schema.json" ||
+    path === "/mcp/manifest"
+  );
+}
+
+export function isAdminSurfacePath(rawPath: string): boolean {
+  const path = normalizePathNoTrailingSlash(rawPath);
+  return (
+    path === "/admin/v1" ||
+    path.startsWith("/admin/v1/") ||
+    path === "/metrics" ||
+    path === "/v1/config" ||
+    (path.startsWith("/v1/config/") && path !== "/v1/config/schema.json")
+  );
+}
+
+function applyProbeSecurityHeadersToResponse(response: Response): Response {
+  try {
+    for (const [k, v] of Object.entries(PROBE_SECURITY_HEADERS)) {
+      response.headers.set(k, v);
+    }
+    return response;
+  } catch {
+    const headers = new Headers(response.headers);
+    for (const [k, v] of Object.entries(PROBE_SECURITY_HEADERS)) {
+      headers.set(k, v);
+    }
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
+}
+
+function decorateSurfaceResponse(path: string, response: Response): Response {
+  if (isAdminSurfacePath(path)) return applyAdminSecurityHeadersToResponse(response);
+  if (isProbeSurfacePath(path)) return applyProbeSecurityHeadersToResponse(response);
+  return response;
+}
+
+function auditActorOf(principal: ConnectionsAdminPrincipal): ConfigAuditActor | undefined {
+  if (principal.authSource === "console_oidc") {
+    return { actorKind: "person", actorId: principal.actor };
+  }
+  return undefined;
+}
 const decompress = promisify(gunzip);
 const ENGINE_RATE_LIMIT_PER_MIN = 600;
 const ENGINE_PREAUTH_RATE_LIMIT_PER_MIN = 1200;
 
-type Env = { Variables: { source: SourceRow; parsedBody?: unknown; hasParsedBody?: boolean; /** The slot that the middleware took for a POST to a collection route, which answers 429 after the step (see `admit`). */ slot?: { ok: boolean; retryAfterSec: number } } };
+type Env = { Variables: { source: SourceRow; preloadedPlan?: PreloadedTrackingPlan; parsedBody?: unknown; hasParsedBody?: boolean; /** The slot that the middleware took for a POST to a collection route, which answers 429 after the step (see `admit`). */ slot?: { ok: boolean; retryAfterSec: number } } };
 
 function clientIp(c: Context, trustProxy: boolean): string | undefined {
   if (!trustProxy) return undefined;
@@ -177,13 +262,44 @@ function hasV1ApplySignals(c: Context, body: unknown): boolean {
   return isPlainRecord(inner) && "schema" in inner;
 }
 
-async function resolveWorkspaceByRef(deps: Deps, ref: string) {
+async function resolveWorkspaceById(deps: Deps, idLower: string) {
+  const normalized = normalizeUuidLower(idLower);
+  if (!normalized) return undefined;
+  const [ws] = await deps.db
+    .select()
+    .from(workspaces)
+    .where(eq(workspaces.id, normalized))
+    .limit(1);
+  return ws && ws.id.toLowerCase() === normalized ? ws : undefined;
+}
+
+async function resolveWorkspaceByRef(
+  deps: Deps,
+  ref: string,
+  options?: { readonly strictUuidIdOnly?: boolean },
+) {
   const isUuid = UUID_RE.test(ref);
-  if (!isUuid && !/^[a-z0-9][a-z0-9-]{1,62}$/.test(ref)) return undefined;
+  const normalizedRef = isUuid ? ref.toLowerCase() : ref;
+  if (isUuid) {
+    if (options?.strictUuidIdOnly) {
+      return resolveWorkspaceById(deps, normalizedRef);
+    }
+    // Preserve 404 on ambiguous UUID/slug collision in static admin-key mode,
+    // while never falling back to a slug-only row whose id !== normalizedRef.
+    const matches = await deps.db
+      .select()
+      .from(workspaces)
+      .where(or(eq(workspaces.id, normalizedRef), eq(workspaces.slug, normalizedRef)))
+      .limit(2);
+    return matches.length === 1 && matches[0]!.id.toLowerCase() === normalizedRef
+      ? matches[0]
+      : undefined;
+  }
+  if (!/^[a-z0-9][a-z0-9-]{1,62}$/.test(normalizedRef)) return undefined;
   const matches = await deps.db
     .select()
     .from(workspaces)
-    .where(isUuid ? or(eq(workspaces.id, ref), eq(workspaces.slug, ref)) : eq(workspaces.slug, ref))
+    .where(eq(workspaces.slug, normalizedRef))
     .limit(2);
   return matches.length === 1 ? matches[0] : undefined;
 }
@@ -297,7 +413,13 @@ async function handleConfigV1Diff(c: Context, deps: Deps, workspaceId: string, p
   }
 }
 
-async function handleConfigV1Apply(c: Context, deps: Deps, workspaceId: string, preParsedBody?: unknown) {
+async function handleConfigV1Apply(
+  c: Context,
+  deps: Deps,
+  workspaceId: string,
+  preParsedBody?: unknown,
+  auditActor?: ConfigAuditActor,
+) {
   const body = preParsedBody !== undefined ? preParsedBody : await c.req.json().catch(() => null);
   if (!isPlainRecord(body)) {
     return c.json({ error: { code: "INVALID_BODY", message: "Request body must be a JSON object" } }, 400);
@@ -403,6 +525,7 @@ async function handleConfigV1Apply(c: Context, deps: Deps, workspaceId: string, 
       expectedRevision,
       expectedPlanHash,
       idempotencyKey,
+      ...(auditActor ? { auditActor } : {}),
     });
     if (!res.ok) {
       if (res.cdpDisabled) return c.json({ error: { code: "CDP_DISABLED", message: "CDP is disabled on this server" } }, 404);
@@ -431,20 +554,216 @@ async function handleConfigV1Apply(c: Context, deps: Deps, workspaceId: string, 
 }
 
 export function createApp(deps: Deps) {
+  const hasStaticAdminKey = typeof deps.adminKey === "string" && deps.adminKey.trim().length > 0;
+  if (deps.consoleOidc && deps.consoleOidcVerifier) {
+    throw new Error("Ambiguous admin auth configuration: set consoleOidc or consoleOidcVerifier, not both.");
+  }
+  if ((deps.consoleOidc || deps.consoleOidcVerifier) && hasStaticAdminKey) {
+    throw new Error("Ambiguous admin auth configuration: Console OIDC cannot coexist with static adminKey.");
+  }
+  if (deps.consoleOidc?.storeScope === "none" || deps.consoleOidcVerifier?.storeScope === "none") {
+    throw new Error('Connections Console OIDC does not support storeScope "none".');
+  }
+
+  const readinessTimeoutMs = deps.readinessTimeoutMs ?? DEFAULT_READINESS_TIMEOUT_MS;
+  if (!Number.isInteger(readinessTimeoutMs) || readinessTimeoutMs < 100 || readinessTimeoutMs > 15_000) {
+    throw new Error("Invalid readinessTimeoutMs (must be integer 100..15000).");
+  }
+
+  const sharedOidcVerifier: ConsoleOidcVerifier | null = deps.consoleOidcVerifier
+    ? deps.consoleOidcVerifier
+    : deps.consoleOidc
+      ? createConsoleOidcVerifier(deps.consoleOidc, deps.consoleOidcOptions)
+      : null;
+  const oidcResolver: ConnectionsAdminSessionResolver | null = sharedOidcVerifier
+    ? createConnectionsConsoleOidcResolver(sharedOidcVerifier)
+    : null;
+
+  let inflightReadinessProbe: Promise<boolean> | undefined;
+
+  async function probeDatabaseReadiness(): Promise<boolean> {
+    if (deps.readinessCheck) {
+      return Boolean(await deps.readinessCheck());
+    }
+    const pgPool =
+      deps.pool ??
+      (deps.db as unknown as {
+        $client?: {
+          connect?: () => Promise<{
+            query(q: string, p?: readonly unknown[]): Promise<unknown>;
+            release(destroy?: boolean): void;
+          }>;
+        };
+      }).$client;
+    if (pgPool && typeof pgPool.connect === "function") {
+      const client = await pgPool.connect();
+      let broken = false;
+      try {
+        await client.query("BEGIN READ ONLY");
+        await client.query("SELECT set_config('statement_timeout', $1, true)", [
+          String(READY_STATEMENT_TIMEOUT_MS),
+        ]);
+        await client.query("SELECT 1");
+        await client.query("COMMIT");
+        return true;
+      } catch {
+        broken = true;
+        return false;
+      } finally {
+        client.release(broken);
+      }
+    }
+    await deps.db.execute(sql`SELECT 1`);
+    return true;
+  }
+
+  function startOrReuseReadinessProbe(): Promise<boolean> {
+    if (inflightReadinessProbe) return inflightReadinessProbe;
+    const probe = Promise.resolve()
+      .then(() => probeDatabaseReadiness())
+      .then(
+        (ok) => ok === true,
+        () => false,
+      )
+      .finally(() => {
+        if (inflightReadinessProbe === probe) inflightReadinessProbe = undefined;
+      });
+    inflightReadinessProbe = probe;
+    return probe;
+  }
+
+  async function checkReadinessSingleFlight(): Promise<boolean> {
+    const probe = startOrReuseReadinessProbe();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), readinessTimeoutMs);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([probe, timeout]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  type AdminAuthOutcome =
+    | { readonly ok: true; readonly principal: ConnectionsAdminPrincipal }
+    | { readonly ok: false; readonly response: Response };
+
+  const resolveAdminCaller = async (c: Context): Promise<AdminAuthOutcome> => {
+    const dual = rejectDualCredentials(c.req.raw.headers);
+    if (!dual.ok) {
+      return { ok: false, response: c.json({ error: dual.error }, dual.status) };
+    }
+    const token = extractBearerToken(c.req.raw.headers);
+    if (!token) {
+      return { ok: false, response: c.json({ error: "unauthorized" }, 401) };
+    }
+    if (oidcResolver) {
+      const resolved = await oidcResolver(token);
+      if (resolved === null) {
+        return { ok: false, response: c.json({ error: "unauthorized" }, 401) };
+      }
+      if (isConnectionsAdminDenial(resolved)) {
+        return { ok: false, response: c.json({ error: resolved.error }, resolved.status) };
+      }
+      return { ok: true, principal: resolved };
+    }
+    if (hasStaticAdminKey && deps.adminKey && safeEqual(token, deps.adminKey)) {
+      return { ok: true, principal: STATIC_ADMIN_PRINCIPAL };
+    }
+    return { ok: false, response: c.json({ error: "unauthorized" }, 401) };
+  };
+
+  const rejectConflictingStoreHeader = (
+    c: Context,
+    principal: ConnectionsAdminPrincipal,
+  ): Response | null => {
+    if (principal.allowedTenantIds === "all") return null;
+    const rawStoreId = c.req.header("x-store-id");
+    if (rawStoreId !== undefined) {
+      const trimmed = rawStoreId.trim();
+      const normalized = normalizeUuidLower(trimmed) ?? trimmed;
+      if (!principal.storeId || normalized !== principal.storeId) {
+        return c.json({ error: "forbidden" }, 403);
+      }
+    }
+    return null;
+  };
+
+  const rejectConflictingWorkspaceHeaders = (
+    c: Context,
+    principal: ConnectionsAdminPrincipal,
+    target: { readonly id: string; readonly slug?: string },
+  ): Response | null => {
+    if (principal.allowedTenantIds === "all") return null;
+    const targetIdLower = normalizeUuidLower(target.id);
+    if (!targetIdLower) return c.json({ error: "forbidden" }, 403);
+    for (const headerName of ["x-archway-workspace", "x-archway-workspace-id", "x-workspace-id"] as const) {
+      const rawVal = c.req.header(headerName);
+      if (rawVal === undefined) continue;
+      const trimmed = rawVal.trim();
+      if (!trimmed) return c.json({ error: "forbidden" }, 403);
+      const asUuid = normalizeUuidLower(trimmed);
+      if (asUuid !== null) {
+        if (asUuid !== targetIdLower) return c.json({ error: "forbidden" }, 403);
+      } else if (!target.slug || trimmed !== target.slug) {
+        return c.json({ error: "forbidden" }, 403);
+      }
+    }
+    return rejectConflictingStoreHeader(c, principal);
+  };
+
+  const rejectConflictingUuidOnlyHeadersBeforeDb = (
+    c: Context,
+    principal: ConnectionsAdminPrincipal,
+    targetIdLower: string,
+  ): Response | null => {
+    if (principal.allowedTenantIds === "all") return null;
+    for (const headerName of ["x-archway-workspace", "x-archway-workspace-id", "x-workspace-id"] as const) {
+      const rawVal = c.req.header(headerName);
+      if (rawVal === undefined) continue;
+      const trimmed = rawVal.trim();
+      if (!trimmed) return c.json({ error: "forbidden" }, 403);
+      const asUuid = normalizeUuidLower(trimmed);
+      if (asUuid !== null && asUuid !== targetIdLower) {
+        return c.json({ error: "forbidden" }, 403);
+      }
+    }
+    return rejectConflictingStoreHeader(c, principal);
+  };
+
   const app = new Hono<Env>();
+
+  app.use("*", async (c, next) => {
+    await next();
+    if (c.res) {
+      c.res = decorateSurfaceResponse(c.req.path, c.res);
+    }
+  });
+
+  app.notFound((c) => decorateSurfaceResponse(c.req.path, c.json({ error: "not_found" }, 404)));
 
   // The one place an unexpected error ends. Hono's default prints the error, and a database error carries the failing statement with its parameters: a producer's raw email,
   // phone and name. This handler logs the class and code only, never the message, the request body, the query string or any parameter, and answers with no detail.
   app.onError((err, c) => {
-    if (err instanceof HTTPException) return err.getResponse();
+    if (err instanceof HTTPException) {
+      return decorateSurfaceResponse(c.req.path, err.getResponse());
+    }
     // The step that records refusals and attribution facts failed and rolled back. Nothing of the request was stored, so the sender sends it again.
-    if (err instanceof AttributionPending) return c.json({ error: "retry" }, 503, { "retry-after": "1" });
+    if (err instanceof AttributionPending) return decorateSurfaceResponse(c.req.path, c.json({ error: "retry" }, 503, { "retry-after": "1" }));
     const line = { level: "error", msg: "request failed", method: c.req.method, path: c.req.path.startsWith("/v1/projects/") ? "/v1/projects/:key/settings" : c.req.path, ...errorFacts(err) };
     if (deps.log) deps.log(line); else process.stderr.write(JSON.stringify(line) + "\n");
-    return c.json({ error: "internal_error" }, 500);
+    return decorateSurfaceResponse(c.req.path, c.json({ error: "internal_error" }, 500));
   });
 
   app.get("/healthz", (c) => c.json({ ok: true }));
+  app.get("/readyz", async (c) => {
+    const ready = await checkReadinessSingleFlight();
+    return ready
+      ? c.json({ ready: true }, 200)
+      : c.json({ ready: false, error: "readiness_unavailable" }, 503);
+  });
   app.get("/v1/config/schema.json", (c) => {
     c.header("cache-control", "no-store");
     return c.json(getConnectionsConfigJsonSchema());
@@ -454,25 +773,25 @@ export function createApp(deps: Deps) {
     return c.json(buildConnectionsMcpManifest());
   });
 
-  const requireV1AdminAuth = (c: Context): Response | null => {
-    const auth = c.req.header("authorization") ?? "";
-    if (!deps.adminKey || !safeEqual(auth, `Bearer ${deps.adminKey}`)) {
-      return c.json({ error: "unauthorized" }, 401);
-    }
-    return null;
-  };
   const resolveV1WorkspaceHeaderOrQuery = async (
     c: Context,
+    principal: ConnectionsAdminPrincipal,
     required: boolean,
   ): Promise<{ readonly ok: true; readonly workspaceId?: string } | { readonly ok: false; readonly res: Response }> => {
+    const storeConflict = rejectConflictingStoreHeader(c, principal);
+    if (storeConflict) return { ok: false, res: storeConflict };
+
     const headerWsRaw = c.req.header("x-archway-workspace");
     if (headerWsRaw !== undefined && !headerWsRaw.trim()) {
       return {
         ok: false,
-        res: c.json(
-          { error: { code: "WORKSPACE_CONFLICT", message: "X-Archway-Workspace header must not be empty" } },
-          400,
-        ),
+        res:
+          principal.allowedTenantIds !== "all"
+            ? c.json({ error: "forbidden" }, 403)
+            : c.json(
+                { error: { code: "WORKSPACE_CONFLICT", message: "X-Archway-Workspace header must not be empty" } },
+                400,
+              ),
       };
     }
     const headerWs = headerWsRaw?.trim() || undefined;
@@ -483,10 +802,13 @@ export function createApp(deps: Deps) {
       if (!trimmed) {
         return {
           ok: false,
-          res: c.json(
-            { error: { code: "WORKSPACE_CONFLICT", message: "workspace query parameter must not be empty" } },
-            400,
-          ),
+          res:
+            principal.allowedTenantIds !== "all"
+              ? c.json({ error: "forbidden" }, 403)
+              : c.json(
+                  { error: { code: "WORKSPACE_CONFLICT", message: "workspace query parameter must not be empty" } },
+                  400,
+                ),
         };
       }
       trimmedQueryValues.push(trimmed);
@@ -495,23 +817,122 @@ export function createApp(deps: Deps) {
     if (distinctQueryValues.length > 1) {
       return {
         ok: false,
-        res: c.json(
-          { error: { code: "WORKSPACE_CONFLICT", message: "Multiple distinct workspace query parameters are not allowed" } },
-          400,
-        ),
+        res:
+          principal.allowedTenantIds !== "all"
+            ? c.json({ error: "forbidden" }, 403)
+            : c.json(
+                { error: { code: "WORKSPACE_CONFLICT", message: "Multiple distinct workspace query parameters are not allowed" } },
+                400,
+              ),
       };
     }
     const queryWs = distinctQueryValues[0];
-    if (headerWs && queryWs && headerWs !== queryWs) {
-      return {
-        ok: false,
-        res: c.json(
-          { error: { code: "WORKSPACE_CONFLICT", message: "X-Archway-Workspace header and workspace query parameter must match" } },
-          400,
-        ),
-      };
+    if (headerWs && queryWs) {
+      const headerUuid = normalizeUuidLower(headerWs);
+      const queryUuid = normalizeUuidLower(queryWs);
+      const same = headerWs === queryWs || (headerUuid !== null && headerUuid === queryUuid);
+      if (!same) {
+        return {
+          ok: false,
+          res:
+            principal.allowedTenantIds !== "all"
+              ? c.json({ error: "forbidden" }, 403)
+              : c.json(
+                  { error: { code: "WORKSPACE_CONFLICT", message: "X-Archway-Workspace header and workspace query parameter must match" } },
+                  400,
+                ),
+        };
+      }
     }
     const ref = headerWs ?? queryWs;
+
+    if (principal.allowedTenantIds !== "all") {
+      if (!ref) {
+        if (principal.scope === "store" && principal.tenantId) {
+          const expectedIdLower = normalizeUuidLower(principal.tenantId);
+          if (!expectedIdLower || !canAccessConnectionsWorkspace(principal, expectedIdLower)) {
+            return { ok: false, res: c.json({ error: "forbidden" }, 403) };
+          }
+          const preConflict = rejectConflictingUuidOnlyHeadersBeforeDb(c, principal, expectedIdLower);
+          if (preConflict) return { ok: false, res: preConflict };
+          const ws = await resolveWorkspaceById(deps, expectedIdLower);
+          if (!ws) return { ok: false, res: c.json({ error: "not_found" }, 404) };
+          if (ws.id.toLowerCase() !== expectedIdLower || !canAccessConnectionsWorkspace(principal, ws.id)) {
+            return { ok: false, res: c.json({ error: "forbidden" }, 403) };
+          }
+          const hdrConflict = rejectConflictingWorkspaceHeaders(c, principal, { id: ws.id, slug: ws.slug });
+          if (hdrConflict) return { ok: false, res: hdrConflict };
+          return { ok: true, workspaceId: ws.id };
+        }
+        // Org-scoped principal without explicit `X-Archway-Workspace` / `?workspace=`:
+        // Resolve every present `x-archway-workspace-id` / `x-workspace-id` header to a canonical
+        // workspace UUID, enforce `canAccessConnectionsWorkspace`, and reject any conflict (`403`).
+        const observedWorkspaceIds = new Set<string>();
+        for (const headerName of ["x-archway-workspace-id", "x-workspace-id"] as const) {
+          const rawVal = c.req.header(headerName);
+          if (rawVal === undefined) continue;
+          const trimmed = rawVal.trim();
+          if (!trimmed) return { ok: false, res: c.json({ error: "forbidden" }, 403) };
+          if (UUID_RE.test(trimmed)) {
+            const idLower = normalizeUuidLower(trimmed)!;
+            if (!canAccessConnectionsWorkspace(principal, idLower)) {
+              return { ok: false, res: c.json({ error: "forbidden" }, 403) };
+            }
+            const ws = await resolveWorkspaceById(deps, idLower);
+            if (!ws || ws.id.toLowerCase() !== idLower || !canAccessConnectionsWorkspace(principal, ws.id)) {
+              return { ok: false, res: c.json({ error: "forbidden" }, 403) };
+            }
+            observedWorkspaceIds.add(ws.id.toLowerCase());
+          } else {
+            const ws = await resolveWorkspaceByRef(deps, trimmed, { strictUuidIdOnly: true });
+            if (!ws || !canAccessConnectionsWorkspace(principal, ws.id)) {
+              return { ok: false, res: c.json({ error: "forbidden" }, 403) };
+            }
+            observedWorkspaceIds.add(ws.id.toLowerCase());
+          }
+          if (observedWorkspaceIds.size > 1) {
+            return { ok: false, res: c.json({ error: "forbidden" }, 403) };
+          }
+        }
+        if (required) {
+          return {
+            ok: false,
+            res: c.json(
+              { error: { code: "WORKSPACE_REQUIRED", message: "Provide target workspace via X-Archway-Workspace header or workspace query parameter" } },
+              400,
+            ),
+          };
+        }
+        return { ok: true, workspaceId: undefined };
+      }
+
+      if (UUID_RE.test(ref)) {
+        const refLower = normalizeUuidLower(ref)!;
+        if (!canAccessConnectionsWorkspace(principal, refLower)) {
+          return { ok: false, res: c.json({ error: "forbidden" }, 403) };
+        }
+        const preConflict = rejectConflictingUuidOnlyHeadersBeforeDb(c, principal, refLower);
+        if (preConflict) return { ok: false, res: preConflict };
+        const ws = await resolveWorkspaceById(deps, refLower);
+        if (!ws) return { ok: false, res: c.json({ error: "not_found" }, 404) };
+        if (ws.id.toLowerCase() !== refLower || !canAccessConnectionsWorkspace(principal, ws.id)) {
+          return { ok: false, res: c.json({ error: "forbidden" }, 403) };
+        }
+        const hdrConflict = rejectConflictingWorkspaceHeaders(c, principal, { id: ws.id, slug: ws.slug });
+        if (hdrConflict) return { ok: false, res: hdrConflict };
+        return { ok: true, workspaceId: ws.id };
+      }
+
+      // Slug (or non-UUID) reference under Console OIDC: zero cross-tenant existence oracle (`403`).
+      const ws = await resolveWorkspaceByRef(deps, ref, { strictUuidIdOnly: true });
+      if (!ws || !canAccessConnectionsWorkspace(principal, ws.id)) {
+        return { ok: false, res: c.json({ error: "forbidden" }, 403) };
+      }
+      const hdrConflict = rejectConflictingWorkspaceHeaders(c, principal, { id: ws.id, slug: ws.slug });
+      if (hdrConflict) return { ok: false, res: hdrConflict };
+      return { ok: true, workspaceId: ws.id };
+    }
+
     if (!ref) {
       if (required) {
         return {
@@ -530,37 +951,52 @@ export function createApp(deps: Deps) {
   };
 
   app.get("/v1/config/export", async (c) => {
-    const denied = requireV1AdminAuth(c);
-    if (denied) return denied;
-    const target = await resolveV1WorkspaceHeaderOrQuery(c, true);
+    const auth = await resolveAdminCaller(c);
+    if (!auth.ok) return auth.response;
+    const target = await resolveV1WorkspaceHeaderOrQuery(c, auth.principal, true);
     if (!target.ok) return target.res;
     return handleConfigV1Export(c, deps, target.workspaceId!);
   });
   app.post("/v1/config/validate", bodyLimit({ maxSize: MAX_ADMIN_BODY_BYTES, onError: adminTooLarge }), async (c) => {
-    const denied = requireV1AdminAuth(c);
-    if (denied) return denied;
-    const target = await resolveV1WorkspaceHeaderOrQuery(c, false);
+    const auth = await resolveAdminCaller(c);
+    if (!auth.ok) return auth.response;
+    const target = await resolveV1WorkspaceHeaderOrQuery(c, auth.principal, false);
     if (!target.ok) return target.res;
     return handleConfigV1Validate(c, deps, target.workspaceId);
   });
   app.post("/v1/config/diff", bodyLimit({ maxSize: MAX_ADMIN_BODY_BYTES, onError: adminTooLarge }), async (c) => {
-    const denied = requireV1AdminAuth(c);
-    if (denied) return denied;
-    const target = await resolveV1WorkspaceHeaderOrQuery(c, true);
+    const auth = await resolveAdminCaller(c);
+    if (!auth.ok) return auth.response;
+    const target = await resolveV1WorkspaceHeaderOrQuery(c, auth.principal, true);
     if (!target.ok) return target.res;
     return handleConfigV1Diff(c, deps, target.workspaceId!);
   });
   app.post("/v1/config/apply", bodyLimit({ maxSize: MAX_ADMIN_BODY_BYTES, onError: adminTooLarge }), async (c) => {
-    const denied = requireV1AdminAuth(c);
-    if (denied) return denied;
-    const target = await resolveV1WorkspaceHeaderOrQuery(c, true);
+    const auth = await resolveAdminCaller(c);
+    if (!auth.ok) return auth.response;
+    if (auth.principal.localRole === "read_only") {
+      return c.json({ error: "forbidden" }, 403);
+    }
+    const target = await resolveV1WorkspaceHeaderOrQuery(c, auth.principal, true);
     if (!target.ok) return target.res;
-    return handleConfigV1Apply(c, deps, target.workspaceId!);
+    return handleConfigV1Apply(c, deps, target.workspaceId!, undefined, auditActorOf(auth.principal));
   });
+  // Keep non-GET /v1/config/schema.json and unmatched /v1/config/* routes from falling through into public write-key ingest auth.
+  app.all("/v1/config/schema.json", (c) => c.json({ error: "not_found" }, 404));
+  app.all("/v1/config", (c) => c.json({ error: "not_found" }, 404));
+  app.all("/v1/config/*", (c) => c.json({ error: "not_found" }, 404));
 
   const { flushPendingLinkClicks } = mountPublicLinkRoutes(app, deps);
   app.get("/metrics", async (c) => {
-    if (!deps.adminKey || !safeEqual(c.req.header("authorization") ?? "", `Bearer ${deps.adminKey}`)) return c.json({ error: "unauthorized" }, 401);
+    const auth = await resolveAdminCaller(c);
+    if (!auth.ok) return auth.response;
+    if (auth.principal.authSource === "console_oidc") {
+      const storeConflict = rejectConflictingStoreHeader(c, auth.principal);
+      if (storeConflict) return storeConflict;
+      if (auth.principal.scope !== "org" || auth.principal.localRole !== "operator") {
+        return c.json({ error: "forbidden" }, 403);
+      }
+    }
     return c.text(await renderMetrics(deps.db, deps.metrics ?? new Metrics(), nowOf(deps)), 200, { "content-type": "text/plain; version=0.0.4" });
   });
 
@@ -587,6 +1023,7 @@ export function createApp(deps: Deps) {
     return refused(c, c.var.slot);
   };
   pub.use("*", bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge }));
+  const sourceLimiter = new SourceRateLimiter();
   pub.use("*", async (c, next) => {
     const encoding = c.req.header("content-encoding")?.toLowerCase();
     if (encoding && encoding !== "identity") {
@@ -610,11 +1047,42 @@ export function createApp(deps: Deps) {
       }
     }
     if (!key) return c.json({ error: "unauthorized" }, 401);
-    const [source] = await deps.db.select().from(sources).where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt)));
+    let source: SourceRow | undefined;
+    let preloadedPlan: PreloadedTrackingPlan | undefined;
+    if (!deps.ingressGuard && c.req.method === "POST") {
+      const [authRow] = await deps.db
+        .select({
+          source: sources,
+          planId: trackingPlans.id,
+          planVersion: trackingPlans.version,
+          planMode: trackingPlans.enforcementMode,
+          planRules: trackingPlans.rulesJson,
+        })
+        .from(sources)
+        .leftJoin(
+          trackingPlans,
+          and(eq(trackingPlans.workspaceId, sources.workspaceId), sql`${trackingPlans.status} = 'active'`),
+        )
+        .where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt)));
+      source = authRow?.source;
+      if (authRow) {
+        preloadedPlan = {
+          loaded: true,
+          raw: authRow.planId && authRow.planMode && authRow.planVersion !== null
+            ? { id: authRow.planId, version: authRow.planVersion, mode: authRow.planMode, rules: authRow.planRules }
+            : undefined,
+        };
+      }
+    } else {
+      const [row] = await deps.db.select().from(sources).where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt)));
+      source = row;
+    }
     if (!source || (source.kind !== "http" && source.kind !== "pixel")) return c.json({ error: "unauthorized" }, 401);
     // The slot is taken here for every route, directly after the source is found, as on main: two requests that overlap take their slots in the order in which their sources were found.
-    const gate = await takeSourceSlot(deps.db, source.id, source.rateLimitPerMinute, nowOf(deps));
+    const gate = await sourceLimiter.take(deps.db, source.id, source.rateLimitPerMinute, nowOf(deps));
+    if (gate.disabled) return c.json({ error: "unauthorized" }, 401);
     c.set("source", source);
+    if (preloadedPlan) c.set("preloadedPlan", preloadedPlan);
     if (c.req.method === "POST" && collectionPathSet.has(c.req.path)) {
       // A collection route keeps the result and answers after its step has recorded what the request states.
       c.set("slot", gate);
@@ -692,7 +1160,7 @@ export function createApp(deps: Deps) {
       : [body];
     const { kept, dropped } = filterWithIngressGuard(c.var.source, messages, reqMeta);
     if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
-    const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta));
+    const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta, undefined, c.var.preloadedPlan));
     return c.json(s.body, s.status);
   };
   const handleBatch = async (c: Context<Env>) => {
@@ -705,7 +1173,7 @@ export function createApp(deps: Deps) {
     const reqMeta = { ...meta(c), sentAt: body.data.sentAt };
     const { kept, dropped } = filterWithIngressGuard(c.var.source, body.data.events, reqMeta);
     if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
-    const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta, body.data.consent));
+    const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta, body.data.consent, c.var.preloadedPlan));
     return c.json({ ...s.body, ...(dropped.length > 0 ? { dropped: (s.body.dropped ?? 0) + dropped.length, results: [...s.body.results, ...dropped] } : {}) }, s.status);
   };
   const handleTyped = (type: "identify" | "page" | "screen" | "group" | "alias" | "consent", eventName: string, prefix: string) => async (c: Context<Env>) => {
@@ -718,7 +1186,7 @@ export function createApp(deps: Deps) {
     const raw = { ...body, type, event_name: eventName, event_id: eventIdOf(body, prefix) };
     const { kept, dropped } = filterWithIngressGuard(c.var.source, [raw], reqMeta);
     if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
-    const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta));
+    const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta, undefined, c.var.preloadedPlan));
     return c.json(s.body, s.status);
   };
 
@@ -755,7 +1223,8 @@ export function createApp(deps: Deps) {
     if (!verified) return unauthorized();
     const { source, payload, occurredAt } = verified;
     // The slot is taken here, directly after the authentication, as on main. What the webhook states is recorded before the answer: an over-cap webhook answers 429 and stores no event, and its statements stay.
-    const slot = await takeSourceSlot(deps.db, source.id, source.rateLimitPerMinute, now);
+    const slot = await sourceLimiter.take(deps.db, source.id, source.rateLimitPerMinute, nowOf(deps));
+    if (slot.disabled) return unauthorized();
     // The mapper runs here in a guard of its own, and runs again below as it always did, after the answer of the slot.
     let read: ReturnType<typeof mapWebhook> | undefined;
     try { read = mapWebhook(provider, c.req.header("x-shopify-topic") ?? "", payload, occurredAt, source.id, source.defaultConsentScope); } catch { /* the step reads nothing of a body that the mapper cannot read */ }
@@ -850,7 +1319,8 @@ export function createApp(deps: Deps) {
     const [source] = await deps.db.select({ id: sources.id, limit: sources.rateLimitPerMinute }).from(sources)
       .where(and(eq(sources.kind, "pixel"), eq(sources.keyHash, sha256Hex(apiKey)), isNull(sources.disabledAt)));
     if (!source) return c.json({ error: "unauthorized" }, 401);
-    const gate = await takeSourceSlot(deps.db, source.id, source.limit, nowOf(deps));
+    const gate = await sourceLimiter.take(deps.db, source.id, source.limit, nowOf(deps));
+    if (gate.disabled) return c.json({ error: "unauthorized" }, 401);
     if (!gate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
     return c.json({ integrations: { "Segment.io": { apiKey } }, metrics: { sampleRate: 0 } });
   });
@@ -891,7 +1361,13 @@ export function createApp(deps: Deps) {
   }
 
   app.get("/admin/money", () => moneyPage());
-  app.route("/admin/v1", adminApp(deps));
+  app.route("/admin/v1", adminApp(deps, {
+    resolveAdminCaller,
+    rejectConflictingStoreHeader,
+    rejectConflictingWorkspaceHeaders,
+    rejectConflictingUuidOnlyHeadersBeforeDb,
+    strictUuidIdOnly: Boolean(oidcResolver),
+  }));
   return Object.assign(app, {
     flushLinks: flushPendingLinkClicks,
     flushPendingLinkClicks,
@@ -930,17 +1406,128 @@ const SAMPLE_PURCHASE = (now: Date) => ({
   consent: { scope: "marketing" }, properties: { order_id: `test-${Date.now()}`, currency: "USD", value_minor: 1999, revenue_minor: 1999, order_total_minor: 2199, tax_minor: 200, items: [{ item_id: "sku-1", quantity: 1, price_minor: 1999, name: "Test item" }] },
 });
 
-function adminApp(deps: Deps) {
+type AdminAppHelpers = {
+  readonly resolveAdminCaller: (c: Context) => Promise<
+    | { readonly ok: true; readonly principal: ConnectionsAdminPrincipal }
+    | { readonly ok: false; readonly response: Response }
+  >;
+  readonly rejectConflictingStoreHeader: (c: Context, principal: ConnectionsAdminPrincipal) => Response | null;
+  readonly rejectConflictingWorkspaceHeaders: (
+    c: Context,
+    principal: ConnectionsAdminPrincipal,
+    target: { readonly id: string; readonly slug?: string },
+  ) => Response | null;
+  readonly rejectConflictingUuidOnlyHeadersBeforeDb: (
+    c: Context,
+    principal: ConnectionsAdminPrincipal,
+    targetIdLower: string,
+  ) => Response | null;
+  readonly strictUuidIdOnly: boolean;
+};
+
+function adminApp(deps: Deps, helpers: AdminAppHelpers) {
   const admin = new Hono();
+  const principalByRequest = new WeakMap<Request, ConnectionsAdminPrincipal>();
+  const guardedWorkspaceRequests = new WeakSet<Request>();
+  const getAuditActor = (c: Context): ConfigAuditActor | undefined => {
+    const p = principalByRequest.get(c.req.raw);
+    return p ? auditActorOf(p) : undefined;
+  };
+
   admin.use("*", bodyLimit({ maxSize: MAX_ADMIN_BODY_BYTES, onError: adminTooLarge }));
   admin.use("*", async (c, next) => {
-    const auth = c.req.header("authorization") ?? "";
-    if (!deps.adminKey || !safeEqual(auth, `Bearer ${deps.adminKey}`)) return c.json({ error: "unauthorized" }, 401);
+    const auth = await helpers.resolveAdminCaller(c);
+    if (!auth.ok) return auth.response;
+    principalByRequest.set(c.req.raw, auth.principal);
+    if (auth.principal.allowedTenantIds !== "all") {
+      const storeConflict = helpers.rejectConflictingStoreHeader(c, auth.principal);
+      if (storeConflict) return storeConflict;
+      const method = c.req.method.toUpperCase();
+      const normPath = normalizePathNoTrailingSlash(c.req.path);
+      if (
+        auth.principal.localRole === "read_only" &&
+        method !== "GET" &&
+        method !== "HEAD" &&
+        !(method === "POST" && READ_ONLY_ADMIN_POST_RE.test(normPath))
+      ) {
+        return c.json({ error: "forbidden" }, 403);
+      }
+    }
     await next();
   });
 
+  const guardWorkspaceRequest = async (c: Context, next: () => Promise<void>) => {
+    if (guardedWorkspaceRequests.has(c.req.raw)) {
+      await next();
+      return;
+    }
+    guardedWorkspaceRequests.add(c.req.raw);
+    const principal = principalByRequest.get(c.req.raw);
+    if (!principal) {
+      return c.json({ error: "unauthorized" }, 401);
+    }
+    if (principal.allowedTenantIds === "all") {
+      await next();
+      return;
+    }
+    const wsRef = c.req.param("ws");
+    if (!wsRef) return c.json({ error: "forbidden" }, 403);
+
+    if (UUID_RE.test(wsRef)) {
+      const wsLower = normalizeUuidLower(wsRef)!;
+      if (!canAccessConnectionsWorkspace(principal, wsLower)) {
+        return c.json({ error: "forbidden" }, 403);
+      }
+      const preConflict = helpers.rejectConflictingUuidOnlyHeadersBeforeDb(c, principal, wsLower);
+      if (preConflict) return preConflict;
+      const hasNonUuidWorkspaceHeader = (
+        ["x-archway-workspace", "x-archway-workspace-id", "x-workspace-id"] as const
+      ).some((headerName) => {
+        const rawVal = c.req.header(headerName);
+        return rawVal !== undefined && normalizeUuidLower(rawVal.trim()) === null;
+      });
+      if (hasNonUuidWorkspaceHeader) {
+        const w = await resolveWorkspaceById(deps, wsLower);
+        if (!w || w.id.toLowerCase() !== wsLower || !canAccessConnectionsWorkspace(principal, w.id)) {
+          return c.json({ error: "forbidden" }, 403);
+        }
+        const conflict = helpers.rejectConflictingWorkspaceHeaders(c, principal, {
+          id: w.id,
+          slug: w.slug,
+        });
+        if (conflict) return conflict;
+      }
+      await next();
+      return;
+    }
+
+    // Slug (or non-UUID) workspace ref: resolve and verify against `allowedTenantIds` with zero existence oracle (`403`).
+    const w = await resolveWorkspaceByRef(deps, wsRef, { strictUuidIdOnly: true });
+    if (!w || !canAccessConnectionsWorkspace(principal, w.id)) {
+      return c.json({ error: "forbidden" }, 403);
+    }
+    const conflict = helpers.rejectConflictingWorkspaceHeaders(c, principal, {
+      id: w.id,
+      slug: w.slug,
+    });
+    if (conflict) return conflict;
+    await next();
+  };
+
+  admin.use("/workspaces/:ws", guardWorkspaceRequest);
+  admin.use("/workspaces/:ws/*", guardWorkspaceRequest);
+
   const adapterOf = (type: string) => (Object.hasOwn(deps.adapters, type) ? deps.adapters[type] : undefined);
-  const workspaceOf = (ref: string) => resolveWorkspaceByRef(deps, ref);
+  const workspaceOf = async (ref: string) => {
+    if (UUID_RE.test(ref)) {
+      const expectedIdLower = normalizeUuidLower(ref)!;
+      const ws = await resolveWorkspaceByRef(deps, expectedIdLower, {
+        strictUuidIdOnly: helpers.strictUuidIdOnly,
+      });
+      return ws && ws.id.toLowerCase() === expectedIdLower ? ws : undefined;
+    }
+    return resolveWorkspaceByRef(deps, ref, { strictUuidIdOnly: helpers.strictUuidIdOnly });
+  };
   const destOf = async (workspaceId: string, id: string): Promise<DestinationRow | undefined> => {
     if (!UUID_RE.test(id)) return undefined;
     const [d] = await deps.db.select().from(destinations).where(and(eq(destinations.id, id), eq(destinations.workspaceId, workspaceId)));
@@ -959,12 +1546,27 @@ function adminApp(deps: Deps) {
   admin.get("/destinations/catalog", (c) => c.json({ destinations: Object.values(deps.adapters).map((a) => describeAdapter(a)) }));
 
   admin.post("/workspaces", async (c) => {
+    const principal = principalByRequest.get(c.req.raw);
+    if (!principal) return c.json({ error: "unauthorized" }, 401);
+    if (principal.authSource === "console_oidc") {
+      return c.json({ error: "forbidden" }, 403);
+    }
     const b = z.object({ slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,62}$/), name: z.string().min(1), shop_domain: z.string().optional() }).safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
     const [w] = await deps.db.insert(workspaces).values({ slug: b.data.slug, name: b.data.name, shopDomain: b.data.shop_domain?.toLowerCase() ?? null }).onConflictDoNothing().returning();
     return w ? c.json(w, 201) : c.json({ error: "conflict" }, 409);
   });
-  admin.get("/workspaces", async (c) => c.json(await deps.db.select().from(workspaces)));
+  admin.get("/workspaces", async (c) => {
+    const principal = principalByRequest.get(c.req.raw);
+    if (!principal) return c.json({ error: "unauthorized" }, 401);
+    if (principal.allowedTenantIds !== "all") {
+      if (principal.allowedTenantIds.length === 0) return c.json([]);
+      return c.json(
+        await deps.db.select().from(workspaces).where(inArray(workspaces.id, [...principal.allowedTenantIds])),
+      );
+    }
+    return c.json(await deps.db.select().from(workspaces));
+  });
 
   admin.get("/workspaces/:ws/tracking-plans", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
@@ -995,7 +1597,7 @@ function adminApp(deps: Deps) {
       name: z.string().min(1),
       default_consent_scope: z.enum(["marketing", "analytics", "denied", "unknown"]).optional(),
       environment: z.enum(["test", "preview", "production"]).optional(),
-      rate_limit_per_minute: z.number().int().min(1).max(100000).optional(),
+      rate_limit_per_minute: z.number().int().min(1).max(MAX_SOURCE_RATE_LIMIT_PER_MINUTE).optional(),
       hmac_secret: z.string().min(16).max(4096).optional(),
     }).safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
@@ -1012,7 +1614,7 @@ function adminApp(deps: Deps) {
     }
     const [s] = await deps.db.insert(sources).values({
       id, workspaceId: w.id, kind, name: b.data.name, keyPrefix: key?.prefix ?? null, keyHash, hmacSecretSealed: sealed,
-      defaultConsentScope: b.data.default_consent_scope ?? "unknown", environment: b.data.environment ?? "production", rateLimitPerMinute: b.data.rate_limit_per_minute ?? 600,
+      defaultConsentScope: b.data.default_consent_scope ?? "unknown", environment: b.data.environment ?? "production", rateLimitPerMinute: b.data.rate_limit_per_minute ?? DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE,
     }).onConflictDoNothing().returning();
     if (!s) return c.json({ error: "conflict" }, 409);
     return c.json({ id: s.id, kind: s.kind, name: s.name, default_consent_scope: s.defaultConsentScope, ...(key ? { write_key: key.key } : {}), ...(hmac ? { hmac_secret: hmac } : {}) }, 201);
@@ -1022,6 +1624,32 @@ function adminApp(deps: Deps) {
     if (!w) return c.json({ error: "not_found" }, 404);
     const rows = await deps.db.select().from(sources).where(eq(sources.workspaceId, w.id));
     return c.json(rows.map((s) => ({ id: s.id, kind: s.kind, name: s.name, key_prefix: s.keyPrefix, default_consent_scope: s.defaultConsentScope, environment: s.environment, rate_limit_per_minute: s.rateLimitPerMinute, disabled: s.disabledAt !== null })));
+  });
+  admin.patch("/workspaces/:ws/sources/:id", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const sourceId = c.req.param("id");
+    if (!w || !UUID_RE.test(sourceId)) return c.json({ error: "not_found" }, 404);
+    const [existing] = await deps.db.select().from(sources).where(and(eq(sources.id, sourceId), eq(sources.workspaceId, w.id))).limit(1);
+    if (!existing) return c.json({ error: "not_found" }, 404);
+    if (existing.kind === "reverse_etl" || existing.name.startsWith("__archway_")) return c.json({ error: "system_source_not_mutable" }, 400);
+    const b = z.strictObject({
+      rate_limit_per_minute: z.number().int().min(1).max(MAX_SOURCE_RATE_LIMIT_PER_MINUTE).optional(),
+      default_consent_scope: z.enum(["marketing", "analytics", "denied", "unknown"]).optional(),
+      environment: z.enum(["test", "preview", "production"]).optional(),
+      disabled: z.boolean().optional(),
+    }).safeParse(await c.req.json().catch(() => null));
+    if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
+    if (Object.keys(b.data).length === 0) return c.json({ error: "invalid_body" }, 400);
+    const { disabled } = b.data;
+    const disableAt = deps.now ? sql`${nowOf(deps).toISOString()}::timestamptz` : sql`clock_timestamp()`;
+    const [s] = await deps.db.update(sources).set({
+      rateLimitPerMinute: b.data.rate_limit_per_minute,
+      defaultConsentScope: b.data.default_consent_scope,
+      environment: b.data.environment,
+      disabledAt: disabled === undefined ? undefined : disabled ? sql`coalesce(${sources.disabledAt}, ${disableAt})` : null,
+    }).where(and(eq(sources.id, existing.id), eq(sources.workspaceId, w.id))).returning();
+    if (!s) return c.json({ error: "not_found" }, 404);
+    return c.json({ id: s.id, kind: s.kind, name: s.name, key_prefix: s.keyPrefix, default_consent_scope: s.defaultConsentScope, environment: s.environment, rate_limit_per_minute: s.rateLimitPerMinute, disabled: s.disabledAt !== null });
   });
   admin.post("/workspaces/:ws/sources/:id/credentials", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
@@ -1520,9 +2148,10 @@ function adminApp(deps: Deps) {
   admin.post("/workspaces/:ws/config/apply", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
+    const auditActor = getAuditActor(c);
     const body = await c.req.json().catch(() => null);
     if (hasV1ApplySignals(c, body)) {
-      return handleConfigV1Apply(c, deps, w.id, body);
+      return handleConfigV1Apply(c, deps, w.id, body, auditActor);
     }
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       return c.json({ error: "invalid_body" }, 400);
@@ -1541,7 +2170,10 @@ function adminApp(deps: Deps) {
       desired = rec;
     }
     try {
-      const res = await applyWorkspaceConfig(deps, w.id, desired, { dryRun });
+      const res = await applyWorkspaceConfig(deps, w.id, desired, {
+        dryRun,
+        ...(auditActor ? { auditActor } : {}),
+      });
       if (!res.ok) {
         if (res.cdpDisabled) return c.json({ error: "cdp_disabled" }, 404);
         return c.json({ error: "invalid_config", validation: res.validation }, 400);
@@ -1557,7 +2189,7 @@ function adminApp(deps: Deps) {
 
   mountAdminLinkRoutes(admin, deps, workspaceOf);
   if (deps.cdpEnabled) {
-    mountAdminCdpRoutes(admin, deps, workspaceOf);
+    mountAdminCdpRoutes(admin, deps, workspaceOf, getAuditActor);
   }
   return admin;
 }

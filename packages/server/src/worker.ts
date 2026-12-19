@@ -11,13 +11,13 @@ import { applyConsentGate } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { MissingCredentials, makeScrubber, scrubDeep } from "@archwayai/connections-sdk";
 import type { DeliveryError, ErrorClass, HttpRecord, ItemOutcome, MappedItem } from "@archwayai/connections-sdk";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Db } from "./db/client.ts";
 import type { AnyAdapter, Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
-import { deliveries, destinations } from "./db/schema.ts";
+import { deliveries, destinationRuntime, destinations, rateBuckets } from "./db/schema.ts";
 import type { LOG_OUTCOMES } from "./db/schema.ts";
-import { takeToken } from "./ratelimit.ts";
+import { takeTokens } from "./ratelimit.ts";
 import { errorFacts, errorLabel, isTransient } from "./safe-error.ts";
 import { storedEvent } from "./router.ts";
 import { DEFAULT_BREAKER, evaluateRuntimeRow, markHalfOpen, recordRequest, verdictOf } from "./runtime.ts";
@@ -79,43 +79,148 @@ async function retryTransient<T>(fn: () => Promise<T>, tries = 7): Promise<T> {
   }
 }
 
-/** Writes the end of an attempt for rows with the same end state, only for rows whose lease this worker still holds. One atomic Postgres 18 CTE (UPDATE + log INSERT). */
-async function finishMany(deps: Deps, rows: Claimed[], f: Finish, now: Date): Promise<number> {
-  if (rows.length === 0) return 0;
-  const token = rows[0]!.leaseToken;
-  const ids = rows.map((r) => r.id);
+type FinishGroupSpec = {
+  readonly f: Finish;
+  readonly rows: Claimed[];
+};
+
+/** Writes the end of an attempt for one or more distinct end-state / HTTP groups in ONE atomic PG18 CTE, preserving pre-update `old.attempts` in `delivery_log`. */
+async function finishGroups(deps: Deps, token: string, groupList: readonly FinishGroupSpec[], now: Date): Promise<Map<number, number>> {
+  const counts = new Map<number, number>();
+  if (groupList.length === 0) return counts;
   const nowIso = now.toISOString();
-  const nextAttemptIso = (f.nextAttemptAt ?? now).toISOString();
-  const isolateSql = f.isolate !== undefined ? sql`, isolate = ${f.isolate}` : sql``;
-  const deliveredAtSql = f.status === "delivered" ? sql`, delivered_at = ${nowIso}::timestamptz` : sql``;
-  // Back in the queue after a definite failure: no send is in doubt. After a lost answer the marker stays, so a later claim knows a send may have happened.
-  const sendMarkSql = f.status === "pending" && !f.keepSendMark ? sql`, send_started_at = null` : sql``;
-  const httpJson = f.http !== undefined ? JSON.stringify(f.http) : null;
-  const res = await retryTransient(() => deps.db.execute<{ n: number }>(sql`
-    with done as (
-      update deliveries
-      set status = ${f.status}, lease_token = null, locked_until = null, updated_at = ${nowIso}::timestamptz,
-          last_error = ${f.error ?? null}, last_error_class = ${f.errorClass ?? null},
-          next_attempt_at = ${nextAttemptIso}::timestamptz,
-          attempts = greatest(0, attempts + ${f.attemptsDelta ?? 0})
-          ${isolateSql}${deliveredAtSql}${sendMarkSql}
-      where id = any(${sql.param(ids)}::uuid[]) and lease_token = ${token}::uuid
-      returning new.id, new.workspace_id, new.destination_id, new.event_id, old.attempts as attempt
+  if (groupList.length === 1) {
+    const only = groupList[0]!;
+    if (only.rows.length === 0) return counts;
+    const f = only.f;
+    const ids = only.rows.map((r) => r.id);
+    const nextAttemptIso = (f.nextAttemptAt ?? now).toISOString();
+    const isolateSql = f.isolate !== undefined ? sql`, isolate = ${f.isolate}` : sql``;
+    const deliveredAtSql = f.status === "delivered" ? sql`, delivered_at = ${nowIso}::timestamptz` : sql``;
+    const sendMarkSql = f.status === "pending" && !f.keepSendMark ? sql`, send_started_at = null` : sql``;
+    const httpJson = f.http !== undefined ? JSON.stringify(f.http) : null;
+    const res = await retryTransient(() => deps.db.execute<{ n: number }>(sql`
+      with done as (
+        update deliveries
+        set status = ${f.status}, lease_token = null, locked_until = null, updated_at = ${nowIso}::timestamptz,
+            last_error = ${f.error ?? null}, last_error_class = ${f.errorClass ?? null},
+            next_attempt_at = ${nextAttemptIso}::timestamptz,
+            attempts = greatest(0, attempts + ${f.attemptsDelta ?? 0})
+            ${isolateSql}${deliveredAtSql}${sendMarkSql}
+        where id = any(${sql.param(ids)}::uuid[]) and lease_token = ${token}::uuid
+        returning new.id, new.workspace_id, new.destination_id, new.event_id, old.attempts as attempt
+      ),
+      logged as (
+        insert into delivery_log (workspace_id, destination_id, delivery_id, event_id, attempt, outcome, http, response_status, response_excerpt, error, duration_ms, created_at)
+        select workspace_id, destination_id, id, event_id, attempt, ${f.outcome}, ${httpJson}::jsonb, ${f.responseStatus ?? null}, ${f.responseExcerpt ?? null}, ${f.error ?? null}, ${f.durationMs ?? null}, ${nowIso}::timestamptz
+        from done
+      )
+      select count(*)::int as n from done`));
+    const n = Number(res.rows[0]?.n ?? 0);
+    if (n > 0) counts.set(0, n);
+    return counts;
+  }
+  const rowIds: string[] = [];
+  const rowGroups: number[] = [];
+  const groupPayloads = groupList.map((entry, gIdx) => {
+    for (const r of entry.rows) {
+      rowIds.push(r.id);
+      rowGroups.push(gIdx);
+    }
+    const f = entry.f;
+    return {
+      g: gIdx,
+      status: f.status,
+      outcome: f.outcome,
+      error: f.error ?? null,
+      error_class: f.errorClass ?? null,
+      next_attempt_at: (f.nextAttemptAt ?? now).toISOString(),
+      attempts_delta: f.attemptsDelta ?? 0,
+      has_isolate: f.isolate !== undefined,
+      isolate: f.isolate ?? false,
+      keep_send_mark: f.keepSendMark === true,
+      http: f.http ?? null,
+      response_status: f.responseStatus ?? null,
+      response_excerpt: f.responseExcerpt ?? null,
+      duration_ms: f.durationMs ?? null,
+    };
+  });
+  if (rowIds.length === 0) return counts;
+  const groupsJson = JSON.stringify(groupPayloads);
+  const res = await retryTransient(() => deps.db.execute<{ g: number; n: number }>(sql`
+    with grp as (
+      select * from jsonb_to_recordset(${groupsJson}::jsonb) as g(
+        g int,
+        status text,
+        outcome text,
+        error text,
+        error_class text,
+        next_attempt_at timestamptz,
+        attempts_delta int,
+        has_isolate boolean,
+        isolate boolean,
+        keep_send_mark boolean,
+        http jsonb,
+        response_status int,
+        response_excerpt text,
+        duration_ms int
+      )
+    ),
+    items as (
+      select r.id, r.g
+      from unnest(${sql.param(rowIds)}::uuid[], ${sql.param(rowGroups)}::int[]) as r(id, g)
+    ),
+    done as (
+      update deliveries d
+      set status = g.status,
+          lease_token = null,
+          locked_until = null,
+          updated_at = ${nowIso}::timestamptz,
+          last_error = g.error,
+          last_error_class = g.error_class,
+          next_attempt_at = g.next_attempt_at,
+          attempts = greatest(0, d.attempts + g.attempts_delta),
+          isolate = case when g.has_isolate then g.isolate else d.isolate end,
+          delivered_at = case when g.status = 'delivered' then ${nowIso}::timestamptz else d.delivered_at end,
+          send_started_at = case when g.status = 'pending' and not g.keep_send_mark then null else d.send_started_at end
+      from items i
+      join grp g on g.g = i.g
+      where d.id = i.id and d.lease_token = ${token}::uuid
+      returning new.id, new.workspace_id, new.destination_id, new.event_id, old.attempts as attempt, i.g
     ),
     logged as (
       insert into delivery_log (workspace_id, destination_id, delivery_id, event_id, attempt, outcome, http, response_status, response_excerpt, error, duration_ms, created_at)
-      select workspace_id, destination_id, id, event_id, attempt, ${f.outcome}, ${httpJson}::jsonb, ${f.responseStatus ?? null}, ${f.responseExcerpt ?? null}, ${f.error ?? null}, ${f.durationMs ?? null}, ${nowIso}::timestamptz
-      from done
+      select dn.workspace_id, dn.destination_id, dn.id, dn.event_id, dn.attempt, g.outcome, g.http, g.response_status, g.response_excerpt, g.error, g.duration_ms, ${nowIso}::timestamptz
+      from done dn
+      join grp g on g.g = dn.g
     )
-    select count(*)::int as n from done`));
-  return res.rows[0]?.n ?? 0;
+    select g, count(*)::int as n from done group by g`));
+  for (const row of res.rows) counts.set(Number(row.g), Number(row.n));
+  return counts;
 }
 
 /** Gives rows back to the queue without counting an attempt and without a log line (nothing happened to them). */
 async function release(deps: Deps, rows: Claimed[], at: Date, now: Date): Promise<number> {
   if (rows.length === 0) return 0;
-  return retryTransient(async () => (await deps.db.update(deliveries).set({ status: "pending", leaseToken: null, lockedUntil: null, nextAttemptAt: at, updatedAt: now, attempts: sql`greatest(0, ${deliveries.attempts} - 1)` })
-    .where(and(inArray(deliveries.id, rows.map((r) => r.id)), eq(deliveries.leaseToken, rows[0]!.leaseToken))).returning({ id: deliveries.id })).length);
+  const ids = rows.map((r) => r.id);
+  const token = rows[0]!.leaseToken;
+  const atIso = at.toISOString();
+  const nowIso = now.toISOString();
+  const res = await retryTransient(() => deps.db.execute<{ n: number }>(sql`
+    with released as (
+      update deliveries
+      set status = 'pending',
+          lease_token = null,
+          locked_until = null,
+          next_attempt_at = ${atIso}::timestamptz,
+          updated_at = ${nowIso}::timestamptz,
+          attempts = greatest(0, attempts - 1)
+      where id = any(${sql.param(ids)}::uuid[])
+        and lease_token = ${token}::uuid
+      returning id
+    )
+    select count(*)::int as n from released`));
+  return res.rows[0]?.n ?? 0;
 }
 
 /**
@@ -124,16 +229,30 @@ async function release(deps: Deps, rows: Claimed[], at: Date, now: Date): Promis
  * statement, an erasure either lands first (the row is not returned) or finds the marker (and reports the send as one it could not stop). Returns the ids that may be sent.
  */
 async function markSending(deps: Deps, rows: Claimed[], now: Date): Promise<Set<string>> {
+  if (rows.length === 0) return new Set();
+  const ids = rows.map((r) => r.id);
+  const token = rows[0]!.leaseToken;
+  const destId = rows[0]!.destinationId;
+  const nowIso = now.toISOString();
   // A source may have been disconnected after the claim. Check the current list in the same statement as the send marker.
-  const connected = sql`exists (
-    select 1 from destinations d where d.id = ${deliveries.destinationId}
-      and (d.event_filter->'source_ids' is null or d.event_filter->'source_ids' ? (
-        select e.source_id::text from events e where e.id = ${deliveries.eventRowId}
-      ))
-  )`;
-  const done = await retryTransient(() => deps.db.update(deliveries).set({ sendStartedAt: now })
-    .where(and(inArray(deliveries.id, rows.map((r) => r.id)), eq(deliveries.leaseToken, rows[0]!.leaseToken), eq(deliveries.status, "in_flight"), connected)).returning({ id: deliveries.id }));
-  return new Set(done.map((d) => d.id));
+  const res = await retryTransient(() => deps.db.execute<{ id: string }>(sql`
+    with dest_filter as (
+      select event_filter -> 'source_ids' as allowed
+      from destinations
+      where id = ${destId}::uuid
+    )
+    update deliveries
+    set send_started_at = ${nowIso}::timestamptz
+    where id = any(${sql.param(ids)}::uuid[])
+      and lease_token = ${token}::uuid
+      and status = 'in_flight'
+      and exists (
+        select 1 from dest_filter df
+        where df.allowed is null
+           or df.allowed ? (select e.source_id::text from events e where e.id = deliveries.event_row_id)
+      )
+    returning id`));
+  return new Set(res.rows.map((d) => d.id));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -221,28 +340,45 @@ function chunks<T>(list: T[], size: number): T[][] {
   return out;
 }
 
-async function runPool(tasks: (() => Promise<void>)[], concurrency: number): Promise<void> {
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(concurrency, tasks.length) }, async () => { while (next < tasks.length) await tasks[next++]!(); }));
-}
-
 export type CycleOutcome = { result: WorkerResult; waitMs?: number; gone?: boolean };
 
-/** One cycle for one destination. Returns what it did and, when it did nothing, how long to wait before looking again. */
-export async function runDestinationCycle(deps: Deps, destinationId: string, opts: WorkerOptions = {}): Promise<CycleOutcome> {
+type DestinationCycleSnapshot = {
+  dest: DestinationRow;
+  hasDue: boolean;
+  bucketTokens: number | null;
+  bucketElapsedSec: number | null;
+  breakerState: RuntimeRow["breaker_state"] | null;
+  consecutiveFailures: number | null;
+  openUntil: Date | null;
+  probeUntil: Date | null;
+  pausedUntil: Date | null;
+};
+
+function destinationSnapshotSelect(lookedAtIso: string) {
+  return {
+    dest: destinations,
+    hasDue: sql<boolean>`exists (select 1 from deliveries q where q.destination_id = ${destinations.id} and q.status in ('pending', 'in_flight') and q.next_attempt_at <= ${lookedAtIso}::timestamptz)`,
+    bucketTokens: rateBuckets.tokens,
+    bucketElapsedSec: sql<number | null>`extract(epoch from (clock_timestamp() - ${rateBuckets.updatedAt}))::float8`,
+    breakerState: destinationRuntime.breakerState,
+    consecutiveFailures: destinationRuntime.consecutiveFailures,
+    openUntil: destinationRuntime.openUntil,
+    probeUntil: destinationRuntime.probeUntil,
+    pausedUntil: destinationRuntime.pausedUntil,
+  };
+}
+
+async function runDestinationCycleWithSnapshot(
+  deps: Deps,
+  destRow: DestinationCycleSnapshot | undefined,
+  lookedAt: Date,
+  opts: WorkerOptions,
+): Promise<CycleOutcome> {
   const result = emptyResult();
   const s = settingsOf(opts);
   const random = deps.random ?? Math.random;
   const m = deps.metrics;
   const nowFn = () => nowOf(deps);
-  const lookedAtIso = nowFn().toISOString();
-  const [destRow] = await deps.db
-    .select({
-      dest: destinations,
-      hasDue: sql<boolean>`exists (select 1 from deliveries q where q.destination_id = ${destinationId}::uuid and q.status in ('pending', 'in_flight') and q.next_attempt_at <= ${lookedAtIso}::timestamptz)`,
-    })
-    .from(destinations)
-    .where(eq(destinations.id, destinationId));
   const dest = destRow?.dest;
   if (!dest || !dest.enabled) return { result, gone: true };
   const adapter = deps.adapters[dest.type];
@@ -251,6 +387,30 @@ export async function runDestinationCycle(deps: Deps, destinationId: string, opt
     if (!(await tryResume(deps, dest, adapter, nowFn()))) return { result, waitMs: PAUSE_LOOK_MS };
   } else if (!destRow.hasDue) {
     return { result };
+  }
+  if (adapter) {
+    const rps = dest.requestsPerSecond ?? adapter.limits.requestsPerSecond;
+    const cap = Math.max(1, rps);
+    if (destRow.bucketTokens !== null && destRow.bucketElapsedSec !== null) {
+      const avail = Math.min(cap, Number(destRow.bucketTokens) + Math.max(0, Number(destRow.bucketElapsedSec)) * rps);
+      if (Math.floor(avail) <= 0) {
+        return { result, waitMs: Math.ceil(((1 - (avail % 1)) / Math.max(rps, 0.001)) * 1000) + 2 };
+      }
+    }
+    const runtimeRow: RuntimeRow | undefined = destRow.breakerState !== null
+      ? {
+          breaker_state: destRow.breakerState,
+          consecutive_failures: Number(destRow.consecutiveFailures ?? 0),
+          open_until: destRow.openUntil,
+          probe_until: destRow.probeUntil,
+          paused_until: destRow.pausedUntil,
+        }
+      : undefined;
+    const checkAt = dest.pausedReason ? nowFn() : lookedAt;
+    const gate = evaluateRuntimeRow(runtimeRow, checkAt);
+    if (!gate.go) {
+      return { result, waitMs: gate.until ? Math.max(25, gate.until.getTime() - checkAt.getTime()) : 500 };
+    }
   }
   const claimedAt = nowFn();
   const claimed = adapter ? await claim(deps, dest, adapter, s, claimedAt) : await claimWithoutAdapter(deps, dest, s, claimedAt);
@@ -271,6 +431,18 @@ export async function runDestinationCycle(deps: Deps, destinationId: string, opt
     await work(deps, dest, adapter, rows, s, opts, result, random, labels, nowFn);
   } finally { clearInterval(renew); }
   return { result };
+}
+
+/** One cycle for one destination. Returns what it did and, when it did nothing, how long to wait before looking again. */
+export async function runDestinationCycle(deps: Deps, destinationId: string, opts: WorkerOptions = {}): Promise<CycleOutcome> {
+  const lookedAt = nowOf(deps);
+  const [destRow] = await deps.db
+    .select(destinationSnapshotSelect(lookedAt.toISOString()))
+    .from(destinations)
+    .leftJoin(rateBuckets, eq(rateBuckets.destinationId, destinations.id))
+    .leftJoin(destinationRuntime, eq(destinationRuntime.destinationId, destinations.id))
+    .where(eq(destinations.id, destinationId));
+  return runDestinationCycleWithSnapshot(deps, destRow, lookedAt, opts);
 }
 
 /** How often a paused destination looks again for its credentials. */
@@ -312,29 +484,44 @@ async function claimWithoutAdapter(deps: Deps, dest: DestinationRow, s: Settings
 
 async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | undefined, rows: Claimed[], s: Settings, opts: WorkerOptions, result: WorkerResult, random: () => number, labels: Record<string, string>, nowFn: () => Date): Promise<void> {
   const m = deps.metrics;
-  const state = { halted: false };
+  const state = { halted: false, sawReauth: false };
   const count = (c: Counter, n: number) => {
     if (n <= 0) return;
     result[c] += n;
     m?.inc("connections_delivery_attempts_total", "Delivery attempts by end state.", { ...labels, outcome: c }, n);
   };
 
-  /** Groups finishes by end state and writes each group in one transaction. */
+  /** Groups finishes by end state and writes all groups for a wave in ONE atomic PG18 CTE. */
   const flush = async (fins: Fin[]): Promise<void> => {
-    const groups = new Map<string, Fin[]>();
+    if (fins.length === 0) return;
+    const byToken = new Map<string, Map<string, FinishGroupSpec>>();
     for (const fin of fins) {
       const f = fin.f;
-      const key = [fin.row.leaseToken, f.status, f.outcome, f.counter, f.error ?? "", f.errorClass ?? "", f.nextAttemptAt?.getTime() ?? "", f.attemptsDelta ?? 0, f.isolate ?? "", f.httpKey ?? ""].join("|");
-      let list = groups.get(key);
-      if (!list) { list = []; groups.set(key, list); }
-      list.push(fin);
+      const token = fin.row.leaseToken;
+      let tokenGroups = byToken.get(token);
+      if (!tokenGroups) { tokenGroups = new Map(); byToken.set(token, tokenGroups); }
+      const key = [f.status, f.outcome, f.counter, f.error ?? "", f.errorClass ?? "", f.nextAttemptAt?.getTime() ?? "", f.attemptsDelta ?? 0, f.isolate ?? "", f.keepSendMark ?? "", f.httpKey ?? ""].join("|");
+      let spec = tokenGroups.get(key);
+      if (!spec) { spec = { f, rows: [] }; tokenGroups.set(key, spec); }
+      spec.rows.push(fin.row);
     }
-    for (const list of groups.values()) {
-      const f = list[0]!.f;
-      const n = await finishMany(deps, list.map((x) => x.row), f, nowFn());
-      count(f.counter, n);
-      if (n > 0 && f.outcome === "reauth") await deps.db.update(destinations).set({ needsReauthAt: nowFn() }).where(and(eq(destinations.id, dest.id), isNull(destinations.needsReauthAt)));
-      if (n > 0 && f.counter === "delivered" && dest.needsReauthAt) await deps.db.update(destinations).set({ needsReauthAt: null }).where(and(eq(destinations.id, dest.id), sql`${destinations.needsReauthAt} is not null`));
+    let anyReauth = false;
+    let anyDelivered = false;
+    for (const [token, tokenGroups] of byToken) {
+      const groupList = [...tokenGroups.values()];
+      const counts = await finishGroups(deps, token, groupList, nowFn());
+      for (const [gIdx, n] of counts) {
+        const f = groupList[gIdx]!.f;
+        count(f.counter, n);
+        if (n > 0 && f.outcome === "reauth") anyReauth = true;
+        if (n > 0 && f.counter === "delivered") anyDelivered = true;
+      }
+    }
+    if (anyReauth) {
+      state.sawReauth = true;
+      await deps.db.update(destinations).set({ needsReauthAt: nowFn() }).where(and(eq(destinations.id, dest.id), isNull(destinations.needsReauthAt)));
+    } else if (!state.sawReauth && anyDelivered && dest.needsReauthAt) {
+      await deps.db.update(destinations).set({ needsReauthAt: null }).where(and(eq(destinations.id, dest.id), sql`${destinations.needsReauthAt} is not null`));
     }
   };
   const handBack = async (list: Claimed[], waitMs = 0) => {
@@ -433,85 +620,131 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
   const rps = dest.requestsPerSecond ?? adapter.limits.requestsPerSecond;
   let httpSeq = 0;
 
-  const disconnected: Fin[] = [];
-  const sendChunk = async (planned: Prepared[]): Promise<void> => {
-    // Stop here when shutting down, or when the breaker opened or the destination was throttled during this cycle: the rows go back, uncounted.
-    if (state.halted || opts.signal?.aborted) { await handBack(planned.map((c) => c.row), 1000); return; }
-    const wait = await takeToken(deps.db, dest.id, rps);
-    if (wait > 0) { await handBack(planned.map((c) => c.row), wait); return; }
-    // The last look before the request leaves. A row erased, cancelled or re-claimed since it was claimed is dropped from this send.
-    const held = await markSending(deps, planned.map((c) => c.row), nowFn());
-    const chunk = planned.filter((c) => held.has(c.row.id));
-    if (chunk.length !== planned.length) {
-      for (const { row } of planned) {
-        if (!held.has(row.id)) disconnected.push({ row, f: { status: "skipped", outcome: "skipped", counter: "skipped", error: "source disconnected", attemptsDelta: -1 } });
-      }
+  const chunkList: Prepared[][] = [];
+  const maxBatch = Math.max(1, adapter.limits.maxBatchSize);
+  for (const list of groups.values()) {
+    for (const chunk of chunks(list, maxBatch)) chunkList.push(chunk);
+  }
+  if (chunkList.length === 0) return;
+
+  if (state.halted || opts.signal?.aborted) {
+    await handBack(chunkList.flatMap((c) => c.map((p) => p.row)), 1000);
+    return;
+  }
+
+  // Reserve tokens for up to all chunks in ONE atomic upsert and hand back any ungranted tail in ONE update.
+  const { granted, waitMs } = await takeTokens(deps.db, dest.id, rps, chunkList.length);
+  if (granted < chunkList.length) {
+    await handBack(chunkList.slice(granted).flatMap((c) => c.map((p) => p.row)), waitMs);
+  }
+  const activeChunks = chunkList.slice(0, granted);
+  if (activeChunks.length === 0) return;
+
+  const conc = Math.max(1, dest.maxConcurrency ?? s.concurrency);
+  for (let waveStart = 0; waveStart < activeChunks.length; waveStart += conc) {
+    if (state.halted || opts.signal?.aborted) {
+      await handBack(activeChunks.slice(waveStart).flatMap((c) => c.map((p) => p.row)), 1000);
+      break;
     }
-    if (chunk.length === 0) return;
-    const list = chunk.map((c) => c.row);
-    const started = performance.now();
-    let http: HttpRecord[] = [];
-    let outcomes: ItemOutcome[];
-    let dryRun = false;
-    try {
-      const sent = await adapter.send(chunk.map((c) => c.mapped), { config: config.data, credentials, testMode: dest.testMode, fetch: deps.fetch, now: nowFn(), signal: opts.sendSignal });
-      http = sent.http; outcomes = sent.outcomes; dryRun = !!sent.dryRun;
-      if (outcomes.length !== chunk.length) throw new Error("adapter returned the wrong number of outcomes");
-    } catch (e) {
-      outcomes = chunk.map(() => ({ ok: false as const, error: { message: `adapter threw ${errorLabel(e)}`, network: true, ambiguous: true } }));
-    }
-    const tookMs = Math.round(performance.now() - started);
-    m?.observeSeconds("connections_send_duration_seconds", "Time to send one request to the vendor, including the answer.", labels, tookMs / 1000);
-    const last = http.at(-1);
-    m?.inc("connections_requests_total", "Requests sent to the vendor, by status class.", { ...labels, status: last?.status === undefined ? "error" : `${Math.floor(last.status / 100)}xx` });
-    const verdict = verdictOf(outcomes);
-    const firstError = outcomes.find((o) => !o.ok) as { error: DeliveryError } | undefined;
-    if (last?.status === 429 || firstError?.error.status === 429) m?.inc("connections_http_429_total", "Requests the vendor answered with 429.", labels);
-    const recordPromise = recordRequest(deps.db, dest.id, verdict, nowFn(), { retryAfterMs: firstError?.error.retryAfterMs, breaker: s.breaker }).then(
-      (after) => {
-        if (after.opened) {
-          m?.inc("connections_breaker_opened_total", "Times the circuit breaker opened.", labels);
-          deps.log?.({ level: "warn", msg: "circuit breaker opened", destination: dest.name, type: dest.type });
+    const waveChunks = activeChunks.slice(waveStart, waveStart + conc);
+    const waveRows = waveChunks.flatMap((c) => c.map((p) => p.row));
+    // One markSending statement for the whole wave.
+    const held = await markSending(deps, waveRows, nowFn());
+    const waveDisconnected: Fin[] = [];
+    const readyChunks: Prepared[][] = [];
+    for (const planned of waveChunks) {
+      const chunk = planned.filter((c) => held.has(c.row.id));
+      if (chunk.length !== planned.length) {
+        for (const { row } of planned) {
+          if (!held.has(row.id)) {
+            waveDisconnected.push({ row, f: { status: "skipped", outcome: "skipped", counter: "skipped", error: "source disconnected", attemptsDelta: -1 } });
+          }
         }
-        if (after.state !== "closed" || verdict === "throttled") state.halted = true;
-      },
-      (e: unknown) => { deps.log?.({ level: "warn", msg: "could not record request result", ...errorFacts(e) }); },
-    );
-
-    const chunkNeedles: (string | undefined)[] = [...credValues];
-    for (const c of chunk) {
-      for (const v of c.pii) chunkNeedles.push(v);
+      }
+      if (chunk.length > 0) readyChunks.push(chunk);
     }
-    const scrub = makeScrubber(chunkNeedles);
-    const safeHttp: unknown[] = scrubDeep(http, scrub);
-    const base: Partial<Finish> = { http: safeHttp, httpKey: String(++httpSeq), responseStatus: last?.status, responseExcerpt: last?.responseExcerpt ? scrub(last.responseExcerpt) : undefined, durationMs: tookMs };
 
-    // A batch the vendor rejected as a whole with a permanent error: resend its items alone, so one bad event cannot take down its neighbours.
-    const classes = outcomes.map((o) => (o.ok ? null : adapter.classify(o.error)));
-    if (chunk.length > 1 && classes.every((c) => c === "drop")) {
-      const msg = scrub((outcomes[0] as { error: DeliveryError }).error.message).slice(0, 300);
-      await Promise.all([
-        recordPromise,
-        flush(list.map((row) => ({ row, f: { status: "pending", outcome: "isolated", counter: "isolated", error: msg, isolate: true, attemptsDelta: -1, ...base } as Finish }))),
-      ]);
-      return;
-    }
-    const fins: Fin[] = [];
-    for (const [i, p] of chunk.entries()) {
-      const o = outcomes[i]!;
-      if (o.ok) { fins.push({ row: p.row, f: { status: "delivered", outcome: dryRun ? "dry_run" : "delivered", counter: "delivered", ...base } }); continue; }
-      // No answer, and the vendor cannot take the event twice: it may have been counted. Do not retry on our own.
-      if (o.error.network && o.error.ambiguous !== false && notIdempotent(p.mapped)) { fins.push({ row: p.row, f: { status: "maybe_delivered", outcome: "maybe_delivered", counter: "maybe_delivered", error: scrub(o.error.message).slice(0, 300), errorClass: "ambiguous", ...base } }); continue; }
-      fins.push(failFin(p.row, o.error, classes[i]!, scrub, base));
-    }
-    await Promise.all([recordPromise, flush(fins)]);
-  };
+    const waveResults = await Promise.all(readyChunks.map(async (chunk) => {
+      const list = chunk.map((c) => c.row);
+      const started = performance.now();
+      let http: HttpRecord[] = [];
+      let outcomes: ItemOutcome[];
+      let dryRun = false;
+      try {
+        const sent = await adapter.send(chunk.map((c) => c.mapped), { config: config.data, credentials, testMode: dest.testMode, fetch: deps.fetch, now: nowFn(), signal: opts.sendSignal });
+        http = sent.http; outcomes = sent.outcomes; dryRun = !!sent.dryRun;
+        if (outcomes.length !== chunk.length) throw new Error("adapter returned the wrong number of outcomes");
+      } catch (e) {
+        outcomes = chunk.map(() => ({ ok: false as const, error: { message: `adapter threw ${errorLabel(e)}`, network: true, ambiguous: true } }));
+      }
+      const tookMs = Math.round(performance.now() - started);
+      m?.observeSeconds("connections_send_duration_seconds", "Time to send one request to the vendor, including the answer.", labels, tookMs / 1000);
+      const last = http.at(-1);
+      m?.inc("connections_requests_total", "Requests sent to the vendor, by status class.", { ...labels, status: last?.status === undefined ? "error" : `${Math.floor(last.status / 100)}xx` });
+      const verdict = verdictOf(outcomes);
+      const firstError = outcomes.find((o) => !o.ok) as { error: DeliveryError } | undefined;
+      if (last?.status === 429 || firstError?.error.status === 429) m?.inc("connections_http_429_total", "Requests the vendor answered with 429.", labels);
 
-  const tasks: (() => Promise<void>)[] = [];
-  for (const list of groups.values()) for (const chunk of chunks(list, Math.max(1, adapter.limits.maxBatchSize))) tasks.push(() => sendChunk(chunk));
-  await runPool(tasks, Math.max(1, dest.maxConcurrency ?? s.concurrency));
-  // finishMany only updates rows still carrying this claim's lease. A withdrawal or erasure has already revoked it.
-  await flush(disconnected);
+      const chunkNeedles: (string | undefined)[] = [...credValues];
+      for (const c of chunk) {
+        for (const v of c.pii) chunkNeedles.push(v);
+      }
+      const scrub = makeScrubber(chunkNeedles);
+      const safeHttp: unknown[] = scrubDeep(http, scrub);
+      const base: Partial<Finish> = { http: safeHttp, httpKey: String(++httpSeq), responseStatus: last?.status, responseExcerpt: last?.responseExcerpt ? scrub(last.responseExcerpt) : undefined, durationMs: tookMs };
+
+      // A batch the vendor rejected as a whole with a permanent error: resend its items alone, so one bad event cannot take down its neighbours.
+      const classes = outcomes.map((o) => (o.ok ? null : adapter.classify(o.error)));
+      if (chunk.length > 1 && classes.every((c) => c === "drop")) {
+        const msg = scrub((outcomes[0] as { error: DeliveryError }).error.message).slice(0, 300);
+        return {
+          verdict,
+          retryAfterMs: firstError?.error.retryAfterMs,
+          fins: list.map((row): Fin => ({ row, f: { status: "pending", outcome: "isolated", counter: "isolated", error: msg, isolate: true, attemptsDelta: -1, ...base } })),
+        };
+      }
+      const fins: Fin[] = [];
+      for (const [i, p] of chunk.entries()) {
+        const o = outcomes[i]!;
+        if (o.ok) { fins.push({ row: p.row, f: { status: "delivered", outcome: dryRun ? "dry_run" : "delivered", counter: "delivered", ...base } }); continue; }
+        // No answer, and the vendor cannot take the event twice: it may have been counted. Do not retry on our own.
+        if (o.error.network && o.error.ambiguous !== false && notIdempotent(p.mapped)) { fins.push({ row: p.row, f: { status: "maybe_delivered", outcome: "maybe_delivered", counter: "maybe_delivered", error: scrub(o.error.message).slice(0, 300), errorClass: "ambiguous", ...base } }); continue; }
+        fins.push(failFin(p.row, o.error, classes[i]!, scrub, base));
+      }
+      return { verdict, retryAfterMs: firstError?.error.retryAfterMs, fins };
+    }));
+
+    const recordWave = async () => {
+      if (waveResults.length === 0) return;
+      if (waveResults.every((r) => r.verdict === "ok")) {
+        try {
+          const after = await recordRequest(deps.db, dest.id, "ok", nowFn(), { breaker: s.breaker });
+          if (after.state !== "closed") state.halted = true;
+        } catch (e) {
+          deps.log?.({ level: "warn", msg: "could not record request result", ...errorFacts(e) });
+        }
+        return;
+      }
+      for (const r of waveResults) {
+        try {
+          const after = await recordRequest(deps.db, dest.id, r.verdict, nowFn(), { retryAfterMs: r.retryAfterMs, breaker: s.breaker });
+          if (after.opened) {
+            m?.inc("connections_breaker_opened_total", "Times the circuit breaker opened.", labels);
+            deps.log?.({ level: "warn", msg: "circuit breaker opened", destination: dest.name, type: dest.type });
+          }
+          if (after.state !== "closed" || r.verdict === "throttled") state.halted = true;
+        } catch (e) {
+          deps.log?.({ level: "warn", msg: "could not record request result", ...errorFacts(e) });
+        }
+      }
+    };
+
+    const allWaveFins: Fin[] = [...waveDisconnected];
+    for (const r of waveResults) {
+      for (const fin of r.fins) allWaveFins.push(fin);
+    }
+    await Promise.all([recordWave(), flush(allWaveFins)]);
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -519,8 +752,14 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
 /** One pass over every enabled destination, in parallel. Used by tests, the cron route and `drain`. */
 export async function runWorkerOnce(deps: Deps, opts: WorkerOptions = {}): Promise<WorkerResult> {
   const total = emptyResult();
-  const dests = await deps.db.select({ id: destinations.id }).from(destinations).where(eq(destinations.enabled, true));
-  const outcomes = await Promise.all(dests.map((d) => runDestinationCycle(deps, d.id, opts)));
+  const lookedAt = nowOf(deps);
+  const destRows = await deps.db
+    .select(destinationSnapshotSelect(lookedAt.toISOString()))
+    .from(destinations)
+    .leftJoin(rateBuckets, eq(rateBuckets.destinationId, destinations.id))
+    .leftJoin(destinationRuntime, eq(destinationRuntime.destinationId, destinations.id))
+    .where(eq(destinations.enabled, true));
+  const outcomes = await Promise.all(destRows.map((row) => runDestinationCycleWithSnapshot(deps, row, lookedAt, opts)));
   for (const o of outcomes) add(total, o.result);
   return total;
 }

@@ -1153,12 +1153,17 @@ export async function diffWorkspaceConfig(
   return { ok: true, diff, validation: { ...checked.validation, normalized, digest: diff.desiredDigest }, normalized };
 }
 
+export type ConfigAuditActor = {
+  readonly actorKind: "person" | "system";
+  readonly actorId: string;
+};
+
 /** Applies a validated declarative Connections config idempotently in one serialized workspace transaction; never fabricates/exposes raw secrets, never forges link domain verification, and never auto-activates new journeys or mutates active journey versions. */
 export async function applyWorkspaceConfig(
   deps: Deps,
   workspaceId: string,
   desiredRaw: unknown,
-  options: { readonly dryRun?: boolean } = {},
+  options: { readonly dryRun?: boolean; readonly auditActor?: ConfigAuditActor } = {},
 ): Promise<
   | { readonly ok: true; readonly result: ConnectionsConfigApplyResult }
   | { readonly ok: false; readonly cdpDisabled: true }
@@ -1530,9 +1535,10 @@ export async function applyWorkspaceConfig(
         if (graphCheck.success && (graphCheck.isDefault || (await validateDataGraphStorage(tx.db, graphCheck.graph)))) {
           const prev = await loadDataGraph(tx.db, workspaceId, false);
           dataGraphChanged = canonicalJson(prev.graph) !== canonicalJson(graphCheck.graph);
+          const updatedBy = options.auditActor?.actorId ?? "config_apply";
           await tx.db.execute(sql`
             INSERT INTO cdp_data_graphs (workspace_id, version, graph_json, updated_at, updated_by, audiences_ready)
-            VALUES (${workspaceId}::uuid, 1, ${JSON.stringify(graphCheck.graph)}::jsonb, ${nowIso}::timestamptz, 'config_apply', ${!dataGraphChanged})
+            VALUES (${workspaceId}::uuid, 1, ${JSON.stringify(graphCheck.graph)}::jsonb, ${nowIso}::timestamptz, ${updatedBy}, ${!dataGraphChanged})
             ON CONFLICT (workspace_id) DO UPDATE SET
               version = cdp_data_graphs.version + 1,
               graph_json = EXCLUDED.graph_json,
@@ -1603,7 +1609,13 @@ export async function applyWorkspaceConfig(
         }
       }
 
-      await applyCdpAssets(tx, workspaceId, desired.cdp, { actionByKey, nowIso, warnings, appliedCounts });
+      await applyCdpAssets(tx, workspaceId, desired.cdp, {
+        actionByKey,
+        nowIso,
+        warnings,
+        appliedCounts,
+        ...(options.auditActor ? { auditActor: options.auditActor } : {}),
+      });
     }
 
     const { exported: { digest: afterDigest } } = await readWorkspaceConfig(tx, workspaceId, "plan");
@@ -1628,13 +1640,14 @@ type AssetChanges = {
   nowIso: string;
   warnings: string[];
   appliedCounts: Record<string, number>;
+  auditActor?: ConfigAuditActor;
 };
 
 export async function applyCdpAssets(
   tx: Deps,
   workspaceId: string,
   cdp: NonNullable<ConnectionsWorkspaceConfig["cdp"]>,
-  { actionByKey, nowIso, warnings, appliedCounts, createOnly }: AssetChanges,
+  { actionByKey, nowIso, warnings, appliedCounts, createOnly, auditActor }: AssetChanges,
 ) {
   const lists = cdp.lists?.filter(({ name }) => {
     const action = actionByKey.get(`cdp.lists:${name}`);
@@ -1813,10 +1826,12 @@ export async function applyCdpAssets(
       `);
     }
 
+    const actorKind = auditActor?.actorKind ?? "system";
+    const actorId = auditActor?.actorId ?? "config_apply";
     await tx.db.execute(sql`
       INSERT INTO journey_versions (workspace_id, version_id, journey_id, version_num, graph_json, exit_rules, actor_kind, actor_id, published_at)
       VALUES (${workspaceId}::uuid, ${versionId}::uuid, ${journeyId}::uuid, ${nextVersionNum},
-        ${JSON.stringify(boundGraph)}::jsonb, ${JSON.stringify(boundGraph.exitRules)}::jsonb, 'system', 'config_apply',
+        ${JSON.stringify(boundGraph)}::jsonb, ${JSON.stringify(boundGraph.exitRules)}::jsonb, ${actorKind}, ${actorId},
         ${!existing || existing.status === "draft" ? nowIso : null}::timestamptz)
     `);
 
@@ -3034,6 +3049,7 @@ export async function applyWorkspaceConfigV1(
     readonly expectedRevision?: string;
     readonly expectedPlanHash?: string;
     readonly idempotencyKey?: string;
+    readonly auditActor?: ConfigAuditActor;
   } = {},
 ): Promise<
   | { readonly ok: true; readonly receipt: ConnectionsConfigV1ApplyReceipt }
@@ -3635,9 +3651,10 @@ export async function applyWorkspaceConfigV1(
         if (graphCheck.success && (graphCheck.isDefault || (await validateDataGraphStorage(tx.db, graphCheck.graph)))) {
           const prev = await loadDataGraph(tx.db, workspaceId, false);
           dataGraphChanged = canonicalJson(prev.graph) !== canonicalJson(graphCheck.graph);
+          const updatedBy = options.auditActor?.actorId ?? "config_apply";
           await tx.db.execute(sql`
             INSERT INTO cdp_data_graphs (workspace_id, version, graph_json, updated_at, updated_by, audiences_ready)
-            VALUES (${workspaceId}::uuid, 1, ${JSON.stringify(graphCheck.graph)}::jsonb, ${nowIso}::timestamptz, 'config_apply', ${!dataGraphChanged})
+            VALUES (${workspaceId}::uuid, 1, ${JSON.stringify(graphCheck.graph)}::jsonb, ${nowIso}::timestamptz, ${updatedBy}, ${!dataGraphChanged})
             ON CONFLICT (workspace_id) DO UPDATE SET
               version = cdp_data_graphs.version + 1,
               graph_json = EXCLUDED.graph_json,
@@ -3718,7 +3735,13 @@ export async function applyWorkspaceConfigV1(
             audiences: [...(desiredCdp.audiences ?? [])],
             journeys: [...(desiredCdp.journeys ?? [])],
           },
-          { actionByKey, nowIso, warnings, appliedCounts },
+          {
+            actionByKey,
+            nowIso,
+            warnings,
+            appliedCounts,
+            ...(options.auditActor ? { auditActor: options.auditActor } : {}),
+          },
         );
       }
 

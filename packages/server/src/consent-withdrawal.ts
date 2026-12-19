@@ -6,10 +6,9 @@
 // An event that states nothing (the source default applies) is not a statement and never withdraws. A stated denial can suppress a user by uid even when consent gating removes that id from the stored event.
 import { satisfies } from "@archwayai/connections-spec";
 import type { ConsentCategory, ConsentScope } from "@archwayai/connections-spec";
-import { and, inArray, sql } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
-import { consentWithdrawals, deliveries, deliveryLog } from "./db/schema.ts";
 import type { DestinationRow } from "./router.ts";
 
 /** The stricter of two categories. `marketing` is stricter than `analytics`. */
@@ -21,25 +20,64 @@ const categoryOf = (deps: Deps, d: DestinationRow): ConsentCategory | undefined 
   const adapter = deps.adapters[d.type];
   return adapter ? stricter(adapter.category, d.consentCategory) : undefined;
 };
-const pgTextArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}`), sql`, `)}]::text[]`;
 const trimmedPrefixed = (keys: readonly string[], prefix: "iid:" | "uid:"): string[] =>
   [...new Set(keys.filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length).trim()).filter(Boolean))];
 
-/** Records the withdrawal and stops what it forbids. Returns how many deliveries it stopped. Runs in the ingest transaction. */
-export async function recordWithdrawal(deps: Deps, workspaceId: string, keys: string[], scope: ConsentScope, at: Date, dests: DestinationRow[], snapshot?: WithdrawalSnapshot): Promise<number> {
-  if (keys.length === 0 || scope === "marketing") return 0;
+export type WithdrawalEntry = {
+  readonly keys: readonly string[];
+  readonly scope: ConsentScope;
+  readonly at: Date;
+};
+
+/** Records a batch of withdrawals and stops every delivery they forbid. Runs in the ingest transaction. */
+export async function recordWithdrawalsBatch(
+  deps: Deps,
+  workspaceId: string,
+  entries: readonly WithdrawalEntry[],
+  dests: readonly DestinationRow[],
+  snapshot?: WithdrawalSnapshot,
+): Promise<number> {
+  const active = entries.filter((e) => e.keys.length > 0 && e.scope !== "marketing");
+  if (active.length === 0) return 0;
   const now = nowOf(deps);
-  const upsert = deps.db.insert(consentWithdrawals).values(keys.map((personKey) => ({ workspaceId, personKey, scope, effectiveAt: at, updatedAt: now })))
-    .onConflictDoUpdate({
-      target: [consentWithdrawals.workspaceId, consentWithdrawals.personKey],
-      set: {
-        // The stricter scope wins, and the later time: events up to that time stay blocked at the stricter level.
-        scope: sql`case when ${sql.raw(rankSql("excluded.scope"))} <= ${sql.raw(rankSql("consent_withdrawals.scope"))} then excluded.scope else consent_withdrawals.scope end`,
-        effectiveAt: sql`greatest(excluded.effective_at, consent_withdrawals.effective_at)`,
-        // Only a single live scope with no overlapping schedule can use the
-        // replay cutoff directly. Otherwise retain the actual timestamps per
-        // scope, compacting decisions that have already taken effect.
-        liveWithdrawals: sql`CASE
+  const nowMs = now.getTime();
+  const nowIso = now.toISOString();
+
+  // Partition into conflict-free waves so each person_key appears at most once per INSERT ... ON CONFLICT DO UPDATE.
+  // Within one wave, same-(key, scope) withdrawals at <= now collapse to max(at), matching sequential compaction exactly.
+  const waves: Map<string, { scope: ConsentScope; at: Date }>[] = [];
+  let wave = new Map<string, { scope: ConsentScope; at: Date }>();
+  for (const entry of active) {
+    const entryAtMs = entry.at.getTime();
+    for (const personKey of entry.keys) {
+      const existing = wave.get(personKey);
+      if (existing) {
+        if (existing.scope === entry.scope && existing.at.getTime() <= nowMs && entryAtMs <= nowMs) {
+          if (entryAtMs > existing.at.getTime()) existing.at = entry.at;
+          continue;
+        }
+        waves.push(wave);
+        wave = new Map();
+      }
+      wave.set(personKey, { scope: entry.scope, at: entry.at });
+    }
+  }
+  if (wave.size > 0) waves.push(wave);
+
+  for (const current of waves) {
+    const sorted = [...current.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+    const keys = sorted.map(([k]) => k);
+    const scopes = sorted.map(([, v]) => v.scope);
+    const ats = sorted.map(([, v]) => v.at.toISOString());
+    const returning = snapshot ? sql`RETURNING person_key, scope, effective_at, btrim(substring(person_key from 5)) AS trimmed_value` : sql``;
+    const res = await deps.db.execute<WithdrawalRow>(sql`
+      INSERT INTO consent_withdrawals (workspace_id, person_key, scope, effective_at, updated_at)
+      SELECT ${workspaceId}::uuid, v.person_key, v.scope, v.effective_at, ${nowIso}::timestamptz
+      FROM unnest(${sql.param(keys)}::text[], ${sql.param(scopes)}::text[], ${sql.param(ats)}::timestamptz[]) AS v(person_key, scope, effective_at)
+      ON CONFLICT (workspace_id, person_key) DO UPDATE SET
+        scope = case when ${sql.raw(rankSql("excluded.scope"))} <= ${sql.raw(rankSql("consent_withdrawals.scope"))} then excluded.scope else consent_withdrawals.scope end,
+        effective_at = greatest(excluded.effective_at, consent_withdrawals.effective_at),
+        live_withdrawals = CASE
           WHEN consent_withdrawals.live_withdrawals = '[]'::jsonb
             AND consent_withdrawals.scope = excluded.scope
             AND greatest(excluded.effective_at, consent_withdrawals.effective_at) <= excluded.updated_at
@@ -57,40 +95,202 @@ export async function recordWithdrawal(deps: Deps, workspaceId: string, keys: st
               GROUP BY scope, greatest(effective_at, excluded.updated_at)
             ) history
           )
-        END`,
-        updatedAt: now,
-      },
-    });
-  if (snapshot) {
-    const updated = await upsert.returning({
-      person_key: consentWithdrawals.personKey, scope: consentWithdrawals.scope, effective_at: consentWithdrawals.effectiveAt,
-      trimmed_value: sql<string>`btrim(substring(${consentWithdrawals.personKey} from 5))`,
-    });
-    for (const row of updated) snapshot.set(row);
-  } else {
-    await upsert;
+        END,
+        updated_at = ${nowIso}::timestamptz
+      ${returning}
+    `);
+    if (snapshot) {
+      for (const row of res.rows) snapshot.set(row);
+    }
   }
-  const forbidden = dests.filter((d) => { const c = categoryOf(deps, d); return c !== undefined && !satisfies(scope, c); }).map((d) => d.id);
-  if (forbidden.length === 0) return 0;
-  const trimmedIids = trimmedPrefixed(keys, "iid:");
-  const trimmedUids = trimmedPrefixed(keys, "uid:");
-  const paddedIidEv = trimmedIids.length > 0 ? sql` OR EXISTS (SELECT 1 FROM unnest(e.person_keys) pk WHERE pk LIKE 'iid:%' AND btrim(substring(pk from 5)) = ANY(${pgTextArray(trimmedIids)}))` : sql``;
-  const paddedUidEv = trimmedUids.length > 0 ? sql` OR EXISTS (SELECT 1 FROM unnest(e.person_keys) pk WHERE pk LIKE 'uid:%' AND btrim(substring(pk from 5)) = ANY(${pgTextArray(trimmedUids)}))` : sql``;
-  const stopped = await deps.db.update(deliveries)
-    .set({ status: "blocked_consent", leaseToken: null, lockedUntil: null, lastError: WITHDRAWN, lastErrorClass: null, updatedAt: now })
-    .where(and(
-      inArray(deliveries.destinationId, forbidden), inArray(deliveries.status, ["pending", "in_flight"]),
-      sql`${deliveries.eventRowId} IN (SELECT e.id FROM events e WHERE e.workspace_id = ${workspaceId}::uuid AND e.occurred_at < ${at.toISOString()}::timestamptz AND (e.person_keys && ${pgTextArray(keys)}${paddedIidEv}${paddedUidEv}))`,
-    )).returning({ id: deliveries.id, workspaceId: deliveries.workspaceId, destinationId: deliveries.destinationId, eventId: deliveries.eventId, attempts: deliveries.attempts });
-  if (stopped.length > 0) {
-    await deps.db.insert(deliveryLog).values(stopped.map((s) => ({ workspaceId: s.workspaceId, destinationId: s.destinationId, deliveryId: s.id, eventId: s.eventId, attempt: s.attempts, outcome: "blocked_consent" as const, error: WITHDRAWN, createdAt: now })));
+
+  const destScopes: string[] = [];
+  const destIds: string[] = [];
+  const forbiddenScopes = new Set<ConsentScope>();
+  const allForbiddenSet = new Set<string>();
+  const scopesPresent = new Set<ConsentScope>(active.map((e) => e.scope));
+  for (const scope of scopesPresent) {
+    for (const d of dests) {
+      const c = categoryOf(deps, d);
+      if (c !== undefined && !satisfies(scope, c)) {
+        destScopes.push(scope);
+        destIds.push(d.id);
+        forbiddenScopes.add(scope);
+        allForbiddenSet.add(d.id);
+      }
+    }
   }
-  return stopped.length;
+  if (allForbiddenSet.size === 0) return 0;
+
+  const exactMax = new Map<string, { personKey: string; scope: ConsentScope; atMs: number }>();
+  const iidMax = new Map<string, { trimmedVal: string; scope: ConsentScope; atMs: number }>();
+  const uidMax = new Map<string, { trimmedVal: string; scope: ConsentScope; atMs: number }>();
+  const allKeysSet = new Set<string>();
+  let maxAtMs = -Infinity;
+
+  for (const entry of active) {
+    if (!forbiddenScopes.has(entry.scope)) continue;
+    const atMs = entry.at.getTime();
+    if (atMs > maxAtMs) maxAtMs = atMs;
+    const recordExact = (key: string) => {
+      allKeysSet.add(key);
+      const exactKey = `${entry.scope}\0${key}`;
+      const prev = exactMax.get(exactKey);
+      if (!prev || atMs > prev.atMs) exactMax.set(exactKey, { personKey: key, scope: entry.scope, atMs });
+    };
+    for (const key of entry.keys) {
+      recordExact(key);
+      if (key.startsWith("iid:")) {
+        const trimmed = key.slice(4).trim();
+        if (trimmed) {
+          // Include normalized key in exact lookup so unpadded events.person_keys hit the GIN index directly.
+          recordExact(`iid:${trimmed}`);
+          const tk = `${entry.scope}\0${trimmed}`;
+          const prevIid = iidMax.get(tk);
+          if (!prevIid || atMs > prevIid.atMs) iidMax.set(tk, { trimmedVal: trimmed, scope: entry.scope, atMs });
+        }
+      } else if (key.startsWith("uid:")) {
+        const trimmed = key.slice(4).trim();
+        if (trimmed) {
+          recordExact(`uid:${trimmed}`);
+          const tk = `${entry.scope}\0${trimmed}`;
+          const prevUid = uidMax.get(tk);
+          if (!prevUid || atMs > prevUid.atMs) uidMax.set(tk, { trimmedVal: trimmed, scope: entry.scope, atMs });
+        }
+      }
+    }
+  }
+  if (exactMax.size === 0) return 0;
+
+  const allForbidden = [...allForbiddenSet];
+  const allKeys = [...allKeysSet];
+  const exactRows = [...exactMax.values()];
+  const wkKeys = exactRows.map((r) => r.personKey);
+  const wkScopes = exactRows.map((r) => r.scope);
+  const wkAts = exactRows.map((r) => new Date(r.atMs).toISOString());
+
+  const iidRows = [...iidMax.values()];
+  const uidRows = [...uidMax.values()];
+  const hasPaddedLookup = iidRows.length > 0 || uidRows.length > 0;
+
+  // Legacy whitespace-padded keys in events.person_keys are checked only on events that actually have
+  // a pending/in_flight delivery for a forbidden destination, and short-circuit on O(1) btrim comparison.
+  const paddedEventsCte = hasPaddedLookup
+    ? sql`,
+    padded_candidate_events AS (
+      SELECT e.id, e.occurred_at, e.person_keys
+      FROM (
+        SELECT DISTINCT d.event_row_id
+        FROM deliveries d
+        WHERE d.destination_id = ANY(${sql.param(allForbidden)}::uuid[])
+          AND d.status IN ('pending', 'in_flight')
+      ) pd
+      JOIN events e ON e.id = pd.event_row_id
+      WHERE e.workspace_id = ${workspaceId}::uuid
+        AND e.occurred_at < ${new Date(maxAtMs).toISOString()}::timestamptz
+        AND EXISTS (
+          SELECT 1
+          FROM unnest(e.person_keys) pk
+          WHERE (pk LIKE 'iid:%' OR pk LIKE 'uid:%')
+            AND substring(pk from 5) <> btrim(substring(pk from 5))
+        )
+    )`
+    : sql``;
+  const paddedIidUnion = iidRows.length > 0
+    ? sql`
+      UNION
+      SELECT e.id AS event_row_id, wi.scope
+      FROM padded_candidate_events e
+      CROSS JOIN LATERAL unnest(e.person_keys) AS pk
+      JOIN unnest(
+        ${sql.param(iidRows.map((r) => r.trimmedVal))}::text[],
+        ${sql.param(iidRows.map((r) => r.scope))}::text[],
+        ${sql.param(iidRows.map((r) => new Date(r.atMs).toISOString()))}::timestamptz[]
+      ) AS wi(trimmed_val, scope, effective_at)
+        ON pk LIKE 'iid:%' AND substring(pk from 5) <> btrim(substring(pk from 5)) AND btrim(substring(pk from 5)) = wi.trimmed_val AND e.occurred_at < wi.effective_at`
+    : sql``;
+  const paddedUidUnion = uidRows.length > 0
+    ? sql`
+      UNION
+      SELECT e.id AS event_row_id, wu.scope
+      FROM padded_candidate_events e
+      CROSS JOIN LATERAL unnest(e.person_keys) AS pk
+      JOIN unnest(
+        ${sql.param(uidRows.map((r) => r.trimmedVal))}::text[],
+        ${sql.param(uidRows.map((r) => r.scope))}::text[],
+        ${sql.param(uidRows.map((r) => new Date(r.atMs).toISOString()))}::timestamptz[]
+      ) AS wu(trimmed_val, scope, effective_at)
+        ON pk LIKE 'uid:%' AND substring(pk from 5) <> btrim(substring(pk from 5)) AND btrim(substring(pk from 5)) = wu.trimmed_val AND e.occurred_at < wu.effective_at`
+    : sql``;
+
+  const res = await deps.db.execute<{ stopped_count: number }>(sql`
+    WITH has_pending AS (
+      SELECT 1
+      FROM deliveries d
+      WHERE d.destination_id = ANY(${sql.param(allForbidden)}::uuid[])
+        AND d.status IN ('pending', 'in_flight')
+      LIMIT 1
+    ),
+    w_dests(scope, dest_id) AS (
+      SELECT scope, dest_id
+      FROM unnest(${sql.param(destScopes)}::text[], ${sql.param(destIds)}::uuid[]) AS t(scope, dest_id)
+    ),
+    w_keys(person_key, scope, effective_at) AS (
+      SELECT person_key, scope, effective_at
+      FROM unnest(${sql.param(wkKeys)}::text[], ${sql.param(wkScopes)}::text[], ${sql.param(wkAts)}::timestamptz[]) AS t(person_key, scope, effective_at)
+    ),
+    candidate_events AS (
+      SELECT e.id, e.occurred_at, e.person_keys
+      FROM events e
+      WHERE EXISTS (SELECT 1 FROM has_pending)
+        AND e.workspace_id = ${workspaceId}::uuid
+        AND e.occurred_at < ${new Date(maxAtMs).toISOString()}::timestamptz
+        AND e.person_keys && ${sql.param(allKeys)}::text[]
+    )${paddedEventsCte},
+    matched_event_scopes AS (
+      SELECT DISTINCT e.id AS event_row_id, w.scope
+      FROM candidate_events e
+      JOIN w_keys w ON w.person_key = ANY(e.person_keys) AND e.occurred_at < w.effective_at
+      ${paddedIidUnion}
+      ${paddedUidUnion}
+    ),
+    stopped AS (
+      UPDATE deliveries d
+      SET status = 'blocked_consent',
+          lease_token = NULL,
+          locked_until = NULL,
+          last_error = ${WITHDRAWN},
+          last_error_class = NULL,
+          updated_at = ${nowIso}::timestamptz
+      WHERE d.destination_id = ANY(${sql.param(allForbidden)}::uuid[])
+        AND d.status IN ('pending', 'in_flight')
+        AND EXISTS (
+          SELECT 1
+          FROM matched_event_scopes m
+          JOIN w_dests wd ON wd.scope = m.scope AND wd.dest_id = d.destination_id
+          WHERE m.event_row_id = d.event_row_id
+        )
+      RETURNING d.id, d.workspace_id, d.destination_id, d.event_id, d.attempts
+    ),
+    logged AS (
+      INSERT INTO delivery_log (workspace_id, destination_id, delivery_id, event_id, attempt, outcome, error, created_at)
+      SELECT s.workspace_id, s.destination_id, s.id, s.event_id, s.attempts, 'blocked_consent', ${WITHDRAWN}, ${nowIso}::timestamptz
+      FROM stopped s
+      RETURNING 1
+    )
+    SELECT count(*)::int AS stopped_count FROM logged
+  `);
+  return Number(res.rows[0]?.stopped_count ?? 0);
+}
+
+/** Records the withdrawal and stops what it forbids. Returns how many deliveries it stopped. Runs in the ingest transaction. */
+export async function recordWithdrawal(deps: Deps, workspaceId: string, keys: string[], scope: ConsentScope, at: Date, dests: DestinationRow[], snapshot?: WithdrawalSnapshot): Promise<number> {
+  return recordWithdrawalsBatch(deps, workspaceId, [{ keys, scope, at }], dests, snapshot);
 }
 
 const rankSql = (col: string) => `case ${col} when 'denied' then 0 when 'unknown' then 1 when 'analytics' then 2 else 3 end`;
 
-type WithdrawalRow = { person_key: string; scope: ConsentScope; effective_at: Date | string; trimmed_value: string };
+export type WithdrawalRow = { person_key: string; scope: ConsentScope; effective_at: Date | string; trimmed_value: string };
 type Coverage = { scope: ConsentScope; effectiveAtMs: number };
 
 const normalizedLookupKey = (key: string): string | undefined => {
@@ -98,6 +298,9 @@ const normalizedLookupKey = (key: string): string | undefined => {
   const value = key.slice(4).trim();
   return value ? key.slice(0, 4) + value : undefined;
 };
+
+/** Normalizes a person key so legacy whitespace-padded iid:/uid: aliases collide on the same barrier bucket. */
+export const normalizedWithdrawalKey = (key: string): string => normalizedLookupKey(key) ?? key;
 
 /** Holds the exact and legacy-key matches for the batch's person keys. */
 export class WithdrawalSnapshot {
