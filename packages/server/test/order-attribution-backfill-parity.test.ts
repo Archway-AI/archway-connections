@@ -112,7 +112,6 @@ async function world(c: Case, upgrade: boolean, old: Send = c.old): Promise<Read
 }
 const nothing: Send = async () => undefined;
 
-const keyOf = (r: ReadRow): string => `${r.order_id}@${r.consent_scope}`;
 /** What world 2 shows that world 1 hides: a row, a more generous scope, or a click id. */
 function shownMore(live: readonly ReadRow[], upgraded: readonly ReadRow[]): string[] {
   return upgraded.flatMap((r) => {
@@ -128,7 +127,8 @@ function shownMore(live: readonly ReadRow[], upgraded: readonly ReadRow[]): stri
 function shownLess(live: readonly ReadRow[], upgraded: readonly ReadRow[]): string[] {
   return live.flatMap((l) => {
     const r = upgraded.find((x) => x.order_id === l.order_id);
-    if (!r) return [`hides ${keyOf(l)}`];
+    // By order only: the proof world may show the order at another scope than the live world, and the same order must give the same text.
+    if (!r) return [`hides the order ${l.order_id}`];
     return Object.keys(l.click_ids).some((k) => r.click_ids[k] !== l.click_ids[k]) ? [`hides the click ids of ${l.order_id}`] : [];
   });
 }
