@@ -120,6 +120,10 @@ CROSS JOIN LATERAL (VALUES
   ('order', e."payload" -> 'properties' ->> 'order_id', false),
   ('order', CASE WHEN e."event_id" LIKE 'purchase\_%' THEN substr(e."event_id", 10) END, true),
   ('order', CASE WHEN e."payload" -> 'properties' ->> 'conversion_key' LIKE 'order:%' THEN substr(e."payload" -> 'properties' ->> 'conversion_key', 7) END, false),
+  ('order', CASE WHEN e."event_name" = 'refund' AND e."payload" -> 'properties' ->> 'order_id' IS NULL AND e."payload" -> 'properties' ->> 'refund_id' IS NOT NULL
+                 AND e."event_id" LIKE 'refund\_%' AND right(e."event_id", length(e."payload" -> 'properties' ->> 'refund_id') + 1) = '_' || (e."payload" -> 'properties' ->> 'refund_id')
+                 AND length(e."event_id") > 8 + length(e."payload" -> 'properties' ->> 'refund_id')
+                 THEN substr(e."event_id", 8, length(e."event_id") - 8 - length(e."payload" -> 'properties' ->> 'refund_id')) END, false),
   ('checkout', e."payload" -> 'properties' ->> 'checkout_id', false)
 ) AS k("kind", "value", "as_written")
 CROSS JOIN LATERAL (VALUES
@@ -150,13 +154,17 @@ CREATE INDEX "attribution_links_day_ix" ON "attribution_links" USING btree ("day
 -- message names them by. The event keeps the ids only when its consent allowed them, so only such events are found here. The person keys of the stored event are linked to every form by the statement that follows.
 INSERT INTO "attribution_links" ("workspace_id", "anchor_hash", "key_hash", "day")
 SELECT DISTINCT e."workspace_id", a."hash", b."hash", e."day"
-FROM (SELECT "workspace_id", ("received_at" AT TIME ZONE 'UTC')::date AS "day", "event_id", "payload" FROM "events") e
+FROM (SELECT "workspace_id", ("received_at" AT TIME ZONE 'UTC')::date AS "day", "event_id", "event_name", "payload" FROM "events") e
 CROSS JOIN LATERAL (
   SELECT array_agg(DISTINCT encode(sha256(convert_to('erasure:' || k."kind" || ':' || f."form", 'UTF8')), 'hex')) AS "hashes"
   FROM (VALUES
     ('order', e."payload" -> 'properties' ->> 'order_id', false),
     ('order', CASE WHEN e."event_id" LIKE 'purchase\_%' THEN substr(e."event_id", 10) END, true),
     ('order', CASE WHEN e."payload" -> 'properties' ->> 'conversion_key' LIKE 'order:%' THEN substr(e."payload" -> 'properties' ->> 'conversion_key', 7) END, false),
+    ('order', CASE WHEN e."event_name" = 'refund' AND e."payload" -> 'properties' ->> 'order_id' IS NULL AND e."payload" -> 'properties' ->> 'refund_id' IS NOT NULL
+                   AND e."event_id" LIKE 'refund\_%' AND right(e."event_id", length(e."payload" -> 'properties' ->> 'refund_id') + 1) = '_' || (e."payload" -> 'properties' ->> 'refund_id')
+                   AND length(e."event_id") > 8 + length(e."payload" -> 'properties' ->> 'refund_id')
+                   THEN substr(e."event_id", 8, length(e."event_id") - 8 - length(e."payload" -> 'properties' ->> 'refund_id')) END, false),
     ('checkout', e."payload" -> 'properties' ->> 'checkout_id', false)
   ) AS k("kind", "value", "as_written")
   CROSS JOIN LATERAL (VALUES
@@ -180,7 +188,7 @@ ON CONFLICT DO NOTHING;
 INSERT INTO "attribution_links" ("workspace_id", "anchor_hash", "key_hash", "day")
 SELECT DISTINCT e."workspace_id", a."hash", p."hash", e."day"
 FROM (
-  SELECT "workspace_id", ("received_at" AT TIME ZONE 'UTC')::date AS "day", "event_id", "payload",
+  SELECT "workspace_id", ("received_at" AT TIME ZONE 'UTC')::date AS "day", "event_id", "event_name", "payload",
          "person_keys" || CASE WHEN "payload" ->> 'type' = 'alias' AND jsonb_typeof("payload" -> 'properties' -> 'previous_id') = 'string' AND btrim("payload" -> 'properties' ->> 'previous_id') <> ''
                                THEN ARRAY['iid:' || btrim("payload" -> 'properties' ->> 'previous_id'), 'uid:' || btrim("payload" -> 'properties' ->> 'previous_id')]
                                ELSE '{}'::text[] END AS "person_keys"
@@ -191,6 +199,10 @@ CROSS JOIN LATERAL (
     ('order', e."payload" -> 'properties' ->> 'order_id', false),
     ('order', CASE WHEN e."event_id" LIKE 'purchase\_%' THEN substr(e."event_id", 10) END, true),
     ('order', CASE WHEN e."payload" -> 'properties' ->> 'conversion_key' LIKE 'order:%' THEN substr(e."payload" -> 'properties' ->> 'conversion_key', 7) END, false),
+    ('order', CASE WHEN e."event_name" = 'refund' AND e."payload" -> 'properties' ->> 'order_id' IS NULL AND e."payload" -> 'properties' ->> 'refund_id' IS NOT NULL
+                   AND e."event_id" LIKE 'refund\_%' AND right(e."event_id", length(e."payload" -> 'properties' ->> 'refund_id') + 1) = '_' || (e."payload" -> 'properties' ->> 'refund_id')
+                   AND length(e."event_id") > 8 + length(e."payload" -> 'properties' ->> 'refund_id')
+                   THEN substr(e."event_id", 8, length(e."event_id") - 8 - length(e."payload" -> 'properties' ->> 'refund_id')) END, false),
     ('checkout', e."payload" -> 'properties' ->> 'checkout_id', false)
   ) AS k("kind", "value", "as_written")
   CROSS JOIN LATERAL (VALUES
