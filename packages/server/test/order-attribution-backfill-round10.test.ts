@@ -92,3 +92,34 @@ describe("P2: the backfill dates an old withdrawal in milliseconds, as the live 
     assert.equal(await cutoff(true), await cutoff(false));
   });
 });
+
+describe("P10: the backfill trims an id as the live step does, every character that String.prototype.trim removes", () => {
+  // The consent gate of main keeps the characters around an id, and the step reads the id through `idText`, which trims them. `btrim` removes spaces only.
+  const PADS: [string, string][] = [["tabs", "\t"], ["a line feed and a carriage return", "\r\n"], ["no-break spaces", "\u00a0\u00a0"], ["a byte order mark", "\ufeff"], ["an ideographic space", "\u3000"], ["a line separator", "\u2028"], ["thin spaces", "\u2009\u200a"]];
+  const retainedCheckout = (checkout: string) => () => a.track({ event_name: "checkout_started", occurred_at: "2026-12-06T10:59:00Z", identity: { instance_id: "v_before" }, consent: ANALYTICS, properties: { checkout_id: checkout, currency: "USD" } });
+  for (const [name, pad] of PADS) {
+    it(`a checkout padded with ${name}, from an event that states analytics: a marketing order of the checkout is read at analytics`, async () => {
+      await sameAfterUpgrade(retainedCheckout(`${pad}checkout42${pad}`), marketingOrder("o5", "v_other", { checkout_token: "checkout42" }), [["o5", "analytics", {}]]);
+    });
+  }
+  it("an order id padded with tabs, from an event that states analytics", async () => {
+    const old = () => a.track({ event_name: "checkout_started", occurred_at: "2026-12-06T10:59:00Z", identity: { instance_id: "v_before" }, consent: ANALYTICS, properties: { order_id: "\to5\t", currency: "USD" } });
+    await sameAfterUpgrade(old, marketingOrder("o5", "v_other"), [["o5", "analytics", {}]]);
+  });
+  it("a Shopify gid padded with tabs also names its bare id", async () => {
+    await sameAfterUpgrade(retainedCheckout("\tgid://shopify/Checkout/12345\t"), marketingOrder("o5", "v_other", { checkout_token: "12345" }), [["o5", "analytics", {}]]);
+  });
+  it("the checkout and the order of one old event, padded, are linked to each other: a denial of the checkout reaches the order", async () => {
+    const old = () => a.track({ event_name: "checkout_started", occurred_at: "2026-12-06T10:59:00Z", identity: { instance_id: "v_before" }, consent: MARKETING, properties: { checkout_id: "\tck_9\t", order_id: "\to5\t", currency: "USD" } });
+    const denial = () => a.track({ event_name: "checkout_started", occurred_at: "2026-12-06T10:59:30Z", identity: { instance_id: "v_other" }, consent: DENIED, properties: { checkout_id: "ck_9", currency: "USD" } });
+    await sameAfterUpgrade(old, async () => { await denial(); await a.postOrder("o5", attrs("marketing", { cid: "v_cart" })); }, []);
+  });
+  it("the previous id of an alias, padded with tabs, is stored trimmed by main, so the backfill refuses it as a visitor with the plain trim", async () => {
+    const old = () => h.t.call("POST", "/v1/alias", { key: h.w.writeKey, body: { event_id: "old_alias_001", previousId: "\tprev_old\t", userId: "u_old_1", identity: { instance_id: "v_old" }, occurred_at: "2026-12-06T11:30:00Z", consent: ANALYTICS } });
+    // The gate keeps the previous id of an alias only from analytics up, so an alias that states analytics takes the click ids of the previous visitor.
+    await sameAfterUpgrade(old, marketingOrder("o5", "prev_old"), [["o5", "analytics", {}]]);
+  });
+  it("a padded id that is only white space names nothing", async () => {
+    await sameAfterUpgrade(retainedCheckout("\t \u00a0"), marketingOrder("o5", "v_other"), [["o5", "marketing", { gclid: "g1" }]]);
+  });
+});

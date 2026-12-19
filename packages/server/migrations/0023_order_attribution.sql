@@ -66,6 +66,13 @@ CREATE INDEX "attribution_refusals_compact_ix" ON "attribution_refusals" USING b
 -- the latest of three: the recorded time; for a visitor whose record holds one scope only and has no retained event of that scope, the time at which the record was last written; and, for every retained event that
 -- stated a withdrawal, the time that the live step computes from the stored time of the event, its stored sent time and its time of receipt. The last one is exact where the event is still retained. Where it is not,
 -- the first two are all that remain, and a withdrawal of a visitor whose record holds several scopes is not corrected for a sender clock that was behind by more than a minute (the docs name this limit).
+-- The id of an order or a checkout is trimmed as the live step trims it: `idText` (attribution-id.ts) calls `String.prototype.trim`, which removes every character of the WhiteSpace and
+-- LineTerminator classes of JavaScript (25 characters: tab, line feed, vertical tab, form feed, carriage return, space, no-break space, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F, U+3000 and
+-- U+FEFF), and `btrim` removes spaces only. The consent gate of `main` keeps the characters around an id, so an id stored as "\tck_9\t" is the checkout `ck_9` for the step.
+CREATE FUNCTION "attribution_trim"("value" text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT btrim("value", U&'\0009\000A\000B\000C\000D\0020\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000\FEFF')
+$$;
+--> statement-breakpoint
 -- The sent time is read in milliseconds, as the live step reads it (`Date.parse` drops every digit of the fraction after the third; PostgreSQL would keep microseconds, and `received_at - sent` would then be a
 -- fraction of a millisecond smaller than the live step's, so a withdrawal would take effect up to one millisecond earlier than the live step dates it). It is the only place that reads a sent time.
 CREATE FUNCTION "attribution_instant"("value" text) RETURNS timestamptz LANGUAGE plpgsql IMMUTABLE AS $$
@@ -129,11 +136,11 @@ CROSS JOIN LATERAL (VALUES
   ('checkout', e."payload" -> 'properties' ->> 'checkout_id', false)
 ) AS k("kind", "value", "as_written")
 CROSS JOIN LATERAL (VALUES
-  (btrim(k."value")),
-  ((regexp_match(btrim(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1]),
+  ("attribution_trim"(k."value")),
+  ((regexp_match("attribution_trim"(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1]),
   (CASE WHEN k."as_written" THEN k."value" END)
 ) AS f("form")
-WHERE e."consent_stated" AND e."consent_scope" <> 'marketing' AND btrim(f."form") <> ''
+WHERE e."consent_stated" AND e."consent_scope" <> 'marketing' AND "attribution_trim"(f."form") <> ''
 ON CONFLICT DO NOTHING;
 --> statement-breakpoint
 -- Links. An anchor is the hash of an order or checkout, a key the hash of anything else that the same message names (a person key, a visitor, or the other anchor). Written by the step from the message
@@ -170,11 +177,11 @@ CROSS JOIN LATERAL (
     ('checkout', e."payload" -> 'properties' ->> 'checkout_id', false)
   ) AS k("kind", "value", "as_written")
   CROSS JOIN LATERAL (VALUES
-    (btrim(k."value")),
-    ((regexp_match(btrim(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1]),
+    ("attribution_trim"(k."value")),
+    ((regexp_match("attribution_trim"(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1]),
     (CASE WHEN k."as_written" THEN k."value" END)
   ) AS f("form")
-  WHERE btrim(f."form") <> ''
+  WHERE "attribution_trim"(f."form") <> ''
 ) s
 CROSS JOIN LATERAL unnest(s."hashes") AS a("hash")
 CROSS JOIN LATERAL unnest(s."hashes") AS b("hash")
@@ -208,11 +215,11 @@ CROSS JOIN LATERAL (
     ('checkout', e."payload" -> 'properties' ->> 'checkout_id', false)
   ) AS k("kind", "value", "as_written")
   CROSS JOIN LATERAL (VALUES
-    (btrim(k."value")),
-    ((regexp_match(btrim(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1]),
+    ("attribution_trim"(k."value")),
+    ((regexp_match("attribution_trim"(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1]),
     (CASE WHEN k."as_written" THEN k."value" END)
   ) AS f("form")
-  WHERE btrim(f."form") <> ''
+  WHERE "attribution_trim"(f."form") <> ''
 ) s
 CROSS JOIN LATERAL unnest(s."hashes") AS a("hash")
 CROSS JOIN LATERAL (
@@ -226,6 +233,8 @@ CROSS JOIN LATERAL (
   ) x
 ) p
 ON CONFLICT DO NOTHING;
+--> statement-breakpoint
+DROP FUNCTION "attribution_trim"(text);
 --> statement-breakpoint
 -- Every hash that a set of roots reaches through links, the roots included. UNION ends a cycle. Only an anchor has links leading away from it, so a chain runs from anchor to anchor and ends at a key.
 CREATE FUNCTION "attribution_reach"("ws" uuid, "roots" text[]) RETURNS TABLE ("hash" text) LANGUAGE sql STABLE AS $$
