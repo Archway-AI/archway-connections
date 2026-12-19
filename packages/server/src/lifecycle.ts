@@ -95,10 +95,9 @@ export function erasureGuardsForKeys(workspaceId: string, keys: readonly string[
 export async function acquireErasureLocks(db: Deps["db"], lockKeys: readonly string[]): Promise<void> {
   const sorted = [...new Set(lockKeys)].sort();
   if (sorted.length === 0) return;
-  const arr = sql`ARRAY[${sql.join(sorted.map((v) => sql`${v}`), sql`, `)}]::text[]`;
   await db.execute(
     sql`SELECT pg_advisory_xact_lock(hashtextextended(k, 0))
-        FROM unnest(${arr}) WITH ORDINALITY AS t(k, ord)
+        FROM unnest(${sql.param(sorted)}::text[]) WITH ORDINALITY AS t(k, ord)
         ORDER BY ord`,
   );
 }

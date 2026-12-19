@@ -538,21 +538,21 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   // untruncated `order_id`, derive `purchase_<bareOrderId>` so browser observations share the exact same `event_id`
   // as `encode: "engine"` and Commerce server `orders/paid` without risking character-replacement or truncation collisions.
   // Gated on `allowsIdentityLinking` so `denied`/`unknown` events never leak `order_id` into `event_id`.
-  const parsedConsent = ConsentBlock.safeParse(out.consent);
-  const resolvedScope = parsedConsent.success ? effectiveScope(parsedConsent.data) : "unknown";
-  const normalizedOrderId = str(properties.order_id);
   if (
     canonical === "purchase_observed" &&
     sourceTrust(resolvedSource) < 2 &&
-    allowsIdentityLinking(resolvedScope) &&
-    normalizedOrderId &&
-    SAFE_ORDER_ID_RE.test(normalizedOrderId) &&
-    /[A-Za-z0-9]/.test(normalizedOrderId) &&
     convKey?.startsWith("order:") &&
     typeof out.event_id === "string" &&
     UUID_RE.test(out.event_id)
   ) {
-    out.event_id = `purchase_${normalizedOrderId}`;
+    const normalizedOrderId = str(properties.order_id);
+    if (normalizedOrderId && SAFE_ORDER_ID_RE.test(normalizedOrderId) && /[A-Za-z0-9]/.test(normalizedOrderId)) {
+      const parsedConsent = ConsentBlock.safeParse(out.consent);
+      const resolvedScope = parsedConsent.success ? effectiveScope(parsedConsent.data) : "unknown";
+      if (allowsIdentityLinking(resolvedScope)) {
+        out.event_id = `purchase_${normalizedOrderId}`;
+      }
+    }
   }
   return out;
 }
