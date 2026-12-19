@@ -24,6 +24,7 @@ import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
 import { defaultsFor, ingestRaw, storeEngineEvent } from "./ingest.ts";
 import type { PreloadedTrackingPlan, SourceRow } from "./ingest.ts";
+import { AttributionPending, attributeRequest, attributeWebhook, engineRequestMessage, listOrderAttribution, readBatch, recordAttribution } from "./order-attribution.ts";
 import { MemoryRateLimiter, SourceRateLimiter } from "./ratelimit.ts";
 import { erasePerson, listErasures, pruneOnce, retentionFromEnv } from "./lifecycle.ts";
 import { replayRange } from "./replay.ts";
@@ -148,7 +149,7 @@ const decompress = promisify(gunzip);
 const ENGINE_RATE_LIMIT_PER_MIN = 600;
 const ENGINE_PREAUTH_RATE_LIMIT_PER_MIN = 1200;
 
-type Env = { Variables: { source: SourceRow; preloadedPlan?: PreloadedTrackingPlan; parsedBody?: unknown; hasParsedBody?: boolean } };
+type Env = { Variables: { source: SourceRow; preloadedPlan?: PreloadedTrackingPlan; parsedBody?: unknown; hasParsedBody?: boolean; /** The slot that the middleware took for a POST to a collection route, which answers 429 after the step (see `admit`). */ slot?: { ok: boolean; retryAfterSec: number } } };
 
 function clientIp(c: Context, trustProxy: boolean): string | undefined {
   if (!trustProxy) return undefined;
@@ -749,6 +750,8 @@ export function createApp(deps: Deps) {
     if (err instanceof HTTPException) {
       return decorateSurfaceResponse(c.req.path, err.getResponse());
     }
+    // The step that records refusals and attribution facts failed and rolled back. Nothing of the request was stored, so the sender sends it again.
+    if (err instanceof AttributionPending) return decorateSurfaceResponse(c.req.path, c.json({ error: "retry" }, 503, { "retry-after": "1" }));
     const line = { level: "error", msg: "request failed", method: c.req.method, path: c.req.path.startsWith("/v1/projects/") ? "/v1/projects/:key/settings" : c.req.path, ...errorFacts(err) };
     if (deps.log) deps.log(line); else process.stderr.write(JSON.stringify(line) + "\n");
     return decorateSurfaceResponse(c.req.path, c.json({ error: "internal_error" }, 500));
@@ -1011,6 +1014,14 @@ export function createApp(deps: Deps) {
       return undefined;
     }
   };
+  /** The answer of the per-source allowance of the minute. An over-cap request is answered 429 and stores no event. */
+  const refused = (c: Context<Env>, gate: { ok: boolean; retryAfterSec: number }): Response | undefined =>
+    gate.ok ? undefined : c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
+  /** The answer that a collection route gives after its step: the result of the slot that the middleware took when it found the source. */
+  const admit = (c: Context<Env>): Response | undefined => {
+    if (!c.var.slot) throw new Error("the middleware took no slot for a collection route");
+    return refused(c, c.var.slot);
+  };
   pub.use("*", bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge }));
   const sourceLimiter = new SourceRateLimiter();
   pub.use("*", async (c, next) => {
@@ -1067,11 +1078,18 @@ export function createApp(deps: Deps) {
       source = row;
     }
     if (!source || (source.kind !== "http" && source.kind !== "pixel")) return c.json({ error: "unauthorized" }, 401);
+    // The slot is taken here for every route, directly after the source is found, as on main: two requests that overlap take their slots in the order in which their sources were found.
     const gate = await sourceLimiter.take(deps.db, source.id, source.rateLimitPerMinute, nowOf(deps));
     if (gate.disabled) return c.json({ error: "unauthorized" }, 401);
-    if (!gate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
     c.set("source", source);
     if (preloadedPlan) c.set("preloadedPlan", preloadedPlan);
+    if (c.req.method === "POST" && collectionPathSet.has(c.req.path)) {
+      // A collection route keeps the result and answers after its step has recorded what the request states.
+      c.set("slot", gate);
+    } else {
+      const limited = refused(c, gate);
+      if (limited) return limited;
+    }
     await next();
   });
   const trustProxy = deps.trustProxy === true;
@@ -1123,20 +1141,34 @@ export function createApp(deps: Deps) {
     return { kept, dropped };
   };
 
+  // A collection route records what its messages state, then answers with the allowance of its source (the middleware took the slot when it found the source, as on main), then runs the code that it always ran:
+  // an over-cap request answers 429 and stores no event, and the body is validated last. The step reads the body as received with its own guarded reads and never changes the answer (it can only fail with 503 when its database work fails). The code after `admit` is main's.
+  const attribute = (c: Context<Env>, read: () => { events: unknown[]; consent?: unknown; sentAt?: string; timeBad?: boolean }, reqMeta: { ip?: string; userAgent?: string; origin?: string }) => {
+    let found: ReturnType<typeof read> = { events: [] };
+    try { found = read(); } catch { /* the step reads nothing of a body that cannot be read */ }
+    return attributeRequest(deps, c.var.source, found.events, { ...reqMeta, ...(found.sentAt !== undefined ? { sentAt: found.sentAt } : {}) }, found.consent, found.timeBad);
+  };
   const handleTrack = async (c: Context<Env>) => {
     const body = await readJson(c);
+    const reqMeta = meta(c);
+    await attribute(c, () => ({ events: !body || typeof body !== "object" ? [] : "event" in body && body.event !== null && typeof body.event === "object" ? [body.event] : [body] }), reqMeta);
+    const limited = admit(c);
+    if (limited) return limited;
     if (!body || typeof body !== "object") return c.json({ error: "invalid_json" }, 400);
     const messages = "event" in body && body.event !== null && typeof body.event === "object"
       ? applyBatchIntegrations([body.event], "integrations" in body ? body.integrations : undefined)
       : [body];
-    const reqMeta = meta(c);
     const { kept, dropped } = filterWithIngressGuard(c.var.source, messages, reqMeta);
     if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
     const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta, undefined, c.var.preloadedPlan));
     return c.json(s.body, s.status);
   };
   const handleBatch = async (c: Context<Env>) => {
-    const body = BatchBody.safeParse(await readJson(c));
+    const raw = await readJson(c);
+    await attribute(c, () => readBatch(raw), meta(c));
+    const limited = admit(c);
+    if (limited) return limited;
+    const body = BatchBody.safeParse(raw);
     if (!body.success) return c.json({ error: "invalid_batch", detail: `events must be an array of 1 to ${MAX_BATCH_EVENTS}` }, 400);
     const reqMeta = { ...meta(c), sentAt: body.data.sentAt };
     const { kept, dropped } = filterWithIngressGuard(c.var.source, body.data.events, reqMeta);
@@ -1146,9 +1178,12 @@ export function createApp(deps: Deps) {
   };
   const handleTyped = (type: "identify" | "page" | "screen" | "group" | "alias" | "consent", eventName: string, prefix: string) => async (c: Context<Env>) => {
     const body = (await readJson(c)) as Record<string, unknown> | undefined;
+    const reqMeta = meta(c);
+    await attribute(c, () => ({ events: !body || typeof body !== "object" ? [] : [{ ...body, type, event_name: eventName, event_id: eventIdOf(body, prefix) }] }), reqMeta);
+    const limited = admit(c);
+    if (limited) return limited;
     if (!body || typeof body !== "object") return c.json({ error: "invalid_json" }, 400);
     const raw = { ...body, type, event_name: eventName, event_id: eventIdOf(body, prefix) };
-    const reqMeta = meta(c);
     const { kept, dropped } = filterWithIngressGuard(c.var.source, [raw], reqMeta);
     if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
     const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta, undefined, c.var.preloadedPlan));
@@ -1172,6 +1207,7 @@ export function createApp(deps: Deps) {
   pub.post("/a", handleTyped("alias", "alias", "alias"));
   pub.post("/consent", handleTyped("consent", "consent_updated", "consent"));
   const collectionPaths = pub.routes.filter((r) => r.method === "POST").map((r) => "/v1" + r.path);
+  const collectionPathSet = new Set(collectionPaths);
   mountPubLinkRoutes(pub, deps);
   const webhookLimiter = new MemoryRateLimiter();
   app.post("/v1/sources/webhooks/:provider/:sourceId", async (c) => {
@@ -1186,8 +1222,14 @@ export function createApp(deps: Deps) {
     const verified = await authenticateWebhook(deps, provider, sourceId, c.req.raw.headers, raw, now);
     if (!verified) return unauthorized();
     const { source, payload, occurredAt } = verified;
+    // The slot is taken here, directly after the authentication, as on main. What the webhook states is recorded before the answer: an over-cap webhook answers 429 and stores no event, and its statements stay.
     const slot = await sourceLimiter.take(deps.db, source.id, source.rateLimitPerMinute, nowOf(deps));
     if (slot.disabled) return unauthorized();
+    // The mapper runs here in a guard of its own, and runs again below as it always did, after the answer of the slot.
+    let read: ReturnType<typeof mapWebhook> | undefined;
+    try { read = mapWebhook(provider, c.req.header("x-shopify-topic") ?? "", payload, occurredAt, source.id, source.defaultConsentScope); } catch { /* the step reads nothing of a body that the mapper cannot read */ }
+    // The body is read as a post of the engine route is: the orders and checkouts that it names, every identity value, its own consent and the consent of its cart, besides the event that the mapper makes of it.
+    await attributeWebhook(deps, source, { provider, topic: c.req.header("x-shopify-topic") ?? "", payload, raw, mapped: read && read !== "ignored" ? { event: read.event, scope: read.scope } : undefined, now, occurredAt });
     if (!slot.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(slot.retryAfterSec) });
     const mapped = mapWebhook(provider, c.req.header("x-shopify-topic") ?? "", payload, occurredAt, source.id, source.defaultConsentScope);
     if (!mapped) return c.json({ error: "invalid_webhook" }, 400);
@@ -1213,10 +1255,14 @@ export function createApp(deps: Deps) {
       .where(and(eq(workspaces.shopDomain, shop), eq(sources.kind, "engine"), isNull(sources.disabledAt), isNotNull(sources.hmacSecretSealed))).limit(1);
     if (!row?.source.hmacSecretSealed || !verifyShopifyHmac(raw, c.req.header("x-shopify-hmac-sha256"), unseal(row.source.hmacSecretSealed, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys }))) return unauthorized();
     const source = row.source;
+    const now = nowOf(deps);
+    // The body is signed, so the step reads it here, before the limit of the shop: what it states and names is recorded whatever the mapper makes of it (see engineRequestMessage). An over-limit post
+    // still answers 429, and its statements stay. Everything below the limit is the code that always ran.
+    const message = (ENGINE_TOPICS as readonly string[]).includes(topic) ? engineRequestMessage(deps, source, topic, raw, now) : undefined;
+    if (message) await recordAttribution(deps, source, [message]);
     const shopGate = engineShopLimiter.take(`engine:shop:${source.workspaceId}:${shop}`, ENGINE_RATE_LIMIT_PER_MIN, nowMs);
     if (!shopGate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(shopGate.retryAfterSec) });
     if (!(ENGINE_TOPICS as readonly string[]).includes(topic)) return c.json({ status: "ignored", topic });
-    const now = nowOf(deps);
     const recordRejection = async (code: string, error: string, ids?: { orderId?: string; refundId?: string }, issues?: { path: string; message: string }[]) => {
       await deps.db.insert(engineRejections).values({
         workspaceId: source.workspaceId,
@@ -2050,6 +2096,20 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
     return handleConfigV1Validate(c, deps, w.id);
+  });
+  // The attribution app's read of the cart facts of paid orders (order-attribution.ts). Nothing else reads them.
+  admin.get("/workspaces/:ws/order-attribution", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const q = c.req.query();
+    const limit = parseQueryInt(q.limit, { min: 1, max: 500 });
+    if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 500" }, 400);
+    const from = q.from === undefined ? undefined : new Date(q.from);
+    const to = q.to === undefined ? undefined : new Date(q.to);
+    if ((from && Number.isNaN(from.getTime())) || (to && Number.isNaN(to.getTime()))) return c.json({ error: "invalid_query", detail: "from and to must be ISO timestamps" }, 400);
+    const page = await listOrderAttribution(deps, w.id, { from, to, cursor: q.cursor, limit: limit.value });
+    if (!page) return c.json({ error: "invalid_query", detail: "cursor is not one this endpoint issued" }, 400);
+    return c.json(page);
   });
   admin.get("/workspaces/:ws/config", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));

@@ -10,6 +10,8 @@ import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
 import { deliveries, erasureReceipts, events } from "./db/schema.ts";
+import { pruneAttribution, refuseErasedEvents } from "./order-attribution.ts";
+import { DEFAULT_REPLAY_WINDOW_MS } from "./sources/engine.ts";
 import { errorLabel } from "./safe-error.ts";
 import { seal, unseal } from "./secrets.ts";
 
@@ -51,6 +53,15 @@ export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETEN
     with gone as (delete from deliveries where id in (select id from deliveries where status not in ('pending', 'in_flight') and updated_at < ${delCutoff} limit ${batch}) returning destination_id),
     marked as (update destinations set deliveries_pruned_through = greatest(coalesce(deliveries_pruned_through, ${delCutoff}), ${delCutoff}) where id in (select destination_id from gone) returning id)
     select count(*)::int as n from gone`)).rows[0]!.n);
+  // Attribution: facts that the view hides are emptied (they keep their key), and whole facts go only past both the retention of events and the replay window of orders.
+  // A dated refusal belongs to the message that stated it, and a message that is sent again while its event is retained is a duplicate of it. So a refusal is compacted only past the same time as a fact:
+  // a message that is sent again after the retention of events is a new message, as on main.
+  const replayBefore = new Date(now.getTime() - (deps.engineReplayWindowMs ?? DEFAULT_REPLAY_WINDOW_MS));
+  const retainedBefore = new Date(Math.min(cutoff(retention.eventsDays).getTime(), replayBefore.getTime()));
+  for (let i = 0; i < maxBatches; i++) {
+    const done = await pruneAttribution(deps, { factsBefore: retainedBefore, refusalsBefore: retainedBefore, batch });
+    if (Math.max(done.emptied, done.facts, done.links, done.refusals) < batch) break;
+  }
   const evs = await loop(() => del(sql`delete from events where id in (select e.id from events e where e.received_at < ${cutoff(retention.eventsDays)} and not exists (select 1 from deliveries d where d.event_row_id = e.id) limit ${batch})`));
   return { log, deliveries: dels, events: evs };
 }
@@ -374,8 +385,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       erasedUuidList.length > 0
         ? sql` OR EXISTS (SELECT 1 FROM unnest(person_keys) pk WHERE pk LIKE 'uid:%' AND lower(btrim(substring(pk from 5))) = ANY(${pgTextArray(erasedUuidList)}))`
         : sql``;
-    const foundRes = await tx.db.execute<{ id: string; event_id: string; person_keys: string[] }>(
-      sql`SELECT id, event_id, person_keys FROM events
+    const foundRes = await tx.db.execute<{ id: string; event_id: string; person_keys: string[]; order_id: unknown; checkout_id: unknown }>(
+      sql`SELECT id, event_id, person_keys, payload -> 'properties' -> 'order_id' AS order_id, payload -> 'properties' -> 'checkout_id' AS checkout_id FROM events
           WHERE workspace_id = ${workspaceId}::uuid
             AND (person_keys && ${pgTextArray(allExpandedKeys)}${eventPaddedIid}${eventPaddedUid}${uuidEventOverlap})`,
     );
@@ -385,6 +396,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       personKeys: Array.isArray(r.person_keys) ? r.person_keys.map(String) : [],
     }));
     const ids = found.map((r) => r.id);
+    // The orders and checkouts of the deleted events are refused for good for ad credit, so a copy of such an order that arrives later cannot return them (order-attribution.ts).
+    await refuseErasedEvents(tx, workspaceId, foundRes.rows.map((r) => ({ eventId: String(r.event_id), orderId: r.order_id, checkoutId: r.checkout_id })));
     const trimmedIidSet = new Set(trimmedIids);
     const trimmedUidSet = new Set(trimmedUids);
     const scopedExpandedKeys = new Set<string>(allExpandedKeys);

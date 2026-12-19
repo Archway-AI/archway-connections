@@ -106,6 +106,13 @@
       "when": 1797566400000,
       "tag": "0014_config_apply_receipts",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1797566500000,
+      "tag": "0023_order_attribution",
+      "breakpoints": true
     }
   ]
 }
