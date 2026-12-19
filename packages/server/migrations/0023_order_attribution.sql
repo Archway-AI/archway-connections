@@ -125,6 +125,8 @@ DROP FUNCTION "attribution_instant"(text);
 -- An id is trimmed with `attribution_trim` (every character that `String.prototype.trim` removes), as `idText` trims it.
 -- A `group` event keeps its traits, but `main` holds no person key for them, and the link statement below computes their hashes in SQL. An email with a character outside ASCII cannot be lower-cased in SQL as
 -- JavaScript does it, so the hash could differ: the order and the checkout that such an event names (a `group` event's `traits.email`, or any event's `properties.traits.email`) are refused for good, at analytics.
+-- A phone that the sender wrote as a JSON number is linked as its digits when it is a whole number of at most 15 digits (exact in JavaScript); any other number (a fraction, a sign, an exponent, 16 digits or more)
+-- has digits that JavaScript may read otherwise than the stored text, so the order and the checkout of that event are refused for good too.
 INSERT INTO "attribution_refusals" ("workspace_id", "kind", "subject_hash", "scope", "source", "covers_until")
 SELECT DISTINCT e."workspace_id", k."kind", encode(sha256(convert_to('erasure:' || k."kind" || ':' || f."form", 'UTF8')), 'hex'),
        CASE WHEN e."consent_scope" = 'analytics' AND NOT u."unhashable" THEN 'marketing' ELSE 'analytics' END, '', 'infinity'::timestamptz
@@ -133,6 +135,9 @@ CROSS JOIN LATERAL (
   SELECT EXISTS (
     SELECT 1 FROM (VALUES (e."payload" -> 'traits' -> 'email', e."payload" ->> 'type' = 'group' OR e."event_name" = 'group'), (e."payload" -> 'properties' -> 'traits' -> 'email', true)) AS t("email", "counts")
     WHERE t."counts" AND jsonb_typeof(t."email") = 'string' AND (t."email" #>> '{}') ~ '[^\u0001-\u007f]'
+  ) OR EXISTS (
+    SELECT 1 FROM (VALUES (e."payload" -> 'traits' -> 'phone', e."payload" ->> 'type' = 'group' OR e."event_name" = 'group'), (e."payload" -> 'properties' -> 'traits' -> 'phone', true)) AS t("phone", "counts")
+    WHERE t."counts" AND jsonb_typeof(t."phone") = 'number' AND (t."phone" #>> '{}') !~ '^[0-9]{1,15}$'
   ) AS "unhashable"
 ) u
 CROSS JOIN LATERAL (VALUES
@@ -219,7 +224,8 @@ FROM (
               UNION ALL
               SELECT 'ph:' || encode(sha256(convert_to(regexp_replace(t."phone" #>> '{}', '[^0123456789]', '', 'g'), 'UTF8')), 'hex')
               FROM (VALUES ("payload" -> 'traits' -> 'phone'), ("payload" -> 'properties' -> 'traits' -> 'phone')) AS t("phone")
-              WHERE jsonb_typeof(t."phone") = 'string' AND length(regexp_replace(t."phone" #>> '{}', '[^0123456789]', '', 'g')) >= 7
+              WHERE (jsonb_typeof(t."phone") = 'string' OR (jsonb_typeof(t."phone") = 'number' AND (t."phone" #>> '{}') ~ '^[0-9]{1,15}$'))
+                AND length(regexp_replace(t."phone" #>> '{}', '[^0123456789]', '', 'g')) >= 7
             ) AS "person_keys"
   FROM "events") e
 CROSS JOIN LATERAL (

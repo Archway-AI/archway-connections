@@ -165,6 +165,15 @@ describe("P3: the backfill links the order of an old group event to the email an
     await sameAfterUpgrade(track, orderThenErase({ phone: "15125550123" }), []);
     await sameAfterUpgrade(group({}, { group_id: "grp", order_id: "o5", traits: { email: "x@example.org" } }), orderThenErase({ email: "x@example.org" }), []);
   });
+  it("a phone that the sender wrote as a JSON number, in the properties of a track event, is linked as its digits", async () => {
+    // A group event with a number as its phone is rejected (400): main stores nothing of it, and the step still links what it read (the limit "never stored").
+    const old = () => a.track({ event_name: "checkout_started", occurred_at: "2026-12-06T10:59:00Z", identity: { instance_id: "v_before" }, consent: MARKETING, properties: { order_id: "o5", currency: "USD", traits: { phone: 15125550123 } } });
+    await sameAfterUpgrade(old, orderThenErase({ phone: "15125550123" }), []);
+  });
+  it("a phone number that JavaScript may read otherwise than its stored text (16 digits or a fraction) refuses the order of the event for good", async () => {
+    const old = (phone: number) => () => a.track({ event_name: "checkout_started", occurred_at: "2026-12-06T10:59:00Z", identity: { instance_id: "v_before" }, consent: MARKETING, properties: { order_id: "o5", currency: "USD", traits: { phone } } });
+    for (const phone of [1234567890123456, 12345678.5]) assert.deepEqual(await rowsOf(true, old(phone), marketingOrder("o5", "v1")), [], String(phone));
+  });
   it("an erasure of another email hides nothing", async () => {
     await sameAfterUpgrade(group({ email: "x@example.org" }), orderThenErase({ email: "y@example.org" }), [["o5", "marketing", { gclid: "g1" }]]);
   });
