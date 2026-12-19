@@ -7,8 +7,33 @@ import type { parseTrackingPlan } from "./rules.ts";
 
 export const MAX_TRACKING_PLANS = 100;
 export const MAX_TRACKING_VIOLATIONS = 100;
+const MAX_CACHED_PLANS = 1_000;
 type PlanRow = typeof trackingPlans.$inferSelect;
 type PlanInput = NonNullable<ReturnType<typeof parseTrackingPlan>>;
+type ParsedTrackingRules = ReturnType<typeof TrackingRules.parse>;
+
+export type StoredTrackingPlanRow = {
+  readonly id: string;
+  readonly version: number;
+  readonly mode: PlanRow["enforcementMode"];
+  readonly rules: unknown;
+};
+
+const parsedRulesCache = new Map<string, ParsedTrackingRules>();
+
+export function parseActiveTrackingPlanRow(plan: StoredTrackingPlanRow) {
+  const cacheKey = `${plan.id}:${plan.version}`;
+  const cached = parsedRulesCache.get(cacheKey);
+  if (cached) return { id: plan.id, mode: plan.mode, rules: cached };
+  const parsed = TrackingRules.safeParse(plan.rules);
+  if (!parsed.success) throw new Error("Invalid stored tracking plan");
+  if (parsedRulesCache.size >= MAX_CACHED_PLANS) {
+    const oldest = parsedRulesCache.keys().next().value;
+    if (oldest !== undefined) parsedRulesCache.delete(oldest);
+  }
+  parsedRulesCache.set(cacheKey, parsed.data);
+  return { id: plan.id, mode: plan.mode, rules: parsed.data };
+}
 
 function planView(plan: PlanRow) {
   return {
@@ -19,12 +44,10 @@ function planView(plan: PlanRow) {
 
 export async function activeTrackingPlan(deps: Deps, workspaceId: string) {
   const [plan] = await deps.db.select({
-    id: trackingPlans.id, mode: trackingPlans.enforcementMode, rules: trackingPlans.rulesJson,
+    id: trackingPlans.id, version: trackingPlans.version, mode: trackingPlans.enforcementMode, rules: trackingPlans.rulesJson,
   }).from(trackingPlans).where(and(eq(trackingPlans.workspaceId, workspaceId), sql`${trackingPlans.status} = 'active'`)).limit(1);
   if (!plan) return undefined;
-  const parsed = TrackingRules.safeParse(plan.rules);
-  if (!parsed.success) throw new Error("Invalid stored tracking plan");
-  return { ...plan, rules: parsed.data };
+  return parseActiveTrackingPlanRow(plan);
 }
 
 export async function listTrackingPlans(deps: Deps, workspaceId: string) {

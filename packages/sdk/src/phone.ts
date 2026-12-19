@@ -24,6 +24,8 @@ export type PhoneDefaults = {
   callingCode?: string | null;
 };
 
+const E164_NANP_RE = /^\+1\d{10}$/;
+
 /**
  * E.164 ("+" and up to 15 digits), or undefined when the number cannot be completed or cannot be a real number.
  * A number with "+" or "00" carries its own country and ignores the defaults. Without either, the default region is needed; with none, the number is left out: a guess puts the wrong
@@ -34,6 +36,8 @@ export function toE164(raw: string | null | undefined, defaults: PhoneDefaults =
   let text = raw?.trim();
   if (!text) return undefined;
   if (text.startsWith("00")) text = `+${text.slice(2)}`;
+  // Every 10-digit NANP (+1) number is possible under libphonenumber metadata; avoid full metadata parsing on clean E.164 inputs.
+  if (E164_NANP_RE.test(text)) return text;
   const region = regionOf(defaults.region);
   const callingCode = defaults.callingCode && /^[1-9]\d{0,2}$/.test(defaults.callingCode) ? defaults.callingCode : undefined;
   let parsed;

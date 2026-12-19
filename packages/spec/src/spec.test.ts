@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { allowsAnalyticsIdentifiers, allowsIdentityLinking, allowsMarketingIdentifiers, ANALYTICS_IDENTIFIER_FIELDS, applyConsentGate, BatchBody, CANONICAL_EVENT_NAMES, canExposeColumnInAnalytics, CanonicalEventDef, CanonicalPropertyDef, canSyncColumn, CLICK_ID_KEYS, CLOCK_SKEW_DEADBAND_MS, effectiveScope, EVENT_REGISTRY, EventEnvelope, familyOf, hasStatedConsent, isPoisonIdentityId, isUndecidedConsent, MARKETING_IDENTIFIER_FIELDS, parseEvent, PROTOCOL_VERSION, reconcileEffectiveAt, sanitizeIdentityId, toMajor, toMinor, withoutClickIdParams } from "./index.ts";
+import { allowsAnalyticsIdentifiers, allowsIdentityLinking, allowsMarketingIdentifiers, ANALYTICS_IDENTIFIER_FIELDS, applyConsentGate, BatchBody, CANONICAL_EVENT_NAMES, canExposeColumnInAnalytics, CanonicalEventDef, CanonicalPropertyDef, canSyncColumn, CLICK_ID_KEYS, CLOCK_SKEW_DEADBAND_MS, consentFromCategories, effectiveScope, EVENT_REGISTRY, EventEnvelope, familyOf, hasStatedConsent, isPoisonIdentityId, isUndecidedConsent, MARKETING_IDENTIFIER_FIELDS, parseEvent, PROTOCOL_VERSION, reconcileEffectiveAt, sanitizeIdentityId, toCanonicalInput, toMajor, toMinor, withoutClickIdParams } from "./index.ts";
 import type { ArchwayEvent } from "./index.ts";
 import { legacyPersonKeyAliases, personKeys, personKeysOf } from "./index.ts";
 
@@ -1037,5 +1037,99 @@ describe("archway.event.v1 convergence", () => {
     assert.deepEqual(personKeysOf({ instance_id: hugePadded }), ["iid:cid_12345"]);
     assert.deepEqual(legacyPersonKeyAliases({ identity: { instance_id: hugePadded } }, { identity: { instance_id: "cid_12345", session_id: null, user_id: null } }), []);
     assert.deepEqual(legacyPersonKeyAliases({ identity: { instance_id: " cid_12345 " } }, { identity: { instance_id: "cid_12345", session_id: null, user_id: null } }), ["iid: cid_12345 "]);
+  });
+});
+
+describe("Wave 2 normalization security & parity regressions", () => {
+  it("blocks __proto__ prototype mutation across top-level event, context, consent, and null __proto__", () => {
+    const topRaw = JSON.parse('{"event_id":"evt_12345678","event_name":"page_view","__proto__":{"tenant_id":"spoofed_tenant","environment":"test","build":"spoofed"}}');
+    const canonicalTop = toCanonicalInput(topRaw, { environment: "production" });
+    assert.equal(Object.getPrototypeOf(canonicalTop), Object.prototype);
+    assert.equal(canonicalTop.tenant_id, undefined);
+    const parsedTop = parseEvent(topRaw, { environment: "production" });
+    assert.ok(parsedTop.ok, JSON.stringify(!parsedTop.ok && parsedTop.issues));
+    assert.equal((parsedTop.event as Record<string, unknown>).tenant_id, undefined);
+    assert.equal(parsedTop.event.environment, "production");
+    assert.equal(parsedTop.event.build, "unknown");
+
+    const ctxRaw = JSON.parse('{"event_id":"evt_12345679","event_name":"page_view","context":{"__proto__":{"ip":"1.2.3.4","click_ids":{"fbclid":"evil"},"device":{"id":"evil"}}}}');
+    const canonicalCtx = toCanonicalInput(ctxRaw);
+    assert.equal(Object.getPrototypeOf(canonicalCtx.context), Object.prototype);
+    const parsedCtx = parseEvent(ctxRaw);
+    assert.ok(parsedCtx.ok, JSON.stringify(!parsedCtx.ok && parsedCtx.issues));
+    assert.equal(parsedCtx.event.context.ip, undefined);
+    assert.deepEqual(parsedCtx.event.context.click_ids, {});
+    assert.equal(parsedCtx.event.context.device, undefined);
+
+    for (const json of [
+      '{"scope":"unknown","__proto__":{"gpc":true}}',
+      '{"consent_scope":"unknown","__proto__":{"gpc":true}}',
+    ]) {
+      const c = consentFromCategories(JSON.parse(json));
+      assert.ok(c);
+      assert.equal(Object.getPrototypeOf(c), Object.prototype);
+      assert.equal(c.gpc, undefined);
+      assert.equal(isUndecidedConsent(c), false);
+    }
+
+    const nullProtoRaw = JSON.parse('{"event_id":"evt_12345680","event_name":"page_view","__proto__":null}');
+    const canonicalNull = toCanonicalInput(nullProtoRaw);
+    assert.equal(Object.getPrototypeOf(canonicalNull), Object.prototype);
+    const parsedNull = parseEvent(nullProtoRaw);
+    assert.ok(parsedNull.ok, JSON.stringify(!parsedNull.ok && parsedNull.issues));
+  });
+
+  it("strips own consent_scope: undefined and returns an unaliased clone from consentFromCategories", () => {
+    const withUndef = consentFromCategories({ scope: "unknown", consent_scope: undefined });
+    assert.ok(withUndef);
+    assert.equal(Object.hasOwn(withUndef, "consent_scope"), false);
+    assert.equal(isUndecidedConsent(withUndef), true);
+
+    const input: { scope: "marketing" | "denied" } = { scope: "marketing" };
+    const cloned = consentFromCategories(input);
+    assert.ok(cloned);
+    assert.notEqual(cloned, input);
+    input.scope = "denied";
+    assert.equal(cloned.scope, "marketing");
+  });
+
+  it("omits traits.extra when only Object.prototype keys are supplied", () => {
+    const withEmail = parseEvent({
+      event_id: "evt_proto_trait_1",
+      event_name: "page_view",
+      traits: { email: "a@b.com", toString: "foo" },
+      consent: { scope: "marketing" },
+    });
+    assert.ok(withEmail.ok, JSON.stringify(!withEmail.ok && withEmail.issues));
+    assert.equal(withEmail.event.traits.email, "a@b.com");
+    assert.equal(withEmail.event.traits.extra, undefined);
+
+    const onlyProto = parseEvent(JSON.parse('{"event_id":"evt_proto_trait_2","event_name":"page_view","traits":{"toString":"foo","__proto__":{"polluted":"yes"}},"consent":{"scope":"marketing"}}'));
+    assert.ok(onlyProto.ok, JSON.stringify(!onlyProto.ok && onlyProto.issues));
+    assert.equal(onlyProto.event.traits.extra, undefined);
+  });
+
+  it("treats explicit null context fields identically to omitted fields and applies fallbacks", () => {
+    const allNull = parseEvent({
+      event_id: "evt_null_ctx_1",
+      event_name: "page_view",
+      context: { page_url: null, page_path: null, referrer: null, title: null, user_agent: null, locale: null },
+    });
+    assert.ok(allNull.ok, JSON.stringify(!allNull.ok && allNull.issues));
+    assert.equal(allNull.event.context.page_url, undefined);
+    assert.equal(allNull.event.context.page_path, undefined);
+    assert.equal(allNull.event.context.referrer, undefined);
+    assert.equal(allNull.event.context.title, undefined);
+    assert.equal(allNull.event.context.user_agent, undefined);
+    assert.equal(allNull.event.context.locale, undefined);
+    assert.deepEqual(JSON.parse(JSON.stringify(allNull.event.context)), { click_ids: {} });
+
+    const withFallback = parseEvent({
+      event_id: "evt_null_ctx_2",
+      event_name: "page_view",
+      context: { page_url: null, page: { url: "https://shop.example/a" } },
+    });
+    assert.ok(withFallback.ok, JSON.stringify(!withFallback.ok && withFallback.issues));
+    assert.equal(withFallback.event.context.page_url, "https://shop.example/a");
   });
 });

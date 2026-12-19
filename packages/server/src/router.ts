@@ -51,29 +51,27 @@ export type RouteDecision =
 
 type ParsedDestConfig = { ok: true; data: unknown } | { ok: false };
 
+function parseDestConfig(adapter: AnyAdapter, rawConfig: unknown): ParsedDestConfig {
+  const parsed = adapter.configSchema.safeParse(rawConfig);
+  return parsed.success ? { ok: true, data: parsed.data } : { ok: false };
+}
+
 function decideWithGated(
   adapter: AnyAdapter,
   dest: DestinationRow,
   scope: ConsentScope,
   gated: ArchwayEvent,
   now: Date,
-  parsedConfig?: ParsedDestConfig,
+  category = stricter(adapter.category, dest.consentCategory),
+  getParsedConfig?: () => ParsedDestConfig,
 ): RouteDecision {
   if (!wantsEvent(dest.eventFilter, gated)) return { kind: "filtered" };
-  const category = stricter(adapter.category, dest.consentCategory);
   if (!satisfies(scope, category)) return { kind: "blocked_consent", category, scope };
-  let config: unknown;
-  if (parsedConfig) {
-    if (!parsedConfig.ok) return { kind: "skipped", reason: "invalid destination config" };
-    config = parsedConfig.data;
-  } else {
-    const parsed = adapter.configSchema.safeParse(dest.config);
-    if (!parsed.success) return { kind: "skipped", reason: "invalid destination config" };
-    config = parsed.data;
-  }
+  const parsed = getParsedConfig ? getParsedConfig() : parseDestConfig(adapter, dest.config);
+  if (!parsed.ok) return { kind: "skipped", reason: "invalid destination config" };
   const checked = adapter.route
-    ? adapter.route(gated, { config, testMode: dest.testMode, now })
-    : adapter.map(gated, { config, testMode: dest.testMode, now });
+    ? adapter.route(gated, { config: parsed.data, testMode: dest.testMode, now })
+    : adapter.map(gated, { config: parsed.data, testMode: dest.testMode, now });
   if (checked.kind === "skip") return { kind: "skipped", reason: checked.reason.slice(0, 300) };
   return { kind: "pending", matchInputs: checked.matchInputs, vendorEventName: checked.vendorEventName };
 }
@@ -95,43 +93,147 @@ type DeliveryInsert = typeof deliveries.$inferInsert;
 type RouteOptions = { force?: boolean; allowSkippedUpgrade?: boolean };
 type EventRouteOptions = RouteOptions & { withdrawn?: ConsentScope | null; pairedShop?: boolean };
 
-function finalizeDelivery(
+export type PlannedBatchDelivery = {
+  readonly destinationId: string;
+  readonly eventId: string;
+  readonly status: DeliveryStatus;
+  readonly trust: number;
+  readonly matchInputs: string[] | null;
+  readonly orderingKey: string | null;
+  readonly lastError: string | null;
+};
+
+export type EventToPlan = {
+  readonly sourceId: string;
+  readonly eventId: string;
+  readonly trust: number;
+  readonly personKeys: readonly string[];
+  readonly payload: Record<string, unknown>;
+  readonly withdrawn: ConsentScope | null;
+  readonly pairedShop?: boolean;
+  readonly preGated?: { readonly scope: ConsentScope; readonly event: ArchwayEvent };
+};
+
+function finalizePlannedDecision(
   adapter: AnyAdapter,
   dest: DestinationRow,
-  row: EventRow,
+  category: ConsentCategory,
+  decision: RouteDecision,
   event: ArchwayEvent,
-  now: Date,
+  personKeysList: readonly string[],
   withdrawn: ConsentScope | null | undefined,
   pairedShop: boolean | undefined,
-  initial: RouteDecision,
-): { decision: RouteDecision; delivery?: DeliveryInsert } {
-  let decision = initial;
-  const category = stricter(adapter.category, dest.consentCategory);
-  if (withdrawn && decision.kind !== "filtered" && !satisfies(withdrawn, category)) {
-    decision = { kind: "blocked_consent", category, scope: withdrawn, withdrawn: true };
+): { decision: RouteDecision; status?: DeliveryStatus; matchInputs?: string[] | null; orderingKey?: string | null; reason?: string | null } {
+  let finalDecision = decision;
+  if (withdrawn && finalDecision.kind !== "filtered" && !satisfies(withdrawn, category)) {
+    finalDecision = { kind: "blocked_consent", category, scope: withdrawn, withdrawn: true };
   }
-  if (decision.kind === "pending" && pairedShop && !OBSERVATIONAL_DESTINATIONS.has(dest.type)) {
-    decision = { kind: "skipped", reason: PAIRED_BROWSER_PURCHASE_HOLD_REASON };
+  if (finalDecision.kind === "pending" && pairedShop && !OBSERVATIONAL_DESTINATIONS.has(dest.type)) {
+    finalDecision = { kind: "skipped", reason: PAIRED_BROWSER_PURCHASE_HOLD_REASON };
   }
-  if (decision.kind === "filtered") return { decision };
-  const status = STATUS_FOR[decision.kind];
-  const matchInputs = decision.kind === "pending" ? decision.matchInputs : null;
-  const orderingKey = decision.kind === "pending" && adapter.ordering === "person" ? (row.personKeys[0] ?? personKeys(event)[0] ?? null) : null;
-  const reason = decision.kind === "skipped" ? decision.reason : decision.kind === "blocked_consent" ? (decision.withdrawn ? `${WITHDRAWN}: needs ${decision.category}, the person is now at ${decision.scope}` : `needs ${decision.category} consent, event scope is ${decision.scope}`) : null;
-  return {
-    decision,
-    delivery: {
-      workspaceId: dest.workspaceId, destinationId: dest.id, eventRowId: row.id, eventId: row.eventId, status, trust: row.trust, matchInputs, orderingKey, lastError: reason,
-      nextAttemptAt: now, createdAt: now, updatedAt: now,
-    },
-  };
+  if (finalDecision.kind === "filtered") return { decision: finalDecision };
+  const status = STATUS_FOR[finalDecision.kind];
+  const matchInputs = finalDecision.kind === "pending" ? finalDecision.matchInputs : null;
+  const orderingKey = finalDecision.kind === "pending" && adapter.ordering === "person" ? (personKeysList[0] ?? personKeys(event)[0] ?? null) : null;
+  const reason = finalDecision.kind === "skipped"
+    ? finalDecision.reason
+    : finalDecision.kind === "blocked_consent"
+      ? (finalDecision.withdrawn ? `${WITHDRAWN}: needs ${finalDecision.category}, the person is now at ${finalDecision.scope}` : `needs ${finalDecision.category} consent, event scope is ${finalDecision.scope}`)
+      : null;
+  return { decision: finalDecision, status, matchInputs, orderingKey, reason };
 }
 
 export function planDelivery(
   adapter: AnyAdapter, dest: DestinationRow, row: EventRow, event: ArchwayEvent, now: Date,
   withdrawn: ConsentScope | null | undefined, pairedShop: boolean | undefined,
 ): { decision: RouteDecision; delivery?: DeliveryInsert } {
-  return finalizeDelivery(adapter, dest, row, event, now, withdrawn, pairedShop, decide(adapter, dest, event, now, row.sourceId));
+  const category = stricter(adapter.category, dest.consentCategory);
+  const rawDecision = decide(adapter, dest, event, now, row.sourceId);
+  const planned = finalizePlannedDecision(adapter, dest, category, rawDecision, event, row.personKeys, withdrawn, pairedShop);
+  if (!planned.status) return { decision: planned.decision };
+  return {
+    decision: planned.decision,
+    delivery: {
+      workspaceId: dest.workspaceId, destinationId: dest.id, eventRowId: row.id, eventId: row.eventId, status: planned.status,
+      trust: row.trust, matchInputs: planned.matchInputs ?? null, orderingKey: planned.orderingKey ?? null, lastError: planned.reason ?? null,
+      nextAttemptAt: now, createdAt: now, updatedAt: now,
+    },
+  };
+}
+
+/** Pre-plans deliveries for a batch of events across all enabled destinations, parsing each destination config at most once and using hash-free adapter.route when available. */
+export function planBatchDeliveries(
+  deps: Pick<Deps, "adapters">,
+  eventsToPlan: readonly EventToPlan[],
+  dests: readonly DestinationRow[],
+  now: Date,
+): { routed: Record<string, RouteDecision["kind"]>[]; deliveries: PlannedBatchDelivery[] } {
+  const activeDests: Array<{
+    readonly dest: DestinationRow;
+    readonly adapter?: AnyAdapter;
+    readonly category?: ConsentCategory;
+    parsedConfig?: ParsedDestConfig;
+  }> = [];
+  for (const dest of dests) {
+    if (!dest.enabled) continue;
+    const adapter = deps.adapters[dest.type];
+    if (!adapter) {
+      activeDests.push({ dest });
+    } else {
+      activeDests.push({ dest, adapter, category: stricter(adapter.category, dest.consentCategory) });
+    }
+  }
+  const plannedDeliveries: PlannedBatchDelivery[] = [];
+  const routed = eventsToPlan.map((item) => {
+    const out: Record<string, RouteDecision["kind"]> = {};
+    if (activeDests.length === 0) return out;
+    const event = item.preGated?.event ?? storedEvent(item.payload);
+    let scope: ConsentScope | undefined = item.preGated?.scope;
+    let gated: ArchwayEvent | undefined = item.preGated?.event;
+    for (const entry of activeDests) {
+      if (!entry.adapter || !entry.category) {
+        out[entry.dest.id] = "skipped";
+        continue;
+      }
+      const allowed = entry.dest.eventFilter.source_ids;
+      if (allowed && !allowed.includes(item.sourceId)) {
+        out[entry.dest.id] = "filtered";
+        continue;
+      }
+      if (!allowsIntegration(event.integrations, entry.dest.type)) {
+        out[entry.dest.id] = "filtered";
+        continue;
+      }
+      if (!gated) {
+        scope = effectiveScope(event.consent);
+        gated = applyConsentGate(event, scope);
+      }
+      const rawDecision = decideWithGated(
+        entry.adapter,
+        entry.dest,
+        scope!,
+        gated,
+        now,
+        entry.category,
+        () => (entry.parsedConfig ??= parseDestConfig(entry.adapter!, entry.dest.config)),
+      );
+      const planned = finalizePlannedDecision(entry.adapter, entry.dest, entry.category, rawDecision, event, item.personKeys, item.withdrawn, item.pairedShop);
+      out[entry.dest.id] = planned.decision.kind;
+      if (planned.status) {
+        plannedDeliveries.push({
+          destinationId: entry.dest.id,
+          eventId: item.eventId,
+          status: planned.status,
+          trust: item.trust,
+          matchInputs: planned.matchInputs ?? null,
+          orderingKey: planned.orderingKey ?? null,
+          lastError: planned.reason ?? null,
+        });
+      }
+    }
+    return out;
+  });
+  return { routed, deliveries: plannedDeliveries };
 }
 
 async function persistDeliveries(deps: Deps, values: DeliveryInsert[], opts: RouteOptions = {}): Promise<void> {
@@ -142,10 +244,22 @@ async function persistDeliveries(deps: Deps, values: DeliveryInsert[], opts: Rou
     : opts.allowSkippedUpgrade
       ? sql`deliveries.trust <= excluded.trust and deliveries.status in ('skipped', 'blocked_consent') and excluded.status = 'pending'`
       : sql`(deliveries.trust < excluded.trust and (deliveries.status in ('skipped', 'blocked_consent') or (deliveries.status = 'pending' and excluded.status in ('pending', 'blocked_consent')))) or (deliveries.trust <= excluded.trust and deliveries.status = 'blocked_consent' and excluded.status = 'pending')`;
-  // Workspaces can configure many destinations. Bound each statement to a fixed-size JSONB batch and log skips/blocks in the same round-trip.
+  // Workspaces can configure many destinations. Sort deterministically by (destination_id, event_id),
+  // bound each statement to a fixed-size JSONB batch, and log skips/blocks in the same round-trip.
+  const ordered = [...values].sort((a, b) =>
+    a.destinationId < b.destinationId
+      ? -1
+      : a.destinationId > b.destinationId
+        ? 1
+        : a.eventId < b.eventId
+          ? -1
+          : a.eventId > b.eventId
+            ? 1
+            : 0,
+  );
   const chunkSize = 1000;
-  for (let start = 0; start < values.length; start += chunkSize) {
-    const chunk = values.slice(start, start + chunkSize).map((v) => ({
+  for (let start = 0; start < ordered.length; start += chunkSize) {
+    const chunk = ordered.slice(start, start + chunkSize).map((v) => ({
       workspace_id: v.workspaceId,
       destination_id: v.destinationId,
       event_row_id: v.eventRowId,
@@ -173,6 +287,7 @@ async function persistDeliveries(deps: Deps, values: DeliveryInsert[], opts: Rou
           workspace_id uuid, destination_id uuid, event_row_id uuid, event_id text, status text, trust smallint,
           match_inputs jsonb, ordering_key text, last_error text, next_attempt_at timestamptz, created_at timestamptz, updated_at timestamptz
         )
+        ORDER BY v.destination_id, v.event_id
         ON CONFLICT (destination_id, event_id) DO UPDATE SET
           event_row_id = excluded.event_row_id,
           status = excluded.status,
@@ -225,52 +340,40 @@ type EventToRoute = { row: EventRow; withdrawn: ConsentScope | null; pairedShop?
 /** Routes events with distinct event IDs and preloaded consent to the supplied destinations. */
 export async function routeEvents(deps: Deps, eventsToRoute: readonly EventToRoute[], dests: readonly DestinationRow[], opts: RouteOptions = {}): Promise<Record<string, RouteDecision["kind"]>[]> {
   if (eventsToRoute.length === 0) return [];
-  const preparedDests: { dest: DestinationRow; adapter?: AnyAdapter; parsedConfig?: ParsedDestConfig }[] = [];
-  for (const dest of dests) {
-    if (!dest.enabled) continue;
-    const adapter = deps.adapters[dest.type];
-    if (!adapter) {
-      preparedDests.push({ dest });
-    } else {
-      const parsed = adapter.configSchema.safeParse(dest.config);
-      preparedDests.push({ dest, adapter, parsedConfig: parsed.success ? { ok: true, data: parsed.data } : { ok: false } });
-    }
-  }
   const now = nowOf(deps);
-  const deliveriesToWrite: DeliveryInsert[] = [];
-  const results = eventsToRoute.map(({ row, withdrawn, pairedShop }) => {
-    const out: Record<string, RouteDecision["kind"]> = {};
-    if (preparedDests.length === 0) return out;
-    const event = storedEvent(row.payload);
-    let scope: ConsentScope | undefined;
-    let gated: ArchwayEvent | undefined;
-    for (const { dest, adapter, parsedConfig } of preparedDests) {
-      if (!adapter) {
-        out[dest.id] = "skipped";
-        continue;
-      }
-      const allowed = dest.eventFilter.source_ids;
-      if (allowed && (!row.sourceId || !allowed.includes(row.sourceId))) {
-        out[dest.id] = "filtered";
-        continue;
-      }
-      if (!allowsIntegration(event.integrations, dest.type)) {
-        out[dest.id] = "filtered";
-        continue;
-      }
-      if (!gated) {
-        scope = effectiveScope(event.consent);
-        gated = applyConsentGate(event, scope);
-      }
-      const initial = decideWithGated(adapter, dest, scope!, gated, now, parsedConfig);
-      const { decision, delivery } = finalizeDelivery(adapter, dest, row, event, now, withdrawn, pairedShop, initial);
-      out[dest.id] = decision.kind;
-      if (delivery) deliveriesToWrite.push(delivery);
-    }
-    return out;
+  const rowByEventId = new Map<string, EventRow>();
+  const toPlan: EventToPlan[] = eventsToRoute.map(({ row, withdrawn, pairedShop }) => {
+    rowByEventId.set(row.eventId, row);
+    return {
+      sourceId: row.sourceId,
+      eventId: row.eventId,
+      trust: row.trust,
+      personKeys: row.personKeys,
+      payload: row.payload,
+      withdrawn,
+      pairedShop,
+    };
+  });
+  const planned = planBatchDeliveries(deps, toPlan, dests, now);
+  const deliveriesToWrite: DeliveryInsert[] = planned.deliveries.map((d) => {
+    const row = rowByEventId.get(d.eventId)!;
+    return {
+      workspaceId: row.workspaceId,
+      destinationId: d.destinationId,
+      eventRowId: row.id,
+      eventId: d.eventId,
+      status: d.status,
+      trust: d.trust,
+      matchInputs: d.matchInputs,
+      orderingKey: d.orderingKey,
+      lastError: d.lastError,
+      nextAttemptAt: now,
+      createdAt: now,
+      updatedAt: now,
+    };
   });
   await persistDeliveries(deps, deliveriesToWrite, opts);
-  return results;
+  return planned.routed;
 }
 
 /** Routes one stored event to every enabled destination of its workspace. */

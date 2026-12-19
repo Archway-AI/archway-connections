@@ -241,7 +241,14 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Goog
     url: `https://googleads.googleapis.com/${config.apiVersion}/customers/${config.customerId}:uploadClickConversions`,
     headers: { authorization: `Bearer ${token}`, ...(config.loginCustomerId ? { "login-customer-id": config.loginCustomerId } : {}) },
     json: { conversions, partialFailure: true, ...(ctx.testMode ? { validateOnly: true } : {}) },
-    summary: { customerId: config.customerId, conversions: conversions.length, items: items.length, eventIds: items.map((i) => i.eventId), conversionActions: [...new Set(conversions.map((c) => c.conversionAction))], validateOnly: ctx.testMode },
+    summary: {
+      customerId: config.customerId,
+      conversions: conversions.length,
+      items: items.length,
+      eventIds: items.length <= 20 ? items.map((i) => i.eventId) : items.slice(0, 20).map((i) => i.eventId),
+      conversionActions: [...new Set(conversions.map((c) => c.conversionAction))],
+      validateOnly: ctx.testMode,
+    },
   });
 
   let r = await postConversions(auth.token);

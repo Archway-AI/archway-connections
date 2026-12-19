@@ -275,7 +275,14 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Goog
     fetch: ctx.fetch, method: "POST", url: INGEST_URL, signal: ctx.signal,
     headers: { authorization: `Bearer ${token}` },
     json: { destinations: [destination], events, encoding: "HEX", ...(ctx.testMode ? { validateOnly: true } : {}) },
-    summary: { customerId: destination.operatingAccount.accountId, conversionActionId: destination.productDestinationId, events: events.length, items: items.length, eventIds: items.map((i) => i.eventId), validateOnly: ctx.testMode },
+    summary: {
+      customerId: destination.operatingAccount.accountId,
+      conversionActionId: destination.productDestinationId,
+      events: events.length,
+      items: items.length,
+      eventIds: items.length <= 20 ? items.map((i) => i.eventId) : items.slice(0, 20).map((i) => i.eventId),
+      validateOnly: ctx.testMode,
+    },
   });
 
   let r = await postIngest(auth.token);

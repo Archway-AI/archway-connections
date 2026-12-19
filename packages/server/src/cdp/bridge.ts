@@ -320,7 +320,7 @@ type ProjectionOptions = {
   readonly batch?: BatchCdpProjection;
 };
 
-type BatchProjection = { row: EventRow; withdrawn: ConsentScope | null; poison?: PoisonIdentity };
+type BatchProjection = { row: EventRow; withdrawn: ConsentScope | null; poison?: PoisonIdentity; pairedShop?: boolean; revocationKeys?: readonly string[] };
 
 function projectionEffectiveAt(row: EventRow, event: ArchwayEvent): string {
   return reconcileEffectiveAt({
@@ -857,8 +857,8 @@ export async function projectEventsToCdpAndJourneys(
 ): Promise<void> {
   if (!tx.cdpEnabled || events.length === 0) return;
   if (userIdKind) {
-    for (const { row, withdrawn, poison } of events) {
-      await projectEventToCdpAndJourneys(tx, row, { withdrawn, batch, poison, userIdKind });
+    for (const { row, withdrawn, poison, pairedShop, revocationKeys } of events) {
+      await projectEventToCdpAndJourneys(tx, row, { withdrawn, batch, poison, pairedShop, revocationKeys, userIdKind });
     }
     return;
   }
@@ -877,6 +877,8 @@ export async function projectEventsToCdpAndJourneys(
           withdrawn: fallback.withdrawn,
           batch,
           poison: fallback.poison,
+          pairedShop: fallback.pairedShop,
+          revocationKeys: fallback.revocationKeys,
         });
         offset += 1;
       }
@@ -900,6 +902,8 @@ export async function projectEventsToCdpAndJourneys(
       withdrawn: item.withdrawn,
       batch,
       poison: item.poison,
+      pairedShop: item.pairedShop,
+      revocationKeys: item.revocationKeys,
     });
   }
   if (bulkRun.length > 0) {

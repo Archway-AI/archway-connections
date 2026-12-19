@@ -17,6 +17,14 @@ const obj = (v: unknown): Obj | undefined => (v && typeof v === "object" && !Arr
 const str = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
 const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 
+function setProp(dst: Obj, k: string, v: unknown): void {
+  if (k === "__proto__") {
+    Object.defineProperty(dst, k, { value: v, enumerable: true, writable: true, configurable: true });
+  } else {
+    dst[k] = v;
+  }
+}
+
 const LEGACY_PROTOCOLS: ReadonlySet<string> = new Set(LEGACY_PROTOCOL_VERSIONS);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SHOPIFY_GID_RE = /^gid:\/\/shopify\/[A-Za-z]+\/([^/?#]+)(?:[?#].*)?$/i;
@@ -96,15 +104,22 @@ export function consentFromCategories(c: unknown): ConsentBlock | undefined {
   const saleOptOut = o.sale_of_data === false || o.sale_of_data === "denied";
   if (o.scope !== undefined || o.consent_scope !== undefined) {
     const scope = o.scope !== undefined ? o.scope : o.consent_scope;
-    const explicit: Obj = { ...o, scope };
-    delete explicit.consent_scope;
-    if (scope === "marketing" || scope === "analytics") {
-      if (saleOptOut) explicit.ad_user_data = "denied";
-      if (o.categoryPreferences !== undefined || o.analytics !== undefined || o.marketing !== undefined) {
-        return narrowConsent(explicit as ConsentBlock, consentFromCategories({
-          categoryPreferences: o.categoryPreferences, analytics: o.analytics, marketing: o.marketing,
-        }));
-      }
+    const isGrantedScope = scope === "marketing" || scope === "analytics";
+    const needsSaleCap = isGrantedScope && saleOptOut;
+    const needsNarrow = isGrantedScope && (o.categoryPreferences !== undefined || o.analytics !== undefined || o.marketing !== undefined);
+    if (!Object.hasOwn(o, "consent_scope") && !needsSaleCap && !needsNarrow) {
+      return { ...o } as ConsentBlock;
+    }
+    const explicit: Obj = {};
+    for (const k in o) {
+      if (k !== "consent_scope" && Object.hasOwn(o, k)) setProp(explicit, k, o[k]);
+    }
+    explicit.scope = scope;
+    if (needsSaleCap) explicit.ad_user_data = "denied";
+    if (needsNarrow) {
+      return narrowConsent(explicit as ConsentBlock, consentFromCategories({
+        categoryPreferences: o.categoryPreferences, analytics: o.analytics, marketing: o.marketing,
+      }));
     }
     return explicit as ConsentBlock;
   }
@@ -153,24 +168,32 @@ const TRAIT_KNOWN_KEYS = new Set(["email", "phone", "first_name", "last_name", "
 
 function normalizeTraits(rawTraits: Obj): Obj {
   const out: Obj = {};
-  const extra: Record<string, string | number | boolean | null> = { ...(obj(rawTraits.extra) as Record<string, string | number | boolean | null> | undefined) };
+  const rawExtra = obj(rawTraits.extra) as Record<string, string | number | boolean | null> | undefined;
+  let extra: Record<string, string | number | boolean | null> | undefined = rawExtra ? { ...rawExtra } : undefined;
   const addr = obj(rawTraits.address);
   if (addr) {
-    if (str(addr.city)) out.city = str(addr.city);
-    if (str(addr.region) ?? str(addr.state)) out.region = str(addr.region) ?? str(addr.state);
-    if (str(addr.postal_code) ?? str(addr.postalCode) ?? str(addr.zip)) out.postal_code = str(addr.postal_code) ?? str(addr.postalCode) ?? str(addr.zip);
-    if (str(addr.country)) out.country = str(addr.country);
+    const city = str(addr.city);
+    if (city) out.city = city;
+    const region = str(addr.region) ?? str(addr.state);
+    if (region) out.region = region;
+    const postal = str(addr.postal_code) ?? str(addr.postalCode) ?? str(addr.zip);
+    if (postal) out.postal_code = postal;
+    const country = str(addr.country);
+    if (country) out.country = country;
   }
-  for (const [k, v] of Object.entries(rawTraits)) {
+  for (const k in rawTraits) {
+    if (!Object.hasOwn(rawTraits, k)) continue;
+    const v = rawTraits[k];
     if (k === "extra" || k === "address" || v === undefined) continue;
     const mapped = Object.hasOwn(TRAIT_ALIASES, k) ? TRAIT_ALIASES[k]! : k;
     if (TRAIT_KNOWN_KEYS.has(mapped)) {
       out[mapped] = v;
     } else if (typeof v === "string" || typeof v === "number" || typeof v === "boolean" || v === null) {
-      extra[k] ??= v;
+      extra ??= {};
+      if (extra[k] == null) setProp(extra, k, v);
     }
   }
-  if (Object.keys(extra).length > 0) out.extra = extra;
+  if (extra && Object.keys(extra).length > 0) out.extra = extra;
   return out;
 }
 
@@ -261,62 +284,101 @@ export type NormalizeDefaults = {
   origin?: string;
 };
 
+const STRIPPED_CTX_KEYS = new Set([
+  "document", "navigator", "window", "archway", "page", "page_title", "userAgent", "consent", "os", "app",
+]);
+
+const STRIPPED_TOP_KEYS = new Set([
+  "segment_event", "name", "event", "timestamp", "originalTimestamp", "sentAt", "writeKey",
+  "instance_id", "clientId", "client_id", "anonymous_id", "anonymousId", "sessionId", "session_id", "userId", "user_id",
+  "category", "groupId", "group_id", "previousId", "previous_id", "tenant_id", "id",
+]);
+
+const GROUP_TOP_KEYS = new Set(["account_id", "organization_id", "household_id", "domain"]);
+
+const ownAlias = (map: Readonly<Record<string, string>>, key: string): string | undefined =>
+  Object.hasOwn(map, key) ? map[key] : undefined;
+
+const SNAKE_NAME_RE = /^[a-z][a-z0-9_]*$/;
+
 /** Rewrites one raw object to the canonical envelope shape (no validation). */
 export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {}): Obj {
   const r = obj(raw) ?? {};
-  const out: Obj = { ...r };
+  const rawType = str(r.type);
+  const stripData = obj(r.data) !== undefined && !r.properties;
+  const isGroup = rawType === "group";
+  const out: Obj = {};
+  for (const k in r) {
+    if (!Object.hasOwn(r, k) || STRIPPED_TOP_KEYS.has(k)) continue;
+    if (stripData && k === "data") continue;
+    if (isGroup && GROUP_TOP_KEYS.has(k)) continue;
+    setProp(out, k, r[k]);
+  }
 
   // Protocol version: accept legacy `measurement.v1-draft.1` seamlessly alongside canonical `archway.event.v1`.
   if (typeof r.protocol_version === "string" && LEGACY_PROTOCOLS.has(r.protocol_version)) out.protocol_version = PROTOCOL_VERSION;
 
   // Context (Shopify web-pixel context, @archwayai/pixel context, Segment context).
   const rawCtx = obj(r.context) ?? {};
-  const ctx: Obj = { ...rawCtx };
+  const rawDevice = obj(rawCtx.device);
+  const rawOs = obj(rawCtx.os);
+  const rawApp = obj(rawCtx.app);
+  const hasDeviceSource = rawDevice !== undefined || rawOs !== undefined || rawApp !== undefined;
+  const ctx: Obj = {};
+  for (const k in rawCtx) {
+    if (!Object.hasOwn(rawCtx, k) || STRIPPED_CTX_KEYS.has(k)) continue;
+    if (hasDeviceSource && k === "device") continue;
+    setProp(ctx, k, rawCtx[k]);
+  }
   const resolvedSource = (str(r.source) as EventSource | undefined) ?? inferSource(rawCtx, defaults.source ?? "web");
   out.source = resolvedSource;
 
-  const doc = obj(ctx.document);
+  const doc = obj(rawCtx.document);
   const loc = obj(doc?.location);
-  const segPage = obj(ctx.page);
-  ctx.page_url ??= str(loc?.href) ?? str(segPage?.url);
-  ctx.page_path ??= str(loc?.pathname) ?? str(segPage?.path);
-  ctx.referrer ??= str(doc?.referrer) ?? str(segPage?.referrer);
-  ctx.title ??= str(ctx.page_title) ?? str(doc?.title) ?? str(segPage?.title);
-  ctx.user_agent ??= str(ctx.userAgent) ?? str(obj(ctx.navigator)?.userAgent);
-  ctx.locale ??= str(obj(ctx.navigator)?.language);
-  const archway = obj(ctx.archway);
-  const existingClickIds = obj(ctx.click_ids);
-  const hasOwnClickIds = ctx.click_ids !== undefined && (!existingClickIds || Object.keys(existingClickIds).length > 0);
-  const archwaySnakeClickIds = archway?.click_ids;
-  const archwaySnakeEmptyObj = obj(archwaySnakeClickIds) !== undefined && Object.keys(obj(archwaySnakeClickIds)!).length === 0;
-  // Preserve malformed raw values so ClickIds schema rejects them; only fall through from an empty `{}` snake_case object to camelCase.
-  const archwayRawClickIds =
-    archwaySnakeClickIds !== undefined && !archwaySnakeEmptyObj
-      ? archwaySnakeClickIds
-      : archway?.clickIds !== undefined
-        ? archway.clickIds
-        : archwaySnakeClickIds;
-  if (archwayRawClickIds !== undefined && !hasOwnClickIds) ctx.click_ids = archwayRawClickIds;
-  const existingCampaign = obj(ctx.campaign);
-  const hasOwnCampaign = ctx.campaign !== undefined && (!existingCampaign || Object.keys(existingCampaign).length > 0);
-  if (archway?.campaign !== undefined && !hasOwnCampaign) {
-    const archwayCampaign = obj(archway.campaign);
-    if (!archwayCampaign) {
-      ctx.campaign = archway.campaign;
-    } else {
-      const camp: Obj = {};
-      if (str(archwayCampaign.source)) camp.source = str(archwayCampaign.source);
-      if (str(archwayCampaign.medium)) camp.medium = str(archwayCampaign.medium);
-      if (str(archwayCampaign.name) ?? str(archwayCampaign.campaign)) camp.name = str(archwayCampaign.name) ?? str(archwayCampaign.campaign);
-      if (str(archwayCampaign.term)) camp.term = str(archwayCampaign.term);
-      if (str(archwayCampaign.content)) camp.content = str(archwayCampaign.content);
-      if (Object.keys(camp).length > 0) ctx.campaign = camp;
+  const segPage = obj(rawCtx.page);
+  const fillCtx = (key: string, fallback: string | undefined) => {
+    if (fallback !== undefined) ctx[key] = fallback;
+    else if (ctx[key] === null) ctx[key] = undefined;
+  };
+  if (ctx.page_url == null) fillCtx("page_url", str(loc?.href) ?? str(segPage?.url));
+  if (ctx.page_path == null) fillCtx("page_path", str(loc?.pathname) ?? str(segPage?.path));
+  if (ctx.referrer == null) fillCtx("referrer", str(doc?.referrer) ?? str(segPage?.referrer));
+  if (ctx.title == null) fillCtx("title", str(rawCtx.page_title) ?? str(doc?.title) ?? str(segPage?.title));
+  const nav = obj(rawCtx.navigator);
+  if (ctx.user_agent == null) fillCtx("user_agent", str(rawCtx.userAgent) ?? str(nav?.userAgent));
+  if (ctx.locale == null) fillCtx("locale", str(nav?.language));
+  const archway = obj(rawCtx.archway);
+  if (archway) {
+    const existingClickIds = obj(ctx.click_ids);
+    const hasOwnClickIds = ctx.click_ids !== undefined && (!existingClickIds || Object.keys(existingClickIds).length > 0);
+    const archwaySnakeClickIds = archway.click_ids;
+    const archwaySnakeEmptyObj = obj(archwaySnakeClickIds) !== undefined && Object.keys(obj(archwaySnakeClickIds)!).length === 0;
+    // Preserve malformed raw values so ClickIds schema rejects them; only fall through from an empty `{}` snake_case object to camelCase.
+    const archwayRawClickIds =
+      archwaySnakeClickIds !== undefined && !archwaySnakeEmptyObj
+        ? archwaySnakeClickIds
+        : archway.clickIds !== undefined
+          ? archway.clickIds
+          : archwaySnakeClickIds;
+    if (archwayRawClickIds !== undefined && !hasOwnClickIds) ctx.click_ids = archwayRawClickIds;
+    const existingCampaign = obj(ctx.campaign);
+    const hasOwnCampaign = ctx.campaign !== undefined && (!existingCampaign || Object.keys(existingCampaign).length > 0);
+    if (archway.campaign !== undefined && !hasOwnCampaign) {
+      const archwayCampaign = obj(archway.campaign);
+      if (!archwayCampaign) {
+        ctx.campaign = archway.campaign;
+      } else {
+        const camp: Obj = {};
+        if (str(archwayCampaign.source)) camp.source = str(archwayCampaign.source);
+        if (str(archwayCampaign.medium)) camp.medium = str(archwayCampaign.medium);
+        if (str(archwayCampaign.name) ?? str(archwayCampaign.campaign)) camp.name = str(archwayCampaign.name) ?? str(archwayCampaign.campaign);
+        if (str(archwayCampaign.term)) camp.term = str(archwayCampaign.term);
+        if (str(archwayCampaign.content)) camp.content = str(archwayCampaign.content);
+        if (Object.keys(camp).length > 0) ctx.campaign = camp;
+      }
     }
   }
-  const rawDevice = obj(ctx.device);
-  const rawOs = obj(ctx.os);
-  const rawApp = obj(ctx.app);
-  if (rawDevice || rawOs || rawApp) {
+  if (hasDeviceSource) {
     const dev: Obj = {};
     const devId = str(rawDevice?.id);
     if (devId) dev.id = devId;
@@ -336,9 +398,7 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
     const pushPerm = str(rawDevice?.push_permission);
     if (pushPerm === "granted" || pushPerm === "denied" || pushPerm === "provisional" || pushPerm === "not_determined") dev.push_permission = pushPerm;
     if (Object.keys(dev).length > 0) ctx.device = dev;
-    else delete ctx.device;
   }
-  for (const k of ["document", "navigator", "window", "archway", "page", "page_title", "userAgent", "consent", "os", "app"]) delete ctx[k];
   // The server's view of the request wins over anything the body says.
   if (defaults.ip) ctx.ip = defaults.ip;
   if (defaults.userAgent) ctx.user_agent = defaults.userAgent;
@@ -355,11 +415,8 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   out.context = ctx;
 
   // Type & event name.
-  const rawType = str(r.type);
   const rawEventName = str(r.event_name) ?? str(r.event);
   const rawName = rawEventName ?? (rawType === "page" || rawType === "screen" ? undefined : str(r.name));
-  const ownAlias = (map: Readonly<Record<string, string>>, key: string): string | undefined =>
-    Object.hasOwn(map, key) ? map[key] : undefined;
   const shopifyName = rawName && ownAlias(SHOPIFY_EVENT_ALIASES, rawName) ? rawName : undefined;
   const canonicalizeName = (name: string): string => {
     const shopifyAlias = ownAlias(SHOPIFY_EVENT_ALIASES, name);
@@ -368,9 +425,9 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
     if (pixelAlias) return pixelAlias;
     const seg = ownAlias(SEGMENT_EVENT_ALIASES, name.toLowerCase());
     if (seg) return seg === "purchase_observed" && resolvedSource === "server" ? "purchase" : seg;
-    if (/^[a-z][a-z0-9_]*$/.test(name)) return name;
+    if (SNAKE_NAME_RE.test(name)) return name;
     const snake = toSnakeEventName(name);
-    return /^[a-z][a-z0-9_]*$/.test(snake) ? snake : name;
+    return SNAKE_NAME_RE.test(snake) ? snake : name;
   };
   let canonical: string | undefined;
   if (rawEventName) canonical = canonicalizeName(rawEventName);
@@ -382,32 +439,39 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   else if (rawType === "consent") canonical = "consent_updated";
   else if (rawName) canonical = canonicalizeName(rawName);
   out.event_name = canonical;
-  delete out.segment_event;
   if ((!rawType || rawType === "track") && !r.event_name && str(r.event) && str(r.messageId)) {
     out.segment_event = r.event;
   }
-  delete out.name; delete out.event;
 
   // Time.
   out.occurred_at = str(r.occurred_at) ?? str(r.timestamp) ?? str(r.originalTimestamp) ?? (defaults.now ?? new Date()).toISOString();
   const resolvedSentAt = str(r.sent_at) ?? str(r.sentAt) ?? str(defaults.sentAt);
   if (resolvedSentAt) out.sent_at = resolvedSentAt;
-  delete out.timestamp; delete out.originalTimestamp; delete out.sentAt; delete out.writeKey;
   if (r.integrations !== undefined) out.integrations = normalizeIntegrations(r.integrations);
 
   // Identity (poison-ID string sentinels coerced to null; non-string canonical types preserved so EventEnvelope rejects them).
-  const identity = { ...(obj(r.identity) ?? {}) };
-  const resolveIdentityField = (canonicalVal: unknown, ...fallbacks: unknown[]): unknown => {
+  const rawIdentity = obj(r.identity);
+  const identity: Obj = rawIdentity ? { ...rawIdentity } : {};
+  const resolveCanonicalId = (canonicalVal: unknown): { done: true; value: unknown } | { done: false } => {
     if (canonicalVal !== undefined && canonicalVal !== null && typeof canonicalVal !== "string") {
-      return canonicalVal;
+      return { done: true, value: canonicalVal };
     }
-    return sanitizeIdentityId(str(canonicalVal) ?? fallbacks.map(str).find((v) => v !== undefined));
+    const s = str(canonicalVal);
+    return s !== undefined ? { done: true, value: sanitizeIdentityId(s) } : { done: false };
   };
-  identity.instance_id = resolveIdentityField(identity.instance_id, r.clientId, r.client_id, r.anonymous_id, r.anonymousId, r.instance_id, identity.anonymous_id, identity.anonymousId);
-  identity.session_id = resolveIdentityField(identity.session_id, r.sessionId, r.session_id);
-  identity.user_id = resolveIdentityField(identity.user_id, r.userId, r.user_id, archway?.user_id);
+  const instRes = resolveCanonicalId(identity.instance_id);
+  identity.instance_id = instRes.done
+    ? instRes.value
+    : sanitizeIdentityId(str(r.clientId) ?? str(r.client_id) ?? str(r.anonymous_id) ?? str(r.anonymousId) ?? str(r.instance_id) ?? str(identity.anonymous_id) ?? str(identity.anonymousId));
+  const sessRes = resolveCanonicalId(identity.session_id);
+  identity.session_id = sessRes.done
+    ? sessRes.value
+    : sanitizeIdentityId(str(r.sessionId) ?? str(r.session_id));
+  const userRes = resolveCanonicalId(identity.user_id);
+  identity.user_id = userRes.done
+    ? userRes.value
+    : sanitizeIdentityId(str(r.userId) ?? str(r.user_id) ?? str(archway?.user_id));
   out.identity = identity;
-  for (const k of ["instance_id", "clientId", "client_id", "anonymous_id", "anonymousId", "sessionId", "session_id", "userId", "user_id"]) delete out[k];
 
   // Consent: explicit decided per-event consent wins; explicit malformed consent is preserved for schema rejection;
   // schema-valid undecided capture-time `unknown` placeholders (explicit `scope`/`consent_scope: "unknown"`, e.g. Pixel
@@ -438,13 +502,12 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   // Properties and traits.
   const rawTraits: Obj = { ...(obj(r.traits) ?? {}) };
   let properties: Obj = { ...(obj(r.properties) ?? {}) };
-  if (obj(r.data) && !r.properties) {
+  if (stripData) {
     if (shopifyName && canonical) {
       const converted = convertShopifyData(shopifyName, canonical, r.data);
       properties = { ...converted.properties };
       for (const [k, v] of Object.entries(converted.traits)) rawTraits[k] ??= v;
     } else properties = { ...(obj(r.data) ?? {}) };
-    delete out.data;
   }
   // @archwayai/pixel sends identify and group traits inside `properties.traits`. Moving them into canonical `traits` ensures `applyConsentGate` strips them below `analytics`.
   if ((rawType === "identify" || rawType === "group") && obj(properties.traits)) {
@@ -454,14 +517,14 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   // Segment page/screen top-level `name` & `category`, group `groupId`, alias `previousId`.
   if ((rawType === "page" || rawType === "screen") && str(r.name)) properties.name ??= str(r.name);
   if ((rawType === "page" || rawType === "screen") && str(r.category)) properties.category ??= str(r.category);
-  if (rawType === "group") {
-    for (const key of ["account_id", "organization_id", "household_id", "domain"]) {
+  if (isGroup) {
+    for (const key of GROUP_TOP_KEYS) {
       const value = str(r[key]);
       if (value) properties[key] ??= value;
-      delete out[key];
     }
   }
-  if (str(r.groupId) ?? str(r.group_id)) properties.group_id ??= str(r.groupId) ?? str(r.group_id);
+  const resolvedGroupId = str(r.groupId) ?? str(r.group_id);
+  if (resolvedGroupId) properties.group_id ??= resolvedGroupId;
   const rawPrev = properties.previous_id !== undefined ? properties.previous_id : (r.previousId ?? r.previous_id);
   if (typeof rawPrev === "string") {
     const cleanPrev = sanitizeIdentityId(rawPrev);
@@ -470,7 +533,6 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   } else if (rawPrev !== undefined && rawPrev !== null) {
     properties.previous_id = rawPrev;
   }
-  delete out.category; delete out.groupId; delete out.group_id; delete out.previousId; delete out.previous_id;
 
   // Segment & @archwayai/pixel commerce property normalization (`orderId`, Shopify GIDs, `conversion_key`, decimal `revenue`/`total`, `product`/`products` -> `items`).
   if (str(properties.orderId)?.trim() && !str(properties.order_id)?.trim()) {
@@ -491,11 +553,17 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   if (currency) normalizeAmounts(properties, canonical, currency);
   if (Array.isArray(properties.items)) {
     if (canonical && familyOf(canonical) === "commerce") {
-      properties.items = properties.items.map((raw) => {
-        const item = obj(raw);
-        if (item?.unit_price_minor === undefined) return raw;
-        return { ...item, price_minor: reconcileMinor(item.price_minor, item.unit_price_minor) };
-      });
+      let needsRewrite = false;
+      for (let i = 0; i < properties.items.length; i++) {
+        if (obj(properties.items[i])?.unit_price_minor !== undefined) { needsRewrite = true; break; }
+      }
+      if (needsRewrite) {
+        properties.items = properties.items.map((rawItem) => {
+          const item = obj(rawItem);
+          if (item?.unit_price_minor === undefined) return rawItem;
+          return { ...item, price_minor: reconcileMinor(item.price_minor, item.unit_price_minor) };
+        });
+      }
     }
   } else {
     const productList = Array.isArray(properties.products) ? properties.products : obj(properties.product) ? [properties.product] : undefined;
@@ -527,9 +595,7 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   out.traits = normalizeTraits(rawTraits);
   if (defaults.environment) out.environment ??= defaults.environment;
 
-  // Never trusted from a producer.
-  delete out.tenant_id;
-  delete out.id;
+  // Never trusted from a producer (`tenant_id` and `id` were skipped while constructing `out`).
   if (r.id && !r.event_id) out.event_id = r.id;
   if (r.messageId && !r.event_id) out.event_id = r.messageId;
 

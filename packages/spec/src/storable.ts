@@ -21,9 +21,10 @@ function hasUnstorable(value: unknown): boolean {
     return false;
   }
   if (value && typeof value === "object") {
-    for (const k in value) {
-      if (!Object.hasOwn(value, k)) continue;
-      if (hasUnstorableString(k) || hasUnstorable((value as Record<string, unknown>)[k])) return true;
+    const rec = value as Record<string, unknown>;
+    for (const k in rec) {
+      if (!Object.hasOwn(rec, k)) continue;
+      if (hasUnstorableString(k) || hasUnstorable(rec[k])) return true;
     }
   }
   return false;
