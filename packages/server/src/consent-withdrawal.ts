@@ -90,7 +90,7 @@ export async function recordWithdrawal(deps: Deps, workspaceId: string, keys: st
 
 const rankSql = (col: string) => `case ${col} when 'denied' then 0 when 'unknown' then 1 when 'analytics' then 2 else 3 end`;
 
-type WithdrawalRow = { person_key: string; scope: ConsentScope; effective_at: Date | string; trimmed_value: string };
+export type WithdrawalRow = { person_key: string; scope: ConsentScope; effective_at: Date | string; trimmed_value: string };
 type Coverage = { scope: ConsentScope; effectiveAtMs: number };
 
 const normalizedLookupKey = (key: string): string | undefined => {

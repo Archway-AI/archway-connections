@@ -9,14 +9,32 @@ const REASON = (s: string): string | undefined => (s.includes("\u0000") ? "conta
 /** A key shown in a path: the same text with control and unpaired characters escaped, so the path itself is safe to log and return. */
 const shown = (key: string): string => Array.from(key, (c) => (c < " " || /[\ud800-\udfff]/.test(c) ? `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}` : c)).join("");
 
-/** The first string, or key, in `value` that the database cannot store, with its path; undefined when everything can be stored. Depth-first, in key order. */
-export function firstUnstorable(value: unknown, path = ""): Unstorable | undefined {
+function hasUnstorable(value: unknown): boolean {
+  if (typeof value === "string") return value.includes("\u0000") || !value.isWellFormed();
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      if (hasUnstorable(value[i])) return true;
+    }
+    return false;
+  }
+  if (value && typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    for (const k in rec) {
+      if (!Object.hasOwn(rec, k)) continue;
+      if (k.includes("\u0000") || !k.isWellFormed()) return true;
+      if (hasUnstorable(rec[k])) return true;
+    }
+  }
+  return false;
+}
+
+function locateUnstorable(value: unknown, path: string): Unstorable | undefined {
   if (typeof value === "string") {
     const why = REASON(value);
     return why ? { path, message: `value ${why}` } : undefined;
   }
   if (Array.isArray(value)) {
-    for (const [i, v] of value.entries()) { const bad = firstUnstorable(v, path ? `${path}.${i}` : String(i)); if (bad) return bad; }
+    for (const [i, v] of value.entries()) { const bad = locateUnstorable(v, path ? `${path}.${i}` : String(i)); if (bad) return bad; }
     return undefined;
   }
   if (value && typeof value === "object") {
@@ -24,9 +42,15 @@ export function firstUnstorable(value: unknown, path = ""): Unstorable | undefin
       const here = path ? `${path}.${shown(k)}` : shown(k);
       const why = REASON(k);
       if (why) return { path: here, message: `key ${why}` };
-      const bad = firstUnstorable(v, here);
+      const bad = locateUnstorable(v, here);
       if (bad) return bad;
     }
   }
   return undefined;
+}
+
+/** The first string, or key, in `value` that the database cannot store, with its path; undefined when everything can be stored. Depth-first, in key order. */
+export function firstUnstorable(value: unknown, path = ""): Unstorable | undefined {
+  if (!hasUnstorable(value)) return undefined;
+  return locateUnstorable(value, path);
 }

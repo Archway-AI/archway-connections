@@ -92,13 +92,13 @@ export function erasureGuardsForKeys(workspaceId: string, keys: readonly string[
 }
 
 /** Acquires PostgreSQL transaction-scoped advisory locks in deterministic sorted order to prevent deadlocks. */
-export async function acquireErasureLocks(db: Deps["db"], lockKeys: readonly string[]): Promise<void> {
+export async function acquireErasureLocks(db: Deps["db"], lockKeys: readonly string[], opts?: { shared?: boolean }): Promise<void> {
   const sorted = [...new Set(lockKeys)].sort();
   if (sorted.length === 0) return;
-  const arr = sql`ARRAY[${sql.join(sorted.map((v) => sql`${v}`), sql`, `)}]::text[]`;
+  const lockFn = opts?.shared ? sql.raw("pg_advisory_xact_lock_shared") : sql.raw("pg_advisory_xact_lock");
   await db.execute(
-    sql`SELECT pg_advisory_xact_lock(hashtextextended(k, 0))
-        FROM unnest(${arr}) WITH ORDINALITY AS t(k, ord)
+    sql`SELECT ${lockFn}(hashtextextended(k, 0))
+        FROM unnest(${sql.param(sorted)}::text[]) WITH ORDINALITY AS t(k, ord)
         ORDER BY ord`,
   );
 }

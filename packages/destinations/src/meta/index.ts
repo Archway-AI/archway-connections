@@ -138,14 +138,16 @@ function userData(event: ArchwayEvent, now: Date, config: MetaConfig): UserData 
   return out as UserData;
 }
 
+const ItemsArray = Item.array();
+
 function customData(event: ArchwayEvent, metaName: string): CustomData | undefined {
   const p = event.properties;
   const currency = typeof p.currency === "string" ? p.currency.toUpperCase() : undefined;
-  const items = Item.array().safeParse(p.items);
+  const items = Array.isArray(p.items) && p.items.length > 0 ? ItemsArray.safeParse(p.items) : undefined;
   const out: CustomData = {};
   if (currency) out.currency = currency;
   if (currency && typeof p.value_minor === "number") out.value = toMajor(p.value_minor, currency);
-  if (items.success && items.data.length > 0) {
+  if (items?.success && items.data.length > 0) {
     out.content_ids = items.data.map((i) => i.item_id);
     out.contents = items.data.map((i) => ({
       id: i.item_id,
@@ -241,7 +243,13 @@ export const metaAdapter: DestinationAdapter<MetaConfig> = {
       url: `https://graph.facebook.com/${config.apiVersion}/${config.pixelId}/events?access_token=${encodeURIComponent(token)}`,
       json: { data: events, ...(ctx.testMode ? { test_event_code: config.testEventCode } : {}) },
       signal: ctx.signal,
-      summary: { pixel_id: config.pixelId, events: events.length, event_names: events.map((e) => e.event_name), event_ids: events.map((e) => e.event_id), test_mode: ctx.testMode },
+      summary: {
+        pixel_id: config.pixelId,
+        events: events.length,
+        event_names: [...new Set(events.map((e) => e.event_name))],
+        event_ids: events.length <= 20 ? events.map((e) => e.event_id) : events.slice(0, 20).map((e) => e.event_id),
+        test_mode: ctx.testMode,
+      },
     });
     if (res.record.responseExcerpt) res.record.responseExcerpt = scrub(res.record.responseExcerpt);
     const ok = !res.error && res.status !== undefined && res.status >= 200 && res.status < 300;

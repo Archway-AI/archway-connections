@@ -2,30 +2,40 @@
 import { sql } from "drizzle-orm";
 import type { Db } from "./db/client.ts";
 
-/** Takes one token in one atomic upsert. Returns 0 when granted, else the milliseconds to wait. */
-export async function takeToken(db: Db, destinationId: string, requestsPerSecond: number): Promise<number> {
-  const cap = Math.max(1, requestsPerSecond);
-  const res = await db.execute<{ granted: boolean; t: number }>(sql`
+const MAX_PG_INT4 = 2_147_483_647;
+
+/** Atomically takes up to `maxCount` tokens from a destination bucket in one PG18 upsert. Returns granted count and waitMs for the next token when fewer than requested were granted. */
+export async function takeTokens(db: Db, destinationId: string, requestsPerSecond: number, maxCount: number): Promise<{ granted: number; waitMs: number }> {
+  if (!Number.isFinite(maxCount) || Math.floor(maxCount) <= 0) return { granted: 0, waitMs: 0 };
+  const want = Math.min(MAX_PG_INT4, Math.floor(maxCount));
+  const rps = Number.isFinite(requestsPerSecond) && requestsPerSecond > 0 ? requestsPerSecond : 1;
+  const cap = Math.max(1, rps);
+  const res = await db.execute<{ granted: number; rem: number }>(sql`
     with ts as (select clock_timestamp() as now)
     insert into rate_buckets as r (destination_id, tokens, updated_at)
-    select ${destinationId}, ${cap - 1}::float8, ts.now from ts
+    select ${destinationId}, ${cap}::float8 - greatest(0::float8, least(${want}::float8, floor(${cap}::float8))), ts.now from ts
     on conflict (destination_id) do update set
-      tokens = case
-        when least(${cap}::float8, r.tokens + greatest(0::float8, extract(epoch from ((select now from ts) - r.updated_at))) * ${requestsPerSecond}::float8) >= 1
-        then least(${cap}::float8, r.tokens + greatest(0::float8, extract(epoch from ((select now from ts) - r.updated_at))) * ${requestsPerSecond}::float8) - 1
-        else least(${cap}::float8, r.tokens + greatest(0::float8, extract(epoch from ((select now from ts) - r.updated_at))) * ${requestsPerSecond}::float8)
-      end,
+      tokens = least(${cap}::float8, r.tokens + greatest(0::float8, extract(epoch from ((select now from ts) - r.updated_at))) * ${rps}::float8)
+               - greatest(0::float8, least(${want}::float8, floor(least(${cap}::float8, r.tokens + greatest(0::float8, extract(epoch from ((select now from ts) - r.updated_at))) * ${rps}::float8)))),
       updated_at = greatest(r.updated_at, (select now from ts))
     returning
-      (old.destination_id is null
-       or least(${cap}::float8, old.tokens + greatest(0::float8, extract(epoch from ((select now from ts) - old.updated_at))) * ${requestsPerSecond}::float8) >= 1) as granted,
       case
-        when old.destination_id is null then ${cap}::float8
-        else least(${cap}::float8, old.tokens + greatest(0::float8, extract(epoch from ((select now from ts) - old.updated_at))) * ${requestsPerSecond}::float8)
-      end as t`);
+        when old.destination_id is null then greatest(0::float8, least(${want}::float8, floor(${cap}::float8)))::int
+        else greatest(0::float8, least(${want}::float8, floor(least(${cap}::float8, old.tokens + greatest(0::float8, extract(epoch from ((select now from ts) - old.updated_at))) * ${rps}::float8))))::int
+      end as granted,
+      new.tokens as rem`);
   const row = res.rows[0];
-  if (!row || row.granted) return 0;
-  return Math.ceil(((1 - row.t) / requestsPerSecond) * 1000);
+  if (!row) return { granted: want, waitMs: 0 };
+  const granted = Number(row.granted);
+  if (granted >= want) return { granted, waitMs: 0 };
+  const rem = Math.max(0, Math.min(1, Number(row.rem)));
+  return { granted, waitMs: Math.max(1, Math.ceil(((1 - rem) / rps) * 1000)) };
+}
+
+/** Takes one token in one atomic upsert. Returns 0 when granted, else the milliseconds to wait. */
+export async function takeToken(db: Db, destinationId: string, requestsPerSecond: number): Promise<number> {
+  const { granted, waitMs } = await takeTokens(db, destinationId, requestsPerSecond, 1);
+  return granted > 0 ? 0 : waitMs;
 }
 
 /** How many tokens the bucket holds now, without taking any. Used to size a claim so a worker does not claim rows it cannot send. A guess: another worker may take them first. */

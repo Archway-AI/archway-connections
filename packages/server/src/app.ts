@@ -18,12 +18,12 @@ import { changeDestinations, checkPatch, destinationFilter, Handoff, segmentHand
 import { destinationHealth, listEngineRejections, listEvents, listLog, traceOrder } from "./admin/inspect.ts";
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
-import { destinations, engineRejections, retlSyncs, sources, workspaces } from "./db/schema.ts";
+import { destinations, engineRejections, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
 import { RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
 import { defaultsFor, ingestRaw, storeEngineEvent } from "./ingest.ts";
-import type { SourceRow } from "./ingest.ts";
+import type { PreloadedTrackingPlan, SourceRow } from "./ingest.ts";
 import { MemoryRateLimiter, SourceRateLimiter } from "./ratelimit.ts";
 import { erasePerson, listErasures, pruneOnce, retentionFromEnv } from "./lifecycle.ts";
 import { replayRange } from "./replay.ts";
@@ -63,7 +63,7 @@ const decompress = promisify(gunzip);
 const ENGINE_RATE_LIMIT_PER_MIN = 600;
 const ENGINE_PREAUTH_RATE_LIMIT_PER_MIN = 1200;
 
-type Env = { Variables: { source: SourceRow; parsedBody?: unknown; hasParsedBody?: boolean } };
+type Env = { Variables: { source: SourceRow; preloadedPlan?: PreloadedTrackingPlan; parsedBody?: unknown; hasParsedBody?: boolean } };
 
 function clientIp(c: Context, trustProxy: boolean): string | undefined {
   if (!trustProxy) return undefined;
@@ -600,12 +600,42 @@ export function createApp(deps: Deps) {
       }
     }
     if (!key) return c.json({ error: "unauthorized" }, 401);
-    const [source] = await deps.db.select().from(sources).where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt)));
+    let source: SourceRow | undefined;
+    let preloadedPlan: PreloadedTrackingPlan | undefined;
+    if (!deps.ingressGuard && c.req.method === "POST") {
+      const [authRow] = await deps.db
+        .select({
+          source: sources,
+          planId: trackingPlans.id,
+          planVersion: trackingPlans.version,
+          planMode: trackingPlans.enforcementMode,
+          planRules: trackingPlans.rulesJson,
+        })
+        .from(sources)
+        .leftJoin(
+          trackingPlans,
+          and(eq(trackingPlans.workspaceId, sources.workspaceId), sql`${trackingPlans.status} = 'active'`),
+        )
+        .where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt)));
+      source = authRow?.source;
+      if (authRow) {
+        preloadedPlan = {
+          loaded: true,
+          raw: authRow.planId && authRow.planMode && authRow.planVersion !== null
+            ? { id: authRow.planId, version: authRow.planVersion, mode: authRow.planMode, rules: authRow.planRules }
+            : undefined,
+        };
+      }
+    } else {
+      const [row] = await deps.db.select().from(sources).where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt)));
+      source = row;
+    }
     if (!source || (source.kind !== "http" && source.kind !== "pixel")) return c.json({ error: "unauthorized" }, 401);
     const gate = await sourceLimiter.take(deps.db, source.id, source.rateLimitPerMinute, nowOf(deps));
     if (gate.disabled) return c.json({ error: "unauthorized" }, 401);
     if (!gate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
     c.set("source", source);
+    if (preloadedPlan) c.set("preloadedPlan", preloadedPlan);
     await next();
   });
   const trustProxy = deps.trustProxy === true;
@@ -666,7 +696,7 @@ export function createApp(deps: Deps) {
     const reqMeta = meta(c);
     const { kept, dropped } = filterWithIngressGuard(c.var.source, messages, reqMeta);
     if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
-    const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta));
+    const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta, undefined, c.var.preloadedPlan));
     return c.json(s.body, s.status);
   };
   const handleBatch = async (c: Context<Env>) => {
@@ -675,7 +705,7 @@ export function createApp(deps: Deps) {
     const reqMeta = { ...meta(c), sentAt: body.data.sentAt };
     const { kept, dropped } = filterWithIngressGuard(c.var.source, body.data.events, reqMeta);
     if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
-    const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta, body.data.consent));
+    const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta, body.data.consent, c.var.preloadedPlan));
     return c.json({ ...s.body, ...(dropped.length > 0 ? { dropped: (s.body.dropped ?? 0) + dropped.length, results: [...s.body.results, ...dropped] } : {}) }, s.status);
   };
   const handleTyped = (type: "identify" | "page" | "screen" | "group" | "alias" | "consent", eventName: string, prefix: string) => async (c: Context<Env>) => {
@@ -685,7 +715,7 @@ export function createApp(deps: Deps) {
     const reqMeta = meta(c);
     const { kept, dropped } = filterWithIngressGuard(c.var.source, [raw], reqMeta);
     if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
-    const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta));
+    const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta, undefined, c.var.preloadedPlan));
     return c.json(s.body, s.status);
   };
 
