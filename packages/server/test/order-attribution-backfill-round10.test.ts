@@ -199,3 +199,26 @@ describe("the visitor id that the backfill keeps trimming with btrim (main store
     await sameAfterUpgrade(old, marketingOrder("o5", "v1"), []);
   });
 });
+
+describe("P11: an id that is a number followed by a query or a fragment also names the bare number (idForms of the merged head)", () => {
+  // The Pixel's checkout names its order as `gid://shopify/Order/5551234568?key=1`, and the stored event keeps the id with the parameter. The step reads the number in front of the `?` or the `#` as a form of the same id, and so must the backfill.
+  // The expected rows are stated here, and are checked in the upgraded world only: `idForms` of this branch has not the new form, so its live world reads the order under fewer names. (The merged head has it.)
+  const pixel = (orderId: string, extra: Record<string, unknown> = {}) => () => a.track({
+    event_id: "pixel_001", event_name: "checkout_completed", occurred_at: "2026-12-06T10:59:00Z", identity: { instance_id: "v9" }, consent: ANALYTICS,
+    data: { checkout: { order: { id: orderId }, totalPrice: { amount: "42.50", currencyCode: "USD" } } }, ...extra,
+  });
+  const denial = () => a.track({ event_id: "denial_09", event_name: "consent_updated", identity: { instance_id: "v9" }, occurred_at: "2026-12-06T11:30:00Z", consent: DENIED });
+  for (const orderId of ["gid://shopify/Order/5551234568?key=1", "gid://shopify/Order/5551234568#frag", "5551234568?key=1", "5551234568#frag", "123456#x"]) {
+    const bare = orderId.replace(/^.*\//, "").replace(/[?#].*$/, "");
+    it(`${orderId}: the order ${bare} is refused marketing`, async () => {
+      assert.deepEqual(await rowsOf(true, pixel(orderId), marketingOrder(bare, "v9")), [[bare, "analytics", {}]]);
+    });
+    it(`${orderId}: the order ${bare}, of another visitor, then a denial of the visitor of the event, is hidden`, async () => {
+      assert.deepEqual(await rowsOf(true, pixel(orderId), async () => { await marketingOrder(bare, "v_other")(); await denial(); }), []);
+    });
+  }
+  it("a text that holds no number in front of the parameter has no bare form: another order is not refused", async () => {
+    assert.deepEqual(await rowsOf(true, pixel("abc?x=1"), marketingOrder("abc", "v_other")), [["abc", "marketing", { gclid: "g1" }]]);
+    assert.deepEqual(await rowsOf(true, pixel("#1001"), marketingOrder("1001", "v_other")), [["1001", "marketing", { gclid: "g1" }]]);
+  });
+});

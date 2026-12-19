@@ -120,7 +120,8 @@ DROP FUNCTION "attribution_instant"(text);
 -- the order and checkout ids in the stored event (the gate removes them below analytics, but a purchase event id still names its order).
 -- One row for each form under which the step names the order or the checkout of the same stored event (`idForms` in attribution-id.ts), so a message that names it in another form meets the refusal:
 -- the order of `properties.order_id`, of an event id `purchase_<id>` (also as written, untrimmed) and of a conversion key `order:<id>`; the checkout of `properties.checkout_id`; each as stored and trimmed,
--- and when it is a Shopify gid (`gid://shopify/<Type>/<id>`, the pattern of GID_RE) also as its bare id. A text, a padded text, a number and a boolean are read as the text that `->>` gives.
+-- and when it is a Shopify gid (`gid://shopify/<Type>/<id>`, the pattern of GID_RE) also as its bare id, and when it is a number followed by `?` or `#` (`5551234568?key=1`, the pattern PARAM_NUMBER_RE of `idForms`)
+-- also as that number. A text, a padded text, a number and a boolean are read as the text that `->>` gives.
 -- The order of a refund is read from its event id and its refund id when the consent gate removed `properties.order_id` (`ingest.ts` reconstructs it the same way): the event id is `refund_<order>_<refund id>`.
 -- An id is trimmed with `attribution_trim` (every character that `String.prototype.trim` removes), as `idText` trims it.
 -- A `group` event keeps its traits, but `main` holds no person key for them, and the link statement below computes their hashes in SQL. An email with a character outside ASCII cannot be lower-cased in SQL as
@@ -152,7 +153,7 @@ CROSS JOIN LATERAL (VALUES
 ) AS k("kind", "value", "as_written")
 CROSS JOIN LATERAL (VALUES
   ("attribution_trim"(k."value")),
-  ((regexp_match("attribution_trim"(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1]),
+  (COALESCE((regexp_match("attribution_trim"(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1], (regexp_match("attribution_trim"(k."value"), '^([0-9]+)[?#]'))[1])),
   (CASE WHEN k."as_written" THEN k."value" END)
 ) AS f("form")
 WHERE ((e."consent_stated" AND e."consent_scope" <> 'marketing') OR u."unhashable") AND "attribution_trim"(f."form") <> ''
@@ -193,7 +194,7 @@ CROSS JOIN LATERAL (
   ) AS k("kind", "value", "as_written")
   CROSS JOIN LATERAL (VALUES
     ("attribution_trim"(k."value")),
-    ((regexp_match("attribution_trim"(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1]),
+    (COALESCE((regexp_match("attribution_trim"(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1], (regexp_match("attribution_trim"(k."value"), '^([0-9]+)[?#]'))[1])),
     (CASE WHEN k."as_written" THEN k."value" END)
   ) AS f("form")
   WHERE "attribution_trim"(f."form") <> ''
@@ -242,7 +243,7 @@ CROSS JOIN LATERAL (
   ) AS k("kind", "value", "as_written")
   CROSS JOIN LATERAL (VALUES
     ("attribution_trim"(k."value")),
-    ((regexp_match("attribution_trim"(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1]),
+    (COALESCE((regexp_match("attribution_trim"(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1], (regexp_match("attribution_trim"(k."value"), '^([0-9]+)[?#]'))[1])),
     (CASE WHEN k."as_written" THEN k."value" END)
   ) AS f("form")
   WHERE "attribution_trim"(f."form") <> ''
