@@ -29,6 +29,31 @@ test("every alias of an instance id and of a user id that the normalizer reads g
   }
 });
 
+test("the lists of an instance id and of a user id are the chain of the normalizer: a text at one place gives that text, and when two places hold a text the earlier place wins", () => {
+  for (const [field, paths] of [["instance_id", ALIAS_PATHS.instance_id], ["user_id", ALIAS_PATHS.user_id]] as const) {
+    paths.forEach((path, i) => {
+      assert.equal(canonical(at(path, `only_${i}`)).identity[field], `only_${i}`, `${field} at ${path.join(".")} alone`);
+      for (let j = i + 1; j < paths.length; j++) {
+        const both = at(paths[j]!, `later_${j}`, at(path, `earlier_${i}`));
+        assert.equal(canonical(both).identity[field], `earlier_${i}`, `${field}: ${path.join(".")} before ${paths[j]!.join(".")}`);
+      }
+    });
+  }
+});
+
+test("an id is read as main reads it: a plain member read of the message, a copy of its own identity, and the cached archway object of its context", () => {
+  // Sent by JavaScript code that calls the spec package (an HTTP route cannot send these): a member that the message inherits, and a member that is not enumerable.
+  const inherited = Object.assign(Object.create({ clientId: "visitor_A", userId: "user_A" }) as Record<string, unknown>, { ...BASE, anonymousId: "visitor_B" });
+  assert.equal(canonical(inherited).identity.instance_id, "visitor_A", "an inherited clientId comes before the own anonymousId, as the chain orders them");
+  assert.equal(canonical(inherited).identity.user_id, "user_A", "an inherited userId");
+  assert.equal(canonical(Object.assign(Object.create({ instance_id: "visitor_C" }) as Record<string, unknown>, BASE)).identity.instance_id, "visitor_C", "an inherited instance_id");
+  assert.equal(canonical({ ...BASE, context: Object.create({ archway: { user_id: "user_D" } }) }).identity.user_id, "user_D", "an archway that the context inherits");
+  for (const name of ["anonymousId", "anonymous_id"]) {
+    const hidden = Object.defineProperty({}, name, { value: "visitor_hidden", enumerable: false });
+    assert.equal(canonical({ ...BASE, identity: hidden }).identity.instance_id ?? null, null, `a non-enumerable identity.${name} is not in the copy of the identity`);
+  }
+});
+
 test("every alias of a previous id, an event id and an order id gives the canonical value", () => {
   for (const path of ALIAS_PATHS.previous_id) assert.equal(canonical(at(path, "old_alias_1", { type: "alias" })).properties.previous_id, "old_alias_1", path.join("."));
   for (const path of ALIAS_PATHS.event_id.slice(1)) assert.equal(canonical(at(path, "evt_alias_other", { event_id: undefined })).event_id, "evt_alias_other", path.join("."));

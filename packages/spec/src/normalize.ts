@@ -168,10 +168,25 @@ export function consentFromCategories(c: unknown): ConsentBlock | undefined {
   return { scope: "unknown", ...extraFallbackFields } as ConsentBlock;
 }
 
-/** The consent block that the Pixel nests in `context.archway.consent`, as it is read from the raw context. It may be undecided or invalid. */
+/**
+ * A consent block as `consentStatement` and the check of the Pixel's ad fields read it. `consentFromCategories` copies a block that states its scope with `{ ...o }`, which holds the own enumerable members only,
+ * so a scope that the block inherits or holds as a member that is not enumerable is read (`o.scope`) but not copied, and the copy states nothing. These readers keep the scope that the block states, as they did
+ * before that copy. This is the only place that restores it: `toCanonicalInput` and every other caller of `consentFromCategories` read the copy, so the consent of the stored event stays as main has it.
+ */
+function statedConsent(raw: unknown): ConsentBlock | undefined {
+  const block = consentFromCategories(raw);
+  // Every other result of `consentFromCategories` holds a scope: the copy of a block that states one is the only result without it.
+  if (block && block.scope === undefined) {
+    const sent = obj(raw)!;
+    return { ...block, scope: (sent.scope !== undefined ? sent.scope : sent.consent_scope) as ConsentBlock["scope"] };
+  }
+  return block;
+}
+
+/** The consent block that the Pixel nests in `context.archway.consent`, as it is read from the raw context (`statedConsent`). It may be undecided or invalid. */
 function archwayNestedConsent(ctx: unknown): ConsentBlock | undefined {
   const raw = obj(obj(ctx)?.archway)?.consent;
-  return raw === undefined ? undefined : consentFromCategories(raw);
+  return raw === undefined ? undefined : statedConsent(raw);
 }
 
 /**
@@ -249,7 +264,7 @@ export function consentStatement(raw: unknown, event: Pick<ArchwayEvent, "consen
   const nested = decidedConsent(archwayNestedConsent(obj(obj(raw)?.context)));
   const nestedGpc = obj(obj(obj(obj(raw)?.context)?.archway)?.consent)?.gpc === true;
   // The Segment place of a consent, read as received: the stored event holds it only through its own consent, which an own placeholder replaces.
-  const segmentBlock = consentFromCategories(obj(obj(raw)?.context)?.consent);
+  const segmentBlock = statedConsent(obj(obj(raw)?.context)?.consent);
   const segment = decidedConsent(segmentBlock);
   const decidedBatch = decidedConsent(batch);
   // A batch that decided nothing states nothing: an undecided placeholder is what a Pixel sends before the shopper chooses, and it must not refuse the orders of a visitor who decided before.
@@ -257,7 +272,7 @@ export function consentStatement(raw: unknown, event: Pick<ArchwayEvent, "consen
   const own = hasStatedConsent(raw) || decidedBatch !== undefined ? ownConsent(raw, event.consent) : undefined;
   // The own block as the sender wrote it, read on its own, as the nested block and the Segment block are: the stored consent can have lost its decision (an empty Segment block beside `{ scope: "analytics" }` lowers
   // it to a placeholder, and the parse removes `sale_of_data`). It only adds a scope, so it can make the statement stricter and never more generous.
-  const sentOwn = decidedConsent(consentFromCategories(obj(raw)?.consent));
+  const sentOwn = decidedConsent(statedConsent(obj(raw)?.consent));
   const stated = own !== undefined || sentOwn !== undefined || nested !== undefined || segment !== undefined || decidedBatch !== undefined;
   const scopes: ConsentScope[] = [
     ...(own ? [own.scope] : []),
@@ -395,8 +410,12 @@ export type NormalizeDefaults = {
 export type RawPath = readonly string[];
 
 /**
- * Every place in a raw message from which the normalizer reads an id, in the order in which it reads them. The normalizer keeps the first one that holds a text, so another alias (or a value that is no text)
- * is dropped from the canonical event. A reader that must know every id that a message names (order attribution) reads all of these itself, with the reading of an id of its own.
+ * The places in the message itself (its own members, and the members of `identity`, `properties`, `traits` and `context.archway`) from which the normalizer reads an instance id, a user id, a previous id, an event id,
+ * an order id, a conversion key, an email and a phone, in the order in which it reads them. The normalizer keeps the first one that holds a text, so another alias (or a value that is no text) is dropped from the
+ * canonical event. A reader that must know every id that a message names (order attribution) reads all of these itself, with the reading of an id of its own.
+ * The list is not every place that the normalizer reads. It holds no place inside `data` and it holds no session id or checkout id. The normalizer reads `data` (the Shopify checkout of `data.checkout`, and, when a message
+ * has `data` and no `properties`, the generic aliases of `data`) in `convertShopifyData` and in `toCanonicalInput`, and the server reads those places itself, in `rawNamesOf` and `dataPlaceNamesOf`
+ * (`packages/server/src/attribution-names.ts`). A test ties the instance id and the user id of this list to the chain that the normalizer reads (`aliases.test.ts`); the other lists are tied one place at a time.
  */
 export const ALIAS_PATHS = {
   instance_id: [["identity", "instance_id"], ["clientId"], ["client_id"], ["anonymous_id"], ["anonymousId"], ["instance_id"], ["identity", "anonymous_id"], ["identity", "anonymousId"]],
@@ -441,19 +460,6 @@ const ownAlias = (map: Readonly<Record<string, string>>, key: string): string | 
   Object.hasOwn(map, key) ? map[key] : undefined;
 
 const SNAKE_NAME_RE = /^[a-z][a-z0-9_]*$/;
-
-// The fallback places of an instance id and of a user id come from `ALIAS_PATHS`, the one list that the normalizer reads, so no array is built for an event.
-const INSTANCE_ID_FALLBACK_PATHS: readonly RawPath[] = ALIAS_PATHS.instance_id.slice(1);
-const USER_ID_FALLBACK_PATHS: readonly RawPath[] = ALIAS_PATHS.user_id.slice(1);
-
-/** The first text that the raw message holds at one of the paths. A later path is read only when an earlier one holds no text. */
-function firstTextAt(raw: Obj, paths: readonly RawPath[]): string | undefined {
-  for (const path of paths) {
-    const text = str(valueAtPath(raw, path));
-    if (text !== undefined) return text;
-  }
-  return undefined;
-}
 
 /** Rewrites one raw object to the canonical envelope shape (no validation). */
 export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {}): Obj {
@@ -535,10 +541,14 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
     // event under a default that allows them. A placeholder, or a block that cannot be read, has decided nothing and does not stop them. Only these fields read the nested consent: the consent of the stored event does not.
     // A nested block that cannot be examined (a value inside it nested so deep that the walk of it throws) is not read as one that allows them: the ad fields and the touch are not read, and the request goes on as it
     // did before this reading existed.
-    let nestedConsent: ReturnType<typeof decidedConsent> = undefined;
-    let nestedExamined = true;
-    try { nestedConsent = decidedConsent(archwayNestedConsent(rawCtx)); } catch { nestedExamined = false; }
-    if (nestedExamined && (!nestedConsent || SCOPE_RANK[nestedConsent.scope] >= SCOPE_RANK.analytics)) mergeArchwayAd(ctx, archway, hasOwnCampaign);
+    // These fields come only from an `archway` that the context holds as its own enumerable member, as they did when this function read a copy of the context. `archway` above is a plain read, as main reads it for the
+    // click ids and the campaign, so an `archway` that the context inherits (or holds as a member that is not enumerable) is read for those two and never for the ad fields and the touch.
+    if (Object.prototype.propertyIsEnumerable.call(rawCtx, "archway")) {
+      let nestedConsent: ReturnType<typeof decidedConsent> = undefined;
+      let nestedExamined = true;
+      try { nestedConsent = decidedConsent(archwayNestedConsent(rawCtx)); } catch { nestedExamined = false; }
+      if (nestedExamined && (!nestedConsent || SCOPE_RANK[nestedConsent.scope] >= SCOPE_RANK.analytics)) mergeArchwayAd(ctx, archway, hasOwnCampaign);
+    }
   }
   if (hasDeviceSource) {
     const dev: Obj = {};
@@ -624,7 +634,7 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   const instRes = resolveCanonicalId(identity.instance_id);
   identity.instance_id = instRes.done
     ? instRes.value
-    : sanitizeIdentityId(firstTextAt(r, INSTANCE_ID_FALLBACK_PATHS));
+    : sanitizeIdentityId(str(r.clientId) ?? str(r.client_id) ?? str(r.anonymous_id) ?? str(r.anonymousId) ?? str(r.instance_id) ?? str(identity.anonymous_id) ?? str(identity.anonymousId));
   const sessRes = resolveCanonicalId(identity.session_id);
   identity.session_id = sessRes.done
     ? sessRes.value
@@ -632,7 +642,7 @@ export function toCanonicalInput(raw: unknown, defaults: NormalizeDefaults = {})
   const userRes = resolveCanonicalId(identity.user_id);
   identity.user_id = userRes.done
     ? userRes.value
-    : sanitizeIdentityId(firstTextAt(r, USER_ID_FALLBACK_PATHS));
+    : sanitizeIdentityId(str(r.userId) ?? str(r.user_id) ?? str(archway?.user_id));
   out.identity = identity;
 
   // Consent: explicit decided per-event consent wins; explicit malformed consent is preserved for schema rejection;
