@@ -36,6 +36,7 @@ export const KNOWN_CONNECTIONS_MCP_TOOLS: ReadonlySet<string> = new Set([
   "connections_list_sources",
   "connections_list_destinations",
   "connections_destination_health",
+  "connections_analytics_overview",
   "connections_inspect_events",
   "connections_inspect_log",
   "connections_test_send",

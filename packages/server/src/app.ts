@@ -16,6 +16,7 @@ import { MoneyRequest, destinationMoney, listMoneyDestinations, preserveMoney, s
 import { moneyPage } from "./admin/money-page.ts";
 import { changeDestinations, checkPatch, destinationFilter, Handoff, segmentHandoff } from "./admin/segment-bridge.ts";
 import { destinationHealth, listEngineRejections, listEvents, listLog, traceOrder } from "./admin/inspect.ts";
+import { getWorkspaceGrowthOverview, GROWTH_ENVIRONMENTS, type GrowthEnvironment } from "./admin/growth-analytics.ts";
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
 import { destinations, engineRejections, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
@@ -79,10 +80,19 @@ export const DEFAULT_READINESS_TIMEOUT_MS = 1_500;
 const READY_STATEMENT_TIMEOUT_MS = 1_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const READ_ONLY_ADMIN_POST_RE = /^\/admin\/v1\/workspaces\/[^/]+\/config\/(?:validate|diff)$/;
+const ANALYTICS_OVERVIEW_PATH_RE = /^\/admin\/v1\/workspaces\/[^/]+\/analytics\/overview$/;
 const STATIC_ADMIN_PRINCIPAL: ConnectionsAdminPrincipal = Object.freeze({
   authSource: "static_key",
   actor: "admin_api",
   localRole: "operator",
+  scope: "all",
+  allowedTenantIds: "all",
+  tenantId: null,
+});
+const REPORT_ONLY_PRINCIPAL: ConnectionsAdminPrincipal = Object.freeze({
+  authSource: "static_key",
+  actor: "report_api",
+  localRole: "read_only",
   scope: "all",
   allowedTenantIds: "all",
   tenantId: null,
@@ -554,6 +564,11 @@ async function handleConfigV1Apply(
 
 export function createApp(deps: Deps) {
   const hasStaticAdminKey = typeof deps.adminKey === "string" && deps.adminKey.trim().length > 0;
+  const hasStaticReportKey =
+    !deps.consoleOidc &&
+    !deps.consoleOidcVerifier &&
+    typeof deps.reportKey === "string" &&
+    deps.reportKey.trim().length > 0;
   if (deps.consoleOidc && deps.consoleOidcVerifier) {
     throw new Error("Ambiguous admin auth configuration: set consoleOidc or consoleOidcVerifier, not both.");
   }
@@ -672,6 +687,16 @@ export function createApp(deps: Deps) {
       return { ok: true, principal: STATIC_ADMIN_PRINCIPAL };
     }
     return { ok: false, response: c.json({ error: "unauthorized" }, 401) };
+  };
+
+  const resolveReportCaller = (c: Context): ConnectionsAdminPrincipal | null => {
+    if (oidcResolver || !hasStaticReportKey || !deps.reportKey) return null;
+    if (c.req.method.toUpperCase() !== "GET") return null;
+    if (!ANALYTICS_OVERVIEW_PATH_RE.test(normalizePathNoTrailingSlash(c.req.path))) return null;
+    if (!rejectDualCredentials(c.req.raw.headers).ok) return null;
+    const token = extractBearerToken(c.req.raw.headers);
+    if (!token || !safeEqual(token, deps.reportKey)) return null;
+    return REPORT_ONLY_PRINCIPAL;
   };
 
   const rejectConflictingStoreHeader = (
@@ -1317,6 +1342,7 @@ export function createApp(deps: Deps) {
   app.get("/admin/money", () => moneyPage());
   app.route("/admin/v1", adminApp(deps, {
     resolveAdminCaller,
+    resolveReportCaller,
     rejectConflictingStoreHeader,
     rejectConflictingWorkspaceHeaders,
     rejectConflictingUuidOnlyHeadersBeforeDb,
@@ -1365,6 +1391,7 @@ type AdminAppHelpers = {
     | { readonly ok: true; readonly principal: ConnectionsAdminPrincipal }
     | { readonly ok: false; readonly response: Response }
   >;
+  readonly resolveReportCaller: (c: Context) => ConnectionsAdminPrincipal | null;
   readonly rejectConflictingStoreHeader: (c: Context, principal: ConnectionsAdminPrincipal) => Response | null;
   readonly rejectConflictingWorkspaceHeaders: (
     c: Context,
@@ -1391,7 +1418,13 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
   admin.use("*", bodyLimit({ maxSize: MAX_ADMIN_BODY_BYTES, onError: adminTooLarge }));
   admin.use("*", async (c, next) => {
     const auth = await helpers.resolveAdminCaller(c);
-    if (!auth.ok) return auth.response;
+    if (!auth.ok) {
+      const reportPrincipal = helpers.resolveReportCaller(c);
+      if (!reportPrincipal) return auth.response;
+      principalByRequest.set(c.req.raw, reportPrincipal);
+      await next();
+      return;
+    }
     principalByRequest.set(c.req.raw, auth.principal);
     if (auth.principal.allowedTenantIds !== "all") {
       const storeConflict = helpers.rejectConflictingStoreHeader(c, auth.principal);
@@ -2021,6 +2054,23 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const limit = parseQueryInt(q.limit, { min: 1, max: 200 });
     if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 200" }, 400);
     return c.json(await listEvents(deps, w.id, { sourceId: q.source_id, destinationId: q.destination_id, eventName: q.event_name, limit: limit.value }));
+  });
+  admin.get("/workspaces/:ws/analytics/overview", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const q = c.req.query();
+    const days = parseQueryInt(q.days, { min: 1, max: 90 });
+    if (!days.ok) return c.json({ error: "invalid_query", detail: "days must be an integer between 1 and 90" }, 400);
+    let environment: GrowthEnvironment | undefined;
+    if (q.environment !== undefined && q.environment !== "") {
+      const envVal = q.environment.trim();
+      if (!(GROWTH_ENVIRONMENTS as readonly string[]).includes(envVal)) {
+        return c.json({ error: "invalid_query", detail: "environment must be one of production, preview, test" }, 400);
+      }
+      environment = envVal as GrowthEnvironment;
+    }
+    c.header("cache-control", "private, no-store");
+    return c.json(await getWorkspaceGrowthOverview(deps, { id: w.id, slug: w.slug, name: w.name }, { days: days.value, environment }));
   });
   admin.get("/workspaces/:ws/orders/:orderId/trace", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));

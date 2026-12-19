@@ -136,8 +136,8 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
 
     // tools/list returns all tools with clean JSON Schemas and annotations
     const tools = (replies[2]!.result as { tools: { name: string; inputSchema: unknown; annotations: { readOnlyHint: boolean } }[] }).tools;
-    assert.equal(tools.length, 82);
-    assert.equal(new Set(tools.map(t => t.name)).size, 82);
+    assert.equal(tools.length, 83);
+    assert.equal(new Set(tools.map(t => t.name)).size, 83);
     assert.deepEqual([...new Set(tools.map((t) => t.name))].sort(), [...KNOWN_CONNECTIONS_MCP_TOOLS].sort());
     for (const name of [
       "connections_validate_config",
@@ -481,7 +481,7 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
   it("exposes Estate Config-as-Code v1 MCP tools, resource URI, CLI commands, drift exit codes, and invocation logging", async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), "connections-mcp-v1-"));
     try {
-      assert.equal(createConnectionsTools().size, 82);
+      assert.equal(createConnectionsTools().size, 83);
       const packDir = resolve(import.meta.dirname, "..", "..", "..", "agent-pack");
       const configPath = join(packDir, "config.json");
       const stagingPath = join(packDir, "overlays", "staging.json");
@@ -982,5 +982,35 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("exposes read-only connections_analytics_overview MCP tool wired to GET analytics/overview", async () => {
+    const calls: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request) => {
+      calls.push(String(input));
+      return new Response(
+        JSON.stringify({
+          workspace: { id: "01a28e92-ac48-7200-8623-2a66b2dd55cb", slug: "archwayai-com", name: "Archway AI" },
+          window: { days: 14, from: "2026-12-05T00:00:00.000Z", to: "2026-12-19T00:00:00.000Z", environment: "production" },
+          engine: "clickhouse",
+          totals: { events: 50, page_views: 40, unique_instances: 20, unique_sessions: 25, leads: 3, sign_ups: 1, link_clicks: 5 },
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    const client = new ConnectionsAdminClient({ baseUrl: "https://ingest.example.com", adminKey: "adm_test_1234", fetch: fetchImpl });
+    const mcp = new ConnectionsMcpServer({ ctx: { client, allowMutations: false, env: {}, now: () => FIXED_NOW } });
+    const res = await mcp.handleMessage({
+      jsonrpc: "2.0",
+      id: 42,
+      method: "tools/call",
+      params: { name: "connections_analytics_overview", arguments: { workspace: "archwayai-com", days: 14, environment: "production" } },
+    });
+    const out = (res as { result: { isError?: boolean; structuredContent: { engine: string; totals: { leads: number } } } }).result;
+    assert.equal(out.isError, undefined);
+    assert.equal(out.structuredContent.engine, "clickhouse");
+    assert.equal(out.structuredContent.totals.leads, 3);
+    assert.equal(calls[0], "https://ingest.example.com/admin/v1/workspaces/archwayai-com/analytics/overview?days=14&environment=production");
   });
 });
