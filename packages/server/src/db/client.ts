@@ -2,12 +2,15 @@ import { readFileSync } from "node:fs";
 import { CDP_BASE_SQL, CDP_LISTS_SQL } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
+import type { NodePgDatabase } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
 import { errorFacts } from "../safe-error.ts";
 import * as schema from "./schema.ts";
 
 export type Db = ReturnType<typeof createDb>["db"];
+
+const nothingThrown = Symbol("nothing thrown");
 
 export function createDb(connectionString: string, options: { max?: number } = {}) {
   const pool = new pg.Pool({ connectionString, max: options.max ?? 10 });
@@ -17,6 +20,37 @@ export function createDb(connectionString: string, options: { max?: number } = {
   // so every client gets a permanent listener. The query or transaction that was using it fails with the same error and is retried by its caller.
   pool.on("connect", (client) => client.on("error", (error) => process.stderr.write(JSON.stringify({ level: "warn", msg: "database client error", ...errorFacts(error) }) + "\n")));
   const db = drizzle(pool, { schema });
+  // Drizzle 0.45 takes a pool connection and sends BEGIN before its `try`. A BEGIN that fails (the server restarted, dropped the connection or cancelled the statement) then never gives the
+  // connection back, and a pool that lost all its connections this way answers nothing more. Every transaction of this database starts in its session: `db.transaction` and Drizzle's
+  // `migrate` both call it. So the session takes and gives back the connection here, and Drizzle runs the transaction on that connection as before: BEGIN, the function, COMMIT or ROLLBACK,
+  // and a savepoint for a transaction inside.
+  // The connection is used again when the transaction committed, or when the function threw and ROLLBACK succeeded: Drizzle then gives back the error of the function itself. In every other
+  // case BEGIN, COMMIT or ROLLBACK failed and the state of the connection is not known, so it is closed, which ends any transaction still open on it.
+  const onConnection = new WeakMap<pg.PoolClient, NodePgDatabase<typeof schema>>();
+  db._.session.transaction = async (run, config) => {
+    const client = await pool.connect();
+    let thrown: unknown = nothingThrown;
+    let clean = false;
+    try {
+      let bound = onConnection.get(client);
+      if (!bound) onConnection.set(client, (bound = drizzle(client, { schema })));
+      const result = await bound.transaction(async (tx) => {
+        try {
+          return await run(tx);
+        } catch (error) {
+          thrown = error;
+          throw error;
+        }
+      }, config);
+      clean = true;
+      return result;
+    } catch (error) {
+      clean = Object.is(error, thrown);
+      throw error;
+    } finally {
+      client.release(!clean);
+    }
+  };
   return { db, pool };
 }
 
