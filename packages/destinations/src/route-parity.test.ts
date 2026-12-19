@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { parseEvent } from "@archwayai/connections-spec";
 import type { DestinationAdapter, MapResult, RouteCheckResult } from "@archwayai/connections-sdk";
-import { ga4Adapter, googleAdsAdapter, googleAdsDataManagerAdapter, metaAdapter } from "./index.ts";
+import { ga4Adapter, googleAdsAdapter, googleAdsDataManagerAdapter, metaAdapter, redditAdsAdapter, xAdsAdapter } from "./index.ts";
 
 const NOW = new Date("2026-12-19T12:00:00.000Z");
 
@@ -131,6 +131,21 @@ describe("adapter.route() parity with adapter.map()", () => {
       { measurementId: "G-ARCHWAY123", defaultCountry: "US" },
       { measurementId: "G-ARCHWAY123", includeUserData: true, defaultCountry: "US", eventMap: { lead: null, custom_unmapped: "first_open" } },
       { measurementId: "G-ARCHWAY123", includeUserData: true, eventMap: { custom_unmapped: "bad name!" }, money: { purchase: "order_total", refund: "refund" } },
+    ]);
+  });
+
+  it("redditAdsAdapter.route matches map across all fixtures", () => {
+    assertParity(redditAdsAdapter, [
+      { pixelId: "a2_archway123", defaultCountry: "US" },
+      { pixelId: "a2_archway123", actionSource: "OTHER", eventMap: { page_view: null, custom_unmapped: "EarlyAccess" } },
+      { pixelId: "a2_archway123", money: { purchase: "order_total", refund: "refund" } },
+    ]);
+  });
+
+  it("xAdsAdapter.route matches map across all fixtures", () => {
+    assertParity(xAdsAdapter, [
+      { pixelId: "o72ky", eventIds: { purchase: "tw-o72ky-p", lead: "tw-o72ky-l", page_view: "tw-o72ky-pv" }, defaultCountry: "US" },
+      { pixelId: "o72ky", eventIds: { purchase: "tw-o72ky-p", lead: "tw-o72ky-l" }, eventMap: { lead: null, custom_unmapped: "tw-o72ky-c" }, money: { purchase: "order_total", refund: "refund" } },
     ]);
   });
 });

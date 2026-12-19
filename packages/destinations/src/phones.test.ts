@@ -9,6 +9,8 @@ import { googleAdsAdapter } from "./google-ads/index.ts";
 import { googleAdsDataManagerAdapter } from "./google-ads-data-manager/index.ts";
 import { klaviyoAdapter, klaviyoConfig } from "./klaviyo/index.ts";
 import { metaAdapter, MetaConfig } from "./meta/index.ts";
+import { redditAdsAdapter, RedditAdsConfig } from "./reddit-ads/index.ts";
+import { xAdsAdapter, XAdsConfig } from "./x-ads/index.ts";
 
 const now = new Date("2026-12-06T12:00:00Z");
 const ev = (traits: Record<string, unknown>) => EventEnvelope.parse({
@@ -52,6 +54,19 @@ const vendors: Maps[] = [
     const m = klaviyoAdapter.map(ev(t), ctx(klaviyoConfig.parse({ defaultCountry: c })));
     if (m.kind !== "item") return undefined;
     return JSON.stringify(m.item).match(/"phone_number":"([^"]+)"/)?.[1];
+  } },
+  { name: "reddit_ads (E.164 + and digits, hashed)", phone: (t, c) => {
+    const m = redditAdsAdapter.map(ev(t), ctx(RedditAdsConfig.parse({ pixelId: "a2_archway123", defaultCountry: c })));
+    if (m.kind !== "item") return undefined;
+    const ph = (m.item as { user?: { phone_number?: string } }).user?.phone_number;
+    return ph ? candidates(ph, "+") : undefined;
+  } },
+  { name: "x_ads (E.164 + and digits, hashed)", phone: (t, c) => {
+    const m = xAdsAdapter.map(ev(t), ctx(XAdsConfig.parse({ pixelId: "o72ky", eventIds: { purchase: "tw-o72ky-p" }, defaultCountry: c })));
+    if (m.kind !== "item") return undefined;
+    const ids = (m.item as { identifiers?: Array<{ hashed_phone_number?: string }> }).identifiers ?? [];
+    const ph = ids.find((i) => i.hashed_phone_number)?.hashed_phone_number;
+    return ph ? candidates(ph, "+") : undefined;
   } },
 ];
 // The adapters send a hash. To read it back, hash every number the probe could mean and say which one matched.

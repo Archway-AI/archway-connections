@@ -8,6 +8,8 @@ const aliases = {
   bigquery: ["BigQuery", "Google BigQuery"],
   ga4: ["GA4", "Google Analytics 4", "Google Analytics 4 (Actions)", "Actions Google Analytics 4", "Google Analytics 4 Cloud"],
   meta: ["Meta", "Facebook Conversions API", "Facebook Conversions API (Actions)"],
+  reddit_ads: ["Reddit", "Reddit Ads", "Reddit Conversions API", "Reddit Conversions API (Actions)"],
+  x_ads: ["X Ads", "Twitter Ads", "X Conversions API", "Twitter Conversions API"],
   tiktok: ["TikTok", "TikTok Conversions", "TikTok Conversions (Actions)"],
   google_ads: [],
   google_ads_data_manager: ["Google Ads Data Manager"],
@@ -36,6 +38,9 @@ const denyOnly = new Map<string, Key[]>([
   ["Google Ads (Gtag)", googleAds],
   ["TikTok Pixel", ["tiktok"]],
   ["Facebook Pixel", ["meta"]],
+  ["Reddit Pixel", ["reddit_ads"]],
+  ["Twitter Pixel", ["x_ads"]],
+  ["X Pixel", ["x_ads"]],
 ]);
 
 export const Integrations = z.partialRecord(z.enum(keys), z.boolean());
