@@ -71,7 +71,7 @@ export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETEN
   } catch (e) {
     attributionFailure = errorFacts(e);
   }
-  let evs = 0;
+  let evs: number;
   try {
     evs = await loop(() => del(sql`delete from events where id in (select e.id from events e where e.received_at < ${cutoff(retention.eventsDays)} and not exists (select 1 from deliveries d where d.event_row_id = e.id) limit ${batch})`));
   } finally {
