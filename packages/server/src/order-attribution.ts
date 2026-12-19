@@ -44,6 +44,8 @@ import { createHash } from "node:crypto";
 import { allowsIdentityLinking, ALIAS_PATHS, applyConsentGate, ConsentBlock, consentFromCategories, consentStatement, effectiveScope, EventEnvelope, hasStatedConsent, isUndecidedConsent, isUnreadableConsent, parseEvent, personKeysOf, PROTOCOL_VERSION, reconcileEffectiveAt, toCanonicalInput, valuesAtPaths } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
+import type { Pool } from "pg";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
 import { bodyReadings, idForms, idText, readableTime, stableHash, testReading } from "./attribution-id.ts";
@@ -750,19 +752,43 @@ function decodeCursor(cursor: string): { at: Date; orderId: string } | undefined
 }
 
 /**
- * The attribution app's read: the readable facts of a workspace received in [from, to), oldest first, with the order id. Pages by keyset, 500 rows at most. Returns undefined for a cursor it did not issue.
- * The page is read with PostgreSQL's just-in-time compiler off, for this statement only (`SET LOCAL`, which ends with the transaction). The planner prices the probes of the view (a recursive walk
- * and three lookups for each fact) at about 2,700 for a fact, so with the default settings a page of 37 facts or more passes `jit_above_cost` and a page of 185 or more passes the thresholds of the
- * optimizing compiler. The compiler then takes longer than the query: on PostgreSQL 18 a page of 500 facts ran in 13 ms and was compiled for 137 ms. Each probe is an index lookup of a few rows,
- * which compiled code does not make faster.
+ * Runs a read on one connection, in a transaction of its own, with PostgreSQL's just-in-time compiler off. `SET LOCAL` ends with the transaction, so the connection keeps its own setting.
+ * The connection is taken and given back here, and not by `db.transaction`: Drizzle 0.45 sends BEGIN before its `try`, so a BEGIN that fails (the server dropped the connection) would keep the
+ * connection out of the pool for good. A connection on which any statement of the read failed is closed and not used again: closing it ends its transaction and the setting with it.
+ * A caller that is inside a transaction has no pool: the read then runs in that transaction, and the setting lasts until it ends.
+ */
+async function readWithoutJit<T>(deps: Deps, read: (db: Pick<Deps["db"], "execute">) => Promise<T>): Promise<T> {
+  const pool = (deps.db as { $client?: Pool }).$client;
+  if (typeof pool?.connect !== "function") {
+    await deps.db.execute(sql`SET LOCAL jit = off`);
+    return read(deps.db);
+  }
+  const client = await pool.connect();
+  let failed = true;
+  try {
+    const db = drizzle(client);
+    await db.execute(sql`BEGIN`);
+    await db.execute(sql`SET LOCAL jit = off`);
+    const result = await read(db);
+    await db.execute(sql`COMMIT`);
+    failed = false;
+    return result;
+  } finally {
+    client.release(failed);
+  }
+}
+
+/**
+ * The attribution app's read: the readable facts of a workspace received in [from, to), oldest first, with the order id. Pages by keyset, 500 rows at most. Returns undefined for a cursor that cannot be decoded.
+ * The page is read with the just-in-time compiler off (`readWithoutJit`). The planner prices the read-time lookups of the view high. In the measured workloads (PostgreSQL 18, default settings,
+ * 3,720 and 200,720 facts) the price was about 2,700 to 3,000 for a fact, which passes `jit_above_cost` at a page of some 35 facts, and the compiler then took longer than the query: a page of
+ * 500 of 3,720 facts ran in 13 ms and was compiled for 137 ms. Other data and other statistics give other prices. The setting keeps the compiler out of this read, and out of the rest of a caller's transaction when the read runs inside one.
  */
 export async function listOrderAttribution(deps: Deps, workspaceId: string, q: { from?: Date; to?: Date; cursor?: string; limit?: number } = {}): Promise<OrderAttributionPage | undefined> {
   const limit = Math.min(Math.max(q.limit ?? 100, 1), 500);
   const after = q.cursor === undefined ? undefined : decodeCursor(q.cursor);
   if (q.cursor !== undefined && !after) return undefined;
-  const res = await inTransaction(deps, async (tx) => {
-    await tx.db.execute(sql`SET LOCAL jit = off`);
-    return tx.db.execute<Record<keyof OrderAttributionRow, unknown>>(sql`
+  const res = await readWithoutJit(deps, (db) => db.execute<Record<keyof OrderAttributionRow, unknown>>(sql`
     SELECT order_id, visitor_id, consent_scope, touches, click_ids, ordered_at, received_at
     FROM order_attribution_readable
     WHERE workspace_id = ${workspaceId}::uuid
@@ -770,8 +796,7 @@ export async function listOrderAttribution(deps: Deps, workspaceId: string, q: {
       ${q.to ? sql`AND received_at < ${q.to.toISOString()}::timestamptz` : sql``}
       ${after ? sql`AND (received_at, order_id) > (${after.at.toISOString()}::timestamptz, ${after.orderId})` : sql``}
     ORDER BY received_at, order_id
-    LIMIT ${limit}`);
-  });
+    LIMIT ${limit}`));
   const rows = res.rows.map((r) => ({
     order_id: String(r.order_id), visitor_id: r.visitor_id === null ? null : String(r.visitor_id), consent_scope: r.consent_scope as OrderAttributionRow["consent_scope"],
     touches: (r.touches ?? []) as OrderAttributionRow["touches"], click_ids: (r.click_ids ?? {}) as OrderAttributionRow["click_ids"],
