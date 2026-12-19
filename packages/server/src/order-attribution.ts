@@ -749,12 +749,20 @@ function decodeCursor(cursor: string): { at: Date; orderId: string } | undefined
   }
 }
 
-/** The attribution app's read: the readable facts of a workspace received in [from, to), oldest first, with the order id. Pages by keyset, 500 rows at most. Returns undefined for a cursor it did not issue. */
+/**
+ * The attribution app's read: the readable facts of a workspace received in [from, to), oldest first, with the order id. Pages by keyset, 500 rows at most. Returns undefined for a cursor it did not issue.
+ * The page is read with PostgreSQL's just-in-time compiler off, for this statement only (`SET LOCAL`, which ends with the transaction). The planner prices the probes of the view (a recursive walk
+ * and three lookups for each fact) at about 2,700 for a fact, so with the default settings a page of 37 facts or more passes `jit_above_cost` and a page of 185 or more passes the thresholds of the
+ * optimizing compiler. The compiler then takes longer than the query: on PostgreSQL 18 a page of 500 facts ran in 13 ms and was compiled for 137 ms. Each probe is an index lookup of a few rows,
+ * which compiled code does not make faster.
+ */
 export async function listOrderAttribution(deps: Deps, workspaceId: string, q: { from?: Date; to?: Date; cursor?: string; limit?: number } = {}): Promise<OrderAttributionPage | undefined> {
   const limit = Math.min(Math.max(q.limit ?? 100, 1), 500);
   const after = q.cursor === undefined ? undefined : decodeCursor(q.cursor);
   if (q.cursor !== undefined && !after) return undefined;
-  const res = await deps.db.execute<Record<keyof OrderAttributionRow, unknown>>(sql`
+  const res = await inTransaction(deps, async (tx) => {
+    await tx.db.execute(sql`SET LOCAL jit = off`);
+    return tx.db.execute<Record<keyof OrderAttributionRow, unknown>>(sql`
     SELECT order_id, visitor_id, consent_scope, touches, click_ids, ordered_at, received_at
     FROM order_attribution_readable
     WHERE workspace_id = ${workspaceId}::uuid
@@ -763,6 +771,7 @@ export async function listOrderAttribution(deps: Deps, workspaceId: string, q: {
       ${after ? sql`AND (received_at, order_id) > (${after.at.toISOString()}::timestamptz, ${after.orderId})` : sql``}
     ORDER BY received_at, order_id
     LIMIT ${limit}`);
+  });
   const rows = res.rows.map((r) => ({
     order_id: String(r.order_id), visitor_id: r.visitor_id === null ? null : String(r.visitor_id), consent_scope: r.consent_scope as OrderAttributionRow["consent_scope"],
     touches: (r.touches ?? []) as OrderAttributionRow["touches"], click_ids: (r.click_ids ?? {}) as OrderAttributionRow["click_ids"],
