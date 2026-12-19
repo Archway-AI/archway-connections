@@ -60,19 +60,26 @@ export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETEN
   const replayBefore = new Date(now.getTime() - (deps.engineReplayWindowMs ?? DEFAULT_REPLAY_WINDOW_MS));
   const retainedBefore = new Date(Math.min(cutoff(retention.eventsDays).getTime(), replayBefore.getTime()));
   // A prune of attribution that throws (a statement timeout on a large table) does not stop the deletion of old events below, which always runs, as on main. The prune reads no event, so it needs none that
-  // the deletion removes. The failure is logged with its class and code only, and the result says so; the next pass runs the prune again.
-  let attributionFailed = false;
+  // the deletion removes. The next pass runs the prune again. The failure is logged with its class and code only, and the result says so. The line is written after the deletion has ended: the logger of production
+  // (`process.stdout.write`) can throw, and a logger that throws must neither stop a batch of the deletion nor hide an error of the deletion, which still reaches the caller.
+  let attributionFailure: ReturnType<typeof errorFacts> | undefined;
   try {
     for (let i = 0; i < maxBatches; i++) {
       const done = await pruneAttribution(deps, { factsBefore: retainedBefore, refusalsBefore: retainedBefore, batch });
       if (Math.max(done.emptied, done.facts, done.links, done.refusals) < batch) break;
     }
   } catch (e) {
-    attributionFailed = true;
-    deps.log?.({ level: "warn", msg: "attribution prune failed", ...errorFacts(e) });
+    attributionFailure = errorFacts(e);
   }
-  const evs = await loop(() => del(sql`delete from events where id in (select e.id from events e where e.received_at < ${cutoff(retention.eventsDays)} and not exists (select 1 from deliveries d where d.event_row_id = e.id) limit ${batch})`));
-  return { log, deliveries: dels, events: evs, ...(attributionFailed ? { attributionFailed: true as const } : {}) };
+  let evs = 0;
+  try {
+    evs = await loop(() => del(sql`delete from events where id in (select e.id from events e where e.received_at < ${cutoff(retention.eventsDays)} and not exists (select 1 from deliveries d where d.event_row_id = e.id) limit ${batch})`));
+  } finally {
+    if (attributionFailure) {
+      try { deps.log?.({ level: "warn", msg: "attribution prune failed", ...attributionFailure }); } catch { /* a logger that fails says nothing more, and it does not replace the error of the deletion */ }
+    }
+  }
+  return { log, deliveries: dels, events: evs, ...(attributionFailure ? { attributionFailed: true as const } : {}) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
