@@ -12,6 +12,8 @@ import { createHash } from "node:crypto";
 import { Touch } from "@archwayai/connections-spec";
 
 const GID_RE = /^gid:\/\/shopify\/[A-Za-z]+\/([^/?#]+)(?:[?#].*)?$/i;
+/** What the normalizer of a Shopify pixel checkout keeps of a gid with a parameter: the text after the last `/`, so `gid://shopify/Order/5551234568?key=1` is stored as `5551234568?key=1`. */
+const PARAM_NUMBER_RE = /^(\d+)[?#]/;
 
 export function idText(value: unknown): string | undefined {
   if (typeof value === "string") {
@@ -33,12 +35,15 @@ export const readableTime = (v: unknown): v is string => typeof v === "string" &
 /** Switches for the tests only: the reading before a number was known by every text that a reader can make of it. The entry points of the step set it from `attributionBreak` on every call. */
 export const testReading = { oneForm: false };
 
-/** Every text under which a reader may know the id: its own text, the text that `String` gives a number (the digits of the double differ from it above 2^53), and the bare id of a Shopify gid. */
+/**
+ * Every text under which a reader may know the id: its own text, the text that `String` gives a number (the digits of the double differ from it above 2^53), the bare id of a Shopify gid, and the number
+ * in front of a query or a fragment (`5551234568?key=1` is also `5551234568`: the spec accepts a gid with a parameter, and a stored pixel event keeps it in this form). The step and the erasure both read an id here.
+ */
 export function idForms(value: unknown): string[] {
   const text = idText(value);
   if (!text) return [];
   const texts = typeof value === "number" && !testReading.oneForm && String(value) !== text ? [text, String(value)] : [text];
-  return [...new Set(texts.flatMap((t) => { const bare = GID_RE.exec(t)?.[1]; return bare && bare !== t ? [t, bare] : [t]; }))];
+  return [...new Set(texts.flatMap((t) => { const bare = GID_RE.exec(t)?.[1] ?? PARAM_NUMBER_RE.exec(t)?.[1]; return bare && bare !== t ? [t, bare] : [t]; }))];
 }
 
 /**
