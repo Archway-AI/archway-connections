@@ -49,7 +49,7 @@ import type { Pool } from "pg";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
 import { bodyReadings, idForms, idText, readableTime, stableHash, testReading } from "./attribution-id.ts";
-import { dataPlaceNamesOf, mergeNames, rawNamesOf, shopifyAnchorsOf } from "./attribution-names.ts";
+import { dataPlaceNamesOf, genericDataNamesOf, mergeNames, rawNamesOf, shopifyAnchorsOf } from "./attribution-names.ts";
 import type { RawNames } from "./attribution-names.ts";
 import { canonicalStoredPersonKeys, defaultsFor, guardKeysOf, normalizeBatchConsent } from "./ingest.ts";
 import type { RequestMeta, SourceRow } from "./ingest.ts";
@@ -492,11 +492,13 @@ function messageOf(raw: unknown, defaults: Parameters<typeof parseEvent>[1], bat
   let dataPlaceThrew = false;
   const dataPlace = own ? ((): RawNames | undefined => { try { return dataPlaceNamesOf(raw, aliasEvent, defaults ?? {}); } catch { dataPlaceThrew = true; return undefined; } })() : undefined;
   const names = own && dataPlace ? mergeNames(own, dataPlace) : own;
-  // When the reading of the Shopify `data` threw, or the normalizer threw, what the `data` names is read from the raw message by its two fixed paths.
+  // When the reading of the Shopify `data` threw, or the normalizer threw, what the `data` names is read from the raw message by fixed paths, each reading on its own: the order and the checkout of the Shopify
+  // `data` (two paths), and the generic aliases of `data` (the places of `properties`).
   const withAnchors = (read: RawNames | undefined, normalizerThrew: boolean): RawNames | undefined => {
     if (!read || !(normalizerThrew || dataPlaceThrew)) return read;
     const anchors = attempt(() => shopifyAnchorsOf(raw));
-    return anchors ? mergeNames(read, anchors) : read;
+    const generic = attempt(() => genericDataNamesOf(raw, aliasEvent));
+    return [anchors, generic].reduce<RawNames>((all, names) => (names ? mergeNames(all, names) : all), read);
   };
   const scopeOf = (event: ArchwayEvent): ConsentScope | undefined => attempt(() => {
     const scope = consentStatement(raw, event, batch).scope;
@@ -530,11 +532,12 @@ function messageOf(raw: unknown, defaults: Parameters<typeof parseEvent>[1], bat
  */
 function lastResort(raw: unknown, defaults: Parameters<typeof parseEvent>[1], receivedAt: Date): Message | undefined {
   return attempt(() => {
-    const lenient = lenientEvent(raw, shallowCanonical(raw, defaults, receivedAt), receivedAt);
-    const read = attempt(() => rawNamesOf(raw, text(obj(raw)?.type)?.trim() === "alias"));
-    // Every other reading threw: the order and the checkout of a Shopify `data` place are read from the raw message by two fixed paths.
-    const anchors = attempt(() => shopifyAnchorsOf(raw));
-    const names = read && anchors ? mergeNames(read, anchors) : read ?? anchors;
+    const alias = text(obj(raw)?.type)?.trim() === "alias";
+    // Each reading on its own: the names of the aliases, the order and the checkout of a Shopify `data` place (two fixed paths), and the generic aliases of `data`. None of them needs another.
+    const names = [attempt(() => rawNamesOf(raw, alias)), attempt(() => shopifyAnchorsOf(raw)), attempt(() => genericDataNamesOf(raw, alias))]
+      .reduce<RawNames | undefined>((all, read) => (read ? (all ? mergeNames(all, read) : read) : all), undefined);
+    // The event itself is read last, and when even that throws (a consent nested thousands of levels deep) the message keeps its names with an event that holds nothing.
+    const lenient = attempt(() => lenientEvent(raw, shallowCanonical(raw, defaults, receivedAt), receivedAt)) ?? lenientEvent(raw, {}, receivedAt);
     return { event: lenient.event, raw, scope: "denied" as ConsentScope, unreadable: true, receiptOnly: true, ...(names ? { names } : {}) };
   });
 }

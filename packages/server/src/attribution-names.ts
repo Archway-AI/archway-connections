@@ -51,6 +51,17 @@ export function shopifyAnchorsOf(raw: unknown): RawNames {
   return { keys: [], orders: unique(orders), checkouts: unique(checkouts) };
 }
 
+/**
+ * The ids that the generic `data` place of a message names. The normalizer takes `data` for the properties of any event that has no `properties`, so `data.order_id`, `data.orderId`, `data.conversion_key`,
+ * `data.checkout_id`, `data.previous_id` (an alias) and the `traits` of `data` are read as the same places of `properties` are, by the same fixed paths. It never throws, never recurses and needs no normalizer,
+ * so it is what a message names in its `data` when every other reading of the message threw. Empty when the message has no `data` object.
+ */
+export function genericDataNamesOf(raw: unknown, alias: boolean): RawNames {
+  const data = valuesAtPaths(raw, [["data"]])[0];
+  if (!data || typeof data !== "object" || Array.isArray(data)) return { keys: [], orders: [], checkouts: [] };
+  return rawNamesOf({ properties: data }, alias);
+}
+
 /** The names of two readings of one message, together. */
 export const mergeNames = (a: RawNames, b: RawNames): RawNames => ({ keys: unique([...a.keys, ...b.keys]), orders: unique([...a.orders, ...b.orders]), checkouts: unique([...a.checkouts, ...b.checkouts]) });
 
