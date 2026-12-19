@@ -90,7 +90,8 @@ $$;
 --   events    every retained event that stated a consent below marketing, for each `iid:` key that it holds, and for the previous identity of an alias (the live step refuses it as a visitor too), with the time
 --             that the live step computes: the stored time of the event, shifted by the difference between its time of receipt and its sent time when they differ by more than 60 seconds. A shifted time before
 --             0001-01-01T00:00:00Z or from 10000-01-01T00:00:00Z on (the live step's two bounds: PostgreSQL cannot hold the ISO text of a date outside them) is the time of receipt, with no shift, as in the live step.
---             The bounds are tested on the epoch in numeric (exact), before the sum is made, so no stored event can fail the migration with `22008`.
+--             Every test is made on the epochs of the three times, in numeric (exact), before an interval or a sum is built: the interval is built only when its length and the sum are in range (an interval holds
+--             2^63 microseconds, and the two ends of the range of timestamps are further apart), and a time that is not finite is out of range. So no stored event can fail the migration with `22008` or `22003`.
 INSERT INTO "attribution_refusals" ("workspace_id", "kind", "subject_hash", "scope", "source", "covers_until")
 SELECT x."workspace_id", 'visitor', encode(sha256(convert_to('erasure:iid:' || x."visitor", 'UTF8')), 'hex'), x."scope", 'backfill', max(x."until")
 FROM (
@@ -103,10 +104,15 @@ FROM (
   WHERE w."person_key" LIKE 'iid:%' AND w."scope" <> 'marketing' AND btrim(substring(w."person_key" from 5)) <> ''
   UNION ALL
   SELECT e."workspace_id", k."visitor", CASE WHEN e."consent_scope" = 'analytics' THEN 'marketing' ELSE 'analytics' END,
-         CASE WHEN s."sent" IS NOT NULL AND abs(extract(epoch FROM (e."received_at" - s."sent"))) > 60
-              THEN CASE WHEN extract(epoch FROM e."occurred_at") + extract(epoch FROM (e."received_at" - s."sent")) >= -62135596800 AND extract(epoch FROM e."occurred_at") + extract(epoch FROM (e."received_at" - s."sent")) < 253402300800
-                        THEN e."occurred_at" + (e."received_at" - s."sent") ELSE e."received_at" END
-              ELSE e."occurred_at" END
+         CASE WHEN s."sent" IS NULL THEN e."occurred_at"
+              WHEN NOT isfinite(e."received_at") OR NOT isfinite(s."sent") THEN e."received_at"
+              WHEN abs(extract(epoch FROM e."received_at") - extract(epoch FROM s."sent")) <= 60 THEN e."occurred_at"
+              WHEN isfinite(e."occurred_at")
+                   AND extract(epoch FROM e."received_at") - extract(epoch FROM s."sent") BETWEEN -9223372036854.775808 AND 9223372036854.775807
+                   AND extract(epoch FROM e."occurred_at") + (extract(epoch FROM e."received_at") - extract(epoch FROM s."sent")) >= -62135596800
+                   AND extract(epoch FROM e."occurred_at") + (extract(epoch FROM e."received_at") - extract(epoch FROM s."sent")) < 253402300800
+              THEN e."occurred_at" + (e."received_at" - s."sent")
+              ELSE e."received_at" END
   FROM "events" e
   CROSS JOIN LATERAL (SELECT "attribution_instant"(e."payload" ->> 'sent_at') AS "sent") s
   CROSS JOIN LATERAL (
