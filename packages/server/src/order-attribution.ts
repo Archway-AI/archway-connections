@@ -30,7 +30,7 @@
 //   Rows are kept by their full key. A request writes every refusal that it states: two rows of one call are merged only when they share kind, subject, scope and source (the message that stated them).
 //
 // One step, recordAttribution, runs for each authenticated request, after authentication and before sampling, bot checks, drop lists, plans, rate caps, tombstone rejection, duplicate checks, the consent
-// gate and the validation of the body. It runs in its own transaction, which the request does not share: when the step fails the request fails with 503 (AttributionPending) and the sender sends it
+// gate and the validation of the body. It runs in its own transaction (a step that only adds links sends its one statement without one), which the request does not share: when the step fails the request fails with 503 (AttributionPending) and the sender sends it
 // again, and when the request fails after the step, what the step wrote stays.
 //   1. statements: what a message states (consentStatement) becomes refusals: its order and checkout for good, its visitor from the time it took effect (reconcileEffectiveAt). A dated refusal belongs to the
 //      message: its source is a hash of the source and of everything that the statement is computed from (the event as received, the batch consent as received, the batch's sent time; for a signed body, its topic and its bytes), so two messages that share an id and the times that they state, but differ in any other content, are two refusals, and the order of arrival changes no row.
@@ -255,6 +255,7 @@ function linksOf(anchors: readonly string[], keys: readonly string[]): Link[] {
 
 /**
  * The step. It adds, in one transaction, the refusals every message states and the links it names, the fact of every signed paid order, and the refusal of an order whose later copy differs.
+ * A step that has only links to add (no refusal, no fact) sends its one statement without a transaction: one INSERT ... ON CONFLICT DO NOTHING is atomic by itself.
  * It takes no lock. It reads once (the stored facts of the orders it may write), then writes one statement of refusals, one of links and one of facts, in that order. Whatever it writes depends on the
  * messages alone, except the refusal of a differing copy, which compares the copy with the stored fact both ways. A request that states no consent and names no order or checkout does no database work.
  */
@@ -303,6 +304,7 @@ export async function recordAttribution(deps: Deps, source: SourceRow, messages:
   const links = items.flatMap((i) => i.links);
   const facts = items.flatMap((i) => (i.fact ? [i.fact] : []));
   if (statements.length === 0 && links.length === 0 && facts.length === 0) return;
+  const onlyLinks = facts.length === 0 && statements.length === 0 && links.length > 0;
 
   const write = async (tx: Deps): Promise<void> => {
     const stored = new Map<string, Stored>();
@@ -338,7 +340,11 @@ export async function recordAttribution(deps: Deps, source: SourceRow, messages:
   };
   try {
     for (let lost = 0, tries = 1; ; ) {
-      try { await inTransaction(deps, write); return; } catch (error) {
+      try {
+        // A step that only adds links sends one INSERT ... ON CONFLICT DO NOTHING, which is atomic by itself, so a transaction of its own would add BEGIN and COMMIT and nothing else.
+        if (onlyLinks) await write(deps); else await inTransaction(deps, write);
+        return;
+      } catch (error) {
         if (error instanceof LostInsert) {
           if (++lost >= MAX_LOST_INSERTS) throw error;
           deps.log?.({ level: "info", msg: "order attribution step started again", lost });

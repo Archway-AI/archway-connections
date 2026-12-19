@@ -1,5 +1,5 @@
 // What the step costs a request that has no cart attributes and no ad fields. Measured against main on the same scenario: a page view or a batch of page views adds no statement,
-// a browser event that names an order adds BEGIN, one insert of its links and COMMIT, and a paid order without a cart adds BEGIN, one read of the stored facts, one insert of its fact and COMMIT.
+// a browser event that names an order adds one insert of its links (a bare statement: a step that only adds links has no transaction, so no BEGIN and no COMMIT), and a paid order without a cart adds BEGIN, one read of the stored facts, one insert of its fact and COMMIT.
 import assert from "node:assert/strict";
 import { after, before, it } from "node:test";
 import { signShopifyBody } from "../src/sources/engine.ts";
