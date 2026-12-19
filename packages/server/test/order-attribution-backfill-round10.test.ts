@@ -68,3 +68,27 @@ describe("P1: a refund that states a consent below marketing refuses its order, 
     await sameAfterUpgrade(refund("denied", { archway: { consent_scope: "denied", client_id: "v7" } }), marketingOrder("o5", "v7"), []);
   });
 });
+
+describe("P2: the backfill dates an old withdrawal in milliseconds, as the live step does", () => {
+  // D is a denial of visitor v1 that the sender dated at 10:00:00 and sent at 10:00:00 plus a fraction; it arrives at the clock of the tests, 12:00:00. The live step reads the sent time in milliseconds
+  // (`Date.parse` drops what is below one), so the withdrawal takes effect at 12:00:00.000 exactly. The order dated at that millisecond is covered (`ordered_at <= covers_until`).
+  const denial = (sentAt: string) => () => a.track({ event_id: "denial_03", event_name: "consent_updated", identity: { instance_id: "v1" }, consent: DENIED, occurred_at: "2026-12-06T10:00:00Z", sent_at: sentAt });
+  const orderAt = (processedAt: string) => marketingOrder("o5", "v1", { processed_at: processedAt });
+  for (const sentAt of ["2026-12-06T10:00:00.000500Z", "2026-12-06T10:00:00.0009999Z", "2026-12-06T12:00:00.000500+02:00", "2026-12-06T10:00:00.000Z"]) {
+    it(`sent at ${sentAt}: an order dated at the cutoff is refused`, async () => {
+      await sameAfterUpgrade(denial(sentAt), orderAt("2026-12-06T12:00:00Z"), []);
+    });
+    it(`sent at ${sentAt}: an order dated one millisecond after the cutoff is read`, async () => {
+      await sameAfterUpgrade(denial(sentAt), orderAt("2026-12-06T12:00:00.001Z"), [["o5", "marketing", { gclid: "g1" }]]);
+    });
+  }
+  it("the withdrawal that the backfill writes is never earlier than the one that the live step writes, to the microsecond", async () => {
+    const cutoff = async (upgrade: boolean) => {
+      await reset(h.t);
+      await denial("2026-12-06T10:00:00.000500Z")();
+      if (upgrade) await reapplyMigration();
+      return (await h.t.deps.db.execute<{ t: string }>(sql`select to_char(max(covers_until) at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') as t from attribution_refusals where kind = 'visitor'`)).rows[0]!.t;
+    };
+    assert.equal(await cutoff(true), await cutoff(false));
+  });
+});

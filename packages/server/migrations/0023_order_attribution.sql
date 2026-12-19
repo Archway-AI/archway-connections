@@ -66,9 +66,11 @@ CREATE INDEX "attribution_refusals_compact_ix" ON "attribution_refusals" USING b
 -- the latest of three: the recorded time; for a visitor whose record holds one scope only and has no retained event of that scope, the time at which the record was last written; and, for every retained event that
 -- stated a withdrawal, the time that the live step computes from the stored time of the event, its stored sent time and its time of receipt. The last one is exact where the event is still retained. Where it is not,
 -- the first two are all that remain, and a withdrawal of a visitor whose record holds several scopes is not corrected for a sender clock that was behind by more than a minute (the docs name this limit).
+-- The sent time is read in milliseconds, as the live step reads it (`Date.parse` drops every digit of the fraction after the third; PostgreSQL would keep microseconds, and `received_at - sent` would then be a
+-- fraction of a millisecond smaller than the live step's, so a withdrawal would take effect up to one millisecond earlier than the live step dates it). It is the only place that reads a sent time.
 CREATE FUNCTION "attribution_instant"("value" text) RETURNS timestamptz LANGUAGE plpgsql IMMUTABLE AS $$
 BEGIN
-  RETURN "value"::timestamptz;
+  RETURN regexp_replace("value", '(\.[0-9]{3})[0-9]+', '\1')::timestamptz;
 EXCEPTION WHEN OTHERS THEN
   RETURN NULL;
 END
