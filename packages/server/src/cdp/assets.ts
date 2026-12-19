@@ -7,10 +7,10 @@ import {
   type ConnectionsWorkspaceConfig,
 } from "@archwayai/connections-sdk";
 import { sql } from "drizzle-orm";
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
-import { applyCdpAssets, rewriteAudienceIrRefs, trimmedCdpName, validateWorkspaceConfigForServer } from "../config-as-code.ts";
+import { applyCdpAssets, rewriteAudienceIrRefs, trimmedCdpName, validateWorkspaceConfigForServer, type ConfigAuditActor } from "../config-as-code.ts";
 import { inTransaction, nowOf, type Deps } from "../deps.ts";
 import { canonicalJson } from "../retl/runner.ts";
 import { errorFacts } from "../safe-error.ts";
@@ -201,7 +201,7 @@ function effectiveDigest(resource: Resource, cdp: Cdp) {
 }
 
 async function importAsset(
-  deps: Deps, ws: string, resource: Resource, asset: ConnectionsAsset, dryRun: boolean, expectedRevision?: string,
+  deps: Deps, ws: string, resource: Resource, asset: ConnectionsAsset, dryRun: boolean, expectedRevision?: string, auditActor?: ConfigAuditActor,
 ) {
   const { name, section, cdp } = definition(asset);
   return inTransaction(deps, async tx => {
@@ -240,6 +240,7 @@ async function importAsset(
       appliedCounts: { cdpAudiences: 0, cdpJourneys: 0, cdpLists: 0 },
       warnings: [],
       nowIso: nowOf(tx).toISOString(),
+      ...(auditActor ? { auditActor } : {}),
     });
     const saved = await readAsset(tx, ws, resource, { name });
     if (!saved || saved.file?.digest !== digest) refuse(409, "asset_apply_conflict");
@@ -251,6 +252,7 @@ export function mountAdminCdpAssetRoutes(
   admin: Hono,
   deps: Deps,
   workspaceOf: (ref: string) => Promise<{ id: string } | undefined>,
+  getAuditActor?: (c: Context) => ConfigAuditActor | undefined,
 ) {
   for (const resource of Object.keys(resources) as Resource[]) {
     const path = `/workspaces/:ws/cdp/${resource}` as const;
@@ -277,7 +279,7 @@ export function mountAdminCdpAssetRoutes(
       }
       if (body.data.digest && body.data.digest !== checked.digest) return c.json({ error: "digest_mismatch" }, 409);
       try {
-        return c.json(await importAsset(deps, w.id, resource, checked.normalized, body.data.dry_run, body.data.expected_revision));
+        return c.json(await importAsset(deps, w.id, resource, checked.normalized, body.data.dry_run, body.data.expected_revision, getAuditActor?.(c)));
       } catch (err) {
         const facts = errorFacts(err);
         if ((facts.code ?? facts.cause_code) === "23505") return c.json({ error: "asset_apply_conflict" }, 409);

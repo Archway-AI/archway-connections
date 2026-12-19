@@ -1,0 +1,37 @@
+{
+  "schema": "archway.console-app.v1",
+  "appSlug": "connections",
+  "displayName": "Connections",
+  "category": "data",
+  "tier": 1,
+  "launcherOrder": 60,
+  "storeScope": "optional",
+  "surfaces": {
+    "studioUrl": "https://connections.archwayai.com",
+    "apiBaseUrl": "https://api.connections.archwayai.com",
+    "healthPath": "/healthz",
+    "readyPath": "/readyz",
+    "configBasePath": "/v1/config",
+    "mcpPath": "/mcp/manifest"
+  },
+  "auth": {
+    "mode": "oidc_jwt_v1",
+    "actorKinds": ["person"],
+    "allowedRoles": ["owner", "admin", "member", "viewer"],
+    "roleMap": {
+      "owner": "operator",
+      "admin": "operator",
+      "member": "read_only",
+      "viewer": "read_only"
+    }
+  },
+  "config": {
+    "schema": "archway.connections.config.v1",
+    "supportsPlanHash": true,
+    "supportsDryRun": true
+  },
+  "deepLinks": {
+    "destination_money": "/admin/money"
+  },
+  "pairedApps": ["commerce", "pixel", "campaigns", "subscriptions", "links", "attribution"]
+}
