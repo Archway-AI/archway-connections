@@ -8,6 +8,8 @@ import { normalizeEmail as ga4 } from "./ga4/user-data.ts";
 import { normalizeDataManagerEmail as dataManager } from "./google-ads-data-manager/index.ts";
 import { normalizeEmail as ads } from "./google-ads/index.ts";
 import * as meta from "./meta/normalize.ts";
+import { normalizeRedditEmail as reddit } from "./reddit-ads/index.ts";
+import { normalizeXEmail as xAds } from "./x-ads/index.ts";
 
 describe("email normalisation per vendor", () => {
   const input = " Jane.Doe+Shop@GMail.com ";
@@ -15,7 +17,12 @@ describe("email normalisation per vendor", () => {
   it("Google Ads removes the periods and the +suffix", () => assert.equal(ads(input), "janedoe@gmail.com"));
   it("Data Manager removes the periods and the +suffix", () => assert.equal(dataManager(input), "janedoe@gmail.com"));
   it("Meta only trims and lower-cases", () => assert.equal(meta.email(input), "jane.doe+shop@gmail.com"));
-  it("another domain keeps periods and +suffix everywhere", () => {
-    for (const f of [ga4, ads, dataManager, meta.email]) assert.equal(f(" A.B+C@Example.com "), "a.b+c@example.com");
+  it("X Ads only trims and lower-cases", () => assert.equal(xAds(input), "jane.doe+shop@gmail.com"));
+  it("Reddit removes the periods and +suffix on ALL domains", () => {
+    assert.equal(reddit(input), "janedoe@gmail.com");
+    assert.equal(reddit(" A.B+C@Example.com "), "ab@example.com");
+  });
+  it("another domain keeps periods and +suffix everywhere except Reddit", () => {
+    for (const f of [ga4, ads, dataManager, meta.email, xAds]) assert.equal(f(" A.B+C@Example.com "), "a.b+c@example.com");
   });
 });

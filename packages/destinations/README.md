@@ -13,6 +13,8 @@ First-party destination adapters for [Archway Connections](https://github.com/Ar
 - `slack` — Slack Block Kit notifications (`defineActionDestination` + live `dynamicFields.channel` lookup)
 - `posthog` — PostHog product analytics (`identify`, `group_identify`, `alias`, `capture`, SSRF-guarded self-hosted/US/EU hosts)
 - `hubspot` — HubSpot CRM v3 (`upsert_contact`, `upsert_company`, `track_event`, `207 Multi-Status` handling, live `dynamicFields.ownerId` lookup)
+- `reddit_ads` — Reddit Conversions API v3 (`click_id` / `rdt_cid`, Reddit-normalized SHA-256 match keys, `conversion_id` dedup, `test_id` testing)
+- `x_ads` — X Ads Conversions API v12 (`twclid`, SHA-256 email/phone, `conversion_id` dedup, `X-Pixel-Token` auth)
 
 ## Install
 

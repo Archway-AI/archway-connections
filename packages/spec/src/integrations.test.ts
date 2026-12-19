@@ -16,11 +16,12 @@ it("keeps the default routing and maps known boolean exceptions to canonical ada
   assert.equal(allowsIntegration(only, "custom"), false);
   assert.equal(allowsIntegration(only, "google_ads"), false);
   assert.deepEqual(policy({ "Google Ads": false }), { google_ads: false, google_ads_data_manager: false });
-  const pixels = { "Google Ads (Gtag)": false, "TikTok Pixel": false, "Facebook Pixel": false };
-  assert.deepEqual(policy({ ...pixels, tiktok: true, google_ads_data_manager: true }), {
-    google_ads: false, google_ads_data_manager: false, tiktok: false, meta: false,
+  const pixels = { "Google Ads (Gtag)": false, "TikTok Pixel": false, "Facebook Pixel": false, "Reddit Pixel": false, "X Pixel": false };
+  assert.deepEqual(policy({ ...pixels, tiktok: true, google_ads_data_manager: true, reddit_ads: true, x_ads: true }), {
+    google_ads: false, google_ads_data_manager: false, tiktok: false, meta: false, reddit_ads: false, x_ads: false,
   });
-  assert.deepEqual(policy({ All: false, "Google Ads": true, "Facebook Pixel": true, "TikTok Pixel": true }), { All: false });
+  assert.deepEqual(policy({ All: false, "Reddit Conversions API": true, "X Conversions API": true }), { All: false, reddit_ads: true, x_ads: true });
+  assert.deepEqual(policy({ All: false, "Google Ads": true, "Facebook Pixel": true, "TikTok Pixel": true, "Reddit Pixel": true, "Twitter Pixel": true }), { All: false });
 });
 
 it("prefers denials over conflicting aliases and fails closed for unrepresentable restrictions", () => {
