@@ -1256,11 +1256,13 @@ export function createApp(deps: Deps) {
     if (!row?.source.hmacSecretSealed || !verifyShopifyHmac(raw, c.req.header("x-shopify-hmac-sha256"), unseal(row.source.hmacSecretSealed, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys }))) return unauthorized();
     const source = row.source;
     const now = nowOf(deps);
-    // The body is signed, so the step reads it here, before the limit of the shop: what it states and names is recorded whatever the mapper makes of it (see engineRequestMessage). An over-limit post
+    // The slot of the shop is taken here, directly after the authentication, where main takes it: two posts that overlap at the limit take their slots in the order in which they were authenticated, and the step
+    // (which awaits the database) cannot change which of them is admitted. The result is kept and answered after the step.
+    const shopGate = engineShopLimiter.take(`engine:shop:${source.workspaceId}:${shop}`, ENGINE_RATE_LIMIT_PER_MIN, nowMs);
+    // The body is signed, so the step reads it here: what it states and names is recorded whatever the mapper makes of it (see engineRequestMessage). An over-limit post
     // still answers 429, and its statements stay. Everything below the limit is the code that always ran.
     const message = (ENGINE_TOPICS as readonly string[]).includes(topic) ? engineRequestMessage(deps, source, topic, raw, now) : undefined;
     if (message) await recordAttribution(deps, source, [message]);
-    const shopGate = engineShopLimiter.take(`engine:shop:${source.workspaceId}:${shop}`, ENGINE_RATE_LIMIT_PER_MIN, nowMs);
     if (!shopGate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(shopGate.retryAfterSec) });
     if (!(ENGINE_TOPICS as readonly string[]).includes(topic)) return c.json({ status: "ignored", topic });
     const recordRejection = async (code: string, error: string, ids?: { orderId?: string; refundId?: string }, issues?: { path: string; message: string }[]) => {
