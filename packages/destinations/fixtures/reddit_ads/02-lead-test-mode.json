@@ -1,0 +1,107 @@
+{
+  "name": "02-lead-test-mode",
+  "description": "Lead event in test mode sends data.test_id and parses rdt_cid fallback from page_url.",
+  "sources": [
+    {
+      "url": "https://ads-api.reddit.com/docs/v3/api/post-conversion-events",
+      "retrievedOn": "2026-12-19",
+      "note": "data.test_id enables Events Manager testing; click_id can be extracted from rdt_cid query param"
+    }
+  ],
+  "events": [
+    {
+      "event_id": "lead_archway_01",
+      "event_name": "lead",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "source": "server",
+      "identity": {
+        "instance_id": "inst_99"
+      },
+      "traits": {
+        "email": "founder@archwayai.com"
+      },
+      "context": {
+        "page_url": "https://www.archwayai.com/early-access?rdt_cid=9988776655",
+        "ip": "203.0.113.10",
+        "user_agent": "Mozilla/5.0"
+      },
+      "properties": {}
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "LEAD",
+        "matchInputs": [
+          "click_id",
+          "email",
+          "external_id",
+          "ip_address",
+          "user_agent"
+        ]
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://ads-api.reddit.com/api/v3/pixels/a2_archway123/conversion_events",
+        "headers": {
+          "authorization": "Bearer rdt_fake_token_0001",
+          "content-type": "application/json",
+          "accept": "application/json",
+          "user-agent": "archway-connections/1.0 (+https://archwayai.com)"
+        },
+        "body": {
+          "data": {
+            "test_id": "t2_test_999",
+            "events": [
+              {
+                "click_id": "9988776655",
+                "event_at": 1796558340000,
+                "action_source": "WEBSITE",
+                "event_source_url": "https://www.archwayai.com/early-access?rdt_cid=9988776655",
+                "type": {
+                  "tracking_type": "LEAD"
+                },
+                "metadata": {
+                  "conversion_id": "lead_archway_01"
+                },
+                "user": {
+                  "email": "d554c3bd266aef220c8ff4d49ef96445c6cb3fbf85e3745690d4ae69adcae007",
+                  "external_id": "da8ad77003cbd650aae948d184192320320373ca717ccd39f40e4fce5ae173c8",
+                  "ip_address": "203.0.113.10",
+                  "user_agent": "Mozilla/5.0"
+                }
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "body": {
+        "data": {
+          "message": "Successfully processed 1 conversion events."
+        }
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "testMode": true,
+  "config": {
+    "pixelId": "a2_archway123",
+    "testId": "t2_test_999"
+  },
+  "credentials": {
+    "access_token": "rdt_fake_token_0001"
+  }
+}

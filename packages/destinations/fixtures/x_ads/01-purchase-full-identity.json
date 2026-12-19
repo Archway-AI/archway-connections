@@ -1,0 +1,160 @@
+{
+  "name": "01-purchase-full-identity",
+  "description": "Server purchase with twclid, SHA-256 email & E.164 phone, IP/UA pair, conversion_id dedup, value/price_currency, and contents.",
+  "sources": [
+    {
+      "url": "https://docs.x.com/x-ads-api/measurement/web-conversions",
+      "retrievedOn": "2026-12-19",
+      "note": "POST https://ads-api.x.com/12/measurement/conversions/{pixel_id}, conversions[{conversion_time, event_id, conversion_id, identifiers, value, price_currency, number_items, contents}]; published SHA-256 vectors test@x.com -> d360d510... and +11234567890 -> 1fa6b8d9..."
+    },
+    {
+      "url": "https://docs.x.com/x-ads-api/measurement/gtm-server-side",
+      "retrievedOn": "2026-12-19",
+      "note": "X-Pixel-Token Events Manager Pixel access token authentication, event_source_url, price_currency, contents[]"
+    }
+  ],
+  "events": [
+    {
+      "event_id": "purchase_1001",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "source": "server",
+      "identity": {
+        "instance_id": "cid_1",
+        "user_id": "42"
+      },
+      "traits": {
+        "email": " test@x.com ",
+        "phone": "+11234567890",
+        "country": "US"
+      },
+      "context": {
+        "page_url": "https://shop.example/checkouts/thank-you?twclid=23opevjt88psuo13lu8d020qkn",
+        "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)",
+        "ip": "203.0.113.7",
+        "click_ids": {
+          "twclid": "23opevjt88psuo13lu8d020qkn"
+        }
+      },
+      "properties": {
+        "order_id": "1001",
+        "currency": "USD",
+        "value_minor": 12345,
+        "items": [
+          {
+            "item_id": "product123",
+            "name": "Stoneware Mug",
+            "category": "Ceramics",
+            "price_minor": 10000,
+            "quantity": 1
+          },
+          {
+            "item_id": "product456",
+            "name": "Coaster",
+            "price_minor": 2345,
+            "quantity": 1
+          }
+        ]
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "tw-o72ky-purch",
+        "matchInputs": [
+          "twclid",
+          "hashed_email",
+          "hashed_phone_number",
+          "ip_address",
+          "user_agent"
+        ]
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://ads-api.x.com/12/measurement/conversions/o72ky",
+        "headers": {
+          "x-pixel-token": "x_pixel_fake_token_0001",
+          "content-type": "application/json"
+        },
+        "body": {
+          "conversions": [
+            {
+              "event_id": "tw-o72ky-purch",
+              "conversion_time": "2026-12-06T11:59:00.000Z",
+              "conversion_id": "purchase_1001",
+              "event_source_url": "https://shop.example/checkouts/thank-you?twclid=23opevjt88psuo13lu8d020qkn",
+              "identifiers": [
+                {
+                  "twclid": "23opevjt88psuo13lu8d020qkn"
+                },
+                {
+                  "hashed_email": "5806dc6b2f04fb728708a8f7b81c14edcd4fba36f77914cf0c9368d9a3a25f76"
+                },
+                {
+                  "hashed_phone_number": "1fa6b8d986d9b9cd01bf36951815158bbde9f520c0567c835dfe34783d0a4231"
+                },
+                {
+                  "ip_address": "203.0.113.7",
+                  "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)"
+                }
+              ],
+              "value": 123.45,
+              "price_currency": "USD",
+              "number_items": 2,
+              "contents": [
+                {
+                  "content_id": "product123",
+                  "content_name": "Stoneware Mug",
+                  "content_type": "Ceramics",
+                  "content_price": 100,
+                  "num_items": 1
+                },
+                {
+                  "content_id": "product456",
+                  "content_name": "Coaster",
+                  "content_price": 23.45,
+                  "num_items": 1
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "body": {
+        "request": {
+          "params": {}
+        },
+        "data": {
+          "conversions_processed": 1
+        }
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": {
+    "pixelId": "o72ky",
+    "eventIds": {
+      "purchase": "tw-o72ky-purch",
+      "purchase_observed": "tw-o72ky-purch",
+      "lead": "tw-o72ky-lead",
+      "refund": "tw-o72ky-refund"
+    }
+  },
+  "credentials": {
+    "access_token": "x_pixel_fake_token_0001"
+  }
+}
