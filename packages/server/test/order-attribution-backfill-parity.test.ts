@@ -99,7 +99,8 @@ const erasure = (who: keyof typeof WHO): Send => () => erasePerson(h.t.deps, h.w
 
 /** What a case is made of, to name the limit that explains a difference. */
 type Tags = { kind: string; consent: Consent; ids: Ids | undefined; clock: Clock };
-type Case = { name: string; tags: Tags; old: Send; oldWithoutIds: Send; next: Send[] };
+/** `rebuild` makes the same old event with another consent or another clock: the worlds that prove the cause of a limit that hides more. */
+type Case = { name: string; tags: Tags; old: Send; oldWithoutIds: Send; rebuild: (consent: Consent, clock: Clock) => Send; next: Send[] };
 
 /** One world: the old messages, the migration if `upgrade`, then the new messages. The readable rows at the end. */
 async function world(c: Case, upgrade: boolean, old: Send = c.old): Promise<ReadRow[]> {
@@ -111,7 +112,6 @@ async function world(c: Case, upgrade: boolean, old: Send = c.old): Promise<Read
 }
 const nothing: Send = async () => undefined;
 
-const keyOf = (r: ReadRow): string => `${r.order_id}@${r.consent_scope}`;
 /** What world 2 shows that world 1 hides: a row, a more generous scope, or a click id. */
 function shownMore(live: readonly ReadRow[], upgraded: readonly ReadRow[]): string[] {
   return upgraded.flatMap((r) => {
@@ -127,7 +127,8 @@ function shownMore(live: readonly ReadRow[], upgraded: readonly ReadRow[]): stri
 function shownLess(live: readonly ReadRow[], upgraded: readonly ReadRow[]): string[] {
   return live.flatMap((l) => {
     const r = upgraded.find((x) => x.order_id === l.order_id);
-    if (!r) return [`hides ${keyOf(l)}`];
+    // By order only: the proof world may show the order at another scope than the live world, and the same order must give the same text.
+    if (!r) return [`hides the order ${l.order_id}`];
     return Object.keys(l.click_ids).some((k) => r.click_ids[k] !== l.click_ids[k]) ? [`hides the click ids of ${l.order_id}`] : [];
   });
 }
@@ -140,15 +141,25 @@ function shownLess(live: readonly ReadRow[], upgraded: readonly ReadRow[]): stri
  *                       it stores nothing. World 2 shows more. The test proves the reason: with no old event at all, the live world must show everything
  *                       that world 2 shows.
  *  unknown-placeholder  main records `{ "scope": "unknown" }` as a stated consent; the live step reads it as no statement. The backfill copies the withdrawal that main recorded (and, for a purchase, refuses the
- *                       order of the event id `purchase_<id>`). World 2 hides more.
- *  sender-clock-ahead   the stored time of a withdrawal that a sender dated after its receipt is kept as written; the live step corrects it with the sent time. World 2 hides more.
+ *                       order of the event id `purchase_<id>`). World 2 hides more. The test proves the cause: the live world of the same old event sent as a denial at the same time must hide everything
+ *                       that world 2 hides (the backfill treats the placeholder as the denial that main recorded, and no more).
+ *  sender-clock-ahead   the stored time of a withdrawal that a sender dated after its receipt is kept as written; the live step corrects it with the sent time. World 2 hides more. The test proves the cause: the live
+ *                       world of the same old event sent with no sent time (so that nothing corrects it) must hide everything that world 2 hides (the backfill dates the withdrawal as written, and no later).
+ *  A case of an undecided placeholder on an ahead clock has both causes, and its proof world has both changes.
  */
-function labelOf(t: Tags, direction: "more" | "less"): string | undefined {
+function labelOf(t: Tags, direction: "more"): string | undefined {
   if (direction === "more" && t.ids !== undefined && (t.consent === "denied" || t.consent === "unknown") && t.kind !== "purchase") return "ids-lost-by-gate";
   if (direction === "more" && (t.clock === GARBAGE_SENT || (t.kind === "purchase" && t.ids !== undefined && t.ids !== PLAIN))) return "never-stored";
-  if (direction === "less" && t.consent === "unknown") return "unknown-placeholder";
-  if (direction === "less" && t.clock === AHEAD) return "sender-clock-ahead";
   return undefined;
+}
+/** The causes that can explain a difference that shows less, and the consent and the clock of the world that proves them all together. */
+function lessCauses(t: Tags): { labels: string[]; consent: Consent; clock: Clock } {
+  const labels: string[] = [];
+  let consent = t.consent;
+  let clock = t.clock;
+  if (t.consent === "unknown") { labels.push("unknown-placeholder"); consent = "denied"; }
+  if (t.clock === AHEAD) { labels.push("sender-clock-ahead"); clock = { ...t.clock, sent_at: undefined }; }
+  return { labels, consent, clock };
 }
 
 /** The differences that no limit explains, and those that a limit explains (by label). */
@@ -180,10 +191,14 @@ async function check(c: Case): Promise<void> {
     if (label && !(await proofOf(label)).includes(problem)) accept(label, "more");
     else unexplained.push(`${c.name}: ${problem}${label ? ` (the limit ${label} does not explain it: the world that holds what main stored hides it)` : ""}`);
   }
-  for (const problem of less) {
-    const label = labelOf(c.tags, "less");
-    if (label) accept(label, "less");
-    else unexplained.push(`${c.name}: ${problem}`);
+  if (less.length > 0) {
+    // The world that holds the cause alone: the live world of the same old event, sent as the cause says the live step would have read it. It must hide whatever world 2 hides.
+    const cause = lessCauses(c.tags);
+    const proven = cause.labels.length > 0 ? shownLess(await world(c, false, c.rebuild(cause.consent, cause.clock)), upgraded) : [];
+    for (const problem of less) {
+      if (cause.labels.length > 0 && !proven.includes(problem)) accept(cause.labels.join("+"), "less");
+      else unexplained.push(`${c.name}: ${problem}${cause.labels.length > 0 ? ` (the cause ${cause.labels.join("+")} does not explain it: the live world of the same event read as the cause says shows it)` : ""}`);
+    }
   }
 }
 
@@ -210,7 +225,7 @@ const CONSENT_NAMES = Object.keys(CONSENTS) as Consent[];
 const run = async (kind: string, consent: Consent, ids: Ids | undefined, clock: Clock, label: string, level: "full" | "basic" | "clock"): Promise<void> => {
   const build = KINDS[kind]!;
   for (const s of sequences(ids ?? PLAIN, clock, level)) {
-    await check({ name: `${kind} ${consent}, ${label}, ${s.name}`, tags: { kind, consent, ids, clock }, old: build(consent, ids, clock), oldWithoutIds: build(consent, undefined, clock), next: s.next });
+    await check({ name: `${kind} ${consent}, ${label}, ${s.name}`, tags: { kind, consent, ids, clock }, old: build(consent, ids, clock), oldWithoutIds: build(consent, undefined, clock), rebuild: (cn, ck) => build(cn, ids, ck), next: s.next });
   }
 };
 

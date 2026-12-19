@@ -66,9 +66,18 @@ CREATE INDEX "attribution_refusals_compact_ix" ON "attribution_refusals" USING b
 -- the latest of three: the recorded time; for a visitor whose record holds one scope only and has no retained event of that scope, the time at which the record was last written; and, for every retained event that
 -- stated a withdrawal, the time that the live step computes from the stored time of the event, its stored sent time and its time of receipt. The last one is exact where the event is still retained. Where it is not,
 -- the first two are all that remain, and a withdrawal of a visitor whose record holds several scopes is not corrected for a sender clock that was behind by more than a minute (the docs name this limit).
+-- The id of an order or a checkout is trimmed as the live step trims it: `idText` (attribution-id.ts) calls `String.prototype.trim`, which removes every character of the WhiteSpace and
+-- LineTerminator classes of JavaScript (25 characters: tab, line feed, vertical tab, form feed, carriage return, space, no-break space, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F, U+3000 and
+-- U+FEFF), and `btrim` removes spaces only. The consent gate of `main` keeps the characters around an id, so an id stored as "\tck_9\t" is the checkout `ck_9` for the step.
+CREATE FUNCTION "attribution_trim"("value" text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT btrim("value", U&'\0009\000A\000B\000C\000D\0020\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000\FEFF')
+$$;
+--> statement-breakpoint
+-- The sent time is read in milliseconds, as the live step reads it (`Date.parse` drops every digit of the fraction after the third; PostgreSQL would keep microseconds, and `received_at - sent` would then be a
+-- fraction of a millisecond smaller than the live step's, so a withdrawal would take effect up to one millisecond earlier than the live step dates it). It is the only place that reads a sent time.
 CREATE FUNCTION "attribution_instant"("value" text) RETURNS timestamptz LANGUAGE plpgsql IMMUTABLE AS $$
 BEGIN
-  RETURN "value"::timestamptz;
+  RETURN regexp_replace("value", '(\.[0-9]{3})[0-9]+', '\1')::timestamptz;
 EXCEPTION WHEN OTHERS THEN
   RETURN NULL;
 END
@@ -111,23 +120,43 @@ DROP FUNCTION "attribution_instant"(text);
 -- the order and checkout ids in the stored event (the gate removes them below analytics, but a purchase event id still names its order).
 -- One row for each form under which the step names the order or the checkout of the same stored event (`idForms` in attribution-id.ts), so a message that names it in another form meets the refusal:
 -- the order of `properties.order_id`, of an event id `purchase_<id>` (also as written, untrimmed) and of a conversion key `order:<id>`; the checkout of `properties.checkout_id`; each as stored and trimmed,
--- and when it is a Shopify gid (`gid://shopify/<Type>/<id>`, the pattern of GID_RE) also as its bare id. A text, a padded text, a number and a boolean are read as the text that `->>` gives.
+-- and when it is a Shopify gid (`gid://shopify/<Type>/<id>`, the pattern of GID_RE) also as its bare id, and when it is a number followed by `?` or `#` (`5551234568?key=1`, the pattern PARAM_NUMBER_RE of `idForms`)
+-- also as that number. A text, a padded text, a number and a boolean are read as the text that `->>` gives.
+-- The order of a refund is read from its event id and its refund id when the consent gate removed `properties.order_id` (`ingest.ts` reconstructs it the same way): the event id is `refund_<order>_<refund id>`.
+-- An id is trimmed with `attribution_trim` (every character that `String.prototype.trim` removes), as `idText` trims it.
+-- A `group` event keeps its traits, but `main` holds no person key for them, and the link statement below computes their hashes in SQL. An email with a character outside ASCII cannot be lower-cased in SQL as
+-- JavaScript does it, so the hash could differ: the order and the checkout that such an event names (a `group` event's `traits.email`, or any event's `properties.traits.email`) are refused for good, at analytics.
+-- A phone that the sender wrote as a JSON number is linked as its digits when it is a whole number of at most 15 digits (exact in JavaScript); any other number (a fraction, a sign, an exponent, 16 digits or more)
+-- has digits that JavaScript may read otherwise than the stored text, so the order and the checkout of that event are refused for good too.
 INSERT INTO "attribution_refusals" ("workspace_id", "kind", "subject_hash", "scope", "source", "covers_until")
 SELECT DISTINCT e."workspace_id", k."kind", encode(sha256(convert_to('erasure:' || k."kind" || ':' || f."form", 'UTF8')), 'hex'),
-       CASE WHEN e."consent_scope" = 'analytics' THEN 'marketing' ELSE 'analytics' END, '', 'infinity'::timestamptz
+       CASE WHEN e."consent_scope" = 'analytics' AND NOT u."unhashable" THEN 'marketing' ELSE 'analytics' END, '', 'infinity'::timestamptz
 FROM "events" e
+CROSS JOIN LATERAL (
+  SELECT EXISTS (
+    SELECT 1 FROM (VALUES (e."payload" -> 'traits' -> 'email', e."payload" ->> 'type' = 'group' OR e."event_name" = 'group'), (e."payload" -> 'properties' -> 'traits' -> 'email', true)) AS t("email", "counts")
+    WHERE t."counts" AND jsonb_typeof(t."email") = 'string' AND (t."email" #>> '{}') ~ '[^\u0001-\u007f]'
+  ) OR EXISTS (
+    SELECT 1 FROM (VALUES (e."payload" -> 'traits' -> 'phone', e."payload" ->> 'type' = 'group' OR e."event_name" = 'group'), (e."payload" -> 'properties' -> 'traits' -> 'phone', true)) AS t("phone", "counts")
+    WHERE t."counts" AND jsonb_typeof(t."phone") = 'number' AND (t."phone" #>> '{}') !~ '^[0-9]{1,15}$'
+  ) AS "unhashable"
+) u
 CROSS JOIN LATERAL (VALUES
   ('order', e."payload" -> 'properties' ->> 'order_id', false),
   ('order', CASE WHEN e."event_id" LIKE 'purchase\_%' THEN substr(e."event_id", 10) END, true),
   ('order', CASE WHEN e."payload" -> 'properties' ->> 'conversion_key' LIKE 'order:%' THEN substr(e."payload" -> 'properties' ->> 'conversion_key', 7) END, false),
+  ('order', CASE WHEN e."event_name" = 'refund' AND e."payload" -> 'properties' ->> 'order_id' IS NULL AND e."payload" -> 'properties' ->> 'refund_id' IS NOT NULL
+                 AND e."event_id" LIKE 'refund\_%' AND right(e."event_id", length(e."payload" -> 'properties' ->> 'refund_id') + 1) = '_' || (e."payload" -> 'properties' ->> 'refund_id')
+                 AND length(e."event_id") > 8 + length(e."payload" -> 'properties' ->> 'refund_id')
+                 THEN substr(e."event_id", 8, length(e."event_id") - 8 - length(e."payload" -> 'properties' ->> 'refund_id')) END, false),
   ('checkout', e."payload" -> 'properties' ->> 'checkout_id', false)
 ) AS k("kind", "value", "as_written")
 CROSS JOIN LATERAL (VALUES
-  (btrim(k."value")),
-  ((regexp_match(btrim(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1]),
+  ("attribution_trim"(k."value")),
+  (COALESCE((regexp_match("attribution_trim"(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1], (regexp_match("attribution_trim"(k."value"), '^([0-9]+)[?#]'))[1])),
   (CASE WHEN k."as_written" THEN k."value" END)
 ) AS f("form")
-WHERE e."consent_stated" AND e."consent_scope" <> 'marketing' AND btrim(f."form") <> ''
+WHERE ((e."consent_stated" AND e."consent_scope" <> 'marketing') OR u."unhashable") AND "attribution_trim"(f."form") <> ''
 ON CONFLICT DO NOTHING;
 --> statement-breakpoint
 -- Links. An anchor is the hash of an order or checkout, a key the hash of anything else that the same message names (a person key, a visitor, or the other anchor). Written by the step from the message
@@ -150,21 +179,25 @@ CREATE INDEX "attribution_links_day_ix" ON "attribution_links" USING btree ("day
 -- message names them by. The event keeps the ids only when its consent allowed them, so only such events are found here. The person keys of the stored event are linked to every form by the statement that follows.
 INSERT INTO "attribution_links" ("workspace_id", "anchor_hash", "key_hash", "day")
 SELECT DISTINCT e."workspace_id", a."hash", b."hash", e."day"
-FROM (SELECT "workspace_id", ("received_at" AT TIME ZONE 'UTC')::date AS "day", "event_id", "payload" FROM "events") e
+FROM (SELECT "workspace_id", ("received_at" AT TIME ZONE 'UTC')::date AS "day", "event_id", "event_name", "payload" FROM "events") e
 CROSS JOIN LATERAL (
   SELECT array_agg(DISTINCT encode(sha256(convert_to('erasure:' || k."kind" || ':' || f."form", 'UTF8')), 'hex')) AS "hashes"
   FROM (VALUES
     ('order', e."payload" -> 'properties' ->> 'order_id', false),
     ('order', CASE WHEN e."event_id" LIKE 'purchase\_%' THEN substr(e."event_id", 10) END, true),
     ('order', CASE WHEN e."payload" -> 'properties' ->> 'conversion_key' LIKE 'order:%' THEN substr(e."payload" -> 'properties' ->> 'conversion_key', 7) END, false),
+    ('order', CASE WHEN e."event_name" = 'refund' AND e."payload" -> 'properties' ->> 'order_id' IS NULL AND e."payload" -> 'properties' ->> 'refund_id' IS NOT NULL
+                   AND e."event_id" LIKE 'refund\_%' AND right(e."event_id", length(e."payload" -> 'properties' ->> 'refund_id') + 1) = '_' || (e."payload" -> 'properties' ->> 'refund_id')
+                   AND length(e."event_id") > 8 + length(e."payload" -> 'properties' ->> 'refund_id')
+                   THEN substr(e."event_id", 8, length(e."event_id") - 8 - length(e."payload" -> 'properties' ->> 'refund_id')) END, false),
     ('checkout', e."payload" -> 'properties' ->> 'checkout_id', false)
   ) AS k("kind", "value", "as_written")
   CROSS JOIN LATERAL (VALUES
-    (btrim(k."value")),
-    ((regexp_match(btrim(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1]),
+    ("attribution_trim"(k."value")),
+    (COALESCE((regexp_match("attribution_trim"(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1], (regexp_match("attribution_trim"(k."value"), '^([0-9]+)[?#]'))[1])),
     (CASE WHEN k."as_written" THEN k."value" END)
   ) AS f("form")
-  WHERE btrim(f."form") <> ''
+  WHERE "attribution_trim"(f."form") <> ''
 ) s
 CROSS JOIN LATERAL unnest(s."hashes") AS a("hash")
 CROSS JOIN LATERAL unnest(s."hashes") AS b("hash")
@@ -176,14 +209,25 @@ ON CONFLICT DO NOTHING;
 -- its person keys), as the step does for a new message: it links each order and checkout that a message names to every key that it names. The hash is the one of `erasureGuardsForKeys` (lifecycle.ts): the hash of
 -- `erasure:` and the key, and for a `uid:` key that is a UUID also the hash of its lower-case form (`uid:` and `profile:`). A previous id that the live step reads as no id (a sentinel such as `anonymous`) is
 -- linked here too, which can only hide more. Only the direction from the anchor to the key is written, as the step writes it. A stored event holds only the keys that its consent let it keep, so an event whose
--- consent removed the keys (or the ids of its order and checkout) writes none.
+-- consent removed the keys (or the ids of its order and checkout) writes none. The keys of the email and the phone in the stored traits are added too (`traits` and `properties.traits`, the two places that the
+-- step reads): `em:` and the hash of the trimmed ASCII-lower-case email, `ph:` and the hash of the digits of a phone of seven digits or more. A group event holds them in its traits and in no person key.
 INSERT INTO "attribution_links" ("workspace_id", "anchor_hash", "key_hash", "day")
 SELECT DISTINCT e."workspace_id", a."hash", p."hash", e."day"
 FROM (
-  SELECT "workspace_id", ("received_at" AT TIME ZONE 'UTC')::date AS "day", "event_id", "payload",
+  SELECT "workspace_id", ("received_at" AT TIME ZONE 'UTC')::date AS "day", "event_id", "event_name", "payload",
          "person_keys" || CASE WHEN "payload" ->> 'type' = 'alias' AND jsonb_typeof("payload" -> 'properties' -> 'previous_id') = 'string' AND btrim("payload" -> 'properties' ->> 'previous_id') <> ''
                                THEN ARRAY['iid:' || btrim("payload" -> 'properties' ->> 'previous_id'), 'uid:' || btrim("payload" -> 'properties' ->> 'previous_id')]
-                               ELSE '{}'::text[] END AS "person_keys"
+                               ELSE '{}'::text[] END
+         || ARRAY(
+              SELECT 'em:' || encode(sha256(convert_to(translate("attribution_trim"(t."email" #>> '{}'), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'UTF8')), 'hex')
+              FROM (VALUES ("payload" -> 'traits' -> 'email'), ("payload" -> 'properties' -> 'traits' -> 'email')) AS t("email")
+              WHERE jsonb_typeof(t."email") = 'string' AND "attribution_trim"(t."email" #>> '{}') <> '' AND (t."email" #>> '{}') !~ '[^\u0001-\u007f]'
+              UNION ALL
+              SELECT 'ph:' || encode(sha256(convert_to(regexp_replace(t."phone" #>> '{}', '[^0123456789]', '', 'g'), 'UTF8')), 'hex')
+              FROM (VALUES ("payload" -> 'traits' -> 'phone'), ("payload" -> 'properties' -> 'traits' -> 'phone')) AS t("phone")
+              WHERE (jsonb_typeof(t."phone") = 'string' OR (jsonb_typeof(t."phone") = 'number' AND (t."phone" #>> '{}') ~ '^[0-9]{1,15}$'))
+                AND length(regexp_replace(t."phone" #>> '{}', '[^0123456789]', '', 'g')) >= 7
+            ) AS "person_keys"
   FROM "events") e
 CROSS JOIN LATERAL (
   SELECT array_agg(DISTINCT encode(sha256(convert_to('erasure:' || k."kind" || ':' || f."form", 'UTF8')), 'hex')) AS "hashes"
@@ -191,14 +235,18 @@ CROSS JOIN LATERAL (
     ('order', e."payload" -> 'properties' ->> 'order_id', false),
     ('order', CASE WHEN e."event_id" LIKE 'purchase\_%' THEN substr(e."event_id", 10) END, true),
     ('order', CASE WHEN e."payload" -> 'properties' ->> 'conversion_key' LIKE 'order:%' THEN substr(e."payload" -> 'properties' ->> 'conversion_key', 7) END, false),
+    ('order', CASE WHEN e."event_name" = 'refund' AND e."payload" -> 'properties' ->> 'order_id' IS NULL AND e."payload" -> 'properties' ->> 'refund_id' IS NOT NULL
+                   AND e."event_id" LIKE 'refund\_%' AND right(e."event_id", length(e."payload" -> 'properties' ->> 'refund_id') + 1) = '_' || (e."payload" -> 'properties' ->> 'refund_id')
+                   AND length(e."event_id") > 8 + length(e."payload" -> 'properties' ->> 'refund_id')
+                   THEN substr(e."event_id", 8, length(e."event_id") - 8 - length(e."payload" -> 'properties' ->> 'refund_id')) END, false),
     ('checkout', e."payload" -> 'properties' ->> 'checkout_id', false)
   ) AS k("kind", "value", "as_written")
   CROSS JOIN LATERAL (VALUES
-    (btrim(k."value")),
-    ((regexp_match(btrim(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1]),
+    ("attribution_trim"(k."value")),
+    (COALESCE((regexp_match("attribution_trim"(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1], (regexp_match("attribution_trim"(k."value"), '^([0-9]+)[?#]'))[1])),
     (CASE WHEN k."as_written" THEN k."value" END)
   ) AS f("form")
-  WHERE btrim(f."form") <> ''
+  WHERE "attribution_trim"(f."form") <> ''
 ) s
 CROSS JOIN LATERAL unnest(s."hashes") AS a("hash")
 CROSS JOIN LATERAL (
@@ -212,6 +260,8 @@ CROSS JOIN LATERAL (
   ) x
 ) p
 ON CONFLICT DO NOTHING;
+--> statement-breakpoint
+DROP FUNCTION "attribution_trim"(text);
 --> statement-breakpoint
 -- Every hash that a set of roots reaches through links, the roots included. UNION ends a cycle. Only an anchor has links leading away from it, so a chain runs from anchor to anchor and ends at a key.
 CREATE FUNCTION "attribution_reach"("ws" uuid, "roots" text[]) RETURNS TABLE ("hash" text) LANGUAGE sql STABLE AS $$
