@@ -36,6 +36,10 @@ if (parsed.ok) {
 - `@archwayai/connections-spec` — `PROTOCOL_VERSION` (`"archway.event.v1"`), `EventEnvelope`, `BatchBody`, `EVENT_REGISTRY`, `CANONICAL_EVENT_NAMES`, `parseEvent`, `hasStatedConsent`, `applyConsentGate`, `effectiveScope`, `satisfies`, `personKeys`, `personKeysOf`, `reconcileEffectiveAt`, `sanitizeIdentityId`, `POISON_ID_SENTINELS`, `ColumnPrivacy`, `CanonicalEventDef`, `CanonicalPropertyDef`, `toMajor`, `toMinor`, `SHOPIFY_EVENT_ALIASES`, `PIXEL_EVENT_ALIASES`, `SEGMENT_EVENT_ALIASES`, `toSnakeEventName`, and TypeScript types.
 - `@archwayai/connections-spec/schema.json` — JSON Schema (draft 2020-12) generated from `EventEnvelope`.
 
+## Ad ids and touch
+
+`context.campaign` accepts the optional `utm_id`, `ad_id`, `adset_id`, `campaign_id` and `placement`, and `context.touch` accepts `{ id, at, landing_path, referrer_origin }` (one per visit or new campaign URL). `ad_id`, `adset_id` and `campaign_id` accept only `A-Za-z0-9_-`, 1 to 64 characters. A bad value, such as an unexpanded `{{ad.id}}`, or a malformed touch becomes `undefined`; it never rejects the event. These fields and the ad-id query parameters of `page_url` and `referrer` need `analytics` consent. `applyConsentGate` removes them at `unknown` and `denied`. The Pixel's `context.archway.ad` and `context.archway.touch` are accepted as aliases of the same fields, and are not read when the Pixel's `context.archway.consent` is decided below analytics. `consentStatement` reads what a message states for order attribution only; it does not change the consent of the event.
+
 ## Look up event fields
 
 Use `lookupEventFields({ field: "anonymousId" })` to get the v1 path `identity.instance_id`. Use `lookupEventFields({ field: "total", event_name: "refund" })` to disambiguate a refund from a purchase. Omit both arguments for the full `EVENT_FIELD_CATALOG`.
