@@ -40,7 +40,7 @@ describe("GET /admin/v1/workspaces/:ws/analytics/overview (Postgres 18 E2E)", ()
             {
               protocol_version: "archway.event.v1",
               event_id: "evt_exp_1",
-              event_name: "experiment_viewed",
+              event_name: "experiment_exposed",
               occurred_at: "2026-12-19T15:00:00.000Z",
               environment: "production",
               identity: { instance_id: "inst_a", session_id: "sess_a" },

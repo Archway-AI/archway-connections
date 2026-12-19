@@ -425,7 +425,7 @@ async function queryClickHouseMetrics(
               min(occurred_at) AS first_exposed_at
             FROM events FINAL
             WHERE ${baseWhere}
-              AND event_name = 'experiment_viewed'
+              AND event_name IN ('experiment_exposed', 'experiment_viewed')
               AND instance_id IS NOT NULL AND instance_id != ''
               AND JSONExtractString(properties_json, 'experiment_id') != ''
               AND JSONExtractString(properties_json, 'variant_id') != ''
@@ -608,7 +608,7 @@ async function queryPostgresMetrics(
           from events
           where workspace_id = ${workspaceId}::uuid
             and occurred_at >= ${fromIso}::timestamptz
-            and event_name = 'experiment_viewed'
+            and event_name in ('experiment_exposed', 'experiment_viewed')
             and nullif(payload -> 'identity' ->> 'instance_id', '') is not null
             and nullif(payload -> 'properties' ->> 'experiment_id', '') is not null
             and nullif(payload -> 'properties' ->> 'variant_id', '') is not null
