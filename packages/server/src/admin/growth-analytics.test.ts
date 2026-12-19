@@ -106,7 +106,7 @@ function createMockClickHouseFetch() {
         { status: 200 },
       );
     }
-    if (body.includes("experiment_viewed")) {
+    if (body.includes("experiment_exposed") && body.includes("experiment_viewed")) {
       return new Response(
         [
           JSON.stringify({
