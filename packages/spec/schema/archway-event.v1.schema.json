@@ -599,6 +599,8 @@
           "bigquery",
           "ga4",
           "meta",
+          "reddit_ads",
+          "x_ads",
           "tiktok",
           "google_ads",
           "google_ads_data_manager",

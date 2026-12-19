@@ -12,6 +12,8 @@ const expectedBodies = {
   google_ads_data_manager: (value: number) => ({ events: [{ conversionValue: value, currency: "KWD" }] }),
   klaviyo: (value: number) => ({ data: { attributes: { value, value_currency: "KWD" } } }),
   slack: (value: number) => ({ blocks: [{ fields: [{ text: `*Value*\nKWD ${value.toFixed(3)}` }] }] }),
+  reddit_ads: (value: number) => ({ data: { events: [{ metadata: { value, currency: "KWD" } }] } }),
+  x_ads: (value: number) => ({ conversions: [{ value, price_currency: "KWD" }] }),
 };
 
 for (const [type, expectedBody] of Object.entries(expectedBodies)) {

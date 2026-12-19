@@ -178,11 +178,13 @@ const order = { ...parsed.event, event_name: "purchase", properties: { value_min
 assert.equal(selectDestinationMoney(order, money).event.properties.value_minor, 2900);
 assert.equal(selectDestinationMoney(order).event.properties.value_minor, 3100);
 assert.deepEqual(Object.keys(ADAPTERS).filter(key => Object.hasOwn(ADAPTERS[key].configSchema.shape ?? {}, "money")).sort(),
-  ["ga4", "google_ads", "google_ads_data_manager", "klaviyo", "meta", "slack"]);
+  ["ga4", "google_ads", "google_ads_data_manager", "klaviyo", "meta", "reddit_ads", "slack", "x_ads"]);
 assert.equal(typeof sha256Hex("test"), "string");
 assert.equal(typeof recordingFetch([]).fetch, "function");
 assert.ok(new EnvCredentialSource({}) instanceof EnvCredentialSource);
 assert.ok(Object.keys(ADAPTERS).includes("meta"));
+assert.ok(Object.keys(ADAPTERS).includes("reddit_ads"));
+assert.ok(Object.keys(ADAPTERS).includes("x_ads"));
 assert.ok(Object.keys(ADAPTERS).includes("clickhouse"));
 assert.ok(Object.keys(ADAPTERS).includes("webhook"));
 const filterAst = parseFilterExpression('event_name == "page_view" && consent.scope == "analytics"');
