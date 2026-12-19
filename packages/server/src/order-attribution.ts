@@ -656,7 +656,7 @@ function readingsOf(raw: string | Uint8Array | undefined, parsed: unknown): unkn
 const oldReadingOf = (deps: Deps): OldReading => (deps.attributionBreak === "shapes" || deps.attributionBreak === "cartlimit" ? deps.attributionBreak : undefined);
 
 /**
- * The message of a post of the engine route, from its signed body as received and before the limit of the shop is taken. The body is read here and read again by the route after the limit, as it always was.
+ * The message of a post of the engine route, from its signed body as received, after the slot of the shop is taken and before its 429 is answered. The body is read here and read again by the route after the limit, as it always was.
  * Only a copy that maps, parses and lies inside the replay window may write the fact of its order, and a stale body is not mapped. Whatever fails here (a body that is not JSON, a mapper that throws on a
  * hostile body) makes the copy write no fact; what the body states and names is still read. Undefined when the body states and names nothing. Never throws.
  */
