@@ -273,4 +273,114 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
         (SELECT count(*)::int FROM cdp_identities WHERE workspace_id = ${w.workspaceId}::uuid AND id_value_norm = 'erased_u_1') AS erased_ids`);
     assert.deepEqual(bulkSummary.rows[0], { email_eps: 102, sms_eps: 100, erased_ids: 0 });
   });
+
+  it("batches stated analytics and denied withdrawals in bounded SQL while preserving routing, revocation, and tombstone parity", async () => {
+    const w = await workspace("batch-consent-withdrawals-perf");
+
+    // Seed an earlier marketing event to verify retroactive stopping + delivery_log inside the bulk withdrawal path,
+    // and erase one user_id to verify an erased uid is never recorded in consent_withdrawals while the live device still withdraws.
+    await sendBatch(w.writeKey, [
+      evt({
+        event_id: "prior_mkt_to_stop",
+        identity: { instance_id: "retro_dev_0" },
+        occurred_at: "2026-12-06T10:00:00Z",
+        consent: { scope: "marketing" },
+      }),
+      evt({
+        event_id: "seed_erased_revoke_uid",
+        identity: { user_id: "erased_revoke_u" },
+        occurred_at: "2026-12-06T10:00:00Z",
+        consent: { scope: "marketing" },
+      }),
+    ]);
+    await erasePerson(t.deps, w.workspaceId, { user_id: "erased_revoke_u" });
+
+    const analyticsDistinct = Array.from({ length: 100 }, (_, i) =>
+      evt({
+        event_id: `an_dist_${i}`,
+        event_name: "page_view",
+        occurred_at: new Date(now.getTime() - (100 - i) * 1000).toISOString(),
+        identity: { instance_id: i === 0 ? "retro_dev_0" : `an_dev_${i}` },
+        traits: { email: `an_${i}@example.test` },
+        consent: { scope: "analytics", analytics_storage: "granted", ad_storage: "denied", ad_user_data: "denied", ad_personalization: "denied" },
+      }),
+    );
+
+    const analyticsSamePerson = Array.from({ length: 100 }, (_, i) =>
+      evt({
+        event_id: `an_same_${i}`,
+        event_name: "page_view",
+        occurred_at: new Date(now.getTime() - (100 - i) * 1000).toISOString(),
+        identity: { instance_id: "same_person_dev" },
+        traits: { email: "same_person@example.test" },
+        consent: { scope: "analytics", analytics_storage: "granted", ad_storage: "denied", ad_user_data: "denied", ad_personalization: "denied" },
+      }),
+    );
+
+    const deniedDistinct = Array.from({ length: 100 }, (_, i) =>
+      evt({
+        event_id: `den_dist_${i}`,
+        event_name: "page_view",
+        occurred_at: new Date(now.getTime() - (100 - i) * 1000).toISOString(),
+        identity: {
+          instance_id: `den_dev_${i}`,
+          user_id: i === 0 ? "erased_revoke_u" : i % 4 === 0 ? `den_uid_${i}` : null,
+        },
+        consent: { scope: "denied", analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ad_personalization: "denied" },
+      }),
+    );
+
+    const counter = countPoolSql(t.db.$client);
+    try {
+      counter.reset();
+      const anDistRes = await sendBatch(w.writeKey, analyticsDistinct);
+      assert.ok(counter.count <= 30, `analytics 100-distinct batch expected <=30 SQL queries, got ${counter.count}`);
+      assert.equal(anDistRes.every((r: { status: string }) => r.status === "accepted"), true);
+      assert.deepEqual(anDistRes[0].routed, { [w.dests.ads!]: "blocked_consent", [w.dests.analytics!]: "pending" });
+
+      counter.reset();
+      const anSameRes = await sendBatch(w.writeKey, analyticsSamePerson);
+      assert.ok(counter.count <= 25, `analytics 100-same-person batch expected <=25 SQL queries, got ${counter.count}`);
+      assert.equal(anSameRes.every((r: { status: string }) => r.status === "accepted"), true);
+
+      counter.reset();
+      const denRes = await sendBatch(w.writeKey, deniedDistinct);
+      assert.ok(counter.count <= 20, `denied 100-distinct batch expected <=20 SQL queries, got ${counter.count}`);
+      assert.equal(denRes.every((r: { status: string }) => r.status === "accepted"), true);
+      assert.deepEqual(denRes[0].routed, { [w.dests.ads!]: "blocked_consent", [w.dests.analytics!]: "blocked_consent" });
+    } finally {
+      counter.restore();
+    }
+
+    // Prior marketing delivery for retro_dev_0 must be retroactively blocked + logged while its analytics delivery stays pending.
+    const retroDeliveries = await t.db.execute<{ dest: string; status: string; last_error: string | null }>(sql`
+      SELECT x.name AS dest, d.status, d.last_error
+      FROM deliveries d JOIN destinations x ON x.id = d.destination_id
+      WHERE d.workspace_id = ${w.workspaceId}::uuid AND d.event_id = 'prior_mkt_to_stop'
+      ORDER BY x.name`);
+    assert.deepEqual(retroDeliveries.rows, [
+      { dest: "ads", status: "blocked_consent", last_error: "consent withdrawn" },
+      { dest: "analytics", status: "pending", last_error: null },
+    ]);
+    const retroLog = await t.db.execute<{ outcome: string; error: string | null }>(sql`
+      SELECT outcome, error FROM delivery_log WHERE workspace_id = ${w.workspaceId}::uuid AND event_id = 'prior_mkt_to_stop'`);
+    assert.deepEqual(retroLog.rows, [{ outcome: "blocked_consent", error: "consent withdrawn" }]);
+
+    // Monotonic same-person analytics events must keep sequential error reason (not falsely marked "consent withdrawn" by a later event in the slice).
+    const firstSameErr = await t.db.execute<{ last_error: string | null }>(sql`
+      SELECT last_error FROM deliveries
+      WHERE workspace_id = ${w.workspaceId}::uuid AND destination_id = ${w.dests.ads!}::uuid AND event_id = 'an_same_0'`);
+    assert.equal(firstSameErr.rows[0]?.last_error, "needs marketing consent, event scope is analytics");
+
+    // Non-erased denied revocation uids are recorded; erased uid is excluded while its live device iid is still recorded.
+    const revocationCheck = await t.db.execute<{ person_key: string; scope: string }>(sql`
+      SELECT person_key, scope FROM consent_withdrawals
+      WHERE workspace_id = ${w.workspaceId}::uuid
+        AND person_key IN ('uid:erased_revoke_u', 'iid:den_dev_0', 'uid:den_uid_4')
+      ORDER BY person_key`);
+    assert.deepEqual(revocationCheck.rows, [
+      { person_key: "iid:den_dev_0", scope: "denied" },
+      { person_key: "uid:den_uid_4", scope: "denied" },
+    ]);
+  });
 });

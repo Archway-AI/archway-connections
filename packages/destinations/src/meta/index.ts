@@ -21,7 +21,7 @@
 // client_ip_address, client_user_agent, fbc, fbp are sent raw. external_id = hash(user_id) else hash(instance_id).
 import { z } from "zod";
 import { classifyByStatus, failAll, httpError, makeScrubber, MoneyMappingSchema, okAll, regionOf, request, selectDestinationMoney } from "@archwayai/connections-sdk";
-import type { DeliveryError, DestinationAdapter, EventMap, ItemOutcome, MapResult } from "@archwayai/connections-sdk";
+import type { DeliveryError, DestinationAdapter, EventMap, ItemOutcome, MapResult, RouteCheckResult } from "@archwayai/connections-sdk";
 import { Item, toMajor } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import * as norm from "./normalize.ts";
@@ -109,6 +109,38 @@ function clickId(event: ArchwayEvent): string | undefined {
   return fbclid ? `fb.1.${Date.parse(event.occurred_at)}.${fbclid}` : undefined;
 }
 
+function hasClickId(event: ArchwayEvent): boolean {
+  const { click_ids, page_url } = event.context;
+  if (click_ids.fbc || click_ids.fbclid) return true;
+  if (page_url && page_url.includes("?") && absoluteUrl(page_url)) {
+    return Boolean(new URL(page_url).searchParams.get("fbclid"));
+  }
+  return false;
+}
+
+function matchInputsOf(event: ArchwayEvent, now: Date, config: MetaConfig): string[] {
+  const t = event.traits;
+  const region = regionOf(t.country, config.defaultCountry);
+  const countryCode = (t.country ? norm.country(t.country) : undefined) ?? (config.defaultCountry ? norm.country(config.defaultCountry) : undefined);
+  const keys: string[] = [];
+  if (norm.canHash(t.email, norm.email)) keys.push("em");
+  if (norm.canHash(t.phone, (v) => norm.phone(v, region))) keys.push("ph");
+  if (norm.canHash(t.first_name, norm.name)) keys.push("fn");
+  if (norm.canHash(t.last_name, norm.name)) keys.push("ln");
+  if (norm.canHash(t.birthdate, (v) => norm.birthdate(v, now))) keys.push("db");
+  if (norm.canHash(t.gender, norm.gender)) keys.push("ge");
+  if (norm.canHash(t.city, norm.place)) keys.push("ct");
+  if (norm.canHash(t.region, (v) => norm.state(v, countryCode))) keys.push("st");
+  if (norm.canHash(t.postal_code, (v) => norm.zip(v, countryCode))) keys.push("zp");
+  if (norm.canHash(t.country ?? config.defaultCountry, norm.country)) keys.push("country");
+  if (norm.canHash(event.identity.user_id ?? event.identity.instance_id, norm.externalId)) keys.push("external_id");
+  if (event.context.ip) keys.push("client_ip_address");
+  if (event.context.user_agent) keys.push("client_user_agent");
+  if (hasClickId(event)) keys.push("fbc");
+  if (event.context.click_ids.fbp) keys.push("fbp");
+  return keys;
+}
+
 function userData(event: ArchwayEvent, now: Date, config: MetaConfig): UserData {
   const t = event.traits;
   const region = regionOf(t.country, config.defaultCountry);
@@ -188,6 +220,23 @@ export const metaAdapter: DestinationAdapter<MetaConfig> = {
   limits: { maxBatchSize: 1000, requestsPerSecond: 10 },
   credentialKeys: ["access_token"],
   configSchema: MetaConfig,
+
+  route(event, { config, now }): RouteCheckResult {
+    const name = vendorEventName(event.event_name, config.eventMap);
+    if (name === null) return { kind: "skip", reason: `eventMap skips ${event.event_name}` };
+    if (name === undefined) return { kind: "skip", reason: `no Meta event for ${event.event_name}` };
+    const eventTime = Math.floor(Date.parse(event.occurred_at) / 1000);
+    if (eventTime < Math.floor(now.getTime() / 1000) - maxAgeSeconds(config.actionSource)) return { kind: "skip", reason: "event_time older than Meta accepts (Meta rejects the whole request)" };
+    const event_source_url = absoluteUrl(event.context.page_url);
+    if (config.actionSource === "website" && (!event.context.user_agent || !event_source_url)) {
+      return { kind: "skip", reason: "website events need client_user_agent and an absolute event_source_url (Meta required parameters)" };
+    }
+    const matchInputs = matchInputsOf(event, now, config);
+    if (tooBroad(matchInputs)) return { kind: "skip", reason: `user_data (${matchInputs.join(", ") || "empty"}) is below Meta's baseline for matching` };
+    const money = selectDestinationMoney(event, config.money);
+    if (money.kind === "skip") return money;
+    return { kind: "item", matchInputs, vendorEventName: name };
+  },
 
   map(event, { config, now }): MapResult {
     const name = vendorEventName(event.event_name, config.eventMap);

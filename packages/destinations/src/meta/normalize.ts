@@ -81,3 +81,10 @@ export function hashed(raw: string | null | undefined, normalise: (v: string) =>
   const n = normalise(raw);
   return n === undefined ? undefined : sha256Hex(n);
 }
+
+/** True when `hashed(raw, normalise)` would produce a non-empty digest, without computing SHA-256. */
+export function canHash(raw: string | null | undefined, normalise: (v: string) => string | undefined): boolean {
+  if (!raw) return false;
+  if (isSha256Hex(raw.trim())) return true;
+  return normalise(raw) !== undefined;
+}

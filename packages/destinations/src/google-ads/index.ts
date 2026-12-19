@@ -30,7 +30,7 @@
 import { z } from "zod";
 import { classifyByStatus, isSha256Hex, makeScrubber, MoneyMappingSchema, regionOf, request, retryAfterMs, selectDestinationMoney, sha256Hex, toE164 } from "@archwayai/connections-sdk";
 import { accessToken, invalidateAccessToken, parseJson } from "../google/oauth.ts";
-import type { DeliveryError, DestinationAdapter, ErrorClass, HttpRecord, ItemOutcome, MappedItem, SendResult } from "@archwayai/connections-sdk";
+import type { DeliveryError, DestinationAdapter, ErrorClass, HttpRecord, ItemOutcome, MappedItem, RouteCheckResult, SendResult } from "@archwayai/connections-sdk";
 import { toMajor } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 
@@ -100,6 +100,26 @@ export function conversionDateTime(occurredAt: string): string {
 }
 
 const resourceName = (customerId: string, ref: string): string => (ref.startsWith("customers/") ? ref : `customers/${customerId}/conversionActions/${ref}`);
+
+function routeEvent(event: ArchwayEvent, config: GoogleAdsConfig): RouteCheckResult {
+  if (config.eventMap && Object.hasOwn(config.eventMap, event.event_name) && config.eventMap[event.event_name] === null) {
+    return { kind: "skip", reason: `eventMap skips ${event.event_name}` };
+  }
+  const action = Object.hasOwn(config.conversionActions, event.event_name) ? config.conversionActions[event.event_name] : undefined;
+  if (!action) return { kind: "skip", reason: `no conversion action configured for ${event.event_name}` };
+
+  const { gclid, wbraid, gbraid } = event.context.click_ids;
+  const matchInputs: string[] = gclid ? ["gclid"] : wbraid ? ["wbraid"] : gbraid ? ["gbraid"] : [];
+  if (gclid || (!wbraid && !gbraid)) {
+    if (event.traits.email && normalizeEmail(event.traits.email)) matchInputs.push("hashed_email");
+    if (event.traits.phone && normalizePhone(event.traits.phone, regionOf(event.traits.country, config.defaultCountry))) matchInputs.push("hashed_phone_number");
+  }
+  if (matchInputs.length === 0) return { kind: "skip", reason: "no click id or identifier" };
+
+  const money = selectDestinationMoney(event, config.money);
+  if (money.kind === "skip") return money;
+  return { kind: "item", matchInputs, vendorEventName: resourceName(config.customerId, action) };
+}
 
 function mapEvent(event: ArchwayEvent, config: GoogleAdsConfig): ReturnType<DestinationAdapter<GoogleAdsConfig>["map"]> {
   if (config.eventMap && Object.hasOwn(config.eventMap, event.event_name) && config.eventMap[event.event_name] === null) {
@@ -265,6 +285,7 @@ export const googleAdsAdapter: DestinationAdapter<GoogleAdsConfig> = {
   limits: { maxBatchSize: 2000, requestsPerSecond: 5 },
   credentialKeys: ["client_id", "client_secret", "refresh_token"],
   configSchema: GoogleAdsConfig,
+  route: (event, ctx) => routeEvent(event, ctx.config),
   map: (event, ctx) => mapEvent(event, ctx.config),
   send,
   classify,
