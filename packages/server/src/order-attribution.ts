@@ -216,11 +216,23 @@ const differs = (copy: Fact, stored: Stored): boolean => {
     || new Set(copy.personHashes).size !== people.size || copy.personHashes.some((h) => !people.has(h));
 };
 
-/** The time a message took effect. A time that cannot be computed (a time that no date holds) is replaced by the time of receipt: the message still states its withdrawal. */
+/**
+ * The times that a corrected time may take to be passed to SQL as `timestamptz` in its ISO text: from 0001-01-01T00:00:00.000Z up to and including 9999-12-31T23:59:59.999Z. JavaScript holds dates outside them
+ * (the year 0000, a negative year, a year of five or six digits), and its ISO text for them is a text that PostgreSQL refuses (`22007`/`22008`), which would fail the whole step.
+ */
+const FIRST_STORABLE_MS = -62_135_596_800_000; // 0001-01-01T00:00:00.000Z
+const END_STORABLE_MS = 253_402_300_800_000; // 10000-01-01T00:00:00.000Z, the first time that is not stored
+
+/**
+ * The time a message took effect. A time that cannot be computed (a time that no date holds) is replaced by the time of receipt: the message still states its withdrawal. So is a corrected time that PostgreSQL
+ * cannot hold (before 0001-01-01T00:00:00Z or from 10000-01-01T00:00:00Z on, as a sent time far from the time of receipt gives): the time of receipt, with no correction. This is the only place that makes a time that
+ * the step writes as a refusal's `covers_until`, so no such time reaches SQL out of range.
+ */
 function effectiveAtOf(event: ArchwayEvent, receivedAt: Date): Date {
   try {
     const at = new Date(reconcileEffectiveAt({ occurredAt: event.occurred_at, sentAt: event.sent_at ?? null, receivedAt: receivedAt.toISOString() }).effectiveAt);
-    return Number.isNaN(at.getTime()) ? receivedAt : at;
+    const ms = at.getTime();
+    return Number.isNaN(ms) || ms < FIRST_STORABLE_MS || ms >= END_STORABLE_MS ? receivedAt : at;
   } catch {
     return receivedAt;
   }
