@@ -215,6 +215,57 @@ test("a veto of one purpose in the Pixel's nested consent keeps its ad fields an
   }
 });
 
+// Sent by JavaScript code that calls the spec package (an HTTP route cannot send an inherited or a non-enumerable member). The branch read such a message as these two tests say, and main's copy of a consent must not change that.
+const withoutAdIds = { source: "example", medium: "paid", name: "spring", term: "t1", content: "c1" };
+const inheritedBlock = (inherited: object, own: object = {}) => Object.assign(Object.create(inherited) as object, own);
+const hiddenMember = (name: string, value: unknown) => Object.defineProperty({}, name, { value, enumerable: false, writable: true, configurable: true });
+
+test("the Pixel's nested consent states the scope that it states, also when the block inherits its scope or holds it as a member that is not enumerable", () => {
+  const underDefault = (consent: object) => {
+    const body = pixelBody({ consent });
+    const parsed = parseEvent(body, { consent: { scope: "marketing" } });
+    assert.ok(parsed.ok, JSON.stringify(parsed));
+    return { event: parsed.event, statement: consentStatement(body, parsed.event) };
+  };
+  const denying: Array<[string, object]> = [
+    ["an inherited scope", inheritedBlock({ scope: "denied" })],
+    ["an inherited consent_scope", inheritedBlock({ consent_scope: "denied" })],
+    ["a scope that is not enumerable", hiddenMember("scope", "denied")],
+    ["an own scope that is undefined beside an inherited consent_scope", inheritedBlock({ consent_scope: "denied" }, { scope: undefined })],
+  ];
+  for (const [name, consent] of denying) {
+    const { event, statement } = underDefault(consent);
+    assert.deepEqual(event.context.campaign, withoutAdIds, `${name}: no ad id`);
+    assert.equal(event.context.touch, undefined, `${name}: no touch`);
+    assert.deepEqual(statement, { stated: true, scope: "denied" }, `${name}: states denied`);
+  }
+  const allowing = underDefault(inheritedBlock({ scope: "marketing" }));
+  assert.equal(allowing.event.context.campaign?.ad_id, "ad_9", "an inherited marketing scope allows the ad fields");
+  assert.equal(allowing.event.context.touch?.id, "tch_pixel_0001");
+  assert.deepEqual(allowing.statement, { stated: true, scope: "marketing" });
+  assert.deepEqual(underDefault(inheritedBlock({ scope: "analytics" }, { gpc: true })).statement, { stated: true, scope: "analytics" }, "an inherited scope under an own Global Privacy Control");
+});
+
+test("the Pixel's ad fields and touch are read only from an archway that the context holds as an own member that is enumerable, and the rest of an inherited archway is read as main reads it", () => {
+  const archway = pixelBody().context.archway;
+  const document = pixelBody().context.document;
+  for (const [name, context] of [
+    ["an inherited archway", inheritedBlock({ archway }, { document })],
+    ["an archway that is not enumerable", Object.defineProperty({ document }, "archway", { value: archway, enumerable: false })],
+  ] as const) {
+    const body = { ...pixelBody(), context };
+    const parsed = parseEvent(body, { consent: { scope: "marketing" } });
+    assert.ok(parsed.ok, JSON.stringify(parsed));
+    assert.deepEqual(parsed.event.context.campaign, withoutAdIds,`${name}: the campaign of the archway is read as on main, its ad fields are not`);
+    assert.equal(parsed.event.context.touch, undefined, `${name}: no touch`);
+  }
+  // The consent that such an archway nests states what it stated before main's copy of a consent: the gate is not skipped by an archway that the normalizer does not read.
+  const denied = { ...pixelBody({ consent: { scope: "denied" } }), context: inheritedBlock({ archway: { ...archway, consent: { scope: "denied" } } }, { document }) };
+  const parsed = parseEvent(denied, { consent: { scope: "marketing" } });
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  assert.deepEqual(consentStatement(denied, parsed.event), { stated: true, scope: "denied" });
+});
+
 test("withoutAdFields keeps a campaign that the sender sent empty and removes one that its removal emptied", () => {
   const empty = withoutAdFields(parse({ campaign: {} }));
   assert.deepEqual(empty.context.campaign, {});
