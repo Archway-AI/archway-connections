@@ -183,3 +183,10 @@ describe("P3: the backfill links the order of an old group event to the email an
     assert.deepEqual(await rowsOf(true, track, marketingOrder("o5", "v1")), []);
   });
 });
+
+describe("the visitor id that the backfill keeps trimming with btrim (main stores the trimmed key beside the untrimmed one)", () => {
+  it("a denial of a visitor sent with tabs around the id refuses the order of the visitor in both worlds", async () => {
+    const old = () => a.track({ event_id: "denial_03", event_name: "consent_updated", identity: { instance_id: "\tv1\t" }, consent: DENIED, occurred_at: "2026-12-06T11:30:00Z" });
+    await sameAfterUpgrade(old, marketingOrder("o5", "v1"), []);
+  });
+});
