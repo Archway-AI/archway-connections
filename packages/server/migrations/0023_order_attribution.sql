@@ -121,10 +121,20 @@ DROP FUNCTION "attribution_instant"(text);
 -- One row for each form under which the step names the order or the checkout of the same stored event (`idForms` in attribution-id.ts), so a message that names it in another form meets the refusal:
 -- the order of `properties.order_id`, of an event id `purchase_<id>` (also as written, untrimmed) and of a conversion key `order:<id>`; the checkout of `properties.checkout_id`; each as stored and trimmed,
 -- and when it is a Shopify gid (`gid://shopify/<Type>/<id>`, the pattern of GID_RE) also as its bare id. A text, a padded text, a number and a boolean are read as the text that `->>` gives.
+-- The order of a refund is read from its event id and its refund id when the consent gate removed `properties.order_id` (`ingest.ts` reconstructs it the same way): the event id is `refund_<order>_<refund id>`.
+-- An id is trimmed with `attribution_trim` (every character that `String.prototype.trim` removes), as `idText` trims it.
+-- A `group` event keeps its traits, but `main` holds no person key for them, and the link statement below computes their hashes in SQL. An email with a character outside ASCII cannot be lower-cased in SQL as
+-- JavaScript does it, so the hash could differ: the order and the checkout that such an event names (a `group` event's `traits.email`, or any event's `properties.traits.email`) are refused for good, at analytics.
 INSERT INTO "attribution_refusals" ("workspace_id", "kind", "subject_hash", "scope", "source", "covers_until")
 SELECT DISTINCT e."workspace_id", k."kind", encode(sha256(convert_to('erasure:' || k."kind" || ':' || f."form", 'UTF8')), 'hex'),
-       CASE WHEN e."consent_scope" = 'analytics' THEN 'marketing' ELSE 'analytics' END, '', 'infinity'::timestamptz
+       CASE WHEN e."consent_scope" = 'analytics' AND NOT u."unhashable" THEN 'marketing' ELSE 'analytics' END, '', 'infinity'::timestamptz
 FROM "events" e
+CROSS JOIN LATERAL (
+  SELECT EXISTS (
+    SELECT 1 FROM (VALUES (e."payload" -> 'traits' -> 'email', e."payload" ->> 'type' = 'group' OR e."event_name" = 'group'), (e."payload" -> 'properties' -> 'traits' -> 'email', true)) AS t("email", "counts")
+    WHERE t."counts" AND jsonb_typeof(t."email") = 'string' AND (t."email" #>> '{}') ~ '[^\u0001-\u007f]'
+  ) AS "unhashable"
+) u
 CROSS JOIN LATERAL (VALUES
   ('order', e."payload" -> 'properties' ->> 'order_id', false),
   ('order', CASE WHEN e."event_id" LIKE 'purchase\_%' THEN substr(e."event_id", 10) END, true),
@@ -140,7 +150,7 @@ CROSS JOIN LATERAL (VALUES
   ((regexp_match("attribution_trim"(k."value"), '^gid://shopify/[A-Za-z]+/([^/?#]+)(?:[?#].*)?$', 'i'))[1]),
   (CASE WHEN k."as_written" THEN k."value" END)
 ) AS f("form")
-WHERE e."consent_stated" AND e."consent_scope" <> 'marketing' AND "attribution_trim"(f."form") <> ''
+WHERE ((e."consent_stated" AND e."consent_scope" <> 'marketing') OR u."unhashable") AND "attribution_trim"(f."form") <> ''
 ON CONFLICT DO NOTHING;
 --> statement-breakpoint
 -- Links. An anchor is the hash of an order or checkout, a key the hash of anything else that the same message names (a person key, a visitor, or the other anchor). Written by the step from the message
@@ -193,14 +203,24 @@ ON CONFLICT DO NOTHING;
 -- its person keys), as the step does for a new message: it links each order and checkout that a message names to every key that it names. The hash is the one of `erasureGuardsForKeys` (lifecycle.ts): the hash of
 -- `erasure:` and the key, and for a `uid:` key that is a UUID also the hash of its lower-case form (`uid:` and `profile:`). A previous id that the live step reads as no id (a sentinel such as `anonymous`) is
 -- linked here too, which can only hide more. Only the direction from the anchor to the key is written, as the step writes it. A stored event holds only the keys that its consent let it keep, so an event whose
--- consent removed the keys (or the ids of its order and checkout) writes none.
+-- consent removed the keys (or the ids of its order and checkout) writes none. The keys of the email and the phone in the stored traits are added too (`traits` and `properties.traits`, the two places that the
+-- step reads): `em:` and the hash of the trimmed ASCII-lower-case email, `ph:` and the hash of the digits of a phone of seven digits or more. A group event holds them in its traits and in no person key.
 INSERT INTO "attribution_links" ("workspace_id", "anchor_hash", "key_hash", "day")
 SELECT DISTINCT e."workspace_id", a."hash", p."hash", e."day"
 FROM (
   SELECT "workspace_id", ("received_at" AT TIME ZONE 'UTC')::date AS "day", "event_id", "event_name", "payload",
          "person_keys" || CASE WHEN "payload" ->> 'type' = 'alias' AND jsonb_typeof("payload" -> 'properties' -> 'previous_id') = 'string' AND btrim("payload" -> 'properties' ->> 'previous_id') <> ''
                                THEN ARRAY['iid:' || btrim("payload" -> 'properties' ->> 'previous_id'), 'uid:' || btrim("payload" -> 'properties' ->> 'previous_id')]
-                               ELSE '{}'::text[] END AS "person_keys"
+                               ELSE '{}'::text[] END
+         || ARRAY(
+              SELECT 'em:' || encode(sha256(convert_to(translate("attribution_trim"(t."email" #>> '{}'), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'UTF8')), 'hex')
+              FROM (VALUES ("payload" -> 'traits' -> 'email'), ("payload" -> 'properties' -> 'traits' -> 'email')) AS t("email")
+              WHERE jsonb_typeof(t."email") = 'string' AND "attribution_trim"(t."email" #>> '{}') <> '' AND (t."email" #>> '{}') !~ '[^\u0001-\u007f]'
+              UNION ALL
+              SELECT 'ph:' || encode(sha256(convert_to(regexp_replace(t."phone" #>> '{}', '[^0123456789]', '', 'g'), 'UTF8')), 'hex')
+              FROM (VALUES ("payload" -> 'traits' -> 'phone'), ("payload" -> 'properties' -> 'traits' -> 'phone')) AS t("phone")
+              WHERE jsonb_typeof(t."phone") = 'string' AND length(regexp_replace(t."phone" #>> '{}', '[^0123456789]', '', 'g')) >= 7
+            ) AS "person_keys"
   FROM "events") e
 CROSS JOIN LATERAL (
   SELECT array_agg(DISTINCT encode(sha256(convert_to('erasure:' || k."kind" || ':' || f."form", 'UTF8')), 'hex')) AS "hashes"

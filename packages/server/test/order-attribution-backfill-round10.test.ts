@@ -123,3 +123,63 @@ describe("P10: the backfill trims an id as the live step does, every character t
     await sameAfterUpgrade(retainedCheckout("\t \u00a0"), marketingOrder("o5", "v_other"), [["o5", "marketing", { gclid: "g1" }]]);
   });
 });
+
+describe("P3: the backfill links the order of an old group event to the email and the phone of its traits", () => {
+  // `main` stores the traits of a group event (the group's own, not a person's) and holds no person key for them; the live step links the order that the event names to the email and the phone that it holds,
+  // so an erasure of that email or phone hides the order. The hash of an email is that of its trimmed lower-case text, the hash of a phone is that of its digits.
+  const group = (traits: Record<string, unknown>, properties: Record<string, unknown> = { group_id: "grp", order_id: "o5" }, consent: unknown = MARKETING) => () =>
+    h.t.call("POST", "/v1/group", { key: h.w.writeKey, body: { event_id: "group_001", occurred_at: "2026-12-06T10:59:00Z", properties, traits, consent } });
+  const erase = (who: { email?: string; phone?: string }) => () => erasePerson(h.t.deps, h.w.workspaceId, who);
+  const orderThenErase = (who: { email?: string; phone?: string }, order = marketingOrder("o5", "v1")) => async () => { await order(); await erase(who)(); };
+  it("the reviewer's sequence: a group email, the order, an erasure of the email", async () => {
+    await sameAfterUpgrade(group({ email: "x@example.org" }), orderThenErase({ email: "x@example.org" }), []);
+  });
+  it("the erasure first, then the order", async () => {
+    await sameAfterUpgrade(group({ email: "x@example.org" }), async () => { await erase({ email: "x@example.org" })(); await marketingOrder("o5", "v1")(); }, []);
+  });
+  it("an email with capitals and spaces around it is the same email", async () => {
+    await sameAfterUpgrade(group({ email: "  X@Example.ORG\t" }), orderThenErase({ email: "x@example.org" }), []);
+  });
+  it("a phone, written with signs and spaces, is its digits", async () => {
+    await sameAfterUpgrade(group({ phone: "+1 (512) 555-0123" }), orderThenErase({ phone: "15125550123" }), []);
+  });
+  it("a phone of fewer than seven digits makes no key, and the order stays readable", async () => {
+    await sameAfterUpgrade(group({ phone: "12-34" }), marketingOrder("o5", "v1"), [["o5", "marketing", { gclid: "g1" }]]);
+  });
+  it("the checkout that the event names carries the link to the order of that checkout", async () => {
+    await sameAfterUpgrade(group({ email: "x@example.org" }, { group_id: "grp", checkout_id: "ck_9" }), orderThenErase({ email: "x@example.org" }, marketingOrder("o5", "v1", { checkout_token: "ck_9" })), []);
+  });
+  it("the links of the backfill are the links of the live step, row for row, for an email and a phone that need trimming and lower-casing", async () => {
+    const links = async () => (await h.t.deps.db.execute<{ l: string }>(sql`select anchor_hash || '>' || key_hash as l from attribution_links order by 1`)).rows.map((r) => r.l);
+    const old = group({ email: " Mixed.Case+tag@Example.ORG ", phone: "+44 (0)20 7946 0958" });
+    await reset(h.t);
+    await old();
+    const live = await links();
+    assert.ok(live.length >= 2, "the live step links the order to the email and the phone");
+    await reapplyMigration();
+    assert.deepEqual(await links(), live);
+  });
+  it("the email that the message holds under the second place of the normalizer (`properties.traits`), which a track event keeps in its properties and a group event moves into its traits", async () => {
+    const track = () => a.track({ event_name: "checkout_started", occurred_at: "2026-12-06T10:59:00Z", identity: { instance_id: "v_before" }, consent: MARKETING, properties: { order_id: "o5", currency: "USD", traits: { email: "x@example.org", phone: "+15125550123" } } });
+    await sameAfterUpgrade(track, orderThenErase({ email: "x@example.org" }), []);
+    await sameAfterUpgrade(track, orderThenErase({ phone: "15125550123" }), []);
+    await sameAfterUpgrade(group({}, { group_id: "grp", order_id: "o5", traits: { email: "x@example.org" } }), orderThenErase({ email: "x@example.org" }), []);
+  });
+  it("an erasure of another email hides nothing", async () => {
+    await sameAfterUpgrade(group({ email: "x@example.org" }), orderThenErase({ email: "y@example.org" }), [["o5", "marketing", { gclid: "g1" }]]);
+  });
+  it("an event that names another order does not hide this one", async () => {
+    await sameAfterUpgrade(group({ email: "x@example.org" }, { group_id: "grp", order_id: "o6" }), orderThenErase({ email: "x@example.org" }), [["o5", "marketing", { gclid: "g1" }]]);
+  });
+  it("an email that the backfill cannot hash as the live step does (a character outside ASCII) refuses the order that the event names, for good", async () => {
+    // JavaScript and PostgreSQL do not lower-case every such character alike, so the hash may differ. The order is refused whatever is sent after.
+    const old = group({ email: "Ünï@Example.org" });
+    assert.deepEqual(await rowsOf(true, old, marketingOrder("o5", "v1")), []);
+    assert.deepEqual(await rowsOf(true, old, orderThenErase({ email: "ünï@example.org" })), []);
+    assert.deepEqual(await rowsOf(true, old, marketingOrder("o6", "v1")), [["o6", "marketing", { gclid: "g1" }]], "another order is not refused");
+  });
+  it("the same for an email of the second place that a track event keeps in its properties", async () => {
+    const track = () => a.track({ event_name: "checkout_started", occurred_at: "2026-12-06T10:59:00Z", identity: { instance_id: "v_before" }, consent: MARKETING, properties: { order_id: "o5", currency: "USD", traits: { email: "Ünï@Example.org" } } });
+    assert.deepEqual(await rowsOf(true, track, marketingOrder("o5", "v1")), []);
+  });
+});
