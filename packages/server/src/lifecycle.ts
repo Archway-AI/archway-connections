@@ -12,7 +12,7 @@ import { inTransaction, nowOf } from "./deps.ts";
 import { deliveries, erasureReceipts, events } from "./db/schema.ts";
 import { pruneAttribution, refuseErasedEvents } from "./order-attribution.ts";
 import { DEFAULT_REPLAY_WINDOW_MS } from "./sources/engine.ts";
-import { errorLabel } from "./safe-error.ts";
+import { errorFacts, errorLabel } from "./safe-error.ts";
 import { seal, unseal } from "./secrets.ts";
 
 export type Retention = { eventsDays: number; deliveriesDays: number; logDays: number };
@@ -23,7 +23,8 @@ export function retentionFromEnv(env: Record<string, string | undefined> = proce
   return { eventsDays: n("RETENTION_EVENTS_DAYS", DEFAULT_RETENTION.eventsDays), deliveriesDays: n("RETENTION_DELIVERIES_DAYS", DEFAULT_RETENTION.deliveriesDays), logDays: n("RETENTION_LOG_DAYS", DEFAULT_RETENTION.logDays) };
 }
 
-export type PruneResult = { log: number; deliveries: number; events: number };
+/** `attributionFailed` is present (and true) only when the prune of attribution threw in this pass; the rest of the pass ran. */
+export type PruneResult = { log: number; deliveries: number; events: number; attributionFailed?: true };
 
 /**
  * Deletes, oldest first, in batches: delivery log rows older than `logDays`; finished deliveries (delivered, dead, dropped, skipped, blocked) not touched for `deliveriesDays`;
@@ -58,12 +59,20 @@ export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETEN
   // a message that is sent again after the retention of events is a new message, as on main.
   const replayBefore = new Date(now.getTime() - (deps.engineReplayWindowMs ?? DEFAULT_REPLAY_WINDOW_MS));
   const retainedBefore = new Date(Math.min(cutoff(retention.eventsDays).getTime(), replayBefore.getTime()));
-  for (let i = 0; i < maxBatches; i++) {
-    const done = await pruneAttribution(deps, { factsBefore: retainedBefore, refusalsBefore: retainedBefore, batch });
-    if (Math.max(done.emptied, done.facts, done.links, done.refusals) < batch) break;
+  // A prune of attribution that throws (a statement timeout on a large table) does not stop the deletion of old events below, which always runs, as on main. The prune reads no event, so it needs none that
+  // the deletion removes. The failure is logged with its class and code only, and the result says so; the next pass runs the prune again.
+  let attributionFailed = false;
+  try {
+    for (let i = 0; i < maxBatches; i++) {
+      const done = await pruneAttribution(deps, { factsBefore: retainedBefore, refusalsBefore: retainedBefore, batch });
+      if (Math.max(done.emptied, done.facts, done.links, done.refusals) < batch) break;
+    }
+  } catch (e) {
+    attributionFailed = true;
+    deps.log?.({ level: "warn", msg: "attribution prune failed", ...errorFacts(e) });
   }
   const evs = await loop(() => del(sql`delete from events where id in (select e.id from events e where e.received_at < ${cutoff(retention.eventsDays)} and not exists (select 1 from deliveries d where d.event_row_id = e.id) limit ${batch})`));
-  return { log, deliveries: dels, events: evs };
+  return { log, deliveries: dels, events: evs, ...(attributionFailed ? { attributionFailed: true as const } : {}) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
