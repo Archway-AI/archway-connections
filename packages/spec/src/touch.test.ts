@@ -246,6 +246,25 @@ test("the Pixel's nested consent states the scope that it states, also when the 
   assert.deepEqual(underDefault(inheritedBlock({ scope: "analytics" }, { gpc: true })).statement, { stated: true, scope: "analytics" }, "an inherited scope under an own Global Privacy Control");
 });
 
+test("consentStatement states the scope of the event's own consent and of the Segment place when the block inherits its scope or holds it as a member that is not enumerable, while the stored consent stays as main has it", () => {
+  const base = { event_id: "evt_sibling_1", event_name: "page_view", occurred_at: "2026-12-06T10:00:00Z" };
+  const cases: Array<[string, object]> = [
+    ["an own consent that inherits scope denied", { ...base, consent: inheritedBlock({ scope: "denied" }) }],
+    ["an own consent whose scope denied is not enumerable", { ...base, consent: hiddenMember("scope", "denied") }],
+    ["an own consent that inherits consent_scope denied", { ...base, consent: inheritedBlock({ consent_scope: "denied" }) }],
+    ["an own marketing consent beside a Segment place that inherits scope denied", { ...base, consent: { scope: "marketing" }, context: { consent: inheritedBlock({ scope: "denied" }) } }],
+    ["only a Segment place that inherits scope denied", { ...base, context: { consent: inheritedBlock({ scope: "denied" }) } }],
+    ["only a Segment place whose scope denied is not enumerable", { ...base, context: { consent: hiddenMember("scope", "denied") } }],
+  ];
+  for (const [name, raw] of cases) {
+    const parsed = parseEvent(raw, { consent: { scope: "analytics" } });
+    assert.ok(parsed.ok, `${name}: ${JSON.stringify(parsed)}`);
+    assert.deepEqual(consentStatement(raw, parsed.event), { stated: true, scope: "denied" }, `${name}: states denied`);
+    // The consent of the stored event is what main stores for these blocks (checked against f20fbc4): main's copy of the block holds no scope, and the schema fills `unknown`.
+    assert.equal(parsed.event.consent.scope, "unknown", `${name}: the stored consent is main's`);
+  }
+});
+
 test("the Pixel's ad fields and touch are read only from an archway that the context holds as an own member that is enumerable, and the rest of an inherited archway is read as main reads it", () => {
   const archway = pixelBody().context.archway;
   const document = pixelBody().context.document;

@@ -169,14 +169,11 @@ export function consentFromCategories(c: unknown): ConsentBlock | undefined {
 }
 
 /**
- * The consent block that the Pixel nests in `context.archway.consent`, as it is read from the raw context. It may be undecided or invalid.
- * `consentFromCategories` copies a block that states its scope with `{ ...o }`, which holds the own enumerable members only, so a scope that the block inherits or holds as a member that is not enumerable is read
- * (`o.scope`) but not copied, and the copy states nothing. The block that the Pixel nests keeps the scope that it states, as it did before that copy: this is the one place that restores it, so the consent of the
- * stored event, which reads the copy, stays as main has it.
+ * A consent block as `consentStatement` and the check of the Pixel's ad fields read it. `consentFromCategories` copies a block that states its scope with `{ ...o }`, which holds the own enumerable members only,
+ * so a scope that the block inherits or holds as a member that is not enumerable is read (`o.scope`) but not copied, and the copy states nothing. These readers keep the scope that the block states, as they did
+ * before that copy. This is the only place that restores it: `toCanonicalInput` and every other caller of `consentFromCategories` read the copy, so the consent of the stored event stays as main has it.
  */
-function archwayNestedConsent(ctx: unknown): ConsentBlock | undefined {
-  const raw = obj(obj(ctx)?.archway)?.consent;
-  if (raw === undefined) return undefined;
+function statedConsent(raw: unknown): ConsentBlock | undefined {
   const block = consentFromCategories(raw);
   // Every other result of `consentFromCategories` holds a scope: the copy of a block that states one is the only result without it.
   if (block && block.scope === undefined) {
@@ -184,6 +181,12 @@ function archwayNestedConsent(ctx: unknown): ConsentBlock | undefined {
     return { ...block, scope: (sent.scope !== undefined ? sent.scope : sent.consent_scope) as ConsentBlock["scope"] };
   }
   return block;
+}
+
+/** The consent block that the Pixel nests in `context.archway.consent`, as it is read from the raw context (`statedConsent`). It may be undecided or invalid. */
+function archwayNestedConsent(ctx: unknown): ConsentBlock | undefined {
+  const raw = obj(obj(ctx)?.archway)?.consent;
+  return raw === undefined ? undefined : statedConsent(raw);
 }
 
 /**
@@ -261,7 +264,7 @@ export function consentStatement(raw: unknown, event: Pick<ArchwayEvent, "consen
   const nested = decidedConsent(archwayNestedConsent(obj(obj(raw)?.context)));
   const nestedGpc = obj(obj(obj(obj(raw)?.context)?.archway)?.consent)?.gpc === true;
   // The Segment place of a consent, read as received: the stored event holds it only through its own consent, which an own placeholder replaces.
-  const segmentBlock = consentFromCategories(obj(obj(raw)?.context)?.consent);
+  const segmentBlock = statedConsent(obj(obj(raw)?.context)?.consent);
   const segment = decidedConsent(segmentBlock);
   const decidedBatch = decidedConsent(batch);
   // A batch that decided nothing states nothing: an undecided placeholder is what a Pixel sends before the shopper chooses, and it must not refuse the orders of a visitor who decided before.
@@ -269,7 +272,7 @@ export function consentStatement(raw: unknown, event: Pick<ArchwayEvent, "consen
   const own = hasStatedConsent(raw) || decidedBatch !== undefined ? ownConsent(raw, event.consent) : undefined;
   // The own block as the sender wrote it, read on its own, as the nested block and the Segment block are: the stored consent can have lost its decision (an empty Segment block beside `{ scope: "analytics" }` lowers
   // it to a placeholder, and the parse removes `sale_of_data`). It only adds a scope, so it can make the statement stricter and never more generous.
-  const sentOwn = decidedConsent(consentFromCategories(obj(raw)?.consent));
+  const sentOwn = decidedConsent(statedConsent(obj(raw)?.consent));
   const stated = own !== undefined || sentOwn !== undefined || nested !== undefined || segment !== undefined || decidedBatch !== undefined;
   const scopes: ConsentScope[] = [
     ...(own ? [own.scope] : []),
