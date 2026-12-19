@@ -100,7 +100,9 @@ export async function depsFromEnv(
   const replayHours = num(env, "ENGINE_REPLAY_WINDOW_HOURS");
   const notifier = notifierFromEnv(env);
   const ingressGuard = ingressGuardFromEnv(env);
-  const erasureSinks = env.CLICKHOUSE_URL ? [clickHouseErasureSink(env)] : undefined;
+  const clickHouse = env.CLICKHOUSE_URL ? clickHouseFromEnv(env) : undefined;
+  const erasureSinks = clickHouse ? [clickHouseErasureSink(env)] : undefined;
+  const reportKey = authMode.mode === "oidc" ? undefined : env.CONNECTIONS_REPORT_KEY?.trim() || undefined;
   const cdpEnabled = env.CONNECTIONS_CDP_ENABLED === "1" || env.CONNECTIONS_CDP_ENABLED?.toLowerCase() === "true";
   const trustProxy = env.TRUST_PROXY === "1" || env.TRUST_PROXY?.toLowerCase() === "true";
 
@@ -118,6 +120,8 @@ export async function depsFromEnv(
     db, pool, adapters: o.adapters ?? ADAPTERS, credentials: new EnvCredentialSource(env, { requireRef: true }), fetch, secretKey,
     ...(previousSecretKeys.length > 0 ? { previousSecretKeys } : {}),
     ...(adminKey !== undefined ? { adminKey } : {}),
+    ...(reportKey !== undefined ? { reportKey } : {}),
+    ...(clickHouse !== undefined ? { clickHouse } : {}),
     ...(consoleOidc !== undefined ? { consoleOidc } : {}),
     ...(consoleOidcOptions !== undefined ? { consoleOidcOptions } : {}),
     cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier, cdpEnabled, trustProxy, collectorOrigins, ingressGuard,

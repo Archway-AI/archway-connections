@@ -258,6 +258,10 @@ export class ConnectionsAdminClient {
     return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/log`, undefined, query);
   }
 
+  getAnalyticsOverview(workspace: string, query: { days?: number; environment?: "production" | "preview" | "test" } = {}): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/analytics/overview`, undefined, query);
+  }
+
   replayDestination(workspace: string, destinationId: string, body: { from: string; to: string; mode?: "failed" | "all" }): Promise<unknown> {
     return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/destinations/${seg(destinationId)}/replay`, body);
   }

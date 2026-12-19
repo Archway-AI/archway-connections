@@ -1,3 +1,4 @@
+import type { ClickHouseTarget } from "@archwayai/connections-destinations";
 import type { CredentialSource, DestinationAdapter } from "@archwayai/connections-sdk";
 import type {
   ConsoleOidcConfig,
@@ -35,6 +36,10 @@ export type Deps = {
   /** Optional retired base64 32-byte keys accepted during zero-downtime rotation for unseal() and shopper inbox tokens. */
   previousSecretKeys?: string[];
   adminKey?: string;
+  /** Optional least-privilege read-only bearer key accepted ONLY on `GET /admin/v1/workspaces/:ws/analytics/overview`. */
+  reportKey?: string;
+  /** Optional ClickHouse target used by read-only analytics overview queries (falls back to PostgreSQL when absent). */
+  clickHouse?: ClickHouseTarget;
   /** Console OIDC config (cannot coexist with static `adminKey` or `consoleOidcVerifier`). */
   consoleOidc?: ConsoleOidcConfig;
   /** Optional Console OIDC verifier options (JWKS override, DNS resolver, DB binding resolver, org-scope authorizer). */
