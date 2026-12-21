@@ -52,8 +52,8 @@ What the smoke harness verifies end-to-end over real HTTP:
 
 ## 3. Optional Live Vendor Sandbox Verification (`test-send`)
 
-When sandbox credentials are set on both the running Connections server (for `CONNECTIONS_DOGFOOD_*` secret resolution) and the smoke runner environment, `pnpm dogfood:smoke` exercises real vendor `test-send` endpoints on disabled sandbox destinations (`enabled: false`) so `RUN_WORKER=1` never sends synthetic traffic to live production pixels:
+With sandbox credentials in the smoke runner environment, `pnpm dogfood:smoke --spawn` binds them to the newly created workspace and exercises real vendor `test-send` endpoints on disabled sandbox destinations (`enabled: false`) so `RUN_WORKER=1` never sends synthetic traffic to live production pixels:
 
-- **Meta Conversions API Test Events:** set `DOGFOOD_META_PIXEL_ID`, `DOGFOOD_META_TEST_EVENT_CODE` (required by Meta CAPI test mode), and `CONNECTIONS_DOGFOOD_META_ACCESS_TOKEN` (also exported to the Connections server/container).
-- **GA4 Measurement Protocol DebugView:** set `DOGFOOD_GA4_MEASUREMENT_ID` and `CONNECTIONS_DOGFOOD_GA4_API_SECRET` (also exported to the Connections server/container).
+- **Meta Conversions API Test Events:** set `DOGFOOD_META_PIXEL_ID`, `DOGFOOD_META_TEST_EVENT_CODE` (required by Meta CAPI test mode), and `CONNECTIONS_DOGFOOD_META_ACCESS_TOKEN`.
+- **GA4 Measurement Protocol DebugView:** set `DOGFOOD_GA4_MEASUREMENT_ID` and `CONNECTIONS_DOGFOOD_GA4_API_SECRET`.
 - **Vendor-specific standalone scripts:** `node scripts/verify-meta.ts`, `node scripts/verify-ga4.ts`, `node scripts/verify-google-ads-data-manager.ts`, `node scripts/verify-klaviyo.ts`.

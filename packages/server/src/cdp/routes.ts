@@ -1,6 +1,5 @@
 // HTTP routes for Composable CDP compilation/simulation and Signed-Token In-App Eligibility & Bell Inbox Feed.
 import { createHmac, randomUUID } from "node:crypto";
-import { isIP } from "node:net";
 import {
   assertAudienceIrBounds,
   AudienceCompileError,
@@ -34,6 +33,7 @@ import { enforceTrackingPlan } from "../contracts/enforce.ts";
 import { storeAndRouteIn } from "../ingest.ts";
 import type { SourceRow } from "../ingest.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned } from "../lifecycle.ts";
+import { rateLimitIp } from "../client-ip.ts";
 import { MemoryRateLimiter } from "../ratelimit.ts";
 import { lookupRecipients } from "./recipients.ts";
 import { profileConsentKeys } from "./idr.ts";
@@ -55,18 +55,6 @@ const SHOPPER_RATE_LIMIT_PER_MIN = 120;
 const ANON_ELIGIBLE_WS_RATE_LIMIT_PER_MIN = 600;
 const MARK_ALL_READ_BATCH_LIMIT = 200;
 
-function trustedClientIp(c: Context, trustProxy: boolean): string | undefined {
-  if (!trustProxy) return undefined;
-  const xff = c.req.header("x-forwarded-for");
-  if (xff) {
-    const parts = xff.split(",").map((p) => p.trim()).filter(Boolean);
-    for (let i = parts.length - 1; i >= 0; i--) {
-      if (isIP(parts[i]!) !== 0) return parts[i];
-    }
-  }
-  const real = c.req.header("x-real-ip")?.trim();
-  return real && isIP(real) !== 0 ? real : undefined;
-}
 const AUDIENCE_RESOLVE_MAX_PROFILES = 50_000;
 const URL_FIELD_NAMES = new Set(["url", "href", "action_url", "actionurl", "src"]);
 
@@ -384,7 +372,7 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
       }
       const wsCanon = canonicalUuid(wsHeader);
       const scopeGate = anonEligibleScopeLimiter.take(
-        `elig:scope:${wsCanon}:${trustedClientIp(c, trustProxy) ?? "global"}`,
+        `elig:scope:${wsCanon}:${rateLimitIp(c, trustProxy)}`,
         ANON_ELIGIBLE_WS_RATE_LIMIT_PER_MIN,
         now.getTime(),
       );

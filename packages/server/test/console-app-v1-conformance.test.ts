@@ -10,7 +10,6 @@ import { createConnection } from "node:net";
 import { PassThrough } from "node:stream";
 import { after, before, describe, it } from "node:test";
 import { ConnectionsAdminClient } from "@archwayai/connections-mcp";
-import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { sql } from "drizzle-orm";
 import { createApp, MAX_ADMIN_BODY_BYTES } from "../src/app.ts";
 import { depsFromEnv } from "../src/config.ts";
@@ -63,6 +62,7 @@ import {
   SECRET_KEY,
   seedWorkspace,
   type TestApp,
+  fixtureCredentials,
 } from "./helpers.ts";
 
 const MANIFEST_URL = new URL("../../../console-app.manifest.json", import.meta.url);
@@ -510,7 +510,7 @@ describe("live PG18 conformance: /healthz, /readyz single-flight, deep-links, OI
         ga4: fakeAdapter("ga4", "analytics"),
         meta: fakeAdapter("meta", "marketing"),
       },
-      credentials: new EnvCredentialSource({
+      credentials: fixtureCredentials({
         CONNECTIONS_GA4_TOKEN: "tok_ga4_secret",
         CONNECTIONS_META_TOKEN: "tok_meta_secret",
       }),
@@ -1929,7 +1929,7 @@ describe("startup fail-closed validation (auth modes, CONSOLE_ORG_GRANTS_JSON, t
             db: testDb.db,
             pool: testDb.pool,
             adapters: {},
-            credentials: new EnvCredentialSource({}),
+            credentials: fixtureCredentials({}),
             fetch,
             secretKey: SECRET_KEY,
             adminKey: ADMIN_KEY,

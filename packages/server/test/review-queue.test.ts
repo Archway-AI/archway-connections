@@ -2,11 +2,10 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { sql } from "drizzle-orm";
-import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { destinations, erasureReceipts } from "../src/db/schema.ts";
 import { erasePerson } from "../src/lifecycle.ts";
 import { runWorkerOnce } from "../src/worker.ts";
-import { createTestApp, evt, fakeAdapter, seedWorkspace } from "./helpers.ts";
+import { createTestApp, evt, fakeAdapter, seedWorkspace, fixtureCredentials } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
 let t: TestApp;
@@ -16,7 +15,7 @@ before(async () => {
   const base = fakeAdapter("fake_marketing", "marketing", { maxBatchSize: 3, requestsPerSecond: 1000 });
   // One group per event, so one claim of three rows is three sequential requests.
   const adapters = { fake_marketing: { ...base, groupKey: (m: { eventId: string }) => String(m.eventId) } };
-  t = await createTestApp({ adapters, credentials: new EnvCredentialSource({ CONNECTIONS_SHOP_FAKE_MARKETING_TOKEN: "tok_marketing_secret_123" }) });
+  t = await createTestApp({ adapters, credentials: fixtureCredentials({ CONNECTIONS_SHOP_FAKE_MARKETING_TOKEN: "tok_marketing_secret_123" }) });
   t.deps.erasureSinks = [{ name: "recorder", erase: async (i) => { sinkCalls.push(i as never); } }];
   w = await seedWorkspace(t, { scope: "marketing", destinations: [{ type: "fake_marketing", name: "ads", credentialRef: "shop" }] });
   await t.deps.db.update(destinations).set({ maxConcurrency: 1 });

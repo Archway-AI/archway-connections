@@ -71,7 +71,7 @@ function startLocalCaptureWebhook() {
   });
 }
 
-async function runMondayRoutingCheck(baseUrl, adminKey, { expectCdpOff = false, webhookCaptureUrl } = {}) {
+async function runMondayRoutingCheck(baseUrl, adminKey, { expectCdpOff = false, webhookCaptureUrl, onWorkspace } = {}) {
   const health = await api(baseUrl, "GET", "/healthz");
   assert.equal(health.status, 200, health.text);
   assert.equal(health.json?.ok, true);
@@ -85,6 +85,7 @@ async function runMondayRoutingCheck(baseUrl, adminKey, { expectCdpOff = false, 
   });
   assert.equal(ws.status, 201, ws.text);
   const workspaceId = ws.json.id;
+  await onWorkspace?.(workspaceId);
 
   const pxSrc = await api(baseUrl, "POST", `/admin/v1/workspaces/${slug}/sources`, {
     adminKey,
@@ -432,14 +433,27 @@ async function main() {
     CONNECTIONS_ADMIN_KEY: adminKey,
     CONNECTIONS_SECRET_KEY: secretKey,
     CONNECTIONS_WEBHOOK_ALLOWED_ORIGINS: new URL(capture.url).origin,
-    CONNECTIONS_DOGFOOD_WEBHOOK_SIGNING_SECRET: "whsec_dogfood_smoke_secret_1234",
   };
 
   let monday;
-  const proc1 = spawnConnectionsServer({ ...baseEnv, CONNECTIONS_CDP_ENABLED: "0" });
+  let proc1 = spawnConnectionsServer({ ...baseEnv, CONNECTIONS_CDP_ENABLED: "0" });
   try {
     await waitHealthy(baseUrl);
-    monday = await runMondayRoutingCheck(baseUrl, adminKey, { expectCdpOff: true, webhookCaptureUrl: capture.url });
+    monday = await runMondayRoutingCheck(baseUrl, adminKey, {
+      expectCdpOff: true, webhookCaptureUrl: capture.url,
+      async onWorkspace(id) {
+        // The server assigns the UUID. Restart with credentials bound to this smoke workspace.
+        await proc1.stop();
+        const prefix = `CONNECTIONS_WS_${id.toUpperCase().replaceAll("-", "_")}_DOGFOOD`;
+        baseEnv[`${prefix}_WEBHOOK_SIGNING_SECRET`] = randomBytes(32).toString("hex");
+        for (const key of ["META_ACCESS_TOKEN", "GA4_API_SECRET"]) {
+          const value = process.env[`CONNECTIONS_DOGFOOD_${key}`];
+          if (value) baseEnv[`${prefix}_${key}`] = value;
+        }
+        proc1 = spawnConnectionsServer({ ...baseEnv, CONNECTIONS_CDP_ENABLED: "0" });
+        await waitHealthy(baseUrl);
+      },
+    });
     // Wait for the live delivery worker to actually deliver the verified $25 purchase and both settled refunds ($5 + $7)
     // to our local capture webhook (and verify the held $24 browser purchase and duplicate $7 refund were NOT delivered).
     const deadline = Date.now() + 10_000;

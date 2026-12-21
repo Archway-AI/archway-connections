@@ -60,6 +60,7 @@ describe("Reverse ETL read-only SQL guard", () => {
 });
 
 describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => {
+  const env: Record<string, string> = {};
   let whDb: Awaited<ReturnType<typeof createTestDb>>;
   let t: TestApp;
   let w: Awaited<ReturnType<typeof seedWorkspace>>;
@@ -122,13 +123,11 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }) as typeof fetch;
 
+    // Keep a legacy key present to catch any fallback from an unrelated workspace.
+    env.CONNECTIONS_WH_RETL_POSTGRES_URL = whDb.url;
     t = await createTestApp({
       adapters: { ...ADAPTERS, demo_action: demoActionAdapter },
-      credentials: new EnvCredentialSource({
-        CONNECTIONS_SHOP_WEBHOOK_SIGNING_SECRET: WEBHOOK_SECRET,
-        CONNECTIONS_WH_RETL_POSTGRES_URL: whDb.url,
-        CONNECTIONS_SHOP_DEMO_ACTION_API_KEY: "tok_secret_dyn_999",
-      }),
+      credentials: new EnvCredentialSource(env, { requireRef: true }),
       fetch: fetchImpl,
       now: () => clock,
     });
@@ -152,6 +151,15 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
       ],
     });
 
+    const prefix = `CONNECTIONS_WS_${w.workspaceId.toUpperCase().replaceAll("-", "_")}`;
+    for (const [key, value] of Object.entries({ URL: "https://warehouse.example", USER: "fixture", PASSWORD: "fixture" })) {
+      env[`CONNECTIONS_WH_RETL_CLICKHOUSE_${key}`] = value;
+      env[`${prefix}_WH_RETL_CLICKHOUSE_${key}`] = value;
+    }
+    env[`${prefix}_SHOP_WEBHOOK_SIGNING_SECRET`] = WEBHOOK_SECRET;
+    env[`${prefix}_WH_RETL_POSTGRES_URL`] = whDb.url;
+    env[`${prefix}_SHOP_DEMO_ACTION_API_KEY`] = "tok_secret_dyn_999";
+
     const patchDest = await t.call("PATCH", `/admin/v1/workspaces/${w.slug}/destinations/${w.dests["vip-webhook"]!}`, {
       admin: true,
       body: { event_filter: { when: 'properties.ltv_cents >= 10000 || event_name == "audience_exited"' } },
@@ -163,6 +171,25 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
   after(async () => {
     await t.drop();
     await whDb.drop();
+  });
+
+  for (const driver of ["postgres", "clickhouse"]) it(`isolates RETL previews by workspace for ${driver} with the same ref`, async () => {
+    const sent = outbound.length;
+    const other = await seedWorkspace(t, { slug: `other-retl-${driver}` });
+    const path = `/admin/v1/workspaces/${other.slug}/retl/syncs`;
+    const created = await t.call("POST", path, { admin: true, body: {
+      name: "preview", driver, connection_ref: "wh",
+      query_sql: "SELECT customer_id FROM warehouse_customers", primary_key_column: "customer_id",
+      column_mapping: { user_id: "customer_id" },
+    } });
+    assert.equal(created.status, 201, created.text);
+    const preview = await t.call("POST", `${path}/${created.json.id}/run`, {
+      admin: true, body: { dry_run: true, workspace_id: w.workspaceId },
+    });
+    assert.equal(outbound.length, sent);
+    assert.equal(preview.status, 424);
+    assert.equal(preview.json.error, "missing_credentials");
+    assert.equal(preview.json.sample_changes, undefined);
   });
 
   it("exposes Action manifests on /destinations/catalog and resolves /dynamic-fields safely", async () => {
@@ -345,6 +372,7 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
 
   it("withdraws a paused collector delivery when the warehouse supplies an explicit denial", async () => {
     const workspace = await seedWorkspace(t, { slug: "retl-paused" });
+    env[`CONNECTIONS_WS_${workspace.workspaceId.toUpperCase().replaceAll("-", "_")}_WH_RETL_POSTGRES_URL`] = whDb.url;
     const admin = `/admin/v1/workspaces/${workspace.slug}`;
     const destination = await t.call("POST", admin + "/destinations", { admin: true, body: {
       type: "segment", name: "paused", enabled: true, credential_ref: "test",
@@ -373,6 +401,7 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
 
   it("enforces the workspace plan on real Postgres syncs and retries contract-blocked changes", async () => {
     const workspace = await seedWorkspace(t, { slug: "retl-contracts", scope: "marketing" });
+    env[`CONNECTIONS_WS_${workspace.workspaceId.toUpperCase().replaceAll("-", "_")}_WH_RETL_POSTGRES_URL`] = whDb.url;
     const admin = `/admin/v1/workspaces/${workspace.slug}`;
     const plan = {
       name: "warehouse-contract",

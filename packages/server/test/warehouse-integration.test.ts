@@ -40,8 +40,9 @@ describe("Warehouse rETL and Mode 3 with PG18 and real loopback HTTP", () => {
   let coreWorkspace: Awaited<ReturnType<typeof seedWorkspace>>;
   let cdpWorkspace: Awaited<ReturnType<typeof seedWorkspace>>;
   const env: Record<string, string> = {};
-  const replica = "CONNECTIONS_REPLICA_RETL_DATABRICKS_SEALED_CREDENTIALS";
-  const audience = "CONNECTIONS_AUDIENCE_RETL_DATABRICKS_SEALED_CREDENTIALS";
+  let replica: string;
+  let audience: string;
+  const credentialKey = (id: string, ref: string) => `CONNECTIONS_WS_${id.replaceAll("-", "_").toUpperCase()}_${ref}_RETL_DATABRICKS_SEALED_CREDENTIALS`;
 
   before(async () => {
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -60,6 +61,8 @@ describe("Warehouse rETL and Mode 3 with PG18 and real loopback HTTP", () => {
     cdp.deps.warehouseLoopbackOrigin = origin;
     coreWorkspace = await seedWorkspace(core, { slug: "core-warehouse" });
     cdpWorkspace = await seedWorkspace(cdp, { slug: "audience-warehouse" });
+    replica = credentialKey(coreWorkspace.workspaceId, "REPLICA");
+    audience = credentialKey(cdpWorkspace.workspaceId, "AUDIENCE");
     env[replica] = sealWarehouseConnection({ workspaceId: coreWorkspace.workspaceId, kind: "databricks", ref: "replica", config }, SECRET_KEY);
     env[audience] = sealWarehouseConnection({ workspaceId: cdpWorkspace.workspaceId, kind: "databricks", ref: "audience", config }, SECRET_KEY);
   });
@@ -160,7 +163,7 @@ describe("Warehouse rETL and Mode 3 with PG18 and real loopback HTTP", () => {
       driver: "databricks", connection_ref: "replay", ir: { version: "audience-ir/1", workspaceId: cdpWorkspace.workspaceId,
         root: { kind: "property", property: "country", op: "exists" } },
     };
-    const key = "CONNECTIONS_REPLAY_RETL_DATABRICKS_SEALED_CREDENTIALS";
+    const key = credentialKey(cdpWorkspace.workspaceId, "REPLAY");
     const seen = vendor.length;
     for (const invalid of [env[audience]!, seal(JSON.stringify(config), SECRET_KEY), JSON.stringify(config)]) {
       env[key] = invalid;

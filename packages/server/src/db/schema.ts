@@ -280,7 +280,7 @@ export const retlSyncs = pgTable("retl_syncs", {
   name: text("name").notNull(),
   enabled: boolean("enabled").notNull().default(false),
   driver: text("driver", { enum: RETL_DRIVERS }).notNull(),
-  /** Non-secret credential ref for CredentialSource (CONNECTIONS_<REF>_RETL_POSTGRES_URL or RETL_CLICKHOUSE_*). */
+  /** Non-secret credential ref for CredentialSource (CONNECTIONS_WS_<WORKSPACE_ID>_<REF>_RETL_POSTGRES_URL or RETL_CLICKHOUSE_*). */
   connectionRef: text("connection_ref").notNull(),
   querySql: text("query_sql").notNull(),
   primaryKeyColumn: text("primary_key_column").notNull(),

@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { ADAPTERS } from "@archwayai/connections-destinations";
 import { notifierFromEnv } from "./alerts.ts";
@@ -95,6 +96,10 @@ export async function depsFromEnv(
       throw new Error("CONNECTIONS_COLLECTOR_ORIGINS requires exact HTTP(S) origins without paths or wildcards");
     }
   }
+  const linksSharedHost = env.CONNECTIONS_LINKS_SHARED_HOST?.trim().toLowerCase().replace(/\.+$/, "");
+  if (env.CONNECTIONS_LINKS_SHARED_HOST && !z.hostname().safeParse(linksSharedHost).success) {
+    throw new Error("CONNECTIONS_LINKS_SHARED_HOST must be a hostname without a scheme, port or path");
+  }
   const databaseUrl = need(env, "DATABASE_URL");
   const dbPoolMax = num(env, "DB_POOL_MAX") ?? 10;
   const replayHours = num(env, "ENGINE_REPLAY_WINDOW_HOURS");
@@ -118,6 +123,7 @@ export async function depsFromEnv(
   }
   const deps: Deps = {
     db, pool, adapters: o.adapters ?? ADAPTERS, credentials: new EnvCredentialSource(env, { requireRef: true }), fetch, secretKey,
+    ...(linksSharedHost ? { linksSharedHost } : {}),
     ...(previousSecretKeys.length > 0 ? { previousSecretKeys } : {}),
     ...(adminKey !== undefined ? { adminKey } : {}),
     ...(reportKey !== undefined ? { reportKey } : {}),

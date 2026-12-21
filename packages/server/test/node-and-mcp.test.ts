@@ -4,12 +4,11 @@
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { after, before, describe, it } from "node:test";
-import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { ADAPTERS } from "@archwayai/connections-destinations";
 import { ConnectionsClient, verifyWebhookSignature } from "@archwayai/connections-node";
 import { ConnectionsAdminClient, ConnectionsMcpServer, runCli } from "@archwayai/connections-mcp";
 import { runWorkerOnce } from "../src/worker.ts";
-import { createTestApp, seedWorkspace } from "./helpers.ts";
+import { createTestApp, seedWorkspace, fixtureCredentials } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
 const WEBHOOK_SECRET = "whsec_batch4_e2e_signing_secret_012345";
@@ -30,7 +29,7 @@ describe("Batch 4 E2E: @archwayai/connections-node & @archwayai/connections-mcp 
 
     t = await createTestApp({
       adapters: ADAPTERS,
-      credentials: new EnvCredentialSource({
+      credentials: fixtureCredentials({
         CONNECTIONS_SHOP_WEBHOOK_SIGNING_SECRET: WEBHOOK_SECRET,
       }),
       fetch: vendorFetch,

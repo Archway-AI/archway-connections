@@ -65,6 +65,8 @@ export type Deps = {
   notifier?: Notifier;
   /** Optional CDP, Unified JourneyEngine, and In-App / Bell Inbox capability. Default false (routing-only Connections install). */
   cdpEnabled?: boolean;
+  /** Deployment-owned hostname reserved for shared short links. */
+  linksSharedHost?: string;
   /** Explicit loopback fixtures. Never populated by HTTP requests or environment configuration. */
   warehouseLoopbackOrigin?: string;
   cohortLoopbackOrigin?: string;

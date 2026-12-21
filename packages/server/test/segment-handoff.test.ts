@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { it, type TestContext } from "node:test";
-import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { segmentAdapter, klaviyoAdapter } from "@archwayai/connections-destinations";
 import { deliveries, events } from "../src/db/schema.ts";
 import { runWorkerOnce } from "../src/worker.ts";
-import { createTestApp, fakeAdapter, seedWorkspace } from "./helpers.ts";
+import { createTestApp, fakeAdapter, seedWorkspace, fixtureCredentials } from "./helpers.ts";
 
 const base = "/admin/v1/workspaces/shop/destinations";
 const initial = new Date("2026-12-10T11:00:00Z");
@@ -254,7 +253,7 @@ it("a new explicit purpose veto withdraws queued marketing and persists through 
 
 it("requires a credential reference for live forwarding before the first capture can queue", async ctx => {
   const { t, create, patch, track } = await setup(ctx);
-  t.deps.credentials = new EnvCredentialSource({ CONNECTIONS_LOCAL_SEGMENT_WRITE_KEY: "fixture" }, { requireRef: true });
+  t.deps.credentials = fixtureCredentials({ CONNECTIONS_LOCAL_SEGMENT_WRITE_KEY: "fixture" }, { requireRef: true });
   assert.equal((await create({ ...relay, credential_ref: undefined })).status, 409);
   const draft = await create({ ...relay, enabled: false, credential_ref: undefined });
   assert.equal(draft.status, 201);
@@ -279,7 +278,7 @@ it("rejects a Segment grant paired with a conflicting category veto in either co
 
 it("retains a credential reference on the direct owner and checks it again on resume", async ctx => {
   const { t, pair, patch } = await setup(ctx);
-  t.deps.credentials = new EnvCredentialSource({ CONNECTIONS_LOCAL_KLAVIYO_TOKEN: "fixture" }, { requireRef: true });
+  t.deps.credentials = fixtureCredentials({ CONNECTIONS_LOCAL_KLAVIYO_TOKEN: "fixture" }, { requireRef: true });
   const { direct, handoff } = await pair();
   assert.equal((await patch(direct, { credential_ref: "local" })).status, 200);
   assert.equal((await handoff("direct", (await handoff("direct")).json.revision)).status, 200);

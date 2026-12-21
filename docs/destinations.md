@@ -6,7 +6,7 @@ See [destination amounts](destination-money.md) to change the primary value for 
 
 ## Credentials
 
-The service reads credentials from the environment by `CONNECTIONS_<REF>_<TYPE>_<KEY>`, where `REF` is the destination's `credential_ref`. There is no name without a ref, so one workspace's destination can never read another's credentials. A destination whose credentials are missing (or that has no `credential_ref`) is paused: the worker claims nothing for it, its rows wait without using an attempt, `paused_reason` in the destination view and health says what is missing, and it resumes within seconds of the value appearing. (The verify scripts under `scripts/` read the unprefixed name; they are for one account.)
+The service reads credentials from the environment by `CONNECTIONS_WS_<WORKSPACE_ID>_<REF>_<TYPE>_<KEY>`, where `WORKSPACE_ID` is the uppercase workspace UUID with hyphens replaced by underscores and `REF` is the destination's `credential_ref`. There is no name without a ref, so one workspace's destination can never read another's credentials. A destination whose credentials are missing (or that has no `credential_ref`) is paused: the worker claims nothing for it, its rows wait without using an attempt, `paused_reason` in the destination view and health says what is missing, and it resumes within seconds of the value appearing. (The verify scripts under `scripts/` read the unprefixed name; they are for one account.)
 
 ## Phone numbers
 

@@ -402,7 +402,7 @@ it("checks both Segment migration guide examples against the documented test set
     assert.equal(config.testMode, true);
   });
   await t.test("both resolve the migration write key", async () => {
-    const credentials = new EnvCredentialSource({ CONNECTIONS_MIGRATION_SEGMENT_WRITE_KEY: "fixture" });
+    const credentials = new EnvCredentialSource({ CONNECTIONS_MIGRATION_SEGMENT_WRITE_KEY: "fixture" }, { singleWorkspaceId: "test" });
     for (const ref of [rest.credential_ref, config.credentialRef]) {
       const keys = await credentials.get({ workspaceId: "test", destinationId: "relay", type: "segment", ref, keys: ["write_key"] });
       assert.equal(keys.write_key, "fixture");
@@ -793,7 +793,7 @@ describe("Estate archway.connections.config.v1 engine, overlays, adapters, diff 
     assert.equal(dbRefToSecretRef(null), null);
 
     // EnvCredentialSource works seamlessly with both slug and env:<slug>
-    const creds = new EnvCredentialSource({ CONNECTIONS_NORTHWIND_WH_WEBHOOK_SIGNING_SECRET: "ok-val" }, { requireRef: true });
+    const creds = new EnvCredentialSource({ CONNECTIONS_NORTHWIND_WH_WEBHOOK_SIGNING_SECRET: "ok-val" }, { requireRef: true, singleWorkspaceId: "w" });
     assert.equal((await creds.get({ workspaceId: "w", destinationId: "d", type: "webhook", ref: "northwind_wh", keys: ["signing_secret"] })).signing_secret, "ok-val");
     assert.equal((await creds.get({ workspaceId: "w", destinationId: "d", type: "webhook", ref: "env:northwind_wh", keys: ["signing_secret"] })).signing_secret, "ok-val");
   });
@@ -921,7 +921,7 @@ describe("Estate archway.connections.config.v1 engine, overlays, adapters, diff 
         CONNECTIONS_VAULT_FOO_WEBHOOK_SIGNING_SECRET: "wrong-fallback",
         CONNECTIONS_NORTHWIND_WH_WEBHOOK_SIGNING_SECRET: "good-val",
       },
-      { requireRef: true },
+      { requireRef: true, singleWorkspaceId: "w" },
     );
     for (const badRef of ["custody:prod", "vault:foo", "env:custody:prod", "env:northwind/wh", "env:bad.slug"]) {
       await assert.rejects(

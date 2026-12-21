@@ -25,21 +25,34 @@ export interface CredentialSource {
 const envName = (...parts: (string | null | undefined)[]) => parts.filter(Boolean).join("_").toUpperCase().replace(/[^A-Z0-9_]/g, "_");
 const ENV_REF_SLUG_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
+// UUIDs have fixed separator positions. Other SDK IDs use a disjoint, delimiter-free
+// encoding so case, punctuation and ref prefixes cannot alias another workspace.
+function workspaceToken(id: string): string {
+  return /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)
+    ? id.replaceAll("-", "_").toUpperCase()
+    : "ID" + Buffer.from(id, "utf16le").toString("hex").toUpperCase();
+}
+
 /**
- * Reads credentials from process environment variables (for example from a secrets manager or `.env`).
- * With a ref the name is `CONNECTIONS_<REF>_<TYPE>_<KEY>` (for example `CONNECTIONS_ACME_META_ACCESS_TOKEN`), and ONLY that name: a destination never falls back to a name another
- * workspace's destinations could also read. Without a ref the name is `CONNECTIONS_<TYPE>_<KEY>`, which is for one-tenant scripts. The service runs with `requireRef: true`, so a
- * destination with no `credential_ref` has no credentials at all and the worker pauses it with that reason.
- * Scheme-prefixed refs containing `:` are accepted ONLY for `env:<slug>` (where `<slug>` matches `/^[A-Za-z0-9_-]{1,128}$/`); non-`env` vault schemes fail closed.
+ * Reads CONNECTIONS_WS_<WORKSPACE>_<REF>_<TYPE>_<KEY>. The server requires a ref.
+ * Only single-workspace scripts may opt into legacy unscoped names by binding
+ * singleWorkspaceId. Both modes accept plain refs and env:<slug>.
  */
 export class EnvCredentialSource implements CredentialSource {
   readonly #env: Record<string, string | undefined>;
   readonly #requireRef: boolean;
-  constructor(env: Record<string, string | undefined> = process.env, options: { requireRef?: boolean } = {}) {
+  readonly #singleWorkspaceId: string | undefined;
+  constructor(env: Record<string, string | undefined> = process.env, options: { requireRef?: boolean; singleWorkspaceId?: string } = {}) {
     this.#env = env;
+    this.#singleWorkspaceId = options.singleWorkspaceId;
     this.#requireRef = options.requireRef ?? false;
   }
   async get(request: CredentialRequest): Promise<Record<string, string>> {
+    const legacy = this.#singleWorkspaceId !== undefined;
+    if (typeof request.workspaceId !== "string" || !request.workspaceId || (legacy && request.workspaceId !== this.#singleWorkspaceId)) {
+      throw new MissingCredentials([...request.keys]);
+    }
+    const prefix = legacy ? "CONNECTIONS" : `CONNECTIONS_WS_${workspaceToken(request.workspaceId)}`;
     let normalizedRef: string | null | undefined = request.ref;
     if (typeof request.ref === "string" && request.ref.includes(":")) {
       if (!request.ref.startsWith("env:")) {
@@ -55,7 +68,9 @@ export class EnvCredentialSource implements CredentialSource {
     const out: Record<string, string> = {};
     const missing: string[] = [];
     for (const key of request.keys) {
-      const value = this.#env[envName("CONNECTIONS", normalizedRef, request.type, key)];
+      const name = envName(prefix, normalizedRef, request.type, key);
+      // A legacy ref must never be interpreted as a workspace prefix.
+      const value = legacy && name.startsWith("CONNECTIONS_WS_") ? undefined : this.#env[name];
       if (value) out[key] = value;
       else missing.push(key);
     }

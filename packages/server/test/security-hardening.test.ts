@@ -12,14 +12,13 @@ import {
   webhookDnsProblem,
   webhookUrlProblem,
 } from "@archwayai/connections-destinations";
-import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { PostgresJourneyRunner, signCustomerToken } from "@archwayai/connections-cdp";
 import type { JourneyGraph, JourneySqlClient } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import { SlackWebhookNotifier } from "../src/alerts.ts";
 import { seal, unseal } from "../src/secrets.ts";
 import { signShopifyBody } from "../src/sources/engine.ts";
-import { createTestApp, evt, fakeAdapter, seedWorkspace } from "./helpers.ts";
+import { createTestApp, evt, fakeAdapter, seedWorkspace, fixtureCredentials } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
 describe("Server adversarial security hardening (real Postgres 18)", () => {
@@ -32,7 +31,7 @@ describe("Server adversarial security hardening (real Postgres 18)", () => {
   before(async () => {
     t = await createTestApp({
       adapters: { ...ADAPTERS, fake_marketing: fakeAdapter("fake_marketing", "marketing") },
-      credentials: new EnvCredentialSource({
+      credentials: fixtureCredentials({
         CONNECTIONS_SHOP_FAKE_MARKETING_TOKEN: 'tok"quote\\secret_9876',
       }),
       now: () => clock,

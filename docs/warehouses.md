@@ -8,7 +8,7 @@ Create a warehouse principal with read access scoped to the required datasets or
 
 Use the server's `sealWarehouseConnection` function with the workspace UUID, driver name, reference, and credential configuration. Supply the same active `CONNECTIONS_SECRET_KEY` as the service. The encrypted envelope is bound to the workspace UUID, driver and reference. Previous service keys can unseal existing envelopes while credentials rotate.
 
-Store the envelope in the configured CredentialSource as the `sealed_credentials` key for type `retl_<driver>`. For the default environment source, a connection reference of `warehouse_read` for BigQuery uses `CONNECTIONS_WAREHOUSE_READ_RETL_BIGQUERY_SEALED_CREDENTIALS`. Pick distinct references across workspaces and use their exact spelling when sealing and running.
+Store the envelope in the configured CredentialSource as the `sealed_credentials` key for type `retl_<driver>`. For the default environment source, a connection reference of `warehouse_read` for BigQuery uses `CONNECTIONS_WS_<WORKSPACE_ID>_WAREHOUSE_READ_RETL_BIGQUERY_SEALED_CREDENTIALS`. Pick distinct references across workspaces and use their exact spelling when sealing and running.
 
 For a local provisioning process in a Connections checkout, pass the provider configuration via protected input. Send the result directly to your secret store.
 

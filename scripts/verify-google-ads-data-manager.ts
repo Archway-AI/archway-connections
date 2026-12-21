@@ -13,7 +13,7 @@ const env = process.env;
 const PREFIX = "CONNECTIONS_GOOGLE_ADS_DATA_MANAGER";
 let credentials: Record<string, string>;
 try {
-  credentials = await new EnvCredentialSource().get({ workspaceId: "verify", destinationId: "verify", type: googleAdsDataManagerAdapter.type, keys: googleAdsDataManagerAdapter.credentialKeys });
+  credentials = await new EnvCredentialSource(process.env, { singleWorkspaceId: "verify" }).get({ workspaceId: "verify", destinationId: "verify", type: googleAdsDataManagerAdapter.type, keys: googleAdsDataManagerAdapter.credentialKeys });
 } catch (e) {
   if (!(e instanceof MissingCredentials)) throw e;
   console.log("skipped: no credentials");

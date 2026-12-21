@@ -12,16 +12,16 @@ describe("M7: EnvCredentialSource has no cross-workspace fallback", () => {
   const env = { CONNECTIONS_FAKE_MARKETING_TOKEN: "shared_token_value", CONNECTIONS_ACME_FAKE_MARKETING_TOKEN: "acme_token_value" };
   const ask = (src: EnvCredentialSource, ref?: string | null) => src.get({ workspaceId: "w", destinationId: "d", type: "fake_marketing", ref, keys: ["token"] });
   it("with a ref it reads only that ref's name: another ref's destination does not fall back to the unprefixed name", async () => {
-    const src = new EnvCredentialSource(env, { requireRef: true });
+    const src = new EnvCredentialSource(env, { requireRef: true, singleWorkspaceId: "w" });
     assert.deepEqual(await ask(src, "acme"), { token: "acme_token_value" });
     await assert.rejects(ask(src, "globex"), (e: Error) => e instanceof MissingCredentials && e.missing.includes("token"));
   });
   it("with requireRef a destination without a ref gets nothing, and the error says why", async () => {
-    const src = new EnvCredentialSource(env, { requireRef: true });
+    const src = new EnvCredentialSource(env, { requireRef: true, singleWorkspaceId: "w" });
     await assert.rejects(ask(src, null), /credential_ref/);
   });
   it("without requireRef (one-tenant scripts) the unprefixed name still serves a destination with no ref, and a ref still has no fallback", async () => {
-    const src = new EnvCredentialSource(env);
+    const src = new EnvCredentialSource(env, { singleWorkspaceId: "w" });
     assert.deepEqual(await ask(src, null), { token: "shared_token_value" });
     await assert.rejects(ask(src, "globex"), MissingCredentials);
   });
@@ -36,6 +36,7 @@ describe("M7: the worker pauses a destination whose credentials are missing", ()
   before(async () => {
     t = await createTestApp({ adapters: { fake_marketing: fakeAdapter("fake_marketing", "marketing") }, credentials: new EnvCredentialSource(env, { requireRef: true }) });
     a = await seedWorkspace(t, { slug: "acme", scope: "marketing", destinations: [{ type: "fake_marketing", name: "ads", credentialRef: "acme" }] });
+    env[`CONNECTIONS_WS_${a.workspaceId.replaceAll("-", "_").toUpperCase()}_ACME_FAKE_MARKETING_TOKEN`] = "acme_token_value";
     g = await seedWorkspace(t, { slug: "globex", scope: "marketing", destinations: [{ type: "fake_marketing", name: "ads", credentialRef: "globex" }] });
     n = await seedWorkspace(t, { slug: "norefco", scope: "marketing", destinations: [{ type: "fake_marketing", name: "ads" }] });
   });
@@ -66,7 +67,7 @@ describe("M7: the worker pauses a destination whose credentials are missing", ()
     assert.equal(again.claimed, 0, "a paused destination is not claimed");
   });
   it("resumes by itself once the credential exists, and delivers the queued event once", async () => {
-    env.CONNECTIONS_GLOBEX_FAKE_MARKETING_TOKEN = "globex_token_value";
+    env[`CONNECTIONS_WS_${g.workspaceId.replaceAll("-", "_").toUpperCase()}_GLOBEX_FAKE_MARKETING_TOKEN`] = "globex_token_value";
     // The cycle for a paused destination looks again; it may wait a few seconds between looks, so let the pause time pass.
     const r = await runWorkerOnce({ ...t.deps, now: () => new Date(Date.now() + 120_000) });
     assert.equal(r.delivered, 1);

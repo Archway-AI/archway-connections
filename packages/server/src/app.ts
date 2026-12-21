@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
-import { isIP } from "node:net";
 import { applyBatchIntegrations, applyConsentGate, BatchBody, parseEvent, personKeysOf } from "@archwayai/connections-spec";
 import { buildConnectionsMcpManifest, CONFIG_V1_REVISION_PATTERN, DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE, describeAdapter, FilterInputSchema, getConnectionsConfigJsonSchema, makeScrubber, MAX_SOURCE_RATE_LIMIT_PER_MINUTE, MissingCredentials, scrubDeep } from "@archwayai/connections-sdk";
 import type { ActionDestinationAdapter } from "@archwayai/connections-sdk";
@@ -25,6 +24,7 @@ import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
 import { defaultsFor, ingestRaw, storeEngineEvent } from "./ingest.ts";
 import type { PreloadedTrackingPlan, SourceRow } from "./ingest.ts";
+import { proxyClientIp, rateLimitIp } from "./client-ip.ts";
 import { MemoryRateLimiter, SourceRateLimiter } from "./ratelimit.ts";
 import { erasePerson, listErasures, pruneOnce, retentionFromEnv } from "./lifecycle.ts";
 import { replayRange } from "./replay.ts";
@@ -160,19 +160,6 @@ const ENGINE_PREAUTH_RATE_LIMIT_PER_MIN = 1200;
 
 type Env = { Variables: { source: SourceRow; preloadedPlan?: PreloadedTrackingPlan; parsedBody?: unknown; hasParsedBody?: boolean } };
 
-function clientIp(c: Context, trustProxy: boolean): string | undefined {
-  if (!trustProxy) return undefined;
-  const xff = c.req.header("x-forwarded-for");
-  if (xff) {
-    // Take the rightmost valid IP added by our trusted reverse proxy (never the client-spoofable leftmost hop).
-    const parts = xff.split(",").map((p) => p.trim()).filter(Boolean);
-    for (let i = parts.length - 1; i >= 0; i--) {
-      if (isIP(parts[i]!) !== 0) return parts[i];
-    }
-  }
-  const real = c.req.header("x-real-ip")?.trim();
-  return real && isIP(real) !== 0 ? real : undefined;
-}
 const tooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_BODY_BYTES }, 413);
 const adminTooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_ADMIN_BODY_BYTES }, 413);
 
@@ -1102,7 +1089,7 @@ export function createApp(deps: Deps) {
   const trustProxy = deps.trustProxy === true;
   const enginePreAuthLimiter = new MemoryRateLimiter();
   const engineShopLimiter = new MemoryRateLimiter();
-  const meta = (c: Context) => ({ ip: clientIp(c, trustProxy), userAgent: c.req.header("user-agent"), origin: c.req.header("origin") });
+  const meta = (c: Context) => ({ ip: proxyClientIp(c, trustProxy), userAgent: c.req.header("user-agent"), origin: c.req.header("origin") });
   const summarize = (results: Awaited<ReturnType<typeof ingestRaw>>) => {
     const rejected = results.filter((r) => r.status === "rejected").length;
     const dropped = results.filter((r) => r.status === "dropped_contract").length;
@@ -1200,7 +1187,7 @@ export function createApp(deps: Deps) {
   mountPubLinkRoutes(pub, deps);
   const webhookLimiter = new MemoryRateLimiter();
   app.post("/v1/sources/webhooks/:provider/:sourceId", async (c) => {
-    const pre = webhookLimiter.take(clientIp(c, trustProxy) ?? "global", ENGINE_PREAUTH_RATE_LIMIT_PER_MIN, nowOf(deps).getTime());
+    const pre = webhookLimiter.take(rateLimitIp(c, trustProxy), ENGINE_PREAUTH_RATE_LIMIT_PER_MIN, nowOf(deps).getTime());
     if (!pre.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(pre.retryAfterSec) });
     const { provider, sourceId } = c.req.param();
     const unauthorized = () => c.json({ error: "unauthorized" }, 401);
@@ -1226,7 +1213,7 @@ export function createApp(deps: Deps) {
 
   app.post("/v1/sources/engine", bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge }), async (c) => {
     const nowMs = nowOf(deps).getTime();
-    const preAuthKey = `engine:pre:${clientIp(c, trustProxy) ?? "global"}`;
+    const preAuthKey = `engine:pre:${rateLimitIp(c, trustProxy)}`;
     const preGate = enginePreAuthLimiter.take(preAuthKey, ENGINE_PREAUTH_RATE_LIMIT_PER_MIN, nowMs);
     if (!preGate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(preGate.retryAfterSec) });
     const shop = c.req.header("x-shopify-shop-domain")?.toLowerCase();
