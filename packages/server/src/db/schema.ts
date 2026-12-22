@@ -44,8 +44,8 @@ export const shopifyShops = pgTable("shopify_shops", {
   shopId: text("shop_id").primaryKey(),
   workspaceId: uuid("workspace_id").notNull().unique().references(() => workspaces.id, { onDelete: "cascade" }),
   sourceId: uuid("source_id").notNull().references(() => sources.id, { onDelete: "cascade" }),
-  /** When the app's newest known installation of this shop began. A request about an older one is stale. */
-  installedAt: ts("installed_at").notNull(),
+  /** The app's newest known installation of this shop. A request about an older one is stale. */
+  installationGeneration: bigint("installation_generation", { mode: "number" }).notNull(),
   /** Set, and committed, before a shop redaction deletes anything. The shop takes no provision or order while it is set. */
   erasingAt: ts("erasing_at"),
   createdAt: ts("created_at").notNull().defaultNow(),
@@ -73,7 +73,7 @@ export const shopifyOrderBodies = pgTable("shopify_order_bodies", {
   shopId: text("shop_id").notNull(),
   shopWorkspaceId: uuid("shop_workspace_id").notNull(),
   createdAt: ts("created_at").notNull().defaultNow(),
-});
+}, (t) => [index("shopify_order_bodies_created_ix").on(t.createdAt)]);
 
 export const destinations = pgTable("destinations", {
   id: id(),

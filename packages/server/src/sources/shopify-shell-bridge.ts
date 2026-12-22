@@ -47,9 +47,10 @@ const shop = {
   shopId: z.string().regex(/^\d{1,20}$/),
   shopDomain: z.string().max(253).regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/),
 };
-/** `installedAt` orders a shop's installations, so a delayed request about an earlier one is refused. */
-const InstallationBody = z.strictObject({ ...shop, installedAt: z.iso.datetime() });
-const OrderEventBody = z.strictObject({ ...shop, installedAt: z.iso.datetime(), topic: z.enum(["orders/paid", "order_transactions/create"]), body: z.string() });
+/** `installationGeneration` orders a shop's installations, so a delayed request about an earlier one is refused. */
+const installation = { ...shop, installationGeneration: z.int().positive() };
+const InstallationBody = z.strictObject(installation);
+const OrderEventBody = z.strictObject({ ...installation, topic: z.enum(["orders/paid", "order_transactions/create"]), body: z.string() });
 const RedactCustomerBody = z.strictObject({ ...shop, body: z.string() });
 
 type Obj = Record<string, unknown>;
@@ -91,15 +92,16 @@ async function provision(deps: Deps, input: z.infer<typeof InstallationBody>) {
     return await inTransaction(deps, async (tx) => {
       await lockShop(tx, input.shopId);
       const bound = await bindingFor(tx, input.shopId);
-      const installedAt = new Date(input.installedAt);
+      const generation = input.installationGeneration;
       if (bound) {
         if (bound.shop.erasingAt) throw erasing();
         // Only a newer installation may enable a source again after its uninstall.
-        if (installedAt < bound.shop.installedAt || (bound.source.disabledAt && installedAt <= bound.shop.installedAt)) {
+        const known = bound.shop.installationGeneration;
+        if (generation < known || (bound.source.disabledAt && generation === known)) {
           throw new Refusal(409, "stale_installation");
         }
-        if (bound.shop.installedAt < installedAt) {
-          await tx.db.update(shopifyShops).set({ installedAt }).where(eq(shopifyShops.shopId, input.shopId));
+        if (known < generation) {
+          await tx.db.update(shopifyShops).set({ installationGeneration: generation }).where(eq(shopifyShops.shopId, input.shopId));
         }
         if (bound.workspace.shopDomain !== input.shopDomain) {
           await tx.db.update(workspaces).set({ shopDomain: input.shopDomain }).where(eq(workspaces.id, bound.workspace.id));
@@ -117,7 +119,7 @@ async function provision(deps: Deps, input: z.infer<typeof InstallationBody>) {
         hmacSecretSealed: seal(randomBytes(32).toString("base64"), deps.secretKey),
         defaultConsentScope: "unknown", environment: "production", rateLimitPerMinute: DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE,
       }).returning();
-      await tx.db.insert(shopifyShops).values({ shopId: input.shopId, workspaceId: workspace.id, sourceId: source!.id, installedAt });
+      await tx.db.insert(shopifyShops).values({ shopId: input.shopId, workspaceId: workspace.id, sourceId: source!.id, installationGeneration: generation });
       return { status: "created", workspaceId: workspace.id, sourceId: source!.id };
     });
   } catch (err) {
@@ -158,7 +160,7 @@ async function orderEvent(deps: Deps, limiter: SourceRateLimiter, input: z.infer
   const bound = await bindingFor(deps, input.shopId);
   if (bound?.shop.erasingAt) throw erasing();
   // A changed domain or a newer installation also answers this: the caller provisions, which records it, and sends again.
-  if (!bound || bound.workspace.shopDomain !== input.shopDomain || bound.shop.installedAt < new Date(input.installedAt)) {
+  if (!bound || bound.workspace.shopDomain !== input.shopDomain || bound.shop.installationGeneration < input.installationGeneration) {
     throw new Refusal(404, "shop_not_provisioned");
   }
   const slot = await limiter.take(deps.db, bound.source.id, bound.source.rateLimitPerMinute, nowOf(deps));
@@ -189,7 +191,9 @@ async function uninstall(deps: Deps, input: z.infer<typeof InstallationBody>) {
     await lockShop(tx, input.shopId);
     const bound = await bindingFor(tx, input.shopId);
     if (!bound) return { status: "skipped_unknown_shop" };
-    if (new Date(input.installedAt) < bound.shop.installedAt) throw new Refusal(409, "stale_installation");
+    if (input.installationGeneration < bound.shop.installationGeneration) throw new Refusal(409, "stale_installation");
+    // The uninstalled installation may be one no provision announced: record it, so it cannot enable the source later.
+    await tx.db.update(shopifyShops).set({ installationGeneration: input.installationGeneration }).where(eq(shopifyShops.shopId, input.shopId));
     await tx.db.update(sources).set({ disabledAt: nowOf(tx) }).where(and(eq(sources.id, bound.source.id), sql`${sources.disabledAt} is null`));
     return { status: "uninstalled" };
   });
@@ -203,7 +207,7 @@ async function redactShop(deps: Deps, input: z.infer<typeof InstallationBody>) {
     if (!bound) return { status: "skipped_unknown_shop" };
     if (bound.shop.erasingAt) return { status: "accepted" };
     // A delayed shop/redact must never purge a shop that has since been installed again.
-    if (new Date(input.installedAt) < bound.shop.installedAt) throw new Refusal(409, "stale_installation");
+    if (input.installationGeneration < bound.shop.installationGeneration) throw new Refusal(409, "stale_installation");
     await tx.db.update(shopifyShops).set({ erasingAt: nowOf(tx) }).where(eq(shopifyShops.shopId, input.shopId));
     await tx.db.update(sources).set({ disabledAt: nowOf(tx) }).where(eq(sources.id, bound.source.id));
     // Queued deliveries must not copy events out again while the erasure runs.

@@ -84,6 +84,21 @@ export async function queueGauges(db: Db, now: Date): Promise<GaugeRow[]> {
   return res.rows;
 }
 
+/** Accepted Shopify redactions that are not finished. A row stays until its erasure succeeds. */
+async function erasureGauges(db: Db, now: Date): Promise<string[]> {
+  const res = await db.execute<{ pending: number; oldest_s: number }>(sql`
+    select count(*)::int as pending,
+      coalesce(greatest(0, extract(epoch from (${now}::timestamptz - min(created_at)))), 0)::float8 as oldest_s
+    from shopify_erasures`);
+  const { pending, oldest_s } = res.rows[0]!;
+  return [
+    "# HELP connections_shopify_erasures_pending Accepted Shopify redactions that are not finished.", "# TYPE connections_shopify_erasures_pending gauge",
+    `connections_shopify_erasures_pending ${pending}`,
+    "# HELP connections_shopify_erasure_oldest_age_seconds Age of the oldest unfinished Shopify redaction (0 when none). A growing value means one is stuck.", "# TYPE connections_shopify_erasure_oldest_age_seconds gauge",
+    `connections_shopify_erasure_oldest_age_seconds ${oldest_s}`,
+  ];
+}
+
 const BREAKER_VALUE: Record<string, number> = { closed: 0, half_open: 1, open: 2 };
 
 /** The full scrape: this process's counters plus the queue gauges. */
@@ -104,5 +119,6 @@ export async function renderMetrics(db: Db, metrics: Metrics, now: Date = new Da
   gauge("connections_dead_letters", "Deliveries in the dead letter state.", (r) => r.dead);
   gauge("connections_breaker_state", "Circuit breaker: 0 closed, 1 half open, 2 open.", (r) => BREAKER_VALUE[r.breaker ?? "closed"] ?? 0);
   gauge("connections_destination_paused", "1 while a 429 Retry-After pauses the destination.", (r) => (r.paused ? 1 : 0));
+  lines.push(...await erasureGauges(db, now));
   return lines.join("\n") + "\n" + metrics.renderLocal();
 }

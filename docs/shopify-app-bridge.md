@@ -18,15 +18,15 @@ Freshness is judged on the signature's timestamp. The order's own date is never 
 ## Actions
 
 Every body carries `shopId` (digits) and `shopDomain` (`*.myshopify.com`). All but `redact-customer` also carry
-`installedAt`, the time the app's current installation of the store began. A request older than the newest one seen is
-about an earlier installation.
+`installationGeneration`, a positive integer that the app raises when the store installs it again. A request with a lower
+number than the highest one seen is about an earlier installation.
 
 | Path | Other fields | Effect |
 | --- | --- | --- |
-| `provision` | `installedAt` | One workspace (`shopify-<shopId>`) and one engine source per shop. Repeatable. Enables the source again. |
-| `order-event` | `installedAt`, `topic` (`orders/paid` or `order_transactions/create`), `body` (Shopify's exact body as a string) | Stores `purchase_<order id>` or `refund_<order id>_<transaction id>`. |
-| `uninstall` | `installedAt` | Disables the source. |
-| `redact-shop` | `installedAt` | Accepts the erasure of the workspace and everything in it. |
+| `provision` | `installationGeneration` | One workspace (`shopify-<shopId>`) and one engine source per shop. Repeatable. Enables the source again. |
+| `order-event` | `installationGeneration`, `topic` (`orders/paid` or `order_transactions/create`), `body` (Shopify's exact body as a string) | Stores `purchase_<order id>` or `refund_<order id>_<transaction id>`. |
+| `uninstall` | `installationGeneration` | Disables the source. |
+| `redact-shop` | `installationGeneration` | Accepts the erasure of the workspace and everything in it. |
 | `redact-customer` | `body` | Accepts the erasure of the person and the named orders. |
 
 `provision` also answers `409 stale_installation` for an earlier installation, or for the one that was uninstalled.
@@ -65,3 +65,12 @@ state; look for `shopify_erasure_failed` in the logs.
 The source's default consent scope is `unknown`. An order does not mean the buyer consented. Without a consented browser
 event for the same order, the purchase is stored without the buyer's identity or order ID, and marketing destinations do
 not receive it.
+
+## Operations
+
+`/metrics` reports `connections_shopify_erasures_pending` and `connections_shopify_erasure_oldest_age_seconds`. An
+erasure that fails is tried again until it succeeds, so alert on a growing age and read the `shopify_erasure_failed`
+log lines.
+
+The retention pass (`pnpm prune`, the prune cron or `PRUNE_INTERVAL_MS`) deletes order body hashes older than 30 days.
+Shopify stops retrying a webhook long before that.

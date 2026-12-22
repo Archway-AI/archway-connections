@@ -23,9 +23,12 @@ export function retentionFromEnv(env: Record<string, string | undefined> = proce
 
 export type PruneResult = { log: number; deliveries: number; events: number };
 
+/** Far longer than Shopify retries a webhook (four hours), after which an order body is not sent again. */
+const SHOPIFY_ORDER_BODY_DAYS = 30;
+
 /**
  * Deletes, oldest first, in batches: delivery log rows older than `logDays`; finished deliveries (delivered, dead, dropped, skipped, blocked) not touched for `deliveriesDays`;
- * events older than `eventsDays` that no longer have any delivery. A pending or in-flight delivery is never deleted, and its event stays with it.
+ * events older than `eventsDays` that no longer have any delivery; Shopify order body hashes older than 30 days. A pending or in-flight delivery is never deleted, and its event stays with it.
  */
 export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETENTION, o: { batch?: number; maxBatches?: number } = {}): Promise<PruneResult> {
   const now = nowOf(deps);
@@ -45,6 +48,8 @@ export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETEN
     SELECT ctid FROM tracking_plan_windows WHERE minute < ${cutoff(1)} ORDER BY minute LIMIT ${batch})`));
   await loop(() => del(sql`DELETE FROM deferred_link_intents WHERE id IN (
     SELECT id FROM deferred_link_intents WHERE expires_at < ${now} OR (consumed_at IS NOT NULL AND consumed_at < ${cutoff(retention.logDays)}) ORDER BY expires_at LIMIT ${batch})`));
+  await loop(() => del(sql`DELETE FROM shopify_order_bodies WHERE sha256 IN (
+    SELECT sha256 FROM shopify_order_bodies WHERE created_at < ${cutoff(SHOPIFY_ORDER_BODY_DAYS)} ORDER BY created_at LIMIT ${batch})`));
   // The same statement records, per destination, how far back finished deliveries are gone. Replay reads it: an event older than that with no delivery row may have been delivered.
   const delCutoff = cutoff(retention.deliveriesDays);
   const dels = await loop(async () => (await deps.db.execute<{ n: number }>(sql`

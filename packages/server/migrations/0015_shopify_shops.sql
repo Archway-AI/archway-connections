@@ -2,7 +2,7 @@ CREATE TABLE IF NOT EXISTS "shopify_shops" (
 	"shop_id" text PRIMARY KEY NOT NULL,
 	"workspace_id" uuid NOT NULL UNIQUE REFERENCES "public"."workspaces"("id") ON DELETE cascade ON UPDATE no action,
 	"source_id" uuid NOT NULL REFERENCES "public"."sources"("id") ON DELETE cascade ON UPDATE no action,
-	"installed_at" timestamp with time zone NOT NULL,
+	"installation_generation" bigint NOT NULL CHECK ("installation_generation" > 0),
 	"erasing_at" timestamp with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL
 );
@@ -25,3 +25,5 @@ CREATE TABLE IF NOT EXISTS "shopify_order_bodies" (
 	"shop_workspace_id" uuid NOT NULL,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL
 );
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "shopify_order_bodies_created_ix" ON "shopify_order_bodies" USING btree ("created_at");

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import { createApp } from "../src/app.ts";
+import { pruneOnce } from "../src/lifecycle.ts";
+import { Metrics, renderMetrics } from "../src/metrics.ts";
 import { runShopifyErasures } from "../src/sources/shopify-shell-erasure.ts";
 import { signShopifyShellRequest } from "../src/sources/shopify-shell-bridge.ts";
 import { createTestApp, type TestApp } from "./helpers.ts";
@@ -11,8 +13,8 @@ const PREFIX = "/v1/host/shopify/shell";
 const A = { shopId: "1001", shopDomain: "alpha-store.myshopify.com" };
 const B = { shopId: "1002", shopDomain: "beta-store.myshopify.com" };
 const minutesAgo = (n: number) => new Date(Date.now() - n * 60_000).toISOString();
-const INSTALLED = "2026-01-01T00:00:00.000Z";
-const REINSTALLED = "2026-02-01T00:00:00.000Z";
+const INSTALLED = 1;
+const REINSTALLED = 2;
 
 const order = (id: string, over: Record<string, unknown> = {}) =>
   JSON.stringify({
@@ -38,7 +40,7 @@ describe("Shopify app bridge", () => {
   const post = async (action: string, body: unknown, o: { secret?: string; timestamp?: number; nonce?: string; on?: typeof app } = {}) => {
     const path = `${PREFIX}/${action}`;
     // Every action but a customer redaction names the installation it is about.
-    const sent = action === "redact-customer" ? body : { installedAt: INSTALLED, ...(body as object) };
+    const sent = action === "redact-customer" ? body : { installationGeneration: INSTALLED, ...(body as object) };
     const raw = JSON.stringify(sent);
     const timestamp = String(o.timestamp ?? Math.floor(Date.now() / 1000));
     const nonce = o.nonce ?? randomBytes(16).toString("hex");
@@ -180,7 +182,7 @@ describe("Shopify app bridge", () => {
     // Another app process still holding the uninstalled installation must not enable it.
     assert.equal((await post("provision", B)).json.error, "stale_installation");
     assert.equal((await paid(B, order("904"))).json.error, "source_disabled");
-    assert.equal((await post("provision", { ...B, installedAt: REINSTALLED })).status, 200);
+    assert.equal((await post("provision", { ...B, installationGeneration: REINSTALLED })).status, 200);
     assert.equal((await paid(B, order("904"))).json.status, "accepted");
   });
 
@@ -197,7 +199,7 @@ describe("Shopify app bridge", () => {
       holder.release();
     }
     assert.equal((await eventsOf(B)).filter((e) => e.event_id === "purchase_905").length, 0);
-    await post("provision", { ...B, installedAt: "2026-03-01T00:00:00.000Z" });
+    await post("provision", { ...B, installationGeneration: 3 });
   });
 
   it("limits by shop, so one busy store does not stop another", async () => {
@@ -273,7 +275,7 @@ describe("Shopify app bridge", () => {
     const erasure = runShopifyErasures(deps);
     await inSink;
     // The reported sequence: erasure paused in the copy, then the store is installed again and sells.
-    const reinstalled = { ...E, installedAt: REINSTALLED };
+    const reinstalled = { ...E, installationGeneration: REINSTALLED };
     for (const res of [await post("provision", reinstalled), await paid(reinstalled, order("31"))]) {
       assert.deepEqual([res.status, res.json.error], [503, "shop_erasing"]);
     }
@@ -307,7 +309,7 @@ describe("Shopify app bridge", () => {
   it("refuses an uninstall or a redaction about an earlier installation", async () => {
     const G = { shopId: "1008", shopDomain: "eta-store.myshopify.com" };
     await post("provision", G);
-    const newer = { ...G, installedAt: REINSTALLED };
+    const newer = { ...G, installationGeneration: REINSTALLED };
     // The first order of the new installation asks to be provisioned, which records it.
     assert.equal((await paid(newer, order("41"))).json.error, "shop_not_provisioned");
     await post("provision", newer);
@@ -317,6 +319,42 @@ describe("Shopify app bridge", () => {
     }
     assert.equal((await paid(newer, order("41"))).json.status, "accepted");
     assert.equal((await rows("select * from shopify_erasures")).length, 0);
+  });
+
+  it("keeps a store disabled when the uninstalled installation was never announced", async () => {
+    const H = { shopId: "1009", shopDomain: "theta-store.myshopify.com" };
+    await post("provision", H);
+    const newer = { ...H, installationGeneration: REINSTALLED };
+    assert.equal((await post("uninstall", newer)).status, 200);
+    assert.equal((await post("provision", newer)).json.error, "stale_installation");
+    assert.equal((await paid(H, order("51"))).json.error, "source_disabled");
+    assert.equal((await post("provision", { ...H, installationGeneration: 3 })).status, 200);
+    for (const installationGeneration of [0, 1.5, "1", undefined]) {
+      assert.equal((await post("provision", { ...H, installationGeneration })).status, 400, String(installationGeneration));
+    }
+  });
+
+  it("reports unfinished erasures to operators", async () => {
+    const gauges = async (now: Date) => (await renderMetrics(t.deps.db, new Metrics(), now)).match(/^connections_shopify_erasure\S* \S+$/gm);
+    assert.deepEqual(await gauges(new Date()), ["connections_shopify_erasures_pending 0", "connections_shopify_erasure_oldest_age_seconds 0"]);
+    const I = { shopId: "1010", shopDomain: "iota-store.myshopify.com" };
+    await post("provision", I);
+    await post("redact-shop", I);
+    const [pending, age] = (await gauges(new Date(Date.now() + 3_600_000)))!;
+    assert.equal(pending, "connections_shopify_erasures_pending 1");
+    assert.ok(Number(age!.split(" ")[1]) >= 3599, age);
+    await runShopifyErasures(t.deps);
+  });
+
+  it("prunes order body hashes only after Shopify has long stopped retrying", async () => {
+    const held = async () => (await rows("select 1 from shopify_order_bodies")).length;
+    const before = await held();
+    assert.ok(before > 0);
+    const days = (n: number) => ({ ...t.deps, ...later(n * 24 * 60) });
+    await pruneOnce(days(29));
+    assert.equal(await held(), before);
+    await pruneOnce(days(31), undefined, { batch: 1 });
+    assert.equal(await held(), 0);
   });
 
   it("erases a whole store and nothing else", async () => {
