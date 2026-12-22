@@ -7,7 +7,7 @@ const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_CUSTOMER_TOKEN_TTL_SEC = 86_400;
 const MAX_CLOCK_SKEW_SEC = 60;
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/; // eslint-disable-line no-control-regex
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/; // eslint-disable-line no-control-regex
 
 /** Validates a storefront navigation URL: permits only single-leading-slash relative paths (`/orders/1`) or credential-free `https:` URLs. */
 export function isSafeActionUrl(raw: string): boolean {
@@ -32,9 +32,16 @@ export const SafeActionUrlSchema = z
   .max(2048)
   .refine(isSafeActionUrl, { message: "action_url must be a relative /path or credential-free https:// URL" });
 
+/** True when `value` is a valid optional B2B account identifier: non-empty string, `<= 128` chars, no control characters. */
+export function isValidAccountId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 128 && !CONTROL_CHAR_RE.test(value);
+}
+
 export interface CustomerTokenClaims {
   readonly workspaceId: string;
   readonly profileId: string;
+  /** Optional B2B account scope (Intercom/Braze-style company). Absent on legacy tokens. */
+  readonly accountId?: string;
   readonly exp: number; // Unix seconds
   readonly iat: number; // Unix seconds
 }
@@ -47,7 +54,13 @@ const b64url = (input: string | Buffer): string => Buffer.from(input).toString("
 
 /** Mints a short-lived HMAC-SHA256 customer token bound strictly to `(workspaceId, profileId)`. */
 export function signCustomerToken(
-  params: { readonly workspaceId: string; readonly profileId: string; readonly ttlSec?: number; readonly nowSec?: number },
+  params: {
+    readonly workspaceId: string;
+    readonly profileId: string;
+    readonly accountId?: string;
+    readonly ttlSec?: number;
+    readonly nowSec?: number;
+  },
   secret: string,
 ): string {
   if (!secret || secret.length < 16) throw new Error("In-App signing secret must be at least 16 characters.");
@@ -57,6 +70,9 @@ export function signCustomerToken(
   if (!params.profileId || params.profileId.length > 128 || CONTROL_CHAR_RE.test(params.profileId)) {
     throw new Error("In-App customer token profileId must be a non-empty string.");
   }
+  if (params.accountId !== undefined && !isValidAccountId(params.accountId)) {
+    throw new Error("In-App customer token accountId must be a non-empty string of at most 128 characters without control characters.");
+  }
   const ttlSec = params.ttlSec ?? 900;
   if (!Number.isInteger(ttlSec) || ttlSec < 1 || ttlSec > MAX_CUSTOMER_TOKEN_TTL_SEC) {
     throw new Error(`In-App customer token ttlSec must be an integer between 1 and ${MAX_CUSTOMER_TOKEN_TTL_SEC}.`);
@@ -65,7 +81,15 @@ export function signCustomerToken(
   if (!Number.isFinite(iat)) throw new Error("In-App customer token nowSec must be finite.");
   const exp = iat + ttlSec;
   const header = b64url(JSON.stringify({ alg: "HS256", typ: "ARCHWAY-INBOX" }));
-  const payload = b64url(JSON.stringify({ workspaceId: params.workspaceId, profileId: params.profileId, iat, exp }));
+  const payload = b64url(
+    JSON.stringify({
+      workspaceId: params.workspaceId,
+      profileId: params.profileId,
+      ...(params.accountId !== undefined ? { accountId: params.accountId } : {}),
+      iat,
+      exp,
+    }),
+  );
   const sig = createHmac("sha256", secret).update(`${header}.${payload}`).digest("base64url");
   return `${header}.${payload}.${sig}`;
 }
@@ -82,7 +106,7 @@ function sameWorkspaceId(a: string, b: string): boolean {
 export function verifyCustomerToken(
   token: string | undefined | null,
   secret: string | readonly string[],
-  options: { readonly expectedWorkspaceId?: string; readonly nowSec?: number } = {},
+  options: { readonly expectedWorkspaceId?: string; readonly expectedAccountId?: string; readonly nowSec?: number } = {},
 ): TokenVerifyResult {
   const candidates = (typeof secret === "string" ? [secret] : secret).filter((s) => typeof s === "string" && s.length >= 16);
   if (candidates.length === 0) return { ok: false, status: 401, error: "invalid_signing_secret" };
@@ -140,6 +164,10 @@ export function verifyCustomerToken(
     return { ok: false, status: 401, error: "incomplete_claims" };
   }
 
+  if (parsed.accountId !== undefined && !isValidAccountId(parsed.accountId)) {
+    return { ok: false, status: 401, error: "invalid_claims" };
+  }
+
   const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
   if (parsed.exp <= parsed.iat || parsed.exp - parsed.iat > MAX_CUSTOMER_TOKEN_TTL_SEC) {
     return { ok: false, status: 401, error: "invalid_token_ttl" };
@@ -152,12 +180,16 @@ export function verifyCustomerToken(
   if (options.expectedWorkspaceId && !sameWorkspaceId(parsed.workspaceId, options.expectedWorkspaceId)) {
     return { ok: false, status: 403, error: "workspace_mismatch" };
   }
+  if (options.expectedAccountId !== undefined && parsed.accountId !== options.expectedAccountId) {
+    return { ok: false, status: 403, error: "account_mismatch" };
+  }
 
   return {
     ok: true,
     claims: {
       workspaceId: parsed.workspaceId,
       profileId: parsed.profileId,
+      ...(parsed.accountId !== undefined ? { accountId: parsed.accountId } : {}),
       iat: parsed.iat,
       exp: parsed.exp,
     },
@@ -172,6 +204,8 @@ export interface InAppCampaignRule {
   readonly allowAnonymous: boolean;
   readonly requiredAudienceIds: readonly string[];
   readonly excludedAudienceIds: readonly string[];
+  /** Optional B2B account allowlist; empty/omitted = unrestricted. */
+  readonly requiredAccountIds?: readonly string[];
   readonly triggerRule: {
     readonly eventName: string;
     readonly urlGlob?: string;
@@ -189,6 +223,7 @@ export interface InAppCampaignRule {
 export function evaluateInAppEligibility(params: {
   readonly campaigns: readonly InAppCampaignRule[];
   readonly isAnonymous: boolean;
+  readonly accountId?: string | null;
   readonly audiencesCache?: Readonly<Record<string, boolean>>;
   readonly nowIso?: string;
 }): InAppCampaignRule[] {
@@ -200,9 +235,11 @@ export function evaluateInAppEligibility(params: {
       if (c.status !== "live") return false;
       if (c.startsAt && Date.parse(c.startsAt) > nowMs) return false;
       if (c.endsAt && Date.parse(c.endsAt) <= nowMs) return false;
+      const requiredAccounts = c.requiredAccountIds ?? [];
       if (params.isAnonymous) {
-        return c.allowAnonymous && c.requiredAudienceIds.length === 0;
+        return c.allowAnonymous && c.requiredAudienceIds.length === 0 && requiredAccounts.length === 0;
       }
+      if (requiredAccounts.length > 0 && (!params.accountId || !requiredAccounts.includes(params.accountId))) return false;
       for (const reqId of c.requiredAudienceIds) {
         if (!Object.hasOwn(memberships, reqId) || memberships[reqId] !== true) return false;
       }

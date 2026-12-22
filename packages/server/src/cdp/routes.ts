@@ -9,6 +9,7 @@ import {
   DATA_GRAPH_USES,
   evaluateColumnAccess,
   evaluateInAppEligibility,
+  isValidAccountId,
   isGovernedDataGraph,
   isSafeActionUrl,
   JourneyGraphSchema,
@@ -348,12 +349,13 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
     let workspaceId: string;
     let isAnonymous = true;
     let eligibleProfileId: string | null = null;
+    let eligibleAccountId: string | null = null;
     let rateKey: string;
 
     if (tok) {
       const v = verifyCustomerToken(tok, secrets(), { expectedWorkspaceId: wsCheck.workspaceId, nowSec });
       if (!v.ok) return c.json({ error: v.error }, v.status);
-      if (!UUID_RE.test(v.claims.workspaceId) || !UUID_RE.test(v.claims.profileId)) {
+      if (!UUID_RE.test(v.claims.workspaceId) || !UUID_RE.test(v.claims.profileId) || (v.claims.accountId !== undefined && !isValidAccountId(v.claims.accountId))) {
         return c.json({ error: "invalid_claims" }, 401);
       }
       const gate = shopperLimiter.take(`elig:p:${canonicalUuid(v.claims.workspaceId)}:${canonicalUuid(v.claims.profileId)}`, SHOPPER_RATE_LIMIT_PER_MIN, now.getTime());
@@ -364,6 +366,7 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
       workspaceId = v.claims.workspaceId;
       isAnonymous = false;
       eligibleProfileId = v.claims.profileId;
+      eligibleAccountId = v.claims.accountId ?? null;
     } else {
       const wsHeader = wsCheck.workspaceId ?? "";
       const cid = (c.req.header("x-archway-cid") ?? "").trim();
@@ -399,6 +402,7 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
     const audiencesCache = (rows[0]?.audiences_cache ?? {}) as Record<string, boolean>;
     const readAudienceIds = (input: unknown, governed: unknown): string[] =>
       Array.isArray(input) ? (input as string[]).map((id) => governed ? id.toLowerCase() : id) : [];
+    const readAccountIds = (input: unknown): string[] => (Array.isArray(input) ? input.filter(isValidAccountId) : []);
     const campaigns: InAppCampaignRule[] = rows.map((r) => ({
       campaignId: String(r.campaign_id),
       name: String(r.name),
@@ -407,6 +411,7 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
       allowAnonymous: Boolean(r.allow_anonymous),
       requiredAudienceIds: readAudienceIds(r.required_audience_ids, r.governed),
       excludedAudienceIds: readAudienceIds(r.excluded_audience_ids, r.governed),
+      requiredAccountIds: readAccountIds((r.trigger_rule as { requiredAccountIds?: unknown; required_account_ids?: unknown } | null)?.required_account_ids ?? (r.trigger_rule as { requiredAccountIds?: unknown } | null)?.requiredAccountIds ?? r.required_account_ids),
       triggerRule: (r.trigger_rule ?? { eventName: "page_view" }) as InAppCampaignRule["triggerRule"],
       elements: Array.isArray(r.elements_json) ? (r.elements_json as Record<string, unknown>[]) : [],
       minTriggerIntervalSec: Number(r.min_trigger_interval_sec ?? 86_400),
@@ -415,8 +420,11 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
       endsAt: r.ends_at instanceof Date ? r.ends_at.toISOString() : typeof r.ends_at === "string" ? r.ends_at : null,
     }));
 
-    const eligible = evaluateInAppEligibility({ campaigns, isAnonymous, audiencesCache, nowIso: now.toISOString() }).map(
-      ({ requiredAudienceIds: _req, excludedAudienceIds: _excl, ...publicRule }) => publicRule,
+    const eligible = evaluateInAppEligibility({ campaigns, isAnonymous, accountId: eligibleAccountId, audiencesCache, nowIso: now.toISOString() }).map(
+      ({ requiredAudienceIds: _req, excludedAudienceIds: _excl, requiredAccountIds: _acct, ...publicRule }) => {
+        const { required_account_ids: _snake, requiredAccountIds: _camel, ...publicTrigger } = (publicRule.triggerRule ?? {}) as Record<string, unknown>;
+        return { ...publicRule, triggerRule: publicTrigger as InAppCampaignRule["triggerRule"] };
+      },
     );
     return c.json({ campaigns: eligible });
   });
@@ -432,7 +440,7 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
       nowSec: Math.floor(now.getTime() / 1000),
     });
     if (!v.ok) return c.json({ error: v.error }, v.status);
-    if (!UUID_RE.test(v.claims.workspaceId) || !UUID_RE.test(v.claims.profileId)) {
+    if (!UUID_RE.test(v.claims.workspaceId) || !UUID_RE.test(v.claims.profileId) || (v.claims.accountId !== undefined && !isValidAccountId(v.claims.accountId))) {
       return c.json({ error: "invalid_claims" }, 401);
     }
     const gate = shopperLimiter.take(`inbox:${canonicalUuid(v.claims.workspaceId)}:${canonicalUuid(v.claims.profileId)}`, SHOPPER_RATE_LIMIT_PER_MIN, now.getTime());
@@ -528,7 +536,7 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
       nowSec: Math.floor(now.getTime() / 1000),
     });
     if (!v.ok) return c.json({ error: v.error }, v.status);
-    if (!UUID_RE.test(v.claims.workspaceId) || !UUID_RE.test(v.claims.profileId)) {
+    if (!UUID_RE.test(v.claims.workspaceId) || !UUID_RE.test(v.claims.profileId) || (v.claims.accountId !== undefined && !isValidAccountId(v.claims.accountId))) {
       return c.json({ error: "invalid_claims" }, 401);
     }
     const gate = shopperLimiter.take(`inbox:${canonicalUuid(v.claims.workspaceId)}:${canonicalUuid(v.claims.profileId)}`, SHOPPER_RATE_LIMIT_PER_MIN, now.getTime());
@@ -605,7 +613,7 @@ export function mountShopperInAppRoutes<E extends object>(app: Hono<E>, deps: De
       nowSec: Math.floor(now.getTime() / 1000),
     });
     if (!v.ok) return c.json({ error: v.error }, v.status);
-    if (!UUID_RE.test(v.claims.workspaceId) || !UUID_RE.test(v.claims.profileId)) {
+    if (!UUID_RE.test(v.claims.workspaceId) || !UUID_RE.test(v.claims.profileId) || (v.claims.accountId !== undefined && !isValidAccountId(v.claims.accountId))) {
       return c.json({ error: "invalid_claims" }, 401);
     }
     const gate = shopperLimiter.take(`inbox:${canonicalUuid(v.claims.workspaceId)}:${canonicalUuid(v.claims.profileId)}`, SHOPPER_RATE_LIMIT_PER_MIN, now.getTime());
@@ -811,7 +819,7 @@ export function mountAdminCdpRoutes(
         allow_anonymous: z.boolean().default(false),
         required_audience_ids: z.array(z.string().min(1).max(128)).max(50).default([]),
         excluded_audience_ids: z.array(z.string().min(1).max(128)).max(50).default([]),
-        trigger_rule: z.object({ eventName: z.string().min(1).max(128), urlGlob: z.string().max(512).optional(), delaySec: z.number().int().min(0).max(86_400).optional() }),
+        trigger_rule: z.object({ eventName: z.string().min(1).max(128), urlGlob: z.string().max(512).optional(), delaySec: z.number().int().min(0).max(86_400).optional(), required_account_ids: z.array(z.string().min(1).max(128).refine(isValidAccountId)).max(50).optional() }),
         elements: z.array(z.record(z.string(), z.unknown())).max(50).default([]),
       })
       .safeParse(await c.req.json().catch(() => null));
