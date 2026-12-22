@@ -89,7 +89,8 @@ async function erasureGauges(db: Db, now: Date): Promise<string[]> {
   const res = await db.execute<{ pending: number; oldest_s: number }>(sql`
     select count(*)::int as pending,
       coalesce(greatest(0, extract(epoch from (${now}::timestamptz - min(created_at)))), 0)::float8 as oldest_s
-    from shopify_erasures`);
+    from shopify_erasures
+    where first_pass_at is null or attempts > 0`);
   const { pending, oldest_s } = res.rows[0]!;
   return [
     "# HELP connections_shopify_erasures_pending Accepted Shopify redactions that are not finished.", "# TYPE connections_shopify_erasures_pending gauge",

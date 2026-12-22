@@ -10,13 +10,15 @@ import { errorFacts } from "../safe-error.ts";
 import { unseal } from "../secrets.ts";
 
 const LEASE_MS = 15 * 60_000;
+/** A worker that claimed a delivery before the erasure can still write a copy for a while. Far longer than its lease. */
+const SWEEP_DELAY_MS = 30 * 60_000;
 const RETRY_BASE_MS = 30_000;
 const RETRY_CAP_MS = 60 * 60_000;
 export const SHOPIFY_ERASURE_POLL_MS = 5_000;
 
 export type CustomerRedaction = { subject: PersonSubject; orderIds: string[] };
 
-type Claimed = { id: string; shopId: string; workspaceId: string; kind: "shop" | "customer"; payloadSealed: string | null; attempts: number };
+type Claimed = { id: string; shopId: string; workspaceId: string; kind: "shop" | "customer"; payloadSealed: string | null; attempts: number; swept: boolean };
 
 async function claim(deps: Deps): Promise<Claimed | undefined> {
   const now = nowOf(deps);
@@ -26,7 +28,8 @@ async function claim(deps: Deps): Promise<Claimed | undefined> {
     WHERE id = (SELECT id FROM shopify_erasures
                 WHERE run_after <= ${at}::timestamptz AND (leased_until IS NULL OR leased_until < ${at}::timestamptz)
                 ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
-    RETURNING id, shop_id AS "shopId", shop_workspace_id AS "workspaceId", kind, payload_sealed AS "payloadSealed", attempts`);
+    RETURNING id, shop_id AS "shopId", shop_workspace_id AS "workspaceId", kind, payload_sealed AS "payloadSealed", attempts,
+      first_pass_at IS NOT NULL AS swept`);
   return result.rows[0];
 }
 
@@ -59,7 +62,14 @@ export async function runShopifyErasures(deps: Deps): Promise<{ done: number; fa
   for (let job = await claim(deps); job; job = await claim(deps)) {
     try {
       await erase(deps, job);
-      await deps.db.delete(shopifyErasures).where(eq(shopifyErasures.id, job.id));
+      if (!job.swept && deps.erasureSinks?.length) {
+        const now = nowOf(deps);
+        await deps.db.update(shopifyErasures)
+          .set({ firstPassAt: now, attempts: 0, leasedUntil: null, runAfter: new Date(now.getTime() + SWEEP_DELAY_MS) })
+          .where(eq(shopifyErasures.id, job.id));
+      } else {
+        await deps.db.delete(shopifyErasures).where(eq(shopifyErasures.id, job.id));
+      }
       result.done++;
     } catch (err) {
       const delay = Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** Math.min(job.attempts - 1, 12));

@@ -66,11 +66,23 @@ The source's default consent scope is `unknown`. An order does not mean the buye
 event for the same order, the purchase is stored without the buyer's identity or order ID, and marketing destinations do
 not receive it.
 
+## Refunds in the buyer's currency
+
+A refund transaction carries the currency the buyer paid in, and no amount in the shop's currency. Scoring converts
+it at the ratio of the order's own two totals, which the paid order carries, so a full refund nets to zero. It does
+not follow a later exchange rate. A refund in any other currency is left out, and the score computation reports how
+many as `unconvertedRefunds`.
+
 ## Operations
 
 `/metrics` reports `connections_shopify_erasures_pending` and `connections_shopify_erasure_oldest_age_seconds`. An
 erasure that fails is tried again until it succeeds, so alert on a growing age and read the `shopify_erasure_failed`
 log lines.
+
+With copies outside Postgres configured, each erasure runs a second time 30 minutes after it first succeeds, to remove
+anything a worker was still writing. The row stays until then. It does not count in the two metrics unless that second
+pass fails. The second pass of a customer redaction covers the named orders and the buyer's own identifiers, not other
+identifiers that had been linked to them.
 
 The retention pass (`pnpm prune`, the prune cron or `PRUNE_INTERVAL_MS`) deletes order body hashes older than 30 days.
 Shopify stops retrying a webhook long before that.

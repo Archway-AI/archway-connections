@@ -221,7 +221,7 @@ describe("Shopify app bridge", () => {
     assert.deepEqual(await runShopifyErasures(t.deps), { done: 1, failed: 0 });
     assert.ok(!(await eventsOf(A)).some((e) => e.event_id === "purchase_901"));
     assert.ok((await eventsOf(B)).length > 0);
-    assert.equal((await rows("select * from shopify_erasures")).length, 0);
+    assert.equal((await rows("select * from shopify_erasures where first_pass_at is null")).length, 0);
     assert.equal((await post("redact-customer", { shopId: "4040", shopDomain: "none.myshopify.com", body })).json.status, "skipped_unknown_shop");
   });
 
@@ -258,6 +258,29 @@ describe("Shopify app bridge", () => {
     state.failing = false;
     assert.deepEqual(await runShopifyErasures({ ...deps, ...later(2) }), { done: 1, failed: 0 });
     assert.deepEqual(calls, [["31337"]]);
+  });
+
+  it("sweeps the copies outside Postgres again, after writers that were already running", async () => {
+    const { calls, state, deps } = fakeSink();
+    const H = { shopId: "1019", shopDomain: "swept-store.myshopify.com" };
+    await runShopifyErasures({ ...deps, ...later(60) }); // sweeps left by earlier tests
+    calls.length = 0;
+    await post("provision", H);
+    await post("redact-customer", { ...H, body: JSON.stringify({ customer: {}, orders_to_redact: [5] }) });
+    await post("redact-shop", H);
+    assert.deepEqual(await runShopifyErasures(deps), { done: 2, failed: 0 });
+    assert.equal(await workspaceOf(H), undefined);
+    const first = calls.splice(0);
+    // A copy written now, by a worker that held a claimed batch, is only removed by the next pass.
+    assert.deepEqual(await runShopifyErasures({ ...deps, ...later(20) }), { done: 0, failed: 0 });
+    assert.match(await renderMetrics(t.db, new Metrics()), /^connections_shopify_erasures_pending 0$/m);
+    state.failing = true;
+    assert.deepEqual(await runShopifyErasures({ ...deps, ...later(31) }), { done: 1, failed: 1 }, "the redaction of a gone store has nothing left");
+    assert.match(await renderMetrics(t.db, new Metrics()), /^connections_shopify_erasures_pending 1$/m);
+    state.failing = false;
+    assert.deepEqual(await runShopifyErasures({ ...deps, ...later(120) }), { done: 1, failed: 0 });
+    assert.ok(first.includes("workspace") && calls.includes("workspace"));
+    assert.deepEqual(await rows("select * from shopify_erasures where shop_id = $1", [H.shopId]), []);
   });
 
   it("takes no provision or order while a store is being erased, and works again afterwards", async () => {
@@ -318,7 +341,7 @@ describe("Shopify app bridge", () => {
       assert.equal((await post(action, G)).json.error, "stale_installation");
     }
     assert.equal((await paid(newer, order("41"))).json.status, "accepted");
-    assert.equal((await rows("select * from shopify_erasures")).length, 0);
+    assert.equal((await rows("select * from shopify_erasures where first_pass_at is null")).length, 0);
   });
 
   it("keeps a store disabled when the uninstalled installation was never announced", async () => {

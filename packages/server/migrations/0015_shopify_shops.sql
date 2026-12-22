@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS "shopify_erasures" (
 	"attempts" integer DEFAULT 0 NOT NULL,
 	"run_after" timestamp with time zone NOT NULL,
 	"leased_until" timestamp with time zone,
+	"first_pass_at" timestamp with time zone,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
