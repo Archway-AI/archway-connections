@@ -44,6 +44,34 @@ export const shopifyShops = pgTable("shopify_shops", {
   shopId: text("shop_id").primaryKey(),
   workspaceId: uuid("workspace_id").notNull().unique().references(() => workspaces.id, { onDelete: "cascade" }),
   sourceId: uuid("source_id").notNull().references(() => sources.id, { onDelete: "cascade" }),
+  /** When the app's newest known installation of this shop began. A request about an older one is stale. */
+  installedAt: ts("installed_at").notNull(),
+  /** Set, and committed, before a shop redaction deletes anything. The shop takes no provision or order while it is set. */
+  erasingAt: ts("erasing_at"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+});
+
+/**
+ * Accepted Shopify redactions that are not finished. No column is named `workspace_id`, so erasing the workspace leaves
+ * the request in place until it completes.
+ */
+export const shopifyErasures = pgTable("shopify_erasures", {
+  id: id(),
+  shopId: text("shop_id").notNull(),
+  shopWorkspaceId: uuid("shop_workspace_id").notNull(),
+  kind: text("kind").$type<"shop" | "customer">().notNull(),
+  payloadSealed: text("payload_sealed"),
+  attempts: integer("attempts").notNull().default(0),
+  runAfter: ts("run_after").notNull(),
+  leasedUntil: ts("leased_until"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+});
+
+/** Which shop first sent each order body. Shopify signs the body and not the shop header. */
+export const shopifyOrderBodies = pgTable("shopify_order_bodies", {
+  sha256: text("sha256").primaryKey(),
+  shopId: text("shop_id").notNull(),
+  shopWorkspaceId: uuid("shop_workspace_id").notNull(),
   createdAt: ts("created_at").notNull().defaultNow(),
 });
 

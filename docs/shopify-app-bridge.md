@@ -17,22 +17,48 @@ Freshness is judged on the signature's timestamp. The order's own date is never 
 
 ## Actions
 
-Every body carries `shopId` (digits) and `shopDomain` (`*.myshopify.com`).
+Every body carries `shopId` (digits) and `shopDomain` (`*.myshopify.com`). All but `redact-customer` also carry
+`installedAt`, the time the app's current installation of the store began. A request older than the newest one seen is
+about an earlier installation.
 
 | Path | Other fields | Effect |
 | --- | --- | --- |
-| `provision` | none | One workspace (`shopify-<shopId>`) and one engine source per shop. Repeatable. Enables the source again. |
-| `order-event` | `topic` (`orders/paid` or `refunds/create`), `body` (Shopify's exact body as a string) | Stores `purchase_<order id>` or `refund_<order id>_<refund id>`. |
-| `uninstall` | none | Disables the source. |
-| `redact-shop` | `confirmedNotLive` | Erases the workspace and everything in it. |
-| `redact-customer` | `body` | Erases the person and the named orders. |
+| `provision` | `installedAt` | One workspace (`shopify-<shopId>`) and one engine source per shop. Repeatable. Enables the source again. |
+| `order-event` | `installedAt`, `topic` (`orders/paid` or `order_transactions/create`), `body` (Shopify's exact body as a string) | Stores `purchase_<order id>` or `refund_<order id>_<transaction id>`. |
+| `uninstall` | `installedAt` | Disables the source. |
+| `redact-shop` | `installedAt` | Accepts the erasure of the workspace and everything in it. |
+| `redact-customer` | `body` | Accepts the erasure of the person and the named orders. |
+
+`provision` also answers `409 stale_installation` for an earlier installation, or for the one that was uninstalled.
 
 `provision` answers `409 workspace_conflict` when the shop domain or slug belongs to a workspace this bridge did not
-create. An administrator must free that domain first.
+create. An administrator must free that domain first. `uninstall` and `redact-shop` answer `409 stale_installation`
+for an earlier installation.
 
 `order-event` answers `404 shop_not_provisioned` or `409 source_disabled` so the app can provision and send again.
-A `200` is final, including `duplicate` and a recorded mapping rejection (see `engine-rejections`). Limits apply per
-shop, through the source's `rate_limit_per_minute`.
+A `200` is final, including `duplicate`, `ignored` and a recorded mapping rejection (see `engine-rejections`). Limits
+apply per shop, through the source's `rate_limit_per_minute`.
+
+## Refunds
+
+Only a refund transaction with status `success` counts. Shopify creates a refund once, possibly while its money is
+pending, and announces a transaction when it is created or settles. So the app forwards transactions and not refunds.
+Other transactions are answered `ignored`.
+
+## Which store an order belongs to
+
+Shopify signs the order body but not the shop header. An order whose status URL names another shop id, and any body
+already received for another shop, are answered `409 order_shop_mismatch`.
+
+## Redaction
+
+`redact-shop` and `redact-customer` store the request and answer before anything is deleted. The server process runs
+stored requests, retries failures with a delay of up to one hour, and resumes them after a restart. A request left by a
+stopped process is taken again after 15 minutes. A customer request is stored encrypted and removed when done.
+
+While a store is being erased, `provision` and `order-event` answer `503 shop_erasing`. The store can be provisioned
+again as a new workspace once the erasure completes. A copy outside Postgres that keeps failing keeps the store in this
+state; look for `shopify_erasure_failed` in the logs.
 
 ## Consent
 

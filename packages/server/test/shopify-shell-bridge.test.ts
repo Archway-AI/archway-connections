@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import { createApp } from "../src/app.ts";
+import { runShopifyErasures } from "../src/sources/shopify-shell-erasure.ts";
 import { signShopifyShellRequest } from "../src/sources/shopify-shell-bridge.ts";
 import { createTestApp, type TestApp } from "./helpers.ts";
 
@@ -10,17 +11,19 @@ const PREFIX = "/v1/host/shopify/shell";
 const A = { shopId: "1001", shopDomain: "alpha-store.myshopify.com" };
 const B = { shopId: "1002", shopDomain: "beta-store.myshopify.com" };
 const minutesAgo = (n: number) => new Date(Date.now() - n * 60_000).toISOString();
+const INSTALLED = "2026-01-01T00:00:00.000Z";
+const REINSTALLED = "2026-02-01T00:00:00.000Z";
 
 const order = (id: string, over: Record<string, unknown> = {}) =>
   JSON.stringify({
     id: "__ID__", order_number: 1001, currency: "USD", total_price: "25.00", processed_at: minutesAgo(1),
     email: "buyer@example.com", customer: { id: 7001, email: "buyer@example.com" },
-    order_status_url: "https://alpha-store.myshopify.com/1/orders/x/authenticate?key=order-access-key",
+    order_status_url: "https://alpha-store.myshopify.com/orders/x/authenticate?key=order-access-key",
     line_items: [{ product_id: 5, variant_id: 6, quantity: 1, price: "25.00" }], ...over,
   }).replace('"__ID__"', id);
 
-const refund = (orderId: string, refundId: string) =>
-  `{"id":${refundId},"order_id":${orderId},"processed_at":"${minutesAgo(1)}","transactions":[{"kind":"refund","status":"success","amount":"5.00","currency":"USD"}]}`;
+const transaction = (orderId: string, transactionId: string, over: { kind?: string; status?: string } = {}) =>
+  `{"id":${transactionId},"order_id":${orderId},"kind":"${over.kind ?? "refund"}","status":"${over.status ?? "success"}","amount":"5.00","currency":"USD","processed_at":"${minutesAgo(1)}"}`;
 
 describe("Shopify app bridge", () => {
   let t: TestApp;
@@ -34,7 +37,9 @@ describe("Shopify app bridge", () => {
 
   const post = async (action: string, body: unknown, o: { secret?: string; timestamp?: number; nonce?: string; on?: typeof app } = {}) => {
     const path = `${PREFIX}/${action}`;
-    const raw = JSON.stringify(body);
+    // Every action but a customer redaction names the installation it is about.
+    const sent = action === "redact-customer" ? body : { installedAt: INSTALLED, ...(body as object) };
+    const raw = JSON.stringify(sent);
     const timestamp = String(o.timestamp ?? Math.floor(Date.now() / 1000));
     const nonce = o.nonce ?? randomBytes(16).toString("hex");
     const signature = signShopifyShellRequest(o.secret ?? SECRET, { path, timestamp, nonce, body: raw });
@@ -45,7 +50,7 @@ describe("Shopify app bridge", () => {
     return { status: res.status, json: (await res.json().catch(() => ({}))) as Record<string, string | number> };
   };
   const paid = (s: typeof A, body: string) => post("order-event", { ...s, topic: "orders/paid", body });
-  const refunded = (s: typeof A, body: string) => post("order-event", { ...s, topic: "refunds/create", body });
+  const refunded = (s: typeof A, body: string) => post("order-event", { ...s, topic: "order_transactions/create", body });
   const rows = async (sql: string, params: unknown[] = []) => (await t.pool.query(sql, params)).rows;
   const eventsOf = (s: typeof A) =>
     rows(
@@ -129,7 +134,7 @@ describe("Shopify app bridge", () => {
   it("keeps large numeric IDs exactly, for a paid order and its refund", async () => {
     const id = "9007199254740993";
     assert.equal((await paid(A, order(id))).json.status, "accepted");
-    assert.equal((await refunded(A, refund(id, "9007199254740995"))).json.status, "accepted");
+    assert.equal((await refunded(A, transaction(id, "9007199254740995"))).json.status, "accepted");
     const stored = (await eventsOf(A)).filter((e) => e.event_id.includes(id));
     assert.deepEqual(stored.map((e) => [e.event_id, e.event_name, e.payload.properties.value_minor]), [
       [`purchase_${id}`, "purchase", 2500],
@@ -145,12 +150,37 @@ describe("Shopify app bridge", () => {
     assert.equal((await rows("select * from engine_rejections where code = 'unmapped_payload'")).length, 1);
   });
 
+  it("counts a refund only once its transaction has settled", async () => {
+    await paid(A, order("950"));
+    for (const [n, over] of [["1", { status: "failure" }], ["2", { status: "pending" }], ["3", { kind: "sale" }]] as const) {
+      assert.equal((await refunded(A, transaction("950", n, over))).json.status, "ignored");
+    }
+    // The same transaction, announced again when it settles.
+    const settled = transaction("950", "2");
+    assert.equal((await refunded(A, settled)).json.status, "accepted");
+    assert.equal((await refunded(A, settled)).json.status, "duplicate");
+    assert.deepEqual((await eventsOf(A)).filter((e) => e.event_id.startsWith("refund_950_")).map((e) => e.event_id), ["refund_950_2"]);
+  });
+
+  it("refuses one store's signed body sent as another store", async () => {
+    const named = order("960", { order_status_url: `https://alpha-store.myshopify.com/${A.shopId}/orders/x/authenticate?key=k` });
+    assert.equal((await paid(B, named)).json.error, "order_shop_mismatch", "the status URL names the other shop");
+    assert.equal((await paid(A, named)).json.status, "accepted");
+    const unnamed = transaction("960", "77");
+    assert.equal((await refunded(A, unnamed)).json.status, "accepted");
+    assert.equal((await refunded(B, unnamed)).json.error, "order_shop_mismatch", "a body already seen for the other shop");
+    assert.ok(!(await eventsOf(B)).some((e) => e.event_id.includes("960")));
+  });
+
   it("disables on uninstall and enables again on reinstall", async () => {
     assert.equal((await post("uninstall", B)).status, 200);
     const refused = await paid(B, order("904"));
     assert.equal(refused.status, 409);
     assert.equal(refused.json.error, "source_disabled");
-    assert.equal((await post("provision", B)).status, 200);
+    // Another app process still holding the uninstalled installation must not enable it.
+    assert.equal((await post("provision", B)).json.error, "stale_installation");
+    assert.equal((await paid(B, order("904"))).json.error, "source_disabled");
+    assert.equal((await post("provision", { ...B, installedAt: REINSTALLED })).status, 200);
     assert.equal((await paid(B, order("904"))).json.status, "accepted");
   });
 
@@ -167,7 +197,7 @@ describe("Shopify app bridge", () => {
       holder.release();
     }
     assert.equal((await eventsOf(B)).filter((e) => e.event_id === "purchase_905").length, 0);
-    await post("provision", B);
+    await post("provision", { ...B, installedAt: "2026-03-01T00:00:00.000Z" });
   });
 
   it("limits by shop, so one busy store does not stop another", async () => {
@@ -179,63 +209,129 @@ describe("Shopify app bridge", () => {
     assert.equal((await paid(A, order("906"))).status, 200);
   });
 
-  it("erases a customer's orders, including those stored without identity", async () => {
+  it("stores a customer redaction, answers, and erases the orders stored without identity", async () => {
     assert.ok((await eventsOf(A)).some((e) => e.event_id === "purchase_901"));
     const body = JSON.stringify({ customer: { id: 7001, email: "buyer@example.com" }, orders_to_redact: [901] });
     const res = await post("redact-customer", { ...A, body });
-    assert.equal(res.status, 200);
-    assert.equal(res.json.order_events_deleted, 1);
+    assert.deepEqual([res.status, res.json.status], [200, "accepted"]);
+    const stored = JSON.stringify(await rows("select * from shopify_erasures"));
+    assert.ok(!stored.includes("buyer@example.com"), "the stored request is sealed");
+    assert.deepEqual(await runShopifyErasures(t.deps), { done: 1, failed: 0 });
     assert.ok(!(await eventsOf(A)).some((e) => e.event_id === "purchase_901"));
     assert.ok((await eventsOf(B)).length > 0);
+    assert.equal((await rows("select * from shopify_erasures")).length, 0);
     assert.equal((await post("redact-customer", { shopId: "4040", shopDomain: "none.myshopify.com", body })).json.status, "skipped_unknown_shop");
   });
 
-  it("asks copies outside Postgres to erase by order number, and retries when one fails", async () => {
+  const later = (minutes: number) => ({ now: () => new Date(Date.now() + minutes * 60_000) });
+  /** A copy outside Postgres that records what it was asked, and can fail or stop half way. */
+  const fakeSink = () => {
     const calls: unknown[] = [];
-    let failing = true;
-    const withSink = createApp({
-      ...t.deps, shopifyShellSecret: SECRET,
+    const state = { failing: false, gate: undefined as Promise<void> | undefined, entered: () => {} };
+    const step = async () => {
+      state.entered();
+      await state.gate;
+      if (state.failing) throw new Error("sink down");
+    };
+    const deps = {
+      ...t.deps,
       erasureSinks: [{
         name: "fake",
-        erase: async (input) => {
-          if (failing) throw new Error("sink down");
-          calls.push(input.orderIds);
-        },
-        eraseWorkspace: async (workspaceId) => {
-          if (failing) throw new Error("sink down");
-          assert.equal((await rows("select 1 from workspaces where id = $1", [workspaceId])).length, 1, "the sink goes before Postgres");
-          calls.push("workspace");
-        },
+        erase: async (input: { orderIds?: readonly string[] }) => { await step(); calls.push(input.orderIds); },
+        eraseWorkspace: async () => { await step(); calls.push("workspace"); },
       }],
-    });
+    };
+    return { calls, state, deps };
+  };
+
+  it("keeps a redaction until the copies outside Postgres are erased", async () => {
+    const { calls, state, deps } = fakeSink();
     const D = { shopId: "1005", shopDomain: "delta-store.myshopify.com" };
     await post("provision", D);
     // Order 31337 is not in Postgres, as after retention pruning.
-    const body = JSON.stringify({ customer: {}, orders_to_redact: [31337] });
-    assert.equal((await post("redact-customer", { ...D, body }, { on: withSink })).status, 500);
-    failing = false;
-    assert.equal((await post("redact-customer", { ...D, body }, { on: withSink })).status, 200);
-    failing = true;
-    assert.equal((await post("redact-shop", { ...D, confirmedNotLive: true }, { on: withSink })).status, 500);
-    assert.ok(await workspaceOf(D), "a failed sink leaves the workspace for the retry");
-    failing = false;
-    assert.equal((await post("redact-shop", { ...D, confirmedNotLive: true }, { on: withSink })).status, 200);
-    assert.deepEqual(calls, [["31337"], "workspace"]);
+    await post("redact-customer", { ...D, body: JSON.stringify({ customer: {}, orders_to_redact: [31337] }) });
+    state.failing = true;
+    assert.deepEqual(await runShopifyErasures(deps), { done: 0, failed: 1 });
+    assert.deepEqual(await runShopifyErasures(deps), { done: 0, failed: 0 }, "it backs off");
+    state.failing = false;
+    assert.deepEqual(await runShopifyErasures({ ...deps, ...later(2) }), { done: 1, failed: 0 });
+    assert.deepEqual(calls, [["31337"]]);
   });
 
-  it("erases a whole uninstalled store and nothing else, and never an active one", async () => {
+  it("takes no provision or order while a store is being erased, and works again afterwards", async () => {
+    const { state, deps } = fakeSink();
+    const E = { shopId: "1006", shopDomain: "epsilon-store.myshopify.com" };
+    const first = (await post("provision", E)).json.workspaceId;
+    await post("uninstall", E);
+    await t.pool.query("insert into destinations (workspace_id, type, name, enabled) values ($1, 'ga4', 'ga4', true)", [first]);
+    assert.equal((await post("redact-shop", E)).json.status, "accepted");
+    assert.deepEqual(await rows("select enabled from destinations where workspace_id = $1", [first]), [{ enabled: false }]);
+
+    let open!: () => void;
+    state.gate = new Promise<void>((resolve) => { open = resolve; });
+    const inSink = new Promise<void>((resolve) => { state.entered = resolve; });
+    const erasure = runShopifyErasures(deps);
+    await inSink;
+    // The reported sequence: erasure paused in the copy, then the store is installed again and sells.
+    const reinstalled = { ...E, installedAt: REINSTALLED };
+    for (const res of [await post("provision", reinstalled), await paid(reinstalled, order("31"))]) {
+      assert.deepEqual([res.status, res.json.error], [503, "shop_erasing"]);
+    }
+    assert.equal((await post("redact-shop", E)).json.status, "accepted", "a repeated request adds nothing");
+    open();
+    assert.deepEqual(await erasure, { done: 1, failed: 0 });
+
+    const again = await post("provision", reinstalled);
+    assert.equal(again.json.status, "created");
+    assert.notEqual(again.json.workspaceId, first);
+    assert.equal((await paid(reinstalled, order("31"))).json.status, "accepted");
+    assert.deepEqual(await runShopifyErasures(deps), { done: 0, failed: 0 });
+    assert.equal((await eventsOf(E)).length, 1);
+  });
+
+  it("resumes an erasure whose process died", async () => {
+    const { deps, state } = fakeSink();
+    const F = { shopId: "1007", shopDomain: "zeta-store.myshopify.com" };
+    await post("provision", F);
+    await post("redact-shop", F);
+    state.gate = new Promise<void>(() => {});
+    const inSink = new Promise<void>((resolve) => { state.entered = resolve; });
+    void runShopifyErasures(deps);
+    await inSink;
+    assert.deepEqual(await runShopifyErasures(t.deps), { done: 0, failed: 0 }, "the lease holds");
+    assert.deepEqual(await runShopifyErasures({ ...t.deps, ...later(20) }), { done: 1, failed: 0 });
+    assert.equal(await workspaceOf(F), undefined);
+    assert.equal((await post("provision", F)).json.status, "created");
+  });
+
+  it("refuses an uninstall or a redaction about an earlier installation", async () => {
+    const G = { shopId: "1008", shopDomain: "eta-store.myshopify.com" };
+    await post("provision", G);
+    const newer = { ...G, installedAt: REINSTALLED };
+    // The first order of the new installation asks to be provisioned, which records it.
+    assert.equal((await paid(newer, order("41"))).json.error, "shop_not_provisioned");
+    await post("provision", newer);
+    assert.equal((await post("provision", G)).json.error, "stale_installation");
+    for (const action of ["uninstall", "redact-shop"]) {
+      assert.equal((await post(action, G)).json.error, "stale_installation");
+    }
+    assert.equal((await paid(newer, order("41"))).json.status, "accepted");
+    assert.equal((await rows("select * from shopify_erasures")).length, 0);
+  });
+
+  it("erases a whole store and nothing else", async () => {
     const workspaceId = await workspaceOf(A);
-    assert.equal((await post("redact-shop", { ...A, confirmedNotLive: false })).json.error, "shop_is_active");
-    await post("uninstall", A);
     const before = (await eventsOf(B)).length;
-    assert.equal((await post("redact-shop", { ...A, confirmedNotLive: false })).json.status, "redacted");
+    assert.equal((await post("redact-shop", A)).json.status, "accepted");
+    await runShopifyErasures(t.deps);
     const tables = await rows("select table_name from information_schema.columns where column_name = 'workspace_id' and table_schema = 'public'");
     for (const { table_name } of tables) {
       assert.equal((await rows(`select 1 from "${table_name}" where workspace_id::text = $1 limit 1`, [workspaceId])).length, 0, table_name);
     }
     assert.equal((await rows("select 1 from workspaces where id = $1", [workspaceId])).length, 0);
+    assert.equal((await rows("select 1 from shopify_order_bodies where shop_workspace_id = $1", [workspaceId])).length, 0);
     assert.equal((await eventsOf(B)).length, before);
-    assert.equal((await post("redact-shop", { ...A, confirmedNotLive: false })).json.status, "skipped_unknown_shop");
+    assert.equal((await post("redact-shop", A)).json.status, "skipped_unknown_shop");
     assert.equal((await post("provision", A)).json.status, "created");
   });
 });

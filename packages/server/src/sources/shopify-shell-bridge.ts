@@ -1,7 +1,7 @@
 // Server-to-server bridge for the public Shopify app. The app verifies Shopify's own signature, then forwards the webhook
 // here signed with CONNECTIONS_SHOPIFY_SHELL_SECRET. One workspace and one engine source per Shopify shop id.
 // Freshness is judged on the signature's timestamp, never on the order's date, so a late Shopify retry is accepted.
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE } from "@archwayai/connections-sdk";
 import { and, eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
@@ -9,13 +9,13 @@ import type { Context, Env } from "hono";
 import { z } from "zod";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
-import { shopifyShops, sources, workspaces } from "../db/schema.ts";
-import { eraseOrders, erasePerson, eraseWorkspace } from "../lifecycle.ts";
+import { destinations, shopifyErasures, shopifyOrderBodies, shopifyShops, sources, workspaces } from "../db/schema.ts";
 import { MemoryRateLimiter } from "../ratelimit.ts";
 import type { SourceRateLimiter } from "../ratelimit.ts";
 import { errorFacts } from "../safe-error.ts";
 import { seal } from "../secrets.ts";
 import { ingestEnginePayload } from "./engine-ingest.ts";
+import type { CustomerRedaction } from "./shopify-shell-erasure.ts";
 import { readWebhookBytes } from "./webhook-auth.ts";
 
 export const SHOPIFY_SHELL_BRIDGE_CONTEXT = "connections-shopify-shell-v1";
@@ -47,9 +47,9 @@ const shop = {
   shopId: z.string().regex(/^\d{1,20}$/),
   shopDomain: z.string().max(253).regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/),
 };
-const ShopBody = z.strictObject(shop);
-const OrderEventBody = z.strictObject({ ...shop, topic: z.enum(["orders/paid", "refunds/create"]), body: z.string() });
-const RedactShopBody = z.strictObject({ ...shop, confirmedNotLive: z.boolean() });
+/** `installedAt` orders a shop's installations, so a delayed request about an earlier one is refused. */
+const InstallationBody = z.strictObject({ ...shop, installedAt: z.iso.datetime() });
+const OrderEventBody = z.strictObject({ ...shop, installedAt: z.iso.datetime(), topic: z.enum(["orders/paid", "order_transactions/create"]), body: z.string() });
 const RedactCustomerBody = z.strictObject({ ...shop, body: z.string() });
 
 type Obj = Record<string, unknown>;
@@ -61,17 +61,23 @@ const parsedObject = (text: string): Obj | undefined => {
 };
 
 class Refusal extends Error {
-  readonly status: 400 | 404 | 409;
+  readonly status: 400 | 404 | 409 | 503;
   readonly code: string;
-  constructor(status: 400 | 404 | 409, code: string) {
+  constructor(status: 400 | 404 | 409 | 503, code: string) {
     super(code);
     this.status = status;
     this.code = code;
   }
 }
 
+const erasing = () => new Refusal(503, "shop_erasing");
+
+/** Serializes provisioning, uninstall and redaction of one shop across processes, until the transaction ends. */
+const lockShop = (tx: Deps, shopId: string) =>
+  tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"connections:shopify-shop:" + shopId}, 0))`);
+
 async function bindingFor(deps: Deps, shopId: string) {
-  const [row] = await deps.db.select({ workspace: workspaces, source: sources }).from(shopifyShops)
+  const [row] = await deps.db.select({ shop: shopifyShops, workspace: workspaces, source: sources }).from(shopifyShops)
     .innerJoin(workspaces, eq(workspaces.id, shopifyShops.workspaceId))
     .innerJoin(sources, eq(sources.id, shopifyShops.sourceId))
     .where(eq(shopifyShops.shopId, shopId));
@@ -79,13 +85,22 @@ async function bindingFor(deps: Deps, shopId: string) {
 }
 
 /** Creates the shop's workspace and source, or enables what it already has. A workspace this bridge did not create is never adopted. */
-async function provision(deps: Deps, input: z.infer<typeof ShopBody>) {
+async function provision(deps: Deps, input: z.infer<typeof InstallationBody>) {
   const conflict = () => new Refusal(409, "workspace_conflict");
   try {
     return await inTransaction(deps, async (tx) => {
-      await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${"connections:shopify-shop:" + input.shopId}, 0))`);
+      await lockShop(tx, input.shopId);
       const bound = await bindingFor(tx, input.shopId);
+      const installedAt = new Date(input.installedAt);
       if (bound) {
+        if (bound.shop.erasingAt) throw erasing();
+        // Only a newer installation may enable a source again after its uninstall.
+        if (installedAt < bound.shop.installedAt || (bound.source.disabledAt && installedAt <= bound.shop.installedAt)) {
+          throw new Refusal(409, "stale_installation");
+        }
+        if (bound.shop.installedAt < installedAt) {
+          await tx.db.update(shopifyShops).set({ installedAt }).where(eq(shopifyShops.shopId, input.shopId));
+        }
         if (bound.workspace.shopDomain !== input.shopDomain) {
           await tx.db.update(workspaces).set({ shopDomain: input.shopDomain }).where(eq(workspaces.id, bound.workspace.id));
         }
@@ -102,7 +117,7 @@ async function provision(deps: Deps, input: z.infer<typeof ShopBody>) {
         hmacSecretSealed: seal(randomBytes(32).toString("base64"), deps.secretKey),
         defaultConsentScope: "unknown", environment: "production", rateLimitPerMinute: DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE,
       }).returning();
-      await tx.db.insert(shopifyShops).values({ shopId: input.shopId, workspaceId: workspace.id, sourceId: source!.id });
+      await tx.db.insert(shopifyShops).values({ shopId: input.shopId, workspaceId: workspace.id, sourceId: source!.id, installedAt });
       return { status: "created", workspaceId: workspace.id, sourceId: source!.id };
     });
   } catch (err) {
@@ -112,43 +127,109 @@ async function provision(deps: Deps, input: z.infer<typeof ShopBody>) {
   }
 }
 
+/**
+ * Shopify signs the order body but not the shop header, and every store shares the app's secret. The status URL names
+ * the shop id when it has Shopify's usual shape, and no body is taken for a second shop.
+ */
+async function assertBodyBelongsToShop(tx: Deps, bound: { workspace: { id: string } }, shopId: string, body: string, payload: Obj) {
+  const mismatch = () => new Refusal(409, "order_shop_mismatch");
+  const statusUrl = scalar(payload.order_status_url);
+  const named = statusUrl ? /^https:\/\/[^/]+\/(\d+)\/orders\//.exec(statusUrl)?.[1] : undefined;
+  if (named && named !== shopId) throw mismatch();
+  const sha256 = createHash("sha256").update(body, "utf8").digest("hex");
+  await tx.db.insert(shopifyOrderBodies).values({ sha256, shopId, shopWorkspaceId: bound.workspace.id }).onConflictDoNothing();
+  const [first] = await tx.db.select().from(shopifyOrderBodies).where(eq(shopifyOrderBodies.sha256, sha256));
+  if (first && first.shopId !== shopId) throw mismatch();
+}
+
+/**
+ * Money is counted from a settled refund transaction, never from the refund itself: Shopify creates a refund once,
+ * possibly while its money is still pending, and announces a transaction when it is created or settles.
+ */
+function settledRefund(transaction: Obj): Obj | undefined {
+  if (scalar(transaction.kind)?.toLowerCase() !== "refund" || scalar(transaction.status)?.toLowerCase() !== "success") return undefined;
+  return {
+    id: transaction.id, order_id: transaction.order_id, processed_at: transaction.processed_at,
+    created_at: transaction.created_at, transactions: [transaction],
+  };
+}
+
 async function orderEvent(deps: Deps, limiter: SourceRateLimiter, input: z.infer<typeof OrderEventBody>) {
   const bound = await bindingFor(deps, input.shopId);
-  // A changed domain also answers this: the caller provisions, which records the new one, and sends again.
-  if (!bound || bound.workspace.shopDomain !== input.shopDomain) throw new Refusal(404, "shop_not_provisioned");
+  if (bound?.shop.erasingAt) throw erasing();
+  // A changed domain or a newer installation also answers this: the caller provisions, which records it, and sends again.
+  if (!bound || bound.workspace.shopDomain !== input.shopDomain || bound.shop.installedAt < new Date(input.installedAt)) {
+    throw new Refusal(404, "shop_not_provisioned");
+  }
   const slot = await limiter.take(deps.db, bound.source.id, bound.source.rateLimitPerMinute, nowOf(deps));
   if (!slot.disabled && !slot.ok) return { limited: slot.retryAfterSec };
   const payload = parsedObject(input.body);
   if (!payload) throw new Refusal(400, "invalid_order_body");
-  // The status URL carries the order's access key, and neither block below is part of a Shopify payload.
-  delete payload.order_status_url;
-  delete payload.archway;
-  delete payload.consent_scope;
   return inTransaction(deps, async (tx) => {
-    // Shared lock: an uninstall waits for this event, and an event after the uninstall sees it.
+    // Shared locks: an uninstall or a redaction waits for this event, and an event after either one sees it.
+    const [shopRow] = await tx.db.select().from(shopifyShops).where(eq(shopifyShops.shopId, input.shopId)).for("share");
+    if (shopRow?.erasingAt) throw erasing();
     const [source] = await tx.db.select().from(sources).where(eq(sources.id, bound.source.id)).for("share");
     if (!source || source.disabledAt) throw new Refusal(409, "source_disabled");
-    const outcome = await ingestEnginePayload(tx, source, input.topic, payload, nowOf(tx));
+    await assertBodyBelongsToShop(tx, bound, input.shopId, input.body, payload);
+    // The status URL carries the order's access key, and neither block below is part of a Shopify payload.
+    delete payload.order_status_url;
+    delete payload.archway;
+    delete payload.consent_scope;
+    const refund = input.topic === "order_transactions/create";
+    const mapped = refund ? settledRefund(payload) : payload;
+    if (!mapped) return { body: { status: "ignored" } };
+    const outcome = await ingestEnginePayload(tx, source, refund ? "refunds/create" : input.topic, mapped, nowOf(tx));
     return { body: outcome.accepted ? outcome.result : outcome.rejection };
   });
 }
 
+async function uninstall(deps: Deps, input: z.infer<typeof InstallationBody>) {
+  return inTransaction(deps, async (tx) => {
+    await lockShop(tx, input.shopId);
+    const bound = await bindingFor(tx, input.shopId);
+    if (!bound) return { status: "skipped_unknown_shop" };
+    if (new Date(input.installedAt) < bound.shop.installedAt) throw new Refusal(409, "stale_installation");
+    await tx.db.update(sources).set({ disabledAt: nowOf(tx) }).where(and(eq(sources.id, bound.source.id), sql`${sources.disabledAt} is null`));
+    return { status: "uninstalled" };
+  });
+}
+
+/** Commits the erasing state and the request together, before anything is deleted. The runner does the deleting. */
+async function redactShop(deps: Deps, input: z.infer<typeof InstallationBody>) {
+  return inTransaction(deps, async (tx) => {
+    await lockShop(tx, input.shopId);
+    const bound = await bindingFor(tx, input.shopId);
+    if (!bound) return { status: "skipped_unknown_shop" };
+    if (bound.shop.erasingAt) return { status: "accepted" };
+    // A delayed shop/redact must never purge a shop that has since been installed again.
+    if (new Date(input.installedAt) < bound.shop.installedAt) throw new Refusal(409, "stale_installation");
+    await tx.db.update(shopifyShops).set({ erasingAt: nowOf(tx) }).where(eq(shopifyShops.shopId, input.shopId));
+    await tx.db.update(sources).set({ disabledAt: nowOf(tx) }).where(eq(sources.id, bound.source.id));
+    // Queued deliveries must not copy events out again while the erasure runs.
+    await tx.db.update(destinations).set({ enabled: false }).where(eq(destinations.workspaceId, bound.workspace.id));
+    await tx.db.insert(shopifyErasures).values({ shopId: input.shopId, shopWorkspaceId: bound.workspace.id, kind: "shop", runAfter: nowOf(tx) });
+    return { status: "accepted" };
+  });
+}
+
+/** Stores the request, sealed because it names a buyer, and answers. A large history outlasts the caller's time limit. */
 async function redactCustomer(deps: Deps, input: z.infer<typeof RedactCustomerBody>) {
   const payload = parsedObject(input.body);
   if (!payload) throw new Refusal(400, "invalid_redaction_body");
+  const customer = record(payload.customer);
+  const request: CustomerRedaction = {
+    subject: { user_id: scalar(customer?.id), email: scalar(customer?.email), phone: scalar(customer?.phone) },
+    orderIds: (Array.isArray(payload.orders_to_redact) ? payload.orders_to_redact : []).flatMap((id) => scalar(id) ?? []),
+  };
+  if (request.orderIds.length > 10_000) throw new Refusal(400, "invalid_redaction_body");
   const bound = await bindingFor(deps, input.shopId);
   if (!bound) return { status: "skipped_unknown_shop" };
-  const customer = record(payload.customer);
-  const subject = { user_id: scalar(customer?.id), email: scalar(customer?.email), phone: scalar(customer?.phone) };
-  const orderIds = (Array.isArray(payload.orders_to_redact) ? payload.orders_to_redact : []).flatMap((id) => scalar(id) ?? []);
-  if (orderIds.length > 10_000) throw new Refusal(400, "invalid_redaction_body");
-  // Orders first: erasing the person removes the rows that name some of them, but not the ones stored without identity.
-  const orderEvents = await eraseOrders(deps, bound.workspace.id, orderIds);
-  if (Object.values(subject).some(Boolean)) {
-    const erased = await erasePerson(deps, bound.workspace.id, subject, "shopify:customers/redact");
-    if (erased.status !== "completed") throw new Error("shopify_customer_erasure_incomplete");
-  }
-  return { status: "redacted", order_events_deleted: orderEvents };
+  await deps.db.insert(shopifyErasures).values({
+    shopId: input.shopId, shopWorkspaceId: bound.workspace.id, kind: "customer",
+    payloadSealed: seal(JSON.stringify(request), deps.secretKey), runAfter: nowOf(deps),
+  });
+  return { status: "accepted" };
 }
 
 export function mountShopifyShellBridge<E extends Env>(app: Hono<E>, deps: Deps, sourceLimiter: SourceRateLimiter): void {
@@ -158,7 +239,7 @@ export function mountShopifyShellBridge<E extends Env>(app: Hono<E>, deps: Deps,
   /** Signatures already used, with the time each stops being fresh. Only correctly signed requests get in. */
   const used = new Map<string, number>();
 
-  const fail = (c: Context, status: 400 | 401 | 404 | 409 | 413 | 415 | 429, error: string, headers?: Record<string, string>) =>
+  const fail = (c: Context, status: 400 | 401 | 404 | 409 | 413 | 415 | 429 | 503, error: string, headers?: Record<string, string>) =>
     c.json({ error }, status, headers);
 
   const authenticate = async (c: Context, key: string): Promise<{ body: unknown } | Response> => {
@@ -209,25 +290,13 @@ export function mountShopifyShellBridge<E extends Env>(app: Hono<E>, deps: Deps,
   };
 
   if (secret) {
-    action("/provision", ShopBody, async (c, input) => c.json(await provision(deps, input)));
+    action("/provision", InstallationBody, async (c, input) => c.json(await provision(deps, input)));
     action("/order-event", OrderEventBody, async (c, input) => {
       const outcome = await orderEvent(deps, sourceLimiter, input);
       return "limited" in outcome ? fail(c, 429, "rate_limited", { "retry-after": String(outcome.limited) }) : c.json(outcome.body);
     });
-    action("/uninstall", ShopBody, async (c, input) => {
-      const bound = await bindingFor(deps, input.shopId);
-      if (!bound) return c.json({ status: "skipped_unknown_shop" });
-      await deps.db.update(sources).set({ disabledAt: nowOf(deps) }).where(and(eq(sources.id, bound.source.id), sql`${sources.disabledAt} is null`));
-      return c.json({ status: "uninstalled" });
-    });
-    action("/redact-shop", RedactShopBody, async (c, input) => {
-      const bound = await bindingFor(deps, input.shopId);
-      if (!bound) return c.json({ status: "skipped_unknown_shop" });
-      // A delayed shop/redact must never purge a shop that reinstalled after its uninstall.
-      if (!input.confirmedNotLive && !bound.source.disabledAt) return fail(c, 409, "shop_is_active");
-      await eraseWorkspace(deps, bound.workspace.id);
-      return c.json({ status: "redacted" });
-    });
+    action("/uninstall", InstallationBody, async (c, input) => c.json(await uninstall(deps, input)));
+    action("/redact-shop", InstallationBody, async (c, input) => c.json(await redactShop(deps, input)));
     action("/redact-customer", RedactCustomerBody, async (c, input) => c.json(await redactCustomer(deps, input)));
   }
   bridge.all("*", (c) => c.json({ error: "not_found" }, 404));
