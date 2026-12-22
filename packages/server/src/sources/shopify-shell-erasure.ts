@@ -4,7 +4,7 @@ import { eq, sql } from "drizzle-orm";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { shopifyErasures, shopifyOrderBodies, shopifyShops } from "../db/schema.ts";
-import { eraseOrders, erasePerson, eraseWorkspace, type ErasureScope, type RecordErasureScope } from "../lifecycle.ts";
+import { eraseAnonymousVisits, eraseOrders, erasePerson, eraseWorkspace, type ErasureScope, type RecordErasureScope } from "../lifecycle.ts";
 import { ERASURE_SWEEP_DELAY_MS } from "../worker.ts";
 import type { PersonSubject } from "@archwayai/connections-spec";
 import { errorFacts } from "../safe-error.ts";
@@ -79,7 +79,9 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
     return;
   }
   const record = deps.erasureSinks?.length ? keepScope(job.id) : undefined;
-  // Orders first: erasing the person removes the rows that name some of them, but not the ones stored without identity.
+  // Visits first, while the events that link this buyer's browsers to them still exist.
+  await eraseAnonymousVisits(deps, job.workspaceId, subject, orderIds, record);
+  // Orders next: erasing the person removes the rows that name some of them, but not the ones stored without identity.
   await eraseOrders(deps, job.workspaceId, orderIds, record);
   if (Object.values(subject).some(Boolean)) {
     const erased = await erasePerson(deps, job.workspaceId, subject, "shopify:customers/redact", record);

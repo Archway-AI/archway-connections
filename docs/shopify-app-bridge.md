@@ -23,9 +23,9 @@ number than the highest one seen is about an earlier installation.
 
 | Path | Other fields | Effect |
 | --- | --- | --- |
-| `provision` | `installationGeneration` | One workspace (`shopify-<shopId>`) and one engine source per shop. Repeatable. Enables the source again. |
+| `provision` | `installationGeneration` | One workspace (`shopify-<shopId>`), one engine source and one web pixel source per shop. Repeatable. Enables both sources again. |
 | `order-event` | `installationGeneration`, `topic` (`orders/paid` or `order_transactions/create`), `body` (Shopify's exact body as a string) | Stores `purchase_<order id>` or `refund_<order id>_<transaction id>`. |
-| `uninstall` | `installationGeneration` | Disables the source. |
+| `uninstall` | `installationGeneration` | Disables both sources. |
 | `redact-shop` | `installationGeneration` | Accepts the erasure of the workspace and everything in it. |
 | `redact-customer` | `body` | Accepts the erasure of the person and the named orders. |
 
@@ -38,6 +38,19 @@ for an earlier installation.
 `order-event` answers `404 shop_not_provisioned` or `409 source_disabled` so the app can provision and send again.
 A `200` is final, including `duplicate`, `ignored` and a recorded mapping rejection (see `engine-rejections`). Limits
 apply per shop, through the source's `rate_limit_per_minute`.
+
+## Web pixel
+
+`provision` answers `pixel.publishableKey` and `pixel.lastEventAt`. The key is the same on every call and writes only to
+this shop's pixel source. It is public, since it reaches every visitor's browser. It is stored sealed and as a hash.
+
+`lastEventAt` is when the newest event arrived, within the last 30 days and since the source was last enabled, or `null`.
+A consent change alone does not count. The caller decides how recent counts as working.
+
+The pixel posts `{"writeKey": ..., "events": [...]}` to `/v1/batch` as `text/plain`, with no other header. A Shopify pixel
+runs in a sandbox on the store's own domain, so this needs no preflight and no list of origins. Responses to a pixel key
+carry `Access-Control-Allow-Origin: *` without credentials. The key is refused on every other path, a batch holds at most
+10 events, and the source takes 6,000 requests a minute. Each shop has its own window.
 
 ## Refunds
 
@@ -56,15 +69,27 @@ already received for another shop, are answered `409 order_shop_mismatch`.
 stored requests, retries failures with a delay of up to one hour, and resumes them after a restart. A request left by a
 stopped process is taken again after 15 minutes. A customer request is stored encrypted and removed when done.
 
+A customer redaction also removes the anonymous visits of the browsers that the buyer's events name. Events that
+identify someone else stay.
+
 While a store is being erased, `provision` and `order-event` answer `503 shop_erasing`. The store can be provisioned
 again as a new workspace once the erasure completes. A copy outside Postgres that keeps failing keeps the store in this
 state; look for `shopify_erasure_failed` in the logs.
 
 ## Consent
 
-The source's default consent scope is `unknown`. An order does not mean the buyer consented. Without a consented browser
-event for the same order, the purchase is stored without the buyer's identity or order ID, and marketing destinations do
-not receive it.
+Both sources default to the consent scope `unknown`. An order does not mean the buyer consented. Without a consented
+browser event for the same order, the purchase is stored without the buyer's identity or order ID, and marketing
+destinations do not receive it.
+
+The pixel names its completed checkout `purchase_<order id>`, the ID of the paid order's event. Destinations receive one
+purchase. It takes the consent of the newest matching checkout event, lowered by any later withdrawal. A purchase that
+already has a consent scope is never raised. The browser's copy stays as `purchase_observed`, which is not sent to
+destinations while the shop's engine source is active, except the observational ones.
+
+A browser event is matched to an order from 24 hours before to 5 minutes after the order's timestamp. The event named
+`purchase_<order id>` of the shop's own pixel is matched whenever it happened, so a slow payment or a wrong browser clock
+does not lose the choice.
 
 ## Refunds in the buyer's currency
 

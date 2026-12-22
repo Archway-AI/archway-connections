@@ -14,6 +14,7 @@ import { revokeCohorts } from "./cdp/cohort-sync.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, profileLockKey } from "./lifecycle.ts";
 import type { BatchCdpProjection } from "./cdp/bridge.ts";
 import { aliasPreviousPersonKeys, prepareBatchCdpProjection, projectEventsToCdpAndJourneys, projectEventToCdpAndJourneys, recordCdpConsentWithdrawal, resolveBatchCdpProfileIds } from "./cdp/bridge.ts";
+import { SHOPIFY_PIXEL_SOURCE_NAME, SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
 import { hasActiveEngineSource, planBatchDeliveries, routeEvent, storedEvent } from "./router.ts";
 import type { DestinationRow, EventRow, EventToPlan, RouteDecision } from "./router.ts";
 import { enforceTrackingPlan } from "./contracts/enforce.ts";
@@ -1022,6 +1023,9 @@ export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: A
   const serverMs = Date.parse(event.occurred_at);
   const windowFrom = new Date(serverMs - TIMELY_BROWSER_BEFORE_MS);
   const windowTo = new Date(serverMs + TIMELY_BROWSER_AFTER_MS);
+  // A Shopify store's pixel names its checkout `purchase_<order id>`, so that event is this order's own whenever it happened.
+  // A payment that settles late, or a wrong browser clock, must not lose the shopper's choice.
+  const sameOrder = source.name === SHOPIFY_SHELL_SOURCE_NAME && event.event_name === "purchase" ? eq(events.eventId, event.event_id) : undefined;
   const matchClauses = [eq(events.eventId, event.event_id)];
   if (orderId) matchClauses.push(matchesCommerceId("order_id", orderId));
   if (checkoutId) matchClauses.push(matchesCommerceId("checkout_id", checkoutId));
@@ -1041,9 +1045,7 @@ export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: A
       eq(events.workspaceId, source.workspaceId),
       ne(events.sourceId, source.id),
       lt(events.trust, 2),
-      gte(events.occurredAt, windowFrom),
-      lte(events.occurredAt, windowTo),
-      or(...matchClauses),
+      or(and(gte(events.occurredAt, windowFrom), lte(events.occurredAt, windowTo), or(...matchClauses)), sameOrder),
     ))
     .orderBy(desc(events.occurredAt))
     .limit(10))
@@ -1124,7 +1126,8 @@ async function enrichServerPurchaseFromLateBrowser(
   if (!serverRow) return;
 
   const diffMs = browserRow.occurredAt.getTime() - serverRow.occurredAt.getTime();
-  if (diffMs < -TIMELY_BROWSER_BEFORE_MS || diffMs > TIMELY_BROWSER_AFTER_MS) return;
+  const sameOrder = source.name === SHOPIFY_PIXEL_SOURCE_NAME && serverRow.eventId === browserRow.eventId;
+  if (!sameOrder && (diffMs < -TIMELY_BROWSER_BEFORE_MS || diffMs > TIMELY_BROWSER_AFTER_MS)) return;
 
   const s = storedEvent(serverRow.payload);
   if (restrictedReceipt(s)) return;

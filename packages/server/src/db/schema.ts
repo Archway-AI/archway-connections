@@ -46,6 +46,11 @@ export const shopifyShops = pgTable("shopify_shops", {
   sourceId: uuid("source_id").notNull().references(() => sources.id, { onDelete: "cascade" }),
   /** The app's newest known installation of this shop. A request about an older one is stale. */
   installationGeneration: bigint("installation_generation", { mode: "number" }).notNull(),
+  /** The shop's web pixel source. Its publishable key is also kept sealed, so that provisioning can return it again. */
+  pixelSourceId: uuid("pixel_source_id").references(() => sources.id, { onDelete: "set null" }),
+  pixelKeySealed: text("pixel_key_sealed"),
+  /** When the pixel source was last enabled. Events from before it say nothing about tracking now. */
+  pixelEnabledAt: ts("pixel_enabled_at"),
   /** Set, and committed, before a shop redaction deletes anything. The shop takes no provision or order while it is set. */
   erasingAt: ts("erasing_at"),
   createdAt: ts("created_at").notNull().defaultNow(),

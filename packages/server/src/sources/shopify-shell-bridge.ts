@@ -3,27 +3,29 @@
 // Freshness is judged on the signature's timestamp, never on the order's date, so a late Shopify retry is accepted.
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE } from "@archwayai/connections-sdk";
-import { and, eq, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, ne, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { Context, Env } from "hono";
 import { z } from "zod";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
-import { destinations, shopifyErasures, shopifyOrderBodies, shopifyShops, sources, workspaces } from "../db/schema.ts";
+import { destinations, events, shopifyErasures, shopifyOrderBodies, shopifyShops, sources, workspaces } from "../db/schema.ts";
 import { MemoryRateLimiter } from "../ratelimit.ts";
 import type { SourceRateLimiter } from "../ratelimit.ts";
 import { errorFacts } from "../safe-error.ts";
-import { seal } from "../secrets.ts";
+import { newWriteKey, seal, unseal } from "../secrets.ts";
 import { ingestEnginePayload } from "./engine-ingest.ts";
 import type { CustomerRedaction } from "./shopify-shell-erasure.ts";
+import { SHOPIFY_PIXEL_RATE_LIMIT_PER_MINUTE, SHOPIFY_PIXEL_SOURCE_NAME, SHOPIFY_SHELL_SOURCE_NAME } from "./shopify-source-names.ts";
 import { readWebhookBytes } from "./webhook-auth.ts";
 
 export const SHOPIFY_SHELL_BRIDGE_CONTEXT = "connections-shopify-shell-v1";
 export const SHOPIFY_SHELL_BRIDGE_PREFIX = "/v1/host/shopify/shell";
 /** The app accepts 1 MiB from Shopify, and JSON string escaping can almost double it. */
 export const MAX_SHOPIFY_SHELL_BODY_BYTES = 2.5 * 1024 * 1024;
-/** The `__archway_` prefix keeps admin edits, key rotation and config-as-code away from the source. */
-export const SHOPIFY_SHELL_SOURCE_NAME = "__archway_shopify_app";
+export { SHOPIFY_PIXEL_SOURCE_NAME, SHOPIFY_SHELL_SOURCE_NAME };
+/** How far back provisioning looks for the pixel's latest event. The caller decides what is recent. */
+const PIXEL_EVENT_LOOKBACK_MS = 30 * 24 * 3600_000;
 const TOLERANCE_SECONDS = 300;
 const MAX_NONCES = 50_000;
 const SHOP_REQUESTS_PER_MINUTE = 600;
@@ -85,7 +87,52 @@ async function bindingFor(deps: Deps, shopId: string) {
   return row;
 }
 
-/** Creates the shop's workspace and source, or enables what it already has. A workspace this bridge did not create is never adopted. */
+/**
+ * Creates or enables the shop's web pixel source and returns its publishable key. The caller holds the shop lock, so two
+ * calls at once create one source.
+ */
+async function ensurePixel(tx: Deps, shopRow: typeof shopifyShops.$inferSelect): Promise<{ publishableKey: string; enabledAt: Date }> {
+  const aad = `shopify-pixel-key:${shopRow.workspaceId}`;
+  const [existing] = shopRow.pixelSourceId ? await tx.db.select().from(sources).where(eq(sources.id, shopRow.pixelSourceId)) : [];
+  if (existing && shopRow.pixelKeySealed && shopRow.pixelEnabledAt) {
+    const publishableKey = unseal(shopRow.pixelKeySealed, tx.secretKey, { previousSecretKeys: tx.previousSecretKeys, aad });
+    if (!existing.disabledAt) return { publishableKey, enabledAt: shopRow.pixelEnabledAt };
+    const enabledAt = nowOf(tx);
+    await tx.db.update(sources).set({ disabledAt: null }).where(eq(sources.id, existing.id));
+    await tx.db.update(shopifyShops).set({ pixelEnabledAt: enabledAt }).where(eq(shopifyShops.shopId, shopRow.shopId));
+    return { publishableKey, enabledAt };
+  }
+  const key = newWriteKey();
+  const enabledAt = nowOf(tx);
+  const id = randomUUID();
+  await tx.db.insert(sources).values({
+    id, workspaceId: shopRow.workspaceId, kind: "pixel", name: SHOPIFY_PIXEL_SOURCE_NAME, keyPrefix: key.prefix, keyHash: key.hash,
+    defaultConsentScope: "unknown", environment: "production", rateLimitPerMinute: SHOPIFY_PIXEL_RATE_LIMIT_PER_MINUTE,
+  });
+  await tx.db.update(shopifyShops).set({ pixelSourceId: id, pixelKeySealed: seal(key.key, tx.secretKey, { aad }), pixelEnabledAt: enabledAt })
+    .where(eq(shopifyShops.shopId, shopRow.shopId));
+  return { publishableKey: key.key, enabledAt };
+}
+
+/** When the pixel's newest event since it was enabled arrived, or null. A consent change alone is not a visit. */
+async function lastPixelEventAt(tx: Deps, workspaceId: string, sourceId: string, enabledAt: Date): Promise<string | null> {
+  const from = new Date(Math.max(enabledAt.getTime(), nowOf(tx).getTime() - PIXEL_EVENT_LOOKBACK_MS));
+  // Bounded on occurred_at for the (workspace, time) index; a day of slack covers a browser clock that runs behind.
+  const [row] = await tx.db.select({ receivedAt: events.receivedAt }).from(events)
+    .where(and(
+      eq(events.workspaceId, workspaceId), gte(events.occurredAt, new Date(from.getTime() - 24 * 3600_000)),
+      eq(events.sourceId, sourceId), gte(events.receivedAt, enabledAt), ne(events.eventName, "consent_updated"),
+    ))
+    .orderBy(desc(events.occurredAt)).limit(1);
+  return row ? row.receivedAt.toISOString() : null;
+}
+
+/** Disables both of a shop's sources. */
+const disableSources = (tx: Deps, shopRow: typeof shopifyShops.$inferSelect) =>
+  tx.db.update(sources).set({ disabledAt: nowOf(tx) })
+    .where(and(inArray(sources.id, [shopRow.sourceId, ...(shopRow.pixelSourceId ? [shopRow.pixelSourceId] : [])]), isNull(sources.disabledAt)));
+
+/** Creates the shop's workspace and sources, or enables what it already has. A workspace this bridge did not create is never adopted. */
 async function provision(deps: Deps, input: z.infer<typeof InstallationBody>) {
   const conflict = () => new Refusal(409, "workspace_conflict");
   try {
@@ -93,6 +140,12 @@ async function provision(deps: Deps, input: z.infer<typeof InstallationBody>) {
       await lockShop(tx, input.shopId);
       const bound = await bindingFor(tx, input.shopId);
       const generation = input.installationGeneration;
+      const answer = async (status: "active" | "created", shopRow: typeof shopifyShops.$inferSelect) => {
+        const pixel = await ensurePixel(tx, shopRow);
+        const [current] = await tx.db.select({ pixelSourceId: shopifyShops.pixelSourceId }).from(shopifyShops).where(eq(shopifyShops.shopId, input.shopId));
+        const lastEventAt = await lastPixelEventAt(tx, shopRow.workspaceId, current!.pixelSourceId!, pixel.enabledAt);
+        return { status, workspaceId: shopRow.workspaceId, sourceId: shopRow.sourceId, pixel: { publishableKey: pixel.publishableKey, lastEventAt } };
+      };
       if (bound) {
         if (bound.shop.erasingAt) throw erasing();
         // Only a newer installation may enable a source again after its uninstall.
@@ -107,7 +160,7 @@ async function provision(deps: Deps, input: z.infer<typeof InstallationBody>) {
           await tx.db.update(workspaces).set({ shopDomain: input.shopDomain }).where(eq(workspaces.id, bound.workspace.id));
         }
         await tx.db.update(sources).set({ disabledAt: null }).where(eq(sources.id, bound.source.id));
-        return { status: "active", workspaceId: bound.workspace.id, sourceId: bound.source.id };
+        return answer("active", bound.shop);
       }
       const [workspace] = await tx.db.insert(workspaces)
         .values({ slug: `shopify-${input.shopId}`, name: input.shopDomain, shopDomain: input.shopDomain })
@@ -119,8 +172,9 @@ async function provision(deps: Deps, input: z.infer<typeof InstallationBody>) {
         hmacSecretSealed: seal(randomBytes(32).toString("base64"), deps.secretKey),
         defaultConsentScope: "unknown", environment: "production", rateLimitPerMinute: DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE,
       }).returning();
-      await tx.db.insert(shopifyShops).values({ shopId: input.shopId, workspaceId: workspace.id, sourceId: source!.id, installationGeneration: generation });
-      return { status: "created", workspaceId: workspace.id, sourceId: source!.id };
+      const [shopRow] = await tx.db.insert(shopifyShops)
+        .values({ shopId: input.shopId, workspaceId: workspace.id, sourceId: source!.id, installationGeneration: generation }).returning();
+      return answer("created", shopRow!);
     });
   } catch (err) {
     const facts = errorFacts(err);
@@ -194,7 +248,7 @@ async function uninstall(deps: Deps, input: z.infer<typeof InstallationBody>) {
     if (input.installationGeneration < bound.shop.installationGeneration) throw new Refusal(409, "stale_installation");
     // The uninstalled installation may be one no provision announced: record it, so it cannot enable the source later.
     await tx.db.update(shopifyShops).set({ installationGeneration: input.installationGeneration }).where(eq(shopifyShops.shopId, input.shopId));
-    await tx.db.update(sources).set({ disabledAt: nowOf(tx) }).where(and(eq(sources.id, bound.source.id), sql`${sources.disabledAt} is null`));
+    await disableSources(tx, bound.shop);
     return { status: "uninstalled" };
   });
 }
@@ -209,7 +263,7 @@ async function redactShop(deps: Deps, input: z.infer<typeof InstallationBody>) {
     // A delayed shop/redact must never purge a shop that has since been installed again.
     if (input.installationGeneration < bound.shop.installationGeneration) throw new Refusal(409, "stale_installation");
     await tx.db.update(shopifyShops).set({ erasingAt: nowOf(tx) }).where(eq(shopifyShops.shopId, input.shopId));
-    await tx.db.update(sources).set({ disabledAt: nowOf(tx) }).where(eq(sources.id, bound.source.id));
+    await disableSources(tx, bound.shop);
     // Queued deliveries must not copy events out again while the erasure runs.
     await tx.db.update(destinations).set({ enabled: false }).where(eq(destinations.workspaceId, bound.workspace.id));
     await tx.db.insert(shopifyErasures).values({ shopId: input.shopId, shopWorkspaceId: bound.workspace.id, kind: "shop", runAfter: nowOf(tx) });

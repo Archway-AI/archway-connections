@@ -1,0 +1,308 @@
+// A Shopify store's web pixel: its own key, the shopper's consent, and one purchase shared with the paid order.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { after, before, describe, it } from "node:test";
+import { createApp } from "../src/app.ts";
+import { runShopifyErasures } from "../src/sources/shopify-shell-erasure.ts";
+import { signShopifyShellRequest } from "../src/sources/shopify-shell-bridge.ts";
+import { drain } from "../src/worker.ts";
+import { createTestApp, fakeAdapter, fixtureCredentials, type TestApp } from "./helpers.ts";
+
+const SECRET = "shopify-pixel-test-secret-0123456789abcdef";
+type Shop = { shopId: string; shopDomain: string };
+type Scope = "marketing" | "analytics" | "denied";
+
+const consent = (scope: Scope) => {
+  const state = (on: boolean) => (on ? "granted" : "denied");
+  return {
+    scope, analytics_storage: state(scope !== "denied"), ad_storage: state(scope === "marketing"),
+    ad_user_data: state(scope === "marketing"), ad_personalization: state(scope === "marketing"), sale_of_data: state(scope === "marketing"),
+  };
+};
+const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
+
+describe("Shopify web pixel", () => {
+  let t: TestApp;
+  let app: ReturnType<typeof createApp>;
+  let nextShop = 2000;
+
+  before(async () => {
+    t = await createTestApp({
+      credentials: fixtureCredentials({ CONNECTIONS_SHOP_FAKE_MARKETING_TOKEN: "tok_m", CONNECTIONS_SHOP_FAKE_ANALYTICS_TOKEN: "tok_a" }),
+      adapters: { fake_marketing: fakeAdapter("fake_marketing", "marketing"), fake_analytics: fakeAdapter("fake_analytics", "analytics") } });
+    app = createApp({ ...t.deps, shopifyShellSecret: SECRET });
+  });
+  after(() => t.drop());
+
+  const rows = async (sql: string, params: unknown[] = []) => (await t.pool.query(sql, params)).rows;
+  const bridge = async (action: string, body: Record<string, unknown>, generation = 1) => {
+    const path = `/v1/host/shopify/shell/${action}`;
+    const raw = JSON.stringify(action === "redact-customer" ? body : { installationGeneration: generation, ...body });
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const nonce = randomBytes(16).toString("hex");
+    const res = await app.request(path, {
+      method: "POST", body: raw,
+      headers: { "content-type": "application/json", "x-archway-timestamp": timestamp, "x-archway-nonce": nonce, "x-archway-signature": signShopifyShellRequest(SECRET, { path, timestamp, nonce, body: raw }) },
+    });
+    return { status: res.status, json: (await res.json()) as { status?: string; error?: string; pixel?: { publishableKey: string; lastEventAt: string | null } } };
+  };
+  const provision = async (shop: Shop, generation = 1) => (await bridge("provision", shop, generation)).json.pixel!;
+
+  /** A new store with a pixel and, unless told otherwise, one ad platform and one analytics destination. */
+  async function store(destinations = true) {
+    const shopId = String(++nextShop);
+    const shop = { shopId, shopDomain: `store-${shopId}.myshopify.com` };
+    const { publishableKey } = await provision(shop);
+    if (destinations) {
+      for (const type of ["fake_marketing", "fake_analytics"]) {
+        const made = await t.call("POST", `/admin/v1/workspaces/shopify-${shopId}/destinations`, { admin: true, body: { type, name: type, config: {}, credential_ref: "shop", enabled: true } });
+        assert.equal(made.status, 201);
+      }
+    }
+    return { ...shop, shop, key: publishableKey };
+  }
+
+  /** What the extension posts: a text/plain body that carries the key, and no other header. */
+  const send = async (key: string, events: unknown[], path = "/v1/batch") => {
+    const res = await app.request(path, {
+      method: "POST", headers: { "content-type": "text/plain;charset=UTF-8", origin: "https://shop.example.com" },
+      body: JSON.stringify({ writeKey: key, sentAt: new Date().toISOString(), events }),
+    });
+    const json = (await res.json()) as { accepted?: number; results?: { status: string }[] };
+    return { status: res.status, headers: res.headers, json };
+  };
+  let seq = 0;
+  const visit = (scope: Scope, over: Record<string, unknown> = {}) => ({
+    event_id: `sh-event-${++seq}`, event_name: "page_viewed", occurred_at: ago(3 * MINUTE), clientId: "browser-1", data: {},
+    context: { document: { location: { href: "https://shop.example.com/products/mug" } } }, consent: consent(scope), ...over,
+  });
+  const checkout = (name: "checkout_started" | "checkout_completed", orderId: string, scope: Scope, over: Record<string, unknown> = {}) =>
+    visit(scope, {
+      event_id: name === "checkout_completed" ? `purchase_${orderId}` : `sh-checkout-start-${orderId}`, event_name: name,
+      occurred_at: ago(name === "checkout_started" ? 2 * MINUTE : 30_000),
+      data: { checkout: { token: `tok-${orderId}`, currencyCode: "USD", totalPrice: { amount: 25, currencyCode: "USD" }, email: "buyer@example.com", ...(name === "checkout_completed" ? { order: { id: `gid://shopify/Order/${orderId}` } } : {}), lineItems: [] } },
+      ...over,
+    });
+  const withdrawal = (scope: Scope) => ({ event_id: `consent-${++seq}`, type: "consent", event_name: "consent_updated", occurred_at: ago(MINUTE), clientId: "browser-1", consent: consent(scope) });
+  const paid = (shop: Shop, orderId: string, over: Record<string, unknown> = {}) =>
+    bridge("order-event", {
+      ...shop, topic: "orders/paid",
+      body: JSON.stringify({ id: Number(orderId), currency: "USD", total_price: "25.00", processed_at: ago(MINUTE), checkout_token: `tok-${orderId}`, email: "buyer@example.com", customer: { id: 7001 }, line_items: [], ...over }),
+    });
+  const events = (shopId: string) =>
+    rows("select e.event_id, e.event_name, e.consent_scope, e.payload from events e join shopify_shops h on h.workspace_id = e.workspace_id where h.shop_id = $1 order by e.received_at, e.event_id", [shopId]);
+  const purchaseOf = async (shopId: string) => (await events(shopId)).filter((e) => e.event_name === "purchase");
+  /** How often each destination was told about this order. */
+  async function told(orderId: string) {
+    await drain(t.deps);
+    const count = (type: string) => t.vendor.requests.filter((r) => r.url.includes(`/${type}?`))
+      .flatMap((r) => (JSON.parse(r.body) as { items: { id: string }[] }).items).filter((i) => i.id === `purchase_${orderId}`).length;
+    return { ads: count("fake_marketing"), analytics: count("fake_analytics") };
+  }
+
+  describe("its key", () => {
+    it("is one per store, returned again, sealed at rest, and created once by calls made at once", async () => {
+      const shop = { shopId: "1900", shopDomain: "twice.myshopify.com" };
+      const results = await Promise.all([provision(shop), provision(shop), provision(shop)]);
+      const keys = new Set(results.map((r) => r.publishableKey));
+      assert.equal(keys.size, 1);
+      assert.equal((await provision(shop)).publishableKey, [...keys][0]);
+      assert.equal((await rows("select s.id from sources s join shopify_shops h on h.workspace_id = s.workspace_id where h.shop_id = '1900' and s.kind = 'pixel'")).length, 1);
+      assert.ok(!JSON.stringify(await rows("select * from shopify_shops")).includes([...keys][0]!));
+      assert.notEqual((await store(false)).key, (await store(false)).key);
+    });
+
+    it("is created for a store provisioned before pixels existed", async () => {
+      const s = await store(false);
+      await rows("delete from sources where id = (select pixel_source_id from shopify_shops where shop_id = $1)", [s.shopId]);
+      await rows("update shopify_shops set pixel_key_sealed = null, pixel_enabled_at = null where shop_id = $1", [s.shopId]);
+      const next = await provision(s.shop);
+      assert.notEqual(next.publishableKey, s.key);
+      assert.equal((await send(next.publishableKey, [visit("analytics")])).status, 202);
+    });
+
+    it("writes only to its own store, only as a batch of a few events, with no preflight", async () => {
+      const [a, b] = [await store(false), await store(false)];
+      const res = await send(a.key, [visit("analytics")]);
+      assert.equal(res.status, 202);
+      assert.equal(res.headers.get("access-control-allow-origin"), "*");
+      assert.equal(res.headers.get("access-control-allow-credentials"), null);
+      assert.equal((await events(a.shopId)).length, 1);
+      assert.equal((await events(b.shopId)).length, 0);
+      assert.equal((await send("wk_wrong", [visit("analytics")])).status, 401);
+      for (const path of ["/v1/track", "/v1/identify", "/v1/alias", "/v1/consent", "/v1/b"]) assert.equal((await send(a.key, [visit("analytics")], path)).status, 401, path);
+      assert.equal((await send(a.key, Array.from({ length: 11 }, () => visit("analytics")))).status, 400);
+    });
+
+    it("does not give other sources any origin", async () => {
+      await t.call("POST", "/admin/v1/workspaces", { admin: true, body: { slug: "plain", name: "plain" } });
+      const made = await t.call("POST", "/admin/v1/workspaces/plain/sources", { admin: true, body: { kind: "pixel", name: "web" } });
+      const res = await send(made.json.write_key, [visit("analytics")]);
+      assert.equal(res.status, 202);
+      assert.equal(res.headers.get("access-control-allow-origin"), null);
+    });
+
+    it("has a rate limit of its own: a flood leaves other stores and this store's orders working", async () => {
+      const [a, b] = [await store(false), await store(false)];
+      await rows("update sources set rate_limit_per_minute = 2 where id = (select pixel_source_id from shopify_shops where shop_id = $1)", [a.shopId]);
+      const statuses = [];
+      for (let i = 0; i < 4; i++) statuses.push((await send(a.key, [visit("analytics")])).status);
+      assert.deepEqual(statuses, [202, 202, 429, 429]);
+      assert.equal((await send(b.key, [visit("analytics")])).status, 202);
+      assert.equal((await paid(a.shop, "8000")).status, 200);
+      assert.equal((await rows("select rate_limit_per_minute from sources where id = (select pixel_source_id from shopify_shops where shop_id = $1)", [b.shopId]))[0].rate_limit_per_minute, 6000);
+    });
+  });
+
+  describe("consent and one purchase", () => {
+    let order = 100;
+    const cases = [
+      { name: "agrees to marketing", scope: "marketing" as const, ads: 1, stored: "marketing" },
+      { name: "agrees to analytics only", scope: "analytics" as const, ads: 0, stored: "analytics" },
+      { name: "refuses", scope: null, ads: 0, stored: "unknown" },
+    ];
+    for (const c of cases) {
+      for (const first of ["browser", "order"] as const) {
+        it(`a shopper who ${c.name}, ${first} first`, async () => {
+          const s = await store();
+          const id = String(++order);
+          const browser = async () => { if (c.scope) assert.equal((await send(s.key, [checkout("checkout_completed", id, c.scope)])).status, 202); };
+          const server = async () => assert.equal((await paid(s.shop, id)).status, 200);
+          if (first === "browser") { await browser(); await server(); }
+          else { await server(); await drain(t.deps); await browser(); }
+          const purchases = await purchaseOf(s.shopId);
+          assert.deepEqual(purchases.map((p) => [p.event_id, p.consent_scope]), [[`purchase_${id}`, c.stored]]);
+          assert.deepEqual(await told(id), { ads: c.ads, analytics: c.scope ? 1 : 0 });
+          const all = await events(s.shopId);
+          assert.equal(all.filter((e) => e.event_name === "purchase_observed").length, c.scope ? 1 : 0);
+        });
+      }
+    }
+
+    for (const lowered of ["analytics", "denied"] as const) {
+      for (const first of ["browser", "order"] as const) {
+        it(`consent lowered to ${lowered} mid visit, ${first} first`, async () => {
+          const s = await store();
+          const id = String(++order);
+          const before = async () => {
+            await send(s.key, [visit("marketing"), checkout("checkout_started", id, "marketing")]);
+            await send(s.key, [withdrawal(lowered)]);
+          };
+          const after = async () => { if (lowered === "analytics") await send(s.key, [checkout("checkout_completed", id, "analytics")]); };
+          if (first === "browser") { await before(); await after(); await paid(s.shop, id); }
+          else { await before(); await paid(s.shop, id); await after(); }
+          assert.equal((await told(id)).ads, 0);
+          assert.ok((await purchaseOf(s.shopId)).every((p) => p.consent_scope !== "marketing"));
+        });
+      }
+    }
+
+    it("gives a paid order the choice made at checkout when the thank you page never loads", async () => {
+      const s = await store();
+      await send(s.key, [checkout("checkout_started", "299", "marketing")]);
+      await paid(s.shop, "299");
+      assert.deepEqual(await told("299"), { ads: 1, analytics: 1 });
+    });
+
+    it("consent raised during the visit applies to the purchase", async () => {
+      const s = await store();
+      await send(s.key, [visit("analytics")]);
+      await send(s.key, [checkout("checkout_completed", "300", "marketing")]);
+      await paid(s.shop, "300");
+      assert.deepEqual(await told("300"), { ads: 1, analytics: 1 });
+    });
+
+    it("keeps the choice when the payment settles days after the checkout", async () => {
+      for (const first of ["browser", "order"] as const) {
+        const s = await store();
+        const id = first === "browser" ? "301" : "302";
+        const browser = () => send(s.key, [checkout("checkout_completed", id, "marketing", { occurred_at: ago(3 * DAY) })]);
+        if (first === "browser") await browser();
+        await paid(s.shop, id, { processed_at: ago(MINUTE) });
+        if (first === "order") await browser();
+        assert.deepEqual(await told(id), { ads: 1, analytics: 1 }, first);
+      }
+    });
+
+    it("keeps the choice when the browser clock is wrong", async () => {
+      for (const [id, first] of [["303", "browser"], ["304", "order"]] as const) {
+        const s = await store();
+        const browser = () => send(s.key, [checkout("checkout_completed", id, "marketing", { occurred_at: ago(-20 * MINUTE) })]);
+        if (first === "browser") await browser();
+        await paid(s.shop, id);
+        if (first === "order") await browser();
+        assert.equal((await told(id)).ads, 1, first);
+      }
+    });
+
+    it("never raises a purchase that already has a lower choice", async () => {
+      const s = await store();
+      await send(s.key, [checkout("checkout_started", "305", "analytics")]);
+      await paid(s.shop, "305");
+      await send(s.key, [checkout("checkout_completed", "305", "marketing")]);
+      assert.equal((await told("305")).ads, 0);
+      assert.equal((await purchaseOf(s.shopId))[0]!.consent_scope, "analytics");
+    });
+
+    it("counts a repeated checkout once", async () => {
+      const s = await store();
+      const event = checkout("checkout_completed", "306", "marketing");
+      await send(s.key, [event]);
+      assert.equal((await send(s.key, [event])).json.results![0]!.status, "duplicate");
+      await paid(s.shop, "306");
+      assert.equal((await paid(s.shop, "306")).json.status, "duplicate");
+      assert.equal((await events(s.shopId)).filter((e) => e.event_id === "purchase_306").length, 2, "one observation, one purchase");
+      assert.deepEqual(await told("306"), { ads: 1, analytics: 1 });
+    });
+  });
+
+  describe("stop, erase and status", () => {
+    it("disables the key on uninstall and gives tracking back to a reinstall", async () => {
+      const s = await store(false);
+      await send(s.key, [visit("analytics")]);
+      assert.equal((await bridge("uninstall", s.shop)).status, 200);
+      assert.equal((await send(s.key, [visit("analytics")])).status, 401);
+      assert.equal((await bridge("provision", s.shop)).json.error, "stale_installation");
+      const again = await provision(s.shop, 2);
+      assert.equal(again.publishableKey, s.key);
+      assert.equal(again.lastEventAt, null, "events from the earlier installation do not count");
+      assert.equal((await send(s.key, [visit("analytics")])).status, 202);
+    });
+
+    it("erases browser events with the store, and a later install gets a new key", async () => {
+      const s = await store(false);
+      await send(s.key, [visit("analytics")]);
+      const [{ workspace_id }] = await rows("select workspace_id from shopify_shops where shop_id = $1", [s.shopId]);
+      assert.equal((await bridge("redact-shop", s.shop)).status, 200);
+      assert.equal((await send(s.key, [visit("analytics")])).status, 401);
+      await runShopifyErasures(t.deps);
+      assert.equal((await rows("select 1 from events where workspace_id = $1", [workspace_id])).length, 0);
+      const next = await provision(s.shop, 2);
+      assert.notEqual(next.publishableKey, s.key);
+      assert.equal((await send(next.publishableKey, [visit("analytics")])).status, 202);
+    });
+
+    it("erases a buyer's visits, including those before checkout, and keeps other browsers", async () => {
+      const s = await store(false);
+      await send(s.key, [visit("analytics", { event_id: "anon-view" }), visit("analytics", { event_id: "other-view", clientId: "browser-2" })]);
+      await send(s.key, [checkout("checkout_completed", "400", "analytics")]);
+      await paid(s.shop, "400");
+      await bridge("redact-customer", { ...s.shop, body: JSON.stringify({ customer: { id: 7001, email: "buyer@example.com" }, orders_to_redact: [400] }) });
+      await runShopifyErasures(t.deps);
+      assert.deepEqual((await events(s.shopId)).map((e) => e.event_id), ["other-view"]);
+    });
+
+    it("reports the latest visit and never counts a consent change", async () => {
+      const s = await store(false);
+      assert.equal((await provision(s.shop)).lastEventAt, null);
+      await send(s.key, [withdrawal("denied")]);
+      assert.equal((await provision(s.shop)).lastEventAt, null);
+      await send(s.key, [visit("analytics")]);
+      const at = (await provision(s.shop)).lastEventAt!;
+      assert.ok(Date.now() - Date.parse(at) < MINUTE);
+      assert.equal((await provision((await store(false)).shop)).lastEventAt, null);
+    });
+  });
+});

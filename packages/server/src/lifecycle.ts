@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { personKeysOf } from "@archwayai/connections-spec";
 import type { PersonSubject } from "@archwayai/connections-spec";
-import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, arrayOverlaps, desc, eq, inArray, or, sql } from "drizzle-orm";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
 import { deliveries, erasureReceipts, events, workspaces } from "./db/schema.ts";
@@ -613,6 +613,41 @@ export async function eraseOrders(deps: Deps, workspaceId: string, orderIds: rea
   const eventIds = (await deps.db.select({ eventId: events.eventId }).from(events).where(match)).map((r) => r.eventId);
   for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds, orderIds: [...orderIds] });
   if (eventIds.length === 0) return 0;
+  await inTransaction(deps, async (tx) => {
+    await record?.(tx, { personKeys: [], eventIds });
+    await tx.db.execute(sql`DELETE FROM delivery_log WHERE workspace_id = ${workspaceId}::uuid AND event_id IN (${sql.join(eventIds.map((id) => sql`${id}`), sql`, `)})`);
+    await tx.db.delete(events).where(match);
+  });
+  return eventIds.length;
+}
+
+/**
+ * Removes the anonymous visits of the browsers a buyer used. A visit before checkout carries only the browser's instance id,
+ * which no email, phone or customer id finds. The browsers are read from the buyer's identified events, so call this before
+ * those are erased. Events that name anyone stay: a shared browser's other buyers keep theirs.
+ */
+export async function eraseAnonymousVisits(
+  deps: Deps, workspaceId: string, subject: PersonSubject, orderIds: readonly string[], record?: RecordErasureScope,
+): Promise<number> {
+  const keys = personKeysOf(subject);
+  const named = orderIds.map((id) => `purchase_${id}`);
+  const linked = [
+    ...(keys.length ? [arrayOverlaps(events.personKeys, keys)] : []),
+    ...(orderIds.length ? [inArray(events.eventId, named), sql`(${events.payload} -> 'properties' ->> 'order_id') = ANY(${sql.param([...orderIds])}::text[])`] : []),
+  ];
+  if (!linked.length) return 0;
+  const rows = await deps.db.select({ personKeys: events.personKeys }).from(events)
+    .where(and(eq(events.workspaceId, workspaceId), or(...linked)));
+  const browsers = [...new Set(rows.flatMap((r) => r.personKeys).filter((k) => k.startsWith("iid:")))];
+  if (!browsers.length) return 0;
+  const match = and(
+    eq(events.workspaceId, workspaceId),
+    arrayOverlaps(events.personKeys, browsers),
+    sql`NOT EXISTS (SELECT 1 FROM unnest(${events.personKeys}) AS k WHERE k NOT LIKE 'iid:%')`,
+  );
+  const eventIds = (await deps.db.select({ eventId: events.eventId }).from(events).where(match)).map((r) => r.eventId);
+  if (eventIds.length === 0) return 0;
+  for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds });
   await inTransaction(deps, async (tx) => {
     await record?.(tx, { personKeys: [], eventIds });
     await tx.db.execute(sql`DELETE FROM delivery_log WHERE workspace_id = ${workspaceId}::uuid AND event_id IN (${sql.join(eventIds.map((id) => sql`${id}`), sql`, `)})`);
