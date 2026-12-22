@@ -5,7 +5,7 @@ import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { shopifyErasures, shopifyOrderBodies, shopifyShops } from "../db/schema.ts";
 import { eraseOrders, erasePerson, eraseWorkspace } from "../lifecycle.ts";
-import type { PersonSubject } from "@archwayai/connections-spec";
+import { personKeysOf, type PersonSubject } from "@archwayai/connections-spec";
 import { errorFacts } from "../safe-error.ts";
 import { unseal } from "../secrets.ts";
 
@@ -48,6 +48,12 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
   const [shop] = await deps.db.select().from(shopifyShops).where(eq(shopifyShops.workspaceId, job.workspaceId));
   if (!shop) return;
   const { subject, orderIds } = JSON.parse(unseal(job.payloadSealed!, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys })) as CustomerRedaction;
+  if (job.swept) {
+    // Copies only: Postgres is already clean, and may by now hold a newer order from the same buyer.
+    const personKeys = Object.values(subject).some(Boolean) ? personKeysOf(subject) : [];
+    for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId: job.workspaceId, personKeys, eventIds: [], orderIds });
+    return;
+  }
   // Orders first: erasing the person removes the rows that name some of them, but not the ones stored without identity.
   await eraseOrders(deps, job.workspaceId, orderIds);
   if (Object.values(subject).some(Boolean)) {

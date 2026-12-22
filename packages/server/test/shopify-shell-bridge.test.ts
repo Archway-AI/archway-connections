@@ -246,6 +246,29 @@ describe("Shopify app bridge", () => {
     return { calls, state, deps };
   };
 
+  for (const [when, shopId] of [["before", "1031"], ["after", "1032"]] as const) {
+    it(`nets a buyer-currency refund when the consented browser event arrives ${when} the order`, async () => {
+      const shop = { shopId, shopDomain: `consent-${when}.myshopify.com` };
+      await post("provision", shop);
+      const slug = (await rows("select w.slug from workspaces w join shopify_shops h on h.workspace_id = w.id where h.shop_id = $1", [shopId]))[0]!.slug;
+      const web = await t.call("POST", `/admin/v1/workspaces/${slug}/sources`, { admin: true, body: { kind: "http", name: "web", default_consent_scope: "unknown" } });
+      const browser = () => t.call("POST", "/v1/track", { key: web.json.write_key, body: {
+        event_id: `web_${shopId}`, event_name: "purchase", source: "web", occurred_at: minutesAgo(1),
+        identity: { user_id: "7001" }, consent: { scope: "marketing" },
+        properties: { order_id: shopId, currency: "EUR", value_minor: 300 },
+      } });
+      if (when === "before") assert.equal((await browser()).status, 202);
+      await paid(shop, order(shopId, {
+        total_price: "4.00", order_status_url: undefined,
+        total_price_set: { shop_money: { amount: "4.00", currency_code: "USD" }, presentment_money: { amount: "3.00", currency_code: "EUR" } },
+      }));
+      if (when === "after") assert.equal((await browser()).status, 202);
+      await refunded(shop, `{"id":${shopId}9,"order_id":${shopId},"kind":"refund","status":"success","amount":"1.50","currency":"EUR","processed_at":"${new Date().toISOString()}"}`);
+      const scores = await t.call("POST", `/admin/v1/workspaces/${slug}/cdp/scores/compute`, { admin: true, body: { currency: "USD" } });
+      assert.deepEqual([scores.json.calibration.gamma, scores.json.unconvertedRefunds], [100, 0], scores.text);
+    });
+  }
+
   it("keeps a redaction until the copies outside Postgres are erased", async () => {
     const { calls, state, deps } = fakeSink();
     const D = { shopId: "1005", shopDomain: "delta-store.myshopify.com" };
@@ -281,6 +304,23 @@ describe("Shopify app bridge", () => {
     assert.deepEqual(await runShopifyErasures({ ...deps, ...later(120) }), { done: 1, failed: 0 });
     assert.ok(first.includes("workspace") && calls.includes("workspace"));
     assert.deepEqual(await rows("select * from shopify_erasures where shop_id = $1", [H.shopId]), []);
+  });
+
+  it("sweeps only the copies for a customer, so a newer order from the same buyer stays", async () => {
+    const { calls, deps } = fakeSink();
+    const J = { shopId: "1020", shopDomain: "lambda-store.myshopify.com" };
+    await post("provision", J);
+    await post("redact-customer", { ...J, body: JSON.stringify({ customer: { id: 7001 }, orders_to_redact: [61] }) });
+    await runShopifyErasures({ ...deps, ...later(60) });
+    const receipts = async () => (await rows("select count(*)::int as n from erasure_receipts where workspace_id = $1", [await workspaceOf(J)]))[0]!.n;
+    const before = await receipts();
+    await paid(J, order("62", { order_status_url: undefined }));
+    calls.length = 0;
+    await runShopifyErasures({ ...deps, ...later(120) });
+    assert.ok(calls.some((ids) => Array.isArray(ids) && ids.includes("61")), JSON.stringify(calls));
+    assert.ok((await eventsOf(J)).some((e) => e.event_id === "purchase_62"));
+    assert.equal(await receipts(), before);
+    assert.deepEqual(await rows("select * from shopify_erasures where shop_id = $1", [J.shopId]), []);
   });
 
   it("takes no provision or order while a store is being erased, and works again afterwards", async () => {

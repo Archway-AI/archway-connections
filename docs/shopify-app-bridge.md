@@ -81,7 +81,7 @@ log lines.
 
 With copies outside Postgres configured, each erasure runs a second time 30 minutes after it first succeeds, to remove
 anything a worker was still writing. The row stays until then. It does not count in the two metrics unless that second
-pass fails. The second pass of a customer redaction covers the named orders and the buyer's own identifiers, not other
+pass fails, and `WORKER_LEASE_MS` must stay well below 30 minutes. The second pass of a customer redaction covers the named orders and the buyer's own identifiers, not other
 identifiers that had been linked to them.
 
 The retention pass (`pnpm prune`, the prune cron or `PRUNE_INTERVAL_MS`) deletes order body hashes older than 30 days.
