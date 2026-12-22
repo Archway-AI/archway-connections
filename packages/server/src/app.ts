@@ -18,11 +18,11 @@ import { destinationHealth, listEngineRejections, listEvents, listLog, traceOrde
 import { getWorkspaceGrowthOverview, GROWTH_ENVIRONMENTS, type GrowthEnvironment } from "./admin/growth-analytics.ts";
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
-import { destinations, engineRejections, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
+import { destinations, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
 import { RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
-import { defaultsFor, ingestRaw, storeEngineEvent } from "./ingest.ts";
+import { ingestRaw } from "./ingest.ts";
 import type { PreloadedTrackingPlan, SourceRow } from "./ingest.ts";
 import { proxyClientIp, rateLimitIp } from "./client-ip.ts";
 import { MemoryRateLimiter, SourceRateLimiter } from "./ratelimit.ts";
@@ -32,7 +32,9 @@ import { decide } from "./router.ts";
 import type { DestinationRow } from "./router.ts";
 import { errorFacts } from "./safe-error.ts";
 import { newWriteKey, safeEqual, seal, sha256Hex, unseal } from "./secrets.ts";
-import { DEFAULT_REPLAY_WINDOW_MS, ENGINE_TOPICS, engineEventFrom, extractEngineIds, replayWindowProblem, sanitizeEngineId, verifyShopifyHmac } from "./sources/engine.ts";
+import { DEFAULT_REPLAY_WINDOW_MS, ENGINE_TOPICS, extractEngineIds, replayWindowProblem, verifyShopifyHmac } from "./sources/engine.ts";
+import { ingestEnginePayload, recordEngineRejection } from "./sources/engine-ingest.ts";
+import { mountShopifyShellBridge } from "./sources/shopify-shell-bridge.ts";
 import { isWebhookProvider, WEBHOOK_PROVIDERS, webhookAad } from "./sources/providers.ts";
 import { authenticateWebhook, readWebhookBytes } from "./sources/webhook-auth.ts";
 import { mapWebhook } from "./sources/webhook-events.ts";
@@ -1229,34 +1231,13 @@ export function createApp(deps: Deps) {
     if (!shopGate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(shopGate.retryAfterSec) });
     if (!(ENGINE_TOPICS as readonly string[]).includes(topic)) return c.json({ status: "ignored", topic });
     const now = nowOf(deps);
-    const recordRejection = async (code: string, error: string, ids?: { orderId?: string; refundId?: string }, issues?: { path: string; message: string }[]) => {
-      await deps.db.insert(engineRejections).values({
-        workspaceId: source.workspaceId,
-        sourceId: source.id,
-        topic,
-        code,
-        error: error.slice(0, 300),
-        orderId: sanitizeEngineId(ids?.orderId) ?? null,
-        refundId: sanitizeEngineId(ids?.refundId) ?? null,
-        createdAt: now,
-      });
-      return c.json({ status: "rejected", code, error, ...(issues ? { issues } : {}) });
-    };
     let payload: unknown;
-    try { payload = JSON.parse(raw); } catch { return recordRejection("invalid_json", "invalid_json"); }
+    try { payload = JSON.parse(raw); } catch { return c.json(await recordEngineRejection(deps, source, topic, now, "invalid_json", "invalid_json")); }
     const stale = replayWindowProblem(payload, now, deps.engineReplayWindowMs ?? DEFAULT_REPLAY_WINDOW_MS);
-    if (stale) return recordRejection("replay_window", stale, extractEngineIds(topic, payload));
-    const mapped = engineEventFrom(topic, payload, now);
+    if (stale) return c.json(await recordEngineRejection(deps, source, topic, now, "replay_window", stale, extractEngineIds(topic, payload)));
     // Rejections answer 2xx on purpose: the engine retries every non-2xx for days, and a payload that does not map will not map next time either.
-    if (!mapped) return recordRejection("unmapped_payload", "payload does not map to an event", extractEngineIds(topic, payload));
-    if ("rejected" in mapped) return recordRejection(mapped.code, mapped.rejected, { orderId: mapped.orderId, refundId: mapped.refundId });
-    const parsed = parseEvent(mapped.event, defaultsFor(source, {}, deps));
-    if (!parsed.ok) {
-      const safePaths = [...new Set(parsed.issues.map((i) => i.path).filter((p) => p && /^[a-z0-9_]+(?:\.[a-z0-9_]+)*$/i.test(p)))].slice(0, 6);
-      const safeMsg = safePaths.length > 0 ? `invalid event payload (${safePaths.join(", ")})` : "invalid event payload";
-      return recordRejection("invalid_event", safeMsg, { orderId: mapped.orderId, refundId: mapped.refundId }, parsed.issues);
-    }
-    return c.json(await storeEngineEvent(deps, source, parsed.event, mapped.ownConsent), 202);
+    const outcome = await ingestEnginePayload(deps, source, topic, payload, now);
+    return outcome.accepted ? c.json(outcome.result, 202) : c.json(outcome.rejection);
   });
 
   if (deps.cdpEnabled) {
@@ -1267,6 +1248,9 @@ export function createApp(deps: Deps) {
     app.all("/v1/inbox", cdpOff);
     app.all("/v1/inbox/*", cdpOff);
   }
+
+  // Before `pub`, whose write-key check covers every other /v1 path.
+  mountShopifyShellBridge(app, deps, sourceLimiter);
 
   const settingsPath = "/v1/projects/:writeKey/settings";
   if (deps.collectorOrigins?.length) {

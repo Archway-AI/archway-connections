@@ -6,10 +6,10 @@
 import { createHash } from "node:crypto";
 import { personKeysOf } from "@archwayai/connections-spec";
 import type { PersonSubject } from "@archwayai/connections-spec";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
-import { deliveries, erasureReceipts, events } from "./db/schema.ts";
+import { deliveries, erasureReceipts, events, workspaces } from "./db/schema.ts";
 import { errorLabel } from "./safe-error.ts";
 import { seal, unseal } from "./secrets.ts";
 
@@ -23,9 +23,12 @@ export function retentionFromEnv(env: Record<string, string | undefined> = proce
 
 export type PruneResult = { log: number; deliveries: number; events: number };
 
+/** Far longer than Shopify retries a webhook (four hours), after which an order body is not sent again. */
+const SHOPIFY_ORDER_BODY_DAYS = 30;
+
 /**
  * Deletes, oldest first, in batches: delivery log rows older than `logDays`; finished deliveries (delivered, dead, dropped, skipped, blocked) not touched for `deliveriesDays`;
- * events older than `eventsDays` that no longer have any delivery. A pending or in-flight delivery is never deleted, and its event stays with it.
+ * events older than `eventsDays` that no longer have any delivery; Shopify order body hashes older than 30 days. A pending or in-flight delivery is never deleted, and its event stays with it.
  */
 export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETENTION, o: { batch?: number; maxBatches?: number } = {}): Promise<PruneResult> {
   const now = nowOf(deps);
@@ -45,6 +48,8 @@ export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETEN
     SELECT ctid FROM tracking_plan_windows WHERE minute < ${cutoff(1)} ORDER BY minute LIMIT ${batch})`));
   await loop(() => del(sql`DELETE FROM deferred_link_intents WHERE id IN (
     SELECT id FROM deferred_link_intents WHERE expires_at < ${now} OR (consumed_at IS NOT NULL AND consumed_at < ${cutoff(retention.logDays)}) ORDER BY expires_at LIMIT ${batch})`));
+  await loop(() => del(sql`DELETE FROM shopify_order_bodies WHERE sha256 IN (
+    SELECT sha256 FROM shopify_order_bodies WHERE created_at < ${cutoff(SHOPIFY_ORDER_BODY_DAYS)} ORDER BY created_at LIMIT ${batch})`));
   // The same statement records, per destination, how far back finished deliveries are gone. Replay reads it: an event older than that with no delivery row may have been delivered.
   const delCutoff = cutoff(retention.deliveriesDays);
   const dels = await loop(async () => (await deps.db.execute<{ n: number }>(sql`
@@ -208,7 +213,11 @@ class ErasureLineageChangedError extends Error {
   }
 }
 
-export async function erasePerson(deps: Deps, workspaceId: string, subject: PersonSubject, reference?: string): Promise<ErasureResult> {
+/** What an erasure is deleting, handed out inside the deleting transaction so it can be kept with it. */
+export type ErasureScope = { personKeys: string[]; eventIds: string[] };
+export type RecordErasureScope = (tx: Deps, scope: ErasureScope) => Promise<void>;
+
+export async function erasePerson(deps: Deps, workspaceId: string, subject: PersonSubject, reference?: string, record?: RecordErasureScope): Promise<ErasureResult> {
   const keys = personKeysOf(subject);
   if (keys.length === 0) throw new Error("erasure needs at least one of email, phone, user_id, instance_id");
   const now = nowOf(deps);
@@ -529,6 +538,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       }
     }
 
+      await record?.(tx, { personKeys: finalExpandedKeys, eventIds: finalEventIds });
       return {
         events: eventsDeleted,
         eventIds: finalEventIds,
@@ -581,6 +591,55 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     requestedAt: now, completedAt: nowOf(deps),
   }).returning();
   return { receipt_id: receipt!.id, status, events_deleted: done.events, deliveries_cancelled: done.cancelled, stopped_before_send: done.stopped, in_flight_cancelled: done.sending, sinks };
+}
+
+/**
+ * Removes the events of named orders, for buyers no person key can find: below analytics consent an order is stored without
+ * traits, a user id or an order id, and only its event id (`purchase_<order>`, `refund_<order>_<refund>`) names the order.
+ * Copies outside Postgres are asked by order number, also when Postgres has pruned the order, and go first so a failure can
+ * be retried.
+ */
+export async function eraseOrders(deps: Deps, workspaceId: string, orderIds: readonly string[], record?: RecordErasureScope): Promise<number> {
+  if (orderIds.length === 0) return 0;
+  const named = sql`(${sql.join(orderIds.map((id) => sql`${id}`), sql`, `)})`;
+  const match = and(
+    eq(events.workspaceId, workspaceId),
+    or(
+      sql`(octet_length(${events.payload} -> 'properties' ->> 'order_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'order_id' IN ${named})`,
+      inArray(events.eventId, orderIds.map((id) => `purchase_${id}`)),
+      sql`(${events.eventId} LIKE 'refund!_%' ESCAPE '!' AND split_part(${events.eventId}, '_', 2) IN ${named})`,
+    ),
+  );
+  const eventIds = (await deps.db.select({ eventId: events.eventId }).from(events).where(match)).map((r) => r.eventId);
+  for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds, orderIds: [...orderIds] });
+  if (eventIds.length === 0) return 0;
+  await inTransaction(deps, async (tx) => {
+    await record?.(tx, { personKeys: [], eventIds });
+    await tx.db.execute(sql`DELETE FROM delivery_log WHERE workspace_id = ${workspaceId}::uuid AND event_id IN (${sql.join(eventIds.map((id) => sql`${id}`), sql`, `)})`);
+    await tx.db.delete(events).where(match);
+  });
+  return eventIds.length;
+}
+
+/**
+ * Removes a whole workspace and everything it holds. Copies outside Postgres go first. Tables that reference the workspace
+ * cascade; the rest are found by their `workspace_id` column, so a new table cannot be left behind.
+ */
+export async function eraseWorkspace(deps: Deps, workspaceId: string): Promise<void> {
+  for (const sink of deps.erasureSinks ?? []) {
+    if (!sink.eraseWorkspace) throw new Error(`erasure sink ${sink.name} cannot erase a workspace`);
+    await sink.eraseWorkspace(workspaceId);
+  }
+  await inTransaction(deps, async (tx) => {
+    await tx.db.delete(workspaces).where(eq(workspaces.id, workspaceId));
+    const rest = await tx.db.execute<{ table_name: string }>(sql`
+      SELECT c.table_name FROM information_schema.columns c
+      JOIN information_schema.tables t USING (table_schema, table_name)
+      WHERE c.table_schema = current_schema() AND c.column_name = 'workspace_id' AND t.table_type = 'BASE TABLE'`);
+    for (const { table_name } of rest.rows) {
+      await tx.db.execute(sql`DELETE FROM ${sql.identifier(table_name)} WHERE workspace_id::text = ${workspaceId}`);
+    }
+  });
 }
 
 export const listErasures = (deps: Deps, workspaceId: string, limit = 100) =>

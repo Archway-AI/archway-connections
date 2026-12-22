@@ -1,0 +1,131 @@
+// Runs the Shopify redactions the bridge accepted. Each is a row that stays until its erasure completes, so a crash or a
+// failing copy outside Postgres only delays it. Erasure is repeatable, so two processes running one row is harmless.
+import { eq, sql } from "drizzle-orm";
+import type { Deps } from "../deps.ts";
+import { nowOf } from "../deps.ts";
+import { shopifyErasures, shopifyOrderBodies, shopifyShops } from "../db/schema.ts";
+import { eraseOrders, erasePerson, eraseWorkspace, type ErasureScope, type RecordErasureScope } from "../lifecycle.ts";
+import { ERASURE_SWEEP_DELAY_MS } from "../worker.ts";
+import type { PersonSubject } from "@archwayai/connections-spec";
+import { errorFacts } from "../safe-error.ts";
+import { seal, unseal } from "../secrets.ts";
+
+const LEASE_MS = 15 * 60_000;
+const RETRY_BASE_MS = 30_000;
+const RETRY_CAP_MS = 60 * 60_000;
+export const SHOPIFY_ERASURE_POLL_MS = 5_000;
+
+export type CustomerRedaction = { subject: PersonSubject; orderIds: string[] };
+
+type Claimed = { id: string; shopId: string; workspaceId: string; kind: "shop" | "customer"; payloadSealed: string | null; attempts: number; swept: boolean; scopeSealed: string | null };
+
+async function claim(deps: Deps): Promise<Claimed | undefined> {
+  const now = nowOf(deps);
+  const at = now.toISOString();
+  const result = await deps.db.execute<Claimed>(sql`
+    UPDATE shopify_erasures SET leased_until = ${new Date(now.getTime() + LEASE_MS).toISOString()}::timestamptz, attempts = attempts + 1
+    WHERE id = (SELECT id FROM shopify_erasures
+                WHERE run_after <= ${at}::timestamptz AND (leased_until IS NULL OR leased_until < ${at}::timestamptz)
+                ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
+    RETURNING id, shop_id AS "shopId", shop_workspace_id AS "workspaceId", kind, payload_sealed AS "payloadSealed", attempts,
+      first_pass_at IS NOT NULL AS swept, scope_sealed AS "scopeSealed"`);
+  return result.rows[0];
+}
+
+function log(deps: Deps, line: Record<string, unknown>): void {
+  if (deps.log) deps.log(line);
+  else process.stderr.write(JSON.stringify(line) + "\n");
+}
+
+type SweepScope = ErasureScope & { before: string };
+
+const openScope = (deps: Deps, sealed: string | null): SweepScope | undefined =>
+  sealed ? (JSON.parse(unseal(sealed, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys })) as SweepScope) : undefined;
+
+/** Adds to the job's sealed scope in the transaction that deletes, so a crash cannot lose what was linked to the buyer. */
+const keepScope = (jobId: string): RecordErasureScope => async (tx, scope) => {
+  const [row] = await tx.db.select({ sealed: shopifyErasures.scopeSealed }).from(shopifyErasures)
+    .where(eq(shopifyErasures.id, jobId)).for("update");
+  if (!row) return;
+  const kept = openScope(tx, row.sealed);
+  const merged: SweepScope = {
+    personKeys: [...new Set([...(kept?.personKeys ?? []), ...scope.personKeys])],
+    eventIds: [...new Set([...(kept?.eventIds ?? []), ...scope.eventIds])],
+    // The first attempt's: what arrives between a failed attempt and its retry is not part of the sweep.
+    before: kept?.before ?? nowOf(tx).toISOString(),
+  };
+  await tx.db.update(shopifyErasures).set({ scopeSealed: seal(JSON.stringify(merged), tx.secretKey) })
+    .where(eq(shopifyErasures.id, jobId));
+};
+
+async function erase(deps: Deps, job: Claimed): Promise<void> {
+  if (job.kind === "shop") {
+    await eraseWorkspace(deps, job.workspaceId);
+    await deps.db.delete(shopifyOrderBodies).where(eq(shopifyOrderBodies.shopWorkspaceId, job.workspaceId));
+    return;
+  }
+  // A store erased in the meantime has nothing left to redact.
+  const [shop] = await deps.db.select().from(shopifyShops).where(eq(shopifyShops.workspaceId, job.workspaceId));
+  if (!shop) return;
+  const { subject, orderIds } = JSON.parse(unseal(job.payloadSealed!, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys })) as CustomerRedaction;
+  if (job.swept) {
+    // Copies only, asked about everything the first pass deleted: Postgres may by now hold newer data of this buyer.
+    const scope = openScope(deps, job.scopeSealed);
+    const { personKeys = [], eventIds = [] } = scope ?? {};
+    const receivedBefore = scope && new Date(scope.before);
+    for (const sink of deps.erasureSinks ?? []) {
+      await sink.erase({ workspaceId: job.workspaceId, personKeys, eventIds, orderIds, ...(receivedBefore ? { receivedBefore } : {}) });
+    }
+    return;
+  }
+  const record = deps.erasureSinks?.length ? keepScope(job.id) : undefined;
+  // Orders first: erasing the person removes the rows that name some of them, but not the ones stored without identity.
+  await eraseOrders(deps, job.workspaceId, orderIds, record);
+  if (Object.values(subject).some(Boolean)) {
+    const erased = await erasePerson(deps, job.workspaceId, subject, "shopify:customers/redact", record);
+    if (erased.status !== "completed") throw new Error("shopify_customer_erasure_incomplete");
+  }
+}
+
+/** Runs every due redaction once. A failure is logged without buyer data and tried again later. */
+export async function runShopifyErasures(deps: Deps): Promise<{ done: number; failed: number }> {
+  const result = { done: 0, failed: 0 };
+  for (let job = await claim(deps); job; job = await claim(deps)) {
+    try {
+      await erase(deps, job);
+      if (!job.swept && deps.erasureSinks?.length) {
+        const now = nowOf(deps);
+        await deps.db.update(shopifyErasures)
+          .set({ firstPassAt: now, attempts: 0, leasedUntil: null, runAfter: new Date(now.getTime() + ERASURE_SWEEP_DELAY_MS) })
+          .where(eq(shopifyErasures.id, job.id));
+      } else {
+        await deps.db.delete(shopifyErasures).where(eq(shopifyErasures.id, job.id));
+      }
+      result.done++;
+    } catch (err) {
+      const delay = Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** Math.min(job.attempts - 1, 12));
+      await deps.db.update(shopifyErasures)
+        .set({ leasedUntil: null, runAfter: new Date(nowOf(deps).getTime() + delay) })
+        .where(eq(shopifyErasures.id, job.id));
+      const facts = errorFacts(err);
+      log(deps, { level: "error", msg: "shopify_erasure_failed", shopId: job.shopId, kind: job.kind, attempts: job.attempts, ...facts });
+      result.failed++;
+    }
+  }
+  return result;
+}
+
+/** Polls in the server process, so an accepted redaction resumes after a restart. The returned function stops it. */
+export function startShopifyErasureRunner(deps: Deps, everyMs = SHOPIFY_ERASURE_POLL_MS): () => Promise<void> {
+  let running: Promise<unknown> | undefined;
+  const timer = setInterval(() => {
+    running ??= runShopifyErasures(deps)
+      .catch((err) => log(deps, { level: "error", msg: "shopify_erasure_runner_failed", ...errorFacts(err) }))
+      .finally(() => { running = undefined; });
+  }, everyMs);
+  timer.unref();
+  return async () => {
+    clearInterval(timer);
+    await running;
+  };
+}

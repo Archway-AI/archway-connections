@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Shopify app bridge (server, migration `0015_shopify_shops`):** signed routes under `/v1/host/shopify/shell/` give each Shopify store its own workspace and take its paid orders and refunds. Off until `CONNECTIONS_SHOPIFY_SHELL_SECRET` is set. See `docs/shopify-app-bridge.md`.
+
 ## [0.2.0] - 2026-12-13 (`spec`, `sdk`, `destinations` `0.2.0`; `node`, `mcp` `0.1.0`)
 
 ### Added
