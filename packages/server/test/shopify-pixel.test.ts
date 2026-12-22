@@ -85,7 +85,7 @@ describe("Shopify web pixel", () => {
       data: { checkout: { token: `tok-${orderId}`, currencyCode: "USD", totalPrice: { amount: 25, currencyCode: "USD" }, email: "buyer@example.com", ...(name === "checkout_completed" ? { order: { id: `gid://shopify/Order/${orderId}` } } : {}), lineItems: [] } },
       ...over,
     });
-  const withdrawal = (scope: Scope) => ({ event_id: `consent-${++seq}`, type: "consent", event_name: "consent_updated", occurred_at: ago(MINUTE), clientId: "browser-1", consent: consent(scope) });
+  const withdrawal = (scope: Scope, at = ago(MINUTE)) => ({ event_id: `consent-${++seq}`, type: "consent", event_name: "consent_updated", occurred_at: at, clientId: "browser-1", consent: consent(scope) });
   const paid = (shop: Shop, orderId: string, over: Record<string, unknown> = {}) =>
     bridge("order-event", {
       ...shop, topic: "orders/paid",
@@ -226,6 +226,22 @@ describe("Shopify web pixel", () => {
       }
     });
 
+    it("honours a withdrawal made between the checkout and a late payment", async () => {
+      for (const lowered of ["analytics", "denied"] as const) {
+        for (const [index, first] of (["browser", "order"] as const).entries()) {
+          const s = await store();
+          const id = `${lowered === "analytics" ? 31 : 32}${index}0`;
+          const browser = () => send(s.key, [checkout("checkout_completed", id, "marketing", { occurred_at: ago(3 * DAY) })]);
+          if (first === "browser") await browser();
+          await send(s.key, [withdrawal(lowered, ago(DAY))]);
+          await paid(s.shop, id);
+          if (first === "order") await browser();
+          assert.equal((await told(id)).ads, 0, `${lowered}, ${first} first`);
+          assert.ok((await purchaseOf(s.shopId)).every((p) => p.consent_scope !== "marketing"), `${lowered}, ${first} first`);
+        }
+      }
+    });
+
     it("keeps the choice when the browser clock is wrong", async () => {
       for (const [id, first] of [["303", "browser"], ["304", "order"]] as const) {
         const s = await store();
@@ -292,6 +308,14 @@ describe("Shopify web pixel", () => {
       await bridge("redact-customer", { ...s.shop, body: JSON.stringify({ customer: { id: 7001, email: "buyer@example.com" }, orders_to_redact: [400] }) });
       await runShopifyErasures(t.deps);
       assert.deepEqual((await events(s.shopId)).map((e) => e.event_id), ["other-view"]);
+    });
+
+    it("is not held back by one event from a clock far ahead", async () => {
+      const s = await store(false);
+      await send(s.key, [visit("analytics", { occurred_at: ago(-10 * DAY) })]);
+      assert.equal((await provision(s.shop)).lastEventAt, null);
+      await send(s.key, [visit("analytics")]);
+      assert.ok((await provision(s.shop)).lastEventAt);
     });
 
     it("reports the latest visit and never counts a consent change", async () => {

@@ -3,7 +3,7 @@
 // Freshness is judged on the signature's timestamp, never on the order's date, so a late Shopify retry is accepted.
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE } from "@archwayai/connections-sdk";
-import { and, desc, eq, gte, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lte, ne, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import type { Context, Env } from "hono";
 import { z } from "zod";
@@ -117,10 +117,12 @@ async function ensurePixel(tx: Deps, shopRow: typeof shopifyShops.$inferSelect):
 /** When the pixel's newest event since it was enabled arrived, or null. A consent change alone is not a visit. */
 async function lastPixelEventAt(tx: Deps, workspaceId: string, sourceId: string, enabledAt: Date): Promise<string | null> {
   const from = new Date(Math.max(enabledAt.getTime(), nowOf(tx).getTime() - PIXEL_EVENT_LOOKBACK_MS));
-  // Bounded on occurred_at for the (workspace, time) index; a day of slack covers a browser clock that runs behind.
+  // Bounded on occurred_at for the (workspace, time) index; a day of slack covers a browser clock that runs behind. An
+  // event dated in the future is left out, so that one wrong clock cannot stand in front of every later event.
   const [row] = await tx.db.select({ receivedAt: events.receivedAt }).from(events)
     .where(and(
       eq(events.workspaceId, workspaceId), gte(events.occurredAt, new Date(from.getTime() - 24 * 3600_000)),
+      lte(events.occurredAt, new Date(nowOf(tx).getTime() + 5 * 60_000)),
       eq(events.sourceId, sourceId), gte(events.receivedAt, enabledAt), ne(events.eventName, "consent_updated"),
     ))
     .orderBy(desc(events.occurredAt)).limit(1);
