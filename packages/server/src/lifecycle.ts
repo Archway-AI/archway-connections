@@ -6,10 +6,10 @@
 import { createHash } from "node:crypto";
 import { personKeysOf } from "@archwayai/connections-spec";
 import type { PersonSubject } from "@archwayai/connections-spec";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
-import { deliveries, erasureReceipts, events } from "./db/schema.ts";
+import { deliveries, erasureReceipts, events, workspaces } from "./db/schema.ts";
 import { errorLabel } from "./safe-error.ts";
 import { seal, unseal } from "./secrets.ts";
 
@@ -581,6 +581,53 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     requestedAt: now, completedAt: nowOf(deps),
   }).returning();
   return { receipt_id: receipt!.id, status, events_deleted: done.events, deliveries_cancelled: done.cancelled, stopped_before_send: done.stopped, in_flight_cancelled: done.sending, sinks };
+}
+
+/**
+ * Removes the events of named orders, for buyers no person key can find: below analytics consent an order is stored without
+ * traits, a user id or an order id, and only its event id (`purchase_<order>`, `refund_<order>_<refund>`) names the order.
+ * Copies outside Postgres go first, so a failure leaves the rows a retry needs.
+ */
+export async function eraseOrders(deps: Deps, workspaceId: string, orderIds: readonly string[]): Promise<number> {
+  if (orderIds.length === 0) return 0;
+  const named = sql`(${sql.join(orderIds.map((id) => sql`${id}`), sql`, `)})`;
+  const match = and(
+    eq(events.workspaceId, workspaceId),
+    or(
+      sql`(octet_length(${events.payload} -> 'properties' ->> 'order_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'order_id' IN ${named})`,
+      inArray(events.eventId, orderIds.map((id) => `purchase_${id}`)),
+      sql`(${events.eventId} LIKE 'refund!_%' ESCAPE '!' AND split_part(${events.eventId}, '_', 2) IN ${named})`,
+    ),
+  );
+  const eventIds = (await deps.db.select({ eventId: events.eventId }).from(events).where(match)).map((r) => r.eventId);
+  if (eventIds.length === 0) return 0;
+  for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds });
+  await inTransaction(deps, async (tx) => {
+    await tx.db.execute(sql`DELETE FROM delivery_log WHERE workspace_id = ${workspaceId}::uuid AND event_id IN (${sql.join(eventIds.map((id) => sql`${id}`), sql`, `)})`);
+    await tx.db.delete(events).where(match);
+  });
+  return eventIds.length;
+}
+
+/**
+ * Removes a whole workspace and everything it holds. Copies outside Postgres go first. Tables that reference the workspace
+ * cascade; the rest are found by their `workspace_id` column, so a new table cannot be left behind.
+ */
+export async function eraseWorkspace(deps: Deps, workspaceId: string): Promise<void> {
+  for (const sink of deps.erasureSinks ?? []) {
+    if (!sink.eraseWorkspace) throw new Error(`erasure sink ${sink.name} cannot erase a workspace`);
+    await sink.eraseWorkspace(workspaceId);
+  }
+  await inTransaction(deps, async (tx) => {
+    await tx.db.delete(workspaces).where(eq(workspaces.id, workspaceId));
+    const rest = await tx.db.execute<{ table_name: string }>(sql`
+      SELECT c.table_name FROM information_schema.columns c
+      JOIN information_schema.tables t USING (table_schema, table_name)
+      WHERE c.table_schema = current_schema() AND c.column_name = 'workspace_id' AND t.table_type = 'BASE TABLE'`);
+    for (const { table_name } of rest.rows) {
+      await tx.db.execute(sql`DELETE FROM ${sql.identifier(table_name)} WHERE workspace_id::text = ${workspaceId}`);
+    }
+  });
 }
 
 export const listErasures = (deps: Deps, workspaceId: string, limit = 100) =>

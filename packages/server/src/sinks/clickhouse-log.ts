@@ -73,6 +73,16 @@ export type ErasureReceipt = {
   purged: boolean;
 };
 
+/** Removes every row of one workspace, for an erasure of the whole tenant. Repeating it changes nothing. */
+export async function eraseWorkspaceFromClickHouse(ch: ClickHouseTarget, workspaceId: string): Promise<void> {
+  if (!UUID.test(workspaceId)) throw new Error("eraseWorkspaceFromClickHouse needs the workspace id (a UUID)");
+  const target = { ...ch, database: dbOf(ch) };
+  for (const table of ["delivery_log", "events"]) {
+    await chQuery(target, `DELETE FROM ${table} WHERE workspace_id = ${chString(workspaceId)}`, { settings: SYNC });
+    await chQuery(target, `ALTER TABLE ${table} APPLY DELETED MASK`, { settings: { mutations_sync: 2 } });
+  }
+}
+
 /**
  * Removes one person from the ClickHouse copy: every `events` row whose person_keys hold any of `personKeys`, and the `delivery_log` rows of those events
  * (the log has no person key, only event ids, so they are found through the events). `eventIds` adds events the caller knows by id (for example from Postgres,

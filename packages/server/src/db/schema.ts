@@ -39,6 +39,14 @@ export const sources = pgTable("sources", {
   createdAt: ts("created_at").notNull().defaultNow(),
 }, (t) => [unique("sources_workspace_name_ux").on(t.workspaceId, t.name)]);
 
+/** One row per Shopify shop that the public app's bridge provisioned. It is the proof that the bridge created the workspace. */
+export const shopifyShops = pgTable("shopify_shops", {
+  shopId: text("shop_id").primaryKey(),
+  workspaceId: uuid("workspace_id").notNull().unique().references(() => workspaces.id, { onDelete: "cascade" }),
+  sourceId: uuid("source_id").notNull().references(() => sources.id, { onDelete: "cascade" }),
+  createdAt: ts("created_at").notNull().defaultNow(),
+});
+
 export const destinations = pgTable("destinations", {
   id: id(),
   workspaceId: uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),

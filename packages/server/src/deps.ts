@@ -47,6 +47,8 @@ export type Deps = {
   /** Pre-built Console OIDC verifier (cannot coexist with static `adminKey` or `consoleOidc`). */
   consoleOidcVerifier?: ConsoleOidcVerifier;
   cronSecret?: string;
+  /** Verifies the public Shopify app's bridge calls. Absent: the /v1/host/shopify/shell routes are off. */
+  shopifyShellSecret?: string;
   /** Trust reverse-proxy IP headers (`X-Forwarded-For` / `X-Real-IP`). Default false (fail closed against IP spoofing). */
   trustProxy?: boolean;
   /** Exact HTTP(S) origins allowed to read public collector responses. Empty disables CORS. */
@@ -75,7 +77,12 @@ export type Deps = {
   ingressGuard?: IngressGuardConfig;
 };
 
-export type ErasureSink = { name: string; erase(input: { workspaceId: string; personKeys: string[]; /** Ids of the events Postgres deleted, so a copy the person keys miss is still found. */ eventIds: string[] }): Promise<void> };
+export type ErasureSink = {
+  name: string;
+  erase(input: { workspaceId: string; personKeys: string[]; /** Ids of the events Postgres deleted, so a copy the person keys miss is still found. */ eventIds: string[] }): Promise<void>;
+  /** Removes every row of a workspace. A sink without it blocks a workspace erasure. */
+  eraseWorkspace?(workspaceId: string): Promise<void>;
+};
 
 export const nowOf = (deps: Pick<Deps, "now">): Date => deps.now?.() ?? new Date();
 

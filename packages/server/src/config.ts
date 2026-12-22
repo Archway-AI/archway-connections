@@ -15,7 +15,7 @@ import type { Deps, ErasureSink } from "./deps.ts";
 import { Metrics } from "./metrics.ts";
 import { ingressGuardFromEnv } from "./ingress-guard.ts";
 import { key32 } from "./secrets.ts";
-import { eraseFromClickHouse } from "./sinks/clickhouse-log.ts";
+import { eraseFromClickHouse, eraseWorkspaceFromClickHouse } from "./sinks/clickhouse-log.ts";
 import { clickHouseFromEnv } from "./sinks/env.ts";
 import type { WorkerOptions } from "./worker.ts";
 
@@ -37,6 +37,7 @@ const num = (env: Record<string, string | undefined>, name: string): number | un
 export const clickHouseErasureSink = (env: Record<string, string | undefined>): ErasureSink => ({
   name: "clickhouse",
   erase: async ({ workspaceId, personKeys, eventIds }) => { await eraseFromClickHouse(clickHouseFromEnv(env), { workspaceId, personKeys, eventIds }); },
+  eraseWorkspace: (workspaceId) => eraseWorkspaceFromClickHouse(clickHouseFromEnv(env), workspaceId),
 });
 
 /** Reads configuration from the process environment. */
@@ -100,6 +101,10 @@ export async function depsFromEnv(
   if (env.CONNECTIONS_LINKS_SHARED_HOST && !z.hostname().safeParse(linksSharedHost).success) {
     throw new Error("CONNECTIONS_LINKS_SHARED_HOST must be a hostname without a scheme, port or path");
   }
+  const shopifyShellSecret = env.CONNECTIONS_SHOPIFY_SHELL_SECRET || undefined;
+  if (shopifyShellSecret !== undefined && (/\s/.test(shopifyShellSecret) || Buffer.byteLength(shopifyShellSecret) < 32)) {
+    throw new Error("CONNECTIONS_SHOPIFY_SHELL_SECRET must be at least 32 bytes without whitespace");
+  }
   const databaseUrl = need(env, "DATABASE_URL");
   const dbPoolMax = num(env, "DB_POOL_MAX") ?? 10;
   const replayHours = num(env, "ENGINE_REPLAY_WINDOW_HOURS");
@@ -127,6 +132,7 @@ export async function depsFromEnv(
     ...(previousSecretKeys.length > 0 ? { previousSecretKeys } : {}),
     ...(adminKey !== undefined ? { adminKey } : {}),
     ...(reportKey !== undefined ? { reportKey } : {}),
+    ...(shopifyShellSecret !== undefined ? { shopifyShellSecret } : {}),
     ...(clickHouse !== undefined ? { clickHouse } : {}),
     ...(consoleOidc !== undefined ? { consoleOidc } : {}),
     ...(consoleOidcOptions !== undefined ? { consoleOidcOptions } : {}),
