@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -205,6 +205,47 @@ describe("Server adversarial security hardening (real Postgres 18)", () => {
       }
     }
     assert.equal(hit429, true, "expected shopper endpoint to enforce 429 rate limit");
+  });
+
+  it("B2B accountId claim: scopes /v1/in-app/eligible by account, rejects forged claims, legacy tokens unchanged", async () => {
+    const secretKey = (await import("node:crypto")).createHmac("sha256", Buffer.from(prevSecretKey, "base64")).update("archway-customer-inbox-v1").digest("hex");
+    const nowSec = Math.floor(clock.getTime() / 1000);
+    const mk = (extra: { accountId?: string } = {}) =>
+      signCustomerToken({ workspaceId: w.workspaceId, profileId: randomUUID(), nowSec, ttlSec: 600, ...extra }, secretKey);
+    const created = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/in-app/campaigns`, {
+      admin: true,
+      body: { name: "B2BScoped", status: "live", allow_anonymous: true, required_audience_ids: [], excluded_audience_ids: [], trigger_rule: { eventName: "page_view", required_account_ids: ["acct_1"] }, elements: [] },
+    });
+    assert.ok(created.status < 300, created.text);
+    const names = async (tok: string | undefined) => {
+      const r = await t.call("GET", `/v1/in-app/eligible?workspace_id=${w.workspaceId}`, tok ? { key: tok } : { headers: { "x-archway-cid": randomUUID() } });
+      assert.equal(r.status, 200, r.text);
+      return (r.json.campaigns as { name: string }[]).map((c) => c.name);
+    };
+    assert.ok((await names(mk({ accountId: "acct_1" }))).includes("B2BScoped"));
+    assert.ok(!(await names(mk({ accountId: "acct_2" }))).includes("B2BScoped"));
+    assert.ok(!(await names(mk())).includes("B2BScoped"), "legacy token has no account");
+    assert.ok(!(await names(undefined)).includes("B2BScoped"), "anonymous visitor");
+
+    // Targeted account IDs never leak to the client (top-level or inside triggerRule).
+    const leakCheck = await t.call("GET", `/v1/in-app/eligible?workspace_id=${w.workspaceId}`, { key: mk({ accountId: "acct_1" }) });
+    assert.equal(leakCheck.status, 200, leakCheck.text);
+    assert.ok((leakCheck.json.campaigns as unknown[]).length > 0);
+    assert.ok(!/required_?account_?ids/i.test(leakCheck.text), `leaked account ids: ${leakCheck.text}`);
+
+    // Forged accountId claim (validly signed, malformed) -> 401 on every shopper route.
+    const forged = (() => {
+      const h = Buffer.from(JSON.stringify({ alg: "HS256", typ: "ARCHWAY-INBOX" })).toString("base64url");
+      const pl = Buffer.from(JSON.stringify({ workspaceId: w.workspaceId, profileId: randomUUID(), accountId: "", iat: nowSec, exp: nowSec + 600 })).toString("base64url");
+      return `${h}.${pl}.${createHmac("sha256", secretKey).update(`${h}.${pl}`).digest("base64url")}`;
+    })();
+    for (const [method, path] of [["GET", `/v1/in-app/eligible?workspace_id=${w.workspaceId}`], ["GET", "/v1/inbox"], ["POST", "/v1/inbox/mark-all-read"], ["POST", `/v1/inbox/${randomUUID()}/read`]] as const) {
+      const r = await t.call(method, path, { key: forged, headers: { "x-archway-workspace": w.workspaceId } });
+      assert.equal(r.status, 401, `${path}: ${r.text}`);
+    }
+    // Account-scoped tokens still read the inbox.
+    const inbox = await t.call("GET", "/v1/inbox", { key: mk({ accountId: "acct_1" }), headers: { "x-archway-workspace": w.workspaceId } });
+    assert.equal(inbox.status, 200, inbox.text);
   });
 
   it("P1-2: event_name='constructor' on /v1/track and type='constructor' on /destinations never throw HTTP 500", async () => {
