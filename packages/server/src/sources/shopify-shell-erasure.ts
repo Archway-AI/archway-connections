@@ -4,21 +4,20 @@ import { eq, sql } from "drizzle-orm";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { shopifyErasures, shopifyOrderBodies, shopifyShops } from "../db/schema.ts";
-import { eraseOrders, erasePerson, eraseWorkspace } from "../lifecycle.ts";
-import { personKeysOf, type PersonSubject } from "@archwayai/connections-spec";
+import { eraseOrders, erasePerson, eraseWorkspace, type ErasureScope, type RecordErasureScope } from "../lifecycle.ts";
+import { ERASURE_SWEEP_DELAY_MS } from "../worker.ts";
+import type { PersonSubject } from "@archwayai/connections-spec";
 import { errorFacts } from "../safe-error.ts";
-import { unseal } from "../secrets.ts";
+import { seal, unseal } from "../secrets.ts";
 
 const LEASE_MS = 15 * 60_000;
-/** A worker that claimed a delivery before the erasure can still write a copy for a while. Far longer than its lease. */
-const SWEEP_DELAY_MS = 30 * 60_000;
 const RETRY_BASE_MS = 30_000;
 const RETRY_CAP_MS = 60 * 60_000;
 export const SHOPIFY_ERASURE_POLL_MS = 5_000;
 
 export type CustomerRedaction = { subject: PersonSubject; orderIds: string[] };
 
-type Claimed = { id: string; shopId: string; workspaceId: string; kind: "shop" | "customer"; payloadSealed: string | null; attempts: number; swept: boolean };
+type Claimed = { id: string; shopId: string; workspaceId: string; kind: "shop" | "customer"; payloadSealed: string | null; attempts: number; swept: boolean; scopeSealed: string | null };
 
 async function claim(deps: Deps): Promise<Claimed | undefined> {
   const now = nowOf(deps);
@@ -29,7 +28,7 @@ async function claim(deps: Deps): Promise<Claimed | undefined> {
                 WHERE run_after <= ${at}::timestamptz AND (leased_until IS NULL OR leased_until < ${at}::timestamptz)
                 ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
     RETURNING id, shop_id AS "shopId", shop_workspace_id AS "workspaceId", kind, payload_sealed AS "payloadSealed", attempts,
-      first_pass_at IS NOT NULL AS swept`);
+      first_pass_at IS NOT NULL AS swept, scope_sealed AS "scopeSealed"`);
   return result.rows[0];
 }
 
@@ -37,6 +36,27 @@ function log(deps: Deps, line: Record<string, unknown>): void {
   if (deps.log) deps.log(line);
   else process.stderr.write(JSON.stringify(line) + "\n");
 }
+
+type SweepScope = ErasureScope & { before: string };
+
+const openScope = (deps: Deps, sealed: string | null): SweepScope | undefined =>
+  sealed ? (JSON.parse(unseal(sealed, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys })) as SweepScope) : undefined;
+
+/** Adds to the job's sealed scope in the transaction that deletes, so a crash cannot lose what was linked to the buyer. */
+const keepScope = (jobId: string): RecordErasureScope => async (tx, scope) => {
+  const [row] = await tx.db.select({ sealed: shopifyErasures.scopeSealed }).from(shopifyErasures)
+    .where(eq(shopifyErasures.id, jobId)).for("update");
+  if (!row) return;
+  const kept = openScope(tx, row.sealed);
+  const merged: SweepScope = {
+    personKeys: [...new Set([...(kept?.personKeys ?? []), ...scope.personKeys])],
+    eventIds: [...new Set([...(kept?.eventIds ?? []), ...scope.eventIds])],
+    // The first attempt's: what arrives between a failed attempt and its retry is not part of the sweep.
+    before: kept?.before ?? nowOf(tx).toISOString(),
+  };
+  await tx.db.update(shopifyErasures).set({ scopeSealed: seal(JSON.stringify(merged), tx.secretKey) })
+    .where(eq(shopifyErasures.id, jobId));
+};
 
 async function erase(deps: Deps, job: Claimed): Promise<void> {
   if (job.kind === "shop") {
@@ -49,15 +69,20 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
   if (!shop) return;
   const { subject, orderIds } = JSON.parse(unseal(job.payloadSealed!, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys })) as CustomerRedaction;
   if (job.swept) {
-    // Copies only: Postgres is already clean, and may by now hold a newer order from the same buyer.
-    const personKeys = Object.values(subject).some(Boolean) ? personKeysOf(subject) : [];
-    for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId: job.workspaceId, personKeys, eventIds: [], orderIds });
+    // Copies only, asked about everything the first pass deleted: Postgres may by now hold newer data of this buyer.
+    const scope = openScope(deps, job.scopeSealed);
+    const { personKeys = [], eventIds = [] } = scope ?? {};
+    const receivedBefore = scope && new Date(scope.before);
+    for (const sink of deps.erasureSinks ?? []) {
+      await sink.erase({ workspaceId: job.workspaceId, personKeys, eventIds, orderIds, ...(receivedBefore ? { receivedBefore } : {}) });
+    }
     return;
   }
+  const record = deps.erasureSinks?.length ? keepScope(job.id) : undefined;
   // Orders first: erasing the person removes the rows that name some of them, but not the ones stored without identity.
-  await eraseOrders(deps, job.workspaceId, orderIds);
+  await eraseOrders(deps, job.workspaceId, orderIds, record);
   if (Object.values(subject).some(Boolean)) {
-    const erased = await erasePerson(deps, job.workspaceId, subject, "shopify:customers/redact");
+    const erased = await erasePerson(deps, job.workspaceId, subject, "shopify:customers/redact", record);
     if (erased.status !== "completed") throw new Error("shopify_customer_erasure_incomplete");
   }
 }
@@ -71,7 +96,7 @@ export async function runShopifyErasures(deps: Deps): Promise<{ done: number; fa
       if (!job.swept && deps.erasureSinks?.length) {
         const now = nowOf(deps);
         await deps.db.update(shopifyErasures)
-          .set({ firstPassAt: now, attempts: 0, leasedUntil: null, runAfter: new Date(now.getTime() + SWEEP_DELAY_MS) })
+          .set({ firstPassAt: now, attempts: 0, leasedUntil: null, runAfter: new Date(now.getTime() + ERASURE_SWEEP_DELAY_MS) })
           .where(eq(shopifyErasures.id, job.id));
       } else {
         await deps.db.delete(shopifyErasures).where(eq(shopifyErasures.id, job.id));

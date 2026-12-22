@@ -66,6 +66,8 @@ export const shopifyErasures = pgTable("shopify_erasures", {
   leasedUntil: ts("leased_until"),
   /** Set once the data is erased and only the second pass over copies outside Postgres is left. */
   firstPassAt: ts("first_pass_at"),
+  /** What the first pass deleted, sealed, for the second pass to ask the copies about. */
+  scopeSealed: text("scope_sealed"),
   createdAt: ts("created_at").notNull().defaultNow(),
 });
 

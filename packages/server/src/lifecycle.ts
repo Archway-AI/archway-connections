@@ -213,7 +213,11 @@ class ErasureLineageChangedError extends Error {
   }
 }
 
-export async function erasePerson(deps: Deps, workspaceId: string, subject: PersonSubject, reference?: string): Promise<ErasureResult> {
+/** What an erasure is deleting, handed out inside the deleting transaction so it can be kept with it. */
+export type ErasureScope = { personKeys: string[]; eventIds: string[] };
+export type RecordErasureScope = (tx: Deps, scope: ErasureScope) => Promise<void>;
+
+export async function erasePerson(deps: Deps, workspaceId: string, subject: PersonSubject, reference?: string, record?: RecordErasureScope): Promise<ErasureResult> {
   const keys = personKeysOf(subject);
   if (keys.length === 0) throw new Error("erasure needs at least one of email, phone, user_id, instance_id");
   const now = nowOf(deps);
@@ -534,6 +538,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       }
     }
 
+      await record?.(tx, { personKeys: finalExpandedKeys, eventIds: finalEventIds });
       return {
         events: eventsDeleted,
         eventIds: finalEventIds,
@@ -594,7 +599,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
  * Copies outside Postgres are asked by order number, also when Postgres has pruned the order, and go first so a failure can
  * be retried.
  */
-export async function eraseOrders(deps: Deps, workspaceId: string, orderIds: readonly string[]): Promise<number> {
+export async function eraseOrders(deps: Deps, workspaceId: string, orderIds: readonly string[], record?: RecordErasureScope): Promise<number> {
   if (orderIds.length === 0) return 0;
   const named = sql`(${sql.join(orderIds.map((id) => sql`${id}`), sql`, `)})`;
   const match = and(
@@ -609,6 +614,7 @@ export async function eraseOrders(deps: Deps, workspaceId: string, orderIds: rea
   for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds, orderIds: [...orderIds] });
   if (eventIds.length === 0) return 0;
   await inTransaction(deps, async (tx) => {
+    await record?.(tx, { personKeys: [], eventIds });
     await tx.db.execute(sql`DELETE FROM delivery_log WHERE workspace_id = ${workspaceId}::uuid AND event_id IN (${sql.join(eventIds.map((id) => sql`${id}`), sql`, `)})`);
     await tx.db.delete(events).where(match);
   });

@@ -80,9 +80,10 @@ erasure that fails is tried again until it succeeds, so alert on a growing age a
 log lines.
 
 With copies outside Postgres configured, each erasure runs a second time 30 minutes after it first succeeds, to remove
-anything a worker was still writing. The row stays until then. It does not count in the two metrics unless that second
-pass fails, and `WORKER_LEASE_MS` must stay well below 30 minutes. The second pass of a customer redaction covers the named orders and the buyer's own identifiers, not other
-identifiers that had been linked to them.
+anything a worker was still writing. The row stays until then, holding the sealed list of what the first pass deleted.
+The second pass of a customer redaction asks the copies about that list and the named orders. Its person keys match only
+events received before the first pass, so what arrives later from the same buyer stays. The row does not count in the two
+metrics unless the second pass fails. A `WORKER_LEASE_MS` of 30 minutes or more is refused at startup.
 
 The retention pass (`pnpm prune`, the prune cron or `PRUNE_INTERVAL_MS`) deletes order body hashes older than 30 days.
 Shopify stops retrying a webhook long before that.

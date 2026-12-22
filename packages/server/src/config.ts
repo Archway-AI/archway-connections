@@ -18,6 +18,7 @@ import { key32 } from "./secrets.ts";
 import { eraseFromClickHouse, eraseWorkspaceFromClickHouse } from "./sinks/clickhouse-log.ts";
 import { clickHouseFromEnv } from "./sinks/env.ts";
 import type { WorkerOptions } from "./worker.ts";
+import { ERASURE_SWEEP_DELAY_MS } from "./worker.ts";
 
 const need = (env: Record<string, string | undefined>, name: string): string => {
   const v = env[name];
@@ -148,8 +149,12 @@ export async function depsFromEnv(
 
 /** Worker tuning from the environment. Every value has a default; set one only to change it. */
 export function workerOptionsFromEnv(env: Record<string, string | undefined> = process.env): WorkerOptions & { pollMs?: number } {
+  const leaseMs = num(env, "WORKER_LEASE_MS");
+  if (leaseMs !== undefined && leaseMs >= ERASURE_SWEEP_DELAY_MS) {
+    throw new Error(`WORKER_LEASE_MS must be below ${ERASURE_SWEEP_DELAY_MS}: erasures sweep copies again after that long`);
+  }
   return {
-    pollMs: num(env, "WORKER_POLL_MS"), limit: num(env, "WORKER_LIMIT"), maxAttempts: num(env, "WORKER_MAX_ATTEMPTS"), leaseMs: num(env, "WORKER_LEASE_MS"),
+    pollMs: num(env, "WORKER_POLL_MS"), limit: num(env, "WORKER_LIMIT"), maxAttempts: num(env, "WORKER_MAX_ATTEMPTS"), leaseMs,
     backoffBaseMs: num(env, "WORKER_BACKOFF_BASE_MS"), backoffCapMs: num(env, "WORKER_BACKOFF_CAP_MS"), defaultConcurrency: num(env, "WORKER_CONCURRENCY"),
     breaker: { ...(num(env, "BREAKER_THRESHOLD") !== undefined ? { threshold: num(env, "BREAKER_THRESHOLD")! } : {}), ...(num(env, "BREAKER_OPEN_MS") !== undefined ? { openMs: num(env, "BREAKER_OPEN_MS")! } : {}), ...(num(env, "BREAKER_CAP_MS") !== undefined ? { capMs: num(env, "BREAKER_CAP_MS")! } : {}) },
   };
