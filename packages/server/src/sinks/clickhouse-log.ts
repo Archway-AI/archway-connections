@@ -88,7 +88,7 @@ export async function eraseWorkspaceFromClickHouse(ch: ClickHouseTarget, workspa
  * (the log has no person key, only event ids, so they are found through the events). `eventIds` adds events the caller knows by id (for example from Postgres,
  * where the person's events may carry no key). Complete when it returns: the rows are gone from queries and, with `purge` (the default), from the disk.
  */
-export async function eraseFromClickHouse(ch: ClickHouseTarget, o: { personKeys: readonly string[]; workspaceId: string; eventIds?: readonly string[]; purge?: boolean }): Promise<ErasureReceipt> {
+export async function eraseFromClickHouse(ch: ClickHouseTarget, o: { personKeys: readonly string[]; workspaceId: string; eventIds?: readonly string[]; /** Every purchase and refund of these orders, whether or not Postgres still holds it. */ orderIds?: readonly string[]; purge?: boolean }): Promise<ErasureReceipt> {
   if (!UUID.test(o.workspaceId)) throw new Error("eraseFromClickHouse needs the workspace id (a UUID)");
   const target = { ...ch, database: dbOf(ch) };
   const workspace = `workspace_id = ${chString(o.workspaceId)}`;
@@ -104,6 +104,8 @@ export async function eraseFromClickHouse(ch: ClickHouseTarget, o: { personKeys:
     ...batches(trimmedUids).map((b) => `arrayExists(pk -> startsWith(pk, 'uid:') AND trimBoth(substring(pk, 5)) IN [${list(b)}], person_keys)`),
     ...batches(lowerUuidUids).map((b) => `arrayExists(pk -> startsWith(pk, 'uid:') AND lower(trimBoth(substring(pk, 5))) IN [${list(b)}], person_keys)`),
   ];
+  keyClauses.push(...batches([...new Set(o.orderIds ?? [])]).map((b) =>
+    `((startsWith(event_id, 'purchase_') OR startsWith(event_id, 'refund_')) AND splitByChar('_', event_id)[2] IN (${list(b)}))`));
   const found = new Set(o.eventIds);
   for (const clause of keyClauses) for (const [id] of await chRows(target, `SELECT DISTINCT event_id FROM events WHERE ${workspace} AND ${clause}`)) found.add(id!);
   const ids = [...found];

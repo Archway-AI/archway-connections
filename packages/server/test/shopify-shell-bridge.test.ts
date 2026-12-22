@@ -190,6 +190,39 @@ describe("Shopify app bridge", () => {
     assert.equal((await post("redact-customer", { shopId: "4040", shopDomain: "none.myshopify.com", body })).json.status, "skipped_unknown_shop");
   });
 
+  it("asks copies outside Postgres to erase by order number, and retries when one fails", async () => {
+    const calls: unknown[] = [];
+    let failing = true;
+    const withSink = createApp({
+      ...t.deps, shopifyShellSecret: SECRET,
+      erasureSinks: [{
+        name: "fake",
+        erase: async (input) => {
+          if (failing) throw new Error("sink down");
+          calls.push(input.orderIds);
+        },
+        eraseWorkspace: async (workspaceId) => {
+          if (failing) throw new Error("sink down");
+          assert.equal((await rows("select 1 from workspaces where id = $1", [workspaceId])).length, 1, "the sink goes before Postgres");
+          calls.push("workspace");
+        },
+      }],
+    });
+    const D = { shopId: "1005", shopDomain: "delta-store.myshopify.com" };
+    await post("provision", D);
+    // Order 31337 is not in Postgres, as after retention pruning.
+    const body = JSON.stringify({ customer: {}, orders_to_redact: [31337] });
+    assert.equal((await post("redact-customer", { ...D, body }, { on: withSink })).status, 500);
+    failing = false;
+    assert.equal((await post("redact-customer", { ...D, body }, { on: withSink })).status, 200);
+    failing = true;
+    assert.equal((await post("redact-shop", { ...D, confirmedNotLive: true }, { on: withSink })).status, 500);
+    assert.ok(await workspaceOf(D), "a failed sink leaves the workspace for the retry");
+    failing = false;
+    assert.equal((await post("redact-shop", { ...D, confirmedNotLive: true }, { on: withSink })).status, 200);
+    assert.deepEqual(calls, [["31337"], "workspace"]);
+  });
+
   it("erases a whole uninstalled store and nothing else, and never an active one", async () => {
     const workspaceId = await workspaceOf(A);
     assert.equal((await post("redact-shop", { ...A, confirmedNotLive: false })).json.error, "shop_is_active");

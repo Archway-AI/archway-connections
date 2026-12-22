@@ -36,7 +36,7 @@ const num = (env: Record<string, string | undefined>, name: string): number | un
 /** The ClickHouse erasure sink. It is given the person keys AND the ids of the events Postgres deleted: a ClickHouse row whose person keys differ (or are missing) is still found by its event id. */
 export const clickHouseErasureSink = (env: Record<string, string | undefined>): ErasureSink => ({
   name: "clickhouse",
-  erase: async ({ workspaceId, personKeys, eventIds }) => { await eraseFromClickHouse(clickHouseFromEnv(env), { workspaceId, personKeys, eventIds }); },
+  erase: async (input) => { await eraseFromClickHouse(clickHouseFromEnv(env), input); },
   eraseWorkspace: (workspaceId) => eraseWorkspaceFromClickHouse(clickHouseFromEnv(env), workspaceId),
 });
 

@@ -586,7 +586,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
 /**
  * Removes the events of named orders, for buyers no person key can find: below analytics consent an order is stored without
  * traits, a user id or an order id, and only its event id (`purchase_<order>`, `refund_<order>_<refund>`) names the order.
- * Copies outside Postgres go first, so a failure leaves the rows a retry needs.
+ * Copies outside Postgres are asked by order number, also when Postgres has pruned the order, and go first so a failure can
+ * be retried.
  */
 export async function eraseOrders(deps: Deps, workspaceId: string, orderIds: readonly string[]): Promise<number> {
   if (orderIds.length === 0) return 0;
@@ -600,8 +601,8 @@ export async function eraseOrders(deps: Deps, workspaceId: string, orderIds: rea
     ),
   );
   const eventIds = (await deps.db.select({ eventId: events.eventId }).from(events).where(match)).map((r) => r.eventId);
+  for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds, orderIds: [...orderIds] });
   if (eventIds.length === 0) return 0;
-  for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds });
   await inTransaction(deps, async (tx) => {
     await tx.db.execute(sql`DELETE FROM delivery_log WHERE workspace_id = ${workspaceId}::uuid AND event_id IN (${sql.join(eventIds.map((id) => sql`${id}`), sql`, `)})`);
     await tx.db.delete(events).where(match);

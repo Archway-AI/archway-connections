@@ -79,7 +79,7 @@ export type Deps = {
 
 export type ErasureSink = {
   name: string;
-  erase(input: { workspaceId: string; personKeys: string[]; /** Ids of the events Postgres deleted, so a copy the person keys miss is still found. */ eventIds: string[] }): Promise<void>;
+  erase(input: { workspaceId: string; personKeys: string[]; /** Ids of the events Postgres deleted, so a copy the person keys miss is still found. */ eventIds: string[]; /** Orders to erase by number: the copy may still hold events Postgres has pruned. */ orderIds?: string[] }): Promise<void>;
   /** Removes every row of a workspace. A sink without it blocks a workspace erasure. */
   eraseWorkspace?(workspaceId: string): Promise<void>;
 };
