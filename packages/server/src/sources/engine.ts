@@ -413,7 +413,7 @@ export function engineEventFrom(topic: string, payload: unknown, now: Date): Eng
     }
     const value = minor ?? converted;
     const cart = readCartAttributes(p, Date.parse(at) || now.getTime());
-    return { ownConsent, orderId: id, ...(cart.consentScope ? { cart } : {}), event: { ...common, event_id: `purchase_${id}`, event_name: "purchase", occurred_at: at, identity: { ...common.identity, user_id: str(obj(p.customer)?.id) }, traits: traitsOf(p), properties: { order_id: id, order_number: str(p.number) ?? str(p.order_number), currency, value_minor: value, order_total_minor: value, ...presentmentTotal(p, currency), checkout_id: str(p.checkout_token), items: lineItems(p, currency) } } };
+    return { ownConsent, orderId: id, ...(cart.consentScope ? { cart } : {}), event: { ...common, event_id: `purchase_${id}`, event_name: "purchase", occurred_at: at, identity: { ...common.identity, user_id: str(obj(p.customer)?.id) }, traits: traitsOf(p), properties: { order_id: id, order_number: str(p.order_number) ?? str(p.number), currency, value_minor: value, order_total_minor: value, ...presentmentTotal(p, currency), checkout_id: str(p.checkout_token), items: lineItems(p, currency) } } };
   }
   if (topic === "refunds/create") {
     if (isShopifyRefundShape(p)) return mapShopifyRefund(p, common, ownConsent, at);
