@@ -18,7 +18,7 @@ const REINSTALLED = 2;
 
 const order = (id: string, over: Record<string, unknown> = {}) =>
   JSON.stringify({
-    id: "__ID__", order_number: 1001, currency: "USD", total_price: "25.00", processed_at: minutesAgo(1),
+    id: "__ID__", number: 1, order_number: 1001, currency: "USD", total_price: "25.00", processed_at: minutesAgo(1),
     email: "buyer@example.com", customer: { id: 7001, email: "buyer@example.com" },
     order_status_url: "https://alpha-store.myshopify.com/orders/x/authenticate?key=order-access-key",
     line_items: [{ product_id: 5, variant_id: 6, quantity: 1, price: "25.00" }], ...over,
@@ -110,6 +110,7 @@ describe("Shopify app bridge", () => {
     assert.equal((await paid(B, order("900", { total_price: "40.00" }))).status, 200);
     const [a, b] = [await eventsOf(A), await eventsOf(B)];
     assert.deepEqual(a.map((e) => [e.event_id, e.payload.properties.value_minor]), [["purchase_900", 2500]]);
+    assert.equal(a[0]!.payload.properties.order_number, "1001", "the number the merchant sees, not Shopify's own count");
     assert.deepEqual(b.map((e) => [e.event_id, e.payload.properties.value_minor]), [["purchase_900", 4000]]);
   });
 
