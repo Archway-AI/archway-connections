@@ -2,10 +2,9 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { eq, sql } from "drizzle-orm";
-import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { deliveryLog } from "../src/db/schema.ts";
 import { runWorkerOnce } from "../src/worker.ts";
-import { createTestApp, evt, fakeAdapter, seedWorkspace } from "./helpers.ts";
+import { createTestApp, evt, fakeAdapter, seedWorkspace, fixtureCredentials } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
 let t: TestApp;
@@ -19,7 +18,7 @@ const analytics = fakeAdapter("fake_analytics", "analytics", { maxBatchSize: 10,
 const lostAnswer = (code: string) => Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error(code), { code }) });
 
 before(async () => {
-  t = await createTestApp({ adapters: { fake_marketing: once, fake_analytics: analytics }, now: () => clock, credentials: new EnvCredentialSource({ CONNECTIONS_SHOP_FAKE_MARKETING_TOKEN: "tok_m", CONNECTIONS_SHOP_FAKE_ANALYTICS_TOKEN: "tok_a" }) });
+  t = await createTestApp({ adapters: { fake_marketing: once, fake_analytics: analytics }, now: () => clock, credentials: fixtureCredentials({ CONNECTIONS_SHOP_FAKE_MARKETING_TOKEN: "tok_m", CONNECTIONS_SHOP_FAKE_ANALYTICS_TOKEN: "tok_a" }) });
   w = await seedWorkspace(t, { scope: "marketing", destinations: [{ type: "fake_marketing", name: "ads", credentialRef: "shop" }, { type: "fake_analytics", name: "ga", credentialRef: "shop" }] });
 });
 after(async () => { await t.drop(); });

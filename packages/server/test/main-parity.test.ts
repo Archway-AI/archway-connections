@@ -5,12 +5,11 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { after, before, it } from "node:test";
 import { sql } from "drizzle-orm";
-import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { createHmac } from "node:crypto";
 import { MAX_BODY_BYTES } from "../src/app.ts";
 import { signShopifyBody } from "../src/sources/engine.ts";
 import { runWorkerOnce } from "../src/worker.ts";
-import { createTestApp, evt, fakeAdapter, seedWorkspace } from "./helpers.ts";
+import { createTestApp, evt, fakeAdapter, fixtureCredentials, seedWorkspace } from "./helpers.ts";
 
 const CLOCK = new Date("2026-12-06T12:00:00Z");
 let t: Awaited<ReturnType<typeof createTestApp>>;
@@ -20,7 +19,7 @@ let deniedDefault: Awaited<ReturnType<typeof seedWorkspace>>;
 before(async () => {
   t = await createTestApp({
     adapters: { fake_marketing: fakeAdapter("fake_marketing", "marketing"), fake_analytics: fakeAdapter("fake_analytics", "analytics") }, now: () => CLOCK,
-    credentials: new EnvCredentialSource({ CONNECTIONS_SHOP_FAKE_MARKETING_TOKEN: "tok_m", CONNECTIONS_SHOP_FAKE_ANALYTICS_TOKEN: "tok_a" }),
+    credentials: fixtureCredentials({ CONNECTIONS_SHOP_FAKE_MARKETING_TOKEN: "tok_m", CONNECTIONS_SHOP_FAKE_ANALYTICS_TOKEN: "tok_a" }),
   });
   const destinations = [{ type: "fake_marketing", name: "ads", credentialRef: "shop" }, { type: "fake_analytics", name: "ga", credentialRef: "shop" }];
   w = await seedWorkspace(t, { scope: "unknown", destinations });

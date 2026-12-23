@@ -70,16 +70,24 @@ export function fakeAdapter(type: string, category: ConsentCategory, limits = { 
   };
 }
 
+// Shared fake vendor fixtures for tests that do not exercise tenant isolation.
+export function fixtureCredentials(env: Record<string, string | undefined>, options: { requireRef?: boolean } = {}): CredentialSource {
+  const source = new EnvCredentialSource(env, { ...options, singleWorkspaceId: "fixture" });
+  return { get: (request) => source.get({ ...request, workspaceId: "fixture" }) };
+}
+
 export type TestApp = Awaited<ReturnType<typeof createTestApp>>;
 
-export async function createTestApp(opts: { adapters?: Deps["adapters"]; credentials?: CredentialSource; fetch?: typeof fetch; now?: () => Date; cdpEnabled?: boolean; trustProxy?: boolean; previousSecretKeys?: string[]; ingressGuard?: Deps["ingressGuard"] } = {}) {
+export async function createTestApp(opts: { adapters?: Deps["adapters"]; credentials?: CredentialSource; fetch?: typeof fetch; now?: () => Date; cdpEnabled?: boolean; trustProxy?: boolean; previousSecretKeys?: string[]; ingressGuard?: Deps["ingressGuard"]; reportKey?: string; logSkippedDeliveries?: boolean } = {}) {
   const testDb = await createTestDb({ cdpEnabled: opts.cdpEnabled });
   const vendor = fakeVendor();
   const deps: Deps & { adminKey: string } = {
-    db: testDb.db, pool: testDb.pool, adapters: opts.adapters ?? {}, credentials: opts.credentials ?? new EnvCredentialSource({ CONNECTIONS_FAKE_MARKETING_TOKEN: "tok_marketing_secret_123", CONNECTIONS_FAKE_ANALYTICS_TOKEN: "tok_analytics_secret_456" }),
+    db: testDb.db, pool: testDb.pool, adapters: opts.adapters ?? {}, credentials: opts.credentials ?? fixtureCredentials({ CONNECTIONS_FAKE_MARKETING_TOKEN: "tok_marketing_secret_123", CONNECTIONS_FAKE_ANALYTICS_TOKEN: "tok_analytics_secret_456" }),
     fetch: opts.fetch ?? vendor.fetch, secretKey: SECRET_KEY,
     ...(opts.previousSecretKeys ? { previousSecretKeys: opts.previousSecretKeys } : {}),
     ...(opts.ingressGuard ? { ingressGuard: opts.ingressGuard } : {}),
+    ...(opts.reportKey ? { reportKey: opts.reportKey } : {}),
+    ...(opts.logSkippedDeliveries !== undefined ? { logSkippedDeliveries: opts.logSkippedDeliveries } : {}),
     adminKey: ADMIN_KEY, cronSecret: "cron-secret-abcdef", now: opts.now, cdpEnabled: opts.cdpEnabled ?? false, trustProxy: opts.trustProxy ?? true,
   };
   const app = createApp(deps);

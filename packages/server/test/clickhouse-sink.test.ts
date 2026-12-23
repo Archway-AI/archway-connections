@@ -3,16 +3,15 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import { clickhouseAdapter, chQuery, chRows } from "@archwayai/connections-destinations";
-import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { createTestClickHouse, SKIP_MESSAGE } from "@archwayai/connections-destinations/clickhouse/testing";
 import { personKeysOf } from "@archwayai/connections-spec";
 import { backfillEvents } from "../src/sinks/backfill.ts";
 import { clickHouseErasureSink } from "../src/config.ts";
 import { erasePerson } from "../src/lifecycle.ts";
-import { clickHouseWatermark, eraseFromClickHouse, exportDeliveryLog } from "../src/sinks/clickhouse-log.ts";
+import { clickHouseWatermark, eraseFromClickHouse, eraseWorkspaceFromClickHouse, exportDeliveryLog } from "../src/sinks/clickhouse-log.ts";
 import { deliveries, deliveryLog } from "../src/db/schema.ts";
 import { drain } from "../src/worker.ts";
-import { createTestApp, seedWorkspace } from "./helpers.ts";
+import { createTestApp, seedWorkspace, fixtureCredentials } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
 const ch = await createTestClickHouse();
@@ -214,6 +213,23 @@ describe("clickhouse sinks", { skip: ch ? false : SKIP_MESSAGE }, () => {
       assert.equal(await count("SELECT count() FROM events WHERE event_id = 'evt_er_p1' SETTINGS apply_deleted_mask = 0"), 0);
     });
 
+    it("erases every purchase and refund of an order by its number, and a whole workspace", async () => {
+      const workspaceId = randomUUID();
+      const other = randomUUID();
+      const insert = (ws: string, id: string) => chQuery(target,
+        `INSERT INTO events (workspace_id, event_id, event_name, type, occurred_at, received_at, source, environment, trust, consent_scope, person_keys, version)
+         VALUES ('${ws}', '${id}', 'purchase', 'track', now64(3), now64(3), 'server', 'production', 2, 'unknown', [], 1)`);
+      for (const id of ["purchase_111", "refund_111_9", "purchase_1110", "refund_222_111", "checkout_111"]) await insert(workspaceId, id);
+      await insert(other, "purchase_111");
+      const left = async (ws: string) => (await chRows(target, `SELECT event_id FROM events WHERE workspace_id = '${ws}' ORDER BY event_id`)).map((r) => r[0]);
+      await eraseFromClickHouse(target, { workspaceId, personKeys: [], orderIds: ["111"] });
+      assert.deepEqual(await left(workspaceId), ["checkout_111", "purchase_1110", "refund_222_111"]);
+      assert.deepEqual(await left(other), ["purchase_111"]);
+      await eraseWorkspaceFromClickHouse(target, workspaceId);
+      assert.deepEqual(await left(workspaceId), []);
+      assert.deepEqual(await left(other), ["purchase_111"]);
+    });
+
     it("never touches another workspace, and refuses a workspace id that is not a UUID", async () => {
       await eraseFromClickHouse(target, { workspaceId: randomUUID(), personKeys: ["iid:cid_keep"] });
       assert.equal(await count("SELECT count() FROM events FINAL WHERE event_id = 'evt_er_b1'"), 1);
@@ -233,7 +249,7 @@ describe("clickhouse sinks", { skip: ch ? false : SKIP_MESSAGE }, () => {
     let t2: TestApp;
     let w2: Awaited<ReturnType<typeof seedWorkspace>>;
     before(async () => {
-      const credentials = new EnvCredentialSource({ CONNECTIONS_CLICKHOUSE_USER: target.user, CONNECTIONS_CLICKHOUSE_PASSWORD: target.password });
+      const credentials = fixtureCredentials({ CONNECTIONS_CLICKHOUSE_USER: target.user, CONNECTIONS_CLICKHOUSE_PASSWORD: target.password });
       t2 = await createTestApp({ adapters: { clickhouse: clickhouseAdapter }, credentials, fetch: globalThis.fetch });
       w2 = await seedWorkspace(t2, { slug: "viaworker", destinations: [{ type: "clickhouse", name: "analytics-copy", config: { url: target2.url, database: ch2!.database } }] });
     });

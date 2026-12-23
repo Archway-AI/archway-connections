@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
-import { isIP } from "node:net";
 import { applyBatchIntegrations, applyConsentGate, BatchBody, parseEvent, personKeysOf } from "@archwayai/connections-spec";
 import { buildConnectionsMcpManifest, CONFIG_V1_REVISION_PATTERN, DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE, describeAdapter, FilterInputSchema, getConnectionsConfigJsonSchema, makeScrubber, MAX_SOURCE_RATE_LIMIT_PER_MINUTE, MissingCredentials, scrubDeep } from "@archwayai/connections-sdk";
 import type { ActionDestinationAdapter } from "@archwayai/connections-sdk";
@@ -16,15 +15,17 @@ import { MoneyRequest, destinationMoney, listMoneyDestinations, preserveMoney, s
 import { moneyPage } from "./admin/money-page.ts";
 import { changeDestinations, checkPatch, destinationFilter, Handoff, segmentHandoff } from "./admin/segment-bridge.ts";
 import { destinationHealth, listEngineRejections, listEvents, listLog, traceOrder } from "./admin/inspect.ts";
+import { getWorkspaceGrowthOverview, GROWTH_ENVIRONMENTS, type GrowthEnvironment } from "./admin/growth-analytics.ts";
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
-import { destinations, engineRejections, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
+import { destinations, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
 import { RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
-import { defaultsFor, ingestRaw, storeEngineEvent } from "./ingest.ts";
+import { ingestRaw } from "./ingest.ts";
 import type { PreloadedTrackingPlan, SourceRow } from "./ingest.ts";
 import { AttributionPending, attributeRequest, attributeWebhook, engineRequestMessage, listOrderAttribution, readBatch, recordAttribution } from "./order-attribution.ts";
+import { proxyClientIp, rateLimitIp } from "./client-ip.ts";
 import { MemoryRateLimiter, SourceRateLimiter } from "./ratelimit.ts";
 import { erasePerson, listErasures, pruneOnce, retentionFromEnv } from "./lifecycle.ts";
 import { replayRange } from "./replay.ts";
@@ -32,7 +33,10 @@ import { decide } from "./router.ts";
 import type { DestinationRow } from "./router.ts";
 import { errorFacts } from "./safe-error.ts";
 import { newWriteKey, safeEqual, seal, sha256Hex, unseal } from "./secrets.ts";
-import { DEFAULT_REPLAY_WINDOW_MS, ENGINE_TOPICS, engineEventFrom, extractEngineIds, replayWindowProblem, sanitizeEngineId, verifyShopifyHmac } from "./sources/engine.ts";
+import { DEFAULT_REPLAY_WINDOW_MS, ENGINE_TOPICS, extractEngineIds, replayWindowProblem, verifyShopifyHmac } from "./sources/engine.ts";
+import { ingestEnginePayload, recordEngineRejection } from "./sources/engine-ingest.ts";
+import { mountShopifyShellBridge } from "./sources/shopify-shell-bridge.ts";
+import { SHOPIFY_PIXEL_MAX_BATCH_EVENTS, SHOPIFY_PIXEL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
 import { isWebhookProvider, WEBHOOK_PROVIDERS, webhookAad } from "./sources/providers.ts";
 import { authenticateWebhook, readWebhookBytes } from "./sources/webhook-auth.ts";
 import { mapWebhook } from "./sources/webhook-events.ts";
@@ -80,10 +84,19 @@ export const DEFAULT_READINESS_TIMEOUT_MS = 1_500;
 const READY_STATEMENT_TIMEOUT_MS = 1_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const READ_ONLY_ADMIN_POST_RE = /^\/admin\/v1\/workspaces\/[^/]+\/config\/(?:validate|diff)$/;
+const ANALYTICS_OVERVIEW_PATH_RE = /^\/admin\/v1\/workspaces\/[^/]+\/analytics\/overview$/;
 const STATIC_ADMIN_PRINCIPAL: ConnectionsAdminPrincipal = Object.freeze({
   authSource: "static_key",
   actor: "admin_api",
   localRole: "operator",
+  scope: "all",
+  allowedTenantIds: "all",
+  tenantId: null,
+});
+const REPORT_ONLY_PRINCIPAL: ConnectionsAdminPrincipal = Object.freeze({
+  authSource: "static_key",
+  actor: "report_api",
+  localRole: "read_only",
   scope: "all",
   allowedTenantIds: "all",
   tenantId: null,
@@ -151,19 +164,6 @@ const ENGINE_PREAUTH_RATE_LIMIT_PER_MIN = 1200;
 
 type Env = { Variables: { source: SourceRow; preloadedPlan?: PreloadedTrackingPlan; parsedBody?: unknown; hasParsedBody?: boolean; /** The slot that the middleware took for a POST to a collection route, which answers 429 after the step (see `admit`). */ slot?: { ok: boolean; retryAfterSec: number } } };
 
-function clientIp(c: Context, trustProxy: boolean): string | undefined {
-  if (!trustProxy) return undefined;
-  const xff = c.req.header("x-forwarded-for");
-  if (xff) {
-    // Take the rightmost valid IP added by our trusted reverse proxy (never the client-spoofable leftmost hop).
-    const parts = xff.split(",").map((p) => p.trim()).filter(Boolean);
-    for (let i = parts.length - 1; i >= 0; i--) {
-      if (isIP(parts[i]!) !== 0) return parts[i];
-    }
-  }
-  const real = c.req.header("x-real-ip")?.trim();
-  return real && isIP(real) !== 0 ? real : undefined;
-}
 const tooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_BODY_BYTES }, 413);
 const adminTooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_ADMIN_BODY_BYTES }, 413);
 
@@ -555,6 +555,11 @@ async function handleConfigV1Apply(
 
 export function createApp(deps: Deps) {
   const hasStaticAdminKey = typeof deps.adminKey === "string" && deps.adminKey.trim().length > 0;
+  const hasStaticReportKey =
+    !deps.consoleOidc &&
+    !deps.consoleOidcVerifier &&
+    typeof deps.reportKey === "string" &&
+    deps.reportKey.trim().length > 0;
   if (deps.consoleOidc && deps.consoleOidcVerifier) {
     throw new Error("Ambiguous admin auth configuration: set consoleOidc or consoleOidcVerifier, not both.");
   }
@@ -673,6 +678,16 @@ export function createApp(deps: Deps) {
       return { ok: true, principal: STATIC_ADMIN_PRINCIPAL };
     }
     return { ok: false, response: c.json({ error: "unauthorized" }, 401) };
+  };
+
+  const resolveReportCaller = (c: Context): ConnectionsAdminPrincipal | null => {
+    if (oidcResolver || !hasStaticReportKey || !deps.reportKey) return null;
+    if (c.req.method.toUpperCase() !== "GET") return null;
+    if (!ANALYTICS_OVERVIEW_PATH_RE.test(normalizePathNoTrailingSlash(c.req.path))) return null;
+    if (!rejectDualCredentials(c.req.raw.headers).ok) return null;
+    const token = extractBearerToken(c.req.raw.headers);
+    if (!token || !safeEqual(token, deps.reportKey)) return null;
+    return REPORT_ONLY_PRINCIPAL;
   };
 
   const rejectConflictingStoreHeader = (
@@ -1078,6 +1093,12 @@ export function createApp(deps: Deps) {
       source = row;
     }
     if (!source || (source.kind !== "http" && source.kind !== "pixel")) return c.json({ error: "unauthorized" }, 401);
+    if (source.name === SHOPIFY_PIXEL_SOURCE_NAME) {
+      if (c.req.path !== "/v1/batch") return c.json({ error: "unauthorized" }, 401);
+      // A Shopify web pixel runs in a sandbox on the store's own domain, so no list of origins fits. It sends a text/plain
+      // body with the key in it and no credentials, which needs no preflight.
+      c.header("access-control-allow-origin", "*");
+    }
     // The slot is taken here for every route, directly after the source is found, as on main: two requests that overlap take their slots in the order in which their sources were found.
     const gate = await sourceLimiter.take(deps.db, source.id, source.rateLimitPerMinute, nowOf(deps));
     if (gate.disabled) return c.json({ error: "unauthorized" }, 401);
@@ -1095,7 +1116,7 @@ export function createApp(deps: Deps) {
   const trustProxy = deps.trustProxy === true;
   const enginePreAuthLimiter = new MemoryRateLimiter();
   const engineShopLimiter = new MemoryRateLimiter();
-  const meta = (c: Context) => ({ ip: clientIp(c, trustProxy), userAgent: c.req.header("user-agent"), origin: c.req.header("origin") });
+  const meta = (c: Context) => ({ ip: proxyClientIp(c, trustProxy), userAgent: c.req.header("user-agent"), origin: c.req.header("origin") });
   const summarize = (results: Awaited<ReturnType<typeof ingestRaw>>) => {
     const rejected = results.filter((r) => r.status === "rejected").length;
     const dropped = results.filter((r) => r.status === "dropped_contract").length;
@@ -1170,6 +1191,9 @@ export function createApp(deps: Deps) {
     if (limited) return limited;
     const body = BatchBody.safeParse(raw);
     if (!body.success) return c.json({ error: "invalid_batch", detail: `events must be an array of 1 to ${MAX_BATCH_EVENTS}` }, 400);
+    if (c.var.source.name === SHOPIFY_PIXEL_SOURCE_NAME && body.data.events.length > SHOPIFY_PIXEL_MAX_BATCH_EVENTS) {
+      return c.json({ error: "invalid_batch", detail: `events must be an array of 1 to ${SHOPIFY_PIXEL_MAX_BATCH_EVENTS}` }, 400);
+    }
     const reqMeta = { ...meta(c), sentAt: body.data.sentAt };
     const { kept, dropped } = filterWithIngressGuard(c.var.source, body.data.events, reqMeta);
     if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
@@ -1211,7 +1235,7 @@ export function createApp(deps: Deps) {
   mountPubLinkRoutes(pub, deps);
   const webhookLimiter = new MemoryRateLimiter();
   app.post("/v1/sources/webhooks/:provider/:sourceId", async (c) => {
-    const pre = webhookLimiter.take(clientIp(c, trustProxy) ?? "global", ENGINE_PREAUTH_RATE_LIMIT_PER_MIN, nowOf(deps).getTime());
+    const pre = webhookLimiter.take(rateLimitIp(c, trustProxy), ENGINE_PREAUTH_RATE_LIMIT_PER_MIN, nowOf(deps).getTime());
     if (!pre.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(pre.retryAfterSec) });
     const { provider, sourceId } = c.req.param();
     const unauthorized = () => c.json({ error: "unauthorized" }, 401);
@@ -1243,7 +1267,7 @@ export function createApp(deps: Deps) {
 
   app.post("/v1/sources/engine", bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge }), async (c) => {
     const nowMs = nowOf(deps).getTime();
-    const preAuthKey = `engine:pre:${clientIp(c, trustProxy) ?? "global"}`;
+    const preAuthKey = `engine:pre:${rateLimitIp(c, trustProxy)}`;
     const preGate = enginePreAuthLimiter.take(preAuthKey, ENGINE_PREAUTH_RATE_LIMIT_PER_MIN, nowMs);
     if (!preGate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(preGate.retryAfterSec) });
     const shop = c.req.header("x-shopify-shop-domain")?.toLowerCase();
@@ -1265,34 +1289,13 @@ export function createApp(deps: Deps) {
     if (message) await recordAttribution(deps, source, [message]);
     if (!shopGate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(shopGate.retryAfterSec) });
     if (!(ENGINE_TOPICS as readonly string[]).includes(topic)) return c.json({ status: "ignored", topic });
-    const recordRejection = async (code: string, error: string, ids?: { orderId?: string; refundId?: string }, issues?: { path: string; message: string }[]) => {
-      await deps.db.insert(engineRejections).values({
-        workspaceId: source.workspaceId,
-        sourceId: source.id,
-        topic,
-        code,
-        error: error.slice(0, 300),
-        orderId: sanitizeEngineId(ids?.orderId) ?? null,
-        refundId: sanitizeEngineId(ids?.refundId) ?? null,
-        createdAt: now,
-      });
-      return c.json({ status: "rejected", code, error, ...(issues ? { issues } : {}) });
-    };
     let payload: unknown;
-    try { payload = JSON.parse(raw); } catch { return recordRejection("invalid_json", "invalid_json"); }
+    try { payload = JSON.parse(raw); } catch { return c.json(await recordEngineRejection(deps, source, topic, now, "invalid_json", "invalid_json")); }
     const stale = replayWindowProblem(payload, now, deps.engineReplayWindowMs ?? DEFAULT_REPLAY_WINDOW_MS);
-    if (stale) return recordRejection("replay_window", stale, extractEngineIds(topic, payload));
-    const mapped = engineEventFrom(topic, payload, now);
+    if (stale) return c.json(await recordEngineRejection(deps, source, topic, now, "replay_window", stale, extractEngineIds(topic, payload)));
     // Rejections answer 2xx on purpose: the engine retries every non-2xx for days, and a payload that does not map will not map next time either.
-    if (!mapped) return recordRejection("unmapped_payload", "payload does not map to an event", extractEngineIds(topic, payload));
-    if ("rejected" in mapped) return recordRejection(mapped.code, mapped.rejected, { orderId: mapped.orderId, refundId: mapped.refundId });
-    const parsed = parseEvent(mapped.event, defaultsFor(source, {}, deps));
-    if (!parsed.ok) {
-      const safePaths = [...new Set(parsed.issues.map((i) => i.path).filter((p) => p && /^[a-z0-9_]+(?:\.[a-z0-9_]+)*$/i.test(p)))].slice(0, 6);
-      const safeMsg = safePaths.length > 0 ? `invalid event payload (${safePaths.join(", ")})` : "invalid event payload";
-      return recordRejection("invalid_event", safeMsg, { orderId: mapped.orderId, refundId: mapped.refundId }, parsed.issues);
-    }
-    return c.json(await storeEngineEvent(deps, source, parsed.event, mapped.ownConsent), 202);
+    const outcome = await ingestEnginePayload(deps, source, topic, payload, now);
+    return outcome.accepted ? c.json(outcome.result, 202) : c.json(outcome.rejection);
   });
 
   if (deps.cdpEnabled) {
@@ -1303,6 +1306,9 @@ export function createApp(deps: Deps) {
     app.all("/v1/inbox", cdpOff);
     app.all("/v1/inbox/*", cdpOff);
   }
+
+  // Before `pub`, whose write-key check covers every other /v1 path.
+  mountShopifyShellBridge(app, deps, sourceLimiter);
 
   const settingsPath = "/v1/projects/:writeKey/settings";
   if (deps.collectorOrigins?.length) {
@@ -1365,6 +1371,7 @@ export function createApp(deps: Deps) {
   app.get("/admin/money", () => moneyPage());
   app.route("/admin/v1", adminApp(deps, {
     resolveAdminCaller,
+    resolveReportCaller,
     rejectConflictingStoreHeader,
     rejectConflictingWorkspaceHeaders,
     rejectConflictingUuidOnlyHeadersBeforeDb,
@@ -1413,6 +1420,7 @@ type AdminAppHelpers = {
     | { readonly ok: true; readonly principal: ConnectionsAdminPrincipal }
     | { readonly ok: false; readonly response: Response }
   >;
+  readonly resolveReportCaller: (c: Context) => ConnectionsAdminPrincipal | null;
   readonly rejectConflictingStoreHeader: (c: Context, principal: ConnectionsAdminPrincipal) => Response | null;
   readonly rejectConflictingWorkspaceHeaders: (
     c: Context,
@@ -1439,7 +1447,13 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
   admin.use("*", bodyLimit({ maxSize: MAX_ADMIN_BODY_BYTES, onError: adminTooLarge }));
   admin.use("*", async (c, next) => {
     const auth = await helpers.resolveAdminCaller(c);
-    if (!auth.ok) return auth.response;
+    if (!auth.ok) {
+      const reportPrincipal = helpers.resolveReportCaller(c);
+      if (!reportPrincipal) return auth.response;
+      principalByRequest.set(c.req.raw, reportPrincipal);
+      await next();
+      return;
+    }
     principalByRequest.set(c.req.raw, auth.principal);
     if (auth.principal.allowedTenantIds !== "all") {
       const storeConflict = helpers.rejectConflictingStoreHeader(c, auth.principal);
@@ -2069,6 +2083,23 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const limit = parseQueryInt(q.limit, { min: 1, max: 200 });
     if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 200" }, 400);
     return c.json(await listEvents(deps, w.id, { sourceId: q.source_id, destinationId: q.destination_id, eventName: q.event_name, limit: limit.value }));
+  });
+  admin.get("/workspaces/:ws/analytics/overview", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const q = c.req.query();
+    const days = parseQueryInt(q.days, { min: 1, max: 90 });
+    if (!days.ok) return c.json({ error: "invalid_query", detail: "days must be an integer between 1 and 90" }, 400);
+    let environment: GrowthEnvironment | undefined;
+    if (q.environment !== undefined && q.environment !== "") {
+      const envVal = q.environment.trim();
+      if (!(GROWTH_ENVIRONMENTS as readonly string[]).includes(envVal)) {
+        return c.json({ error: "invalid_query", detail: "environment must be one of production, preview, test" }, 400);
+      }
+      environment = envVal as GrowthEnvironment;
+    }
+    c.header("cache-control", "private, no-store");
+    return c.json(await getWorkspaceGrowthOverview(deps, { id: w.id, slug: w.slug, name: w.name }, { days: days.value, environment }));
   });
   admin.get("/workspaces/:ws/orders/:orderId/trace", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));

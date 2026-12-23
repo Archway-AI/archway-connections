@@ -6,8 +6,8 @@ Postgres stays the system of record and the delivery queue. ClickHouse OSS holds
 
 | Table | Engine, key | Holds |
 | --- | --- | --- |
-| `events` | `ReplacingMergeTree(version)`, `ORDER BY (workspace_id, event_id)`, `PARTITION BY toYYYYMM(occurred_at)` | One row per event: ids, name, type, times, source, environment, effective consent scope, trust, `person_keys`, identity ids, page and campaign fields, the `_ga` id, other click ids as `click_ids_json`, `currency`, `value_minor`, `order_id`, `items_json`, `properties_json` |
-| `delivery_log` | `ReplacingMergeTree`, `ORDER BY id` | The Postgres `delivery_log` columns (ids, outcome, attempt, response status, error, duration) and `http` as a JSON string. No `response_excerpt`: a vendor's answer can echo what was sent |
+| `events` | `ReplacingMergeTree(version)`, `ORDER BY (workspace_id, event_id)`, `PARTITION BY toYYYYMM(occurred_at)`, 13 month TTL | One row per event: ids, name, type, times, source, environment, effective consent scope, trust, `person_keys`, identity ids, page and campaign fields, the `_ga` id, other click ids as `click_ids_json`, `currency`, `value_minor`, `order_id`, `items_json`, `properties_json` |
+| `delivery_log` | `ReplacingMergeTree`, `ORDER BY id`, 13 month TTL | The Postgres `delivery_log` columns (ids, outcome, attempt, response status, error, duration) and `http` as a JSON string. No `response_excerpt`: a vendor's answer can echo what was sent |
 
 `applySchema(target)` (exported from `@archwayai/connections-destinations`) creates the database (default `connections`) and runs each file over HTTP. Every statement is `IF NOT EXISTS`, so it is safe to run again. Both sink commands run it first. Both tables use `ReplacingMergeTree`, `LowCardinality`, and `Nullable` for optional fields; `events` adds monthly partitioning (`PARTITION BY toYYYYMM(occurred_at)`) and `items_json` as a JSON string, while `delivery_log` stays intentionally unpartitioned to preserve the crash-safe `max(id)` watermark.
 
@@ -41,15 +41,18 @@ The standalone backfill checks [per-message destination controls](segment-integr
 
 ## Retention
 
-There is no TTL in the DDL. Add one when the retention period is decided (a metadata change; ClickHouse applies it as parts merge):
+Both tables delete rows 13 months after their time column. ClickHouse applies the TTL as parts merge.
 
 ```sql
-ALTER TABLE events MODIFY TTL toDateTime(occurred_at) + INTERVAL 13 MONTH DELETE;
-ALTER TABLE delivery_log MODIFY TTL toDateTime(created_at) + INTERVAL 13 MONTH DELETE;
-ALTER TABLE events MODIFY SETTING ttl_only_drop_parts = 1;   -- events only: whole month partitions drop, which is cheap
+TTL toDateTime(occurred_at) + INTERVAL 13 MONTH DELETE   -- events
+TTL toDateTime(created_at) + INTERVAL 13 MONTH DELETE    -- delivery_log
 ```
 
-`delivery_log` is not partitioned on purpose (one insert is one part, so `max(id)` stays a safe watermark), so its TTL rewrites parts at merge. Postgres retention is separate.
+`applySchema` only creates missing tables, so a table created before the TTL was in the DDL keeps no TTL. Run [`clickhouse/migrations/0001_retention_ttl.sql`](../clickhouse/migrations/0001_retention_ttl.sql) once against each existing database. `applySchema` does not read that folder. Running it again sets the same TTL, but each run rewrites parts, so do not put it on a timer.
+
+`delivery_log` is not partitioned on purpose (one insert is one part, so `max(id)` stays a safe watermark), so its TTL rewrites parts at merge. For `events`, `ALTER TABLE events MODIFY SETTING ttl_only_drop_parts = 1` makes expired month partitions drop whole, which is cheaper. It is not set by default. Postgres retention is separate.
+
+**Fewer skip rows.** Routing writes a Postgres `delivery_log` row (and so a ClickHouse one, after `sink:export-log`) for every `skipped` delivery. A destination that skips most events makes most of the log. Set `CONNECTIONS_LOG_SKIPPED_DELIVERIES=0` to stop writing those rows. The `deliveries` row still records the skip and its reason, so dedup and the server-copy upgrade work as before. `blocked_consent` rows are always logged: they are the consent audit trail. Skips the worker records at send time are still logged.
 
 ## Erasure
 
@@ -87,4 +90,4 @@ Create a `connections` user with a password from the secret store (`<password_sh
 
 ## The destination
 
-Create a destination of type `clickhouse` through the admin API. Config: `url` (default `CLICKHOUSE_URL`; any other value must have the origin of `CLICKHOUSE_URL` or one listed in `CONNECTIONS_CLICKHOUSE_ALLOWED_ORIGINS`, comma separated, or the admin API answers 400 and the worker parks the destination, because events and the ClickHouse login go to that server), `database` (`connections`), `table` (`events`). Credentials `user` and `password` come from the credential source, per `credential_ref` (`CONNECTIONS_<REF>_CLICKHOUSE_USER`, `CONNECTIONS_<REF>_CLICKHOUSE_PASSWORD`; there is no name without a ref). Limits: 1000 events per request, 5 requests a second. Test mode is a dry run. Errors: 5xx, 429, 408 and network errors retry; 401 and 403 park the destination for new credentials; other 4xx drop (a bad schema or an unknown table), and a rejected batch is then resent one event at a time by the worker. Deviation from "allow empty credentials for a local server": the worker asks the credential source for both keys and `EnvCredentialSource` treats a missing or empty value as missing, so a destination with no `user` and `password` parks as reauth. Give the ClickHouse user a password. Making keys optional needs a change in the SDK or the worker (for example `optionalCredentialKeys`). `send()` itself accepts no credentials and sends no auth headers; the sink commands and backfill do the same.
+Create a destination of type `clickhouse` through the admin API. Config: `url` (default `CLICKHOUSE_URL`; any other value must have the origin of `CLICKHOUSE_URL` or one listed in `CONNECTIONS_CLICKHOUSE_ALLOWED_ORIGINS`, comma separated, or the admin API answers 400 and the worker parks the destination, because events and the ClickHouse login go to that server), `database` (`connections`), `table` (`events`). Credentials `user` and `password` come from the credential source, per `credential_ref` (`CONNECTIONS_WS_<WORKSPACE_ID>_<REF>_CLICKHOUSE_USER`, `CONNECTIONS_WS_<WORKSPACE_ID>_<REF>_CLICKHOUSE_PASSWORD`; there is no name without a ref). Limits: 1000 events per request, 5 requests a second. Test mode is a dry run. Errors: 5xx, 429, 408 and network errors retry; 401 and 403 park the destination for new credentials; other 4xx drop (a bad schema or an unknown table), and a rejected batch is then resent one event at a time by the worker. Deviation from "allow empty credentials for a local server": the worker asks the credential source for both keys and `EnvCredentialSource` treats a missing or empty value as missing, so a destination with no `user` and `password` parks as reauth. Give the ClickHouse user a password. Making keys optional needs a change in the SDK or the worker (for example `optionalCredentialKeys`). `send()` itself accepts no credentials and sends no auth headers; the sink commands and backfill do the same.

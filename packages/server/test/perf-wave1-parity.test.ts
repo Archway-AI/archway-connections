@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
-import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { eq, sql } from "drizzle-orm";
 import { destinationHealth } from "../src/admin/inspect.ts";
 import { materializeWorkspaceCdp } from "../src/cdp/materializer.ts";
@@ -11,7 +10,7 @@ import { takeToken } from "../src/ratelimit.ts";
 import { recordRequest } from "../src/runtime.ts";
 import { backfillEvents } from "../src/sinks/backfill.ts";
 import { drain, runDestinationCycle, runWorkerOnce } from "../src/worker.ts";
-import { countPoolSql, createTestApp, evt, fakeAdapter, seedWorkspace } from "./helpers.ts";
+import { countPoolSql, createTestApp, evt, fakeAdapter, seedWorkspace, fixtureCredentials } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
 describe("Connections Wave 1 runtime performance & parity (Live Postgres 18)", () => {
@@ -26,7 +25,7 @@ describe("Connections Wave 1 runtime performance & parity (Live Postgres 18)", (
       },
       now: () => clock,
       cdpEnabled: true,
-      credentials: new EnvCredentialSource({ CONNECTIONS_BATCH10_TOKEN: "tok_wave1_secret_999" }),
+      credentials: fixtureCredentials({ CONNECTIONS_BATCH10_TOKEN: "tok_wave1_secret_999" }),
     });
     w = await seedWorkspace(t, {
       slug: "perf-wave1",

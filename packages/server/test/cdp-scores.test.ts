@@ -236,6 +236,41 @@ test("engine refund credit survives raw retention without inheriting a colliding
   assert.deepEqual(await values(), creditedValues);
 });
 
+test("converts a refund paid in the buyer's currency at the order's own totals, and counts the ones it cannot", async (ctx) => {
+  const t = await createTestApp({ cdpEnabled: true });
+  ctx.after(() => t.drop());
+  const w = await seedWorkspace(t, { slug: "buyer-currency-refunds", scope: "marketing" });
+  const at = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
+  const signed = async (topic: string, payload: Record<string, unknown>) => {
+    const raw = JSON.stringify({ ...payload, archway: { consent_scope: "marketing" } });
+    const response = await t.call("POST", "/v1/sources/engine", { raw, headers: {
+      "x-shopify-topic": topic,
+      "x-shopify-shop-domain": "buyer-currency-refunds.example.com",
+      "x-shopify-hmac-sha256": signShopifyBody(raw, w.engineSecret),
+    } });
+    assert.equal(response.status, 202, response.text);
+  };
+  const scores = async () => (await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/scores/compute`, {
+    admin: true, body: { asOf: at(1), currency: "USD" },
+  })).json;
+  await signed("orders/paid", {
+    id: "abroad", currency: "USD", total_price: "4.00", processed_at: at(-60), customer: { id: "buyer" },
+    total_price_set: {
+      shop_money: { amount: "4.00", currency_code: "USD" }, presentment_money: { amount: "3.00", currency_code: "EUR" },
+    },
+  });
+  const refund = (id: string, amount: string, currency: string) => signed("refunds/create", {
+    id, order_id: "abroad", processed_at: at(-20), transactions: [{ kind: "refund", status: "success", amount, currency }],
+  });
+  assert.equal((await scores()).calibration.gamma, 200);
+  await refund("half", "1.50", "EUR");
+  const half = await scores();
+  assert.deepEqual([half.calibration.gamma, half.unconvertedRefunds], [100, 0]);
+  await refund("elsewhere", "1.00", "CHF");
+  const other = await scores();
+  assert.deepEqual([other.calibration.gamma, other.unconvertedRefunds], [100, 1]);
+});
+
 test("scores verified human email activity from a trusted batch and rejects public and proxy signals", async (ctx) => {
   const clock = new Date();
   const t = await createTestApp({ cdpEnabled: true, now: () => clock });

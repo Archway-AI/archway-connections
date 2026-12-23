@@ -2,10 +2,11 @@
 // The hand-found cases and the property test are in order-attribution-cases.test.ts.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { eq, sql } from "drizzle-orm";
 import { events, orderAttribution } from "../src/db/schema.ts";
-import { erasePerson, pruneOnce } from "../src/lifecycle.ts";
+import { eraseOrders, erasePerson, pruneOnce } from "../src/lifecycle.ts";
 import { runWorkerOnce } from "../src/worker.ts";
 import { countPoolSql, evt } from "./helpers.ts";
 import { ANALYTICS, api, attrs, CID, CLOCK, DENIED, MARKETING, PROCESSED_AT, reset, startAttribution, TOUCH_ROW } from "./attribution-harness.ts";
@@ -320,6 +321,31 @@ describe("erasure and prune delete the facts that a refusal hides", () => {
     assert.equal(await count(sql`select count(*) as n from attribution_refusals where kind = 'order' and covers_until = 'infinity'`), 1);
     await a.postOrder("5001", attrs("marketing"));
     assert.deepEqual(await a.read(), []);
+  });
+
+  it("erasing named orders via eraseOrders refuses them for good in order attribution", async () => {
+    await a.postOrder("5009", attrs("marketing"));
+    assert.deepEqual((await a.read()).map((r) => r.order_id), ["5009"]);
+    await eraseOrders(h.t.deps, w.workspaceId, ["5009"]);
+    assert.deepEqual(await a.read(), []);
+    assert.equal(await count(sql`select count(*) as n from attribution_refusals where kind = 'order' and covers_until = 'infinity'`), 1);
+    await a.postOrder("5009", attrs("marketing"));
+    assert.deepEqual(await a.read(), []);
+  });
+
+  it("drizzle migration journal timestamps increase strictly through 0023_order_attribution", () => {
+    const journal = JSON.parse(readFileSync(new URL("../migrations/meta/_journal.json", import.meta.url), "utf8")) as {
+      entries: { idx: number; when: number; tag: string }[];
+    };
+    for (let i = 1; i < journal.entries.length; i++) {
+      const prev = journal.entries[i - 1]!;
+      const curr = journal.entries[i]!;
+      assert.ok(curr.when > prev.when, `journal entry ${curr.tag} (${curr.when}) must have when > ${prev.tag} (${prev.when})`);
+      assert.equal(curr.idx, i, `journal entry ${curr.tag} idx must match array position`);
+    }
+    const orderRefs = journal.entries.find((e) => e.tag === "0017_shopify_order_refs");
+    const orderAttr = journal.entries.find((e) => e.tag === "0023_order_attribution");
+    assert.ok(orderRefs && orderAttr && orderAttr.when > orderRefs.when);
   });
 
   it("prune empties the facts a denial hides, deletes whole rows only past the retention and the replay window, and never a permanent refusal", async () => {

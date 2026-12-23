@@ -1,13 +1,12 @@
 // The long-running worker: leases that renew, graceful shutdown, per-destination concurrency, 429 pauses, the circuit breaker, per-person order, atomic fan-out, metrics and health.
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, it } from "node:test";
-import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { eq, sql } from "drizzle-orm";
 import { deliveries, destinationRuntime, destinations, events } from "../src/db/schema.ts";
 import { renderMetrics, Metrics } from "../src/metrics.ts";
 import { startOpsServer } from "../src/ops-server.ts";
 import { newWorkerState, runWorkerOnce, workerLoop } from "../src/worker.ts";
-import { createTestApp, evt, fakeAdapter, seedWorkspace } from "./helpers.ts";
+import { createTestApp, evt, fakeAdapter, seedWorkspace, fixtureCredentials } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
 let t: TestApp;
@@ -26,7 +25,7 @@ const adapters = {
 before(async () => {
   t = await createTestApp({
     adapters, now: () => clock ?? new Date(),
-    credentials: new EnvCredentialSource({ CONNECTIONS_SLOW_TOKEN: "t1", CONNECTIONS_GOOD_TOKEN: "t2", CONNECTIONS_BAD_TOKEN: "t3", CONNECTIONS_ORDERED_TOKEN: "t4", CONNECTIONS_BOOM_TOKEN: "t5" }),
+    credentials: fixtureCredentials({ CONNECTIONS_SLOW_TOKEN: "t1", CONNECTIONS_GOOD_TOKEN: "t2", CONNECTIONS_BAD_TOKEN: "t3", CONNECTIONS_ORDERED_TOKEN: "t4", CONNECTIONS_BOOM_TOKEN: "t5" }),
   });
   t.deps.metrics = metrics;
   w = await seedWorkspace(t, { scope: "marketing", destinations: ["slow", "good", "bad", "ordered", "boom"].map((type) => ({ type, name: type })) });

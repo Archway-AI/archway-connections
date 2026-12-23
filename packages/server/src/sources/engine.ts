@@ -58,6 +58,15 @@ function archwayBlock(p: Obj) {
   };
 }
 
+/** What the buyer paid in their own currency, when the order was not priced in the shop's. Refunds arrive in it. */
+function presentmentTotal(p: Obj, currency: string | undefined) {
+  const money = obj(obj(p.total_price_set)?.presentment_money);
+  const code = str(money?.currency_code)?.toUpperCase();
+  if (!code || code === currency || !ISO_CURRENCY_RE.test(code)) return {};
+  const minor = toMinor(str(money?.amount), code);
+  return minor !== undefined && minor > 0 ? { presentment_currency: code, presentment_total_minor: minor } : {};
+}
+
 function lineItems(p: Obj, currency: string | undefined) {
   const lines = Array.isArray(p.line_items) ? p.line_items : [];
   return lines.flatMap((l) => {
@@ -404,7 +413,7 @@ export function engineEventFrom(topic: string, payload: unknown, now: Date): Eng
     }
     const value = minor ?? converted;
     const cart = readCartAttributes(p, Date.parse(at) || now.getTime());
-    return { ownConsent, orderId: id, ...(cart.consentScope ? { cart } : {}), event: { ...common, event_id: `purchase_${id}`, event_name: "purchase", occurred_at: at, identity: { ...common.identity, user_id: str(obj(p.customer)?.id) }, traits: traitsOf(p), properties: { order_id: id, order_number: str(p.number) ?? str(p.order_number), currency, value_minor: value, order_total_minor: value, checkout_id: str(p.checkout_token), items: lineItems(p, currency) } } };
+    return { ownConsent, orderId: id, ...(cart.consentScope ? { cart } : {}), event: { ...common, event_id: `purchase_${id}`, event_name: "purchase", occurred_at: at, identity: { ...common.identity, user_id: str(obj(p.customer)?.id) }, traits: traitsOf(p), properties: { order_id: id, order_number: str(p.number) ?? str(p.order_number), currency, value_minor: value, order_total_minor: value, ...presentmentTotal(p, currency), checkout_id: str(p.checkout_token), items: lineItems(p, currency) } } };
   }
   if (topic === "refunds/create") {
     if (isShopifyRefundShape(p)) return mapShopifyRefund(p, common, ownConsent, at);

@@ -32,6 +32,42 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     assert.equal(res.rows.length, 0, `expected 0 cdp_* tables when CDP=0, got ${res.rows.map((r) => r.tablename).join(", ")}`);
   });
 
+  it("rejects the shared link host and the current platform host as custom domains", async () => {
+    t.deps.linksSharedHost = "shared.example";
+    for (const domain of ["SHARED.example.", "admin.example"]) {
+      const put = await t.call("PUT", `/admin/v1/workspaces/${wsB.slug}/links/config`, {
+        admin: true, headers: { host: "admin.example:443" }, body: { custom_domain: domain },
+      });
+      assert.equal(put.status, 400);
+      assert.equal(put.json.error, "reserved_custom_domain");
+    }
+  });
+
+  it("ignores unverified domain claims for association documents and other tenants' links", async () => {
+    const put = await t.call("PUT", `/admin/v1/workspaces/${wsA.slug}/links/config`, {
+      admin: true,
+      body: {
+        custom_domain: "pending.example",
+        apple_team_id: "ZZ99YY88XX",
+        apple_bundle_ids: ["com.shopbeta.app"],
+        android_package_name: "com.shopbeta.app",
+        android_sha256_fingerprints: [SAMPLE_FP],
+      },
+    });
+    assert.equal(put.status, 200, put.text);
+    const link = await t.call("POST", `/admin/v1/workspaces/${wsB.slug}/links`, {
+      admin: true, body: { code: "shared26", target_url: "https://shop-b.example/item" },
+    });
+    assert.equal(link.status, 201, link.text);
+    const headers = { host: "pending.example" };
+    const statuses = await Promise.all(
+      ["/.well-known/apple-app-site-association", "/.well-known/assetlinks.json", "/l/shared26"].map(
+        async (path) => (await t.app.request(path, { headers })).status,
+      ),
+    );
+    assert.deepEqual(statuses, [404, 404, 302]);
+  });
+
   it("serves zero-redirect AASA & assetlinks.json, verifies custom domain via loopback, and blocks SSRF", async () => {
     const putA = await t.call("PUT", `/admin/v1/workspaces/${wsA.slug}/links/config`, {
       admin: true,
@@ -68,23 +104,9 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     });
     assert.equal(dup.status, 409, dup.text);
 
-    const aasaHost = await t.app.request("http://localhost/.well-known/apple-app-site-association", {
-      headers: { host: "go.shop-a.example" },
-    });
-    assert.equal(aasaHost.status, 200);
-    assert.match(aasaHost.headers.get("content-type") ?? "", /application\/json/);
-    const aasaBody = (await aasaHost.json()) as { applinks: { details: { appIDs: string[] }[] }; appclips: { apps: string[] } };
-    assert.deepEqual(aasaBody.applinks.details[0]?.appIDs, ["AB12CD34EF.com.shopalpha.app"]);
-    assert.deepEqual(aasaBody.appclips.apps, ["AB12CD34EF.com.shopalpha.app.Clip"]);
-
-    const androidRes = await t.app.request(`http://localhost/.well-known/assetlinks.json?workspace=${wsA.slug}`);
-    assert.equal(androidRes.status, 200);
-    const androidBody = (await androidRes.json()) as { target: { package_name: string; sha256_cert_fingerprints: string[] } }[];
-    assert.equal(androidBody[0]?.target.package_name, "com.shopalpha.app");
-    assert.deepEqual(androidBody[0]?.target.sha256_cert_fingerprints, [SAMPLE_FP]);
-
+    // The external domain operator publishes the workspace preview before switching traffic to Connections.
     const server = createServer(async (req, res) => {
-      const url = `http://127.0.0.1${req.url ?? "/"}`;
+      const url = `http://127.0.0.1${req.url ?? "/"}?workspace=${wsA.slug}`;
       const headers = new Headers();
       if (req.headers.host) headers.set("host", req.headers.host);
       const honoRes = await t.app.request(url, { method: req.method, headers });
@@ -104,6 +126,21 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
 
       const cfgAfter = await t.call("GET", `/admin/v1/workspaces/${wsA.slug}/links/config`, { admin: true });
       assert.ok(cfgAfter.json.domain_verified_at, "domain_verified_at should be set after successful verification");
+
+      const aasaHost = await t.app.request("http://localhost/.well-known/apple-app-site-association", {
+        headers: { host: "go.shop-a.example" },
+      });
+      assert.equal(aasaHost.status, 200);
+      assert.match(aasaHost.headers.get("content-type") ?? "", /application\/json/);
+      const aasaBody = (await aasaHost.json()) as { applinks: { details: { appIDs: string[] }[] }; appclips: { apps: string[] } };
+      assert.deepEqual(aasaBody.applinks.details[0]?.appIDs, ["AB12CD34EF.com.shopalpha.app"]);
+      assert.deepEqual(aasaBody.appclips.apps, ["AB12CD34EF.com.shopalpha.app.Clip"]);
+
+      const androidRes = await t.app.request("/.well-known/assetlinks.json", { headers: { host: "go.shop-a.example" } });
+      assert.equal(androidRes.status, 200);
+      const androidBody = (await androidRes.json()) as { target: { package_name: string; sha256_cert_fingerprints: string[] } }[];
+      assert.equal(androidBody[0]?.target.package_name, "com.shopalpha.app");
+      assert.deepEqual(androidBody[0]?.target.sha256_cert_fingerprints, [SAMPLE_FP]);
 
       let mutTriggered = false;
       const raceServer = createServer(async (req, res) => {
@@ -125,7 +162,7 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
             },
           });
         }
-        const url = `http://127.0.0.1${req.url ?? "/"}`;
+        const url = `http://127.0.0.1${req.url ?? "/"}?workspace=${wsA.slug}`;
         const headers = new Headers();
         if (req.headers.host) headers.set("host", req.headers.host);
         const honoRes = await t.app.request(url, { method: req.method, headers });
@@ -142,6 +179,9 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
       } finally {
         await new Promise<void>((resolve) => raceServer.close(() => resolve()));
       }
+      t.deps.linksLoopbackOrigin = `http://127.0.0.1:${port}`;
+      const reverified = await t.call("POST", `/admin/v1/workspaces/${wsA.slug}/links/verify-domain`, { admin: true });
+      assert.equal(reverified.json.ok, true, reverified.text);
     } finally {
       t.deps.linksLoopbackOrigin = undefined;
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -225,8 +265,8 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     const qrMissingJson = (await qrMissingOrigin.json()) as { error: string };
     assert.equal(qrMissingJson.error, "link_origin_required");
 
-    const wrongHost = await t.app.request("http://localhost/l/spring26", {
-      headers: { host: "go.shop-b.example" },
+    const wrongHost = await t.app.request(`/l/${String(noDomLink.json.code)}`, {
+      headers: { host: "go.shop-a.example" },
     });
     assert.equal(wrongHost.status, 404);
 

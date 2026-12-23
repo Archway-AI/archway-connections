@@ -26,14 +26,16 @@ GET /admin/v1/destinations/catalog
 
 ## Credential Environment Variables (`EnvCredentialSource`)
 
+Before upgrading, rename each server and worker credential to include its owning workspace UUID in uppercase with hyphens replaced by underscores. Remove old unscoped entries after migration. The service never falls back to those names.
+
 Credentials are never stored in destination JSON configs. Provide them via environment variables (or your custom `CredentialSource`):
 
-- **Slack:** `CONNECTIONS_<REF>_SLACK_BOT_TOKEN` (or `CONNECTIONS_SLACK_BOT_TOKEN`)
-- **PostHog:** `CONNECTIONS_<REF>_POSTHOG_PROJECT_API_KEY` (self-hosted hosts also require `CONNECTIONS_POSTHOG_ALLOWED_ORIGINS`, while `https://us.i.posthog.com` and `https://eu.i.posthog.com` are permitted by default)
-- **HubSpot:** `CONNECTIONS_<REF>_HUBSPOT_ACCESS_TOKEN`
-- **Webhook:** `CONNECTIONS_<REF>_WEBHOOK_SIGNING_SECRET`
-- **Reverse ETL Postgres:** `CONNECTIONS_<REF>_RETL_POSTGRES_URL`
-- **Reverse ETL ClickHouse:** `CONNECTIONS_<REF>_RETL_CLICKHOUSE_URL`, `_USER`, `_PASSWORD`
+- **Slack:** `CONNECTIONS_WS_<WORKSPACE_ID>_<REF>_SLACK_BOT_TOKEN`
+- **PostHog:** `CONNECTIONS_WS_<WORKSPACE_ID>_<REF>_POSTHOG_PROJECT_API_KEY` (self-hosted hosts also require `CONNECTIONS_POSTHOG_ALLOWED_ORIGINS`, while `https://us.i.posthog.com` and `https://eu.i.posthog.com` are permitted by default)
+- **HubSpot:** `CONNECTIONS_WS_<WORKSPACE_ID>_<REF>_HUBSPOT_ACCESS_TOKEN`
+- **Webhook:** `CONNECTIONS_WS_<WORKSPACE_ID>_<REF>_WEBHOOK_SIGNING_SECRET`
+- **Reverse ETL Postgres:** `CONNECTIONS_WS_<WORKSPACE_ID>_<REF>_RETL_POSTGRES_URL`
+- **Reverse ETL ClickHouse:** `CONNECTIONS_WS_<WORKSPACE_ID>_<REF>_RETL_CLICKHOUSE_URL`, `_USER`, `_PASSWORD`
 
 ## Connecting selected sources to a destination
 

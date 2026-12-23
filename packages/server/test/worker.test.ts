@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, it } from "node:test";
-import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { and, eq, sql } from "drizzle-orm";
 import { deliveries, deliveryLog, destinations } from "../src/db/schema.ts";
 import { BACKOFF_BASE_MS, backoffMs, drain, runWorkerOnce } from "../src/worker.ts";
-import { createTestApp, evt, fakeAdapter, seedWorkspace } from "./helpers.ts";
+import { createTestApp, evt, fakeAdapter, seedWorkspace, fixtureCredentials } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
 let t: TestApp;
@@ -14,7 +13,7 @@ const advance = (ms: number) => { clock = new Date(clock.getTime() + ms); };
 const adapters = { fake_marketing: fakeAdapter("fake_marketing", "marketing", { maxBatchSize: 10, requestsPerSecond: 1000 }), solo: fakeAdapter("solo", "marketing", { maxBatchSize: 1, requestsPerSecond: 2 }) };
 
 before(async () => {
-  t = await createTestApp({ adapters, now: () => clock, credentials: new EnvCredentialSource({ CONNECTIONS_FAKE_MARKETING_TOKEN: "tok_marketing_secret_123", CONNECTIONS_SOLO_TOKEN: "tok_solo_secret_789" }) });
+  t = await createTestApp({ adapters, now: () => clock, credentials: fixtureCredentials({ CONNECTIONS_FAKE_MARKETING_TOKEN: "tok_marketing_secret_123", CONNECTIONS_SOLO_TOKEN: "tok_solo_secret_789" }) });
   w = await seedWorkspace(t, { scope: "marketing", destinations: [{ type: "fake_marketing", name: "ads" }, { type: "solo", name: "limited" }] });
 });
 after(async () => { await t.drop(); });
@@ -167,7 +166,7 @@ describe("retries, backoff, dead letter", () => {
     await adsOnly();
     await send(1, "nocred");
     const saved = t.deps.credentials;
-    t.deps.credentials = new EnvCredentialSource({});
+    t.deps.credentials = fixtureCredentials({});
     try {
       const r = await runWorkerOnce(t.deps);
       assert.equal(r.deferred, 1);

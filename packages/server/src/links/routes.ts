@@ -16,7 +16,7 @@ import {
 import { createPinnedFetch, resolvePublicDns } from "@archwayai/connections-sdk";
 import { isPoisonIdentityId, parseEvent } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
-import { and, desc, eq, gt, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNotNull, isNull, or, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
 import {
@@ -79,13 +79,13 @@ function verifyCustomerTokenAnyKey(
 }
 
 function requestHostname(c: Context): string | null {
-  const raw = c.req.header("host")?.trim().toLowerCase();
+  const raw = (c.req.header("host") ?? new URL(c.req.url).hostname).trim().toLowerCase();
   if (!raw) return null;
   if (raw.startsWith("[")) {
     const close = raw.indexOf("]");
     return close > 0 ? raw.slice(0, close + 1) : null;
   }
-  return raw.split(":")[0] || null;
+  return raw.split(":")[0]?.replace(/\.+$/, "") || null;
 }
 
 function detectCoarsePlatform(explicit: string | undefined, userAgent: string | undefined): "ios" | "android" | "web" {
@@ -143,11 +143,11 @@ async function resolveDomainConfigForWellKnown(
   c: Context,
 ): Promise<LinkDomainConfigRow | undefined> {
   const host = requestHostname(c);
-  if (host) {
+  if (host && host !== deps.linksSharedHost) {
     const [byHost] = await deps.db
       .select()
       .from(linkDomainConfigs)
-      .where(eq(linkDomainConfigs.customDomain, host))
+      .where(and(eq(linkDomainConfigs.customDomain, host), isNotNull(linkDomainConfigs.domainVerifiedAt)))
       .limit(1);
     if (byHost) return byHost;
   }
@@ -408,11 +408,11 @@ export function mountPublicLinkRoutes(
           eq(shortLinks.code, code),
           isNull(shortLinks.disabledAt),
           or(isNull(shortLinks.expiresAt), gt(shortLinks.expiresAt, now)),
-          ...(host
+          ...(host && host !== deps.linksSharedHost
             ? [
                 or(
-                  eq(linkDomainConfigs.customDomain, host),
-                  sql`NOT EXISTS (SELECT 1 FROM ${linkDomainConfigs} d WHERE d.custom_domain = ${host})`,
+                  and(eq(linkDomainConfigs.customDomain, host), isNotNull(linkDomainConfigs.domainVerifiedAt)),
+                  sql`NOT EXISTS (SELECT 1 FROM ${linkDomainConfigs} d WHERE d.custom_domain = ${host} AND d.domain_verified_at IS NOT NULL)`,
                 ),
               ]
             : []),
@@ -883,6 +883,9 @@ export function mountAdminLinkRoutes(
       const normalized = d.custom_domain.trim().toLowerCase().replace(/\.+$/, "");
       if (!CUSTOM_DOMAIN_RE.test(normalized)) {
         return c.json({ error: "invalid_custom_domain" }, 400);
+      }
+      if (normalized === deps.linksSharedHost || normalized === requestHostname(c)) {
+        return c.json({ error: "reserved_custom_domain" }, 400);
       }
       customDomain = normalized;
     }

@@ -4,13 +4,12 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { eq, sql } from "drizzle-orm";
-import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { ADAPTERS, verifyWebhookSignature } from "@archwayai/connections-destinations";
 import { consentWithdrawals, events } from "../src/db/schema.ts";
 import { erasePerson } from "../src/lifecycle.ts";
 import { signShopifyBody } from "../src/sources/engine.ts";
 import { runWorkerOnce } from "../src/worker.ts";
-import { createTestApp, seedWorkspace } from "./helpers.ts";
+import { createTestApp, seedWorkspace, fixtureCredentials } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
 const WEBHOOK_SECRET = "whsec_integration_signing_secret_0123456789";
@@ -30,7 +29,7 @@ before(async () => {
 
   t = await createTestApp({
     adapters: ADAPTERS,
-    credentials: new EnvCredentialSource({
+    credentials: fixtureCredentials({
       CONNECTIONS_SHOP_WEBHOOK_SIGNING_SECRET: WEBHOOK_SECRET,
       CONNECTIONS_SHOP_META_ACCESS_TOKEN: "EAAG_meta_token_secret_123456",
       CONNECTIONS_SHOP_GA4_API_SECRET: "ga4_secret_value_123456",

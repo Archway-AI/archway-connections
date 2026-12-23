@@ -1,14 +1,13 @@
 // Data lifecycle (retention, erasure) and alerts.
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, it } from "node:test";
-import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { sql } from "drizzle-orm";
 import { MemoryNotifier, SlackWebhookNotifier, evaluateAlerts } from "../src/alerts.ts";
 import { deliveries, deliveryLog, destinationRuntime, destinations, erasureReceipts, events } from "../src/db/schema.ts";
 import type { ErasureSink } from "../src/deps.ts";
 import { erasePerson, pruneOnce } from "../src/lifecycle.ts";
 import { runWorkerOnce } from "../src/worker.ts";
-import { createTestApp, evt, fakeAdapter, seedWorkspace } from "./helpers.ts";
+import { createTestApp, evt, fakeAdapter, seedWorkspace, fixtureCredentials } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
 let t: TestApp;
@@ -17,7 +16,7 @@ let clock: Date | undefined;
 const adapters = { fake_marketing: fakeAdapter("fake_marketing", "marketing") };
 
 before(async () => {
-  t = await createTestApp({ adapters, now: () => clock ?? new Date(), credentials: new EnvCredentialSource({ CONNECTIONS_FAKE_MARKETING_TOKEN: "tok_marketing_secret_123" }) });
+  t = await createTestApp({ adapters, now: () => clock ?? new Date(), credentials: fixtureCredentials({ CONNECTIONS_FAKE_MARKETING_TOKEN: "tok_marketing_secret_123" }) });
   w = await seedWorkspace(t, { scope: "marketing", destinations: [{ type: "fake_marketing", name: "ads" }] });
 });
 after(async () => { await t.drop(); });

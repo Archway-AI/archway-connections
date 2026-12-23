@@ -119,7 +119,7 @@ export function isValidSecretRef(value: unknown): value is SecretRef {
 /**
  * Maps a structured `$secretRef` to the persisted DB `credential_ref` / `connection_ref` string.
  * `env:<slug>` where `<slug>` matches legacy `/^[A-Za-z0-9_-]{1,128}$/` stores `<slug>` directly so
- * existing `EnvCredentialSource` (`CONNECTIONS_<REF>_<TYPE>_<KEY>`) and warehouse AAD rules stay 100% compatible.
+ * the environment ref suffix and warehouse AAD remain stable.
  * Non-`env` schemes (e.g. `custody:...`, `vault:...`) and non-slug `env:` refs persist their full URI.
  */
 export function secretRefToDbRef(ref: SecretRef | null | undefined): string | null {

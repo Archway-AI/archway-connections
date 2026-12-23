@@ -1,10 +1,9 @@
 // Shared setup for the order attribution tests. Everything goes through the public ingest routes, erasePerson, pruneOnce and the attribution app's read route.
 import assert from "node:assert/strict";
 import { sql } from "drizzle-orm";
-import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { createHmac } from "node:crypto";
 import { signShopifyBody } from "../src/sources/engine.ts";
-import { createTestApp, evt, fakeAdapter, seedWorkspace } from "./helpers.ts";
+import { createTestApp, evt, fakeAdapter, fixtureCredentials, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
 export type Workspace = Awaited<ReturnType<typeof seedWorkspace>>;
@@ -33,7 +32,7 @@ export type ReadRow = { order_id: string; visitor_id: string | null; consent_sco
 export async function startAttribution() {
   const t = await createTestApp({
     adapters: { fake_marketing: fakeAdapter("fake_marketing", "marketing"), fake_analytics: fakeAdapter("fake_analytics", "analytics") }, now: () => current,
-    credentials: new EnvCredentialSource({ CONNECTIONS_SHOP_FAKE_MARKETING_TOKEN: "tok_m", CONNECTIONS_SHOP_FAKE_ANALYTICS_TOKEN: "tok_a" }),
+    credentials: fixtureCredentials({ CONNECTIONS_SHOP_FAKE_MARKETING_TOKEN: "tok_m", CONNECTIONS_SHOP_FAKE_ANALYTICS_TOKEN: "tok_a" }),
     // Two event names that the guard drops before storage, for the tests of what a dropped event still states.
     ingressGuard: { dropBotUserAgents: false, dropEventNames: new Set(["probe_dropped"]), sampleRates: { probe_sampled: 0 } },
   });

@@ -13,7 +13,7 @@ import { klaviyoAdapter, klaviyoConfig } from "../packages/destinations/src/klav
 const ref = process.env.CONNECTIONS_KLAVIYO_REF;
 let credentials: Record<string, string>;
 try {
-  credentials = await new EnvCredentialSource().get({ workspaceId: "verify", destinationId: "verify", type: "klaviyo", ref, keys: klaviyoAdapter.credentialKeys });
+  credentials = await new EnvCredentialSource(process.env, { singleWorkspaceId: "verify" }).get({ workspaceId: "verify", destinationId: "verify", type: "klaviyo", ref, keys: klaviyoAdapter.credentialKeys });
 } catch (e) {
   if (e instanceof MissingCredentials) {
     console.log("skipped: no credentials");

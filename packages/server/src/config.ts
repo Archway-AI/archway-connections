@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { ADAPTERS } from "@archwayai/connections-destinations";
 import { notifierFromEnv } from "./alerts.ts";
@@ -14,9 +15,10 @@ import type { Deps, ErasureSink } from "./deps.ts";
 import { Metrics } from "./metrics.ts";
 import { ingressGuardFromEnv } from "./ingress-guard.ts";
 import { key32 } from "./secrets.ts";
-import { eraseFromClickHouse } from "./sinks/clickhouse-log.ts";
+import { eraseFromClickHouse, eraseWorkspaceFromClickHouse } from "./sinks/clickhouse-log.ts";
 import { clickHouseFromEnv } from "./sinks/env.ts";
 import type { WorkerOptions } from "./worker.ts";
+import { ERASURE_SWEEP_DELAY_MS } from "./worker.ts";
 
 const need = (env: Record<string, string | undefined>, name: string): string => {
   const v = env[name];
@@ -35,7 +37,8 @@ const num = (env: Record<string, string | undefined>, name: string): number | un
 /** The ClickHouse erasure sink. It is given the person keys AND the ids of the events Postgres deleted: a ClickHouse row whose person keys differ (or are missing) is still found by its event id. */
 export const clickHouseErasureSink = (env: Record<string, string | undefined>): ErasureSink => ({
   name: "clickhouse",
-  erase: async ({ workspaceId, personKeys, eventIds }) => { await eraseFromClickHouse(clickHouseFromEnv(env), { workspaceId, personKeys, eventIds }); },
+  erase: async (input) => { await eraseFromClickHouse(clickHouseFromEnv(env), input); },
+  eraseWorkspace: (workspaceId) => eraseWorkspaceFromClickHouse(clickHouseFromEnv(env), workspaceId),
 });
 
 /** Reads configuration from the process environment. */
@@ -95,14 +98,25 @@ export async function depsFromEnv(
       throw new Error("CONNECTIONS_COLLECTOR_ORIGINS requires exact HTTP(S) origins without paths or wildcards");
     }
   }
+  const linksSharedHost = env.CONNECTIONS_LINKS_SHARED_HOST?.trim().toLowerCase().replace(/\.+$/, "");
+  if (env.CONNECTIONS_LINKS_SHARED_HOST && !z.hostname().safeParse(linksSharedHost).success) {
+    throw new Error("CONNECTIONS_LINKS_SHARED_HOST must be a hostname without a scheme, port or path");
+  }
+  const shopifyShellSecret = env.CONNECTIONS_SHOPIFY_SHELL_SECRET || undefined;
+  if (shopifyShellSecret !== undefined && (/\s/.test(shopifyShellSecret) || Buffer.byteLength(shopifyShellSecret) < 32)) {
+    throw new Error("CONNECTIONS_SHOPIFY_SHELL_SECRET must be at least 32 bytes without whitespace");
+  }
   const databaseUrl = need(env, "DATABASE_URL");
   const dbPoolMax = num(env, "DB_POOL_MAX") ?? 10;
   const replayHours = num(env, "ENGINE_REPLAY_WINDOW_HOURS");
   const notifier = notifierFromEnv(env);
   const ingressGuard = ingressGuardFromEnv(env);
-  const erasureSinks = env.CLICKHOUSE_URL ? [clickHouseErasureSink(env)] : undefined;
+  const clickHouse = env.CLICKHOUSE_URL ? clickHouseFromEnv(env) : undefined;
+  const erasureSinks = clickHouse ? [clickHouseErasureSink(env)] : undefined;
+  const reportKey = authMode.mode === "oidc" ? undefined : env.CONNECTIONS_REPORT_KEY?.trim() || undefined;
   const cdpEnabled = env.CONNECTIONS_CDP_ENABLED === "1" || env.CONNECTIONS_CDP_ENABLED?.toLowerCase() === "true";
   const trustProxy = env.TRUST_PROXY === "1" || env.TRUST_PROXY?.toLowerCase() === "true";
+  const logSkippedDeliveries = !(env.CONNECTIONS_LOG_SKIPPED_DELIVERIES === "0" || env.CONNECTIONS_LOG_SKIPPED_DELIVERIES?.toLowerCase() === "false");
 
   const { db, pool } = createDb(databaseUrl, { max: dbPoolMax });
   try {
@@ -116,11 +130,15 @@ export async function depsFromEnv(
   }
   const deps: Deps = {
     db, pool, adapters: o.adapters ?? ADAPTERS, credentials: new EnvCredentialSource(env, { requireRef: true }), fetch, secretKey,
+    ...(linksSharedHost ? { linksSharedHost } : {}),
     ...(previousSecretKeys.length > 0 ? { previousSecretKeys } : {}),
     ...(adminKey !== undefined ? { adminKey } : {}),
+    ...(reportKey !== undefined ? { reportKey } : {}),
+    ...(shopifyShellSecret !== undefined ? { shopifyShellSecret } : {}),
+    ...(clickHouse !== undefined ? { clickHouse } : {}),
     ...(consoleOidc !== undefined ? { consoleOidc } : {}),
     ...(consoleOidcOptions !== undefined ? { consoleOidcOptions } : {}),
-    cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier, cdpEnabled, trustProxy, collectorOrigins, ingressGuard,
+    cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier, cdpEnabled, trustProxy, collectorOrigins, ingressGuard, logSkippedDeliveries,
     ...(replayHours ? { engineReplayWindowMs: replayHours * 3600_000 } : {}),
     // With CLICKHOUSE_URL set, an erasure also deletes the person from ClickHouse.
     ...(erasureSinks ? { erasureSinks } : {}),
@@ -132,8 +150,12 @@ export async function depsFromEnv(
 
 /** Worker tuning from the environment. Every value has a default; set one only to change it. */
 export function workerOptionsFromEnv(env: Record<string, string | undefined> = process.env): WorkerOptions & { pollMs?: number } {
+  const leaseMs = num(env, "WORKER_LEASE_MS");
+  if (leaseMs !== undefined && leaseMs >= ERASURE_SWEEP_DELAY_MS) {
+    throw new Error(`WORKER_LEASE_MS must be below ${ERASURE_SWEEP_DELAY_MS}: erasures sweep copies again after that long`);
+  }
   return {
-    pollMs: num(env, "WORKER_POLL_MS"), limit: num(env, "WORKER_LIMIT"), maxAttempts: num(env, "WORKER_MAX_ATTEMPTS"), leaseMs: num(env, "WORKER_LEASE_MS"),
+    pollMs: num(env, "WORKER_POLL_MS"), limit: num(env, "WORKER_LIMIT"), maxAttempts: num(env, "WORKER_MAX_ATTEMPTS"), leaseMs,
     backoffBaseMs: num(env, "WORKER_BACKOFF_BASE_MS"), backoffCapMs: num(env, "WORKER_BACKOFF_CAP_MS"), defaultConcurrency: num(env, "WORKER_CONCURRENCY"),
     breaker: { ...(num(env, "BREAKER_THRESHOLD") !== undefined ? { threshold: num(env, "BREAKER_THRESHOLD")! } : {}), ...(num(env, "BREAKER_OPEN_MS") !== undefined ? { openMs: num(env, "BREAKER_OPEN_MS")! } : {}), ...(num(env, "BREAKER_CAP_MS") !== undefined ? { capMs: num(env, "BREAKER_CAP_MS")! } : {}) },
   };
