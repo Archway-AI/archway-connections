@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import { projectEventToCdpAndJourneys } from "../src/cdp/bridge.ts";
 import { events } from "../src/db/schema.ts";
 import { inTransaction } from "../src/deps.ts";
+import { erasureHashOf } from "../src/lifecycle.ts";
 import { createTestApp, evt, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
@@ -321,5 +322,44 @@ describe("CDP parity with Campaigns (Live Postgres 18)", () => {
     assert.deepEqual(rows.rows[1]!.evidence.tcpa, { ...keyword, doi_sent_at: earlier, doi_confirmed_at: now.toISOString() });
     const channels = await query<{ channel: string }>("SELECT DISTINCT channel FROM cdp_consent_ledger WHERE profile_id = $1 ORDER BY channel", [pid]);
     assert.deepEqual(channels.rows.map((r) => r.channel), ["sms", "whatsapp"]);
+  });
+
+  it("sends a transactional message without marketing consent, but never to a bounced, complained, suppressed or erased recipient", async () => {
+    const w = await workspace();
+    const base = `/admin/v1/workspaces/${w.slug}/cdp`;
+    const profile = async (customerId: string, consent: Record<string, unknown>[] = []) => {
+      const r = await t.call("POST", `${base}/profiles`, { admin: true, body: { customer_id: customerId, email: `${customerId}@example.test`, consent } });
+      assert.equal(r.status, 201, r.text);
+      return r.json.profile_id as string;
+    };
+    const earlier = "2026-12-15T10:00:00.000Z";
+    const plain = await profile("cust_plain");
+    const fan = await profile("cust_fan", [{ channel: "email", status: "subscribed", effective_at: earlier }]);
+    const bounced = await profile("cust_bounced");
+    const complained = await profile("cust_complained", [{ channel: "email", status: "subscribed", effective_at: earlier }]);
+    const suppressed = await profile("cust_suppressed");
+    const erased = await profile("cust_erased");
+    await ingest(w.writeKey, [
+      evt({ event_name: "message_bounced", occurred_at: now.toISOString(), identity: { user_id: "cust_bounced" }, properties: { channel: "email", bounce_type: "hard" } }),
+      evt({ event_name: "message_complained", occurred_at: now.toISOString(), identity: { user_id: "cust_complained" }, properties: { channel: "email" } }),
+    ]);
+    assert.equal((await t.call("PATCH", `${base}/profiles/${suppressed}`, { admin: true, body: { suppressed: true } })).status, 200);
+    await query("INSERT INTO privacy_erasure_tombstones (workspace_id, person_key_hash, request_id) VALUES ($1, $2, 'erased')", [w.workspaceId, erasureHashOf("uid:" + erased)]);
+    await query("UPDATE cdp_profiles SET traits_cache = $2::jsonb WHERE profile_id = $1", [fan, JSON.stringify({ lifetime_value: 120, vip: true })]);
+
+    const recipient = (id: string, purpose: string) => t.call("GET", `${base}/profiles/${id}/recipient?channel=email&purpose=${purpose}`, { admin: true });
+    const sendable = async (id: string) => [(await recipient(id, "transactional")).json.sendable, (await recipient(id, "marketing")).json.sendable];
+    assert.deepEqual(await sendable(plain), [true, false], "a transactional message needs no marketing consent");
+    assert.deepEqual(await sendable(fan), [true, true]);
+    assert.deepEqual(await sendable(bounced), [false, false]);
+    assert.deepEqual(await sendable(complained), [false, false]);
+    assert.deepEqual(await sendable(suppressed), [false, false]);
+    assert.equal((await recipient(erased, "transactional")).status, 404);
+
+    const fanRecipient = (await recipient(fan, "marketing")).json;
+    assert.deepEqual(fanRecipient.traits, { lifetime_value: 120, vip: true });
+    assert.equal(fanRecipient.has_marketing_consent, true);
+    const transactional = (await recipient(plain, "transactional")).json;
+    assert.deepEqual([transactional.consent_status, transactional.has_marketing_consent, transactional.traits], ["not_subscribed", false, {}]);
   });
 });
