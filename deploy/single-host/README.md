@@ -78,12 +78,19 @@ Alert on `connections_queue_lag_seconds` above a few minutes, `connections_dead_
 
 ## Row Level Security and least-privilege runtime role
 
-Migration `0018_workspace_force_rls.sql` enables and **forces** PostgreSQL 18 Row Level Security (`ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY`) on every workspace-scoped core and optional CDP table, and configures views with `security_invoker = true`.
+Migration `0018_workspace_force_rls.sql` rolls out PostgreSQL 18 Row Level Security across every workspace-scoped core and optional CDP table in two zero-downtime steps:
 
-- **Fail-closed default:** When a `NOBYPASSRLS` role connects without setting a transaction-local scope, `SELECT`/`UPDATE`/`DELETE` return 0 rows and `INSERT` raises SQLSTATE `42501`.
+1. **Step 1 — immediate enforcement on runtime roles (applied automatically by migration `0018`):** `public.archway_apply_workspace_rls()` runs `ENABLE ROW LEVEL SECURITY`, installs fail-closed `USING`/`WITH CHECK` policies on all workspace-scoped core and optional CDP tables, and configures views with `security_invoker = true`. Non-owner `NOBYPASSRLS` roles (`connections_runtime`) are immediately fail-closed and strictly workspace-isolated while existing table-owner routes continue operating with zero downtime during staged rollout.
+2. **Step 2 — table-owner enforcement (opt-in after scoping all routes):** Once every runtime route and background worker wraps database access in `withWorkspaceScope` / `withSystemScope`, enforce RLS even on the table owner by running as the database owner:
+   ```sh
+   psql -v ON_ERROR_STOP=1 -d connections -c "SELECT public.archway_force_workspace_rls();"
+   ```
+   `archway_force_workspace_rls()` idempotently applies `ALTER TABLE ... FORCE ROW LEVEL SECURITY` across all present core and optional CDP tables. Re-run it after enabling optional CDP migrations if Step 2 is already active.
+
+- **Fail-closed default:** When a `NOBYPASSRLS` role (or the table owner after Step 2) connects without setting a transaction-local scope, `SELECT`/`UPDATE`/`DELETE` return 0 rows and `INSERT` raises SQLSTATE `42501`.
 - **Workspace scope:** Transactions set `SELECT set_config('archway.workspace_id', '<workspace-uuid>', true)` (or use `withWorkspaceScope(db, workspaceId, fn)` in TypeScript) so reads and writes are isolated strictly to that workspace.
 - **System scope:** Cross-workspace background workers and maintenance tasks set `SELECT set_config('archway.system_scope', '1', true)` (or use `withSystemScope(db, fn)`).
-- **Role separation:** Keep schema ownership and migrations on the `connections` owner role, and run application traffic as the least-privilege `NOBYPASSRLS` role `connections_runtime` provisioned by `deploy/single-host/setup-app-role.sql` (DML only on application tables, `USAGE, SELECT` on sequences, no `TRUNCATE`, no DDL, and no access to migration metadata tables). Re-run `setup-app-role.sql` idempotently after enabling optional CDP migrations.
+- **Role separation:** Keep schema ownership and migrations on the `connections` owner role, and run application traffic as the least-privilege `NOBYPASSRLS` role `connections_runtime` provisioned by `deploy/single-host/setup-app-role.sql` (DML only on application tables, `USAGE, SELECT` on sequences, no `TRUNCATE`, no DDL, and no access to migration metadata tables or RLS administration functions). Re-run `setup-app-role.sql` idempotently after enabling optional CDP migrations.
 
 ## Backup and restore
 

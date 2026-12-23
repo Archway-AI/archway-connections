@@ -3,9 +3,10 @@
 -- Purpose:
 --   Separate schema ownership/migrations (owner role) from application runtime
 --   traffic (`connections_runtime` with NOBYPASSRLS). Because migration 0018
---   enables and FORCES Row Level Security on all workspace-scoped tables,
---   `connections_runtime` fails closed unless a transaction sets
---   `archway.workspace_id` or `archway.system_scope = '1'`.
+--   enables Row Level Security on all workspace-scoped tables (with optional
+--   `public.archway_force_workspace_rls()` to enforce RLS on the table owner
+--   once all routes are scoped), `connections_runtime` fails closed unless a
+--   transaction sets `archway.workspace_id` or `archway.system_scope = '1'`.
 --
 -- Usage (run as the database owner or a superuser after applying migrations):
 --   psql -v ON_ERROR_STOP=1 -d connections -f deploy/single-host/setup-app-role.sql
@@ -90,6 +91,10 @@ BEGIN
 
   IF to_regprocedure('public.archway_apply_workspace_rls()') IS NOT NULL THEN
     REVOKE ALL ON FUNCTION public.archway_apply_workspace_rls() FROM connections_runtime;
+  END IF;
+
+  IF to_regprocedure('public.archway_force_workspace_rls()') IS NOT NULL THEN
+    REVOKE ALL ON FUNCTION public.archway_force_workspace_rls() FROM connections_runtime;
   END IF;
 
   -- 8. Default privileges for future tables/sequences created by the migration owner role.

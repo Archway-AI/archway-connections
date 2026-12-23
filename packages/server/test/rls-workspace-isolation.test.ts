@@ -1,4 +1,4 @@
-// PostgreSQL 18 FORCE ROW LEVEL SECURITY, scope helpers, and least-privilege runtime role verification.
+// PostgreSQL 18 two-step Row Level Security (ENABLE + opt-in FORCE), scope helpers, and least-privilege runtime role verification.
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -37,8 +37,8 @@ function roleUrl(baseUrl: string, role: string, password: string): string {
   return u.toString();
 }
 
-describe("PostgreSQL 18 FORCE ROW LEVEL SECURITY and workspace scope helpers", () => {
-  it("enables and forces RLS on all core tables cleanly and idempotently without CDP", async (ctx) => {
+describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and workspace scope helpers", () => {
+  it("enables RLS on all core tables without forcing on migration, then forces RLS idempotently via archway_force_workspace_rls()", async (ctx) => {
     const t = await createTestDb({ cdpEnabled: false });
     ctx.after(() => t.drop());
 
@@ -46,28 +46,30 @@ describe("PostgreSQL 18 FORCE ROW LEVEL SECURITY and workspace scope helpers", (
     await runMigrations(t.db);
     await t.pool.query(MIGRATION_0018_SQL);
 
-    const tables = await t.pool.query<{
-      tablename: string;
-      relrowsecurity: boolean;
-      relforcerowsecurity: boolean;
-      policy_count: number;
-    }>(`
-      SELECT
-        t.tablename,
-        c.relrowsecurity,
-        c.relforcerowsecurity,
-        (SELECT count(*)::int FROM pg_policies p WHERE p.schemaname = 'public' AND p.tablename = t.tablename) AS policy_count
-      FROM pg_tables t
-      JOIN pg_class c ON c.relname = t.tablename
-      JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = t.schemaname
-      WHERE t.schemaname = 'public'
-      ORDER BY t.tablename
-    `);
+    const queryCoreTables = () =>
+      t.pool.query<{
+        tablename: string;
+        relrowsecurity: boolean;
+        relforcerowsecurity: boolean;
+        policy_count: number;
+      }>(`
+        SELECT
+          t.tablename,
+          c.relrowsecurity,
+          c.relforcerowsecurity,
+          (SELECT count(*)::int FROM pg_policies p WHERE p.schemaname = 'public' AND p.tablename = t.tablename) AS policy_count
+        FROM pg_tables t
+        JOIN pg_class c ON c.relname = t.tablename
+        JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = t.schemaname
+        WHERE t.schemaname = 'public'
+        ORDER BY t.tablename
+      `);
 
-    assert.ok(tables.rows.length >= 27, `expected at least 27 core tables, got ${tables.rows.length}`);
-    for (const row of tables.rows) {
+    const step1 = await queryCoreTables();
+    assert.ok(step1.rows.length >= 27, `expected at least 27 core tables, got ${step1.rows.length}`);
+    for (const row of step1.rows) {
       assert.equal(row.relrowsecurity, true, `RLS not enabled on core table ${row.tablename}`);
-      assert.equal(row.relforcerowsecurity, true, `FORCE RLS not enabled on core table ${row.tablename}`);
+      assert.equal(row.relforcerowsecurity, false, `FORCE RLS must not be applied automatically by 0018 on ${row.tablename}`);
       assert.ok(row.policy_count >= 1, `missing RLS policy on core table ${row.tablename}`);
     }
 
@@ -81,13 +83,25 @@ describe("PostgreSQL 18 FORCE ROW LEVEL SECURITY and workspace scope helpers", (
       viewCheck.rows[0]?.reloptions?.includes("security_invoker=true"),
       "consent_withdrawal_times view must set security_invoker=true",
     );
+
+    // Step 2: explicit opt-in FORCE RLS is idempotent across all core tables.
+    await t.pool.query("SELECT public.archway_force_workspace_rls()");
+    await t.pool.query("SELECT public.archway_force_workspace_rls()");
+
+    const step2 = await queryCoreTables();
+    assert.equal(step2.rows.length, step1.rows.length);
+    for (const row of step2.rows) {
+      assert.equal(row.relrowsecurity, true, `RLS must remain enabled on core table ${row.tablename}`);
+      assert.equal(row.relforcerowsecurity, true, `FORCE RLS not enabled on core table ${row.tablename}`);
+      assert.ok(row.policy_count >= 1, `missing RLS policy on core table ${row.tablename}`);
+    }
   });
 
-  it("enables and forces RLS on every core and optional CDP table and sets security_invoker on all views", async (ctx) => {
+  it("enables RLS on all 63 core+CDP tables and 5 security_invoker views, then forces RLS idempotently via archway_force_workspace_rls()", async (ctx) => {
     const t = await createTestDb({ cdpEnabled: true });
     ctx.after(() => t.drop());
 
-    const assertAllProtected = async (phase: string) => {
+    const assertAllProtected = async (phase: string, expectedForced: boolean) => {
       const tables = await t.pool.query<{
         tablename: string;
         relrowsecurity: boolean;
@@ -110,7 +124,11 @@ describe("PostgreSQL 18 FORCE ROW LEVEL SECURITY and workspace scope helpers", (
       assert.ok(tables.rows.length >= 63, `[${phase}] expected at least 63 core+CDP tables, got ${tables.rows.length}`);
       for (const row of tables.rows) {
         assert.equal(row.relrowsecurity, true, `[${phase}] RLS not enabled on table ${row.tablename}`);
-        assert.equal(row.relforcerowsecurity, true, `[${phase}] FORCE RLS not enabled on table ${row.tablename}`);
+        assert.equal(
+          row.relforcerowsecurity,
+          expectedForced,
+          `[${phase}] expected relforcerowsecurity=${expectedForced} on table ${row.tablename}`,
+        );
         assert.ok(row.policy_count >= 1, `[${phase}] missing RLS policy on table ${row.tablename}`);
       }
 
@@ -137,13 +155,24 @@ describe("PostgreSQL 18 FORCE ROW LEVEL SECURITY and workspace scope helpers", (
       }
     };
 
-    // Prove runMigrations + runCdpMigrations automatically protect all 63 tables and 5 views.
-    await assertAllProtected("after runMigrations + runCdpMigrations");
+    // Step 1: runMigrations + runCdpMigrations enable RLS + policies + security_invoker on all 63 tables and 5 views without FORCE.
+    await assertAllProtected("after runMigrations + runCdpMigrations (Step 1)", false);
 
-    // Prove idempotent re-application via both runCdpMigrations and direct SQL re-execution.
+    // Idempotent re-application via both runCdpMigrations and direct SQL re-execution preserves Step 1 state.
     await runCdpMigrations(t.db);
     await t.pool.query(MIGRATION_0018_SQL);
-    await assertAllProtected("after idempotent re-apply");
+    await assertAllProtected("after idempotent Step 1 re-apply", false);
+
+    // Step 2: calling archway_force_workspace_rls() sets relforcerowsecurity = true on all 63 tables idempotently.
+    await t.pool.query("SELECT public.archway_force_workspace_rls()");
+    await assertAllProtected("after first archway_force_workspace_rls() (Step 2)", true);
+
+    await t.pool.query("SELECT public.archway_force_workspace_rls()");
+    await assertAllProtected("after idempotent second archway_force_workspace_rls()", true);
+
+    // Re-running archway_apply_workspace_rls() after Step 2 never downgrades relforcerowsecurity.
+    await t.pool.query("SELECT public.archway_apply_workspace_rls()");
+    await assertAllProtected("after archway_apply_workspace_rls() following Step 2", true);
   });
 
   it("applies deploy/single-host/setup-app-role.sql cleanly and idempotently with least-privilege NOBYPASSRLS grants", async (ctx) => {
@@ -188,6 +217,8 @@ describe("PostgreSQL 18 FORCE ROW LEVEL SECURITY and workspace scope helpers", (
         can_delete: boolean;
         can_truncate: boolean;
         can_read_migrations: boolean;
+        can_exec_apply_rls: boolean;
+        can_exec_force_rls: boolean;
       }>(`
         SELECT
           has_table_privilege('connections_runtime', 'public.events', 'SELECT') AS can_select,
@@ -195,7 +226,9 @@ describe("PostgreSQL 18 FORCE ROW LEVEL SECURITY and workspace scope helpers", (
           has_table_privilege('connections_runtime', 'public.events', 'UPDATE') AS can_update,
           has_table_privilege('connections_runtime', 'public.events', 'DELETE') AS can_delete,
           has_table_privilege('connections_runtime', 'public.events', 'TRUNCATE') AS can_truncate,
-          has_table_privilege('connections_runtime', 'public.cdp_schema_migrations', 'SELECT') AS can_read_migrations
+          has_table_privilege('connections_runtime', 'public.cdp_schema_migrations', 'SELECT') AS can_read_migrations,
+          has_function_privilege('connections_runtime', 'public.archway_apply_workspace_rls()', 'EXECUTE') AS can_exec_apply_rls,
+          has_function_privilege('connections_runtime', 'public.archway_force_workspace_rls()', 'EXECUTE') AS can_exec_force_rls
       `);
       assert.deepEqual(privs.rows[0], {
         can_select: true,
@@ -204,6 +237,8 @@ describe("PostgreSQL 18 FORCE ROW LEVEL SECURITY and workspace scope helpers", (
         can_delete: true,
         can_truncate: false,
         can_read_migrations: false,
+        can_exec_apply_rls: false,
+        can_exec_force_rls: false,
       });
     } finally {
       await client.query("ROLLBACK");
@@ -578,6 +613,38 @@ describe("PostgreSQL 18 FORCE ROW LEVEL SECURITY and workspace scope helpers", (
       assert.equal(afterSysRollback.pid, wsCommitPid);
       assert.notEqual(afterSysRollback.sys, "1");
       assert.equal(afterSysRollback.count, 0);
+    });
+
+    it("keeps non-superuser table-owner unscoped queries working in Step 1 and enforces fail-closed isolation on the owner after archway_force_workspace_rls()", async () => {
+      const ownerRole = `connections_owner_test_${randomBytes(5).toString("hex")}`;
+      const client = await t.pool.connect();
+      try {
+        // Run inside a rolled-back transaction so table ownership and cluster roles remain untouched.
+        await client.query("BEGIN");
+        await client.query(`CREATE ROLE ${ownerRole} NOSUPERUSER NOBYPASSRLS`);
+        await client.query(`GRANT USAGE ON SCHEMA public TO ${ownerRole}`);
+        await client.query(`ALTER TABLE public.sources OWNER TO ${ownerRole}`);
+
+        // Step 1 (ENABLE RLS without FORCE): non-superuser table owner can run unscoped reads with zero downtime.
+        await client.query(`SET LOCAL ROLE ${ownerRole}`);
+        const step1OwnerRead = await client.query<{ n: number }>("SELECT count(*)::int AS n FROM public.sources");
+        assert.equal(step1OwnerRead.rows[0]?.n, 2, "Step 1 must keep table-owner unscoped queries working");
+        await client.query("RESET ROLE");
+
+        // Step 2: invoking archway_force_workspace_rls() enforces fail-closed RLS even on the table owner.
+        await client.query("SELECT public.archway_force_workspace_rls()");
+        await client.query(`SET LOCAL ROLE ${ownerRole}`);
+        const step2OwnerUnscoped = await client.query<{ n: number }>("SELECT count(*)::int AS n FROM public.sources");
+        assert.equal(step2OwnerUnscoped.rows[0]?.n, 0, "Step 2 must fail closed for unscoped table-owner queries");
+
+        await client.query("SELECT set_config('archway.workspace_id', $1, true)", [wsA]);
+        const step2OwnerScoped = await client.query<{ id: string }>("SELECT id FROM public.sources");
+        assert.deepEqual(step2OwnerScoped.rows.map((r) => r.id), [srcA]);
+        await client.query("RESET ROLE");
+      } finally {
+        await client.query("ROLLBACK");
+        client.release();
+      }
     });
   });
 });
