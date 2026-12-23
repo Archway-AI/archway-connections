@@ -137,6 +137,9 @@ export async function moveMemberships(tx: Deps, workspaceId: string, from: strin
       SELECT workspace_id, ${sql.identifier(key)}, ${to}::uuid, linked_at FROM ${sql.identifier(table)}
       WHERE workspace_id=${workspaceId}::uuid AND profile_id=${from}::uuid ON CONFLICT DO NOTHING`);
   }
+  // Custom-object records are keyed by record, not by profile, so they move rather than copy.
+  await tx.db.execute(sql`UPDATE cdp_custom_object_records SET profile_id=${to}::uuid
+    WHERE workspace_id=${workspaceId}::uuid AND profile_id=${from}::uuid`);
 }
 
 function groupIdentifiers(event: ArchwayEvent) {

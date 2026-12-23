@@ -98,6 +98,10 @@ function describeNode(node: AudienceCondition): string {
       return `audience:${node.audienceId} (${node.member ? "member" : "not_member"})`;
     case "consent":
       return `consent:${node.channel}:${node.purpose ?? "*"} == ${node.status}`;
+    case "list_ref":
+      return `list:${node.listId} (${node.member ? "member" : "not_member"})`;
+    case "object":
+      return `object:${node.slug} (${node.exists ? "exists" : "not_exists"})`;
   }
 }
 
