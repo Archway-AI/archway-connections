@@ -13,14 +13,39 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  check:
-    name: Verify (Node ${{ matrix.node }})
+  static:
+    name: Static (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         node: [24, 26]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm build
+      - run: pnpm pack:check
+
+  # The suite runs one test file at a time, so it is split by file across jobs. Node gives every file to exactly one shard.
+  test:
+    name: Test (Node ${{ matrix.node }}, ${{ matrix.shard }} of 3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [24, 26]
+        shard: [1, 2, 3]
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:18
@@ -64,11 +89,28 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      - run: pnpm lint
       - run: pnpm build
       - run: pnpm test
-      - run: pnpm pack:check
+        env:
+          NODE_OPTIONS: --test-shard=${{ matrix.shard }}/3
+
+  # Branch protection requires these two names. A skipped required check counts as passed, so this job always runs and reads the results.
+  check:
+    name: Verify (Node ${{ matrix.node }})
+    needs: [static, test]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [24, 26]
+    steps:
+      - name: Require every static and test job to pass
+        env:
+          STATIC: ${{ needs.static.result }}
+          TEST: ${{ needs.test.result }}
+        run: test "$STATIC" = success && test "$TEST" = success
 
   server-sdks:
     name: Verify (Server SDKs - Rust, Python, Go)
