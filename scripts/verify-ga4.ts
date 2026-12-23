@@ -14,7 +14,7 @@ import { ga4Adapter, ga4ConfigSchema } from "../packages/destinations/src/ga4/in
 const measurementId = process.env.CONNECTIONS_GA4_MEASUREMENT_ID;
 let credentials: Record<string, string>;
 try {
-  credentials = await new EnvCredentialSource().get({ workspaceId: "verify", destinationId: "verify", type: "ga4", ref: process.env.CONNECTIONS_GA4_REF, keys: ga4Adapter.credentialKeys });
+  credentials = await new EnvCredentialSource(process.env, { singleWorkspaceId: "verify" }).get({ workspaceId: "verify", destinationId: "verify", type: "ga4", ref: process.env.CONNECTIONS_GA4_REF, keys: ga4Adapter.credentialKeys });
 } catch (e) {
   if (e instanceof MissingCredentials) {
     console.log("skipped: no credentials");

@@ -17,6 +17,8 @@ import type { DestinationAdapter } from "@archwayai/connections-sdk";
 const credentials = new EnvCredentialSource(process.env, { requireRef: true });
 ```
 
+Set `CONNECTIONS_WS_<WORKSPACE_ID>_<REF>_<TYPE>_<KEY>`. For canonical lowercase workspace UUIDs, uppercase the UUID and replace hyphens with underscores. Other IDs use `ID` followed by uppercase hexadecimal UTF-16LE bytes. For a single-workspace development script only, pass `{ singleWorkspaceId: "dev" }` to use legacy names. Requests for any other workspace fail. The `WS_` namespace is reserved.
+
 ### Contract Testing Custom Adapters
 
 ```ts

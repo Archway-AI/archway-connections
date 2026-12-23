@@ -10,7 +10,7 @@ import { googleAdsAdapter } from "../packages/destinations/src/google-ads/index.
 const env = process.env;
 let credentials: Record<string, string>;
 try {
-  credentials = await new EnvCredentialSource().get({ workspaceId: "verify", destinationId: "verify", type: googleAdsAdapter.type, keys: googleAdsAdapter.credentialKeys });
+  credentials = await new EnvCredentialSource(process.env, { singleWorkspaceId: "verify" }).get({ workspaceId: "verify", destinationId: "verify", type: googleAdsAdapter.type, keys: googleAdsAdapter.credentialKeys });
 } catch (e) {
   if (!(e instanceof MissingCredentials)) throw e;
   console.log("skipped: no credentials");

@@ -3,10 +3,13 @@ import { randomBytes, createHmac, randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import { serve } from "@hono/node-server";
 import { eq, sql } from "drizzle-orm";
+import { ADAPTERS, verifyWebhookSignature } from "@archwayai/connections-destinations";
+import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { MAX_BODY_BYTES } from "../src/app.ts";
-import { events, sources } from "../src/db/schema.ts";
-import { createTestApp, fakeAdapter, seedWorkspace } from "./helpers.ts";
+import { destinations, events, sources } from "../src/db/schema.ts";
+import { runWorkerOnce } from "../src/worker.ts";
+import { createTestApp, evt, fakeAdapter, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
 const now = new Date("2026-12-15T10:00:00Z");
@@ -418,4 +421,28 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
     assert.equal(tables.rows.length > 0, cdpEnabled);
     if (cdpEnabled) assert.ok((await t.db.execute(sql`SELECT 1 FROM cdp_events WHERE event_name='identify'`)).rows.length > 0);
   });
+});
+
+it("isolates webhook signing by workspace even when two destinations share a credential ref", async (ctx) => {
+  const secret = randomBytes(24).toString("hex");
+  const env: Record<string, string> = { CONNECTIONS_SHARED_WEBHOOK_SIGNING_SECRET: secret };
+  const t = await createTestApp({ adapters: ADAPTERS, now: () => now, credentials: new EnvCredentialSource(env, { requireRef: true }) });
+  ctx.after(() => t.drop());
+  const provision = (slug: string) => seedWorkspace(t, { slug, scope: "marketing", destinations: [
+    { type: "webhook", name: "hook", credentialRef: "shared", config: { url: `https://hooks.example.com/${slug}` } },
+  ] });
+  const owner = await provision("owner");
+  const other = await provision("other");
+  env[`CONNECTIONS_WS_${owner.workspaceId.toUpperCase().replaceAll("-", "_")}_SHARED_WEBHOOK_SIGNING_SECRET`] = secret;
+  for (const workspace of [owner, other]) {
+    const res = await t.call("POST", "/v1/track", { key: workspace.writeKey, body: evt({ occurred_at: at }) });
+    assert.equal(res.json.results[0].status, "accepted");
+  }
+
+  await runWorkerOnce(t.deps);
+  assert.deepEqual(t.vendor.requests.map(r => r.url), ["https://hooks.example.com/owner"]);
+  const req = t.vendor.requests[0]!;
+  assert.ok(verifyWebhookSignature(req.body, req.headers["x-archway-signature"], secret, { nowSec: seconds }).ok);
+  const [blocked] = await t.db.select().from(destinations).where(eq(destinations.id, other.dests.hook!));
+  assert.match(blocked!.pausedReason ?? "", /missing credentials/);
 });

@@ -1,3 +1,4 @@
+import type { ClickHouseTarget } from "@archwayai/connections-destinations";
 import type { CredentialSource, DestinationAdapter } from "@archwayai/connections-sdk";
 import type {
   ConsoleOidcConfig,
@@ -35,6 +36,10 @@ export type Deps = {
   /** Optional retired base64 32-byte keys accepted during zero-downtime rotation for unseal() and shopper inbox tokens. */
   previousSecretKeys?: string[];
   adminKey?: string;
+  /** Optional least-privilege read-only bearer key accepted ONLY on `GET /admin/v1/workspaces/:ws/analytics/overview`. */
+  reportKey?: string;
+  /** Optional ClickHouse target used by read-only analytics overview queries (falls back to PostgreSQL when absent). */
+  clickHouse?: ClickHouseTarget;
   /** Console OIDC config (cannot coexist with static `adminKey` or `consoleOidcVerifier`). */
   consoleOidc?: ConsoleOidcConfig;
   /** Optional Console OIDC verifier options (JWKS override, DNS resolver, DB binding resolver, org-scope authorizer). */
@@ -42,6 +47,8 @@ export type Deps = {
   /** Pre-built Console OIDC verifier (cannot coexist with static `adminKey` or `consoleOidc`). */
   consoleOidcVerifier?: ConsoleOidcVerifier;
   cronSecret?: string;
+  /** Verifies the public Shopify app's bridge calls. Absent: the /v1/host/shopify/shell routes are off. */
+  shopifyShellSecret?: string;
   /** Trust reverse-proxy IP headers (`X-Forwarded-For` / `X-Real-IP`). Default false (fail closed against IP spoofing). */
   trustProxy?: boolean;
   /** Exact HTTP(S) origins allowed to read public collector responses. Empty disables CORS. */
@@ -60,15 +67,29 @@ export type Deps = {
   notifier?: Notifier;
   /** Optional CDP, Unified JourneyEngine, and In-App / Bell Inbox capability. Default false (routing-only Connections install). */
   cdpEnabled?: boolean;
+  /**
+   * Build CDP profiles from the public Shopify app's stores too. Default false, and no environment variable sets it:
+   * customer redaction does not cover every case in the graph yet. See "Profiles" in docs/shopify-app-bridge.md.
+   */
+  shopifyAppProfiles?: boolean;
+  /** Deployment-owned hostname reserved for shared short links. */
+  linksSharedHost?: string;
   /** Explicit loopback fixtures. Never populated by HTTP requests or environment configuration. */
   warehouseLoopbackOrigin?: string;
   cohortLoopbackOrigin?: string;
   linksLoopbackOrigin?: string;
+  /** Write a `delivery_log` row when routing records a `skipped` delivery. Default true. `blocked_consent` rows are always logged. */
+  logSkippedDeliveries?: boolean;
   /** Optional edge ingress volume & bot guardrail (bot UA dropping + deterministic event drop/sampling). */
   ingressGuard?: IngressGuardConfig;
 };
 
-export type ErasureSink = { name: string; erase(input: { workspaceId: string; personKeys: string[]; /** Ids of the events Postgres deleted, so a copy the person keys miss is still found. */ eventIds: string[] }): Promise<void> };
+export type ErasureSink = {
+  name: string;
+  erase(input: { workspaceId: string; personKeys: string[]; /** Ids of the events Postgres deleted, so a copy the person keys miss is still found. */ eventIds: string[]; /** Orders to erase by number: the copy may still hold events Postgres has pruned. */ orderIds?: string[]; /** Person keys match only events received by then, so a later event of the same person stays. */ receivedBefore?: Date; /** For a browser that several people use: an instance id or an event id alone does not take a row that names someone else. */ keepOtherPeople?: boolean }): Promise<void>;
+  /** Removes every row of a workspace. A sink without it blocks a workspace erasure. */
+  eraseWorkspace?(workspaceId: string): Promise<void>;
+};
 
 export const nowOf = (deps: Pick<Deps, "now">): Date => deps.now?.() ?? new Date();
 

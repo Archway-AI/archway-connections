@@ -203,14 +203,14 @@ const flushed = await nodeSdk.close();
 assert.equal(flushed.accepted, 1);
 const mcp = new ConnectionsMcpServer({ ctx: { allowMutations: false, env: {}, now: () => new Date("2026-12-11T12:00:00Z") } });
 const listRes = await mcp.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-assert.equal(listRes.result.tools.length, 82);
+assert.equal(listRes.result.tools.length, 83);
 for (const kind of ["list", "segment", "journey"]) {
   assert.equal(listRes.result.tools.find(t => t.name === "cdp_export_" + kind)?.annotations.readOnlyHint, true);
   assert.equal(listRes.result.tools.find(t => t.name === "cdp_import_" + kind)?.annotations.readOnlyHint, false);
 }
 assert.equal(validateConnectionsAsset({ schemaVersion: "archway.list/1", list: { name: "Newsletter" } }).valid, true);
 for (const name of [
-  "connections_describe_fields", "connections_money", "connections_update_destination_money", "connections_get_tracking_plan", "connections_list_contract_violations", "connections_put_tracking_plan",
+  "connections_describe_fields", "connections_money", "connections_analytics_overview", "connections_update_destination_money", "connections_get_tracking_plan", "connections_list_contract_violations", "connections_put_tracking_plan",
   "connections_validate_config", "connections_export_config", "connections_diff_config", "connections_apply_config",
   "connections_config_schema", "connections_config_export", "connections_config_validate", "connections_config_diff", "connections_config_apply", "connections_permissions_audit", "connections_pack_verify",
   "cdp_list_lists", "cdp_get_list", "cdp_list_members", "cdp_resolve_list", "cdp_resolve_audiences",

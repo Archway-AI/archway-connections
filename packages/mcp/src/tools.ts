@@ -363,6 +363,23 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       },
     },
     {
+      name: "connections_analytics_overview",
+      description:
+        "Fetch a read-only, zero-PII aggregate growth analytics overview for a workspace (funnel, daily volume, consent mix, top pages, UTM sources, referrers, short links, experiment cohorts, and destination health).",
+      inputSchema: z.strictObject({
+        workspace: WorkspaceRef,
+        days: z.number().int().min(1).max(90).optional().describe("Lookback window in days (default 30, max 90)"),
+        environment: z.enum(["production", "preview", "test"]).optional().describe("Optional event environment filter"),
+      }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return requireClient(ctx).getAnalyticsOverview(input.workspace, {
+          ...(input.days !== undefined ? { days: input.days } : {}),
+          ...(input.environment !== undefined ? { environment: input.environment } : {}),
+        });
+      },
+    },
+    {
       name: "connections_inspect_events",
       description: "Inspect recent stored events (with PII masked) and their per-destination delivery statuses.",
       inputSchema: z.object({

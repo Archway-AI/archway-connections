@@ -107,7 +107,7 @@ Use the authenticated admin API in a test workspace with synthetic events. This 
 }
 ```
 
-Use a separate Segment source in the correct region. Disable unrelated integrations, warehouses and other exports on that source. Verify the exact [supported target names, consent categories and payload limits](../packages/destinations/README.md#temporary-segment-forwarding). With the standard credential provider the example resolves `CONNECTIONS_MIGRATION_SEGMENT_WRITE_KEY` in the worker. A synthetic value suffices for the Segment dry run. Some direct adapters transmit to vendor validation endpoints even in test mode.
+Use a separate Segment source in the correct region. Disable unrelated integrations, warehouses and other exports on that source. Verify the exact [supported target names, consent categories and payload limits](../packages/destinations/README.md#temporary-segment-forwarding). With the standard credential provider the example resolves `CONNECTIONS_WS_<WORKSPACE_ID>_MIGRATION_SEGMENT_WRITE_KEY` in the worker. A synthetic value suffices for the Segment dry run. Some direct adapters transmit to vendor validation endpoints even in test mode.
 
 Forwarding requires effective marketing consent and no explicit unresolved or denied purpose. It sends one allowlist per message. With `All: false`, explicitly allow both `Segment.io` and each intended target. A more restrictive inbound flag wins. The worker retries with the same message ID. Segment HTTP 200 records a transport acknowledgment. Check actual downstream receipts and counts separately.
 

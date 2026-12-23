@@ -39,6 +39,51 @@ export const sources = pgTable("sources", {
   createdAt: ts("created_at").notNull().defaultNow(),
 }, (t) => [unique("sources_workspace_name_ux").on(t.workspaceId, t.name)]);
 
+/** One row per Shopify shop that the public app's bridge provisioned. It is the proof that the bridge created the workspace. */
+export const shopifyShops = pgTable("shopify_shops", {
+  shopId: text("shop_id").primaryKey(),
+  workspaceId: uuid("workspace_id").notNull().unique().references(() => workspaces.id, { onDelete: "cascade" }),
+  sourceId: uuid("source_id").notNull().references(() => sources.id, { onDelete: "cascade" }),
+  /** The app's newest known installation of this shop. A request about an older one is stale. */
+  installationGeneration: bigint("installation_generation", { mode: "number" }).notNull(),
+  /** The shop's web pixel source. Its publishable key is also kept sealed, so that provisioning can return it again. */
+  pixelSourceId: uuid("pixel_source_id").references(() => sources.id, { onDelete: "set null" }),
+  pixelKeySealed: text("pixel_key_sealed"),
+  /** When the pixel source was last enabled. Events from before it say nothing about tracking now. */
+  pixelEnabledAt: ts("pixel_enabled_at"),
+  /** Set, and committed, before a shop redaction deletes anything. The shop takes no provision or order while it is set. */
+  erasingAt: ts("erasing_at"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+});
+
+/**
+ * Accepted Shopify redactions that are not finished. No column is named `workspace_id`, so erasing the workspace leaves
+ * the request in place until it completes.
+ */
+export const shopifyErasures = pgTable("shopify_erasures", {
+  id: id(),
+  shopId: text("shop_id").notNull(),
+  shopWorkspaceId: uuid("shop_workspace_id").notNull(),
+  kind: text("kind").$type<"shop" | "customer">().notNull(),
+  payloadSealed: text("payload_sealed"),
+  attempts: integer("attempts").notNull().default(0),
+  runAfter: ts("run_after").notNull(),
+  leasedUntil: ts("leased_until"),
+  /** Set once the data is erased and only the second pass over copies outside Postgres is left. */
+  firstPassAt: ts("first_pass_at"),
+  /** What the first pass deleted, sealed, for the second pass to ask the copies about. */
+  scopeSealed: text("scope_sealed"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+});
+
+/** Which shop first sent each order body. Shopify signs the body and not the shop header. */
+export const shopifyOrderBodies = pgTable("shopify_order_bodies", {
+  sha256: text("sha256").primaryKey(),
+  shopId: text("shop_id").notNull(),
+  shopWorkspaceId: uuid("shop_workspace_id").notNull(),
+  createdAt: ts("created_at").notNull().defaultNow(),
+}, (t) => [index("shopify_order_bodies_created_ix").on(t.createdAt)]);
+
 export const destinations = pgTable("destinations", {
   id: id(),
   workspaceId: uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),
@@ -87,6 +132,9 @@ export const events = pgTable("events", {
   payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
   /** Hashed handles of the people the event names (see personKeys in the spec package), primary first. Erasure matches any of them. */
   personKeys: text("person_keys").array().notNull().default(sql`'{}'::text[]`),
+  /** Keyed hashes a Shopify app order keeps when consent removed the originals. See sources/shopify-order-refs.ts. */
+  checkoutRef: text("checkout_ref"),
+  customerRef: text("customer_ref"),
 }, (t) => [
   unique("events_source_event_ux").on(t.sourceId, t.eventId),
   index("events_person_keys_gin").using("gin", t.personKeys),
@@ -280,7 +328,7 @@ export const retlSyncs = pgTable("retl_syncs", {
   name: text("name").notNull(),
   enabled: boolean("enabled").notNull().default(false),
   driver: text("driver", { enum: RETL_DRIVERS }).notNull(),
-  /** Non-secret credential ref for CredentialSource (CONNECTIONS_<REF>_RETL_POSTGRES_URL or RETL_CLICKHOUSE_*). */
+  /** Non-secret credential ref for CredentialSource (CONNECTIONS_WS_<WORKSPACE_ID>_<REF>_RETL_POSTGRES_URL or RETL_CLICKHOUSE_*). */
   connectionRef: text("connection_ref").notNull(),
   querySql: text("query_sql").notNull(),
   primaryKeyColumn: text("primary_key_column").notNull(),

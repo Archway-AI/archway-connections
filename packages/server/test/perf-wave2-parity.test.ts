@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { after, before, describe, it } from "node:test";
-import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { parseEvent } from "@archwayai/connections-spec";
 import { and, eq, sql } from "drizzle-orm";
 import type pg from "pg";
@@ -11,7 +10,7 @@ import { erasePerson } from "../src/lifecycle.ts";
 import { takeTokens } from "../src/ratelimit.ts";
 import { decide, PAIRED_BROWSER_PURCHASE_HOLD_REASON } from "../src/router.ts";
 import { runDestinationCycle, runWorkerOnce } from "../src/worker.ts";
-import { countPoolSql, createTestApp, evt, fakeAdapter, seedWorkspace } from "./helpers.ts";
+import { countPoolSql, createTestApp, evt, fakeAdapter, seedWorkspace, fixtureCredentials } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
 function sqlText(first: unknown): string {
@@ -93,7 +92,7 @@ describe("Connections Wave 2 runtime performance & parity (Live Postgres 18)", (
       },
       now: () => clock,
       cdpEnabled: false,
-      credentials: new EnvCredentialSource({
+      credentials: fixtureCredentials({
         CONNECTIONS_FAKE_MARKETING_TOKEN: "tok_w2_mkt_secret_123",
         CONNECTIONS_FAKE_ANALYTICS_TOKEN: "tok_w2_ana_secret_456",
         CONNECTIONS_SOLO_TOKEN: "tok_w2_solo_secret_789",

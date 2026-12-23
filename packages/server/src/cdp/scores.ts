@@ -24,6 +24,7 @@ interface FeatureRow extends Record<string, unknown> {
   profile_id: string;
   score_currency: string | null;
   ambiguous_currency: boolean;
+  unconverted_refunds: number;
   orders: number;
   monetary_net: number;
   monetary_avg: number;
@@ -74,9 +75,24 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
       ), selected_orders AS MATERIALIZED (
         SELECT o.*, row_number() OVER (PARTITION BY o.profile_id ORDER BY o.created_at, o.order_id) AS purchase_number
         FROM paid o JOIN denomination d USING (currency)
+      ), denominated_orders AS MATERIALIZED (
+        -- An order priced in one currency and paid in another carries both totals.
+        SELECT o.*, paid_in.currency AS presentment_currency, paid_in.total_minor AS presentment_total_minor
+        FROM selected_orders o LEFT JOIN LATERAL (
+          SELECT e.properties ->> 'presentment_currency' AS currency,
+            (e.properties ->> 'presentment_total_minor')::numeric AS total_minor
+          FROM cdp_events e
+          WHERE e.workspace_id = ${workspaceId}::uuid AND e.profile_id = o.profile_id AND e.event_name = 'purchase'
+            AND e.source_trust >= 2 AND e.properties ->> 'order_id' = o.order_id
+            AND (e.properties ->> 'presentment_total_minor') ~ '^[1-9][0-9]{0,15}$'
+          ORDER BY e.effective_at DESC, e.event_id DESC LIMIT 1
+        ) paid_in ON true
       ), refund_events AS (
         SELECT DISTINCT ON (o.profile_id, o.order_id, coalesce(nullif(e.properties ->> 'refund_id', ''), e.event_id))
           o.profile_id, o.order_id,
+          CASE WHEN e.properties ->> 'currency' = o.currency THEN 'order'
+               WHEN e.properties ->> 'currency' = o.presentment_currency THEN 'presentment'
+               ELSE 'unconverted' END AS denomination,
           CASE WHEN jsonb_typeof(e.properties -> 'refund_minor') = 'number'
                     AND (e.properties ->> 'refund_minor') ~ '^[0-9]{1,16}$'
                     AND (e.properties -> 'refund_minor') <= '9007199254740991'::jsonb
@@ -85,19 +101,26 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
           coalesce(jsonb_typeof(e.properties -> 'cumulative_refund_minor') = 'number'
             AND e.properties -> 'cumulative_refund_minor' = e.properties -> 'value_minor'
             AND NOT e.properties ? 'refund_minor', false) AS snapshot
-        FROM selected_orders o
+        FROM denominated_orders o
         JOIN cdp_events e ON e.workspace_id = ${workspaceId}::uuid AND e.profile_id = o.profile_id
           AND e.event_name = 'refund' AND e.effective_at BETWEEN o.created_at AND ${cutoff}::timestamptz
-          AND e.properties ->> 'order_id' = o.order_id AND e.properties ->> 'currency' = o.currency
+          AND e.properties ->> 'order_id' = o.order_id
         WHERE e.source_trust >= 2 AND jsonb_typeof(e.properties -> 'value_minor') = 'number'
         ORDER BY o.profile_id, o.order_id, coalesce(nullif(e.properties ->> 'refund_id', ''), e.event_id),
           e.effective_at DESC, e.event_id DESC
-      ), refunds AS (
+      ), denominated_refunds AS (
         -- A snapshot can overlap any or all individual refunds. Use the larger confirmed amount once.
-        SELECT profile_id, order_id, greatest(
+        SELECT profile_id, order_id, denomination, greatest(
           sum(greatest(refund_minor, 0)) FILTER (WHERE NOT snapshot),
           max(refund_minor) FILTER (WHERE snapshot), 0
-        ) AS total FROM refund_events GROUP BY profile_id, order_id
+        ) AS total FROM refund_events WHERE denomination <> 'unconverted'
+        GROUP BY profile_id, order_id, denomination
+      ), refunds AS (
+        -- Converted at the order's own two totals, after summing, so a full refund nets to exactly zero.
+        SELECT r.profile_id, r.order_id, sum(CASE r.denomination WHEN 'order' THEN r.total
+          ELSE round(r.total * o.total_minor / o.presentment_total_minor) END) AS total
+        FROM denominated_refunds r JOIN denominated_orders o USING (profile_id, order_id)
+        GROUP BY r.profile_id, r.order_id
       ), order_values AS (
         SELECT o.*, greatest(o.total_minor - coalesce(r.total, 0), 0) AS net_minor
         FROM selected_orders o LEFT JOIN refunds r USING (profile_id, order_id)
@@ -155,7 +178,8 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
         coalesce(o.orders, 0) AS orders, coalesce(o.monetary_net, 0) AS monetary_net, coalesce(o.monetary_avg, 0) AS monetary_avg,
         o.days_since_purchase, coalesce(o.purchase_recency, 0) AS purchase_recency, coalesce(o.purchase_age, 0) AS purchase_age,
         coalesce(b.verified_opens, 0) AS verified_opens, coalesce(b.human_clicks, 0) AS human_clicks,
-        coalesce(b.sessions, 0) AS sessions, coalesce(b.purchases, 0) AS purchases, h.hours AS local_hours
+        coalesce(b.sessions, 0) AS sessions, coalesce(b.purchases, 0) AS purchases, h.hours AS local_hours,
+        (SELECT count(*)::int FROM refund_events WHERE denomination = 'unconverted') AS unconverted_refunds
       FROM eligible p CROSS JOIN denomination d
       LEFT JOIN purchase_features o USING (profile_id)
       LEFT JOIN behavior b USING (profile_id)
@@ -223,7 +247,9 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
     `);
     return {
       scanned: features.rows.length, persisted: persisted.rows[0]!.count, computedAt, asOf: cutoff,
-      currency: features.rows[0]?.score_currency ?? currency ?? null, engine: scored.engine, calibration: scored.model,
+      currency: features.rows[0]?.score_currency ?? currency ?? null,
+      // Refunds left out of monetary values: their currency matches neither of the order's totals.
+      unconvertedRefunds: features.rows[0]?.unconverted_refunds ?? 0, engine: scored.engine, calibration: scored.model,
     };
   });
 }

@@ -17,6 +17,7 @@ import {
   type EnvRecord,
 } from "./console-oidc.ts";
 import type { Deps } from "./deps.ts";
+import { startShopifyErasureRunner } from "./sources/shopify-shell-erasure.ts";
 
 export interface StartConnectionsServerOptions extends NodeServerHardeningOptions {
   readonly env?: EnvRecord;
@@ -170,6 +171,8 @@ export async function startConnectionsServer(
       });
     });
 
+    const stopErasures = deps.shopifyShellSecret ? startShopifyErasureRunner(deps) : undefined;
+
     const address = server.address() as AddressInfo;
     const boundPort = address.port;
     const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
@@ -186,6 +189,7 @@ export async function startConnectionsServer(
             server!.close(() => resolve());
           });
           await app!.flushPendingLinkClicks().catch(() => {});
+          await stopErasures?.();
           await closeDeps();
         })();
       }

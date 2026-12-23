@@ -4,14 +4,13 @@
 // and PII-safe order trace explainability across Meta, GA4, Google Ads, Google Ads Data Manager, and Klaviyo.
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, it } from "node:test";
-import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { ADAPTERS } from "@archwayai/connections-destinations";
 import { eq, sql } from "drizzle-orm";
 import { events } from "../src/db/schema.ts";
 import { signShopifyBody } from "../src/sources/engine.ts";
 import { drain } from "../src/worker.ts";
 import { startFakeVendors } from "./fake-vendors.ts";
-import { createTestApp, seedWorkspace } from "./helpers.ts";
+import { createTestApp, seedWorkspace, fixtureCredentials } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
 const CREDS = {
@@ -38,7 +37,7 @@ describe("Router alignment: paired purchases, real Commerce refunds, standalone 
     t = await createTestApp({
       adapters: ADAPTERS,
       fetch: vendors.fetch,
-      credentials: new EnvCredentialSource(CREDS),
+      credentials: fixtureCredentials(CREDS),
       now: () => clock,
     });
     w = await seedWorkspace(t, {

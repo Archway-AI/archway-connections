@@ -11,7 +11,7 @@ import { metaAdapter, MetaConfig } from "../packages/destinations/src/meta/index
 const env = process.env;
 let credentials: Record<string, string>;
 try {
-  credentials = await new EnvCredentialSource().get({ workspaceId: "verify", destinationId: "verify-meta", type: "meta", keys: metaAdapter.credentialKeys });
+  credentials = await new EnvCredentialSource(process.env, { singleWorkspaceId: "verify" }).get({ workspaceId: "verify", destinationId: "verify-meta", type: "meta", keys: metaAdapter.credentialKeys });
 } catch (e) {
   if (!(e instanceof MissingCredentials)) throw e;
   console.log("skipped: no credentials");

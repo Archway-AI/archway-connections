@@ -28,6 +28,8 @@ export const BACKOFF_CAP_MS = 60 * 60_000;
 export const MAX_ATTEMPTS = 12;
 export const REAUTH_PARK_MS = 15 * 60_000;
 export const LEASE_MS = 5 * 60_000;
+/** How long after a redaction the copies outside Postgres are erased again. A worker lease must be shorter. */
+export const ERASURE_SWEEP_DELAY_MS = 30 * 60_000;
 export const DEFAULT_CONCURRENCY = 4;
 
 /** Wait after the nth failed attempt: 30 s, 1 min, 2 min ... capped at an hour, with jitter in [50%, 100%] so retries spread out. */
