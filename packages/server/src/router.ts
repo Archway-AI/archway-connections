@@ -83,6 +83,7 @@ function decideWithGated(
 
 /** Pure: what happens to this event at this destination. Used by routing, replay and test-send. */
 export function decide(adapter: AnyAdapter, dest: DestinationRow, event: ArchwayEvent, now: Date, sourceId?: string): RouteDecision {
+  if (event.properties?.backfill === true) return { kind: "filtered" };
   const allowed = dest.eventFilter.source_ids;
   if (allowed && (!sourceId || !allowed.includes(sourceId))) return { kind: "filtered" };
   if (!allowsIntegration(event.integrations, dest.type)) return { kind: "filtered" };
@@ -193,6 +194,10 @@ export function planBatchDeliveries(
     const out: Record<string, RouteDecision["kind"]> = {};
     if (activeDests.length === 0) return out;
     const event = item.preGated?.event ?? storedEvent(item.payload);
+    if (event.properties?.backfill === true) {
+      for (const entry of activeDests) out[entry.dest.id] = "filtered";
+      return out;
+    }
     let scope: ConsentScope | undefined = item.preGated?.scope;
     let gated: ArchwayEvent | undefined = item.preGated?.event;
     for (const entry of activeDests) {
