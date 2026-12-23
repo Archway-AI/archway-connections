@@ -1062,6 +1062,13 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
     assert.equal(supAds.status, 200, supAds.text);
     assert.equal(supAds.json.profile.consent["ads:marketing"], "suppressed");
 
+    const supAdsByPid = await t.call("POST", `${base}/profiles/resolve`, {
+      admin: true,
+      body: { profile_id: pid1 },
+    });
+    assert.equal(supAdsByPid.status, 200, supAdsByPid.text);
+    assert.equal(supAdsByPid.json.profile.consent["ads:marketing"], "suppressed");
+
     const pid2 = randomUUID();
     const epBounced = randomUUID();
     await t.db.execute(sql`
@@ -1086,6 +1093,33 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
     });
     assert.equal(bouncedAds.status, 200, bouncedAds.text);
     assert.equal(bouncedAds.json.profile.consent["ads:marketing"], "unsubscribed");
+
+    const bouncedAdsByPid = await t.call("POST", `${base}/profiles/resolve`, {
+      admin: true,
+      body: { profile_id: pid2 },
+    });
+    assert.equal(bouncedAdsByPid.status, 200, bouncedAdsByPid.text);
+    assert.equal(bouncedAdsByPid.json.profile.consent["ads:marketing"], "unsubscribed");
+
+    const pid3 = randomUUID();
+    const epSupProfileLevel = randomUUID();
+    await t.db.execute(sql`
+      INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES (${w.workspaceId}::uuid, ${pid3}::uuid)
+    `);
+    await t.db.execute(sql`
+      INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at)
+      VALUES (${w.workspaceId}::uuid, ${epSupProfileLevel}::uuid, ${pid3}::uuid, 'email', 'sup.prof@example.test', ${sha256Hex("sup.prof@example.test")}, 'suppressed', '2026-12-14T11:00:00Z'::timestamptz)
+    `);
+    await t.db.execute(sql`
+      INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, effective_at)
+      VALUES (${randomUUID()}::uuid, ${w.workspaceId}::uuid, ${pid3}::uuid, 'ads', 'marketing', 'subscribed', 'form', '2026-12-14T11:05:00Z'::timestamptz)
+    `);
+    const profileLevelSupAds = await t.call("POST", `${base}/profiles/resolve`, {
+      admin: true,
+      body: { profile_id: pid3 },
+    });
+    assert.equal(profileLevelSupAds.status, 200, profileLevelSupAds.text);
+    assert.equal(profileLevelSupAds.json.profile.consent["ads:marketing"], "suppressed");
 
     const epActiveSms = randomUUID();
     await t.db.execute(sql`
@@ -1325,6 +1359,36 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
     assert.equal(recipEpTie.json.address, "low@example.test");
     assert.equal(recipEpTie.json.consent_status, "unsubscribed");
     assert.equal(resolveEpTie.json.profile.consent["email:marketing"], "unsubscribed");
+
+    const pidDoi = randomUUID();
+    await t.db.execute(sql`
+      INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES (${w.workspaceId}::uuid, ${pidDoi}::uuid)
+    `);
+    await t.db.execute(sql`
+      INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at)
+      VALUES (${w.workspaceId}::uuid, ${randomUUID()}::uuid, ${pidDoi}::uuid, 'email', 'doi@example.test', ${sha256Hex("doi@example.test")}, 'active', ${tieTs}::timestamptz)
+    `);
+    await t.db.execute(sql`
+      INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, effective_at)
+      VALUES
+        (${randomUUID()}::uuid, ${w.workspaceId}::uuid, ${pidDoi}::uuid, 'email', 'marketing', 'subscribed', 'form', ${tieTs}::timestamptz),
+        (${randomUUID()}::uuid, ${w.workspaceId}::uuid, ${pidDoi}::uuid, 'email', 'marketing', 'pending_double_opt_in', 'form', ${tieTs}::timestamptz)
+    `);
+
+    const recipDoiBefore = await t.call("GET", `${base}/profiles/${pidDoi}/recipient?channel=email&purpose=marketing`, { admin: true });
+    const resolveDoiBefore = await t.call("POST", `${base}/profiles/resolve`, { admin: true, body: { profile_id: pidDoi } });
+    assert.equal(recipDoiBefore.json.consent_status, "pending_double_opt_in");
+    assert.equal(resolveDoiBefore.json.profile.consent["email:marketing"], "pending_double_opt_in");
+
+    await t.db.execute(sql`
+      INSERT INTO consent_withdrawals (workspace_id, person_key, scope, effective_at)
+      VALUES (${w.workspaceId}::uuid, ${`uid:${pidDoi}`}, 'denied', '2026-12-14T12:05:00.000Z'::timestamptz)
+    `);
+
+    const recipDoiAfter = await t.call("GET", `${base}/profiles/${pidDoi}/recipient?channel=email&purpose=marketing`, { admin: true });
+    const resolveDoiAfter = await t.call("POST", `${base}/profiles/resolve`, { admin: true, body: { profile_id: pidDoi } });
+    assert.equal(recipDoiAfter.json.consent_status, "unsubscribed");
+    assert.equal(resolveDoiAfter.json.profile.consent["email:marketing"], "unsubscribed");
   });
 
   it("validates strict uuid/timestamp scalar attributes and custom Data Graph score valueTypes", async (ctx) => {
@@ -1355,6 +1419,7 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
         rfm_segment: { name: "rfm_segment", valueType: "uuid", sensitivity: "public", allowed_uses: ["personalization"] },
         p_alive: { name: "p_alive", valueType: "timestamp", sensitivity: "public", allowed_uses: ["personalization"] },
         predicted_orders_90d: { name: "predicted_orders_90d", valueType: "boolean", sensitivity: "public", allowed_uses: ["personalization"] },
+        send_time_distribution: { name: "send_time_distribution", valueType: "jsonb", sensitivity: "public", allowed_uses: ["personalization"] },
       },
     };
     const putGraph = await t.call("PUT", `${base}/data-graph`, { admin: true, body: { graph: customGraph } });
@@ -1363,6 +1428,8 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
     const pid = randomUUID();
     const validUuid = "550e8400-e29b-41d4-a716-446655440000";
     const validTs = "2026-12-15T12:00:00.000Z";
+    const earlyYearTs = "0050-06-15T10:00:00Z";
+    const dist24 = Array.from({ length: 24 }, (_, hour) => (hour === 15 ? 0.5 : 0));
     await t.db.execute(sql`
       INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, traits_cache)
       VALUES (
@@ -1371,14 +1438,15 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
         ${JSON.stringify({
           nickname: "Ada",
           account_ref: "not-a-uuid@example.test",
-          last_login_at: "2026-02-31T00:00:00Z",
+          last_login_at: "2026-12-15",
         })}::jsonb,
         ${JSON.stringify({
           engagement_score: "high",
           rfm_recency: 5,
           rfm_segment: validUuid,
-          p_alive: validTs,
+          p_alive: earlyYearTs,
           predicted_orders_90d: true,
+          send_time_distribution: dist24,
         })}::jsonb
       )
     `);
@@ -1393,8 +1461,9 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
       engagement_score: "high",
       rfm_recency: 5,
       rfm_segment: validUuid,
-      p_alive: validTs,
+      p_alive: earlyYearTs,
       predicted_orders_90d: true,
+      send_time_distribution: dist24,
     });
 
     await t.db.execute(sql`
@@ -1408,7 +1477,7 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
             engagement_score: 99,
             rfm_recency: 5.5,
             rfm_segment: "champions",
-            p_alive: "not-a-timestamp",
+            p_alive: "0001-02-29T00:00:00Z",
             predicted_orders_90d: 1,
           })}::jsonb
       WHERE workspace_id = ${w.workspaceId}::uuid AND profile_id = ${pid}::uuid
@@ -1425,5 +1494,19 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
       last_login_at: validTs,
     });
     assert.deepEqual(flippedRes.json.profile.scores, {});
+
+    await t.db.execute(sql`
+      UPDATE cdp_profiles
+      SET attributes = ${JSON.stringify({
+            nickname: "Ada",
+            last_login_at: "2026-12-15 12:00:00Z",
+          })}::jsonb
+      WHERE workspace_id = ${w.workspaceId}::uuid AND profile_id = ${pid}::uuid
+    `);
+    const spaceTsRes = await t.call("POST", `${base}/profiles/resolve`, {
+      admin: true,
+      body: { profile_id: pid },
+    });
+    assert.deepEqual(spaceTsRes.json.profile.attributes, { nickname: "Ada" });
   });
 });

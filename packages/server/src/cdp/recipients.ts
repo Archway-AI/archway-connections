@@ -10,7 +10,6 @@ const endpointChannels = {
   in_app: ["in_app_web", "in_app_mobile", "in_app"],
 };
 type Channel = keyof typeof endpointChannels;
-type Timestamp = Date | string | null;
 type LookupRow = {
   profile_id: string;
   erased: boolean;
@@ -19,31 +18,9 @@ type LookupRow = {
   attributes: Record<string, unknown> | null;
   address: string | null;
   status: string | null;
-  effective_at: Timestamp;
-  withdrawal: Timestamp;
-  grant_at: Timestamp;
-  analytics_at: Timestamp;
-  downgrade_at: Timestamp;
   graph_version: number | null;
   graph_json: unknown;
 };
-
-function millis(value: Timestamp): number {
-  if (value === null) return -Infinity;
-  const ms = value instanceof Date ? value.getTime() : Date.parse(value);
-  return Number.isFinite(ms) ? ms : -Infinity;
-}
-
-function consentStatus(row: LookupRow, purpose: string) {
-  const withdrawal = millis(row.withdrawal);
-  const latestGrant = Math.max(millis(row.effective_at), millis(row.grant_at));
-  const downgrade = millis(row.downgrade_at);
-  if (Number.isFinite(downgrade) && downgrade >= latestGrant) return "unsubscribed";
-  // A later explicit analytics re-grant advances the withdrawal timestamp while retaining its stricter scope.
-  const analyticsRegrant = purpose === "analytics" && millis(row.analytics_at) === withdrawal && downgrade < withdrawal;
-  if (Number.isFinite(withdrawal) && withdrawal >= latestGrant && !analyticsRegrant) return "unsubscribed";
-  return row.status ?? "not_subscribed";
-}
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -62,10 +39,10 @@ export async function lookupRecipients(
       ${candidateWorkspace}
     ), tenant AS (
       SELECT id FROM candidates WHERE (SELECT count(*) FROM candidates) = 1
-    ), recipients AS MATERIALIZED (
+    ), recipients_base AS MATERIALIZED (
       SELECT w.id AS ws, r.pid AS profile_id, r.ord, p.profile_id IS NOT NULL AS found,
-        p.attributes, p.suppressed_at IS NOT NULL AS suppressed, ep.address_or_token AS address,
-        ledger.status, ledger.effective_at,
+        p.attributes, p.suppressed_at IS NOT NULL AS suppressed,
+        ep.endpoint_id AS active_endpoint_id, ep.address_or_token AS address,
         EXISTS (SELECT 1 FROM privacy_erasure_tombstones t WHERE t.workspace_id = w.id
           AND t.person_key_hash IN (encode(sha256(convert_to('erasure:profile:' || r.pid, 'UTF8')), 'hex'),
                                     encode(sha256(convert_to('erasure:uid:' || r.pid, 'UTF8')), 'hex'))) AS erased
@@ -77,24 +54,16 @@ export async function lookupRecipients(
           AND channel = ANY(${sql.param(endpointChannels[channel])}::text[])
         ORDER BY last_seen_at DESC, endpoint_id ASC LIMIT 1
       ) ep ON true
-      LEFT JOIN LATERAL (
-        SELECT status, effective_at FROM cdp_effective_consent
-        WHERE workspace_id = w.id AND profile_id = r.pid AND channel = ${channel} AND purpose = ${purpose}
-          AND effective_at <= ${asOf}::timestamptz AND (endpoint_id IS NULL OR endpoint_id = ep.endpoint_id)
-        ORDER BY effective_at DESC, (endpoint_id IS NOT NULL) DESC,
-          CASE status
-            WHEN 'suppressed' THEN 0
-            WHEN 'unsubscribed' THEN 1
-            WHEN 'not_subscribed' THEN 2
-            WHEN 'pending_double_opt_in' THEN 3
-            ELSE 4
-          END ASC,
-          status ASC
-        LIMIT 1
-      ) ledger ON true
     ), subjects AS MATERIALIZED (
-      SELECT DISTINCT ws, profile_id FROM recipients
-      WHERE found AND NOT erased AND NOT suppressed AND status = 'subscribed' AND ${purpose}::text IN ('marketing','analytics')
+      SELECT DISTINCT r.ws, r.profile_id FROM recipients_base r
+      WHERE r.found AND NOT r.erased AND NOT r.suppressed AND ${purpose}::text IN ('marketing','analytics')
+        AND EXISTS (
+          SELECT 1 FROM cdp_effective_consent c
+          WHERE c.workspace_id = r.ws AND c.profile_id = r.profile_id
+            AND c.channel = ${channel} AND c.purpose = ${purpose}
+            AND c.status = 'subscribed' AND c.effective_at <= ${asOf}::timestamptz
+            AND (c.endpoint_id IS NULL OR c.endpoint_id = r.active_endpoint_id)
+        )
     ), handles AS MATERIALIZED (
       SELECT s.*, ARRAY['uid:' || s.profile_id] || ARRAY(
         SELECT CASE i.id_type WHEN 'email_hash' THEN 'em:' WHEN 'phone_hash' THEN 'ph:'
@@ -123,8 +92,51 @@ export async function lookupRecipients(
           AND EXISTS (SELECT 1 FROM events e JOIN tenant t ON e.workspace_id = t.id WHERE e.consent_stated = true)
       ) ev
     )
-    SELECT r.*, t.withdrawal, t.grant_at, t.analytics_at, t.downgrade_at, g.version AS graph_version, g.graph_json
-    FROM recipients r LEFT JOIN transitions t USING (ws, profile_id)
+    SELECT r.profile_id, r.erased, r.found, r.suppressed, r.attributes, r.address,
+      ledger.resolved_status AS status, g.version AS graph_version, g.graph_json
+    FROM recipients_base r
+    LEFT JOIN transitions t USING (ws, profile_id)
+    LEFT JOIN LATERAL (
+      SELECT ev_c.resolved_status
+      FROM (
+        SELECT
+          c.effective_at,
+          c.endpoint_id,
+          CASE
+            WHEN c.status = 'subscribed' AND NOT r.suppressed AND ${purpose}::text IN ('marketing','analytics') AND (
+              (t.downgrade_at IS NOT NULL
+                AND t.downgrade_at >= greatest(c.effective_at, coalesce(t.grant_at, '-infinity'::timestamptz)))
+              OR (
+                t.withdrawal IS NOT NULL
+                AND t.withdrawal >= greatest(c.effective_at, coalesce(t.grant_at, '-infinity'::timestamptz))
+                AND NOT (
+                  ${purpose}::text = 'analytics'
+                  AND t.analytics_at IS NOT NULL
+                  AND t.analytics_at = t.withdrawal
+                  AND NOT (t.downgrade_at IS NOT NULL AND t.downgrade_at >= t.withdrawal)
+                )
+              )
+            )
+              THEN 'unsubscribed'
+            ELSE c.status
+          END AS resolved_status
+        FROM cdp_effective_consent c
+        WHERE c.workspace_id = r.ws AND c.profile_id = r.profile_id
+          AND c.channel = ${channel} AND c.purpose = ${purpose}
+          AND c.effective_at <= ${asOf}::timestamptz
+          AND (c.endpoint_id IS NULL OR c.endpoint_id = r.active_endpoint_id)
+      ) ev_c
+      ORDER BY ev_c.effective_at DESC, (ev_c.endpoint_id IS NOT NULL) DESC,
+        CASE ev_c.resolved_status
+          WHEN 'suppressed' THEN 0
+          WHEN 'unsubscribed' THEN 1
+          WHEN 'not_subscribed' THEN 2
+          WHEN 'pending_double_opt_in' THEN 3
+          ELSE 4
+        END ASC,
+        ev_c.resolved_status ASC
+      LIMIT 1
+    ) ledger ON true
     LEFT JOIN cdp_data_graphs g ON r.ord = 1 AND g.workspace_id = r.ws
     ORDER BY r.ord
   `);
@@ -135,7 +147,7 @@ export async function lookupRecipients(
     const profile_id = row.profile_id;
     if (row.erased) return { profile_id, status: "erased" } as const;
     if (!row.found) return { profile_id, status: "not_found" } as const;
-    const consent_status = consentStatus(row, purpose);
+    const consent_status = row.status ?? "not_subscribed";
     return {
       profile_id, status: "ok" as const, channel, purpose, address: row.address,
       suppressed: row.suppressed, consent_status,

@@ -5,7 +5,6 @@ import {
   evaluateTraitAccess,
   extractNormalizedIdentities,
   filterRowByPrivacy,
-  filterTraitsByPrivacy,
   resolveConsentState,
   SCORE_KEYS,
 } from "@archwayai/connections-cdp";
@@ -20,7 +19,7 @@ const SCORE_KEY_LIST = [...SCORE_KEYS];
 const SCORE_KEY_SET: ReadonlySet<string> = new Set(SCORE_KEYS);
 const MAX_NESTED_JSON_DEPTH = 8;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?$/i;
 
 const noNullByte = (value: string): boolean => !value.includes("\0");
 
@@ -240,10 +239,10 @@ matched AS (
 selected_endpoints AS (
   SELECT
     m.profile_id,
-    coalesce(email_matched.endpoint_id, email_active.endpoint_id) AS email_ep_id,
-    coalesce(email_matched.status, email_active.status) AS email_ep_status,
-    coalesce(sms_matched.endpoint_id, sms_active.endpoint_id) AS sms_ep_id,
-    coalesce(sms_matched.status, sms_active.status) AS sms_ep_status,
+    coalesce(email_matched.endpoint_id, email_active.endpoint_id, email_inactive.endpoint_id) AS email_ep_id,
+    coalesce(email_matched.status, email_active.status, email_inactive.status) AS email_ep_status,
+    coalesce(sms_matched.endpoint_id, sms_active.endpoint_id, sms_inactive.endpoint_id) AS sms_ep_id,
+    coalesce(sms_matched.status, sms_active.status, sms_inactive.status) AS sms_ep_status,
     push_active.endpoint_id AS push_ep_id,
     in_app_active.endpoint_id AS in_app_ep_id
   FROM matched m
@@ -270,6 +269,16 @@ selected_endpoints AS (
   LEFT JOIN LATERAL (
     SELECT endpoint_id, status
     FROM cdp_channel_endpoints
+    WHERE workspace_id = $1::uuid
+      AND profile_id = m.profile_id
+      AND channel = 'email'
+      AND status <> 'active'
+    ORDER BY (status = 'suppressed') DESC, last_seen_at DESC, endpoint_id ASC
+    LIMIT 1
+  ) email_inactive ON true
+  LEFT JOIN LATERAL (
+    SELECT endpoint_id, status
+    FROM cdp_channel_endpoints
     WHERE $8::text IS NOT NULL
       AND workspace_id = $1::uuid
       AND profile_id = m.profile_id
@@ -287,6 +296,16 @@ selected_endpoints AS (
     ORDER BY last_seen_at DESC, endpoint_id ASC
     LIMIT 1
   ) sms_active ON true
+  LEFT JOIN LATERAL (
+    SELECT endpoint_id, status
+    FROM cdp_channel_endpoints
+    WHERE workspace_id = $1::uuid
+      AND profile_id = m.profile_id
+      AND channel = 'sms'
+      AND status <> 'active'
+    ORDER BY (status = 'suppressed') DESC, last_seen_at DESC, endpoint_id ASC
+    LIMIT 1
+  ) sms_inactive ON true
   LEFT JOIN LATERAL (
     SELECT endpoint_id
     FROM cdp_channel_endpoints
@@ -601,14 +620,15 @@ function isValidIsoTimestamp(value: string): boolean {
   if (!ISO_TIMESTAMP_RE.test(value)) return false;
   const ms = Date.parse(value);
   if (!Number.isFinite(ms)) return false;
-  const [datePart] = value.split(/[T ]/);
+  const [datePart] = value.split(/[Tt]/);
   if (!datePart) return false;
   const parts = datePart.split("-").map(Number);
   const year = parts[0];
   const month = parts[1];
   const day = parts[2];
-  if (year === undefined || month === undefined || day === undefined) return false;
-  const parsed = new Date(Date.UTC(year, month - 1, day));
+  if (year === undefined || month === undefined || day === undefined || year === 0) return false;
+  const parsed = new Date(0);
+  parsed.setUTCFullYear(year, month - 1, day);
   return parsed.getUTCFullYear() === year && parsed.getUTCMonth() === month - 1 && parsed.getUTCDate() === day;
 }
 
@@ -747,8 +767,10 @@ function extractFilteredScores(
   traitsCache: Record<string, unknown>,
   computedScores: Record<string, unknown>,
 ): Record<string, unknown> {
-  const merged: Record<string, unknown> = {};
+  const out: Record<string, unknown> = {};
   for (const key of SCORE_KEYS) {
+    if (!SCORE_KEY_SET.has(key)) continue;
+    if (!evaluateTraitAccess(graph, graph.parentModel, key, "internal_personalization").allowed) continue;
     const candidate = Object.hasOwn(computedScores, key)
       ? computedScores[key]
       : Object.hasOwn(traitsCache, key)
@@ -757,27 +779,21 @@ function extractFilteredScores(
     if (candidate === undefined) continue;
     if (isDefault) {
       if (isAllowedDefaultScoreValue(key, candidate)) {
-        merged[key] = candidate;
+        out[key] = candidate;
       }
       continue;
     }
     const declared = declaredTraitColumn(graph, key);
     if (!declared) continue;
     if (declared.valueType === "jsonb") {
-      const cleaned = sanitizeNestedJsonValue(graph, candidate, 0);
-      if (cleaned.keep) merged[key] = cleaned.value;
+      if (key === "send_time_distribution" && isAllowedDefaultScoreValue(key, candidate)) {
+        out[key] = candidate;
+      } else {
+        const cleaned = sanitizeNestedJsonValue(graph, candidate, 0);
+        if (cleaned.keep) out[key] = cleaned.value;
+      }
     } else if (matchesScalarValueType(declared.valueType, candidate)) {
-      merged[key] = candidate;
-    }
-  }
-  if (!isDefault) {
-    return filterTraitsByPrivacy(graph, merged, "personalization");
-  }
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(merged)) {
-    if (!SCORE_KEY_SET.has(key)) continue;
-    if (evaluateTraitAccess(graph, graph.parentModel, key, "personalization").allowed) {
-      out[key] = value;
+      out[key] = candidate;
     }
   }
   return out;
