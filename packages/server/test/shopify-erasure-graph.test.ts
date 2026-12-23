@@ -42,7 +42,7 @@ async function setup(ctx: TestContext, cdpEnabled: boolean) {
     body: JSON.stringify({ id: Number(order), currency: "USD", total_price: "25.00", processed_at: ago(60_000), checkout_token: `tok-${order}`, email: emailOf(customer), customer: { id: customer }, line_items: [] }) });
   const redact = (customer: number, orders?: string[]) => post("redact-customer", { ...store,
     body: JSON.stringify({ customer: { id: customer }, ...(orders ? { orders_to_redact: orders.map(Number) } : {}) }) });
-  const rows = async (query: string, values: unknown[] = []) => (await t.pool.query(query, values)).rows as Record<string, any>[];
+  const rows = async (query: string, values: unknown[] = []) => (await t.pool.query(query, values)).rows as Record<string, unknown>[];
   return { t, pixel, completed, paid, redact, rows };
 }
 
