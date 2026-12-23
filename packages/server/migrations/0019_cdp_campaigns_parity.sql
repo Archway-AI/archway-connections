@@ -8,7 +8,49 @@
 
 
 -- ===== Section: catalog and custom objects =====
--- (no DDL yet)
+-- Product catalog. A product's price_minor is its lowest active variant price, kept by the upsert route.
+-- commerce_products is the table behind the default Data Graph's "catalog" model (product_id, title, price_minor).
+CREATE TABLE IF NOT EXISTS commerce_products (
+  workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  product_id   TEXT NOT NULL CHECK (length(product_id) BETWEEN 1 AND 256),
+  title        TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 500),
+  description  TEXT CHECK (length(description) BETWEEN 1 AND 10000),
+  status       TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'draft', 'archived')),
+  vendor       TEXT CHECK (length(vendor) BETWEEN 1 AND 200),
+  categories   JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(categories) = 'array'),
+  image_url    TEXT CHECK (length(image_url) BETWEEN 1 AND 2048),
+  product_url  TEXT CHECK (length(product_url) BETWEEN 1 AND 2048),
+  price_minor  BIGINT CHECK (price_minor >= 0),
+  currency     TEXT NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (workspace_id, product_id)
+);
+
+-- inventory_qty NULL means inventory is not tracked; a negative value is an oversold variant.
+CREATE TABLE IF NOT EXISTS commerce_product_variants (
+  workspace_id     UUID NOT NULL,
+  variant_id       TEXT NOT NULL CHECK (length(variant_id) BETWEEN 1 AND 256),
+  product_id       TEXT NOT NULL,
+  sku              TEXT CHECK (length(sku) BETWEEN 1 AND 256),
+  title            TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 500),
+  status           TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'draft', 'archived')),
+  price_minor      BIGINT NOT NULL CHECK (price_minor >= 0),
+  compare_at_minor BIGINT CHECK (compare_at_minor >= 0),
+  currency         TEXT NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+  inventory_qty    INTEGER,
+  image_url        TEXT CHECK (length(image_url) BETWEEN 1 AND 2048),
+  product_url      TEXT CHECK (length(product_url) BETWEEN 1 AND 2048),
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (workspace_id, variant_id),
+  FOREIGN KEY (workspace_id, product_id) REFERENCES commerce_products (workspace_id, product_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS commerce_product_variants_product_ix
+  ON commerce_product_variants (workspace_id, product_id);
+CREATE INDEX IF NOT EXISTS commerce_product_variants_sku_ix
+  ON commerce_product_variants (workspace_id, sku) WHERE sku IS NOT NULL;
 
 
 

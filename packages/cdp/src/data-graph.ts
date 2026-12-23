@@ -56,7 +56,7 @@ export function dataGraphModelSchema(model: SchemaModel): "public" | "cdp_relate
   if (model.tableName === "cdp_profiles") {
     return model.kind === "parent" && PERSON_MODEL_NAMES.has(model.name) && model.primaryKey === "profile_id" ? "public" : undefined;
   }
-  for (const name of ["orders", "events"]) {
+  for (const name of ["orders", "events", "catalog"]) {
     const builtin = DEFAULT_COMMERCE_SCHEMA_GRAPH.models[name]!;
     if (model.tableName === builtin.tableName) {
       return model.name === name && model.kind === builtin.kind && model.primaryKey === builtin.primaryKey &&
