@@ -9,6 +9,7 @@ import type { Db } from "./db/client.ts";
 import type { Metrics } from "./metrics.ts";
 import type { Notifier } from "./alerts.ts";
 import type { IngressGuardConfig } from "./ingress-guard.ts";
+import type { ShadowFenceConfig } from "./shadow-fence.ts";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type AnyAdapter = DestinationAdapter<any>;
@@ -86,6 +87,8 @@ export type Deps = {
   logSkippedDeliveries?: boolean;
   /** Optional edge ingress volume & bot guardrail (bot UA dropping + deterministic event drop/sampling). */
   ingressGuard?: IngressGuardConfig;
+  /** Optional global shadow-soak fence (CONNECTIONS_DRY_RUN_ALL / CONNECTIONS_SHADOW_SINK_URL). */
+  shadowFence?: ShadowFenceConfig;
 };
 
 export type ErasureSink = {

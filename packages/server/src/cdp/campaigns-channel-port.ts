@@ -5,6 +5,8 @@ import type { ChannelActionPort } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
+import { resolveShadowFence, sendShadowSinkSummary } from "../shadow-fence.ts";
+import type { ShadowFenceConfig } from "../shadow-fence.ts";
 
 export interface HttpCampaignsChannelPortOptions {
   readonly db: Db;
@@ -16,6 +18,7 @@ export interface HttpCampaignsChannelPortOptions {
   readonly fetch?: typeof fetch;
   readonly timeoutMs?: number;
   readonly now?: () => Date;
+  readonly shadowFence?: ShadowFenceConfig;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -41,6 +44,7 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   private readonly now: () => Date;
+  private readonly shadowFence?: ShadowFenceConfig;
 
   constructor(options: HttpCampaignsChannelPortOptions) {
     this.db = options.db;
@@ -59,6 +63,7 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
     this.fetchImpl = options.fetch ?? fetch;
     this.timeoutMs = options.timeoutMs ?? 10_000;
     this.now = options.now ?? (() => new Date());
+    this.shadowFence = options.shadowFence;
   }
 
   async send(req: Parameters<ChannelActionPort["send"]>[0]): ReturnType<ChannelActionPort["send"]> {
@@ -130,6 +135,32 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
     // Reject non-email external channels cleanly rather than misrouting SMS/push through the email endpoint.
     if (req.channel !== "email") {
       return { sendId: `unsupported:${req.channel}:${req.idempotencyKey}`, status: "skipped" };
+    }
+    const fence = resolveShadowFence(this.shadowFence);
+    if (fence.dryRunAll) {
+      if (fence.shadowSinkUrl) {
+        await sendShadowSinkSummary({
+          baseUrl: fence.shadowSinkUrl,
+          destinationKind: "campaigns_channel",
+          payload: {
+            shadow_mode: true,
+            source: "cdp_campaigns",
+            action: "send",
+            workspace_id: req.workspaceId,
+            flow_id: req.journeyId,
+            journey_run_id: req.journeyRunId,
+            node_id: req.nodeId,
+            profile_id: req.profileId,
+            template_version_id: req.templateVersionId,
+            channel: req.channel,
+            idempotency_key: req.idempotencyKey,
+            recorded_at: nowIso,
+          },
+          fetchImpl: this.fetchImpl,
+          timeoutMs: this.timeoutMs,
+        });
+      }
+      return { sendId: `dry_run:${req.idempotencyKey}`, status: "sent" };
     }
     if (!this.baseUrl || !this.adminKey) {
       return { sendId: `unconfigured:${req.idempotencyKey}`, status: "deferred" };
@@ -237,11 +268,33 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
       );
       return;
     }
+    if (sendId.startsWith("dry_run:")) return;
     // HTTP retraction call for held review queue items in Campaigns.
     const [runWs, journeyRunId] = sendId.startsWith("run:") ? sendId.slice(4).split(":") : [null, null];
     if (!runWs || !journeyRunId) return;
     if (workspaceId && runWs.toLowerCase() !== workspaceId.toLowerCase()) {
       throw new Error("Cross-tenant journey retraction refused.");
+    }
+    const fence = resolveShadowFence(this.shadowFence);
+    if (fence.dryRunAll) {
+      if (fence.shadowSinkUrl) {
+        await sendShadowSinkSummary({
+          baseUrl: fence.shadowSinkUrl,
+          destinationKind: "campaigns_channel",
+          payload: {
+            shadow_mode: true,
+            source: "cdp_campaigns",
+            action: "retract",
+            workspace_id: runWs,
+            journey_run_id: journeyRunId,
+            reason,
+            recorded_at: nowIso,
+          },
+          fetchImpl: this.fetchImpl,
+          timeoutMs: this.timeoutMs,
+        });
+      }
+      return;
     }
     if (!this.baseUrl || !this.adminKey) {
       throw new Error("Campaigns HTTP endpoint is not configured for external journey retraction.");

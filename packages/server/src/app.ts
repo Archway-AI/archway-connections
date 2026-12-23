@@ -33,6 +33,7 @@ import { decide } from "./router.ts";
 import type { DestinationRow } from "./router.ts";
 import { errorFacts } from "./safe-error.ts";
 import { newWriteKey, safeEqual, seal, sha256Hex, unseal } from "./secrets.ts";
+import { buildDryRunHttpRecord, isDestinationFenced, resolveShadowFence, sendShadowSinkSummary } from "./shadow-fence.ts";
 import { DEFAULT_REPLAY_WINDOW_MS, ENGINE_TOPICS, extractEngineIds, replayWindowProblem, verifyShopifyHmac } from "./sources/engine.ts";
 import { ingestEnginePayload, recordEngineRejection } from "./sources/engine-ingest.ts";
 import { mountShopifyShellBridge } from "./sources/shopify-shell-bridge.ts";
@@ -1842,8 +1843,15 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const config = adapter.configSchema.parse(d.config);
     const mapped = adapter.map(event, { config, testMode, now });
     if (mapped.kind === "skip") return c.json({ decision: { kind: "skipped", reason: mapped.reason } });
+    const fence = resolveShadowFence(deps.shadowFence);
+    const fenced = isDestinationFenced(d.type, fence);
     let credentials: Record<string, string>;
-    try { credentials = await deps.credentials.get({ workspaceId: w.id, destinationId: d.id, type: d.type, ref: d.credentialRef, keys: adapter.credentialKeys }); } catch (e) { return c.json({ decision, error: "missing_credentials", detail: (e as Error).message }, 424); }
+    try {
+      credentials = await deps.credentials.get({ workspaceId: w.id, destinationId: d.id, type: d.type, ref: d.credentialRef, keys: adapter.credentialKeys });
+    } catch (e) {
+      if (fenced) credentials = {};
+      else return c.json({ decision, error: "missing_credentials", detail: (e as Error).message }, 424);
+    }
     const scrub = makeScrubber([
       ...Object.values(credentials),
       event.traits.email,
@@ -1856,6 +1864,24 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       event.identity.user_id ?? undefined,
       event.context.ip ?? undefined,
     ]);
+    if (fenced) {
+      const summary: Record<string, unknown> = {
+        shadow_mode: true,
+        source: "test_send",
+        workspace_id: w.id,
+        destination_id: d.id,
+        destination_name: d.name,
+        destination_type: d.type,
+        test_mode: testMode,
+        batch_size: 1,
+        events: [{ event_id: event.event_id, vendor_event_name: mapped.vendorEventName, match_inputs: mapped.matchInputs }],
+        recorded_at: now.toISOString(),
+      };
+      const record = fence.shadowSinkUrl
+        ? (await sendShadowSinkSummary({ baseUrl: fence.shadowSinkUrl, destinationKind: d.type, payload: summary, fetchImpl: deps.fetch })).record
+        : buildDryRunHttpRecord(d.type, summary);
+      return c.json({ decision, test_mode: testMode, dry_run: true, vendor_event: mapped.vendorEventName, match_inputs: mapped.matchInputs, http: scrubDeep([record], scrub), outcomes: [{ ok: true }] });
+    }
     const sent = await adapter.send([{ eventId: event.event_id, item: mapped.item, matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName }], { config, credentials, testMode, fetch: deps.fetch, now });
     const outcomes = sent.outcomes.map((o) => (o.ok ? { ok: true } : { ok: false, class: adapter.classify(o.error), message: scrub(o.error.message), status: o.error.status ?? null }));
     return c.json({ decision, test_mode: testMode, dry_run: !!sent.dryRun, vendor_event: mapped.vendorEventName, match_inputs: mapped.matchInputs, http: scrubDeep(sent.http, scrub), outcomes });

@@ -77,6 +77,7 @@ export async function runWorkerProcess(deps: Deps, close: () => Promise<void>, e
         ...(env.CAMPAIGNS_BASE_URL ? { campaignsBaseUrl: env.CAMPAIGNS_BASE_URL } : {}),
         ...(env.CAMPAIGNS_ADMIN_KEY ? { campaignsAdminKey: env.CAMPAIGNS_ADMIN_KEY } : {}),
         fetch: deps.fetch,
+        shadowFence: deps.shadowFence,
       });
       scheduleNonOverlapping(Math.max(1_000, journeyEvery), async () => {
         await runJourneyWorkerCycle(deps, { workerId: journeyWorkerId, channelPort }).catch((e: unknown) => deps.log?.({ level: "warn", msg: "cdp journey cycle failed", ...errorFacts(e) }));
