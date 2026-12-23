@@ -35,6 +35,10 @@ import { revokeCohorts } from "./cohort-sync.ts";
 import { materializeWorkspaceCdp } from "./materializer.ts";
 import { planWorkspaceAudiences } from "./audience-plan.ts";
 import type { SavedAudienceRow } from "./audience-plan.ts";
+import { mountProfileRoutesExt } from "./profile-routes-ext.ts";
+import { requireTcpaEvidence, TcpaEvidenceSchema } from "./tcpa.ts";
+
+const CONSENT_CHANNELS = ["email", "sms", "whatsapp", "push", "in_app", "ads", "analytics"] as const;
 
 // Read the publication flag and the cache in the same PostgreSQL snapshot. Legacy
 // workspaces without a saved graph have no rebuild barrier.
@@ -386,12 +390,13 @@ export function mountAdminCdpCrudRoutes(
         consent: z
           .array(
             z.object({
-              channel: z.enum(["email", "sms", "push", "in_app", "ads", "analytics"]),
+              channel: z.enum(CONSENT_CHANNELS),
               purpose: z.string().min(1).max(64).default("marketing"),
               status: z.enum(["subscribed", "not_subscribed", "unsubscribed", "suppressed", "pending_double_opt_in"]),
               source: z.string().min(1).max(64).default("admin_api"),
               effective_at: z.iso.datetime({ offset: true }).optional(),
-            }),
+              tcpa_evidence: TcpaEvidenceSchema.optional(),
+            }).superRefine(requireTcpaEvidence),
           )
           .max(20)
           .optional(),
@@ -481,7 +486,7 @@ export function mountAdminCdpCrudRoutes(
         for (const entry of body.data.consent ?? []) {
           await tx.db.execute(
             sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
-                VALUES (${randomUUID()}::uuid, ${w.id}::uuid, ${profileId}::uuid, ${entry.channel}, ${entry.purpose}, ${entry.status}, ${entry.source}, '{}'::jsonb, ${entry.effective_at ?? nowIso}::timestamptz)`,
+                VALUES (${randomUUID()}::uuid, ${w.id}::uuid, ${profileId}::uuid, ${entry.channel}, ${entry.purpose}, ${entry.status}, ${entry.source}, ${JSON.stringify(entry.tcpa_evidence ? { tcpa: entry.tcpa_evidence } : {})}::jsonb, ${entry.effective_at ?? nowIso}::timestamptz)`,
           );
         }
         if (body.data.consent?.some(entry => entry.purpose === "marketing" && entry.status !== "subscribed"
@@ -661,16 +666,19 @@ export function mountAdminCdpCrudRoutes(
     const profileId = canonicalUuid(rawPid);
     const body = z
       .object({
-        channel: z.enum(["email", "sms", "push", "in_app", "ads", "analytics"]),
+        channel: z.enum(CONSENT_CHANNELS),
         purpose: z.string().min(1).max(64).default("marketing"),
         status: z.enum(["subscribed", "not_subscribed", "unsubscribed", "suppressed", "pending_double_opt_in"]),
         source: z.string().min(1).max(64).default("admin_api"),
         endpoint_id: z.string().uuid().optional(),
         evidence: z.record(z.string(), z.unknown()).default({}),
         effective_at: z.iso.datetime({ offset: true }).optional(),
+        tcpa_evidence: TcpaEvidenceSchema.optional(),
       })
+      .superRefine(requireTcpaEvidence)
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
+    const evidence = body.data.tcpa_evidence ? { ...body.data.evidence, tcpa: body.data.tcpa_evidence } : body.data.evidence;
 
     const consentId = randomUUID();
     const effectiveAt = body.data.effective_at ?? nowOf(deps).toISOString();
@@ -683,7 +691,7 @@ export function mountAdminCdpCrudRoutes(
       if (exists.rows.length === 0) return "not_found" as const;
       await tx.db.execute(
         sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, endpoint_id, channel, purpose, status, source, evidence, effective_at)
-            VALUES (${consentId}::uuid, ${w.id}::uuid, ${profileId}::uuid, ${body.data.endpoint_id ?? null}::uuid, ${body.data.channel}, ${body.data.purpose}, ${body.data.status}, ${body.data.source}, ${JSON.stringify(body.data.evidence)}::jsonb, ${effectiveAt}::timestamptz)`,
+            VALUES (${consentId}::uuid, ${w.id}::uuid, ${profileId}::uuid, ${body.data.endpoint_id ?? null}::uuid, ${body.data.channel}, ${body.data.purpose}, ${body.data.status}, ${body.data.source}, ${JSON.stringify(evidence)}::jsonb, ${effectiveAt}::timestamptz)`,
       );
       if (body.data.purpose === "marketing" && body.data.status !== "subscribed" && Date.parse(effectiveAt) <= nowOf(tx).getTime()) {
         await tx.db.execute(sql`SELECT cdp_recheck_member(${w.id},${profileId},${nowOf(tx).toISOString()}::timestamptz)`);
@@ -1533,4 +1541,6 @@ export function mountAdminCdpCrudRoutes(
     const result = await materializeWorkspaceCdp(deps, w.id, { emitCohortEvents: body.data.emit_cohort_events });
     return c.json(result);
   });
+
+  mountProfileRoutesExt(admin, deps, workspaceOf);
 }

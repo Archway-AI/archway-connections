@@ -9,6 +9,9 @@ import { runCdpMigrations } from "../src/db/client.ts";
 import { erasePerson } from "../src/lifecycle.ts";
 import { createTestApp, seedWorkspace } from "./helpers.ts";
 
+// The admin API needs proof of an SMS marketing opt-in.
+const tcpa_evidence = { opt_in_method: "import", sender_id: "SHOP", disclosure_copy_hash: "d".repeat(64) };
+
 it("gates activation DDL, preserves pending legacy events and serializes optional upgrades", async (ctx) => {
   const t = await createTestApp();
   ctx.after(() => t.drop());
@@ -502,7 +505,7 @@ it("reactivates only a newly granted channel after a router withdrawal", async (
     attributes: { country: "US" },
     email: "again@example.test",
     phone: "+15551234567",
-    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed" }],
+    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed", tcpa_evidence }],
   });
   assert.equal(profile.status, 201, profile.text);
   const id = profile.json.profile_id;
@@ -538,7 +541,7 @@ it("honors the schedule after the Data Graph narrows sync identifiers", async (c
     attributes: { country: "US" },
     email: "narrow@example.test",
     phone: "+15551234567",
-    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed" }],
+    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed", tcpa_evidence }],
   });
   assert.equal(profile.status, 201, profile.text);
   await f.materialize();
@@ -598,7 +601,7 @@ it("keeps email-only membership after an SMS unsubscribe and never re-exports th
     email: "allowed@example.test",
     phone: "+15551234567",
     attributes: { country: "US" },
-    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed" }],
+    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed", tcpa_evidence }],
   });
   assert.equal(profile.status, 201, profile.text);
   const path = "/profiles/" + profile.json.profile_id + "/consent";
@@ -784,7 +787,7 @@ it("rechecks a CRM audience's email requirement even when the contact ID and SMS
   const f = await fixture(ctx);
   const profile = await f.api("POST", "/profiles", {
     email: "crm-consent@example.test", phone: "+15551234567", attributes: { country: "US", tier: "12345" },
-    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed" }],
+    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed", tcpa_evidence }],
   });
   assert.equal(profile.status, 201, profile.text);
   const audience = await f.api("POST", "/audiences", {
@@ -846,7 +849,7 @@ it("rechecks a CRM audience's email requirement even when the contact ID and SMS
   });
   assert.ok(tracked.status < 300, tracked.text);
   const sms = await f.api("POST", "/profiles/" + profile.json.profile_id + "/consent", {
-    channel: "sms", status: "subscribed", effective_at: "2026-12-11T20:20:00Z",
+    channel: "sms", status: "subscribed", effective_at: "2026-12-11T20:20:00Z", tcpa_evidence,
   });
   assert.equal(sms.status, 201, sms.text);
   f.tick(3);

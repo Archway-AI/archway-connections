@@ -101,6 +101,13 @@ RETURNS TABLE (profile_id uuid, member jsonb, digest text, in_audience boolean) 
     FROM eligible e WHERE e.member <> '{}'::jsonb
 $$;
 
+-- WhatsApp is a messaging channel of its own. Every existing row passed the narrower check, so NOT VALID skips the scan.
+ALTER TABLE cdp_consent_ledger DROP CONSTRAINT IF EXISTS cdp_consent_ledger_channel_check;
+ALTER TABLE cdp_consent_ledger ADD CONSTRAINT cdp_consent_ledger_channel_check
+  CHECK (channel IN ('email', 'sms', 'whatsapp', 'push', 'in_app', 'ads', 'analytics')) NOT VALID;
+ALTER TABLE cdp_channel_endpoints DROP CONSTRAINT IF EXISTS cdp_channel_endpoints_channel_check;
+ALTER TABLE cdp_channel_endpoints ADD CONSTRAINT cdp_channel_endpoints_channel_check
+  CHECK (channel IN ('email', 'sms', 'whatsapp', 'push_apns', 'push_fcm', 'push_web', 'in_app_web', 'in_app_mobile')) NOT VALID;
 
 
 -- ===== Section: catalog and custom objects =====

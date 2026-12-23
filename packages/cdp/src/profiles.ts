@@ -143,7 +143,7 @@ export function applyProfilePatch(
 }
 
 export interface ConsentLedgerEntry {
-  readonly channel: "email" | "sms" | "push" | "in_app" | "ads" | "analytics";
+  readonly channel: "email" | "sms" | "whatsapp" | "push" | "in_app" | "ads" | "analytics";
   readonly purpose: string;
   readonly status: "subscribed" | "not_subscribed" | "unsubscribed" | "suppressed" | "pending_double_opt_in";
   readonly effectiveAt: string;

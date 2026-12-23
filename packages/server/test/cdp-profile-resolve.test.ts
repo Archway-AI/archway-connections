@@ -6,6 +6,8 @@ import { erasePerson, erasureHashOf } from "../src/lifecycle.ts";
 import { createTestApp, evt, seedWorkspace } from "./helpers.ts";
 
 const sha256Hex = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
+// The admin API needs proof of an SMS marketing opt-in.
+const tcpa_evidence = { opt_in_method: "import", sender_id: "SHOP", disclosure_copy_hash: "e".repeat(64) };
 
 describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
   it("resolves by normalized email, formatted phone, customer_id, external_id, instance_id, and profile_id", async (ctx) => {
@@ -375,7 +377,7 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
         consent: [
           { channel: "email", purpose: "marketing", status: "subscribed", effective_at: "2026-06-20T00:00:00.000Z" },
           { channel: "email", purpose: "marketing", status: "unsubscribed", effective_at: "2026-06-22T00:00:00.000Z" },
-          { channel: "sms", purpose: "marketing", status: "subscribed", effective_at: "2026-06-20T00:00:00.000Z" },
+          { channel: "sms", purpose: "marketing", status: "subscribed", effective_at: "2026-06-20T00:00:00.000Z", tcpa_evidence },
           { channel: "sms", purpose: "marketing", status: "unsubscribed", effective_at: "2026-07-01T00:00:00.000Z" },
           { channel: "analytics", purpose: "analytics", status: "subscribed", effective_at: "2026-06-20T00:00:00.000Z" },
         ],
@@ -558,7 +560,7 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
     clock = new Date("2026-06-26T01:00:00.000Z");
     await t.call("POST", `${base}/profiles/${profileId}/consent`, {
       admin: true,
-      body: { channel: "sms", purpose: "marketing", status: "subscribed", effective_at: clock.toISOString() },
+      body: { channel: "sms", purpose: "marketing", status: "subscribed", effective_at: clock.toISOString(), tcpa_evidence },
     });
     const afterRegrant = await resolve({ customer_id: "vip_360_1" });
     assert.equal(afterRegrant.json.profile.consent["sms:marketing"], "subscribed");

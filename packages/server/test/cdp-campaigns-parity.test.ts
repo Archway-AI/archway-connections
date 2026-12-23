@@ -279,4 +279,47 @@ describe("CDP parity with Campaigns (Live Postgres 18)", () => {
     assert.equal(await ledger(), before);
     assert.equal(await endpointStatus("bounce@example.test"), "bounced");
   });
+
+  it("requires TCPA proof for an SMS opt-in, accepts WhatsApp, and confirms a double opt-in once", async () => {
+    const w = await workspace();
+    const base = `/admin/v1/workspaces/${w.slug}/cdp`;
+    const created = await t.call("POST", `${base}/profiles`, { admin: true, body: { email: "doi@example.test", phone: "+15550003001" } });
+    assert.equal(created.status, 201, created.text);
+    const pid = created.json.profile_id as string;
+    const consent = (body: Record<string, unknown>) => t.call("POST", `${base}/profiles/${pid}/consent`, { admin: true, body });
+    const keyword = { opt_in_method: "keyword", keyword: "JOIN", sender_id: "12345", disclosure_copy_hash: "f".repeat(64) };
+    const earlier = "2026-12-15T11:00:00.000Z";
+
+    const refused = [
+      await consent({ channel: "sms", status: "subscribed" }),
+      await consent({ channel: "sms", status: "subscribed", tcpa_evidence: { ...keyword, keyword: undefined } }),
+      await consent({ channel: "sms", status: "pending_double_opt_in", tcpa_evidence: keyword }),
+      await t.call("POST", `${base}/profiles`, { admin: true, body: { consent: [{ channel: "sms", status: "subscribed" }] } }),
+    ];
+    assert.deepEqual(refused.map((r) => r.status), [400, 400, 400, 400]);
+    assert.deepEqual(refused.map((r) => r.json.issues?.[0]?.path?.join(".")), ["tcpa_evidence", "tcpa_evidence.keyword", "tcpa_evidence.doi_sent_at", "consent.0.tcpa_evidence"]);
+    assert.equal((await consent({ channel: "whatsapp", status: "subscribed", effective_at: earlier })).status, 201);
+
+    const confirm = () => t.call("POST", `${base}/profiles/${pid}/consent/confirm-doi`, { admin: true, body: {} });
+    assert.equal((await confirm()).status, 409, "nothing is pending yet");
+    const pending = await consent({ channel: "sms", status: "pending_double_opt_in", effective_at: earlier, tcpa_evidence: { ...keyword, doi_sent_at: earlier } });
+    assert.equal(pending.status, 201, pending.text);
+    const sms = async () => (await t.call("GET", `${base}/profiles/${pid}/recipient?channel=sms&purpose=marketing`, { admin: true })).json;
+    assert.equal((await sms()).consent_status, "pending_double_opt_in");
+
+    const first = await confirm();
+    assert.equal(first.status, 201, first.text);
+    assert.equal(first.json.confirms, pending.json.consent_id);
+    const again = await confirm();
+    assert.equal(again.status, 200, again.text);
+    assert.equal(again.json.consent_id, first.json.consent_id);
+    assert.equal((await sms()).has_marketing_consent, true);
+    const rows = await query<{ status: string; evidence: { tcpa?: Record<string, unknown>; confirms?: string } }>(
+      "SELECT status, evidence FROM cdp_consent_ledger WHERE profile_id = $1 AND channel = 'sms' ORDER BY effective_at", [pid],
+    );
+    assert.deepEqual(rows.rows.map((r) => r.status), ["pending_double_opt_in", "subscribed"]);
+    assert.deepEqual(rows.rows[1]!.evidence.tcpa, { ...keyword, doi_sent_at: earlier, doi_confirmed_at: now.toISOString() });
+    const channels = await query<{ channel: string }>("SELECT DISTINCT channel FROM cdp_consent_ledger WHERE profile_id = $1 ORDER BY channel", [pid]);
+    assert.deepEqual(channels.rows.map((r) => r.channel), ["sms", "whatsapp"]);
+  });
 });
