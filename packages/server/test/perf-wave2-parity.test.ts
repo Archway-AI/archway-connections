@@ -394,8 +394,8 @@ describe("Connections Wave 2 runtime performance & parity (Live Postgres 18)", (
       const res = await t.call("POST", "/v1/batch", { key: w.writeKey, body: { events: mixedBatch } });
       assert.equal(res.status, 202, res.text);
       assert.equal(res.json.accepted, 100);
-      // 6 base queries + ~8 queries for the ONE matching enrichServerPurchaseFromLateBrowser (vs 245+ previously!).
-      assert.ok(counter.count <= 20, `mixed 100-event batch with 1 matching server purchase expected <= 20 SQL statements, got ${counter.count}`);
+      // 6 base queries + ~14 queries for the ONE matching enrichServerPurchaseFromLateBrowser + 1 batched attribution_links insert (vs 245+ previously!).
+      assert.ok(counter.count <= 21, `mixed 100-event batch with 1 matching server purchase expected <= 21 SQL statements, got ${counter.count}`);
     } finally {
       counter.restore();
     }

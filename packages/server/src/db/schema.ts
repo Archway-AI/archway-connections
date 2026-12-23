@@ -4,7 +4,7 @@
 //   delivery_log what happened on each attempt (no secrets, no raw personal data)
 import type { FilterNode } from "@archwayai/connections-sdk";
 import { sql } from "drizzle-orm";
-import { bigint, boolean, doublePrecision, index, integer, jsonb, pgTable, primaryKey, smallint, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { bigint, boolean, date, doublePrecision, index, integer, jsonb, pgTable, primaryKey, smallint, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { WEBHOOK_PROVIDERS } from "../sources/providers.ts";
 
 const id = () => uuid("id").primaryKey().default(sql`uuidv7()`);
@@ -499,4 +499,73 @@ export const configApplyReceipts = pgTable("config_apply_receipts", {
 }, (t) => [
   primaryKey({ columns: [t.workspaceId, t.idempotencyKey] }),
   index("config_apply_receipts_created_ix").on(t.workspaceId, t.createdAt.desc()),
+]);
+
+/**
+ * Attribution facts of a paid order, read from its cart attributes. One row for each order, written once from the first signed copy and never updated, and never part of the order's event.
+ * Only order-attribution.ts reads it, through the view order_attribution_readable. The hash columns are what refusals and erasure tombstones are matched by (keyed like the tombstones).
+ * Prune empties a fact that the view hides (scope 'none', every value and hash null) and keeps its key, so a later copy of the order cannot insert a readable fact.
+ */
+export const orderAttribution = pgTable("order_attribution", {
+  workspaceId: workspaceFk(),
+  /** The canonical order id, the one ingest correlates an order by (properties.order_id of the purchase). */
+  orderId: text("order_id").notNull(),
+  /** The stated scope: the strictest of the cart, the order's own consent and Global Privacy Control. 'none' is below analytics, or a fact that prune emptied. */
+  scope: text("scope", { enum: ["analytics", "marketing", "none"] }).notNull(),
+  visitorId: text("visitor_id"),
+  checkoutId: text("checkout_id"),
+  touches: jsonb("touches").$type<Record<string, unknown>[]>(),
+  clickIds: jsonb("click_ids").$type<Record<string, string>>(),
+  orderHash: text("order_hash"),
+  checkoutHash: text("checkout_hash"),
+  visitorHash: text("visitor_hash"),
+  /** Erasure hashes of every identity value the first copy carried: every email and phone of the order, its customer, and its addresses, the customer id and the device. */
+  personHashes: text("person_hashes").array().notNull().default(sql`'{}'::text[]`),
+  /** A hash of the cart as received. A later copy that differs in any hash or in the time of the order is refused (copies must agree). */
+  cartHash: text("cart_hash"),
+  clickHash: text("click_hash"),
+  /** When the order happened (its own time), which a withdrawal's cut-off is compared with. */
+  orderedAt: ts("ordered_at").notNull(),
+  receivedAt: ts("received_at").notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.workspaceId, t.orderId] }),
+  index("order_attribution_received_ix").on(t.workspaceId, t.receivedAt, t.orderId),
+  index("order_attribution_order_hash_ix").on(t.workspaceId, t.orderHash),
+  index("order_attribution_checkout_hash_ix").on(t.workspaceId, t.checkoutHash),
+  index("order_attribution_visitor_hash_ix").on(t.workspaceId, t.visitorHash),
+  index("order_attribution_person_ix").using("gin", t.personHashes),
+]);
+
+/**
+ * What a shopper refused, withdrew or stated for ad credit. Rows are only added and the first write of a row wins. A row hides the facts of its subject ordered at or before covers_until (the same millisecond counts: both times are kept in milliseconds)
+ * ('infinity' is permanent: one row for each subject and scope, source ''). `scope` is the consent withdrawn: analytics hides the fact, marketing its click ids.
+ * A dated row belongs to the message that stated it (a hash of its source and message id). Erasure tombstones act as permanent refusals in the view and are not copied here.
+ */
+export const attributionRefusals = pgTable("attribution_refusals", {
+  workspaceId: workspaceFk(),
+  /** `closed` is the system's own refusal of one order (a later copy that differs, and prune before it empties or removes a fact); the view matches it against the order of the fact alone. */
+  kind: text("kind", { enum: ["order", "checkout", "visitor", "closed"] }).notNull(),
+  subjectHash: text("subject_hash").notNull(),
+  scope: text("scope", { enum: ["analytics", "marketing"] }).notNull(),
+  source: text("source").notNull(),
+  coversUntil: ts("covers_until").notNull(),
+  createdAt: ts("created_at").notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.workspaceId, t.kind, t.subjectHash, t.scope, t.source] }),
+  index("attribution_refusals_compact_ix").on(t.createdAt).where(sql`covers_until < 'infinity'`),
+]);
+
+/**
+ * What a message named together with an order or a checkout. An anchor is the hash of an order or checkout, a key the hash of anything else the message names (a person key, a visitor, or the other anchor).
+ * Rows are only added, from the message alone. The view follows the links from a fact's order and checkout to every key it reaches. Prune removes a link past the retention of facts when no fact can reach its anchor.
+ */
+export const attributionLinks = pgTable("attribution_links", {
+  workspaceId: workspaceFk(),
+  anchorHash: text("anchor_hash").notNull(),
+  keyHash: text("key_hash").notNull(),
+  /** The day (UTC) on which a message stated the link. One row for each link for each day: prune forgets each row by its own day. */
+  day: date("day").notNull(),
+}, (t) => [
+  primaryKey({ columns: [t.workspaceId, t.anchorHash, t.keyHash, t.day] }),
+  index("attribution_links_day_ix").on(t.day),
 ]);

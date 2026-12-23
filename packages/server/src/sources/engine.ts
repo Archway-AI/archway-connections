@@ -5,11 +5,16 @@
 //   refunds/create       -> refund              event_id refund_<order id>_<refund id>   (the refund id from the body; else the body's updated_at; else a hash of the body)
 //   customers/create     -> customer_created    event_id customer_<customer id>
 //   checkouts/abandoned  -> checkout_abandoned  event_id checkout_abandoned_<cart id>
+// A paid order's cart attributes (`note_attributes`) never change its event. They come back beside it as `cart`, for the order_attribution table (see cart-attributes.ts).
 // Only the body is signed. The topic and webhook-id headers are not, so the webhook id is never used, an event id is built from the body alone, and a body is accepted only while its own signed
 // timestamp (processed_at, else updated_at, else created_at) is inside the replay window.
 // Anything else is acknowledged and ignored. Money arrives as minor-unit strings (`totalMinor`, `amountMinor`) or Shopify's decimal strings (`total_price`).
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { toMinor } from "@archwayai/connections-spec";
+import { ConsentBlock, toMinor } from "@archwayai/connections-spec";
+import type { ConsentScope } from "@archwayai/connections-spec";
+import { idForms, idText, readableTime } from "../attribution-id.ts";
+import { readCartAttributes } from "./cart-attributes.ts";
+import type { CartAttributes } from "./cart-attributes.ts";
 
 type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj | undefined => (v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : undefined);
@@ -30,6 +35,20 @@ export function verifyShopifyHmac(rawBody: string, header: string | undefined, s
 export const signShopifyBody = (rawBody: string, secret: string): string => createHmac("sha256", secret).update(rawBody, "utf8").digest("base64");
 
 export const ENGINE_TOPICS = ["orders/paid", "refunds/create", "customers/create", "checkouts/abandoned"] as const;
+/** The topics of a signed Shopify-shaped body that attribution reads: the engine's own, and the ones that only the webhook route of the shop provider accepts. */
+export const SIGNED_TOPICS = [...ENGINE_TOPICS, "orders/create", "customers/update", "checkouts/create", "checkouts/update"] as const;
+
+/** The signed time of a body, as text: `processed_at`, else `updated_at`, else `created_at`. It decides the replay window and whether the body carries a signed time. */
+const signedTimeText = (p: Obj): string | undefined => str(p.processed_at) ?? str(p.updated_at) ?? str(p.created_at);
+
+/**
+ * The time that a topic gives its event, as text: the signed time, else now, and for `checkouts/abandoned` the body's `lastActivityAt` before them. The mapper (`engineEventFrom`) and the reader of
+ * what a body states (`engineBodyOf`) both take the time of the event from this one function, so a denial in a body takes effect at the time of its event. The signed time stays as it is (`signedTimeText`).
+ */
+export function eventTimeOf(topic: string, p: Obj, now: Date): string {
+  const signed = signedTimeText(p) ?? now.toISOString();
+  return topic === "checkouts/abandoned" ? str(p.lastActivityAt) ?? signed : signed;
+}
 
 /** The Archway block the engine may add to a payload so the router can attribute and gate the event. Absent today (see the report). */
 function archwayBlock(p: Obj) {
@@ -72,7 +91,7 @@ function traitsOf(p: Obj) {
 }
 
 export type EngineMapped =
-  | { event: unknown; ownConsent: boolean; orderId?: string; refundId?: string }
+  | { event: unknown; ownConsent: boolean; orderId?: string; refundId?: string; cart?: CartAttributes }
   | { rejected: string; code: string; orderId?: string; refundId?: string }
   | null;
 
@@ -109,10 +128,168 @@ function isShopifyRefundShape(p: Obj): boolean {
   return false;
 }
 
+/** What the signed body of a post says about attribution, read from the body alone, whatever the mapper makes of it. */
+export type EngineBody = {
+  /** The order and the checkout that the event of the body carries. */
+  orderId?: string;
+  checkoutId?: string;
+  /** Every order and checkout that the body names, under every field that either mapper or the browser uses to name them. */
+  orderIds: string[];
+  checkoutIds: string[];
+  /** The consent the body states for itself, when it is one of the four scopes. */
+  consent?: ConsentScope;
+  /** The body states a consent for itself (`archway.consent_scope`, or `consent_scope`) that is not one of the four scopes, or its cart holds a consent or an Archway attribute that cannot be read: what the body names is refused, its visitor too. */
+  unreadable?: boolean;
+  /** The cart attributes of a body that state a consent, or hold something of the Archway that cannot be read (see cart-attributes.ts). */
+  cart?: CartAttributes;
+  /** Every identity value the body carries, wherever it sits (see identityValuesOf): the visitor of its Archway block, every customer id, email and phone. */
+  identity: IdentityValues & { /** The visitor of the Archway block, in every form that a reader may know it by (see `idForms`). */ visitors: string[] };
+  /** The time the mapper gives the event: the signed time, else now. */
+  occurredAt: string;
+  /** The body carries a signed time (processed_at, else updated_at, else created_at). */
+  signed: boolean;
+  /** The topic is one of an order (`orders/paid`, `orders/create`): the `id` of the body is its order. */
+  orderTopic: boolean;
+};
+
+/** The old readings that the tests switch back on to show that the sets notice them (see `attributionBreak`). */
+export type OldReading = "shapes" | "cartlimit" | undefined;
+
+const idsOf = (...values: (string | undefined)[]): string[] => [...new Set(values.filter((v): v is string => v !== undefined))];
+
+const ORDER_TOPICS: readonly string[] = ["orders/paid", "orders/create"];
+/** The topics under which the `id` of a body may be an order: an order, and a refund (a refund of the older shape has the order as its `id`). */
+const ID_IS_ORDER: readonly string[] = [...ORDER_TOPICS, "refunds/create"];
+const CHECKOUT_TOPICS: readonly string[] = ["checkouts/abandoned", "checkouts/create", "checkouts/update"];
+const forms = (...values: unknown[]): string[] => idsOf(...values.flatMap(idForms));
+
+/**
+ * The orders and checkouts that a body names, whatever its shape. Statements are read loosely: every field that names an order or a checkout under any shape counts on every topic (`order_id`, and the
+ * checkout fields `checkout_token`, `checkout_id`, `checkoutId` and `token`), and the topic decides only which of `id` is an order (an order, a refund), a checkout (a checkout) or a customer (neither). The
+ * order and the checkout that the event of the body carries are the ones that the mapper reads.
+ */
+function namesOf(topic: string, p: Obj): { orderId?: string; checkoutId?: string; orderIds: string[]; checkoutIds: string[]; orderTopic: boolean } {
+  const orderTopic = ORDER_TOPICS.includes(topic);
+  const orderIds = forms(p.order_id, ...(ID_IS_ORDER.includes(topic) ? [p.id] : []));
+  const checkoutIds = forms(p.checkout_token, p.checkout_id, p.checkoutId, p.token, ...(CHECKOUT_TOPICS.includes(topic) ? [p.id] : []));
+  const orderId = orderTopic ? idText(p.id) : topic === "refunds/create" ? idText(p.order_id) ?? idText(p.id) : undefined;
+  const checkoutId = orderTopic ? idText(p.checkout_token) : CHECKOUT_TOPICS.includes(topic) ? idText(p.checkoutId) ?? idText(p.token) ?? checkoutIds[0] : undefined;
+  return { orderId, checkoutId, orderIds: orderId && !orderIds.includes(orderId) ? [orderId, ...orderIds] : orderIds, checkoutIds, orderTopic };
+}
+
+/** The reading of the names before every shape was read: a body of the shape of a refund names the order of the refund only, and reads no cart. Tests only. */
+function shapedNamesOf(topic: string, p: Obj): { orderId?: string; checkoutId?: string; orderIds: string[]; checkoutIds: string[]; orderTopic: boolean; refund: boolean } {
+  const names = namesOf(topic, p);
+  if ((topic === "orders/paid" || topic === "orders/create") && isShopifyRefundShape(p)) return { orderId: str(p.order_id), orderIds: idsOf(str(p.order_id)), checkoutIds: [], orderTopic: false, refund: true };
+  return { ...names, refund: false };
+}
+
+/** More distinct values of one kind than this is not an honest body. The body is then not read in full, and the step refuses the order and checkout that it names. */
+const MAX_IDENTITY_VALUES = 50;
+
+const isEmailKey = (k: string): boolean => k === "email" || k.endsWith("_email") || k.endsWith("Email");
+const isPhoneKey = (k: string): boolean => k === "phone" || k.endsWith("_phone") || k.endsWith("Phone");
+
+export type IdentityValues = { userIds: string[]; emails: string[]; phones: string[]; /** A kind had more distinct values than the limit: the values are those found before it. */ overflow: boolean };
+
+/**
+ * Every identity value of a body, wherever it sits: a value under the key `email` or a key that ends in `_email` or `Email`, the same for `phone`, a value under `customer_id` or `customerId`, and the `id` of an
+ * object under the key `customer`. The walk goes through every object and array of the body, however deep or long (the body is at most 512 KB), and it keeps no stack of calls, so no body can overflow it.
+ * The one limit is on the values: more than 50 distinct values of one kind set `overflow`. The top-level `user_id` of a Shopify body is a staff account and is not read; the Archway block has its own `user_id`,
+ * which is the shopper's. The `id` of a customer body (`customers/create`, `customers/update`) is the customer id.
+ */
+export function identityValuesOf(topic: string, p: Obj): IdentityValues {
+  const users = new Set<string>();
+  const emails = new Set<string>();
+  const phones = new Set<string>();
+  let overflow = false;
+  const take = (into: Set<string>, v: unknown): void => {
+    for (const s of idForms(v)) if (into.size < MAX_IDENTITY_VALUES || into.has(s)) into.add(s); else overflow = true;
+  };
+  const stack: unknown[] = [p];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (Array.isArray(node)) { for (const item of node) if (item && typeof item === "object") stack.push(item); continue; }
+    const o = obj(node);
+    if (!o) continue;
+    for (const [k, v] of Object.entries(o)) {
+      if (isEmailKey(k)) take(emails, v);
+      else if (isPhoneKey(k)) take(phones, v);
+      else if (k === "customer_id" || k === "customerId") take(users, v);
+      else if (k === "customer") take(users, obj(v)?.id);
+      if (v && typeof v === "object") stack.push(v);
+    }
+  }
+  if (topic === "customers/create" || topic === "customers/update") take(users, p.id);
+  take(users, obj(p.archway)?.user_id);
+  return { userIds: [...users], emails: [...emails], phones: [...phones], overflow };
+}
+
+/** The identity values of several readings of one body (see `bodyReadings`), added together. */
+export function identityValuesOfReadings(topic: string, readings: readonly unknown[]): IdentityValues {
+  const all = readings.map((r) => identityValuesOf(topic, obj(r) ?? {}));
+  const union = (pick: (v: IdentityValues) => string[]): string[] => [...new Set(all.flatMap(pick))];
+  return { userIds: union((v) => v.userIds), emails: union((v) => v.emails), phones: union((v) => v.phones), overflow: all.some((v) => v.overflow) };
+}
+
+/**
+ * The consent that a body states for itself: its scope when it is one of the four, and whether a consent is present and is not one (it cannot be read). The place is chosen by presence, not by value:
+ * `archway.consent_scope` when the Archway block has that member, else `consent_scope`. A member that is present and holds `null` is a consent that cannot be read, as `consent: null` of a batch is; only a
+ * member that is absent states nothing.
+ */
+function bodyConsent(p: Obj): { scope?: ConsentScope; unreadable: boolean } {
+  const archway = obj(p.archway);
+  const given = archway && Object.hasOwn(archway, "consent_scope") ? archway.consent_scope : p.consent_scope;
+  if (given === undefined) return { unreadable: false };
+  if (given === null) return { unreadable: true };
+  // A scope that is present and that `str` reads as nothing (`false`, `true`, an empty or blank text, an object, a list) cannot be read: `{ scope: undefined }` would parse as the default `unknown` and take effect at the time of the event.
+  const text = str(given);
+  if (text === undefined) return { unreadable: true };
+  const parsed = ConsentBlock.safeParse({ scope: text });
+  return parsed.success ? { scope: parsed.data.scope, unreadable: false } : { unreadable: true };
+}
+
+/**
+ * Reads a body that parses as JSON. It never throws and never looks at what the mapper rejects. `readings` are the readings of the body (see `bodyReadings`): the first is the primary one, and the names
+ * and identity values of the others are added to it, so an id above 2^53 is known by the digits that the sender wrote and by the digits that every other reader of the body keeps.
+ */
+export function engineBody(topic: string, readings: readonly unknown[], now: Date, old?: OldReading, eventAt?: string): EngineBody | undefined {
+  const bodies = readings.flatMap((payload) => { const one = engineBodyOf(topic, payload, now, old, eventAt); return one ? [one] : []; });
+  if (bodies.length === 0) return undefined;
+  const [first, ...rest] = bodies as [EngineBody, ...EngineBody[]];
+  if (rest.length === 0) return first;
+  const union = (pick: (b: EngineBody) => string[]): string[] => idsOf(...bodies.flatMap(pick));
+  return {
+    ...first, orderIds: union((b) => b.orderIds), checkoutIds: union((b) => b.checkoutIds),
+    identity: { visitors: union((b) => b.identity.visitors), userIds: union((b) => b.identity.userIds), emails: union((b) => b.identity.emails), phones: union((b) => b.identity.phones), overflow: bodies.some((b) => b.identity.overflow) },
+  };
+}
+
+/** `eventAt` is the time of the event for a post of the webhook route, which takes it from its own authentication (`updated_at`, then `processed_at`, then `created_at`, and fresh): the route's time, not the mapper's of the engine. */
+function engineBodyOf(topic: string, payload: unknown, now: Date, old?: OldReading, givenAt?: string): EngineBody | undefined {
+  const p = obj(payload);
+  if (!p || !(SIGNED_TOPICS as readonly string[]).includes(topic)) return undefined;
+  const given = bodyConsent(p);
+  const shaped = old === "shapes" ? shapedNamesOf(topic, p) : undefined;
+  const names = shaped ?? namesOf(topic, p);
+  // The signed time (the replay window and the fact) and the time of the event (the mapper's, see `eventTimeOf`) are two things. A time of the event that cannot be read is the time of receipt.
+  const signedAt = signedTimeText(p);
+  const ms = signedAt ? Date.parse(signedAt) : NaN;
+  const eventAt = givenAt ?? eventTimeOf(topic, p, now);
+  const cart = shaped?.refund ? undefined : readCartAttributes(p, Number.isNaN(ms) ? now.getTime() : ms, old === "cartlimit" ? 100 : undefined);
+  const identity = identityValuesOf(topic, p);
+  return {
+    orderId: names.orderId, checkoutId: names.checkoutId, orderIds: names.orderIds, checkoutIds: names.checkoutIds, ...(given.scope ? { consent: given.scope } : {}), ...(given.unreadable || cart?.unreadable ? { unreadable: true } : {}),
+    ...(cart?.consentScope ? { cart } : {}),
+    identity: { visitors: idForms(obj(p.archway)?.client_id), ...identity },
+    occurredAt: readableTime(eventAt) ? eventAt : now.toISOString(), signed: !Number.isNaN(ms), orderTopic: names.orderTopic,
+  };
+}
+
 /** The signed timestamp of a payload, if it carries one. */
 export function signedTimestamp(payload: unknown): Date | undefined {
   const p = obj(payload);
-  const text = str(p?.processed_at) ?? str(p?.updated_at) ?? str(p?.created_at);
+  const text = p ? signedTimeText(p) : undefined;
   const ms = text ? Date.parse(text) : NaN;
   return Number.isNaN(ms) ? undefined : new Date(ms);
 }
@@ -224,7 +401,7 @@ export function engineEventFrom(topic: string, payload: unknown, now: Date): Eng
     consent: a.consentScope ? { scope: a.consentScope } : undefined,
   };
   const ownConsent = !!a.consentScope;
-  const at = str(p.processed_at) ?? str(p.updated_at) ?? str(p.created_at) ?? now.toISOString();
+  const at = eventTimeOf(topic, p, now);
   if (topic === "orders/paid") {
     const id = str(p.id);
     if (!id) return null;
@@ -235,7 +412,8 @@ export function engineEventFrom(topic: string, payload: unknown, now: Date): Eng
       return { rejected: "order totals disagree", code: "order_amount_conflict", orderId: sanitizeEngineId(id) };
     }
     const value = minor ?? converted;
-    return { ownConsent, orderId: id, event: { ...common, event_id: `purchase_${id}`, event_name: "purchase", occurred_at: at, identity: { ...common.identity, user_id: str(obj(p.customer)?.id) }, traits: traitsOf(p), properties: { order_id: id, order_number: str(p.order_number) ?? str(p.number), currency, value_minor: value, order_total_minor: value, ...presentmentTotal(p, currency), checkout_id: str(p.checkout_token), items: lineItems(p, currency) } } };
+    const cart = readCartAttributes(p, Date.parse(at) || now.getTime());
+    return { ownConsent, orderId: id, ...(cart.consentScope ? { cart } : {}), event: { ...common, event_id: `purchase_${id}`, event_name: "purchase", occurred_at: at, identity: { ...common.identity, user_id: str(obj(p.customer)?.id) }, traits: traitsOf(p), properties: { order_id: id, order_number: str(p.order_number) ?? str(p.number), currency, value_minor: value, order_total_minor: value, ...presentmentTotal(p, currency), checkout_id: str(p.checkout_token), items: lineItems(p, currency) } } };
   }
   if (topic === "refunds/create") {
     if (isShopifyRefundShape(p)) return mapShopifyRefund(p, common, ownConsent, at);
@@ -260,7 +438,7 @@ export function engineEventFrom(topic: string, payload: unknown, now: Date): Eng
   if (topic === "checkouts/abandoned") {
     const cart = str(p.cartId) ?? str(p.cart_id) ?? str(p.token);
     if (!cart) return null;
-    return { ownConsent, event: { ...common, event_id: `checkout_abandoned_${cart}`, event_name: "checkout_abandoned", occurred_at: str(p.lastActivityAt) ?? at, traits: traitsOf(p), properties: { cart_id: cart, checkout_id: str(p.checkoutId) ?? str(p.token) } } };
+    return { ownConsent, event: { ...common, event_id: `checkout_abandoned_${cart}`, event_name: "checkout_abandoned", occurred_at: at, traits: traitsOf(p), properties: { cart_id: cart, checkout_id: str(p.checkoutId) ?? str(p.token) } } };
   }
   return null;
 }
