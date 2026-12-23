@@ -19,7 +19,7 @@ const later = (minutes: number) => () => new Date(Date.now() + minutes * 60_000)
 async function setup(ctx: TestContext, cdpEnabled: boolean) {
   const t = await createTestApp({ cdpEnabled });
   ctx.after(() => t.drop());
-  const app = createApp({ ...t.deps, shopifyShellSecret: SECRET });
+  const app = createApp({ ...t.deps, shopifyShellSecret: SECRET, shopifyAppProfiles: true });
   const post = async (action: string, body: object) => {
     const path = `/v1/host/shopify/shell/${action}`;
     const raw = JSON.stringify(body);

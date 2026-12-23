@@ -67,6 +67,11 @@ export type Deps = {
   notifier?: Notifier;
   /** Optional CDP, Unified JourneyEngine, and In-App / Bell Inbox capability. Default false (routing-only Connections install). */
   cdpEnabled?: boolean;
+  /**
+   * Build CDP profiles from the public Shopify app's stores too. Default false, and no environment variable sets it:
+   * customer redaction does not cover every case in the graph yet. See "Profiles" in docs/shopify-app-bridge.md.
+   */
+  shopifyAppProfiles?: boolean;
   /** Deployment-owned hostname reserved for shared short links. */
   linksSharedHost?: string;
   /** Explicit loopback fixtures. Never populated by HTTP requests or environment configuration. */
