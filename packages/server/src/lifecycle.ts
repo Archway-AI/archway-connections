@@ -388,7 +388,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         ? sql` OR EXISTS (SELECT 1 FROM unnest(person_keys) pk WHERE pk LIKE 'uid:%' AND lower(btrim(substring(pk from 5))) = ANY(${pgTextArray(erasedUuidList)}))`
         : sql``;
     const ownOnly = o.keepOtherPeople
-      ? sql` AND (NOT EXISTS (SELECT 1 FROM unnest(person_keys) pk WHERE pk NOT LIKE 'iid:%')
+      ? sql` AND ((NOT EXISTS (SELECT 1 FROM unnest(person_keys) pk WHERE pk NOT LIKE 'iid:%') AND NOT ${serverOrder})
           OR person_keys && ${pgTextArray(allExpandedKeys.filter((k) => !k.startsWith("iid:")))}${eventPaddedUid}${uuidEventOverlap})`
       : sql``;
     const foundRes = await tx.db.execute<{ id: string; event_id: string; person_keys: string[] }>(
@@ -601,6 +601,9 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
   return { receipt_id: receipt!.id, status, events_deleted: done.events, deliveries_cancelled: done.cancelled, stopped_before_send: done.stopped, in_flight_cancelled: done.sending, sinks };
 }
 
+/** A server's order or refund is never an anonymous visit, also when the only key it holds is a browser's: the order can reach the server before the browser does. */
+const serverOrder = sql`(${events.trust} >= 2 AND (${events.eventId} LIKE 'purchase!_%' ESCAPE '!' OR ${events.eventId} LIKE 'refund!_%' ESCAPE '!'))`;
+
 /** The delivery log rows of erased events. A delivery of a stored event that stays under the same event id keeps its rows. */
 async function deleteLogRows(deps: Deps, workspaceId: string, eventIds: string[], erasing: SQL): Promise<void> {
   const ids = sql`${sql.param(eventIds)}::text[]`;
@@ -672,6 +675,7 @@ export async function eraseAnonymousVisits(
     eq(events.workspaceId, workspaceId),
     arrayOverlaps(events.personKeys, browsers),
     sql`NOT EXISTS (SELECT 1 FROM unnest(${events.personKeys}) AS k WHERE k NOT LIKE 'iid:%')`,
+    sql`NOT ${serverOrder}`,
   );
   const eventIds = (await deps.db.select({ eventId: events.eventId }).from(events).where(match)).map((r) => r.eventId);
   if (eventIds.length === 0) return 0;

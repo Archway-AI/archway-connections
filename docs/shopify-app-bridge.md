@@ -97,8 +97,12 @@ identify someone else stay, also when they share a browser or an event ID with w
 ID alone never takes a row that names another person, in Postgres or in the copies. It finds the buyer's orders from the request's list and from the customer hash that an order
 keeps when it has no customer ID, so it does not depend on the list.
 
+A server's order or refund is removed only by its order ID or by a key that names the buyer, not as part of a browser's
+visits. An order stored with no customer ID and no customer hash therefore stays unless the request lists it.
+
 With the identity graph on (CDP), a browser ID belongs to the first buyer seen on it. After that buyer is redacted,
-later events that carry the browser ID are refused, also when another person uses the browser.
+events and orders that carry the browser ID are refused, also another person's. This includes a later refund of another
+buyer's order that is already stored.
 
 While a store is being erased, `provision` and `order-event` answer `503 shop_erasing`. The store can be provisioned
 again as a new workspace once the erasure completes. A copy outside Postgres that keeps failing keeps the store in this

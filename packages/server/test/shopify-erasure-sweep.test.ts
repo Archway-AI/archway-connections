@@ -137,6 +137,8 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
   // Buyer A and buyer B share one browser. B's anonymous pixel checkout and B's paid order have one event id.
   const runs = [
     { name: "runs through", cdp: true, merged: false, stop: undefined },
+    { name: "both orders reach the server before the browser", cdp: true, merged: false, stop: undefined, orderFirst: true },
+    { name: "orders first, ClickHouse rows merged, no identity graph", cdp: false, merged: true, stop: undefined, orderFirst: true },
     { name: "runs through, ClickHouse rows merged, no identity graph", cdp: false, merged: true, stop: undefined },
     { name: "stops between the ClickHouse log delete and the event delete", cdp: true, merged: true, stop: "between-deletes" },
     { name: "stops after ClickHouse, before the Postgres delete", cdp: true, merged: false, stop: "after-sink" },
@@ -168,10 +170,11 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
       const paid = (order: string, customer: number) => post("order-event", { ...store, installationGeneration: 1, topic: "orders/paid",
         body: JSON.stringify({ id: Number(order), currency: "USD", total_price: "25.00", processed_at: ago(60_000), checkout_token: `tok-${order}`, customer: { id: customer }, line_items: [] }) });
       await pixel({ event_id: `view_${i}_0001`, event_name: "page_viewed" });
-      await completed(mine);
-      await paid(mine, 7001);
-      await completed(theirs);
-      await paid(theirs, 7002);
+      for (const [order, customer] of [[mine, 7001], [theirs, 7002]] as const) {
+        if ("orderFirst" in run) await paid(order, customer);
+        await completed(order);
+        if (!("orderFirst" in run)) await paid(order, customer);
+      }
       await post("order-event", { ...store, installationGeneration: 1, topic: "order_transactions/create",
         body: JSON.stringify({ id: Number(`9${theirs}`), order_id: Number(theirs), kind: "refund", status: "success", amount: "5.00", currency: "USD", processed_at: ago(1000) }) });
       await drain(live);
@@ -194,10 +197,12 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
       });
       const total = (list: string[][]) => list.reduce((sum, [id, , value]) => sum + (id!.startsWith("refund_") ? -1 : id!.startsWith("purchase_") ? 1 : 0) * Number(value), 0);
       const before = await inPostgres();
-      const kept = before.events.filter(([id, user]) => id!.includes(theirs) && user === "7002").sort();
+      // The server's order and refund. An order that arrived first names no buyer, so they are told by their trust.
+      const kept = (await t.pool.query("select event_id, payload->'identity'->>'user_id' as user_id, payload->'properties'->>'value_minor' as value from events where workspace_id = $1 and trust = 2 and event_id like $2 order by event_id", [workspaceId, `%_${theirs}%`])).rows
+        .map((r) => [r.event_id as string, (r.user_id ?? "\\N") as string, (r.value ?? "\\N") as string]);
       assert.equal(kept.length, 2, JSON.stringify(before.events));
-      // Before anything is erased the copy holds B's rows under B's key, merged or not.
-      const theirCopy = await chRows(target, `SELECT event_id FROM events FINAL WHERE workspace_id = '${workspaceId}' AND has(person_keys, 'uid:7002') ORDER BY event_id`);
+      // Before anything is erased the copy holds B's server rows, merged or not.
+      const theirCopy = await chRows(target, `SELECT event_id FROM events FINAL WHERE workspace_id = '${workspaceId}' AND trust = 2 AND (position(event_id, '${theirs}') > 0 OR event_id = 'purchase_${pruned}') ORDER BY event_id`);
       assert.deepEqual(theirCopy.map(([id]) => id), [`purchase_${pruned}`, `purchase_${theirs}`, `refund_${theirs}_9${theirs}`]);
       const theirLog = before.log.filter((line) => line.includes(theirs));
       assert.ok(theirLog.length >= 2, "the other buyer's deliveries are logged");
@@ -220,6 +225,10 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
       const at = (minutes: number) => ({ ...deps, now: () => new Date(Date.now() + minutes * 60_000) });
       const redact = () => post("redact-customer", { ...store, body: JSON.stringify({ customer: { id: 7001 }, orders_to_redact: [Number(mine)] }) });
       const older = [`purchase_${pruned}`, "\\N", "900"];
+      // The identity graph's own record of orders.
+      const commerce = async () => (await t.pool.query("select to_jsonb(o) as row from commerce_orders o where workspace_id = $1 order by 1", [workspaceId])).rows
+        .map((r) => JSON.stringify(r.row)).filter((row) => row.includes(theirs));
+      const theirOrders = await commerce();
       const check = async (when: string) => {
         const [pg, copy] = [await inPostgres(), await inClickHouse()];
         assert.deepEqual(pg.events, kept, `Postgres events ${when}`);
@@ -228,6 +237,7 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
         assert.equal(total(copy.events), 2900, `ClickHouse totals ${when}`);
         assert.deepEqual(pg.log, theirLog, `Postgres delivery log ${when}`);
         assert.deepEqual(copy.log, theirLog, `ClickHouse delivery log ${when}`);
+        assert.deepEqual(await commerce(), theirOrders, `commerce orders ${when}`);
       };
 
       await redact();

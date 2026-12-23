@@ -90,7 +90,7 @@ export async function eraseWorkspaceFromClickHouse(ch: ClickHouseTarget, workspa
  */
 export async function eraseFromClickHouse(ch: ClickHouseTarget, o: { personKeys: readonly string[]; workspaceId: string; eventIds?: readonly string[]; /** Every purchase and refund of these orders, whether or not Postgres still holds it. */ orderIds?: readonly string[]; /** Limits what the person keys match, not the event or order ids. */ receivedBefore?: Date; purge?: boolean;
   /**
-   * Rows that name someone else stay, unless they also hold one of the other person keys: an `iid:` key or an event id takes only rows with no key but `iid:`.
+   * Rows that name someone else stay, unless they also hold one of the other person keys: an `iid:` key or an event id takes only rows with no key but `iid:`, and never a server's order or refund.
    * Order ids still take every row of the order. Several rows can share one event id (two sources name an order `purchase_<order>`), so this is decided row by row.
    */
   keepOtherPeople?: boolean }): Promise<ErasureReceipt> {
@@ -114,7 +114,8 @@ export async function eraseFromClickHouse(ch: ClickHouseTarget, o: { personKeys:
     ...exactly(uniqueKeys.filter((k) => k.startsWith("iid:"))),
     ...batches(trimmedIids).map((b) => `arrayExists(pk -> startsWith(pk, 'iid:') AND trimBoth(substring(pk, 5)) IN [${list(b)}], person_keys)`),
   ];
-  const namesNobody = "NOT arrayExists(pk -> NOT startsWith(pk, 'iid:'), person_keys)";
+  // A server's order or refund is never an anonymous visit, also when the only key it holds is a browser's: the order can reach the server before the browser does.
+  const namesNobody = "(NOT arrayExists(pk -> NOT startsWith(pk, 'iid:'), person_keys) AND NOT (trust >= 2 AND (startsWith(event_id, 'purchase_') OR startsWith(event_id, 'refund_'))))";
   const theirs = o.keepOtherPeople ? ` AND (${[namesNobody, ...personClauses].join(" OR ")})` : "";
   const keyClauses = [...personClauses, ...browserClauses.map((clause) => (o.keepOtherPeople ? `(${clause}) AND ${namesNobody}` : clause))];
   if (o.receivedBefore) {
