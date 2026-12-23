@@ -189,7 +189,11 @@ CREATE INDEX IF NOT EXISTS cdp_custom_object_records_profile_ix
 
 
 -- ===== Section: journey runtime =====
--- (no DDL yet)
+-- An enrollment that must happen once per occurrence (a date trigger's day) carries an enrollment_key. entry_seq counts a
+-- profile's entries per (journey, correlation key) and lets a journey with re-entry enroll the same profile again.
+ALTER TABLE journey_runs ADD COLUMN IF NOT EXISTS enrollment_key text;
+CREATE UNIQUE INDEX IF NOT EXISTS journey_runs_enrollment_key_ux
+  ON journey_runs (workspace_id, journey_id, profile_id, enrollment_key) WHERE enrollment_key IS NOT NULL;
 
 
 

@@ -1,6 +1,8 @@
 // The body of a worker process: loop, ops server, graceful shutdown. `worker-main.ts` runs it with the real adapters; the chaos harness runs it with fake vendors.
 import { alertConfigFromEnv, evaluateAlerts } from "./alerts.ts";
 import { HttpCampaignsChannelActionPort } from "./cdp/campaigns-channel-port.ts";
+import { runDueCohortSyncs } from "./cdp/cohort-sync.ts";
+import { runDateJourneySweep } from "./cdp/journey-enroll.ts";
 import { newJourneyWorkerId, runJourneyWorkerCycle } from "./cdp/journey-worker.ts";
 import { materializeWorkspaceCdp } from "./cdp/materializer.ts";
 import { computeScores } from "./cdp/scores.ts";
@@ -105,6 +107,7 @@ export async function runWorkerProcess(deps: Deps, close: () => Promise<void>, e
   }
 
   startScoresRefresh(deps, env, abort.signal, scheduleNonOverlapping);
+  startCdpSchedules(deps, env, scheduleNonOverlapping);
 
   let stopping = false;
   const stop = (signal: string) => {
@@ -126,10 +129,43 @@ export async function runWorkerProcess(deps: Deps, close: () => Promise<void>, e
   console.log(JSON.stringify({ msg: "worker stopped" }));
 }
 
-/** CDP_SCORES_INTERVAL_MS turns the scheduled score refresh on. Unset, zero, negative, or CDP off means no refresh. */
+/** An opt-in CDP interval: unset, zero, negative, or CDP off means the job does not run. Shorter than `minMs` runs every `minMs`. */
+function cdpIntervalMs(env: Record<string, string | undefined>, name: string, cdpEnabled: boolean, minMs: number): number | undefined {
+  const every = numFromEnv(env, name);
+  return cdpEnabled && every !== undefined && every > 0 ? Math.max(minMs, every) : undefined;
+}
+
+/** CDP_SCORES_INTERVAL_MS turns the scheduled score refresh on. */
 export function scoresRefreshIntervalMs(env: Record<string, string | undefined>, cdpEnabled: boolean): number | undefined {
-  const every = numFromEnv(env, "CDP_SCORES_INTERVAL_MS");
-  return cdpEnabled && every !== undefined && every > 0 ? Math.max(10_000, every) : undefined;
+  return cdpIntervalMs(env, "CDP_SCORES_INTERVAL_MS", cdpEnabled, 10_000);
+}
+
+/**
+ * Opt-in CDP jobs, each turned on by its interval variable. Both are safe on several workers: cohort syncs hold fenced
+ * leases, and the date sweep enrolls each profile once per date property and day.
+ */
+export const CDP_SCHEDULES: readonly { readonly env: string; readonly minMs: number; readonly run: (deps: Deps) => Promise<unknown> }[] = [
+  { env: "CDP_COHORT_SYNC_INTERVAL_MS", minMs: 10_000, run: runDueCohortSyncs },
+  { env: "CDP_JOURNEY_DATE_SWEEP_INTERVAL_MS", minMs: 60_000, run: runDateJourneySweep },
+];
+
+/** Schedules the CDP jobs whose interval is set. Returns the variables of the jobs it scheduled. */
+export function startCdpSchedules(
+  deps: Deps,
+  env: Record<string, string | undefined>,
+  schedule: (intervalMs: number, run: () => Promise<void>) => void,
+  schedules = CDP_SCHEDULES,
+): string[] {
+  const started: string[] = [];
+  for (const job of schedules) {
+    const every = cdpIntervalMs(env, job.env, deps.cdpEnabled === true, job.minMs);
+    if (every === undefined) continue;
+    schedule(every, async () => {
+      await job.run(deps).catch((e: unknown) => deps.log?.({ level: "warn", msg: "cdp scheduled job failed", job: job.env, ...errorFacts(e) }));
+    });
+    started.push(job.env);
+  }
+  return started;
 }
 
 interface ScoresRefreshHooks {

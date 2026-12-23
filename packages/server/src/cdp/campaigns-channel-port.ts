@@ -1,7 +1,8 @@
 // HTTP ChannelActionPort bridging Connections' Unified JourneyEngine to Archway Campaigns'
-// `/internal/channels/send` & `/internal/channels/retract` boundary, plus direct local writes for `in_app_feed`.
+// `/internal/channels/send`, `/internal/channels/retract` and `/internal/coupons/allocate` boundary, plus direct local
+// writes for `in_app_feed`.
 import { createHash } from "node:crypto";
-import type { ChannelActionPort } from "@archwayai/connections-cdp";
+import type { ChannelActionPort, CouponAllocation } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
@@ -32,7 +33,27 @@ export function deterministicInAppMessageId(workspaceId: string, idempotencyKey:
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
+type CampaignsChannel = "email" | "sms" | "push";
+type ContextVars = Readonly<Record<string, unknown>>;
+
+const text = (vars: ContextVars, key: string): string | undefined => {
+  const value = vars[key];
+  return typeof value === "string" && value.trim() ? value : undefined;
+};
+const optional = (key: string, value: string | undefined) => (value === undefined ? {} : { [key]: value });
+
 export class HttpCampaignsChannelActionPort implements ChannelActionPort {
+  /** The fields each channel adds to `/internal/channels/send`. Email names no channel: Campaigns reads its absence as email. */
+  private readonly channelFields: Record<CampaignsChannel, (vars: ContextVars) => Record<string, unknown>> = {
+    email: (vars) => ({
+      subject: text(vars, "subject") ?? "Update from your store",
+      from_name: text(vars, "from_name") ?? this.defaultFromName,
+      from_email: text(vars, "from_email") ?? this.defaultFromEmail,
+    }),
+    sms: () => ({ channel: "sms" }),
+    push: (vars) => ({ channel: "push", ...optional("title", text(vars, "title")), ...optional("body", text(vars, "body")), ...optional("deep_link", text(vars, "deep_link")) }),
+  };
+
   private readonly db: Db;
   private readonly baseUrl: string | null;
   private readonly adminKey: string | null;
@@ -126,11 +147,7 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
       return { sendId: `inapp:${messageId}`, status: "delivered" };
     }
 
-    // 2. Email dispatches over the clean HTTP boundary to Archway Campaigns `/internal/channels/send`.
-    // Reject non-email external channels cleanly rather than misrouting SMS/push through the email endpoint.
-    if (req.channel !== "email") {
-      return { sendId: `unsupported:${req.channel}:${req.idempotencyKey}`, status: "skipped" };
-    }
+    // 2. Email, SMS and push dispatch over the HTTP boundary to Archway Campaigns `/internal/channels/send`.
     if (!this.baseUrl || !this.adminKey) {
       return { sendId: `unconfigured:${req.idempotencyKey}`, status: "deferred" };
     }
@@ -146,18 +163,6 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
       req.contextVars.__node_mode === "disabled"
         ? req.contextVars.__node_mode
         : undefined;
-    const subject =
-      typeof req.contextVars.subject === "string" && req.contextVars.subject.trim()
-        ? req.contextVars.subject
-        : "Update from your store";
-    const fromName =
-      typeof req.contextVars.from_name === "string" && req.contextVars.from_name.trim()
-        ? req.contextVars.from_name
-        : this.defaultFromName;
-    const fromEmail =
-      typeof req.contextVars.from_email === "string" && req.contextVars.from_email.trim()
-        ? req.contextVars.from_email
-        : this.defaultFromEmail;
 
     let res: Response;
     try {
@@ -176,9 +181,7 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
           node_id: req.nodeId,
           profile_id: req.profileId,
           template_version_id: req.templateVersionId,
-          subject,
-          from_name: fromName,
-          from_email: fromEmail,
+          ...this.channelFields[req.channel](req.contextVars),
           idempotency_key: req.idempotencyKey,
           ...(nodeMode ? { node_mode: nodeMode } : {}),
           ...(typeof req.contextVars.__exit_event === "string" ? { exit_event: req.contextVars.__exit_event } : {}),
@@ -220,6 +223,47 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
       return { sendId: req.idempotencyKey, status: "skipped" };
     }
     return { sendId: req.idempotencyKey, status: "suppressed" };
+  }
+
+  /**
+   * POST `/internal/coupons/allocate`. 200 `{ code }` is a code for this idempotency key, 404 or 409 means the pool has no
+   * code to give, and 429, 5xx, a timeout or no Campaigns configuration defer the tile. Any other answer is an error.
+   */
+  async allocateCoupon(req: Parameters<NonNullable<ChannelActionPort["allocateCoupon"]>>[0]): Promise<CouponAllocation> {
+    if (!this.baseUrl || !this.adminKey) return { status: "deferred" };
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.baseUrl}/internal/coupons/allocate`, {
+        method: "POST",
+        redirect: "error",
+        headers: { authorization: `Bearer ${this.adminKey}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          workspace_id: req.workspaceId,
+          pool_id: req.poolId,
+          profile_id: req.profileId,
+          flow_id: req.journeyId,
+          journey_run_id: req.journeyRunId,
+          node_id: req.nodeId,
+          idempotency_key: req.idempotencyKey,
+        }),
+        ...(this.timeoutMs > 0 ? { signal: AbortSignal.timeout(this.timeoutMs) } : {}),
+      });
+    } catch {
+      return { status: "deferred" };
+    }
+    if (res.status === 429 || res.status >= 500) {
+      await res.body?.cancel().catch(() => {});
+      return { status: "deferred" };
+    }
+    if (res.status === 404 || res.status === 409) {
+      await res.body?.cancel().catch(() => {});
+      return { status: "exhausted" };
+    }
+    const body = (await res.json().catch(() => null)) as { code?: unknown } | null;
+    if (!res.ok || typeof body?.code !== "string" || !body.code) {
+      throw new Error(`Campaigns /internal/coupons/allocate failed (${res.status})`);
+    }
+    return { status: "allocated", code: body.code };
   }
 
   async retract(sendId: string, reason: string, workspaceId?: string): Promise<void> {

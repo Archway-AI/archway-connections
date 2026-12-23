@@ -2,12 +2,17 @@ import { randomUUID } from "node:crypto";
 import { planWorkspaceAudiences } from "./audience-plan.ts";
 import type { SavedAudienceRow } from "./audience-plan.ts";
 import { and, eq, isNull, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
+import type pg from "pg";
+import type { Db } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { sources } from "../db/schema.ts";
 import { ingestRaw } from "../ingest.ts";
 import { reconcileCohorts } from "./cohort-sync.ts";
 import { loadDataGraphSnapshot, materializerLockKey } from "./data-graph.ts";
+import { enrollAudienceTransitions } from "./journey-enroll.ts";
+import type { AudienceTransitions } from "./journey-enroll.ts";
 
 const COHORT_SYSTEM_SOURCE_NAME = "__archway_cdp_cohorts";
 const COHORT_INGEST_CHUNK_SIZE = 100;
@@ -20,6 +25,8 @@ export interface MaterializeResult {
   readonly audience_entries: number;
   readonly audience_exits: number;
   readonly cohort_events_emitted: number;
+  /** Journey runs started by this pass's audience entries and exits. */
+  readonly journeys_enrolled: number;
 }
 
 type PgPoolClientLike = {
@@ -76,6 +83,7 @@ export async function materializeWorkspaceCdp(
     audiencesEvaluated: number;
     audienceEntries: number;
     audienceExits: number;
+    journeysEnrolled: number;
   };
 
   try {
@@ -236,6 +244,7 @@ export async function materializeWorkspaceCdp(
 
     let audienceEntries = 0;
     let audienceExits = 0;
+    const transitions: AudienceTransitions[] = [];
 
     for (const aud of orderedAudiences) {
       const baseParams = aud.compiled ? [...aud.compiled.params] : [];
@@ -275,6 +284,12 @@ export async function materializeWorkspaceCdp(
          WHERE is_now <> was_before`,
         [...baseParams, workspaceId, aud.audienceId, nowIso],
       );
+      transitions.push({
+        audienceId: aud.audienceId,
+        audienceName: aud.name,
+        entered: diffRes.rows.filter((row) => row.is_now).map((row) => String(row.profile_id)),
+        exited: diffRes.rows.filter((row) => !row.is_now).map((row) => String(row.profile_id)),
+      });
 
       for (const row of diffRes.rows) {
         const pid = String(row.profile_id);
@@ -319,6 +334,9 @@ export async function materializeWorkspaceCdp(
     }
 
     await reconcileCohorts(client, deps, workspaceId, graph, nowIso);
+    // In this transaction, so a committed audience transition and the journey runs it starts cannot part.
+    const txDb = drizzle(client as unknown as pg.PoolClient) as unknown as Db;
+    const journeysEnrolled = await enrollAudienceTransitions(txDb, workspaceId, transitions, nowIso);
 
     if (options.emitCohortEvents && cohortEventsToEmit.length > 0) {
       const evIds = cohortEventsToEmit.map((e) => String(e.event_id));
@@ -339,6 +357,7 @@ export async function materializeWorkspaceCdp(
       audiencesEvaluated: orderedAudiences.length,
       audienceEntries,
       audienceExits,
+      journeysEnrolled,
     };
   } catch (err) {
     if (inTx) await client.query("ROLLBACK").catch(() => {});
@@ -357,6 +376,7 @@ export async function materializeWorkspaceCdp(
     audience_entries: summary.audienceEntries,
     audience_exits: summary.audienceExits,
     cohort_events_emitted: cohortEventsEmitted,
+    journeys_enrolled: summary.journeysEnrolled,
   };
 }
 

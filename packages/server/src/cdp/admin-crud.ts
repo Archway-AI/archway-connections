@@ -516,8 +516,7 @@ export function mountAdminCdpCrudRoutes(
                 WHERE t.workspace_id = f.workspace_id
                   AND t.journey_id = f.journey_id
                   AND t.profile_id = ${toId}::uuid
-                  AND t.correlation_key = f.correlation_key
-                  AND t.entry_seq = f.entry_seq
+                  AND ((t.correlation_key = f.correlation_key AND t.entry_seq = f.entry_seq) OR t.enrollment_key = f.enrollment_key)
               )`,
       );
       await tx.db.execute(

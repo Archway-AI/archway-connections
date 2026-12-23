@@ -17,6 +17,7 @@ import { COOKIE_CONSENT_SOURCE, COOKIE_MARKETING_CHANNELS } from "./consent-chan
 import { linkGroups, logConflict, moveMemberships, refuseUnsafeLink, splitProtected } from "./idr.ts";
 import type { PoisonIdentity } from "./idr.ts";
 import { revokeCohorts } from "./cohort-sync.ts";
+import { enrollJourneyRuns } from "./journey-enroll.ts";
 import { withdrawalFor } from "../consent-withdrawal.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
@@ -164,8 +165,7 @@ async function mergeAnonProfileIntoKnown(
             WHERE t.workspace_id = f.workspace_id
               AND t.journey_id = f.journey_id
               AND t.profile_id = ${toProfileId}::uuid
-              AND t.correlation_key = f.correlation_key
-              AND t.entry_seq = f.entry_seq
+              AND ((t.correlation_key = f.correlation_key AND t.entry_seq = f.entry_seq) OR t.enrollment_key = f.enrollment_key)
           )`,
   );
   await tx.db.execute(
@@ -1443,48 +1443,13 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
         corrField && typeof event.properties?.[corrField] === "string" && event.properties[corrField].trim()
           ? event.properties[corrField].trim()
           : entryCorrKey;
-      const requiresCorr = graph.exitRules.some((r) => r.matchCorrelationKey);
-      if (requiresCorr && !resolvedCorr) continue;
-
-      const collapsedSubs = new Map<string, string>();
-      for (const rule of graph.exitRules) {
-        const ruleCorr = rule.matchCorrelationKey ? resolvedCorr : "";
-        const prev = collapsedSubs.get(rule.eventName);
-        if (prev === undefined || ruleCorr === "") collapsedSubs.set(rule.eventName, ruleCorr);
-      }
-      const subEvents = [...collapsedSubs.keys()];
-      const subCorrKeys = [...collapsedSubs.values()];
-      const runId = randomUUID();
-      const triggerPayloadJson = JSON.stringify({
-        ...(event.properties ?? {}),
-        trigger_event_id: row.eventId,
-        trigger_event_name: row.eventName,
-      });
-
-      const insRes = await tx.db.execute<{ run_id: string }>(
-        sql`INSERT INTO journey_runs (
-              workspace_id, run_id, journey_id, journey_version_id, profile_id,
-              correlation_key, entry_seq, trigger_event_id, trigger_payload,
-              current_node_id, status, next_wake_at, created_at, updated_at
-            ) VALUES (
-              ${row.workspaceId}::uuid, ${runId}::uuid, ${graph.journeyId}::uuid, ${graph.versionId}::uuid, ${primaryProfile}::uuid,
-              ${resolvedCorr}, 1, ${row.eventId}, ${triggerPayloadJson}::jsonb,
-              ${graph.entryNodeId}, 'waiting_time', ${nowIso}::timestamptz, ${nowIso}::timestamptz, ${nowIso}::timestamptz
-            )
-            ON CONFLICT (workspace_id, journey_id, profile_id, correlation_key, entry_seq) DO NOTHING
-            RETURNING run_id`,
-      );
-      if (insRes.rows[0]?.run_id) {
-        if (subEvents.length > 0) {
-          await tx.db.execute(
-            sql`INSERT INTO journey_exit_subscriptions (workspace_id, run_id, profile_id, event_name, correlation_key, created_at)
-                SELECT ${row.workspaceId}::uuid, ${runId}::uuid, ${primaryProfile}::uuid, sub.event_name, sub.correlation_key, ${nowIso}::timestamptz
-                FROM unnest(${pgTextArray(subEvents)}, ${pgTextArray(subCorrKeys)}) AS sub(event_name, correlation_key)
-                ON CONFLICT DO NOTHING`,
-          );
-        }
-        enrolledRunIds.push(String(insRes.rows[0].run_id));
-      }
+      const runIds = await enrollJourneyRuns(tx.db, row.workspaceId, graph, [{
+        profileId: primaryProfile,
+        correlationKey: resolvedCorr,
+        triggerEventId: row.eventId,
+        triggerPayload: { ...(event.properties ?? {}), trigger_event_id: row.eventId, trigger_event_name: row.eventName },
+      }], nowIso);
+      enrolledRunIds.push(...runIds);
     }
   }
 

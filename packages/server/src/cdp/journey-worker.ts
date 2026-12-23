@@ -5,8 +5,10 @@ import {
   filterTraitsByPrivacy,
   isSafeJourneyWebhookUrl,
   JourneyGraphSchema,
+  journeyWebhookRetryDelaySec,
   pickRandomSplitArm,
   PostgresJourneyRunner,
+  WEBHOOK_MAX_ATTEMPTS,
 } from "@archwayai/connections-cdp";
 import type {
   ChannelActionPort,
@@ -137,6 +139,15 @@ function evalSplitOp(op: "eq" | "neq" | "gt" | "gte" | "lt" | "lte" | "exists", 
     case "lte":
       return typeof actual === "number" && typeof expected === "number" && actual <= expected;
   }
+}
+
+/** Retry-After in seconds, from either form the header allows. */
+function retryAfterSeconds(header: string | null, now: Date): number | null {
+  if (!header) return null;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds;
+  const at = Date.parse(header);
+  return Number.isNaN(at) ? null : Math.max(0, Math.ceil((at - now.getTime()) / 1000));
 }
 
 function profileTombstoneHashes(canonicalProfileId: string): [string, string] {
@@ -544,7 +555,7 @@ export async function runJourneyWorkerCycle(
         const triggerPayload: Record<string, unknown> = item.triggerPayload;
         const profileRow = ws.profiles.get(canonicalProfileId);
         let isSuppressed = !profileRow || profileRow.suppressedAt !== null;
-        const profileAttrs: Record<string, unknown> = profileRow?.attributes ?? {};
+        let profileAttrs: Record<string, unknown> = profileRow?.attributes ?? {};
         const profileTraits: Record<string, unknown> = profileRow?.traitsCache ?? {};
 
         const graphView = (context: ColumnAccessContext) => {
@@ -583,6 +594,39 @@ export async function runJourneyWorkerCycle(
             ? contextVars.__total_steps
             : 0;
         let settled = false;
+
+        // A tile with an effect outside the run acts only when live: draft and disabled tiles are skipped, manual ones wait for review.
+        const skipUnlessLive = (nodeId: string): boolean => {
+          const status = nodeStatuses.get(nodeId) ?? "draft";
+          if (status === "live") return false;
+          logStep(nodeId, status === "manual" ? "skipped_manual_review_required" : `skipped_${status}`);
+          return true;
+        };
+
+        // Fenced writes: each commits only while this worker still holds the run's lease.
+        const ownsRun = sql`workspace_id = ${item.workspaceId}::uuid AND run_id = ${item.runId}::uuid AND lease_owner = ${item.claimToken} AND status = 'running'`;
+        const saveContext = async (): Promise<boolean> => {
+          const saved = await deps.db.execute<{ run_id: string }>(
+            sql`UPDATE journey_runs SET context_vars = ${JSON.stringify(contextVars)}::jsonb WHERE ${ownsRun} RETURNING run_id`,
+          );
+          return saved.rows.length === 1;
+        };
+        // Parks the run at `nodeId` until `wakeAt`, when the node runs again.
+        const parkUntil = async (nodeId: string, wakeAt: string): Promise<boolean> => {
+          contextVars.__total_steps = totalSteps;
+          const parked = await deps.db.execute<{ run_id: string }>(
+            sql`UPDATE journey_runs
+                SET context_vars = ${JSON.stringify(contextVars)}::jsonb, current_node_id = ${nodeId}, status = 'waiting_time',
+                    next_wake_at = ${wakeAt}::timestamptz, lease_owner = NULL, lease_expires_at = NULL, updated_at = ${nowIso}::timestamptz
+                WHERE ${ownsRun}
+                RETURNING run_id`,
+          );
+          return parked.rows.length === 1;
+        };
+        const stopOnLostLease = () => {
+          if (!hasCalledExternal) pendingSteps.length = 0;
+          settled = true;
+        };
 
         while (!settled && curId && steps < MAX_NODES_PER_CLAIM && totalSteps < MAX_TOTAL_NODES_PER_RUN) {
           const node = nodeMap.get(curId);
@@ -919,14 +963,7 @@ export async function runJourneyWorkerCycle(
             }
 
             case "webhook": {
-              const nodeStatus = nodeStatuses.get(node.id) ?? "draft";
-              if (nodeStatus === "draft" || nodeStatus === "disabled") {
-                logStep(node.id, `skipped_${nodeStatus}`);
-                curId = node.next;
-                break;
-              }
-              if (nodeStatus === "manual") {
-                logStep(node.id, "skipped_manual_review_required");
+              if (skipUnlessLive(node.id)) {
                 curId = node.next;
                 break;
               }
@@ -971,25 +1008,163 @@ export async function runJourneyWorkerCycle(
                 "content-type": "application/json",
                 "x-archway-timestamp": String(ts),
                 "x-archway-signature": `t=${ts},v1=${sig}`,
+                // The same on every attempt, so a receiver can drop a retry of a call it already handled.
+                "x-archway-idempotency-key": `journey:${item.journeyId}:run:${item.runId}:node:${node.id}`,
               };
               const transport =
                 deps.fetch === globalThis.fetch ? createPinnedFetch(target.url.hostname, target.addresses) : deps.fetch;
-              const resp = await transport(node.url, {
-                method: "POST",
-                redirect: "error",
-                headers: webhookHeaders,
-                body: bodyStr,
-                signal: AbortSignal.timeout(5_000),
-              });
-              await resp.body?.cancel().catch(() => {});
+              const attemptKey = `__webhook_attempts:${node.id}`;
+              const attempt = (typeof contextVars[attemptKey] === "number" ? contextVars[attemptKey] : 0) + 1;
+              let status: number | null = null;
+              let retryAfterSec: number | null = null;
+              try {
+                const resp = await transport(node.url, {
+                  method: "POST",
+                  redirect: "error",
+                  headers: webhookHeaders,
+                  body: bodyStr,
+                  signal: AbortSignal.timeout(5_000),
+                });
+                status = resp.status;
+                retryAfterSec = retryAfterSeconds(resp.headers.get("retry-after"), now);
+                await resp.body?.cancel().catch(() => {});
+              } catch {
+                // Unreachable, timed out or redirected: retried like a 5xx.
+              }
               hasCalledExternal = true;
-              logStep(node.id, resp.ok ? "webhook_sent" : "webhook_failed", { status: resp.status });
+              if ((status === null || status === 429 || status >= 500) && attempt < WEBHOOK_MAX_ATTEMPTS) {
+                const wakeAt = new Date(now.getTime() + journeyWebhookRetryDelaySec(attempt, retryAfterSec) * 1000).toISOString();
+                contextVars[attemptKey] = attempt;
+                if (await parkUntil(node.id, wakeAt)) {
+                  logStep(node.id, "webhook_retry_scheduled", { status, attempt, wake_at: wakeAt });
+                  runDeferred += 1;
+                }
+                settled = true;
+                break;
+              }
+              if (attempt > 1) {
+                delete contextVars[attemptKey];
+                if (!(await saveContext())) {
+                  stopOnLostLease();
+                  break;
+                }
+              }
+              const sent = status !== null && status >= 200 && status < 300;
+              logStep(node.id, sent ? "webhook_sent" : "webhook_failed", { status, attempts: attempt });
+              curId = node.next;
+              break;
+            }
+
+            case "assign_coupon": {
+              if (skipUnlessLive(node.id)) {
+                curId = node.next;
+                break;
+              }
+              if (isSuppressed) {
+                logStep(node.id, "suppressed", { reason: "profile_suppressed" });
+                curId = node.next;
+                break;
+              }
+              const actionState = await guardExternalAction(node.id, { reason: "profile_suppressed" });
+              if (actionState === "stop") break;
+              if (actionState === "skip") {
+                curId = node.next;
+                break;
+              }
+              const port = options.channelPort;
+              if (!port.allocateCoupon) {
+                logStep(node.id, "coupon_unsupported", { pool_id: node.poolId });
+                curId = node.next;
+                break;
+              }
+              const allocation = await port.allocateCoupon({
+                workspaceId: item.workspaceId,
+                journeyId: item.journeyId,
+                journeyRunId: item.runId,
+                nodeId: node.id,
+                profileId: item.profileId,
+                poolId: node.poolId,
+                idempotencyKey: `journey:${item.journeyId}:run:${item.runId}:node:${node.id}`,
+              });
+              hasCalledExternal = true;
+              if (allocation.status === "deferred") {
+                const wakeAt = new Date(now.getTime() + deferRetrySec * 1000).toISOString();
+                if (await parkUntil(node.id, wakeAt)) {
+                  logStep(node.id, "deferred_retry", { wake_at: wakeAt });
+                  runDeferred += 1;
+                }
+                settled = true;
+                break;
+              }
+              if (allocation.status === "exhausted") {
+                logStep(node.id, "coupon_exhausted", { pool_id: node.poolId });
+                curId = node.next;
+                break;
+              }
+              // The code itself stays out of the step log. A lost lease loses nothing: the same key returns the same code.
+              if (!FORBIDDEN_KEYS.has(node.contextKey)) contextVars[node.contextKey] = allocation.code;
+              if (!(await saveContext())) {
+                stopOnLostLease();
+                break;
+              }
+              logStep(node.id, "coupon_allocated", { pool_id: node.poolId, context_key: node.contextKey });
+              curId = node.next;
+              break;
+            }
+
+            case "update_profile": {
+              if (skipUnlessLive(node.id)) {
+                curId = node.next;
+                break;
+              }
+              if (!profileRow) {
+                logStep(node.id, "profile_missing");
+                curId = node.next;
+                break;
+              }
+              const set: Record<string, string | number | boolean> = {};
+              const unset: string[] = [];
+              for (const [key, value] of Object.entries(node.set)) {
+                if (value === null) unset.push(key);
+                else set[key] = value;
+              }
+              const lockKeys = [
+                ...new Set([
+                  ...erasureGuardsForKeys(item.workspaceId, [`uid:${canonicalProfileId}`]).lockKeys,
+                  profileLockKey(item.workspaceId, canonicalProfileId),
+                ]),
+              ];
+              const outcome = await deps.db.transaction(async (rawTx) => {
+                const txDb = rawTx as unknown as Db;
+                await acquireErasureLocks(txDb, lockKeys);
+                if (await isProfileTombstoned(txDb, item.workspaceId, canonicalProfileId)) return "erased" as const;
+                const updated = await txDb.execute<{ attributes: Record<string, unknown> }>(
+                  sql`UPDATE cdp_profiles p
+                      SET attributes = (coalesce(p.attributes, '{}'::jsonb) - ${sql.param(unset)}::text[]) || ${JSON.stringify(set)}::jsonb,
+                          updated_at = ${nowIso}::timestamptz
+                      WHERE p.workspace_id = ${item.workspaceId}::uuid AND p.profile_id = ${canonicalProfileId}::uuid
+                        AND EXISTS (SELECT 1 FROM journey_runs WHERE ${ownsRun})
+                      RETURNING p.attributes`,
+                );
+                return updated.rows[0]?.attributes ?? ("lost_lease" as const);
+              });
+              if (outcome === "erased") {
+                pendingSteps.length = 0;
+                terminalUpdate = makeTerminal(item.currentNodeId, "exited", true);
+                settled = true;
+                break;
+              }
+              if (outcome === "lost_lease") {
+                stopOnLostLease();
+                break;
+              }
+              profileAttrs = outcome;
+              logStep(node.id, "profile_updated", { keys: Object.keys(node.set) });
               curId = node.next;
               break;
             }
 
             case "send_to_destination":
-            case "assign_coupon":
             case "invoke_governed_action":
               logStep(node.id, "advanced", { type: node.type });
               curId = node.next;
