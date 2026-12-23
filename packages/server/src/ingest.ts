@@ -847,7 +847,7 @@ async function storePreparedBatch(
           )
           SELECT workspace_id, destination_id, id, event_id, 0, status, last_error, updated_at
           FROM upserted_deliveries
-          WHERE status IN ('skipped', 'blocked_consent')
+          WHERE status = 'blocked_consent' OR (status = 'skipped' AND ${tx.logSkippedDeliveries !== false}::boolean)
         )
         SELECT id, event_id FROM inserted_events
       `);

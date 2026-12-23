@@ -116,6 +116,7 @@ export async function depsFromEnv(
   const reportKey = authMode.mode === "oidc" ? undefined : env.CONNECTIONS_REPORT_KEY?.trim() || undefined;
   const cdpEnabled = env.CONNECTIONS_CDP_ENABLED === "1" || env.CONNECTIONS_CDP_ENABLED?.toLowerCase() === "true";
   const trustProxy = env.TRUST_PROXY === "1" || env.TRUST_PROXY?.toLowerCase() === "true";
+  const logSkippedDeliveries = !(env.CONNECTIONS_LOG_SKIPPED_DELIVERIES === "0" || env.CONNECTIONS_LOG_SKIPPED_DELIVERIES?.toLowerCase() === "false");
 
   const { db, pool } = createDb(databaseUrl, { max: dbPoolMax });
   try {
@@ -137,7 +138,7 @@ export async function depsFromEnv(
     ...(clickHouse !== undefined ? { clickHouse } : {}),
     ...(consoleOidc !== undefined ? { consoleOidc } : {}),
     ...(consoleOidcOptions !== undefined ? { consoleOidcOptions } : {}),
-    cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier, cdpEnabled, trustProxy, collectorOrigins, ingressGuard,
+    cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier, cdpEnabled, trustProxy, collectorOrigins, ingressGuard, logSkippedDeliveries,
     ...(replayHours ? { engineReplayWindowMs: replayHours * 3600_000 } : {}),
     // With CLICKHOUSE_URL set, an erasure also deletes the person from ClickHouse.
     ...(erasureSinks ? { erasureSinks } : {}),
