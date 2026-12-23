@@ -243,6 +243,8 @@ async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: bool
         action: first.action,
         members,
         loopbackOrigin: deps.cohortLoopbackOrigin,
+        shadowFence: deps.shadowFence,
+        fetch: deps.fetch,
       });
     } catch {
       accepted.length = 0;

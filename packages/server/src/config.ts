@@ -15,6 +15,7 @@ import type { Deps, ErasureSink } from "./deps.ts";
 import { Metrics } from "./metrics.ts";
 import { ingressGuardFromEnv } from "./ingress-guard.ts";
 import { key32 } from "./secrets.ts";
+import { shadowFenceFromEnv } from "./shadow-fence.ts";
 import { eraseFromClickHouse, eraseWorkspaceFromClickHouse } from "./sinks/clickhouse-log.ts";
 import { clickHouseFromEnv } from "./sinks/env.ts";
 import type { WorkerOptions } from "./worker.ts";
@@ -111,6 +112,7 @@ export async function depsFromEnv(
   const replayHours = num(env, "ENGINE_REPLAY_WINDOW_HOURS");
   const notifier = notifierFromEnv(env);
   const ingressGuard = ingressGuardFromEnv(env);
+  const shadowFence = shadowFenceFromEnv(env);
   const clickHouse = env.CLICKHOUSE_URL ? clickHouseFromEnv(env) : undefined;
   const erasureSinks = clickHouse ? [clickHouseErasureSink(env)] : undefined;
   const reportKey = authMode.mode === "oidc" ? undefined : env.CONNECTIONS_REPORT_KEY?.trim() || undefined;
@@ -138,7 +140,7 @@ export async function depsFromEnv(
     ...(clickHouse !== undefined ? { clickHouse } : {}),
     ...(consoleOidc !== undefined ? { consoleOidc } : {}),
     ...(consoleOidcOptions !== undefined ? { consoleOidcOptions } : {}),
-    cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier, cdpEnabled, trustProxy, collectorOrigins, ingressGuard, logSkippedDeliveries,
+    cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier, cdpEnabled, trustProxy, collectorOrigins, ingressGuard, shadowFence, logSkippedDeliveries,
     ...(replayHours ? { engineReplayWindowMs: replayHours * 3600_000 } : {}),
     // With CLICKHOUSE_URL set, an erasure also deletes the person from ClickHouse.
     ...(erasureSinks ? { erasureSinks } : {}),
