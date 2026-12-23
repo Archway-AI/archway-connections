@@ -255,6 +255,20 @@ async function uninstall(deps: Deps, input: z.infer<typeof InstallationBody>) {
   });
 }
 
+/** The owner turned tracking off in the app. The pixel key stops working until the next provision. Orders are not sent. */
+async function disablePixel(deps: Deps, input: z.infer<typeof InstallationBody>) {
+  return inTransaction(deps, async (tx) => {
+    await lockShop(tx, input.shopId);
+    const bound = await bindingFor(tx, input.shopId);
+    if (!bound) return { status: "skipped_unknown_shop" };
+    if (input.installationGeneration < bound.shop.installationGeneration) throw new Refusal(409, "stale_installation");
+    if (bound.shop.pixelSourceId) {
+      await tx.db.update(sources).set({ disabledAt: nowOf(tx) }).where(and(eq(sources.id, bound.shop.pixelSourceId), isNull(sources.disabledAt)));
+    }
+    return { status: "pixel_disabled" };
+  });
+}
+
 /** Commits the erasing state and the request together, before anything is deleted. The runner does the deleting. */
 async function redactShop(deps: Deps, input: z.infer<typeof InstallationBody>) {
   return inTransaction(deps, async (tx) => {
@@ -356,6 +370,7 @@ export function mountShopifyShellBridge<E extends Env>(app: Hono<E>, deps: Deps,
       return "limited" in outcome ? fail(c, 429, "rate_limited", { "retry-after": String(outcome.limited) }) : c.json(outcome.body);
     });
     action("/uninstall", InstallationBody, async (c, input) => c.json(await uninstall(deps, input)));
+    action("/disable-pixel", InstallationBody, async (c, input) => c.json(await disablePixel(deps, input)));
     action("/redact-shop", InstallationBody, async (c, input) => c.json(await redactShop(deps, input)));
     action("/redact-customer", RedactCustomerBody, async (c, input) => c.json(await redactCustomer(deps, input)));
   }

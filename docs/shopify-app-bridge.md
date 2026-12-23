@@ -26,6 +26,7 @@ number than the highest one seen is about an earlier installation.
 | `provision` | `installationGeneration` | One workspace (`shopify-<shopId>`), one engine source and one web pixel source per shop. Repeatable. Enables both sources again. |
 | `order-event` | `installationGeneration`, `topic` (`orders/paid` or `order_transactions/create`), `body` (Shopify's exact body as a string) | Stores `purchase_<order id>` or `refund_<order id>_<transaction id>`. |
 | `uninstall` | `installationGeneration` | Disables both sources. |
+| `disable-pixel` | `installationGeneration` | Disables the pixel source only, when the owner turns tracking off. `provision` enables it again. |
 | `redact-shop` | `installationGeneration` | Accepts the erasure of the workspace and everything in it. |
 | `redact-customer` | `body` | Accepts the erasure of the person and the named orders. |
 
@@ -51,6 +52,16 @@ The pixel posts `{"writeKey": ..., "events": [...]}` to `/v1/batch` as `text/pla
 runs in a sandbox on the store's own domain, so this needs no preflight and no list of origins. Responses to a pixel key
 carry `Access-Control-Allow-Origin: *` without credentials. The key is refused on every other path, a batch holds at most
 10 events, and the source takes 6,000 requests a minute. Each shop has its own window.
+
+## What the two sources store
+
+Email, first name and last name are stored only under `marketing` consent. Phone and postal address, country included,
+are never stored. This also holds for a purchase merged from an order and a checkout, and for its refunds. From the pixel
+source only the fields that Shopify's customer events convert to are kept, without a customer ID, and page addresses keep
+only campaign and click parameters. Customer and order IDs stay under `analytics`, so erasure can find the person.
+
+A later withdrawal of marketing consent stops further sends to marketing destinations. It does not rewrite events that are
+already stored: their contact details stay until retention or a redaction removes them.
 
 ## Refunds
 

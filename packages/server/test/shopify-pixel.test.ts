@@ -91,6 +91,11 @@ describe("Shopify web pixel", () => {
       ...shop, topic: "orders/paid",
       body: JSON.stringify({ id: Number(orderId), currency: "USD", total_price: "25.00", processed_at: ago(MINUTE), checkout_token: `tok-${orderId}`, email: "buyer@example.com", customer: { id: 7001 }, line_items: [], ...over }),
     });
+  const refunded = (shop: Shop, orderId: string) =>
+    bridge("order-event", {
+      ...shop, topic: "order_transactions/create",
+      body: `{"id":9${orderId},"order_id":${orderId},"kind":"refund","status":"success","amount":"5.00","currency":"USD","processed_at":"${ago(1000)}"}`,
+    });
   const events = (shopId: string) =>
     rows("select e.event_id, e.event_name, e.consent_scope, e.payload from events e join shopify_shops h on h.workspace_id = e.workspace_id where h.shop_id = $1 order by e.received_at, e.event_id", [shopId]);
   const purchaseOf = async (shopId: string) => (await events(shopId)).filter((e) => e.event_name === "purchase");
@@ -274,7 +279,116 @@ describe("Shopify web pixel", () => {
     });
   });
 
+  describe("contact details and addresses", () => {
+    const address = { firstName: "Ada", lastName: "Lovelace", address1: "12 Example Street", city: "Springfield", provinceCode: "IL", zip: "62704", countryCode: "US", phone: "+15550100200" };
+    const paidInFull = (shop: Shop, id: string) =>
+      paid(shop, id, {
+        email: "buyer@example.com", phone: "+15550100300",
+        customer: { id: 7001, email: "buyer@example.com", first_name: "Ada", last_name: "Lovelace", phone: "+15550100400", default_address: { address1: "12 Example Street" } },
+        billing_address: { first_name: "Ada", address1: "12 Example Street", city: "Springfield", province_code: "IL", zip: "62704", country_code: "US", phone: "+15550100200" },
+      });
+    /** A checkout from an old or altered pixel: it sends everything, whatever the shopper chose. */
+    const everything = (name: "checkout_started" | "checkout_completed", id: string, scope: Scope) => {
+      const event = checkout(name, id, scope);
+      const data = event.data as { checkout: Record<string, unknown> };
+      Object.assign(data.checkout, { email: "buyer@example.com", phone: "+15550100500", shippingAddress: address });
+      return {
+        ...event,
+        traits: { email: "buyer@example.com", phone: "+15550100600", city: "Springfield", extra: { address1: "12 Example Street" } },
+        identity: { user_id: "buyer@example.com" },
+      };
+    };
+    const forbidden = /Example Street|Springfield|62704|\+1555|"IL"|"US"/;
+    const contact = /buyer@example\.com|Ada|Lovelace/;
+    const sentToAds = () => t.vendor.requests.filter((r) => r.url.includes("/fake_marketing?")).map((r) => r.body).join("");
+
+    for (const first of ["browser", "order"] as const) {
+      it(`analytics only, ${first} first: stores no email or name and sends the ad platform nothing`, async () => {
+        const s = await store();
+        const id = first === "browser" ? "700" : "701";
+        t.vendor.requests.length = 0;
+        if (first === "browser") await send(s.key, [everything("checkout_completed", id, "analytics")]);
+        await paidInFull(s.shop, id);
+        if (first === "order") await send(s.key, [everything("checkout_completed", id, "analytics")]);
+        await drain(t.deps);
+        const stored = JSON.stringify(await events(s.shopId));
+        assert.ok(!contact.test(stored), stored);
+        assert.ok(!forbidden.test(stored), stored);
+        assert.equal(sentToAds(), "");
+        const [purchase] = await purchaseOf(s.shopId);
+        assert.equal(purchase!.consent_scope, "analytics");
+        // An order that arrives first is stored before any consent, without its customer ID. The order ID still finds it.
+        assert.equal(purchase!.payload.identity.user_id, first === "browser" ? "7001" : null);
+        assert.equal(purchase!.payload.properties.order_id, id);
+        await refunded(s.shop, id);
+        const after = JSON.stringify(await events(s.shopId));
+        assert.ok(!contact.test(after) && !forbidden.test(after), after);
+      });
+
+      it(`marketing, ${first} first: matches and keeps email and name, never phone or address`, async () => {
+        const s = await store();
+        const id = first === "browser" ? "702" : "703";
+        if (first === "browser") await send(s.key, [everything("checkout_completed", id, "marketing")]);
+        await paidInFull(s.shop, id);
+        if (first === "order") await send(s.key, [everything("checkout_completed", id, "marketing")]);
+        assert.deepEqual(await told(id), { ads: 1, analytics: 1 });
+        const all = await events(s.shopId);
+        const [purchase] = await purchaseOf(s.shopId);
+        assert.equal(purchase!.consent_scope, "marketing");
+        assert.deepEqual(purchase!.payload.traits, { email: "buyer@example.com", first_name: "Ada", last_name: "Lovelace" });
+        assert.ok(!forbidden.test(JSON.stringify(all)), JSON.stringify(all));
+      });
+    }
+
+    it("an order that took analytics stores no contact details when a later checkout agrees to marketing", async () => {
+      const s = await store();
+      await send(s.key, [everything("checkout_started", "704", "analytics")]);
+      await paidInFull(s.shop, "704");
+      await send(s.key, [everything("checkout_completed", "704", "marketing")]);
+      const [purchase] = await purchaseOf(s.shopId);
+      assert.equal(purchase!.consent_scope, "analytics");
+      assert.deepEqual(purchase!.payload.traits, {});
+    });
+
+    it("drops contact details from a search, a page address and unknown fields", async () => {
+      const s = await store(false);
+      await send(s.key, [
+        visit("analytics", { event_name: "search_submitted", data: { searchResult: { query: "buyer@example.com" } } }),
+        visit("marketing", { data: { customer: { email: "buyer@example.com" } } }),
+        visit("marketing", {
+          event_name: "checkout_started", data: undefined, properties: { shippingAddress: address, checkout: { email: "buyer@example.com" } },
+          context: { document: { location: { href: "https://shop.example.com/a?email=buyer%40example.com&utm_source=mail&utm_content=buyer@example.com" } } } },
+        ),
+      ]);
+      const stored = JSON.stringify(await events(s.shopId));
+      assert.equal((await events(s.shopId)).length, 3);
+      assert.ok(!contact.test(stored) && !forbidden.test(stored), stored);
+      assert.ok(stored.includes("utm_source=mail"));
+    });
+
+    it("leaves other sources as they were", async () => {
+      await t.call("POST", "/admin/v1/workspaces", { admin: true, body: { slug: "other", name: "other" } });
+      const made = await t.call("POST", "/admin/v1/workspaces/other/sources", { admin: true, body: { kind: "http", name: "web" } });
+      await send(made.json.write_key, [{ ...visit("analytics"), traits: { email: "buyer@example.com", city: "Springfield" }, data: undefined }]);
+      const [row] = await rows("select payload from events e join workspaces w on w.id = e.workspace_id where w.slug = 'other'");
+      assert.deepEqual(row.payload.traits, { email: "buyer@example.com", city: "Springfield" });
+    });
+  });
+
   describe("stop, erase and status", () => {
+    it("stops the pixel key when tracking is turned off, keeps orders, and provision starts it again", async () => {
+      const s = await store(false);
+      assert.equal((await bridge("disable-pixel", s.shop)).json.status, "pixel_disabled");
+      assert.equal((await send(s.key, [visit("analytics")])).status, 401);
+      assert.equal((await paid(s.shop, "705")).status, 200);
+      const again = await provision(s.shop);
+      assert.equal(again.publishableKey, s.key);
+      assert.equal((await send(s.key, [visit("analytics")])).status, 202);
+      await provision(s.shop, 2);
+      assert.equal((await bridge("disable-pixel", s.shop, 1)).json.error, "stale_installation");
+      assert.equal((await send(s.key, [visit("analytics")])).status, 202);
+    });
+
     it("disables the key on uninstall and gives tracking back to a reinstall", async () => {
       const s = await store(false);
       await send(s.key, [visit("analytics")]);

@@ -46,6 +46,7 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
       },
     });
     assert.equal(res.status, 200, await res.clone().text());
+    return res;
   };
 
   it("finishes after a failed first pass with everything it had linked, and leaves what happened later", async () => {
@@ -98,5 +99,33 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
     assert.deepEqual(await runShopifyErasures(at(40)), { done: 1, failed: 0 });
     assert.deepEqual(await stored(), ["between_0001", "late_order_0001"]);
     assert.equal((await t.pool.query("select 1 from shopify_erasures")).rowCount, 0);
+  });
+
+  it("erases a buyer's anonymous pixel visits from ClickHouse too, and keeps other browsers", async () => {
+    const other = { shopId: "2002", shopDomain: "visit-store.myshopify.com" };
+    const provisioned = await post("provision", { ...other, installationGeneration: 1 });
+    const key = ((await provisioned.json()) as { pixel: { publishableKey: string } }).pixel.publishableKey;
+    const workspaceId = (await t.pool.query("select workspace_id from shopify_shops where shop_id = $1", [other.shopId])).rows[0].workspace_id;
+    const consent = { scope: "analytics", analytics_storage: "granted", ad_storage: "denied" };
+    const send = async (eventId: string, name: string, clientId: string, data: object = {}) => {
+      const res = await app.request("/v1/batch", { method: "POST", body: JSON.stringify({ writeKey: key, events: [{ event_id: eventId, event_name: name, occurred_at: new Date().toISOString(), clientId, data, consent }] }) });
+      assert.equal(res.status, 202, await res.clone().text());
+    };
+    await send("anonymous_view_0001", "page_viewed", "buyer_browser");
+    await send("other_view_0001", "page_viewed", "other_browser");
+    await send("purchase_555", "checkout_completed", "buyer_browser", { checkout: { currencyCode: "USD", totalPrice: { amount: 25, currencyCode: "USD" }, order: { id: "555" } } });
+    for (const [eventId, browser] of [["anonymous_view_0001", "buyer_browser"], ["other_view_0001", "other_browser"], ["purchase_555", "buyer_browser"]]) {
+      await chQuery(ch!.target, `INSERT INTO events (workspace_id, event_id, event_name, type, occurred_at, received_at, source, environment, trust, consent_scope, person_keys, version)
+        VALUES ('${workspaceId}', '${eventId}', 'page_view', 'page', now64(), now64(), 'web', 'production', 1, 'analytics', ['iid:${browser}'], 1)`);
+    }
+    const env = { DATABASE_URL: "postgres://unused", CLICKHOUSE_URL: ch!.target.url, CLICKHOUSE_USER: ch!.target.user, CLICKHOUSE_PASSWORD: ch!.target.password, CLICKHOUSE_DATABASE: ch!.target.database };
+    const deps = { ...t.deps, erasureSinks: [clickHouseErasureSink(env)] };
+    await post("redact-customer", { ...other, body: JSON.stringify({ customer: { id: 8001 }, orders_to_redact: [555] }) });
+    assert.deepEqual(await runShopifyErasures(deps), { done: 1, failed: 0 });
+    const stored = async () => (await chRows(ch!.target, `SELECT event_id FROM events WHERE workspace_id = '${workspaceId}' ORDER BY event_id`)).map(([id]) => id);
+    assert.deepEqual(await stored(), ["other_view_0001"]);
+    assert.deepEqual((await t.pool.query("select event_id from events where workspace_id = $1", [workspaceId])).rows.map((r) => r.event_id), ["other_view_0001"]);
+    assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(Date.now() + 60 * 60_000) }), { done: 1, failed: 0 });
+    assert.deepEqual(await stored(), ["other_view_0001"]);
   });
 });

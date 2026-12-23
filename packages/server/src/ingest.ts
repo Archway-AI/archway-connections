@@ -15,6 +15,7 @@ import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasure
 import type { BatchCdpProjection } from "./cdp/bridge.ts";
 import { aliasPreviousPersonKeys, prepareBatchCdpProjection, projectEventsToCdpAndJourneys, projectEventToCdpAndJourneys, recordCdpConsentWithdrawal, resolveBatchCdpProfileIds } from "./cdp/bridge.ts";
 import { SHOPIFY_PIXEL_SOURCE_NAME, SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
+import { restrictShopifyAppEvent } from "./sources/shopify-source-privacy.ts";
 import { hasActiveEngineSource, planBatchDeliveries, routeEvent, storedEvent } from "./router.ts";
 import type { DestinationRow, EventRow, EventToPlan, RouteDecision } from "./router.ts";
 import { enforceTrackingPlan } from "./contracts/enforce.ts";
@@ -41,8 +42,9 @@ function canonicalStoredPersonKeys(gated: ArchwayEvent, raw?: unknown): string[]
   return [...out];
 }
 
-function prepareEvent(tx: Deps, source: SourceRow, event: ArchwayEvent, stated: boolean, raw?: unknown) {
-  const scope = effectiveScope(event.consent);
+function prepareEvent(tx: Deps, source: SourceRow, received: ArchwayEvent, stated: boolean, raw?: unknown) {
+  const scope = effectiveScope(received.consent);
+  const event = restrictShopifyAppEvent(source.name, received, scope);
   const gated = applyConsentGate({ ...event, tenant_id: source.workspaceId }, scope);
   const group = gated.type === "group" || gated.event_name === "group";
   const keys = canonicalStoredPersonKeys(group ? { ...gated, traits: {} } : gated, raw);
@@ -1151,7 +1153,9 @@ async function enrichServerPurchaseFromLateBrowser(
     context: { ...s.context, user_agent: s.context.user_agent ?? b.context.user_agent, ip: s.context.ip ?? b.context.ip, page_url: s.context.page_url ?? b.context.page_url, referrer: s.context.referrer ?? b.context.referrer, click_ids: { ...b.context.click_ids, ...s.context.click_ids } },
     properties: { ...s.properties, ...(orderId && !s.properties.order_id ? { order_id: orderId } : {}) },
   };
-  const gatedMerged = applyConsentGate(merged, nextScope);
+  // The order's source decides what the merged order may hold, whichever browser source completed it.
+  const [owner] = await tx.db.select({ name: sources.name }).from(sources).where(eq(sources.id, serverRow.sourceId));
+  const gatedMerged = restrictShopifyAppEvent(owner?.name ?? "", applyConsentGate(merged, nextScope), nextScope);
   const mergedKeys = [...new Set([...serverRow.personKeys, ...personKeys(gatedMerged)])];
   const [updated] = await tx.db.update(events)
     .set({ consentScope: nextScope, payload: gatedMerged as unknown as Record<string, unknown>, personKeys: mergedKeys })
@@ -1197,7 +1201,7 @@ async function enrichServerPurchaseFromLateBrowser(
       context: { ...r.context, user_agent: r.context.user_agent ?? gatedMerged.context.user_agent, ip: r.context.ip ?? gatedMerged.context.ip, page_url: r.context.page_url ?? gatedMerged.context.page_url, referrer: r.context.referrer ?? gatedMerged.context.referrer, click_ids: { ...gatedMerged.context.click_ids, ...r.context.click_ids } },
       properties: { ...r.properties, ...(r.properties.order_id ? {} : { order_id: enrichedOrderId }) },
     };
-    const gatedRefund = applyConsentGate(mergedRefund, refScope);
+    const gatedRefund = restrictShopifyAppEvent(owner?.name ?? "", applyConsentGate(mergedRefund, refScope), refScope);
     const refKeys = [...new Set([...refundRow.personKeys, ...personKeys(gatedRefund)])];
     const [updatedRefund] = await tx.db.update(events)
       .set({ consentScope: refScope, payload: gatedRefund as unknown as Record<string, unknown>, personKeys: refKeys })
