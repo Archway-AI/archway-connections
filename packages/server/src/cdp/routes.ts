@@ -37,6 +37,7 @@ import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTomb
 import { rateLimitIp } from "../client-ip.ts";
 import { MemoryRateLimiter } from "../ratelimit.ts";
 import { lookupRecipients } from "./recipients.ts";
+import { ResolveProfileRequestSchema, resolveWorkspaceProfile } from "./profile-resolve.ts";
 import { profileConsentKeys } from "./idr.ts";
 import { computeScores, ScoreInputError } from "./scores.ts";
 import { mountWarehouseRoutes } from "../warehouses/routes.ts";
@@ -1141,6 +1142,14 @@ export function mountAdminCdpRoutes(
     profile_ids: z.array(z.string().regex(UUID_RE)).min(1).max(250),
     channel: recipientChannel,
     purpose: z.string().default("marketing"),
+  });
+
+  admin.post("/workspaces/:ws/cdp/profiles/resolve", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const body = ResolveProfileRequestSchema.safeParse(await c.req.json().catch(() => null));
+    if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
+    return c.json(await resolveWorkspaceProfile(deps, w.id, body.data));
   });
 
   admin.get("/workspaces/:ws/cdp/profiles/:profileId/recipient", async (c) => {
