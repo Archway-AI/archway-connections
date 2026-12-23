@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import { eq } from "drizzle-orm";
 import { projectEventToCdpAndJourneys } from "../src/cdp/bridge.ts";
@@ -361,5 +362,76 @@ describe("CDP parity with Campaigns (Live Postgres 18)", () => {
     assert.equal(fanRecipient.has_marketing_consent, true);
     const transactional = (await recipient(plain, "transactional")).json;
     assert.deepEqual([transactional.consent_status, transactional.has_marketing_consent, transactional.traits], ["not_subscribed", false, {}]);
+  });
+
+  it("upserts up to 500 profiles per batch with one result per item", async () => {
+    const w = await workspace();
+    const batch = (profiles: unknown[]) => t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles/batch`, { admin: true, body: { profiles } });
+    assert.equal((await batch([])).status, 400);
+    assert.equal((await batch(Array.from({ length: 501 }, (_, i) => ({ customer_id: `bulk_${i}` })))).status, 400);
+    const full = await batch(Array.from({ length: 500 }, (_, i) => ({ customer_id: `bulk_${i}` })));
+    assert.equal(full.status, 200, full.text);
+    assert.equal(full.json.results.filter((r: { status: number }) => r.status === 201).length, 500);
+
+    const mixed = await batch([
+      { customer_id: "batch_a", phone: "+15550004001", attributes: { tier: "gold" }, consent: [{ channel: "email", status: "subscribed" }] },
+      { customer_id: "batch_b", email: "not an email" },
+      { customer_id: "batch_c", phone: "(555) 000-4001" },
+      { customer_id: "batch_d", consent: [{ channel: "sms", status: "subscribed" }] },
+      { customer_id: "batch_e", attributes: { city: "Austin" } },
+    ]);
+    assert.equal(mixed.status, 200, mixed.text);
+    const results = mixed.json.results as Array<{ index: number; status: number; profile_id?: string; error?: string }>;
+    assert.deepEqual(results.map((r) => [r.index, r.status, r.error]), [
+      [0, 201, undefined], [1, 400, "invalid_body"], [2, 409, "identity_owned_by_another_profile"], [3, 400, "invalid_body"], [4, 201, undefined],
+    ]);
+    const first = results[0]!.profile_id!;
+    assert.equal(await profileOfCustomer(w.workspaceId, "batch_a"), first);
+    assert.notEqual(results[4]!.profile_id, undefined);
+    const owner = await query<{ profile_id: string }>("SELECT profile_id FROM cdp_channel_endpoints WHERE workspace_id = $1 AND channel = 'sms'", [w.workspaceId]);
+    assert.deepEqual(owner.rows, [{ profile_id: first }]);
+  });
+
+  it("pages a profile's timeline newest first without gaps or repeats", async () => {
+    const w = await workspace();
+    const base = `/admin/v1/workspaces/${w.slug}/cdp`;
+    const at = (minutes: number) => new Date(now.getTime() - minutes * 60_000).toISOString();
+    const sent = [
+      evt({ event_id: "tl_a", event_name: "page_view", occurred_at: at(50), identity: { user_id: "cust_timeline" }, properties: { path: "/a" } }),
+      evt({ event_id: "tl_b", event_name: "content_view", occurred_at: at(40), identity: { user_id: "cust_timeline" }, properties: { content_id: "c1" } }),
+      // Two events in the same instant are ordered by event_id.
+      evt({ event_id: "tl_c1", event_name: "page_view", occurred_at: at(30), identity: { user_id: "cust_timeline" }, properties: { path: "/c1" } }),
+      evt({ event_id: "tl_c2", event_name: "page_view", occurred_at: at(30), identity: { user_id: "cust_timeline" }, properties: { path: "/c2" } }),
+      evt({ event_id: "tl_d", event_name: "page_view", occurred_at: at(20), identity: { user_id: "cust_timeline" }, properties: { path: "/d" } }),
+    ];
+    await ingest(w.writeKey, sent);
+    const pid = await profileOfCustomer(w.workspaceId, "cust_timeline");
+    const timeline = (query = "") => t.call("GET", `${base}/profiles/${pid}/timeline${query}`, { admin: true });
+
+    const all = await timeline();
+    assert.equal(all.status, 200, all.text);
+    assert.deepEqual(all.json.events.map((e: { event_id: string }) => e.event_id), ["tl_d", "tl_c2", "tl_c1", "tl_b", "tl_a"]);
+    const viewed = all.json.events[3];
+    assert.deepEqual([viewed.event_name, viewed.effective_at, viewed.properties.content_id], ["content_view", at(40), "c1"]);
+    assert.deepEqual(Object.keys(viewed).sort(), ["effective_at", "event_id", "event_name", "properties"]);
+    assert.equal(all.json.next_cursor, null);
+
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const page = await timeline(`?limit=2${cursor ? `&cursor=${cursor}` : ""}`);
+      assert.equal(page.status, 200, page.text);
+      assert.ok(page.json.events.length <= 2);
+      seen.push(...page.json.events.map((e: { event_id: string }) => e.event_id));
+      cursor = page.json.next_cursor;
+    } while (cursor);
+    assert.deepEqual(seen, ["tl_d", "tl_c2", "tl_c1", "tl_b", "tl_a"]);
+
+    for (const bad of ["?limit=0", "?limit=201", "?limit=two", "?cursor=not-a-cursor"]) assert.equal((await timeline(bad)).status, 400, bad);
+    assert.equal((await timeline("?limit=200")).status, 200);
+    assert.equal((await t.call("GET", `${base}/profiles/${randomUUID()}/timeline`, { admin: true })).status, 404);
+    await query("INSERT INTO privacy_erasure_tombstones (workspace_id, person_key_hash, request_id) VALUES ($1, $2, 'erased')", [w.workspaceId, erasureHashOf("profile:" + pid)]);
+    const erased = await timeline();
+    assert.deepEqual([erased.status, erased.json.error], [404, "profile_erased"]);
   });
 });
