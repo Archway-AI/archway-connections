@@ -46,6 +46,11 @@ export const shopifyShops = pgTable("shopify_shops", {
   sourceId: uuid("source_id").notNull().references(() => sources.id, { onDelete: "cascade" }),
   /** The app's newest known installation of this shop. A request about an older one is stale. */
   installationGeneration: bigint("installation_generation", { mode: "number" }).notNull(),
+  /** The shop's web pixel source. Its publishable key is also kept sealed, so that provisioning can return it again. */
+  pixelSourceId: uuid("pixel_source_id").references(() => sources.id, { onDelete: "set null" }),
+  pixelKeySealed: text("pixel_key_sealed"),
+  /** When the pixel source was last enabled. Events from before it say nothing about tracking now. */
+  pixelEnabledAt: ts("pixel_enabled_at"),
   /** Set, and committed, before a shop redaction deletes anything. The shop takes no provision or order while it is set. */
   erasingAt: ts("erasing_at"),
   createdAt: ts("created_at").notNull().defaultNow(),
@@ -127,6 +132,9 @@ export const events = pgTable("events", {
   payload: jsonb("payload").$type<Record<string, unknown>>().notNull(),
   /** Hashed handles of the people the event names (see personKeys in the spec package), primary first. Erasure matches any of them. */
   personKeys: text("person_keys").array().notNull().default(sql`'{}'::text[]`),
+  /** Keyed hashes a Shopify app order keeps when consent removed the originals. See sources/shopify-order-refs.ts. */
+  checkoutRef: text("checkout_ref"),
+  customerRef: text("customer_ref"),
 }, (t) => [
   unique("events_source_event_ux").on(t.sourceId, t.eventId),
   index("events_person_keys_gin").using("gin", t.personKeys),

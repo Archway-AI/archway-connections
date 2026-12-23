@@ -113,6 +113,20 @@
       "when": 1797652800000,
       "tag": "0015_shopify_shops",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1797739200000,
+      "tag": "0016_shopify_pixel",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1797825600000,
+      "tag": "0017_shopify_order_refs",
+      "breakpoints": true
     }
   ]
 }

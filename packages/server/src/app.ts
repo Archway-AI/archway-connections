@@ -35,6 +35,7 @@ import { newWriteKey, safeEqual, seal, sha256Hex, unseal } from "./secrets.ts";
 import { DEFAULT_REPLAY_WINDOW_MS, ENGINE_TOPICS, extractEngineIds, replayWindowProblem, verifyShopifyHmac } from "./sources/engine.ts";
 import { ingestEnginePayload, recordEngineRejection } from "./sources/engine-ingest.ts";
 import { mountShopifyShellBridge } from "./sources/shopify-shell-bridge.ts";
+import { SHOPIFY_PIXEL_MAX_BATCH_EVENTS, SHOPIFY_PIXEL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
 import { isWebhookProvider, WEBHOOK_PROVIDERS, webhookAad } from "./sources/providers.ts";
 import { authenticateWebhook, readWebhookBytes } from "./sources/webhook-auth.ts";
 import { mapWebhook } from "./sources/webhook-events.ts";
@@ -1081,6 +1082,12 @@ export function createApp(deps: Deps) {
       source = row;
     }
     if (!source || (source.kind !== "http" && source.kind !== "pixel")) return c.json({ error: "unauthorized" }, 401);
+    if (source.name === SHOPIFY_PIXEL_SOURCE_NAME) {
+      if (c.req.path !== "/v1/batch") return c.json({ error: "unauthorized" }, 401);
+      // A Shopify web pixel runs in a sandbox on the store's own domain, so no list of origins fits. It sends a text/plain
+      // body with the key in it and no credentials, which needs no preflight.
+      c.header("access-control-allow-origin", "*");
+    }
     const gate = await sourceLimiter.take(deps.db, source.id, source.rateLimitPerMinute, nowOf(deps));
     if (gate.disabled) return c.json({ error: "unauthorized" }, 401);
     if (!gate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
@@ -1152,6 +1159,9 @@ export function createApp(deps: Deps) {
   const handleBatch = async (c: Context<Env>) => {
     const body = BatchBody.safeParse(await readJson(c));
     if (!body.success) return c.json({ error: "invalid_batch", detail: `events must be an array of 1 to ${MAX_BATCH_EVENTS}` }, 400);
+    if (c.var.source.name === SHOPIFY_PIXEL_SOURCE_NAME && body.data.events.length > SHOPIFY_PIXEL_MAX_BATCH_EVENTS) {
+      return c.json({ error: "invalid_batch", detail: `events must be an array of 1 to ${SHOPIFY_PIXEL_MAX_BATCH_EVENTS}` }, 400);
+    }
     const reqMeta = { ...meta(c), sentAt: body.data.sentAt };
     const { kept, dropped } = filterWithIngressGuard(c.var.source, body.data.events, reqMeta);
     if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);

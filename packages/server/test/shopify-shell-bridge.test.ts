@@ -90,8 +90,9 @@ describe("Shopify app bridge", () => {
     assert.equal(new Set(results.map((r) => r.json.workspaceId)).size, 1);
     assert.equal((await post("provision", B)).json.status, "created");
     assert.equal((await rows("select * from workspaces")).length, 2);
-    assert.deepEqual(await rows("select kind, name, default_consent_scope from sources where workspace_id = $1", [await workspaceOf(A)]), [
+    assert.deepEqual(await rows("select kind, name, default_consent_scope from sources where workspace_id = $1 order by name", [await workspaceOf(A)]), [
       { kind: "engine", name: "__archway_shopify_app", default_consent_scope: "unknown" },
+      { kind: "pixel", name: "__archway_shopify_pixel", default_consent_scope: "unknown" },
     ]);
   });
 
