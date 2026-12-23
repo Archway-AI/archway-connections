@@ -465,17 +465,19 @@ describe("Shopify web pixel", () => {
     const scopeOf = async (shopId: string) => (await purchaseOf(shopId)).map((p) => p.consent_scope);
     /** A checkout event anyone can write: the store's public key and an order number, without the checkout's token. */
     const forged = (orderId: string, token?: string, over: Record<string, unknown> = {}) =>
-      checkout("checkout_completed", orderId, "marketing", { data: { checkout: { ...(token ? { token } : {}), order: { id: `gid://shopify/Order/${orderId}` } } }, ...over });
+      checkout("checkout_completed", orderId, "marketing", { data: { checkout: { ...(token ? { token } : {}), currencyCode: "USD", totalPrice: { amount: 25, currencyCode: "USD" }, order: { id: `gid://shopify/Order/${orderId}` }, lineItems: [] } }, ...over });
+    /** The forged event is stored like any other: it just must not count for the order. */
+    const plant = async (key: string, event: unknown) => assert.equal((await send(key, [event])).json.results![0]!.status, "accepted");
 
     for (const [what, token] of [["no checkout token", undefined], ["a wrong checkout token", "tok-guess"]] as const) {
       for (const first of ["browser", "order"] as const) {
         it(`a pixel event with ${what}, ${first} first, never raises an order`, async () => {
           const s = await store();
           const id = first === "browser" ? (token ? "9101" : "9102") : (token ? "9103" : "9104");
-          if (first === "browser") await send(s.key, [forged(id, token)]);
+          if (first === "browser") await plant(s.key, forged(id, token));
           assert.equal((await paid(s.shop, id)).status, 200);
           await drain(t.deps);
-          if (first === "order") await send(s.key, [forged(id, token)]);
+          if (first === "order") await plant(s.key, forged(id, token));
           assert.deepEqual(await scopeOf(s.shopId), ["unknown"]);
           assert.deepEqual(await told(id), { ads: 0, analytics: 0 });
         });
@@ -506,7 +508,7 @@ describe("Shopify web pixel", () => {
 
     it("lets the real checkout through after many forged ones", async () => {
       const s = await store();
-      for (let i = 0; i < 12; i++) await send(s.key, [forged("9130", "tok-guess", { event_id: `sh-forged-${i}`, occurred_at: ago(1000) })]);
+      for (let i = 0; i < 12; i++) await plant(s.key, forged("9130", "tok-guess", { event_id: `sh-forged-${i}`, occurred_at: ago(1000) }));
       await send(s.key, [checkout("checkout_completed", "9130", "analytics", { event_id: "purchase_9130", occurred_at: ago(DAY / 2) })]);
       await paid(s.shop, "9130");
       assert.deepEqual(await scopeOf(s.shopId), ["analytics"]);
@@ -516,7 +518,7 @@ describe("Shopify web pixel", () => {
       const s = await store();
       await send(s.key, [checkout("checkout_completed", "9140", "marketing")]);
       await paid(s.shop, "9140");
-      await send(s.key, [forged("9140", undefined, { event_id: "sh-forged-click", context: { document: { location: { href: "https://shop.example.com/?gclid=forged" } } } })]);
+      await plant(s.key, forged("9140", undefined, { event_id: "sh-forged-click", context: { click_ids: { gclid: "forged" } } }));
       assert.ok(!JSON.stringify((await purchaseOf(s.shopId))[0].payload).includes("forged"));
     });
 
