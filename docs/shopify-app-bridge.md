@@ -102,8 +102,9 @@ orders, and from the customer hash that an order keeps when it has no customer I
 Events from the app's stores do not build CDP profiles, also when `CONNECTIONS_CDP_ENABLED=1`. They are stored and routed as
 usual. Audiences, journeys and scores that need a profile therefore do not see these stores' shoppers. Other workspaces are
 not affected. The rule covers the two sources that the bridge creates. A source that an admin adds to a store's workspace
-still builds profiles, so do not add one. No setting turns this on: customer redaction does not cover every case in the graph
-yet.
+still builds profiles, as does the admin API, so do not use either for these stores. The pixel's opt-outs would not reach such
+a profile. They still stop sends to destinations. No setting turns profiles on for these stores: customer redaction does not
+cover every case in the graph yet.
 
 With profiles built (`shopifyAppProfiles` in the server's dependencies, which the tests set), the same redaction clears the
 buyer's profiles, identities, graph events and graph orders. A
