@@ -19,6 +19,8 @@ import { loadDataGraphSnapshot } from "./data-graph.ts";
 const SCORE_KEY_LIST = [...SCORE_KEYS];
 const SCORE_KEY_SET: ReadonlySet<string> = new Set(SCORE_KEYS);
 const MAX_NESTED_JSON_DEPTH = 8;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
 
 const noNullByte = (value: string): boolean => !value.includes("\0");
 
@@ -120,7 +122,7 @@ type RawProfileBundle = {
     event_id: string;
     event_name: string;
     effective_at: string;
-    properties: Record<string, unknown> | null;
+    properties: unknown;
   }>;
 };
 
@@ -149,16 +151,17 @@ any_input_tombstone AS (
 ),
 candidate_matches AS (
   SELECT
-    p.profile_id,
+    $2::uuid AS profile_id,
     'profile_id'::text AS matched_id_type,
-    lower(p.profile_id::text) AS matched_id_value_norm,
+    lower($2::text) AS matched_id_value_norm,
     0 AS ord,
     true AS exact_match,
-    true AS has_profile
-  FROM cdp_profiles p
+    (p.profile_id IS NOT NULL) AS has_profile
+  FROM (SELECT 1) _
+  LEFT JOIN cdp_profiles p
+    ON p.workspace_id = $1::uuid
+   AND p.profile_id = $2::uuid
   WHERE $2::uuid IS NOT NULL
-    AND p.workspace_id = $1::uuid
-    AND p.profile_id = $2::uuid
   UNION ALL
   SELECT
     i.profile_id,
@@ -336,25 +339,70 @@ consent_transitions AS (
   ) ph
   CROSS JOIN LATERAL (
     SELECT
-      MAX(effective_at) FILTER (WHERE scope IN ('denied', 'unknown', 'analytics')) AS marketing_withdrawal_at,
-      MAX(effective_at) FILTER (WHERE scope IN ('denied', 'unknown')) AS analytics_withdrawal_at
-    FROM consent_withdrawal_times
-    WHERE workspace_id = $1::uuid
-      AND person_key = ANY(ph.consent_keys)
-      AND effective_at <= $10::timestamptz
+      MAX(w.effective_at) FILTER (WHERE w.scope IN ('denied', 'unknown', 'analytics')) AS marketing_withdrawal_at,
+      MAX(w.effective_at) FILTER (WHERE w.scope IN ('denied', 'unknown')) AS analytics_withdrawal_at
+    FROM consent_withdrawal_times w
+    WHERE w.workspace_id = $1::uuid
+      AND w.effective_at <= $10::timestamptz
+      AND (
+        (left(w.person_key, 4) = 'uid:' AND lower(btrim(substr(w.person_key, 5))) = lower(m.profile_id::text))
+        OR EXISTS (
+          SELECT 1
+          FROM cdp_identities i
+          WHERE i.workspace_id = $1::uuid
+            AND i.profile_id = m.profile_id
+            AND CASE i.id_type
+              WHEN 'instance_id' THEN left(w.person_key, 4) = 'iid:' AND btrim(substr(w.person_key, 5)) = i.id_value_norm
+              WHEN 'email_hash' THEN w.person_key = 'em:' || i.id_value_norm
+              WHEN 'phone_hash' THEN w.person_key = 'ph:' || i.id_value_norm
+              ELSE left(w.person_key, 4) = 'uid:' AND (
+                btrim(substr(w.person_key, 5)) = i.id_value_norm
+                OR (
+                  i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                  AND lower(btrim(substr(w.person_key, 5))) = lower(i.id_value_norm)
+                )
+              )
+            END
+        )
+      )
   ) wd
   CROSS JOIN LATERAL (
     SELECT
-      MAX(occurred_at) FILTER (WHERE can_grant AND consent_scope = 'marketing') AS marketing_grant_at,
-      MAX(occurred_at) FILTER (WHERE can_grant AND consent_scope IN ('marketing', 'analytics')) AS analytics_grant_at,
-      MAX(occurred_at) FILTER (WHERE can_grant AND consent_scope = 'analytics') AS analytics_only_grant_at,
-      MAX(occurred_at) FILTER (WHERE consent_scope IN ('denied', 'unknown', 'analytics')) AS marketing_downgrade_at,
-      MAX(occurred_at) FILTER (WHERE consent_scope IN ('denied', 'unknown')) AS analytics_downgrade_at
-    FROM cdp_consent_transitions
-    WHERE workspace_id = $1::uuid
-      AND occurred_at <= $10::timestamptz
-      AND person_keys && ph.consent_keys
+      MAX(ct_ev.occurred_at) FILTER (WHERE ct_ev.can_grant AND ct_ev.consent_scope = 'marketing') AS marketing_grant_at,
+      MAX(ct_ev.occurred_at) FILTER (WHERE ct_ev.can_grant AND ct_ev.consent_scope IN ('marketing', 'analytics')) AS analytics_grant_at,
+      MAX(ct_ev.occurred_at) FILTER (WHERE ct_ev.can_grant AND ct_ev.consent_scope = 'analytics') AS analytics_only_grant_at,
+      MAX(ct_ev.occurred_at) FILTER (WHERE ct_ev.consent_scope IN ('denied', 'unknown', 'analytics')) AS marketing_downgrade_at,
+      MAX(ct_ev.occurred_at) FILTER (WHERE ct_ev.consent_scope IN ('denied', 'unknown')) AS analytics_downgrade_at
+    FROM cdp_consent_transitions ct_ev
+    WHERE ct_ev.workspace_id = $1::uuid
+      AND ct_ev.occurred_at <= $10::timestamptz
       AND EXISTS (SELECT 1 FROM events e WHERE e.workspace_id = $1::uuid AND e.consent_stated = true)
+      AND (
+        ct_ev.person_keys && ph.consent_keys
+        OR EXISTS (
+          SELECT 1
+          FROM unnest(ct_ev.person_keys) AS epk(pk)
+          WHERE (left(epk.pk, 4) = 'uid:' AND lower(btrim(substr(epk.pk, 5))) = lower(m.profile_id::text))
+             OR EXISTS (
+               SELECT 1
+               FROM cdp_identities i
+               WHERE i.workspace_id = $1::uuid
+                 AND i.profile_id = m.profile_id
+                 AND CASE i.id_type
+                   WHEN 'instance_id' THEN left(epk.pk, 4) = 'iid:' AND btrim(substr(epk.pk, 5)) = i.id_value_norm
+                   WHEN 'email_hash' THEN epk.pk = 'em:' || i.id_value_norm
+                   WHEN 'phone_hash' THEN epk.pk = 'ph:' || i.id_value_norm
+                   ELSE left(epk.pk, 4) = 'uid:' AND (
+                     btrim(substr(epk.pk, 5)) = i.id_value_norm
+                     OR (
+                       i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                       AND lower(btrim(substr(epk.pk, 5))) = lower(i.id_value_norm)
+                     )
+                   )
+                 END
+             )
+        )
+      )
   ) ev
 ),
 memberships_ready AS (
@@ -410,63 +458,97 @@ SELECT
           END AS segments,
           coalesce((
             SELECT jsonb_agg(r ORDER BY r.channel ASC, r.purpose ASC) FROM (
-              SELECT DISTINCT ON (c.channel, c.purpose)
-                c.channel,
-                c.purpose,
-                c.effective_at,
-                CASE
-                  WHEN p.suppressed_at IS NOT NULL AND c.status IN ('subscribed', 'pending_double_opt_in')
-                    THEN 'suppressed'
-                  WHEN c.channel = 'email' AND se.email_ep_status IS NOT NULL AND se.email_ep_status <> 'active'
-                    AND c.status IN ('subscribed', 'pending_double_opt_in')
-                    THEN CASE WHEN se.email_ep_status = 'suppressed' THEN 'suppressed' ELSE 'unsubscribed' END
-                  WHEN c.channel = 'sms' AND se.sms_ep_status IS NOT NULL AND se.sms_ep_status <> 'active'
-                    AND c.status IN ('subscribed', 'pending_double_opt_in')
-                    THEN CASE WHEN se.sms_ep_status = 'suppressed' THEN 'suppressed' ELSE 'unsubscribed' END
-                  WHEN c.status = 'subscribed' AND c.purpose = 'marketing' AND (
-                    (ct.marketing_downgrade_at IS NOT NULL
-                      AND ct.marketing_downgrade_at >= greatest(c.effective_at, coalesce(ct.marketing_grant_at, '-infinity'::timestamptz)))
-                    OR (ct.marketing_withdrawal_at IS NOT NULL
-                      AND ct.marketing_withdrawal_at >= greatest(c.effective_at, coalesce(ct.marketing_grant_at, '-infinity'::timestamptz)))
-                  )
-                    THEN 'unsubscribed'
-                  WHEN c.status = 'subscribed' AND c.purpose = 'analytics' AND (
-                    (ct.analytics_downgrade_at IS NOT NULL
-                      AND ct.analytics_downgrade_at >= greatest(c.effective_at, coalesce(ct.analytics_grant_at, '-infinity'::timestamptz)))
-                    OR (
-                      ct.analytics_withdrawal_at IS NOT NULL
-                      AND ct.analytics_withdrawal_at >= greatest(c.effective_at, coalesce(ct.analytics_grant_at, '-infinity'::timestamptz))
-                      AND NOT (
-                        ct.analytics_only_grant_at IS NOT NULL
-                        AND ct.analytics_only_grant_at = ct.analytics_withdrawal_at
-                        AND NOT (ct.analytics_downgrade_at IS NOT NULL AND ct.analytics_downgrade_at >= ct.analytics_withdrawal_at)
+              SELECT DISTINCT ON (ev_c.channel, ev_c.purpose)
+                ev_c.channel,
+                ev_c.purpose,
+                ev_c.effective_at,
+                ev_c.resolved_status
+              FROM (
+                SELECT
+                  c.channel,
+                  c.purpose,
+                  c.effective_at,
+                  c.endpoint_id,
+                  CASE
+                    WHEN p.suppressed_at IS NOT NULL AND c.status IN ('subscribed', 'pending_double_opt_in')
+                      THEN 'suppressed'
+                    WHEN c.channel = 'email' AND se.email_ep_status IS NOT NULL AND se.email_ep_status <> 'active'
+                      AND c.status IN ('subscribed', 'pending_double_opt_in')
+                      THEN CASE WHEN se.email_ep_status = 'suppressed' THEN 'suppressed' ELSE 'unsubscribed' END
+                    WHEN c.channel = 'sms' AND se.sms_ep_status IS NOT NULL AND se.sms_ep_status <> 'active'
+                      AND c.status IN ('subscribed', 'pending_double_opt_in')
+                      THEN CASE WHEN se.sms_ep_status = 'suppressed' THEN 'suppressed' ELSE 'unsubscribed' END
+                    WHEN c.channel = 'ads' AND c.endpoint_id = se.email_ep_id
+                      AND se.email_ep_status IS NOT NULL AND se.email_ep_status <> 'active'
+                      AND c.status IN ('subscribed', 'pending_double_opt_in')
+                      THEN CASE WHEN se.email_ep_status = 'suppressed' THEN 'suppressed' ELSE 'unsubscribed' END
+                    WHEN c.channel = 'ads' AND c.endpoint_id = se.sms_ep_id
+                      AND se.sms_ep_status IS NOT NULL AND se.sms_ep_status <> 'active'
+                      AND c.status IN ('subscribed', 'pending_double_opt_in')
+                      THEN CASE WHEN se.sms_ep_status = 'suppressed' THEN 'suppressed' ELSE 'unsubscribed' END
+                    WHEN c.channel = 'ads' AND c.endpoint_id IS NULL
+                      AND c.status IN ('subscribed', 'pending_double_opt_in')
+                      AND (
+                        (se.email_ep_status IS NOT NULL AND se.email_ep_status <> 'active')
+                        OR (se.sms_ep_status IS NOT NULL AND se.sms_ep_status <> 'active')
+                      )
+                      AND coalesce(se.email_ep_status, '') <> 'active'
+                      AND coalesce(se.sms_ep_status, '') <> 'active'
+                      THEN CASE
+                        WHEN se.email_ep_status = 'suppressed' OR se.sms_ep_status = 'suppressed' THEN 'suppressed'
+                        ELSE 'unsubscribed'
+                      END
+                    WHEN c.status = 'subscribed' AND c.purpose = 'marketing' AND (
+                      (ct.marketing_downgrade_at IS NOT NULL
+                        AND ct.marketing_downgrade_at >= greatest(c.effective_at, coalesce(ct.marketing_grant_at, '-infinity'::timestamptz)))
+                      OR (ct.marketing_withdrawal_at IS NOT NULL
+                        AND ct.marketing_withdrawal_at >= greatest(c.effective_at, coalesce(ct.marketing_grant_at, '-infinity'::timestamptz)))
+                    )
+                      THEN 'unsubscribed'
+                    WHEN c.status = 'subscribed' AND c.purpose = 'analytics' AND (
+                      (ct.analytics_downgrade_at IS NOT NULL
+                        AND ct.analytics_downgrade_at >= greatest(c.effective_at, coalesce(ct.analytics_grant_at, '-infinity'::timestamptz)))
+                      OR (
+                        ct.analytics_withdrawal_at IS NOT NULL
+                        AND ct.analytics_withdrawal_at >= greatest(c.effective_at, coalesce(ct.analytics_grant_at, '-infinity'::timestamptz))
+                        AND NOT (
+                          ct.analytics_only_grant_at IS NOT NULL
+                          AND ct.analytics_only_grant_at = ct.analytics_withdrawal_at
+                          AND NOT (ct.analytics_downgrade_at IS NOT NULL AND ct.analytics_downgrade_at >= ct.analytics_withdrawal_at)
+                        )
                       )
                     )
+                      THEN 'unsubscribed'
+                    ELSE c.status
+                  END AS resolved_status
+                FROM cdp_effective_consent c
+                LEFT JOIN selected_endpoints se ON se.profile_id = p.profile_id
+                LEFT JOIN consent_transitions ct ON ct.profile_id = p.profile_id
+                WHERE c.workspace_id = p.workspace_id
+                  AND c.profile_id = p.profile_id
+                  AND c.effective_at <= $10::timestamptz
+                  AND (
+                    c.endpoint_id IS NULL
+                    OR (c.channel = 'email' AND c.endpoint_id = se.email_ep_id)
+                    OR (c.channel = 'sms' AND c.endpoint_id = se.sms_ep_id)
+                    OR (c.channel = 'push' AND c.endpoint_id = se.push_ep_id)
+                    OR (c.channel = 'in_app' AND c.endpoint_id = se.in_app_ep_id)
+                    OR (c.channel = 'ads' AND c.endpoint_id IN (se.email_ep_id, se.sms_ep_id))
                   )
-                    THEN 'unsubscribed'
-                  ELSE c.status
-                END AS resolved_status
-              FROM cdp_effective_consent c
-              LEFT JOIN selected_endpoints se ON se.profile_id = p.profile_id
-              LEFT JOIN consent_transitions ct ON ct.profile_id = p.profile_id
-              WHERE c.workspace_id = p.workspace_id
-                AND c.profile_id = p.profile_id
-                AND c.effective_at <= $10::timestamptz
-                AND (
-                  c.endpoint_id IS NULL
-                  OR (c.channel = 'email' AND c.endpoint_id = se.email_ep_id)
-                  OR (c.channel = 'sms' AND c.endpoint_id = se.sms_ep_id)
-                  OR (c.channel = 'push' AND c.endpoint_id = se.push_ep_id)
-                  OR (c.channel = 'in_app' AND c.endpoint_id = se.in_app_ep_id)
-                  OR (c.channel = 'ads' AND c.endpoint_id IN (se.email_ep_id, se.sms_ep_id))
-                )
+              ) ev_c
               ORDER BY
-                c.channel,
-                c.purpose,
-                c.effective_at DESC,
-                (c.endpoint_id IS NOT NULL) DESC,
-                (c.status = 'subscribed') ASC,
-                c.status ASC
+                ev_c.channel,
+                ev_c.purpose,
+                ev_c.effective_at DESC,
+                (ev_c.endpoint_id IS NOT NULL) DESC,
+                CASE ev_c.resolved_status
+                  WHEN 'suppressed' THEN 0
+                  WHEN 'unsubscribed' THEN 1
+                  WHEN 'not_subscribed' THEN 2
+                  WHEN 'pending_double_opt_in' THEN 3
+                  ELSE 4
+                END ASC,
+                ev_c.resolved_status ASC
             ) r
           ), '[]'::jsonb) AS consent,
           (
@@ -515,13 +597,31 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isValidIsoTimestamp(value: string): boolean {
+  if (!ISO_TIMESTAMP_RE.test(value)) return false;
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) return false;
+  const [datePart] = value.split(/[T ]/);
+  if (!datePart) return false;
+  const parts = datePart.split("-").map(Number);
+  const year = parts[0];
+  const month = parts[1];
+  const day = parts[2];
+  if (year === undefined || month === undefined || day === undefined) return false;
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  return parsed.getUTCFullYear() === year && parsed.getUTCMonth() === month - 1 && parsed.getUTCDate() === day;
+}
+
 function matchesScalarValueType(valueType: SchemaColumn["valueType"], value: unknown): boolean {
   if (value === null) return true;
   switch (valueType) {
     case "string":
-    case "uuid":
-    case "timestamp":
       return typeof value === "string";
+    case "uuid":
+      return typeof value === "string" && UUID_RE.test(value);
+    case "timestamp":
+      if (value instanceof Date) return Number.isFinite(value.getTime());
+      return typeof value === "string" && isValidIsoTimestamp(value);
     case "integer":
       return typeof value === "number" && Number.isSafeInteger(value);
     case "number":
@@ -543,16 +643,38 @@ function isNestedKeyAllowed(graph: SchemaGraph, key: string): boolean {
   return true;
 }
 
+function parseJsonObjectOrArray(raw: string): Record<string, unknown> | unknown[] | null {
+  const trimmed = raw.trim();
+  if (
+    !((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]")))
+  ) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return isPlainRecord(parsed) || Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 function sanitizeNestedJsonValue(
   graph: SchemaGraph,
   value: unknown,
   depth: number,
 ): { keep: true; value: unknown } | { keep: false } {
-  if (value === null || typeof value === "string" || typeof value === "boolean") {
+  if (value === null || typeof value === "boolean") {
     return { keep: true, value };
   }
   if (typeof value === "number") {
     return Number.isFinite(value) ? { keep: true, value } : { keep: false };
+  }
+  if (typeof value === "string") {
+    const embedded = parseJsonObjectOrArray(value);
+    if (!embedded) return { keep: true, value };
+    if (depth >= MAX_NESTED_JSON_DEPTH) return { keep: false };
+    const cleaned = sanitizeNestedJsonValue(graph, embedded, depth + 1);
+    return cleaned.keep ? { keep: true, value: JSON.stringify(cleaned.value) } : { keep: false };
   }
   if (depth >= MAX_NESTED_JSON_DEPTH) return { keep: false };
   if (Array.isArray(value)) {
@@ -601,7 +723,7 @@ function filterResolvedAttributes(
   return out;
 }
 
-function isAllowedScoreValue(key: string, value: unknown): boolean {
+function isAllowedDefaultScoreValue(key: string, value: unknown): boolean {
   if (value === null) return true;
   if (key === "send_time_distribution") {
     return Array.isArray(value) && value.every((item) => typeof item === "number" && Number.isFinite(item));
@@ -610,6 +732,13 @@ function isAllowedScoreValue(key: string, value: unknown): boolean {
     return typeof value === "string";
   }
   return typeof value === "number" && Number.isFinite(value);
+}
+
+function declaredTraitColumn(graph: SchemaGraph, key: string): SchemaColumn | undefined {
+  if (graph.traits && Object.hasOwn(graph.traits, key)) return graph.traits[key];
+  const parentColumns = graph.models[graph.parentModel]?.columns;
+  if (parentColumns && Object.hasOwn(parentColumns, key)) return parentColumns[key];
+  return undefined;
 }
 
 function extractFilteredScores(
@@ -625,7 +754,19 @@ function extractFilteredScores(
       : Object.hasOwn(traitsCache, key)
         ? traitsCache[key]
         : undefined;
-    if (candidate !== undefined && isAllowedScoreValue(key, candidate)) {
+    if (candidate === undefined) continue;
+    if (isDefault) {
+      if (isAllowedDefaultScoreValue(key, candidate)) {
+        merged[key] = candidate;
+      }
+      continue;
+    }
+    const declared = declaredTraitColumn(graph, key);
+    if (!declared) continue;
+    if (declared.valueType === "jsonb") {
+      const cleaned = sanitizeNestedJsonValue(graph, candidate, 0);
+      if (cleaned.keep) merged[key] = cleaned.value;
+    } else if (matchesScalarValueType(declared.valueType, candidate)) {
       merged[key] = candidate;
     }
   }
@@ -642,6 +783,16 @@ function extractFilteredScores(
   return out;
 }
 
+function normalizeEventProperties(raw: unknown): Record<string, unknown> | null {
+  if (raw === null || raw === undefined) return {};
+  if (isPlainRecord(raw)) return raw;
+  if (typeof raw === "string") {
+    const parsed = parseJsonObjectOrArray(raw);
+    return isPlainRecord(parsed) ? parsed : null;
+  }
+  return null;
+}
+
 function filterResolvedEvents(
   graph: SchemaGraph,
   includeEvents: boolean,
@@ -650,17 +801,23 @@ function filterResolvedEvents(
   if (!includeEvents || !graph.models.events) return [];
   const filtered: Record<string, unknown>[] = [];
   for (const row of rows) {
-    const candidate = {
+    const normalizedProps = normalizeEventProperties(row.properties);
+    const candidate: Record<string, unknown> = {
       event_id: String(row.event_id),
       event_name: String(row.event_name),
       effective_at: toIsoString(row.effective_at),
-      properties: row.properties ?? {},
+      ...(normalizedProps !== null ? { properties: normalizedProps } : {}),
     };
     const next = filterRowByPrivacy(graph, "events", candidate, "internal_personalization").row;
     if (Object.keys(next).length === 0) continue;
-    if (Object.hasOwn(next, "properties") && isPlainRecord(next.properties)) {
-      const cleanedProps = sanitizeNestedJsonValue(graph, next.properties, 0);
-      next.properties = cleanedProps.keep && isPlainRecord(cleanedProps.value) ? cleanedProps.value : {};
+    if (Object.hasOwn(next, "properties")) {
+      const propsObj = normalizeEventProperties(next.properties);
+      if (propsObj === null) {
+        delete next.properties;
+      } else {
+        const cleanedProps = sanitizeNestedJsonValue(graph, propsObj, 0);
+        next.properties = cleanedProps.keep && isPlainRecord(cleanedProps.value) ? cleanedProps.value : {};
+      }
     }
     filtered.push(next);
   }

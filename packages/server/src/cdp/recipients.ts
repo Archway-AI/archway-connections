@@ -75,13 +75,22 @@ export async function lookupRecipients(
         SELECT endpoint_id, address_or_token FROM cdp_channel_endpoints
         WHERE workspace_id = w.id AND profile_id = r.pid AND status = 'active'
           AND channel = ANY(${sql.param(endpointChannels[channel])}::text[])
-        ORDER BY last_seen_at DESC LIMIT 1
+        ORDER BY last_seen_at DESC, endpoint_id ASC LIMIT 1
       ) ep ON true
       LEFT JOIN LATERAL (
         SELECT status, effective_at FROM cdp_effective_consent
         WHERE workspace_id = w.id AND profile_id = r.pid AND channel = ${channel} AND purpose = ${purpose}
           AND effective_at <= ${asOf}::timestamptz AND (endpoint_id IS NULL OR endpoint_id = ep.endpoint_id)
-        ORDER BY effective_at DESC, (endpoint_id IS NOT NULL) DESC LIMIT 1
+        ORDER BY effective_at DESC, (endpoint_id IS NOT NULL) DESC,
+          CASE status
+            WHEN 'suppressed' THEN 0
+            WHEN 'unsubscribed' THEN 1
+            WHEN 'not_subscribed' THEN 2
+            WHEN 'pending_double_opt_in' THEN 3
+            ELSE 4
+          END ASC,
+          status ASC
+        LIMIT 1
       ) ledger ON true
     ), subjects AS MATERIALIZED (
       SELECT DISTINCT ws, profile_id FROM recipients

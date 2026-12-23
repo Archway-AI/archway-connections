@@ -1029,4 +1029,401 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
       "in_app:marketing": "subscribed",
     });
   });
+
+  it("overrides ads consent when scoped to or backed by an inactive endpoint", async (ctx) => {
+    const clock = new Date("2026-12-15T12:00:00.000Z");
+    const t = await createTestApp({ cdpEnabled: true, now: () => clock });
+    ctx.after(() => t.drop());
+    const w = await seedWorkspace(t, { slug: "resolve-ads-inactive-ep", scope: "marketing" });
+    const base = `/admin/v1/workspaces/${w.slug}/cdp`;
+
+    const pid1 = randomUUID();
+    const epSup = randomUUID();
+    await t.db.execute(sql`
+      INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES (${w.workspaceId}::uuid, ${pid1}::uuid)
+    `);
+    await t.db.execute(sql`
+      INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority)
+      VALUES (${w.workspaceId}::uuid, 'email_hash', ${sha256Hex("sup.ads@example.test")}, ${pid1}::uuid, 20)
+    `);
+    await t.db.execute(sql`
+      INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at)
+      VALUES (${w.workspaceId}::uuid, ${epSup}::uuid, ${pid1}::uuid, 'email', 'sup.ads@example.test', ${sha256Hex("sup.ads@example.test")}, 'suppressed', '2026-12-14T11:00:00Z'::timestamptz)
+    `);
+    await t.db.execute(sql`
+      INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, endpoint_id, channel, purpose, status, source, effective_at)
+      VALUES (${randomUUID()}::uuid, ${w.workspaceId}::uuid, ${pid1}::uuid, ${epSup}::uuid, 'ads', 'marketing', 'subscribed', 'form', '2026-12-14T11:05:00Z'::timestamptz)
+    `);
+
+    const supAds = await t.call("POST", `${base}/profiles/resolve`, {
+      admin: true,
+      body: { email: "sup.ads@example.test" },
+    });
+    assert.equal(supAds.status, 200, supAds.text);
+    assert.equal(supAds.json.profile.consent["ads:marketing"], "suppressed");
+
+    const pid2 = randomUUID();
+    const epBounced = randomUUID();
+    await t.db.execute(sql`
+      INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES (${w.workspaceId}::uuid, ${pid2}::uuid)
+    `);
+    await t.db.execute(sql`
+      INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority)
+      VALUES (${w.workspaceId}::uuid, 'phone_hash', ${sha256Hex("15125550133")}, ${pid2}::uuid, 30)
+    `);
+    await t.db.execute(sql`
+      INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at)
+      VALUES (${w.workspaceId}::uuid, ${epBounced}::uuid, ${pid2}::uuid, 'sms', '+15125550133', ${sha256Hex("15125550133")}, 'bounced', '2026-12-14T11:00:00Z'::timestamptz)
+    `);
+    await t.db.execute(sql`
+      INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, endpoint_id, channel, purpose, status, source, effective_at)
+      VALUES (${randomUUID()}::uuid, ${w.workspaceId}::uuid, ${pid2}::uuid, ${epBounced}::uuid, 'ads', 'marketing', 'subscribed', 'form', '2026-12-14T11:05:00Z'::timestamptz)
+    `);
+
+    const bouncedAds = await t.call("POST", `${base}/profiles/resolve`, {
+      admin: true,
+      body: { phone: "+1 (512) 555-0133" },
+    });
+    assert.equal(bouncedAds.status, 200, bouncedAds.text);
+    assert.equal(bouncedAds.json.profile.consent["ads:marketing"], "unsubscribed");
+
+    const epActiveSms = randomUUID();
+    await t.db.execute(sql`
+      INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at)
+      VALUES (${w.workspaceId}::uuid, ${epActiveSms}::uuid, ${pid1}::uuid, 'sms', '+15125550144', ${sha256Hex("15125550144")}, 'active', '2026-12-14T11:00:00Z'::timestamptz)
+    `);
+    await t.db.execute(sql`
+      INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, endpoint_id, channel, purpose, status, source, effective_at)
+      VALUES (${randomUUID()}::uuid, ${w.workspaceId}::uuid, ${pid1}::uuid, ${epActiveSms}::uuid, 'ads', 'marketing', 'subscribed', 'form', '2026-12-14T11:05:00Z'::timestamptz)
+    `);
+    const tiedAds = await t.call("POST", `${base}/profiles/resolve`, {
+      admin: true,
+      body: { email: "sup.ads@example.test" },
+    });
+    assert.equal(tiedAds.status, 200, tiedAds.text);
+    assert.equal(tiedAds.json.profile.consent["ads:marketing"], "suppressed");
+  });
+
+  it("parses and recursively sanitizes string-encoded JSON event properties", async (ctx) => {
+    const clock = new Date("2026-12-15T12:00:00.000Z");
+    const t = await createTestApp({ cdpEnabled: true, now: () => clock });
+    ctx.after(() => t.drop());
+    const w = await seedWorkspace(t, { slug: "resolve-string-props", scope: "marketing" });
+    const base = `/admin/v1/workspaces/${w.slug}/cdp`;
+
+    const pid = randomUUID();
+    await t.db.execute(sql`
+      INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES (${w.workspaceId}::uuid, ${pid}::uuid)
+    `);
+    const stringifiedProps = JSON.stringify({
+      product_id: "sku_str_1",
+      meta: {
+        raw_email: "leaked.str@example.test",
+        ssn_last4: "5555",
+        campaign: "winter",
+      },
+    });
+    const nestedStringProps = {
+      product_id: "sku_str_2",
+      detail: JSON.stringify({
+        email: "nested.json.str@example.test",
+        tag: "clean",
+      }),
+    };
+    await t.db.execute(sql`
+      INSERT INTO cdp_events (workspace_id, event_id, profile_id, event_name, effective_at, properties)
+      VALUES
+        (${w.workspaceId}::uuid, 'evt_str_3', ${pid}::uuid, 'page_view', '2026-12-15T11:03:00Z'::timestamptz, to_jsonb(${stringifiedProps}::text)),
+        (${w.workspaceId}::uuid, 'evt_str_2', ${pid}::uuid, 'page_view', '2026-12-15T11:02:00Z'::timestamptz, ${JSON.stringify(nestedStringProps)}::jsonb),
+        (${w.workspaceId}::uuid, 'evt_str_1', ${pid}::uuid, 'page_view', '2026-12-15T11:01:00Z'::timestamptz, to_jsonb('not-valid-json'::text))
+    `);
+
+    const res = await t.call("POST", `${base}/profiles/resolve`, {
+      admin: true,
+      body: { profile_id: pid, include_events: true },
+    });
+    assert.equal(res.status, 200, res.text);
+    assert.equal(res.json.profile.recent_events.length, 3);
+    assert.deepEqual(res.json.profile.recent_events[0].properties, {
+      product_id: "sku_str_1",
+      meta: { campaign: "winter" },
+    });
+    assert.deepEqual(res.json.profile.recent_events[1].properties, {
+      product_id: "sku_str_2",
+      detail: JSON.stringify({ tag: "clean" }),
+    });
+    assert.equal("properties" in res.json.profile.recent_events[2], false);
+    assert.doesNotMatch(res.text, /leaked\.str|nested\.json\.str|5555/);
+  });
+
+  it("normalizes legacy whitespace-padded and case-variant UUID withdrawal keys", async (ctx) => {
+    const clock = new Date("2026-12-15T12:00:00.000Z");
+    const t = await createTestApp({ cdpEnabled: true, now: () => clock });
+    ctx.after(() => t.drop());
+    const w = await seedWorkspace(t, { slug: "resolve-legacy-wd", scope: "marketing" });
+    const base = `/admin/v1/workspaces/${w.slug}/cdp`;
+
+    const makeProfile = async (extra: Record<string, unknown>) => {
+      const r = await t.call("POST", `${base}/profiles`, {
+        admin: true,
+        body: {
+          ...extra,
+          consent: [
+            { channel: "email", purpose: "marketing", status: "subscribed", effective_at: "2026-12-14T10:00:00Z" },
+            { channel: "analytics", purpose: "analytics", status: "subscribed", effective_at: "2026-12-14T10:00:00Z" },
+          ],
+        },
+      });
+      assert.equal(r.status, 201, r.text);
+      return r.json.profile_id as string;
+    };
+
+    const pCust = await makeProfile({ customer_id: "cust_padded_1" });
+    const pInst = await makeProfile({ instance_id: "cid_padded_1" });
+    const pPid = await makeProfile({ email: "pid.case@example.test" });
+    const extUuid = randomUUID();
+    const pExt = await makeProfile({ external_id: extUuid });
+
+    await t.db.execute(sql`
+      INSERT INTO consent_withdrawals (workspace_id, person_key, scope, effective_at)
+      VALUES
+        (${w.workspaceId}::uuid, 'uid:  cust_padded_1  ', 'denied', '2026-12-14T11:00:00Z'::timestamptz),
+        (${w.workspaceId}::uuid, 'iid:  cid_padded_1  ', 'denied', '2026-12-14T11:00:00Z'::timestamptz),
+        (${w.workspaceId}::uuid, ${`uid:  ${pPid.toUpperCase()}  `}, 'denied', '2026-12-14T11:00:00Z'::timestamptz),
+        (${w.workspaceId}::uuid, ${`uid:  ${extUuid.toUpperCase()}  `}, 'denied', '2026-12-14T11:00:00Z'::timestamptz)
+    `);
+
+    for (const pid of [pCust, pInst, pPid, pExt]) {
+      const res = await t.call("POST", `${base}/profiles/resolve`, {
+        admin: true,
+        body: { profile_id: pid },
+      });
+      assert.equal(res.status, 200, res.text);
+      assert.equal(res.json.profile.consent["email:marketing"], "unsubscribed", `expected unsubscribed for ${pid}`);
+      assert.equal(res.json.profile.consent["analytics:analytics"], "unsubscribed", `expected analytics unsubscribed for ${pid}`);
+    }
+  });
+
+  it("checks tombstones on orphaned identities referencing a supplied profile_id", async (ctx) => {
+    const clock = new Date("2026-12-15T12:00:00.000Z");
+    const t = await createTestApp({ cdpEnabled: true, now: () => clock });
+    ctx.after(() => t.drop());
+    const w = await seedWorkspace(t, { slug: "resolve-orphan-pid", scope: "marketing" });
+    const base = `/admin/v1/workspaces/${w.slug}/cdp`;
+
+    const orphanPid = randomUUID();
+    const orphanEmailHash = sha256Hex("orphan.erased@example.test");
+    await t.db.execute(sql`
+      INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority)
+      VALUES (${w.workspaceId}::uuid, 'email_hash', ${orphanEmailHash}, ${orphanPid}::uuid, 20)
+    `);
+    await t.db.execute(sql`
+      INSERT INTO privacy_erasure_tombstones (workspace_id, person_key_hash, request_id)
+      VALUES (${w.workspaceId}::uuid, ${erasureHashOf(`em:${orphanEmailHash}`)}, 'orphan-identity-tombstone')
+    `);
+
+    const directOrphan = await t.call("POST", `${base}/profiles/resolve`, {
+      admin: true,
+      body: { profile_id: orphanPid },
+    });
+    assert.equal(directOrphan.status, 200, directOrphan.text);
+    assert.deepEqual(directOrphan.json, { status: "erased", as_of: clock.toISOString(), profile_id: orphanPid });
+
+    const active = await t.call("POST", `${base}/profiles`, {
+      admin: true,
+      body: { customer_id: "active_neighbor", attributes: { first_name: "KeepPrivate" } },
+    });
+    assert.equal(active.status, 201, active.text);
+
+    const mixedOrphan = await t.call("POST", `${base}/profiles/resolve`, {
+      admin: true,
+      body: { profile_id: orphanPid, customer_id: "active_neighbor" },
+    });
+    assert.equal(mixedOrphan.status, 200, mixedOrphan.text);
+    assert.deepEqual(mixedOrphan.json, { status: "erased", as_of: clock.toISOString(), profile_id: orphanPid });
+    assert.doesNotMatch(mixedOrphan.text, /KeepPrivate/);
+  });
+
+  it("matches /recipient on equal-timestamp consent and endpoint tie-breakers after profile merge", async (ctx) => {
+    const clock = new Date("2026-12-15T12:00:00.000Z");
+    const t = await createTestApp({ cdpEnabled: true, now: () => clock });
+    ctx.after(() => t.drop());
+    const w = await seedWorkspace(t, { slug: "resolve-tie-break", scope: "marketing" });
+    const base = `/admin/v1/workspaces/${w.slug}/cdp`;
+
+    const tieTs = "2026-12-14T12:00:00.000Z";
+    const pA = await t.call("POST", `${base}/profiles`, {
+      admin: true,
+      body: {
+        email: "merge.a@example.test",
+        consent: [{ channel: "email", purpose: "marketing", status: "subscribed", effective_at: tieTs }],
+      },
+    });
+    const pB = await t.call("POST", `${base}/profiles`, {
+      admin: true,
+      body: {
+        email: "merge.b@example.test",
+        consent: [{ channel: "email", purpose: "marketing", status: "unsubscribed", effective_at: tieTs }],
+      },
+    });
+    assert.equal(pA.status, 201, pA.text);
+    assert.equal(pB.status, 201, pB.text);
+    const idA = pA.json.profile_id as string;
+    const idB = pB.json.profile_id as string;
+
+    const merged = await t.call("POST", `${base}/profiles/merge`, {
+      admin: true,
+      body: { from_profile_id: idB, to_profile_id: idA, reason: "governed_manual_merge" },
+    });
+    assert.equal(merged.status, 201, merged.text);
+
+    const recipAfterMerge = await t.call("GET", `${base}/profiles/${idA}/recipient?channel=email&purpose=marketing`, { admin: true });
+    const resolveAfterMerge = await t.call("POST", `${base}/profiles/resolve`, {
+      admin: true,
+      body: { profile_id: idA },
+    });
+    assert.equal(recipAfterMerge.status, 200, recipAfterMerge.text);
+    assert.equal(resolveAfterMerge.status, 200, resolveAfterMerge.text);
+    assert.equal(recipAfterMerge.json.consent_status, "unsubscribed");
+    assert.equal(resolveAfterMerge.json.profile.consent["email:marketing"], "unsubscribed");
+
+    await t.db.execute(sql`
+      INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, effective_at)
+      VALUES (${randomUUID()}::uuid, ${w.workspaceId}::uuid, ${idA}::uuid, 'email', 'marketing', 'suppressed', 'admin', ${tieTs}::timestamptz)
+    `);
+    const recipSup = await t.call("GET", `${base}/profiles/${idA}/recipient?channel=email&purpose=marketing`, { admin: true });
+    const resolveSup = await t.call("POST", `${base}/profiles/resolve`, {
+      admin: true,
+      body: { profile_id: idA },
+    });
+    assert.equal(recipSup.json.consent_status, "suppressed");
+    assert.equal(resolveSup.json.profile.consent["email:marketing"], "suppressed");
+
+    const pidEpTie = randomUUID();
+    const epLow = "00000000-0000-4000-8000-000000000001";
+    const epHigh = "00000000-0000-4000-8000-000000000002";
+    await t.db.execute(sql`
+      INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES (${w.workspaceId}::uuid, ${pidEpTie}::uuid)
+    `);
+    await t.db.execute(sql`
+      INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at)
+      VALUES
+        (${w.workspaceId}::uuid, ${epHigh}::uuid, ${pidEpTie}::uuid, 'email', 'high@example.test', ${sha256Hex("high@example.test")}, 'active', ${tieTs}::timestamptz),
+        (${w.workspaceId}::uuid, ${epLow}::uuid, ${pidEpTie}::uuid, 'email', 'low@example.test', ${sha256Hex("low@example.test")}, 'active', ${tieTs}::timestamptz)
+    `);
+    await t.db.execute(sql`
+      INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, endpoint_id, channel, purpose, status, source, effective_at)
+      VALUES
+        (${randomUUID()}::uuid, ${w.workspaceId}::uuid, ${pidEpTie}::uuid, ${epLow}::uuid, 'email', 'marketing', 'unsubscribed', 'link', '2026-12-14T12:05:00Z'::timestamptz),
+        (${randomUUID()}::uuid, ${w.workspaceId}::uuid, ${pidEpTie}::uuid, ${epHigh}::uuid, 'email', 'marketing', 'subscribed', 'form', '2026-12-14T12:10:00Z'::timestamptz)
+    `);
+    const recipEpTie = await t.call("GET", `${base}/profiles/${pidEpTie}/recipient?channel=email&purpose=marketing`, { admin: true });
+    const resolveEpTie = await t.call("POST", `${base}/profiles/resolve`, {
+      admin: true,
+      body: { profile_id: pidEpTie },
+    });
+    assert.equal(recipEpTie.json.address, "low@example.test");
+    assert.equal(recipEpTie.json.consent_status, "unsubscribed");
+    assert.equal(resolveEpTie.json.profile.consent["email:marketing"], "unsubscribed");
+  });
+
+  it("validates strict uuid/timestamp scalar attributes and custom Data Graph score valueTypes", async (ctx) => {
+    const t = await createTestApp({ cdpEnabled: true });
+    ctx.after(() => t.drop());
+    const w = await seedWorkspace(t, { slug: "resolve-strict-types", scope: "marketing" });
+    const base = `/admin/v1/workspaces/${w.slug}/cdp`;
+
+    const customGraph = {
+      parentModel: "person",
+      models: {
+        person: {
+          name: "person",
+          kind: "parent",
+          tableName: "cdp_profiles",
+          primaryKey: "profile_id",
+          columns: {
+            profile_id: { name: "profile_id", valueType: "uuid", sensitivity: "public", allowed_uses: ["segmentation", "personalization"] },
+            nickname: { name: "nickname", valueType: "string", sensitivity: "public", allowed_uses: ["personalization"] },
+            account_ref: { name: "account_ref", valueType: "uuid", sensitivity: "public", allowed_uses: ["personalization"] },
+            last_login_at: { name: "last_login_at", valueType: "timestamp", sensitivity: "public", allowed_uses: ["personalization"] },
+          },
+        },
+      },
+      traits: {
+        engagement_score: { name: "engagement_score", valueType: "string", sensitivity: "public", allowed_uses: ["personalization"] },
+        rfm_recency: { name: "rfm_recency", valueType: "integer", sensitivity: "public", allowed_uses: ["personalization"] },
+        rfm_segment: { name: "rfm_segment", valueType: "uuid", sensitivity: "public", allowed_uses: ["personalization"] },
+        p_alive: { name: "p_alive", valueType: "timestamp", sensitivity: "public", allowed_uses: ["personalization"] },
+        predicted_orders_90d: { name: "predicted_orders_90d", valueType: "boolean", sensitivity: "public", allowed_uses: ["personalization"] },
+      },
+    };
+    const putGraph = await t.call("PUT", `${base}/data-graph`, { admin: true, body: { graph: customGraph } });
+    assert.equal(putGraph.status, 200, putGraph.text);
+
+    const pid = randomUUID();
+    const validUuid = "550e8400-e29b-41d4-a716-446655440000";
+    const validTs = "2026-12-15T12:00:00.000Z";
+    await t.db.execute(sql`
+      INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, traits_cache)
+      VALUES (
+        ${w.workspaceId}::uuid,
+        ${pid}::uuid,
+        ${JSON.stringify({
+          nickname: "Ada",
+          account_ref: "not-a-uuid@example.test",
+          last_login_at: "2026-02-31T00:00:00Z",
+        })}::jsonb,
+        ${JSON.stringify({
+          engagement_score: "high",
+          rfm_recency: 5,
+          rfm_segment: validUuid,
+          p_alive: validTs,
+          predicted_orders_90d: true,
+        })}::jsonb
+      )
+    `);
+
+    const invalidAttrRes = await t.call("POST", `${base}/profiles/resolve`, {
+      admin: true,
+      body: { profile_id: pid },
+    });
+    assert.equal(invalidAttrRes.status, 200, invalidAttrRes.text);
+    assert.deepEqual(invalidAttrRes.json.profile.attributes, { nickname: "Ada" });
+    assert.deepEqual(invalidAttrRes.json.profile.scores, {
+      engagement_score: "high",
+      rfm_recency: 5,
+      rfm_segment: validUuid,
+      p_alive: validTs,
+      predicted_orders_90d: true,
+    });
+
+    await t.db.execute(sql`
+      UPDATE cdp_profiles
+      SET attributes = ${JSON.stringify({
+            nickname: "Ada",
+            account_ref: validUuid,
+            last_login_at: validTs,
+          })}::jsonb,
+          traits_cache = ${JSON.stringify({
+            engagement_score: 99,
+            rfm_recency: 5.5,
+            rfm_segment: "champions",
+            p_alive: "not-a-timestamp",
+            predicted_orders_90d: 1,
+          })}::jsonb
+      WHERE workspace_id = ${w.workspaceId}::uuid AND profile_id = ${pid}::uuid
+    `);
+
+    const flippedRes = await t.call("POST", `${base}/profiles/resolve`, {
+      admin: true,
+      body: { profile_id: pid },
+    });
+    assert.equal(flippedRes.status, 200, flippedRes.text);
+    assert.deepEqual(flippedRes.json.profile.attributes, {
+      nickname: "Ada",
+      account_ref: validUuid,
+      last_login_at: validTs,
+    });
+    assert.deepEqual(flippedRes.json.profile.scores, {});
+  });
 });
