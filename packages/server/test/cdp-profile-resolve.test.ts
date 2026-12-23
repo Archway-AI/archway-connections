@@ -1235,6 +1235,12 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
       assert.equal(res.status, 200, res.text);
       assert.equal(res.json.profile.consent["email:marketing"], "unsubscribed", `expected unsubscribed for ${pid}`);
       assert.equal(res.json.profile.consent["analytics:analytics"], "unsubscribed", `expected analytics unsubscribed for ${pid}`);
+
+      const recip = await t.call("GET", `${base}/profiles/${pid}/recipient?channel=email&purpose=marketing`, {
+        admin: true,
+      });
+      assert.equal(recip.status, 200, recip.text);
+      assert.equal(recip.json.consent_status, "unsubscribed", `expected /recipient unsubscribed for ${pid}`);
     }
   });
 
@@ -1479,6 +1485,7 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
             rfm_segment: "champions",
             p_alive: "0001-02-29T00:00:00Z",
             predicted_orders_90d: 1,
+            send_time_distribution: [0.5],
           })}::jsonb
       WHERE workspace_id = ${w.workspaceId}::uuid AND profile_id = ${pid}::uuid
     `);
@@ -1494,6 +1501,20 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
       last_login_at: validTs,
     });
     assert.deepEqual(flippedRes.json.profile.scores, {});
+
+    for (const badDist of [[], ["unknown"], Array.from({ length: 24 }, () => "x"), { bad: 1 }]) {
+      await t.db.execute(sql`
+        UPDATE cdp_profiles
+        SET traits_cache = ${JSON.stringify({ send_time_distribution: badDist })}::jsonb
+        WHERE workspace_id = ${w.workspaceId}::uuid AND profile_id = ${pid}::uuid
+      `);
+      const badDistRes = await t.call("POST", `${base}/profiles/resolve`, {
+        admin: true,
+        body: { profile_id: pid },
+      });
+      assert.equal(badDistRes.status, 200, badDistRes.text);
+      assert.deepEqual(badDistRes.json.profile.scores, {});
+    }
 
     await t.db.execute(sql`
       UPDATE cdp_profiles

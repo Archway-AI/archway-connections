@@ -743,11 +743,19 @@ function filterResolvedAttributes(
   return out;
 }
 
+function isValidSendTimeDistribution(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.length === 24 &&
+    value.every((item) => typeof item === "number" && Number.isFinite(item))
+  );
+}
+
 function isAllowedDefaultScoreValue(key: string, value: unknown): boolean {
-  if (value === null) return true;
   if (key === "send_time_distribution") {
-    return Array.isArray(value) && value.every((item) => typeof item === "number" && Number.isFinite(item));
+    return isValidSendTimeDistribution(value);
   }
+  if (value === null) return true;
   if (key === "rfm_segment" || key === "engagement_status") {
     return typeof value === "string";
   }
@@ -786,8 +794,8 @@ function extractFilteredScores(
     const declared = declaredTraitColumn(graph, key);
     if (!declared) continue;
     if (declared.valueType === "jsonb") {
-      if (key === "send_time_distribution" && isAllowedDefaultScoreValue(key, candidate)) {
-        out[key] = candidate;
+      if (key === "send_time_distribution") {
+        if (isValidSendTimeDistribution(candidate)) out[key] = candidate;
       } else {
         const cleaned = sanitizeNestedJsonValue(graph, candidate, 0);
         if (cleaned.keep) out[key] = cleaned.value;

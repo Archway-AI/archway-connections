@@ -79,17 +79,58 @@ export async function lookupRecipients(
       SELECT h.ws, h.profile_id, wd.withdrawal, ev.*
       FROM handles h
       CROSS JOIN LATERAL (
-        SELECT MAX(effective_at) AS withdrawal FROM consent_withdrawal_times
-        WHERE workspace_id = h.ws AND person_key = ANY(h.keys) AND scope = ANY(${sql.param(forbidden)}::text[])
-          AND effective_at <= ${asOf}::timestamptz
+        SELECT MAX(w.effective_at) AS withdrawal FROM consent_withdrawal_times w
+        WHERE w.workspace_id = h.ws AND w.scope = ANY(${sql.param(forbidden)}::text[])
+          AND w.effective_at <= ${asOf}::timestamptz
+          AND (
+            (left(w.person_key, 4) = 'uid:' AND lower(btrim(substr(w.person_key, 5))) = lower(h.profile_id::text))
+            OR EXISTS (
+              SELECT 1 FROM cdp_identities i
+              WHERE i.workspace_id = h.ws AND i.profile_id = h.profile_id
+                AND CASE i.id_type
+                  WHEN 'instance_id' THEN left(w.person_key, 4) = 'iid:' AND btrim(substr(w.person_key, 5)) = i.id_value_norm
+                  WHEN 'email_hash' THEN w.person_key = 'em:' || i.id_value_norm
+                  WHEN 'phone_hash' THEN w.person_key = 'ph:' || i.id_value_norm
+                  ELSE left(w.person_key, 4) = 'uid:' AND (
+                    btrim(substr(w.person_key, 5)) = i.id_value_norm
+                    OR (
+                      i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                      AND lower(btrim(substr(w.person_key, 5))) = lower(i.id_value_norm)
+                    )
+                  )
+                END
+            )
+          )
       ) wd
       CROSS JOIN LATERAL (
-        SELECT MAX(occurred_at) FILTER (WHERE can_grant AND consent_scope = ANY(${sql.param(grants)}::text[])) AS grant_at,
-               MAX(occurred_at) FILTER (WHERE can_grant AND consent_scope = 'analytics') AS analytics_at,
-               MAX(occurred_at) FILTER (WHERE consent_scope = ANY(${sql.param(forbidden)}::text[])) AS downgrade_at
-        FROM cdp_consent_transitions WHERE workspace_id = h.ws AND occurred_at <= ${asOf}::timestamptz
-          AND person_keys && h.keys
+        SELECT MAX(ct_ev.occurred_at) FILTER (WHERE ct_ev.can_grant AND ct_ev.consent_scope = ANY(${sql.param(grants)}::text[])) AS grant_at,
+               MAX(ct_ev.occurred_at) FILTER (WHERE ct_ev.can_grant AND ct_ev.consent_scope = 'analytics') AS analytics_at,
+               MAX(ct_ev.occurred_at) FILTER (WHERE ct_ev.consent_scope = ANY(${sql.param(forbidden)}::text[])) AS downgrade_at
+        FROM cdp_consent_transitions ct_ev WHERE ct_ev.workspace_id = h.ws AND ct_ev.occurred_at <= ${asOf}::timestamptz
           AND EXISTS (SELECT 1 FROM events e JOIN tenant t ON e.workspace_id = t.id WHERE e.consent_stated = true)
+          AND (
+            ct_ev.person_keys && h.keys
+            OR EXISTS (
+              SELECT 1 FROM unnest(ct_ev.person_keys) AS epk(pk)
+              WHERE (left(epk.pk, 4) = 'uid:' AND lower(btrim(substr(epk.pk, 5))) = lower(h.profile_id::text))
+                OR EXISTS (
+                  SELECT 1 FROM cdp_identities i
+                  WHERE i.workspace_id = h.ws AND i.profile_id = h.profile_id
+                    AND CASE i.id_type
+                      WHEN 'instance_id' THEN left(epk.pk, 4) = 'iid:' AND btrim(substr(epk.pk, 5)) = i.id_value_norm
+                      WHEN 'email_hash' THEN epk.pk = 'em:' || i.id_value_norm
+                      WHEN 'phone_hash' THEN epk.pk = 'ph:' || i.id_value_norm
+                      ELSE left(epk.pk, 4) = 'uid:' AND (
+                        btrim(substr(epk.pk, 5)) = i.id_value_norm
+                        OR (
+                          i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                          AND lower(btrim(substr(epk.pk, 5))) = lower(i.id_value_norm)
+                        )
+                      )
+                    END
+                )
+            )
+          )
       ) ev
     )
     SELECT r.profile_id, r.erased, r.found, r.suppressed, r.attributes, r.address,
