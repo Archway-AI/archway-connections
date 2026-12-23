@@ -212,7 +212,31 @@ function settledRefund(transaction: Obj): Obj | undefined {
   };
 }
 
+function log(deps: Deps, line: Record<string, unknown>): void {
+  if (deps.log) deps.log(line);
+  else process.stderr.write(JSON.stringify(line) + "\n");
+}
+
+/** An order or refund that will not be stored as sent. Alert on it. It carries no buyer data. */
+const logRejected = (deps: Deps, code: string, input?: { shopId: string; topic: string }): void =>
+  log(deps, { level: "error", msg: "shopify_order_rejected", code, ...(input ? { shopId: input.shopId, topic: input.topic } : {}) });
+
 async function orderEvent(deps: Deps, limiter: SourceRateLimiter, input: z.infer<typeof OrderEventBody>) {
+  try {
+    const answer = await storeOrder(deps, limiter, input);
+    const result = "body" in answer ? (answer.body as { status: string; code?: string; issues?: { path: string }[] }) : undefined;
+    if (result && !["accepted", "duplicate", "ignored"].includes(result.status)) {
+      logRejected(deps, result.code ?? [result.status, ...(result.issues ?? []).map((i) => i.path)].join(":"), input);
+    }
+    return answer;
+  } catch (err) {
+    // A 404 or a 503 asks for the order to be sent again. A 400 or a 409 does not get better by itself.
+    if (err instanceof Refusal && (err.status === 400 || err.status === 409)) logRejected(deps, err.code, input);
+    throw err;
+  }
+}
+
+async function storeOrder(deps: Deps, limiter: SourceRateLimiter, input: z.infer<typeof OrderEventBody>) {
   const bound = await bindingFor(deps, input.shopId);
   if (bound?.shop.erasingAt) throw erasing();
   // A changed domain or a newer installation also answers this: the caller provisions, which records it, and sends again.
@@ -241,9 +265,7 @@ async function orderEvent(deps: Deps, limiter: SourceRateLimiter, input: z.infer
     const outcome = await ingestEnginePayload(tx, source, refund ? "refunds/create" : input.topic, mapped, nowOf(tx));
     // An erased identity is dropped from an order before it is stored. If one is refused all the same, the money must not be: ask to be sent it again.
     if (outcome.accepted && "issues" in outcome.result && outcome.result.issues?.some((issue: { message: string }) => issue.message === "person_erased")) {
-      const line = { level: "error", msg: "shopify_order_not_stored", shopId: input.shopId, topic: input.topic };
-      if (deps.log) deps.log(line);
-      else process.stderr.write(JSON.stringify(line) + "\n");
+      log(deps, { level: "error", msg: "shopify_order_not_stored", shopId: input.shopId, topic: input.topic });
       throw new Refusal(503, "order_not_stored");
     }
     return { body: outcome.accepted ? outcome.result : outcome.rejection };
@@ -349,7 +371,10 @@ export function mountShopifyShellBridge<E extends Env>(app: Hono<E>, deps: Deps,
     const nowSeconds = nowOf(deps).getTime() / 1000;
     if (Math.abs(nowSeconds - Number(timestamp)) > TOLERANCE_SECONDS) return fail(c, 401, "stale_timestamp");
     const raw = await readWebhookBytes(c.req.raw.body, MAX_SHOPIFY_SHELL_BODY_BYTES);
-    if (!raw) return fail(c, 413, "payload_too_large");
+    if (!raw) {
+      if (c.req.path.endsWith("/order-event")) logRejected(deps, "payload_too_large");
+      return fail(c, 413, "payload_too_large");
+    }
     const expected = signShopifyShellRequest(key, { path: new URL(c.req.url).pathname, timestamp, nonce, body: raw });
     if (!timingSafeEqual(Buffer.from(expected), Buffer.from(signature))) return fail(c, 401, "invalid_signature");
     for (const [old, expires] of used) {
@@ -371,7 +396,10 @@ export function mountShopifyShellBridge<E extends Env>(app: Hono<E>, deps: Deps,
       const auth = await authenticate(c, secret!);
       if (auth instanceof Response) return auth;
       const input = schema.safeParse(auth.body);
-      if (!input.success) return fail(c, 400, "invalid_request");
+      if (!input.success) {
+        if (path === "/order-event") logRejected(deps, "invalid_request");
+        return fail(c, 400, "invalid_request");
+      }
       // Orders are limited by their source's window. Everything else is limited here, per shop and never per IP.
       if (path !== "/order-event") {
         const gate = shopLimiter.take(input.data.shopId, SHOP_REQUESTS_PER_MINUTE, nowOf(deps).getTime());

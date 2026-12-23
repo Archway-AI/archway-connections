@@ -116,6 +116,14 @@ new ones: they are stored with the order number, amounts and items, and no custo
 consent, so they are sent to no destination. Should an order be refused all the same, `order-event` answers
 `503 order_not_stored`, so that Shopify sends it again.
 
+A paid order or a refund is made to fit the event shape before it is checked. An event takes 200 items: the first 200 are
+kept, with `items_truncated` and `items_total` on the event, and the order's totals stay as sent. Long names are shortened.
+An email, phone, ID or SKU that is too long is left out, never cut. Characters the database refuses are removed or replaced.
+
+An order or refund that is still not stored, such as one with no valid amount, writes a `shopify_order_rejected` log line
+at level `error`, with the store, the topic and a code. Alert on it: it is not sent again. A body over 2.5 MiB writes the
+same line with `payload_too_large`.
+
 While a store is being erased, `provision` and `order-event` answer `503 shop_erasing`. The store can be provisioned
 again as a new workspace once the erasure completes. A copy outside Postgres that keeps failing keeps the store in this
 state; look for `shopify_erasure_failed` in the logs.
