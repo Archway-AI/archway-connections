@@ -388,4 +388,33 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
     assert.deepEqual(rows.map((r) => [r.event_id, r.value]), [["purchase_9301", "2500"], ["refund_9301_99301", "500"]]);
     for (const r of rows) assert.deepEqual([r.person_keys, r.customer_ref, r.checkout_ref], [[], null, null]);
   });
+
+  for (const [i, cdp] of [true, false].entries()) {
+    it(`keeps the refusal the other buyer stated on a shared browser: identity graph ${cdp ? "on" : "off"}`, async () => {
+      const live = { ...t.deps, cdpEnabled: cdp };
+      app = createApp({ ...live, shopifyShellSecret: SECRET });
+      const { store, workspaceId, pixel, completed, paid, refunded } = await sharedStore(2400 + i, ["fake_marketing"]);
+      const [mine, theirs] = [`53${i}`, `73${i}`];
+      const marketing = { scope: "marketing", analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted", ad_personalization: "granted" };
+      // A is the first on the browser, so the identity graph gives it to A.
+      await completed(mine);
+      await paid(mine, 7001);
+      await completed(theirs, { consent: marketing, occurred_at: ago(60_000) });
+      await paid(theirs, 7002);
+      await pixel({ event_id: `refusal_${i}_0001`, type: "consent", event_name: "consent_updated", occurred_at: ago(10_000), data: undefined });
+      await drain(live);
+      const refusals = async () => (await t.pool.query("select 1 from consent_withdrawals where workspace_id = $1 and person_key = 'iid:shared_browser'", [workspaceId])).rowCount;
+      assert.equal(await refusals(), 1);
+      const env = { DATABASE_URL: "postgres://unused", CLICKHOUSE_URL: ch!.target.url, CLICKHOUSE_USER: ch!.target.user, CLICKHOUSE_PASSWORD: ch!.target.password, CLICKHOUSE_DATABASE: ch!.target.database };
+      const deps = { ...live, erasureSinks: [clickHouseErasureSink(env)] };
+      await post("redact-customer", { ...store, body: JSON.stringify({ customer: { id: 7001 }, orders_to_redact: [Number(mine)] }) });
+      assert.deepEqual(await runShopifyErasures(deps), { done: 1, failed: 0 });
+      assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(Date.now() + 60 * 60_000) }), { done: 1, failed: 0 });
+      assert.equal(await refusals(), 1, "the browser's refusal stays");
+      const sentBefore = t.vendor.requests.length;
+      await refunded(theirs);
+      await drain(live);
+      assert.deepEqual(t.vendor.requests.slice(sentBefore).filter((r) => r.url.includes("/fake_marketing?")), []);
+    });
+  }
 });

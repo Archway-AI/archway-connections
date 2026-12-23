@@ -101,7 +101,7 @@ A server's order or refund is removed only by its order ID or by a key that name
 visits. An order stored with no customer ID and no customer hash therefore stays unless the request lists it.
 
 A customer redaction deletes what is held. Afterwards it refuses only the buyer's own customer ID, email and phone,
-never a browser ID, so the browser's later events are stored. With copies outside Postgres configured, the second pass
+never a browser ID, so the browser's later events are stored. A consent choice stated by a browser also stays. With copies outside Postgres configured, the second pass
 (see below) also deletes the anonymous events that the buyer's browsers sent late: those that happened before the first
 pass. Without such a copy there is no second pass, and a late anonymous event stays.
 

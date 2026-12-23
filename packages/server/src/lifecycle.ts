@@ -439,6 +439,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       for (const row of purged.rows) pendingEventIdSet.add(row.event_id);
     }
     // The person's consent history goes with the person (including any legacy whitespace-padded iid:/uid: aliases of the requested subject).
+    // A shared browser's choice is not one person's: deleting it could send what another user of the browser refused.
+    const consentKeys = o.keepOtherPeople ? finalExpandedKeys.filter((k) => !k.startsWith("iid:")) : finalExpandedKeys;
     const paddedIidMatch = trimmedIids.length > 0 ? sql` OR (person_key LIKE 'iid:%' AND btrim(substring(person_key from 5)) = ANY(${pgTextArray(trimmedIids)}))` : sql``;
     const paddedUidMatch = trimmedUids.length > 0 ? sql` OR (person_key LIKE 'uid:%' AND btrim(substring(person_key from 5)) = ANY(${pgTextArray(trimmedUids)}))` : sql``;
     const uuidWithdrawalMatch =
@@ -448,7 +450,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     await tx.db.execute(
       sql`DELETE FROM consent_withdrawals
           WHERE workspace_id = ${workspaceId}::uuid
-            AND (person_key = ANY(${pgTextArray(finalExpandedKeys)})${paddedIidMatch}${paddedUidMatch}${uuidWithdrawalMatch})`,
+            AND (person_key = ANY(${pgTextArray(consentKeys)})${o.keepOtherPeople ? sql`` : paddedIidMatch}${paddedUidMatch}${uuidWithdrawalMatch})`,
     );
 
     // 2b. Purge Reverse ETL diff-state rows referencing erased user_id / instance_id keys so no residual identifiers survive erasure.
