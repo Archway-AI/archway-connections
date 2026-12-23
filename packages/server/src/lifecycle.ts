@@ -7,6 +7,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { personKeysOf } from "@archwayai/connections-spec";
 import type { PersonSubject } from "@archwayai/connections-spec";
 import { and, arrayOverlaps, desc, eq, inArray, lte, or, sql, type SQL } from "drizzle-orm";
+import { deleteConflicts } from "./cdp/idr.ts";
 import { orderRefs } from "./sources/shopify-order-refs.ts";
 import { SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
 import type { Deps } from "./deps.ts";
@@ -267,6 +268,14 @@ async function setOthersRowsAside(tx: Deps, workspaceId: string, profileIds: rea
   await tx.db.execute(sql`UPDATE commerce_orders c SET profile_id = ${aside}::uuid WHERE ${own} AND ${orderKept}`);
 }
 
+/** The event IDs that no stored event has. One order's ID can be on a deleted event and on another person's that stays. */
+async function unstoredIds(tx: Deps, workspaceId: string, eventIds: readonly string[]): Promise<string[]> {
+  const { rows } = await tx.db.execute<{ event_id: string }>(sql`SELECT DISTINCT event_id FROM events
+    WHERE workspace_id = ${workspaceId}::uuid AND event_id = ANY(${sql.param([...eventIds])}::text[])`);
+  const stored = new Set(rows.map((r) => r.event_id));
+  return eventIds.filter((id) => !stored.has(id));
+}
+
 /**
  * The identity graph's copy of deleted events and orders, and any profile they or these browsers leave with no known identity
  * and nothing recorded. An order stored with no identity is under such a profile, which no customer ID or email finds.
@@ -277,24 +286,38 @@ async function eraseGraphRows(
   const { present, cohorts } = await cdpErasureSchema(tx.db);
   if (!present) return;
   const texts = (list: readonly string[]) => sql`${sql.param([...list])}::text[]`;
-  const graphEvents = await tx.db.execute<{ profile_id: string }>(sql`DELETE FROM cdp_events
-    WHERE workspace_id = ${workspaceId}::uuid AND event_id = ANY(${texts(rows.eventIds)})
-      AND NOT EXISTS (SELECT 1 FROM events e WHERE e.workspace_id = cdp_events.workspace_id AND e.event_id = cdp_events.event_id)
-    RETURNING profile_id`);
-  const orders = await tx.db.execute<{ profile_id: string }>(sql`DELETE FROM commerce_orders
-    WHERE workspace_id = ${workspaceId}::uuid AND order_id = ANY(${texts(rows.orderIds ?? [])}) RETURNING profile_id`);
+  const orderIds = rows.orderIds ?? [];
   const browsers = (rows.browsers ?? []).map((key) => key.slice("iid:".length));
-  const theirs = await tx.db.execute<{ profile_id: string }>(sql`SELECT profile_id FROM cdp_identities
-    WHERE workspace_id = ${workspaceId}::uuid AND id_type = 'instance_id' AND id_value_norm = ANY(${texts(browsers)})`);
-  const touched = [...new Set([...graphEvents.rows, ...orders.rows, ...theirs.rows].map((r) => String(r.profile_id)))].sort();
+  // A row whose event is still stored is another person's: one order's ID is on the browser's event and the store's order.
+  const graphEvents = sql`workspace_id = ${workspaceId}::uuid
+    AND (event_id = ANY(${texts(rows.eventIds)}) OR (event_id LIKE 'refund!_%' ESCAPE '!' AND split_part(event_id, '_', 2) = ANY(${texts(orderIds)})))
+    AND NOT EXISTS (SELECT 1 FROM events e WHERE e.workspace_id = cdp_events.workspace_id AND e.event_id = cdp_events.event_id)`;
+  const graphOrders = sql`workspace_id = ${workspaceId}::uuid AND order_id = ANY(${texts(orderIds)})`;
+  const found = await tx.db.execute<{ profile_id: string }>(sql`
+    SELECT profile_id FROM cdp_events WHERE ${graphEvents}
+    UNION SELECT profile_id FROM commerce_orders WHERE ${graphOrders}
+    UNION SELECT profile_id FROM cdp_identities
+      WHERE workspace_id = ${workspaceId}::uuid AND id_type = 'instance_id' AND id_value_norm = ANY(${texts(browsers)})`);
+  const touched = found.rows.map((r) => String(r.profile_id)).sort();
+  // Locked before anything goes, in the order an incoming event takes them.
+  if (touched.length) await acquireErasureLocks(tx.db, touched.map((pid) => profileLockKey(workspaceId, pid)));
+  const removed = await tx.db.execute<{ event_id: string }>(sql`DELETE FROM cdp_events WHERE ${graphEvents} RETURNING event_id`);
+  await tx.db.execute(sql`DELETE FROM commerce_orders WHERE ${graphOrders}`);
+  await deleteConflicts(tx, workspaceId, [], await unstoredIds(tx, workspaceId, [...rows.eventIds, ...removed.rows.map((r) => r.event_id)]));
   if (!touched.length) return;
-  await acquireErasureLocks(tx.db, touched.map((pid) => profileLockKey(workspaceId, pid)));
   const empty = await tx.db.execute<{ profile_id: string }>(sql`SELECT p.profile_id FROM cdp_profiles p
     WHERE p.workspace_id = ${workspaceId}::uuid AND p.profile_id = ANY(${sql.param(touched)}::uuid[])
       AND NOT EXISTS (SELECT 1 FROM cdp_identities i WHERE i.workspace_id = p.workspace_id AND i.profile_id = p.profile_id AND i.priority < 40)
       AND NOT EXISTS (SELECT 1 FROM cdp_events c WHERE c.workspace_id = p.workspace_id AND c.profile_id = p.profile_id)
       AND NOT EXISTS (SELECT 1 FROM commerce_orders c WHERE c.workspace_id = p.workspace_id AND c.profile_id = p.profile_id)`);
-  if (empty.rows.length) await deleteGraphProfiles(tx, workspaceId, empty.rows.map((r) => String(r.profile_id)), cohorts);
+  if (!empty.rows.length) return;
+  const gone = empty.rows.map((r) => String(r.profile_id));
+  await deleteGraphProfiles(tx, workspaceId, gone, cohorts);
+  // An event already on its way to one of these profiles must not write under it.
+  await tx.db.execute(sql`INSERT INTO privacy_erasure_tombstones (workspace_id, person_key_hash, erased_at, request_id)
+    SELECT ${workspaceId}::uuid, h, ${nowOf(tx).toISOString()}::timestamptz, 'shopify:customers/redact'
+    FROM unnest(${texts(gone.map((pid) => erasureHashOf(`profile:${pid}`)).sort())}) AS t(h)
+    ON CONFLICT (workspace_id, person_key_hash) DO NOTHING`);
 }
 
 class ErasureLineageChangedError extends Error {
@@ -587,6 +610,12 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     if (hasCdpTables && erasedProfiles.length > 0) {
       if (o.keepOtherPeople) await setOthersRowsAside(tx, workspaceId, erasedProfiles);
       await deleteGraphProfiles(tx, workspaceId, erasedProfiles, cohorts);
+    }
+
+    // A conflict is logged against the profile that already held an identifier, which can be another person's.
+    if (hasCdpTables) {
+      const own = cdpIdentityLookupPairs(subject, finalExpandedKeys.filter((k) => !o.keepOtherPeople || !k.startsWith("iid:")));
+      await deleteConflicts(tx, workspaceId, own.idValues, await unstoredIds(tx, workspaceId, [...pendingEventIdSet]));
     }
 
     // 4. Write resurrection-blocking tombstones AND durably persist the sealed sink retry payload INSIDE the erasure transaction
