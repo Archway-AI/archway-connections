@@ -16,7 +16,7 @@ import type { BatchCdpProjection } from "./cdp/bridge.ts";
 import { aliasPreviousPersonKeys, prepareBatchCdpProjection, projectEventsToCdpAndJourneys, projectEventToCdpAndJourneys, recordCdpConsentWithdrawal, resolveBatchCdpProfileIds } from "./cdp/bridge.ts";
 import { SHOPIFY_PIXEL_SOURCE_NAME, SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
 import { orderRef, orderRefs, SHOPIFY_ORDER_PIXEL_MAX_GAP_MS } from "./sources/shopify-order-refs.ts";
-import { pixelRefusal, restrictShopifyAppEvent } from "./sources/shopify-source-privacy.ts";
+import { isShopifyAppSource, pixelRefusal, restrictShopifyAppEvent } from "./sources/shopify-source-privacy.ts";
 import { hasActiveEngineSource, planBatchDeliveries, routeEvent, storedEvent } from "./router.ts";
 import type { DestinationRow, EventRow, EventToPlan, RouteDecision } from "./router.ts";
 import { enforceTrackingPlan } from "./contracts/enforce.ts";
@@ -30,6 +30,10 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const TIMELY_BROWSER_BEFORE_MS = 24 * 3600_000;
 const TIMELY_BROWSER_AFTER_MS = 5 * 60_000;
 const PURCHASE_EVENTS = new Set(["purchase", "purchase_observed"]);
+
+/** The public Shopify app's sources are stored and routed as on an install without the CDP, unless `shopifyAppProfiles` is set. */
+const withProfileScope = (tx: Deps, source: SourceRow): Deps =>
+  tx.cdpEnabled && !tx.shopifyAppProfiles && isShopifyAppSource(source.name) ? { ...tx, cdpEnabled: false } : tx;
 
 function canonicalStoredPersonKeys(gated: ArchwayEvent, raw?: unknown): string[] {
   const base = [...personKeys(gated), ...legacyPersonKeyAliases(raw, gated)];
@@ -113,7 +117,8 @@ export async function prelockEventsBatch(
   source: SourceRow,
   items: readonly { event: ArchwayEvent; stated?: boolean; raw?: unknown }[],
 ): Promise<void> {
-  await prelockPreparedEvents(tx, source.workspaceId, items.map(({ event, stated, raw }) => prepareEvent(tx, source, event, stated ?? false, raw)));
+  const scoped = withProfileScope(tx, source);
+  await prelockPreparedEvents(scoped, source.workspaceId, items.map(({ event, stated, raw }) => prepareEvent(scoped, source, event, stated ?? false, raw)));
 }
 
 export type SourceRow = typeof sources.$inferSelect & { readonly userIdKind?: "profile" };
@@ -225,7 +230,7 @@ export type PreloadedTrackingPlan = {
 };
 
 export async function storeAndRouteIn(
-  tx: Deps,
+  deps: Deps,
   source: SourceRow,
   parsed: ArchwayEvent,
   stated: boolean,
@@ -233,6 +238,7 @@ export async function storeAndRouteIn(
   raw?: unknown,
   opts: { prelocked?: boolean; blocked?: BlockedContract } = {},
 ): Promise<IngestResult> {
+  const tx = withProfileScope(deps, source);
   const item = prepareEvent(tx, source, parsed, stated, raw);
   if (!opts.prelocked) {
     const isWithdrawal = item.values.consentStated && item.values.consentScope !== "marketing";
@@ -1011,12 +1017,13 @@ async function storePreparedBatch(
 }
 
 export async function storeAndRouteBatchIn(
-  tx: Deps,
+  deps: Deps,
   source: SourceRow,
   items: readonly BatchIngestItem[],
   opts: BatchIngestOptions = {},
 ): Promise<IngestResult[]> {
   if (items.length === 0) return [];
+  const tx = withProfileScope(deps, source);
   const prepared = items.map(({ event, stated, raw, blocked }) => ({
     ...prepareEvent(tx, source, event, stated ?? false, raw),
     blocked,
@@ -1280,8 +1287,9 @@ async function enrichServerPurchaseFromLateBrowser(
 type ParsedIngress = { event: ArchwayEvent; stated: boolean; raw: unknown };
 
 async function storeIngressBatch(
-  tx: Deps, source: SourceRow, incoming: readonly ParsedIngress[], plan: TrackingPlan | undefined, receivedAt: Date,
+  deps: Deps, source: SourceRow, incoming: readonly ParsedIngress[], plan: TrackingPlan | undefined, receivedAt: Date,
 ): Promise<IngestResult[]> {
+  const tx = withProfileScope(deps, source);
   const lockSource = source.kind === "pixel" || source.kind === "http";
   let items: readonly (ParsedIngress & { blocked?: BlockedContract })[];
   let sourceLocked = false;

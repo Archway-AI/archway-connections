@@ -32,7 +32,7 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
       cdpEnabled: true, credentials: fixtureCredentials({ CONNECTIONS_SHOP_FAKE_ANALYTICS_TOKEN: "tok_a", CONNECTIONS_SHOP_FAKE_MARKETING_TOKEN: "tok_m" }),
       adapters: { fake_analytics: fakeAdapter("fake_analytics", "analytics"), fake_marketing: fakeAdapter("fake_marketing", "marketing") },
     });
-    app = createApp({ ...t.deps, shopifyShellSecret: SECRET });
+    app = createApp({ ...t.deps, shopifyShellSecret: SECRET, shopifyAppProfiles: true });
   });
   after(async () => {
     await t.drop();
@@ -178,7 +178,7 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
   for (const [i, run] of runs.entries()) {
     it(`redacting one buyer of a shared browser keeps the other's order, refund and totals: ${run.name}`, async () => {
       // The identity graph gives the shared browser to the first buyer who used it.
-      const live = { ...t.deps, cdpEnabled: run.cdp };
+      const live = { ...t.deps, shopifyAppProfiles: true, cdpEnabled: run.cdp };
       app = createApp({ ...live, shopifyShellSecret: SECRET });
       const { store, workspaceId, pixel, completed, paid, refunded } = await sharedStore(2100 + i, ["fake_analytics"]);
       // Order numbers are this run's own. `pruned` is B's older order, which only ClickHouse still holds.
@@ -276,7 +276,7 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
   ];
   for (const [i, { cdp, orderFirst }] of later.entries()) {
     it(`after a redaction the other buyer refunds, browses and buys again: identity graph ${cdp ? "on" : "off"}, ${orderFirst ? "order" : "browser"} first`, async () => {
-      const live = { ...t.deps, cdpEnabled: cdp };
+      const live = { ...t.deps, shopifyAppProfiles: true, cdpEnabled: cdp };
       app = createApp({ ...live, shopifyShellSecret: SECRET });
       const { store, workspaceId, pixel, completed, paid, refunded } = await sharedStore(2200 + i, ["fake_analytics", "fake_marketing"]);
       const [mine, theirs, next] = [`52${i}`, `72${i}`, `82${i}`];
@@ -378,7 +378,7 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
   }
 
   it("keeps nothing of a buyer the general erasure removed, when the shop sends their order again", async () => {
-    const live = { ...t.deps, cdpEnabled: false };
+    const live = { ...t.deps, shopifyAppProfiles: true, cdpEnabled: false };
     app = createApp({ ...live, shopifyShellSecret: SECRET });
     const { slug, workspaceId, paid, refunded } = await sharedStore(2300, []);
     const erased = await t.call("POST", `/admin/v1/workspaces/${slug}/erasures`, { admin: true, body: { user_id: "7001" } });
@@ -392,7 +392,7 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
 
   for (const [i, cdp] of [true, false].entries()) {
     it(`keeps the refusal the other buyer stated on a shared browser: identity graph ${cdp ? "on" : "off"}`, async () => {
-      const live = { ...t.deps, cdpEnabled: cdp };
+      const live = { ...t.deps, shopifyAppProfiles: true, cdpEnabled: cdp };
       app = createApp({ ...live, shopifyShellSecret: SECRET });
       const { store, workspaceId, pixel, completed, paid, refunded } = await sharedStore(2400 + i, ["fake_marketing"]);
       const [mine, theirs] = [`53${i}`, `73${i}`];

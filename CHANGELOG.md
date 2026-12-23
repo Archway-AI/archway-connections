@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- **Profiles (server):** events from the public Shopify app's stores no longer build CDP profiles, also with `CONNECTIONS_CDP_ENABLED=1`. See "Profiles" in `docs/shopify-app-bridge.md`.
+
 ### Added
 - **Shopify app bridge (server, migration `0015_shopify_shops`):** signed routes under `/v1/host/shopify/shell/` give each Shopify store its own workspace and take its paid orders and refunds. Off until `CONNECTIONS_SHOPIFY_SHELL_SECRET` is set. See `docs/shopify-app-bridge.md`.
 

@@ -33,7 +33,7 @@ describe("Shopify app bridge", () => {
 
   before(async () => {
     t = await createTestApp({ cdpEnabled: true });
-    app = createApp({ ...t.deps, shopifyShellSecret: SECRET });
+    app = createApp({ ...t.deps, shopifyShellSecret: SECRET, shopifyAppProfiles: true });
   });
   after(() => t.drop());
 

@@ -97,7 +97,17 @@ identify someone else stay, also when they share a browser or an event ID with w
 ID alone never takes a row that names another person, in Postgres or in the copies. It finds the buyer's orders from the request's list, from the customer ID on the store's own
 orders, and from the customer hash that an order keeps when it has no customer ID, so it does not depend on the list.
 
-With the identity graph on, the same redaction clears the buyer's profiles, identities, graph events and graph orders. A
+### Profiles
+
+Events from the app's stores do not build CDP profiles, also when `CONNECTIONS_CDP_ENABLED=1`. They are stored and routed as
+usual. Audiences, journeys and scores that need a profile therefore do not see these stores' shoppers. Other workspaces are
+not affected. The rule covers the two sources that the bridge creates. A source that an admin adds to a store's workspace
+still builds profiles, as does the admin API, so do not use either for these stores. The pixel's opt-outs would not reach such
+a profile. They still stop sends to destinations. No setting turns profiles on for these stores: customer redaction does not
+cover every case in the graph yet.
+
+With profiles built (`shopifyAppProfiles` in the server's dependencies, which the tests set), the same redaction clears the
+buyer's profiles, identities, graph events and graph orders. A
 browser belongs to one profile, so another buyer's order made on it with no identity can sit on the redacted buyer's
 profile. That row moves to a profile of its own before the buyer's profile is deleted. A profile left with no known
 identity, event or order is deleted. The graph's rows outlast stored events, which retention deletes. For an order older than
