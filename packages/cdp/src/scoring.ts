@@ -224,16 +224,29 @@ function calibrate(rows: ScoringFeatures["clv"][]): ScoringModel {
   return m;
 }
 
+const recencyKey = ({ recencyDays, frequencyCount }: ScoringFeatures["rfm"]) =>
+  Number.isFinite(recencyDays) && recencyDays >= 0 && boundedPositive(frequencyCount, 1e6) > 0 ? -recencyDays : -Infinity;
+const orderCount = ({ frequencyCount }: ScoringFeatures["rfm"]) => Math.floor(boundedPositive(frequencyCount, 1e6));
+const netKey = ({ monetaryNet }: ScoringFeatures["rfm"]) => Number.isFinite(monetaryNet) ? monetaryNet : 0;
+const histogram = (localHours: readonly number[]) => Array.from({ length: 24 }, (_, h) => boundedPositive(localHours[h] ?? 0, 1e6));
+
+/** `prior` holds the cohort's hourly counts plus one; it carries the weight of 12 observations. */
+function sendTime(bins: readonly number[], prior: readonly number[], priorTotal: number) {
+  const samples = bins.reduce((sum, count) => sum + count, 0);
+  const distribution = bins.map((count, h) => (count + 12 * (prior[h]! / priorTotal)) / (samples + 12));
+  const hour = distribution.reduce((best, probability, h) => probability > distribution[best]! ? h : best, 0);
+  return { hour, confidence: samples / (samples + 12), distribution };
+}
+
 export function scoreProfilesReference(rows: readonly ScoringFeatures[], options: { model?: ScoringModel } = {}): ScoresBatch {
   assertBounded(rows);
   const clv = rows.map((row) => normalizeClv(row.clv));
   const m = options.model ? normalizeModel(options.model) : calibrate(clv.filter((_, i) => rows[i]!.rfm.frequencyCount >= 1));
-  const r = quintiles(rows.map(({ rfm }) => Number.isFinite(rfm.recencyDays) && rfm.recencyDays >= 0
-    && boundedPositive(rfm.frequencyCount, 1e6) > 0 ? -rfm.recencyDays : -Infinity));
-  const counts = rows.map(({ rfm }) => Math.floor(boundedPositive(rfm.frequencyCount, 1e6)));
+  const r = quintiles(rows.map(({ rfm }) => recencyKey(rfm)));
+  const counts = rows.map(({ rfm }) => orderCount(rfm));
   const f = quintiles(counts);
-  const net = quintiles(rows.map(({ rfm }) => Number.isFinite(rfm.monetaryNet) ? rfm.monetaryNet : 0));
-  const histograms = rows.map(({ localHours }) => Array.from({ length: 24 }, (_, h) => boundedPositive(localHours[h] ?? 0, 1e6)));
+  const net = quintiles(rows.map(({ rfm }) => netKey(rfm)));
+  const histograms = rows.map(({ localHours }) => histogram(localHours));
   const prior = Array.from({ length: 24 }, (_, h) => histograms.reduce((sum, bins) => sum + bins[h]!, 0) + 1);
   const priorTotal = prior.reduce((sum, count) => sum + count, 0);
 
@@ -250,10 +263,7 @@ export function scoreProfilesReference(rows: readonly ScoringFeatures[], options
       + 0.4 * boundedPositive(engagement.sessions, 1e6)
       + 0.8 * boundedPositive(engagement.purchases, 1e6);
     const engagementScore = -100 * Math.expm1(-weighted) + 0;
-    const bins = histograms[i]!;
-    const samples = bins.reduce((sum, count) => sum + count, 0);
-    const distribution = bins.map((count, h) => (count + 12 * (prior[h]! / priorTotal)) / (samples + 12));
-    const hour = distribution.reduce((best, probability, h) => probability > distribution[best]! ? h : best, 0);
+    const { hour, confidence, distribution } = sendTime(histograms[i]!, prior, priorTotal);
     return {
       rfmRecency: r[i]!, rfmFrequency: f[i]!, rfmMonetary: net[i]!,
       rfmSegment: segment(counts[i]!, r[i]!, f[i]!, net[i]!),
@@ -262,10 +272,69 @@ export function scoreProfilesReference(rows: readonly ScoringFeatures[], options
       predictedClv365d: pAlive * days365 * spend, predictedAov: spend,
       expectedNextOrderDays: shape > 1 ? rate / (shape - 1) : null,
       engagementScore, engagementStatus: engagementScore >= 60 ? "active" : engagementScore >= 20 ? "cooling" : "sunset_candidate",
-      bestLocalHour: hour, sendTimeConfidence: samples / (samples + 12), sendTimeDistribution: distribution,
+      bestLocalHour: hour, sendTimeConfidence: confidence, sendTimeDistribution: distribution,
     };
   });
   return { engine: "typescript", model: m, scores };
+}
+
+/**
+ * The cohort-relative inputs of a scoring run: the sorted RFM keys behind the quintiles and the hourly counts behind the
+ * send-time prior. Built from a calibration sample, it lets a large cohort be scored in chunks and still be ranked
+ * against one common population. A sample that holds the whole cohort reproduces whole-cohort scoring exactly.
+ */
+export interface ScoringReference {
+  readonly size: number;
+  readonly recency: Float64Array;
+  readonly frequency: Float64Array;
+  readonly monetary: Float64Array;
+  readonly hourCounts: readonly number[];
+}
+
+export function buildScoringReference(rows: readonly ScoringFeatures[]): ScoringReference {
+  const sorted = (key: (rfm: ScoringFeatures["rfm"]) => number) => Float64Array.from(rows, ({ rfm }) => key(rfm)).sort();
+  const hourCounts = Array<number>(24).fill(0);
+  for (const { localHours } of rows) histogram(localHours).forEach((count, h) => { hourCounts[h]! += count; });
+  return { size: rows.length, recency: sorted(recencyKey), frequency: sorted(orderCount), monetary: sorted(netKey), hourCounts };
+}
+
+/** The midrank quintile of `value` among the sorted `keys`, the same rule `quintiles` applies within a cohort. */
+function quintileAmong(keys: Float64Array, value: number): number {
+  const search = (inclusive: boolean) => {
+    let low = 0;
+    let high = keys.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (keys[mid]! < value || (inclusive && keys[mid]! === value)) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  };
+  return 1 + Math.floor(5 * (search(false) + search(true)) / (2 * keys.length));
+}
+
+/** Scores one chunk of a cohort with a fixed model. RFM quintiles and send-time priors come from `reference`, not the chunk. */
+export function scoreProfilesWithReference(
+  rows: readonly ScoringFeatures[],
+  options: { model: ScoringModel; reference: ScoringReference },
+): ScoresBatch {
+  const { reference } = options;
+  if (rows.length > 0 && reference.size === 0) throw new RangeError("Scoring reference is empty");
+  const batch = scoreProfilesBatch(rows, { model: options.model });
+  const prior = reference.hourCounts.map((count) => count + 1);
+  const priorTotal = prior.reduce((sum, count) => sum + count, 0);
+  const scores = batch.scores.map((score, i): ProfileScore => {
+    const { rfm, localHours } = rows[i]!;
+    const r = quintileAmong(reference.recency, recencyKey(rfm));
+    const f = quintileAmong(reference.frequency, orderCount(rfm));
+    const m = quintileAmong(reference.monetary, netKey(rfm));
+    const { hour, confidence, distribution } = sendTime(histogram(localHours), prior, priorTotal);
+    return {
+      ...score, rfmRecency: r, rfmFrequency: f, rfmMonetary: m, rfmSegment: segment(orderCount(rfm), r, f, m),
+      bestLocalHour: hour, sendTimeConfidence: confidence, sendTimeDistribution: distribution,
+    };
+  });
+  return { ...batch, scores };
 }
 
 interface ScoringWasm {

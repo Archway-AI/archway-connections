@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { MAX_SCORING_ROWS, SCORE_KEYS, scoreProfilesBatch, scoreProfilesReference } from "./scoring.ts";
+import {
+  buildScoringReference, MAX_SCORING_ROWS, SCORE_KEYS, scoreProfilesBatch, scoreProfilesReference, scoreProfilesWithReference,
+} from "./scoring.ts";
 import type { ScoringFeatures, ScoringModel } from "./scoring.ts";
 
 const model: ScoringModel = { r: 2, alpha: 15, a: 1, b: 1, p: 4, q: 3, gamma: 10 };
@@ -75,6 +77,45 @@ test("compiled WASM and the independent TypeScript reference agree across synthe
     }
   }
   console.log(`Maximum absolute WASM/TS deviation across ${cohorts.length * 3} cohorts/models (tolerance 1e-9): ${maxError}`);
+});
+
+function assertScoresClose(actual: unknown, expected: unknown, key = "scores") {
+  if (typeof actual === "number" && typeof expected === "number") {
+    assert.ok(Math.abs(actual - expected) <= 1e-9, `${key}: ${actual} != ${expected}`);
+  } else if (actual !== null && expected !== null && typeof actual === "object" && typeof expected === "object") {
+    assert.deepEqual(Object.keys(actual), Object.keys(expected), key);
+    for (const [child, value] of Object.entries(actual)) {
+      assertScoresClose(value, (expected as Record<string, unknown>)[child], `${key}.${child}`);
+    }
+  } else {
+    assert.equal(actual, expected, key);
+  }
+}
+
+test("chunks scored against a reference of the whole cohort match scoring the cohort at once", () => {
+  const rows = Array.from({ length: 53 }, (_, i) => fixture(i));
+  const whole = scoreProfilesBatch(rows);
+  const reference = buildScoringReference(rows);
+  const chunked = [];
+  for (let start = 0; start < rows.length; start += 7) {
+    const chunk = scoreProfilesWithReference(rows.slice(start, start + 7), { model: whole.model, reference });
+    assert.equal(chunk.engine, whole.engine);
+    assert.deepEqual(chunk.model, whole.model);
+    chunked.push(...chunk.scores);
+  }
+  assertScoresClose(chunked, whole.scores);
+});
+
+test("a chunk is ranked against the reference cohort, not against itself", () => {
+  const rows = Array.from({ length: 40 }, (_, i) => fixture(i));
+  const reference = buildScoringReference(rows);
+  const lowest = rows[0]!;
+  const alone = scoreProfilesBatch([lowest]).scores[0]!;
+  const ranked = scoreProfilesWithReference([lowest], { model: scoreProfilesBatch(rows).model, reference }).scores[0]!;
+  assert.equal(alone.rfmMonetary, 3);
+  assert.equal(ranked.rfmMonetary, 1);
+  assert.throws(() => scoreProfilesWithReference([lowest], { model, reference: buildScoringReference([]) }), RangeError);
+  assert.deepEqual(scoreProfilesWithReference([], { model, reference }).scores, []);
 });
 
 test("bounds WASM input and validates the whole frame before scoring", () => {
