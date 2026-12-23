@@ -2,7 +2,6 @@
 import { parseEvent } from "@archwayai/connections-spec";
 import { and, eq, sql } from "drizzle-orm";
 import type { Hono } from "hono";
-import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { enforceTrackingPlan } from "../contracts/enforce.ts";
 import { activeTrackingPlan } from "../contracts/plans.ts";
@@ -16,7 +15,6 @@ import type { CatalogEventName, CatalogProduct, StoredVariant } from "./catalog-
 import { decodeCursor, encodeCursor, MAX_CURSOR_LENGTH } from "./keyset-cursor.ts";
 
 const CATALOG_SYSTEM_SOURCE_NAME = "__archway_cdp_catalog";
-const CATALOG_MAX_BODY_BYTES = 4 * 1024 * 1024;
 
 const ListQuerySchema = z.strictObject({
   limit: z.coerce.number().int().min(1).max(100).default(50),
@@ -36,11 +34,7 @@ export function mountCatalogRoutes(
   deps: Deps,
   workspaceOf: (ref: string) => Promise<{ id: string } | undefined>,
 ): void {
-  admin.use("/workspaces/:ws/cdp/catalog/upsert", bodyLimit({
-    maxSize: CATALOG_MAX_BODY_BYTES,
-    onError: (c) => c.json({ error: "payload_too_large" }, 413),
-  }));
-
+  // The request size is bounded by the admin app's body limit (MAX_ADMIN_BODY_BYTES) and the schema's counts.
   admin.post("/workspaces/:ws/cdp/catalog/upsert", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);

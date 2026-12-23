@@ -11,6 +11,7 @@ const WS = "0190a000-0000-7000-8000-000000000001";
 const IR = { version: "audience-ir/1", workspaceId: WS, parentModel: "customers", root: { kind: "property", property: "country", op: "exists" } };
 const PRODUCT = { product_id: "p", title: "P", variants: [{ variant_id: "v", title: "V", price_minor: 1, currency: "USD" }] };
 
+// The admin app's body limit (MAX_ADMIN_BODY_BYTES) is checked by cdp-catalog.test.ts through the real app.
 it("refuses malformed catalog, custom-object and count requests before touching the database", async () => {
   const touched: string[] = [];
   const db = new Proxy({}, { get: (_target, key) => { touched.push(String(key)); throw new Error("database used"); } });
@@ -29,7 +30,6 @@ it("refuses malformed catalog, custom-object and count requests before touching 
     [404, "POST", "/catalog/upsert", { products: [PRODUCT] }],
     [400, "POST", "/catalog/upsert", { products: [] }],
     [400, "POST", "/catalog/upsert", "not json"],
-    [413, "POST", "/catalog/upsert", JSON.stringify({ products: [PRODUCT] }).padEnd(5 * 1024 * 1024, " ")],
     [400, "GET", "/catalog/products?limit=0"],
     [400, "GET", "/catalog/products?limit=101"],
     [400, "GET", "/catalog/products?cursor=***"],
