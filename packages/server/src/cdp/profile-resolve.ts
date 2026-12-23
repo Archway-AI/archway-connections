@@ -793,13 +793,15 @@ function extractFilteredScores(
     }
     const declared = declaredTraitColumn(graph, key);
     if (!declared) continue;
-    if (declared.valueType === "jsonb") {
-      if (key === "send_time_distribution") {
-        if (isValidSendTimeDistribution(candidate)) out[key] = candidate;
-      } else {
-        const cleaned = sanitizeNestedJsonValue(graph, candidate, 0);
-        if (cleaned.keep) out[key] = cleaned.value;
+    if (key === "send_time_distribution") {
+      if (declared.valueType === "jsonb" && isValidSendTimeDistribution(candidate)) {
+        out[key] = candidate;
       }
+      continue;
+    }
+    if (declared.valueType === "jsonb") {
+      const cleaned = sanitizeNestedJsonValue(graph, candidate, 0);
+      if (cleaned.keep) out[key] = cleaned.value;
     } else if (matchesScalarValueType(declared.valueType, candidate)) {
       out[key] = candidate;
     }

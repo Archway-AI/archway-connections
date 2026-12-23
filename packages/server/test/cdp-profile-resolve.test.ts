@@ -1516,6 +1516,27 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
       assert.deepEqual(badDistRes.json.profile.scores, {});
     }
 
+    const stringDistGraph = {
+      ...customGraph,
+      traits: {
+        ...customGraph.traits,
+        send_time_distribution: { name: "send_time_distribution", valueType: "string", sensitivity: "public", allowed_uses: ["personalization"] },
+      },
+    };
+    const putStringDist = await t.call("PUT", `${base}/data-graph`, { admin: true, body: { graph: stringDistGraph } });
+    assert.equal(putStringDist.status, 200, putStringDist.text);
+    await t.db.execute(sql`
+      UPDATE cdp_profiles
+      SET traits_cache = '{"send_time_distribution":"bad"}'::jsonb
+      WHERE workspace_id = ${w.workspaceId}::uuid AND profile_id = ${pid}::uuid
+    `);
+    const stringDistRes = await t.call("POST", `${base}/profiles/resolve`, {
+      admin: true,
+      body: { profile_id: pid },
+    });
+    assert.equal(stringDistRes.status, 200, stringDistRes.text);
+    assert.deepEqual(stringDistRes.json.profile.scores, {});
+
     await t.db.execute(sql`
       UPDATE cdp_profiles
       SET attributes = ${JSON.stringify({
