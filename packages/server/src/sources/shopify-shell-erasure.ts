@@ -84,8 +84,8 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
     }
     return;
   }
-  const record = deps.erasureSinks?.length ? keepScope(job.id) : undefined;
-  // The request's orders, and those stored without the customer's ID.
+  const record = keepScope(job.id);
+  // The request's orders, and the others stored for this customer, with or without the ID.
   const linked = subject.user_id ? await linkedOrderIds(deps, job.workspaceId, subject.user_id) : [];
   const named = [...new Set([...orderIds, ...linked])];
   // Kept before anything is deleted: a retry can no longer find these orders.
@@ -106,7 +106,8 @@ export async function runShopifyErasures(deps: Deps): Promise<{ done: number; fa
   for (let job = await claim(deps); job; job = await claim(deps)) {
     try {
       await erase(deps, job);
-      if (!job.swept && deps.erasureSinks?.length) {
+      // A customer's browsers can send late, so Postgres is swept again even with no other copy to ask.
+      if (!job.swept && (job.kind === "customer" || deps.erasureSinks?.length)) {
         const now = nowOf(deps);
         await deps.db.update(shopifyErasures)
           .set({ firstPassAt: now, attempts: 0, leasedUntil: null, runAfter: new Date(now.getTime() + ERASURE_SWEEP_DELAY_MS) })

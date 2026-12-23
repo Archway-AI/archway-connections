@@ -94,16 +94,21 @@ stopped process is taken again after 15 minutes. A customer request is stored en
 
 A customer redaction also removes the anonymous visits of the browsers that the buyer's events name. Events that
 identify someone else stay, also when they share a browser or an event ID with what is erased. A browser ID or an event
-ID alone never takes a row that names another person, in Postgres or in the copies. It finds the buyer's orders from the request's list and from the customer hash that an order
-keeps when it has no customer ID, so it does not depend on the list.
+ID alone never takes a row that names another person, in Postgres or in the copies. It finds the buyer's orders from the request's list, from the customer ID on the store's own
+orders, and from the customer hash that an order keeps when it has no customer ID, so it does not depend on the list.
+
+With the identity graph on, the same redaction clears the buyer's profiles, identities, graph events and graph orders. A
+browser belongs to one profile, so another buyer's order made on it with no identity can sit on the redacted buyer's
+profile. That row moves to a profile of its own before the buyer's profile is deleted. A profile left with no known
+identity, event or order is deleted.
 
 A server's order or refund is removed only by its order ID or by a key that names the buyer, not as part of a browser's
 visits. An order stored with no customer ID and no customer hash therefore stays unless the request lists it.
 
 A customer redaction deletes what is held. Afterwards it refuses only the buyer's own customer ID, email and phone,
-never a browser ID, so the browser's later events are stored. A consent choice stated by a browser also stays. With copies outside Postgres configured, the second pass
+never a browser ID, so the browser's later events are stored. A consent choice stated by a browser also stays. The second pass
 (see below) also deletes the anonymous events that the buyer's browsers sent late: those that happened before the first
-pass. Without such a copy there is no second pass, and a late anonymous event stays.
+pass.
 
 An order or refund from the shop is not refused because of an erased identity. It is stored without the erased
 identifiers, so its money is still counted. This also holds for the redacted buyer's own orders, old ones sent again and
@@ -162,8 +167,9 @@ many as `unconvertedRefunds`.
 erasure that fails is tried again until it succeeds, so alert on a growing age and read the `shopify_erasure_failed`
 log lines.
 
-With copies outside Postgres configured, each erasure runs a second time 30 minutes after it first succeeds, to remove
-anything a worker was still writing. The row stays until then, holding the sealed list of what the first pass deleted.
+Each customer redaction runs a second time 30 minutes after it first succeeds, to remove what arrived late. A store
+erasure does so only with copies outside Postgres configured, to remove anything a worker was still writing. The row
+stays until then, holding the sealed list of what the first pass deleted.
 The second pass of a customer redaction asks the copies about that list and the named orders. Its person keys match only
 events received before the first pass, so what arrives later from the same buyer stays. The row does not count in the two
 metrics unless the second pass fails. A `WORKER_LEASE_MS` of 30 minutes or more is refused at startup.

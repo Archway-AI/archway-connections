@@ -537,7 +537,7 @@ describe("Shopify web pixel", () => {
           await bridge("redact-customer", { ...s.shop, body: JSON.stringify({ customer: { id: 7001 } }) });
           assert.deepEqual(await runShopifyErasures(t.deps), { done: 1, failed: 0 });
           assert.deepEqual((await events(s.shopId)).filter((e) => e.event_id.includes(id)), []);
-          await rows("update shopify_erasures set run_after = now() - interval '1 second'");
+          await rows("update shopify_erasures set run_after = now() - interval '1 second' where shop_id = $1", [s.shop.shopId]);
           asked.length = 0;
           assert.deepEqual(await runShopifyErasures(t.deps), { done: 1, failed: 0 });
           assert.deepEqual(asked, [[id]]);
@@ -559,7 +559,7 @@ describe("Shopify web pixel", () => {
       try {
         await bridge("redact-customer", { ...s.shop, body: JSON.stringify({ customer: { id: 7001 } }) });
         assert.deepEqual(await runShopifyErasures(t.deps), { done: 1, failed: 0 });
-        await rows("update shopify_erasures set run_after = now() - interval '1 second'");
+        await rows("update shopify_erasures set run_after = now() - interval '1 second' where shop_id = $1", [s.shop.shopId]);
         assert.deepEqual(await runShopifyErasures(t.deps), { done: 1, failed: 0 });
         // Both passes name the buyer's order, and never the other one.
         assert.deepEqual([...new Set(asked.flat())], ["9210"]);
