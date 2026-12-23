@@ -61,7 +61,8 @@ source only the fields that Shopify's customer events convert to are kept, witho
 only campaign and click parameters. Customer and order IDs stay under `analytics`, so erasure can find the person.
 
 A later withdrawal of marketing consent stops further sends to marketing destinations. It does not rewrite events that are
-already stored: their contact details stay until retention or a redaction removes them.
+already stored: their contact details stay until pruning (events older than 90 days by default, where the deployment runs
+it) or a redaction removes them.
 
 ## Refunds
 

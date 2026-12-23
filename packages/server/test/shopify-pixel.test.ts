@@ -96,6 +96,8 @@ describe("Shopify web pixel", () => {
       ...shop, topic: "order_transactions/create",
       body: `{"id":9${orderId},"order_id":${orderId},"kind":"refund","status":"success","amount":"5.00","currency":"USD","processed_at":"${ago(1000)}"}`,
     });
+  const personKeysOf = async (shopId: string) =>
+    (await rows("select e.person_keys from events e join shopify_shops h on h.workspace_id = e.workspace_id where h.shop_id = $1", [shopId])).flatMap((r) => r.person_keys as string[]);
   const events = (shopId: string) =>
     rows("select e.event_id, e.event_name, e.consent_scope, e.payload from events e join shopify_shops h on h.workspace_id = e.workspace_id where h.shop_id = $1 order by e.received_at, e.event_id", [shopId]);
   const purchaseOf = async (shopId: string) => (await events(shopId)).filter((e) => e.event_name === "purchase");
@@ -306,6 +308,7 @@ describe("Shopify web pixel", () => {
       it(`analytics only, ${first} first: stores no email or name and sends the ad platform nothing`, async () => {
         const s = await store();
         const id = first === "browser" ? "700" : "701";
+        await drain(t.deps);
         t.vendor.requests.length = 0;
         if (first === "browser") await send(s.key, [everything("checkout_completed", id, "analytics")]);
         await paidInFull(s.shop, id);
@@ -323,6 +326,7 @@ describe("Shopify web pixel", () => {
         await refunded(s.shop, id);
         const after = JSON.stringify(await events(s.shopId));
         assert.ok(!contact.test(after) && !forbidden.test(after), after);
+        assert.deepEqual((await personKeysOf(s.shopId)).filter((k) => /^(em|ph):/.test(k)), []);
       });
 
       it(`marketing, ${first} first: matches and keeps email and name, never phone or address`, async () => {
@@ -336,6 +340,8 @@ describe("Shopify web pixel", () => {
         const [purchase] = await purchaseOf(s.shopId);
         assert.equal(purchase!.consent_scope, "marketing");
         assert.deepEqual(purchase!.payload.traits, { email: "buyer@example.com", first_name: "Ada", last_name: "Lovelace" });
+        await refunded(s.shop, id);
+        assert.deepEqual((await personKeysOf(s.shopId)).filter((k) => k.startsWith("ph:")), []);
         assert.ok(!forbidden.test(JSON.stringify(all)), JSON.stringify(all));
       });
     }
@@ -348,6 +354,15 @@ describe("Shopify web pixel", () => {
       const [purchase] = await purchaseOf(s.shopId);
       assert.equal(purchase!.consent_scope, "analytics");
       assert.deepEqual(purchase!.payload.traits, {});
+    });
+
+    it("keeps ad click parameters under marketing only", async () => {
+      for (const [scope, kept] of [["marketing", true], ["analytics", false]] as const) {
+        const s = await store(false);
+        await send(s.key, [visit(scope, { context: { document: { location: { href: "https://shop.example.com/?msclkid=1&rdt_cid=2&_kx=3&utm_source=mail&sid=4" } } } })]);
+        const [row] = await events(s.shopId);
+        assert.equal(row!.payload.context.page_url, kept ? "https://shop.example.com/?msclkid=1&rdt_cid=2&_kx=3&utm_source=mail" : "https://shop.example.com/?utm_source=mail");
+      }
     });
 
     it("drops contact details from a search, a page address and unknown fields", async () => {
