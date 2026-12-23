@@ -19,6 +19,7 @@ import {
 } from "@archwayai/connections-cdp";
 import type { AudienceCondition, AudienceIR, ConsentLedgerEntry, ProfilePatchOp } from "@archwayai/connections-cdp";
 import { CdpListSchema } from "@archwayai/connections-sdk";
+import { canonicalPhoneDigits } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
@@ -464,8 +465,8 @@ export function mountAdminCdpCrudRoutes(
           }
         }
         if (body.data.phone) {
-          const digits = body.data.phone.replace(/\D/g, "");
-          if (digits.length >= 7) {
+          const digits = canonicalPhoneDigits(body.data.phone);
+          if (digits) {
             const epRes = await tx.db.execute<{ endpoint_id: string }>(
               sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
                   VALUES (${w.id}::uuid, ${randomUUID()}::uuid, ${profileId}::uuid, 'sms', ${body.data.phone.trim()}, ${sha256Hex(digits)}, 'active', ${nowIso}::timestamptz, ${nowIso}::timestamptz)
@@ -714,7 +715,7 @@ export function mountAdminCdpCrudRoutes(
     const addrNorm = body.data.channel === "email"
       ? body.data.address_or_token.trim().toLowerCase()
       : body.data.channel === "sms"
-        ? body.data.address_or_token.replace(/\D/g, "")
+        ? canonicalPhoneDigits(body.data.address_or_token) ?? body.data.address_or_token.replace(/\D/g, "")
         : body.data.address_or_token.trim();
     const addrHash = sha256Hex(addrNorm);
     const keyGuards = erasureGuardsForKeys(

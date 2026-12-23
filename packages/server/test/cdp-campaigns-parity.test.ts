@@ -45,4 +45,38 @@ describe("CDP parity with Campaigns (Live Postgres 18)", () => {
       first_name: "Ada", birthdate: "1990-04-02", gender: "female", timezone: "America/Chicago", locale: "en-US",
     });
   });
+
+  it("stitches two spellings of one phone number to one profile, one identity and one SMS endpoint", async () => {
+    const w = await workspace();
+    await ingest(w.writeKey, [evt({
+      type: "identify", event_name: "identify", occurred_at: now.toISOString(),
+      identity: { instance_id: "cid_phone_a" }, traits: { phone: "+1 (555) 123-4567" },
+    })]);
+    await ingest(w.writeKey, [evt({
+      type: "identify", event_name: "identify", occurred_at: now.toISOString(),
+      identity: { instance_id: "cid_phone_b" }, traits: { phone: "5551234567" },
+    })]);
+    const profiles = await query("SELECT profile_id FROM cdp_profiles WHERE workspace_id = $1", [w.workspaceId]);
+    assert.equal(profiles.rowCount, 1);
+    const phones = await query("SELECT id_value_norm FROM cdp_identities WHERE workspace_id = $1 AND id_type = 'phone_hash'", [w.workspaceId]);
+    assert.equal(phones.rowCount, 1);
+    const endpoints = await query("SELECT address_hash FROM cdp_channel_endpoints WHERE workspace_id = $1 AND channel = 'sms'", [w.workspaceId]);
+    assert.deepEqual(endpoints.rows, phones.rows.map((r) => ({ address_hash: r.id_value_norm })));
+    const keys = await query<{ keys: string[] }>(
+      "SELECT array_agg(DISTINCT k) AS keys FROM events, unnest(person_keys) k WHERE workspace_id = $1 AND k LIKE 'ph:%'",
+      [w.workspaceId],
+    );
+    assert.deepEqual(keys.rows[0]!.keys, [`ph:${phones.rows[0]!.id_value_norm}`]);
+
+    // The admin API stores the same canonical hash, so it finds the stitched owner.
+    const pid = profiles.rows[0]!.profile_id as string;
+    const other = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles`, { admin: true, body: { phone: "555.123.4567" } });
+    assert.equal(other.status, 409, other.text);
+    assert.equal(other.json.error, "identity_owned_by_another_profile");
+    const endpoint = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles/${pid}/endpoints`, {
+      admin: true, body: { channel: "sms", address_or_token: "1 555 123 4567" },
+    });
+    assert.equal(endpoint.status, 201, endpoint.text);
+    assert.equal((await query("SELECT 1 FROM cdp_channel_endpoints WHERE workspace_id = $1 AND channel = 'sms'", [w.workspaceId])).rowCount, 1);
+  });
 });

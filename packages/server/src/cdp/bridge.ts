@@ -9,7 +9,7 @@ import {
   JourneyGraphSchema,
 } from "@archwayai/connections-cdp";
 import type { IdentityPolicy, IdentityType, JourneyGraph, NormalizedIdentityKey, ProfilePatchOp } from "@archwayai/connections-cdp";
-import { isPoisonIdentityId, reconcileEffectiveAt } from "@archwayai/connections-spec";
+import { canonicalPhoneDigits, isPoisonIdentityId, reconcileEffectiveAt } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import { linkGroups, logConflict, moveMemberships, refuseUnsafeLink, splitProtected } from "./idr.ts";
@@ -770,8 +770,8 @@ async function projectSafeBatchSlice(
     if (rawEmail && rawEmail.includes("@")) recordEndpoint("email", rawEmail, sha256Hex(rawEmail), profileId, now);
 
     const rawPhone = entry.event.traits?.phone?.trim();
-    const phoneDigits = rawPhone?.replace(/\D/g, "") ?? "";
-    if (rawPhone && phoneDigits.length >= 7) recordEndpoint("sms", rawPhone, sha256Hex(phoneDigits), profileId, now);
+    const phoneDigits = canonicalPhoneDigits(rawPhone);
+    if (rawPhone && phoneDigits) recordEndpoint("sms", rawPhone, sha256Hex(phoneDigits), profileId, now);
 
     cdpEvents.push({ row: entry.row, event: entry.event, profileId, effectiveAt: projectionEffectiveAt(entry.row, entry.event), createdAt: now });
   }
@@ -1248,8 +1248,8 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
     );
   }
   const rawPhone = event.traits?.phone?.trim();
-  const phoneDigits = rawPhone?.replace(/\D/g, "") ?? "";
-  if (rawPhone && phoneDigits.length >= 7) {
+  const phoneDigits = canonicalPhoneDigits(rawPhone);
+  if (rawPhone && phoneDigits) {
     const phoneHash = sha256Hex(phoneDigits);
     await tx.db.execute(
       sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
