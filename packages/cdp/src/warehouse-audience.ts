@@ -1,6 +1,6 @@
 import { z } from "zod";
 import {
-  assertAudienceIrBounds, AudienceCompileError, AudienceIRSchema, classifyPortabilityTier,
+  assertAudienceIrBounds, AudienceCompileError, AudienceIRSchema, classifyPortabilityTier, isPortableFilterOp,
 } from "./audience-ir.ts";
 import type { AudienceCondition, CompileAudienceOptions, FilterOp, WarehouseCapabilities } from "./audience-ir.ts";
 import { audienceParentModel, DATA_GRAPH_IDENTIFIER } from "./data-graph.ts";
@@ -123,6 +123,7 @@ export function compileWarehouseAudience(
     throw new AudienceCompileError(`Expected a warehouse ${type} literal.`);
   };
   const filter = (expression: string, op: FilterOp, value: unknown, type: SchemaColumn["valueType"]) => {
+    if (!isPortableFilterOp(op)) throw new AudienceCompileError(`Operator "${op}" is not supported in warehouse mode.`);
     if (op === "exists" || op === "not_exists") return `${expression} IS ${op === "exists" ? "NOT " : ""}NULL`;
     if (op === "in" || op === "not_in") {
       if (!Array.isArray(value) || value.length === 0) throw new AudienceCompileError("Expected a nonempty warehouse value list.");
@@ -222,6 +223,7 @@ export function compileWarehouseAudience(
       }
       case "event": {
         if (modelName !== parentName) throw new AudienceCompileError("Warehouse events require the parent model.");
+        if ((node.aggregate ?? "count") !== "count") throw new AudienceCompileError("Warehouse events support only count.");
         const event = allowedModel(graph, "events");
         field("events", "profile_id");
         field("events", "event_name");

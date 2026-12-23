@@ -45,8 +45,71 @@ export const CLICKHOUSE_CAPABILITIES: WarehouseCapabilities = Object.freeze({
   maxGroupByLimit: 20_000,
 });
 
-export const FilterOpSchema = z.enum(["eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains", "exists", "not_exists"]);
+/** Operators every driver compiles: Postgres, ClickHouse and the external warehouses. */
+export const PORTABLE_FILTER_OPS = ["eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains", "exists", "not_exists"] as const;
+export type PortableFilterOp = typeof PORTABLE_FILTER_OPS[number];
+export const FilterOpSchema = z.enum([
+  ...PORTABLE_FILTER_OPS,
+  "starts_with", "ends_with", "not_contains", "in_last_hours", "more_than_days_ago", "birthday_in_next_days", "array_contains",
+]);
 export type FilterOp = z.infer<typeof FilterOpSchema>;
+
+const portableOps: ReadonlySet<string> = new Set(PORTABLE_FILTER_OPS);
+export function isPortableFilterOp(op: FilterOp): op is PortableFilterOp {
+  return portableOps.has(op);
+}
+
+const MAX_FILTER_TEXT = 1024;
+const wholeNumber = (min: number, max: number) => (value: unknown) => Number.isInteger(value) && (value as number) >= min && (value as number) <= max;
+const needle = (value: unknown) => typeof value === "string" && value.length >= 1 && value.length <= MAX_FILTER_TEXT;
+/** The value each Postgres-only operator takes. Portable operators keep their compile-time coercion. */
+const FILTER_VALUE_RULES: Partial<Record<FilterOp, readonly [(value: unknown) => boolean, string]>> = {
+  starts_with: [needle, `a string of 1 to ${MAX_FILTER_TEXT} characters`],
+  ends_with: [needle, `a string of 1 to ${MAX_FILTER_TEXT} characters`],
+  not_contains: [needle, `a string of 1 to ${MAX_FILTER_TEXT} characters`],
+  in_last_hours: [wholeNumber(1, 87_600), "a whole number of hours from 1 to 87600"],
+  more_than_days_ago: [wholeNumber(0, 36_500), "a whole number of days from 0 to 36500"],
+  birthday_in_next_days: [wholeNumber(0, 366), "a whole number of days from 0 to 366"],
+  array_contains: [
+    (value) => (typeof value === "string" && value.length <= MAX_FILTER_TEXT) || (typeof value === "number" && Number.isFinite(value)) || typeof value === "boolean",
+    "a string, number or boolean",
+  ],
+};
+/** A Postgres-only operator fixes the kind of field it reads, whatever the type of its value. */
+const OP_VALUE_KIND: Partial<Record<FilterOp, FilterValueKind>> = {
+  starts_with: "string", ends_with: "string", not_contains: "string",
+  in_last_hours: "timestamp", more_than_days_ago: "timestamp", birthday_in_next_days: "timestamp",
+};
+/** Inside a JSON path, a negative operator means that no value at the path matches its positive form. */
+const POSITIVE_FORM: Partial<Record<FilterOp, FilterOp>> = { neq: "eq", not_in: "in", not_contains: "contains", not_exists: "exists" };
+
+function checkFilterValue(filter: { readonly op: FilterOp; readonly value?: unknown }, ctx: z.RefinementCtx): void {
+  const rule = FILTER_VALUE_RULES[filter.op];
+  if (rule && !rule[0](filter.value)) ctx.addIssue({ code: "custom", path: ["value"], message: `${filter.op} needs ${rule[1]}.` });
+}
+
+const PATH_SEGMENT = "[a-z_][a-z0-9_]*(?:\\[\\])?";
+/** `items[].sku`: up to 8 identifiers joined by dots. `[]` after a segment visits each element of its array. */
+export const AUDIENCE_PROPERTY_PATH = new RegExp(`^${PATH_SEGMENT}(?:\\.${PATH_SEGMENT}){0,7}$`);
+export const OBJECT_TYPE_SLUG = /^[a-z][a-z0-9_]{0,62}$/;
+
+interface PathSegment {
+  readonly name: string;
+  readonly each: boolean;
+}
+
+function parsePropertyPath(path: string): readonly PathSegment[] {
+  return path.split(".").map((segment) => segment.endsWith("[]") ? { name: segment.slice(0, -2), each: true } : { name: segment, each: false });
+}
+
+const isNestedPath = (key: string): boolean => key.includes(".") || key.endsWith("[]");
+
+export const EVENT_AGGREGATES = ["count", "sum", "avg", "min", "max"] as const;
+export type EventAggregate = typeof EVENT_AGGREGATES[number];
+const MAX_AGGREGATE_THRESHOLD = 1e15;
+
+const isExternalUse = (context: ColumnAccessContext): boolean =>
+  context === "external_sync" || context === "external_destination" || context === "warehouse_export";
 
 export const TimeWindowSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("last_days"), days: z.number().int().min(1).max(3650) }),
@@ -102,23 +165,32 @@ export function assertAudienceIrBounds(raw: unknown): void {
         throw new AudienceCompileError(`AudienceIR subquery count exceeds maximum of ${MAX_AUDIENCE_SUBQUERIES}.`);
       }
       if (rec.where !== undefined) stack.push({ node: rec.where, depth: cur.depth + 1 });
-    } else if (kind === "event" || kind === "completed_sequence") {
+    } else if (kind === "event" || kind === "completed_sequence" || kind === "list_ref" || kind === "object") {
       subqueries += 1;
       if (subqueries > MAX_AUDIENCE_SUBQUERIES) {
         throw new AudienceCompileError(`AudienceIR subquery count exceeds maximum of ${MAX_AUDIENCE_SUBQUERIES}.`);
       }
-      if (kind === "event" && Array.isArray(rec.propertyFilters)) {
-        for (const pf of rec.propertyFilters) {
+      const filters = kind === "event" ? rec.propertyFilters : kind === "object" ? rec.where : undefined;
+      if (Array.isArray(filters)) {
+        for (const pf of filters) {
           if (pf && typeof pf === "object") {
             const pfRec = pf as Record<string, unknown>;
             if ((pfRec.op === "in" || pfRec.op === "not_in") && Array.isArray(pfRec.value) && pfRec.value.length > MAX_AUDIENCE_IN_VALUES) {
-              throw new AudienceCompileError(`AudienceIR event property "${String(pfRec.op)}" list exceeds maximum of ${MAX_AUDIENCE_IN_VALUES} values.`);
+              const label = kind === "event" ? "event property" : "custom object";
+              throw new AudienceCompileError(`AudienceIR ${label} "${String(pfRec.op)}" list exceeds maximum of ${MAX_AUDIENCE_IN_VALUES} values.`);
             }
           }
         }
       }
     }
   }
+}
+
+/** A filter on a JSON field. `key` is a property name or, in event and custom-object filters, a path such as `items[].sku`. */
+export interface AudiencePropertyFilter {
+  readonly key: string;
+  readonly op: FilterOp;
+  readonly value?: unknown;
 }
 
 export type AudienceCondition =
@@ -134,9 +206,13 @@ export type AudienceCondition =
   | {
       readonly kind: "event";
       readonly eventName: string;
+      /** Compares the aggregate (the event count by default) with `value`. */
       readonly quantifier: { readonly op: ">=" | ">" | "=" | "<=" | "<" | "!="; readonly value: number };
       readonly window: TimeWindow;
-      readonly propertyFilters?: readonly { readonly key: string; readonly op: FilterOp; readonly value?: unknown }[];
+      readonly propertyFilters?: readonly AudiencePropertyFilter[];
+      /** `sum`, `avg`, `min` and `max` read the numeric event property `aggregateField`. A sum over no events is 0. */
+      readonly aggregate?: EventAggregate;
+      readonly aggregateField?: string;
     }
   | {
       readonly kind: "completed_sequence";
@@ -145,13 +221,17 @@ export type AudienceCondition =
       readonly window: TimeWindow;
     }
   | { readonly kind: "audience_ref"; readonly audienceId: string; readonly member: boolean }
-  | { readonly kind: "consent"; readonly channel: "email" | "sms" | "push" | "in_app" | "ads" | "analytics"; readonly purpose?: string; readonly status: string };
+  | { readonly kind: "consent"; readonly channel: "email" | "sms" | "push" | "in_app" | "ads" | "analytics"; readonly purpose?: string; readonly status: string }
+  /** Membership of a static list. A list that does not exist matches no profile, whatever `member` says. */
+  | { readonly kind: "list_ref"; readonly listId: string; readonly member: boolean }
+  /** Whether the profile has a custom-object record of type `slug` that matches every `where` filter. An unknown type matches no profile. */
+  | { readonly kind: "object"; readonly slug: string; readonly exists: boolean; readonly where?: readonly AudiencePropertyFilter[] };
 
 const PropertyFilterSchema = z.object({
-  key: z.string().regex(SAFE_IDENT),
+  key: z.string().regex(AUDIENCE_PROPERTY_PATH),
   op: FilterOpSchema,
   value: z.unknown().optional(),
-});
+}).superRefine(checkFilterValue);
 
 export const AudienceConditionSchema: z.ZodType<AudienceCondition> = z.lazy(() =>
   z.discriminatedUnion("kind", [
@@ -166,13 +246,13 @@ export const AudienceConditionSchema: z.ZodType<AudienceCondition> = z.lazy(() =
       property: z.string().regex(SAFE_IDENT),
       op: FilterOpSchema,
       value: z.unknown().optional(),
-    }),
+    }).superRefine(checkFilterValue),
     z.object({
       kind: z.literal("trait"),
       trait: z.string().regex(SAFE_IDENT),
       op: FilterOpSchema,
       value: z.unknown().optional(),
-    }),
+    }).superRefine(checkFilterValue),
     z.object({
       kind: z.literal("relation"),
       relation: z.string().regex(SAFE_IDENT),
@@ -187,10 +267,25 @@ export const AudienceConditionSchema: z.ZodType<AudienceCondition> = z.lazy(() =
       eventName: z.string().regex(SAFE_IDENT),
       quantifier: z.object({
         op: z.enum([">=", ">", "=", "<=", "<", "!="]),
-        value: z.number().int().min(0).max(1000000),
+        value: z.number(),
       }),
       window: TimeWindowSchema,
       propertyFilters: z.array(PropertyFilterSchema).max(20).optional(),
+      aggregate: z.enum(EVENT_AGGREGATES).optional(),
+      aggregateField: z.string().regex(SAFE_IDENT).optional(),
+    }).superRefine((node, ctx) => {
+      const value = node.quantifier.value;
+      if ((node.aggregate ?? "count") === "count") {
+        if (node.aggregateField !== undefined) ctx.addIssue({ code: "custom", path: ["aggregateField"], message: "aggregateField needs sum, avg, min or max." });
+        if (!Number.isInteger(value) || value < 0 || value > 1_000_000) {
+          ctx.addIssue({ code: "custom", path: ["quantifier", "value"], message: "An event count is a whole number from 0 to 1000000." });
+        }
+      } else {
+        if (node.aggregateField === undefined) ctx.addIssue({ code: "custom", path: ["aggregateField"], message: `${node.aggregate} needs aggregateField.` });
+        if (Math.abs(value) > MAX_AGGREGATE_THRESHOLD) {
+          ctx.addIssue({ code: "custom", path: ["quantifier", "value"], message: `An aggregate threshold is at most ${MAX_AGGREGATE_THRESHOLD} in magnitude.` });
+        }
+      }
     }),
     z.object({
       kind: z.literal("completed_sequence"),
@@ -208,6 +303,17 @@ export const AudienceConditionSchema: z.ZodType<AudienceCondition> = z.lazy(() =
       channel: z.enum(["email", "sms", "push", "in_app", "ads", "analytics"]),
       purpose: z.string().min(1).max(64).optional(),
       status: z.string().min(1).max(64),
+    }),
+    z.object({
+      kind: z.literal("list_ref"),
+      listId: z.string().uuid(),
+      member: z.boolean(),
+    }),
+    z.object({
+      kind: z.literal("object"),
+      slug: z.string().regex(OBJECT_TYPE_SLUG),
+      exists: z.boolean(),
+      where: z.array(PropertyFilterSchema).max(20).optional(),
     }),
   ]),
 );
@@ -245,7 +351,7 @@ export function classifyPortabilityTier(ir: AudienceIR): PortabilityTier {
       return;
     }
     if (node.kind === "property") {
-      if (!SHOPIFY_CORE_PROPS.has(node.property)) coreOnly = false;
+      if (!SHOPIFY_CORE_PROPS.has(node.property) || !isPortableFilterOp(node.op)) coreOnly = false;
       return;
     }
     if (node.kind === "consent" && node.channel === "email") return;
@@ -358,26 +464,29 @@ function assertSupportedParentModel(graph: SchemaGraph, parentModelName: string)
 
 type FilterValueKind = "string" | "number" | "boolean" | "timestamp";
 
-function valueKindForColumn(meta: { readonly valueType: string } | undefined, value: unknown): FilterValueKind {
+/** A declared type wins. Otherwise a Postgres-only operator implies the kind, and a portable one takes the kind of its value. */
+function valueKindForColumn(meta: { readonly valueType: string } | undefined, value: unknown, op?: FilterOp): FilterValueKind {
   if (meta?.valueType === "boolean") return "boolean";
   if (meta?.valueType === "timestamp") return "timestamp";
   if (meta?.valueType === "integer" || meta?.valueType === "number") return "number";
   if (meta?.valueType === "string" || meta?.valueType === "uuid") return "string";
+  const implied = op === undefined ? undefined : OP_VALUE_KIND[op];
+  if (implied) return implied;
   if (typeof value === "boolean") return "boolean";
   if (typeof value === "number") return "number";
   return "string";
 }
 
-function traitValueKind(graph: SchemaGraph, modelName: string, trait: string, value: unknown): FilterValueKind {
+function traitValueKind(graph: SchemaGraph, modelName: string, trait: string, value: unknown, op: FilterOp): FilterValueKind {
   const meta =
     (graph.traits && Object.hasOwn(graph.traits, trait) ? graph.traits[trait] : undefined) ??
     graph.models[modelName]?.columns[trait];
-  return valueKindForColumn(meta, value);
+  return valueKindForColumn(meta, value, op);
 }
 
-function eventPropertyValueKind(graph: SchemaGraph, key: string, value: unknown): FilterValueKind {
+function eventPropertyValueKind(graph: SchemaGraph, key: string, value: unknown, op: FilterOp): FilterValueKind {
   const meta = graph.eventProperties && Object.hasOwn(graph.eventProperties, key) ? graph.eventProperties[key] : undefined;
-  return valueKindForColumn(meta, value);
+  return valueKindForColumn(meta, value, op);
 }
 
 function assertBooleanLiteral(value: unknown, label: string): 1 | 0 {
@@ -433,14 +542,19 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
     const consentCteSqls: string[] = [];
     let needsWithdrawals = false;
 
-    const jsonScalar = (json: string, key: string, kind: FilterValueKind): string => {
-      const param = push(key);
-      const expr = `${json} ->> ${param}`;
-      if (!governed) return expr;
+    /** Text of a JSON value, NULL unless its JSON type matches `kind` (and, for a timestamp, unless it parses). */
+    const typedJsonText = (raw: string, text: string, kind: FilterValueKind): string => {
       const type = kind === "number" || kind === "boolean" ? kind : "string";
-      const validTimestamp = kind === "timestamp" ? ` AND pg_input_is_valid(${expr}, 'timestamptz')` : "";
-      return `(CASE WHEN jsonb_typeof(${json} -> ${param}) = '${type}'${validTimestamp} THEN ${expr} END)`;
+      const validTimestamp = kind === "timestamp" ? ` AND pg_input_is_valid(${text}, 'timestamptz')` : "";
+      return `(CASE WHEN jsonb_typeof(${raw}) = '${type}'${validTimestamp} THEN ${text} END)`;
     };
+    const jsonField = (json: string, key: string, kind: FilterValueKind): { readonly text: string; readonly raw: string } => {
+      const param = push(key);
+      const text = `${json} ->> ${param}`;
+      const raw = `${json} -> ${param}`;
+      return { text: governed ? typedJsonText(raw, text, kind) : text, raw };
+    };
+    const jsonScalar = (json: string, key: string, kind: FilterValueKind): string => jsonField(json, key, kind).text;
 
     const joinColumn = (model: string, alias: string, column: string, profileAttribute: boolean) => {
       if (governed) checkColumn(model, column);
@@ -459,7 +573,24 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
       return `${alias}.${columnSql(column)}`;
     };
 
-    const compileAttrFilter = (expr: string, op: FilterOp, value: unknown, kind: FilterValueKind, isJsonText: boolean): string => {
+    // A value that does not parse matches nothing, so one malformed attribute cannot fail the whole audience query.
+    const parsedAs = (expr: string, isJsonText: boolean, type: "timestamptz" | "date"): string =>
+      isJsonText ? `(CASE WHEN pg_input_is_valid(${expr}, '${type}') THEN (${expr})::${type} END)` : `(${expr})::${type}`;
+    // The next anniversary, this year or next, with February 29 observed on February 28 outside leap years (UTC calendar).
+    const birthdayWithin = (born: string, days: unknown): string => {
+      const today = `(${getNowParam()}::timestamptz AT TIME ZONE 'UTC')::date`;
+      const anniversary = `LEAST(m.month_start + (extract(day FROM b.born)::int - 1), (m.month_start + interval '1 month - 1 day')::date)`;
+      return `EXISTS (SELECT 1 FROM (SELECT ${born} AS born, ${today} AS today) b CROSS JOIN LATERAL (VALUES (0), (1)) y(ahead)` +
+        ` CROSS JOIN LATERAL (SELECT make_date(extract(year FROM b.today)::int + y.ahead, extract(month FROM b.born)::int, 1) AS month_start) m` +
+        ` WHERE b.born IS NOT NULL AND ${anniversary} BETWEEN b.today AND b.today + ${push(days)}::int)`;
+    };
+
+    const compileAttrFilter = (expr: string, op: FilterOp, value: unknown, kind: FilterValueKind, isJsonText: boolean, json?: string): string => {
+      const text = isJsonText ? expr : `(${expr})::text`;
+      const like = (pattern: string) => `${text} ILIKE ${push(pattern)} ESCAPE '\\'`;
+      if ((op === "in_last_hours" || op === "more_than_days_ago" || op === "birthday_in_next_days") && !isJsonText && kind !== "timestamp") {
+        throw new AudienceCompileError(`${op} needs a timestamp field.`);
+      }
       const lhs =
         isJsonText && kind === "number"
           ? `(${expr})::numeric`
@@ -492,7 +623,57 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
           return `NOT (${lhs} = ANY(${push(vals)}))`;
         }
         case "contains": return `${isJsonText ? expr : `(${expr})::text`} ILIKE ${push(`%${escapePgLike(String(value ?? ""))}%`)} ESCAPE '\\'`;
+        case "starts_with": return like(`${escapePgLike(String(value))}%`);
+        case "ends_with": return like(`%${escapePgLike(String(value))}`);
+        case "not_contains": return `NOT (${like(`%${escapePgLike(String(value))}%`)})`;
+        case "in_last_hours": {
+          const at = parsedAs(expr, isJsonText, "timestamptz");
+          const now = getNowParam();
+          return `(${at} >= ${now}::timestamptz - (${push(value)}::int * interval '1 hour') AND ${at} <= ${now}::timestamptz)`;
+        }
+        case "more_than_days_ago":
+          return `${parsedAs(expr, isJsonText, "timestamptz")} < ${getNowParam()}::timestamptz - (${push(value)}::int * interval '1 day')`;
+        case "birthday_in_next_days": return birthdayWithin(parsedAs(expr, isJsonText, "date"), value);
+        case "array_contains":
+          if (!json) throw new AudienceCompileError("array_contains needs a JSON field.");
+          return `${json} @> ${push(JSON.stringify([value]))}::jsonb`;
       }
+    };
+
+    // Each path segment is a validated identifier, so the JSON path is built from identifiers and bound as one parameter.
+    let leafCounter = 0;
+    const compilePathFilter = (json: string, filter: AudiencePropertyFilter, kind: FilterValueKind): string => {
+      const path = parsePropertyPath(filter.key);
+      const jsonPath = "$" + path.map((segment) => `."${segment.name}"${segment.each ? "[*]" : ""}`).join("");
+      const positive = POSITIVE_FORM[filter.op];
+      const op = positive ?? filter.op;
+      const leaf = `_leaf${++leafCounter}`;
+      const raw = `${leaf}.value`;
+      const text = `${raw} #>> '{}'`;
+      const predicate = op === "exists"
+        ? `jsonb_typeof(${raw}) <> 'null'`
+        : compileAttrFilter(governed || kind !== "string" ? typedJsonText(raw, text, kind) : text, op, filter.value, kind, true, raw);
+      const matched = `EXISTS (SELECT 1 FROM jsonb_path_query(${json}, ${push(jsonPath)}::jsonpath) AS ${leaf}(value) WHERE ${predicate})`;
+      return positive ? `NOT ${matched}` : matched;
+    };
+    // Free-form JSON keys (event properties and custom-object attributes) share the event-property firewall, segment by segment.
+    const checkJsonPath = (key: string): string => {
+      const path = parsePropertyPath(key);
+      for (const segment of path) requireAccess(access, (use) => evaluateEventPropertyAccess(graph, segment.name, use));
+      const leaf = path[path.length - 1]!.name;
+      if (governed && graph.eventProperties?.[leaf]?.valueType === "jsonb") throw new AudienceCompileError("Filtering whole Data Graph JSON fields is refused.");
+      return leaf;
+    };
+    const compileEventMeasure = (node: Extract<AudienceCondition, { kind: "event" }>): string => {
+      const aggregate = node.aggregate ?? "count";
+      if (aggregate === "count") return "count(*)";
+      const field = node.aggregateField;
+      if (field === undefined) throw new AudienceCompileError(`${aggregate} needs aggregateField.`);
+      if (governed && graph.eventProperties?.[field]?.valueType === "jsonb") throw new AudienceCompileError("Filtering whole Data Graph JSON fields is refused.");
+      requireAccess(access, (use) => evaluateEventPropertyAccess(graph, field, use));
+      const param = push(field);
+      const value = `(CASE WHEN jsonb_typeof(e.properties -> ${param}) = 'number' THEN (e.properties ->> ${param})::numeric END)`;
+      return { sum: `coalesce(sum(${value}), 0)`, avg: `avg(${value})`, min: `min(${value})`, max: `max(${value})` }[aggregate];
     };
 
     const compileWindow = (col: string, window: TimeWindow): string => {
@@ -525,13 +706,14 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
           checkColumn(modelName, col);
           const colMeta = graph.models[modelName]?.columns[col];
           if (governed && colMeta?.valueType === "jsonb") throw new AudienceCompileError("Filtering whole Data Graph JSON fields is refused.");
-          const kind = valueKindForColumn(colMeta, node.value);
+          const kind = valueKindForColumn(colMeta, node.value, node.op);
           if (parentAlias === "p") {
             if (isPhysicalParentColumn(graph, modelName, col)) {
               const physExpr = node.op === "exists" || node.op === "not_exists" ? `p.${columnSql(col)}` : `p.${columnSql(col)}::text`;
               return compileAttrFilter(physExpr, node.op, node.value, "string", false);
             }
-            return compileAttrFilter(jsonScalar("p.attributes", col, kind), node.op, node.value, kind, true);
+            const field = jsonField("p.attributes", col, kind);
+            return compileAttrFilter(field.text, node.op, node.value, kind, true, field.raw);
           }
           return compileAttrFilter(`${parentAlias}.${columnSql(col)}`, node.op, node.value, kind, false);
         }
@@ -541,8 +723,9 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
             throw new AudienceCompileError("Trait filters require a scalar trait on the Data Graph parent model.");
           }
           requireAccess(access, (use) => evaluateTraitAccess(graph, modelName, trait, use));
-          const kind = traitValueKind(graph, modelName, trait, node.value);
-          return compileAttrFilter(jsonScalar("p.traits_cache", trait, kind), node.op, node.value, kind, true);
+          const kind = traitValueKind(graph, modelName, trait, node.value, node.op);
+          const field = jsonField("p.traits_cache", trait, kind);
+          return compileAttrFilter(field.text, node.op, node.value, kind, true, field.raw);
         }
         case "relation": {
           const relName = assertSafeIdent(node.relation, "relation");
@@ -579,13 +762,42 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
           const winSql = compileWindow("e.effective_at", node.window);
           const propSql = (node.propertyFilters ?? [])
             .map((pf) => {
+              if (isNestedPath(pf.key)) {
+                const leaf = checkJsonPath(pf.key);
+                return ` AND ${compilePathFilter("e.properties", pf, eventPropertyValueKind(graph, leaf, pf.value, pf.op))}`;
+              }
               if (governed && graph.eventProperties?.[pf.key]?.valueType === "jsonb") throw new AudienceCompileError("Filtering whole Data Graph JSON fields is refused.");
               requireAccess(access, (use) => evaluateEventPropertyAccess(graph, pf.key, use));
-              const kind = eventPropertyValueKind(graph, pf.key, pf.value);
-              return ` AND ${compileAttrFilter(jsonScalar("e.properties", pf.key, kind), pf.op, pf.value, kind, true)}`;
+              const kind = eventPropertyValueKind(graph, pf.key, pf.value, pf.op);
+              const field = jsonField("e.properties", pf.key, kind);
+              return ` AND ${compileAttrFilter(field.text, pf.op, pf.value, kind, true, field.raw)}`;
             })
             .join("");
-          return `(SELECT count(*) FROM cdp_events e WHERE e.workspace_id = p.workspace_id AND e.profile_id = p.profile_id AND e.event_name = ANY(${push(names)}::text[]) AND ${winSql}${propSql}) ${node.quantifier.op} ${push(node.quantifier.value)}`;
+          const measure = compileEventMeasure(node);
+          return `(SELECT ${measure} FROM cdp_events e WHERE e.workspace_id = p.workspace_id AND e.profile_id = p.profile_id AND e.event_name = ANY(${push(names)}::text[]) AND ${winSql}${propSql}) ${node.quantifier.op} ${push(node.quantifier.value)}`;
+        }
+        case "list_ref": {
+          if (parentAlias !== "p") throw new AudienceCompileError("List conditions apply to the parent profile only.");
+          if (access.length > 1) throw new AudienceCompileError("Static list membership has no export-use classification.");
+          if (governed) checkColumn(modelName, "profile_id");
+          const member = `EXISTS (SELECT 1 FROM cdp_list_memberships m WHERE m.workspace_id = l.workspace_id AND m.list_id = l.list_id AND m.profile_id = p.profile_id)`;
+          // A list that does not exist matches nobody either way, so a deleted list cannot silently widen an audience.
+          return `EXISTS (SELECT 1 FROM cdp_lists l WHERE l.workspace_id = p.workspace_id AND l.list_id = ${push(node.listId)}::uuid AND ${node.member ? "" : "NOT "}${member})`;
+        }
+        case "object": {
+          if (parentAlias !== "p") throw new AudienceCompileError("Custom-object conditions apply to the parent profile only.");
+          if (access.some(isExternalUse)) throw new AudienceCompileError("Custom-object records have no export-use classification.");
+          if (governed) checkColumn(modelName, "profile_id");
+          const slug = push(node.slug);
+          const where = (node.where ?? [])
+            .map((filter) => {
+              checkJsonPath(filter.key);
+              return ` AND ${compilePathFilter("orec.attributes", filter, valueKindForColumn(undefined, filter.value, filter.op))}`;
+            })
+            .join("");
+          const record = `EXISTS (SELECT 1 FROM cdp_custom_object_records orec WHERE orec.workspace_id = otype.workspace_id AND orec.object_type_id = otype.object_type_id AND orec.profile_id = p.profile_id${where})`;
+          // An object type that does not exist matches nobody either way, like a missing list.
+          return `EXISTS (SELECT 1 FROM cdp_custom_object_types otype WHERE otype.workspace_id = p.workspace_id AND otype.slug = ${slug} AND ${node.exists ? "" : "NOT "}${record})`;
         }
         case "completed_sequence": {
           if (governed) {
@@ -825,6 +1037,7 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
       nullableGuard: boolean,
       containsExpr?: string,
     ): string => {
+      if (!isPortableFilterOp(op)) throw new AudienceCompileError(`Operator "${op}" requires the PostgreSQL driver.`);
       if (op === "exists") return existsExpr;
       if (op === "not_exists") return `NOT (${existsExpr})`;
       if (op === "in" || op === "not_in") {
@@ -951,7 +1164,7 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
             throw new AudienceCompileError("Trait filters require a scalar trait on the Data Graph parent model.");
           }
           requireAccess(access, (use) => evaluateTraitAccess(graph, modelName, trait, use));
-          const kind = traitValueKind(graph, modelName, trait, node.value);
+          const kind = traitValueKind(graph, modelName, trait, node.value, node.op);
           return compileChJsonFilter("p.traits_cache", trait, node.op, node.value, kind);
         }
         case "relation": {
@@ -983,14 +1196,16 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
             checkColumn("events", "profile_id");
             if (node.window.kind !== "all_time") checkColumn("events", "effective_at");
           }
+          if ((node.aggregate ?? "count") !== "count") throw new AudienceCompileError("Event aggregates other than count require the PostgreSQL driver.");
           const names = expandEventNames(node.eventName, options.aliases);
           const inList = names.map((n) => push(n)).join(", ");
           const winSql = compileWindow("e.effective_at", node.window);
           const propSql = (node.propertyFilters ?? [])
             .map((pf) => {
+              if (isNestedPath(pf.key)) throw new AudienceCompileError("Nested event property paths require the PostgreSQL driver.");
               if (governed && graph.eventProperties?.[pf.key]?.valueType === "jsonb") throw new AudienceCompileError("Filtering whole Data Graph JSON fields is refused.");
               requireAccess(access, (use) => evaluateEventPropertyAccess(graph, pf.key, use));
-              return ` AND ${compileChJsonFilter("e.properties", pf.key, pf.op, pf.value, eventPropertyValueKind(graph, pf.key, pf.value))}`;
+              return ` AND ${compileChJsonFilter("e.properties", pf.key, pf.op, pf.value, eventPropertyValueKind(graph, pf.key, pf.value, pf.op))}`;
             })
             .join("");
           return `(SELECT count() FROM cdp_events e FINAL WHERE e.workspace_id = p.workspace_id AND e.profile_id = p.profile_id AND e.event_name IN (${inList}) AND ${winSql}${propSql}) ${node.quantifier.op} ${node.quantifier.value}`;
@@ -1042,6 +1257,9 @@ export class ClickHouseWarehouseDriver implements WarehouseDriver {
           const expr = `JSONExtractBool(p.audiences_cache, ${push(node.audienceId)})`;
           return node.member ? `${expr} = 1` : `${expr} = 0`;
         }
+        case "list_ref":
+        case "object":
+          throw new AudienceCompileError("Static list and custom-object conditions require the PostgreSQL driver.");
         case "consent": {
           const purposeSql = node.purpose ? ` AND c.purpose = ${push(node.purpose)}` : "";
           return `p.profile_id IN (SELECT c.profile_id FROM cdp_consent_ledger c WHERE c.workspace_id = ${wsParam} AND c.channel = ${push(node.channel)}${purposeSql} AND c.effective_at <= parseDateTime64BestEffort(${push(nowIso)}, 3) GROUP BY c.profile_id, c.purpose HAVING argMax(c.status, c.effective_at) = ${push(node.status)})`;
