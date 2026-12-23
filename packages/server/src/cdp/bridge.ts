@@ -45,10 +45,11 @@ const EMPTY_RESULT: CdpProjectionResult = {
 
 const sha256Hex = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
 const FORBIDDEN_ATTR_KEYS = new Set(["__proto__", "constructor", "prototype", "email", "raw_email", "phone", "ssn_last4", "password", "secret"]);
+// Profile attributes copied from an event. Scores read `timezone` for the best send hour, and date-property triggers read `birthdate`.
+const PROFILE_TRAIT_KEYS = ["first_name", "last_name", "city", "region", "postal_code", "country", "birthdate", "gender"] as const;
+const PROFILE_CONTEXT_KEYS = ["timezone", "locale"] as const;
 
 function extractSafeAttributeOps(event: ArchwayEvent): ProfilePatchOp[] {
-  const traits = event.traits;
-  if (!traits || typeof traits !== "object") return [];
   const ops: ProfilePatchOp[] = [];
   const pushSafe = (key: string, val: unknown) => {
     if (!key || FORBIDDEN_ATTR_KEYS.has(key) || val === undefined || val === null) return;
@@ -56,12 +57,10 @@ function extractSafeAttributeOps(event: ArchwayEvent): ProfilePatchOp[] {
       ops.push({ op: "set", key, value: val });
     }
   };
-  pushSafe("first_name", traits.first_name);
-  pushSafe("last_name", traits.last_name);
-  pushSafe("city", traits.city);
-  pushSafe("region", traits.region);
-  pushSafe("postal_code", traits.postal_code);
-  pushSafe("country", traits.country);
+  for (const key of PROFILE_CONTEXT_KEYS) pushSafe(key, event.context?.[key]);
+  const traits = event.traits;
+  if (!traits || typeof traits !== "object") return ops;
+  for (const key of PROFILE_TRAIT_KEYS) pushSafe(key, traits[key]);
   if (traits.extra && typeof traits.extra === "object" && !Array.isArray(traits.extra)) {
     for (const [k, v] of Object.entries(traits.extra as Record<string, unknown>)) {
       if (k.length <= 64 && /^[A-Za-z0-9_.-]+$/.test(k)) pushSafe(k, v);
@@ -804,7 +803,8 @@ async function projectSafeBatchSlice(
             ${sql.param(rows.map(([, u]) => u.updatedAt))}::timestamptz[]
           ) AS v(profile_id, patch, updated_at)
           WHERE p.workspace_id = ${workspaceId}::uuid
-            AND p.profile_id = v.profile_id`,
+            AND p.profile_id = v.profile_id
+            AND NOT COALESCE(p.attributes, '{}'::jsonb) @> v.patch`,
     );
   }
 
@@ -1227,11 +1227,13 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
     const curProf = await tx.db.execute<{ attributes: Record<string, unknown> | null }>(
       sql`SELECT attributes FROM cdp_profiles WHERE workspace_id = ${row.workspaceId}::uuid AND profile_id = ${primaryProfile}::uuid LIMIT 1`,
     );
-    const mergedAttrs = applyProfilePatch(curProf.rows[0]?.attributes ?? {}, attrOps);
-    await tx.db.execute(
-      sql`UPDATE cdp_profiles SET attributes = ${JSON.stringify(mergedAttrs)}::jsonb, updated_at = ${nowIso}::timestamptz
-          WHERE workspace_id = ${row.workspaceId}::uuid AND profile_id = ${primaryProfile}::uuid`,
-    );
+    const current = curProf.rows[0]?.attributes ?? {};
+    if (attrOps.some((op) => op.op !== "set" || current[op.key] !== op.value)) {
+      await tx.db.execute(
+        sql`UPDATE cdp_profiles SET attributes = ${JSON.stringify(applyProfilePatch(current, attrOps))}::jsonb, updated_at = ${nowIso}::timestamptz
+            WHERE workspace_id = ${row.workspaceId}::uuid AND profile_id = ${primaryProfile}::uuid`,
+      );
+    }
   }
 
   const rawEmail = event.traits?.email?.trim().toLowerCase();
