@@ -160,3 +160,37 @@ The one skipped test was already skipped in Round 1. An earlier Round 2 run foun
 - **Cookie-only grants and the router.** A cookie grant ends in `traits_cache` and in audiences only through a router withdrawal row, which needs an event that names the browser (`instance_id`). Recipient lookup also reads `cdp_consent_transitions`. I did not unify those evidence sources.
 - **Bulk phone events.** An event whose US/CA phone has a legacy identity now takes the ordered path (slower than bulk). Others are unchanged.
 - **Not pushed or merged.** The commit is local on `review/w0d-cdp-campaigns-parity`.
+
+## Round 3: erasure by phone and the legacy bare 10-digit hash (`VERDICT-w0d-r2.md`)
+
+Starts at `8fef02c`. I did not have `VERDICT-w0d-r2.md` itself, so I worked from the finding as stated in the task.
+
+### Finding
+
+`erasePerson` (`POST /admin/v1/workspaces/:ws/erasures`) built its lookup, deletion and tombstone keys from `personKeysOf(subject)` only, which returns just the canonical `1XXXXXXXXXX` phone hash. An unstitched profile whose `phone_hash` identity, SMS endpoint, event `person_keys` or `consent_withdrawals` sat under the legacy bare 10-digit hash was missed, and no tombstone covered that hash.
+
+### What changed
+
+- `packages/server/src/lifecycle.ts`: `erasePerson` now uses `[...personKeysOf(subject), ...legacyPhonePersonKeys(subject.phone)]`. The extra `ph:` key goes through the existing closure discovery, so the legacy `phone_hash` identity, SMS endpoint (`address_hash`), events, withdrawals and projections are found and deleted, and the tombstones, sealed sink payload, receipt hashes and sink calls cover both hashes. No other code in `erasePerson` changed.
+- `packages/server/src/ingest.ts` (late-event gap): a withdrawal stored under a phone's legacy key now also covers a late event of that phone. `loadPostLockReadBundle` loads withdrawals for `legacyPhoneKeys` too, and the batch plan and `finishEvent` look up `[...personKeys, ...legacyPhoneKeys]`. Stored `person_keys` still hold the canonical key only.
+
+### Tests
+
+- `cdp-campaigns-parity.test.ts`, two cases (erase by `5551234567` and by `+1 (555) 123-4567`). They seed an unstitched legacy profile, `phone_hash` identity, SMS endpoint, event under `ph:<legacy>` and a `ph:<legacy>` withdrawal, call `POST /admin/v1/workspaces/:ws/erasures`, and assert that all five are gone, that tombstones exist for both the legacy and canonical `ph:` keys, and that an event and a profile upsert in either spelling are then refused. Both failed before the fix (`profile: 1 !== 0`).
+- `batch-ingest.test.ts`, one case: a late event of `+1 (555) 123-4567` before a legacy-key withdrawal routes `blocked_consent`, and an event after it stays `pending`. It failed before the `ingest.ts` change (`pending` instead of `blocked_consent`); I reverted that one line to confirm and then restored it.
+
+### Verification (final tree)
+
+```
+$ pnpm typecheck       pass
+$ pnpm lint            pass
+$ pnpm test:unit       tests 863, pass 863, fail 0
+$ pnpm test            (PG18 at 127.0.0.1:54418, the default TEST_DATABASE_ADMIN_URL)
+  tests 1647, suites 224, pass 1646, fail 0, cancelled 0, skipped 1, duration 85 s
+```
+
+The one skipped test was already skipped in Rounds 1 and 2. The env vars `TEST_DATABASE_ADMIN_URL` and `TEST_DATABASE_URL` were not set on the command line (this session's shell policy refused env-prefixed commands). `helpers.ts` defaults the admin URL to the same `postgresql://postgres:dev@127.0.0.1:54418/postgres`, so the suite ran against that PG18.
+
+### Remaining
+
+- **Not pushed or merged.** The commit is local on `review/w0d-cdp-campaigns-parity`.

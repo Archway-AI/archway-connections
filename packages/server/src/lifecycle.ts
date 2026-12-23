@@ -4,7 +4,7 @@
 // A partitioned table can only enforce a unique index that includes the partition key, so partitioning by time would let the same event id in twice. Pruning in small
 // batches keeps both indexes whole. Each batch is one short statement, so it never holds locks the worker needs.
 import { createHash, randomUUID } from "node:crypto";
-import { personKeysOf } from "@archwayai/connections-spec";
+import { legacyPhonePersonKeys, personKeysOf } from "@archwayai/connections-spec";
 import type { PersonSubject } from "@archwayai/connections-spec";
 import { and, arrayOverlaps, desc, eq, inArray, lte, or, sql, type SQL } from "drizzle-orm";
 import { deleteConflicts } from "./cdp/idr.ts";
@@ -340,7 +340,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
    * and no instance id is blocked afterwards. It is a request to delete what is held, not to refuse what the browser does later.
    */
   o: { keepOtherPeople?: boolean } = {}): Promise<ErasureResult> {
-  const keys = personKeysOf(subject);
+  // A phone also erases what earlier releases stored under the bare 10-digit hash (identity, endpoint, events, withdrawals), and tombstones both.
+  const keys = [...personKeysOf(subject), ...legacyPhonePersonKeys(subject.phone)];
   if (keys.length === 0) throw new Error("erasure needs at least one of email, phone, user_id, instance_id");
   const now = nowOf(deps);
   const requestId = reference?.slice(0, 200) ?? `erasure:${now.toISOString()}`;

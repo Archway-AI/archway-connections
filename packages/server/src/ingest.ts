@@ -326,7 +326,7 @@ async function finishEvent(
   tombstones?: ReadonlySet<string>, preloadedPairedShop?: boolean, skipLateEnrichment?: boolean,
 ): Promise<IngestResult> {
   dests = await applyEventWithdrawal(tx, item, dests, withdrawals, tombstones);
-  const withdrawn = withdrawals ? withdrawals.forEvent(row.personKeys, row.occurredAt) ?? null : undefined;
+  const withdrawn = withdrawals ? withdrawals.forEvent([...row.personKeys, ...item.legacyPhoneKeys], row.occurredAt) ?? null : undefined;
   const pairedShop = isBrowserPurchase(row) ? (preloadedPairedShop ?? await hasActiveEngineSource(tx, row.workspaceId)) : undefined;
   const routed = await routeEvent(tx, row, dests, { withdrawn, pairedShop });
   if (!skipCdpProjection) {
@@ -505,7 +505,8 @@ async function loadPostLockReadBundle(
     }
   }
   const allTombstoneHashes = [...tombstoneHashSet];
-  const allPersonKeys = [...new Set(items.flatMap((item) => item.values.personKeys))];
+  // A withdrawal recorded under a phone's legacy bare 10-digit hash still covers a late event of that phone.
+  const allPersonKeys = [...new Set(items.flatMap((item) => [...item.values.personKeys, ...item.legacyPhoneKeys]))];
   const hasBrowserPurchase = items.some((item) => !item.blocked && isBrowserPurchase(item.values));
 
   const purchaseEventIds = new Set<string>();
@@ -704,7 +705,7 @@ async function storePreparedBatch(
       const { item } = uniquePending[i]!;
       // Capture pre-existing withdrawal coverage BEFORE applying this slice's withdrawals
       // so monotonic same-person events preserve exact sequential routing error reasons.
-      const withdrawn = withdrawals.forEvent(item.values.personKeys, item.values.occurredAt) ?? null;
+      const withdrawn = withdrawals.forEvent([...item.values.personKeys, ...item.legacyPhoneKeys], item.values.occurredAt) ?? null;
       const pairedShop = isBrowserPurchase(item.values) ? hasActiveEngine : undefined;
       withdrawnPerEntry[i] = withdrawn;
       pairedShopPerEntry[i] = pairedShop;

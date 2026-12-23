@@ -560,5 +560,47 @@ describe("CDP parity with Campaigns (Live Postgres 18)", () => {
       const ledger = await query("SELECT 1 FROM cdp_consent_ledger WHERE workspace_id = $1 AND profile_id = $2 AND status = 'unsubscribed'", [w.workspaceId, pid]);
       assert.ok(ledger.rowCount! > 0);
     });
+
+    for (const phone of ["5551234567", "+1 (555) 123-4567"]) {
+      it(`erases an unstitched legacy-hash profile, endpoint, event and withdrawal on an erasure by ${phone}, and refuses it afterwards`, async () => {
+        const w = await workspace();
+        const pid = await legacyProfile(w.workspaceId);
+        await query(
+          "INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at) VALUES ($1, $2, $3, 'sms', '5551234567', $4, 'active', $5)",
+          [w.workspaceId, randomUUID(), pid, legacyHash, now.toISOString()],
+        );
+        await t.deps.db.insert(events).values({
+          workspaceId: w.workspaceId, sourceId: w.httpSourceId, eventId: "evt_legacy_erase_01", eventName: "page_view", type: "page",
+          occurredAt: new Date("2026-12-10T10:00:00Z"), trust: 1, consentScope: "marketing", personKeys: [`ph:${legacyHash}`],
+          payload: { event_id: "evt_legacy_erase_01", event_name: "page_view", type: "page", occurred_at: "2026-12-10T10:00:00.000Z", source: "web", identity: {}, traits: {}, context: { click_ids: {} }, consent: { scope: "marketing" }, properties: {} },
+        });
+        await query("INSERT INTO consent_withdrawals (workspace_id, person_key, scope, effective_at) VALUES ($1, $2, 'denied', $3)", [w.workspaceId, `ph:${legacyHash}`, now.toISOString()]);
+
+        const erased = await t.call("POST", `/admin/v1/workspaces/${w.slug}/erasures`, { admin: true, body: { phone } });
+        assert.equal(erased.status, 200, erased.text);
+
+        const count = async (text: string) => Number((await query<{ n: string }>(text, [w.workspaceId])).rows[0]!.n);
+        assert.equal(await count("SELECT count(*) AS n FROM cdp_profiles WHERE workspace_id = $1"), 0, "profile");
+        assert.equal(await count("SELECT count(*) AS n FROM cdp_identities WHERE workspace_id = $1"), 0, "identity");
+        assert.equal(await count("SELECT count(*) AS n FROM cdp_channel_endpoints WHERE workspace_id = $1"), 0, "endpoint");
+        assert.equal(await count("SELECT count(*) AS n FROM events WHERE workspace_id = $1"), 0, "event");
+        assert.equal(await count("SELECT count(*) AS n FROM consent_withdrawals WHERE workspace_id = $1"), 0, "withdrawal");
+        const tombstones = await query<{ person_key_hash: string }>("SELECT person_key_hash FROM privacy_erasure_tombstones WHERE workspace_id = $1", [w.workspaceId]);
+        for (const key of [`ph:${legacyHash}`, `ph:${canonicalHash}`]) {
+          assert.ok(tombstones.rows.some((r) => r.person_key_hash === erasureHashOf(key)), `tombstone for ${key}`);
+        }
+
+        for (const [i, spelling] of ["+1 (555) 123-4567", "5551234567"].entries()) {
+          const r = await t.call("POST", "/v1/batch", { key: w.writeKey, body: { events: [evt({
+            type: "identify", event_name: "identify", event_id: `evt_legacy_after_${i}`, occurred_at: now.toISOString(),
+            identity: { instance_id: `cid_legacy_after_${i}` }, traits: { phone: spelling },
+          })] } });
+          assert.equal(r.json.accepted, 0, `${spelling}: ${r.text}`);
+          const upsert = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles`, { admin: true, body: { phone: spelling } });
+          assert.deepEqual([upsert.status, upsert.json.error], [409, "profile_erased"], spelling);
+        }
+        assert.equal(await count("SELECT count(*) AS n FROM cdp_profiles WHERE workspace_id = $1"), 0, "no profile after refused writes");
+      });
+    }
   });
 });
