@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { personKeysOf } from "@archwayai/connections-spec";
 import type { PersonSubject } from "@archwayai/connections-spec";
-import { and, arrayOverlaps, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, arrayOverlaps, desc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import { orderRefs } from "./sources/shopify-order-refs.ts";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
@@ -218,7 +218,9 @@ class ErasureLineageChangedError extends Error {
 export type ErasureScope = { personKeys: string[]; eventIds: string[] };
 export type RecordErasureScope = (tx: Deps, scope: ErasureScope) => Promise<void>;
 
-export async function erasePerson(deps: Deps, workspaceId: string, subject: PersonSubject, reference?: string, record?: RecordErasureScope): Promise<ErasureResult> {
+export async function erasePerson(deps: Deps, workspaceId: string, subject: PersonSubject, reference?: string, record?: RecordErasureScope,
+  /** An instance id alone does not take an event that names someone else. For a redaction on a shared browser, which must not take another buyer's orders. */
+  o: { keepOtherPeople?: boolean } = {}): Promise<ErasureResult> {
   const keys = personKeysOf(subject);
   if (keys.length === 0) throw new Error("erasure needs at least one of email, phone, user_id, instance_id");
   const now = nowOf(deps);
@@ -385,10 +387,14 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       erasedUuidList.length > 0
         ? sql` OR EXISTS (SELECT 1 FROM unnest(person_keys) pk WHERE pk LIKE 'uid:%' AND lower(btrim(substring(pk from 5))) = ANY(${pgTextArray(erasedUuidList)}))`
         : sql``;
+    const ownOnly = o.keepOtherPeople
+      ? sql` AND (NOT EXISTS (SELECT 1 FROM unnest(person_keys) pk WHERE pk NOT LIKE 'iid:%')
+          OR person_keys && ${pgTextArray(allExpandedKeys.filter((k) => !k.startsWith("iid:")))}${eventPaddedUid}${uuidEventOverlap})`
+      : sql``;
     const foundRes = await tx.db.execute<{ id: string; event_id: string; person_keys: string[] }>(
       sql`SELECT id, event_id, person_keys FROM events
           WHERE workspace_id = ${workspaceId}::uuid
-            AND (person_keys && ${pgTextArray(allExpandedKeys)}${eventPaddedIid}${eventPaddedUid}${uuidEventOverlap})`,
+            AND (person_keys && ${pgTextArray(allExpandedKeys)}${eventPaddedIid}${eventPaddedUid}${uuidEventOverlap})${ownOnly}`,
     );
     const found = foundRes.rows.map((r) => ({
       id: String(r.id),
@@ -574,7 +580,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
   };
   const sinks: ErasureResult["sinks"] = {};
   for (const sink of deps.erasureSinks ?? []) {
-    try { await sink.erase({ workspaceId, personKeys: done.expandedKeys, eventIds: done.eventIds }); sinks[sink.name] = { ok: true }; } catch (e) { sinks[sink.name] = { ok: false, error: safeSinkError(e) }; }
+    try { await sink.erase({ workspaceId, personKeys: done.expandedKeys, eventIds: done.eventIds, ...(o.keepOtherPeople ? { keepOtherPeople: true } : {}) }); sinks[sink.name] = { ok: true }; } catch (e) { sinks[sink.name] = { ok: false, error: safeSinkError(e) }; }
   }
   const status = Object.values(sinks).every((s) => s.ok) ? "completed" : "partial";
   const pgTextArrayTop = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}`), sql`, `)}]::text[]`;
@@ -593,6 +599,15 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     requestedAt: now, completedAt: nowOf(deps),
   }).returning();
   return { receipt_id: receipt!.id, status, events_deleted: done.events, deliveries_cancelled: done.cancelled, stopped_before_send: done.stopped, in_flight_cancelled: done.sending, sinks };
+}
+
+/** The delivery log rows of erased events. A delivery of a stored event that stays under the same event id keeps its rows. */
+async function deleteLogRows(deps: Deps, workspaceId: string, eventIds: string[], erasing: SQL): Promise<void> {
+  const ids = sql`${sql.param(eventIds)}::text[]`;
+  // IS NOT TRUE: an event the match cannot decide (no order number in it) stays.
+  await deps.db.execute(sql`DELETE FROM delivery_log WHERE workspace_id = ${workspaceId}::uuid AND event_id = ANY(${ids})
+    AND delivery_id NOT IN (SELECT d.id FROM deliveries d WHERE d.event_row_id IN (
+      SELECT ${events.id} FROM ${events} WHERE ${events.workspaceId} = ${workspaceId}::uuid AND ${events.eventId} = ANY(${ids}) AND (${erasing}) IS NOT TRUE))`);
 }
 
 /**
@@ -617,7 +632,7 @@ export async function eraseOrders(deps: Deps, workspaceId: string, orderIds: rea
   if (eventIds.length === 0) return 0;
   await inTransaction(deps, async (tx) => {
     await record?.(tx, { personKeys: [], eventIds });
-    await tx.db.execute(sql`DELETE FROM delivery_log WHERE workspace_id = ${workspaceId}::uuid AND event_id = ANY(${sql.param(eventIds)}::text[])`);
+    await deleteLogRows(tx, workspaceId, eventIds, match!);
     await tx.db.delete(events).where(match);
   });
   return eventIds.length;
@@ -660,10 +675,10 @@ export async function eraseAnonymousVisits(
   );
   const eventIds = (await deps.db.select({ eventId: events.eventId }).from(events).where(match)).map((r) => r.eventId);
   if (eventIds.length === 0) return 0;
-  for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds });
+  for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds, keepOtherPeople: true });
   await inTransaction(deps, async (tx) => {
     await record?.(tx, { personKeys: [], eventIds });
-    await tx.db.execute(sql`DELETE FROM delivery_log WHERE workspace_id = ${workspaceId}::uuid AND event_id = ANY(${sql.param(eventIds)}::text[])`);
+    await deleteLogRows(tx, workspaceId, eventIds, match!);
     await tx.db.delete(events).where(match);
   });
   return eventIds.length;

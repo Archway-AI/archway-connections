@@ -78,7 +78,7 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
     // Only the buyer's own orders. The recorded event IDs also hold visits of a shared browser, another buyer's among them.
     const swept = [...new Set([...orderIds, ...(scope?.orderIds ?? [])])];
     for (const sink of deps.erasureSinks ?? []) {
-      await sink.erase({ workspaceId: job.workspaceId, personKeys, eventIds, orderIds: swept, ...(receivedBefore ? { receivedBefore } : {}) });
+      await sink.erase({ workspaceId: job.workspaceId, personKeys, eventIds, orderIds: swept, ...(receivedBefore ? { receivedBefore } : {}), keepOtherPeople: true });
     }
     return;
   }
@@ -93,7 +93,7 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
   // Orders next: erasing the person removes the rows that name some of them, but not the ones stored without identity.
   await eraseOrders(deps, job.workspaceId, named, record);
   if (Object.values(subject).some(Boolean)) {
-    const erased = await erasePerson(deps, job.workspaceId, subject, "shopify:customers/redact", record);
+    const erased = await erasePerson(deps, job.workspaceId, subject, "shopify:customers/redact", record, { keepOtherPeople: true });
     if (erased.status !== "completed") throw new Error("shopify_customer_erasure_incomplete");
   }
 }

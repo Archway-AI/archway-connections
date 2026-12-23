@@ -93,8 +93,12 @@ stored requests, retries failures with a delay of up to one hour, and resumes th
 stopped process is taken again after 15 minutes. A customer request is stored encrypted and removed when done.
 
 A customer redaction also removes the anonymous visits of the browsers that the buyer's events name. Events that
-identify someone else stay. It finds the buyer's orders from the request's list and from the customer hash that an order
+identify someone else stay, also when they share a browser or an event ID with what is erased. A browser ID or an event
+ID alone never takes a row that names another person, in Postgres or in the copies. It finds the buyer's orders from the request's list and from the customer hash that an order
 keeps when it has no customer ID, so it does not depend on the list.
+
+With the identity graph on (CDP), a browser ID belongs to the first buyer seen on it. After that buyer is redacted,
+later events that carry the browser ID are refused, also when another person uses the browser.
 
 While a store is being erased, `provision` and `order-event` answer `503 shop_erasing`. The store can be provisioned
 again as a new workspace once the erasure completes. A copy outside Postgres that keeps failing keeps the store in this
