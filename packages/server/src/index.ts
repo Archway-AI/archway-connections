@@ -142,3 +142,18 @@ export type { BigQueryWarehouseConfig, SnowflakeWarehouseConfig, DatabricksWareh
 export { sealWarehouseConnection, WarehouseAudienceExecutor } from "./warehouses/connections.ts";
 export { applyWorkspaceConfig, ConfigExportSecretError, diffWorkspaceConfig, exportWorkspaceConfig, validateWorkspaceConfigForServer } from "./config-as-code.ts";
 export type { ConfigAuditActor, ConnectionsConfigApplyResult, ConnectionsConfigExportResult, ServerConfigValidationResult } from "./config-as-code.ts";
+export {
+  CANONICAL_BACKFILL_SOURCE_NAME,
+  importCanonicalItems,
+  MAX_CANONICAL_IMPORT_BODY_BYTES,
+  MAX_CANONICAL_IMPORT_ERRORS,
+  MAX_CANONICAL_IMPORT_RECORDS,
+  parseCanonicalImportRequestBody,
+} from "./canonical-import.ts";
+export type {
+  CanonicalImportError,
+  CanonicalImportSummary,
+  CanonicalInputItem,
+  ImportCanonicalOptions,
+  ParsedCanonicalRequestBody,
+} from "./canonical-import.ts";
