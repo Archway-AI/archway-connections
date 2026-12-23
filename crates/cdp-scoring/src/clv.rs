@@ -103,6 +103,8 @@ pub struct ClvScore {
     pub p_alive: f64,
     pub predicted_orders_90d: f64,
     pub predicted_clv_365d: f64,
+    /// Gamma-Gamma expected spend per order. It does not depend on `p_alive` or the order forecast.
+    pub predicted_aov: f64,
     /// Mean delay conditional on still being active; None for a divergent mean.
     pub expected_next_order_days: Option<f64>,
 }
@@ -139,6 +141,7 @@ pub fn score_clv_bgnbd_batch(rows: &[ClvFeatures], model: Model) -> Vec<ClvScore
                 p_alive,
                 predicted_orders_90d: p_alive * orders_90d,
                 predicted_clv_365d: p_alive * orders_365d * spend,
+                predicted_aov: spend,
                 expected_next_order_days: if shape > 1. {
                     Some(rate / (shape - 1.))
                 } else {

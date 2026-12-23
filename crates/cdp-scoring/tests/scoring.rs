@@ -73,6 +73,9 @@ fn bg_nbd_and_gamma_gamma_match_independent_closed_form() {
     close(scores[0].p_alive, 1., 0.);
     close(scores[0].predicted_orders_90d, expected(90.), 1e-10);
     close(scores[0].predicted_clv_365d, expected(365.) * 20., 1e-9);
+    // Gamma-Gamma E[spend] = p (gamma + x * mean) / (p x + q - 1): the prior mean 4 * 10 / 2 with no repeat orders.
+    close(scores[0].predicted_aov, 20., 1e-12);
+    close(scores[1].predicted_aov, 4. * (10. + 2. * 30.) / (4. * 2. + 3. - 1.), 1e-12);
     close(scores[0].expected_next_order_days.unwrap(), 55., 1e-10);
     close(
         scores[1].p_alive,
@@ -120,6 +123,7 @@ fn calibration_and_extreme_inputs_are_finite_and_deterministic() {
         assert!((0. ..=1.).contains(&score.p_alive));
         assert!(score.predicted_orders_90d.is_finite());
         assert!(score.predicted_clv_365d.is_finite());
+        assert!(score.predicted_aov.is_finite() && score.predicted_aov >= 0.);
     }
     let first = ClvFeatures {
         frequency: 0.,
@@ -188,6 +192,7 @@ fn fractional_dropout_priors_match_high_precision_integrals() {
     close(score.p_alive, 0.652_015_907_395_692_4, 1e-12);
     close(score.predicted_orders_90d, 2.393_080_127_435_177_5, 1e-10);
     close(score.predicted_clv_365d, 118.820_410_152_025_9, 1e-9);
+    close(score.predicted_aov, 4.2 * (7.3 + 3. * 14.2) / (4.2 * 3. + 2.8 - 1.), 1e-12);
     let score = score_clv_bgnbd_batch(
         &[ClvFeatures {
             frequency: 0.,

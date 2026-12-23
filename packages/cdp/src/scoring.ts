@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 
 export const SCORE_KEYS = [
   "rfm_recency", "rfm_frequency", "rfm_monetary", "rfm_segment",
-  "p_alive", "predicted_orders_90d", "predicted_clv_365d", "expected_next_order_days",
+  "p_alive", "predicted_orders_90d", "predicted_clv_365d", "predicted_aov", "expected_next_order_days",
   "engagement_score", "engagement_status", "best_send_hour", "send_time_confidence", "send_time_distribution",
 ] as const;
 
@@ -36,6 +36,8 @@ export interface ProfileScore {
   pAlive: number;
   predictedOrders90d: number;
   predictedClv365d: number;
+  /** Gamma-Gamma expected spend per order, in the monetary unit supplied. Independent of `pAlive`. */
+  predictedAov: number;
   expectedNextOrderDays: number | null;
   engagementScore: number;
   engagementStatus: typeof STATUSES[number];
@@ -257,7 +259,7 @@ export function scoreProfilesReference(rows: readonly ScoringFeatures[], options
       rfmSegment: segment(counts[i]!, r[i]!, f[i]!, net[i]!),
       pAlive,
       predictedOrders90d: pAlive * days90,
-      predictedClv365d: pAlive * days365 * spend,
+      predictedClv365d: pAlive * days365 * spend, predictedAov: spend,
       expectedNextOrderDays: shape > 1 ? rate / (shape - 1) : null,
       engagementScore, engagementStatus: engagementScore >= 60 ? "active" : engagementScore >= 20 ? "cooling" : "sunset_candidate",
       bestLocalHour: hour, sendTimeConfidence: samples / (samples + 12), sendTimeDistribution: distribution,
@@ -290,7 +292,7 @@ function loadScoringWasm(): ScoringWasm | null {
 const INPUT_HEADER = 8;
 const INPUT_WIDTH = 35;
 const OUTPUT_HEADER = 7;
-const OUTPUT_WIDTH = 36;
+const OUTPUT_WIDTH = 37;
 
 export function scoreProfilesBatch(rows: readonly ScoringFeatures[], options: { model?: ScoringModel } = {}): ScoresBatch {
   assertBounded(rows);
@@ -323,7 +325,7 @@ export function scoreProfilesBatch(rows: readonly ScoringFeatures[], options: { 
     const next = read(7);
     return {
       rfmRecency: read(0), rfmFrequency: read(1), rfmMonetary: read(2), rfmSegment: SEGMENTS[read(3)]!,
-      pAlive: read(4), predictedOrders90d: read(5), predictedClv365d: read(6), expectedNextOrderDays: next < 0 ? null : next,
+      pAlive: read(4), predictedOrders90d: read(5), predictedClv365d: read(6), predictedAov: read(36), expectedNextOrderDays: next < 0 ? null : next,
       engagementScore: read(8), engagementStatus: STATUSES[read(9)]!,
       bestLocalHour: read(10), sendTimeConfidence: read(11), sendTimeDistribution: Array.from({ length: 24 }, (_, h) => read(h + 12)),
     };

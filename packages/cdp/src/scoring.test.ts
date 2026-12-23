@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { MAX_SCORING_ROWS, scoreProfilesBatch, scoreProfilesReference } from "./scoring.ts";
+import { MAX_SCORING_ROWS, SCORE_KEYS, scoreProfilesBatch, scoreProfilesReference } from "./scoring.ts";
 import type { ScoringFeatures, ScoringModel } from "./scoring.ts";
 
 const model: ScoringModel = { r: 2, alpha: 15, a: 1, b: 1, p: 4, q: 3, gamma: 10 };
@@ -23,6 +23,17 @@ test("matches an independent BG/NBD closed form with a=1 and reports an undefine
   assert.equal(result.scores[0]!.pAlive, 1);
   assert.equal(result.scores[0]!.expectedNextOrderDays, 55);
   assert.equal(scoreProfilesBatch([row], { model: { ...model, r: 1 } }).scores[0]!.expectedNextOrderDays, null);
+});
+
+test("predicted_aov is the Gamma-Gamma expected spend per order in both engines", () => {
+  const rows = [fixture(0), { ...fixture(0), clv: { frequency: 2, recency: 30, age: 40, monetaryAvg: 30 } }];
+  for (const engine of [scoreProfilesBatch, scoreProfilesReference]) {
+    const [first, repeat] = engine(rows, { model }).scores;
+    // p (gamma + x * mean) / (p x + q - 1): the prior mean 4 * 10 / 2 with no repeat orders, then 4 * 70 / 10.
+    assert.equal(first!.predictedAov, 20);
+    assert.equal(repeat!.predictedAov, 28);
+  }
+  assert.ok(SCORE_KEYS.includes("predicted_aov"));
 });
 
 test("compiled WASM and the independent TypeScript reference agree across synthetic cohorts", () => {

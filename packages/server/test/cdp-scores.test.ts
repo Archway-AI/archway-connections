@@ -60,6 +60,8 @@ test("scores only the selected workspace and derives local-time affinity from hu
     assert.ok(Number(scoredHuman.predicted_clv_365d) > 0);
     assert.equal(scoredProxy.engagement_status, "sunset_candidate");
     assert.equal(scoredProxy.predicted_clv_365d, null);
+    assert.ok(Number(scoredHuman.predicted_aov) > 0);
+    assert.equal(scoredProxy.predicted_aov, null);
     const cached = await t.db.execute<{ traits_cache: Record<string, unknown> }>(sql`
       SELECT traits_cache FROM cdp_profiles WHERE workspace_id = ${w.workspaceId}::uuid AND profile_id = ${human}::uuid
     `);

@@ -7,7 +7,7 @@ const MAX_ROWS: usize = 20_000;
 const IN_HEADER: usize = 8;
 const IN_WIDTH: usize = 35;
 const OUT_HEADER: usize = 7;
-const OUT_WIDTH: usize = 36;
+const OUT_WIDTH: usize = 37;
 
 struct Buffers {
     input: Vec<f64>,
@@ -103,6 +103,8 @@ pub extern "C" fn score_profiles(rows: usize) -> *const f64 {
             h.confidence_0_1,
         ]);
         buffers.output.extend_from_slice(&h.distribution);
+        // Appended last so the existing column offsets stay put.
+        buffers.output.push(c.predicted_aov);
     }
     buffers.output.as_ptr()
 }
