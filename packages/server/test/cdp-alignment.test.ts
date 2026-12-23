@@ -606,16 +606,19 @@ describe("Optional CDP ON mode: time-bounded consent & automatic purchase journe
     assert.equal(inAppRec.status, 200, inAppRec.text);
     assert.equal(inAppRec.json.address, "web_inbox_999");
 
-    // Shopper explicitly downgrades to analytics-only via /v1/consent at 15:26 -> email marketing recipient must now return has_marketing_consent: false!
+    // Shopper downgrades storefront cookies to analytics-only via /v1/consent at 15:26. Cookie consent governs in-app, so in-app marketing ends.
+    // The explicit checkout email opt-in stands: only an explicit email unsubscribe ends it.
     clock = new Date("2026-12-13T15:26:00Z");
     await t.call("POST", "/v1/consent", {
       key: pxKey,
       body: { event_id: "cons_downgrade_analytics_1", occurred_at: clock.toISOString(), traits: { email: recEmail }, consent: { scope: "analytics" } },
     });
+    const downgradedInApp = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles/${recProfile}/recipient?channel=in_app&purpose=marketing`, { admin: true });
+    assert.equal(downgradedInApp.json.has_marketing_consent, false, "analytics-only downgrade via /v1/consent must revoke in-app marketing");
     const downgradedRec = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles/${recProfile}/recipient?channel=email&purpose=marketing`, { admin: true });
     assert.equal(downgradedRec.status, 200, downgradedRec.text);
-    assert.equal(downgradedRec.json.has_marketing_consent, false, "analytics-only downgrade via /v1/consent must revoke marketing send authorization");
-    assert.equal(downgradedRec.json.consent_status, "unsubscribed");
+    assert.equal(downgradedRec.json.has_marketing_consent, true, "a cookie downgrade must not end an explicit email opt-in");
+    assert.equal(downgradedRec.json.consent_status, "subscribed");
 
     // 15. Concurrent opposite-order multi-profile batches (customer_id [Bob, Alice] vs email/user_id [Alice, Bob]) serialize via batch profile prelocking with zero deadlocks!
     clock = new Date("2026-12-13T15:30:00Z");

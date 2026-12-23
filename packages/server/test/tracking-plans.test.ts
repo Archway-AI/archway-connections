@@ -241,7 +241,9 @@ describe("workspace tracking plans", () => {
     const evidence = await cdp.db.execute<{ channel: string; status: string }>(sql`
       SELECT channel, status FROM cdp_consent_ledger WHERE workspace_id = ${w.workspaceId} AND source = 'v1_consent'`);
     assert.equal(evidence.rows.filter((row) => row.channel === "analytics" && row.status === "unsubscribed").length, 1);
-    assert.equal(evidence.rows.filter((row) => row.channel === "email" && row.status === "unsubscribed").length, 2);
+    // Cookie consent governs in-app and ads. It writes no row on messaging channels such as email.
+    assert.equal(evidence.rows.filter((row) => row.channel === "in_app" && row.status === "unsubscribed").length, 2);
+    assert.equal(evidence.rows.some((row) => row.channel === "email"), false);
     assert.ok(evidence.rows.every((row) => row.status === "unsubscribed"));
     const projected = await cdp.db.execute(sql`SELECT event_name FROM cdp_events WHERE workspace_id = ${w.workspaceId}`);
     assert.deepEqual(projected.rows, [{ event_name: "custom_offer_view" }]);
@@ -306,6 +308,6 @@ it("applies a live device withdrawal when the denied identity also names an eras
   assert.equal(withdrawal.status, 202, withdrawal.text);
   const delivery = await t.db.execute(sql`SELECT status FROM deliveries WHERE event_id=${live.event_id}`);
   assert.deepEqual(delivery.rows, [{ status: "blocked_consent" }]);
-  assert.equal((await t.db.execute(sql`SELECT 1 FROM cdp_consent_ledger WHERE channel='email' AND status='unsubscribed'`)).rowCount, 1);
+  assert.equal((await t.db.execute(sql`SELECT 1 FROM cdp_consent_ledger WHERE channel='ads' AND status='unsubscribed'`)).rowCount, 1);
   assert.equal((await t.db.execute(sql`SELECT 1 FROM consent_withdrawals WHERE person_key=${"uid:" + user_id}`)).rowCount, 0);
 });

@@ -1204,6 +1204,7 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
           ...extra,
           consent: [
             { channel: "email", purpose: "marketing", status: "subscribed", effective_at: "2026-12-14T10:00:00Z" },
+            { channel: "in_app", purpose: "marketing", status: "subscribed", effective_at: "2026-12-14T10:00:00Z" },
             { channel: "analytics", purpose: "analytics", status: "subscribed", effective_at: "2026-12-14T10:00:00Z" },
           ],
         },
@@ -1236,11 +1237,17 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
       assert.equal(res.json.profile.consent["email:marketing"], "unsubscribed", `expected unsubscribed for ${pid}`);
       assert.equal(res.json.profile.consent["analytics:analytics"], "unsubscribed", `expected analytics unsubscribed for ${pid}`);
 
+      // /recipient matches every padded withdrawal key on a cookie-governed channel, and keeps the explicit email opt-in.
+      const inApp = await t.call("GET", `${base}/profiles/${pid}/recipient?channel=in_app&purpose=marketing`, {
+        admin: true,
+      });
+      assert.equal(inApp.status, 200, inApp.text);
+      assert.equal(inApp.json.consent_status, "unsubscribed", `expected /recipient in_app unsubscribed for ${pid}`);
       const recip = await t.call("GET", `${base}/profiles/${pid}/recipient?channel=email&purpose=marketing`, {
         admin: true,
       });
       assert.equal(recip.status, 200, recip.text);
-      assert.equal(recip.json.consent_status, "unsubscribed", `expected /recipient unsubscribed for ${pid}`);
+      assert.equal(recip.json.consent_status, "subscribed", `expected /recipient email subscribed for ${pid}`);
     }
   });
 
@@ -1393,7 +1400,8 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
 
     const recipDoiAfter = await t.call("GET", `${base}/profiles/${pidDoi}/recipient?channel=email&purpose=marketing`, { admin: true });
     const resolveDoiAfter = await t.call("POST", `${base}/profiles/resolve`, { admin: true, body: { profile_id: pidDoi } });
-    assert.equal(recipDoiAfter.json.consent_status, "unsubscribed");
+    // A cookie withdrawal leaves the explicit form rows alone on /recipient; /profiles/resolve still applies it to email.
+    assert.equal(recipDoiAfter.json.consent_status, "pending_double_opt_in");
     assert.equal(resolveDoiAfter.json.profile.consent["email:marketing"], "unsubscribed");
   });
 

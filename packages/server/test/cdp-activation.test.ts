@@ -738,6 +738,14 @@ it("retries missing HubSpot adds with ciphertext intact and accepts already abse
 it("applies the first of two scheduled downgrades to audiences and recipients even after raw retention", async (ctx) => {
   const f = await fixture(ctx);
   const pid = await f.profile("twice@example.test");
+  assert.equal((await f.api("POST", "/profiles/" + pid + "/consent", { channel: "in_app", status: "subscribed" })).status, 201);
+  const recipientConsent = async (channel: string) => {
+    const recipient = await f.api("GET", "/profiles/" + pid + "/recipient?purpose=marketing&channel=" + channel);
+    assert.equal(recipient.status, 200, recipient.text);
+    return recipient.json.has_marketing_consent;
+  };
+  // [email audience, email recipient, in_app recipient, email trait]. Recipient lookup keeps an explicit email
+  // opt-in through a cookie downgrade; the audience compiler and traits_cache still apply it to email.
   const state = async () => {
     await f.materialize();
     const audience = await f.api("POST", "/audiences/resolve", {
@@ -747,10 +755,9 @@ it("applies the first of two scheduled downgrades to audiences and recipients ev
       },
     });
     assert.equal(audience.status, 200, audience.text);
-    const recipient = await f.api("GET", "/profiles/" + pid + "/recipient?channel=email&purpose=marketing");
-    assert.equal(recipient.status, 200, recipient.text);
     const profile = await f.pool.query("SELECT traits_cache FROM cdp_profiles WHERE profile_id=$1", [pid]);
-    return [audience.json.profile_ids.includes(pid), recipient.json.has_marketing_consent, profile.rows[0].traits_cache.email_subscribed];
+    return [audience.json.profile_ids.includes(pid), await recipientConsent("email"), await recipientConsent("in_app"),
+      profile.rows[0].traits_cache.email_subscribed];
   };
   for (const minute of ["19", "17"]) {
     const track = await f.t.call("POST", "/v1/track", {
@@ -763,14 +770,14 @@ it("applies the first of two scheduled downgrades to audiences and recipients ev
     assert.ok(track.status < 300, track.text);
   }
   await f.pool.query("DELETE FROM events WHERE workspace_id=$1 AND event_id LIKE 'twice-%'", [f.w.workspaceId]);
-  assert.deepEqual(await state(), [true, true, true]);
+  assert.deepEqual(await state(), [true, true, true, true]);
   f.tick(2);
-  assert.deepEqual(await state(), [false, false, false]);
+  assert.deepEqual(await state(), [false, true, false, false]);
   f.tick(1);
   assert.equal((await f.api("POST", "/profiles/" + pid + "/consent", { channel: "email", status: "subscribed" })).status, 201);
-  assert.deepEqual(await state(), [true, true, true]);
+  assert.deepEqual(await state(), [true, true, false, true]);
   f.tick(1);
-  assert.deepEqual(await state(), [false, false, false]);
+  assert.deepEqual(await state(), [false, true, false, false]);
 });
 
 it("rechecks a CRM audience's email requirement even when the contact ID and SMS grant are unchanged", async (ctx) => {

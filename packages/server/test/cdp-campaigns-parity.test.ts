@@ -117,4 +117,75 @@ describe("CDP parity with Campaigns (Live Postgres 18)", () => {
     assert.deepEqual((await endpoints())[0], { channel: "push_apns", address_or_token: "apns_tok_1", status: "active", platform: "ios", os_permission: "provisional" });
     assert.equal((await pushRecipient()).address, "apns_tok_1");
   });
+
+  it("keeps explicit email and SMS consent through a cookie withdrawal, and still ends a cookie-derived grant", async () => {
+    const w = await workspace();
+    const base = `/admin/v1/workspaces/${w.slug}/cdp`;
+    const earlier = "2026-12-15T10:00:00.000Z";
+    const explicit = await t.call("POST", `${base}/profiles`, { admin: true, body: {
+      email: "explicit@example.test", phone: "+15550001111",
+      consent: [
+        { channel: "email", status: "subscribed", effective_at: earlier },
+        { channel: "sms", status: "subscribed", effective_at: earlier, source: "import",
+          tcpa_evidence: { opt_in_method: "import", sender_id: "SHOP", disclosure_copy_hash: "a".repeat(64) } },
+        { channel: "ads", status: "subscribed", effective_at: earlier },
+      ],
+    } });
+    assert.equal(explicit.status, 201, explicit.text);
+    const pid = explicit.json.profile_id as string;
+    // A storefront cookie grant is the only email consent this shopper has.
+    const consent = async (email: string, scope: string, occurredAt: string) => {
+      const r = await t.call("POST", "/v1/consent", { key: w.writeKey, body: { occurred_at: occurredAt, traits: { email }, consent: { scope } } });
+      assert.equal(r.status, 202, r.text);
+    };
+    await consent("cookie@example.test", "marketing", earlier);
+    const cookieOnly = (await query<{ profile_id: string }>(
+      "SELECT profile_id FROM cdp_channel_endpoints WHERE workspace_id = $1 AND address_or_token = 'cookie@example.test'", [w.workspaceId],
+    )).rows[0]!.profile_id;
+
+    await consent("explicit@example.test", "denied", now.toISOString());
+    await consent("cookie@example.test", "analytics", now.toISOString());
+
+    const recipient = async (id: string, channel: string) => (await t.call("GET", `${base}/profiles/${id}/recipient?channel=${channel}&purpose=marketing`, { admin: true })).json;
+    for (const channel of ["email", "sms"]) {
+      const r = await recipient(pid, channel);
+      assert.equal(r.consent_status, "subscribed", channel);
+      assert.equal(r.has_marketing_consent, true, channel);
+    }
+    const cookie = await recipient(cookieOnly, "email");
+    assert.equal(cookie.consent_status, "unsubscribed");
+    assert.equal(cookie.has_marketing_consent, false);
+    const written = await query<{ channel: string; status: string }>(
+      "SELECT channel, status FROM cdp_consent_ledger WHERE profile_id = $1 AND source = 'v1_consent' ORDER BY channel", [pid],
+    );
+    assert.deepEqual(written.rows, [
+      { channel: "ads", status: "unsubscribed" }, { channel: "analytics", status: "unsubscribed" }, { channel: "in_app", status: "unsubscribed" },
+    ], "a cookie withdrawal writes only the channels cookie consent governs");
+
+    // A cohort sync sends identifiers to an ad or CRM destination, so it follows the cookie withdrawal until a newer ads grant.
+    // The consent state it compares still keeps the explicit email grant.
+    const audience = await t.call("POST", `${base}/audiences`, { admin: true, body: {
+      name: "Email marketing", ir: { version: "audience-ir/1", workspaceId: w.workspaceId, parentModel: "customers", root: { kind: "consent", channel: "email", purpose: "marketing", status: "subscribed" } },
+    } });
+    assert.equal(audience.status, 201, audience.text);
+    const audienceId = audience.json.audience_id as string;
+    await query("UPDATE cdp_profiles SET audiences_cache = jsonb_build_object($2::text, true) WHERE workspace_id = $1", [w.workspaceId, audienceId]);
+    const candidates = (asOf: string) => query<{ profile_id: string; member: Record<string, string>; state_kept: boolean }>(
+      `SELECT profile_id, member, digest = encode(sha256(convert_to(member::text || $4::jsonb::text, 'UTF8')), 'hex') AS state_kept
+       FROM cdp_sync_candidates($1, $2, $3, true, true, NULL, gen_random_uuid())`,
+      [w.workspaceId, audienceId, asOf, JSON.stringify([{ channel: "email", purpose: "marketing", status: "subscribed" }])],
+    );
+    assert.equal((await candidates(now.toISOString())).rowCount, 0);
+    const later = new Date(now.getTime() + 30 * 60_000).toISOString();
+    const ads = await t.call("POST", `${base}/profiles/${pid}/consent`, { admin: true, body: { channel: "ads", status: "subscribed", effective_at: later } });
+    assert.equal(ads.status, 201, ads.text);
+    const synced = await candidates(new Date(now.getTime() + 60 * 60_000).toISOString());
+    assert.deepEqual(synced.rows.map((r) => [r.profile_id, Object.keys(r.member).sort(), r.state_kept]), [[pid, ["email_hash", "phone_hash"], true]]);
+
+    // Only an explicit channel unsubscribe changes an explicit grant.
+    const stop = await t.call("POST", `${base}/profiles/${pid}/consent`, { admin: true, body: { channel: "sms", status: "unsubscribed", source: "sms_keyword" } });
+    assert.equal(stop.status, 201, stop.text);
+    assert.equal((await recipient(pid, "sms")).has_marketing_consent, false);
+    assert.equal((await recipient(pid, "email")).has_marketing_consent, true);
+  });
 });

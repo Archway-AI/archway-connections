@@ -13,6 +13,7 @@ import { canonicalPhoneDigits, isPoisonIdentityId, reconcileEffectiveAt } from "
 import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import { needsOrderedChannelProjection, projectPushEndpoint, pushEndpointOf } from "./channel-projection.ts";
+import { COOKIE_CONSENT_SOURCE, COOKIE_MARKETING_CHANNELS } from "./consent-channels.ts";
 import { linkGroups, logConflict, moveMemberships, refuseUnsafeLink, splitProtected } from "./idr.ts";
 import type { PoisonIdentity } from "./idr.ts";
 import { revokeCohorts } from "./cohort-sync.ts";
@@ -949,7 +950,7 @@ export async function recordCdpConsentWithdrawal(tx: Deps, input: {
     occurredAt: input.occurredAt.toISOString(), sentAt: input.sentAt ?? null, receivedAt: input.receivedAt.toISOString(),
   }).effectiveAt;
   const evidence = JSON.stringify({ event_id: eventId, scope });
-  const channels = ["email", "sms", "push", "in_app", "ads"];
+  const channels: string[] = [...COOKIE_MARKETING_CHANNELS];
   if (scope !== "analytics") channels.push("analytics");
   for (const pid of profiles) {
     if (await isProfileTombstoned(tx.db, workspaceId, pid)) continue;
@@ -1289,13 +1290,12 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
       await revokeCohorts(tx, row.workspaceId, [primaryProfile]);
     }
     const evJson = JSON.stringify({ event_id: row.eventId, scope: effectiveConsent });
-    for (const ch of ["email", "sms", "push", "in_app", "ads"] as const) {
-      if (ch === "email" || mktStatus === "unsubscribed") {
-        await tx.db.execute(
-          sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
-              VALUES (${randomUUID()}::uuid, ${row.workspaceId}::uuid, ${primaryProfile}::uuid, ${ch}, 'marketing', ${mktStatus}, 'v1_consent', ${evJson}::jsonb, ${effectiveAtIso}::timestamptz)`,
-        );
-      }
+    // A cookie grant still grants email. A cookie downgrade ends that grant through the withdrawal it records, and writes only the channels it governs.
+    for (const ch of mktStatus === "subscribed" ? ["email"] : COOKIE_MARKETING_CHANNELS) {
+      await tx.db.execute(
+        sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
+            VALUES (${randomUUID()}::uuid, ${row.workspaceId}::uuid, ${primaryProfile}::uuid, ${ch}, 'marketing', ${mktStatus}, ${COOKIE_CONSENT_SOURCE}, ${evJson}::jsonb, ${effectiveAtIso}::timestamptz)`,
+      );
     }
     await tx.db.execute(
       sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)

@@ -1,6 +1,7 @@
 import { filterRowByPrivacy } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import type { Db } from "../db/client.ts";
+import { COOKIE_CONSENT_SOURCE, isMessagingChannel } from "./consent-channels.ts";
 import { readDataGraphRow } from "./data-graph.ts";
 
 const endpointChannels = {
@@ -30,6 +31,10 @@ export async function lookupRecipients(
 ) {
   const forbidden = purpose === "marketing" ? ["denied", "unknown", "analytics"] : ["denied", "unknown"];
   const grants = purpose === "marketing" ? ["marketing"] : ["marketing", "analytics"];
+  // On a messaging channel, cookie/tracking withdrawals end only grants that cookie consent wrote, and its non-grant rows are ignored.
+  const messaging = isMessagingChannel(channel);
+  const followsCookies = sql`(NOT ${messaging}::boolean OR c.source = ${COOKIE_CONSENT_SOURCE})`;
+  const ledgerRow = sql`(NOT ${messaging}::boolean OR c.source <> ${COOKIE_CONSENT_SOURCE} OR c.status = 'subscribed')`;
   const isUuid = UUID_RE.test(workspace);
   const candidateWorkspace = isUuid
     ? sql`SELECT id FROM workspaces WHERE id = ${workspace.toLowerCase()}::uuid`
@@ -63,6 +68,7 @@ export async function lookupRecipients(
             AND c.channel = ${channel} AND c.purpose = ${purpose}
             AND c.status = 'subscribed' AND c.effective_at <= ${asOf}::timestamptz
             AND (c.endpoint_id IS NULL OR c.endpoint_id = r.active_endpoint_id)
+            AND ${followsCookies}
         )
     ), handles AS MATERIALIZED (
       SELECT s.*, ARRAY['uid:' || s.profile_id] || ARRAY(
@@ -144,7 +150,7 @@ export async function lookupRecipients(
           c.effective_at,
           c.endpoint_id,
           CASE
-            WHEN c.status = 'subscribed' AND NOT r.suppressed AND ${purpose}::text IN ('marketing','analytics') AND (
+            WHEN c.status = 'subscribed' AND NOT r.suppressed AND ${purpose}::text IN ('marketing','analytics') AND ${followsCookies} AND (
               (t.downgrade_at IS NOT NULL
                 AND t.downgrade_at >= greatest(c.effective_at, coalesce(t.grant_at, '-infinity'::timestamptz)))
               OR (
@@ -166,6 +172,7 @@ export async function lookupRecipients(
           AND c.channel = ${channel} AND c.purpose = ${purpose}
           AND c.effective_at <= ${asOf}::timestamptz
           AND (c.endpoint_id IS NULL OR c.endpoint_id = r.active_endpoint_id)
+          AND ${ledgerRow}
       ) ev_c
       ORDER BY ev_c.effective_at DESC, (ev_c.endpoint_id IS NOT NULL) DESC,
         CASE ev_c.resolved_status
