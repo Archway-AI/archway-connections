@@ -78,7 +78,7 @@ export function fixtureCredentials(env: Record<string, string | undefined>, opti
 
 export type TestApp = Awaited<ReturnType<typeof createTestApp>>;
 
-export async function createTestApp(opts: { adapters?: Deps["adapters"]; credentials?: CredentialSource; fetch?: typeof fetch; now?: () => Date; cdpEnabled?: boolean; trustProxy?: boolean; previousSecretKeys?: string[]; ingressGuard?: Deps["ingressGuard"]; reportKey?: string } = {}) {
+export async function createTestApp(opts: { adapters?: Deps["adapters"]; credentials?: CredentialSource; fetch?: typeof fetch; now?: () => Date; cdpEnabled?: boolean; trustProxy?: boolean; previousSecretKeys?: string[]; ingressGuard?: Deps["ingressGuard"]; reportKey?: string; logSkippedDeliveries?: boolean } = {}) {
   const testDb = await createTestDb({ cdpEnabled: opts.cdpEnabled });
   const vendor = fakeVendor();
   const deps: Deps & { adminKey: string } = {
@@ -87,6 +87,7 @@ export async function createTestApp(opts: { adapters?: Deps["adapters"]; credent
     ...(opts.previousSecretKeys ? { previousSecretKeys: opts.previousSecretKeys } : {}),
     ...(opts.ingressGuard ? { ingressGuard: opts.ingressGuard } : {}),
     ...(opts.reportKey ? { reportKey: opts.reportKey } : {}),
+    ...(opts.logSkippedDeliveries !== undefined ? { logSkippedDeliveries: opts.logSkippedDeliveries } : {}),
     adminKey: ADMIN_KEY, cronSecret: "cron-secret-abcdef", now: opts.now, cdpEnabled: opts.cdpEnabled ?? false, trustProxy: opts.trustProxy ?? true,
   };
   const app = createApp(deps);

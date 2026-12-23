@@ -311,7 +311,7 @@ async function persistDeliveries(deps: Deps, values: DeliveryInsert[], opts: Rou
         INSERT INTO delivery_log (workspace_id, destination_id, delivery_id, event_id, attempt, outcome, error, created_at)
         SELECT c.workspace_id, c.destination_id, c.id, c.event_id, 0, c.status, c.last_error, c.updated_at
         FROM changed c
-        WHERE c.status IN ('skipped', 'blocked_consent')
+        WHERE c.status = 'blocked_consent' OR (c.status = 'skipped' AND ${deps.logSkippedDeliveries !== false}::boolean)
         RETURNING 1
       )
       SELECT count(*)::int AS logged_count FROM logged

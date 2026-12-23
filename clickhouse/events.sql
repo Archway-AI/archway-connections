@@ -3,8 +3,7 @@
 -- Dedup: ReplacingMergeTree keeps the row with the highest `version` per (workspace_id, event_id). Read with FINAL (or argMax) until a merge has run.
 -- `version` = trust * 1e13 + received_at in epoch milliseconds, so a verified server copy (trust 2) always beats a browser copy (trust 1) and, at equal trust, the later copy wins.
 -- `non_replicated_deduplication_window` is what makes insert_deduplication_token work on a single node: without it ClickHouse ignores the token.
--- Retention: there is no TTL here. To add one (it is a metadata change, new data only until the next merge):
---   ALTER TABLE events MODIFY TTL toDateTime(occurred_at) + INTERVAL 13 MONTH DELETE;
+-- Retention: rows are deleted 13 months after `occurred_at`. A table created before this TTL existed gets it from clickhouse/migrations/0001_retention_ttl.sql.
 CREATE TABLE IF NOT EXISTS events
 (
     workspace_id UUID,
@@ -47,4 +46,5 @@ CREATE TABLE IF NOT EXISTS events
 ENGINE = ReplacingMergeTree(version)
 PARTITION BY toYYYYMM(occurred_at)
 ORDER BY (workspace_id, event_id)
+TTL toDateTime(occurred_at) + INTERVAL 13 MONTH DELETE
 SETTINGS non_replicated_deduplication_window = 1000;

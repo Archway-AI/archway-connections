@@ -73,6 +73,8 @@ export type Deps = {
   warehouseLoopbackOrigin?: string;
   cohortLoopbackOrigin?: string;
   linksLoopbackOrigin?: string;
+  /** Write a `delivery_log` row when routing records a `skipped` delivery. Default true. `blocked_consent` rows are always logged. */
+  logSkippedDeliveries?: boolean;
   /** Optional edge ingress volume & bot guardrail (bot UA dropping + deterministic event drop/sampling). */
   ingressGuard?: IngressGuardConfig;
 };
