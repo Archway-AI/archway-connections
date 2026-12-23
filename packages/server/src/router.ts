@@ -1,5 +1,6 @@
 // The router: one stored event, every enabled destination. Order for each destination:
 //   1. event filter (silent: an event the destination does not want leaves no row)
+//      Below the consent the destination needs, only the event name is filtered: the gate may have removed what a `when` filter reads.
 //   2. consent: the event's scope must satisfy the destination's category, else the delivery is `blocked_consent` and logged
 //   3. map: a skip is recorded as `skipped` with its reason; an item is queued as `pending`
 // The gate (applyConsentGate) runs before the map, so an adapter never sees an identifier the scope does not allow.
@@ -65,8 +66,12 @@ function decideWithGated(
   category = stricter(adapter.category, dest.consentCategory),
   getParsedConfig?: () => ParsedDestConfig,
 ): RouteDecision {
+  if (!satisfies(scope, category)) {
+    // The gate may have removed what a `when` filter reads, so a `when` that does not match says nothing here. "filtered" would leave
+    // an earlier copy of this event waiting to be sent. The name is never removed, so the name lists still apply.
+    return wantsEvent(dest.eventFilter, gated.event_name) ? { kind: "blocked_consent", category, scope } : { kind: "filtered" };
+  }
   if (!wantsEvent(dest.eventFilter, gated)) return { kind: "filtered" };
-  if (!satisfies(scope, category)) return { kind: "blocked_consent", category, scope };
   const parsed = getParsedConfig ? getParsedConfig() : parseDestConfig(adapter, dest.config);
   if (!parsed.ok) return { kind: "skipped", reason: "invalid destination config" };
   const checked = adapter.route

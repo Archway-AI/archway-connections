@@ -355,19 +355,22 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     });
     assert.equal(dest.status, 201, dest.text);
 
-    const r = await t.call("POST", "/v1/track", {
-      key: w.writeKey,
-      body: {
-        event_id: "evt_unconsented_filter_1",
-        event_name: "page_view",
-        occurred_at: clock.toISOString(),
-        identity: { instance_id: "cid_f1" },
-        traits: { email: "secret@example.com" },
-        consent: { scope: "denied" },
-      },
-    });
-    assert.equal(r.status, 202, r.text);
-    assert.equal(r.json.results[0].routed[dest.json.id], "filtered");
+    // The answer is the same whether the email would match or not, so it says nothing about the email.
+    for (const [i, email] of ["secret@example.com", "secret@example.org"].entries()) {
+      const r = await t.call("POST", "/v1/track", {
+        key: w.writeKey,
+        body: {
+          event_id: `evt_unconsented_filter_${i + 1}`,
+          event_name: "page_view",
+          occurred_at: clock.toISOString(),
+          identity: { instance_id: "cid_f1" },
+          traits: { email },
+          consent: { scope: "denied" },
+        },
+      });
+      assert.equal(r.status, 202, r.text);
+      assert.equal(r.json.results[0].routed[dest.json.id], "blocked_consent");
+    }
   });
 
   it("withdraws a paused collector delivery when the warehouse supplies an explicit denial", async () => {
