@@ -549,9 +549,10 @@ describe("Shopify web pixel", () => {
 
     it("asks copies only for the buyer's own orders when another buyer shares the browser", async () => {
       const s = await store(false);
+      // Order first, so the order keeps no customer ID. The other buyer's order was never paid.
+      await paid(s.shop, "9210");
       await send(s.key, [checkout("checkout_completed", "9210", "analytics")]);
       await send(s.key, [checkout("checkout_completed", "9211", "analytics")]);
-      await paid(s.shop, "9210");
       const asked: string[][] = [];
       const before = t.deps.erasureSinks;
       t.deps.erasureSinks = [{ name: "copy", erase: async (o: { orderIds?: readonly string[] }) => { if (o.orderIds?.length) asked.push([...o.orderIds]); } }] as never;
