@@ -235,7 +235,7 @@ export function engineEventFrom(topic: string, payload: unknown, now: Date): Eng
       return { rejected: "order totals disagree", code: "order_amount_conflict", orderId: sanitizeEngineId(id) };
     }
     const value = minor ?? converted;
-    return { ownConsent, orderId: id, event: { ...common, event_id: `purchase_${id}`, event_name: "purchase", occurred_at: at, identity: { ...common.identity, user_id: str(obj(p.customer)?.id) }, traits: traitsOf(p), properties: { order_id: id, order_number: str(p.number) ?? str(p.order_number), currency, value_minor: value, order_total_minor: value, ...presentmentTotal(p, currency), checkout_id: str(p.checkout_token), items: lineItems(p, currency) } } };
+    return { ownConsent, orderId: id, event: { ...common, event_id: `purchase_${id}`, event_name: "purchase", occurred_at: at, identity: { ...common.identity, user_id: str(obj(p.customer)?.id) }, traits: traitsOf(p), properties: { order_id: id, order_number: str(p.order_number) ?? str(p.number), currency, value_minor: value, order_total_minor: value, ...presentmentTotal(p, currency), checkout_id: str(p.checkout_token), items: lineItems(p, currency) } } };
   }
   if (topic === "refunds/create") {
     if (isShopifyRefundShape(p)) return mapShopifyRefund(p, common, ownConsent, at);
