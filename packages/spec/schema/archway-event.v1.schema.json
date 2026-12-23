@@ -354,9 +354,67 @@
               "type": "string",
               "maxLength": 256,
               "description": "Attribution campaign content."
+            },
+            "utm_id": {
+              "type": "string",
+              "maxLength": 256,
+              "description": "Campaign ID from the utm_id parameter. Kept only with analytics consent. A malformed value is dropped."
+            },
+            "ad_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "description": "Ad ID from the ad platform. Kept only with analytics consent. A malformed value is dropped."
+            },
+            "adset_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "description": "Ad set ID from the ad platform. Kept only with analytics consent. A malformed value is dropped."
+            },
+            "campaign_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "description": "Ad platform campaign ID. Kept only with analytics consent. A malformed value is dropped."
+            },
+            "placement": {
+              "type": "string",
+              "maxLength": 256,
+              "description": "Ad placement. Kept only with analytics consent. A malformed value is dropped."
             }
           },
           "description": "Campaign attribution parameters."
+        },
+        "touch": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+              "description": "Touch ID, new for each visit or campaign URL."
+            },
+            "at": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|([+-](?:[01]\\d|2[0-3]):[0-5]\\d)))$",
+              "description": "Time the touch began, with UTC offset."
+            },
+            "landing_path": {
+              "type": "string",
+              "maxLength": 256,
+              "pattern": "^[^?#]*$",
+              "description": "Landing path of the touch, without a query string."
+            },
+            "referrer_origin": {
+              "type": "string",
+              "maxLength": 255,
+              "pattern": "^https?:\\/\\/[^\\s/?#@]+$",
+              "description": "Origin of the page that referred the touch."
+            }
+          },
+          "required": [
+            "id",
+            "at"
+          ],
+          "description": "The visit or campaign URL this event belongs to. Kept only with analytics consent. A malformed touch is dropped."
         },
         "click_ids": {
           "default": {},
@@ -1066,6 +1124,88 @@
       "aliases": [],
       "privacy": "unclassified",
       "description": "Attribution campaign content."
+    },
+    {
+      "path": "context.campaign.utm_id",
+      "name": "utm_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Campaign ID from the utm_id parameter. Kept only with analytics consent. A malformed value is dropped."
+    },
+    {
+      "path": "context.campaign.ad_id",
+      "name": "ad_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Ad ID from the ad platform. Kept only with analytics consent. A malformed value is dropped."
+    },
+    {
+      "path": "context.campaign.adset_id",
+      "name": "adset_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Ad set ID from the ad platform. Kept only with analytics consent. A malformed value is dropped."
+    },
+    {
+      "path": "context.campaign.campaign_id",
+      "name": "campaign_id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Ad platform campaign ID. Kept only with analytics consent. A malformed value is dropped."
+    },
+    {
+      "path": "context.campaign.placement",
+      "name": "placement",
+      "type": "string",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "Ad placement. Kept only with analytics consent. A malformed value is dropped."
+    },
+    {
+      "path": "context.touch",
+      "name": "touch",
+      "type": "object",
+      "aliases": [],
+      "privacy": "unclassified",
+      "description": "The visit or campaign URL this event belongs to. Kept only with analytics consent. A malformed touch is dropped."
+    },
+    {
+      "path": "context.touch.id",
+      "name": "id",
+      "type": "string",
+      "aliases": [],
+      "privacy": "pseudonymous",
+      "description": "Touch ID, new for each visit or campaign URL.",
+      "role": "identifier"
+    },
+    {
+      "path": "context.touch.at",
+      "name": "at",
+      "type": "string",
+      "aliases": [],
+      "privacy": "metadata",
+      "description": "Time the touch began, with UTC offset.",
+      "role": "timestamp"
+    },
+    {
+      "path": "context.touch.landing_path",
+      "name": "landing_path",
+      "type": "string",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Landing path of the touch, without a query string."
+    },
+    {
+      "path": "context.touch.referrer_origin",
+      "name": "referrer_origin",
+      "type": "string",
+      "aliases": [],
+      "privacy": "personal",
+      "description": "Origin of the page that referred the touch."
     },
     {
       "path": "context.click_ids",

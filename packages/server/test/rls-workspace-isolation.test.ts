@@ -14,8 +14,8 @@ import {
 } from "../src/db/client.ts";
 import { createTestDb } from "./helpers.ts";
 
-const MIGRATION_0018_SQL = readFileSync(
-  new URL("../migrations/0018_workspace_force_rls.sql", import.meta.url),
+const MIGRATION_0024_SQL = readFileSync(
+  new URL("../migrations/0024_workspace_force_rls.sql", import.meta.url),
   "utf8",
 );
 const SETUP_APP_ROLE_SQL = readFileSync(
@@ -44,7 +44,7 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
 
     // Idempotent re-run via both Drizzle migrator and direct SQL execution.
     await runMigrations(t.db);
-    await t.pool.query(MIGRATION_0018_SQL);
+    await t.pool.query(MIGRATION_0024_SQL);
 
     const queryCoreTables = () =>
       t.pool.query<{
@@ -66,23 +66,30 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
       `);
 
     const step1 = await queryCoreTables();
-    assert.ok(step1.rows.length >= 27, `expected at least 27 core tables, got ${step1.rows.length}`);
+    assert.ok(step1.rows.length >= 30, `expected at least 30 core tables, got ${step1.rows.length}`);
+    const coreTableNames = new Set(step1.rows.map((r) => r.tablename));
+    for (const attributionTable of ["order_attribution", "attribution_refusals", "attribution_links"]) {
+      assert.ok(coreTableNames.has(attributionTable), `expected ${attributionTable} in core tables`);
+    }
     for (const row of step1.rows) {
       assert.equal(row.relrowsecurity, true, `RLS not enabled on core table ${row.tablename}`);
-      assert.equal(row.relforcerowsecurity, false, `FORCE RLS must not be applied automatically by 0018 on ${row.tablename}`);
+      assert.equal(row.relforcerowsecurity, false, `FORCE RLS must not be applied automatically by 0024 on ${row.tablename}`);
       assert.ok(row.policy_count >= 1, `missing RLS policy on core table ${row.tablename}`);
     }
 
-    const viewCheck = await t.pool.query<{ reloptions: string[] | null }>(`
-      SELECT c.reloptions
-      FROM pg_class c
-      JOIN pg_namespace n ON n.oid = c.relnamespace
-      WHERE n.nspname = 'public' AND c.relname = 'consent_withdrawal_times'
-    `);
-    assert.ok(
-      viewCheck.rows[0]?.reloptions?.includes("security_invoker=true"),
-      "consent_withdrawal_times view must set security_invoker=true",
-    );
+    for (const viewName of ["consent_withdrawal_times", "order_attribution_readable"]) {
+      const viewCheck = await t.pool.query<{ reloptions: string[] | null }>(
+        `SELECT c.reloptions
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public' AND c.relname = $1`,
+        [viewName],
+      );
+      assert.ok(
+        viewCheck.rows[0]?.reloptions?.includes("security_invoker=true"),
+        `${viewName} view must set security_invoker=true`,
+      );
+    }
 
     // Step 2: explicit opt-in FORCE RLS is idempotent across all core tables.
     await t.pool.query("SELECT public.archway_force_workspace_rls()");
@@ -97,7 +104,7 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
     }
   });
 
-  it("enables RLS on all 63 core+CDP tables and 5 security_invoker views, then forces RLS idempotently via archway_force_workspace_rls()", async (ctx) => {
+  it("enables RLS on all 66 core+CDP tables and 6 security_invoker views, then forces RLS idempotently via archway_force_workspace_rls()", async (ctx) => {
     const t = await createTestDb({ cdpEnabled: true });
     ctx.after(() => t.drop());
 
@@ -121,7 +128,11 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
         ORDER BY t.tablename
       `);
 
-      assert.ok(tables.rows.length >= 63, `[${phase}] expected at least 63 core+CDP tables, got ${tables.rows.length}`);
+      assert.ok(tables.rows.length >= 66, `[${phase}] expected at least 66 core+CDP tables, got ${tables.rows.length}`);
+      const allTableNames = new Set(tables.rows.map((r) => r.tablename));
+      for (const attributionTable of ["order_attribution", "attribution_refusals", "attribution_links"]) {
+        assert.ok(allTableNames.has(attributionTable), `[${phase}] expected ${attributionTable} in core+CDP tables`);
+      }
       for (const row of tables.rows) {
         assert.equal(row.relrowsecurity, true, `[${phase}] RLS not enabled on table ${row.tablename}`);
         assert.equal(
@@ -134,6 +145,7 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
 
       const expectedViews = [
         ["public", "consent_withdrawal_times"],
+        ["public", "order_attribution_readable"],
         ["public", "cdp_effective_consent"],
         ["public", "cdp_consent_transitions"],
         ["cdp_related", "account"],
@@ -155,15 +167,15 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
       }
     };
 
-    // Step 1: runMigrations + runCdpMigrations enable RLS + policies + security_invoker on all 63 tables and 5 views without FORCE.
+    // Step 1: runMigrations + runCdpMigrations enable RLS + policies + security_invoker on all 66 tables and 6 views without FORCE.
     await assertAllProtected("after runMigrations + runCdpMigrations (Step 1)", false);
 
     // Idempotent re-application via both runCdpMigrations and direct SQL re-execution preserves Step 1 state.
     await runCdpMigrations(t.db);
-    await t.pool.query(MIGRATION_0018_SQL);
+    await t.pool.query(MIGRATION_0024_SQL);
     await assertAllProtected("after idempotent Step 1 re-apply", false);
 
-    // Step 2: calling archway_force_workspace_rls() sets relforcerowsecurity = true on all 63 tables idempotently.
+    // Step 2: calling archway_force_workspace_rls() sets relforcerowsecurity = true on all 66 tables idempotently.
     await t.pool.query("SELECT public.archway_force_workspace_rls()");
     await assertAllProtected("after first archway_force_workspace_rls() (Step 2)", true);
 
@@ -216,6 +228,12 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
         can_update: boolean;
         can_delete: boolean;
         can_truncate: boolean;
+        can_select_order_attribution: boolean;
+        can_insert_order_attribution: boolean;
+        can_select_attribution_refusals: boolean;
+        can_select_attribution_links: boolean;
+        can_select_attribution_view: boolean;
+        can_exec_attribution_reach: boolean;
         can_read_migrations: boolean;
         can_exec_apply_rls: boolean;
         can_exec_force_rls: boolean;
@@ -226,6 +244,12 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
           has_table_privilege('connections_runtime', 'public.events', 'UPDATE') AS can_update,
           has_table_privilege('connections_runtime', 'public.events', 'DELETE') AS can_delete,
           has_table_privilege('connections_runtime', 'public.events', 'TRUNCATE') AS can_truncate,
+          has_table_privilege('connections_runtime', 'public.order_attribution', 'SELECT') AS can_select_order_attribution,
+          has_table_privilege('connections_runtime', 'public.order_attribution', 'INSERT') AS can_insert_order_attribution,
+          has_table_privilege('connections_runtime', 'public.attribution_refusals', 'SELECT') AS can_select_attribution_refusals,
+          has_table_privilege('connections_runtime', 'public.attribution_links', 'SELECT') AS can_select_attribution_links,
+          has_table_privilege('connections_runtime', 'public.order_attribution_readable', 'SELECT') AS can_select_attribution_view,
+          has_function_privilege('connections_runtime', 'public.attribution_reach(uuid,text[])', 'EXECUTE') AS can_exec_attribution_reach,
           has_table_privilege('connections_runtime', 'public.cdp_schema_migrations', 'SELECT') AS can_read_migrations,
           has_function_privilege('connections_runtime', 'public.archway_apply_workspace_rls()', 'EXECUTE') AS can_exec_apply_rls,
           has_function_privilege('connections_runtime', 'public.archway_force_workspace_rls()', 'EXECUTE') AS can_exec_force_rls
@@ -236,6 +260,12 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
         can_update: true,
         can_delete: true,
         can_truncate: false,
+        can_select_order_attribution: true,
+        can_insert_order_attribution: true,
+        can_select_attribution_refusals: true,
+        can_select_attribution_links: true,
+        can_select_attribution_view: true,
+        can_exec_attribution_reach: true,
         can_read_migrations: false,
         can_exec_apply_rls: false,
         can_exec_force_rls: false,
@@ -357,6 +387,27 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
         [wsA, wsB],
       );
       await t.pool.query(
+        `INSERT INTO order_attribution (workspace_id, order_id, scope, visitor_id, checkout_id, touches, click_ids, order_hash, checkout_hash, visitor_hash, ordered_at)
+         VALUES
+           ($1, 'ord-a-1', 'marketing', 'vis-a', 'chk-a', '[]'::jsonb, '{"gclid":"g-a"}'::jsonb, 'oh-a', 'ch-a', 'vh-a', now()),
+           ($2, 'ord-b-1', 'marketing', 'vis-b', 'chk-b', '[]'::jsonb, '{"gclid":"g-b"}'::jsonb, 'oh-b', 'ch-b', 'vh-b', now())`,
+        [wsA, wsB],
+      );
+      await t.pool.query(
+        `INSERT INTO attribution_refusals (workspace_id, kind, subject_hash, scope, source, covers_until)
+         VALUES
+           ($1, 'visitor', 'other-ref-a', 'marketing', 'src-a', now()),
+           ($2, 'visitor', 'other-ref-b', 'marketing', 'src-b', now())`,
+        [wsA, wsB],
+      );
+      await t.pool.query(
+        `INSERT INTO attribution_links (workspace_id, anchor_hash, key_hash, day)
+         VALUES
+           ($1, 'oh-a', 'linked-a', '2026-12-01'),
+           ($2, 'oh-b', 'linked-b', '2026-12-01')`,
+        [wsA, wsB],
+      );
+      await t.pool.query(
         "INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES ($1, $2), ($3, $4)",
         [wsA, profA, wsB, profB],
       );
@@ -409,11 +460,15 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
           "consent_withdrawals",
           "shopify_erasures",
           "shopify_order_bodies",
+          "order_attribution",
+          "attribution_refusals",
+          "attribution_links",
           "cdp_profiles",
           "cdp_consent_ledger",
           "cdp_split_grants",
           "cdp_split_event_grants",
           "consent_withdrawal_times",
+          "order_attribution_readable",
           "cdp_effective_consent",
           "cdp_consent_transitions",
         ]) {
@@ -441,6 +496,18 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
       );
       await assert.rejects(
         runtimeConn.db.execute(sql`INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES (${wsA}, ${randomUUID()})`),
+        isRlsViolation,
+      );
+      await assert.rejects(
+        runtimeConn.db.execute(sql`INSERT INTO order_attribution (workspace_id, order_id, scope, ordered_at) VALUES (${wsA}, 'ord-unscoped', 'analytics', now())`),
+        isRlsViolation,
+      );
+      await assert.rejects(
+        runtimeConn.db.execute(sql`INSERT INTO attribution_refusals (workspace_id, kind, subject_hash, scope, source, covers_until) VALUES (${wsA}, 'order', 'unscoped-h', 'analytics', '', 'infinity'::timestamptz)`),
+        isRlsViolation,
+      );
+      await assert.rejects(
+        runtimeConn.db.execute(sql`INSERT INTO attribution_links (workspace_id, anchor_hash, key_hash, day) VALUES (${wsA}, 'unscoped-a', 'unscoped-k', '2026-12-01')`),
         isRlsViolation,
       );
     });
@@ -482,6 +549,15 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
         const orderBodyRows = await tx.execute<{ sha256: string }>(sql`SELECT sha256 FROM shopify_order_bodies`);
         assert.deepEqual(orderBodyRows.rows.map((r) => r.sha256), ["sha-a"]);
 
+        const orderAttrRows = await tx.execute<{ order_id: string }>(sql`SELECT order_id FROM order_attribution`);
+        assert.deepEqual(orderAttrRows.rows.map((r) => r.order_id), ["ord-a-1"]);
+
+        const attrRefusalRows = await tx.execute<{ subject_hash: string }>(sql`SELECT subject_hash FROM attribution_refusals`);
+        assert.deepEqual(attrRefusalRows.rows.map((r) => r.subject_hash), ["other-ref-a"]);
+
+        const attrLinkRows = await tx.execute<{ anchor_hash: string }>(sql`SELECT anchor_hash FROM attribution_links`);
+        assert.deepEqual(attrLinkRows.rows.map((r) => r.anchor_hash), ["oh-a"]);
+
         const cdpSplitRows = await tx.execute<{ consent_id: string }>(sql`SELECT consent_id FROM cdp_split_grants`);
         assert.deepEqual(cdpSplitRows.rows.map((r) => r.consent_id), [consentA]);
 
@@ -491,6 +567,9 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
         // Security-invoker views enforce RLS as runtime role.
         const withdrawalView = await tx.execute<{ workspace_id: string }>(sql`SELECT workspace_id FROM consent_withdrawal_times`);
         assert.deepEqual(withdrawalView.rows.map((r) => r.workspace_id), [wsA]);
+
+        const readableAttrView = await tx.execute<{ order_id: string }>(sql`SELECT order_id FROM order_attribution_readable`);
+        assert.deepEqual(readableAttrView.rows.map((r) => r.order_id), ["ord-a-1"]);
 
         const transitionView = await tx.execute<{ workspace_id: string }>(sql`SELECT workspace_id FROM cdp_consent_transitions`);
         assert.deepEqual(transitionView.rows.map((r) => r.workspace_id), [wsA]);
@@ -516,6 +595,12 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
         await assert.rejects(
           tx.transaction(async (sp) => {
             await sp.execute(sql`INSERT INTO sources (id, workspace_id, kind, name) VALUES (${randomUUID()}, ${wsB}, 'http', 'forged-b')`);
+          }),
+          isRlsViolation,
+        );
+        await assert.rejects(
+          tx.transaction(async (sp) => {
+            await sp.execute(sql`INSERT INTO order_attribution (workspace_id, order_id, scope, ordered_at) VALUES (${wsB}, 'forged-ord-b', 'analytics', now())`);
           }),
           isRlsViolation,
         );

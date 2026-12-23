@@ -13,7 +13,9 @@ import { SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
 import { deliveries, erasureReceipts, events, sources, workspaces } from "./db/schema.ts";
-import { errorLabel } from "./safe-error.ts";
+import { pruneAttribution, refuseErasedEvents } from "./order-attribution.ts";
+import { DEFAULT_REPLAY_WINDOW_MS } from "./sources/engine.ts";
+import { errorFacts, errorLabel } from "./safe-error.ts";
 import { seal, unseal } from "./secrets.ts";
 
 export type Retention = { eventsDays: number; deliveriesDays: number; logDays: number };
@@ -24,7 +26,8 @@ export function retentionFromEnv(env: Record<string, string | undefined> = proce
   return { eventsDays: n("RETENTION_EVENTS_DAYS", DEFAULT_RETENTION.eventsDays), deliveriesDays: n("RETENTION_DELIVERIES_DAYS", DEFAULT_RETENTION.deliveriesDays), logDays: n("RETENTION_LOG_DAYS", DEFAULT_RETENTION.logDays) };
 }
 
-export type PruneResult = { log: number; deliveries: number; events: number };
+/** `attributionFailed` is present (and true) only when the prune of attribution threw in this pass; the rest of the pass ran. */
+export type PruneResult = { log: number; deliveries: number; events: number; attributionFailed?: true };
 
 /** Far longer than Shopify retries a webhook (four hours), after which an order body is not sent again. */
 const SHOPIFY_ORDER_BODY_DAYS = 30;
@@ -59,8 +62,32 @@ export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETEN
     with gone as (delete from deliveries where id in (select id from deliveries where status not in ('pending', 'in_flight') and updated_at < ${delCutoff} limit ${batch}) returning destination_id),
     marked as (update destinations set deliveries_pruned_through = greatest(coalesce(deliveries_pruned_through, ${delCutoff}), ${delCutoff}) where id in (select destination_id from gone) returning id)
     select count(*)::int as n from gone`)).rows[0]!.n);
-  const evs = await loop(() => del(sql`delete from events where id in (select e.id from events e where e.received_at < ${cutoff(retention.eventsDays)} and not exists (select 1 from deliveries d where d.event_row_id = e.id) limit ${batch})`));
-  return { log, deliveries: dels, events: evs };
+  // Attribution: facts that the view hides are emptied (they keep their key), and whole facts go only past both the retention of events and the replay window of orders.
+  // A dated refusal belongs to the message that stated it, and a message that is sent again while its event is retained is a duplicate of it. So a refusal is compacted only past the same time as a fact:
+  // a message that is sent again after the retention of events is a new message, as on main.
+  const replayBefore = new Date(now.getTime() - (deps.engineReplayWindowMs ?? DEFAULT_REPLAY_WINDOW_MS));
+  const retainedBefore = new Date(Math.min(cutoff(retention.eventsDays).getTime(), replayBefore.getTime()));
+  // A prune of attribution that throws (a statement timeout on a large table) does not stop the deletion of old events below, which always runs, as on main. The prune reads no event, so it needs none that
+  // the deletion removes. The next pass runs the prune again. The failure is logged with its class and code only, and the result says so. The line is written after the deletion has ended: the logger of production
+  // (`process.stdout.write`) can throw, and a logger that throws must neither stop a batch of the deletion nor hide an error of the deletion, which still reaches the caller.
+  let attributionFailure: ReturnType<typeof errorFacts> | undefined;
+  try {
+    for (let i = 0; i < maxBatches; i++) {
+      const done = await pruneAttribution(deps, { factsBefore: retainedBefore, refusalsBefore: retainedBefore, batch });
+      if (Math.max(done.emptied, done.facts, done.links, done.refusals) < batch) break;
+    }
+  } catch (e) {
+    attributionFailure = errorFacts(e);
+  }
+  let evs: number;
+  try {
+    evs = await loop(() => del(sql`delete from events where id in (select e.id from events e where e.received_at < ${cutoff(retention.eventsDays)} and not exists (select 1 from deliveries d where d.event_row_id = e.id) limit ${batch})`));
+  } finally {
+    if (attributionFailure) {
+      try { deps.log?.({ level: "warn", msg: "attribution prune failed", ...attributionFailure }); } catch { /* a logger that fails says nothing more, and it does not replace the error of the deletion */ }
+    }
+  }
+  return { log, deliveries: dels, events: evs, ...(attributionFailure ? { attributionFailed: true as const } : {}) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -510,8 +537,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       ? sql` AND ((NOT EXISTS (SELECT 1 FROM unnest(person_keys) pk WHERE pk NOT LIKE 'iid:%') AND NOT ${serverOrder})
           OR person_keys && ${pgTextArray(allExpandedKeys.filter((k) => !k.startsWith("iid:")))}${eventPaddedUid}${uuidEventOverlap})`
       : sql``;
-    const foundRes = await tx.db.execute<{ id: string; event_id: string; person_keys: string[] }>(
-      sql`SELECT id, event_id, person_keys FROM events
+    const foundRes = await tx.db.execute<{ id: string; event_id: string; person_keys: string[]; order_id: unknown; checkout_id: unknown }>(
+      sql`SELECT id, event_id, person_keys, payload -> 'properties' -> 'order_id' AS order_id, payload -> 'properties' -> 'checkout_id' AS checkout_id FROM events
           WHERE workspace_id = ${workspaceId}::uuid
             AND (person_keys && ${pgTextArray(allExpandedKeys)}${eventPaddedIid}${eventPaddedUid}${uuidEventOverlap})${ownOnly}`,
     );
@@ -521,6 +548,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       personKeys: Array.isArray(r.person_keys) ? r.person_keys.map(String) : [],
     }));
     const ids = found.map((r) => r.id);
+    // The orders and checkouts of the deleted events are refused for good for ad credit, so a copy of such an order that arrives later cannot return them (order-attribution.ts).
+    await refuseErasedEvents(tx, workspaceId, foundRes.rows.map((r) => ({ eventId: String(r.event_id), orderId: r.order_id, checkoutId: r.checkout_id })));
     const trimmedIidSet = new Set(trimmedIids);
     const trimmedUidSet = new Set(trimmedUids);
     const scopedExpandedKeys = new Set<string>(allExpandedKeys);
@@ -728,9 +757,18 @@ export async function eraseOrders(deps: Deps, workspaceId: string, orderIds: rea
       sql`(${events.eventId} LIKE 'refund!_%' ESCAPE '!' AND split_part(${events.eventId}, '_', 2) = ANY(${named}))`,
     ),
   );
-  const eventIds = (await deps.db.select({ eventId: events.eventId }).from(events).where(match)).map((r) => r.eventId);
+  const matched = await deps.db.select({
+    eventId: events.eventId,
+    orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
+    checkoutId: sql<unknown>`${events.payload} -> 'properties' -> 'checkout_id'`,
+  }).from(events).where(match);
+  const eventIds = matched.map((r) => r.eventId);
   for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds, orderIds: [...orderIds] });
   await inTransaction(deps, async (tx) => {
+    await refuseErasedEvents(tx, workspaceId, [
+      ...orderIds.map((orderId) => ({ eventId: "", orderId })),
+      ...matched,
+    ]);
     if (eventIds.length) {
       await record?.(tx, { personKeys: [], eventIds });
       await deleteLogRows(tx, workspaceId, eventIds, match!);

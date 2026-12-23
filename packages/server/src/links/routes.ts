@@ -34,6 +34,7 @@ import { resolveBatchCdpProfileIds, stitchAppInstanceToProfile } from "../cdp/br
 import { storeAndRouteBatchIn, storeAndRouteIn } from "../ingest.ts";
 import type { SourceRow } from "../ingest.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
+import { attributeRequest } from "../order-attribution.ts";
 import { errorFacts } from "../safe-error.ts";
 import { sha256Hex } from "../secrets.ts";
 
@@ -597,6 +598,17 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
     const source = c.var.source;
     const workspaceId = source.workspaceId;
     const now = nowOf(deps);
+
+    // What the request states is read before a token is used, with the call that the collection routes use. The event of the resolve carries the visitor and the consent that the request states, and ingest records
+    // a withdrawal from it, so an earlier order of that visitor must stop being readable; the step would never see that event otherwise. It is read whether or not the token is valid, as a collection route reads a
+    // request that it rejects later. The consent is the one that the request states: with no `consent_scope` the source's default is no statement.
+    const instance = instance_id?.trim();
+    const user = user_id?.trim();
+    await attributeRequest(deps, source, [{
+      event_id: `lnk_def_${randomUUID()}`, event_name: "deferred_link_resolved", type: "track", occurred_at: now.toISOString(),
+      identity: { ...(instance ? { instance_id: instance } : {}), ...(user ? { user_id: user } : {}) },
+      ...(consent_scope !== undefined ? { consent: { scope: consent_scope } } : {}),
+    }], {});
 
     if (mechanism === "cdp_identity_stitch") {
       if (!deps.cdpEnabled) return c.json({ error: "cdp_disabled" }, 404);

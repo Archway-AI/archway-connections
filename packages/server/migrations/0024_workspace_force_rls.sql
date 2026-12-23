@@ -53,6 +53,9 @@ DECLARE
     'deferred_link_intents',
     'config_apply_receipts',
     'shopify_shops',
+    'order_attribution',
+    'attribution_refusals',
+    'attribution_links',
     -- Optional CDP, JourneyEngine, In-App / Bell Inbox, and Lists tables
     'cdp_profiles',
     'cdp_identities',
@@ -99,6 +102,7 @@ DECLARE
   ];
   invoker_views text[] := ARRAY[
     'public.consent_withdrawal_times',
+    'public.order_attribution_readable',
     'public.cdp_effective_consent',
     'public.cdp_consent_transitions',
     'cdp_related.account',
@@ -324,6 +328,9 @@ DECLARE
     'shopify_shops',
     'shopify_erasures',
     'shopify_order_bodies',
+    'order_attribution',
+    'attribution_refusals',
+    'attribution_links',
     'rate_buckets',
     'destination_runtime',
     'source_rate_windows',

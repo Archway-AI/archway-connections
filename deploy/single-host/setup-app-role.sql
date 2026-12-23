@@ -2,7 +2,7 @@
 --
 -- Purpose:
 --   Separate schema ownership/migrations (owner role) from application runtime
---   traffic (`connections_runtime` with NOBYPASSRLS). Because migration 0018
+--   traffic (`connections_runtime` with NOBYPASSRLS). Because migration 0024
 --   enables Row Level Security on all workspace-scoped tables (with optional
 --   `public.archway_force_workspace_rls()` to enforce RLS on the table owner
 --   once all routes are scoped), `connections_runtime` fails closed unless a
@@ -66,7 +66,7 @@ BEGIN
     REVOKE ALL ON TABLE public.cdp_schema_migrations FROM connections_runtime;
   END IF;
 
-  -- 4. Read access on public views (configured with security_invoker = true by migration 0018).
+  -- 4. Read access on public views (configured with security_invoker = true by migration 0024).
   FOR rec IN
     SELECT viewname
     FROM pg_views
@@ -74,6 +74,10 @@ BEGIN
   LOOP
     EXECUTE format('GRANT SELECT ON public.%I TO connections_runtime', rec.viewname);
   END LOOP;
+
+  IF to_regprocedure('public.attribution_reach(uuid,text[])') IS NOT NULL THEN
+    GRANT EXECUTE ON FUNCTION public.attribution_reach(uuid, text[]) TO connections_runtime;
+  END IF;
 
   -- 5. Minimal sequence access required by IDENTITY / BIGSERIAL inserts.
   GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO connections_runtime;

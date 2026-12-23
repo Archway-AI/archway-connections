@@ -78,9 +78,9 @@ Alert on `connections_queue_lag_seconds` above a few minutes, `connections_dead_
 
 ## Row Level Security and least-privilege runtime role
 
-Migration `0018_workspace_force_rls.sql` rolls out PostgreSQL 18 Row Level Security across every workspace-scoped core and optional CDP table in two zero-downtime steps:
+Migration `0024_workspace_force_rls.sql` rolls out PostgreSQL 18 Row Level Security across every workspace-scoped core and optional CDP table in two zero-downtime steps:
 
-1. **Step 1 — immediate enforcement on runtime roles (applied automatically by migration `0018`):** `public.archway_apply_workspace_rls()` runs `ENABLE ROW LEVEL SECURITY`, installs fail-closed `USING`/`WITH CHECK` policies on all workspace-scoped core and optional CDP tables, and configures views with `security_invoker = true`. Non-owner `NOBYPASSRLS` roles (`connections_runtime`) are immediately fail-closed and strictly workspace-isolated while existing table-owner routes continue operating with zero downtime during staged rollout.
+1. **Step 1 — immediate enforcement on runtime roles (applied automatically by migration `0024`):** `public.archway_apply_workspace_rls()` runs `ENABLE ROW LEVEL SECURITY`, installs fail-closed `USING`/`WITH CHECK` policies on all workspace-scoped core and optional CDP tables, and configures views with `security_invoker = true`. Non-owner `NOBYPASSRLS` roles (`connections_runtime`) are immediately fail-closed and strictly workspace-isolated while existing table-owner routes continue operating with zero downtime during staged rollout.
 2. **Step 2 — table-owner enforcement (opt-in after scoping all routes):** Once every runtime route and background worker wraps database access in `withWorkspaceScope` / `withSystemScope`, enforce RLS even on the table owner by running as the database owner:
    ```sh
    psql -v ON_ERROR_STOP=1 -d connections -c "SELECT public.archway_force_workspace_rls();"
