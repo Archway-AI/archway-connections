@@ -326,7 +326,13 @@ async function finishEvent(
   tombstones?: ReadonlySet<string>, preloadedPairedShop?: boolean, skipLateEnrichment?: boolean,
 ): Promise<IngestResult> {
   dests = await applyEventWithdrawal(tx, item, dests, withdrawals, tombstones);
-  const withdrawn = withdrawals ? withdrawals.forEvent([...row.personKeys, ...item.legacyPhoneKeys], row.occurredAt) ?? null : undefined;
+  // Without a batch snapshot, look the withdrawal up once here under the canonical and legacy phone keys, and hand it to routing
+  // and CDP projection so neither falls back to the canonical-only `row.personKeys`. `events.person_keys` stays canonical.
+  const withdrawn = withdrawals
+    ? withdrawals.forEvent([...row.personKeys, ...item.legacyPhoneKeys], row.occurredAt) ?? null
+    : item.legacyPhoneKeys.length
+      ? await withdrawalFor(tx, row.workspaceId, [...row.personKeys, ...item.legacyPhoneKeys], row.occurredAt) ?? null
+      : undefined;
   const pairedShop = isBrowserPurchase(row) ? (preloadedPairedShop ?? await hasActiveEngineSource(tx, row.workspaceId)) : undefined;
   const routed = await routeEvent(tx, row, dests, { withdrawn, pairedShop });
   if (!skipCdpProjection) {

@@ -194,3 +194,35 @@ The one skipped test was already skipped in Rounds 1 and 2. The env vars `TEST_D
 ### Remaining
 
 - **Not pushed or merged.** The commit is local on `review/w0d-cdp-campaigns-parity`.
+
+## Round 4: legacy phone withdrawal on the single-event engine path (`VERDICT-w0d-r3.md`)
+
+Starts at `1ee517a`.
+
+### Finding
+
+`storeAndRouteIn` calls `finishEvent` with no batch withdrawal snapshot, so `withdrawn` was `undefined`. `routeEvent` and the CDP projection then fell back to `withdrawalFor(..., row.personKeys, ...)`, which holds only the canonical `1XXXXXXXXXX` `ph:` key. A legacy bare 10-digit `ph:` withdrawal therefore did not block a single-event engine order (`storeEngineEvent` -> `storeAndRouteIn`) for `5551234567`.
+
+### What changed
+
+- `packages/server/src/ingest.ts` (`finishEvent`): with no snapshot and `item.legacyPhoneKeys.length > 0`, it calls `withdrawalFor` once over `[...row.personKeys, ...item.legacyPhoneKeys]` and passes the result to both `routeEvent` and the CDP projection. Events without a legacy phone key keep the old fallback. `events.person_keys` stays canonical.
+
+### Tests
+
+- `batch-ingest.test.ts`, one case through `storeEngineEvent`: a late engine order of `5551234567` (occurred before a `ph:<legacy>` withdrawal) routes `blocked_consent` on both destinations, and an order after the withdrawal stays `pending`. It also asserts the stored `person_keys` do not contain the legacy key. It failed before the fix (`pending` instead of `blocked_consent`).
+
+### Verification (final tree)
+
+```
+$ pnpm typecheck       pass
+$ pnpm lint            pass
+$ pnpm test:unit       tests 863, pass 863, fail 0
+$ pnpm test            (PG18 at 127.0.0.1:54418, the default TEST_DATABASE_ADMIN_URL)
+  tests 1648, suites 224, pass 1647, fail 0, cancelled 0, skipped 1, duration 82 s
+```
+
+The same one test was skipped as in Rounds 1 to 3. One earlier full run had a single failure, `redacts an order by customer ID alone, order first, analytics consent` (Shopify web pixel). It passed alone and on the next full run with no change in between, so I treated it as a flake in code this round did not touch.
+
+### Remaining
+
+- **Not pushed or merged.** The commit is local on `review/w0d-cdp-campaigns-parity`.
