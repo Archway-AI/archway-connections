@@ -12,6 +12,7 @@ import type { IdentityPolicy, IdentityType, JourneyGraph, NormalizedIdentityKey,
 import { canonicalPhoneDigits, isPoisonIdentityId, reconcileEffectiveAt } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
+import { needsOrderedChannelProjection, projectPushEndpoint, pushEndpointOf } from "./channel-projection.ts";
 import { linkGroups, logConflict, moveMemberships, refuseUnsafeLink, splitProtected } from "./idr.ts";
 import type { PoisonIdentity } from "./idr.ts";
 import { revokeCohorts } from "./cohort-sync.ts";
@@ -424,6 +425,7 @@ function prepareStaticBulkEntry(
   if (scope !== "marketing" && scope !== "analytics") return { kind: "skip" };
 
   const event = storedEvent(row.payload);
+  if (needsOrderedChannelProjection(event)) return { kind: "ordered" };
   const normalizedIds = extractNormalizedIdentities({
     customerId: event.identity?.user_id ?? null,
     email: event.traits?.email ?? null,
@@ -715,20 +717,29 @@ async function projectSafeBatchSlice(
     string,
     { idType: IdentityType; idValueNorm: string; profileId: string; priority: number; firstSeen: string; lastSeen: string; eventId: string }
   >();
-  const endpoints = new Map<
-    string,
-    { endpointId: string; profileId: string; channel: "email" | "sms"; address: string; addressHash: string; lastSeen: string; createdAt: string }
-  >();
+  type BulkEndpoint = {
+    endpointId: string; profileId: string; channel: string; address: string; addressHash: string; lastSeen: string; createdAt: string;
+    platform: string | null; appVersion: string | null; osPermission: string | null;
+  };
+  const endpoints = new Map<string, BulkEndpoint>();
   const cdpEvents: CdpEventProjection[] = [];
 
-  const recordEndpoint = (channel: "email" | "sms", address: string, addressHash: string, profileId: string, now: string) => {
+  const recordEndpoint = (
+    channel: string, address: string, addressHash: string, profileId: string, now: string,
+    device: Pick<BulkEndpoint, "platform" | "appVersion" | "osPermission"> = { platform: null, appVersion: null, osPermission: null },
+  ) => {
     const epKey = `${channel}\0${addressHash}`;
     const existing = endpoints.get(epKey);
     if (existing) {
-      if (existing.profileId === profileId) existing.lastSeen = now;
+      if (existing.profileId === profileId) {
+        existing.lastSeen = now;
+        existing.platform = device.platform ?? existing.platform;
+        existing.appVersion = device.appVersion ?? existing.appVersion;
+        existing.osPermission = device.osPermission ?? existing.osPermission;
+      }
       return;
     }
-    endpoints.set(epKey, { endpointId: randomUUID(), profileId, channel, address, addressHash, lastSeen: now, createdAt: now });
+    endpoints.set(epKey, { endpointId: randomUUID(), profileId, channel, address, addressHash, lastSeen: now, createdAt: now, ...device });
   };
 
   for (const { entry, profileId, isFresh } of resolvedItems) {
@@ -772,6 +783,11 @@ async function projectSafeBatchSlice(
     const rawPhone = entry.event.traits?.phone?.trim();
     const phoneDigits = canonicalPhoneDigits(rawPhone);
     if (rawPhone && phoneDigits) recordEndpoint("sms", rawPhone, sha256Hex(phoneDigits), profileId, now);
+
+    const push = pushEndpointOf(entry.event);
+    if (push) {
+      recordEndpoint(push.channel, push.token, push.tokenHash, profileId, now, { platform: push.platform, appVersion: push.appVersion, osPermission: push.osPermission });
+    }
 
     cdpEvents.push({ row: entry.row, event: entry.event, profileId, effectiveAt: projectionEffectiveAt(entry.row, entry.event), createdAt: now });
   }
@@ -831,19 +847,25 @@ async function projectSafeBatchSlice(
   if (endpoints.size > 0) {
     const rows = [...endpoints.values()];
     await tx.db.execute(
-      sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
-          SELECT ${workspaceId}::uuid, v.endpoint_id, v.profile_id, v.channel, v.address, v.address_hash, 'active', v.last_seen, v.created_at
+      sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, platform, app_version, os_permission, status, last_seen_at, created_at)
+          SELECT ${workspaceId}::uuid, v.endpoint_id, v.profile_id, v.channel, v.address, v.address_hash, v.platform, v.app_version, v.os_permission, 'active', v.last_seen, v.created_at
           FROM unnest(
             ${sql.param(rows.map((r) => r.endpointId))}::uuid[],
             ${sql.param(rows.map((r) => r.profileId))}::uuid[],
             ${sql.param(rows.map((r) => r.channel))}::text[],
             ${sql.param(rows.map((r) => r.address))}::text[],
             ${sql.param(rows.map((r) => r.addressHash))}::text[],
+            ${sql.param(rows.map((r) => r.platform))}::text[],
+            ${sql.param(rows.map((r) => r.appVersion))}::text[],
+            ${sql.param(rows.map((r) => r.osPermission))}::text[],
             ${sql.param(rows.map((r) => r.lastSeen))}::timestamptz[],
             ${sql.param(rows.map((r) => r.createdAt))}::timestamptz[]
-          ) AS v(endpoint_id, profile_id, channel, address, address_hash, last_seen, created_at)
+          ) AS v(endpoint_id, profile_id, channel, address, address_hash, platform, app_version, os_permission, last_seen, created_at)
           ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE
-          SET last_seen_at = EXCLUDED.last_seen_at
+          SET last_seen_at = EXCLUDED.last_seen_at,
+              platform = COALESCE(EXCLUDED.platform, cdp_channel_endpoints.platform),
+              app_version = COALESCE(EXCLUDED.app_version, cdp_channel_endpoints.app_version),
+              os_permission = COALESCE(EXCLUDED.os_permission, cdp_channel_endpoints.os_permission)
           WHERE cdp_channel_endpoints.profile_id = EXCLUDED.profile_id`,
     );
   }
@@ -1259,6 +1281,7 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
           WHERE cdp_channel_endpoints.profile_id = ${primaryProfile}::uuid`,
     );
   }
+  await projectPushEndpoint(tx, row.workspaceId, primaryProfile, event, nowIso);
 
   if (row.eventName === "consent_updated" && row.consentStated) {
     const mktStatus = effectiveConsent === "marketing" ? "subscribed" : "unsubscribed";

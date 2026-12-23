@@ -79,4 +79,42 @@ describe("CDP parity with Campaigns (Live Postgres 18)", () => {
     assert.equal(endpoint.status, 201, endpoint.text);
     assert.equal((await query("SELECT 1 FROM cdp_channel_endpoints WHERE workspace_id = $1 AND channel = 'sms'", [w.workspaceId])).rowCount, 1);
   });
+
+  it("registers, observes and revokes push tokens as channel endpoints", async () => {
+    const w = await workspace();
+    const pushEvent = (eventName: string, customerId: string, device: Record<string, unknown>, properties: Record<string, unknown> = {}) => evt({
+      type: "track", event_name: eventName, occurred_at: now.toISOString(),
+      identity: { user_id: customerId, instance_id: `cid_${customerId}` }, context: { device }, properties,
+    });
+    const endpoints = async () => (await query<{ channel: string; address_or_token: string; status: string; platform: string | null; os_permission: string | null }>(
+      "SELECT channel, address_or_token, status, platform, os_permission FROM cdp_channel_endpoints WHERE workspace_id = $1 ORDER BY address_or_token",
+      [w.workspaceId],
+    )).rows;
+    await ingest(w.writeKey, [
+      pushEvent("push_token_registered", "cust_ios", { platform: "ios", push_token: "apns_tok_1", push_permission: "granted" }, { platform: "ios" }),
+      pushEvent("push_token_registered", "cust_android", { push_token: "fcm_tok_1" }, { platform: "android" }),
+      pushEvent("push_token_registered", "cust_ios_fcm", { platform: "ios", push_token: "fcm_tok_ios" }, { platform: "ios", provider: "fcm" }),
+      // An ordinary event that carries the device token also projects it.
+      pushEvent("page_view", "cust_web", { platform: "web", push_token: "web_tok_1" }),
+    ]);
+    assert.deepEqual(await endpoints(), [
+      { channel: "push_apns", address_or_token: "apns_tok_1", status: "active", platform: "ios", os_permission: "granted" },
+      { channel: "push_fcm", address_or_token: "fcm_tok_1", status: "active", platform: "android", os_permission: null },
+      { channel: "push_fcm", address_or_token: "fcm_tok_ios", status: "active", platform: "ios", os_permission: null },
+      { channel: "push_web", address_or_token: "web_tok_1", status: "active", platform: "web", os_permission: null },
+    ]);
+    const ios = await profileOfCustomer(w.workspaceId, "cust_ios");
+    const pushRecipient = async () => (await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles/${ios}/recipient?channel=push&purpose=marketing`, { admin: true })).json;
+    assert.equal((await pushRecipient()).address, "apns_tok_1");
+
+    await ingest(w.writeKey, [pushEvent("push_token_revoked", "cust_ios", { platform: "ios", push_token: "apns_tok_1" }, { platform: "ios", reason: "uninstalled" })]);
+    assert.equal((await endpoints())[0]!.status, "revoked");
+    assert.equal((await pushRecipient()).address, null);
+    // A passive observation does not bring a revoked token back. A new registration does.
+    await ingest(w.writeKey, [pushEvent("app_opened", "cust_ios", { platform: "ios", push_token: "apns_tok_1" })]);
+    assert.equal((await endpoints())[0]!.status, "revoked");
+    await ingest(w.writeKey, [pushEvent("push_token_registered", "cust_ios", { platform: "ios", push_token: "apns_tok_1", push_permission: "provisional" }, { platform: "ios" })]);
+    assert.deepEqual((await endpoints())[0], { channel: "push_apns", address_or_token: "apns_tok_1", status: "active", platform: "ios", os_permission: "provisional" });
+    assert.equal((await pushRecipient()).address, "apns_tok_1");
+  });
 });
