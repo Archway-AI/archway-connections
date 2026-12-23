@@ -66,6 +66,15 @@ const envelope = [
   }).map(([key, label]) => field("context." + key, label + ".", { ...nullable, ...personal })),
   field("context.campaign", "Campaign attribution parameters.", open),
   ...["source", "medium", "name", "term", "content"].map((key) => field("context.campaign." + key, "Attribution campaign " + key + ".", { privacy: "unclassified" })),
+  ...Object.entries({
+    utm_id: "Campaign ID from the utm_id parameter", ad_id: "Ad ID from the ad platform", adset_id: "Ad set ID from the ad platform",
+    campaign_id: "Ad platform campaign ID", placement: "Ad placement",
+  }).map(([key, label]) => field("context.campaign." + key, label + ". Kept only with analytics consent. A malformed value is dropped.", { privacy: "unclassified" })),
+  field("context.touch", "The visit or campaign URL this event belongs to. Kept only with analytics consent. A malformed touch is dropped.", open),
+  field("context.touch.id", "Touch ID, new for each visit or campaign URL.", identifier),
+  field("context.touch.at", "Time the touch began, with UTC offset.", { role: "timestamp" }),
+  field("context.touch.landing_path", "Landing path of the touch, without a query string.", personal),
+  field("context.touch.referrer_origin", "Origin of the page that referred the touch.", personal),
   field("context.click_ids", "Attribution identifiers filtered by consent.", open),
   ...CLICK_ID_KEYS.map((key) => key === "ga" ? field("context.click_ids.ga", "Analytics client ID.", identifier)
     : field("context.click_ids." + key, "Marketing attribution identifier (" + key + ").", { privacy: "marketing" })),
