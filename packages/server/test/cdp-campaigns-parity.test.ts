@@ -397,12 +397,12 @@ describe("CDP parity with Campaigns (Live Postgres 18)", () => {
     const base = `/admin/v1/workspaces/${w.slug}/cdp`;
     const at = (minutes: number) => new Date(now.getTime() - minutes * 60_000).toISOString();
     const sent = [
-      evt({ event_id: "tl_a", event_name: "page_view", occurred_at: at(50), identity: { user_id: "cust_timeline" }, properties: { path: "/a" } }),
-      evt({ event_id: "tl_b", event_name: "content_view", occurred_at: at(40), identity: { user_id: "cust_timeline" }, properties: { content_id: "c1" } }),
+      evt({ event_id: "evt_tl_a", event_name: "page_view", occurred_at: at(50), identity: { user_id: "cust_timeline" }, properties: { path: "/a" } }),
+      evt({ event_id: "evt_tl_b", event_name: "content_view", occurred_at: at(40), identity: { user_id: "cust_timeline" }, properties: { content_id: "c1" } }),
       // Two events in the same instant are ordered by event_id.
-      evt({ event_id: "tl_c1", event_name: "page_view", occurred_at: at(30), identity: { user_id: "cust_timeline" }, properties: { path: "/c1" } }),
-      evt({ event_id: "tl_c2", event_name: "page_view", occurred_at: at(30), identity: { user_id: "cust_timeline" }, properties: { path: "/c2" } }),
-      evt({ event_id: "tl_d", event_name: "page_view", occurred_at: at(20), identity: { user_id: "cust_timeline" }, properties: { path: "/d" } }),
+      evt({ event_id: "evt_tl_c1", event_name: "page_view", occurred_at: at(30), identity: { user_id: "cust_timeline" }, properties: { path: "/c1" } }),
+      evt({ event_id: "evt_tl_c2", event_name: "page_view", occurred_at: at(30), identity: { user_id: "cust_timeline" }, properties: { path: "/c2" } }),
+      evt({ event_id: "evt_tl_d", event_name: "page_view", occurred_at: at(20), identity: { user_id: "cust_timeline" }, properties: { path: "/d" } }),
     ];
     await ingest(w.writeKey, sent);
     const pid = await profileOfCustomer(w.workspaceId, "cust_timeline");
@@ -410,7 +410,7 @@ describe("CDP parity with Campaigns (Live Postgres 18)", () => {
 
     const all = await timeline();
     assert.equal(all.status, 200, all.text);
-    assert.deepEqual(all.json.events.map((e: { event_id: string }) => e.event_id), ["tl_d", "tl_c2", "tl_c1", "tl_b", "tl_a"]);
+    assert.deepEqual(all.json.events.map((e: { event_id: string }) => e.event_id), ["evt_tl_d", "evt_tl_c2", "evt_tl_c1", "evt_tl_b", "evt_tl_a"]);
     const viewed = all.json.events[3];
     assert.deepEqual([viewed.event_name, viewed.effective_at, viewed.properties.content_id], ["content_view", at(40), "c1"]);
     assert.deepEqual(Object.keys(viewed).sort(), ["effective_at", "event_id", "event_name", "properties"]);
@@ -425,7 +425,7 @@ describe("CDP parity with Campaigns (Live Postgres 18)", () => {
       seen.push(...page.json.events.map((e: { event_id: string }) => e.event_id));
       cursor = page.json.next_cursor;
     } while (cursor);
-    assert.deepEqual(seen, ["tl_d", "tl_c2", "tl_c1", "tl_b", "tl_a"]);
+    assert.deepEqual(seen, ["evt_tl_d", "evt_tl_c2", "evt_tl_c1", "evt_tl_b", "evt_tl_a"]);
 
     for (const bad of ["?limit=0", "?limit=201", "?limit=two", "?cursor=not-a-cursor"]) assert.equal((await timeline(bad)).status, 400, bad);
     assert.equal((await timeline("?limit=200")).status, 200);

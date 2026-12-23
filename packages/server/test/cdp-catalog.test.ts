@@ -76,8 +76,9 @@ describe("product catalog on Postgres 18", () => {
     const drop = events.find((e) => e.event_name === "price_dropped")!;
     assert.equal(drop.properties.previous_price_minor, 1000);
     assert.deepEqual(drop.properties.items, [{
-      item_id: "shoe", variant_id: "shoe-9", sku: "SHOE-9", name: "Runner", variant: "Variant shoe-9", price_minor: 800, url: "https://shop.example/shoe",
+      item_id: "shoe", variant_id: "shoe-9", sku: "SHOE-9", name: "Runner", variant: "Variant shoe-9", price_minor: 800, quantity: 1,
     }]);
+    assert.equal(drop.properties.product_url, "https://shop.example/shoe");
     const listed = await api("GET", "/catalog/products");
     assert.equal(listed.json.products.find((p: { product_id: string }) => p.product_id === "shoe").price_minor, 800);
 

@@ -104,7 +104,7 @@ export function catalogVariantEvents(
     for (const variant of product.variants) {
       const before = stored.get(variant.variant_id);
       if (!before || variant.status !== "active") continue;
-      const url = variant.product_url ?? product.product_url;
+      const productUrl = variant.product_url ?? product.product_url;
       const imageUrl = variant.image_url ?? product.image_url;
       const item = {
         item_id: product.product_id,
@@ -113,7 +113,10 @@ export function catalogVariantEvents(
         name: product.title,
         variant: variant.title,
         price_minor: variant.price_minor,
-        ...(url !== undefined ? { url } : {}),
+      };
+      // The links sit beside the item: the spec's Item schema keeps only the keys it names.
+      const links = {
+        ...(productUrl !== undefined ? { product_url: productUrl } : {}),
         ...(imageUrl !== undefined ? { image_url: imageUrl } : {}),
       };
       const emit = (name: CatalogEventName, change: string, properties: Record<string, unknown>) => events.push({
@@ -121,7 +124,7 @@ export function catalogVariantEvents(
         type: "track",
         event_name: name,
         occurred_at: occurredAt,
-        properties: { currency: variant.currency, items: [item], ...properties },
+        properties: { currency: variant.currency, items: [item], ...links, ...properties },
       });
       if (before.currency === variant.currency && variant.price_minor < before.price_minor) {
         emit("price_dropped", `${before.price_minor}>${variant.price_minor}`, {

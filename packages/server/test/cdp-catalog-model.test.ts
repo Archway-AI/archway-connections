@@ -82,16 +82,17 @@ describe("catalog variant events", () => {
     const emitted = catalogVariantEvents([p!], stored([["v1", was(1000, 0)]]), AT);
     assert.deepEqual(emitted.map((e) => e.event_name), ["price_dropped", "back_in_stock_ready"]);
     const [drop, restock] = emitted;
-    assert.deepEqual(drop!.properties, {
-      currency: "USD", previous_price_minor: 1000, compare_at_minor: 1000,
-      items: [{ item_id: "p1", variant_id: "v1", sku: "SKU-1", name: "Product p1", variant: "Default", price_minor: 800, url: "https://shop.example/p1", image_url: "https://cdn.example/p1.jpg" }],
-    });
     assert.equal(restock!.properties.inventory_qty, 3);
     assert.equal(restock!.properties.previous_inventory_qty, 0);
-    for (const event of emitted) {
-      const parsed = parseEvent(event, { source: "server", consent: { scope: "analytics" } });
-      assert.equal(parsed.ok, true, JSON.stringify(parsed));
-    }
+    const [parsedDrop, ...rest] = emitted.map((event) => parseEvent(event, { source: "server", consent: { scope: "analytics" } }));
+    for (const parsed of [parsedDrop, ...rest]) assert.equal(parsed!.ok, true, JSON.stringify(parsed));
+    // What the ingest path stores, links included: the spec's item drops keys it does not know.
+    assert.deepEqual(parsedDrop!.ok && parsedDrop!.event.properties, {
+      currency: "USD", previous_price_minor: 1000, compare_at_minor: 1000,
+      product_url: "https://shop.example/p1", image_url: "https://cdn.example/p1.jpg",
+      items: [{ item_id: "p1", variant_id: "v1", sku: "SKU-1", name: "Product p1", variant: "Default", price_minor: 800, quantity: 1 }],
+    });
+    assert.equal(drop!.event_name, "price_dropped");
   });
 
   it("names each change once: the same change at the same time has the same id, a later one a new id", () => {

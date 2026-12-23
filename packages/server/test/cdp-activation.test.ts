@@ -834,8 +834,9 @@ it("rechecks a CRM audience's email requirement even when the contact ID and SMS
   const latest = await f.pool.query("SELECT action,status FROM cdp_cohort_outbox WHERE sync_id=$1 ORDER BY generation DESC LIMIT 1", [restricted]);
   assert.deepEqual(latest.rows, [{ action: "remove", status: "delivered" }]);
 
-  // Both decisions become effective before the next worker run. Only SMS
-  // should recover, even though the email ledger still says subscribed.
+  // Both decisions become effective before the next worker run. The
+  // analytics-only cookie scope does not end the explicit email opt-in,
+  // so the run recheck keeps the contact in the email audience.
   f.tick(1);
   await consent("subscribed");
   await f.materialize();
@@ -855,7 +856,7 @@ it("rechecks a CRM audience's email requirement even when the contact ID and SMS
   f.tick(3);
   assert.equal((await run()).json.delivered, 1);
   const afterWithdrawal = await f.pool.query("SELECT action,status FROM cdp_cohort_outbox WHERE sync_id=$1 ORDER BY generation DESC LIMIT 1", [restricted]);
-  assert.deepEqual(afterWithdrawal.rows, [{ action: "remove", status: "delivered" }]);
+  assert.deepEqual(afterWithdrawal.rows, [{ action: "add", status: "delivered" }]);
 });
 
 it("preserves actual analytics scopes across scheduled decisions in either arrival order", async (ctx) => {

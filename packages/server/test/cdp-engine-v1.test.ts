@@ -524,7 +524,8 @@ describe("Composable CDP Engine v1.0 (Live Postgres 18)", () => {
 
     const optOutP360 = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles/${optOutId}`, { admin: true });
     assert.equal(optOutP360.status, 200, optOutP360.text);
-    assert.equal(optOutP360.json.consent_state["email:marketing"], "unsubscribed");
+    // A cookie withdrawal ends the analytics grant. The explicit email opt-in stands until an explicit unsubscribe.
+    assert.equal(optOutP360.json.consent_state["email:marketing"], "subscribed");
     assert.equal(optOutP360.json.consent_state["analytics:analytics"], "unsubscribed");
 
     // 3. hold_until branch wake + random_split holdout logging into cdp_holdout_logs!

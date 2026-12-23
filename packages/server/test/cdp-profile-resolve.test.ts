@@ -491,8 +491,9 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
 
     assert.deepEqual(
       Object.keys(p).sort(),
-      ["account", "attributes", "consent", "identities", "matched_by", "profile_id", "recent_events", "scores", "segments"],
+      ["account", "attributes", "consent", "identities", "matched_by", "objects", "profile_id", "recent_events", "scores", "segments"],
     );
+    assert.deepEqual(p.objects, {});
     assert.deepEqual(p.attributes, {
       first_name: "Elena",
       country: "US",

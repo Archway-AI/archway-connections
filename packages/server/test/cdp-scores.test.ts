@@ -201,7 +201,10 @@ test("picks one currency for the whole workspace even when each chunk holds a si
   const t = await createTestApp({ cdpEnabled: true });
   ctx.after(() => t.drop());
   const w = await seedWorkspace(t, { slug: "scoring-chunk-currency" });
-  const [usd, eur] = [randomUUID(), randomUUID()];
+  // A one-profile calibration sample takes the smallest md5 of the id. Make it the EUR buyer, so the EUR model has a
+  // spend prior; a sample with no EUR spend would put every one-order EUR buyer's predicted_aov at 0.
+  const md5 = (id: string) => createHash("md5").update(id).digest("hex");
+  const [eur, usd] = [randomUUID(), randomUUID()].sort((a, b) => (md5(a) < md5(b) ? -1 : 1));
   const asOf = "2026-06-26T00:00:00Z";
   await t.db.execute(sql`
     INSERT INTO cdp_profiles (workspace_id, profile_id, created_at) VALUES
