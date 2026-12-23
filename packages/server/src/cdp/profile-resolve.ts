@@ -1,5 +1,7 @@
 import {
   erasurePersonKeyForIdentity,
+  evaluateColumnAccess,
+  evaluateEventPropertyAccess,
   evaluateTraitAccess,
   extractNormalizedIdentities,
   filterRowByPrivacy,
@@ -7,16 +9,16 @@ import {
   resolveConsentState,
   SCORE_KEYS,
 } from "@archwayai/connections-cdp";
-import type { ConsentLedgerEntry, IdentityType, SchemaGraph } from "@archwayai/connections-cdp";
-import { sql } from "drizzle-orm";
+import type { ConsentLedgerEntry, IdentityType, SchemaColumn, SchemaGraph } from "@archwayai/connections-cdp";
 import { z } from "zod";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { canonicalUuid, erasureGuardsForKeys, erasureHashOf } from "../lifecycle.ts";
-import { loadDataGraph } from "./data-graph.ts";
+import { loadDataGraphSnapshot } from "./data-graph.ts";
 
 const SCORE_KEY_LIST = [...SCORE_KEYS];
 const SCORE_KEY_SET: ReadonlySet<string> = new Set(SCORE_KEYS);
+const MAX_NESTED_JSON_DEPTH = 8;
 
 const noNullByte = (value: string): boolean => !value.includes("\0");
 
@@ -87,16 +89,9 @@ export type ResolveProfileResponse =
   | { status: "not_found"; as_of: string }
   | { status: "resolved"; as_of: string; profile: ResolvedProfilePayload };
 
-type TimestampLike = Date | string | null;
-
-type ConsentTransitionsRow = {
-  marketing_withdrawal_at: TimestampLike;
-  analytics_withdrawal_at: TimestampLike;
-  marketing_grant_at: TimestampLike;
-  analytics_grant_at: TimestampLike;
-  analytics_only_grant_at: TimestampLike;
-  marketing_downgrade_at: TimestampLike;
-  analytics_downgrade_at: TimestampLike;
+type PgClientLike = {
+  query: <T>(text: string, values?: readonly unknown[]) => Promise<{ rows: T[] }>;
+  release: () => void;
 };
 
 type RawProfileBundle = {
@@ -106,7 +101,6 @@ type RawProfileBundle = {
   attributes: Record<string, unknown> | null;
   traits_cache: Record<string, unknown> | null;
   computed_scores: Record<string, unknown> | null;
-  suppressed_at: TimestampLike;
   identities: Array<{
     id_type: IdentityType;
     id_value_norm: string;
@@ -118,10 +112,9 @@ type RawProfileBundle = {
   consent: Array<{
     channel: ConsentLedgerEntry["channel"];
     purpose: string;
-    status: ConsentLedgerEntry["status"];
+    resolved_status: ConsentLedgerEntry["status"];
     effective_at: string;
   }>;
-  consent_transitions: ConsentTransitionsRow | null;
   account: { account_id: string; external_id: string; linked_at: string } | null;
   recent_events: Array<{
     event_id: string;
@@ -134,19 +127,489 @@ type RawProfileBundle = {
 type ResolveQueryRow = {
   requested_tombstoned: boolean;
   any_input_tombstoned: boolean;
-  profile_tombstoned: boolean;
-  matched_profile_id: string | null;
+  tombstoned_candidate_profile_id: string | null;
   profile: RawProfileBundle | null;
 };
 
-function toMillis(value: TimestampLike | undefined): number {
-  if (value === null || value === undefined) return Number.NEGATIVE_INFINITY;
-  const ms = value instanceof Date ? value.getTime() : Date.parse(value);
-  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
-}
+const PROFILE_RESOLVE_SQL = `
+WITH
+requested_tombstone AS (
+  SELECT EXISTS (
+    SELECT 1 FROM privacy_erasure_tombstones
+    WHERE workspace_id = $1::uuid
+      AND person_key_hash = ANY($3::text[])
+  ) AS hit
+),
+any_input_tombstone AS (
+  SELECT EXISTS (
+    SELECT 1 FROM privacy_erasure_tombstones
+    WHERE workspace_id = $1::uuid
+      AND person_key_hash = ANY($4::text[])
+  ) AS hit
+),
+candidate_matches AS (
+  SELECT
+    p.profile_id,
+    'profile_id'::text AS matched_id_type,
+    lower(p.profile_id::text) AS matched_id_value_norm,
+    0 AS ord,
+    true AS exact_match,
+    true AS has_profile
+  FROM cdp_profiles p
+  WHERE $2::uuid IS NOT NULL
+    AND p.workspace_id = $1::uuid
+    AND p.profile_id = $2::uuid
+  UNION ALL
+  SELECT
+    i.profile_id,
+    i.id_type AS matched_id_type,
+    i.id_value_norm AS matched_id_value_norm,
+    q.ord::int AS ord,
+    (i.id_value_norm = q.id_value_norm) AS exact_match,
+    (p.profile_id IS NOT NULL) AS has_profile
+  FROM unnest($5::text[], $6::text[]) WITH ORDINALITY AS q(id_type, id_value_norm, ord)
+  JOIN cdp_identities i
+    ON i.workspace_id = $1::uuid
+   AND i.id_type = q.id_type
+   AND (
+     i.id_value_norm = q.id_value_norm
+     OR (
+       i.id_type IN ('customer_id', 'external_id')
+       AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+       AND lower(i.id_value_norm) = lower(q.id_value_norm)
+     )
+   )
+  LEFT JOIN cdp_profiles p
+    ON p.workspace_id = i.workspace_id
+   AND p.profile_id = i.profile_id
+),
+candidate_profiles AS (
+  SELECT DISTINCT ON (profile_id) profile_id, ord, exact_match
+  FROM candidate_matches
+  ORDER BY profile_id, ord ASC, exact_match DESC
+),
+candidate_tombstone_keys AS (
+  SELECT cp.profile_id, cp.ord, k.person_key
+  FROM candidate_profiles cp
+  CROSS JOIN LATERAL (
+    SELECT 'uid:' || lower(cp.profile_id::text) AS person_key
+    UNION
+    SELECT 'profile:' || lower(cp.profile_id::text)
+    UNION
+    SELECT CASE i.id_type
+      WHEN 'email_hash' THEN 'em:' || i.id_value_norm
+      WHEN 'phone_hash' THEN 'ph:' || i.id_value_norm
+      WHEN 'instance_id' THEN 'iid:' || i.id_value_norm
+      ELSE 'uid:' || i.id_value_norm
+    END
+    FROM cdp_identities i
+    WHERE i.workspace_id = $1::uuid AND i.profile_id = cp.profile_id
+    UNION
+    SELECT 'uid:' || lower(i.id_value_norm)
+    FROM cdp_identities i
+    WHERE i.workspace_id = $1::uuid AND i.profile_id = cp.profile_id
+      AND i.id_type IN ('customer_id', 'external_id')
+      AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    UNION
+    SELECT 'profile:' || lower(i.id_value_norm)
+    FROM cdp_identities i
+    WHERE i.workspace_id = $1::uuid AND i.profile_id = cp.profile_id
+      AND i.id_type IN ('customer_id', 'external_id')
+      AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+  ) k
+),
+tombstoned_candidate AS (
+  SELECT ctk.profile_id
+  FROM candidate_tombstone_keys ctk
+  JOIN privacy_erasure_tombstones t
+    ON t.workspace_id = $1::uuid
+   AND t.person_key_hash = encode(sha256(convert_to('erasure:' || ctk.person_key, 'UTF8')), 'hex')
+  ORDER BY ctk.ord ASC, ctk.profile_id ASC
+  LIMIT 1
+),
+matched AS (
+  SELECT profile_id, matched_id_type, matched_id_value_norm
+  FROM candidate_matches
+  WHERE has_profile
+  ORDER BY ord ASC, exact_match DESC, profile_id ASC
+  LIMIT 1
+),
+selected_endpoints AS (
+  SELECT
+    m.profile_id,
+    coalesce(email_matched.endpoint_id, email_active.endpoint_id) AS email_ep_id,
+    coalesce(email_matched.status, email_active.status) AS email_ep_status,
+    coalesce(sms_matched.endpoint_id, sms_active.endpoint_id) AS sms_ep_id,
+    coalesce(sms_matched.status, sms_active.status) AS sms_ep_status,
+    push_active.endpoint_id AS push_ep_id,
+    in_app_active.endpoint_id AS in_app_ep_id
+  FROM matched m
+  LEFT JOIN LATERAL (
+    SELECT endpoint_id, status
+    FROM cdp_channel_endpoints
+    WHERE $7::text IS NOT NULL
+      AND workspace_id = $1::uuid
+      AND profile_id = m.profile_id
+      AND channel = 'email'
+      AND address_hash = $7::text
+    LIMIT 1
+  ) email_matched ON true
+  LEFT JOIN LATERAL (
+    SELECT endpoint_id, status
+    FROM cdp_channel_endpoints
+    WHERE workspace_id = $1::uuid
+      AND profile_id = m.profile_id
+      AND channel = 'email'
+      AND status = 'active'
+    ORDER BY last_seen_at DESC, endpoint_id ASC
+    LIMIT 1
+  ) email_active ON true
+  LEFT JOIN LATERAL (
+    SELECT endpoint_id, status
+    FROM cdp_channel_endpoints
+    WHERE $8::text IS NOT NULL
+      AND workspace_id = $1::uuid
+      AND profile_id = m.profile_id
+      AND channel = 'sms'
+      AND address_hash = $8::text
+    LIMIT 1
+  ) sms_matched ON true
+  LEFT JOIN LATERAL (
+    SELECT endpoint_id, status
+    FROM cdp_channel_endpoints
+    WHERE workspace_id = $1::uuid
+      AND profile_id = m.profile_id
+      AND channel = 'sms'
+      AND status = 'active'
+    ORDER BY last_seen_at DESC, endpoint_id ASC
+    LIMIT 1
+  ) sms_active ON true
+  LEFT JOIN LATERAL (
+    SELECT endpoint_id
+    FROM cdp_channel_endpoints
+    WHERE workspace_id = $1::uuid
+      AND profile_id = m.profile_id
+      AND channel IN ('push_apns', 'push_fcm', 'push_web', 'push')
+      AND status = 'active'
+    ORDER BY last_seen_at DESC, endpoint_id ASC
+    LIMIT 1
+  ) push_active ON true
+  LEFT JOIN LATERAL (
+    SELECT endpoint_id
+    FROM cdp_channel_endpoints
+    WHERE workspace_id = $1::uuid
+      AND profile_id = m.profile_id
+      AND channel IN ('in_app_web', 'in_app_mobile', 'in_app')
+      AND status = 'active'
+    ORDER BY last_seen_at DESC, endpoint_id ASC
+    LIMIT 1
+  ) in_app_active ON true
+),
+consent_transitions AS (
+  SELECT
+    m.profile_id,
+    wd.marketing_withdrawal_at,
+    wd.analytics_withdrawal_at,
+    ev.marketing_grant_at,
+    ev.analytics_grant_at,
+    ev.analytics_only_grant_at,
+    ev.marketing_downgrade_at,
+    ev.analytics_downgrade_at
+  FROM matched m
+  CROSS JOIN LATERAL (
+    SELECT ARRAY['uid:' || lower(m.profile_id::text)] || ARRAY(
+      SELECT CASE i.id_type
+        WHEN 'email_hash' THEN 'em:' || i.id_value_norm
+        WHEN 'phone_hash' THEN 'ph:' || i.id_value_norm
+        WHEN 'instance_id' THEN 'iid:' || i.id_value_norm
+        ELSE 'uid:' || i.id_value_norm
+      END
+      FROM cdp_identities i
+      WHERE i.workspace_id = $1::uuid AND i.profile_id = m.profile_id
+      UNION
+      SELECT 'uid:' || lower(i.id_value_norm)
+      FROM cdp_identities i
+      WHERE i.workspace_id = $1::uuid AND i.profile_id = m.profile_id
+        AND i.id_type IN ('customer_id', 'external_id')
+        AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    ) AS consent_keys
+  ) ph
+  CROSS JOIN LATERAL (
+    SELECT
+      MAX(effective_at) FILTER (WHERE scope IN ('denied', 'unknown', 'analytics')) AS marketing_withdrawal_at,
+      MAX(effective_at) FILTER (WHERE scope IN ('denied', 'unknown')) AS analytics_withdrawal_at
+    FROM consent_withdrawal_times
+    WHERE workspace_id = $1::uuid
+      AND person_key = ANY(ph.consent_keys)
+      AND effective_at <= $10::timestamptz
+  ) wd
+  CROSS JOIN LATERAL (
+    SELECT
+      MAX(occurred_at) FILTER (WHERE can_grant AND consent_scope = 'marketing') AS marketing_grant_at,
+      MAX(occurred_at) FILTER (WHERE can_grant AND consent_scope IN ('marketing', 'analytics')) AS analytics_grant_at,
+      MAX(occurred_at) FILTER (WHERE can_grant AND consent_scope = 'analytics') AS analytics_only_grant_at,
+      MAX(occurred_at) FILTER (WHERE consent_scope IN ('denied', 'unknown', 'analytics')) AS marketing_downgrade_at,
+      MAX(occurred_at) FILTER (WHERE consent_scope IN ('denied', 'unknown')) AS analytics_downgrade_at
+    FROM cdp_consent_transitions
+    WHERE workspace_id = $1::uuid
+      AND occurred_at <= $10::timestamptz
+      AND person_keys && ph.consent_keys
+      AND EXISTS (SELECT 1 FROM events e WHERE e.workspace_id = $1::uuid AND e.consent_stated = true)
+  ) ev
+),
+memberships_ready AS (
+  SELECT NOT EXISTS (
+    SELECT 1 FROM cdp_data_graphs WHERE workspace_id = $1::uuid AND NOT audiences_ready
+  ) AS ready
+)
+SELECT
+  (SELECT hit FROM requested_tombstone) AS requested_tombstoned,
+  (SELECT hit FROM any_input_tombstone) AS any_input_tombstoned,
+  (SELECT profile_id::text FROM tombstoned_candidate LIMIT 1) AS tombstoned_candidate_profile_id,
+  CASE
+    WHEN (SELECT hit FROM requested_tombstone)
+      OR (SELECT hit FROM any_input_tombstone)
+      OR EXISTS (SELECT 1 FROM tombstoned_candidate)
+    THEN NULL
+    ELSE (
+      SELECT row_to_json(pr) FROM (
+        SELECT
+          p.profile_id,
+          m.matched_id_type,
+          m.matched_id_value_norm,
+          p.attributes,
+          p.traits_cache,
+          coalesce((
+            SELECT jsonb_object_agg(t.trait_key, t.value_json)
+            FROM cdp_profile_computed_traits t
+            WHERE t.workspace_id = p.workspace_id
+              AND t.profile_id = p.profile_id
+              AND t.trait_key = ANY($9::text[])
+          ), '{}'::jsonb) AS computed_scores,
+          coalesce((
+            SELECT jsonb_agg(r ORDER BY r.priority ASC, r.first_seen_at ASC, r.id_type ASC, r.id_value_norm ASC) FROM (
+              SELECT id_type, id_value_norm, priority, first_seen_at, last_seen_at
+              FROM cdp_identities
+              WHERE workspace_id = p.workspace_id AND profile_id = p.profile_id
+            ) r
+          ), '[]'::jsonb) AS identities,
+          CASE WHEN (SELECT ready FROM memberships_ready)
+          THEN coalesce((
+            SELECT jsonb_agg(seg ORDER BY seg.audience_id ASC)
+            FROM (
+              SELECT e.key AS audience_id, a.name
+              FROM jsonb_each_text(coalesce(p.audiences_cache, '{}'::jsonb)) AS e(key, val)
+              LEFT JOIN cdp_audiences a
+                ON a.workspace_id = p.workspace_id
+               AND a.audience_id::text = lower(e.key)
+              WHERE e.val = 'true'
+                AND (a.audience_id IS NULL OR a.graph_usable)
+            ) seg
+          ), '[]'::jsonb)
+          ELSE '[]'::jsonb
+          END AS segments,
+          coalesce((
+            SELECT jsonb_agg(r ORDER BY r.channel ASC, r.purpose ASC) FROM (
+              SELECT DISTINCT ON (c.channel, c.purpose)
+                c.channel,
+                c.purpose,
+                c.effective_at,
+                CASE
+                  WHEN p.suppressed_at IS NOT NULL AND c.status IN ('subscribed', 'pending_double_opt_in')
+                    THEN 'suppressed'
+                  WHEN c.channel = 'email' AND se.email_ep_status IS NOT NULL AND se.email_ep_status <> 'active'
+                    AND c.status IN ('subscribed', 'pending_double_opt_in')
+                    THEN CASE WHEN se.email_ep_status = 'suppressed' THEN 'suppressed' ELSE 'unsubscribed' END
+                  WHEN c.channel = 'sms' AND se.sms_ep_status IS NOT NULL AND se.sms_ep_status <> 'active'
+                    AND c.status IN ('subscribed', 'pending_double_opt_in')
+                    THEN CASE WHEN se.sms_ep_status = 'suppressed' THEN 'suppressed' ELSE 'unsubscribed' END
+                  WHEN c.status = 'subscribed' AND c.purpose = 'marketing' AND (
+                    (ct.marketing_downgrade_at IS NOT NULL
+                      AND ct.marketing_downgrade_at >= greatest(c.effective_at, coalesce(ct.marketing_grant_at, '-infinity'::timestamptz)))
+                    OR (ct.marketing_withdrawal_at IS NOT NULL
+                      AND ct.marketing_withdrawal_at >= greatest(c.effective_at, coalesce(ct.marketing_grant_at, '-infinity'::timestamptz)))
+                  )
+                    THEN 'unsubscribed'
+                  WHEN c.status = 'subscribed' AND c.purpose = 'analytics' AND (
+                    (ct.analytics_downgrade_at IS NOT NULL
+                      AND ct.analytics_downgrade_at >= greatest(c.effective_at, coalesce(ct.analytics_grant_at, '-infinity'::timestamptz)))
+                    OR (
+                      ct.analytics_withdrawal_at IS NOT NULL
+                      AND ct.analytics_withdrawal_at >= greatest(c.effective_at, coalesce(ct.analytics_grant_at, '-infinity'::timestamptz))
+                      AND NOT (
+                        ct.analytics_only_grant_at IS NOT NULL
+                        AND ct.analytics_only_grant_at = ct.analytics_withdrawal_at
+                        AND NOT (ct.analytics_downgrade_at IS NOT NULL AND ct.analytics_downgrade_at >= ct.analytics_withdrawal_at)
+                      )
+                    )
+                  )
+                    THEN 'unsubscribed'
+                  ELSE c.status
+                END AS resolved_status
+              FROM cdp_effective_consent c
+              LEFT JOIN selected_endpoints se ON se.profile_id = p.profile_id
+              LEFT JOIN consent_transitions ct ON ct.profile_id = p.profile_id
+              WHERE c.workspace_id = p.workspace_id
+                AND c.profile_id = p.profile_id
+                AND c.effective_at <= $10::timestamptz
+                AND (
+                  c.endpoint_id IS NULL
+                  OR (c.channel = 'email' AND c.endpoint_id = se.email_ep_id)
+                  OR (c.channel = 'sms' AND c.endpoint_id = se.sms_ep_id)
+                  OR (c.channel = 'push' AND c.endpoint_id = se.push_ep_id)
+                  OR (c.channel = 'in_app' AND c.endpoint_id = se.in_app_ep_id)
+                  OR (c.channel = 'ads' AND c.endpoint_id IN (se.email_ep_id, se.sms_ep_id))
+                )
+              ORDER BY
+                c.channel,
+                c.purpose,
+                c.effective_at DESC,
+                (c.endpoint_id IS NOT NULL) DESC,
+                (c.status = 'subscribed') ASC,
+                c.status ASC
+            ) r
+          ), '[]'::jsonb) AS consent,
+          (
+            SELECT jsonb_build_object(
+              'account_id', a.account_id,
+              'external_id', a.external_id,
+              'linked_at', am.linked_at
+            )
+            FROM cdp_related.account a
+            JOIN cdp_account_memberships am
+              ON am.workspace_id = a.workspace_id
+             AND am.account_id = a.account_id
+             AND am.profile_id = a.profile_id
+            WHERE a.workspace_id = p.workspace_id
+              AND a.profile_id = p.profile_id
+            ORDER BY am.linked_at DESC, a.account_id ASC
+            LIMIT 1
+          ) AS account,
+          CASE WHEN $11::boolean
+          THEN coalesce((
+            SELECT jsonb_agg(r ORDER BY r.effective_at DESC, r.event_id DESC) FROM (
+              SELECT event_id, event_name, effective_at, properties
+              FROM cdp_events
+              WHERE workspace_id = p.workspace_id AND profile_id = p.profile_id
+              ORDER BY effective_at DESC, event_id DESC
+              LIMIT $12
+            ) r
+          ), '[]'::jsonb)
+          ELSE '[]'::jsonb
+          END AS recent_events
+        FROM matched m
+        JOIN cdp_profiles p
+          ON p.workspace_id = $1::uuid
+         AND p.profile_id = m.profile_id
+        LIMIT 1
+      ) pr
+    )
+  END AS profile
+`;
 
 function toIsoString(value: Date | string): string {
   return (value instanceof Date ? value : new Date(value)).toISOString();
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function matchesScalarValueType(valueType: SchemaColumn["valueType"], value: unknown): boolean {
+  if (value === null) return true;
+  switch (valueType) {
+    case "string":
+    case "uuid":
+    case "timestamp":
+      return typeof value === "string";
+    case "integer":
+      return typeof value === "number" && Number.isSafeInteger(value);
+    case "number":
+      return typeof value === "number" && Number.isFinite(value);
+    case "boolean":
+      return typeof value === "boolean";
+    case "jsonb":
+      return true;
+  }
+}
+
+function isNestedKeyAllowed(graph: SchemaGraph, key: string): boolean {
+  if (key === "__proto__" || key === "constructor" || key === "prototype") return false;
+  if (!evaluateEventPropertyAccess(graph, key, "internal_personalization").allowed) return false;
+  const parentCol = graph.models[graph.parentModel]?.columns[key];
+  if (parentCol && !evaluateColumnAccess(graph, graph.parentModel, key, "internal_personalization").allowed) {
+    return false;
+  }
+  return true;
+}
+
+function sanitizeNestedJsonValue(
+  graph: SchemaGraph,
+  value: unknown,
+  depth: number,
+): { keep: true; value: unknown } | { keep: false } {
+  if (value === null || typeof value === "string" || typeof value === "boolean") {
+    return { keep: true, value };
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? { keep: true, value } : { keep: false };
+  }
+  if (depth >= MAX_NESTED_JSON_DEPTH) return { keep: false };
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (const item of value) {
+      const cleaned = sanitizeNestedJsonValue(graph, item, depth + 1);
+      if (cleaned.keep) out.push(cleaned.value);
+    }
+    return { keep: true, value: out };
+  }
+  if (isPlainRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [key, entryVal] of Object.entries(value)) {
+      if (!isNestedKeyAllowed(graph, key)) continue;
+      const declaredProp =
+        graph.eventProperties && Object.hasOwn(graph.eventProperties, key) ? graph.eventProperties[key] : undefined;
+      if (declaredProp && declaredProp.valueType !== "jsonb" && !matchesScalarValueType(declaredProp.valueType, entryVal)) {
+        continue;
+      }
+      const cleaned = sanitizeNestedJsonValue(graph, entryVal, depth + 1);
+      if (cleaned.keep) Object.defineProperty(out, key, { value: cleaned.value, enumerable: true });
+    }
+    return { keep: true, value: out };
+  }
+  return { keep: false };
+}
+
+function filterResolvedAttributes(
+  graph: SchemaGraph,
+  rawAttributes: Record<string, unknown>,
+): Record<string, unknown> {
+  const { row } = filterRowByPrivacy(graph, graph.parentModel, rawAttributes, "internal_personalization");
+  const columns = graph.models[graph.parentModel]?.columns ?? {};
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(row)) {
+    const col = Object.hasOwn(columns, key) ? columns[key] : undefined;
+    if (!col) continue;
+    if (col.valueType !== "jsonb") {
+      if (!matchesScalarValueType(col.valueType, value)) continue;
+      Object.defineProperty(out, key, { value, enumerable: true });
+      continue;
+    }
+    const cleaned = sanitizeNestedJsonValue(graph, value, 0);
+    if (cleaned.keep) Object.defineProperty(out, key, { value: cleaned.value, enumerable: true });
+  }
+  return out;
+}
+
+function isAllowedScoreValue(key: string, value: unknown): boolean {
+  if (value === null) return true;
+  if (key === "send_time_distribution") {
+    return Array.isArray(value) && value.every((item) => typeof item === "number" && Number.isFinite(item));
+  }
+  if (key === "rfm_segment" || key === "engagement_status") {
+    return typeof value === "string";
+  }
+  return typeof value === "number" && Number.isFinite(value);
 }
 
 function extractFilteredScores(
@@ -157,10 +620,13 @@ function extractFilteredScores(
 ): Record<string, unknown> {
   const merged: Record<string, unknown> = {};
   for (const key of SCORE_KEYS) {
-    if (Object.hasOwn(computedScores, key)) {
-      merged[key] = computedScores[key];
-    } else if (Object.hasOwn(traitsCache, key)) {
-      merged[key] = traitsCache[key];
+    const candidate = Object.hasOwn(computedScores, key)
+      ? computedScores[key]
+      : Object.hasOwn(traitsCache, key)
+        ? traitsCache[key]
+        : undefined;
+    if (candidate !== undefined && isAllowedScoreValue(key, candidate)) {
+      merged[key] = candidate;
     }
   }
   if (!isDefault) {
@@ -171,64 +637,6 @@ function extractFilteredScores(
     if (!SCORE_KEY_SET.has(key)) continue;
     if (evaluateTraitAccess(graph, graph.parentModel, key, "personalization").allowed) {
       out[key] = value;
-    }
-  }
-  return out;
-}
-
-function reconcileResolvedConsent(
-  entries: readonly ConsentLedgerEntry[],
-  asOfIso: string,
-  suppressed: boolean,
-  transitions: ConsentTransitionsRow | null,
-): Record<string, ConsentLedgerEntry["status"]> {
-  const base = resolveConsentState(entries, asOfIso);
-  const asOfMs = Date.parse(asOfIso);
-  const latestEffectiveMs = new Map<string, number>();
-  for (const entry of entries) {
-    const ts = Date.parse(entry.effectiveAt);
-    if (!Number.isFinite(ts) || (Number.isFinite(asOfMs) && ts > asOfMs)) continue;
-    const key = `${entry.channel}:${entry.purpose}`;
-    const prev = latestEffectiveMs.get(key);
-    if (prev === undefined || ts >= prev) latestEffectiveMs.set(key, ts);
-  }
-
-  const marketingWithdrawalMs = toMillis(transitions?.marketing_withdrawal_at);
-  const analyticsWithdrawalMs = toMillis(transitions?.analytics_withdrawal_at);
-  const marketingGrantMs = toMillis(transitions?.marketing_grant_at);
-  const analyticsGrantMs = toMillis(transitions?.analytics_grant_at);
-  const analyticsOnlyGrantMs = toMillis(transitions?.analytics_only_grant_at);
-  const marketingDowngradeMs = toMillis(transitions?.marketing_downgrade_at);
-  const analyticsDowngradeMs = toMillis(transitions?.analytics_downgrade_at);
-
-  const out: Record<string, ConsentLedgerEntry["status"]> = {};
-  for (const [key, status] of Object.entries(base)) {
-    if (suppressed && (status === "subscribed" || status === "pending_double_opt_in")) {
-      out[key] = "suppressed";
-      continue;
-    }
-    if (status !== "subscribed") {
-      out[key] = status;
-      continue;
-    }
-    const purpose = key.slice(key.indexOf(":") + 1);
-    const entryMs = latestEffectiveMs.get(key) ?? Number.NEGATIVE_INFINITY;
-    if (purpose === "marketing") {
-      const latestGrant = Math.max(entryMs, marketingGrantMs);
-      const downgraded = Number.isFinite(marketingDowngradeMs) && marketingDowngradeMs >= latestGrant;
-      const withdrawn = Number.isFinite(marketingWithdrawalMs) && marketingWithdrawalMs >= latestGrant;
-      out[key] = downgraded || withdrawn ? "unsubscribed" : status;
-    } else if (purpose === "analytics") {
-      const latestGrant = Math.max(entryMs, analyticsGrantMs);
-      const downgraded = Number.isFinite(analyticsDowngradeMs) && analyticsDowngradeMs >= latestGrant;
-      const analyticsRegrant =
-        Number.isFinite(analyticsOnlyGrantMs) &&
-        analyticsOnlyGrantMs === analyticsWithdrawalMs &&
-        !(analyticsDowngradeMs >= analyticsWithdrawalMs);
-      const withdrawn = Number.isFinite(analyticsWithdrawalMs) && analyticsWithdrawalMs >= latestGrant && !analyticsRegrant;
-      out[key] = downgraded || withdrawn ? "unsubscribed" : status;
-    } else {
-      out[key] = status;
     }
   }
   return out;
@@ -249,7 +657,12 @@ function filterResolvedEvents(
       properties: row.properties ?? {},
     };
     const next = filterRowByPrivacy(graph, "events", candidate, "internal_personalization").row;
-    if (Object.keys(next).length > 0) filtered.push(next);
+    if (Object.keys(next).length === 0) continue;
+    if (Object.hasOwn(next, "properties") && isPlainRecord(next.properties)) {
+      const cleanedProps = sanitizeNestedJsonValue(graph, next.properties, 0);
+      next.properties = cleanedProps.keep && isPlainRecord(cleanedProps.value) ? cleanedProps.value : {};
+    }
+    filtered.push(next);
   }
   return filtered;
 }
@@ -281,258 +694,52 @@ export async function resolveWorkspaceProfile(
   const allInputTombstoneHashes = [...new Set([...requestedTombstoneHashes, ...identityGuards.tombstoneHashes])];
   const idTypes = normalizedKeys.map((key) => key.idType);
   const idValues = normalizedKeys.map((key) => key.idValueNorm);
+  const inputEmailHash = normalizedKeys.find((key) => key.idType === "email_hash")?.idValueNorm ?? null;
+  const inputPhoneHash = normalizedKeys.find((key) => key.idType === "phone_hash")?.idValueNorm ?? null;
 
-  const [queryRes, graphSnapshot] = await Promise.all([
-    deps.db.execute<ResolveQueryRow>(sql`
-      WITH
-      requested_tombstone AS (
-        SELECT EXISTS (
-          SELECT 1 FROM privacy_erasure_tombstones
-          WHERE workspace_id = ${workspaceId}::uuid
-            AND person_key_hash = ANY(${sql.param(requestedTombstoneHashes)}::text[])
-        ) AS hit
-      ),
-      any_input_tombstone AS (
-        SELECT EXISTS (
-          SELECT 1 FROM privacy_erasure_tombstones
-          WHERE workspace_id = ${workspaceId}::uuid
-            AND person_key_hash = ANY(${sql.param(allInputTombstoneHashes)}::text[])
-        ) AS hit
-      ),
-      direct_match AS (
-        SELECT p.profile_id, 'profile_id'::text AS matched_id_type, lower(p.profile_id::text) AS matched_id_value_norm, 0 AS ord
-        FROM cdp_profiles p
-        WHERE ${requestedProfileId}::uuid IS NOT NULL
-          AND p.workspace_id = ${workspaceId}::uuid
-          AND p.profile_id = ${requestedProfileId}::uuid
-        LIMIT 1
-      ),
-      identity_match AS (
-        SELECT i.profile_id, i.id_type AS matched_id_type, i.id_value_norm AS matched_id_value_norm, q.ord::int AS ord
-        FROM unnest(${sql.param(idTypes)}::text[], ${sql.param(idValues)}::text[]) WITH ORDINALITY AS q(id_type, id_value_norm, ord)
-        JOIN cdp_identities i
-          ON i.workspace_id = ${workspaceId}::uuid
-         AND i.id_type = q.id_type
-         AND (
-           i.id_value_norm = q.id_value_norm
-           OR (
-             i.id_type IN ('customer_id', 'external_id')
-             AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-             AND lower(i.id_value_norm) = lower(q.id_value_norm)
-           )
-         )
-        JOIN cdp_profiles p
-          ON p.workspace_id = i.workspace_id
-         AND p.profile_id = i.profile_id
-        ORDER BY q.ord ASC, (i.id_value_norm = q.id_value_norm) DESC, i.profile_id ASC
-        LIMIT 1
-      ),
-      matched AS (
-        SELECT profile_id, matched_id_type, matched_id_value_norm
-        FROM (
-          SELECT * FROM direct_match
-          UNION ALL
-          SELECT * FROM identity_match
-        ) candidates
-        ORDER BY ord ASC
-        LIMIT 1
-      ),
-      profile_handles AS (
-        SELECT m.profile_id,
-          ARRAY['uid:' || lower(m.profile_id::text)] || ARRAY(
-            SELECT CASE i.id_type
-              WHEN 'email_hash' THEN 'em:' || i.id_value_norm
-              WHEN 'phone_hash' THEN 'ph:' || i.id_value_norm
-              WHEN 'instance_id' THEN 'iid:' || i.id_value_norm
-              ELSE 'uid:' || i.id_value_norm
-            END
-            FROM cdp_identities i
-            WHERE i.workspace_id = ${workspaceId}::uuid AND i.profile_id = m.profile_id
-            UNION
-            SELECT 'uid:' || lower(i.id_value_norm)
-            FROM cdp_identities i
-            WHERE i.workspace_id = ${workspaceId}::uuid AND i.profile_id = m.profile_id
-              AND i.id_type IN ('customer_id', 'external_id')
-              AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-          ) AS consent_keys,
-          ARRAY['uid:' || lower(m.profile_id::text), 'profile:' || lower(m.profile_id::text)] || ARRAY(
-            SELECT CASE i.id_type
-              WHEN 'email_hash' THEN 'em:' || i.id_value_norm
-              WHEN 'phone_hash' THEN 'ph:' || i.id_value_norm
-              WHEN 'instance_id' THEN 'iid:' || i.id_value_norm
-              ELSE 'uid:' || i.id_value_norm
-            END
-            FROM cdp_identities i
-            WHERE i.workspace_id = ${workspaceId}::uuid AND i.profile_id = m.profile_id
-            UNION
-            SELECT 'uid:' || lower(i.id_value_norm)
-            FROM cdp_identities i
-            WHERE i.workspace_id = ${workspaceId}::uuid AND i.profile_id = m.profile_id
-              AND i.id_type IN ('customer_id', 'external_id')
-              AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-            UNION
-            SELECT 'profile:' || lower(i.id_value_norm)
-            FROM cdp_identities i
-            WHERE i.workspace_id = ${workspaceId}::uuid AND i.profile_id = m.profile_id
-              AND i.id_type IN ('customer_id', 'external_id')
-              AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-          ) AS tombstone_keys
-        FROM matched m
-      ),
-      profile_tombstone AS (
-        SELECT EXISTS (
-          SELECT 1
-          FROM profile_handles ph
-          JOIN unnest(ph.tombstone_keys) AS k(person_key) ON true
-          JOIN privacy_erasure_tombstones t
-            ON t.workspace_id = ${workspaceId}::uuid
-           AND t.person_key_hash = encode(sha256(convert_to('erasure:' || k.person_key, 'UTF8')), 'hex')
-        ) AS hit
-      ),
-      memberships_ready AS (
-        SELECT NOT EXISTS (
-          SELECT 1 FROM cdp_data_graphs WHERE workspace_id = ${workspaceId}::uuid AND NOT audiences_ready
-        ) AS ready
-      )
-      SELECT
-        (SELECT hit FROM requested_tombstone) AS requested_tombstoned,
-        (SELECT hit FROM any_input_tombstone) AS any_input_tombstoned,
-        (SELECT hit FROM profile_tombstone) AS profile_tombstoned,
-        (SELECT profile_id::text FROM matched LIMIT 1) AS matched_profile_id,
-        CASE
-          WHEN (SELECT hit FROM requested_tombstone)
-            OR (SELECT hit FROM any_input_tombstone)
-            OR (SELECT hit FROM profile_tombstone)
-          THEN NULL
-          ELSE (
-            SELECT row_to_json(pr) FROM (
-              SELECT
-                p.profile_id,
-                m.matched_id_type,
-                m.matched_id_value_norm,
-                p.attributes,
-                p.traits_cache,
-                p.suppressed_at,
-                coalesce((
-                  SELECT jsonb_object_agg(t.trait_key, t.value_json)
-                  FROM cdp_profile_computed_traits t
-                  WHERE t.workspace_id = p.workspace_id
-                    AND t.profile_id = p.profile_id
-                    AND t.trait_key = ANY(${sql.param(SCORE_KEY_LIST)}::text[])
-                ), '{}'::jsonb) AS computed_scores,
-                coalesce((
-                  SELECT jsonb_agg(r ORDER BY r.priority ASC, r.first_seen_at ASC, r.id_type ASC, r.id_value_norm ASC) FROM (
-                    SELECT id_type, id_value_norm, priority, first_seen_at, last_seen_at
-                    FROM cdp_identities
-                    WHERE workspace_id = p.workspace_id AND profile_id = p.profile_id
-                  ) r
-                ), '[]'::jsonb) AS identities,
-                CASE WHEN (SELECT ready FROM memberships_ready)
-                THEN coalesce((
-                  SELECT jsonb_agg(seg ORDER BY seg.audience_id ASC)
-                  FROM (
-                    SELECT e.key AS audience_id, a.name
-                    FROM jsonb_each_text(coalesce(p.audiences_cache, '{}'::jsonb)) AS e(key, val)
-                    LEFT JOIN cdp_audiences a
-                      ON a.workspace_id = p.workspace_id
-                     AND a.audience_id::text = lower(e.key)
-                    WHERE e.val = 'true'
-                      AND (a.audience_id IS NULL OR a.graph_usable)
-                  ) seg
-                ), '[]'::jsonb)
-                ELSE '[]'::jsonb
-                END AS segments,
-                coalesce((
-                  SELECT jsonb_agg(r ORDER BY r.effective_at ASC, (r.status = 'subscribed') DESC, r.status DESC) FROM (
-                    SELECT channel, purpose, status, effective_at
-                    FROM cdp_effective_consent
-                    WHERE workspace_id = p.workspace_id AND profile_id = p.profile_id
-                  ) r
-                ), '[]'::jsonb) AS consent,
-                (
-                  SELECT jsonb_build_object(
-                    'marketing_withdrawal_at', wd.marketing_withdrawal_at,
-                    'analytics_withdrawal_at', wd.analytics_withdrawal_at,
-                    'marketing_grant_at', ev.marketing_grant_at,
-                    'analytics_grant_at', ev.analytics_grant_at,
-                    'analytics_only_grant_at', ev.analytics_only_grant_at,
-                    'marketing_downgrade_at', ev.marketing_downgrade_at,
-                    'analytics_downgrade_at', ev.analytics_downgrade_at
-                  )
-                  FROM profile_handles ph
-                  CROSS JOIN LATERAL (
-                    SELECT
-                      MAX(effective_at) FILTER (WHERE scope IN ('denied', 'unknown', 'analytics')) AS marketing_withdrawal_at,
-                      MAX(effective_at) FILTER (WHERE scope IN ('denied', 'unknown')) AS analytics_withdrawal_at
-                    FROM consent_withdrawal_times
-                    WHERE workspace_id = p.workspace_id
-                      AND person_key = ANY(ph.consent_keys)
-                      AND effective_at <= ${asOfIso}::timestamptz
-                  ) wd
-                  CROSS JOIN LATERAL (
-                    SELECT
-                      MAX(occurred_at) FILTER (WHERE can_grant AND consent_scope = 'marketing') AS marketing_grant_at,
-                      MAX(occurred_at) FILTER (WHERE can_grant AND consent_scope IN ('marketing', 'analytics')) AS analytics_grant_at,
-                      MAX(occurred_at) FILTER (WHERE can_grant AND consent_scope = 'analytics') AS analytics_only_grant_at,
-                      MAX(occurred_at) FILTER (WHERE consent_scope IN ('denied', 'unknown', 'analytics')) AS marketing_downgrade_at,
-                      MAX(occurred_at) FILTER (WHERE consent_scope IN ('denied', 'unknown')) AS analytics_downgrade_at
-                    FROM cdp_consent_transitions
-                    WHERE workspace_id = p.workspace_id
-                      AND occurred_at <= ${asOfIso}::timestamptz
-                      AND person_keys && ph.consent_keys
-                      AND EXISTS (SELECT 1 FROM events e WHERE e.workspace_id = p.workspace_id AND e.consent_stated = true)
-                  ) ev
-                  WHERE ph.profile_id = p.profile_id
-                ) AS consent_transitions,
-                (
-                  SELECT jsonb_build_object(
-                    'account_id', a.account_id,
-                    'external_id', a.external_id,
-                    'linked_at', am.linked_at
-                  )
-                  FROM cdp_related.account a
-                  JOIN cdp_account_memberships am
-                    ON am.workspace_id = a.workspace_id
-                   AND am.account_id = a.account_id
-                   AND am.profile_id = a.profile_id
-                  WHERE a.workspace_id = p.workspace_id
-                    AND a.profile_id = p.profile_id
-                  ORDER BY am.linked_at DESC, a.account_id ASC
-                  LIMIT 1
-                ) AS account,
-                CASE WHEN ${input.include_events}::boolean
-                THEN coalesce((
-                  SELECT jsonb_agg(r ORDER BY r.effective_at DESC, r.event_id DESC) FROM (
-                    SELECT event_id, event_name, effective_at, properties
-                    FROM cdp_events
-                    WHERE workspace_id = p.workspace_id AND profile_id = p.profile_id
-                    ORDER BY effective_at DESC, event_id DESC
-                    LIMIT ${input.events_limit}
-                  ) r
-                ), '[]'::jsonb)
-                ELSE '[]'::jsonb
-                END AS recent_events
-              FROM matched m
-              JOIN cdp_profiles p
-                ON p.workspace_id = ${workspaceId}::uuid
-               AND p.profile_id = m.profile_id
-              LIMIT 1
-            ) pr
-          )
-        END AS profile
-    `),
-    loadDataGraph(deps.db, workspaceId),
-  ]);
+  const pool = (deps.db as unknown as { $client: { connect: () => Promise<PgClientLike> } }).$client;
+  const client = await pool.connect();
+  let inReadTx = false;
+  let row: ResolveQueryRow | undefined;
+  let graphSnapshot: Awaited<ReturnType<typeof loadDataGraphSnapshot>>;
+  try {
+    await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    inReadTx = true;
+    await client.query("SET LOCAL statement_timeout = '10000'");
+    await client.query("SET LOCAL lock_timeout = '3000'");
+    graphSnapshot = await loadDataGraphSnapshot(client, workspaceId);
+    const queryRes = await client.query<ResolveQueryRow>(PROFILE_RESOLVE_SQL, [
+      workspaceId,
+      requestedProfileId,
+      requestedTombstoneHashes,
+      allInputTombstoneHashes,
+      idTypes,
+      idValues,
+      inputEmailHash,
+      inputPhoneHash,
+      SCORE_KEY_LIST,
+      asOfIso,
+      input.include_events,
+      input.events_limit,
+    ]);
+    row = queryRes.rows[0];
+    await client.query("COMMIT");
+    inReadTx = false;
+  } catch (err) {
+    if (inReadTx) await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 
-  const row = queryRes.rows[0];
   if (row?.requested_tombstoned) {
     return { status: "erased", as_of: asOfIso, profile_id: requestedProfileId };
   }
-  if (row?.profile_tombstoned) {
+  if (row?.tombstoned_candidate_profile_id) {
     return {
       status: "erased",
       as_of: asOfIso,
-      profile_id: row.matched_profile_id ? canonicalUuid(row.matched_profile_id) : requestedProfileId,
+      profile_id: canonicalUuid(row.tombstoned_candidate_profile_id),
     };
   }
   if (row?.any_input_tombstoned) {
@@ -549,7 +756,7 @@ export async function resolveWorkspaceProfile(
   const consentEntries: ConsentLedgerEntry[] = prof.consent.map((entry) => ({
     channel: entry.channel,
     purpose: String(entry.purpose),
-    status: entry.status,
+    status: entry.resolved_status,
     effectiveAt: toIsoString(entry.effective_at),
   }));
 
@@ -569,13 +776,13 @@ export async function resolveWorkspaceProfile(
         first_seen_at: toIsoString(identity.first_seen_at),
         last_seen_at: toIsoString(identity.last_seen_at),
       })),
-      attributes: filterRowByPrivacy(graph, graph.parentModel, prof.attributes ?? {}, "internal_personalization").row,
+      attributes: filterResolvedAttributes(graph, prof.attributes ?? {}),
       scores: extractFilteredScores(graph, isDefault, prof.traits_cache ?? {}, prof.computed_scores ?? {}),
       segments: prof.segments.map((seg) => ({
         audience_id: canonicalUuid(String(seg.audience_id)),
         name: seg.name === null ? null : String(seg.name),
       })),
-      consent: reconcileResolvedConsent(consentEntries, asOfIso, prof.suppressed_at !== null, prof.consent_transitions),
+      consent: resolveConsentState(consentEntries, asOfIso),
       account: prof.account
         ? {
             account_id: canonicalUuid(String(prof.account.account_id)),
