@@ -547,6 +547,27 @@ describe("Shopify web pixel", () => {
       });
     }
 
+    it("asks copies only for the buyer's own orders when another buyer shares the browser", async () => {
+      const s = await store(false);
+      await send(s.key, [checkout("checkout_completed", "9210", "analytics")]);
+      await send(s.key, [checkout("checkout_completed", "9211", "analytics")]);
+      await paid(s.shop, "9210");
+      const asked: string[][] = [];
+      const before = t.deps.erasureSinks;
+      t.deps.erasureSinks = [{ name: "copy", erase: async (o: { orderIds?: readonly string[] }) => { if (o.orderIds?.length) asked.push([...o.orderIds]); } }] as never;
+      try {
+        await bridge("redact-customer", { ...s.shop, body: JSON.stringify({ customer: { id: 7001 } }) });
+        assert.deepEqual(await runShopifyErasures(t.deps), { done: 1, failed: 0 });
+        await rows("update shopify_erasures set run_after = now() - interval '1 second'");
+        assert.deepEqual(await runShopifyErasures(t.deps), { done: 1, failed: 0 });
+        // Both passes name the buyer's order, and never the other one.
+        assert.deepEqual([...new Set(asked.flat())], ["9210"]);
+        assert.ok(asked.length >= 2);
+      } finally {
+        t.deps.erasureSinks = before;
+      }
+    });
+
     it("redacts a buyer with more events than a statement has parameters", async () => {
       const s = await store(false);
       await send(s.key, [visit("analytics", { event_id: "bulk-anon" }), checkout("checkout_completed", "9300", "analytics")]);

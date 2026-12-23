@@ -2,9 +2,9 @@
 // failing copy outside Postgres only delays it. Erasure is repeatable, so two processes running one row is harmless.
 import { eq, sql } from "drizzle-orm";
 import type { Deps } from "../deps.ts";
-import { nowOf } from "../deps.ts";
+import { inTransaction, nowOf } from "../deps.ts";
 import { shopifyErasures, shopifyOrderBodies, shopifyShops } from "../db/schema.ts";
-import { eraseAnonymousVisits, eraseOrders, erasePerson, eraseWorkspace, linkedOrderIds, type ErasureScope, type RecordErasureScope } from "../lifecycle.ts";
+import { eraseAnonymousVisits, eraseOrders, erasePerson, eraseWorkspace, linkedOrderIds, type ErasureScope } from "../lifecycle.ts";
 import { ERASURE_SWEEP_DELAY_MS } from "../worker.ts";
 import type { PersonSubject } from "@archwayai/connections-spec";
 import { errorFacts } from "../safe-error.ts";
@@ -37,13 +37,14 @@ function log(deps: Deps, line: Record<string, unknown>): void {
   else process.stderr.write(JSON.stringify(line) + "\n");
 }
 
-type SweepScope = ErasureScope & { before: string };
+/** `orderIds` are the orders the buyer's hash named, which the request may not list. */
+type SweepScope = ErasureScope & { before: string; orderIds?: string[] };
 
 const openScope = (deps: Deps, sealed: string | null): SweepScope | undefined =>
   sealed ? (JSON.parse(unseal(sealed, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys })) as SweepScope) : undefined;
 
 /** Adds to the job's sealed scope in the transaction that deletes, so a crash cannot lose what was linked to the buyer. */
-const keepScope = (jobId: string): RecordErasureScope => async (tx, scope) => {
+const keepScope = (jobId: string) => async (tx: Deps, scope: ErasureScope & { orderIds?: string[] }) => {
   const [row] = await tx.db.select({ sealed: shopifyErasures.scopeSealed }).from(shopifyErasures)
     .where(eq(shopifyErasures.id, jobId)).for("update");
   if (!row) return;
@@ -51,6 +52,7 @@ const keepScope = (jobId: string): RecordErasureScope => async (tx, scope) => {
   const merged: SweepScope = {
     personKeys: [...new Set([...(kept?.personKeys ?? []), ...scope.personKeys])],
     eventIds: [...new Set([...(kept?.eventIds ?? []), ...scope.eventIds])],
+    orderIds: [...new Set([...(kept?.orderIds ?? []), ...(scope.orderIds ?? [])])],
     // The first attempt's: what arrives between a failed attempt and its retry is not part of the sweep.
     before: kept?.before ?? nowOf(tx).toISOString(),
   };
@@ -73,8 +75,8 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
     const scope = openScope(deps, job.scopeSealed);
     const { personKeys = [], eventIds = [] } = scope ?? {};
     const receivedBefore = scope && new Date(scope.before);
-    // The orders the first pass found by the customer's hash are gone from Postgres. Their event IDs still name them.
-    const swept = [...new Set([...orderIds, ...eventIds.filter((id) => id.startsWith("purchase_")).map((id) => id.slice("purchase_".length))])];
+    // Only the buyer's own orders. The recorded event IDs also hold visits of a shared browser, another buyer's among them.
+    const swept = [...new Set([...orderIds, ...(scope?.orderIds ?? [])])];
     for (const sink of deps.erasureSinks ?? []) {
       await sink.erase({ workspaceId: job.workspaceId, personKeys, eventIds, orderIds: swept, ...(receivedBefore ? { receivedBefore } : {}) });
     }
@@ -84,6 +86,8 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
   // The request's orders, and those stored without the customer's ID.
   const linked = subject.user_id ? await linkedOrderIds(deps, job.workspaceId, subject.user_id) : [];
   const named = [...new Set([...orderIds, ...linked])];
+  // Kept before anything is deleted: a retry can no longer find these orders.
+  if (record && linked.length) await inTransaction(deps, (tx) => record(tx, { personKeys: [], eventIds: [], orderIds: linked }));
   // Visits first, while the events that link this buyer's browsers to them still exist.
   await eraseAnonymousVisits(deps, job.workspaceId, subject, named, record);
   // Orders next: erasing the person removes the rows that name some of them, but not the ones stored without identity.
