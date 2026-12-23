@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { personKeysOf } from "@archwayai/connections-spec";
 import type { PersonSubject } from "@archwayai/connections-spec";
-import { and, arrayOverlaps, desc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
+import { and, arrayOverlaps, desc, eq, inArray, lte, or, sql, type SQL } from "drizzle-orm";
 import { orderRefs } from "./sources/shopify-order-refs.ts";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
@@ -219,7 +219,10 @@ export type ErasureScope = { personKeys: string[]; eventIds: string[] };
 export type RecordErasureScope = (tx: Deps, scope: ErasureScope) => Promise<void>;
 
 export async function erasePerson(deps: Deps, workspaceId: string, subject: PersonSubject, reference?: string, record?: RecordErasureScope,
-  /** An instance id alone does not take an event that names someone else. For a redaction on a shared browser, which must not take another buyer's orders. */
+  /**
+   * For a redaction on a browser that several people may use: an instance id alone does not take an event that names someone else,
+   * and no instance id is blocked afterwards. It is a request to delete what is held, not to refuse what the browser does later.
+   */
   o: { keepOtherPeople?: boolean } = {}): Promise<ErasureResult> {
   const keys = personKeysOf(subject);
   if (keys.length === 0) throw new Error("erasure needs at least one of email, phone, user_id, instance_id");
@@ -525,7 +528,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     //    BEFORE committing or contacting external sinks, so a process crash mid-sink call never loses deleted linked keys.
     const allGuards = erasureGuardsForKeys(workspaceId, finalExpandedKeys);
     // Sort hashes deterministically so concurrent email-only and customer-ID-only partial-erasure retries acquire row locks in identical order.
-    const tombstoneHashes = [...new Set([...allGuards.tombstoneHashes, ...erasedProfiles.map((pid) => hashKey(`profile:${pid}`))])].sort();
+    const blocked = o.keepOtherPeople ? erasureGuardsForKeys(workspaceId, finalExpandedKeys.filter((k) => !k.startsWith("iid:"))) : allGuards;
+    const tombstoneHashes = [...new Set([...blocked.tombstoneHashes, ...erasedProfiles.map((pid) => hashKey(`profile:${pid}`))])].sort();
     const finalEventIds = [...pendingEventIdSet];
     let sealedPayload: string | null = null;
     if (tombstoneHashes.length > 0) {
@@ -670,18 +674,26 @@ export async function eraseAnonymousVisits(
   const rows = await deps.db.select({ personKeys: events.personKeys }).from(events)
     .where(and(eq(events.workspaceId, workspaceId), or(...linked)));
   const browsers = [...new Set(rows.flatMap((r) => r.personKeys).filter((k) => k.startsWith("iid:")))];
+  return eraseBrowserVisits(deps, workspaceId, browsers, record);
+}
+
+/** The anonymous events of these browsers (`iid:` keys), up to those that happened by `until`. */
+export async function eraseBrowserVisits(deps: Deps, workspaceId: string, browsers: readonly string[], record?: RecordErasureScope, until?: Date): Promise<number> {
   if (!browsers.length) return 0;
   const match = and(
     eq(events.workspaceId, workspaceId),
-    arrayOverlaps(events.personKeys, browsers),
+    arrayOverlaps(events.personKeys, [...browsers]),
     sql`NOT EXISTS (SELECT 1 FROM unnest(${events.personKeys}) AS k WHERE k NOT LIKE 'iid:%')`,
     sql`NOT ${serverOrder}`,
+    until ? lte(events.occurredAt, until) : undefined,
   );
   const eventIds = (await deps.db.select({ eventId: events.eventId }).from(events).where(match)).map((r) => r.eventId);
-  if (eventIds.length === 0) return 0;
-  for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds, keepOtherPeople: true });
+  if (eventIds.length) for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds, keepOtherPeople: true });
+  if (!eventIds.length && !record) return 0;
   await inTransaction(deps, async (tx) => {
-    await record?.(tx, { personKeys: [], eventIds });
+    // The browsers are kept even with nothing to delete yet: the second pass looks for what they send late.
+    await record?.(tx, { personKeys: [...browsers], eventIds });
+    if (!eventIds.length) return;
     await deleteLogRows(tx, workspaceId, eventIds, match!);
     await tx.db.delete(events).where(match);
   });

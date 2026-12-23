@@ -239,6 +239,13 @@ async function orderEvent(deps: Deps, limiter: SourceRateLimiter, input: z.infer
     const mapped = refund ? settledRefund(payload) : payload;
     if (!mapped) return { body: { status: "ignored" } };
     const outcome = await ingestEnginePayload(tx, source, refund ? "refunds/create" : input.topic, mapped, nowOf(tx));
+    // An erased identity is dropped from an order before it is stored. If one is refused all the same, the money must not be: ask to be sent it again.
+    if (outcome.accepted && "issues" in outcome.result && outcome.result.issues?.some((issue: { message: string }) => issue.message === "person_erased")) {
+      const line = { level: "error", msg: "shopify_order_not_stored", shopId: input.shopId, topic: input.topic };
+      if (deps.log) deps.log(line);
+      else process.stderr.write(JSON.stringify(line) + "\n");
+      throw new Refusal(503, "order_not_stored");
+    }
     return { body: outcome.accepted ? outcome.result : outcome.rejection };
   }));
 }

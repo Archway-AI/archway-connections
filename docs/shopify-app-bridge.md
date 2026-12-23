@@ -100,9 +100,16 @@ keeps when it has no customer ID, so it does not depend on the list.
 A server's order or refund is removed only by its order ID or by a key that names the buyer, not as part of a browser's
 visits. An order stored with no customer ID and no customer hash therefore stays unless the request lists it.
 
-With the identity graph on (CDP), a browser ID belongs to the first buyer seen on it. After that buyer is redacted,
-events and orders that carry the browser ID are refused, also another person's. This includes a later refund of another
-buyer's order that is already stored.
+A customer redaction deletes what is held. Afterwards it refuses only the buyer's own customer ID, email and phone,
+never a browser ID, so the browser's later events are stored. With copies outside Postgres configured, the second pass
+(see below) also deletes the anonymous events that the buyer's browsers sent late: those that happened before the first
+pass. Without such a copy there is no second pass, and a late anonymous event stays.
+
+An order or refund from the shop is not refused because of an erased identity. It is stored without the erased
+identifiers, so its money is still counted. This also holds for the redacted buyer's own orders, old ones sent again and
+new ones: they are stored with the order number, amounts and items, and no customer ID, contact details, browser or
+consent, so they are sent to no destination. Should an order be refused all the same, `order-event` answers
+`503 order_not_stored`, so that Shopify sends it again.
 
 While a store is being erased, `provision` and `order-event` answer `503 shop_erasing`. The store can be provisioned
 again as a new workspace once the erasure completes. A copy outside Postgres that keeps failing keeps the store in this

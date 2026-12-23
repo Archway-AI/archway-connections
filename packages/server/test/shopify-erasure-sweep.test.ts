@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import { chQuery, chRows, chTime } from "@archwayai/connections-destinations";
 import { createTestClickHouse, SKIP_MESSAGE } from "@archwayai/connections-destinations/clickhouse/testing";
+import { personKeys } from "@archwayai/connections-spec";
 import { createApp } from "../src/app.ts";
 import { clickHouseErasureSink, workerOptionsFromEnv } from "../src/config.ts";
 import { backfillEvents } from "../src/sinks/backfill.ts";
@@ -28,8 +29,8 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
 
   before(async () => {
     t = await createTestApp({
-      cdpEnabled: true, credentials: fixtureCredentials({ CONNECTIONS_SHOP_FAKE_ANALYTICS_TOKEN: "tok_a" }),
-      adapters: { fake_analytics: fakeAdapter("fake_analytics", "analytics") },
+      cdpEnabled: true, credentials: fixtureCredentials({ CONNECTIONS_SHOP_FAKE_ANALYTICS_TOKEN: "tok_a", CONNECTIONS_SHOP_FAKE_MARKETING_TOKEN: "tok_m" }),
+      adapters: { fake_analytics: fakeAdapter("fake_analytics", "analytics"), fake_marketing: fakeAdapter("fake_marketing", "marketing") },
     });
     app = createApp({ ...t.deps, shopifyShellSecret: SECRET });
   });
@@ -134,6 +135,37 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
     assert.deepEqual(await stored(), ["other_view_0001"]);
   });
 
+  const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+  /** A store whose buyers share one browser, with what its pixel and its Shopify webhooks send. */
+  const sharedStore = async (shopId: number, destinations: string[]) => {
+    const store = { shopId: String(shopId), shopDomain: `shared-${shopId}.myshopify.com` };
+    const key = ((await (await post("provision", { ...store, installationGeneration: 1 })).json()) as { pixel: { publishableKey: string } }).pixel.publishableKey;
+    const { workspace_id: workspaceId, slug } = (await t.pool.query(
+      "select h.workspace_id, w.slug from shopify_shops h join workspaces w on w.id = h.workspace_id where h.shop_id = $1", [store.shopId])).rows[0];
+    for (const type of destinations) {
+      const made = await t.call("POST", `/admin/v1/workspaces/${slug}/destinations`, { admin: true, body: { type, name: type, config: {}, credential_ref: "shop", enabled: true } });
+      assert.equal(made.status, 201, made.text);
+    }
+    const analytics = { scope: "analytics", analytics_storage: "granted", ad_storage: "denied" };
+    const pixel = async (event: object) => {
+      const res = await app.request("/v1/batch", { method: "POST", body: JSON.stringify({ writeKey: key, events: [{ occurred_at: ago(120_000), clientId: "shared_browser", data: {}, consent: analytics, ...event }] }) });
+      assert.equal(res.status, 202, await res.clone().text());
+      assert.equal(((await res.json()) as { accepted: number }).accepted, 1);
+    };
+    const completed = (order: string, over: object = {}) => pixel({ event_id: `purchase_${order}`, event_name: "checkout_completed", occurred_at: ago(30_000),
+      data: { checkout: { token: `tok-${order}`, currencyCode: "USD", totalPrice: { amount: 25, currencyCode: "USD" }, order: { id: order } } }, ...over });
+    const order = async (topic: string, body: object) => {
+      const res = await post("order-event", { ...store, installationGeneration: 1, topic, body: JSON.stringify(body) });
+      const result = (await res.json()) as { status: string };
+      assert.ok(result.status === "accepted" || result.status === "duplicate", JSON.stringify(result));
+    };
+    const paid = (id: string, customer: number, over: object = {}) => order("orders/paid",
+      { id: Number(id), currency: "USD", total_price: "25.00", processed_at: ago(60_000), checkout_token: `tok-${id}`, customer: { id: customer }, line_items: [], ...over });
+    const refunded = (id: string) => order("order_transactions/create",
+      { id: Number(`9${id}`), order_id: Number(id), kind: "refund", status: "success", amount: "5.00", currency: "USD", processed_at: ago(1000) });
+    return { store, workspaceId: workspaceId as string, slug: slug as string, pixel, completed, paid, refunded };
+  };
+
   // Buyer A and buyer B share one browser. B's anonymous pixel checkout and B's paid order have one event id.
   const runs = [
     { name: "runs through", cdp: true, merged: false, stop: undefined },
@@ -148,35 +180,16 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
       // The identity graph gives the shared browser to the first buyer who used it.
       const live = { ...t.deps, cdpEnabled: run.cdp };
       app = createApp({ ...live, shopifyShellSecret: SECRET });
-      const store = { shopId: String(2100 + i), shopDomain: `shared-${i}.myshopify.com` };
-      const key = ((await (await post("provision", { ...store, installationGeneration: 1 })).json()) as { pixel: { publishableKey: string } }).pixel.publishableKey;
-      const { workspace_id: workspaceId, slug } = (await t.pool.query(
-        "select h.workspace_id, w.slug from shopify_shops h join workspaces w on w.id = h.workspace_id where h.shop_id = $1", [store.shopId])).rows[0];
-      const destination = await t.call("POST", `/admin/v1/workspaces/${slug}/destinations`, { admin: true, body: {
-        type: "fake_analytics", name: "analytics", config: {}, credential_ref: "shop", enabled: true,
-      } });
-      assert.equal(destination.status, 201, destination.text);
+      const { store, workspaceId, pixel, completed, paid, refunded } = await sharedStore(2100 + i, ["fake_analytics"]);
       // Order numbers are this run's own. `pruned` is B's older order, which only ClickHouse still holds.
       const [mine, theirs, pruned] = [`55${i}`, `77${i}`, `66${i}`];
-      const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
-      const consent = { scope: "analytics", analytics_storage: "granted", ad_storage: "denied" };
-      const pixel = async (event: object) => {
-        const res = await app.request("/v1/batch", { method: "POST", body: JSON.stringify({ writeKey: key, events: [{ occurred_at: ago(120_000), clientId: "shared_browser", data: {}, consent, ...event }] }) });
-        assert.equal(res.status, 202, await res.clone().text());
-        assert.equal(((await res.json()) as { accepted: number }).accepted, 1);
-      };
-      const completed = (order: string) => pixel({ event_id: `purchase_${order}`, event_name: "checkout_completed", occurred_at: ago(30_000),
-        data: { checkout: { token: `tok-${order}`, currencyCode: "USD", totalPrice: { amount: 25, currencyCode: "USD" }, order: { id: order } } } });
-      const paid = (order: string, customer: number) => post("order-event", { ...store, installationGeneration: 1, topic: "orders/paid",
-        body: JSON.stringify({ id: Number(order), currency: "USD", total_price: "25.00", processed_at: ago(60_000), checkout_token: `tok-${order}`, customer: { id: customer }, line_items: [] }) });
       await pixel({ event_id: `view_${i}_0001`, event_name: "page_viewed" });
       for (const [order, customer] of [[mine, 7001], [theirs, 7002]] as const) {
         if ("orderFirst" in run) await paid(order, customer);
         await completed(order);
         if (!("orderFirst" in run)) await paid(order, customer);
       }
-      await post("order-event", { ...store, installationGeneration: 1, topic: "order_transactions/create",
-        body: JSON.stringify({ id: Number(`9${theirs}`), order_id: Number(theirs), kind: "refund", status: "success", amount: "5.00", currency: "USD", processed_at: ago(1000) }) });
+      await refunded(theirs);
       await drain(live);
       const target = ch!.target;
       await backfillEvents(t.deps.db, target, { workspaceId });
@@ -255,4 +268,124 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
       await check("after a repeated request");
     });
   }
+
+  const later = [
+    { cdp: true, orderFirst: false }, { cdp: true, orderFirst: true },
+    { cdp: false, orderFirst: false }, { cdp: false, orderFirst: true },
+  ];
+  for (const [i, { cdp, orderFirst }] of later.entries()) {
+    it(`after a redaction the other buyer refunds, browses and buys again: identity graph ${cdp ? "on" : "off"}, ${orderFirst ? "order" : "browser"} first`, async () => {
+      const live = { ...t.deps, cdpEnabled: cdp };
+      app = createApp({ ...live, shopifyShellSecret: SECRET });
+      const { store, workspaceId, pixel, completed, paid, refunded } = await sharedStore(2200 + i, ["fake_analytics", "fake_marketing"]);
+      const [mine, theirs, next] = [`52${i}`, `72${i}`, `82${i}`];
+      const buy = async (order: string, customer: number, over: { pixel?: object; order?: object } = {}) => {
+        if (orderFirst) await paid(order, customer, over.order);
+        await completed(order, over.pixel);
+        if (!orderFirst) await paid(order, customer, over.order);
+      };
+      await pixel({ event_id: `later_view_${i}_1`, event_name: "page_viewed" });
+      // The same body again later: Shopify sends a webhook more than once.
+      const mineBody = { email: "buyer-a@example.com", processed_at: ago(60_000) };
+      await buy(mine, 7001, { order: mineBody });
+      await buy(theirs, 7002);
+      await drain(live);
+      const target = ch!.target;
+      await backfillEvents(t.deps.db, target, { workspaceId });
+
+      const env = { DATABASE_URL: "postgres://unused", CLICKHOUSE_URL: target.url, CLICKHOUSE_USER: target.user, CLICKHOUSE_PASSWORD: target.password, CLICKHOUSE_DATABASE: target.database };
+      const deps = { ...live, erasureSinks: [clickHouseErasureSink(env)] };
+      await post("redact-customer", { ...store, body: JSON.stringify({ customer: { id: 7001, email: "buyer-a@example.com" }, orders_to_redact: [Number(mine)] }) });
+      assert.deepEqual(await runShopifyErasures(deps), { done: 1, failed: 0 });
+      const marketing = { scope: "marketing", analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted", ad_personalization: "granted" };
+      // Late events of the shared browser: the buyer's checkout from before the redaction, and a page view after it.
+      await completed(mine);
+      await pixel({ event_id: `later_view_${i}_3`, event_name: "page_viewed", occurred_at: new Date().toISOString(), consent: marketing });
+      await drain(live);
+      await backfillEvents(t.deps.db, target, { workspaceId });
+      const late = async () => ({
+        postgres: (await t.pool.query("select event_id from events where workspace_id = $1 and trust < 2 and event_id = any($2) order by event_id", [workspaceId, [`purchase_${mine}`, `later_view_${i}_3`]])).rows.map((r) => r.event_id),
+        clickhouse: (await chRows(target, `SELECT DISTINCT event_id FROM events WHERE workspace_id = '${workspaceId}' AND trust < 2 AND event_id IN ('purchase_${mine}', 'later_view_${i}_3') ORDER BY event_id`)).map(([id]) => id),
+      });
+      assert.deepEqual(await late(), { postgres: [`later_view_${i}_3`, `purchase_${mine}`], clickhouse: [`later_view_${i}_3`, `purchase_${mine}`] });
+      assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(Date.now() + 60 * 60_000) }), { done: 1, failed: 0 });
+      assert.deepEqual(await late(), { postgres: [`later_view_${i}_3`], clickhouse: [`later_view_${i}_3`] });
+      const commerce = async () => (await t.pool.query("select to_jsonb(o) as row from commerce_orders o where workspace_id = $1 order by 1", [workspaceId])).rows
+        .map((r) => r.row as Record<string, unknown>).filter((row) => JSON.stringify(row).includes(theirs));
+      const theirCommerce = await commerce();
+
+      const sentBefore = t.vendor.requests.length;
+      await refunded(theirs);
+      await pixel({ event_id: `later_view_${i}_2`, event_name: "page_viewed" });
+      // With marketing consent, and a household email the erased buyer also gave.
+      // Newer than every analytics choice this browser stated before.
+      await buy(next, 7002, { pixel: { consent: marketing, occurred_at: ago(2000) }, order: { email: "buyer-a@example.com", processed_at: ago(1000) } });
+      await paid(mine, 7001, mineBody);
+      await drain(live);
+
+      const told = (type: string) => t.vendor.requests.slice(sentBefore).filter((r) => r.url.includes(`/${type}?`))
+        .flatMap((r) => (JSON.parse(r.body) as { items: { id: string }[] }).items.map((item) => item.id)).sort();
+      assert.deepEqual(told("fake_marketing").filter((id) => id.startsWith("purchase_")), [`purchase_${next}`]);
+      assert.ok(told("fake_analytics").includes(`refund_${theirs}_9${theirs}`), "the refund reaches analytics");
+      assert.ok(!told("fake_marketing").concat(told("fake_analytics")).includes(`purchase_${mine}`), "the erased order is sent nowhere");
+
+      // The identity graph holds nothing of the erased buyer again, and its record of the other's order has the refund.
+      const graph = await t.pool.query("select 1 from cdp_identities where workspace_id = $1 and id_value_norm = any($2)",
+        [workspaceId, ["7001", ...personKeys({ identity: { instance_id: null, session_id: null, user_id: null }, traits: { email: "buyer-a@example.com" } }).map((k) => k.slice(3))]]);
+      assert.equal(graph.rowCount, 0);
+      // The graph's order record is written when an order is paid and holds no refunds, so it stays; the refund is in the graph's events.
+      assert.deepEqual((await commerce()).slice(0, theirCommerce.length), theirCommerce);
+      if (cdp) {
+        assert.deepEqual(theirCommerce.map((row) => row.total_minor), [2500]);
+        const refunds = await t.pool.query("select 1 from cdp_events c where c.workspace_id = $1 and to_jsonb(c)::text like $2", [workspaceId, `%refund_${theirs}_9${theirs}%`]);
+        assert.ok(refunds.rowCount, "the refund is in the graph");
+      }
+
+      // The server's orders and refunds: event id, buyer, value, consent.
+      const stored = (await t.pool.query(
+        `select event_id, payload->'identity'->>'user_id' as buyer, payload->'properties'->>'value_minor' as value, consent_scope, person_keys, customer_ref, checkout_ref, payload from events
+         where workspace_id = $1 and trust = 2 order by event_id`, [workspaceId])).rows;
+      assert.deepEqual(stored.map((r) => [r.event_id, r.value]), [[`purchase_${mine}`, "2500"], [`purchase_${theirs}`, "2500"], [`purchase_${next}`, "2500"], [`refund_${theirs}_9${theirs}`, "500"]]);
+      const [again, , bought] = stored;
+      assert.deepEqual([again.buyer, again.consent_scope, again.person_keys], [null, "unknown", []], "only the money of the erased order comes back");
+      assert.deepEqual([again.customer_ref, again.checkout_ref, again.payload.properties.checkout_id], [null, null, undefined]);
+      // An order that arrives first is stored before any consent, without its customer ID.
+      assert.deepEqual([bought.buyer, bought.consent_scope], [orderFirst ? null : "7002", "marketing"]);
+      assert.ok(bought.person_keys.includes("iid:shared_browser"), "the shared browser is not blocked");
+      assert.equal(bought.payload.traits.email, undefined);
+
+      // The hash of the erased buyer's email, the address and the customer ID.
+      const erasedKeys = [...personKeys({ identity: { instance_id: null, session_id: null, user_id: null }, traits: { email: "buyer-a@example.com" } }), "uid:7001", "buyer-a@"];
+      const copy = [[`purchase_${theirs}`, "2500", "analytics"], [`purchase_${next}`, "2500", "marketing"], [`refund_${theirs}_9${theirs}`, "500", "analytics"]];
+      // The copy that was redacted, after its next backfill, and an empty one filled from the start.
+      const rebuilt = await createTestClickHouse();
+      try {
+        for (const [database, label] of [[target, "the redacted copy"], [rebuilt!.target, "a full backfill"]] as const) {
+          await backfillEvents(t.deps.db, database, { workspaceId });
+          const rows = await chRows(database, `SELECT event_id, value_minor, consent_scope FROM events FINAL WHERE workspace_id = '${workspaceId}' AND trust = 2 ORDER BY event_id`);
+          assert.deepEqual(rows, copy, label);
+          const all = JSON.stringify([
+            (await t.pool.query("select payload, person_keys from events where workspace_id = $1", [workspaceId])).rows,
+            await chRows(database, `SELECT person_keys, user_id, properties_json FROM events WHERE workspace_id = '${workspaceId}'`),
+          ]);
+          for (const erased of erasedKeys) assert.ok(!all.includes(erased), `${erased} in ${label}`);
+        }
+      } finally {
+        await rebuilt!.drop();
+      }
+    });
+  }
+
+  it("keeps nothing of a buyer the general erasure removed, when the shop sends their order again", async () => {
+    const live = { ...t.deps, cdpEnabled: false };
+    app = createApp({ ...live, shopifyShellSecret: SECRET });
+    const { slug, workspaceId, paid, refunded } = await sharedStore(2300, []);
+    const erased = await t.call("POST", `/admin/v1/workspaces/${slug}/erasures`, { admin: true, body: { user_id: "7001" } });
+    assert.equal(erased.status, 200, erased.text);
+    await paid("9301", 7001);
+    await refunded("9301");
+    const rows = (await t.pool.query("select event_id, payload->'properties'->>'value_minor' as value, person_keys, customer_ref, checkout_ref from events where workspace_id = $1 order by event_id", [workspaceId])).rows;
+    assert.deepEqual(rows.map((r) => [r.event_id, r.value]), [["purchase_9301", "2500"], ["refund_9301_99301", "500"]]);
+    for (const r of rows) assert.deepEqual([r.person_keys, r.customer_ref, r.checkout_ref], [[], null, null]);
+  });
 });

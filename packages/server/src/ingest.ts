@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { MONEY_EVENT_NAMES } from "@archwayai/connections-sdk";
-import { applyConsentGate, ConsentBlock, consentFromCategories, effectiveScope, firstUnstorable, hasStatedConsent, legacyPersonKeyAliases, parseEvent, personKeys, sourceTrust } from "@archwayai/connections-spec";
-import type { ArchwayEvent, ConsentScope, NormalizeDefaults } from "@archwayai/connections-spec";
+import { applyConsentGate, ConsentBlock, consentFromCategories, effectiveScope, firstUnstorable, hasStatedConsent, legacyPersonKeyAliases, parseEvent, personKeys, personKeysOf, sourceTrust } from "@archwayai/connections-spec";
+import type { ArchwayEvent, ConsentScope, NormalizeDefaults, PersonSubject } from "@archwayai/connections-spec";
 import { and, desc, eq, gte, lt, lte, ne, or, sql, type SQL } from "drizzle-orm";
 import { matchesCommerceId } from "./db/commerce.ts";
 import type { Deps } from "./deps.ts";
@@ -181,13 +181,43 @@ export const storeEngineEvent = (deps: Deps, source: SourceRow, parsed: ArchwayE
     const item: { event: ArchwayEvent; stated: boolean; blocked?: BlockedContract } = { event: parsed, stated: ownConsent };
     const result = plan ? (await enforceTrackingPlan(tx, source, plan, [item], nowOf(tx)))[0]! : item;
     const { event } = result;
+    const order = source.name === SHOPIFY_SHELL_SOURCE_NAME && (event.event_name === "purchase" || event.event_name === "refund");
+    const storable = async (e: ArchwayEvent) => (order ? withoutErasedIdentity(tx, source.workspaceId, e) : e);
     if (result.blocked && (!ownConsent || effectiveScope(event.consent) === "marketing")) {
-      return storeAndRouteIn(tx, source, event, ownConsent, undefined, undefined, { blocked: result.blocked });
+      return storeAndRouteIn(tx, source, await storable(event), ownConsent, undefined, undefined, { blocked: result.blocked });
     }
     await acquireCorrelationLocks(tx, source.workspaceId, correlationKeysFor(event));
     const inherited = await inheritFromBrowser(tx, source, event, ownConsent);
-    return storeAndRouteIn(tx, source, inherited, ownConsent, undefined, undefined, { blocked: result.blocked });
+    return storeAndRouteIn(tx, source, await storable(inherited), ownConsent, undefined, undefined, { blocked: result.blocked });
   });
+
+/**
+ * A shop's order or refund is money that happened, so it is never refused for an erased identity: the identifiers an erasure
+ * blocked are dropped instead. The erased buyer's own order keeps only what the money needs: no identity, no consent and
+ * nothing that links it to a browser. Looked at before the consent gate, which would keep a hash of a removed customer ID.
+ */
+async function withoutErasedIdentity(tx: Deps, workspaceId: string, event: ArchwayEvent): Promise<ArchwayEvent> {
+  const { user_id, instance_id } = event.identity;
+  const { email, ...traits } = event.traits ?? {};
+  // Locked first, so an erasure cannot block one of these between this look and the store.
+  await acquireErasureLocks(tx.db, erasureGuardsForKeys(workspaceId, personKeysOf({ user_id, instance_id, email })).lockKeys);
+  const erased = (subject: PersonSubject) => hasAnyErasureTombstone(tx.db, workspaceId, erasureGuardsForKeys(workspaceId, personKeysOf(subject)).tombstoneHashes);
+  const userGone = await erased({ user_id });
+  const emailGone = await erased({ email });
+  // A guest order under an erased email is the erased buyer's too.
+  if (userGone || (!user_id && emailGone)) {
+    const { checkout_id: _checkout, ...properties } = event.properties;
+    return { ...event, identity: { instance_id: null, session_id: null, user_id: null }, traits: {}, context: { click_ids: {} }, consent: { scope: "unknown" }, properties };
+  }
+  const browserGone = await erased({ instance_id });
+  if (!emailGone && !browserGone) return event;
+  return {
+    ...event,
+    identity: browserGone ? { instance_id: null, session_id: null, user_id } : event.identity,
+    traits: emailGone ? traits : event.traits,
+    context: browserGone ? { click_ids: {} } : event.context,
+  };
+}
 
 export type PreloadedTrackingPlan = {
   readonly loaded: true;

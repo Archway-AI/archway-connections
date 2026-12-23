@@ -4,7 +4,7 @@ import { eq, sql } from "drizzle-orm";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { shopifyErasures, shopifyOrderBodies, shopifyShops } from "../db/schema.ts";
-import { eraseAnonymousVisits, eraseOrders, erasePerson, eraseWorkspace, linkedOrderIds, type ErasureScope } from "../lifecycle.ts";
+import { eraseAnonymousVisits, eraseBrowserVisits, eraseOrders, erasePerson, eraseWorkspace, linkedOrderIds, type ErasureScope } from "../lifecycle.ts";
 import { ERASURE_SWEEP_DELAY_MS } from "../worker.ts";
 import type { PersonSubject } from "@archwayai/connections-spec";
 import { errorFacts } from "../safe-error.ts";
@@ -71,10 +71,12 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
   if (!shop) return;
   const { subject, orderIds } = JSON.parse(unseal(job.payloadSealed!, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys })) as CustomerRedaction;
   if (job.swept) {
-    // Copies only, asked about everything the first pass deleted: Postgres may by now hold newer data of this buyer.
+    // Asked about everything the first pass deleted: Postgres may by now hold newer data of this buyer.
     const scope = openScope(deps, job.scopeSealed);
     const { personKeys = [], eventIds = [] } = scope ?? {};
     const receivedBefore = scope && new Date(scope.before);
+    // What the buyer's browsers sent late, from before the redaction. Anonymous events only, as in the first pass.
+    if (receivedBefore) await eraseBrowserVisits(deps, job.workspaceId, personKeys.filter((k) => k.startsWith("iid:")), undefined, receivedBefore);
     // Only the buyer's own orders. The recorded event IDs also hold visits of a shared browser, another buyer's among them.
     const swept = [...new Set([...orderIds, ...(scope?.orderIds ?? [])])];
     for (const sink of deps.erasureSinks ?? []) {
