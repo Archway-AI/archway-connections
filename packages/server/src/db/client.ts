@@ -73,6 +73,7 @@ export async function runCdpMigrations(db: Db): Promise<void> {
       { migration: "0012_cdp_v1_1b_traits_and_cohort_outbox.sql" },
       { migration: "0013_cdp_cohort_consent.sql" },
       { migration: "0014_cdp_lists.sql", ddl: CDP_LISTS_SQL },
+      { migration: "0019_cdp_campaigns_parity.sql" },
     ];
     for (const { migration, ddl } of migrations) {
       const claimed = await tx.execute(sql`INSERT INTO cdp_schema_migrations(name) VALUES (${migration})
