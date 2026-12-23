@@ -13,22 +13,16 @@ import { defaultsFor, storeAndRouteIn } from "../ingest.ts";
 import type { SourceRow } from "../ingest.ts";
 import { catalogVariantEvents, CatalogUpsertSchema, productListPrice } from "./catalog-model.ts";
 import type { CatalogEventName, CatalogProduct, StoredVariant } from "./catalog-model.ts";
+import { decodeCursor, encodeCursor, MAX_CURSOR_LENGTH } from "./keyset-cursor.ts";
 
 const CATALOG_SYSTEM_SOURCE_NAME = "__archway_cdp_catalog";
 const CATALOG_MAX_BODY_BYTES = 4 * 1024 * 1024;
-const MAX_CURSOR_LENGTH = 400;
 
 const ListQuerySchema = z.strictObject({
   limit: z.coerce.number().int().min(1).max(100).default(50),
   cursor: z.string().min(1).max(MAX_CURSOR_LENGTH).optional(),
   status: z.enum(["active", "draft", "archived"]).optional(),
 });
-
-const encodeCursor = (productId: string) => Buffer.from(productId, "utf8").toString("base64url");
-function decodeCursor(cursor: string): string | undefined {
-  const productId = Buffer.from(cursor, "base64url").toString("utf8");
-  return productId.length > 0 && encodeCursor(productId) === cursor ? productId : undefined;
-}
 
 export interface CatalogUpsertResult {
   readonly products: { readonly created: number; readonly updated: number; readonly unchanged: number };

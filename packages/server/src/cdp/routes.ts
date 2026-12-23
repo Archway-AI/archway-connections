@@ -48,6 +48,7 @@ import { mountAdminCdpAssetRoutes } from "./assets.ts";
 import { mountAdminCdpCrudRoutes } from "./admin-crud.ts";
 import { mountAudienceCountRoute } from "./audience-count.ts";
 import { mountCatalogRoutes } from "./catalog.ts";
+import { mountCustomObjectRoutes } from "./custom-objects.ts";
 import type { ConfigAuditActor } from "../config-as-code.ts";
 import { loadDataGraph, loadDataGraphSnapshot } from "./data-graph.ts";
 import { errorFacts } from "../safe-error.ts";
@@ -1207,6 +1208,7 @@ export function mountAdminCdpRoutes(
   mountAdminCdpCrudRoutes(admin, deps, workspaceOf, getAuditActor);
   mountIdrRoutes(admin, deps, workspaceOf);
   mountCatalogRoutes(admin, deps, workspaceOf);
+  mountCustomObjectRoutes(admin, deps, workspaceOf);
   mountCohortRoutes(admin, deps, workspaceOf);
   mountTraitRoutes(admin, deps, workspaceOf);
   mountWarehouseRoutes(admin, deps, workspaceOf);

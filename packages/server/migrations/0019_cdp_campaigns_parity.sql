@@ -52,6 +52,37 @@ CREATE INDEX IF NOT EXISTS commerce_product_variants_product_ix
 CREATE INDEX IF NOT EXISTS commerce_product_variants_sku_ix
   ON commerce_product_variants (workspace_id, sku) WHERE sku IS NOT NULL;
 
+-- Merchant custom objects. fields maps a field name to {"type": string|number|integer|boolean|date|datetime, "required": bool};
+-- the records route checks attributes against it and stores a date as YYYY-MM-DD and a datetime as a UTC ISO timestamp.
+CREATE TABLE IF NOT EXISTS cdp_custom_object_types (
+  workspace_id   UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  object_type_id UUID NOT NULL DEFAULT uuidv7(),
+  slug           TEXT NOT NULL CHECK (slug ~ '^[a-z][a-z0-9_]{0,62}$'),
+  name           TEXT NOT NULL CHECK (name = btrim(name) AND length(name) BETWEEN 1 AND 200),
+  fields         JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(fields) = 'object'),
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (workspace_id, object_type_id),
+  UNIQUE (workspace_id, slug)
+);
+
+-- A record linked to a profile is deleted with it (erasure), and moves to the survivor on merge (idr.ts moveMemberships).
+CREATE TABLE IF NOT EXISTS cdp_custom_object_records (
+  workspace_id   UUID NOT NULL,
+  object_type_id UUID NOT NULL,
+  record_id      TEXT NOT NULL CHECK (length(record_id) BETWEEN 1 AND 256),
+  profile_id     UUID,
+  attributes     JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(attributes) = 'object'),
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (workspace_id, object_type_id, record_id),
+  FOREIGN KEY (workspace_id, object_type_id) REFERENCES cdp_custom_object_types (workspace_id, object_type_id) ON DELETE CASCADE,
+  FOREIGN KEY (workspace_id, profile_id) REFERENCES cdp_profiles (workspace_id, profile_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS cdp_custom_object_records_profile_ix
+  ON cdp_custom_object_records (workspace_id, profile_id, object_type_id) WHERE profile_id IS NOT NULL;
+
 
 
 -- ===== Section: journey runtime =====
