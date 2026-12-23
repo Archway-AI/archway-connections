@@ -63,6 +63,10 @@ export type Deps = {
   erasureSinks?: ErasureSink[];
   /** How old (or how far in the future) the signed timestamp of an engine webhook may be. Absent: 7 days. */
   engineReplayWindowMs?: number;
+  /** Tests only: switches one rule of order attribution off, to show that the arrival-order tests notice (order-attribution.ts). */
+  attributionBreak?: "copies" | "linking" | "keys" | "gated" | "untimed" | "closure" | "unguarded" | "reduced" | "bodies" | "overflow" | "projection" | "unreadable" | "ids" | "shapes" | "cartlimit" | "guardkeys" | "oneday" | "numbers" | "onename" | "throws" | "doublecorrect" | "aliases" | "placeholder";
+  /** Tests only: runs in the transaction of the attribution step, after its refusals are written. The lock test puts a lock here to show that it deadlocks. */
+  attributionAfterRefusals?: (tx: Deps) => Promise<void>;
   /** Where alerts go (dead letters, lag, breaker open). Absent: no alerts. */
   notifier?: Notifier;
   /** Optional CDP, Unified JourneyEngine, and In-App / Bell Inbox capability. Default false (routing-only Connections install). */
