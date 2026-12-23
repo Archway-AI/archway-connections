@@ -94,22 +94,36 @@ stopped process is taken again after 15 minutes. A customer request is stored en
 
 A customer redaction also removes the anonymous visits of the browsers that the buyer's events name. Events that
 identify someone else stay, also when they share a browser or an event ID with what is erased. A browser ID or an event
-ID alone never takes a row that names another person, in Postgres or in the copies. It finds the buyer's orders from the request's list and from the customer hash that an order
-keeps when it has no customer ID, so it does not depend on the list.
+ID alone never takes a row that names another person, in Postgres or in the copies. It finds the buyer's orders from the request's list, from the customer ID on the store's own
+orders, and from the customer hash that an order keeps when it has no customer ID, so it does not depend on the list.
+
+With the identity graph on, the same redaction clears the buyer's profiles, identities, graph events and graph orders. A
+browser belongs to one profile, so another buyer's order made on it with no identity can sit on the redacted buyer's
+profile. That row moves to a profile of its own before the buyer's profile is deleted. A profile left with no known
+identity, event or order is deleted. The graph's rows outlast stored events, which retention deletes. For an order older than
+that and stored with no identity, list it in the request: nothing else says it is the buyer's.
 
 A server's order or refund is removed only by its order ID or by a key that names the buyer, not as part of a browser's
 visits. An order stored with no customer ID and no customer hash therefore stays unless the request lists it.
 
 A customer redaction deletes what is held. Afterwards it refuses only the buyer's own customer ID, email and phone,
-never a browser ID, so the browser's later events are stored. A consent choice stated by a browser also stays. With copies outside Postgres configured, the second pass
+never a browser ID, so the browser's later events are stored. A consent choice stated by a browser also stays. The second pass
 (see below) also deletes the anonymous events that the buyer's browsers sent late: those that happened before the first
-pass. Without such a copy there is no second pass, and a late anonymous event stays.
+pass.
 
 An order or refund from the shop is not refused because of an erased identity. It is stored without the erased
 identifiers, so its money is still counted. This also holds for the redacted buyer's own orders, old ones sent again and
 new ones: they are stored with the order number, amounts and items, and no customer ID, contact details, browser or
 consent, so they are sent to no destination. Should an order be refused all the same, `order-event` answers
 `503 order_not_stored`, so that Shopify sends it again.
+
+A paid order or a refund is made to fit the event shape before it is checked. An event takes 200 items: the first 200 are
+kept, with `items_truncated` and `items_total` on the event, and the order's totals stay as sent. Long names are shortened.
+An email, phone, ID or SKU that is too long is left out, never cut. Characters the database refuses are removed or replaced.
+
+An order or refund that is still not stored, such as one with no valid amount, writes a `shopify_order_rejected` log line
+at level `error`, with the store, the topic and a code. Alert on it: it is not sent again. A body over 2.5 MiB writes the
+same line with `payload_too_large`.
 
 While a store is being erased, `provision` and `order-event` answer `503 shop_erasing`. The store can be provisioned
 again as a new workspace once the erasure completes. A copy outside Postgres that keeps failing keeps the store in this
@@ -121,7 +135,8 @@ Both sources default to the consent scope `unknown`. An order does not mean the 
 browser event for the same order, the purchase is stored without the buyer's identity or order ID, and marketing
 destinations do not receive it.
 
-The pixel names its completed checkout `purchase_<order id>`, the ID of the paid order's event. Destinations receive one
+The pixel names its completed checkout `purchase_<order id>`, the ID of the paid order's event. The pixel's key cannot use
+that ID for another event, or any `refund_` ID. Destinations receive one
 purchase. It takes the consent of the newest matching checkout event, lowered by any later withdrawal. A purchase that
 already has a consent scope is never raised. The browser's copy stays as `purchase_observed`, which is not sent to
 destinations while the shop's engine source is active, except the observational ones.
@@ -162,8 +177,9 @@ many as `unconvertedRefunds`.
 erasure that fails is tried again until it succeeds, so alert on a growing age and read the `shopify_erasure_failed`
 log lines.
 
-With copies outside Postgres configured, each erasure runs a second time 30 minutes after it first succeeds, to remove
-anything a worker was still writing. The row stays until then, holding the sealed list of what the first pass deleted.
+Each customer redaction runs a second time 30 minutes after it first succeeds, to remove what arrived late. A store
+erasure does so only with copies outside Postgres configured, to remove anything a worker was still writing. The row
+stays until then, holding the sealed list of what the first pass deleted.
 The second pass of a customer redaction asks the copies about that list and the named orders. Its person keys match only
 events received before the first pass, so what arrives later from the same buyer stays. The row does not count in the two
 metrics unless the second pass fails. A `WORKER_LEASE_MS` of 30 minutes or more is refused at startup.

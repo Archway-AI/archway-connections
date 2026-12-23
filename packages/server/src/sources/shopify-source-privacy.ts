@@ -62,7 +62,9 @@ export function pixelRefusal(raw: unknown, event: ArchwayEvent): { path: string;
     return { path: "event_name", message: "not_a_pixel_event" };
   }
   // An order's ID is for the checkout that completed it: another event under it would make the real one a duplicate.
-  if (event.event_id.startsWith("purchase_") && name !== "checkout_completed") return { path: "event_id", message: "reserved_event_id" };
+  // A refund comes from the store alone.
+  const reserved = event.event_id.startsWith("refund_") || (event.event_id.startsWith("purchase_") && name !== "checkout_completed");
+  if (reserved) return { path: "event_id", message: "reserved_event_id" };
   return null;
 }
 

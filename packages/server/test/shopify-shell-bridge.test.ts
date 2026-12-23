@@ -421,6 +421,55 @@ describe("Shopify app bridge", () => {
     assert.equal(await held(), 0);
   });
 
+  it("keeps a paid order that has more lines, longer text or worse characters than an event takes", async () => {
+    const line = (i: number) => ({ product_id: 1000 + i, variant_id: 2000 + i, sku: `SKU-${i}`, title: `Item ${i}`, quantity: 1, price: "1.00" });
+    const lines = Array.from({ length: 250 }, (_, i) => line(i));
+    const nul = String.fromCharCode(0);
+    const half = String.fromCharCode(0xd800);
+    Object.assign(lines[0]!, { title: `${"x".repeat(511)}\u{1f600}`, sku: "s".repeat(200) });
+    Object.assign(lines[1]!, { title: `Bad${nul}name${half}`, quantity: 5_000_000 });
+    const body = order("8801", {
+      total_price: "250.00", line_items: lines, email: `${"e".repeat(330)}@example.com`,
+      customer: { id: 7001, first_name: `Jo${nul}${"o".repeat(150)}`, last_name: `Smith${half}` },
+    });
+    const res = await paid(A, body);
+    assert.equal(res.status, 200);
+    assert.equal(res.json.status, "accepted", JSON.stringify(res.json));
+    const [stored] = (await eventsOf(A)).filter((e) => e.event_id === "purchase_8801");
+    const { properties } = stored.payload;
+    assert.equal(properties.value_minor, 25000);
+    assert.equal(properties.order_total_minor, 25000);
+    assert.equal(properties.items.length, 200);
+    assert.equal(properties.items_truncated, true);
+    assert.equal(properties.items_total, 250);
+    assert.equal(properties.items[0].name, "x".repeat(511), "no half of a pair is left");
+    assert.equal(properties.items[0].sku, undefined, "a cut SKU would name another");
+    assert.equal(properties.items[1].name, "Badname\ufffd");
+    assert.equal(properties.items[1].quantity, 100_000);
+    const refund = await refunded(A, transaction("8801", "88011"));
+    assert.equal(refund.json.status, "accepted", JSON.stringify(refund.json));
+  });
+
+  it("writes an alertable line, with no buyer data, for every order or refund it rejects", async () => {
+    const lines: Record<string, unknown>[] = [];
+    const on = createApp({ ...t.deps, shopifyShellSecret: SECRET, log: (line) => lines.push(line) });
+    const send = (topic: string, body: string) => post("order-event", { ...A, topic, body }, { on });
+    const rejected = () => lines.filter((l) => l.msg === "shopify_order_rejected");
+    const unpriced = await send("orders/paid", order("8802", { total_price: "not money" }));
+    assert.equal(unpriced.json.status, "rejected");
+    const mixed = await send("order_transactions/create", `{"id":88021,"order_id":8802,"kind":"refund","status":"success","amount":"-5.00","currency":"USD"}`);
+    assert.equal(mixed.json.status, "rejected");
+    assert.equal((await send("orders/paid", "not json")).status, 400);
+    assert.deepEqual(rejected().map((l) => [l.level, l.shopId, l.topic, l.code]), [
+      ["error", A.shopId, "orders/paid", "invalid_event"],
+      ["error", A.shopId, "order_transactions/create", "refund_invalid_amount"],
+      ["error", A.shopId, "orders/paid", "invalid_order_body"],
+    ]);
+    assert.ok(!JSON.stringify(lines).includes("example.com"));
+    assert.equal((await send("orders/paid", order("8803"))).json.status, "accepted");
+    assert.equal(rejected().length, 3);
+  });
+
   it("erases a whole store and nothing else", async () => {
     const workspaceId = await workspaceOf(A);
     const before = (await eventsOf(B)).length;

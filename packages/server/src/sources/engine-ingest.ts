@@ -1,5 +1,7 @@
 // What happens to an authenticated engine-shaped payload: map it, validate it, store it, or record why not. The engine
 // route and the Shopify app bridge both end here, after each has done its own authentication and freshness check.
+import { fitShopifyOrder } from "./shopify-order-fit.ts";
+import { SHOPIFY_SHELL_SOURCE_NAME } from "./shopify-source-names.ts";
 import { parseEvent } from "@archwayai/connections-spec";
 import type { Deps } from "../deps.ts";
 import { engineRejections } from "../db/schema.ts";
@@ -35,7 +37,9 @@ export async function ingestEnginePayload(
   const mapped = engineEventFrom(topic, payload, now);
   if (!mapped) return reject("unmapped_payload", "payload does not map to an event", extractEngineIds(topic, payload));
   if ("rejected" in mapped) return reject(mapped.code, mapped.rejected, { orderId: mapped.orderId, refundId: mapped.refundId });
-  const parsed = parseEvent(mapped.event, defaultsFor(source, {}, deps));
+  // A store's own order or refund is made to fit, not refused.
+  const event = source.name === SHOPIFY_SHELL_SOURCE_NAME ? fitShopifyOrder(mapped.event) : mapped.event;
+  const parsed = parseEvent(event, defaultsFor(source, {}, deps));
   if (!parsed.ok) {
     const safePaths = [...new Set(parsed.issues.map((i) => i.path).filter((p) => p && /^[a-z0-9_]+(?:\.[a-z0-9_]+)*$/i.test(p)))].slice(0, 6);
     const safeMsg = safePaths.length > 0 ? `invalid event payload (${safePaths.join(", ")})` : "invalid event payload";

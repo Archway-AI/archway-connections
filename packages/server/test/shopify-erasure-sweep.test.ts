@@ -217,7 +217,8 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
       // Before anything is erased the copy holds B's server rows, merged or not.
       const theirCopy = await chRows(target, `SELECT event_id FROM events FINAL WHERE workspace_id = '${workspaceId}' AND trust = 2 AND (position(event_id, '${theirs}') > 0 OR event_id = 'purchase_${pruned}') ORDER BY event_id`);
       assert.deepEqual(theirCopy.map(([id]) => id), [`purchase_${pruned}`, `purchase_${theirs}`, `refund_${theirs}_9${theirs}`]);
-      const theirLog = before.log.filter((line) => line.includes(theirs));
+      // Each line is a delivery ID, which is random, and an event ID.
+      const theirLog = before.log.filter((line) => line.split(" ")[1]!.includes(theirs));
       assert.ok(theirLog.length >= 2, "the other buyer's deliveries are logged");
 
       let stopped = false;
@@ -240,7 +241,7 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
       const older = [`purchase_${pruned}`, "\\N", "900"];
       // The identity graph's own record of orders.
       const commerce = async () => (await t.pool.query("select to_jsonb(o) as row from commerce_orders o where workspace_id = $1 order by 1", [workspaceId])).rows
-        .map((r) => JSON.stringify(r.row)).filter((row) => row.includes(theirs));
+        .filter((r) => r.row.order_id === theirs).map((r) => r.row);
       const theirOrders = await commerce();
       const check = async (when: string) => {
         const [pg, copy] = [await inPostgres(), await inClickHouse()];
@@ -311,7 +312,7 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
       assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(Date.now() + 60 * 60_000) }), { done: 1, failed: 0 });
       assert.deepEqual(await late(), { postgres: [`later_view_${i}_3`], clickhouse: [`later_view_${i}_3`] });
       const commerce = async () => (await t.pool.query("select to_jsonb(o) as row from commerce_orders o where workspace_id = $1 order by 1", [workspaceId])).rows
-        .map((r) => r.row as Record<string, unknown>).filter((row) => JSON.stringify(row).includes(theirs));
+        .map((r) => r.row as Record<string, unknown>).filter((row) => row.order_id === theirs);
       const theirCommerce = await commerce();
 
       const sentBefore = t.vendor.requests.length;
