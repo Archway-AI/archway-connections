@@ -3,6 +3,7 @@ import { alertConfigFromEnv, evaluateAlerts } from "./alerts.ts";
 import { HttpCampaignsChannelActionPort } from "./cdp/campaigns-channel-port.ts";
 import { newJourneyWorkerId, runJourneyWorkerCycle } from "./cdp/journey-worker.ts";
 import { materializeWorkspaceCdp } from "./cdp/materializer.ts";
+import { computeScores } from "./cdp/scores.ts";
 import { workspaces } from "./db/schema.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import { exportDeliveryLog } from "./sinks/clickhouse-log.ts";
@@ -103,6 +104,8 @@ export async function runWorkerProcess(deps: Deps, close: () => Promise<void>, e
     }
   }
 
+  startScoresRefresh(deps, env, abort.signal, scheduleNonOverlapping);
+
   let stopping = false;
   const stop = (signal: string) => {
     if (stopping) { console.log(JSON.stringify({ msg: "second signal, exiting now", signal })); process.exit(1); }
@@ -121,4 +124,56 @@ export async function runWorkerProcess(deps: Deps, close: () => Promise<void>, e
   await new Promise<void>((r) => ops.close(() => r()));
   await close();
   console.log(JSON.stringify({ msg: "worker stopped" }));
+}
+
+/** CDP_SCORES_INTERVAL_MS turns the scheduled score refresh on. Unset, zero, negative, or CDP off means no refresh. */
+export function scoresRefreshIntervalMs(env: Record<string, string | undefined>, cdpEnabled: boolean): number | undefined {
+  const every = numFromEnv(env, "CDP_SCORES_INTERVAL_MS");
+  return cdpEnabled && every !== undefined && every > 0 ? Math.max(10_000, every) : undefined;
+}
+
+interface ScoresRefreshHooks {
+  readonly workspaceIds?: () => Promise<string[]>;
+  readonly compute?: (deps: Deps, workspaceId: string) => Promise<unknown>;
+}
+
+/** Recomputes the CDP scores of every workspace in turn. One workspace failing is logged and does not stop the rest. */
+export async function refreshWorkspaceScores(
+  deps: Deps,
+  signal: AbortSignal,
+  { workspaceIds = async () => (await deps.db.select({ id: workspaces.id }).from(workspaces)).map((w) => w.id), compute = computeScores }: ScoresRefreshHooks = {},
+): Promise<{ refreshed: number; failed: number }> {
+  const result = { refreshed: 0, failed: 0 };
+  let ids: string[];
+  try {
+    ids = await workspaceIds();
+  } catch (e: unknown) {
+    deps.log?.({ level: "warn", msg: "cdp scores refresh could not list workspaces", ...errorFacts(e) });
+    return result;
+  }
+  for (const id of ids) {
+    if (signal.aborted) break;
+    try {
+      await compute(deps, id);
+      result.refreshed++;
+    } catch (e: unknown) {
+      result.failed++;
+      deps.log?.({ level: "warn", msg: "cdp scores refresh workspace failed", workspace_id: id, ...errorFacts(e) });
+    }
+  }
+  return result;
+}
+
+/** Schedules the refresh when CDP_SCORES_INTERVAL_MS asks for it. Returns whether it did. */
+export function startScoresRefresh(
+  deps: Deps,
+  env: Record<string, string | undefined>,
+  signal: AbortSignal,
+  schedule: (intervalMs: number, run: () => Promise<void>) => void,
+  hooks?: ScoresRefreshHooks,
+): boolean {
+  const every = scoresRefreshIntervalMs(env, deps.cdpEnabled === true);
+  if (every === undefined) return false;
+  schedule(every, async () => { await refreshWorkspaceScores(deps, signal, hooks); });
+  return true;
 }
