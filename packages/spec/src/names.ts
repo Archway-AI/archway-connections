@@ -32,7 +32,7 @@ const checkout = withItems.extend({
 const order = checkout.extend({ order_id: id, currency, value_minor: minor, revenue_minor: minor.optional() });
 const promotion = base.extend({ promotion_id: id.optional(), promotion_name: z.string().max(256).optional(), creative: z.string().max(256).optional(), slot: z.string().max(128).optional() });
 const messaging = base.extend({
-  channel: z.enum(["email", "sms", "push", "in_app", "feed"]).optional(),
+  channel: z.enum(["email", "sms", "whatsapp", "push", "in_app", "feed"]).optional(),
   message_id: id.optional(),
   campaign_id: id.optional(),
   flow_id: id.optional(),
