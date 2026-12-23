@@ -9,7 +9,8 @@ const PIXEL_PROPERTIES = ["currency", "value_minor", "order_total_minor", "items
 const ITEM_FIELDS = ["item_id", "variant_id", "sku", "name", "brand", "category", "variant", "price_minor", "quantity"] as const;
 const EMAIL_OR_PHONE = /@|%40|(\d[\s().-]*){7}/i;
 
-const EMAIL = /[^\s/?#<>()"',;:]+(?:@|%40)[^\s/?#<>()"',;:]+\.[^\s/?#<>()"',;:]+/gi;
+// Bounded lengths, so that a long string costs time in proportion to its length.
+const EMAIL = /[^\s/?#<>()"',;:]{1,64}(?:@|%40)[^\s/?#<>()"',;:]{1,255}\.[^\s/?#<>()"',;:]{1,63}/gi;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** After one of these, a segment with a digit is an order, checkout or account key. */
 const KEY_ROUTES = new Set(["checkouts", "orders", "activate", "reset"]);
