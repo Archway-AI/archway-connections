@@ -77,6 +77,11 @@ import {
   validateWorkspaceConfigV1,
   type ConfigAuditActor,
 } from "./config-as-code.ts";
+import {
+  importCanonicalItems,
+  MAX_CANONICAL_IMPORT_BODY_BYTES,
+  parseCanonicalImportRequestBody,
+} from "./canonical-import.ts";
 
 export const MAX_BODY_BYTES = 512 * 1024;
 export const MAX_ADMIN_BODY_BYTES = 1024 * 1024;
@@ -124,7 +129,9 @@ export function isAdminSurfacePath(rawPath: string): boolean {
     path.startsWith("/admin/v1/") ||
     path === "/metrics" ||
     path === "/v1/config" ||
-    (path.startsWith("/v1/config/") && path !== "/v1/config/schema.json")
+    (path.startsWith("/v1/config/") && path !== "/v1/config/schema.json") ||
+    path === "/v1/import" ||
+    path.startsWith("/v1/import/")
   );
 }
 
@@ -1001,6 +1008,188 @@ export function createApp(deps: Deps) {
   app.all("/v1/config/schema.json", (c) => c.json({ error: "not_found" }, 404));
   app.all("/v1/config", (c) => c.json({ error: "not_found" }, 404));
   app.all("/v1/config/*", (c) => c.json({ error: "not_found" }, 404));
+
+  const importSourceLimiter = new SourceRateLimiter();
+
+  const parseDryRunFlag = (c: Context): { readonly ok: true; readonly dryRun: boolean } | { readonly ok: false } => {
+    const raw = c.req.query("dryRun") ?? c.req.query("dry_run");
+    if (raw === undefined || raw === "") return { ok: true, dryRun: false };
+    const norm = raw.trim().toLowerCase();
+    if (norm === "1" || norm === "true") return { ok: true, dryRun: true };
+    if (norm === "0" || norm === "false") return { ok: true, dryRun: false };
+    return { ok: false };
+  };
+
+  const authenticateHttpWriteKeyForImport = async (
+    c: Context,
+    key: string,
+  ): Promise<{ readonly ok: true; readonly workspaceId: string } | { readonly ok: false; readonly response: Response }> => {
+    const [source] = await deps.db
+      .select()
+      .from(sources)
+      .where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt)))
+      .limit(1);
+    if (!source || source.kind !== "http") {
+      return { ok: false, response: c.json({ error: "unauthorized" }, 401) };
+    }
+    // If the caller also provided a workspace header or query parameter, verify it matches the write key's tenant.
+    const explicitRefs: string[] = [];
+    for (const h of ["x-archway-workspace", "x-archway-workspace-id", "x-workspace-id"] as const) {
+      const v = c.req.header(h);
+      if (v !== undefined) {
+        if (!v.trim()) return { ok: false, response: c.json({ error: "forbidden" }, 403) };
+        explicitRefs.push(v.trim());
+      }
+    }
+    for (const q of [...(c.req.queries("workspace") ?? []), ...(c.req.queries("workspace_id") ?? [])]) {
+      if (!q.trim()) return { ok: false, response: c.json({ error: "forbidden" }, 403) };
+      explicitRefs.push(q.trim());
+    }
+    if (explicitRefs.length > 0) {
+      const targetWsIdLower = source.workspaceId.toLowerCase();
+      for (const ref of explicitRefs) {
+        if (UUID_RE.test(ref)) {
+          if (ref.toLowerCase() !== targetWsIdLower) {
+            return { ok: false, response: c.json({ error: "forbidden" }, 403) };
+          }
+        } else {
+          const resolved = await resolveWorkspaceByRef(deps, ref);
+          if (!resolved || resolved.id.toLowerCase() !== targetWsIdLower) {
+            return { ok: false, response: c.json({ error: "forbidden" }, 403) };
+          }
+        }
+      }
+    }
+    const gate = await importSourceLimiter.take(deps.db, source.id, source.rateLimitPerMinute, nowOf(deps));
+    if (gate.disabled) return { ok: false, response: c.json({ error: "unauthorized" }, 401) };
+    if (!gate.ok) return { ok: false, response: c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) }) };
+    return { ok: true, workspaceId: source.workspaceId };
+  };
+
+  const importTooLarge = (c: Context) =>
+    c.json({ error: "payload_too_large", max_bytes: MAX_CANONICAL_IMPORT_BODY_BYTES }, 413);
+
+  app.post(
+    "/v1/import/canonical-ndjson",
+    bodyLimit({ maxSize: MAX_CANONICAL_IMPORT_BODY_BYTES, onError: importTooLarge }),
+    async (c) => {
+      const dual = rejectDualCredentials(c.req.raw.headers);
+      if (!dual.ok) return c.json({ error: dual.error }, dual.status);
+      const rawAuthHeader = c.req.header("authorization");
+      const rawWriteKeyHeader = c.req.header("x-write-key");
+      if (rawAuthHeader !== undefined && rawWriteKeyHeader !== undefined) {
+        return c.json({ error: "dual_credentials_rejected" }, 400);
+      }
+
+      let workspaceId: string | undefined;
+
+      if (rawWriteKeyHeader !== undefined || rawAuthHeader?.toLowerCase().startsWith("basic ")) {
+        const key = rawWriteKeyHeader !== undefined
+          ? rawWriteKeyHeader.trim()
+          : Buffer.from(rawAuthHeader!.slice(6), "base64").toString("utf8").split(":")[0]?.trim();
+        if (!key) return c.json({ error: "unauthorized" }, 401);
+        const keyAuth = await authenticateHttpWriteKeyForImport(c, key);
+        if (!keyAuth.ok) return keyAuth.response;
+        workspaceId = keyAuth.workspaceId;
+      } else {
+        const adminAuth = await resolveAdminCaller(c);
+        if (adminAuth.ok) {
+          if (adminAuth.principal.localRole === "read_only") {
+            return c.json({ error: "forbidden" }, 403);
+          }
+          const resolveImportAdminWorkspace = async (): Promise<
+            { readonly ok: true; readonly workspaceId: string } | { readonly ok: false; readonly res: Response }
+          > => {
+            if (adminAuth.principal.allowedTenantIds !== "all") {
+              const target = await resolveV1WorkspaceHeaderOrQuery(c, adminAuth.principal, true);
+              return target.ok ? { ok: true, workspaceId: target.workspaceId! } : target;
+            }
+            const extraRefs: string[] = [];
+            for (const h of ["x-archway-workspace", "x-archway-workspace-id", "x-workspace-id"] as const) {
+              const rawVal = c.req.header(h);
+              if (rawVal === undefined) continue;
+              if (!rawVal.trim()) {
+                return {
+                  ok: false,
+                  res: c.json({ error: { code: "WORKSPACE_CONFLICT", message: `${h} header must not be empty` } }, 400),
+                };
+              }
+              extraRefs.push(rawVal.trim());
+            }
+            for (const q of [...(c.req.queries("workspace") ?? []), ...(c.req.queries("workspace_id") ?? [])]) {
+              if (!q.trim()) {
+                return {
+                  ok: false,
+                  res: c.json({ error: { code: "WORKSPACE_CONFLICT", message: "workspace query parameter must not be empty" } }, 400),
+                };
+              }
+              extraRefs.push(q.trim());
+            }
+            if (extraRefs.length === 0) {
+              return {
+                ok: false,
+                res: c.json(
+                  { error: { code: "WORKSPACE_REQUIRED", message: "Provide target workspace via X-Archway-Workspace header or workspace query parameter" } },
+                  400,
+                ),
+              };
+            }
+            const normalizedRefs = extraRefs.map((r) => normalizeUuidLower(r) ?? r);
+            if (new Set(normalizedRefs).size > 1) {
+              return {
+                ok: false,
+                res: c.json(
+                  { error: { code: "WORKSPACE_CONFLICT", message: "Workspace headers and query parameters must match" } },
+                  400,
+                ),
+              };
+            }
+            const ws = await resolveWorkspaceByRef(deps, extraRefs[0]!);
+            if (!ws) return { ok: false, res: c.json({ error: "not_found" }, 404) };
+            return { ok: true, workspaceId: ws.id };
+          };
+          const target = await resolveImportAdminWorkspace();
+          if (!target.ok) return target.res;
+          workspaceId = target.workspaceId;
+        } else if (adminAuth.response.status === 401) {
+          const bearer = extractBearerToken(c.req.raw.headers);
+          if (!bearer) return adminAuth.response;
+          const keyAuth = await authenticateHttpWriteKeyForImport(c, bearer);
+          if (!keyAuth.ok) return keyAuth.response;
+          workspaceId = keyAuth.workspaceId;
+        } else {
+          return adminAuth.response;
+        }
+      }
+
+      const dryRunParsed = parseDryRunFlag(c);
+      if (!dryRunParsed.ok) {
+        return c.json({ error: "invalid_query", message: "dryRun must be 1, 0, true, or false" }, 400);
+      }
+
+      const rawBody = await c.req.text();
+      const parsedBody = parseCanonicalImportRequestBody(c.req.header("content-type"), rawBody);
+      if (!parsedBody.ok) {
+        return c.json(
+          {
+            error: parsedBody.error,
+            message: parsedBody.message,
+            ...(parsedBody.maxRecords !== undefined ? { max_records: parsedBody.maxRecords } : {}),
+          },
+          parsedBody.status,
+        );
+      }
+
+      const summary = await importCanonicalItems(deps, parsedBody.items, {
+        workspaceId,
+        dryRun: dryRunParsed.dryRun,
+      });
+      return c.json(summary, 200);
+    },
+  );
+  app.all("/v1/import/canonical-ndjson", (c) => c.json({ error: "method_not_allowed" }, 405));
+  app.all("/v1/import", (c) => c.json({ error: "not_found" }, 404));
+  app.all("/v1/import/*", (c) => c.json({ error: "not_found" }, 404));
 
   const { flushPendingLinkClicks } = mountPublicLinkRoutes(app, deps);
   app.get("/metrics", async (c) => {
