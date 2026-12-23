@@ -1,7 +1,9 @@
 // A Shopify store's web pixel: its own key, the shopper's consent, and one purchase shared with the paid order.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { after, before, describe, it } from "node:test";
+import { personKeys } from "@archwayai/connections-spec";
 import { createApp } from "../src/app.ts";
 import { runShopifyErasures } from "../src/sources/shopify-shell-erasure.ts";
 import { signShopifyShellRequest } from "../src/sources/shopify-shell-bridge.ts";
@@ -456,6 +458,182 @@ describe("Shopify web pixel", () => {
       const at = (await provision(s.shop)).lastEventAt!;
       assert.ok(Date.now() - Date.parse(at) < MINUTE);
       assert.equal((await provision((await store(false)).shop)).lastEventAt, null);
+    });
+  });
+
+  describe("review findings", () => {
+    const scopeOf = async (shopId: string) => (await purchaseOf(shopId)).map((p) => p.consent_scope);
+    /** A checkout event anyone can write: the store's public key and an order number, without the checkout's token. */
+    const forged = (orderId: string, token?: string, over: Record<string, unknown> = {}) =>
+      checkout("checkout_completed", orderId, "marketing", { data: { checkout: { ...(token ? { token } : {}), order: { id: `gid://shopify/Order/${orderId}` } } }, ...over });
+
+    for (const [what, token] of [["no checkout token", undefined], ["a wrong checkout token", "tok-guess"]] as const) {
+      for (const first of ["browser", "order"] as const) {
+        it(`a pixel event with ${what}, ${first} first, never raises an order`, async () => {
+          const s = await store();
+          const id = first === "browser" ? (token ? "9101" : "9102") : (token ? "9103" : "9104");
+          if (first === "browser") await send(s.key, [forged(id, token)]);
+          assert.equal((await paid(s.shop, id)).status, 200);
+          await drain(t.deps);
+          if (first === "order") await send(s.key, [forged(id, token)]);
+          assert.deepEqual(await scopeOf(s.shopId), ["unknown"]);
+          assert.deepEqual(await told(id), { ads: 0, analytics: 0 });
+        });
+      }
+    }
+
+    it("never raises an order whose payload has no checkout token, or one paid long before the event", async () => {
+      const s = await store();
+      await paid(s.shop, "9110", { checkout_token: null });
+      await send(s.key, [checkout("checkout_completed", "9110", "marketing")]);
+      await paid(s.shop, "9111");
+      await rows("update events set received_at = received_at - interval '8 days' where event_id = 'purchase_9111'");
+      await send(s.key, [checkout("checkout_completed", "9111", "marketing")]);
+      assert.deepEqual(await scopeOf(s.shopId), ["unknown", "unknown"]);
+      assert.deepEqual(await told("9111"), { ads: 0, analytics: 0 });
+    });
+
+    it("keeps a keyed hash of the token, outside the payload, only while the order has no consent", async () => {
+      const s = await store(false);
+      await paid(s.shop, "9120");
+      const refs = () => rows("select checkout_ref, payload from events where event_id = 'purchase_9120' and event_name = 'purchase'");
+      const [stored] = await refs();
+      assert.match(stored.checkout_ref, /^[0-9a-f]{64}$/);
+      assert.ok(!JSON.stringify(stored.payload).includes("tok-9120"));
+      await send(s.key, [checkout("checkout_completed", "9120", "analytics")]);
+      assert.equal((await refs())[0].checkout_ref, null);
+    });
+
+    it("lets the real checkout through after many forged ones", async () => {
+      const s = await store();
+      for (let i = 0; i < 12; i++) await send(s.key, [forged("9130", "tok-guess", { event_id: `sh-forged-${i}`, occurred_at: ago(1000) })]);
+      await send(s.key, [checkout("checkout_completed", "9130", "analytics", { event_id: "purchase_9130", occurred_at: ago(DAY / 2) })]);
+      await paid(s.shop, "9130");
+      assert.deepEqual(await scopeOf(s.shopId), ["analytics"]);
+    });
+
+    it("adds nothing from a forged event to an order that already has consent", async () => {
+      const s = await store();
+      await send(s.key, [checkout("checkout_completed", "9140", "marketing")]);
+      await paid(s.shop, "9140");
+      await send(s.key, [forged("9140", undefined, { event_id: "sh-forged-click", context: { document: { location: { href: "https://shop.example.com/?gclid=forged" } } } })]);
+      assert.ok(!JSON.stringify((await purchaseOf(s.shopId))[0].payload).includes("forged"));
+    });
+
+    for (const scope of ["analytics", null] as const) {
+      it(`redacts an order by customer ID alone, order first, ${scope ?? "no"} consent`, async () => {
+        const s = await store(false);
+        const id = scope ? "9201" : "9202";
+        await paid(s.shop, id);
+        if (scope) await send(s.key, [checkout("checkout_completed", id, scope)]);
+        await refunded(s.shop, id);
+        assert.ok(!JSON.stringify(await events(s.shopId)).includes("7001"));
+        const asked: string[][] = [];
+        const before = t.deps.erasureSinks;
+        t.deps.erasureSinks = [{ name: "copy", erase: async (o: { orderIds?: readonly string[] }) => { asked.push([...(o.orderIds ?? [])]); } }] as never;
+        try {
+          await bridge("redact-customer", { ...s.shop, body: JSON.stringify({ customer: { id: 7001 } }) });
+          assert.deepEqual(await runShopifyErasures(t.deps), { done: 1, failed: 0 });
+          assert.deepEqual((await events(s.shopId)).filter((e) => e.event_id.includes(id)), []);
+          await rows("update shopify_erasures set run_after = now() - interval '1 second'");
+          asked.length = 0;
+          assert.deepEqual(await runShopifyErasures(t.deps), { done: 1, failed: 0 });
+          assert.deepEqual(asked, [[id]]);
+        } finally {
+          t.deps.erasureSinks = before;
+        }
+      });
+    }
+
+    it("redacts a buyer with more events than a statement has parameters", async () => {
+      const s = await store(false);
+      await send(s.key, [visit("analytics", { event_id: "bulk-anon" }), checkout("checkout_completed", "9300", "analytics")]);
+      await paid(s.shop, "9300");
+      const copy = (source: string, id: string) => rows(
+        `insert into events (workspace_id, source_id, event_id, event_name, type, occurred_at, trust, consent_scope, payload, person_keys)
+         select e.workspace_id, e.source_id, ${id}, e.event_name, e.type, e.occurred_at, e.trust, e.consent_scope, e.payload, e.person_keys
+         from events e join shopify_shops h on h.workspace_id = e.workspace_id, generate_series(1, 66000) g where h.shop_id = $1 and e.event_id = $2`,
+        [s.shopId, source]);
+      await copy("bulk-anon", "'bulk-anon-' || g");
+      await copy("purchase_9300", "'refund_9300_' || g || '_' || e.source_id");
+      await bridge("redact-customer", { ...s.shop, body: JSON.stringify({ customer: { id: 7001, email: "buyer@example.com" }, orders_to_redact: [9300] }) });
+      assert.deepEqual(await runShopifyErasures(t.deps), { done: 1, failed: 0 });
+      assert.equal((await events(s.shopId)).length, 0);
+    });
+
+    it("redacts more identified events than a statement has parameters", async () => {
+      const s = await store(false);
+      await paid(s.shop, "9310");
+      await rows("update events set person_keys = $2::text[] where event_id = $1", ["purchase_9310", personKeys({ identity: { user_id: "7001" }, traits: {} } as never)]);
+      await rows(
+        `insert into events (workspace_id, source_id, event_id, event_name, type, occurred_at, trust, consent_scope, payload, person_keys)
+         select workspace_id, source_id, 'bulk-known-' || g, 'custom', type, occurred_at, trust, consent_scope, payload, person_keys
+         from events, generate_series(1, 66000) g where event_id = 'purchase_9310'`);
+      await bridge("redact-customer", { ...s.shop, body: JSON.stringify({ customer: { id: 7001 } }) });
+      assert.deepEqual(await runShopifyErasures(t.deps), { done: 1, failed: 0 });
+      assert.equal((await events(s.shopId)).length, 0);
+    });
+
+    it("takes only the pixel's own events with its public key", async () => {
+      const s = await store(false);
+      const refused = [
+        visit("analytics", { event_name: "refund" }), visit("analytics", { event_name: "subscription_cancelled" }),
+        visit("analytics", { event_name: "identify", type: "identify", userId: "x" }), visit("analytics", { event_name: "alias", type: "alias", previousId: "a", userId: "b" }),
+        visit("analytics", { event_name: "group", type: "group", groupId: "g" }), visit("analytics", { type: "identify" }), visit("analytics", { event: "Order Refunded" }),
+        visit("analytics", { event_id: "purchase_9400" }),
+      ];
+      for (const event of refused) {
+        const res = await send(s.key, [event]);
+        assert.equal(res.json.results?.[0]?.status, "rejected", JSON.stringify(event));
+      }
+      assert.equal((await events(s.shopId)).length, 0);
+      assert.equal((await send(s.key, [checkout("checkout_completed", "9400", "analytics")])).json.results![0]!.status, "accepted");
+      assert.equal((await send(s.key, [withdrawal("denied")])).status, 202);
+    });
+
+    it("masks an email or key in a page path or collection title", async () => {
+      const s = await store(false);
+      const href = (path: string) => ({ document: { location: { href: `https://shop.example.com${path}` }, referrer: `https://shop.example.com${path}` } });
+      const paths: [string, string][] = [
+        ["/account/name@example.com", "/account/redacted"],
+        ["/a/name%2540example.com/b", "/a/redacted/b"],
+        ["/checkouts/cn/Z2NwLXVzLWVhc3QxOjAxSEI/thank-you", "/checkouts/cn/redacted/thank-you"],
+        ["/12345/orders/0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c", "/12345/orders/redacted"],
+        ["/account/reset/123456789012/4f2a9c", "/account/reset/redacted/4f2a9c"],
+        ["/s/3f2504e0-4f89-11d3-9a0c-0305e82c3301", "/s/redacted"],
+        ["/products/the-very-long-handle-of-a-2024-blue-mug", "/products/the-very-long-handle-of-a-2024-blue-mug"],
+        ["/collections/summer-2026", "/collections/summer-2026"],
+      ];
+      for (const [i, [path]] of paths.entries()) await send(s.key, [visit("analytics", { event_id: `path-view-${i}`, context: href(path) })]);
+      await send(s.key, [visit("analytics", { event_id: "titled-view", event_name: "collection_viewed", data: { collection: { id: "1", title: "Gifts for name@example.com today" } } })]);
+      const stored = new Map((await events(s.shopId)).map((e) => [e.event_id, e.payload]));
+      for (const [i, [path, masked]] of paths.entries()) {
+        const context = stored.get(`path-view-${i}`).context;
+        assert.deepEqual([context.page_url, context.referrer], [`https://shop.example.com${masked}`, `https://shop.example.com${masked}`], path);
+      }
+      assert.equal(stored.get("titled-view").properties.title, "Gifts for redacted today");
+    });
+
+    it("has a rollback step that stops every pixel key", async () => {
+      const [a, b] = [await store(false), await store(false)];
+      await rows(await readFile(new URL("../../../docs/rollback-shopify-pixel.sql", import.meta.url), "utf8"));
+      for (const s of [a, b]) assert.equal((await send(s.key, [visit("analytics")])).status, 401);
+      assert.equal((await paid(a.shop, "9500")).status, 200);
+      assert.match(await readFile(new URL("../../../docs/shopify-app-bridge.md", import.meta.url), "utf8"), /rollback-shopify-pixel\.sql/);
+    });
+
+    it("stores an order when Postgres ends the first attempt for a deadlock", async () => {
+      const s = await store(false);
+      await rows("create sequence deadlock_once");
+      await rows(`create function deadlock_once() returns trigger language plpgsql as $$
+        begin if nextval('deadlock_once') = 1 then raise exception 'deadlock' using errcode = '40P01'; end if; return new; end $$`);
+      await rows("create trigger deadlock_once before insert on events for each row execute function deadlock_once()");
+      try {
+        assert.equal((await paid(s.shop, "9600")).status, 200);
+        assert.equal((await purchaseOf(s.shopId)).length, 1);
+      } finally {
+        await rows("drop trigger deadlock_once on events; drop function deadlock_once; drop sequence deadlock_once");
+      }
     });
   });
 });

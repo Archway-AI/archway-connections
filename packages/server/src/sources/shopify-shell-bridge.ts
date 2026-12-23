@@ -221,9 +221,10 @@ async function orderEvent(deps: Deps, limiter: SourceRateLimiter, input: z.infer
   }
   const slot = await limiter.take(deps.db, bound.source.id, bound.source.rateLimitPerMinute, nowOf(deps));
   if (!slot.disabled && !slot.ok) return { limited: slot.retryAfterSec };
-  const payload = parsedObject(input.body);
-  if (!payload) throw new Refusal(400, "invalid_order_body");
-  return inTransaction(deps, async (tx) => {
+  if (!parsedObject(input.body)) throw new Refusal(400, "invalid_order_body");
+  return retryDeadlock(() => inTransaction(deps, async (tx) => {
+    // Parsed for each attempt: the fields removed below are needed again if the transaction runs a second time.
+    const payload = parsedObject(input.body)!;
     // Shared locks: an uninstall or a redaction waits for this event, and an event after either one sees it.
     const [shopRow] = await tx.db.select().from(shopifyShops).where(eq(shopifyShops.shopId, input.shopId)).for("share");
     if (shopRow?.erasingAt) throw erasing();
@@ -239,7 +240,22 @@ async function orderEvent(deps: Deps, limiter: SourceRateLimiter, input: z.infer
     if (!mapped) return { body: { status: "ignored" } };
     const outcome = await ingestEnginePayload(tx, source, refund ? "refunds/create" : input.topic, mapped, nowOf(tx));
     return { body: outcome.accepted ? outcome.result : outcome.rejection };
-  });
+  }));
+}
+
+/**
+ * Orders of one shop and a redaction can lock the same rows in opposite order. Postgres then ends one transaction, which
+ * changed nothing, so it runs again.
+ */
+async function retryDeadlock<T>(run: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await run();
+    } catch (err) {
+      const facts = errorFacts(err);
+      if (attempt >= 3 || (facts.code !== "40P01" && facts.cause_code !== "40P01")) throw err;
+    }
+  }
 }
 
 async function uninstall(deps: Deps, input: z.infer<typeof InstallationBody>) {

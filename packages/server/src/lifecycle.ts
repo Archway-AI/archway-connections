@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { personKeysOf } from "@archwayai/connections-spec";
 import type { PersonSubject } from "@archwayai/connections-spec";
 import { and, arrayOverlaps, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { orderRefs } from "./sources/shopify-order-refs.ts";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
 import { deliveries, erasureReceipts, events, workspaces } from "./db/schema.ts";
@@ -228,8 +229,9 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
 
   const runErasureTx = async () =>
     inTransaction(deps, async (tx) => {
-      const pgTextArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}`), sql`, `)}]::text[]`;
-      const pgUuidArray = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}::uuid`), sql`, `)}]::uuid[]`;
+      // One parameter for each list: a statement takes at most 65,535, and one person can have more events than that.
+      const pgTextArray = (items: readonly string[]) => sql`${sql.param([...items])}::text[]`;
+      const pgUuidArray = (items: readonly string[]) => sql`${sql.param([...items])}::uuid[]`;
       const { present: hasCdpTables, projection_hashes: hasProjectionHashes, cohorts } = await cdpErasureSchema(tx.db);
 
       const discoverClosure = async (
@@ -411,10 +413,10 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
 
     if (ids.length > 0) {
       const cancelled = await tx.db.update(deliveries).set({ status: "dropped", leaseToken: null, lockedUntil: null, lastError: "erased", lastErrorClass: "drop", updatedAt: now })
-        .where(and(inArray(deliveries.eventRowId, ids), inArray(deliveries.status, ["pending", "in_flight"]))).returning({ id: deliveries.id, sendStartedAt: deliveries.sendStartedAt });
+        .where(and(sql`${deliveries.eventRowId} = ANY(${sql.param(ids)}::uuid[])`, inArray(deliveries.status, ["pending", "in_flight"]))).returning({ id: deliveries.id, sendStartedAt: deliveries.sendStartedAt });
       sending = cancelled.filter((r) => r.sendStartedAt !== null).length;
       cancelledCount = cancelled.length;
-      eventsDeleted = (await tx.db.delete(events).where(inArray(events.id, ids))).rowCount ?? 0;
+      eventsDeleted = (await tx.db.delete(events).where(sql`${events.id} = ANY(${sql.param(ids)}::uuid[])`)).rowCount ?? 0;
     }
     // A split leaves earlier projections on the original profile. For projections
     // written before erasure digests existed, use the matching raw event IDs.
@@ -601,13 +603,13 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
  */
 export async function eraseOrders(deps: Deps, workspaceId: string, orderIds: readonly string[], record?: RecordErasureScope): Promise<number> {
   if (orderIds.length === 0) return 0;
-  const named = sql`(${sql.join(orderIds.map((id) => sql`${id}`), sql`, `)})`;
+  const named = sql`${sql.param([...orderIds])}::text[]`;
   const match = and(
     eq(events.workspaceId, workspaceId),
     or(
-      sql`(octet_length(${events.payload} -> 'properties' ->> 'order_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'order_id' IN ${named})`,
-      inArray(events.eventId, orderIds.map((id) => `purchase_${id}`)),
-      sql`(${events.eventId} LIKE 'refund!_%' ESCAPE '!' AND split_part(${events.eventId}, '_', 2) IN ${named})`,
+      sql`(octet_length(${events.payload} -> 'properties' ->> 'order_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'order_id' = ANY(${named}))`,
+      sql`${events.eventId} = ANY(${sql.param(orderIds.map((id) => `purchase_${id}`))}::text[])`,
+      sql`(${events.eventId} LIKE 'refund!_%' ESCAPE '!' AND split_part(${events.eventId}, '_', 2) = ANY(${named}))`,
     ),
   );
   const eventIds = (await deps.db.select({ eventId: events.eventId }).from(events).where(match)).map((r) => r.eventId);
@@ -615,10 +617,21 @@ export async function eraseOrders(deps: Deps, workspaceId: string, orderIds: rea
   if (eventIds.length === 0) return 0;
   await inTransaction(deps, async (tx) => {
     await record?.(tx, { personKeys: [], eventIds });
-    await tx.db.execute(sql`DELETE FROM delivery_log WHERE workspace_id = ${workspaceId}::uuid AND event_id IN (${sql.join(eventIds.map((id) => sql`${id}`), sql`, `)})`);
+    await tx.db.execute(sql`DELETE FROM delivery_log WHERE workspace_id = ${workspaceId}::uuid AND event_id = ANY(${sql.param(eventIds)}::text[])`);
     await tx.db.delete(events).where(match);
   });
   return eventIds.length;
+}
+
+/**
+ * The order numbers of a Shopify app store's orders that were stored without this customer's ID, found by the keyed hash
+ * those rows keep. A redaction request need not list them.
+ */
+export async function linkedOrderIds(deps: Deps, workspaceId: string, userId: string): Promise<string[]> {
+  const refs = orderRefs(deps, workspaceId, "customer", userId.trim());
+  const rows = await deps.db.select({ eventId: events.eventId }).from(events)
+    .where(and(eq(events.workspaceId, workspaceId), sql`${events.customerRef} = ANY(${sql.param(refs)}::text[])`));
+  return rows.flatMap((r) => (r.eventId.startsWith("purchase_") ? [r.eventId.slice("purchase_".length)] : []));
 }
 
 /**
@@ -633,7 +646,7 @@ export async function eraseAnonymousVisits(
   const named = orderIds.map((id) => `purchase_${id}`);
   const linked = [
     ...(keys.length ? [arrayOverlaps(events.personKeys, keys)] : []),
-    ...(orderIds.length ? [inArray(events.eventId, named), sql`(${events.payload} -> 'properties' ->> 'order_id') = ANY(${sql.param([...orderIds])}::text[])`] : []),
+    ...(orderIds.length ? [sql`${events.eventId} = ANY(${sql.param(named)}::text[])`, sql`(${events.payload} -> 'properties' ->> 'order_id') = ANY(${sql.param([...orderIds])}::text[])`] : []),
   ];
   if (!linked.length) return 0;
   const rows = await deps.db.select({ personKeys: events.personKeys }).from(events)
@@ -650,7 +663,7 @@ export async function eraseAnonymousVisits(
   for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds });
   await inTransaction(deps, async (tx) => {
     await record?.(tx, { personKeys: [], eventIds });
-    await tx.db.execute(sql`DELETE FROM delivery_log WHERE workspace_id = ${workspaceId}::uuid AND event_id IN (${sql.join(eventIds.map((id) => sql`${id}`), sql`, `)})`);
+    await tx.db.execute(sql`DELETE FROM delivery_log WHERE workspace_id = ${workspaceId}::uuid AND event_id = ANY(${sql.param(eventIds)}::text[])`);
     await tx.db.delete(events).where(match);
   });
   return eventIds.length;

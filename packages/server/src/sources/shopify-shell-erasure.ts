@@ -4,7 +4,7 @@ import { eq, sql } from "drizzle-orm";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { shopifyErasures, shopifyOrderBodies, shopifyShops } from "../db/schema.ts";
-import { eraseAnonymousVisits, eraseOrders, erasePerson, eraseWorkspace, type ErasureScope, type RecordErasureScope } from "../lifecycle.ts";
+import { eraseAnonymousVisits, eraseOrders, erasePerson, eraseWorkspace, linkedOrderIds, type ErasureScope, type RecordErasureScope } from "../lifecycle.ts";
 import { ERASURE_SWEEP_DELAY_MS } from "../worker.ts";
 import type { PersonSubject } from "@archwayai/connections-spec";
 import { errorFacts } from "../safe-error.ts";
@@ -73,16 +73,21 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
     const scope = openScope(deps, job.scopeSealed);
     const { personKeys = [], eventIds = [] } = scope ?? {};
     const receivedBefore = scope && new Date(scope.before);
+    // The orders the first pass found by the customer's hash are gone from Postgres. Their event IDs still name them.
+    const swept = [...new Set([...orderIds, ...eventIds.filter((id) => id.startsWith("purchase_")).map((id) => id.slice("purchase_".length))])];
     for (const sink of deps.erasureSinks ?? []) {
-      await sink.erase({ workspaceId: job.workspaceId, personKeys, eventIds, orderIds, ...(receivedBefore ? { receivedBefore } : {}) });
+      await sink.erase({ workspaceId: job.workspaceId, personKeys, eventIds, orderIds: swept, ...(receivedBefore ? { receivedBefore } : {}) });
     }
     return;
   }
   const record = deps.erasureSinks?.length ? keepScope(job.id) : undefined;
+  // The request's orders, and those stored without the customer's ID.
+  const linked = subject.user_id ? await linkedOrderIds(deps, job.workspaceId, subject.user_id) : [];
+  const named = [...new Set([...orderIds, ...linked])];
   // Visits first, while the events that link this buyer's browsers to them still exist.
-  await eraseAnonymousVisits(deps, job.workspaceId, subject, orderIds, record);
+  await eraseAnonymousVisits(deps, job.workspaceId, subject, named, record);
   // Orders next: erasing the person removes the rows that name some of them, but not the ones stored without identity.
-  await eraseOrders(deps, job.workspaceId, orderIds, record);
+  await eraseOrders(deps, job.workspaceId, named, record);
   if (Object.values(subject).some(Boolean)) {
     const erased = await erasePerson(deps, job.workspaceId, subject, "shopify:customers/redact", record);
     if (erased.status !== "completed") throw new Error("shopify_customer_erasure_incomplete");

@@ -53,12 +53,23 @@ runs in a sandbox on the store's own domain, so this needs no preflight and no l
 carry `Access-Control-Allow-Origin: *` without credentials. The key is refused on every other path, a batch holds at most
 10 events, and the source takes 6,000 requests a minute. Each shop has its own window.
 
+The key takes only what the pixel sends: the Shopify customer events `page_viewed`, `product_viewed`, `collection_viewed`,
+`search_submitted`, `product_added_to_cart`, `product_removed_from_cart`, `cart_viewed`, `checkout_started`,
+`checkout_contact_info_submitted`, `checkout_address_info_submitted`, `checkout_shipping_info_submitted`,
+`payment_info_submitted`, `checkout_completed`, and the consent change `consent_updated`. Anything else is rejected. Only
+`checkout_completed` may use an event ID that starts with `purchase_`.
+
 ## What the two sources store
 
 Email, first name and last name are stored only under `marketing` consent. Phone and postal address, country included,
 are never stored. This also holds for a purchase merged from an order and a checkout, and for its refunds. From the pixel
-source only the fields that Shopify's customer events convert to are kept, without a customer ID, and page addresses keep
-only campaign and click parameters. Customer and order IDs stay under `analytics`, so erasure can find the person.
+source only the fields that Shopify's customer events convert to are kept, without a customer ID. For both sources, page
+addresses keep only campaign and click parameters. Email addresses and long keys in a page path, and email addresses in a
+title, are replaced with `redacted`. Customer and order IDs stay under `analytics`, so erasure can find the person.
+
+An order without consent still holds its order number and ID (inside the event ID), amounts, currency and items. It also
+holds two keyed hashes, in columns of the event row: one of the checkout token and one of the customer ID. They are
+pseudonymous and are never sent to a destination or a copy. They are deleted with the row.
 
 A later withdrawal of marketing consent stops further sends to marketing destinations. It does not rewrite events that are
 already stored: their contact details stay until pruning (events older than 90 days by default, where the deployment runs
@@ -82,7 +93,8 @@ stored requests, retries failures with a delay of up to one hour, and resumes th
 stopped process is taken again after 15 minutes. A customer request is stored encrypted and removed when done.
 
 A customer redaction also removes the anonymous visits of the browsers that the buyer's events name. Events that
-identify someone else stay.
+identify someone else stay. It finds the buyer's orders from the request's list and from the customer hash that an order
+keeps when it has no customer ID, so it does not depend on the list.
 
 While a store is being erased, `provision` and `order-event` answer `503 shop_erasing`. The store can be provisioned
 again as a new workspace once the erasure completes. A copy outside Postgres that keeps failing keeps the store in this
@@ -99,9 +111,28 @@ purchase. It takes the consent of the newest matching checkout event, lowered by
 already has a consent scope is never raised. The browser's copy stays as `purchase_observed`, which is not sent to
 destinations while the shop's engine source is active, except the observational ones.
 
-A browser event is matched to an order from 24 hours before to 5 minutes after the order's timestamp. The event named
-`purchase_<order id>` of the shop's own pixel is matched whenever it happened, so a slow payment or a wrong browser clock
-does not lose the choice.
+The pixel's key is public and order IDs can be guessed. So a pixel event counts for an order only if it carries the order's
+own checkout token (`checkout.token` in the event, `checkout_token` in the order), and the event and the order arrived
+within 7 days of each other, by the server's clock. Without that match the event changes nothing on the order: not its
+consent, identity or click IDs. An order whose payload has no `checkout_token` therefore stays `unknown`. Orders made
+outside online checkout, such as point of sale and draft orders, are examples.
+
+A browser event is otherwise matched to an order from 24 hours before to 5 minutes after the order's timestamp. A matching
+`purchase_<order id>` event of the shop's own pixel is used whatever its own timestamp says, so a slow payment or a wrong
+browser clock does not lose the choice.
+
+If `CONNECTIONS_SECRET_KEY` is rotated, the hashes still match while the old key is listed as a previous key.
+
+## Rolling back
+
+A release from before the web pixel does not know the pixel sources. It would accept anything their public keys send. To
+go back to such a release:
+
+1. Stop the Shopify app, or roll it back first. Any provision turns the pixel back on.
+2. Stop Connections.
+3. Run [`rollback-shopify-pixel.sql`](rollback-shopify-pixel.sql) against the database. It disables every
+   `__archway_shopify_pixel` source.
+4. Start the older release.
 
 ## Refunds in the buyer's currency
 

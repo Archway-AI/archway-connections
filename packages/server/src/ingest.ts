@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { MONEY_EVENT_NAMES } from "@archwayai/connections-sdk";
 import { applyConsentGate, ConsentBlock, consentFromCategories, effectiveScope, firstUnstorable, hasStatedConsent, legacyPersonKeyAliases, parseEvent, personKeys, sourceTrust } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope, NormalizeDefaults } from "@archwayai/connections-spec";
-import { and, desc, eq, gte, lt, lte, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, lt, lte, ne, or, sql, type SQL } from "drizzle-orm";
 import { matchesCommerceId } from "./db/commerce.ts";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
@@ -15,7 +15,8 @@ import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasure
 import type { BatchCdpProjection } from "./cdp/bridge.ts";
 import { aliasPreviousPersonKeys, prepareBatchCdpProjection, projectEventsToCdpAndJourneys, projectEventToCdpAndJourneys, recordCdpConsentWithdrawal, resolveBatchCdpProfileIds } from "./cdp/bridge.ts";
 import { SHOPIFY_PIXEL_SOURCE_NAME, SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
-import { restrictShopifyAppEvent } from "./sources/shopify-source-privacy.ts";
+import { orderRef, orderRefs, SHOPIFY_ORDER_PIXEL_MAX_GAP_MS } from "./sources/shopify-order-refs.ts";
+import { pixelRefusal, restrictShopifyAppEvent } from "./sources/shopify-source-privacy.ts";
 import { hasActiveEngineSource, planBatchDeliveries, routeEvent, storedEvent } from "./router.ts";
 import type { DestinationRow, EventRow, EventToPlan, RouteDecision } from "./router.ts";
 import { enforceTrackingPlan } from "./contracts/enforce.ts";
@@ -64,6 +65,7 @@ function prepareEvent(tx: Deps, source: SourceRow, received: ArchwayEvent, state
     : undefined;
   return {
     values: {
+      ...shopifyOrderRefs(tx, source, received, gated, scope),
       workspaceId: source.workspaceId, sourceId: source.id, eventId: gated.event_id, eventName: gated.event_name, type: gated.type,
       occurredAt: new Date(gated.occurred_at), trust: sourceTrust(gated.source), consentScope: scope, consentStated: stated,
       payload: gated as unknown as Record<string, unknown>, personKeys: keys,
@@ -74,6 +76,17 @@ function prepareEvent(tx: Deps, source: SourceRow, received: ArchwayEvent, state
     revocationKeys,
     revocationUids,
     revocationUidTombstoneHashes,
+  };
+}
+
+/** Only what the consent gate removed from a Shopify app order, and only as keyed hashes. */
+function shopifyOrderRefs(tx: Deps, source: SourceRow, received: ArchwayEvent, gated: ArchwayEvent, scope: ConsentScope): { checkoutRef: string | null; customerRef: string | null } {
+  const order = source.name === SHOPIFY_SHELL_SOURCE_NAME && received.event_name === "purchase";
+  const checkout = order && scope !== "analytics" && scope !== "marketing" ? strProp(received.properties, "checkout_id") : undefined;
+  const customer = order && !gated.identity.user_id ? received.identity.user_id?.trim() : undefined;
+  return {
+    checkoutRef: checkout ? orderRef(tx.secretKey, source.workspaceId, "checkout", checkout) : null,
+    customerRef: customer ? orderRef(tx.secretKey, source.workspaceId, "customer", customer) : null,
   };
 }
 
@@ -1025,9 +1038,22 @@ export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: A
   const serverMs = Date.parse(event.occurred_at);
   const windowFrom = new Date(serverMs - TIMELY_BROWSER_BEFORE_MS);
   const windowTo = new Date(serverMs + TIMELY_BROWSER_AFTER_MS);
-  // A Shopify store's pixel names its checkout `purchase_<order id>`, so that event is this order's own whenever it happened.
-  // A payment that settles late, or a wrong browser clock, must not lose the shopper's choice.
-  const sameOrder = source.name === SHOPIFY_SHELL_SOURCE_NAME && event.event_name === "purchase" ? eq(events.eventId, event.event_id) : undefined;
+  // A Shopify store's pixel key is public and order IDs can be guessed. A pixel event counts for an order only if it
+  // carries the order's own checkout token, which only that checkout knows, and arrived near it by the server's clock.
+  let fromPixel: SQL | undefined;
+  let sameOrder: SQL | undefined;
+  if (source.name === SHOPIFY_SHELL_SOURCE_NAME && event.event_name === "purchase") {
+    const [pixel] = await deps.db.select({ id: sources.id }).from(sources)
+      .where(and(eq(sources.workspaceId, source.workspaceId), eq(sources.name, SHOPIFY_PIXEL_SOURCE_NAME)));
+    const proven = pixel && checkoutId ? and(
+      eq(events.sourceId, pixel.id),
+      matchesCommerceId("checkout_id", checkoutId),
+      gte(events.receivedAt, new Date(nowOf(deps).getTime() - SHOPIFY_ORDER_PIXEL_MAX_GAP_MS)),
+    ) : undefined;
+    fromPixel = pixel ? or(ne(events.sourceId, pixel.id), proven) : undefined;
+    // A proven event is this order's own whenever it happened: a late payment must not lose the shopper's choice.
+    sameOrder = proven ? and(proven, eq(events.eventId, event.event_id)) : undefined;
+  }
   const matchClauses = [eq(events.eventId, event.event_id)];
   if (orderId) matchClauses.push(matchesCommerceId("order_id", orderId));
   if (checkoutId) matchClauses.push(matchesCommerceId("checkout_id", checkoutId));
@@ -1047,6 +1073,7 @@ export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: A
       eq(events.workspaceId, source.workspaceId),
       ne(events.sourceId, source.id),
       lt(events.trust, 2),
+      fromPixel,
       or(and(gte(events.occurredAt, windowFrom), lte(events.occurredAt, windowTo), or(...matchClauses)), sameOrder),
     ))
     .orderBy(desc(events.occurredAt))
@@ -1127,8 +1154,14 @@ async function enrichServerPurchaseFromLateBrowser(
     .for("update");
   if (!serverRow) return;
 
+  const fromPixel = source.name === SHOPIFY_PIXEL_SOURCE_NAME;
+  // The same rule as `inheritFromBrowser`: without the order's own checkout token, a pixel event adds nothing to it.
+  if (fromPixel) {
+    const proven = checkoutId && serverRow.checkoutRef && orderRefs(tx, source.workspaceId, "checkout", checkoutId).includes(serverRow.checkoutRef);
+    if (!proven || browserRow.receivedAt.getTime() - serverRow.receivedAt.getTime() > SHOPIFY_ORDER_PIXEL_MAX_GAP_MS) return;
+  }
   const diffMs = browserRow.occurredAt.getTime() - serverRow.occurredAt.getTime();
-  const sameOrder = source.name === SHOPIFY_PIXEL_SOURCE_NAME && serverRow.eventId === browserRow.eventId;
+  const sameOrder = fromPixel && serverRow.eventId === browserRow.eventId;
   if (!sameOrder && (diffMs < -TIMELY_BROWSER_BEFORE_MS || diffMs > TIMELY_BROWSER_AFTER_MS)) return;
 
   const s = storedEvent(serverRow.payload);
@@ -1158,7 +1191,7 @@ async function enrichServerPurchaseFromLateBrowser(
   const gatedMerged = restrictShopifyAppEvent(owner?.name ?? "", applyConsentGate(merged, nextScope), nextScope);
   const mergedKeys = [...new Set([...serverRow.personKeys, ...personKeys(gatedMerged)])];
   const [updated] = await tx.db.update(events)
-    .set({ consentScope: nextScope, payload: gatedMerged as unknown as Record<string, unknown>, personKeys: mergedKeys })
+    .set({ consentScope: nextScope, payload: gatedMerged as unknown as Record<string, unknown>, personKeys: mergedKeys, checkoutRef: null })
     .where(eq(events.id, serverRow.id))
     .returning();
   if (!updated) return;
@@ -1269,7 +1302,9 @@ export async function ingestRaw(
     const parsed = parseEvent(item, parseDefaults);
     const rec = item as { event_id?: unknown; messageId?: unknown } | null | undefined;
     const id = typeof rec?.event_id === "string" ? rec.event_id : typeof rec?.messageId === "string" ? rec.messageId : null;
+    const refused = parsed.ok && source.name === SHOPIFY_PIXEL_SOURCE_NAME ? pixelRefusal(item, parsed.event) : null;
     if (!parsed.ok) results[at] = { event_id: id, status: "rejected", issues: parsed.issues };
+    else if (refused) results[at] = { event_id: id, status: "rejected", issues: [refused] };
     else {
       const event = source.kind === "pixel" && parsed.event.source !== "web" && parsed.event.source !== "ios" && parsed.event.source !== "android"
         ? { ...parsed.event, source: "web" as const }
