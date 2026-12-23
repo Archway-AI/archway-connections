@@ -7,6 +7,7 @@ export const SCORE_KEYS = [
   "engagement_score", "engagement_status", "best_send_hour", "send_time_confidence", "send_time_distribution",
 ] as const;
 
+/** The most rows one scoring call accepts, which is also the WASM frame limit. A workspace has no such limit: it is scored in chunks. */
 export const MAX_SCORING_ROWS = 20_000;
 const SEGMENTS = ["champions", "loyal", "potential_loyalist", "at_risk", "hibernating", "new"] as const;
 const STATUSES = ["active", "cooling", "sunset_candidate"] as const;

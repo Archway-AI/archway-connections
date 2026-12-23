@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { sql } from "drizzle-orm";
 import { computeScores } from "../src/cdp/scores.ts";
@@ -135,6 +135,94 @@ test("requires mixed-currency workspaces to choose a currency and refuses unclas
   const refused = await request({ asOf, currency: "USD" });
   assert.equal(refused.status, 400, refused.text);
   assert.equal(refused.json.error, "unsupported_scoring_graph");
+});
+
+test("scores every profile of a workspace larger than the calibration sample and the chunk size", async (ctx) => {
+  const t = await createTestApp({ cdpEnabled: true });
+  ctx.after(() => t.drop());
+  const w = await seedWorkspace(t, { slug: "scoring-large" });
+  const asOf = "2026-06-26T00:00:00Z";
+  const ids = Array.from({ length: 10 }, () => randomUUID());
+  await t.db.execute(sql`
+    INSERT INTO cdp_profiles (workspace_id, profile_id, created_at)
+    VALUES ${sql.join(ids.map((id) => sql`(${w.workspaceId}::uuid, ${id}::uuid, '2026-01-01')`), sql`, `)}
+  `);
+  // Profile i spends 1000 on its first order and 1000 * (i + 1) on its second, so its mean repeat spend is 1000 * (i + 1).
+  await t.db.execute(sql`
+    INSERT INTO commerce_orders (workspace_id, profile_id, order_id, status, currency, total_minor, created_at)
+    VALUES ${sql.join(ids.flatMap((id, i) => [
+      sql`(${w.workspaceId}::uuid, ${id}::uuid, ${`first-${i}`}, 'paid', 'USD', 1000, '2026-01-02')`,
+      sql`(${w.workspaceId}::uuid, ${id}::uuid, ${`second-${i}`}, 'paid', 'USD', ${1000 * (i + 1)}, '2026-03-01')`,
+    ]), sql`, `)}
+  `);
+  const stored = async () => (await t.db.execute<{ profile_id: string; trait_key: string; value_json: unknown }>(sql`
+    SELECT profile_id, trait_key, value_json FROM cdp_profile_computed_traits
+    WHERE workspace_id = ${w.workspaceId}::uuid ORDER BY profile_id, trait_key
+  `)).rows;
+  const run = (limits?: { sampleSize?: number; chunkSize?: number }) => computeScores(t.deps, w.workspaceId, { asOf }, limits);
+
+  // A sample below the cohort size picks the profiles with the smallest md5 of their id. With fewer than five rows
+  // calibration keeps the default transaction model, so gamma is the sample's mean repeat spend times (q - 1) / p.
+  const sampled = ids.map((id, i) => ({ key: createHash("md5").update(id).digest("hex"), spend: 1000 * (i + 1) }))
+    .sort((a, b) => a.key < b.key ? -1 : 1).slice(0, 4);
+  const expectedGamma = sampled.reduce((sum, row) => sum + row.spend, 0) / sampled.length * 2 / 4;
+  const streamed = await run({ sampleSize: 4, chunkSize: 3 });
+  assert.equal(streamed.scanned, 10);
+  assert.ok(Math.abs(streamed.calibration.gamma - expectedGamma) < 1e-9, `${streamed.calibration.gamma} != ${expectedGamma}`);
+  const rows = await stored();
+  assert.equal(streamed.persisted, rows.length);
+  assert.equal(new Set(rows.map((row) => row.profile_id)).size, 10);
+  assert.equal(rows.filter((row) => row.trait_key === "predicted_aov" && Number(row.value_json) > 0).length, 10);
+  const cached = await t.db.execute<{ traits_cache: Record<string, unknown> }>(sql`
+    SELECT traits_cache FROM cdp_profiles WHERE workspace_id = ${w.workspaceId}::uuid
+  `);
+  assert.ok(cached.rows.every((row) => typeof row.traits_cache.predicted_aov === "number"));
+
+  // The same sample is chosen on every run, and the chunk size does not change a score.
+  const again = await run({ sampleSize: 4, chunkSize: 4 });
+  assert.deepEqual(again.calibration, streamed.calibration);
+  assert.deepEqual(await stored(), rows);
+  assert.deepEqual((await run({ sampleSize: 4, chunkSize: 100 })).calibration, streamed.calibration);
+  assert.deepEqual(await stored(), rows);
+
+  // A sample that holds the whole cohort scores it exactly as one batch would, however the writes are chunked.
+  const whole = await run();
+  const wholeRows = await stored();
+  assert.equal(whole.scanned, 10);
+  assert.notDeepEqual(whole.calibration, streamed.calibration);
+  assert.deepEqual((await run({ sampleSize: 20, chunkSize: 3 })).calibration, whole.calibration);
+  assert.deepEqual(await stored(), wholeRows);
+
+  await assert.rejects(run({ chunkSize: 0 }), RangeError);
+  await assert.rejects(run({ sampleSize: 20_001 }), RangeError);
+});
+
+test("picks one currency for the whole workspace even when each chunk holds a single currency", async (ctx) => {
+  const t = await createTestApp({ cdpEnabled: true });
+  ctx.after(() => t.drop());
+  const w = await seedWorkspace(t, { slug: "scoring-chunk-currency" });
+  const [usd, eur] = [randomUUID(), randomUUID()];
+  const asOf = "2026-06-26T00:00:00Z";
+  await t.db.execute(sql`
+    INSERT INTO cdp_profiles (workspace_id, profile_id, created_at) VALUES
+      (${w.workspaceId}::uuid, ${usd}::uuid, '2026-01-01'), (${w.workspaceId}::uuid, ${eur}::uuid, '2026-01-01')
+  `);
+  await t.db.execute(sql`
+    INSERT INTO commerce_orders (workspace_id, profile_id, order_id, status, currency, total_minor, created_at) VALUES
+      (${w.workspaceId}::uuid, ${usd}::uuid, 'usd-order', 'paid', 'USD', 400, '2026-02-01'),
+      (${w.workspaceId}::uuid, ${eur}::uuid, 'eur-order', 'paid', 'EUR', 200, '2026-02-01')
+  `);
+  const limits = { sampleSize: 1, chunkSize: 1 };
+  await assert.rejects(computeScores(t.deps, w.workspaceId, { asOf }, limits), { code: "ambiguous_currency" });
+  assert.equal((await t.db.execute(sql`SELECT 1 FROM cdp_profile_computed_traits`)).rowCount, 0);
+  const result = await computeScores(t.deps, w.workspaceId, { asOf, currency: "EUR" }, limits);
+  assert.equal(result.scanned, 2);
+  assert.equal(result.currency, "EUR");
+  const aov = (await t.db.execute<{ profile_id: string; value_json: number | null }>(sql`
+    SELECT profile_id, value_json FROM cdp_profile_computed_traits WHERE trait_key = 'predicted_aov'
+  `)).rows;
+  assert.equal(aov.find((row) => row.profile_id === usd)!.value_json, null);
+  assert.ok(Number(aov.find((row) => row.profile_id === eur)!.value_json) > 0);
 });
 
 test("keeps scoring unavailable in router-only mode", async (ctx) => {
