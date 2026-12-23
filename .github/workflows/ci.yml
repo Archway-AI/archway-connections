@@ -35,8 +35,25 @@ jobs:
           --health-interval=5s
           --health-timeout=5s
           --health-retries=15
+      clickhouse:
+        image: clickhouse/clickhouse-server:26.3.62.3
+        env:
+          CLICKHOUSE_DB: connections
+          CLICKHOUSE_USER: connections
+          CLICKHOUSE_PASSWORD: dev
+          # The tests create one database for each test file.
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        ports:
+          - 8123:8123
+        options: >-
+          --ulimit nofile=262144:262144
+          --health-cmd="wget --spider -q http://127.0.0.1:8123/ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=20
     env:
       TEST_DATABASE_ADMIN_URL: postgresql://postgres:dev@127.0.0.1:5432/postgres
+      TEST_CLICKHOUSE_URL: http://127.0.0.1:8123
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
