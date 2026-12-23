@@ -102,11 +102,11 @@ The `cdp-*` run covers migration 0019, scoring, events, consent and profiles, ca
 
 ## Follow-ups and owner actions
 
-0. **Operator: rerun `pnpm test` with PG18 up.** Start the PG18 server for `TEST_DATABASE_ADMIN_URL` again, or point that variable at a fresh cluster. Then rerun `pnpm test` at this head, or at least the suites listed under Result. This is the one check this receipt does not close.
+0. ~~Operator: rerun `pnpm test` with PG18 up.~~ Closed in Round 2 below: the full `pnpm test` passed on the Mac Mini's PG18 with 0 failures.
 1. **Campaigns owner: confirm the contract.** I found no Campaigns contract for these calls in this repo, so the shapes are mine. Confirm `/internal/channels/send` accepts `channel: "sms" | "push"` (no `channel` means email) and push `title`, `body`, `deep_link`. Confirm `/internal/coupons/allocate`: body `{ workspace_id, pool_id, profile_id, flow_id, journey_run_id, node_id, idempotency_key }`, 200 `{ code }`, 404 or 409 for an empty pool, the same code for the same key.
 2. **Deploy owner: set the new variables** where wanted: `CDP_COHORT_SYNC_INTERVAL_MS`, `CDP_JOURNEY_DATE_SWEEP_INTERVAL_MS`. I did not touch `deploy/**`.
 3. **Behavior change: coupon tiles now need a live status.** Before, `assign_coupon` did nothing and logged `advanced`. A journey that relied on that now logs `skipped_draft` until the tile is set live.
-4. **Consent rule split (from `ec0bb22`).** A cookie downgrade keeps an explicit email opt-in for recipient lookup and CRM sync, but the audience compiler and `traits_cache` still drop it. The two updated tests encode this split. Someone should decide whether the compiler should follow.
+4. ~~Consent rule split (from `ec0bb22`).~~ Closed in Round 2: the audience compiler and `traits_cache` now follow the recipient lookup. See Round 2, item 3.
 5. **Scoring (`33e2fbc`).** `predicted_aov` is 0 for a one-order buyer when the calibration sample has no spend in the chosen currency. A null might be better.
 6. **Date sweep limits.** It uses the UTC day. A day with no sweep is not made up. It scans the profiles of each date journey (no index on the attribute). When one profile has two records due on the same day, the second enrolls only if the first run has ended.
 7. **Manual enrollment.** `PostgresJourneyRunner.enroll` (admin enroll route) still writes `entry_seq = 1` with no re-entry. A second manual enroll of the same profile fails on the unique key, as before.
@@ -115,6 +115,48 @@ The `cdp-*` run covers migration 0019, scoring, events, consent and profiles, ca
 
 ## Not checked
 
-- The non-CDP server suites that run after `shopify-pixel.test.ts` in `pnpm test` (the database outage). Every `cdp-*` suite and security-hardening passed at this head in a separate run (203 of 203).
+- ~~The non-CDP server suites that run after `shopify-pixel.test.ts`.~~ They ran in Round 2 (full `pnpm test`, 0 failures).
 - No call against a real Campaigns service. All port tests use a recording fetch.
 - No load test of the date sweep or of audience enrollment on large workspaces.
+
+## Round 2: fixes for the independent review (`VERDICT-w0d.md`)
+
+Host: Mac Mini M6, native PG18 at `127.0.0.1:54418`. Round 2 starts at `48558e8`. I did not have `VERDICT-w0d.md` itself, so I worked from the findings as stated in the task.
+
+### What changed
+
+1. **Blocking #1: RFM score above 5.** `quintileAmong` returned 6 for an out-of-sample profile above every calibration value, so `rfm_monetary eq 5` missed the top spenders in workspaces over 20,000 profiles. It is now clamped to 1-5 (`packages/cdp/src/scoring.ts`). The regression test scores a maximum and a minimum profile through the chunked path (`scoring.test.ts`). It failed with `6 !== 5` before the fix.
+2. **Blocking #2: legacy 10-digit phone hash.** Writes still use the canonical E.164 hash. New `legacyPhoneHashCandidates` and `legacyPhonePersonKeys` in `packages/spec/src/person.ts` add the bare 10-digit hash for US/CA numbers, for read and guard paths only.
+   - Erasure tombstones: event ingest, profile upsert and the endpoint consent route also check the legacy `ph:` hash, so a legacy tombstone still refuses `+1 (555) 123-4567` and `5551234567`.
+   - Withdrawal: the router withdrawal, the CDP withdrawal and cohort revocation also match the legacy key.
+   - Stitching: the ordered projection and `/profiles/resolve` match a legacy `phone_hash` identity and prefer the canonical one. The bulk projection adds the legacy hash to its existing single identity query (no extra queries) and sends only events that match a legacy identity to the ordered path.
+   - Tests, in `cdp-campaigns-parity.test.ts`: four cases (legacy tombstone, stitching with no duplicate profile, canonical preferred, withdrawal). Three failed before the fix; "canonical preferred" passes either way because it guards a preference.
+3. **Consent alignment (`ec0bb22`).** On email, sms and push, an explicit consent row now stands through a cookie withdrawal in the audience compiler's `consent` node and in `traits_cache.email_subscribed`. A grant that cookie consent wrote (`v1_consent`) still ends with the cookie, and a cookie non-grant row on those channels is ignored, as in recipient lookup. New test: recipient lookup, `traits_cache` and audience membership agree for an explicit opt-in and for a cookie-only grant. It failed on `traits_cache` before the fix.
+4. **Relative date operators on a timestamp column.** `in_last_hours`, `more_than_days_ago` and `birthday_in_next_days` now work on `created_at`, `updated_at` and `suppressed_at` of `cdp_profiles` when the Data Graph declares them as `timestamp` (before, only JSON attributes worked). Test in `cdp-audience-ir-parity.test.ts`. I did not run it red against the old code.
+5. **`fields.ts` / `field-definitions.ts`.** No change. Their existing unit tests pass, so `purchase` and `refund` stay aligned.
+
+### Test changes that follow from the new consent rule
+
+- `audience-ir-legacy.test.ts`: the four Postgres `default/consent/*` golden digests were re-recorded (email consent SQL changed on purpose). The ClickHouse digests and `consent_analytics` are unchanged.
+- `cdp-consent-cte.test.ts`: fixture grants now carry the cookie source `v1_consent`, because those tests model cookie withdrawals. Explicit unsubscribes stay plain rows.
+- `cdp-activation.test.ts` ("first of two scheduled downgrades"): the expected state after a cookie downgrade is now `[true, true, false, true]`. The audience and trait keep the explicit email opt-in, like the recipient.
+
+### Verification (final tree)
+
+```
+$ pnpm typecheck       pass
+$ pnpm lint            pass
+$ pnpm test:unit       tests 863, pass 863, fail 0
+$ env TEST_DATABASE_ADMIN_URL=postgresql://postgres:dev@127.0.0.1:54418/postgres \
+      TEST_DATABASE_URL=postgresql://postgres:dev@127.0.0.1:54418/postgres pnpm test
+  tests 1644, suites 224, pass 1643, fail 0, cancelled 0, skipped 1, duration 110 s
+```
+
+The one skipped test was already skipped in Round 1. An earlier Round 2 run found five failures caused by my first version of these changes: two query-budget tests (forcing the ordered path for every US/CA phone) and three consent fixtures. I fixed those as described above and reran the whole suite.
+
+### Remaining
+
+- **ClickHouse consent node.** The ClickHouse compiler has no `source` column to filter on, so its `consent` node still drops an explicit opt-in on a cookie withdrawal. Postgres is aligned.
+- **Cookie-only grants and the router.** A cookie grant ends in `traits_cache` and in audiences only through a router withdrawal row, which needs an event that names the browser (`instance_id`). Recipient lookup also reads `cdp_consent_transitions`. I did not unify those evidence sources.
+- **Bulk phone events.** An event whose US/CA phone has a legacy identity now takes the ordered path (slower than bulk). Others are unchanged.
+- **Not pushed or merged.** The commit is local on `review/w0d-cdp-campaigns-parity`.

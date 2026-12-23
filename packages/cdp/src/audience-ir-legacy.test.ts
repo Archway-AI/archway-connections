@@ -1,5 +1,7 @@
 // Pins the compiled SQL of AudienceIR that predates the campaigns-parity extension. The digests were recorded at
 // commit e8f7865, before the extension. A changed digest means old saved audiences would now select different rows.
+// The Postgres `default/consent/*` digests were re-recorded on purpose: an email/sms/push consent node now keeps an explicit
+// opt-in through a web cookie withdrawal (the rule recipient lookup already applies). The analytics consent node is unchanged.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { it } from "node:test";
@@ -285,13 +287,13 @@ const GOLDEN: Record<string, string> = {
   "default/audience_not_ref/point/pg": "3cf017db43ecd354",
   "default/audience_not_ref/point/ch": "b6d1368db1cea9a2",
   "default/audience_not_ref/explain": "42885e8f76529806",
-  "default/consent/plain/pg": "3c4b0c68ea80c962",
+  "default/consent/plain/pg": "835240bb29a3aff1",
   "default/consent/plain/ch": "b6c906603c6b43cd",
-  "default/consent/serving/pg": "74b7873513d927fe",
+  "default/consent/serving/pg": "150dc26e5850590e",
   "default/consent/serving/ch": "460627c945dc2ca7",
-  "default/consent/point/pg": "e896575e4a5d087c",
+  "default/consent/point/pg": "32596d24a22f3459",
   "default/consent/point/ch": "b6c906603c6b43cd",
-  "default/consent/explain": "95804f406ef93c9b",
+  "default/consent/explain": "d87db0338c690363",
   "default/consent_analytics/plain/pg": "c7651f4e1905ff62",
   "default/consent_analytics/plain/ch": "93b1372c2935248e",
   "default/consent_analytics/serving/pg": "081f74c6cb141eae",

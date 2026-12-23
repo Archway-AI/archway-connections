@@ -9,7 +9,7 @@ import {
   JourneyGraphSchema,
 } from "@archwayai/connections-cdp";
 import type { IdentityPolicy, IdentityType, JourneyGraph, NormalizedIdentityKey, ProfilePatchOp } from "@archwayai/connections-cdp";
-import { canonicalPhoneDigits, isPoisonIdentityId, reconcileEffectiveAt } from "@archwayai/connections-spec";
+import { canonicalPhoneDigits, isPoisonIdentityId, legacyPhonePersonKeys, reconcileEffectiveAt } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import { needsOrderedChannelProjection, projectChannelEffects, pushEndpointOf } from "./channel-projection.ts";
@@ -405,6 +405,8 @@ type PreparedBulkEntry = {
   readonly event: ArchwayEvent;
   readonly normalizedIds: readonly NormalizedIdentityKey[];
   readonly lookup: { readonly idTypes: string[]; readonly idValues: string[]; readonly directProfileIds: string[] };
+  /** The legacy bare 10-digit hash of a US/CA phone. It is looked up in the slice's one identity query; a hit sends the event to the ordered path. */
+  readonly legacyPhoneHashes: readonly string[];
   readonly attrPatch: Record<string, string | number | boolean> | null;
 };
 
@@ -456,6 +458,7 @@ function prepareStaticBulkEntry(
       event,
       normalizedIds,
       lookup,
+      legacyPhoneHashes: legacyPhonePersonKeys(event.traits?.phone).map((key) => key.slice(3)),
       attrPatch: extractSafeAttributePatch(event),
     },
   };
@@ -484,6 +487,14 @@ async function projectSafeBatchSlice(
         seenLookupPair.add(dedupKey);
         allIdTypes.push(idType);
         allIdValues.push(idValue);
+      }
+    }
+    for (const hash of entry.legacyPhoneHashes) {
+      const dedupKey = `phone_hash\0${hash}`;
+      if (!seenLookupPair.has(dedupKey)) {
+        seenLookupPair.add(dedupKey);
+        allIdTypes.push("phone_hash");
+        allIdValues.push(hash);
       }
     }
     for (const pid of entry.lookup.directProfileIds) directProfileIdSet.add(pid);
@@ -641,7 +652,9 @@ async function projectSafeBatchSlice(
       }
     }
 
-    let needsFallback = matchedPids.size > 1;
+    // An existing profile under the legacy phone hash is stitched by the ordered path, which prefers the canonical identity.
+    let needsFallback = matchedPids.size > 1
+      || entry.legacyPhoneHashes.some((hash) => dbIdentityMap.has(canonicalIdentityLookupKey("phone_hash", hash)));
     if (!needsFallback) {
       for (const pid of matchedPids) {
         if (unlockedProfiles.has(pid) || journeyBusyProfiles.has(pid)) {
@@ -1034,7 +1047,7 @@ export async function projectEventToCdpAndJourneys(
   ) {
     await recordCdpConsentWithdrawal(tx, {
       workspaceId: row.workspaceId, eventId: row.eventId, scope: row.consentScope,
-      personKeys: [...new Set([...row.personKeys, ...(options?.revocationKeys ?? [])])],
+      personKeys: [...new Set([...row.personKeys, ...legacyPhonePersonKeys(storedEvent(row.payload).traits?.phone), ...(options?.revocationKeys ?? [])])],
       occurredAt: row.occurredAt, sentAt: storedEvent(row.payload).sent_at ?? undefined, receivedAt: row.receivedAt,
     });
     return EMPTY_RESULT;
@@ -1067,9 +1080,12 @@ export async function projectEventToCdpAndJourneys(
     await logConflict(tx, row.workspaceId, { reason: "denylisted_identifier", idType: "instance_id", idValueNorm: deniedPrevious.slice(4) }, row.eventId);
     return EMPTY_RESULT;
   }
+  // A profile written before phones were canonical holds the bare 10-digit hash: match it too, behind the canonical one.
+  const legacyPhoneKeys = profileRef ? [] : legacyPhonePersonKeys(event.traits?.phone);
+  const legacyPhoneHashes = new Set(legacyPhoneKeys.map((key) => key.slice(3)));
   const currentLookup = profileRef
     ? { idTypes: [], idValues: [], directProfileIds: [canonicalUuid(uid)] }
-    : identityPairsFromPersonKeys(row.personKeys);
+    : identityPairsFromPersonKeys([...row.personKeys, ...legacyPhoneKeys]);
   const prevLookup = aliasPrevKeys.length > 0 ? identityPairsFromPersonKeys(aliasPrevKeys) : { idTypes: [], idValues: [], directProfileIds: [] };
   if (
     currentLookup.idTypes.length === 0 &&
@@ -1086,15 +1102,15 @@ export async function projectEventToCdpAndJourneys(
 const AUTHORITATIVE_IDENTITY_PRIORITY = 10;
 const ANONYMOUS_IDENTITY_PRIORITY = 40;
 
-  const candidates: Array<{ profileId: string; priority: number; firstSeenMs: number; fromCurrentKnown: boolean }> = [];
+  const candidates: Array<{ profileId: string; priority: number; firstSeenMs: number; fromCurrentKnown: boolean; legacy: boolean }> = [];
 
   const queryIdentityCandidates = async (
     lk: { idTypes: string[]; idValues: string[]; directProfileIds: string[] },
     isCurrentEventKey: boolean,
   ) => {
     if (lk.idTypes.length > 0) {
-      const res = await tx.db.execute<{ profile_id: string; priority: number; first_seen_at: Date | string }>(
-        sql`SELECT i.profile_id, i.priority, i.first_seen_at
+      const res = await tx.db.execute<{ profile_id: string; priority: number; first_seen_at: Date | string; id_type: string; id_value_norm: string }>(
+        sql`SELECT i.profile_id, i.priority, i.first_seen_at, i.id_type, i.id_value_norm
             FROM cdp_identities i
             JOIN unnest(${pgTextArray(lk.idTypes)}, ${pgTextArray(lk.idValues)}) AS q(id_type, id_value_norm)
               ON i.id_type = q.id_type
@@ -1117,6 +1133,7 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
           priority: isCurrentEventKey ? prio : Math.max(prio, ANONYMOUS_IDENTITY_PRIORITY),
           firstSeenMs: Number.isFinite(ts) ? ts : 0,
           fromCurrentKnown: isCurrentEventKey && prio < ANONYMOUS_IDENTITY_PRIORITY,
+          legacy: isCurrentEventKey && r.id_type === "phone_hash" && legacyPhoneHashes.has(String(r.id_value_norm)),
         });
       }
     }
@@ -1133,6 +1150,7 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
           priority: isCurrentEventKey ? AUTHORITATIVE_IDENTITY_PRIORITY : ANONYMOUS_IDENTITY_PRIORITY,
           firstSeenMs: Number.isFinite(ts) ? ts : 0,
           fromCurrentKnown: isCurrentEventKey,
+          legacy: false,
         });
       }
     }
@@ -1147,6 +1165,7 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
     (a, b) =>
       Number(b.fromCurrentKnown) - Number(a.fromCurrentKnown) ||
       a.priority - b.priority ||
+      Number(a.legacy) - Number(b.legacy) ||
       a.firstSeenMs - b.firstSeenMs ||
       a.profileId.localeCompare(b.profileId),
   );

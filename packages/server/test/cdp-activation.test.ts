@@ -747,8 +747,8 @@ it("applies the first of two scheduled downgrades to audiences and recipients ev
     assert.equal(recipient.status, 200, recipient.text);
     return recipient.json.has_marketing_consent;
   };
-  // [email audience, email recipient, in_app recipient, email trait]. Recipient lookup keeps an explicit email
-  // opt-in through a cookie downgrade; the audience compiler and traits_cache still apply it to email.
+  // [email audience, email recipient, in_app recipient, email trait]. An explicit email opt-in stands through a cookie
+  // downgrade in the audience, the recipient lookup and traits_cache alike; only the cookie-governed in_app channel ends.
   const state = async () => {
     await f.materialize();
     const audience = await f.api("POST", "/audiences/resolve", {
@@ -775,12 +775,12 @@ it("applies the first of two scheduled downgrades to audiences and recipients ev
   await f.pool.query("DELETE FROM events WHERE workspace_id=$1 AND event_id LIKE 'twice-%'", [f.w.workspaceId]);
   assert.deepEqual(await state(), [true, true, true, true]);
   f.tick(2);
-  assert.deepEqual(await state(), [false, true, false, false]);
+  assert.deepEqual(await state(), [true, true, false, true]);
   f.tick(1);
   assert.equal((await f.api("POST", "/profiles/" + pid + "/consent", { channel: "email", status: "subscribed" })).status, 201);
   assert.deepEqual(await state(), [true, true, false, true]);
   f.tick(1);
-  assert.deepEqual(await state(), [false, true, false, false]);
+  assert.deepEqual(await state(), [true, true, false, true]);
 });
 
 it("rechecks a CRM audience's email requirement even when the contact ID and SMS grant are unchanged", async (ctx) => {

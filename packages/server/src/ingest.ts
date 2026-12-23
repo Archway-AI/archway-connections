@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { MONEY_EVENT_NAMES } from "@archwayai/connections-sdk";
-import { applyConsentGate, ConsentBlock, consentFromCategories, effectiveScope, firstUnstorable, hasStatedConsent, legacyPersonKeyAliases, parseEvent, personKeys, personKeysOf, sourceTrust } from "@archwayai/connections-spec";
+import { applyConsentGate, ConsentBlock, consentFromCategories, effectiveScope, firstUnstorable, hasStatedConsent, legacyPersonKeyAliases, legacyPhonePersonKeys, parseEvent, personKeys, personKeysOf, sourceTrust } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope, NormalizeDefaults, PersonSubject } from "@archwayai/connections-spec";
 import { and, desc, eq, gte, lt, lte, ne, or, sql, type SQL } from "drizzle-orm";
 import { matchesCommerceId } from "./db/commerce.ts";
@@ -53,12 +53,15 @@ function prepareEvent(tx: Deps, source: SourceRow, received: ArchwayEvent, state
   const gated = applyConsentGate({ ...event, tenant_id: source.workspaceId }, scope);
   const group = gated.type === "group" || gated.event_name === "group";
   const keys = canonicalStoredPersonKeys(group ? { ...gated, traits: {} } : gated, raw);
+  const revocationSubject = group || gated.event_name !== "consent_updated" ? { ...event, traits: {} } : event;
+  // Data written before phones were canonical sits under the bare 10-digit hash: guard and look it up too, but never store it.
+  const legacyPhoneKeys = group ? [] : legacyPhonePersonKeys(gated.traits?.phone);
   const revocationKeys = stated && (scope === "denied" || scope === "unknown")
-    ? canonicalStoredPersonKeys(group || gated.event_name !== "consent_updated" ? { ...event, traits: {} } : event)
+    ? [...canonicalStoredPersonKeys(revocationSubject), ...legacyPhonePersonKeys(revocationSubject.traits?.phone)]
     : undefined;
   // A denied user identifier is confined to suppression and erasure checks, never the stored event.
   // Lock it without letting its tombstone suppress a live device's withdrawal.
-  const storedKeys = [...keys, ...aliasPreviousPersonKeys(gated)];
+  const storedKeys = [...keys, ...aliasPreviousPersonKeys(gated), ...legacyPhoneKeys];
   const guardKeys = [...new Set([...storedKeys, ...(revocationKeys ?? [])])];
   const guards = erasureGuardsForKeys(source.workspaceId, guardKeys);
   if (tx.cdpEnabled && group) guards.lockKeys.push(...groupLockKeys(source.workspaceId, gated));
@@ -75,6 +78,7 @@ function prepareEvent(tx: Deps, source: SourceRow, received: ArchwayEvent, state
       payload: gated as unknown as Record<string, unknown>, personKeys: keys,
     },
     guardKeys,
+    legacyPhoneKeys,
     poison: poisonIdentityFromRaw(raw),
     guards,
     revocationKeys,
@@ -268,9 +272,10 @@ const isBrowserPurchase = ({ trust, eventName }: Pick<EventRow, "trust" | "event
 
 function withdrawalKeysFor(item: PreparedEvent, tombstones: ReadonlySet<string>): string[] {
   const uids = item.revocationUids;
-  if (!uids?.length) return item.values.personKeys;
+  const personKeys = [...item.values.personKeys, ...item.legacyPhoneKeys];
+  if (!uids?.length) return personKeys;
   const uidErased = item.revocationUidTombstoneHashes?.some((hash) => tombstones.has(hash)) ?? false;
-  return uidErased ? item.values.personKeys : [...new Set([...item.values.personKeys, ...uids])];
+  return uidErased ? personKeys : [...new Set([...personKeys, ...uids])];
 }
 
 async function applyEventWithdrawal(
@@ -283,9 +288,10 @@ async function applyEventWithdrawal(
     keys = withdrawalKeysFor(item, tombstones);
   } else {
     const uids = item.revocationUids;
+    const withLegacy = [...personKeys, ...item.legacyPhoneKeys];
     keys = uids?.length && !await hasAnyErasureTombstone(tx.db, workspaceId, item.revocationUidTombstoneHashes!)
-      ? [...new Set([...personKeys, ...uids])]
-      : personKeys;
+      ? [...new Set([...withLegacy, ...uids])]
+      : withLegacy;
   }
   if (!keys.length) return dests;
   dests ??= await tx.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId));
@@ -307,7 +313,7 @@ async function applyBlockedWithdrawal(
     workspaceId,
     eventId: blocked.event_id,
     scope: consentScope,
-    personKeys: [...new Set([...personKeys, ...(item.revocationKeys ?? [])])],
+    personKeys: [...new Set([...personKeys, ...item.legacyPhoneKeys, ...(item.revocationKeys ?? [])])],
     occurredAt,
     receivedAt: nowOf(tx),
     sentAt: storedEvent(payload).sent_at,

@@ -26,6 +26,23 @@ export function canonicalPhoneDigits(phone: string | null | undefined): string |
   return digits.length >= 7 ? digits : undefined;
 }
 
+/**
+ * Phone hashes to match on read and guard paths: the canonical hash first, then the legacy hash of the bare 10-digit national number
+ * that earlier releases stored for US/CA numbers (`1XXXXXXXXXX` canonical, `XXXXXXXXXX` legacy). Writes keep using the canonical hash only.
+ */
+export function legacyPhoneHashCandidates(phone: string | null | undefined): string[] {
+  const digits = canonicalPhoneDigits(phone);
+  if (!digits) return [];
+  const hashes = [sha(digits)];
+  if (/^1[2-9]\d{9}$/.test(digits)) hashes.push(sha(digits.slice(1)));
+  return hashes;
+}
+
+/** The legacy-hash `ph:` person keys for a phone, for read and guard paths only (never stored): empty unless the number has a legacy form. */
+export function legacyPhonePersonKeys(phone: string | null | undefined): string[] {
+  return legacyPhoneHashCandidates(phone).slice(1).map((hash) => `ph:${hash}`);
+}
+
 /** Keys for the identifiers present, primary first. Empty when the event carries no identifier at all. */
 export function personKeysOf(s: PersonSubject): string[] {
   const keys: string[] = [];

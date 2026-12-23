@@ -100,6 +100,28 @@ describe("AudienceIR campaigns parity on Postgres 18", () => {
     assert.deepEqual(await matches(prop("signup_at", "more_than_days_ago", 0)), ["ada", "bob"]);
   });
 
+  it("matches relative times on a physical TIMESTAMPTZ profile column as well as on JSON attributes", async () => {
+    const withCreatedAt: SchemaGraph = {
+      ...PROFILES,
+      models: { ...PROFILES.models, customers: { ...PROFILES.models.customers!, columns: { ...PROFILES.models.customers!.columns, created_at: column("created_at", "timestamp") } } },
+    };
+    const pool = t.db.$client;
+    await pool.query("UPDATE cdp_profiles SET created_at = $2 WHERE profile_id = $1", [ids.ada, "2026-12-20T09:00:00Z"]);
+    await pool.query("UPDATE cdp_profiles SET created_at = $2 WHERE profile_id = $1", [ids.bob, "2026-10-01T00:00:00Z"]);
+    await pool.query("UPDATE cdp_profiles SET created_at = $2 WHERE profile_id = $1", [ids.cy, "2026-12-19T12:00:00Z"]);
+    await pool.query("UPDATE cdp_profiles SET created_at = $2 WHERE profile_id = $1", [ids.dee, "1990-12-26T00:00:00Z"]);
+    const over = async (root: unknown, nowIso = NOW): Promise<Name[]> => {
+      const compiled = new PostgresWarehouseDriver().compileAudience(audience(root), withCreatedAt, { nowIso });
+      const { rows } = await pool.query<{ profile_id: string }>(compiled.sql, [...compiled.params]);
+      const names = new Map(Object.entries(ids).map(([name, id]) => [id, name as Name]));
+      return rows.map((row) => names.get(row.profile_id)!).sort();
+    };
+    assert.deepEqual(await over(prop("created_at", "in_last_hours", 6)), ["ada"]);
+    assert.deepEqual(await over(prop("created_at", "in_last_hours", 30)), ["ada", "cy"]);
+    assert.deepEqual(await over(prop("created_at", "more_than_days_ago", 30)), ["bob", "dee"]);
+    assert.deepEqual(await over(prop("created_at", "birthday_in_next_days", 6), "2026-12-22T12:00:00Z"), ["dee"]);
+  });
+
   it("matches upcoming birthdays across the year end and on February 28 outside leap years", async () => {
     assert.deepEqual(await matches(prop("birthday", "birthday_in_next_days", 7)), ["ada"]);
     assert.deepEqual(await matches(prop("birthday", "birthday_in_next_days", 14)), ["ada", "cy"]);

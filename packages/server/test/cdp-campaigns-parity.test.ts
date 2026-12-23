@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
+import { DEFAULT_COMMERCE_SCHEMA_GRAPH, PostgresWarehouseDriver } from "@archwayai/connections-cdp";
+import type { AudienceIR } from "@archwayai/connections-cdp";
 import { eq } from "drizzle-orm";
 import { projectEventToCdpAndJourneys } from "../src/cdp/bridge.ts";
+import { materializeWorkspaceCdp } from "../src/cdp/materializer.ts";
 import { events } from "../src/db/schema.ts";
 import { inTransaction } from "../src/deps.ts";
 import { erasureHashOf } from "../src/lifecycle.ts";
@@ -84,6 +87,60 @@ describe("CDP parity with Campaigns (Live Postgres 18)", () => {
     });
     assert.equal(endpoint.status, 201, endpoint.text);
     assert.equal((await query("SELECT 1 FROM cdp_channel_endpoints WHERE workspace_id = $1 AND channel = 'sms'", [w.workspaceId])).rowCount, 1);
+  });
+
+  it("agrees across recipient lookup, traits_cache and audience membership on explicit consent through a cookie withdrawal", async () => {
+    const w = await workspace();
+    const base = `/admin/v1/workspaces/${w.slug}/cdp`;
+    const earlier = "2026-12-15T10:00:00.000Z";
+    const explicit = await t.call("POST", `${base}/profiles`, { admin: true, body: {
+      email: "explicit-agree@example.test", phone: "+15550002222",
+      consent: [
+        { channel: "email", status: "subscribed", effective_at: earlier },
+        { channel: "sms", status: "subscribed", effective_at: earlier, source: "import",
+          tcpa_evidence: { opt_in_method: "import", sender_id: "SHOP", disclosure_copy_hash: "a".repeat(64) } },
+      ],
+    } });
+    assert.equal(explicit.status, 201, explicit.text);
+    const pid = explicit.json.profile_id as string;
+    // A storefront names its browser, so the withdrawal reaches the router and the profile the browser is linked to.
+    const consent = async (email: string, instance: string, scope: string, occurredAt: string) => {
+      const r = await t.call("POST", "/v1/consent", { key: w.writeKey, body: { occurred_at: occurredAt, identity: { instance_id: instance }, traits: { email }, consent: { scope } } });
+      assert.equal(r.status, 202, r.text);
+    };
+    // The shopper accepted cookies first, then opted in to email explicitly.
+    const cookieGrant = "2026-12-15T09:00:00.000Z";
+    await consent("explicit-agree@example.test", "cid_agree_explicit", "marketing", cookieGrant);
+    await consent("cookie-agree@example.test", "cid_agree_cookie", "marketing", cookieGrant);
+    const cookieOnly = (await query<{ profile_id: string }>(
+      "SELECT profile_id FROM cdp_channel_endpoints WHERE workspace_id = $1 AND address_or_token = 'cookie-agree@example.test'", [w.workspaceId],
+    )).rows[0]!.profile_id;
+    await consent("explicit-agree@example.test", "cid_agree_explicit", "denied", now.toISOString());
+    await consent("cookie-agree@example.test", "cid_agree_cookie", "denied", now.toISOString());
+
+    await materializeWorkspaceCdp(t.deps, w.workspaceId);
+    const traits =await query<{ profile_id: string; email_subscribed: string }>(
+      "SELECT profile_id, traits_cache->>'email_subscribed' AS email_subscribed FROM cdp_profiles WHERE workspace_id = $1", [w.workspaceId],
+    );
+    const subscribedByTraits = traits.rows.filter((r) => r.email_subscribed === "true").map((r) => r.profile_id);
+
+    const audience = (channel: string): AudienceIR => ({
+      version: "audience-ir/1", workspaceId: w.workspaceId, parentModel: "customers",
+      root: { kind: "consent", channel, purpose: "marketing", status: "subscribed" },
+    }) as AudienceIR;
+    const members = async (channel: string) => {
+      const compiled = new PostgresWarehouseDriver().compileAudience(audience(channel), DEFAULT_COMMERCE_SCHEMA_GRAPH, { nowIso: now.toISOString(), reconcileConsentWithdrawals: true });
+      return (await query<{ profile_id: string }>(compiled.sql, [...compiled.params])).rows.map((r) => r.profile_id);
+    };
+    const recipient = async (id: string, channel: string) =>
+      (await t.call("GET", `${base}/profiles/${id}/recipient?channel=${channel}&purpose=marketing`, { admin: true })).json.has_marketing_consent;
+
+    assert.deepEqual(subscribedByTraits, [pid], "traits_cache keeps the explicit email opt-in and ends the cookie grant");
+    for (const channel of ["email", "sms"]) {
+      assert.deepEqual(await members(channel), [pid], `${channel} audience membership`);
+      assert.equal(await recipient(pid, channel), true, `${channel} recipient`);
+    }
+    assert.equal(await recipient(cookieOnly, "email"), false);
   });
 
   it("registers, observes and revokes push tokens as channel endpoints", async () => {
@@ -433,5 +490,75 @@ describe("CDP parity with Campaigns (Live Postgres 18)", () => {
     await query("INSERT INTO privacy_erasure_tombstones (workspace_id, person_key_hash, request_id) VALUES ($1, $2, 'erased')", [w.workspaceId, erasureHashOf("profile:" + pid)]);
     const erased = await timeline();
     assert.deepEqual([erased.status, erased.json.error], [404, "profile_erased"]);
+  });
+
+  describe("legacy bare 10-digit phone hashes", () => {
+    const legacyHash = createHash("sha256").update("5551234567", "utf8").digest("hex");
+    const canonicalHash = createHash("sha256").update("15551234567", "utf8").digest("hex");
+    const legacyProfile = async (workspaceId: string) => {
+      const pid = randomUUID();
+      await query("INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES ($1, $2)", [workspaceId, pid]);
+      await query(
+        "INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority) VALUES ($1, 'phone_hash', $2, $3, 30)",
+        [workspaceId, legacyHash, pid],
+      );
+      return pid;
+    };
+
+    it("still refuses a phone erased under its legacy hash, in any spelling", async () => {
+      const w = await workspace();
+      await query("INSERT INTO privacy_erasure_tombstones (workspace_id, person_key_hash, request_id) VALUES ($1, $2, 'erased')", [w.workspaceId, erasureHashOf(`ph:${legacyHash}`)]);
+      for (const [i, phone] of ["+1 (555) 123-4567", "5551234567"].entries()) {
+        const r = await t.call("POST", "/v1/batch", { key: w.writeKey, body: { events: [evt({
+          type: "identify", event_name: "identify", event_id: `evt_legacy_erased_${i}`, occurred_at: now.toISOString(),
+          identity: { instance_id: `cid_legacy_erased_${i}` }, traits: { phone },
+        })] } });
+        assert.equal(r.json.accepted, 0, `${phone}: ${r.text}`);
+        const upsert = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles`, { admin: true, body: { phone } });
+        assert.deepEqual([upsert.status, upsert.json.error], [409, "profile_erased"], phone);
+      }
+      assert.equal((await query("SELECT 1 FROM cdp_profiles WHERE workspace_id = $1", [w.workspaceId])).rowCount, 0);
+    });
+
+    it("stitches an existing legacy-hash profile instead of creating a duplicate, and gives it the canonical identity", async () => {
+      const w = await workspace();
+      const pid = await legacyProfile(w.workspaceId);
+      await ingest(w.writeKey, [evt({
+        type: "identify", event_name: "identify", occurred_at: now.toISOString(),
+        identity: { instance_id: "cid_legacy_stitch" }, traits: { phone: "+15551234567" },
+      })]);
+      const profiles = await query("SELECT profile_id FROM cdp_profiles WHERE workspace_id = $1", [w.workspaceId]);
+      assert.deepEqual(profiles.rows, [{ profile_id: pid }]);
+      const identities = await query<{ id_value_norm: string }>(
+        "SELECT id_value_norm FROM cdp_identities WHERE workspace_id = $1 AND id_type = 'phone_hash' AND profile_id = $2 ORDER BY id_value_norm", [w.workspaceId, pid],
+      );
+      assert.deepEqual(identities.rows.map((r) => r.id_value_norm), [canonicalHash, legacyHash].sort());
+      const resolved = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles/resolve`, { admin: true, body: { phone: "5551234567" } });
+      assert.equal(resolved.json.profile?.profile_id, pid, resolved.text);
+    });
+
+    it("prefers the canonical identity when both a legacy and a canonical profile exist", async () => {
+      const w = await workspace();
+      await legacyProfile(w.workspaceId);
+      const canonical = randomUUID();
+      await query("INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES ($1, $2)", [w.workspaceId, canonical]);
+      await query(
+        "INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority) VALUES ($1, 'phone_hash', $2, $3, 30)",
+        [w.workspaceId, canonicalHash, canonical],
+      );
+      const resolved = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/profiles/resolve`, { admin: true, body: { phone: "+1 (555) 123-4567" } });
+      assert.equal(resolved.json.profile?.profile_id, canonical, resolved.text);
+    });
+
+    it("applies a cookie withdrawal to a profile that holds the legacy phone hash", async () => {
+      const w = await workspace();
+      const pid = await legacyProfile(w.workspaceId);
+      await ingest(w.writeKey, [evt({
+        type: "track", event_name: "consent_updated", occurred_at: now.toISOString(),
+        identity: { instance_id: "cid_legacy_withdraw" }, traits: { phone: "+15551234567" }, consent: { scope: "denied" },
+      })]);
+      const ledger = await query("SELECT 1 FROM cdp_consent_ledger WHERE workspace_id = $1 AND profile_id = $2 AND status = 'unsubscribed'", [w.workspaceId, pid]);
+      assert.ok(ledger.rowCount! > 0);
+    });
   });
 });

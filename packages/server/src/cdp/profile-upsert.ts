@@ -1,7 +1,7 @@
 // The admin profile upsert, shared by POST /cdp/profiles and POST /cdp/profiles/batch.
 import { createHash, randomUUID } from "node:crypto";
 import { extractNormalizedIdentities } from "@archwayai/connections-cdp";
-import { canonicalPhoneDigits } from "@archwayai/connections-spec";
+import { canonicalPhoneDigits, legacyPhonePersonKeys } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Deps } from "../deps.ts";
@@ -79,7 +79,8 @@ export async function upsertProfile(deps: Deps, workspaceId: string, input: Prof
     else if (id.idType === "instance_id") subjectKeys.push(`iid:${id.idValueNorm}`);
     else subjectKeys.push(`uid:${id.idValueNorm}`);
   }
-  const guards = erasureGuardsForKeys(workspaceId, subjectKeys);
+  // The legacy bare 10-digit phone hash is guarded too, so an erasure recorded under it still refuses this write. It is never written.
+  const guards = erasureGuardsForKeys(workspaceId, [...subjectKeys, ...legacyPhonePersonKeys(input.phone)]);
   const lockKeys = [...new Set([...guards.lockKeys, profileLockKey(workspaceId, profileId)])];
 
   try {

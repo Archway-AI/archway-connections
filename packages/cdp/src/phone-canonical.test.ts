@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
-import { canonicalPhoneDigits, personKeysOf } from "@archwayai/connections-spec";
+import { canonicalPhoneDigits, legacyPhoneHashCandidates, legacyPhonePersonKeys, personKeysOf } from "@archwayai/connections-spec";
 import { DEFAULT_IDENTITY_POLICY, erasurePersonKeyForIdentity, extractNormalizedIdentities, identityDenylist } from "./profiles.ts";
 
 const sha = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
@@ -33,6 +33,16 @@ describe("canonical phone digits", () => {
   it("keeps the hash of a number already written as E.164", () => {
     assert.deepEqual(personKeysOf({ phone: "+15551234567" }), [`ph:${sha("15551234567")}`]);
     assert.equal(extractNormalizedIdentities({ phone: "+15551234567" })[0]?.idValueNorm, sha("15551234567"));
+  });
+
+  it("offers the legacy bare 10-digit hash beside the canonical one for US/CA numbers only", () => {
+    for (const spelling of ["+1 (555) 123-4567", "5551234567", "+15551234567", "1-555-123-4567"]) {
+      assert.deepEqual(legacyPhoneHashCandidates(spelling), [sha("15551234567"), sha("5551234567")], spelling);
+      assert.deepEqual(legacyPhonePersonKeys(spelling), [`ph:${sha("5551234567")}`], spelling);
+    }
+    assert.deepEqual(legacyPhoneHashCandidates("+44 20 7946 0958"), [sha("442079460958")]);
+    assert.deepEqual(legacyPhonePersonKeys("+44 20 7946 0958"), []);
+    assert.deepEqual(legacyPhoneHashCandidates("123"), []);
   });
 
   it("blocks a denylisted number in any spelling", () => {

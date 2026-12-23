@@ -311,7 +311,8 @@ function quintileAmong(keys: Float64Array, value: number): number {
     }
     return low;
   };
-  return 1 + Math.floor(5 * (search(false) + search(true)) / (2 * keys.length));
+  // A value above every calibration key ranks at the very top (midrank = size), which the formula maps to 6: clamp to the 1-5 scale.
+  return Math.min(5, Math.max(1, 1 + Math.floor(5 * (search(false) + search(true)) / (2 * keys.length))));
 }
 
 /** Scores one chunk of a cohort with a fixed model. RFM quintiles and send-time priors come from `reference`, not the chunk. */

@@ -330,6 +330,11 @@ export type PortabilityTier = "shopify_core" | "archway_cdp";
 
 const SHOPIFY_CORE_PROPS = new Set(["country", "orders_count", "ltv_minor", "tier"]);
 
+/** The ledger `source` of a consent row written from web cookie/tracking consent. Keep in step with the server's consent-channels.ts. */
+const COOKIE_CONSENT_SOURCE = "v1_consent";
+/** Channels where an explicit consent row stands through a cookie withdrawal. */
+const MESSAGING_CONSENT_CHANNELS: ReadonlySet<string> = new Set(["email", "sms", "push", "whatsapp"]);
+
 /** Auto-classifies an AudienceIR as portable `shopify_core` (<=10 flat property/consent clauses) vs full `archway_cdp`. */
 export function classifyPortabilityTier(ir: AudienceIR): PortabilityTier {
   let clauses = 0;
@@ -449,6 +454,9 @@ function assertCompileOptions(options: CompileAudienceOptions): void {
 function escapePgLike(value: string): string {
   return value.replace(/[\\%_]/g, "\\$&");
 }
+
+/** The TIMESTAMPTZ columns of `cdp_profiles` an audience may filter on directly. */
+const PROFILE_TIMESTAMP_COLUMNS: ReadonlySet<string> = new Set(["created_at", "updated_at", "suppressed_at"]);
 
 function isPhysicalParentColumn(graph: SchemaGraph, parentModelName: string, col: string): boolean {
   const pk = graph.models[parentModelName]?.primaryKey ?? "profile_id";
@@ -712,6 +720,10 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
               const physExpr = node.op === "exists" || node.op === "not_exists" ? `p.${columnSql(col)}` : `p.${columnSql(col)}::text`;
               return compileAttrFilter(physExpr, node.op, node.value, "string", false);
             }
+            // A timestamp column the graph declares on cdp_profiles itself (created_at, ...) is a TIMESTAMPTZ column, not a JSON attribute.
+            if (PROFILE_TIMESTAMP_COLUMNS.has(col) && colMeta?.valueType === "timestamp") {
+              return compileAttrFilter(`p.${columnSql(col)}`, node.op, node.value, "timestamp", false);
+            }
             const field = jsonField("p.attributes", col, kind);
             return compileAttrFilter(field.text, node.op, node.value, kind, true, field.raw);
           }
@@ -852,9 +864,12 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
             const channelParam = push(node.channel);
             const purposeSql = node.purpose ? ` AND c.purpose = ${push(node.purpose)}` : "";
             const profileScopeSql = targetParam ? ` AND c.profile_id = ${targetParam}::uuid` : "";
+            // On a messaging channel a cookie consent row that is not a grant is ignored, so it cannot hide an explicit row (same rule as recipient lookup).
+            const messaging = MESSAGING_CONSENT_CHANNELS.has(node.channel);
+            const messagingRowSql = messaging ? ` AND (c.source <> '${COOKIE_CONSENT_SOURCE}' OR c.status = 'subscribed')` : "";
             consentCtes.set(cteKey, cteAlias);
             consentCteSqls.push(
-              `${cteAlias} AS (SELECT DISTINCT ON (c.profile_id, c.channel, c.purpose) c.profile_id, c.channel, c.purpose, c.status, c.effective_at FROM ${consentTable} c WHERE c.workspace_id = ${wsParam}::uuid${profileScopeSql} AND c.channel = ${channelParam}${purposeSql} AND c.effective_at <= ${nowParam}::timestamptz ORDER BY c.profile_id, c.channel, c.purpose, c.effective_at DESC)`,
+              `${cteAlias} AS (SELECT DISTINCT ON (c.profile_id, c.channel, c.purpose) c.profile_id, c.channel, c.purpose, c.status, c.effective_at${messaging ? ", c.source" : ""} FROM ${consentTable} c WHERE c.workspace_id = ${wsParam}::uuid${profileScopeSql} AND c.channel = ${channelParam}${purposeSql} AND c.effective_at <= ${nowParam}::timestamptz${messagingRowSql} ORDER BY c.profile_id, c.channel, c.purpose, c.effective_at DESC)`,
             );
           }
           let withdrawalGuard = "";
@@ -867,6 +882,8 @@ export class PostgresWarehouseDriver implements WarehouseDriver {
             } else {
               withdrawalGuard = ` AND ((latest.purpose = 'analytics' AND (_pw.max_analytics_withdrawal_at IS NULL OR _pw.max_analytics_withdrawal_at <= latest.effective_at)) OR (latest.purpose <> 'analytics' AND (_pw.max_marketing_withdrawal_at IS NULL OR _pw.max_marketing_withdrawal_at < latest.effective_at)))`;
             }
+            // A web cookie withdrawal ends only a messaging grant that cookie consent wrote; an explicit opt-in stands until an explicit unsubscribe.
+            if (MESSAGING_CONSENT_CHANNELS.has(node.channel)) withdrawalGuard = ` AND (latest.source <> '${COOKIE_CONSENT_SOURCE}' OR (TRUE${withdrawalGuard}))`;
           }
           return `EXISTS (SELECT 1 FROM ${cteAlias} latest WHERE latest.profile_id = p.profile_id AND latest.status = ${push(node.status)}${withdrawalGuard})`;
         }

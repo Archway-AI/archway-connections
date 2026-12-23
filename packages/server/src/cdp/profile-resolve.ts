@@ -9,6 +9,7 @@ import {
   SCORE_KEYS,
 } from "@archwayai/connections-cdp";
 import type { ConsentLedgerEntry, IdentityType, SchemaColumn, SchemaGraph } from "@archwayai/connections-cdp";
+import { legacyPhoneHashCandidates } from "@archwayai/connections-spec";
 import { z } from "zod";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
@@ -906,13 +907,17 @@ export async function resolveWorkspaceProfile(
 ): Promise<ResolveProfileResponse> {
   const asOfIso = nowOf(deps).toISOString();
   const requestedProfileId = input.profile_id ? canonicalUuid(input.profile_id) : null;
+  // A phone is also looked up under its legacy bare 10-digit hash, right behind the canonical one so the canonical identity wins when both exist.
+  const legacyPhoneHashes = legacyPhoneHashCandidates(input.phone).slice(1);
   const normalizedKeys = extractNormalizedIdentities({
     customerId: input.customer_id ?? null,
     email: input.email ?? null,
     phone: input.phone ?? null,
     externalId: input.external_id ?? null,
     instanceId: input.instance_id ?? null,
-  });
+  }).flatMap((key) => key.idType === "phone_hash"
+    ? [key, ...legacyPhoneHashes.map((idValueNorm) => ({ ...key, idValueNorm }))]
+    : [key]);
 
   if (requestedProfileId === null && normalizedKeys.length === 0) {
     return { status: "not_found", as_of: asOfIso };

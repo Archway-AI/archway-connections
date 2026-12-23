@@ -118,6 +118,26 @@ test("a chunk is ranked against the reference cohort, not against itself", () =>
   assert.deepEqual(scoreProfilesWithReference([], { model, reference }).scores, []);
 });
 
+test("an out-of-sample maximum profile on the chunked path scores 5, never 6", () => {
+  const rows = Array.from({ length: 40 }, (_, i) => fixture(i));
+  const reference = buildScoringReference(rows);
+  const best: ScoringFeatures = {
+    ...fixture(0),
+    rfm: { recencyDays: 0, frequencyCount: 1_000, monetaryNet: 1e9 },
+  };
+  const worst: ScoringFeatures = {
+    ...fixture(0),
+    rfm: { recencyDays: 1e6, frequencyCount: 0, monetaryNet: -1e9 },
+  };
+  const { model: fitted } = scoreProfilesBatch(rows);
+  const [top, bottom] = scoreProfilesWithReference([best, worst], { model: fitted, reference }).scores;
+  assert.equal(top!.rfmRecency, 5);
+  assert.equal(top!.rfmFrequency, 5);
+  assert.equal(top!.rfmMonetary, 5);
+  assert.equal(top!.rfmSegment, "champions");
+  assert.ok(bottom!.rfmRecency >= 1 && bottom!.rfmFrequency >= 1 && bottom!.rfmMonetary >= 1);
+});
+
 test("bounds WASM input and validates the whole frame before scoring", () => {
   const bytes = readFileSync(new URL("../wasm/archway_cdp_scoring.wasm", import.meta.url));
   const { exports } = new WebAssembly.Instance(new WebAssembly.Module(bytes));

@@ -106,12 +106,14 @@ export async function materializeWorkspaceCdp(
          GROUP BY profile_id
        ),
        email_consent AS (
-         SELECT DISTINCT ON (profile_id) profile_id, status, effective_at
+         SELECT DISTINCT ON (profile_id) profile_id, status, effective_at, source
          FROM cdp_effective_consent
          WHERE workspace_id = $1::uuid
            AND channel = 'email'
            AND purpose = 'marketing'
            AND effective_at <= $2::timestamptz
+           -- An explicit email row stands through a cookie withdrawal; only a grant that cookie consent wrote (v1_consent) ends with the cookie.
+           AND (source <> 'v1_consent' OR status = 'subscribed')
          ORDER BY profile_id, effective_at DESC
        ),
        analytics_consent AS (
@@ -154,7 +156,7 @@ export async function materializeWorkspaceCdp(
                 coalesce(
                   p2.suppressed_at IS NULL
                   AND coalesce(c.status = 'subscribed', false)
-                  AND (pw.max_marketing_withdrawal_at IS NULL OR pw.max_marketing_withdrawal_at < c.effective_at),
+                  AND (c.source <> 'v1_consent' OR pw.max_marketing_withdrawal_at IS NULL OR pw.max_marketing_withdrawal_at < c.effective_at),
                   false
                 ) AS email_subscribed,
                 coalesce(
@@ -171,7 +173,7 @@ export async function materializeWorkspaceCdp(
                   'email_subscribed', coalesce(
                     p2.suppressed_at IS NULL
                     AND coalesce(c.status = 'subscribed', false)
-                    AND (pw.max_marketing_withdrawal_at IS NULL OR pw.max_marketing_withdrawal_at < c.effective_at),
+                    AND (c.source <> 'v1_consent' OR pw.max_marketing_withdrawal_at IS NULL OR pw.max_marketing_withdrawal_at < c.effective_at),
                     false
                   )
                 ) AS next_traits_cache

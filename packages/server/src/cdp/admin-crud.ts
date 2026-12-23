@@ -18,7 +18,7 @@ import {
 } from "@archwayai/connections-cdp";
 import type { AudienceCondition, AudienceIR, ConsentLedgerEntry, ProfilePatchOp } from "@archwayai/connections-cdp";
 import { CdpListSchema } from "@archwayai/connections-sdk";
-import { canonicalPhoneDigits } from "@archwayai/connections-spec";
+import { canonicalPhoneDigits, legacyPhonePersonKeys } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
@@ -610,7 +610,8 @@ export function mountAdminCdpCrudRoutes(
     const addrHash = sha256Hex(addrNorm);
     const keyGuards = erasureGuardsForKeys(
       w.id,
-      body.data.channel === "email" ? [`em:${addrHash}`] : body.data.channel === "sms" && addrNorm.length >= 7 ? [`ph:${addrHash}`] : [],
+      body.data.channel === "email" ? [`em:${addrHash}`]
+        : body.data.channel === "sms" && addrNorm.length >= 7 ? [`ph:${addrHash}`, ...legacyPhonePersonKeys(body.data.address_or_token)] : [],
     );
     const lockKeys = [...new Set([...keyGuards.lockKeys, profileLockKey(w.id, profileId)])];
     const endpointId = randomUUID();

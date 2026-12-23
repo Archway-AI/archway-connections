@@ -70,11 +70,14 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
       `);
     };
 
+    // These grants are the ones a web cookie withdrawal ends, so they carry the cookie source. An explicit unsubscribe is a plain row.
+    // A grant with any other source stands through a withdrawal on a messaging channel; cdp-campaigns-parity covers that rule.
     const addConsent = async (pid: string, channel: string, purpose: string, status: string, effectiveAt: string) => {
       const cid = randomUUID();
+      const source = status === "subscribed" ? "v1_consent" : "test";
       await t.deps.db.execute(sql`
         INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, effective_at)
-        VALUES (${cid}::uuid, ${ws}::uuid, ${pid}::uuid, ${channel}, ${purpose}, ${status}, 'test', ${effectiveAt}::timestamptz)
+        VALUES (${cid}::uuid, ${ws}::uuid, ${pid}::uuid, ${channel}, ${purpose}, ${status}, ${source}, ${effectiveAt}::timestamptz)
       `);
       return cid;
     };
@@ -446,7 +449,7 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
     );
     await pool.query(
       `INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, effective_at)
-       SELECT uuidv7(), $1::uuid, pid, 'email', 'marketing', 'subscribed', 'test', '2026-12-10T10:00:00Z'::timestamptz
+       SELECT uuidv7(), $1::uuid, pid, 'email', 'marketing', 'subscribed', 'v1_consent', '2026-12-10T10:00:00Z'::timestamptz
        FROM unnest($2::uuid[]) AS pid`,
       [ws, pids],
     );
