@@ -22,6 +22,7 @@ import { errorFacts, errorLabel, isTransient } from "./safe-error.ts";
 import { storedEvent } from "./router.ts";
 import { DEFAULT_BREAKER, evaluateRuntimeRow, markHalfOpen, recordRequest, verdictOf } from "./runtime.ts";
 import type { BreakerOptions, RuntimeRow } from "./runtime.ts";
+import { buildDryRunHttpRecord, isDestinationFenced, resolveShadowFence, sendShadowSinkSummary } from "./shadow-fence.ts";
 
 export const BACKOFF_BASE_MS = 30_000;
 export const BACKOFF_CAP_MS = 60 * 60_000;
@@ -457,6 +458,11 @@ const lastLook = new Map<string, number>();
  */
 async function tryResume(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | undefined, now: Date): Promise<boolean> {
   if (!adapter) return true;
+  if (isDestinationFenced(dest.type, resolveShadowFence(deps.shadowFence))) {
+    await deps.db.update(destinations).set({ pausedReason: null, pausedAt: null }).where(eq(destinations.id, dest.id));
+    lastLook.delete(dest.id);
+    return true;
+  }
   const last = lastLook.get(dest.id);
   if (last !== undefined && now.getTime() - last < PAUSE_LOOK_MS) return false;
   lastLook.set(dest.id, now.getTime());
@@ -559,11 +565,16 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
   const config = adapter.configSchema.safeParse(dest.config);
   if (!config.success) { await flush(rows.map((r) => failFin(r, { message: "invalid destination config" }, "drop", plain))); return; }
 
+  const fence = resolveShadowFence(deps.shadowFence);
+  const fenced = isDestinationFenced(dest.type, fence);
+
   let credentials: Record<string, string>;
   try {
     credentials = await deps.credentials.get({ workspaceId: dest.workspaceId, destinationId: dest.id, type: dest.type, ref: dest.credentialRef, keys: adapter.credentialKeys });
   } catch (e) {
-    if (e instanceof MissingCredentials) {
+    if (fenced && e instanceof MissingCredentials) {
+      credentials = {};
+    } else if (e instanceof MissingCredentials) {
       // Not a failed delivery and not a reason to spend the retry window: pause the destination (nothing is claimed until the credentials exist) and give the rows back untouched.
       const t = nowFn();
       await deps.db.update(destinations).set({ pausedReason: e.message.slice(0, 300), pausedAt: t }).where(eq(destinations.id, dest.id));
@@ -571,9 +582,10 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
       deps.log?.({ level: "warn", msg: "destination paused: credentials missing", destination: dest.name, type: dest.type, missing: e.missing });
       await handBack(rows, 0);
       return;
+    } else {
+      await flush(rows.map((r) => failFin(r, { message: `credential source failed: ${errorLabel(e)}` }, "retry", plain)));
+      return;
     }
-    await flush(rows.map((r) => failFin(r, { message: `credential source failed: ${errorLabel(e)}` }, "retry", plain)));
-    return;
   }
 
   // Map every claimed row and retain each row's raw personal values so each outbound HTTP chunk builds a tightly scoped scrubber (credentials + that chunk's rows only).
@@ -673,9 +685,45 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
       let outcomes: ItemOutcome[];
       let dryRun = false;
       try {
-        const sent = await adapter.send(chunk.map((c) => c.mapped), { config: config.data, credentials, testMode: dest.testMode, fetch: deps.fetch, now: nowFn(), signal: opts.sendSignal });
-        http = sent.http; outcomes = sent.outcomes; dryRun = !!sent.dryRun;
-        if (outcomes.length !== chunk.length) throw new Error("adapter returned the wrong number of outcomes");
+        if (fenced) {
+          const summary: Record<string, unknown> = {
+            shadow_mode: true,
+            source: "worker",
+            workspace_id: dest.workspaceId,
+            destination_id: dest.id,
+            destination_name: dest.name,
+            destination_type: dest.type,
+            test_mode: dest.testMode,
+            batch_size: chunk.length,
+            events: chunk.map((c) => ({
+              event_id: c.mapped.eventId,
+              vendor_event_name: c.mapped.vendorEventName,
+              match_inputs: c.mapped.matchInputs,
+            })),
+            recorded_at: nowFn().toISOString(),
+          };
+          if (fence.shadowSinkUrl) {
+            const sunk = await sendShadowSinkSummary({
+              baseUrl: fence.shadowSinkUrl,
+              destinationKind: dest.type,
+              payload: summary,
+              fetchImpl: deps.fetch,
+              signal: opts.sendSignal,
+            });
+            if (sunk.error) {
+              deps.log?.({ level: "warn", msg: "shadow sink delivery failed", destination: dest.name, type: dest.type, error: sunk.error });
+            }
+            http = [sunk.record];
+          } else {
+            http = [buildDryRunHttpRecord(dest.type, summary)];
+          }
+          outcomes = chunk.map(() => ({ ok: true as const }));
+          dryRun = true;
+        } else {
+          const sent = await adapter.send(chunk.map((c) => c.mapped), { config: config.data, credentials, testMode: dest.testMode, fetch: deps.fetch, now: nowFn(), signal: opts.sendSignal });
+          http = sent.http; outcomes = sent.outcomes; dryRun = !!sent.dryRun;
+          if (outcomes.length !== chunk.length) throw new Error("adapter returned the wrong number of outcomes");
+        }
       } catch (e) {
         outcomes = chunk.map(() => ({ ok: false as const, error: { message: `adapter threw ${errorLabel(e)}`, network: true, ambiguous: true } }));
       }

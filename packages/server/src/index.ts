@@ -131,6 +131,8 @@ export { runDueRetlSyncs } from "./retl/scheduler.ts";
 export { validateReadOnlySql } from "@archwayai/connections-sdk";
 export { evaluateIngressGuard, ingressGuardFromEnv, isBotUserAgent } from "./ingress-guard.ts";
 export type { IngressGuardConfig, IngressGuardDecision } from "./ingress-guard.ts";
+export { isDestinationFenced, parseShadowSinkUrl, resolveShadowFence, shadowFenceFromEnv } from "./shadow-fence.ts";
+export type { ShadowFenceConfig } from "./shadow-fence.ts";
 export { HttpCampaignsChannelActionPort } from "./cdp/campaigns-channel-port.ts";
 export { newJourneyWorkerId, runJourneyWorkerCycle } from "./cdp/journey-worker.ts";
 export { materializeWorkspaceCdp } from "./cdp/materializer.ts";
