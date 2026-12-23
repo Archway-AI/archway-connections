@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
+import { eq } from "drizzle-orm";
+import { projectEventToCdpAndJourneys } from "../src/cdp/bridge.ts";
+import { events } from "../src/db/schema.ts";
+import { inTransaction } from "../src/deps.ts";
 import { createTestApp, evt, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
@@ -187,5 +191,92 @@ describe("CDP parity with Campaigns (Live Postgres 18)", () => {
     assert.equal(stop.status, 201, stop.text);
     assert.equal((await recipient(pid, "sms")).has_marketing_consent, false);
     assert.equal((await recipient(pid, "email")).has_marketing_consent, true);
+  });
+
+  it("projects bounces, complaints, unsubscribes and Shopify consent once per event", async () => {
+    const w = await workspace();
+    const base = `/admin/v1/workspaces/${w.slug}/cdp`;
+    const earlier = "2026-12-15T10:00:00.000Z";
+    const tcpa = { opt_in_method: "import", sender_id: "SHOP", disclosure_copy_hash: "b".repeat(64) };
+    const subscriber = async (customerId: string, email: string, phone: string) => {
+      const r = await t.call("POST", `${base}/profiles`, { admin: true, body: {
+        customer_id: customerId, email, phone,
+        consent: [
+          { channel: "email", status: "subscribed", effective_at: earlier },
+          { channel: "sms", status: "subscribed", effective_at: earlier, tcpa_evidence: tcpa },
+        ],
+      } });
+      assert.equal(r.status, 201, r.text);
+      return r.json.profile_id as string;
+    };
+    const quitter = await subscriber("cust_quit", "quit@example.test", "+15550002001");
+    const bouncer = await subscriber("cust_bounce", "bounce@example.test", "+15550002002");
+    const recipient = async (id: string, channel: string) => (await t.call("GET", `${base}/profiles/${id}/recipient?channel=${channel}&purpose=marketing`, { admin: true })).json;
+    const feedback = (eventName: string, customerId: string, properties: Record<string, unknown>, extra: Record<string, unknown> = {}) => evt({
+      type: "track", event_name: eventName, occurred_at: now.toISOString(), identity: { user_id: customerId }, properties, ...extra,
+    });
+    const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_000).toISOString();
+    const shopify = (customerId: string, email: string, sms: string, extra: Record<string, unknown> = {}) => evt({
+      type: "identify", event_name: "identify", occurred_at: minutesAgo(10), source: "server",
+      identity: { user_id: `shopify:src:${customerId}` }, traits: { email: `${customerId}@example.test` },
+      properties: { email_marketing_consent: email, sms_marketing_consent: sms, provider: "shopify", customer_id: customerId }, ...extra,
+    });
+    const unsubscribe = feedback("message_unsubscribed", "cust_quit", { channel: "email", message_id: "m_1", list_id: "newsletter" });
+    const hardBounce = feedback("message_bounced", "cust_bounce", { channel: "email", bounce_type: "hard" }, { traits: { email: "bounce@example.test" } });
+    const shopifyFirst = shopify("4242", "subscribed", "unsubscribed");
+    await ingest(w.writeKey, [
+      unsubscribe,
+      feedback("sms_opt_out", "cust_quit", { keyword: "STOP" }),
+      feedback("message_bounced", "cust_bounce", { channel: "email", bounce_type: "soft" }),
+      hardBounce,
+      feedback("message_complained", "cust_bounce", { channel: "sms" }),
+      shopifyFirst,
+      // A browser could forge a Shopify record, so its consent fields are not projected.
+      shopify("4343", "subscribed", "subscribed", { source: "web" }),
+      feedback("page_view", "cust_bounce", {}, { traits: { email: "bounce@example.test" } }),
+    ]);
+
+    const quit = { email: await recipient(quitter, "email"), sms: await recipient(quitter, "sms") };
+    assert.deepEqual([quit.email.consent_status, quit.sms.consent_status], ["unsubscribed", "unsubscribed"]);
+    assert.equal(quit.email.address, "quit@example.test", "an unsubscribe ends consent, not the endpoint");
+    const bounced = await recipient(bouncer, "email");
+    assert.equal(bounced.address, null, "a hard bounce retires the endpoint even after a later event repeats the address");
+    assert.equal(bounced.consent_status, "subscribed");
+    assert.equal((await recipient(bouncer, "sms")).consent_status, "suppressed");
+    const endpointStatus = async (address: string) => (await query<{ status: string }>(
+      "SELECT status FROM cdp_channel_endpoints WHERE workspace_id = $1 AND address_or_token = $2", [w.workspaceId, address],
+    )).rows[0]?.status;
+    assert.equal(await endpointStatus("bounce@example.test"), "bounced");
+    assert.equal(await endpointStatus("+15550002002"), "active");
+
+    const shopifyRows = async () => (await query<{ customer: string; channel: string; status: string }>(
+      `SELECT i.id_value_norm AS customer, l.channel, l.status FROM cdp_consent_ledger l
+       JOIN cdp_identities i ON i.workspace_id = l.workspace_id AND i.profile_id = l.profile_id AND i.id_type = 'customer_id'
+       WHERE l.workspace_id = $1 AND l.source = 'shopify' ORDER BY customer, l.effective_at, l.channel`, [w.workspaceId],
+    )).rows;
+    assert.deepEqual(await shopifyRows(), [
+      { customer: "shopify:src:4242", channel: "email", status: "subscribed" },
+      { customer: "shopify:src:4242", channel: "sms", status: "unsubscribed" },
+    ]);
+    const shopper = await profileOfCustomer(w.workspaceId, "shopify:src:4242");
+    assert.equal((await recipient(shopper, "email")).has_marketing_consent, true);
+    assert.equal((await recipient(shopper, "sms")).has_marketing_consent, false);
+
+    // A later revision that restates the same choice writes nothing. A changed choice writes one row.
+    await ingest(w.writeKey, [shopify("4242", "subscribed", "unsubscribed", { occurred_at: minutesAgo(5) })]);
+    assert.equal((await shopifyRows()).length, 2);
+    await ingest(w.writeKey, [shopify("4242", "unsubscribed", "unsubscribed", { occurred_at: minutesAgo(1) })]);
+    assert.deepEqual((await shopifyRows()).map((r) => `${r.channel}:${r.status}`), ["email:subscribed", "sms:unsubscribed", "email:unsubscribed"]);
+
+    // Projecting a stored event again changes nothing.
+    const ledger = async () => (await query<{ n: number }>("SELECT count(*)::int AS n FROM cdp_consent_ledger WHERE workspace_id = $1", [w.workspaceId])).rows[0]!.n;
+    const before = await ledger();
+    for (const event of [unsubscribe, hardBounce, shopifyFirst]) {
+      const [row] = await t.db.select().from(events).where(eq(events.eventId, event.event_id));
+      assert.ok(row, event.event_id);
+      await inTransaction(t.deps, (tx) => projectEventToCdpAndJourneys(tx, row));
+    }
+    assert.equal(await ledger(), before);
+    assert.equal(await endpointStatus("bounce@example.test"), "bounced");
   });
 });

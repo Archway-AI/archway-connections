@@ -1,6 +1,7 @@
-// Channel side effects of one projected event: push tokens on cdp_channel_endpoints.
+// Channel side effects of one projected event: push tokens and hard bounces on cdp_channel_endpoints, and the
+// messaging consent that delivery feedback and a Shopify customer record state in cdp_consent_ledger.
 import { createHash, randomUUID } from "node:crypto";
-import type { ArchwayEvent } from "@archwayai/connections-spec";
+import { canonicalPhoneDigits, type ArchwayEvent } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import type { Deps } from "../deps.ts";
 
@@ -41,14 +42,11 @@ export function pushEndpointOf(event: ArchwayEvent): PushEndpoint | null {
 
 const PUSH_LIFECYCLE_EVENTS = new Set(["push_token_registered", "push_token_revoked"]);
 
-/** Events whose channel effects run only on the single-event projection path. */
-export const needsOrderedChannelProjection = (event: ArchwayEvent): boolean => PUSH_LIFECYCLE_EVENTS.has(event.event_name);
-
 /**
  * Applies an event's push token to the profile's endpoints. `push_token_registered` makes the token active, `push_token_revoked` revokes it,
  * and any other event that carries a token records it without reactivating a revoked one. A token another profile owns is left alone.
  */
-export async function projectPushEndpoint(tx: Deps, workspaceId: string, profileId: string, event: ArchwayEvent, nowIso: string): Promise<void> {
+async function projectPushEndpoint(tx: Deps, workspaceId: string, profileId: string, event: ArchwayEvent, nowIso: string): Promise<void> {
   const push = pushEndpointOf(event);
   if (!push) return;
   if (event.event_name === "push_token_revoked") {
@@ -69,4 +67,107 @@ export async function projectPushEndpoint(tx: Deps, workspaceId: string, profile
       os_permission = COALESCE(EXCLUDED.os_permission, cdp_channel_endpoints.os_permission),
       last_seen_at = EXCLUDED.last_seen_at
     WHERE cdp_channel_endpoints.profile_id = EXCLUDED.profile_id`);
+}
+
+type FeedbackChannel = "email" | "sms" | "push" | "in_app";
+const ENDPOINT_CHANNELS: Readonly<Record<Exclude<FeedbackChannel, "in_app">, readonly string[]>> = {
+  email: ["email"], sms: ["sms"], push: PUSH_CHANNELS,
+};
+export const MESSAGING_FEEDBACK_SOURCE = "messaging_feedback";
+export const SHOPIFY_CONSENT_SOURCE = "shopify";
+
+/** The channel a delivery-feedback event is about. A message event without `properties.channel` is about email. */
+function feedbackChannel(event: ArchwayEvent): FeedbackChannel | undefined {
+  if (event.event_name === "sms_opt_out") return "sms";
+  const channel = text(event.properties?.channel)?.toLowerCase() ?? "email";
+  return channel === "email" || channel === "sms" || channel === "push" || channel === "in_app" ? channel : undefined;
+}
+
+/** The endpoint a hard bounce names: its channels, and the address hash when the event carries the address. */
+function hardBounceOf(event: ArchwayEvent): { channels: readonly string[]; addressHash: string | null } | null {
+  if (event.event_name !== "message_bounced" || event.properties?.bounce_type !== "hard") return null;
+  const channel = feedbackChannel(event);
+  if (!channel || channel === "in_app") return null;
+  const email = text(event.traits?.email)?.toLowerCase();
+  const phone = canonicalPhoneDigits(event.traits?.phone);
+  const token = text(event.context?.device?.push_token);
+  const address = channel === "email" ? email : channel === "sms" ? phone : token;
+  return { channels: ENDPOINT_CHANNELS[channel], addressHash: address ? sha256Hex(address) : null };
+}
+
+type ConsentStatement = {
+  readonly channel: FeedbackChannel;
+  readonly status: "subscribed" | "unsubscribed" | "suppressed";
+  readonly source: string;
+  /** Write only when the same source last stated something else, so a record resent on every update does not restate it. */
+  readonly onChange: boolean;
+};
+
+const SHOPIFY_CONSENT_PROPERTIES = [["email_marketing_consent", "email"], ["sms_marketing_consent", "sms"]] as const;
+
+/**
+ * The marketing consent an event states. A complaint suppresses its channel; an unsubscribe or an SMS opt-out ends it.
+ * A Shopify customer record states email and SMS consent, but only from a server source (trust 2), because a browser could forge it.
+ */
+export function consentStatementsOf(event: ArchwayEvent, trusted: boolean): ConsentStatement[] {
+  const name = event.event_name;
+  if (name === "message_complained" || name === "message_unsubscribed" || name === "sms_opt_out") {
+    const channel = feedbackChannel(event);
+    if (!channel) return [];
+    return [{ channel, status: name === "message_complained" ? "suppressed" : "unsubscribed", source: MESSAGING_FEEDBACK_SOURCE, onChange: false }];
+  }
+  if (name !== "identify" || !trusted || text(event.properties?.provider)?.toLowerCase() !== "shopify") return [];
+  const statements: ConsentStatement[] = [];
+  for (const [property, channel] of SHOPIFY_CONSENT_PROPERTIES) {
+    const status = event.properties?.[property];
+    if (status === "subscribed" || status === "unsubscribed") statements.push({ channel, status, source: SHOPIFY_CONSENT_SOURCE, onChange: true });
+  }
+  return statements;
+}
+
+/** Events whose channel effects run only on the single-event projection path. */
+export const needsOrderedChannelProjection = (event: ArchwayEvent): boolean =>
+  PUSH_LIFECYCLE_EVENTS.has(event.event_name) || hardBounceOf(event) !== null || consentStatementsOf(event, true).length > 0;
+
+/**
+ * Applies one event's channel and consent effects to the profile it resolved to. Every write is idempotent on replay:
+ * a bounce only moves an active endpoint, and a consent row is written once per event, channel and source.
+ * A change that can end consent rechecks the profile's cohort memberships once it is in effect.
+ */
+export async function projectChannelEffects(tx: Deps, input: {
+  workspaceId: string; profileId: string; event: ArchwayEvent; eventId: string; trusted: boolean; effectiveAt: string; now: string;
+}): Promise<void> {
+  const { workspaceId, profileId, event, eventId, effectiveAt, now } = input;
+  await projectPushEndpoint(tx, workspaceId, profileId, event, now);
+  let recheck = false;
+  const bounce = hardBounceOf(event);
+  if (bounce) {
+    // Without the address, the bounce is about the endpoint a send would use now (see lookupRecipients).
+    const target = bounce.addressHash
+      ? sql`address_hash = ${bounce.addressHash}`
+      : sql`endpoint_id = (SELECT endpoint_id FROM cdp_channel_endpoints
+          WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${profileId}::uuid AND status = 'active'
+            AND channel = ANY(${sql.param(bounce.channels)}::text[])
+          ORDER BY last_seen_at DESC, endpoint_id ASC LIMIT 1)`;
+    const bounced = await tx.db.execute(sql`UPDATE cdp_channel_endpoints SET status = 'bounced'
+      WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${profileId}::uuid AND status = 'active'
+        AND channel = ANY(${sql.param(bounce.channels)}::text[]) AND ${target}`);
+    recheck = (bounced.rowCount ?? 0) > 0;
+  }
+  for (const statement of consentStatementsOf(event, input.trusted)) {
+    const evidence = JSON.stringify({ event_id: eventId, event_name: event.event_name });
+    const sameSource = sql`l.workspace_id = ${workspaceId}::uuid AND l.profile_id = ${profileId}::uuid
+      AND l.channel = ${statement.channel} AND l.purpose = 'marketing' AND l.source = ${statement.source}`;
+    const unchanged = statement.onChange
+      ? sql`OR (SELECT l.status FROM cdp_consent_ledger l WHERE ${sameSource} AND l.effective_at <= ${effectiveAt}::timestamptz
+          ORDER BY l.effective_at DESC LIMIT 1) IS NOT DISTINCT FROM ${statement.status}`
+      : sql``;
+    const written = await tx.db.execute(sql`INSERT INTO cdp_consent_ledger
+        (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
+      SELECT ${randomUUID()}::uuid, ${workspaceId}::uuid, ${profileId}::uuid, ${statement.channel}, 'marketing', ${statement.status},
+        ${statement.source}, ${evidence}::jsonb, ${effectiveAt}::timestamptz
+      WHERE NOT (EXISTS (SELECT 1 FROM cdp_consent_ledger l WHERE ${sameSource} AND l.evidence->>'event_id' = ${eventId}) ${unchanged})`);
+    if (statement.status !== "subscribed" && (written.rowCount ?? 0) > 0 && Date.parse(effectiveAt) <= Date.parse(now)) recheck = true;
+  }
+  if (recheck) await tx.db.execute(sql`SELECT cdp_recheck_member(${workspaceId}::uuid, ${profileId}::uuid, ${now}::timestamptz)`);
 }

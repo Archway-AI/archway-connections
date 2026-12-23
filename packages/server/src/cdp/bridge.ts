@@ -12,7 +12,7 @@ import type { IdentityPolicy, IdentityType, JourneyGraph, NormalizedIdentityKey,
 import { canonicalPhoneDigits, isPoisonIdentityId, reconcileEffectiveAt } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
-import { needsOrderedChannelProjection, projectPushEndpoint, pushEndpointOf } from "./channel-projection.ts";
+import { needsOrderedChannelProjection, projectChannelEffects, pushEndpointOf } from "./channel-projection.ts";
 import { COOKIE_CONSENT_SOURCE, COOKIE_MARKETING_CHANNELS } from "./consent-channels.ts";
 import { linkGroups, logConflict, moveMemberships, refuseUnsafeLink, splitProtected } from "./idr.ts";
 import type { PoisonIdentity } from "./idr.ts";
@@ -1282,7 +1282,10 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
           WHERE cdp_channel_endpoints.profile_id = ${primaryProfile}::uuid`,
     );
   }
-  await projectPushEndpoint(tx, row.workspaceId, primaryProfile, event, nowIso);
+  await projectChannelEffects(tx, {
+    workspaceId: row.workspaceId, profileId: primaryProfile, event, eventId: row.eventId,
+    trusted: row.trust >= 2, effectiveAt: effectiveAtIso, now: nowIso,
+  });
 
   if (row.eventName === "consent_updated" && row.consentStated) {
     const mktStatus = effectiveConsent === "marketing" ? "subscribed" : "unsubscribed";
