@@ -605,6 +605,7 @@ describe("Shopify web pixel", () => {
         visit("analytics", { event_name: "identify", type: "identify", userId: "x" }), visit("analytics", { event_name: "alias", type: "alias", previousId: "a", userId: "b" }),
         visit("analytics", { event_name: "group", type: "group", groupId: "g" }), visit("analytics", { type: "identify" }), visit("analytics", { event: "Order Refunded" }),
         visit("analytics", { event_id: "purchase_9400" }),
+        visit("analytics", { event_id: "refund_9400_1" }), checkout("checkout_completed", "9400", "analytics", { event_id: "refund_9400_2" }),
       ];
       for (const event of refused) {
         const res = await send(s.key, [event]);

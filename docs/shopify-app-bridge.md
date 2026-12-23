@@ -134,7 +134,8 @@ Both sources default to the consent scope `unknown`. An order does not mean the 
 browser event for the same order, the purchase is stored without the buyer's identity or order ID, and marketing
 destinations do not receive it.
 
-The pixel names its completed checkout `purchase_<order id>`, the ID of the paid order's event. Destinations receive one
+The pixel names its completed checkout `purchase_<order id>`, the ID of the paid order's event. The pixel's key cannot use
+that ID for another event, or any `refund_` ID. Destinations receive one
 purchase. It takes the consent of the newest matching checkout event, lowered by any later withdrawal. A purchase that
 already has a consent scope is never raised. The browser's copy stays as `purchase_observed`, which is not sent to
 destinations while the shop's engine source is active, except the observational ones.
