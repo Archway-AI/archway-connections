@@ -1,0 +1,16 @@
+[Unit]
+Description=Archway Connections encrypted off-box PostgreSQL backup and restore drill
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=connections
+Group=connections
+EnvironmentFile=/etc/connections/offbox-backup.env
+ExecStart=/opt/connections/deploy/single-host/offbox-backup-and-restore-drill.sh --verify-restore
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/backups/connections
