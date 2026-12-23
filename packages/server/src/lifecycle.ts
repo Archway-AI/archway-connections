@@ -6,7 +6,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { personKeysOf } from "@archwayai/connections-spec";
 import type { PersonSubject } from "@archwayai/connections-spec";
-import { and, arrayOverlaps, desc, eq, inArray, lte, or, sql, type SQL } from "drizzle-orm";
+import { and, arrayOverlaps, asc, desc, eq, inArray, lte, or, sql, type SQL } from "drizzle-orm";
 import { deleteConflicts } from "./cdp/idr.ts";
 import { orderRefs } from "./sources/shopify-order-refs.ts";
 import { SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
@@ -859,6 +859,68 @@ export async function eraseWorkspace(deps: Deps, workspaceId: string): Promise<v
       await tx.db.execute(sql`DELETE FROM ${sql.identifier(table_name)} WHERE workspace_id::text = ${workspaceId}`);
     }
   });
+}
+
+export const MAX_CUSTOMER_DATA_EXPORT_EVENTS = 1_000;
+
+export type ExportedCustomerEvent = {
+  eventId: string;
+  eventName: string;
+  occurredAt: string;
+  receivedAt: string;
+  payload: unknown;
+};
+
+/**
+ * Returns all events in `workspaceId` linked to this customer by person keys (user_id/email/phone),
+ * keyed customer_ref hash, explicit `orderIds`, or server-side linked orders. Bounded to `limit` rows
+ * so a single export never exhausts memory; `truncated` is true when more rows exist.
+ */
+export async function exportCustomerData(
+  deps: Deps,
+  workspaceId: string,
+  subject: PersonSubject,
+  orderIds: readonly string[],
+  limit = MAX_CUSTOMER_DATA_EXPORT_EVENTS,
+): Promise<{ events: ExportedCustomerEvent[]; truncated: boolean }> {
+  const keys = personKeysOf(subject);
+  const linked = subject.user_id ? await linkedOrderIds(deps, workspaceId, subject.user_id) : [];
+  const allOrderIds = [...new Set([...orderIds, ...linked])];
+  const purchaseEventIds = allOrderIds.map((id) => `purchase_${id}`);
+  const customerRefs = subject.user_id ? orderRefs(deps, workspaceId, "customer", subject.user_id.trim()) : [];
+  const predicates: SQL[] = [];
+  if (keys.length) predicates.push(arrayOverlaps(events.personKeys, keys));
+  if (customerRefs.length) predicates.push(sql`${events.customerRef} = ANY(${sql.param(customerRefs)}::text[])`);
+  if (allOrderIds.length) {
+    predicates.push(sql`${events.eventId} = ANY(${sql.param(purchaseEventIds)}::text[])`);
+    predicates.push(sql`(${events.payload} -> 'properties' ->> 'order_id') = ANY(${sql.param(allOrderIds)}::text[])`);
+  }
+  if (!predicates.length) return { events: [], truncated: false };
+  const cap = Math.max(1, Math.min(limit, MAX_CUSTOMER_DATA_EXPORT_EVENTS));
+  const rows = await deps.db
+    .select({
+      eventId: events.eventId,
+      eventName: events.eventName,
+      occurredAt: events.occurredAt,
+      receivedAt: events.receivedAt,
+      payload: events.payload,
+    })
+    .from(events)
+    .where(and(eq(events.workspaceId, workspaceId), or(...predicates)))
+    .orderBy(asc(events.occurredAt), asc(events.eventId))
+    .limit(cap + 1);
+  const truncated = rows.length > cap;
+  const sliced = truncated ? rows.slice(0, cap) : rows;
+  return {
+    events: sliced.map((r) => ({
+      eventId: r.eventId,
+      eventName: r.eventName,
+      occurredAt: r.occurredAt instanceof Date ? r.occurredAt.toISOString() : String(r.occurredAt),
+      receivedAt: r.receivedAt instanceof Date ? r.receivedAt.toISOString() : String(r.receivedAt),
+      payload: r.payload,
+    })),
+    truncated,
+  };
 }
 
 export const listErasures = (deps: Deps, workspaceId: string, limit = 100) =>

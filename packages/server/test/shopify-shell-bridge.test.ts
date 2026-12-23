@@ -39,8 +39,8 @@ describe("Shopify app bridge", () => {
 
   const post = async (action: string, body: unknown, o: { secret?: string; timestamp?: number; nonce?: string; on?: typeof app } = {}) => {
     const path = `${PREFIX}/${action}`;
-    // Every action but a customer redaction names the installation it is about.
-    const sent = action === "redact-customer" ? body : { installationGeneration: INSTALLED, ...(body as object) };
+    // Every action but customer redaction/data-request names the installation it is about.
+    const sent = action === "redact-customer" || action === "data-request" ? body : { installationGeneration: INSTALLED, ...(body as object) };
     const raw = JSON.stringify(sent);
     const timestamp = String(o.timestamp ?? Math.floor(Date.now() / 1000));
     const nonce = o.nonce ?? randomBytes(16).toString("hex");
@@ -469,6 +469,60 @@ describe("Shopify app bridge", () => {
     assert.ok(!JSON.stringify(lines).includes("example.com"));
     assert.equal((await send("orders/paid", order("8803"))).json.status, "accepted");
     assert.equal(rejected().length, 3);
+  });
+
+  it("exports only the requested shopper's events across customer id and orders_requested, excluding other shoppers and other stores", async () => {
+    const K = { shopId: "1091", shopDomain: "kappa-export.myshopify.com" };
+    const L = { shopId: "1092", shopDomain: "lambda-export.myshopify.com" };
+    await post("provision", K);
+    await post("provision", L);
+
+    await paid(K, order("91001", { customer: { id: 8801, email: "shopper-a@example.com" } }));
+    await paid(K, order("91002", { customer: { id: 8802, email: "shopper-b@example.com" } }));
+    await paid(L, order("91001", { customer: { id: 8801, email: "shopper-a@example.com" } }));
+
+    const res = await post("data-request", {
+      ...K,
+      body: JSON.stringify({
+        customer: { id: 8801, email: "shopper-a@example.com" },
+        orders_requested: [91001],
+      }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.status, "ok");
+    const exported = res.json.events as unknown as Array<{ eventId: string }>;
+    assert.deepEqual(exported.map((e) => e.eventId), ["purchase_91001"]);
+    assert.equal(res.json.truncated, false);
+
+    // Unknown shop returns skipped_unknown_shop with empty events.
+    const unknown = await post("data-request", {
+      shopId: "40499",
+      shopDomain: "unknown-export.myshopify.com",
+      body: JSON.stringify({ customer: { id: 8801 }, orders_requested: [91001] }),
+    });
+    assert.equal(unknown.status, 200);
+    assert.deepEqual(unknown.json, { status: "skipped_unknown_shop", events: [], truncated: false });
+
+    // Malformed body returns 400.
+    assert.equal((await post("data-request", { ...K, body: "not-json" })).status, 400);
+
+    // After redact-customer runs, data-request returns empty events for shopper A while shopper B & shop L stay intact.
+    await post("redact-customer", {
+      ...K,
+      body: JSON.stringify({ customer: { id: 8801, email: "shopper-a@example.com" }, orders_to_redact: [91001] }),
+    });
+    await runShopifyErasures(t.deps);
+    const afterRedact = await post("data-request", {
+      ...K,
+      body: JSON.stringify({ customer: { id: 8801, email: "shopper-a@example.com" }, orders_requested: [91001] }),
+    });
+    assert.equal(afterRedact.status, 200);
+    assert.deepEqual(afterRedact.json.events, []);
+    const otherShopRes = await post("data-request", {
+      ...L,
+      body: JSON.stringify({ customer: { id: 8801, email: "shopper-a@example.com" }, orders_requested: [91001] }),
+    });
+    assert.equal((otherShopRes.json.events as unknown as Array<{ eventId: string }>).length, 1);
   });
 
   it("erases a whole store and nothing else", async () => {

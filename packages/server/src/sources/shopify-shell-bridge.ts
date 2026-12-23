@@ -15,6 +15,7 @@ import type { SourceRateLimiter } from "../ratelimit.ts";
 import { errorFacts } from "../safe-error.ts";
 import { newWriteKey, seal, unseal } from "../secrets.ts";
 import { ingestEnginePayload } from "./engine-ingest.ts";
+import { exportCustomerData } from "../lifecycle.ts";
 import type { CustomerRedaction } from "./shopify-shell-erasure.ts";
 import { SHOPIFY_PIXEL_RATE_LIMIT_PER_MINUTE, SHOPIFY_PIXEL_SOURCE_NAME, SHOPIFY_SHELL_SOURCE_NAME } from "./shopify-source-names.ts";
 import { readWebhookBytes } from "./webhook-auth.ts";
@@ -54,6 +55,7 @@ const installation = { ...shop, installationGeneration: z.int().positive() };
 const InstallationBody = z.strictObject(installation);
 const OrderEventBody = z.strictObject({ ...installation, topic: z.enum(["orders/paid", "order_transactions/create"]), body: z.string() });
 const RedactCustomerBody = z.strictObject({ ...shop, body: z.string() });
+const DataRequestBody = z.strictObject({ ...shop, body: z.string() });
 
 type Obj = Record<string, unknown>;
 const record = (value: unknown): Obj | undefined => (value && typeof value === "object" && !Array.isArray(value) ? (value as Obj) : undefined);
@@ -351,6 +353,24 @@ async function redactCustomer(deps: Deps, input: z.infer<typeof RedactCustomerBo
   return { status: "accepted" };
 }
 
+/** Returns this shop's stored events for the requested Shopify customer without crossing workspaces. */
+async function dataRequest(deps: Deps, input: z.infer<typeof DataRequestBody>) {
+  const payload = parsedObject(input.body);
+  if (!payload) throw new Refusal(400, "invalid_data_request_body");
+  const customer = record(payload.customer);
+  const subject = {
+    user_id: scalar(customer?.id),
+    email: scalar(customer?.email),
+    phone: scalar(customer?.phone),
+  };
+  const orderIds = (Array.isArray(payload.orders_requested) ? payload.orders_requested : []).flatMap((id) => scalar(id) ?? []);
+  if (orderIds.length > 10_000) throw new Refusal(400, "invalid_data_request_body");
+  const bound = await bindingFor(deps, input.shopId);
+  if (!bound) return { status: "skipped_unknown_shop", events: [], truncated: false };
+  const exported = await exportCustomerData(deps, bound.workspace.id, subject, orderIds);
+  return { status: "ok", workspaceId: bound.workspace.id, ...exported };
+}
+
 export function mountShopifyShellBridge<E extends Env>(app: Hono<E>, deps: Deps, sourceLimiter: SourceRateLimiter): void {
   const bridge = new Hono();
   const secret = deps.shopifyShellSecret;
@@ -424,6 +444,7 @@ export function mountShopifyShellBridge<E extends Env>(app: Hono<E>, deps: Deps,
     action("/disable-pixel", InstallationBody, async (c, input) => c.json(await disablePixel(deps, input)));
     action("/redact-shop", InstallationBody, async (c, input) => c.json(await redactShop(deps, input)));
     action("/redact-customer", RedactCustomerBody, async (c, input) => c.json(await redactCustomer(deps, input)));
+    action("/data-request", DataRequestBody, async (c, input) => c.json(await dataRequest(deps, input)));
   }
   bridge.all("*", (c) => c.json({ error: "not_found" }, 404));
   app.route(SHOPIFY_SHELL_BRIDGE_PREFIX, bridge);
