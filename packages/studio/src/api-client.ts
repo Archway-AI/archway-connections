@@ -1,0 +1,436 @@
+// Typed client for the Connections Admin API (`/admin/v1`). Runs unchanged in Node (tests, scripts) and in the Studio page.
+// Every path here is a route mounted by packages/server/src/app.ts, cdp/admin-crud.ts, cdp/routes.ts or cdp/cohort-sync.ts.
+
+export type Json = null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json };
+export type JsonRecord = { readonly [key: string]: Json };
+
+/** What a failed call means to its caller. Views branch on `code`, never on the message. */
+export type StudioErrorCode =
+  | "unauthorized"
+  | "forbidden"
+  | "not_found"
+  | "cdp_disabled"
+  | "conflict"
+  | "invalid_request"
+  | "rate_limited"
+  | "server_error"
+  | "network"
+  | "invalid_response";
+
+export class StudioApiError extends Error {
+  readonly code: StudioErrorCode;
+  readonly status: number;
+  /** The server's own error string (`stale_preview`, `unsettled_deliveries`, `compile_refused`, ...), when it sent one. */
+  readonly serverError: string | null;
+  readonly detail: string | null;
+  constructor(code: StudioErrorCode, status: number, serverError: string | null, detail: string | null) {
+    super(detail ?? serverError ?? code);
+    this.name = "StudioApiError";
+    this.code = code;
+    this.status = status;
+    this.serverError = serverError;
+    this.detail = detail;
+  }
+}
+
+export const isCdpDisabled = (err: unknown): boolean => err instanceof StudioApiError && err.code === "cdp_disabled";
+
+// ---- Payloads -------------------------------------------------------------------------------------------------------
+
+export type ConsentScope = "marketing" | "analytics" | "denied" | "unknown";
+export type DeliveryStatus = "pending" | "in_flight" | "delivered" | "maybe_delivered" | "dead" | "dropped" | "skipped" | "blocked_consent";
+export type LogOutcome = "delivered" | "maybe_delivered" | "retry" | "dropped" | "dead" | "reauth" | "skipped" | "blocked_consent" | "isolated" | "dry_run";
+
+export interface Workspace { readonly id: string; readonly slug: string; readonly name: string }
+export interface Source {
+  readonly id: string; readonly kind: string; readonly name: string; readonly key_prefix: string | null;
+  readonly default_consent_scope: ConsentScope; readonly environment: string; readonly rate_limit_per_minute: number; readonly disabled: boolean;
+}
+export interface CatalogEntry { readonly type: string; readonly [key: string]: Json }
+export interface Destination {
+  readonly id: string; readonly type: string; readonly name: string; readonly enabled: boolean;
+  readonly config: JsonRecord; readonly event_filter: JsonRecord; readonly consent_category: "marketing" | "analytics" | null;
+  readonly test_mode: boolean; readonly credential_ref: string | null; readonly needs_reauth: boolean;
+  readonly paused_reason: string | null; readonly retry_window_hours: number; readonly updated_at: string;
+}
+export interface DestinationHealth {
+  readonly destination_id: string; readonly type: string; readonly enabled: boolean; readonly test_mode: boolean;
+  readonly window_hours: number; readonly needs_reauth: boolean; readonly paused: boolean; readonly paused_reason: string | null;
+  readonly counts: Readonly<Partial<Record<DeliveryStatus, number>>>;
+  readonly success_rate: number | null;
+  readonly queue: { readonly pending: number; readonly in_flight: number };
+  readonly last_error: { readonly at: string; readonly outcome: string; readonly message: string | null; readonly http_status: number | null } | null;
+  readonly last_success_at: string | null;
+  readonly match_inputs: { readonly events: number; readonly present: Readonly<Record<string, number>> };
+}
+export type PurchaseMoney = "legacy" | "revenue" | "order_total";
+export type RefundMoney = "legacy" | "refund";
+export interface MoneyMapping { readonly purchase: PurchaseMoney; readonly refund: RefundMoney }
+export interface MoneyDestination { readonly id: string; readonly name: string; readonly type: string; readonly enabled: boolean; readonly money: MoneyMapping }
+export interface MoneyResult {
+  readonly destination_id: string; readonly type: string; readonly name: string; readonly enabled: boolean;
+  readonly before: MoneyMapping; readonly after: MoneyMapping; readonly revision: string; readonly unsettled: number; readonly applied: boolean;
+  readonly sample: { readonly examined: number; readonly changed: number; readonly unchanged: number; readonly missing: number };
+}
+export interface ReplayResult { readonly [key: string]: Json }
+export interface TestSendResult {
+  readonly decision: JsonRecord; readonly test_mode?: boolean; readonly dry_run?: boolean; readonly vendor_event?: string;
+  readonly match_inputs?: readonly string[]; readonly http?: Json; readonly outcomes?: readonly JsonRecord[];
+}
+export interface EventDelivery { readonly destination_id: string; readonly status: DeliveryStatus; readonly attempts: number; readonly last_error: string | null }
+export interface InspectedEvent {
+  readonly id: number; readonly event_id: string; readonly event_name: string; readonly source_id: string;
+  readonly occurred_at: string; readonly received_at: string; readonly consent_scope: ConsentScope;
+  /** Masked by the server: identity values replaced, click ids reduced to "present". */
+  readonly payload: JsonRecord;
+  readonly deliveries: readonly EventDelivery[];
+}
+export interface DeliveryLogEntry {
+  readonly id: number; readonly destinationId: string; readonly deliveryId: string; readonly eventId: string; readonly attempt: number;
+  readonly outcome: LogOutcome; readonly responseStatus: number | null; readonly error: string | null; readonly durationMs: number | null; readonly createdAt: string;
+}
+export interface DeliveryLogPage { readonly entries: readonly DeliveryLogEntry[]; readonly next_before_id: number | null }
+export interface TraceObservation {
+  readonly event_id: string; readonly event_name?: string; readonly source_kind: string; readonly source_name: string;
+  readonly occurred_at: string; readonly received_at: string; readonly consent_scope: ConsentScope; readonly consent_stated: boolean;
+  readonly currency: string | null; readonly value_minor: number | null; readonly payload: JsonRecord;
+}
+export interface TraceRefund {
+  readonly event_id: string; readonly refund_id: string | null; readonly occurred_at: string; readonly received_at: string;
+  readonly consent_scope: ConsentScope; readonly currency: string | null; readonly value_minor: number | null;
+}
+export interface TraceDelivery {
+  readonly event_id: string; readonly event_name: string | null; readonly trust: number; readonly destination_id: string;
+  readonly destination_name: string; readonly destination_type: string; readonly status: DeliveryStatus; readonly attempts: number;
+  readonly delivered_at: string | null; readonly last_error: string | null; readonly match_inputs: readonly string[] | null;
+}
+export interface TraceRejection { readonly id: string; readonly topic: string; readonly code: string; readonly error: string; readonly refund_id: string | null; readonly created_at: string }
+export interface OrderTrace {
+  readonly order_id: string; readonly paired_shop: boolean;
+  readonly verified_purchase: TraceObservation | null;
+  readonly browser_observations: readonly TraceObservation[];
+  readonly refunds: readonly TraceRefund[];
+  readonly refund_total_minor: number;
+  readonly deliveries: readonly TraceDelivery[];
+  readonly engine_rejections: readonly TraceRejection[];
+}
+export interface EngineRejection extends TraceRejection { readonly source_id: string; readonly order_id: string | null }
+export interface OrderAttributionPage { readonly rows: readonly JsonRecord[]; readonly next_cursor: string | null }
+export interface GrowthOverview {
+  readonly window: { readonly days: number; readonly from: string; readonly to: string; readonly environment: string | null };
+  readonly engine: "clickhouse" | "postgres";
+  readonly totals: { readonly events: number; readonly page_views: number; readonly unique_instances: number; readonly leads: number; readonly sign_ups: number };
+  readonly consent: readonly { readonly scope: string; readonly events: number }[];
+  readonly destinations: readonly {
+    readonly id: string; readonly name: string; readonly type: string; readonly enabled: boolean; readonly test_mode: boolean;
+    readonly paused_reason: string | null; readonly needs_reauth: boolean; readonly delivered: number; readonly failed: number;
+    readonly blocked_consent: number; readonly pending: number; readonly success_rate: number | null;
+  }[];
+}
+export type EnforcementMode = "observe" | "quarantine" | "drop";
+export type PlanStatus = "draft" | "active" | "disabled";
+export interface TrackingPlan {
+  readonly id: string; readonly name: string; readonly status: PlanStatus; readonly enforcement_mode: EnforcementMode;
+  readonly rules: JsonRecord; readonly version: number; readonly created_at: string; readonly updated_at: string;
+}
+export interface TrackingPlanInput { readonly name: string; readonly status: PlanStatus; readonly enforcement_mode: EnforcementMode; readonly rules: JsonRecord }
+export interface TrackingViolation {
+  readonly id: number; readonly source_id: string; readonly plan_id: string; readonly event_id: string; readonly event_name: string;
+  readonly rule_code: string; readonly action_taken: string; readonly sample_path: string | null; readonly occurred_at: string;
+}
+export interface Erasure {
+  readonly id: string; readonly reference: string | null; readonly status: "completed" | "partial"; readonly events_deleted: number;
+  readonly deliveries_cancelled: number; readonly stopped_before_send: number; readonly in_flight_cancelled: number;
+  readonly sinks: Json; readonly key_count: number; readonly requested_at: string; readonly completed_at: string | null;
+}
+export interface ErasureSubject { readonly email?: string; readonly phone?: string; readonly user_id?: string; readonly instance_id?: string; readonly reference?: string }
+
+export type FieldPrivacy = "approved" | "redacted" | "sync_only" | "sync_blocked" | "blocked";
+export interface DataGraphField { readonly name: string; readonly valueType: string; readonly privacy?: FieldPrivacy; readonly sensitivity: string; readonly allowed_uses?: readonly string[] }
+export interface DataGraphModel {
+  readonly name: string; readonly kind: string; readonly tableName: string; readonly primaryKey: string;
+  readonly columns: Readonly<Record<string, DataGraphField>>;
+  readonly relations?: readonly { readonly name: string; readonly targetModel: string; readonly cardinality: string }[];
+}
+export interface DataGraph {
+  readonly parentModel: string; readonly models: Readonly<Record<string, DataGraphModel>>;
+  readonly traits?: Readonly<Record<string, DataGraphField>>; readonly eventProperties?: Readonly<Record<string, DataGraphField>>;
+}
+export interface DataGraphResponse { readonly graph: DataGraph; readonly version: number; readonly isDefault: boolean }
+export interface SavedAudience {
+  readonly audience_id: string; readonly name: string; readonly portability_tier: string; readonly ir_json: Json;
+  readonly created_at: string; readonly updated_at: string; readonly graph_usable: boolean;
+}
+export type AudienceDialect = "postgres" | "clickhouse";
+export type AudienceContext = "analytics" | "internal_personalization" | "external_sync" | "segmentation" | "personalization" | "warehouse_export" | "external_destination";
+export interface CompiledAudience {
+  readonly dialect: string; readonly tier: string; readonly sql: string; readonly params: readonly Json[];
+  readonly portabilityTier: string; readonly guardrails: readonly string[];
+}
+export interface AudienceExplanation {
+  readonly audience_id: string; readonly profile_id: string; readonly matched: boolean; readonly reason?: string;
+  readonly suppressed?: boolean; readonly logic?: string;
+  readonly clauses: readonly { readonly kind: string; readonly description: string; readonly matched: boolean }[];
+}
+export interface StaticList { readonly list_id: string; readonly name: string; readonly description: string | null; readonly created_at: string; readonly updated_at: string }
+export interface Profile {
+  readonly profile_id: string; readonly collection: string; readonly attributes: JsonRecord; readonly traits: JsonRecord;
+  readonly audiences: JsonRecord; readonly suppressed: boolean; readonly created_at: string; readonly updated_at: string;
+}
+export interface JourneySummary {
+  readonly journey_id: string; readonly name: string; readonly status: string; readonly updated_at: string;
+  readonly latest_version_num: number | null; readonly active_runs: number;
+}
+export type JourneyNodeStatus = "draft" | "manual" | "live" | "disabled";
+export interface JourneyRun {
+  readonly run_id: string; readonly profile_id: string; readonly current_node_id: string | null; readonly status: string;
+  readonly next_wake_at: string | null; readonly created_at: string; readonly updated_at: string;
+}
+export interface SimulationProfileInput {
+  readonly profileId: string; readonly attributes?: JsonRecord; readonly correlationKey?: string; readonly consentEmailSubscribed?: boolean;
+  readonly futureEvents?: readonly { readonly eventName: string; readonly atOffsetSec: number; readonly correlationKey?: string; readonly properties?: JsonRecord }[];
+}
+export interface SimulationStep { readonly nodeId: string; readonly nodeType: string; readonly atOffsetSec: number; readonly outcome: string }
+export interface SimulationReport {
+  readonly journeyId: string; readonly versionId: string; readonly horizonSec: number;
+  readonly tileArrivals: Readonly<Record<string, number>>;
+  readonly profiles: readonly {
+    readonly profileId: string; readonly finalStatus: string; readonly exitReason?: string;
+    readonly messagesWouldSend: readonly { readonly nodeId: string; readonly channel: string; readonly templateVersionId: string }[];
+    readonly holdoutArms: readonly { readonly nodeId: string; readonly armKey: string; readonly isHoldout: boolean; readonly bucket: number }[];
+    readonly trace: readonly SimulationStep[];
+  }[];
+}
+export interface AudienceSync {
+  readonly sync_id: string; readonly audience_id: string; readonly name: string; readonly destination_type: string;
+  readonly enabled: boolean; readonly schedule_minutes: number; readonly last_synced_at: string | null; readonly last_generation: number;
+}
+export interface CohortOutbox {
+  readonly counts: { readonly pending: number; readonly leased: number; readonly delivered: number; readonly dead_letter: number; readonly [status: string]: number };
+  readonly rows: readonly JsonRecord[];
+}
+export interface RetlSync {
+  readonly id: string; readonly name: string; readonly enabled: boolean; readonly driver: string; readonly event_name: string;
+  readonly sync_mode: string; readonly schedule_minutes: number | null; readonly last_run_at: string | null;
+  readonly last_run_status: "ok" | "error" | null; readonly last_run_error: string | null; readonly last_run_summary: Json;
+}
+
+// ---- Client ---------------------------------------------------------------------------------------------------------
+
+export interface StudioApiClientOptions {
+  /** Admin key or Console OIDC JWT. Sent only as `Authorization: Bearer`. */
+  readonly token: string;
+  /** Workspace slug or UUID. */
+  readonly workspace: string;
+  /** Defaults to `/admin/v1`, same origin. Tests pass an absolute loopback URL. */
+  readonly apiBase?: string;
+  readonly fetch?: typeof fetch;
+  readonly signal?: AbortSignal;
+  /** Extra fetch options. The Studio page adds `mode: "same-origin"`. */
+  readonly init?: RequestInit;
+}
+
+type Query = Readonly<Record<string, string | number | boolean | undefined>>;
+type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+
+const WORKSPACE_RE = /^[A-Za-z0-9][A-Za-z0-9-]{1,62}$/;
+
+function codeFor(status: number, serverError: string | null): StudioErrorCode {
+  if (serverError === "cdp_disabled" || serverError === "CDP_DISABLED") return "cdp_disabled";
+  if (status === 401) return "unauthorized";
+  if (status === 403) return "forbidden";
+  if (status === 404) return "not_found";
+  if (status === 409) return "conflict";
+  if (status === 429) return "rate_limited";
+  if (status >= 400 && status < 500) return "invalid_request";
+  return "server_error";
+}
+
+function errorFields(body: unknown): { serverError: string | null; detail: string | null } {
+  if (!body || typeof body !== "object") return { serverError: null, detail: null };
+  const rec = body as Record<string, unknown>;
+  const raw = rec.error;
+  if (typeof raw === "string") return { serverError: raw, detail: typeof rec.detail === "string" ? rec.detail : null };
+  if (raw && typeof raw === "object") {
+    const nested = raw as Record<string, unknown>;
+    return { serverError: typeof nested.code === "string" ? nested.code : null, detail: typeof nested.message === "string" ? nested.message : null };
+  }
+  return { serverError: null, detail: null };
+}
+
+export class StudioApiClient {
+  readonly workspace: string;
+  #token: string;
+  readonly #base: string;
+  readonly #fetch: typeof fetch;
+  readonly #signal: AbortSignal | undefined;
+  readonly #init: RequestInit;
+
+  constructor(options: StudioApiClientOptions) {
+    if (!WORKSPACE_RE.test(options.workspace)) throw new StudioApiError("invalid_request", 0, null, "workspace must be a slug or UUID");
+    if (!options.token || /\s/.test(options.token)) throw new StudioApiError("invalid_request", 0, null, "token must be a single bearer credential");
+    this.workspace = options.workspace;
+    this.#token = options.token;
+    this.#base = (options.apiBase ?? "/admin/v1").replace(/\/+$/, "");
+    this.#fetch = options.fetch ?? globalThis.fetch.bind(globalThis);
+    this.#signal = options.signal;
+    this.#init = options.init ?? {};
+  }
+
+  /** Drops the credential. Every later call fails with `unauthorized` without touching the network. */
+  forget(): void {
+    this.#token = "";
+  }
+
+  get #ws(): string {
+    return `/workspaces/${encodeURIComponent(this.workspace)}`;
+  }
+
+  async #call<T>(method: Method, path: string, body?: unknown, query?: Query): Promise<T> {
+    if (!this.#token) throw new StudioApiError("unauthorized", 0, null, "disconnected");
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(query ?? {})) if (value !== undefined && value !== "") params.set(key, String(value));
+    const search = params.toString();
+    const url = this.#base + path + (search ? `?${search}` : "");
+    let response: Response;
+    try {
+      response = await this.#fetch(url, {
+        credentials: "omit", cache: "no-store", redirect: "error", ...this.#init,
+        method, signal: this.#signal,
+        headers: { Authorization: `Bearer ${this.#token}`, Accept: "application/json", ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    } catch (err) {
+      if (this.#signal?.aborted) throw err;
+      throw new StudioApiError("network", 0, null, "request failed");
+    }
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        if (response.ok) throw new StudioApiError("invalid_response", response.status, null, "response was not JSON");
+      }
+    }
+    if (!response.ok) {
+      const { serverError, detail } = errorFields(parsed);
+      throw new StudioApiError(codeFor(response.status, serverError), response.status, serverError, detail);
+    }
+    return parsed as T;
+  }
+
+  /** CDP routes are not mounted when the server runs with CONNECTIONS_CDP_ENABLED=0, so a collection read answers 404. */
+  async #cdpCollection<T>(path: string, query?: Query): Promise<T> {
+    try {
+      return await this.#call<T>("GET", this.#ws + path, undefined, query);
+    } catch (err) {
+      if (err instanceof StudioApiError && err.status === 404) throw new StudioApiError("cdp_disabled", 404, err.serverError, "CDP is disabled on this server");
+      throw err;
+    }
+  }
+
+  #id(value: string): string {
+    return encodeURIComponent(value);
+  }
+
+  // Workspaces, sources, destinations, catalog
+  listWorkspaces() { return this.#call<readonly Workspace[]>("GET", "/workspaces"); }
+  listSources() { return this.#call<readonly Source[]>("GET", `${this.#ws}/sources`); }
+  destinationCatalog() { return this.#call<{ readonly destinations: readonly CatalogEntry[] }>("GET", "/destinations/catalog"); }
+  listDestinations() { return this.#call<readonly Destination[]>("GET", `${this.#ws}/destinations`); }
+  destinationHealth(id: string, hours?: number) {
+    return this.#call<DestinationHealth>("GET", `${this.#ws}/destinations/${this.#id(id)}/health`, undefined, { hours });
+  }
+  replayDestination(id: string, range: { readonly from: string; readonly to: string; readonly mode: "failed" | "all" }) {
+    return this.#call<ReplayResult>("POST", `${this.#ws}/destinations/${this.#id(id)}/replay`, range);
+  }
+  /** Always a dry run: the Studio never sets `live`, so the adapter runs in test mode. */
+  testSend(id: string, input: { readonly event?: JsonRecord; readonly source_id?: string } = {}) {
+    return this.#call<TestSendResult>("POST", `${this.#ws}/destinations/${this.#id(id)}/test-send`, input);
+  }
+  listMoneyDestinations() { return this.#call<{ readonly destinations: readonly MoneyDestination[] }>("GET", `${this.#ws}/destination-money`); }
+  previewMoney(id: string, money: MoneyMapping) {
+    return this.#call<MoneyResult>("POST", `${this.#ws}/destinations/${this.#id(id)}/money`, { money });
+  }
+  /** Revision-fenced: the server answers 409 `stale_preview` when anything changed since the preview that issued `revision`. */
+  applyMoney(id: string, money: MoneyMapping, revision: string) {
+    return this.#call<MoneyResult>("POST", `${this.#ws}/destinations/${this.#id(id)}/money`, { money, revision });
+  }
+  analyticsOverview(query: { readonly days?: number; readonly environment?: "production" | "preview" | "test" } = {}) {
+    return this.#call<GrowthOverview>("GET", `${this.#ws}/analytics/overview`, undefined, query);
+  }
+
+  // Events, delivery log, order trace
+  listEvents(query: { readonly source_id?: string; readonly destination_id?: string; readonly event_name?: string; readonly limit?: number } = {}) {
+    return this.#call<readonly InspectedEvent[]>("GET", `${this.#ws}/events`, undefined, query);
+  }
+  deliveryLog(query: { readonly destination_id?: string; readonly status?: LogOutcome; readonly event_id?: string; readonly before_id?: number; readonly limit?: number } = {}) {
+    return this.#call<DeliveryLogPage>("GET", `${this.#ws}/log`, undefined, query);
+  }
+  traceOrder(orderId: string) { return this.#call<OrderTrace>("GET", `${this.#ws}/orders/${this.#id(orderId)}/trace`); }
+  engineRejections(query: { readonly order_id?: string; readonly limit?: number } = {}) {
+    return this.#call<readonly EngineRejection[]>("GET", `${this.#ws}/engine-rejections`, undefined, query);
+  }
+  orderAttribution(query: { readonly from?: string; readonly to?: string; readonly cursor?: string; readonly limit?: number } = {}) {
+    return this.#call<OrderAttributionPage>("GET", `${this.#ws}/order-attribution`, undefined, query);
+  }
+
+  // Tracking plans, violations, erasures
+  listTrackingPlans() { return this.#call<{ readonly tracking_plans: readonly TrackingPlan[] }>("GET", `${this.#ws}/tracking-plans`); }
+  putTrackingPlan(plan: TrackingPlanInput) { return this.#call<TrackingPlan>("PUT", `${this.#ws}/tracking-plans`, plan); }
+  trackingViolations(limit?: number) {
+    return this.#call<{ readonly violations: readonly TrackingViolation[] }>("GET", `${this.#ws}/tracking-plans/violations`, undefined, { limit });
+  }
+  listErasures() { return this.#call<readonly Erasure[]>("GET", `${this.#ws}/erasures`); }
+  requestErasure(subject: ErasureSubject) { return this.#call<JsonRecord>("POST", `${this.#ws}/erasures`, subject); }
+
+  // Composable CDP
+  dataGraph() { return this.#cdpCollection<DataGraphResponse>("/cdp/data-graph"); }
+  listAudiences() { return this.#cdpCollection<{ readonly audiences: readonly SavedAudience[] }>("/cdp/audiences"); }
+  compileAudience(input: { readonly ir: Json; readonly dialect?: AudienceDialect; readonly context?: AudienceContext }) {
+    return this.#call<CompiledAudience>("POST", `${this.#ws}/cdp/audiences/compile`, input);
+  }
+  saveAudience(input: { readonly name: string; readonly ir: Json; readonly audience_id?: string }) {
+    return this.#call<{ readonly audience_id: string; readonly name: string; readonly portability_tier: string }>("POST", `${this.#ws}/cdp/audiences`, input);
+  }
+  explainAudience(audienceId: string, profileId: string) {
+    return this.#call<AudienceExplanation>("POST", `${this.#ws}/cdp/audiences/${this.#id(audienceId)}/explain`, { profile_id: profileId });
+  }
+  listLists() { return this.#cdpCollection<{ readonly lists: readonly StaticList[] }>("/cdp/lists"); }
+  createList(input: { readonly name: string; readonly description?: string }) { return this.#call<StaticList>("POST", `${this.#ws}/cdp/lists`, input); }
+  listMembers(listId: string) { return this.#call<JsonRecord>("GET", `${this.#ws}/cdp/lists/${this.#id(listId)}/members`); }
+  addListMembers(listId: string, profileIds: readonly string[]) {
+    return this.#call<{ readonly list_id: string; readonly added: number }>("POST", `${this.#ws}/cdp/lists/${this.#id(listId)}/members/add`, { profile_ids: profileIds });
+  }
+  removeListMembers(listId: string, profileIds: readonly string[]) {
+    return this.#call<{ readonly list_id: string; readonly removed: number }>("POST", `${this.#ws}/cdp/lists/${this.#id(listId)}/members/remove`, { profile_ids: profileIds });
+  }
+  listProfiles(query: { readonly search?: string; readonly audience_id?: string; readonly limit?: number; readonly offset?: number } = {}) {
+    return this.#cdpCollection<{ readonly profiles: readonly Profile[]; readonly count: number }>("/cdp/profiles", query);
+  }
+  getProfile(profileId: string) { return this.#call<JsonRecord>("GET", `${this.#ws}/cdp/profiles/${this.#id(profileId)}`); }
+  listJourneys() { return this.#cdpCollection<{ readonly journeys: readonly JourneySummary[] }>("/cdp/journeys"); }
+  simulateJourney(input: { readonly graph: Json; readonly profiles: readonly SimulationProfileInput[]; readonly horizon_sec?: number; readonly node_statuses?: Readonly<Record<string, JourneyNodeStatus>> }) {
+    return this.#call<SimulationReport>("POST", `${this.#ws}/cdp/journeys/simulate`, input);
+  }
+  journeyRuns(journeyId: string, query: { readonly status?: string; readonly limit?: number } = {}) {
+    return this.#call<{ readonly journey_id: string; readonly runs: readonly JourneyRun[] }>("GET", `${this.#ws}/cdp/journeys/${this.#id(journeyId)}/runs`, undefined, query);
+  }
+  setJourneyNodeStatus(journeyId: string, nodeId: string, status: JourneyNodeStatus) {
+    return this.#call<{ readonly journey_id: string; readonly node_id: string; readonly status: JourneyNodeStatus }>(
+      "PATCH", `${this.#ws}/cdp/journeys/${this.#id(journeyId)}/nodes/${this.#id(nodeId)}/status`, { status },
+    );
+  }
+  listAudienceSyncs() { return this.#cdpCollection<readonly AudienceSync[]>("/cdp/audience-syncs"); }
+  cohortOutbox() { return this.#cdpCollection<CohortOutbox>("/cdp/cohort-outbox"); }
+
+  // Reverse ETL and config-as-code
+  listRetlSyncs() { return this.#call<readonly RetlSync[]>("GET", `${this.#ws}/retl/syncs`); }
+  runRetlSync(id: string, input: { readonly dry_run: boolean; readonly max_rows?: number }) {
+    return this.#call<JsonRecord>("POST", `${this.#ws}/retl/syncs/${this.#id(id)}/run`, input);
+  }
+  exportConfig() { return this.#call<JsonRecord>("GET", `${this.#ws}/config/export`); }
+  validateConfig(config: Json) { return this.#call<JsonRecord>("POST", `${this.#ws}/config/validate`, { config }); }
+  diffConfig(config: Json) { return this.#call<JsonRecord>("POST", `${this.#ws}/config/diff`, { config }); }
+}

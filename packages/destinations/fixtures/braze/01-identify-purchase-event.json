@@ -1,0 +1,100 @@
+{
+  "name": "01-identify-purchase-event",
+  "description": "An identify, a purchase and a custom event become three /users/track calls (attributes, purchases, events). Response bodies are synthetic, shaped like the documented 201 answer.",
+  "sources": [
+    {
+      "url": "https://www.braze.com/docs/api/endpoints/user_data/post_user_track/",
+      "retrievedOn": "2026-12-23",
+      "note": "POST {rest_endpoint}/users/track with Bearer REST API key; attributes/events/purchases arrays; 201 {message:'success', ..._processed}. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    },
+    {
+      "url": "https://www.braze.com/docs/api/basics/#endpoints",
+      "retrievedOn": "2026-12-23",
+      "note": "Instance REST endpoints rest.iad-NN.braze.com and rest.fra-NN.braze.eu."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": { "restEndpoint": "https://rest.iad-05.braze.com" },
+  "credentials": { "api_key": "braze_fake_rest_key_0001" },
+  "events": [
+    {
+      "event_id": "identify_evt_0001",
+      "type": "identify",
+      "event_name": "identify",
+      "occurred_at": "2026-12-06T11:58:00Z",
+      "identity": { "user_id": "customer12345" },
+      "traits": { "email": "Alice@Example.com", "first_name": "Alice", "city": "Austin", "extra": { "vip_tier": "gold" } }
+    },
+    {
+      "event_id": "purchase_1001",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "source": "server",
+      "identity": { "user_id": "customer12345" },
+      "properties": { "order_id": "1001", "currency": "USD", "value_minor": 12345, "items": [{ "item_id": "product123", "quantity": 2 }] }
+    },
+    {
+      "event_id": "wish_evt_0003",
+      "event_name": "product_added_to_wishlist",
+      "occurred_at": "2026-12-06T11:59:30Z",
+      "identity": { "user_id": "customer12345" },
+      "properties": { "wishlist_id": "w1" }
+    }
+  ],
+  "expect": {
+    "map": [
+      { "kind": "item", "vendorEventName": "attributes", "matchInputs": ["external_id"] },
+      { "kind": "item", "vendorEventName": "purchase", "matchInputs": ["external_id"] },
+      { "kind": "item", "vendorEventName": "product_added_to_wishlist", "matchInputs": ["external_id"] }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://rest.iad-05.braze.com/users/track",
+        "headers": { "authorization": "Bearer braze_fake_rest_key_0001", "content-type": "application/json" },
+        "body": {
+          "attributes": [
+            { "external_id": "customer12345", "email": "alice@example.com", "first_name": "Alice", "home_city": "Austin", "vip_tier": "gold" }
+          ]
+        }
+      },
+      {
+        "method": "POST",
+        "url": "https://rest.iad-05.braze.com/users/track",
+        "body": {
+          "purchases": [
+            {
+              "external_id": "customer12345",
+              "product_id": "order",
+              "currency": "USD",
+              "price": 123.45,
+              "quantity": 1,
+              "time": "2026-12-06T11:59:00Z",
+              "properties": { "order_id": "1001", "item_count": 2, "archway_event_id": "purchase_1001" }
+            }
+          ]
+        }
+      },
+      {
+        "method": "POST",
+        "url": "https://rest.iad-05.braze.com/users/track",
+        "body": {
+          "events": [
+            {
+              "external_id": "customer12345",
+              "name": "product_added_to_wishlist",
+              "time": "2026-12-06T11:59:30Z",
+              "properties": { "wishlist_id": "w1", "archway_event_id": "wish_evt_0003" }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    { "status": 201, "body": { "message": "success", "attributes_processed": 1 } },
+    { "status": 201, "body": { "message": "success", "purchases_processed": 1 } },
+    { "status": 201, "body": { "message": "success", "events_processed": 1 } }
+  ],
+  "outcomes": [{ "ok": true }, { "ok": true }, { "ok": true }]
+}

@@ -16,6 +16,8 @@ export { buildDecisionCard, gateMutation } from "./decision.ts";
 export type { DecisionCard, DecisionProposalResult, DecisionRisk } from "./decision.ts";
 export { createConnectionsTools, isToolResultFailure } from "./tools.ts";
 export type { ToolAnnotations, ToolContext, ToolDefinition } from "./tools.ts";
+export { createMigrationTools } from "./migration-tools.ts";
+export type { MigrationImportOutcome, MigrationToolDeps, ParityReportOutcome } from "./migration-tools.ts";
 export { ConnectionsMcpServer, MCP_SERVER_NAME, MCP_SERVER_VERSION } from "./mcp-server.ts";
 export type { McpServerOptions } from "./mcp-server.ts";
 export { buildContextFromEnv, runCli } from "./cli.ts";

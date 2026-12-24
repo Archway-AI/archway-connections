@@ -1,0 +1,52 @@
+{
+  "name": "01-import-purchase",
+  "description": "A purchase imported with strict=1 and Basic service-account auth. event_id has an underscore, so $insert_id is a stable UUID derived from it. Response body is synthetic, shaped like the documented 200 answer.",
+  "sources": [
+    {
+      "url": "https://developer.mixpanel.com/reference/import-events",
+      "retrievedOn": "2026-12-23",
+      "note": "POST https://api.mixpanel.com/import?strict=1&project_id=..., Basic service account auth, JSON array of {event, properties:{time, distinct_id, $insert_id}}; $insert_id <= 36 chars of [A-Za-z0-9-]; 200 {code:200, num_records_imported, status:'OK'}. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": { "projectId": "3141592" },
+  "credentials": { "service_account_username": "archway-sa.fake", "service_account_secret": "mp_fake_sa_secret_0001", "project_token": "mp_fake_project_token_0001" },
+  "events": [
+    {
+      "event_id": "purchase_1001",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "source": "server",
+      "identity": { "user_id": "customer12345", "instance_id": "device-0001" },
+      "properties": { "order_id": "1001", "currency": "USD", "value_minor": 12345 }
+    }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "purchase", "matchInputs": ["user_id", "device_id"] }],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://api.mixpanel.com/import?strict=1&project_id=3141592",
+        "headers": { "authorization": "Basic YXJjaHdheS1zYS5mYWtlOm1wX2Zha2Vfc2Ffc2VjcmV0XzAwMDE=", "content-type": "application/json" },
+        "body": [
+          {
+            "event": "purchase",
+            "properties": {
+              "order_id": "1001",
+              "currency": "USD",
+              "value_minor": 12345,
+              "revenue": 123.45,
+              "time": 1796558340000,
+              "distinct_id": "customer12345",
+              "$insert_id": "c9149c47-7549-5ec2-80b8-7486b4e8cc6d",
+              "$device_id": "device-0001",
+              "$user_id": "customer12345"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "responses": [{ "status": 200, "body": { "code": 200, "num_records_imported": 1, "status": "OK" } }],
+  "outcomes": [{ "ok": true }]
+}

@@ -17,8 +17,8 @@ import type { DeliveryStatus } from "./db/schema.ts";
 import { WITHDRAWN, stricter, withdrawalFor } from "./consent-withdrawal.ts";
 
 /** Raw observational sinks that mirror incoming telemetry rather than counting conversions/revenue. */
-const OBSERVATIONAL_DESTINATIONS = new Set(["webhook", "clickhouse"]);
-const PURCHASE_EVENTS = new Set(["purchase", "purchase_observed"]);
+export const OBSERVATIONAL_DESTINATIONS = new Set(["webhook", "clickhouse"]);
+export const PURCHASE_EVENTS = new Set(["purchase", "purchase_observed", "order_completed"]);
 export const PAIRED_BROWSER_PURCHASE_HOLD_REASON = "paired shop: browser purchase observation held for context; awaiting verified commerce purchase";
 
 /** True when this workspace has an active signed commerce engine source (paired-shop mode). */
@@ -54,11 +54,14 @@ export type RouteDecision =
   | { kind: "skipped"; reason: string }
   | { kind: "pending"; matchInputs: string[]; vendorEventName: string };
 
-type ParsedDestConfig = { ok: true; data: unknown } | { ok: false };
+type ParsedDestConfig = { ok: true; data: unknown; hasTransform: boolean } | { ok: false };
 
 function parseDestConfig(adapter: AnyAdapter, rawConfig: unknown): ParsedDestConfig {
-  const parsed = adapter.configSchema.safeParse(rawConfig);
-  return parsed.success ? { ok: true, data: parsed.data } : { ok: false };
+  const rec = rawConfig && typeof rawConfig === "object" && !Array.isArray(rawConfig) ? (rawConfig as Record<string, unknown>) : undefined;
+  const hasTransform = Boolean(rec && Object.hasOwn(rec, "transform") && rec.transform !== undefined);
+  const candidate = hasTransform && rec ? Object.fromEntries(Object.entries(rec).filter(([k]) => k !== "transform")) : rawConfig;
+  const parsed = adapter.configSchema.safeParse(candidate);
+  return parsed.success ? { ok: true, data: parsed.data, hasTransform } : { ok: false };
 }
 
 function decideWithGated(
@@ -78,6 +81,8 @@ function decideWithGated(
   if (!wantsEvent(dest.eventFilter, gated)) return { kind: "filtered" };
   const parsed = getParsedConfig ? getParsedConfig() : parseDestConfig(adapter, dest.config);
   if (!parsed.ok) return { kind: "skipped", reason: "invalid destination config" };
+  // A destination with a post-consent transform may rename or reshape the event into a mappable event, so defer adapter mapping to the worker/test-send.
+  if (parsed.hasTransform) return { kind: "pending", matchInputs: [], vendorEventName: gated.event_name };
   const checked = adapter.route
     ? adapter.route(gated, { config: parsed.data, testMode: dest.testMode, now })
     : adapter.map(gated, { config: parsed.data, testMode: dest.testMode, now });

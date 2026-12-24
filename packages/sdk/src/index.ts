@@ -10,3 +10,5 @@ export * from "./sql-guard.ts";
 export * from "./ssrf.ts";
 export * from "./types.ts";
 export * from "./money.ts";
+export * from "./transforms/index.ts";
+export * from "./migration/index.ts";

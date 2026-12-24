@@ -1,0 +1,23 @@
+{
+  "name": "03-http200-rate-limit-code",
+  "description": "TikTok answers HTTP 200 with body code 40100 (too many requests): the item fails and retries. Response body is synthetic.",
+  "sources": [
+    {
+      "url": "https://business-api.tiktok.com/portal/docs?id=1737172488964097",
+      "retrievedOn": "2026-12-23",
+      "note": "Business API return codes: 0 OK, 40100 rate limit. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": { "pixelCode": "CARCHWAY0PIXEL0001" },
+  "credentials": { "access_token": "tt_fake_access_token_0003" },
+  "events": [
+    { "event_id": "view_evt_0003", "event_name": "product_view", "occurred_at": "2026-12-06T11:59:00Z", "context": { "ip": "192.0.2.9" } }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "ViewContent" }],
+    "requests": [{ "method": "POST", "url": "https://business-api.tiktok.com/open_api/v1.3/event/track/" }]
+  },
+  "responses": [{ "status": 200, "body": { "code": 40100, "message": "Too many requests. Please retry in some time.", "request_id": "synthetic-request-0003" } }],
+  "outcomes": [{ "ok": false, "class": "retry" }]
+}

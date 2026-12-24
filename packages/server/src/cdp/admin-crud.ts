@@ -24,6 +24,7 @@ import type { Context, Hono } from "hono";
 import { z } from "zod";
 import type { ConfigAuditActor } from "../config-as-code.ts";
 import { withScopedClient } from "../db/client.ts";
+import { governAdminMutation } from "../governance/routes.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, erasureHashOf, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
@@ -1146,94 +1147,154 @@ export function mountAdminCdpCrudRoutes(
     const journeyId = canonicalUuid(body.data.journey_id ?? body.data.graph?.journeyId ?? randomUUID());
     const nowIso = nowOf(deps).toISOString();
     const nodeStatuses = Object.entries(body.data.node_statuses ?? {}).filter(([k]) => !FORBIDDEN_KEYS.has(k));
-    let versionId: string | null = null;
-    try {
-      if (body.data.graph) {
-        const normalizedGraph = { ...body.data.graph, journeyId };
-        try {
-          validateJourneyGraph(normalizedGraph);
-        } catch (err) {
-          return c.json({ error: "invalid_graph", detail: err instanceof Error ? err.message : "invalid graph" }, 400);
-        }
-        versionId = canonicalUuid(normalizedGraph.versionId);
-        await inTransaction(deps, async (tx) => {
-          const existingVer = await tx.db.execute<{ journey_id: string; graph_json: unknown }>(
-            sql`SELECT journey_id, graph_json FROM journey_versions
-                WHERE workspace_id = ${w.id}::uuid AND version_id = ${versionId}::uuid
-                LIMIT 1`,
-          );
-          if (existingVer.rows[0]) {
-            const existingJid = canonicalUuid(String(existingVer.rows[0].journey_id));
-            if (
-              existingJid !== journeyId ||
-              canonicalJson(existingVer.rows[0].graph_json) !== canonicalJson(normalizedGraph)
-            ) {
-              throw new OwnershipConflictError("version_id_conflict");
-            }
-          }
-          await tx.db.execute(
-            sql`INSERT INTO journeys (workspace_id, journey_id, name, status, active_version_id, created_at, updated_at)
-                VALUES (${w.id}::uuid, ${journeyId}::uuid, ${body.data.name.trim()}, ${body.data.status}, ${versionId}::uuid, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-                ON CONFLICT (workspace_id, journey_id) DO UPDATE SET name = EXCLUDED.name, status = EXCLUDED.status, active_version_id = EXCLUDED.active_version_id, updated_at = EXCLUDED.updated_at`,
-          );
-          if (!existingVer.rows[0]) {
-            const auditActor = getAuditActor?.(c);
-            const actorKind = auditActor?.actorKind ?? "person";
-            const actorId = auditActor?.actorId ?? null;
-            const verIns = await tx.db.execute<{ version_id: string }>(
-              sql`INSERT INTO journey_versions (workspace_id, version_id, journey_id, version_num, graph_json, actor_kind, actor_id, published_at)
-                  VALUES (${w.id}::uuid, ${versionId}::uuid, ${journeyId}::uuid, ${normalizedGraph.versionNum}, ${JSON.stringify(normalizedGraph)}::jsonb, ${actorKind}, ${actorId}, ${nowIso}::timestamptz)
-                  ON CONFLICT (workspace_id, version_id) DO NOTHING
-                  RETURNING version_id`,
+    const hasLiveNode = nodeStatuses.some(([, st]) => st === "live");
+    let normalizedGraph: (typeof body.data.graph & { journeyId: string }) | undefined;
+    if (body.data.graph) {
+      normalizedGraph = { ...body.data.graph, journeyId };
+      try {
+        validateJourneyGraph(normalizedGraph);
+      } catch (err) {
+        return c.json({ error: "invalid_graph", detail: err instanceof Error ? err.message : "invalid graph" }, 400);
+      }
+    }
+    let modifiesActiveOrLive = body.data.status === "active" || hasLiveNode;
+    if (!modifiesActiveOrLive) {
+      const existing = await deps.db.execute<{ status: string; has_live: boolean }>(
+        sql`SELECT j.status,
+                   EXISTS (
+                     SELECT 1 FROM journey_node_status n
+                     WHERE n.workspace_id = j.workspace_id AND n.journey_id = j.journey_id AND n.status = 'live'
+                   ) AS has_live
+            FROM journeys j
+            WHERE j.workspace_id = ${w.id}::uuid AND j.journey_id = ${journeyId}::uuid
+            LIMIT 1`,
+      );
+      const row = existing.rows[0];
+      if (row && (row.status === "active" || (Boolean(row.has_live) && normalizedGraph !== undefined))) {
+        modifiesActiveOrLive = true;
+      }
+    }
+    const journeyLockKey = `cdp:journey:${w.id}:${journeyId}`;
+    const lockAndGuardJourney = async (tx: Deps, checkGraph: boolean) => {
+      // Serialize all creates, activations, draft saves, and node-status promotions on this journey ID even before the row exists.
+      await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${journeyLockKey}, 0))`);
+      if (modifiesActiveOrLive) return;
+      const locked = await tx.db.execute<{ status: string; has_live: boolean }>(
+        sql`SELECT j.status,
+                   EXISTS (
+                     SELECT 1 FROM journey_node_status n
+                     WHERE n.workspace_id = j.workspace_id AND n.journey_id = j.journey_id AND n.status = 'live'
+                   ) AS has_live
+            FROM journeys j
+            WHERE j.workspace_id = ${w.id}::uuid AND j.journey_id = ${journeyId}::uuid
+            LIMIT 1`,
+      );
+      const row = locked.rows[0];
+      if (row && (row.status === "active" || (checkGraph && Boolean(row.has_live)))) {
+        throw new OwnershipConflictError("journey_active_requires_governance");
+      }
+    };
+    const runCreate = async () => {
+      let versionId: string | null = null;
+      try {
+        if (normalizedGraph) {
+          versionId = canonicalUuid(normalizedGraph.versionId);
+          await inTransaction(deps, async (tx) => {
+            await lockAndGuardJourney(tx, true);
+            const existingVer = await tx.db.execute<{ journey_id: string; graph_json: unknown }>(
+              sql`SELECT journey_id, graph_json FROM journey_versions
+                  WHERE workspace_id = ${w.id}::uuid AND version_id = ${versionId}::uuid
+                  LIMIT 1`,
             );
-            if (!verIns.rows[0]) {
-              // Concurrent insert raced on version_id: re-verify ownership & immutable graph match.
-              const raced = await tx.db.execute<{ journey_id: string; graph_json: unknown }>(
-                sql`SELECT journey_id, graph_json FROM journey_versions
-                    WHERE workspace_id = ${w.id}::uuid AND version_id = ${versionId}::uuid
-                    LIMIT 1`,
-              );
+            if (existingVer.rows[0]) {
+              const existingJid = canonicalUuid(String(existingVer.rows[0].journey_id));
               if (
-                !raced.rows[0] ||
-                canonicalUuid(String(raced.rows[0].journey_id)) !== journeyId ||
-                canonicalJson(raced.rows[0].graph_json) !== canonicalJson(normalizedGraph)
+                existingJid !== journeyId ||
+                canonicalJson(existingVer.rows[0].graph_json) !== canonicalJson(normalizedGraph)
               ) {
                 throw new OwnershipConflictError("version_id_conflict");
               }
             }
-          }
-          for (const [nodeId, st] of nodeStatuses) {
             await tx.db.execute(
-              sql`INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
-                  VALUES (${w.id}::uuid, ${journeyId}::uuid, ${nodeId}, ${st}, ${nowIso}::timestamptz)
-                  ON CONFLICT (workspace_id, journey_id, node_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
+              sql`INSERT INTO journeys (workspace_id, journey_id, name, status, active_version_id, created_at, updated_at)
+                  VALUES (${w.id}::uuid, ${journeyId}::uuid, ${body.data.name.trim()}, ${body.data.status}, ${versionId}::uuid, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+                  ON CONFLICT (workspace_id, journey_id) DO UPDATE SET name = EXCLUDED.name, status = EXCLUDED.status, active_version_id = EXCLUDED.active_version_id, updated_at = EXCLUDED.updated_at`,
             );
-          }
-        });
-      } else {
-        await inTransaction(deps, async (tx) => {
-          await tx.db.execute(
-            sql`INSERT INTO journeys (workspace_id, journey_id, name, status, created_at, updated_at)
-                VALUES (${w.id}::uuid, ${journeyId}::uuid, ${body.data.name.trim()}, ${body.data.status}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-                ON CONFLICT (workspace_id, journey_id) DO UPDATE SET name = EXCLUDED.name, status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
-          );
-          for (const [nodeId, st] of nodeStatuses) {
+            if (!existingVer.rows[0]) {
+              const auditActor = getAuditActor?.(c);
+              const actorKind = auditActor?.actorKind ?? "person";
+              const actorId = auditActor?.actorId ?? null;
+              const verIns = await tx.db.execute<{ version_id: string }>(
+                sql`INSERT INTO journey_versions (workspace_id, version_id, journey_id, version_num, graph_json, actor_kind, actor_id, published_at)
+                    VALUES (${w.id}::uuid, ${versionId}::uuid, ${journeyId}::uuid, ${normalizedGraph.versionNum}, ${JSON.stringify(normalizedGraph)}::jsonb, ${actorKind}, ${actorId}, ${nowIso}::timestamptz)
+                    ON CONFLICT (workspace_id, version_id) DO NOTHING
+                    RETURNING version_id`,
+              );
+              if (!verIns.rows[0]) {
+                // Concurrent insert raced on version_id: re-verify ownership & immutable graph match.
+                const raced = await tx.db.execute<{ journey_id: string; graph_json: unknown }>(
+                  sql`SELECT journey_id, graph_json FROM journey_versions
+                      WHERE workspace_id = ${w.id}::uuid AND version_id = ${versionId}::uuid
+                      LIMIT 1`,
+                );
+                if (
+                  !raced.rows[0] ||
+                  canonicalUuid(String(raced.rows[0].journey_id)) !== journeyId ||
+                  canonicalJson(raced.rows[0].graph_json) !== canonicalJson(normalizedGraph)
+                ) {
+                  throw new OwnershipConflictError("version_id_conflict");
+                }
+              }
+            }
+            for (const [nodeId, st] of nodeStatuses) {
+              await tx.db.execute(
+                sql`INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
+                    VALUES (${w.id}::uuid, ${journeyId}::uuid, ${nodeId}, ${st}, ${nowIso}::timestamptz)
+                    ON CONFLICT (workspace_id, journey_id, node_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
+              );
+            }
+          });
+        } else {
+          await inTransaction(deps, async (tx) => {
+            await lockAndGuardJourney(tx, false);
             await tx.db.execute(
-              sql`INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
-                  VALUES (${w.id}::uuid, ${journeyId}::uuid, ${nodeId}, ${st}, ${nowIso}::timestamptz)
-                  ON CONFLICT (workspace_id, journey_id, node_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
+              sql`INSERT INTO journeys (workspace_id, journey_id, name, status, created_at, updated_at)
+                  VALUES (${w.id}::uuid, ${journeyId}::uuid, ${body.data.name.trim()}, ${body.data.status}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
+                  ON CONFLICT (workspace_id, journey_id) DO UPDATE SET name = EXCLUDED.name, status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
             );
-          }
-        });
+            for (const [nodeId, st] of nodeStatuses) {
+              await tx.db.execute(
+                sql`INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
+                    VALUES (${w.id}::uuid, ${journeyId}::uuid, ${nodeId}, ${st}, ${nowIso}::timestamptz)
+                    ON CONFLICT (workspace_id, journey_id, node_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
+              );
+            }
+          });
+        }
+      } catch (err) {
+        if (err instanceof OwnershipConflictError) return c.json({ error: err.code }, 409);
+        const pgCode = errorFacts(err).code ?? errorFacts(err).cause_code;
+        if (pgCode === "23505") return c.json({ error: "journey_conflict" }, 409);
+        if (pgCode === "22P02") return c.json({ error: "invalid_journey_input" }, 400);
+        throw err;
       }
-    } catch (err) {
-      if (err instanceof OwnershipConflictError) return c.json({ error: err.code }, 409);
-      const pgCode = errorFacts(err).code ?? errorFacts(err).cause_code;
-      if (pgCode === "23505") return c.json({ error: "journey_conflict" }, 409);
-      if (pgCode === "22P02") return c.json({ error: "invalid_journey_input" }, 400);
-      throw err;
+      return c.json({ journey_id: journeyId, name: body.data.name.trim(), status: body.data.status, version_id: versionId }, 201);
+    };
+    if (modifiesActiveOrLive) {
+      return governAdminMutation(
+        c,
+        deps,
+        {
+          workspaceId: w.id,
+          actionType: "connections.journey.go_live",
+          riskTier: "high",
+          summary: `Create or publish live journey ${journeyId}`,
+          impactPreview: { journey_id: journeyId, status: body.data.status, has_live_node: hasLiveNode },
+        },
+        runCreate,
+      );
     }
-    return c.json({ journey_id: journeyId, name: body.data.name.trim(), status: body.data.status, version_id: versionId }, 201);
+    return runCreate();
   });
 
   admin.patch("/workspaces/:ws/cdp/journeys/:journeyId", async (c) => {
@@ -1249,17 +1310,38 @@ export function mountAdminCdpCrudRoutes(
       })
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
-    const nowIso = nowOf(deps).toISOString();
-    const res = await deps.db.execute<{ journey_id: string; name: string; status: string }>(
-      sql`UPDATE journeys
-          SET name = COALESCE(${body.data.name ?? null}, name),
-              status = COALESCE(${body.data.status ?? null}, status),
-              updated_at = ${nowIso}::timestamptz
-          WHERE workspace_id = ${w.id}::uuid AND journey_id = ${journeyId}::uuid
-          RETURNING journey_id, name, status`,
-    );
-    if (!res.rows[0]) return c.json({ error: "not_found" }, 404);
-    return c.json(res.rows[0]);
+    const runUpdate = async () => {
+      const nowIso = nowOf(deps).toISOString();
+      const updated = await inTransaction(deps, async (tx) => {
+        await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`cdp:journey:${w.id}:${journeyId}`}, 0))`);
+        const res = await tx.db.execute<{ journey_id: string; name: string; status: string }>(
+          sql`UPDATE journeys
+              SET name = COALESCE(${body.data.name ?? null}, name),
+                  status = COALESCE(${body.data.status ?? null}, status),
+                  updated_at = ${nowIso}::timestamptz
+              WHERE workspace_id = ${w.id}::uuid AND journey_id = ${journeyId}::uuid
+              RETURNING journey_id, name, status`,
+        );
+        return res.rows[0] ?? null;
+      });
+      if (!updated) return c.json({ error: "not_found" }, 404);
+      return c.json(updated);
+    };
+    if (body.data.status === "active") {
+      return governAdminMutation(
+        c,
+        deps,
+        {
+          workspaceId: w.id,
+          actionType: "connections.journey.go_live",
+          riskTier: "high",
+          summary: `Activate journey ${journeyId}`,
+          impactPreview: { journey_id: journeyId, status: "active" },
+        },
+        runUpdate,
+      );
+    }
+    return runUpdate();
   });
 
   admin.patch("/workspaces/:ws/cdp/journeys/:journeyId/nodes/:nodeId/status", async (c) => {
@@ -1273,17 +1355,39 @@ export function mountAdminCdpCrudRoutes(
       .object({ status: z.enum(["draft", "live", "manual", "disabled"]) })
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
-    const exists = await deps.db.execute<{ hit: number }>(
-      sql`SELECT 1 AS hit FROM journeys WHERE workspace_id = ${w.id}::uuid AND journey_id = ${journeyId}::uuid LIMIT 1`,
-    );
-    if (exists.rows.length === 0) return c.json({ error: "not_found" }, 404);
-    const nowIso = nowOf(deps).toISOString();
-    await deps.db.execute(
-      sql`INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
-          VALUES (${w.id}::uuid, ${journeyId}::uuid, ${nodeId}, ${body.data.status}, ${nowIso}::timestamptz)
-          ON CONFLICT (workspace_id, journey_id, node_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
-    );
-    return c.json({ journey_id: journeyId, node_id: nodeId, status: body.data.status });
+    const runStatus = async () => {
+      const nowIso = nowOf(deps).toISOString();
+      const found = await inTransaction(deps, async (tx) => {
+        await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`cdp:journey:${w.id}:${journeyId}`}, 0))`);
+        const exists = await tx.db.execute<{ hit: number }>(
+          sql`SELECT 1 AS hit FROM journeys WHERE workspace_id = ${w.id}::uuid AND journey_id = ${journeyId}::uuid LIMIT 1`,
+        );
+        if (exists.rows.length === 0) return false;
+        await tx.db.execute(
+          sql`INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
+              VALUES (${w.id}::uuid, ${journeyId}::uuid, ${nodeId}, ${body.data.status}, ${nowIso}::timestamptz)
+              ON CONFLICT (workspace_id, journey_id, node_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
+        );
+        return true;
+      });
+      if (!found) return c.json({ error: "not_found" }, 404);
+      return c.json({ journey_id: journeyId, node_id: nodeId, status: body.data.status });
+    };
+    if (body.data.status === "live") {
+      return governAdminMutation(
+        c,
+        deps,
+        {
+          workspaceId: w.id,
+          actionType: "connections.journey.go_live",
+          riskTier: "high",
+          summary: `Promote journey ${journeyId} node ${nodeId} to live`,
+          impactPreview: { journey_id: journeyId, node_id: nodeId, status: "live" },
+        },
+        runStatus,
+      );
+    }
+    return runStatus();
   });
 
   admin.post("/workspaces/:ws/cdp/journeys/:journeyId/enroll", async (c) => {
@@ -1302,8 +1406,8 @@ export function mountAdminCdpCrudRoutes(
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
 
-    const verRes = await deps.db.execute<{ graph_json: unknown }>(
-      sql`SELECT jv.graph_json
+    const verRes = await deps.db.execute<{ status: string; graph_json: unknown }>(
+      sql`SELECT j.status, jv.graph_json
           FROM journeys j
           JOIN LATERAL (
             SELECT graph_json
@@ -1318,6 +1422,7 @@ export function mountAdminCdpCrudRoutes(
           LIMIT 1`,
     );
     if (!verRes.rows[0]) return c.json({ error: "journey_version_not_found" }, 404);
+    if (verRes.rows[0].status !== "active") return c.json({ error: "journey_not_active" }, 409);
     const parsedGraph = JourneyGraphSchema.safeParse(verRes.rows[0].graph_json);
     if (!parsedGraph.success) return c.json({ error: "invalid_graph" }, 400);
 

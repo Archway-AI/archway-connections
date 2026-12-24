@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod clv;
+mod lift;
 
-pub use clv::{ClvFeatures, ClvScore, Model, calibrate, score_clv_bgnbd_batch};
+pub use clv::{
+    ClvFeatures, ClvScore, MAX_CALIBRATION_ROWS, Model, calibrate, calibrate_from_sample,
+    calibration_sample, score_clv_bgnbd_batch,
+};
+pub use lift::{ArmStats, HoldoutLift, compute_holdout_lift};
 
 #[cfg(target_arch = "wasm32")]
 mod wasm;
@@ -20,6 +25,30 @@ pub struct RfmFeatures {
     pub recency_days: f64,
     pub frequency_count: f64,
     pub monetary_net: f64,
+}
+
+impl RfmFeatures {
+    // Adding zero folds -0 into +0, so sorting and equality agree on every key.
+    fn recency_key(self) -> f64 {
+        let days = self.recency_days;
+        if days.is_finite() && days >= 0. && bounded_positive(self.frequency_count, 1e6) > 0. {
+            -days + 0.
+        } else {
+            f64::NEG_INFINITY
+        }
+    }
+
+    fn frequency_key(self) -> f64 {
+        bounded_positive(self.frequency_count, 1e6).floor()
+    }
+
+    fn monetary_key(self) -> f64 {
+        if self.monetary_net.is_finite() {
+            self.monetary_net + 0.
+        } else {
+            0.
+        }
+    }
 }
 
 #[repr(u8)]
@@ -41,81 +70,123 @@ pub struct RfmScore {
     pub segment: RfmSegment,
 }
 
-// Midranks give all equal observations a common score, including all-flat cohorts.
-fn quintiles(values: &[f64]) -> Vec<u8> {
-    let mut ordered: Vec<_> = (0..values.len()).collect();
-    ordered.sort_unstable_by(|&i, &j| values[i].total_cmp(&values[j]));
-    let mut result = vec![0; values.len()];
-    let mut start = 0;
-    while start < ordered.len() {
-        let mut end = start + 1;
-        while end < ordered.len() && values[ordered[start]] == values[ordered[end]] {
-            end += 1;
-        }
-        let score = 1 + (5 * (start + end) / (2 * ordered.len())) as u8;
-        for &index in &ordered[start..end] {
-            result[index] = score;
-        }
-        start = end;
-    }
-    result
+/// Exact distribution of one RFM key across a cohort: sorted distinct values with counts.
+/// Chunks merge without loss, so a quintile drawn from it equals the single-batch midrank quintile.
+#[derive(Clone, Default)]
+pub struct RankSketch {
+    values: Vec<f64>,
+    counts: Vec<u64>,
+    below: Vec<u64>,
+    total: u64,
 }
 
-pub fn score_rfm_batch(rows: &[RfmFeatures]) -> Vec<RfmScore> {
-    let recency = quintiles(
-        &rows
-            .iter()
-            .map(|r| {
-                let days = r.recency_days;
-                if days.is_finite() && days >= 0. && bounded_positive(r.frequency_count, 1e6) > 0. {
-                    -days
-                } else {
-                    f64::NEG_INFINITY
-                }
-            })
-            .collect::<Vec<_>>(),
-    );
-    let counts: Vec<_> = rows
-        .iter()
-        .map(|r| bounded_positive(r.frequency_count, 1e6).floor())
-        .collect();
-    let frequency = quintiles(&counts);
-    let monetary = quintiles(
-        &rows
-            .iter()
-            .map(|r| {
-                if r.monetary_net.is_finite() {
-                    r.monetary_net + 0.
-                } else {
-                    0.
-                }
-            })
-            .collect::<Vec<_>>(),
-    );
-
-    counts
-        .into_iter()
-        .zip(recency)
-        .zip(frequency)
-        .zip(monetary)
-        .map(|(((count, r), f), m)| {
-            let segment = match (count, r, f, m) {
-                (x, _, _, _) if x <= 1. => RfmSegment::New,
-                (_, 4..=5, 4..=5, 4..=5) => RfmSegment::Champions,
-                (_, 3..=5, 4..=5, _) => RfmSegment::Loyal,
-                (_, 4..=5, _, _) => RfmSegment::PotentialLoyalist,
-                (_, 1..=2, 3..=5, _) => RfmSegment::AtRisk,
-                (_, 1..=2, _, _) => RfmSegment::Hibernating,
-                _ => RfmSegment::PotentialLoyalist,
+impl RankSketch {
+    pub fn push(&mut self, keys: &mut [f64]) {
+        keys.sort_unstable_by(f64::total_cmp);
+        let (mut values, mut counts) = (
+            Vec::with_capacity(self.values.len() + keys.len()),
+            Vec::with_capacity(self.values.len() + keys.len()),
+        );
+        let (mut i, mut j) = (0, 0);
+        while i < self.values.len() || j < keys.len() {
+            let take_old = j == keys.len() || (i < self.values.len() && self.values[i] <= keys[j]);
+            let (value, count) = if take_old {
+                i += 1;
+                (self.values[i - 1], self.counts[i - 1])
+            } else {
+                j += 1;
+                (keys[j - 1], 1)
             };
-            RfmScore {
-                recency: r,
-                frequency: f,
-                monetary: m,
-                segment,
+            if values.last() == Some(&value) {
+                *counts.last_mut().unwrap() += count;
+            } else {
+                values.push(value);
+                counts.push(count);
             }
-        })
-        .collect()
+        }
+        self.total += keys.len() as u64;
+        self.values = values;
+        self.counts = counts;
+        self.below.clear();
+    }
+
+    fn seal(&mut self) {
+        self.below.clear();
+        let mut sum = 0;
+        for &count in &self.counts {
+            self.below.push(sum);
+            sum += count;
+        }
+    }
+
+    /// Midrank quintile from 1 to 5. Call after the last push.
+    pub fn quintile(&self, value: f64) -> u8 {
+        let index = self.values.partition_point(|&x| x < value);
+        let (start, count) = match self.values.get(index) {
+            Some(&x) if x == value => (self.below[index], self.counts[index]),
+            _ => (self.below.get(index).copied().unwrap_or(self.total), 0),
+        };
+        // Only a value absent from the cohort can reach 5 before the clamp.
+        1 + (5 * (2 * start + count) / (2 * self.total.max(1))).min(4) as u8
+    }
+}
+
+fn segment(count: f64, r: u8, f: u8, m: u8) -> RfmSegment {
+    match (count, r, f, m) {
+        (x, _, _, _) if x <= 1. => RfmSegment::New,
+        (_, 4..=5, 4..=5, 4..=5) => RfmSegment::Champions,
+        (_, 3..=5, 4..=5, _) => RfmSegment::Loyal,
+        (_, 4..=5, _, _) => RfmSegment::PotentialLoyalist,
+        (_, 1..=2, 3..=5, _) => RfmSegment::AtRisk,
+        (_, 1..=2, _, _) => RfmSegment::Hibernating,
+        _ => RfmSegment::PotentialLoyalist,
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct RfmRanks {
+    recency: RankSketch,
+    frequency: RankSketch,
+    monetary: RankSketch,
+}
+
+impl RfmRanks {
+    pub fn push(&mut self, rows: &[RfmFeatures]) {
+        let mut keys: Vec<_> = rows.iter().map(|r| r.recency_key()).collect();
+        self.recency.push(&mut keys);
+        keys = rows.iter().map(|r| r.frequency_key()).collect();
+        self.frequency.push(&mut keys);
+        keys = rows.iter().map(|r| r.monetary_key()).collect();
+        self.monetary.push(&mut keys);
+    }
+
+    fn seal(&mut self) {
+        self.recency.seal();
+        self.frequency.seal();
+        self.monetary.seal();
+    }
+
+    fn score(&self, row: RfmFeatures) -> RfmScore {
+        let (r, f, m) = (
+            self.recency.quintile(row.recency_key()),
+            self.frequency.quintile(row.frequency_key()),
+            self.monetary.quintile(row.monetary_key()),
+        );
+        RfmScore {
+            recency: r,
+            frequency: f,
+            monetary: m,
+            segment: segment(row.frequency_key(), r, f, m),
+        }
+    }
+}
+
+// Midranks give all equal observations a common score, including all-flat cohorts.
+pub fn score_rfm_batch(rows: &[RfmFeatures]) -> Vec<RfmScore> {
+    let mut ranks = RfmRanks::default();
+    ranks.push(rows);
+    ranks.seal();
+    rows.iter().map(|&row| ranks.score(row)).collect()
 }
 
 /// Each channel is the sum of exp(-ln(2) * age_days / half_life_days) over eligible events.
@@ -196,4 +267,110 @@ pub fn score_send_time_affinity_batch(
             }
         })
         .collect()
+}
+
+#[derive(Clone, Copy)]
+pub struct ProfileFeatures {
+    pub rfm: RfmFeatures,
+    pub clv: ClvFeatures,
+    pub engagement: EngagementFeatures,
+    pub local_hours: [f64; 24],
+}
+
+#[derive(Clone, Copy)]
+pub struct ProfileScore {
+    pub rfm: RfmScore,
+    pub clv: ClvScore,
+    pub engagement: EngagementScore,
+    pub send_time: SendTimeScore,
+}
+
+/// Pass one of chunked scoring: collects the cohort-wide statistics that every score depends on.
+#[derive(Clone, Default)]
+pub struct CohortBuilder {
+    ranks: RfmRanks,
+    prior: [f64; 24],
+    fitting: Vec<ClvFeatures>,
+    rows: usize,
+}
+
+/// Pass two: a frozen model and cohort statistics that score any chunk of the cohort.
+#[derive(Clone)]
+pub struct Cohort {
+    ranks: RfmRanks,
+    prior: [f64; 24],
+    pub model: Model,
+    pub rows: usize,
+    pub fitting_rows: usize,
+    pub calibration_rows: usize,
+}
+
+impl CohortBuilder {
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn push(&mut self, rows: &[ProfileFeatures]) {
+        self.ranks
+            .push(&rows.iter().map(|row| row.rfm).collect::<Vec<_>>());
+        for row in rows {
+            for (sum, &events) in self.prior.iter_mut().zip(&row.local_hours) {
+                *sum += bounded_positive(events, 1e6);
+            }
+            if row.rfm.frequency_count >= 1. {
+                self.fitting.push(row.clv);
+            }
+        }
+        self.rows += rows.len();
+    }
+
+    /// Fits the model once on the whole fitting cohort, or on its stratified sample above
+    /// `MAX_CALIBRATION_ROWS`. A supplied model is normalized instead.
+    pub fn finish(mut self, model: Option<Model>) -> Cohort {
+        self.ranks.seal();
+        let calibration_rows = self.fitting.len().min(MAX_CALIBRATION_ROWS);
+        let model = match model {
+            Some(model) => model.normalized(),
+            None => calibrate_from_sample(&self.fitting),
+        };
+        Cohort {
+            ranks: self.ranks,
+            prior: self.prior,
+            model,
+            rows: self.rows,
+            fitting_rows: self.fitting.len(),
+            calibration_rows,
+        }
+    }
+}
+
+impl Cohort {
+    pub fn score(&self, rows: &[ProfileFeatures]) -> Vec<ProfileScore> {
+        let clv = score_clv_bgnbd_batch(&rows.iter().map(|r| r.clv).collect::<Vec<_>>(), self.model);
+        let engagement =
+            score_engagement_sunset_batch(&rows.iter().map(|r| r.engagement).collect::<Vec<_>>());
+        let send = score_send_time_affinity_batch(
+            &rows.iter().map(|r| r.local_hours).collect::<Vec<_>>(),
+            self.prior,
+        );
+        rows.iter()
+            .zip(clv)
+            .zip(engagement)
+            .zip(send)
+            .map(|(((row, clv), engagement), send_time)| ProfileScore {
+                rfm: self.ranks.score(row.rfm),
+                clv,
+                engagement,
+                send_time,
+            })
+            .collect()
+    }
+}
+
+/// Scores one batch as a whole cohort: the single-chunk case of `CohortBuilder` and `Cohort`.
+pub fn score_profiles(rows: &[ProfileFeatures], model: Option<Model>) -> (Model, Vec<ProfileScore>) {
+    let mut builder = CohortBuilder::default();
+    builder.push(rows);
+    let cohort = builder.finish(model);
+    (cohort.model, cohort.score(rows))
 }
