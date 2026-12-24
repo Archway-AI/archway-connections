@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomUUID, sign as signBytes } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, sign as signBytes } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import {
   ga4Adapter,
@@ -1104,6 +1104,50 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
     const planText = planRes.rows.map((r) => r["QUERY PLAN"]).join("\n");
     assert.match(planText, /Index Scan.*cdp_identities_pkey|Index Only Scan.*cdp_identities_pkey/);
     assert.doesNotMatch(planText, /Seq Scan on cdp_identities/);
+
+    // Priority precedence: a legacy mixed-case UUID customer_id (priority 10) must win over an exact email match (priority 20) on a different profile.
+    const uuidProfileId = randomUUID();
+    const emailProfileId = randomUUID();
+    const mixedPrefUuid = "11223344-AaBb-4CcD-8EeF-556677889900";
+    const prefEmail = "precedence-uuid@northwind.example";
+    const prefEmailHash = createHash("sha256").update(prefEmail, "utf8").digest("hex");
+    await t.db.execute(
+      sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, traits_cache, created_at, updated_at)
+          VALUES (${wsA.workspaceId}::uuid, ${uuidProfileId}::uuid, '{}'::jsonb, '{}'::jsonb, '2026-09-01T00:00:00Z'::timestamptz, '2026-09-01T00:00:00Z'::timestamptz),
+                 (${wsA.workspaceId}::uuid, ${emailProfileId}::uuid, '{}'::jsonb, '{}'::jsonb, '2026-09-01T00:00:00Z'::timestamptz, '2026-09-01T00:00:00Z'::timestamptz)`,
+    );
+    await t.db.execute(
+      sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at, source_event_id)
+          VALUES (${wsA.workspaceId}::uuid, 'customer_id', ${mixedPrefUuid}, ${uuidProfileId}::uuid, 10, '2026-09-01T00:00:00Z'::timestamptz, '2026-09-01T00:00:00Z'::timestamptz, 'legacy_uuid_seed'),
+                 (${wsA.workspaceId}::uuid, 'email_hash', ${prefEmailHash}, ${emailProfileId}::uuid, 20, '2026-09-01T00:00:00Z'::timestamptz, '2026-09-01T00:00:00Z'::timestamptz, 'exact_email_seed')`,
+    );
+
+    const prefRes = await t.call("POST", "/v1/import/canonical-ndjson", {
+      key: wsA.writeKey,
+      body: {
+        records: [
+          makeCustomer({
+            external_id: mixedPrefUuid.toLowerCase(),
+            email: prefEmail,
+            first_name: "UuidWins",
+            source_updated_at: "2026-10-12 00:00:00+00",
+          }),
+        ],
+      },
+    });
+    assert.equal(prefRes.status, 200, prefRes.text);
+    assert.equal(prefRes.json.created, 0);
+    assert.equal(prefRes.json.updated, 1);
+    const uuidProfileAfter = await t.db.execute<{ first_name: string | null }>(
+      sql`SELECT attributes ->> 'first_name' AS first_name FROM cdp_profiles
+          WHERE workspace_id = ${wsA.workspaceId}::uuid AND profile_id = ${uuidProfileId}::uuid`,
+    );
+    assert.equal(uuidProfileAfter.rows[0]?.first_name, "UuidWins", "higher-priority mixed-case UUID must beat lower-priority exact email");
+    const emailProfileAfter = await t.db.execute<{ first_name: string | null }>(
+      sql`SELECT attributes ->> 'first_name' AS first_name FROM cdp_profiles
+          WHERE workspace_id = ${wsA.workspaceId}::uuid AND profile_id = ${emailProfileId}::uuid`,
+    );
+    assert.equal(emailProfileAfter.rows[0]?.first_name, null, "lower-priority email profile must not receive higher-priority UUID record");
   });
 
   it("imports a 600-record mixed batch (200 customers + 200 orders + 200 events) via set-based PG18 UNNEST in a fixed SQL budget with exact dryRun and replay parity", async (ctx) => {

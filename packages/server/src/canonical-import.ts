@@ -745,9 +745,11 @@ async function prefetchCanonicalBatch(
       }
     }
 
-    // Legacy mixed-case UUID fallback: only executed when exact B-tree lookup missed an input UUID.
-    const unmatchedUuidList = [...uuidFallbackCandidates.values()].filter((c) => !dbIdentityMatchByKey.has(c.lookupKey));
-    if (unmatchedUuidList.length > 0) {
+    // Legacy mixed-case UUID fallback: executed whenever any input record supplies a UUID customer_id/external_id,
+    // preserving exact (priority, first_seen_at, profile_id) precedence across both exact PK index hits and
+    // legacy mixed-case UUID rows (so a lower-priority exact email match never overrides a higher-priority UUID).
+    if (uuidFallbackCandidates.size > 0) {
+      const uuidList = [...uuidFallbackCandidates.values()];
       const fbRes = await txDb.execute<{
         lookup_key: string;
         profile_id: string;
@@ -756,9 +758,9 @@ async function prefetchCanonicalBatch(
       }>(
         sql`SELECT q.lookup_key, i.profile_id, i.priority, i.first_seen_at
             FROM unnest(
-              ${sql.param(unmatchedUuidList.map((c) => c.idType))}::text[],
-              ${sql.param(unmatchedUuidList.map((c) => c.lower))}::text[],
-              ${sql.param(unmatchedUuidList.map((c) => c.lookupKey))}::text[]
+              ${sql.param(uuidList.map((c) => c.idType))}::text[],
+              ${sql.param(uuidList.map((c) => c.lower))}::text[],
+              ${sql.param(uuidList.map((c) => c.lookupKey))}::text[]
             ) AS q(id_type, id_value_lower, lookup_key)
             JOIN cdp_identities i
               ON i.workspace_id = ${workspaceId}::uuid

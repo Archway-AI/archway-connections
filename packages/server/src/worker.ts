@@ -9,8 +9,8 @@
 import { randomUUID } from "node:crypto";
 import { applyConsentGate } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
-import { MissingCredentials, makeScrubber, scrubDeep } from "@archwayai/connections-sdk";
-import type { DeliveryError, ErrorClass, HttpRecord, ItemOutcome, MappedItem } from "@archwayai/connections-sdk";
+import { compileTransformPipeline, MissingCredentials, makeScrubber, runTransformPipeline, scrubDeep, TransformSpecError } from "@archwayai/connections-sdk";
+import type { CompiledTransformPipeline, DeliveryError, ErrorClass, HttpRecord, ItemOutcome, MappedItem } from "@archwayai/connections-sdk";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
 import type { Db } from "./db/client.ts";
@@ -20,7 +20,7 @@ import { deliveries, destinationRuntime, destinations, rateBuckets } from "./db/
 import type { LOG_OUTCOMES } from "./db/schema.ts";
 import { takeTokens } from "./ratelimit.ts";
 import { errorFacts, errorLabel, isTransient } from "./safe-error.ts";
-import { storedEvent } from "./router.ts";
+import { hasActiveEngineSource, OBSERVATIONAL_DESTINATIONS, PAIRED_BROWSER_PURCHASE_HOLD_REASON, PURCHASE_EVENTS, storedEvent } from "./router.ts";
 import { DEFAULT_BREAKER, evaluateRuntimeRow, markHalfOpen, recordRequest, verdictOf } from "./runtime.ts";
 import type { BreakerOptions, RuntimeRow } from "./runtime.ts";
 import { buildDryRunHttpRecord, isDestinationFenced, resolveShadowFence, sendShadowSinkSummary } from "./shadow-fence.ts";
@@ -56,7 +56,7 @@ export type WorkerOptions = {
   sendSignal?: AbortSignal;
 };
 
-type Claimed = { id: string; destinationId: string; workspaceId: string; eventId: string; attempts: number; isolate: boolean; createdAt: Date; leaseToken: string; payload: Record<string, unknown>; sendStartedAt: Date | null };
+type Claimed = { id: string; destinationId: string; workspaceId: string; eventId: string; attempts: number; isolate: boolean; createdAt: Date; leaseToken: string; payload: Record<string, unknown>; trust: number; sendStartedAt: Date | null };
 type OutcomeLog = (typeof LOG_OUTCOMES)[number];
 type Counter = Exclude<keyof WorkerResult, "claimed">;
 
@@ -232,30 +232,52 @@ async function release(deps: Deps, rows: Claimed[], at: Date, now: Date): Promis
  * Erasure, a consent withdrawal, a cancel and a re-claim after lease expiry all change the row, so a row they touched is not returned and is not sent. Because the check and the marker are one
  * statement, an erasure either lands first (the row is not returned) or finds the marker (and reports the send as one it could not stop). Returns the ids that may be sent.
  */
-async function markSending(deps: Deps, rows: Claimed[], now: Date): Promise<Set<string>> {
+async function markSending(deps: Deps, rows: Claimed[], now: Date, opts: { setSendStarted?: boolean } = {}): Promise<Set<string>> {
   if (rows.length === 0) return new Set();
   const ids = rows.map((r) => r.id);
   const token = rows[0]!.leaseToken;
   const destId = rows[0]!.destinationId;
   const nowIso = now.toISOString();
+  const setSendStarted = opts.setSendStarted ?? true;
   // A source may have been disconnected after the claim. Check the current list in the same statement as the send marker.
-  const res = await retryTransient(() => deps.db.execute<{ id: string }>(sql`
-    with dest_filter as (
-      select event_filter -> 'source_ids' as allowed
-      from destinations
-      where id = ${destId}::uuid
-    )
-    update deliveries
-    set send_started_at = ${nowIso}::timestamptz
-    where id = any(${sql.param(ids)}::uuid[])
-      and lease_token = ${token}::uuid
-      and status = 'in_flight'
-      and exists (
-        select 1 from dest_filter df
-        where df.allowed is null
-           or df.allowed ? (select e.source_id::text from events e where e.id = deliveries.event_row_id)
-      )
-    returning id`));
+  // Shadow-fenced waves run the same lease and source-filter check without writing send_started_at so an interrupted shadow
+  // attempt never poisons a later real delivery as maybe_delivered.
+  const res = await retryTransient(() => deps.db.execute<{ id: string }>(
+    setSendStarted
+      ? sql`
+        with dest_filter as (
+          select event_filter -> 'source_ids' as allowed
+          from destinations
+          where id = ${destId}::uuid
+        )
+        update deliveries
+        set send_started_at = ${nowIso}::timestamptz
+        where id = any(${sql.param(ids)}::uuid[])
+          and lease_token = ${token}::uuid
+          and status = 'in_flight'
+          and exists (
+            select 1 from dest_filter df
+            where df.allowed is null
+               or df.allowed ? (select e.source_id::text from events e where e.id = deliveries.event_row_id)
+          )
+        returning id`
+      : sql`
+        with dest_filter as (
+          select event_filter -> 'source_ids' as allowed
+          from destinations
+          where id = ${destId}::uuid
+        )
+        select d.id
+        from deliveries d
+        where d.id = any(${sql.param(ids)}::uuid[])
+          and d.lease_token = ${token}::uuid
+          and d.status = 'in_flight'
+          and exists (
+            select 1 from dest_filter df
+            where df.allowed is null
+               or df.allowed ? (select e.source_id::text from events e where e.id = d.event_row_id)
+          )`,
+  ));
   return new Set(res.rows.map((d) => d.id));
 }
 
@@ -322,7 +344,7 @@ async function claim(deps: Deps, dest: DestinationRow, adapter: AnyAdapter, s: S
     const ordered = adapter.ordering === "person"
       ? sql`and (${deliveries.orderingKey} is null or not exists (select 1 from deliveries p where p.destination_id = ${deliveries.destinationId} and p.ordering_key = ${deliveries.orderingKey} and p.seq < ${deliveries.seq} and p.status in ('pending', 'in_flight')))`
       : sql``;
-    const rows = await db.execute<{ id: string; workspace_id: string; event_id: string; attempts: number; isolate: boolean; created_at: Date; send_started_at: Date | null; payload: Record<string, unknown> | null }>(sql`
+    const rows = await db.execute<{ id: string; workspace_id: string; event_id: string; attempts: number; isolate: boolean; created_at: Date; send_started_at: Date | null; payload: Record<string, unknown> | null; trust: number | null }>(sql`
       with claimed as (
         update deliveries set status = 'in_flight', attempts = attempts + 1, lease_token = ${token}, locked_until = ${untilIso}::timestamptz, next_attempt_at = ${untilIso}::timestamptz, updated_at = ${nowIso}::timestamptz
         where id in (
@@ -330,11 +352,11 @@ async function claim(deps: Deps, dest: DestinationRow, adapter: AnyAdapter, s: S
           order by next_attempt_at, id limit ${limit} for update skip locked)
         returning id, workspace_id, event_id, attempts, isolate, created_at, event_row_id, send_started_at
       )
-      select c.id, c.workspace_id, c.event_id, c.attempts, c.isolate, c.created_at, c.send_started_at, e.payload
+      select c.id, c.workspace_id, c.event_id, c.attempts, c.isolate, c.created_at, c.send_started_at, e.payload, e.trust
       from claimed c
       left join events e on e.id = c.event_row_id`);
     if (rows.rows.length === 0) return { rows: [], token, waitMs: undefined };
-    return { token, rows: rows.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: r.payload ?? {}, sendStartedAt: r.send_started_at ? new Date(r.send_started_at) : null })) };
+    return { token, rows: rows.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: r.payload ?? {}, trust: Number(r.trust ?? 0), sendStartedAt: r.send_started_at ? new Date(r.send_started_at) : null })) };
   });
 }
 
@@ -495,7 +517,7 @@ async function claimWithoutAdapter(deps: Deps, dest: DestinationRow, s: Settings
     update deliveries set status = 'in_flight', attempts = attempts + 1, lease_token = ${token}, locked_until = ${until}, next_attempt_at = ${until}, updated_at = ${now}
     where id in (select id from deliveries where destination_id = ${dest.id} and status in ('pending', 'in_flight') and next_attempt_at <= ${now} order by next_attempt_at, id limit 100 for update skip locked)
     returning id, workspace_id, event_id, attempts, isolate, created_at`);
-  return { token, rows: res.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: {}, sendStartedAt: null })) };
+  return { token, rows: res.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: {}, trust: 0, sendStartedAt: null })) };
 }
 
 async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | undefined, rows: Claimed[], s: Settings, opts: WorkerOptions, result: WorkerResult, random: () => number, labels: Record<string, string>, nowFn: () => Date): Promise<void> {
@@ -570,8 +592,20 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
 
   const plain = (x: string) => x;
   if (!adapter) { await flush(rows.map((r) => failFin(r, { message: `no adapter for destination type ${dest.type}` }, "drop", plain))); return; }
-  const config = adapter.configSchema.safeParse(dest.config);
+  const rawDestConfig = (dest.config && typeof dest.config === "object" && !Array.isArray(dest.config) ? dest.config : {}) as Record<string, unknown>;
+  const { transform: rawTransform, ...adapterConfigRaw } = rawDestConfig;
+  const config = adapter.configSchema.safeParse(adapterConfigRaw);
   if (!config.success) { await flush(rows.map((r) => failFin(r, { message: "invalid destination config" }, "drop", plain))); return; }
+  let transformPipeline: CompiledTransformPipeline | undefined;
+  if (rawTransform !== undefined) {
+    try {
+      transformPipeline = compileTransformPipeline(rawTransform, { wasmModules: deps.transformWasmModules });
+    } catch (e) {
+      const msg = e instanceof TransformSpecError ? "invalid destination transform config" : `transform compile failed: ${errorLabel(e)}`;
+      await flush(rows.map((r) => failFin(r, { message: msg }, "drop", plain)));
+      return;
+    }
+  }
 
   const fence = resolveShadowFence(deps.shadowFence);
   const fenced = isDestinationFenced(dest.type, fence);
@@ -603,31 +637,61 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
   const early: Fin[] = [];
   const now0 = nowFn();
   const notIdempotent = (item: MappedItem): boolean => adapter.idempotent?.(item) === false;
-  for (const row of rows) {
-    const event: ArchwayEvent = applyConsentGate(storedEvent(row.payload));
-    const pii: (string | undefined)[] = [
-      event.traits.email,
-      event.traits.phone,
-      event.traits.first_name,
-      event.traits.last_name,
-      event.traits.city,
-      event.traits.postal_code,
-      event.traits.birthdate,
-      event.identity.user_id ?? undefined,
-      event.context.ip ?? undefined,
-    ];
-    if (event.traits.extra && typeof event.traits.extra === "object") {
-      for (const v of Object.values(event.traits.extra)) {
-        if (typeof v === "string" && v.length >= 4) pii.push(v);
+  let hasActiveEngine: boolean | undefined;
+  try {
+    for (const row of rows) {
+      let event: ArchwayEvent = applyConsentGate(storedEvent(row.payload));
+      const pii: (string | undefined)[] = [
+        event.traits.email,
+        event.traits.phone,
+        event.traits.first_name,
+        event.traits.last_name,
+        event.traits.city,
+        event.traits.postal_code,
+        event.traits.birthdate,
+        event.identity.user_id ?? undefined,
+        event.context.ip ?? undefined,
+      ];
+      if (event.traits.extra && typeof event.traits.extra === "object") {
+        for (const v of Object.values(event.traits.extra)) {
+          if (typeof v === "string" && v.length >= 4) pii.push(v);
+        }
       }
+      if (transformPipeline) {
+        const transformed = await runTransformPipeline(event, transformPipeline);
+        if (transformed.kind === "drop") {
+          early.push({ row, f: { status: "skipped", outcome: "skipped", counter: "skipped", error: `transform dropped: ${transformed.reason}`.slice(0, 300) } });
+          continue;
+        }
+        if (transformed.kind === "error") {
+          early.push(failFin(row, { message: `transform failed: ${transformed.code}` }, "drop", plain));
+          continue;
+        }
+        event = transformed.event;
+      }
+      // Enforce paired-shop browser purchase deduplication for every claimed row (both pre-upgrade queued rows and post-transform renames).
+      // Preserve maybe_delivered if an earlier worker already started sending this row so a later verified event cannot overwrite it and duplicate the purchase.
+      if (row.trust < 2 && PURCHASE_EVENTS.has(event.event_name) && !OBSERVATIONAL_DESTINATIONS.has(dest.type)) {
+        hasActiveEngine ??= await hasActiveEngineSource(deps, dest.workspaceId);
+        if (hasActiveEngine) {
+          if (row.sendStartedAt) {
+            early.push({ row, f: { status: "maybe_delivered", outcome: "maybe_delivered", counter: "maybe_delivered", error: "an earlier send of this event may have reached the vendor before paired-shop hold; not sent again", errorClass: "ambiguous" } });
+          } else {
+            early.push({ row, f: { status: "skipped", outcome: "skipped", counter: "skipped", error: PAIRED_BROWSER_PURCHASE_HOLD_REASON } });
+          }
+          continue;
+        }
+      }
+      let mapped;
+      try { mapped = adapter.map(event, { config: config.data, testMode: dest.testMode, now: now0 }); } catch (e) { early.push(failFin(row, { message: `map failed: ${errorLabel(e)}` }, "drop", plain)); continue; }
+      if (mapped.kind === "skip") { early.push({ row, f: { status: "skipped", outcome: "skipped", counter: "skipped", error: mapped.reason.slice(0, 300) } }); continue; }
+      const item: MappedItem = { eventId: row.eventId, item: mapped.item, matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName };
+      // A row whose earlier claimant started a send and then lost its lease: if the vendor cannot take this event twice, do not guess. Record the doubt.
+      if (row.sendStartedAt && notIdempotent(item)) { early.push({ row, f: { status: "maybe_delivered", outcome: "maybe_delivered", counter: "maybe_delivered", error: "an earlier send of this event may have reached the vendor and the destination cannot deduplicate it; not sent again", errorClass: "ambiguous" } }); continue; }
+      prepared.push({ row, mapped: item, pii });
     }
-    let mapped;
-    try { mapped = adapter.map(event, { config: config.data, testMode: dest.testMode, now: now0 }); } catch (e) { early.push(failFin(row, { message: `map failed: ${errorLabel(e)}` }, "drop", plain)); continue; }
-    if (mapped.kind === "skip") { early.push({ row, f: { status: "skipped", outcome: "skipped", counter: "skipped", error: mapped.reason.slice(0, 300) } }); continue; }
-    const item: MappedItem = { eventId: row.eventId, item: mapped.item, matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName };
-    // A row whose earlier claimant started a send and then lost its lease: if the vendor cannot take this event twice, do not guess. Record the doubt.
-    if (row.sendStartedAt && notIdempotent(item)) { early.push({ row, f: { status: "maybe_delivered", outcome: "maybe_delivered", counter: "maybe_delivered", error: "an earlier send of this event may have reached the vendor and the destination cannot deduplicate it; not sent again", errorClass: "ambiguous" } }); continue; }
-    prepared.push({ row, mapped: item, pii });
+  } finally {
+    await transformPipeline?.dispose();
   }
   await flush(early);
 
@@ -670,8 +734,8 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
     }
     const waveChunks = activeChunks.slice(waveStart, waveStart + conc);
     const waveRows = waveChunks.flatMap((c) => c.map((p) => p.row));
-    // One markSending statement for the whole wave.
-    const held = await markSending(deps, waveRows, nowFn());
+    // One markSending statement for the whole wave. Shadow-fenced waves verify lease + source filter without marking a live send.
+    const held = await markSending(deps, waveRows, nowFn(), { setSendStarted: !fenced });
     const waveDisconnected: Fin[] = [];
     const readyChunks: Prepared[][] = [];
     for (const planned of waveChunks) {
@@ -764,7 +828,7 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
       const fins: Fin[] = [];
       for (const [i, p] of chunk.entries()) {
         const o = outcomes[i]!;
-        if (o.ok) { fins.push({ row: p.row, f: { status: "delivered", outcome: dryRun ? "dry_run" : "delivered", counter: "delivered", ...base } }); continue; }
+        if (o.ok) { fins.push({ row: p.row, f: { status: "delivered", outcome: dryRun ? "dry_run" : "delivered", counter: "delivered", ...(dryRun ? { errorClass: "dry_run" } : {}), ...base } }); continue; }
         // No answer, and the vendor cannot take the event twice: it may have been counted. Do not retry on our own.
         if (o.error.network && o.error.ambiguous !== false && notIdempotent(p.mapped)) { fins.push({ row: p.row, f: { status: "maybe_delivered", outcome: "maybe_delivered", counter: "maybe_delivered", error: scrub(o.error.message).slice(0, 300), errorClass: "ambiguous", ...base } }); continue; }
         fins.push(failFin(p.row, o.error, classes[i]!, scrub, base));

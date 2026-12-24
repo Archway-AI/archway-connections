@@ -1,0 +1,111 @@
+{
+  "name": "S3: one gzip NDJSON object in its partition, then its manifest",
+  "sources": [
+    {
+      "url": "https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html",
+      "retrievedOn": "2026-12-23",
+      "note": "SigV4 header auth; x-amz-content-sha256 required by S3"
+    },
+    {
+      "url": "https://developers.cloudflare.com/r2/api/s3/api/",
+      "retrievedOn": "2026-12-23",
+      "note": "R2 S3 endpoint https://<account_id>.r2.cloudflarestorage.com, region auto"
+    },
+    {
+      "url": "https://cloud.google.com/storage/docs/uploading-objects",
+      "retrievedOn": "2026-12-23",
+      "note": "JSON API media upload: POST /upload/storage/v1/b/<bucket>/o?uploadType=media&name=<object>"
+    }
+  ],
+  "config": {
+    "provider": "s3",
+    "bucket": "acme-lake",
+    "region": "us-east-1",
+    "prefix": "archway/events"
+  },
+  "credentials": {
+    "access_key_id": "AKIAFIXTURE0123456789",
+    "secret_access_key": "fixtureSecretAccessKey0123456789abcdefgh"
+  },
+  "tenantId": "0198a000-0000-7000-8000-000000000001",
+  "events": [
+    {
+      "event_id": "evt_page_0001",
+      "event_name": "page_view",
+      "type": "page",
+      "occurred_at": "2026-12-06T10:05:00Z",
+      "identity": {
+        "instance_id": "cid_2"
+      },
+      "context": {
+        "page_url": "https://shop.example.com/",
+        "page_path": "/"
+      },
+      "consent": {
+        "scope": "analytics"
+      }
+    },
+    {
+      "event_id": "evt_page_0002",
+      "event_name": "page_view",
+      "type": "page",
+      "occurred_at": "2026-12-06T10:06:00Z",
+      "identity": {
+        "instance_id": "cid_2"
+      },
+      "context": {
+        "page_url": "https://shop.example.com/",
+        "page_path": "/"
+      },
+      "consent": {
+        "scope": "analytics"
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "page_view"
+      },
+      {
+        "kind": "item",
+        "vendorEventName": "page_view"
+      }
+    ],
+    "requests": [
+      {
+        "method": "PUT",
+        "url": "https://acme-lake.s3.us-east-1.amazonaws.com/archway/events/workspace_id%3D0198a000-0000-7000-8000-000000000001/dt%3D2026-12-06/hr%3D10/cab2bd8a5f6d9094b9d8277b5d13a26797678d8507a5daee4ea415815a9d96a4.ndjson.gz",
+        "headers": {
+          "content-type": "application/gzip",
+          "x-amz-date": "20261206T120000Z"
+        }
+      },
+      {
+        "method": "PUT",
+        "url": "https://acme-lake.s3.us-east-1.amazonaws.com/archway/events/_manifests/dt%3D2026-12-06/cab2bd8a5f6d9094b9d8277b5d13a26797678d8507a5daee4ea415815a9d96a4.manifest.json",
+        "headers": {
+          "content-type": "application/json",
+          "x-amz-date": "20261206T120000Z"
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 200
+    },
+    {
+      "status": 200
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": true
+    },
+    {
+      "ok": true
+    }
+  ]
+}

@@ -1,0 +1,69 @@
+{
+  "name": "Reverse ETL output and denied consent never reach the warehouse",
+  "sources": [
+    {
+      "url": "https://cloud.google.com/bigquery/docs/reference/rest/v2/tabledata/insertAll",
+      "retrievedOn": "2026-12-23",
+      "note": "insertAll request (skipInvalidRows, ignoreUnknownValues, rows[].insertId/json) and response (insertErrors[].index/errors[].reason)"
+    },
+    {
+      "url": "https://cloud.google.com/bigquery/docs/error-messages",
+      "retrievedOn": "2026-12-23",
+      "note": "reasons: invalid 400, accessDenied 403, rateLimitExceeded 403, backendError 5xx, stopped"
+    }
+  ],
+  "config": {
+    "projectId": "acme-analytics",
+    "datasetId": "archway",
+    "tableId": "events"
+  },
+  "credentials": {
+    "access_token": "ya29.fixture_access_token_0123456789"
+  },
+  "tenantId": "0198a000-0000-7000-8000-000000000001",
+  "events": [
+    {
+      "event_id": "evt_retl_0001",
+      "event_name": "identify",
+      "type": "identify",
+      "occurred_at": "2026-12-06T10:00:00Z",
+      "identity": {
+        "user_id": "cust_42"
+      },
+      "properties": {
+        "retl_sync": "sync_hubspot_1"
+      },
+      "consent": {
+        "scope": "marketing"
+      }
+    },
+    {
+      "event_id": "evt_denied_0001",
+      "event_name": "page_view",
+      "type": "page",
+      "occurred_at": "2026-12-06T10:05:00Z",
+      "identity": {
+        "instance_id": "cid_2"
+      },
+      "context": {
+        "page_url": "https://shop.example.com/",
+        "page_path": "/"
+      },
+      "consent": {
+        "scope": "denied"
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "skip",
+        "reason": "Reverse ETL"
+      },
+      {
+        "kind": "skip",
+        "reason": "consent"
+      }
+    ]
+  }
+}

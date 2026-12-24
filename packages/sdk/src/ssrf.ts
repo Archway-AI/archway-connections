@@ -249,6 +249,8 @@ export function createPinnedFetch(
           method: init?.method ?? "GET",
           headers,
           signal: init?.signal ?? undefined,
+          // Never pool sockets on globalAgent: its pool key ignores `lookup`, which would bypass IP pinning via keep-alive reuse.
+          agent: false,
           // RFC 6066 forbids IP addresses in TLS SNI; set servername only for DNS hostnames.
           ...(isHttps && !isIpLiteral ? { servername: unbracketedHost } : {}),
           lookup: pinnedLookup as never,

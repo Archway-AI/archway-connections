@@ -1,0 +1,127 @@
+{
+  "name": "400 invalid request: drop",
+  "sources": [
+    {
+      "url": "https://cloud.google.com/bigquery/docs/reference/rest/v2/tabledata/insertAll",
+      "retrievedOn": "2026-12-23",
+      "note": "insertAll request (skipInvalidRows, ignoreUnknownValues, rows[].insertId/json) and response (insertErrors[].index/errors[].reason)"
+    },
+    {
+      "url": "https://cloud.google.com/bigquery/docs/error-messages",
+      "retrievedOn": "2026-12-23",
+      "note": "reasons: invalid 400, accessDenied 403, rateLimitExceeded 403, backendError 5xx, stopped"
+    }
+  ],
+  "config": {
+    "projectId": "acme-analytics",
+    "datasetId": "archway",
+    "tableId": "events"
+  },
+  "credentials": {
+    "access_token": "ya29.fixture_access_token_0123456789"
+  },
+  "tenantId": "0198a000-0000-7000-8000-000000000001",
+  "events": [
+    {
+      "event_id": "evt_page_0001",
+      "event_name": "page_view",
+      "type": "page",
+      "occurred_at": "2026-12-06T10:05:00Z",
+      "identity": {
+        "instance_id": "cid_2"
+      },
+      "context": {
+        "page_url": "https://shop.example.com/",
+        "page_path": "/"
+      },
+      "consent": {
+        "scope": "analytics"
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "page_view"
+      }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://bigquery.googleapis.com/bigquery/v2/projects/acme-analytics/datasets/archway/tables/events/insertAll",
+        "body": {
+          "skipInvalidRows": true,
+          "ignoreUnknownValues": false,
+          "rows": [
+            {
+              "insertId": "91d095f6b1222cfe3c212ded402786819bacdc962faf6ff23588d9981d7262a9",
+              "json": {
+                "insert_id": "91d095f6b1222cfe3c212ded402786819bacdc962faf6ff23588d9981d7262a9",
+                "schema_version": 1,
+                "workspace_id": "0198a000-0000-7000-8000-000000000001",
+                "event_id": "evt_page_0001",
+                "event_name": "page_view",
+                "type": "page",
+                "occurred_at": "2026-12-06T10:05:00.000Z",
+                "received_at": "2026-12-06T12:00:00.000Z",
+                "source": "web",
+                "environment": "production",
+                "consent_scope": "analytics",
+                "trust": 1,
+                "row_version": 11796558400000,
+                "user_hash": null,
+                "instance_hash": "2a1875997761edf67b867e58677219d42f3c41c1249983743e81adcce2cc33ed",
+                "session_hash": null,
+                "person_key_hashes": [
+                  "2a33ad4bee4e3c8941e1bed9b0f0eb23db9a08430394b902ebdac7c7d1342b01"
+                ],
+                "page_url": "https://shop.example.com/",
+                "page_path": "/",
+                "referrer": null,
+                "referrer_origin": null,
+                "locale": null,
+                "timezone": null,
+                "utm_source": null,
+                "utm_medium": null,
+                "utm_campaign": null,
+                "utm_term": null,
+                "utm_content": null,
+                "click_id_types": [],
+                "currency": null,
+                "value_minor": null,
+                "order_id": null,
+                "item_count": null,
+                "items_json": "[]",
+                "properties_json": "{}"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    {
+      "status": 400,
+      "body": {
+        "error": {
+          "code": 400,
+          "message": "No such field: x",
+          "errors": [
+            {
+              "reason": "invalid"
+            }
+          ],
+          "status": "INVALID_ARGUMENT"
+        }
+      }
+    }
+  ],
+  "outcomes": [
+    {
+      "ok": false,
+      "class": "drop"
+    }
+  ]
+}

@@ -205,7 +205,7 @@ fn expected_transactions(shape: f64, rate: f64, a: f64, b: f64) -> [f64; 2] {
     integrals.map(|sum| sum / denominator)
 }
 
-fn log_gamma(x: f64) -> f64 {
+pub(crate) fn log_gamma(x: f64) -> f64 {
     const COEFFICIENTS: [f64; 8] = [
         676.5203681218851,
         -1259.1392167224028,
@@ -231,17 +231,39 @@ fn log_beta(a: f64, b: f64) -> f64 {
     log_gamma(a) + log_gamma(b) - log_gamma(a + b)
 }
 
+/// Largest fitting cohort calibrated exactly. Larger cohorts calibrate on a stratified sample.
+pub const MAX_CALIBRATION_ROWS: usize = 20_000;
+
+fn calibration_order(l: &ClvFeatures, r: &ClvFeatures) -> std::cmp::Ordering {
+    l.frequency
+        .total_cmp(&r.frequency)
+        .then(l.age.total_cmp(&r.age))
+        .then(l.recency.total_cmp(&r.recency))
+        .then(l.monetary_avg.total_cmp(&r.monetary_avg))
+}
+
+/// The whole cohort up to `MAX_CALIBRATION_ROWS`. Above that, row `floor(i * n / k)` of the cohort
+/// sorted by frequency, age, recency and spend, for each i below k. The sample ignores row order,
+/// so every chunking of one cohort calibrates the same model.
+pub fn calibration_sample(rows: &[ClvFeatures]) -> Vec<ClvFeatures> {
+    let mut rows: Vec<_> = rows.iter().map(|r| r.normalized()).collect();
+    if rows.len() <= MAX_CALIBRATION_ROWS {
+        return rows;
+    }
+    rows.sort_unstable_by(calibration_order);
+    let (n, k) = (rows.len() as u64, MAX_CALIBRATION_ROWS as u64);
+    (0..k).map(|i| rows[(i * n / k) as usize]).collect()
+}
+
+pub fn calibrate_from_sample(rows: &[ClvFeatures]) -> Model {
+    calibrate(&calibration_sample(rows))
+}
+
 /// Fit the BG/NBD and Gamma-Gamma likelihoods by deterministic bounded log-space search.
 /// Sparse cohorts retain the transaction defaults and use a cohort monetary prior when available.
 pub fn calibrate(rows: &[ClvFeatures]) -> Model {
     let mut rows: Vec<_> = rows.iter().map(|r| r.normalized()).collect();
-    rows.sort_unstable_by(|l, r| {
-        l.frequency
-            .total_cmp(&r.frequency)
-            .then(l.age.total_cmp(&r.age))
-            .then(l.recency.total_cmp(&r.recency))
-            .then(l.monetary_avg.total_cmp(&r.monetary_avg))
-    });
+    rows.sort_unstable_by(calibration_order);
     let monetary: Vec<_> = rows
         .iter()
         .filter(|r| r.frequency > 0. && r.monetary_avg > 0.)
