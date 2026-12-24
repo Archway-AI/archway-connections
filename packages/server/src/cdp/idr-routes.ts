@@ -8,6 +8,7 @@ import type { Deps } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
 import { revokeCohorts } from "./cohort-sync.ts";
 import { loadPolicy, profileConsentKeys } from "./idr.ts";
+import { governAdminMutation } from "../governance/routes.ts";
 
 const uuidPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const cap = z.number().int().min(1).max(10_000);
@@ -136,8 +137,22 @@ export function mountIdrRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: strin
     const profile = z.string().regex(uuidPattern).safeParse(c.req.param("profileId"));
     const data = splitBody.safeParse(await c.req.json().catch(() => null));
     if (!profile.success || !data.success) return c.json({ error: "invalid_split" }, 400);
-    const result = await splitIdentity(deps, w.id, canonicalUuid(profile.data), data.data);
-    return c.json(result.body, result.status);
+    const profileId = canonicalUuid(profile.data);
+    return governAdminMutation(
+      c,
+      deps,
+      {
+        workspaceId: w.id,
+        actionType: "connections.profile.split",
+        riskTier: "high",
+        summary: `Split identity from profile ${profileId}`,
+        impactPreview: { profile_id: profileId, id_type: data.data.id_type },
+      },
+      async () => {
+        const result = await splitIdentity(deps, w.id, profileId, data.data);
+        return c.json(result.body, result.status);
+      },
+    );
   });
   admin.get("/workspaces/:ws/cdp/accounts", async c => {
     const w = await workspaceOf(c.req.param("ws"));

@@ -34,6 +34,7 @@ import {
   diffConnectionsConfigV1,
   mergeConnectionsConfigOverlay,
   normalizeConnectionsConfig,
+  parseTransformSpec,
   revisionForConnectionsConfigV1,
   secretRefToDbRef,
   validateConnectionsConfig,
@@ -695,7 +696,25 @@ export async function validateWorkspaceConfigForServer(
       });
       continue;
     }
-    const parsedCfg = adapter.configSchema.safeParse(dest.config);
+    const hasTransform = Object.hasOwn(dest.config, "transform") && dest.config.transform !== undefined;
+    let normalizedTransform: unknown;
+    if (hasTransform) {
+      const parsedTransform = parseTransformSpec(dest.config.transform);
+      if (!parsedTransform.ok) {
+        for (const issue of parsedTransform.issues) {
+          issues.push({
+            path: `destinations.${dest.name}.config.transform.${issue.path}`,
+            severity: "error",
+            code: "invalid_destination_config",
+            message: issue.message,
+          });
+        }
+        continue;
+      }
+      normalizedTransform = parsedTransform.spec;
+    }
+    const { transform: _ignoredTransform, ...adapterConfigRaw } = dest.config;
+    const parsedCfg = adapter.configSchema.safeParse(adapterConfigRaw);
     if (!parsedCfg.success) {
       for (const issue of parsedCfg.error.issues) {
         issues.push({
@@ -717,9 +736,10 @@ export async function validateWorkspaceConfigForServer(
       });
       continue;
     }
+    const normalizedData = parsedCfg.data as Record<string, unknown>;
     normalizedDestinations.push({
       ...dest,
-      config: parsedCfg.data as Record<string, unknown>,
+      config: hasTransform ? { ...normalizedData, transform: normalizedTransform } : normalizedData,
     });
   }
 
@@ -1364,7 +1384,11 @@ export async function applyWorkspaceConfig(
       const existing = existingDests.byKey.get(dest.name);
       const eventFilter = configuredFilter(dest, now, sourceId, existing);
       const adapter = adapterOf(tx, dest.type)!;
-      const parsedConfig = adapter.configSchema.parse(dest.config) as Record<string, unknown>;
+      const { transform: destTransform, ...destAdapterCfg } = dest.config;
+      const parsedBase = adapter.configSchema.parse(destAdapterCfg) as Record<string, unknown>;
+      const parsedConfig = Object.hasOwn(dest.config, "transform") && destTransform !== undefined
+        ? { ...parsedBase, transform: destTransform }
+        : parsedBase;
       if (action === "create") {
         await tx.db.insert(destinations).values({
           workspaceId,
@@ -2295,7 +2319,25 @@ export async function validateWorkspaceConfigV1(
         });
         continue;
       }
-      const parsedCfg = adapter.configSchema.safeParse(dest.config);
+      const hasTransform = Object.hasOwn(dest.config, "transform") && dest.config.transform !== undefined;
+      let normalizedTransform: unknown;
+      if (hasTransform) {
+        const parsedTransform = parseTransformSpec(dest.config.transform);
+        if (!parsedTransform.ok) {
+          for (const issue of parsedTransform.issues) {
+            issues.push({
+              path: `resources.destinations.${dest.name}.config.transform.${issue.path}`,
+              severity: "error",
+              code: "invalid_destination_config",
+              message: issue.message,
+            });
+          }
+          continue;
+        }
+        normalizedTransform = parsedTransform.spec;
+      }
+      const { transform: _ignoredTransform, ...adapterConfigRaw } = dest.config;
+      const parsedCfg = adapter.configSchema.safeParse(adapterConfigRaw);
       if (!parsedCfg.success) {
         for (const issue of parsedCfg.error.issues) {
           issues.push({
@@ -2317,9 +2359,10 @@ export async function validateWorkspaceConfigV1(
         });
         continue;
       }
+      const normalizedData = parsedCfg.data as Record<string, unknown>;
       normalizedDestinations.push({
         ...dest,
-        config: parsedCfg.data as Record<string, unknown>,
+        config: hasTransform ? { ...normalizedData, transform: normalizedTransform } : normalizedData,
       });
     }
   }
@@ -3398,7 +3441,11 @@ export async function applyWorkspaceConfigV1(
         existing?.eventFilter,
       );
       const adapter = adapterOf(tx, dest.type)!;
-      const parsedConfig = adapter.configSchema.parse(dest.config) as Record<string, unknown>;
+      const { transform: destTransform, ...destAdapterCfg } = dest.config;
+      const parsedBase = adapter.configSchema.parse(destAdapterCfg) as Record<string, unknown>;
+      const parsedConfig = Object.hasOwn(dest.config, "transform") && destTransform !== undefined
+        ? { ...parsedBase, transform: destTransform }
+        : parsedBase;
       const dbCredRef = secretRefToDbRef(dest.credentialRef);
       if (action === "create") {
         await tx.db.insert(destinations).values({

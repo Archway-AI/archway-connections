@@ -226,15 +226,142 @@ describe("CONNECTIONS_DRY_RUN_ALL delivery worker fence", () => {
       }
 
       // Verify delivery_log recorded outcome='dry_run' for fenced destinations and status='delivered' in deliveries.
+      // Fenced destinations must NOT write send_started_at, while unfenced ClickHouse writes send_started_at.
       const rows = await t.db.select().from(deliveries);
       assert.equal(rows.length, 6);
       assert.ok(rows.every((r) => r.status === "delivered"));
+      const fencedRows = rows.filter((r) => r.destinationId !== w.dests.ch_local);
+      assert.equal(fencedRows.length, 5);
+      assert.ok(fencedRows.every((r) => r.sendStartedAt === null), "fenced shadow deliveries must not write send_started_at");
+      const chRow = rows.find((r) => r.destinationId === w.dests.ch_local);
+      assert.ok(chRow?.sendStartedAt instanceof Date, "unfenced ClickHouse delivery should record send_started_at");
       const logs = await t.db.select().from(deliveryLog);
       const externalLogs = logs.filter((l) => l.destinationId !== w.dests.ch_local);
       assert.equal(externalLogs.length, 5);
       assert.ok(externalLogs.every((l) => l.outcome === "dry_run"));
     });
   }
+
+  it("interrupted shadow-fenced wave leaves send_started_at null so a reclaimed non-idempotent delivery succeeds instead of recording maybe_delivered", async () => {
+    // Enable only webhook_live so we exercise a non-idempotent adapter cleanly.
+    await t.db.update(destinations).set({ enabled: false }).where(eq(destinations.workspaceId, w.workspaceId));
+    await t.db.update(destinations).set({ enabled: true, testMode: false }).where(eq(destinations.id, w.dests.webhook_live!));
+    await ingestPurchase("ord_interrupted_shadow");
+
+    let liveWebhookSends = 0;
+    const nonIdempotentWebhook = {
+      ...webhookAdapter,
+      idempotent: () => false,
+      send: async (items: unknown[]) => {
+        liveWebhookSends += items.length;
+        return {
+          http: [{ method: "POST", url: "https://merchant.example.com/hook", status: 200, durationMs: 1, request: { items: items.length } }],
+          outcomes: items.map(() => ({ ok: true as const })),
+        };
+      },
+    };
+
+    // Simulate a worker crash mid-shadow-wave right after markSending (before finish writes).
+    let shadowObservedSendStartedAt: Date | null | undefined;
+    const crashingShadowFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(sink.baseUrl)) {
+        const [inFlight] = await t.db.select().from(deliveries).where(eq(deliveries.destinationId, w.dests.webhook_live!));
+        shadowObservedSendStartedAt = inFlight?.sendStartedAt;
+        // Abort the worker by throwing an error inside a DB wrapper on finish after the shadow sink responds.
+        return fetch(input, init);
+      }
+      throw new Error(`FORBIDDEN external fetch escaped shadow fence: ${url}`);
+    };
+
+    // Fail DB writes after the shadow sink responds to simulate a hard worker crash mid-shadow-wave before finish commits.
+    const crashingDb = new Proxy(t.deps.db, {
+      get(target, prop, receiver) {
+        if (prop === "execute") {
+          return async (...args: Parameters<typeof target.execute>) => {
+            if (shadowObservedSendStartedAt !== undefined) {
+              throw new Error("simulated worker crash during shadow wave");
+            }
+            return target.execute(...args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    await assert.rejects(
+      runWorkerOnce({
+        ...t.deps,
+        db: crashingDb,
+        adapters: { ...t.deps.adapters, webhook: nonIdempotentWebhook },
+        fetch: crashingShadowFetch,
+        shadowFence: shadowFenceFromEnv({ CONNECTIONS_DRY_RUN_ALL: "1", CONNECTIONS_SHADOW_SINK_URL: sink.baseUrl }),
+      }),
+      /simulated worker crash during shadow wave/,
+    );
+
+    assert.equal(shadowObservedSendStartedAt, null, "send_started_at must stay NULL during shadow-fenced wave");
+    assert.equal(liveWebhookSends, 0, "shadow-fenced wave must make 0 live vendor sends");
+
+    const [stuckRow] = await t.db.select().from(deliveries).where(eq(deliveries.destinationId, w.dests.webhook_live!));
+    assert.equal(stuckRow?.status, "in_flight");
+    assert.equal(stuckRow?.sendStartedAt, null, "interrupted shadow-fenced delivery must leave send_started_at NULL");
+
+    // Advance past the lease expiry and run an unfenced real worker: the non-idempotent delivery must succeed, NOT record maybe_delivered.
+    clock = new Date(clock.getTime() + 10 * 60_000);
+    const liveRes = await runWorkerOnce({
+      ...t.deps,
+      adapters: { ...t.deps.adapters, webhook: nonIdempotentWebhook },
+      shadowFence: { dryRunAll: false, keepClickHouse: true },
+    });
+    assert.equal(liveRes.delivered, 1);
+    assert.equal(liveRes.maybe_delivered, 0);
+    assert.equal(liveWebhookSends, 1, "reclaimed live delivery must send once to the vendor");
+
+    const [finalRow] = await t.db.select().from(deliveries).where(eq(deliveries.destinationId, w.dests.webhook_live!));
+    assert.equal(finalRow?.status, "delivered");
+    assert.ok(finalRow?.sendStartedAt instanceof Date, "live send must set send_started_at");
+  });
+
+  it("shadow-fenced waves still enforce source-disconnect filtering in markSending", async () => {
+    await t.db.update(destinations).set({ enabled: false }).where(eq(destinations.workspaceId, w.workspaceId));
+    await t.db.update(destinations).set({ enabled: true, testMode: false }).where(eq(destinations.id, w.dests.meta_live!));
+    await ingestPurchase("ord_disconnected_shadow");
+
+    // Disconnect the source right after claim by restricting source_ids on the destination to an unrelated UUID.
+    let disconnected = false;
+    const disconnectingDb = new Proxy(t.deps.db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (...args: Parameters<typeof target.transaction>) => {
+            const res = await target.transaction(...args);
+            if (!disconnected) {
+              disconnected = true;
+              await t.db.update(destinations)
+                .set({ eventFilter: { source_ids: ["00000000-0000-4000-8000-000000000099"] } })
+                .where(eq(destinations.id, w.dests.meta_live!));
+            }
+            return res;
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const res = await runWorkerOnce({
+      ...t.deps,
+      db: disconnectingDb,
+      shadowFence: shadowFenceFromEnv({ CONNECTIONS_DRY_RUN_ALL: "1", CONNECTIONS_SHADOW_SINK_URL: sink.baseUrl }),
+    });
+    assert.equal(res.delivered, 0);
+    assert.equal(res.skipped, 1);
+    assert.equal(sink.hits.length, 0, "disconnected source must not reach shadow sink");
+    const [row] = await t.db.select().from(deliveries).where(eq(deliveries.destinationId, w.dests.meta_live!));
+    assert.equal(row?.status, "skipped");
+    assert.equal(row?.sendStartedAt, null);
+    // Restore eventFilter for subsequent tests.
+    await t.db.update(destinations).set({ eventFilter: {} }).where(eq(destinations.id, w.dests.meta_live!));
+  });
 
   it("fences ClickHouse too when CONNECTIONS_DRY_RUN_KEEP_CLICKHOUSE=0, and succeeds even when vendor credentials are missing", async () => {
     await t.db.update(destinations).set({ testMode: false }).where(eq(destinations.workspaceId, w.workspaceId));

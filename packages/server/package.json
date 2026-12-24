@@ -14,6 +14,7 @@
     "@archwayai/connections-links": "workspace:*",
     "@archwayai/connections-sdk": "workspace:*",
     "@archwayai/connections-spec": "workspace:*",
+    "@archwayai/connections-studio": "workspace:*",
     "@hono/node-server": "2.1.11",
     "drizzle-orm": "0.45.4",
     "hono": "4.13.23",

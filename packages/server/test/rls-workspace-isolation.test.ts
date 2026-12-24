@@ -15,6 +15,9 @@ import {
   withSystemScope,
   withWorkspaceScope,
 } from "../src/db/client.ts";
+import { buildConsentAuditExport, verifyConsentAuditExport } from "../src/compliance/consent-audit.ts";
+import { getCertificate, issueErasureCertificate, listCertificates, verifyStoredChain } from "../src/compliance/erasure-certificate.ts";
+import type { Deps } from "../src/deps.ts";
 import { sources } from "../src/db/schema.ts";
 import { signShopifyShellRequest } from "../src/sources/shopify-shell-bridge.ts";
 import { runWorkerOnce } from "../src/worker.ts";
@@ -36,6 +39,10 @@ const MIGRATION_0024_SQL = readFileSync(
 );
 const MIGRATION_0025_SQL = readFileSync(
   new URL("../migrations/0025_enable_force_rls.sql", import.meta.url),
+  "utf8",
+);
+const MIGRATION_0026_SQL = readFileSync(
+  new URL("../migrations/0026_compliance_certificates.sql", import.meta.url),
   "utf8",
 );
 const SETUP_APP_ROLE_SQL = readFileSync(
@@ -62,10 +69,13 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
     const t = await createTestDb({ cdpEnabled: false });
     ctx.after(() => t.drop());
 
-    // Idempotent re-run via Drizzle migrator, 0024, 0025, and direct helper calls.
+    // Idempotent re-run via Drizzle migrator, 0024, 0025, 0026, and direct helper calls.
     await runMigrations(t.runtimeDb);
     await t.pool.query(MIGRATION_0024_SQL);
     for (const stmt of MIGRATION_0025_SQL.split("--> statement-breakpoint")) {
+      if (stmt.trim()) await t.pool.query(stmt);
+    }
+    for (const stmt of MIGRATION_0026_SQL.split("--> statement-breakpoint")) {
       if (stmt.trim()) await t.pool.query(stmt);
     }
 
@@ -91,8 +101,8 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
     const core = await queryCoreTables();
     assert.ok(core.rows.length >= 30, `expected at least 30 core tables, got ${core.rows.length}`);
     const coreTableNames = new Set(core.rows.map((r) => r.tablename));
-    for (const attributionTable of ["order_attribution", "attribution_refusals", "attribution_links"]) {
-      assert.ok(coreTableNames.has(attributionTable), `expected ${attributionTable} in core tables`);
+    for (const coreTable of ["order_attribution", "attribution_refusals", "attribution_links", "compliance_erasure_certificates", "compliance_erasure_fanout"]) {
+      assert.ok(coreTableNames.has(coreTable), `expected ${coreTable} in core tables`);
     }
     for (const row of core.rows) {
       assert.equal(row.relrowsecurity, true, `RLS not enabled on core table ${row.tablename}`);
@@ -199,12 +209,15 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
     await runCdpMigrations(t.runtimeDb);
     await assertAllProtected("after runCdpMigrations() upgrade on forced core DB", 66, true);
 
-    // Idempotent re-application via runCdpMigrations, 0024, and helper calls preserves 66/66 FORCE RLS.
+    // Idempotent re-application via runCdpMigrations, 0024, 0026, and helper calls preserves 68/68 FORCE RLS.
     await runCdpMigrations(t.runtimeDb);
     await t.pool.query(MIGRATION_0024_SQL);
+    for (const stmt of MIGRATION_0026_SQL.split("--> statement-breakpoint")) {
+      if (stmt.trim()) await t.pool.query(stmt);
+    }
     await t.pool.query("SELECT public.archway_apply_workspace_rls()");
     await t.pool.query("SELECT public.archway_force_workspace_rls()");
-    await assertAllProtected("after idempotent Step 2 re-apply", 66, true);
+    await assertAllProtected("after idempotent Step 2 re-apply", 68, true);
   });
 
   it("applies deploy/single-host/setup-app-role.sql cleanly and idempotently with least-privilege NOBYPASSRLS grants", async (ctx) => {
@@ -312,6 +325,8 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
     let syncB: string;
     let consentA: string;
     let consentB: string;
+    let receiptA: string;
+    let receiptB: string;
 
     before(async () => {
       t = await createTestDb({ cdpEnabled: true });
@@ -344,6 +359,8 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
       syncB = randomUUID();
       consentA = randomUUID();
       consentB = randomUUID();
+      receiptA = randomUUID();
+      receiptB = randomUUID();
       const profA = randomUUID();
       const profB = randomUUID();
 
@@ -444,6 +461,23 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
         "INSERT INTO cdp_split_event_grants (event_row_id) VALUES ($1), ($2)",
         [evtA, evtB],
       );
+      await t.pool.query(
+        `INSERT INTO erasure_receipts (id, workspace_id, key_hashes, status, events_deleted, deliveries_cancelled, stopped_before_send, in_flight_cancelled, sinks)
+         VALUES
+           ($1, $2, ARRAY['a'::text], 'completed', 1, 0, 0, 0, '{}'::jsonb),
+           ($3, $4, ARRAY['b'::text], 'completed', 1, 0, 0, 0, '{}'::jsonb)`,
+        [receiptA, wsA, receiptB, wsB],
+      );
+      const preDeps = (db: typeof t.db): Deps => ({
+        db,
+        adapters: {},
+        credentials: fixtureCredentials({}),
+        fetch,
+        secretKey: SECRET_KEY,
+      });
+      // Seed Workspace B's certificate via owner pool so we can verify Workspace A's NOBYPASSRLS runtime cannot read it.
+      const certB = await issueErasureCertificate(preDeps(t.db), wsB, receiptB);
+      assert.equal(certB.kind, "issued");
 
       // Single-connection pool as the NOBYPASSRLS runtime role so transaction-local cleanup is proven on the same PG backend.
       runtimeConn = createDb(roleUrl(t.url, runtimeRole, runtimePassword), { max: 1 });
@@ -483,6 +517,8 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
           "order_attribution",
           "attribution_refusals",
           "attribution_links",
+          "compliance_erasure_certificates",
+          "compliance_erasure_fanout",
           "cdp_profiles",
           "cdp_consent_ledger",
           "cdp_split_grants",
@@ -530,6 +566,54 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
         runtimeConn.db.execute(sql`INSERT INTO attribution_links (workspace_id, anchor_hash, key_hash, day) VALUES (${wsA}, 'unscoped-a', 'unscoped-k', '2026-12-01')`),
         isRlsViolation,
       );
+      await assert.rejects(
+        runtimeConn.db.execute(sql`INSERT INTO compliance_erasure_certificates (id, workspace_id, erasure_receipt_id, seq, prev_chain_hash, certificate_hash, signature_hmac, certificate_json)
+          VALUES (${randomUUID()}, ${wsA}, ${receiptA}, 99, ${"0".repeat(64)}, ${"1".repeat(64)}, ${"2".repeat(64)}, '{}'::jsonb)`),
+        isRlsViolation,
+      );
+    });
+
+    it("runs compliance certificate issuance, reads, chain verification, and consent audit under NOBYPASSRLS runtime role strictly isolated per workspace", async () => {
+      const runtimeDeps: Deps = {
+        db: runtimeConn.db,
+        adapters: {},
+        credentials: fixtureCredentials({}),
+        fetch,
+        secretKey: SECRET_KEY,
+      };
+      // Issue Workspace A's certificate using the NOBYPASSRLS runtime role (workspace-scoped internally).
+      const issuedA = await issueErasureCertificate(runtimeDeps, wsA, receiptA);
+      assert.equal(issuedA.kind, "issued");
+      assert.equal(issuedA.created, true);
+      assert.equal(issuedA.certificate.payload.workspace_id, wsA.toLowerCase());
+      assert.equal(issuedA.certificate.payload.seq, 1);
+
+      // Workspace A runtime queries see ONLY Workspace A's certificate, never Workspace B's.
+      const listA = await listCertificates(runtimeDeps, wsA);
+      assert.equal(listA.length, 1);
+      assert.equal(listA[0]?.id, issuedA.certificate.payload.certificate_id);
+
+      const fetchedA = await getCertificate(runtimeDeps, wsA, issuedA.certificate.payload.certificate_id);
+      assert.ok(fetchedA);
+      assert.equal(fetchedA.certificate.certificate_hash, issuedA.certificate.certificate_hash);
+
+      // Workspace A cannot read Workspace B's receipt or certificate through compliance helpers.
+      const foreignList = await listCertificates(runtimeDeps, wsB);
+      assert.equal(foreignList.length, 1);
+      assert.notEqual(foreignList[0]?.id, issuedA.certificate.payload.certificate_id);
+      assert.equal(await getCertificate(runtimeDeps, wsA, foreignList[0]!.id), undefined);
+
+      // Chain verification and consent audit export both work under NOBYPASSRLS runtime role.
+      const chainA = await verifyStoredChain(runtimeDeps, wsA);
+      assert.equal(chainA.chain_valid, true);
+      assert.equal(chainA.certificates_checked, 1);
+
+      const now = new Date();
+      const auditA = await buildConsentAuditExport(runtimeDeps, wsA, { from: new Date(now.getTime() - 86_400_000), to: new Date(now.getTime() + 60_000) });
+      assert.deepEqual(verifyConsentAuditExport(auditA, { secretKey: SECRET_KEY }), { valid: true });
+      assert.equal(auditA.payload.workspace_id, wsA.toLowerCase());
+      assert.equal(auditA.payload.erasures.certificates_total, 1);
+      assert.equal(auditA.payload.erasures.chain_valid, true);
     });
 
     it("scopes reads and writes strictly to Workspace A and blocks cross-tenant read/insert/update/delete", async () => {

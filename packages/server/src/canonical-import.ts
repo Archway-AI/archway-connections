@@ -473,35 +473,50 @@ async function resolveCdpProfileState(
       }
     }
 
-    const idRes = await txDb.execute<{ profile_id: string }>(
-      sql`SELECT i.profile_id
-          FROM cdp_identities i
-          JOIN unnest(${sql.param(exactTypes)}::text[], ${sql.param(exactValues)}::text[]) AS q(id_type, id_value_norm)
-            ON i.id_type = q.id_type
-           AND i.id_value_norm = q.id_value_norm
-          WHERE i.workspace_id = ${workspaceId}::uuid
-          ORDER BY i.priority ASC, i.first_seen_at ASC, i.profile_id ASC
-          LIMIT 1`,
-    );
-    if (idRes.rows[0]?.profile_id) {
-      matchedProfileId = canonicalUuid(String(idRes.rows[0].profile_id));
-    } else if (uuidTypes.length > 0) {
-      // Legacy mixed-case UUID fallback: only executed when exact B-tree lookup missed AND the
-      // input actually contained a UUID customer_id/external_id.
-      const uuidFallbackRes = await txDb.execute<{ profile_id: string }>(
+    const idRes = uuidTypes.length === 0
+      ? await txDb.execute<{ profile_id: string }>(
         sql`SELECT i.profile_id
             FROM cdp_identities i
-            JOIN unnest(${sql.param(uuidTypes)}::text[], ${sql.param(uuidValuesLower)}::text[]) AS q(id_type, id_value_lower)
+            JOIN unnest(${sql.param(exactTypes)}::text[], ${sql.param(exactValues)}::text[]) AS q(id_type, id_value_norm)
               ON i.id_type = q.id_type
-             AND lower(i.id_value_norm) = q.id_value_lower
+             AND i.id_value_norm = q.id_value_norm
             WHERE i.workspace_id = ${workspaceId}::uuid
-              AND i.id_type IN ('customer_id', 'external_id')
             ORDER BY i.priority ASC, i.first_seen_at ASC, i.profile_id ASC
             LIMIT 1`,
+      )
+      : await txDb.execute<{ profile_id: string }>(
+        // Preserve exact (priority, first_seen_at, profile_id) precedence across both exact PK index hits
+        // and legacy mixed-case UUID customer_id/external_id rows so a lower-priority exact match (e.g. email)
+        // never overrides a higher-priority legacy mixed-case UUID.
+        sql`SELECT profile_id FROM (
+              (
+                SELECT i.profile_id, i.priority, i.first_seen_at
+                FROM cdp_identities i
+                JOIN unnest(${sql.param(exactTypes)}::text[], ${sql.param(exactValues)}::text[]) AS q(id_type, id_value_norm)
+                  ON i.id_type = q.id_type
+                 AND i.id_value_norm = q.id_value_norm
+                WHERE i.workspace_id = ${workspaceId}::uuid
+                ORDER BY i.priority ASC, i.first_seen_at ASC, i.profile_id ASC
+                LIMIT 1
+              )
+              UNION ALL
+              (
+                SELECT i.profile_id, i.priority, i.first_seen_at
+                FROM cdp_identities i
+                JOIN unnest(${sql.param(uuidTypes)}::text[], ${sql.param(uuidValuesLower)}::text[]) AS q(id_type, id_value_lower)
+                  ON i.id_type = q.id_type
+                 AND lower(i.id_value_norm) = q.id_value_lower
+                WHERE i.workspace_id = ${workspaceId}::uuid
+                  AND i.id_type IN ('customer_id', 'external_id')
+                ORDER BY i.priority ASC, i.first_seen_at ASC, i.profile_id ASC
+                LIMIT 1
+              )
+            ) candidates
+            ORDER BY priority ASC, first_seen_at ASC, profile_id ASC
+            LIMIT 1`,
       );
-      if (uuidFallbackRes.rows[0]?.profile_id) {
-        matchedProfileId = canonicalUuid(String(uuidFallbackRes.rows[0].profile_id));
-      }
+    if (idRes.rows[0]?.profile_id) {
+      matchedProfileId = canonicalUuid(String(idRes.rows[0].profile_id));
     }
   }
 

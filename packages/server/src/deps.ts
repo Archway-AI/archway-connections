@@ -10,6 +10,8 @@ import type { Metrics } from "./metrics.ts";
 import type { Notifier } from "./alerts.ts";
 import type { IngressGuardConfig } from "./ingress-guard.ts";
 import type { ShadowFenceConfig } from "./shadow-fence.ts";
+import type { ComplianceFanoutConfig } from "./compliance/vendor-erasure.ts";
+import type { ActionLedgerBridge } from "./governance/action-ledger-bridge.ts";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type AnyAdapter = DestinationAdapter<any>;
@@ -89,6 +91,14 @@ export type Deps = {
   ingressGuard?: IngressGuardConfig;
   /** Optional global shadow-soak fence (CONNECTIONS_DRY_RUN_ALL / CONNECTIONS_SHADOW_SINK_URL). */
   shadowFence?: ShadowFenceConfig;
+  /** Optional host-configured downstream erasure fan-out targets (Klaviyo, HubSpot, cross-wedge webhooks). */
+  complianceFanout?: ComplianceFanoutConfig;
+  /** Optional HTTPS Console origins permitted to frame Connections Studio in embed mode. */
+  studioFrameAncestors?: readonly string[];
+  /** Optional Action Ledger v2 bridge override (defaults to env-configured bridge in mountGovernanceRoutes). */
+  actionLedgerBridge?: ActionLedgerBridge;
+  /** Optional host-registered WASM binaries referenced by SHA-256 in per-destination `archway.transform/1` pipelines. */
+  transformWasmModules?: Iterable<Uint8Array>;
 };
 
 export type ErasureSink = {

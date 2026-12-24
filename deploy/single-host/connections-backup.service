@@ -6,6 +6,8 @@ Type=oneshot
 User=connections
 Group=connections
 EnvironmentFile=/etc/connections/connections.env
+# Optional backup-only override holding the owner-role DATABASE_URL when connections.env uses connections_runtime.
+EnvironmentFile=-/etc/connections/backup.env
 ExecStart=/opt/connections/deploy/single-host/backup.sh
 NoNewPrivileges=true
 ProtectSystem=strict

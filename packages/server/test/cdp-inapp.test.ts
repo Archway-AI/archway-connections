@@ -644,8 +644,8 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
 
     // 5. Analytics consent unsubscribed in cdp_consent_ledger still applies inbox read transition while gating telemetry to denied (no user_id)!
     await t.db.execute(
-      sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source)
-          VALUES (${randomUUID()}::uuid, ${wsB.workspaceId}::uuid, ${pageProf}::uuid, 'analytics', 'analytics', 'unsubscribed', 'cmp')`,
+      sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, effective_at)
+          VALUES (${randomUUID()}::uuid, ${wsB.workspaceId}::uuid, ${pageProf}::uuid, 'analytics', 'analytics', 'unsubscribed', 'cmp', NOW() - INTERVAL '1 second')`,
     );
     const readRes = await t.call("POST", `/v1/inbox/${createdIds[0]}/read`, { key: pageTok });
     assert.equal(readRes.status, 200);

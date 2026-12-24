@@ -1,0 +1,95 @@
+{
+  "name": "01-checkout-full-identity",
+  "description": "Server purchase mapped to checkout with epik click id, hashed em/ph/external_id/ct/st/zp/country arrays, raw IP/UA, string value and contents. The response body is synthetic, shaped like the documented 200 answer.",
+  "sources": [
+    {
+      "url": "https://developers.pinterest.com/docs/api/v5/events-create/",
+      "retrievedOn": "2026-12-23",
+      "note": "POST /v5/ad_accounts/{ad_account_id}/events, Bearer token, body {data:[{event_name, action_source, event_time, event_id, event_source_url, opt_out, user_data, custom_data}]}. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    },
+    {
+      "url": "https://help.pinterest.com/en/business/article/conversions-api-hashing",
+      "retrievedOn": "2026-12-23",
+      "note": "em lowercase; ph digits with country code; ct lowercase letters; st 2-letter; zp 5-digit US; country 2-letter lowercase; all SHA-256 hex in arrays."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": { "adAccountId": "549755885175" },
+  "credentials": { "access_token": "pina_fake_conversion_token_0001" },
+  "events": [
+    {
+      "event_id": "purchase_1001",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "source": "server",
+      "identity": { "instance_id": "cid_1", "user_id": "customer12345" },
+      "traits": { "email": "Alice@Example.com", "phone": "(512) 555-0199", "city": "Austin", "region": "TX", "postal_code": "78701-1234", "country": "US" },
+      "context": {
+        "page_url": "https://shop.example/checkouts/thank-you?epik=dj0yJnU9abc",
+        "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)",
+        "ip": "192.0.2.1",
+        "click_ids": { "epik": "dj0yJnU9abc" }
+      },
+      "properties": {
+        "order_id": "1001",
+        "currency": "USD",
+        "value_minor": 12345,
+        "items": [
+          { "item_id": "product123", "name": "Stoneware Mug", "price_minor": 10000, "quantity": 1 },
+          { "item_id": "product456", "name": "Coaster", "price_minor": 2345, "quantity": 2 }
+        ]
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      { "kind": "item", "vendorEventName": "checkout", "matchInputs": ["em", "ph", "external_id", "ct", "st", "zp", "country", "client_ip_address", "client_user_agent", "click_id"] }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://api.pinterest.com/v5/ad_accounts/549755885175/events",
+        "headers": { "authorization": "Bearer pina_fake_conversion_token_0001", "content-type": "application/json" },
+        "body": {
+          "data": [
+            {
+              "event_name": "checkout",
+              "action_source": "web",
+              "event_time": 1796558340,
+              "event_id": "purchase_1001",
+              "event_source_url": "https://shop.example/checkouts/thank-you?epik=dj0yJnU9abc",
+              "opt_out": false,
+              "user_data": {
+                "em": ["ff8d9819fc0e12bf0d24892e45987e249a28dce836a85cad60e28eaaa8c6d976"],
+                "ph": ["c9fdf3e8a3d229dc0dd11ad56ae66a2252ad03f140acd52f071f471f26bc3b74"],
+                "external_id": ["a4cc2fc5adf58a029291c1514d273989113a1d05e1d753c1d0c3a848af7109cc"],
+                "ct": ["c7c1319276e936c8d64f1d5ed80cd8a0cf54e6dea7b0125533eb4163e03a2c11"],
+                "st": ["1b5b9ccb3e8d006a5230de9bda23ff91edc794d4f56410560830b418528e446c"],
+                "zp": ["384248b18055777d69403b479d74e10a96ecc6c6dd6f02308684d3d94eaacad1"],
+                "country": ["79adb2a2fce5c6ba215fe5f27f532d4e7edbac4b6a5e09e1ef3a08084a904621"],
+                "client_ip_address": "192.0.2.1",
+                "client_user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)",
+                "click_id": "dj0yJnU9abc"
+              },
+              "custom_data": {
+                "currency": "USD",
+                "value": "123.45",
+                "content_ids": ["product123", "product456"],
+                "contents": [
+                  { "id": "product123", "item_price": "100", "quantity": 1 },
+                  { "id": "product456", "item_price": "23.45", "quantity": 2 }
+                ],
+                "num_items": 3,
+                "order_id": "1001"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [
+    { "status": 200, "body": { "num_events_received": 1, "num_events_processed": 1, "events": [{ "status": "processed", "error_message": null, "warning_message": null }] } }
+  ],
+  "outcomes": [{ "ok": true }]
+}

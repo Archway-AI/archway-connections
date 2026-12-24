@@ -148,6 +148,13 @@
       "when": 1798084800000,
       "tag": "0025_enable_force_rls",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1798171200000,
+      "tag": "0026_compliance_certificates",
+      "breakpoints": true
     }
   ]
 }
