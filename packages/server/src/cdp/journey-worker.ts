@@ -35,6 +35,7 @@ import {
   isProfileTombstoned,
   profileLockKey,
 } from "../lifecycle.ts";
+import { resolveShadowFence, sendShadowSinkSummary } from "../shadow-fence.ts";
 import { deterministicInAppMessageId } from "./campaigns-channel-port.ts";
 import { loadDataGraph } from "./data-graph.ts";
 
@@ -978,6 +979,30 @@ export async function runJourneyWorkerCycle(
               const actionState = await guardExternalAction(node.id, { reason: "profile_suppressed" });
               if (actionState === "stop") break;
               if (actionState === "skip") {
+                curId = node.next;
+                break;
+              }
+              // CONNECTIONS_DRY_RUN_ALL: the receiver is never resolved or called. The shadow sink gets ids only, no context or URL.
+              const fence = resolveShadowFence(deps.shadowFence);
+              if (fence.dryRunAll) {
+                if (fence.shadowSinkUrl) {
+                  await sendShadowSinkSummary({
+                    baseUrl: fence.shadowSinkUrl,
+                    destinationKind: "journey_webhook",
+                    payload: {
+                      shadow_mode: true,
+                      source: "cdp_journeys",
+                      action: "webhook",
+                      workspace_id: item.workspaceId,
+                      journey_id: item.journeyId,
+                      run_id: item.runId,
+                      node_id: node.id,
+                      recorded_at: nowIso,
+                    },
+                    fetchImpl: deps.fetch,
+                  });
+                }
+                logStep(node.id, "webhook_dry_run");
                 curId = node.next;
                 break;
               }

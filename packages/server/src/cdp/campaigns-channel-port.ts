@@ -263,6 +263,33 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
    * code to give, and 429, 5xx, a timeout or no Campaigns configuration defer the tile. Any other answer is an error.
    */
   async allocateCoupon(req: Parameters<NonNullable<ChannelActionPort["allocateCoupon"]>>[0]): Promise<CouponAllocation> {
+    // Under CONNECTIONS_DRY_RUN_ALL no real code leaves the pool. The run gets a placeholder so it carries on exactly as a
+    // live run would, and every later send of the run is fenced too, so the placeholder never reaches a person.
+    const fence = resolveShadowFence(this.shadowFence);
+    if (fence.dryRunAll) {
+      if (fence.shadowSinkUrl) {
+        await sendShadowSinkSummary({
+          baseUrl: fence.shadowSinkUrl,
+          destinationKind: "campaigns_channel",
+          payload: {
+            shadow_mode: true,
+            source: "cdp_campaigns",
+            action: "allocate_coupon",
+            workspace_id: req.workspaceId,
+            flow_id: req.journeyId,
+            journey_run_id: req.journeyRunId,
+            node_id: req.nodeId,
+            profile_id: req.profileId,
+            pool_id: req.poolId,
+            idempotency_key: req.idempotencyKey,
+            recorded_at: this.now().toISOString(),
+          },
+          fetchImpl: this.fetchImpl,
+          timeoutMs: this.timeoutMs,
+        });
+      }
+      return { status: "allocated", code: `dry_run:${req.idempotencyKey}` };
+    }
     if (!this.baseUrl || !this.adminKey) return { status: "deferred" };
     let res: Response;
     try {
