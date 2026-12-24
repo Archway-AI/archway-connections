@@ -21,7 +21,7 @@ const HIGH = "9999-01-01T00:00:00.000Z";
 /** The sent time that makes the corrected time of an event exactly `target` (corrected = occurred + (received - sent)). */
 const sentFor = (occurred: string, target: number): string => new Date(CLOCK.getTime() - (target - Date.parse(occurred))).toISOString();
 
-const rows = async (text: string): Promise<Record<string, unknown>[]> => ((await h.t.deps.db.execute(sql.raw(text))) as unknown as { rows: Record<string, unknown>[] }).rows;
+const rows = async (text: string): Promise<Record<string, unknown>[]> => ((await h.t.db.execute(sql.raw(text))) as unknown as { rows: Record<string, unknown>[] }).rows;
 const AT = `to_char(covers_until at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
 const refusalTimes = async () => (await rows(`select ${AT} as at, scope from attribution_refusals where kind = 'visitor' order by scope, at`)).map((r) => `${String(r.scope)} ${String(r.at)}`);
 const denial = (over: Record<string, unknown>) => a.track({ event_id: "denial_03", event_name: "consent_updated", identity: { instance_id: "v1" }, consent: DENIED, occurred_at: "2026-12-06T10:00:00Z", ...over });
@@ -34,7 +34,7 @@ class Rollback extends Error {}
 async function migrated(): Promise<{ failure?: string; times: string[] }> {
   let outcome: { failure?: string; times: string[] } = { times: [] };
   try {
-    await h.t.deps.db.transaction(async (tx) => {
+    await h.t.db.transaction(async (tx) => {
       const run = (text: string) => tx.execute(sql.raw(text));
       await run("drop view order_attribution_readable");
       await run("drop function attribution_reach(uuid, text[])");

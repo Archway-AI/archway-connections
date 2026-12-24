@@ -12,7 +12,7 @@ after(async () => { await t.drop(); });
 
 /** Statements of the step: the ones that name the attribution tables. */
 async function statementsOf(send: () => Promise<{ status: number }>): Promise<number> {
-  const counter = countPoolSql(t.db.$client, /order_attribution|attribution_refusals|attribution_links/);
+  const counter = countPoolSql(t.deps.db.$client, /order_attribution|attribution_refusals|attribution_links/);
   try { assert.equal((await send()).status, 202); return counter.count; } finally { counter.restore(); }
 }
 

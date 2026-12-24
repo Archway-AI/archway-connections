@@ -14,7 +14,7 @@ before(async () => {
 });
 after(async () => { await t.drop(); });
 
-const stored = async (eventId: string) => (await t.deps.db.select().from(events).where(eq(events.eventId, eventId)))[0]!;
+const stored = async (eventId: string) => (await t.db.select().from(events).where(eq(events.eventId, eventId)))[0]!;
 const withAd = (over: Record<string, unknown> = {}) => evt({
   context: { campaign: { source: "example", medium: "paid", ad_id: "ad_7", campaign_id: "cmp_7" }, touch: { id: "tch_0001", at: "2026-12-06T09:59:00Z", landing_path: "/p" } }, ...over,
 });
@@ -48,7 +48,7 @@ describe("ad ids and touch in the event", () => {
     const row = await stored(event.event_id as string);
     assert.equal(row.consentScope, "denied");
     assert.equal(JSON.stringify(row.payload).includes("g_nested"), false);
-    const rows = await t.deps.db.select().from(deliveries).where(eq(deliveries.eventRowId, row.id));
+    const rows = await t.db.select().from(deliveries).where(eq(deliveries.eventRowId, row.id));
     assert.deepEqual(rows.map((d) => d.status).filter((status) => status === "pending" || status === "in_flight" || status === "delivered"), []);
   });
 

@@ -13,7 +13,7 @@ after(async () => { await h.t.drop(); });
 beforeEach(async () => { await reset(h.t); });
 
 const V = "v_adm";
-const count = async (table: string) => (await h.t.deps.db.execute(sql.raw(`select count(*)::int as n from ${table}`))).rows[0]!.n as number;
+const count = async (table: string) => (await h.t.db.execute(sql.raw(`select count(*)::int as n from ${table}`))).rows[0]!.n as number;
 const ids = async () => (await a.read()).map((r) => r.order_id);
 
 describe("a request that is not admitted still states what it states", () => {
@@ -47,7 +47,7 @@ describe("a request that is not admitted still states what it states", () => {
     const r = await a.post("orders/paid", a.order("adm3", attrs("denied", { cid: V }), { total_price: "10.00" }));
     assert.equal(r.status, 200, r.text);
     assert.equal(r.json.code, "order_amount_conflict");
-    assert.equal((await h.t.deps.db.execute(sql`select count(*)::int as n from engine_rejections where code = 'order_amount_conflict'`)).rows[0]!.n, 1);
+    assert.equal((await h.t.db.execute(sql`select count(*)::int as n from engine_rejections where code = 'order_amount_conflict'`)).rows[0]!.n, 1);
     assert.deepEqual(await ids(), []);
   });
 

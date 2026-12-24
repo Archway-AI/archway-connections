@@ -30,7 +30,7 @@ describe("track API", () => {
     assert.equal((await t.call("POST", "/v1/track", { headers: { "x-write-key": w.writeKey }, body: evt() })).status, 202);
   });
   it("stores only a hash of the write key", async () => {
-    const rows = await t.deps.db.select().from(sources).where(eq(sources.id, w.httpSourceId));
+    const rows = await t.db.select().from(sources).where(eq(sources.id, w.httpSourceId));
     assert.equal(rows[0]!.keyHash, sha256Hex(w.writeKey));
     assert.ok(!JSON.stringify(rows).includes(w.writeKey));
   });
@@ -38,7 +38,7 @@ describe("track API", () => {
     const r = await t.call("POST", "/v1/track", { key: w.writeKey, body: { event_id: "evt_bad_00001", event_name: "purchase", properties: { currency: "usd" } } });
     assert.equal(r.status, 400);
     assert.ok(r.json.results[0].issues.some((i: { path: string }) => i.path.startsWith("properties")));
-    assert.equal((await t.deps.db.select().from(events).where(eq(events.eventId, "evt_bad_00001"))).length, 0);
+    assert.equal((await t.db.select().from(events).where(eq(events.eventId, "evt_bad_00001"))).length, 0);
   });
   it("limits the body to 512 KB (413) and a batch to 100 events", async () => {
     const big = await t.call("POST", "/v1/track", { key: w.writeKey, raw: JSON.stringify({ ...evt(), properties: { blob: "x".repeat(MAX_BODY_BYTES) } }) });
@@ -62,7 +62,7 @@ describe("track API", () => {
   it("identify makes an identify event; the server's view of ip and user agent replaces the body's", async () => {
     const r = await t.call("POST", "/v1/identify", { key: w.writeKey, headers: { "x-forwarded-for": "198.51.100.9", "user-agent": "UA-from-header" }, body: { identity: { instance_id: "cid_5" }, traits: { email: "a@example.com" }, consent: { scope: "analytics" }, context: { ip: "1.1.1.1", user_agent: "forged" } } });
     assert.equal(r.status, 202, r.text);
-    const [row] = await t.deps.db.select().from(events).where(eq(events.eventId, r.json.results[0].event_id));
+    const [row] = await t.db.select().from(events).where(eq(events.eventId, r.json.results[0].event_id));
     assert.equal(row!.type, "identify");
     const ctx = (row!.payload as { context: { ip: string; user_agent: string } }).context;
     assert.deepEqual([ctx.ip, ctx.user_agent], ["198.51.100.9", "UA-from-header"]);
@@ -70,7 +70,7 @@ describe("track API", () => {
   it("a producer cannot choose its tenant", async () => {
     const e = evt({ tenant_id: "00000000-0000-0000-0000-000000000000" });
     await t.call("POST", "/v1/track", { key: w.writeKey, body: e });
-    const [row] = await t.deps.db.select().from(events).where(eq(events.eventId, e.event_id));
+    const [row] = await t.db.select().from(events).where(eq(events.eventId, e.event_id));
     assert.equal((row!.payload as { tenant_id: string }).tenant_id, w.workspaceId);
   });
 });
@@ -85,23 +85,23 @@ describe("pixel collector forward (same API, the pixel's body)", () => {
     };
     const r = await t.call("POST", "/v1/batch", { key: w.writeKey, body, headers: { "user-agent": "Pixel-UA" } });
     assert.equal(r.status, 202, r.text);
-    const [row] = await t.deps.db.select().from(events).where(eq(events.eventId, "purchase_5001"));
+    const [row] = await t.db.select().from(events).where(eq(events.eventId, "purchase_5001"));
     const p = row!.payload as { event_name: string; context: { click_ids: { gclid?: string }; user_agent: string }; consent: { scope: string }; properties: { value_minor: number }; identity: { instance_id: string } };
     assert.deepEqual([p.event_name, p.context.click_ids.gclid, p.context.user_agent, p.consent.scope, p.properties.value_minor, p.identity.instance_id], ["purchase_observed", "g1", "Pixel-UA", "marketing", 2500, "cid_77"]);
     // Paired workspace (engine source active): browser purchase observation is held for context/attribution rather than firing an unverified sale early.
-    const [held] = await t.deps.db.select().from(deliveries).where(eq(deliveries.eventId, "purchase_5001"));
+    const [held] = await t.db.select().from(deliveries).where(eq(deliveries.eventId, "purchase_5001"));
     assert.equal(held?.status, "skipped");
     assert.match(held?.lastError ?? "", /paired shop/);
   });
   it("sale_of_data false lowers marketing consent to analytics: the click id is dropped and a marketing destination is blocked", async () => {
     const r = await t.call("POST", "/v1/batch", { key: w.writeKey, body: { consent: { analytics: true, marketing: true, sale_of_data: false }, events: [{ event_id: "optout_000001", name: "page_viewed", clientId: "cid_2", context: { archway: { clickIds: { gclid: "g2" } } } }] } });
     assert.equal(r.json.results[0].consent_scope, "analytics");
-    const [d] = await t.deps.db.select().from(deliveries).where(eq(deliveries.eventId, "optout_000001"));
+    const [d] = await t.db.select().from(deliveries).where(eq(deliveries.eventId, "optout_000001"));
     assert.equal(d!.status, "blocked_consent");
   });
   it("with no consent in the body the source default applies (unknown here), and the event is blocked for a marketing destination", async () => {
     await t.call("POST", "/v1/batch", { key: w.writeKey, body: { events: [{ event_id: "page_view_001", name: "page_viewed", timestamp: "2026-12-06T10:00:00Z", clientId: "cid_1" }] } });
-    const [d] = await t.deps.db.select().from(deliveries).where(eq(deliveries.eventId, "page_view_001"));
+    const [d] = await t.db.select().from(deliveries).where(eq(deliveries.eventId, "page_view_001"));
     assert.equal(d!.status, "blocked_consent");
   });
 });
@@ -120,25 +120,25 @@ describe("engine source (signed outbox deliveries)", () => {
     assert.equal(unknown.status, 401);
     assert.equal(unknown.text, bad.text);
     assert.equal((await t.call("POST", "/v1/sources/engine", { raw: good, headers: { "x-shopify-topic": "orders/paid" } })).status, 401);
-    assert.equal((await t.deps.db.select().from(events).where(eq(events.eventId, "purchase_9001"))).length, 0);
+    assert.equal((await t.db.select().from(events).where(eq(events.eventId, "purchase_9001"))).length, 0);
   });
   it("maps orders/paid to a purchase with the order's minor-unit total, purchase_<id> as the event id and the source's default consent", async () => {
     const r = await post("orders/paid", { id: 9002, number: 1002, email: "buyer@example.com", currency: "USD", totalMinor: "4250" });
     assert.equal(r.status, 202, r.text);
-    const [row] = await t.deps.db.select().from(events).where(eq(events.eventId, "purchase_9002"));
+    const [row] = await t.db.select().from(events).where(eq(events.eventId, "purchase_9002"));
     assert.equal(row!.consentScope, "unknown");
     assert.equal(row!.trust, 2);
     const p = row!.payload as { event_name: string; source: string; properties: { value_minor: number; currency: string }; traits: object };
     assert.deepEqual([p.event_name, p.source, p.properties.value_minor, p.properties.currency], ["purchase", "server", 4250, "USD"]);
     assert.deepEqual(p.traits, {}, "unknown scope: no identity is stored");
-    const [d] = await t.deps.db.select().from(deliveries).where(eq(deliveries.eventId, "purchase_9002"));
+    const [d] = await t.db.select().from(deliveries).where(eq(deliveries.eventId, "purchase_9002"));
     assert.equal(d!.status, "blocked_consent");
   });
   it("takes consent, client id and click ids from an Archway block, or from the browser's report of the same order", async () => {
     await t.call("POST", "/v1/batch", { key: w.writeKey, body: { consent: { analytics: true, marketing: true }, events: [{ event_id: "purchase_9003", name: "checkout_completed", clientId: "cid_browser", context: { archway: { clickIds: { gclid: "g9" } } }, data: { checkout: { currencyCode: "USD", totalPrice: { amount: 10, currencyCode: "USD" }, order: { id: "9003" } } } }] } });
     const r = await post("orders/paid", { id: 9003, currency: "USD", totalMinor: "1000", email: "buyer3@example.com" });
     assert.equal(r.status, 202, r.text);
-    const rows = await t.deps.db.select().from(events).where(eq(events.eventId, "purchase_9003"));
+    const rows = await t.db.select().from(events).where(eq(events.eventId, "purchase_9003"));
     const server = rows.find((x) => x.trust === 2)!;
     const p = server.payload as { identity: { instance_id: string }; context: { click_ids: { gclid: string } }; traits: { email: string } };
     assert.equal(server.consentScope, "marketing");
@@ -148,7 +148,7 @@ describe("engine source (signed outbox deliveries)", () => {
     await t.call("POST", "/v1/batch", { key: w.writeKey, body: { consent: { analytics: true, marketing: false }, events: [{ event_id: "purchase_9105", name: "checkout_completed", clientId: "cid_analytics", context: { archway: { clickIds: { ga: "GA1.1.5005.1700000005", gclid: "g_must_not_survive", fbp: "fb.1.2.3" } } }, data: { checkout: { currencyCode: "USD", totalPrice: { amount: 10, currencyCode: "USD" }, order: { id: "9105" } } } }] } });
     const r = await post("orders/paid", { id: 9105, currency: "USD", totalMinor: "1000", email: "buyer105@example.com" });
     assert.equal(r.status, 202, r.text);
-    const rows = await t.deps.db.select().from(events).where(eq(events.eventId, "purchase_9105"));
+    const rows = await t.db.select().from(events).where(eq(events.eventId, "purchase_9105"));
     const browser = rows.find((x) => x.trust === 1)!.payload as { context: { click_ids: object } };
     const server = rows.find((x) => x.trust === 2)!;
     const p = server.payload as { context: { click_ids: object }; identity: { instance_id: string } };
@@ -160,11 +160,11 @@ describe("engine source (signed outbox deliveries)", () => {
   it("maps refunds, customers and abandoned checkouts; ignores other topics; answers 2xx for a payload that does not map (the engine retries every non-2xx)", async () => {
     const archway = { consent_scope: "analytics" };
     assert.equal((await post("refunds/create", { id: 9004, currency: "USD", refundedMinor: "500", stripeRefundId: "re_1", archway })).status, 202);
-    assert.equal((await t.deps.db.select().from(events).where(eq(events.eventId, "refund_9004_re_1"))).length, 1);
+    assert.equal((await t.db.select().from(events).where(eq(events.eventId, "refund_9004_re_1"))).length, 1);
     assert.equal((await post("customers/create", { id: 31, email: "c@example.com", first_name: "C", accepts_marketing: true, archway })).status, 202);
-    assert.equal((await t.deps.db.select().from(events).where(eq(events.eventId, "customer_31"))).length, 1);
+    assert.equal((await t.db.select().from(events).where(eq(events.eventId, "customer_31"))).length, 1);
     assert.equal((await post("checkouts/abandoned", { cartId: "cart_9", checkoutId: "ck_9", lastActivityAt: "2026-12-06T09:00:00Z", archway })).status, 202);
-    const [ab] = await t.deps.db.select().from(events).where(eq(events.eventId, "checkout_abandoned_cart_9"));
+    const [ab] = await t.db.select().from(events).where(eq(events.eventId, "checkout_abandoned_cart_9"));
     assert.equal(ab!.eventName, "checkout_abandoned");
     const ignored = await post("products/update", { id: 1 });
     assert.deepEqual([ignored.status, ignored.json.status], [200, "ignored"]);
@@ -175,7 +175,7 @@ describe("engine source (signed outbox deliveries)", () => {
     await post("orders/paid", { id: 9005, currency: "USD", totalMinor: "100" }, { id: "wh_same" });
     const again = await post("orders/paid", { id: 9005, currency: "USD", totalMinor: "100" }, { id: "wh_same" });
     assert.equal(again.json.status, "duplicate");
-    assert.equal((await t.deps.db.select().from(events).where(eq(events.eventId, "purchase_9005"))).length, 1);
+    assert.equal((await t.db.select().from(events).where(eq(events.eventId, "purchase_9005"))).length, 1);
   });
 });
 

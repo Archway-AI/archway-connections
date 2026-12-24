@@ -258,7 +258,7 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
       const sourcesAfterDry = await admin("GET", "/workspaces/stage-ws/sources");
       assert.equal((sourcesAfterDry.json as unknown[]).length, 0);
 
-      await t.deps.db.insert(sources).values({
+      await t.db.insert(sources).values({
         workspaceId: stageId,
         kind: "engine",
         name: "__archway_in_app_system",
@@ -300,13 +300,13 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
       assert.equal(provHttp.status, 200);
       assert.ok((provHttp.json as { write_key?: string }).write_key);
 
-      const [beforeBadRotate] = await t.deps.db.select().from(sources).where(eq(sources.id, httpSrc.id));
+      const [beforeBadRotate] = await t.db.select().from(sources).where(eq(sources.id, httpSrc.id));
       const badJsonRotate = await t.call("POST", `/admin/v1/workspaces/stage-ws/sources/${httpSrc.id}/credentials`, {
         admin: true,
         raw: "{malformed",
       });
       assert.equal(badJsonRotate.status, 400);
-      const [afterBadRotate] = await t.deps.db.select().from(sources).where(eq(sources.id, httpSrc.id));
+      const [afterBadRotate] = await t.db.select().from(sources).where(eq(sources.id, httpSrc.id));
       assert.equal(afterBadRotate?.keyHash, beforeBadRotate?.keyHash);
 
       const postDiff = await admin("POST", "/workspaces/stage-ws/config/diff", { config: withWebhookSource });
@@ -334,7 +334,7 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
       const withDomain = coreConfig("go.northwind-stage.example");
       await admin("POST", "/workspaces/stage-ws/config/apply", { config: withDomain });
       const verifiedAt = new Date("2026-12-16T00:00:00.000Z");
-      await t.deps.db
+      await t.db
         .update(linkDomainConfigs)
         .set({ domainVerifiedAt: verifiedAt })
         .where(eq(linkDomainConfigs.workspaceId, stageId));
@@ -342,7 +342,7 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
       const sameDomainBrandEdit = coreConfig("go.northwind-stage.example");
       sameDomainBrandEdit.linkDomain!.brandName = "Northwind Updated";
       await admin("POST", "/workspaces/stage-ws/config/apply", { config: sameDomainBrandEdit });
-      const [afterSameDomain] = await t.deps.db
+      const [afterSameDomain] = await t.db
         .select()
         .from(linkDomainConfigs)
         .where(eq(linkDomainConfigs.workspaceId, stageId));
@@ -351,13 +351,13 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
       const sameDomainAasaEdit = coreConfig("go.northwind-stage.example");
       sameDomainAasaEdit.linkDomain!.appleBundleIds = ["com.northwind.app", "com.northwind.beta"];
       await admin("POST", "/workspaces/stage-ws/config/apply", { config: sameDomainAasaEdit });
-      const [afterAasaEdit] = await t.deps.db
+      const [afterAasaEdit] = await t.db
         .select()
         .from(linkDomainConfigs)
         .where(eq(linkDomainConfigs.workspaceId, stageId));
       assert.equal(afterAasaEdit?.domainVerifiedAt, null);
 
-      await t.deps.db
+      await t.db
         .update(destinations)
         .set({ config: { url: "https://hooks.northwind-example.test/v1/events", headers: { "X-API-Key": "leaked-header-val" } } })
         .where(and(eq(destinations.workspaceId, stageId), eq(destinations.name, "Partner Webhook")));
@@ -458,7 +458,7 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
       assert.ok(applied.result.warnings.some((w) => w.includes("Frequent Trait Buyers") && w.includes("pending trait computation")));
 
       const prodId = (wsB.json as { id: string }).id;
-      const traitAudRow = await t.deps.db.execute<{ graph_usable: boolean }>(sql`
+      const traitAudRow = await t.db.execute<{ graph_usable: boolean }>(sql`
         SELECT graph_usable FROM cdp_audiences WHERE workspace_id = ${stageId}::uuid AND name = 'Frequent Trait Buyers'
       `);
       assert.equal(traitAudRow.rows[0]?.graph_usable, false);
@@ -486,7 +486,7 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
       });
       assert.equal(audienceOnlyDiff.status, 200);
 
-      const journeyRows = await t.deps.db.execute<{ journey_id: string; status: string; active_version_id: string }>(sql`
+      const journeyRows = await t.db.execute<{ journey_id: string; status: string; active_version_id: string }>(sql`
         SELECT journey_id, status, active_version_id FROM journeys WHERE workspace_id = ${stageId}::uuid
       `);
       assert.equal(journeyRows.rows[0]?.status, "draft");
@@ -504,14 +504,14 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
       const prodExport = (await client.exportWorkspaceConfig("cdp-prod")) as { digest: string };
       assert.equal(prodExport.digest, stageExport.digest);
 
-      const prodAuds = await t.deps.db.execute<{ audience_id: string; name: string; ir_json: { root: { children: { audienceId?: string }[] } } }>(sql`
+      const prodAuds = await t.db.execute<{ audience_id: string; name: string; ir_json: { root: { children: { audienceId?: string }[] } } }>(sql`
         SELECT audience_id, name, ir_json FROM cdp_audiences WHERE workspace_id = ${prodId}::uuid
       `);
       const prodRepeat = prodAuds.rows.find((a) => a.name === "Repeat Buyers")!;
       const prodDependent = prodAuds.rows.find((a) => a.name === "VIP Dependent Segment")!;
       assert.equal(prodDependent.ir_json.root.children[0]?.audienceId, prodRepeat.audience_id);
 
-      await t.deps.db.execute(sql`
+      await t.db.execute(sql`
         UPDATE journeys SET status = 'active' WHERE workspace_id = ${stageId}::uuid AND journey_id = ${journeyId}::uuid
       `);
 
@@ -536,13 +536,13 @@ describe("Connections Config-as-Code (Live PG18 + Admin API + CLI/MCP)", () => {
       };
       await client.applyWorkspaceConfig("cdp-stage", updatedJourneyConfig as unknown as Record<string, unknown>);
 
-      const afterActiveUpdate = await t.deps.db.execute<{ status: string; active_version_id: string }>(sql`
+      const afterActiveUpdate = await t.db.execute<{ status: string; active_version_id: string }>(sql`
         SELECT status, active_version_id FROM journeys WHERE workspace_id = ${stageId}::uuid AND journey_id = ${journeyId}::uuid
       `);
       assert.equal(afterActiveUpdate.rows[0]?.status, "active");
       assert.equal(afterActiveUpdate.rows[0]?.active_version_id, v1Id);
 
-      const versions = await t.deps.db.execute<{ version_num: number; published_at: string | null }>(sql`
+      const versions = await t.db.execute<{ version_num: number; published_at: string | null }>(sql`
         SELECT version_num, published_at FROM journey_versions WHERE workspace_id = ${stageId}::uuid AND journey_id = ${journeyId}::uuid ORDER BY version_num
       `);
       assert.equal(versions.rows.length, 2);
@@ -727,7 +727,7 @@ describe("Config-as-Code with Segment and destination amounts", () => {
     await conflict("Segment cannot use an existing generated source", {
       ...version, destinations: [{ ...relay, eventFilter }],
     }, "invalid_source_reference");
-    await t.deps.db.insert(sources).values({ workspaceId: shopId, kind: "http", name: " retl:vip " });
+    await t.db.insert(sources).values({ workspaceId: shopId, kind: "http", name: " retl:vip " });
     await conflict("ambiguous name", config, "invalid_source_reference");
   });
 
@@ -735,7 +735,7 @@ describe("Config-as-Code with Segment and destination amounts", () => {
     const { t, shopId, conflict } = await setup(ctx);
     const name = "deleted:00000000-0000-4000-8000-000000000001";
     const ref = `retl:${name}`;
-    await t.deps.db.insert(sources).values({ workspaceId: shopId, kind: "reverse_etl", name: ref, disabledAt: new Date() });
+    await t.db.insert(sources).values({ workspaceId: shopId, kind: "reverse_etl", name: ref, disabledAt: new Date() });
     await conflict("retired source", {
       ...version, destinations: [{ ...direct, eventFilter: { sourceNames: [ref] } }],
     }, "invalid_source_reference");
@@ -794,8 +794,8 @@ describe("Config-as-Code with Segment and destination amounts", () => {
     assert.equal((await apply(portable)).json.result.appliedCounts.destinations, 0);
     assert.equal((await apply(portable, "copy")).status, 200);
     assert.equal((await read("copy")).json.digest, exported.json.digest);
-    const localSources = await t.deps.db.select().from(sources);
-    const rows = await t.deps.db.select().from(destinations);
+    const localSources = await t.db.select().from(sources);
+    const rows = await t.db.select().from(destinations);
     assert.equal(rows.length, 4);
     for (const row of rows) {
       assert.deepEqual(row.eventFilter.source_ids, [localSources.find(s => s.workspaceId === row.workspaceId)!.id]);
@@ -823,7 +823,7 @@ describe("Config-as-Code with Segment and destination amounts", () => {
     await conflict("restore pre-handoff manifest", portable, "handoff_required");
     const update = { ...after.destinations[1], retryWindowHours: 12, eventFilter: { include: ["purchase"] } };
     assert.equal((await apply({ ...version, destinations: [update] })).status, 200);
-    const [saved] = await t.deps.db.select().from(destinations).where(eq(destinations.id, route.id));
+    const [saved] = await t.db.select().from(destinations).where(eq(destinations.id, route.id));
     assert.deepEqual(saved!.eventFilter.source_ids, route.eventFilter.source_ids);
     assert.equal(saved!.eventFilter.segment_since, route.eventFilter.segment_since);
     assert.equal(saved!.eventFilter.handoff?.empty, true);
@@ -1404,7 +1404,7 @@ describe("Estate Config-as-Code v1 (4-surface HTTP, JSON+overlay, CLI, MCP, dura
       // Activate Welcome Flow on ws-b
       const wsBRow = await t.call("GET", "/admin/v1/workspaces", { admin: true });
       const wsBId = (wsBRow.json as Array<{ id: string; slug: string }>).find((w) => w.slug === "ws-b")!.id;
-      await t.deps.db.execute(sql`
+      await t.db.execute(sql`
         UPDATE journeys SET status = 'active' WHERE workspace_id = ${wsBId}::uuid AND name = 'Welcome Flow'
       `);
       const pruneActiveJourney = await t.call("POST", "/v1/config/diff", {
@@ -1696,22 +1696,22 @@ describe("Estate Config-as-Code v1 (4-surface HTTP, JSON+overlay, CLI, MCP, dura
 
       // P1-5: seed profile caches, ready flags, and prune BOTH audience + computedTrait -> verify complete CDP cache & readiness invalidation!
       const audRow = (
-        await t.deps.db.execute<{ audience_id: string }>(sql`
+        await t.db.execute<{ audience_id: string }>(sql`
           SELECT audience_id FROM cdp_audiences WHERE workspace_id = ${secAId}::uuid AND name = 'Repeat Buyers' LIMIT 1
         `)
       ).rows[0]!;
       const profileId = "11111111-1111-4111-8111-111111111111";
-      await t.deps.db.execute(sql`
+      await t.db.execute(sql`
         INSERT INTO cdp_data_graphs (workspace_id, version, graph_json, updated_at, updated_by, audiences_ready)
         VALUES (${secAId}::uuid, 1, ${JSON.stringify(DEFAULT_COMMERCE_SCHEMA_GRAPH)}::jsonb, now(), 'test', true)
         ON CONFLICT (workspace_id) DO UPDATE SET audiences_ready = true
       `);
-      await t.deps.db.execute(sql`
+      await t.db.execute(sql`
         INSERT INTO cdp_managed_trait_keys (workspace_id, key, ready)
         VALUES (${secAId}::uuid, 'purchases_30d', true)
         ON CONFLICT (workspace_id, key) DO UPDATE SET ready = true
       `);
-      await t.deps.db.execute(sql`
+      await t.db.execute(sql`
         INSERT INTO cdp_profiles (workspace_id, profile_id, traits_cache, audiences_cache, previous_audiences_cache)
         VALUES (
           ${secAId}::uuid,
@@ -1744,21 +1744,21 @@ describe("Estate Config-as-Code v1 (4-surface HTTP, JSON+overlay, CLI, MCP, dura
       assert.equal(pruneBothApply.status, 200, pruneBothApply.text);
 
       const traitReadyRow = (
-        await t.deps.db.execute<{ ready: boolean }>(sql`
+        await t.db.execute<{ ready: boolean }>(sql`
           SELECT ready FROM cdp_managed_trait_keys WHERE workspace_id = ${secAId}::uuid AND key = 'purchases_30d'
         `)
       ).rows[0]!;
       assert.equal(traitReadyRow.ready, false);
 
       const graphReadyRow = (
-        await t.deps.db.execute<{ audiences_ready: boolean }>(sql`
+        await t.db.execute<{ audiences_ready: boolean }>(sql`
           SELECT audiences_ready FROM cdp_data_graphs WHERE workspace_id = ${secAId}::uuid
         `)
       ).rows[0]!;
       assert.equal(graphReadyRow.audiences_ready, false);
 
       const profRow = (
-        await t.deps.db.execute<{
+        await t.db.execute<{
           traits_cache: Record<string, unknown>;
           audiences_cache: Record<string, unknown>;
           previous_audiences_cache: Record<string, unknown>;
@@ -1773,7 +1773,7 @@ describe("Estate Config-as-Code v1 (4-surface HTTP, JSON+overlay, CLI, MCP, dura
       assert.equal(audRow.audience_id in profRow.previous_audiences_cache, false);
 
       // P2-8: whitespace-colliding duplicate names refuse prune (409 PRUNE_REFUSED_AMBIGUOUS_NAME) instead of deleting arbitrarily
-      await t.deps.db.insert(destinations).values([
+      await t.db.insert(destinations).values([
         { workspaceId: secAId, type: "fake_marketing", name: "Dup Dest", enabled: false, config: {}, eventFilter: {}, testMode: true },
         { workspaceId: secAId, type: "fake_marketing", name: " Dup Dest ", enabled: false, config: {}, eventFilter: {}, testMode: true },
       ]);

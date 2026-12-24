@@ -16,7 +16,7 @@ const FIRST_MIN = new Date("0001-01-01T00:00:00.000Z").getTime();
 const FIRST_MAX = new Date("+010000-01-01T00:00:00.000Z").getTime();
 const RECEIPT = "2026-12-06T12:00:00.000Z";
 
-const rows = async (text: string): Promise<Record<string, unknown>[]> => ((await h.t.deps.db.execute(sql.raw(text))) as unknown as { rows: Record<string, unknown>[] }).rows;
+const rows = async (text: string): Promise<Record<string, unknown>[]> => ((await h.t.db.execute(sql.raw(text))) as unknown as { rows: Record<string, unknown>[] }).rows;
 const count = async (table: string) => Number((await rows(`select count(*)::int as n from ${table}`))[0]!.n);
 const AT = `to_char(covers_until at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
 /** What the step wrote for the visitor v1: the time that each refusal covers until. */

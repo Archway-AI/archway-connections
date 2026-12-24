@@ -1,6 +1,7 @@
 // Alerts: dead letters, lag over a threshold, a breaker that is open or probing. `evaluateAlerts` looks at the queue gauges and sends each firing alert through a Notifier,
 // at most once per cooldown per alert, even with many workers evaluating (the claim is one row in Postgres). Messages hold destination names and numbers, never event data.
 import { sql } from "drizzle-orm";
+import { runWithSystemScope } from "./db/client.ts";
 import type { Db } from "./db/client.ts";
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
@@ -62,23 +63,25 @@ async function claimAlert(db: Db, key: string, now: Date, cooldownMs: number, va
 export async function evaluateAlerts(deps: Deps, cfg: AlertConfig = DEFAULT_ALERTS): Promise<Alert[]> {
   const notifier = deps.notifier;
   if (!notifier) return [];
-  const now = nowOf(deps);
-  const sent: Alert[] = [];
-  for (const g of await queueGauges(deps.db, now)) {
-    if (!g.enabled) continue;
-    const base = { destinationId: g.destination_id, destination: g.destination, type: g.type, at: now };
-    const firing: (Alert & { key: string })[] = [];
-    if (g.breaker && g.breaker !== "closed") firing.push({ ...base, kind: "breaker_open", key: `breaker:${g.destination_id}`, value: g.breaker === "open" ? 2 : 1, message: `circuit breaker ${g.breaker.replace("_", " ")} for ${g.destination} (${g.type}): the vendor is failing, deliveries are paused and queued` });
-    if (g.dead >= Math.max(1, cfg.deadLetters)) firing.push({ ...base, kind: "dead_letters", key: `dead:${g.destination_id}`, value: g.dead, message: `${g.dead} dead-letter deliveries for ${g.destination} (${g.type}): they ran out of retries and need a look or a replay` });
-    if ((g.lag_s ?? 0) > cfg.lagSeconds) firing.push({ ...base, kind: "lag", key: `lag:${g.destination_id}`, value: Math.round(g.lag_s ?? 0), message: `delivery lag ${Math.round((g.lag_s ?? 0) / 60)} min for ${g.destination} (${g.type}), over the ${Math.round(cfg.lagSeconds / 60)} min limit; ${g.pending} pending` });
-    for (const { key, ...alert } of firing) {
-      if (!(await claimAlert(deps.db, key, now, cfg.cooldownMs, alert.value))) continue;
-      try { await notifier.notify(alert); sent.push(alert); } catch (e) {
-        // Not delivered: release the claim so the next evaluation tries again.
-        await deps.db.execute(sql`delete from alert_state where key = ${key}`);
-        deps.log?.({ level: "warn", msg: "alert not delivered", kind: alert.kind, ...errorFacts(e) });
+  return runWithSystemScope(async () => {
+    const now = nowOf(deps);
+    const sent: Alert[] = [];
+    for (const g of await queueGauges(deps.db, now)) {
+      if (!g.enabled) continue;
+      const base = { destinationId: g.destination_id, destination: g.destination, type: g.type, at: now };
+      const firing: (Alert & { key: string })[] = [];
+      if (g.breaker && g.breaker !== "closed") firing.push({ ...base, kind: "breaker_open", key: `breaker:${g.destination_id}`, value: g.breaker === "open" ? 2 : 1, message: `circuit breaker ${g.breaker.replace("_", " ")} for ${g.destination} (${g.type}): the vendor is failing, deliveries are paused and queued` });
+      if (g.dead >= Math.max(1, cfg.deadLetters)) firing.push({ ...base, kind: "dead_letters", key: `dead:${g.destination_id}`, value: g.dead, message: `${g.dead} dead-letter deliveries for ${g.destination} (${g.type}): they ran out of retries and need a look or a replay` });
+      if ((g.lag_s ?? 0) > cfg.lagSeconds) firing.push({ ...base, kind: "lag", key: `lag:${g.destination_id}`, value: Math.round(g.lag_s ?? 0), message: `delivery lag ${Math.round((g.lag_s ?? 0) / 60)} min for ${g.destination} (${g.type}), over the ${Math.round(cfg.lagSeconds / 60)} min limit; ${g.pending} pending` });
+      for (const { key, ...alert } of firing) {
+        if (!(await claimAlert(deps.db, key, now, cfg.cooldownMs, alert.value))) continue;
+        try { await notifier.notify(alert); sent.push(alert); } catch (e) {
+          // Not delivered: release the claim so the next evaluation tries again.
+          await deps.db.execute(sql`delete from alert_state where key = ${key}`);
+          deps.log?.({ level: "warn", msg: "alert not delivered", kind: alert.kind, ...errorFacts(e) });
+        }
       }
     }
-  }
-  return sent;
+    return sent;
+  });
 }

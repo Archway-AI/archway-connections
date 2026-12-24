@@ -10,6 +10,7 @@ import {
 } from "@archwayai/connections-cdp";
 import type { ConsentLedgerEntry, IdentityType, SchemaColumn, SchemaGraph } from "@archwayai/connections-cdp";
 import { z } from "zod";
+import { withScopedClient } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { canonicalUuid, erasureGuardsForKeys, erasureHashOf } from "../lifecycle.ts";
@@ -89,11 +90,6 @@ export type ResolveProfileResponse =
   | { status: "erased"; as_of: string; profile_id: string | null }
   | { status: "not_found"; as_of: string }
   | { status: "resolved"; as_of: string; profile: ResolvedProfilePayload };
-
-type PgClientLike = {
-  query: <T>(text: string, values?: readonly unknown[]) => Promise<{ rows: T[] }>;
-  release: () => void;
-};
 
 type RawProfileBundle = {
   profile_id: string;
@@ -880,40 +876,32 @@ export async function resolveWorkspaceProfile(
   const inputEmailHash = normalizedKeys.find((key) => key.idType === "email_hash")?.idValueNorm ?? null;
   const inputPhoneHash = normalizedKeys.find((key) => key.idType === "phone_hash")?.idValueNorm ?? null;
 
-  const pool = (deps.db as unknown as { $client: { connect: () => Promise<PgClientLike> } }).$client;
-  const client = await pool.connect();
-  let inReadTx = false;
-  let row: ResolveQueryRow | undefined;
-  let graphSnapshot: Awaited<ReturnType<typeof loadDataGraphSnapshot>>;
-  try {
-    await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-    inReadTx = true;
-    await client.query("SET LOCAL statement_timeout = '10000'");
-    await client.query("SET LOCAL lock_timeout = '3000'");
-    graphSnapshot = await loadDataGraphSnapshot(client, workspaceId);
-    const queryRes = await client.query<ResolveQueryRow>(PROFILE_RESOLVE_SQL, [
-      workspaceId,
-      requestedProfileId,
-      requestedTombstoneHashes,
-      allInputTombstoneHashes,
-      idTypes,
-      idValues,
-      inputEmailHash,
-      inputPhoneHash,
-      SCORE_KEY_LIST,
-      asOfIso,
-      input.include_events,
-      input.events_limit,
-    ]);
-    row = queryRes.rows[0];
-    await client.query("COMMIT");
-    inReadTx = false;
-  } catch (err) {
-    if (inReadTx) await client.query("ROLLBACK").catch(() => {});
-    throw err;
-  } finally {
-    client.release();
-  }
+  const { row, graphSnapshot } = await withScopedClient(
+    deps.db,
+    { kind: "workspace", workspaceId },
+    async (client) => {
+      const snapshot = await loadDataGraphSnapshot(client, workspaceId);
+      const queryRes = await client.query<ResolveQueryRow>(PROFILE_RESOLVE_SQL, [
+        workspaceId,
+        requestedProfileId,
+        requestedTombstoneHashes,
+        allInputTombstoneHashes,
+        idTypes,
+        idValues,
+        inputEmailHash,
+        inputPhoneHash,
+        SCORE_KEY_LIST,
+        asOfIso,
+        input.include_events,
+        input.events_limit,
+      ]);
+      return { row: queryRes.rows[0], graphSnapshot: snapshot };
+    },
+    {
+      beginSql: "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+      setupSql: ["SET LOCAL statement_timeout = '10000'", "SET LOCAL lock_timeout = '3000'"],
+    },
+  );
 
   if (row?.requested_tombstoned) {
     return { status: "erased", as_of: asOfIso, profile_id: requestedProfileId };

@@ -186,7 +186,7 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     assert.equal(repeatSeen.json.event, null);
 
     // Verify all 5 canonical inbox lifecycle events (delivered + 4 shopper actions) were persisted in `events` table!
-    const persisted = await t.deps.db.select().from(events).where(eq(events.workspaceId, wsA.workspaceId));
+    const persisted = await t.db.select().from(events).where(eq(events.workspaceId, wsA.workspaceId));
     assert.deepEqual(
       persisted.map((e) => e.eventName).sort(),
       ["message_clicked", "message_delivered", "message_dismissed", "message_impression", "message_opened"],
@@ -201,10 +201,10 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     const tok = (await t.call("POST", `/admin/v1/workspaces/${wsB.slug}/cdp/customer-tokens`, { admin: true, body: { profile_id: profile } })).json.token as string;
 
     // Seed profile + identity + delivered, queued, and expired cards.
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes) VALUES (${wsB.workspaceId}::uuid, ${profile}::uuid, '{"tier":"vip"}'::jsonb)`,
     );
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority) VALUES (${wsB.workspaceId}::uuid, 'customer_id', ${profile}, ${profile}::uuid, 1)`,
     );
     await t.call("POST", `/admin/v1/workspaces/${wsB.slug}/cdp/in-app/messages`, {
@@ -229,7 +229,7 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     const markAll = await t.call("POST", "/v1/inbox/mark-all-read", { key: tok });
     assert.equal(markAll.status, 200);
     assert.equal(markAll.json.updated, 1);
-    const evs = await t.deps.db.select().from(events).where(eq(events.workspaceId, wsB.workspaceId));
+    const evs = await t.db.select().from(events).where(eq(events.workspaceId, wsB.workspaceId));
     assert.equal(evs.some((e) => e.eventName === "message_opened"), true);
 
     // erasePerson removes CDP profile, identities, inbox messages, writes tombstone, and invalidates existing signed customer token!
@@ -237,7 +237,7 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     const afterErase = await t.call("GET", "/v1/inbox", { key: tok });
     assert.equal(afterErase.status, 401);
     assert.equal(afterErase.json.error, "profile_erased");
-    const remainingMsgs = await t.deps.db.execute(
+    const remainingMsgs = await t.db.execute(
       sql`SELECT count(*)::int AS c FROM in_app_messages WHERE workspace_id = ${wsB.workspaceId}::uuid AND profile_id = ${profile}::uuid`,
     );
     assert.equal(Number((remainingMsgs.rows[0] as { c: number }).c), 0);
@@ -246,12 +246,12 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
   it("executes 3-step PG AudienceIR sequences, LIKE escaping, and PostgresJourneyRunner atomic enroll/reclaim/exit on real Postgres 18", async () => {
     const pMatch = randomUUID();
     const pNoMatch = randomUUID();
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes) VALUES
             (${wsB.workspaceId}::uuid, ${pMatch}::uuid, '{"tier":"50%_vip"}'::jsonb),
             (${wsB.workspaceId}::uuid, ${pNoMatch}::uuid, '{"tier":"500Xvip"}'::jsonb)`,
     );
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_events (workspace_id, event_id, profile_id, event_name, effective_at) VALUES
             (${wsB.workspaceId}::uuid, 'seq_e1', ${pMatch}::uuid, 'product_view', '2026-12-11T10:00:00Z'::timestamptz),
             (${wsB.workspaceId}::uuid, 'seq_e2', ${pMatch}::uuid, 'checkout_started', '2026-12-11T10:10:00Z'::timestamptz),
@@ -360,12 +360,12 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     // 1. `[purchase, purchase]` requires two distinct event_ids (a profile with 1 purchase must NOT match).
     const pOneBuy = randomUUID();
     const pTwoBuys = randomUUID();
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes) VALUES
             (${wsA.workspaceId}::uuid, ${pOneBuy}::uuid, '{}'::jsonb),
             (${wsA.workspaceId}::uuid, ${pTwoBuys}::uuid, '{}'::jsonb)`,
     );
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_events (workspace_id, event_id, profile_id, event_name, effective_at) VALUES
             (${wsA.workspaceId}::uuid, 'buy_single_1', ${pOneBuy}::uuid, 'purchase', '2026-12-11T10:00:00Z'::timestamptz),
             (${wsA.workspaceId}::uuid, 'buy_double_1', ${pTwoBuys}::uuid, 'purchase', '2026-12-11T10:00:00Z'::timestamptz),
@@ -442,15 +442,15 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     const normIds = extractNormalizedIdentities({ email, customerId: linkedCustId });
     const emailHash = normIds.find((i) => i.idType === "email_hash")!.idValueNorm;
 
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes) VALUES (${wsA.workspaceId}::uuid, ${erasedProf}::uuid, '{}'::jsonb)`,
     );
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority) VALUES
             (${wsA.workspaceId}::uuid, 'email_hash', ${emailHash}, ${erasedProf}::uuid, 2),
             (${wsA.workspaceId}::uuid, 'customer_id', ${linkedCustId}, ${erasedProf}::uuid, 1)`,
     );
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, effective_at)
           VALUES (${randomUUID()}::uuid, ${wsA.workspaceId}::uuid, ${erasedProf}::uuid, 'analytics', 'analytics', 'subscribed', 'cmp', '2026-12-11T09:00:00Z'::timestamptz)`,
     );
@@ -465,13 +465,13 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     const inboxEventId = seenRes.json.event.event_id as string;
 
     // Attach a pending delivery to the persisted `uid:<profileId>` inbox event so we verify cancellation too.
-    const [dest] = await t.deps.db
+    const [dest] = await t.db
       .insert(destinations)
       .values({ workspaceId: wsA.workspaceId, type: "fake_analytics", name: "erasure-dest", config: {}, enabled: true })
       .returning();
-    const [evRow] = await t.deps.db.select().from(events).where(eq(events.eventId, inboxEventId));
+    const [evRow] = await t.db.select().from(events).where(eq(events.eventId, inboxEventId));
     assert.ok(evRow && dest);
-    await t.deps.db.insert(deliveries).values({
+    await t.db.insert(deliveries).values({
       workspaceId: wsA.workspaceId,
       eventRowId: evRow.id,
       eventId: evRow.eventId,
@@ -500,7 +500,7 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     assert.ok(sinkCalls[0]!.eventIds.includes(inboxEventId));
 
     // Verify the `uid:<profileId>` inbox event is GONE from `events`!
-    const leftover = await t.deps.db.select().from(events).where(eq(events.eventId, inboxEventId));
+    const leftover = await t.db.select().from(events).where(eq(events.eventId, inboxEventId));
     assert.equal(leftover.length, 0);
 
     // Verify tombstones persisted in Postgres match `isErasedByTombstone` for the LINKED customer_id alone!
@@ -575,10 +575,10 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     const retryCust = `cust_retry_${randomUUID().slice(0, 8)}`;
     const retryEmail = `retry-${randomUUID().slice(0, 6)}@example.com`;
     const retryEmailHash = extractNormalizedIdentities({ email: retryEmail }).find((i) => i.idType === "email_hash")!.idValueNorm;
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes) VALUES (${wsB.workspaceId}::uuid, ${retryProf}::uuid, '{}'::jsonb)`,
     );
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority) VALUES
             (${wsB.workspaceId}::uuid, 'email_hash', ${retryEmailHash}, ${retryProf}::uuid, 2),
             (${wsB.workspaceId}::uuid, 'customer_id', ${retryCust}, ${retryProf}::uuid, 1)`,
@@ -643,7 +643,7 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     assert.deepEqual([...collected].sort(), [...createdIds].sort());
 
     // 5. Analytics consent unsubscribed in cdp_consent_ledger still applies inbox read transition while gating telemetry to denied (no user_id)!
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source)
           VALUES (${randomUUID()}::uuid, ${wsB.workspaceId}::uuid, ${pageProf}::uuid, 'analytics', 'analytics', 'unsubscribed', 'cmp')`,
     );
@@ -651,7 +651,7 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     assert.equal(readRes.status, 200);
     assert.equal(readRes.json.changed, true);
     assert.ok(readRes.json.message.readAt);
-    const [storedEv] = await t.deps.db.select().from(events).where(eq(events.eventId, readRes.json.event.event_id));
+    const [storedEv] = await t.db.select().from(events).where(eq(events.eventId, readRes.json.event.event_id));
     assert.ok(storedEv);
     assert.equal(storedEv.consentScope, "denied");
     assert.equal((storedEv.payload as { identity?: { user_id?: string | null } }).identity?.user_id, null);
@@ -696,7 +696,7 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     const holdoutSalt = "round4_holdout_v1";
     const holdoutProfiles = Array.from({ length: 12 }, () => randomUUID());
     for (const pid of holdoutProfiles) {
-      await t.deps.db.execute(
+      await t.db.execute(
         sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes) VALUES (${wsA.workspaceId}::uuid, ${pid}::uuid, '{"country":"CA"}'::jsonb)`,
       );
     }
@@ -757,20 +757,20 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     // 3. pending_double_opt_in AND active consent_withdrawals (without a ledger row) both gate inbox telemetry to denied; newer consent_updated re-grant restores analytics!
     const doiProf = randomUUID();
     const doiTok = (await t.call("POST", `/admin/v1/workspaces/${wsB.slug}/cdp/customer-tokens`, { admin: true, body: { profile_id: doiProf } })).json.token as string;
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, effective_at)
           VALUES (${randomUUID()}::uuid, ${wsB.workspaceId}::uuid, ${doiProf}::uuid, 'analytics', 'analytics', 'pending_double_opt_in', 'cmp', '2026-12-11T10:00:00Z'::timestamptz)`,
     );
     const doiMsg = (await t.call("POST", `/admin/v1/workspaces/${wsB.slug}/cdp/in-app/messages`, { admin: true, body: { profile_id: doiProf, payload: { title: "DOI" } } })).json.message_id as string;
     const doiRead = await t.call("POST", `/v1/inbox/${doiMsg}/read`, { key: doiTok });
     assert.equal(doiRead.status, 200);
-    const [doiEv] = await t.deps.db.select().from(events).where(eq(events.eventId, doiRead.json.event.event_id));
+    const [doiEv] = await t.db.select().from(events).where(eq(events.eventId, doiRead.json.event.event_id));
     assert.equal(doiEv?.consentScope, "denied");
 
     const wdProf = randomUUID();
     const wdTok = (await t.call("POST", `/admin/v1/workspaces/${wsB.slug}/cdp/customer-tokens`, { admin: true, body: { profile_id: wdProf } })).json.token as string;
     // Active withdrawal already in effect at 10:00 (prior to now), with NO cdp_consent_ledger row.
-    await t.deps.db.insert(consentWithdrawals).values({
+    await t.db.insert(consentWithdrawals).values({
       workspaceId: wsB.workspaceId,
       personKey: `uid:${wdProf}`,
       scope: "denied",
@@ -780,7 +780,7 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     const wdMsg1 = (await t.call("POST", `/admin/v1/workspaces/${wsB.slug}/cdp/in-app/messages`, { admin: true, body: { profile_id: wdProf, payload: { title: "WD1" } } })).json.message_id as string;
     const wdRead1 = await t.call("POST", `/v1/inbox/${wdMsg1}/read`, { key: wdTok });
     assert.equal(wdRead1.status, 200);
-    const [wdEv1] = await t.deps.db.select().from(events).where(eq(events.eventId, wdRead1.json.event.event_id));
+    const [wdEv1] = await t.db.select().from(events).where(eq(events.eventId, wdRead1.json.event.event_id));
     assert.equal(wdEv1?.consentScope, "denied");
 
     // 4. Uppercase UUID event is matched and erased by lowercase UUID subject!
@@ -852,10 +852,10 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     // 2. `contains` on typed related numeric column (`orders.total_minor`) casts to text and executes on Postgres 18,
     //    and a salt containing a backslash (`hold\\out:v1`) produces bit-identical buckets vs JS deterministicBucket().
     const r5Prof = randomUUID();
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes) VALUES (${wsA.workspaceId}::uuid, ${r5Prof}::uuid, '{"country":"GB"}'::jsonb)`,
     );
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO commerce_orders (workspace_id, order_id, profile_id, total_minor, currency, status)
           VALUES (${wsA.workspaceId}::uuid, 'ord_r5_9988', ${r5Prof}::uuid, 19988, 'GBP', 'paid')`,
     );
@@ -911,18 +911,18 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     const msgId = (await t.call("POST", `/admin/v1/workspaces/${wsB.slug}/cdp/in-app/messages`, { admin: true, body: { profile_id: cProf, payload: { title: "Consent check" } } })).json.message_id as string;
     const seenUnknown = await t.call("POST", `/v1/inbox/${msgId}/seen`, { key: cTok });
     assert.equal(seenUnknown.status, 200);
-    const [unknownEv] = await t.deps.db.select().from(events).where(eq(events.eventId, seenUnknown.json.event.event_id));
+    const [unknownEv] = await t.db.select().from(events).where(eq(events.eventId, seenUnknown.json.event.event_id));
     assert.equal(unknownEv?.consentScope, "unknown");
     assert.equal((unknownEv?.payload as { identity?: { user_id?: string | null } }).identity?.user_id, null);
 
     // Future-dated ledger grant must NOT override active withdrawal or enable analytics early!
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, effective_at)
           VALUES (${randomUUID()}::uuid, ${wsB.workspaceId}::uuid, ${cProf}::uuid, 'analytics', 'analytics', 'subscribed', 'cmp', now() + interval '1 day')`,
     );
     const readStillUnknown = await t.call("POST", `/v1/inbox/${msgId}/read`, { key: cTok });
     assert.equal(readStillUnknown.status, 200);
-    const [stillUnknownEv] = await t.deps.db.select().from(events).where(eq(events.eventId, readStillUnknown.json.event.event_id));
+    const [stillUnknownEv] = await t.db.select().from(events).where(eq(events.eventId, readStillUnknown.json.event.event_id));
     assert.equal(stillUnknownEv?.consentScope, "unknown");
 
     // Effective explicit consent_updated (consent_stated = true, occurred_at <= now) restores analytics!
@@ -938,16 +938,16 @@ describe("CDP & Signed-Token In-App HTTP API (real Postgres 18)", () => {
     assert.equal(grantTrack.status, 202);
     const clickGranted = await t.call("POST", `/v1/inbox/${msgId}/interacted`, { key: cTok });
     assert.equal(clickGranted.status, 200);
-    const [grantedEv] = await t.deps.db.select().from(events).where(eq(events.eventId, clickGranted.json.event.event_id));
+    const [grantedEv] = await t.db.select().from(events).where(eq(events.eventId, clickGranted.json.event.event_id));
     assert.equal(grantedEv?.consentScope, "analytics");
 
     // 5. Case-insensitive UUID customer_id pointing to a DIFFERENT profile UUID is matched and erased by lowercase user_id!
     const linkedProfileId = randomUUID();
     const externalUuid = randomUUID();
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes) VALUES (${wsA.workspaceId}::uuid, ${linkedProfileId}::uuid, '{}'::jsonb)`,
     );
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority)
           VALUES (${wsA.workspaceId}::uuid, 'customer_id', ${externalUuid.toUpperCase()}, ${linkedProfileId}::uuid, 1)`,
     );

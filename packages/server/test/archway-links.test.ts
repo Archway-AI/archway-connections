@@ -26,7 +26,7 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
   });
 
   it("runs completely on core Connections migrations with ZERO cdp_* tables when CDP=0", async () => {
-    const res = await t.deps.db.execute<{ tablename: string }>(
+    const res = await t.db.execute<{ tablename: string }>(
       sql`SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename LIKE 'cdp_%'`,
     );
     assert.equal(res.rows.length, 0, `expected 0 cdp_* tables when CDP=0, got ${res.rows.map((r) => r.tablename).join(", ")}`);
@@ -283,12 +283,12 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
 
     await t.app.flushLinks();
 
-    const storedClicks = await t.deps.db
+    const storedClicks = await t.db
       .select()
       .from(events)
       .where(and(eq(events.workspaceId, wsA.workspaceId), eq(events.eventName, "link_clicked")));
     assert.equal(storedClicks.length, 1);
-    const [linkAfterClick] = await t.deps.db.select().from(shortLinks).where(eq(shortLinks.id, linkId)).limit(1);
+    const [linkAfterClick] = await t.db.select().from(shortLinks).where(eq(shortLinks.id, linkId)).limit(1);
     assert.equal(linkAfterClick?.clickCount, 1);
     const payload = storedClicks[0]!.payload as {
       identity?: { instance_id?: string };
@@ -387,7 +387,7 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
     assert.equal(expiring.status, 201);
     clockMs += 120_000;
     await pruneOnce(t.deps);
-    const remaining = await t.deps.db
+    const remaining = await t.db
       .select()
       .from(deferredLinkIntents)
       .where(eq(deferredLinkIntents.id, String(expiring.json.id)));
@@ -418,10 +418,10 @@ describe("Archway Links HTTP API — CDP=0 routing-only install (real Postgres 1
 
     await t.app.flushLinks();
 
-    const [linkRow] = await t.deps.db.select().from(shortLinks).where(eq(shortLinks.id, hotLinkId)).limit(1);
+    const [linkRow] = await t.db.select().from(shortLinks).where(eq(shortLinks.id, hotLinkId)).limit(1);
     assert.equal(linkRow?.clickCount, 50, "coalesced batch update must record all 50 concurrent clicks");
 
-    const clickEvents = await t.deps.db.execute<{ n: number }>(
+    const clickEvents = await t.db.execute<{ n: number }>(
       sql`SELECT count(*)::int AS n FROM events
           WHERE workspace_id = ${wsA.workspaceId}::uuid
             AND event_name = 'link_clicked'
@@ -454,7 +454,7 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
     });
     assert.equal(idRes.status, 202, idRes.text);
 
-    const profRes = await t.deps.db.execute<{ profile_id: string }>(
+    const profRes = await t.db.execute<{ profile_id: string }>(
       sql`SELECT profile_id FROM cdp_identities WHERE workspace_id = ${ws.workspaceId}::uuid AND id_value_norm = 'shopper_stitch_1' LIMIT 1`,
     );
     const profileId = String(profRes.rows[0]!.profile_id);
@@ -488,7 +488,7 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
       },
     });
     assert.equal(anonStartup.status, 202, anonStartup.text);
-    const beforeOwner = await t.deps.db.execute<{ profile_id: string }>(
+    const beforeOwner = await t.db.execute<{ profile_id: string }>(
       sql`SELECT profile_id FROM cdp_identities WHERE workspace_id = ${ws.workspaceId}::uuid AND id_type = 'instance_id' AND id_value_norm = 'ios_anon_install_99' LIMIT 1`,
     );
     assert.equal(beforeOwner.rows.length, 1);
@@ -512,7 +512,7 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
     assert.equal(stitched.json.app_route, "/drops/vip");
     assert.equal(stitched.json.campaign_id, "cmp_vip_drop");
 
-    const afterOwner = await t.deps.db.execute<{ profile_id: string }>(
+    const afterOwner = await t.db.execute<{ profile_id: string }>(
       sql`SELECT profile_id FROM cdp_identities WHERE workspace_id = ${ws.workspaceId}::uuid AND id_type = 'instance_id' AND id_value_norm = 'ios_anon_install_99' LIMIT 1`,
     );
     assert.equal(
@@ -535,7 +535,7 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
 
     await erasePerson(t.deps, ws.workspaceId, { email: "stitch@example.com" }, "gdpr-links-test");
 
-    const rowsAfterErase = await t.deps.db
+    const rowsAfterErase = await t.db
       .select()
       .from(deferredLinkIntents)
       .where(and(eq(deferredLinkIntents.workspaceId, ws.workspaceId), eq(deferredLinkIntents.profileId, profileId)));
@@ -552,7 +552,7 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
       `http://localhost/l/vipstitch?stitch_token=${encodeURIComponent(customerToken)}`,
     );
     assert.equal(clickAfterErase.status, 302);
-    const rowsAfterClick = await t.deps.db
+    const rowsAfterClick = await t.db
       .select()
       .from(deferredLinkIntents)
       .where(and(eq(deferredLinkIntents.workspaceId, ws.workspaceId), eq(deferredLinkIntents.profileId, profileId)));
@@ -567,7 +567,7 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
     assert.equal(linkRes.status, 201, linkRes.text);
     const linkId = String(linkRes.json.id);
 
-    const beforeProfiles = await t.deps.db.execute<{ n: number }>(
+    const beforeProfiles = await t.db.execute<{ n: number }>(
       sql`SELECT count(*)::int AS n FROM cdp_profiles WHERE workspace_id = ${ws.workspaceId}::uuid`,
     );
 
@@ -577,7 +577,7 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
     for (const r of clicks) assert.equal(r.status, 302);
     await t.app.flushLinks();
 
-    const afterProfiles = await t.deps.db.execute<{ n: number }>(
+    const afterProfiles = await t.db.execute<{ n: number }>(
       sql`SELECT count(*)::int AS n FROM cdp_profiles WHERE workspace_id = ${ws.workspaceId}::uuid`,
     );
     assert.equal(
@@ -586,15 +586,15 @@ describe("Archway Links HTTP API — CDP=1 identity stitch & privacy erasure (re
       "un-stitched link clicks must create 0 throwaway cdp_profiles rows",
     );
 
-    const clickIdentities = await t.deps.db.execute<{ n: number }>(
+    const clickIdentities = await t.db.execute<{ n: number }>(
       sql`SELECT count(*)::int AS n FROM cdp_identities
           WHERE workspace_id = ${ws.workspaceId}::uuid AND id_value_norm LIKE 'lnk_clk_%'`,
     );
     assert.equal(clickIdentities.rows[0]?.n, 0, "un-stitched link clicks must create 0 throwaway cdp_identities rows");
 
-    const [linkRow] = await t.deps.db.select().from(shortLinks).where(eq(shortLinks.id, linkId)).limit(1);
+    const [linkRow] = await t.db.select().from(shortLinks).where(eq(shortLinks.id, linkId)).limit(1);
     assert.equal(linkRow?.clickCount, 20);
-    const clickEvents = await t.deps.db.execute<{ n: number }>(
+    const clickEvents = await t.db.execute<{ n: number }>(
       sql`SELECT count(*)::int AS n FROM events
           WHERE workspace_id = ${ws.workspaceId}::uuid
             AND event_name = 'link_clicked'

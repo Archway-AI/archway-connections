@@ -649,15 +649,15 @@ describe("Shopify web pixel", () => {
 
     it("stores an order when Postgres ends the first attempt for a deadlock", async () => {
       const s = await store(false);
-      await rows("create sequence deadlock_once");
-      await rows(`create function deadlock_once() returns trigger language plpgsql as $$
+      await t.runtimePool.query("create sequence deadlock_once");
+      await t.runtimePool.query(`create function deadlock_once() returns trigger language plpgsql as $$
         begin if nextval('deadlock_once') = 1 then raise exception 'deadlock' using errcode = '40P01'; end if; return new; end $$`);
-      await rows("create trigger deadlock_once before insert on events for each row execute function deadlock_once()");
+      await t.runtimePool.query("create trigger deadlock_once before insert on events for each row execute function deadlock_once()");
       try {
         assert.equal((await paid(s.shop, "9600")).status, 200);
         assert.equal((await purchaseOf(s.shopId)).length, 1);
       } finally {
-        await rows("drop trigger deadlock_once on events; drop function deadlock_once; drop sequence deadlock_once");
+        await t.runtimePool.query("drop trigger deadlock_once on events; drop function deadlock_once; drop sequence deadlock_once");
       }
     });
   });

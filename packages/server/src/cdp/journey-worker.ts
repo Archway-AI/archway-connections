@@ -20,6 +20,7 @@ import type {
 import { createPinnedFetch, resolvePublicDns } from "@archwayai/connections-sdk";
 import type { ResolvedAddress } from "@archwayai/connections-sdk";
 import { sql } from "drizzle-orm";
+import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
@@ -264,84 +265,86 @@ async function prefetchWorkspaces(
   }
 
   const entries = [...byWorkspace.entries()];
-  const prefetched = await mapWithConcurrency(entries, concurrency, async ([workspaceId, keys]) => {
-    const versionIds = [...keys.versionIds];
-    const journeyIds = [...keys.journeyIds];
-    const profileIds = [...keys.profileIds];
-    const tombstoneHashes: string[] = [];
-    for (const pid of profileIds) {
-      const [h1, h2] = profileTombstoneHashes(pid);
-      tombstoneHashes.push(h1, h2);
-    }
+  const prefetched = await mapWithConcurrency(entries, concurrency, async ([workspaceId, keys]) =>
+    runWithWorkspaceScope(workspaceId, async () => {
+      const versionIds = [...keys.versionIds];
+      const journeyIds = [...keys.journeyIds];
+      const profileIds = [...keys.profileIds];
+      const tombstoneHashes: string[] = [];
+      for (const pid of profileIds) {
+        const [h1, h2] = profileTombstoneHashes(pid);
+        tombstoneHashes.push(h1, h2);
+      }
 
-    const [verRes, statusRes, profRes, tombstoneHits, dataGraph] = await Promise.all([
-      db.execute<{ version_id: string; graph_json: unknown }>(
-        sql`SELECT version_id, graph_json FROM journey_versions
-            WHERE workspace_id = ${workspaceId}::uuid AND version_id = ANY(${sql.param(versionIds)}::uuid[])`,
-      ),
-      db.execute<{ journey_id: string; node_id: string; status: JourneyNodeStatus }>(
-        sql`SELECT journey_id, node_id, status FROM journey_node_status
-            WHERE workspace_id = ${workspaceId}::uuid AND journey_id = ANY(${sql.param(journeyIds)}::uuid[])`,
-      ),
-      db.execute<{
-        profile_id: string;
-        attributes: Record<string, unknown>;
-        traits_cache: Record<string, unknown>;
-        suppressed_at: Date | string | null;
-      }>(
-        sql`SELECT profile_id, attributes, traits_cache, suppressed_at FROM cdp_profiles
-            WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${sql.param(profileIds)}::uuid[])`,
-      ),
-      findErasureTombstones(db, workspaceId, tombstoneHashes),
-      loadDataGraph(db, workspaceId).then(
-        (value) => ({ ok: true as const, value }),
-        (error: unknown) => ({ ok: false as const, error }),
-      ),
-    ]);
+      const [verRes, statusRes, profRes, tombstoneHits, dataGraph] = await Promise.all([
+        db.execute<{ version_id: string; graph_json: unknown }>(
+          sql`SELECT version_id, graph_json FROM journey_versions
+              WHERE workspace_id = ${workspaceId}::uuid AND version_id = ANY(${sql.param(versionIds)}::uuid[])`,
+        ),
+        db.execute<{ journey_id: string; node_id: string; status: JourneyNodeStatus }>(
+          sql`SELECT journey_id, node_id, status FROM journey_node_status
+              WHERE workspace_id = ${workspaceId}::uuid AND journey_id = ANY(${sql.param(journeyIds)}::uuid[])`,
+        ),
+        db.execute<{
+          profile_id: string;
+          attributes: Record<string, unknown>;
+          traits_cache: Record<string, unknown>;
+          suppressed_at: Date | string | null;
+        }>(
+          sql`SELECT profile_id, attributes, traits_cache, suppressed_at FROM cdp_profiles
+              WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${sql.param(profileIds)}::uuid[])`,
+        ),
+        findErasureTombstones(db, workspaceId, tombstoneHashes),
+        loadDataGraph(db, workspaceId).then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        ),
+      ]);
 
-    const versions = new Map<string, ParsedJourneyVersion>();
-    for (const row of verRes.rows) {
-      const parsed = JourneyGraphSchema.safeParse(row.graph_json);
-      if (parsed.success) {
-        versions.set(row.version_id, {
-          graph: parsed.data,
-          nodeMap: new Map<string, JourneyNode>(parsed.data.nodes.map((n) => [n.id, n])),
+      const versions = new Map<string, ParsedJourneyVersion>();
+      for (const row of verRes.rows) {
+        const parsed = JourneyGraphSchema.safeParse(row.graph_json);
+        if (parsed.success) {
+          versions.set(row.version_id, {
+            graph: parsed.data,
+            nodeMap: new Map<string, JourneyNode>(parsed.data.nodes.map((n) => [n.id, n])),
+          });
+        }
+      }
+
+      const nodeStatusesByJourney = new Map<string, Map<string, JourneyNodeStatus>>();
+      for (const row of statusRes.rows) {
+        let map = nodeStatusesByJourney.get(row.journey_id);
+        if (!map) {
+          map = new Map<string, JourneyNodeStatus>();
+          nodeStatusesByJourney.set(row.journey_id, map);
+        }
+        map.set(row.node_id, row.status);
+      }
+
+      const profiles = new Map<string, PrefetchedProfile>();
+      for (const row of profRes.rows) {
+        profiles.set(canonicalUuid(row.profile_id), {
+          attributes: row.attributes ?? {},
+          traitsCache: row.traits_cache ?? {},
+          suppressedAt: row.suppressed_at,
         });
       }
-    }
 
-    const nodeStatusesByJourney = new Map<string, Map<string, JourneyNodeStatus>>();
-    for (const row of statusRes.rows) {
-      let map = nodeStatusesByJourney.get(row.journey_id);
-      if (!map) {
-        map = new Map<string, JourneyNodeStatus>();
-        nodeStatusesByJourney.set(row.journey_id, map);
+      const tombstonedProfiles = new Set<string>();
+      for (const pid of profileIds) {
+        const [h1, h2] = profileTombstoneHashes(pid);
+        if (tombstoneHits.has(h1) || tombstoneHits.has(h2)) {
+          tombstonedProfiles.add(pid);
+        }
       }
-      map.set(row.node_id, row.status);
-    }
 
-    const profiles = new Map<string, PrefetchedProfile>();
-    for (const row of profRes.rows) {
-      profiles.set(canonicalUuid(row.profile_id), {
-        attributes: row.attributes ?? {},
-        traitsCache: row.traits_cache ?? {},
-        suppressedAt: row.suppressed_at,
-      });
-    }
-
-    const tombstonedProfiles = new Set<string>();
-    for (const pid of profileIds) {
-      const [h1, h2] = profileTombstoneHashes(pid);
-      if (tombstoneHits.has(h1) || tombstoneHits.has(h2)) {
-        tombstonedProfiles.add(pid);
-      }
-    }
-
-    return [
-      workspaceId,
-      { versions, nodeStatusesByJourney, profiles, tombstonedProfiles, dataGraph },
-    ] as const;
-  });
+      return [
+        workspaceId,
+        { versions, nodeStatusesByJourney, profiles, tombstonedProfiles, dataGraph },
+      ] as const;
+    }),
+  );
 
   return new Map(prefetched);
 }
@@ -1046,7 +1049,9 @@ export async function runJourneyWorkerCycle(
       }
     };
 
-    const runResults = await mapWithConcurrency(claimed, concurrency, processRun);
+    const runResults = await mapWithConcurrency(claimed, concurrency, (item) =>
+      runWithWorkspaceScope(item.workspaceId, () => processRun(item)),
+    );
     const allSteps: PendingStepRow[] = [];
     const terminalUpdates: PendingTerminalUpdate[] = [];
     for (const r of runResults) {
@@ -1057,15 +1062,17 @@ export async function runJourneyWorkerCycle(
       if (r.terminalUpdate) terminalUpdates.push(r.terminalUpdate);
     }
 
-    await insertJourneyRunSteps(deps.db, allSteps);
-    const flushed = await flushTerminalUpdates(deps.db, terminalUpdates, nowOf(deps).toISOString());
+    await runWithSystemScope(() => insertJourneyRunSteps(deps.db, allSteps));
+    const flushed = await runWithSystemScope(() => flushTerminalUpdates(deps.db, terminalUpdates, nowOf(deps).toISOString()));
     completed += flushed.completed;
     exited += flushed.exited;
     failed += flushed.failed;
   }
 
-  const pendingWsRes = await deps.db.execute<{ workspace_id: string }>(
-    sql`SELECT DISTINCT workspace_id FROM journey_run_steps WHERE outcome = 'retraction_pending' LIMIT 25`,
+  const pendingWsRes = await runWithSystemScope(() =>
+    deps.db.execute<{ workspace_id: string }>(
+      sql`SELECT DISTINCT workspace_id FROM journey_run_steps WHERE outcome = 'retraction_pending' LIMIT 25`,
+    ),
   );
   let retractionsRetried = 0;
   for (const row of pendingWsRes.rows) {

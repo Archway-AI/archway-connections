@@ -155,10 +155,10 @@ describe("CONNECTIONS_DRY_RUN_ALL delivery worker fence", () => {
     clickhouseFetchUrls.length = 0;
     sink.hits.length = 0;
     clock = new Date("2026-12-20T12:00:00Z");
-    await t.deps.db.execute(sql`truncate delivery_log, deliveries, events restart identity cascade`);
-    await t.deps.db.execute(sql`delete from rate_buckets`);
-    await t.deps.db.execute(sql`delete from destination_runtime`);
-    await t.deps.db.update(destinations).set({ enabled: true, pausedReason: null, pausedAt: null, needsReauthAt: null });
+    await t.db.execute(sql`truncate delivery_log, deliveries, events restart identity cascade`);
+    await t.db.execute(sql`delete from rate_buckets`);
+    await t.db.execute(sql`delete from destination_runtime`);
+    await t.db.update(destinations).set({ enabled: true, pausedReason: null, pausedAt: null, needsReauthAt: null });
   });
 
   async function ingestPurchase(orderId: string) {
@@ -182,9 +182,9 @@ describe("CONNECTIONS_DRY_RUN_ALL delivery worker fence", () => {
 
   for (const testMode of [false, true]) {
     it(`makes 0 external HTTP calls to Meta/Reddit/GA4/Google Ads/webhook with testMode=${String(testMode)}, keeps ClickHouse, and routes summaries to CONNECTIONS_SHADOW_SINK_URL`, async () => {
-      await t.deps.db.update(destinations).set({ testMode }).where(eq(destinations.workspaceId, w.workspaceId));
+      await t.db.update(destinations).set({ testMode }).where(eq(destinations.workspaceId, w.workspaceId));
       // Keep ClickHouse out of testMode so we prove ClickHouse writes still pass through when keepClickHouse=true.
-      await t.deps.db.update(destinations).set({ testMode: false }).where(eq(destinations.id, w.dests.ch_local!));
+      await t.db.update(destinations).set({ testMode: false }).where(eq(destinations.id, w.dests.ch_local!));
 
       await ingestPurchase(`ord_${testMode ? "test" : "live"}`);
       const fencedDeps = {
@@ -226,10 +226,10 @@ describe("CONNECTIONS_DRY_RUN_ALL delivery worker fence", () => {
       }
 
       // Verify delivery_log recorded outcome='dry_run' for fenced destinations and status='delivered' in deliveries.
-      const rows = await t.deps.db.select().from(deliveries);
+      const rows = await t.db.select().from(deliveries);
       assert.equal(rows.length, 6);
       assert.ok(rows.every((r) => r.status === "delivered"));
-      const logs = await t.deps.db.select().from(deliveryLog);
+      const logs = await t.db.select().from(deliveryLog);
       const externalLogs = logs.filter((l) => l.destinationId !== w.dests.ch_local);
       assert.equal(externalLogs.length, 5);
       assert.ok(externalLogs.every((l) => l.outcome === "dry_run"));
@@ -237,7 +237,7 @@ describe("CONNECTIONS_DRY_RUN_ALL delivery worker fence", () => {
   }
 
   it("fences ClickHouse too when CONNECTIONS_DRY_RUN_KEEP_CLICKHOUSE=0, and succeeds even when vendor credentials are missing", async () => {
-    await t.deps.db.update(destinations).set({ testMode: false }).where(eq(destinations.workspaceId, w.workspaceId));
+    await t.db.update(destinations).set({ testMode: false }).where(eq(destinations.workspaceId, w.workspaceId));
     await ingestPurchase("ord_no_creds");
 
     const prevDryRun = process.env.CONNECTIONS_DRY_RUN_ALL;
@@ -250,7 +250,7 @@ describe("CONNECTIONS_DRY_RUN_ALL delivery worker fence", () => {
       assert.equal(clickhouseFetchUrls.length, 0);
       assert.equal(res.delivered, 6);
       assert.equal(res.deferred, 0);
-      const logs = await t.deps.db.select().from(deliveryLog);
+      const logs = await t.db.select().from(deliveryLog);
       assert.equal(logs.length, 6);
       assert.ok(logs.every((l) => l.outcome === "dry_run"));
     } finally {

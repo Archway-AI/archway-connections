@@ -30,7 +30,7 @@ describe("every refusal gives the same readable rows on every path", () => {
   const V = "v_tbl";
   const NOISE = (n: number) => ({ event_name: "page_view", occurred_at: at("11:00"), identity: { instance_id: `v_noise_${n}` }, consent: MARKETING });
   const put = async (ws: Workspace, rules: unknown) => assert.equal((await h.t.call("PUT", `/admin/v1/workspaces/${ws.slug}/tracking-plans`, { admin: true, body: { name: "table", enforcement_mode: "drop", rules } })).status, 200);
-  const dropPlan = () => h.t.deps.db.execute(sql`delete from tracking_plans`);
+  const dropPlan = () => h.t.db.execute(sql`delete from tracking_plans`);
   const ERASED = "table.erased@example.test";
   const gold = { gclid: "g1" };
 
@@ -149,7 +149,7 @@ describe("every refusal gives the same readable rows on every path", () => {
 
 describe("an order and a browser event of the same checkout and visitor in two open transactions", () => {
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-  const run = (text: string) => h.t.deps.db.execute(sql.raw(text));
+  const run = (text: string) => h.t.db.execute(sql.raw(text));
   for (const [slowName, first] of [["purchase", "the order"], ["checkout_started", "the browser event"]] as const) {
     it(`${first} holds its transaction open while the other starts: both are stored, no deadlock, and the denial wins`, async () => {
       try {
@@ -171,7 +171,7 @@ describe("an order and a browser event of the same checkout and visitor in two o
 
 describe("an erasure and an order of the same person in two open transactions", () => {
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-  const run = (text: string) => h.t.deps.db.execute(sql.raw(text));
+  const run = (text: string) => h.t.db.execute(sql.raw(text));
   /** Makes one table slow to write, so that the transaction that writes it stays open while the other one starts. */
   async function slow(table: "events" | "privacy_erasure_tombstones", on: boolean): Promise<void> {
     await run("drop trigger if exists slow_write on events"); await run("drop trigger if exists slow_write on privacy_erasure_tombstones");
@@ -208,7 +208,7 @@ describe("an erasure and an order of the same person in two open transactions", 
 
 describe("a standalone withdrawal and a batch that holds the same withdrawal and an order, in two open transactions", () => {
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-  const run = (text: string) => h.t.deps.db.execute(sql.raw(text));
+  const run = (text: string) => h.t.db.execute(sql.raw(text));
   const WITHDRAWAL = { event_id: "wd_same_event", event_name: "consent_updated", occurred_at: "2026-12-06T11:00:00Z", sent_at: "2026-12-06T11:00:00Z", identity: { instance_id: "v_wd" }, consent: DENIED };
   const standalone = () => h.t.call("POST", "/v1/track", { key: mk.writeKey, body: evt(WITHDRAWAL) });
   const withOrder = () => h.t.call("POST", "/v1/b", { key: mk.writeKey, body: { events: [evt(amk.browserPurchase("wd_order", MARKETING, { identity: { instance_id: "v_wd" } })), evt(WITHDRAWAL)] } });
@@ -226,7 +226,7 @@ describe("a standalone withdrawal and a batch that holds the same withdrawal and
         const [x, y] = await Promise.all([started, otherStart()]);
         assert.deepEqual([x.status, y.status], [202, 202], `${x.text} ${y.text}`);
         assert.deepEqual(logs.filter((entry) => /retried/.test(entry.msg ?? "")), [], "no write was retried after a deadlock");
-        assert.equal((await h.t.deps.db.execute(sql`select count(*)::int as n from attribution_refusals where kind = 'visitor'`)).rows[0]!.n, 1);
+        assert.equal((await h.t.db.execute(sql`select count(*)::int as n from attribution_refusals where kind = 'visitor'`)).rows[0]!.n, 1);
       } finally {
         h.t.deps.log = undefined;
         await run("drop trigger if exists slow_refusal on attribution_refusals");
@@ -259,7 +259,7 @@ describe("an order whose copy carries no signed time, and an order that the prun
     assert.deepEqual(await ids(), []);
     setClock(day(91));
     await pruneOnce(h.t.deps);
-    assert.equal((await h.t.deps.db.execute(sql`select count(*)::int as n from order_attribution`)).rows[0]!.n, 0, "the prune removed the fact");
+    assert.equal((await h.t.db.execute(sql`select count(*)::int as n from order_attribution`)).rows[0]!.n, 0, "the prune removed the fact");
     await a.postOrder("us2", attrs("marketing", { cid: V }), { processed_at: day(91).toISOString() });
     assert.deepEqual(await ids(), []);
   });
@@ -275,9 +275,9 @@ describe("prune in small batches, and two bodies of the engine that share a visi
     await a.track(a.consentEvent("denied", "2026-12-06T11:30:00Z", "v_pb1"));
     assert.deepEqual(await ids(), []);
     await pruneOnce(h.t.deps, undefined, { batch: 1, maxBatches: 1 });
-    assert.equal((await h.t.deps.db.execute(sql`select count(*)::int as n from order_attribution where order_id = 'pb2'`)).rows[0]!.n, 1, "the old hidden fact waits until it is emptied");
+    assert.equal((await h.t.db.execute(sql`select count(*)::int as n from order_attribution where order_id = 'pb2'`)).rows[0]!.n, 1, "the old hidden fact waits until it is emptied");
     await pruneOnce(h.t.deps);
-    assert.equal((await h.t.deps.db.execute(sql`select count(*)::int as n from order_attribution where order_id = 'pb2'`)).rows[0]!.n, 0, "and then it goes");
+    assert.equal((await h.t.db.execute(sql`select count(*)::int as n from order_attribution where order_id = 'pb2'`)).rows[0]!.n, 0, "and then it goes");
     await a.postOrder("pb2", attrs("marketing", { cid: "v_pb2" }), { processed_at: "2026-12-06T11:45:00Z" });
     assert.deepEqual(await ids(), [], "a copy with a newer signed time finds the order refused");
   });

@@ -19,6 +19,7 @@ import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { and, desc, eq, gt, isNotNull, isNull, or, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
+import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import {
   DEFERRED_LINK_MECHANISMS,
   deferredLinkIntents,
@@ -142,24 +143,26 @@ async function resolveDomainConfigForWellKnown(
   deps: Deps,
   c: Context,
 ): Promise<LinkDomainConfigRow | undefined> {
-  const host = requestHostname(c);
-  if (host && host !== deps.linksSharedHost) {
-    const [byHost] = await deps.db
-      .select()
+  return runWithSystemScope(async () => {
+    const host = requestHostname(c);
+    if (host && host !== deps.linksSharedHost) {
+      const [byHost] = await deps.db
+        .select()
+        .from(linkDomainConfigs)
+        .where(and(eq(linkDomainConfigs.customDomain, host), isNotNull(linkDomainConfigs.domainVerifiedAt)))
+        .limit(1);
+      if (byHost) return byHost;
+    }
+    const wsParam = c.req.query("workspace")?.trim();
+    if (!wsParam || !/^[a-z0-9][a-z0-9-]{1,62}$/.test(wsParam)) return undefined;
+    const [row] = await deps.db
+      .select({ cfg: linkDomainConfigs })
       .from(linkDomainConfigs)
-      .where(and(eq(linkDomainConfigs.customDomain, host), isNotNull(linkDomainConfigs.domainVerifiedAt)))
+      .innerJoin(workspaces, eq(workspaces.id, linkDomainConfigs.workspaceId))
+      .where(eq(workspaces.slug, wsParam))
       .limit(1);
-    if (byHost) return byHost;
-  }
-  const wsParam = c.req.query("workspace")?.trim();
-  if (!wsParam || !/^[a-z0-9][a-z0-9-]{1,62}$/.test(wsParam)) return undefined;
-  const [row] = await deps.db
-    .select({ cfg: linkDomainConfigs })
-    .from(linkDomainConfigs)
-    .innerJoin(workspaces, eq(workspaces.id, linkDomainConfigs.workspaceId))
-    .where(eq(workspaces.slug, wsParam))
-    .limit(1);
-  return row?.cfg;
+    return row?.cfg;
+  });
 }
 
 function configView(row: LinkDomainConfigRow) {
@@ -250,7 +253,7 @@ function createLinkClickBuffer(deps: Deps) {
 
     for (const [workspaceId, bucket] of batch) {
       try {
-        await inTransaction(deps, async (tx) => {
+        await runWithWorkspaceScope(workspaceId, () => inTransaction(deps, async (tx) => {
           if (bucket.counts.size > 0) {
             const entries = [...bucket.counts.entries()].sort(([a], [b]) => a.localeCompare(b));
             const ids: string[] = [];
@@ -286,7 +289,7 @@ function createLinkClickBuffer(deps: Deps) {
               );
             }
           }
-        });
+        }));
       } catch (err) {
         sysSourceCache.delete(workspaceId);
         throw err;
@@ -399,26 +402,28 @@ export function mountPublicLinkRoutes(
     const now = nowOf(deps);
     const host = requestHostname(c);
 
-    const [resolved] = await deps.db
-      .select({ link: shortLinks, cfg: linkDomainConfigs })
-      .from(shortLinks)
-      .leftJoin(linkDomainConfigs, eq(linkDomainConfigs.workspaceId, shortLinks.workspaceId))
-      .where(
-        and(
-          eq(shortLinks.code, code),
-          isNull(shortLinks.disabledAt),
-          or(isNull(shortLinks.expiresAt), gt(shortLinks.expiresAt, now)),
-          ...(host && host !== deps.linksSharedHost
-            ? [
-                or(
-                  and(eq(linkDomainConfigs.customDomain, host), isNotNull(linkDomainConfigs.domainVerifiedAt)),
-                  sql`NOT EXISTS (SELECT 1 FROM ${linkDomainConfigs} d WHERE d.custom_domain = ${host} AND d.domain_verified_at IS NOT NULL)`,
-                ),
-              ]
-            : []),
-        ),
-      )
-      .limit(1);
+    const [resolved] = await runWithSystemScope(() =>
+      deps.db
+        .select({ link: shortLinks, cfg: linkDomainConfigs })
+        .from(shortLinks)
+        .leftJoin(linkDomainConfigs, eq(linkDomainConfigs.workspaceId, shortLinks.workspaceId))
+        .where(
+          and(
+            eq(shortLinks.code, code),
+            isNull(shortLinks.disabledAt),
+            or(isNull(shortLinks.expiresAt), gt(shortLinks.expiresAt, now)),
+            ...(host && host !== deps.linksSharedHost
+              ? [
+                  or(
+                    and(eq(linkDomainConfigs.customDomain, host), isNotNull(linkDomainConfigs.domainVerifiedAt)),
+                    sql`NOT EXISTS (SELECT 1 FROM ${linkDomainConfigs} d WHERE d.custom_domain = ${host} AND d.domain_verified_at IS NOT NULL)`,
+                  ),
+                ]
+              : []),
+          ),
+        )
+        .limit(1),
+    );
     if (!resolved) return c.json({ error: "not_found" }, 404);
     const { link, cfg } = resolved;
 
@@ -471,7 +476,7 @@ export function mountPublicLinkRoutes(
     );
 
     if (verifiedStitch?.ok || (deferredMechanism && deferredToken)) {
-      await inTransaction(deps, async (tx) => {
+      await runWithWorkspaceScope(link.workspaceId, () => inTransaction(deps, async (tx) => {
         if (verifiedStitch?.ok) {
           await acquireErasureLocks(tx.db, [profileLockKey(link.workspaceId, verifiedStitch.profileId)]);
           const tombstoned = await isProfileTombstoned(tx.db, link.workspaceId, verifiedStitch.profileId);
@@ -508,7 +513,7 @@ export function mountPublicLinkRoutes(
             createdAt: now,
           });
         }
-      });
+      }));
     }
 
     clickBuffer.record(link.workspaceId, link.id, now, parsedClick.ok ? parsedClick.event : undefined);

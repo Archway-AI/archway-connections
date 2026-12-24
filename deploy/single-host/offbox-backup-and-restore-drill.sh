@@ -631,7 +631,7 @@ while IFS="$(printf '\t')" read -r db_name db_dsn; do
     export PGPASSWORD="$PARSED_PG_PASS"
   fi
   dump_rc=0
-  pg_dump --format=custom --file="$tmp_dump" "$PARSED_PG_DSN" || dump_rc=$?
+  PGOPTIONS="${PGOPTIONS:+${PGOPTIONS} }-c archway.system_scope=1" pg_dump --enable-row-security --format=custom --file="$tmp_dump" "$PARSED_PG_DSN" || dump_rc=$?
   unset PGPASSWORD || true
   if [ "$dump_rc" -ne 0 ]; then
     printf 'offbox-backup: pg_dump failed for database "%s"\n' "$db_name" >&2

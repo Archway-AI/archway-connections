@@ -144,7 +144,7 @@ async function scenario() {
   await engine("orders/paid", order("par_o4", { processed_at: "2026-11-01T00:00:00Z" }));
   await hostile(call, engine, key);
   await runWorkerOnce(t.deps);
-  const q = async (text: ReturnType<typeof sql>) => (await t.deps.db.execute(text)).rows;
+  const q = async (text: ReturnType<typeof sql>) => (await t.db.execute(text)).rows;
   return clean({
     responses,
     events: await q(sql`select event_id, event_name, type, consent_scope, consent_stated, trust, person_keys, payload, occurred_at, received_at from events order by event_id`),

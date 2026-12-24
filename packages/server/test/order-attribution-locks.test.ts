@@ -17,7 +17,7 @@ after(async () => { await h.t.drop(); });
 beforeEach(async () => { await reset(h.t); });
 
 const at = (hhmm: string) => `2026-12-06T${hhmm}:00Z`;
-const run = (text: string) => h.t.deps.db.execute(sql.raw(text));
+const run = (text: string) => h.t.db.execute(sql.raw(text));
 const PAUSE_MS = 700;
 /** After each row written to `table`, the writing transaction sleeps. */
 async function pauseAfterWrite(tables: string | string[], on: boolean): Promise<void> {
@@ -133,8 +133,8 @@ describe("two copies of one order", () => {
     it(`${name}: no deadlock, one fact, and the order is refused once`, async () => {
       settled(await overlap("order_attribution", first, second));
       assert.deepEqual(await a.read(), []);
-      assert.equal((await h.t.deps.db.execute(sql`select count(*)::int as n from order_attribution`)).rows[0]!.n, 1);
-      assert.equal((await h.t.deps.db.execute(sql`select count(*)::int as n from attribution_refusals where kind = 'closed' and covers_until = 'infinity'`)).rows[0]!.n, 1);
+      assert.equal((await h.t.db.execute(sql`select count(*)::int as n from order_attribution`)).rows[0]!.n, 1);
+      assert.equal((await h.t.db.execute(sql`select count(*)::int as n from attribution_refusals where kind = 'closed' and covers_until = 'infinity'`)).rows[0]!.n, 1);
     });
   }
 });

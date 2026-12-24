@@ -56,6 +56,7 @@ import type {
 } from "@archwayai/connections-sdk";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
+import { currentRlsScope, runWithWorkspaceScope } from "./db/client.ts";
 import { preserveMoney, supportsMoney } from "./admin/destination-money.ts";
 import {
   changeDestinations, checkPatch, checkRouteChange, destinationFilter, validateRouteOwnership, type Route,
@@ -304,7 +305,7 @@ export async function exportWorkspaceConfig(
   deps: Deps,
   workspaceId: string,
 ): Promise<ConnectionsConfigExportResult> {
-  return (await readWorkspaceConfig(deps, workspaceId, "export")).exported;
+  return runWithWorkspaceScope(workspaceId, async () => (await readWorkspaceConfig(deps, workspaceId, "export")).exported);
 }
 
 type CoreConfigSnapshot = {
@@ -660,6 +661,7 @@ export async function validateWorkspaceConfigForServer(
   workspaceId?: string,
   preloadedCdp?: CdpConfigSnapshot,
 ): Promise<ServerConfigValidationResult & { readonly cdpSnapshot?: CdpConfigSnapshot }> {
+  const run = async (): Promise<ServerConfigValidationResult & { readonly cdpSnapshot?: CdpConfigSnapshot }> => {
   const offline = validateConnectionsConfig(raw, { skipAdapterUrlChecks: true });
   if (!offline.valid || !offline.normalized) {
     return { ok: false, cdpDisabled: false, validation: offline };
@@ -1071,6 +1073,8 @@ export async function validateWorkspaceConfigForServer(
       issues,
     },
   };
+  };
+  return workspaceId ? runWithWorkspaceScope(workspaceId, run) : run();
 }
 
 type ConfigDestination = ConnectionsWorkspaceConfig["destinations"][number];
@@ -1096,6 +1100,7 @@ export async function diffWorkspaceConfig(
   | { readonly ok: false; readonly cdpDisabled: true }
   | { readonly ok: false; readonly cdpDisabled: false; readonly validation: ConnectionsConfigValidationResult }
 > {
+  return runWithWorkspaceScope(workspaceId, async () => {
   const checked = await validateWorkspaceConfigForServer(deps, desiredRaw, workspaceId);
   if (!checked.ok) return checked;
   const { exported: { config: current }, available, unbound, destRows } = await readWorkspaceConfig(deps, workspaceId, "plan", checked.cdpSnapshot);
@@ -1151,6 +1156,7 @@ export async function diffWorkspaceConfig(
   validateRouteOwnership([...projected.values()], eligible);
   const diff = diffConnectionsConfigs(current, normalized);
   return { ok: true, diff, validation: { ...checked.validation, normalized, digest: diff.desiredDigest }, normalized };
+  });
 }
 
 export type ConfigAuditActor = {
@@ -1169,6 +1175,7 @@ export async function applyWorkspaceConfig(
   | { readonly ok: false; readonly cdpDisabled: true }
   | { readonly ok: false; readonly cdpDisabled: false; readonly validation: ConnectionsConfigValidationResult }
 > {
+  return runWithWorkspaceScope(workspaceId, async () => {
   if (options.dryRun === true) {
     const diffed = await diffWorkspaceConfig(deps, workspaceId, desiredRaw);
     if (!diffed.ok) return diffed;
@@ -1632,6 +1639,7 @@ export async function applyWorkspaceConfig(
       },
     };
   });
+  });
 }
 
 type AssetChanges = {
@@ -1649,6 +1657,7 @@ export async function applyCdpAssets(
   cdp: NonNullable<ConnectionsWorkspaceConfig["cdp"]>,
   { actionByKey, nowIso, warnings, appliedCounts, createOnly, auditActor }: AssetChanges,
 ) {
+  const run = async () => {
   const lists = cdp.lists?.filter(({ name }) => {
     const action = actionByKey.get(`cdp.lists:${name}`);
     return action === "create" || action === "update";
@@ -1844,6 +1853,8 @@ export async function applyCdpAssets(
     }
     appliedCounts.cdpJourneys! += 1;
   }
+  };
+  return currentRlsScope() ? run() : runWithWorkspaceScope(workspaceId, run);
 }
 
 // =================================================================================================
@@ -2148,7 +2159,7 @@ export async function exportWorkspaceConfigV1(
   deps: Deps,
   workspaceId: string,
 ): Promise<ConnectionsConfigV1ExportResult> {
-  return (await readWorkspaceConfigV1(deps, workspaceId, "export")).exported;
+  return runWithWorkspaceScope(workspaceId, async () => (await readWorkspaceConfigV1(deps, workspaceId, "export")).exported);
 }
 
 export async function validateWorkspaceConfigV1(
@@ -2162,6 +2173,7 @@ export async function validateWorkspaceConfigV1(
     readonly throwOnPrunedTraitRef?: boolean;
   } = {},
 ): Promise<ServerConfigV1ValidationResult> {
+  const run = async (): Promise<ServerConfigV1ValidationResult> => {
   let adaptedFrom: typeof CONNECTIONS_CONFIG_SCHEMA_VERSION | undefined;
   let candidate: unknown = raw;
 
@@ -2694,6 +2706,8 @@ export async function validateWorkspaceConfigV1(
     warnings,
     cdpSnapshot: loadedCdpSnapshot,
   };
+  };
+  return options.workspaceId ? runWithWorkspaceScope(options.workspaceId, run) : run();
 }
 
 async function planWorkspaceConfigV1(
@@ -3030,7 +3044,7 @@ export async function diffWorkspaceConfigV1(
   desiredRaw: unknown,
   options: { readonly overlay?: unknown; readonly prune?: boolean } = {},
 ) {
-  return planWorkspaceConfigV1(deps, workspaceId, desiredRaw, options);
+  return runWithWorkspaceScope(workspaceId, () => planWorkspaceConfigV1(deps, workspaceId, desiredRaw, options));
 }
 
 /**
@@ -3056,6 +3070,7 @@ export async function applyWorkspaceConfigV1(
   | { readonly ok: false; readonly cdpDisabled: true }
   | Extract<ServerConfigV1ValidationResult, { readonly ok: false; readonly cdpDisabled: false }>
 > {
+  return runWithWorkspaceScope(workspaceId, async () => {
   const dryRun = options.dryRun !== false;
   const prune = options.prune === true;
   if (options.idempotencyKey !== undefined && !options.idempotencyKey.trim()) {
@@ -3901,5 +3916,6 @@ export async function applyWorkspaceConfigV1(
     }
 
     return { ok: true as const, receipt };
+  });
   });
 }

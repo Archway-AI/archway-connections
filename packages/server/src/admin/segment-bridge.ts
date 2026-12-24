@@ -3,6 +3,7 @@ import { and, count, desc, eq, inArray, isNull } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import { loadWithdrawalSnapshot } from "../consent-withdrawal.ts";
+import { runWithWorkspaceScope } from "../db/client.ts";
 import { deliveries, destinations, events, sources, workspaces } from "../db/schema.ts";
 import { inTransaction, nowOf, type Deps } from "../deps.ts";
 import { hasActiveEngineSource, planDelivery, storedEvent, type DestinationRow } from "../router.ts";
@@ -81,14 +82,14 @@ export function validateRouteOwnership(rows: readonly Route[], eligible: Readonl
 // Serialize admin changes per workspace. NO KEY UPDATE permits ordinary outbox FK checks.
 // Replay takes SHARE so no old-config replay can slip between the drain check and the switch.
 export function changeDestinations<T>(deps: Deps, workspaceId: string, change: (tx: Deps, current: DestinationRow[]) => Promise<T>) {
-  return inTransaction(deps, async tx => {
+  return runWithWorkspaceScope(workspaceId, () => inTransaction(deps, async tx => {
     await tx.db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, workspaceId)).for("no key update");
     const current = await tx.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId))
       .orderBy(destinations.id).for("no key update");
     const result = await change(tx, current);
     await validateRoutes(tx, workspaceId);
     return result;
-  });
+  }));
 }
 
 async function lockSource(tx: Deps, d: DestinationRow) {

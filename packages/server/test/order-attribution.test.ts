@@ -24,7 +24,7 @@ before(async () => {
 after(async () => { await h.t.drop(); });
 beforeEach(async () => { await reset(h.t); });
 
-const db = () => h.t.deps.db;
+const db = () => h.t.db;
 const count = async (query: ReturnType<typeof sql>) => Number((await db().execute<{ n: string }>(query)).rows[0]!.n);
 /** The facts as stored, whatever the read path hides. */
 const stored = (ws: Workspace = w) => db().select().from(orderAttribution).where(eq(orderAttribution.workspaceId, ws.workspaceId)).orderBy(orderAttribution.orderId);
@@ -503,7 +503,7 @@ describe("concurrency", () => {
 
   it("a batch of 50 stated browser events writes its refusals in one statement, in key order", async () => {
     const batch = Array.from({ length: 50 }, (_, i) => ({ event_id: randomUUID(), event_name: "purchase", occurred_at: "2026-12-06T10:59:30Z", identity: { instance_id: `cid_batch_${i % 5}` }, consent: i % 2 ? DENIED : ANALYTICS, properties: { order_id: `b${String(i).padStart(3, "0")}`, currency: "USD", value_minor: 1 } }));
-    const counter = countPoolSql(h.t.db.$client, /attribution_refusals/);
+    const counter = countPoolSql(h.t.deps.db.$client, /attribution_refusals/);
     try {
       await a.batch(batch);
       assert.equal(counter.count, 1, `statements on attribution_refusals for a batch of 50: one write, got ${counter.count}`);

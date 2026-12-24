@@ -15,7 +15,7 @@ beforeEach(async () => { await reset(h.t); });
 afterEach(async () => { await run("drop trigger if exists fail_event_delete on events"); });
 
 const day = (n: number) => new Date(CLOCK.getTime() + n * 86_400_000);
-const run = (text: string) => h.t.deps.db.execute(sql.raw(text));
+const run = (text: string) => h.t.db.execute(sql.raw(text));
 const count = async (table: string) => Number(((await run(`select count(*)::int as n from ${table}`)) as unknown as { rows: { n: number }[] }).rows[0]!.n);
 /** Makes every delete from the facts of attribution fail (the prune removes a fact past the retention with one). */
 async function failPrune(): Promise<void> {

@@ -61,8 +61,8 @@ const SPELLINGS: { name: string; event: () => Event; plain?: false }[] = [
 
 // The source of a dated refusal is the message that stated it, which is a hash of everything the statement is computed from; two events with different content are two messages, so it is not compared here.
 const rowsOf = async () => ({
-  refusals: (await h.t.deps.db.execute(sql`select kind, subject_hash, scope, covers_until from attribution_refusals order by 1, 2, 3`)).rows,
-  links: (await h.t.deps.db.execute(sql`select anchor_hash, key_hash from attribution_links order by 1, 2`)).rows,
+  refusals: (await h.t.db.execute(sql`select kind, subject_hash, scope, covers_until from attribution_refusals order by 1, 2, 3`)).rows,
+  links: (await h.t.db.execute(sql`select anchor_hash, key_hash from attribution_links order by 1, 2`)).rows,
 });
 const send = async (event: Event) => { await reset(h.t); await h.t.call("POST", "/v1/track", { key: h.w.writeKey, body: event }); return rowsOf(); };
 const withDefect = (event: Event): Event => ({ ...event, context: { ...((event.context as Event | undefined) ?? {}), title: 123 } });

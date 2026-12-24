@@ -22,7 +22,7 @@ describe("known limit: a withdrawal that ingest inherits from the browser purcha
   it("A, the browser purchase B, the signed purchase B that denies: B is refused, A stays readable (today's result)", async () => {
     await A(); await browser(); await signedDenied();
     // Ingest recorded the withdrawal of the visitor of the browser purchase for the signed event: this is the statement that the step does not read.
-    const recorded = await h.t.deps.db.execute<{ scope: string }>(sql`select scope from consent_withdrawals where person_key = ${`iid:${CID}`}`);
+    const recorded = await h.t.db.execute<{ scope: string }>(sql`select scope from consent_withdrawals where person_key = ${`iid:${CID}`}`);
     assert.deepEqual(recorded.rows.map((r) => r.scope), ["denied"]);
     assert.deepEqual((await a.read()).map((r) => r.order_id), ["lim_a"]);
   });

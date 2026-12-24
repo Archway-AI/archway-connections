@@ -14,7 +14,7 @@ after(async () => { await h.t.drop(); });
 beforeEach(async () => { await reset(h.t); });
 
 const day = (n: number) => new Date(CLOCK.getTime() + n * 86_400_000);
-const run = (text: string) => h.t.deps.db.execute(sql.raw(text));
+const run = (text: string) => h.t.db.execute(sql.raw(text));
 const count = async (table: string) => Number(((await run(`select count(*)::int as n from ${table}`)) as unknown as { rows: { n: number }[] }).rows[0]!.n);
 /** Makes every delete from the facts of attribution fail (the prune removes a fact past the retention with one), or works again. */
 async function failPrune(on: boolean): Promise<void> {

@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { chQuery, chRows, chString, chTime, dbOf, insertSettings } from "@archwayai/connections-destinations";
 import type { ClickHouseTarget } from "@archwayai/connections-destinations";
 import { asc, gt } from "drizzle-orm";
+import { runWithSystemScope } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import { deliveryLog } from "../db/schema.ts";
 
@@ -24,30 +25,32 @@ export async function clickHouseWatermark(ch: ClickHouseTarget): Promise<number>
 const logToken = (ids: number[]): string => createHash("sha256").update(ids.join(",")).digest("hex");
 
 export async function exportDeliveryLog(db: Db, ch: ClickHouseTarget, o: { batchSize?: number; settleMs?: number; fromId?: number; maxBatches?: number; now?: () => Date } = {}): Promise<ExportResult> {
-  const target = { ...ch, database: dbOf(ch) };
-  const batchSize = o.batchSize ?? 5000;
-  const settleMs = o.settleMs ?? 30_000;
-  const start = o.fromId ?? (await clickHouseWatermark(target));
-  let watermark = start;
-  const result: ExportResult = { exported: 0, batches: 0, fromId: start, lastId: start };
-  while (o.maxBatches === undefined || result.batches < o.maxBatches) {
-    const rows = await db.select().from(deliveryLog).where(gt(deliveryLog.id, watermark)).orderBy(asc(deliveryLog.id)).limit(batchSize);
-    const cutoff = (o.now?.() ?? new Date()).getTime() - settleMs;
-    const unsettled = rows.findIndex((r) => r.createdAt.getTime() > cutoff);
-    const settled = unsettled === -1 ? rows : rows.slice(0, unsettled);
-    if (settled.length === 0) break;
-    const body = settled.map((r) => JSON.stringify({
-      id: r.id, workspace_id: r.workspaceId, destination_id: r.destinationId, delivery_id: r.deliveryId, event_id: r.eventId, attempt: r.attempt, outcome: r.outcome,
-      response_status: r.responseStatus, error: r.error, duration_ms: r.durationMs, http: r.http === null ? null : JSON.stringify(r.http), created_at: chTime(r.createdAt),
-    })).join("\n");
-    await chQuery(target, "INSERT INTO delivery_log FORMAT JSONEachRow", { data: body, settings: insertSettings(logToken(settled.map((r) => r.id))) });
-    watermark = settled.at(-1)!.id;
-    result.exported += settled.length;
-    result.batches++;
-    result.lastId = watermark;
-    if (settled.length < batchSize) break;
-  }
-  return result;
+  return runWithSystemScope(async () => {
+    const target = { ...ch, database: dbOf(ch) };
+    const batchSize = o.batchSize ?? 5000;
+    const settleMs = o.settleMs ?? 30_000;
+    const start = o.fromId ?? (await clickHouseWatermark(target));
+    let watermark = start;
+    const result: ExportResult = { exported: 0, batches: 0, fromId: start, lastId: start };
+    while (o.maxBatches === undefined || result.batches < o.maxBatches) {
+      const rows = await db.select().from(deliveryLog).where(gt(deliveryLog.id, watermark)).orderBy(asc(deliveryLog.id)).limit(batchSize);
+      const cutoff = (o.now?.() ?? new Date()).getTime() - settleMs;
+      const unsettled = rows.findIndex((r) => r.createdAt.getTime() > cutoff);
+      const settled = unsettled === -1 ? rows : rows.slice(0, unsettled);
+      if (settled.length === 0) break;
+      const body = settled.map((r) => JSON.stringify({
+        id: r.id, workspace_id: r.workspaceId, destination_id: r.destinationId, delivery_id: r.deliveryId, event_id: r.eventId, attempt: r.attempt, outcome: r.outcome,
+        response_status: r.responseStatus, error: r.error, duration_ms: r.durationMs, http: r.http === null ? null : JSON.stringify(r.http), created_at: chTime(r.createdAt),
+      })).join("\n");
+      await chQuery(target, "INSERT INTO delivery_log FORMAT JSONEachRow", { data: body, settings: insertSettings(logToken(settled.map((r) => r.id))) });
+      watermark = settled.at(-1)!.id;
+      result.exported += settled.length;
+      result.batches++;
+      result.lastId = watermark;
+      if (settled.length < batchSize) break;
+    }
+    return result;
+  });
 }
 
 // Erasure design:
