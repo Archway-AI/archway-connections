@@ -321,7 +321,8 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
       // With marketing consent, and a household email the erased buyer also gave.
       // Newer than every analytics choice this browser stated before.
       await buy(next, 7002, { pixel: { consent: marketing, occurred_at: ago(2000) }, order: { email: "buyer-a@example.com", processed_at: ago(1000) } });
-      await paid(mine, 7001, mineBody);
+      // A discount code can be personal.
+      await paid(mine, 7001, { ...mineBody, discount_applications: [{ type: "discount_code", code: "FORBUYERA" }] });
       await drain(live);
 
       const told = (type: string) => t.vendor.requests.slice(sentBefore).filter((r) => r.url.includes(`/${type}?`))
@@ -350,6 +351,7 @@ describe("Shopify customer redaction sweep", { skip: ch ? false : SKIP_MESSAGE }
       const [again, , bought] = stored;
       assert.deepEqual([again.buyer, again.consent_scope, again.person_keys], [null, "unknown", []], "only the money of the erased order comes back");
       assert.deepEqual([again.customer_ref, again.checkout_ref, again.payload.properties.checkout_id], [null, null, undefined]);
+      assert.deepEqual([again.payload.properties.coupon, again.payload.properties.discount_codes], [undefined, undefined]);
       // An order that arrives first is stored before any consent, without its customer ID.
       assert.deepEqual([bought.buyer, bought.consent_scope], [orderFirst ? null : "7002", "marketing"]);
       assert.ok(bought.person_keys.includes("iid:shared_browser"), "the shared browser is not blocked");

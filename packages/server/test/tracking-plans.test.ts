@@ -289,6 +289,35 @@ describe("workspace tracking plans", () => {
     assert.equal(sent.status, 202, sent.text);
     assert.equal(sent.json.status, "quarantined_contract");
   });
+
+  for (const mode of ["quarantine", "drop", "observe"] as const) {
+    it(`keeps a signed order whose discount code breaks a plan in ${mode} mode`, async () => {
+      const w = await workspace(t, `contracts-codes-${mode}`);
+      const plan = await put(t, w.slug, mode, { rules: { events: { purchase: { properties: {
+        coupon: { type: "string", enum: ["WELCOME10"] }, discount_codes: { type: "string" }, order_id: { type: "string" },
+      } } } } });
+      assert.equal(plan.status, 200, plan.text);
+      const paid = async (id: number, code: string, currency = "USD") => {
+        const body = JSON.stringify({ id, created_at: now.toISOString(), currency, total_price: "12.00", financial_status: "paid", discount_applications: [{ type: "discount_code", code }] });
+        const sent = await t.call("POST", "/v1/sources/engine", { raw: body, headers: {
+          "x-shopify-shop-domain": `${w.slug}.example.com`,
+          "x-shopify-hmac-sha256": createHmac("sha256", w.engineSecret).update(body).digest("base64"),
+          "x-shopify-topic": "orders/paid",
+        } });
+        assert.equal(sent.status, 202, sent.text);
+        const [row] = await t.db.select().from(schema.events).where(and(eq(schema.events.workspaceId, w.workspaceId), eq(schema.events.eventId, `purchase_${id}`)));
+        const { coupon, discount_codes, value_minor } = (row!.payload as { properties: Record<string, unknown> }).properties;
+        return { coupon, discount_codes, value_minor };
+      };
+      const kept = mode === "observe" ? { coupon: "OTHER5", discount_codes: ["OTHER5"] } : { coupon: undefined, discount_codes: undefined };
+      assert.deepEqual(await paid(71, "OTHER5"), { ...kept, value_minor: 1200 });
+      assert.equal((await paid(72, "WELCOME10")).coupon, "WELCOME10");
+
+      // The plan still decides about a purchase that the merchant's own server sends.
+      const [own] = await send(t, w.writeKey, [evt({ event_name: "purchase", properties: { order_id: "o-1", currency: "USD", value_minor: 1200, coupon: "OTHER5" } })]);
+      assert.equal(own.status, { quarantine: "quarantined_contract", drop: "dropped_contract", observe: "accepted" }[mode]);
+    });
+  }
 });
 
 it("applies a live device withdrawal when the denied identity also names an erased user", async ctx => {
