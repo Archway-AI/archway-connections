@@ -24,7 +24,7 @@ function createMockClickHouseFetch() {
     const body = typeof init?.body === "string" ? init.body : "";
     calls.push({ url, sql: body });
 
-    if (body.includes("AS link_clicks")) {
+    if (body.includes("unique_sessions")) {
       return new Response(
         JSON.stringify({
           events: 420,
@@ -182,8 +182,12 @@ function createStubDb(opts: { includePgAnalytics?: boolean } = {}): Db {
         ],
       };
     }
+    // Link clicks come from PostgreSQL in both engines. The ClickHouse fake still answers with other click numbers.
+    if (raw.includes("link_clicked")) {
+      return { rows: [{ code: "early-access", clicks: 3, total: 5 }] };
+    }
     if (opts.includePgAnalytics) {
-      if (raw.includes("as link_clicks")) {
+      if (raw.includes("unique_sessions")) {
         return {
           rows: [{ events: 12, page_views: 8, unique_instances: 5, unique_sessions: 6, leads: 2, sign_ups: 1, link_clicks: 1 }],
         };
@@ -210,9 +214,6 @@ function createStubDb(opts: { includePgAnalytics?: boolean } = {}): Db {
       }
       if (raw.includes("referrer_origin")) {
         return { rows: [{ referrer_origin: "https://reddit.com", events: 6, unique_instances: 3 }] };
-      }
-      if (raw.includes("link_clicked")) {
-        return { rows: [{ code: "early-access", clicks: 1 }] };
       }
       if (raw.includes("experiment_viewed")) {
         return {
@@ -265,7 +266,7 @@ describe("growth analytics overview (ClickHouse + Postgres fallback + reportKey 
     assert.equal(overview.totals.events, 420);
     assert.equal(overview.totals.page_views, 310);
     assert.equal(overview.totals.leads, 14);
-    assert.equal(overview.totals.link_clicks, 29);
+    assert.equal(overview.totals.link_clicks, 5);
 
     // Every ClickHouse query enforces readonly=1 and FINAL deduplication
     assert.ok(ch.calls.length >= 8);
@@ -281,10 +282,11 @@ describe("growth analytics overview (ClickHouse + Postgres fallback + reportKey 
     assert.equal(JSON.stringify(overview).includes("secret@example.com"), false);
     assert.equal(JSON.stringify(overview).includes("token=leak"), false);
 
-    // Shortlinks merged with window clicks from ClickHouse
+    // Shortlinks merged with window clicks from PostgreSQL, also when ClickHouse serves the rest
     assert.equal(overview.short_links[0]?.code, "early-access");
     assert.equal(overview.short_links[0]?.total_clicks, 42);
-    assert.equal(overview.short_links[0]?.window_clicks, 19);
+    assert.equal(overview.short_links[0]?.window_clicks, 3);
+    assert.equal(ch.calls.some((c) => c.sql.includes("link_clicked")), false);
 
     // Experiment variants grouped cleanly
     assert.equal(overview.experiments.length, 1);
@@ -318,6 +320,7 @@ describe("growth analytics overview (ClickHouse + Postgres fallback + reportKey 
     assert.equal(overview.window.days, 7);
     assert.equal(overview.window.environment, null);
     assert.equal(overview.totals.events, 12);
+    assert.equal(overview.totals.link_clicks, 5);
     assert.equal(overview.totals.leads, 2);
     assert.equal(overview.funnel.find((s) => s.step === "page_view")?.events, 8);
     assert.equal(overview.funnel.find((s) => s.step === "promotion_selected")?.events, 0);

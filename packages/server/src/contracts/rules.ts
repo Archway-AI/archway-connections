@@ -81,7 +81,8 @@ export const SAMPLE_PATH = {
   event_rate_cap: "event_name",
 } as const;
 
-export function evaluateProperties(event: ArchwayEvent, rules: TrackingRules) {
+/** `removable` names properties that are removed when they break their rule, so that they never block the event. */
+export function evaluateProperties(event: ArchwayEvent, rules: TrackingRules, removable: readonly string[] = []) {
   const rule = Object.hasOwn(rules.events, event.event_name) ? rules.events[event.event_name] : undefined;
   const problems = new Set<RuleCode>();
   if (!rule) {
@@ -89,25 +90,31 @@ export function evaluateProperties(event: ArchwayEvent, rules: TrackingRules) {
     return { event, problems };
   }
 
+  let current = event;
   for (const [key, check] of Object.entries(rule.properties)) {
     if (!Object.hasOwn(event.properties, key)) {
       if (check.required) problems.add("missing_property");
       continue;
     }
     const value = event.properties[key];
-    if (check.type && !matchesType(value, check.type)) problems.add("invalid_property_type");
-    else if (check.enum && !check.enum.some((allowed) => allowed === value)) problems.add("invalid_property_enum");
+    const problem = check.type && !matchesType(value, check.type) ? "invalid_property_type"
+      : check.enum && !check.enum.some((allowed) => allowed === value) ? "invalid_property_enum" : undefined;
+    if (problem && removable.includes(key)) {
+      const { [key]: _removed, ...properties } = current.properties;
+      current = { ...current, properties };
+      problems.add("unlisted_property");
+    } else if (problem) problems.add(problem);
   }
 
-  if (!rule.strip_unknown_properties) return { event, problems };
+  if (!rule.strip_unknown_properties) return { event: current, problems };
   // Keep the canonical link for alias and group messages. Other group fields are subject to the allowlist.
   const group = event.type === "group" || event.event_name === "group";
   const linkKey = event.type === "alias" ? "previous_id" : group
     ? (typeof event.properties.account_id === "string" && event.properties.account_id.trim() ? "account_id" : "group_id")
     : undefined;
-  const entries = Object.entries(event.properties);
+  const entries = Object.entries(current.properties);
   const allowed = entries.filter(([key]) => Object.hasOwn(rule.properties, key) || key === linkKey);
-  if (allowed.length === entries.length) return { event, problems };
+  if (allowed.length === entries.length) return { event: current, problems };
   problems.add("unlisted_property");
   const properties = Object.fromEntries(allowed);
   const canonical = Object.hasOwn(PROPERTY_SCHEMAS, event.event_name) ? PROPERTY_SCHEMAS[event.event_name] : undefined;
