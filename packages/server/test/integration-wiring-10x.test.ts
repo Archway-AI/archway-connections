@@ -481,6 +481,14 @@ describe("Connections 10x integrated app wiring", () => {
       consent: createStaticConsentAdapter("marketing"),
       flushIntervalMs: 0,
       fetch: proxyFetch,
+      window: {
+        location: {
+          href: "https://shop.example/products/sku-42?gclid=gclid_wave2a_1&utm_source=google",
+          hostname: "shop.example",
+          protocol: "https:",
+        },
+        document: { cookie: "", title: "SKU 42", referrer: "https://search.example/" },
+      },
     });
     web.identify("cust_wave2a_e2e", { first_name: "Grace" });
     web.track("product_viewed", { sku: "SKU-42" });

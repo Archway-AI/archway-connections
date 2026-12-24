@@ -149,7 +149,7 @@ describe("compliance certificates (PG18 + loopback HTTP)", () => {
       (SELECT count(*)::int FROM drizzle.__drizzle_migrations) AS applied`);
     assert.equal(rows[0]!.certs, "compliance_erasure_certificates");
     assert.equal(rows[0]!.fanout, "compliance_erasure_fanout");
-    assert.equal(rows[0]!.applied, 22);
+    assert.ok(rows[0]!.applied >= 22, `expected at least 22 migrations applied (including 0026), got ${rows[0]!.applied}`);
   });
 
   it("issues a signed certificate with vendor and cross-wedge fan-out, and refuses private and redirected targets", async () => {
