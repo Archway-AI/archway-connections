@@ -1,7 +1,7 @@
 // Shared SSRF guard: full 128-bit IPv6 + IPv4 private/reserved classification, hostname blocking, and DNS lookup validation.
 import { lookup as dnsLookup } from "node:dns/promises";
-import { request as httpRequest } from "node:http";
-import { request as httpsRequest } from "node:https";
+import { Agent as HttpAgent, request as httpRequest } from "node:http";
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { Readable } from "node:stream";
 
@@ -172,17 +172,23 @@ export async function publicDnsProblem(hostname: string, lookupFn: DnsLookupFn =
   return res.ok ? undefined : res.error;
 }
 
+export type PinnedFetch = typeof fetch & {
+  /** Destroys any idle sockets in this pinned transport's scoped connection pool. */
+  close(): void;
+};
+
 /**
  * Returns a `fetch`-compatible transport that pins every socket connection for `expectedHostname` directly
  * to pre-validated public IP(s) via Node's native `http`/`https` `lookup` hook while preserving
  * the `Host` header, Happy Eyeballs multi-address fallback, RFC 6066 TLS SNI (`servername` for DNS names only),
- * certificate hostname verification, `AbortSignal`, and manual redirects.
+ * certificate hostname verification, `AbortSignal`, manual redirects, and per-pin keep-alive pooling
+ * isolated from Node's shared `globalAgent`.
  */
 export function createPinnedFetch(
   expectedHostname: string,
   target: string | readonly ResolvedAddress[],
   family?: 4 | 6,
-): typeof fetch {
+): PinnedFetch {
   const normalizedHost = expectedHostname.toLowerCase().replace(/\.+$/, "");
   const pinnedRecords: readonly ResolvedAddress[] =
     typeof target === "string"
@@ -192,7 +198,79 @@ export function createPinnedFetch(
     throw new Error("createPinnedFetch requires at least one validated address");
   }
   const primary = pinnedRecords[0]!;
-  return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+  const pinnedLookup = (
+    _host: string,
+    opts: { all?: boolean } | ((err: NodeJS.ErrnoException | null, addr: string, fam: number) => void),
+    cb?: (err: NodeJS.ErrnoException | null, addr: string | { address: string; family: number }[], fam?: number) => void,
+  ) => {
+    if (typeof opts === "function") {
+      opts(null, primary.address, primary.family);
+      return;
+    }
+    if (opts?.all) {
+      cb?.(null, pinnedRecords.map((r) => ({ address: r.address, family: r.family })));
+    } else {
+      cb?.(null, primary.address, primary.family);
+    }
+  };
+
+  // Lazy per-pin agents isolate keep-alive sockets strictly to this validated target tuple while allowing
+  // safe TCP/TLS reuse across sequential requests on the same PinnedFetch instance (never globalAgent).
+  // Idle sockets are unref'd and reaped after IDLE_SOCKET_TTL_MS so single-shot callers never leak FDs.
+  const IDLE_SOCKET_TTL_MS = 2_000;
+  let scopedHttpAgent: HttpAgent | undefined;
+  let scopedHttpsAgent: HttpsAgent | undefined;
+  const idleTimers = new WeakMap<object, ReturnType<typeof setTimeout>>();
+  const clearIdleTimer = (socket: object) => {
+    const timer = idleTimers.get(socket);
+    if (timer) {
+      clearTimeout(timer);
+      idleTimers.delete(socket);
+    }
+  };
+  const attachIdleReaper = (agent: HttpAgent) => {
+    agent.on("free", (socket) => {
+      socket.unref();
+      clearIdleTimer(socket);
+      const timer = setTimeout(() => {
+        idleTimers.delete(socket);
+        if (!socket.destroyed) socket.destroy();
+      }, IDLE_SOCKET_TTL_MS);
+      timer.unref();
+      idleTimers.set(socket, timer);
+      socket.once("close", () => clearIdleTimer(socket));
+    });
+  };
+  const getAgent = (isHttps: boolean): HttpAgent => {
+    if (isHttps) {
+      if (!scopedHttpsAgent) {
+        scopedHttpsAgent = new HttpsAgent({
+          keepAlive: true,
+          keepAliveMsecs: 1_000,
+          maxSockets: 16,
+          maxFreeSockets: 4,
+          scheduling: "fifo",
+          lookup: pinnedLookup as never,
+        });
+        attachIdleReaper(scopedHttpsAgent);
+      }
+      return scopedHttpsAgent;
+    }
+    if (!scopedHttpAgent) {
+      scopedHttpAgent = new HttpAgent({
+        keepAlive: true,
+        keepAliveMsecs: 1_000,
+        maxSockets: 16,
+        maxFreeSockets: 4,
+        scheduling: "fifo",
+        lookup: pinnedLookup as never,
+      });
+      attachIdleReaper(scopedHttpAgent);
+    }
+    return scopedHttpAgent;
+  };
+
+  const fn = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const url = new URL(rawUrl);
     if (url.protocol !== "http:" && url.protocol !== "https:") {
@@ -225,21 +303,6 @@ export function createPinnedFetch(
 
     return new Promise<Response>((resolve, reject) => {
       const reqFn = isHttps ? httpsRequest : httpRequest;
-      const pinnedLookup = (
-        _host: string,
-        opts: { all?: boolean } | ((err: NodeJS.ErrnoException | null, addr: string, fam: number) => void),
-        cb?: (err: NodeJS.ErrnoException | null, addr: string | { address: string; family: number }[], fam?: number) => void,
-      ) => {
-        if (typeof opts === "function") {
-          opts(null, primary.address, primary.family);
-          return;
-        }
-        if (opts?.all) {
-          cb?.(null, pinnedRecords.map((r) => ({ address: r.address, family: r.family })));
-        } else {
-          cb?.(null, primary.address, primary.family);
-        }
-      };
       const req = reqFn(
         {
           protocol: url.protocol,
@@ -249,8 +312,9 @@ export function createPinnedFetch(
           method: init?.method ?? "GET",
           headers,
           signal: init?.signal ?? undefined,
-          // Never pool sockets on globalAgent: its pool key ignores `lookup`, which would bypass IP pinning via keep-alive reuse.
-          agent: false,
+          // Scoped per-pin agent: never shares sockets with globalAgent (whose pool key ignores `lookup`)
+          // or with any other createPinnedFetch instance.
+          agent: getAgent(isHttps),
           // RFC 6066 forbids IP addresses in TLS SNI; set servername only for DNS hostnames.
           ...(isHttps && !isIpLiteral ? { servername: unbracketedHost } : {}),
           lookup: pinnedLookup as never,
@@ -271,9 +335,21 @@ export function createPinnedFetch(
           resolve(new Response(stream, { status, headers: respHeaders }));
         },
       );
+      req.once("socket", (socket) => {
+        clearIdleTimer(socket);
+        socket.ref();
+      });
       req.once("error", reject);
       if (bodyBuf) req.end(bodyBuf);
       else req.end();
     });
-  }) as typeof fetch;
+  }) as PinnedFetch;
+
+  fn.close = () => {
+    scopedHttpAgent?.destroy();
+    scopedHttpsAgent?.destroy();
+    scopedHttpAgent = undefined;
+    scopedHttpsAgent = undefined;
+  };
+  return fn;
 }
