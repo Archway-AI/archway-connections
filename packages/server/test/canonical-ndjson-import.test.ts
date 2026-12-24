@@ -1039,6 +1039,72 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
       else process.env.CONNECTIONS_DRY_RUN_ALL = prevDryRun;
     }
   });
+
+  it("matches legacy mixed-case UUID identities while using the primary-key index for exact identity lookups", async () => {
+    const mixedUuid = "AaBbCcDd-1111-4222-8333-444455556666";
+    const lowerUuid = mixedUuid.toLowerCase();
+    const profileId = randomUUID();
+
+    await t.deps.db.execute(
+      sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, created_at, updated_at)
+          VALUES (${wsA.workspaceId}::uuid, ${profileId}::uuid, '{}'::jsonb, '2026-09-01T00:00:00Z'::timestamptz, '2026-09-01T00:00:00Z'::timestamptz)`,
+    );
+    await t.deps.db.execute(
+      sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at, source_event_id)
+          VALUES (${wsA.workspaceId}::uuid, 'customer_id', ${mixedUuid}, ${profileId}::uuid, 10, '2026-09-01T00:00:00Z'::timestamptz, '2026-09-01T00:00:00Z'::timestamptz, 'legacy_mixed_uuid_evt')`,
+    );
+
+    // Canonical import supplies the lowercase UUID: exact lookup misses mixed-case, UUID fallback matches it.
+    const importRes = await t.call("POST", `/v1/import/canonical-ndjson?workspace=${wsA.slug}`, {
+      admin: true,
+      body: {
+        records: [
+          makeCustomer({
+            external_id: lowerUuid,
+            email: "mixed-uuid@northwind.example",
+            first_name: "Mixed",
+            source_updated_at: "2026-10-12 00:00:00+00",
+          }),
+        ],
+      },
+    });
+    assert.equal(importRes.status, 200, importRes.text);
+    assert.equal(importRes.json.created, 0);
+    assert.equal(importRes.json.updated, 1);
+    assert.equal(importRes.json.rejected, 0);
+
+    // Email endpoint must be attached to the existing legacy profile, not a duplicate profile.
+    const emailLink = await t.deps.db.execute<{ profile_id: string }>(
+      sql`SELECT profile_id FROM cdp_channel_endpoints
+          WHERE workspace_id = ${wsA.workspaceId}::uuid
+            AND channel = 'email'
+            AND address_or_token = 'mixed-uuid@northwind.example'`,
+    );
+    assert.equal(emailLink.rows[0]?.profile_id, profileId);
+
+    // Populate enough rows so PostgreSQL planner uses real selectivity, then verify exact join uses PRIMARY KEY index.
+    await t.deps.db.execute(
+      sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at, source_event_id)
+          SELECT ${wsA.workspaceId}::uuid, 'email_hash', md5('bulk_' || g || '@northwind.example'), ${profileId}::uuid, 20, NOW(), NOW(), 'bulk_seed'
+          FROM generate_series(1, 500) AS g
+          ON CONFLICT DO NOTHING`,
+    );
+    await t.deps.db.execute(sql`ANALYZE cdp_identities`);
+    const planRes = await t.deps.db.execute<{ "QUERY PLAN": string }>(
+      sql`EXPLAIN
+          SELECT i.profile_id
+          FROM cdp_identities i
+          JOIN unnest(ARRAY['email_hash', 'customer_id']::text[], ARRAY[md5('bulk_1@northwind.example'), ${lowerUuid}]::text[]) AS q(id_type, id_value_norm)
+            ON i.id_type = q.id_type
+           AND i.id_value_norm = q.id_value_norm
+          WHERE i.workspace_id = ${wsA.workspaceId}::uuid
+          ORDER BY i.priority ASC, i.first_seen_at ASC, i.profile_id ASC
+          LIMIT 1`,
+    );
+    const planText = planRes.rows.map((r) => r["QUERY PLAN"]).join("\n");
+    assert.match(planText, /Index Scan.*cdp_identities_pkey|Index Only Scan.*cdp_identities_pkey/);
+    assert.doesNotMatch(planText, /Seq Scan on cdp_identities/);
+  });
 });
 
 describe("POST /v1/import/canonical-ndjson (core-only mode, cdpEnabled=false)", () => {

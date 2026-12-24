@@ -398,22 +398,54 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         const lookup = cdpIdentityLookupPairs(subject, [...currentKeys]);
         for (const pid of lookup.directProfileIds) profileIds.add(canonicalUuid(pid));
         if (lookup.idTypes.length > 0) {
+          const exactTypes: string[] = [];
+          const exactValues: string[] = [];
+          const exactSeen = new Set<string>();
+          const uuidTypes: string[] = [];
+          const uuidValuesLower: string[] = [];
+          for (let i = 0; i < lookup.idTypes.length; i += 1) {
+            const idType = lookup.idTypes[i]!;
+            const idVal = lookup.idValues[i]!;
+            const pushExact = (t: string, v: string) => {
+              const k = `${t}\0${v}`;
+              if (!exactSeen.has(k)) {
+                exactSeen.add(k);
+                exactTypes.push(t);
+                exactValues.push(v);
+              }
+            };
+            pushExact(idType, idVal);
+            if ((idType === "customer_id" || idType === "external_id") && UUID_RE.test(idVal)) {
+              const lower = idVal.toLowerCase();
+              pushExact(idType, lower);
+              pushExact(idType, idVal.toUpperCase());
+              uuidTypes.push(idType);
+              uuidValuesLower.push(lower);
+            }
+          }
+
           const matchedIdentities = await tx.db.execute<{ profile_id: string }>(
             sql`SELECT DISTINCT i.profile_id
                 FROM cdp_identities i
-                JOIN unnest(${pgTextArray(lookup.idTypes)}, ${pgTextArray(lookup.idValues)}) AS q(id_type, id_value_norm)
+                JOIN unnest(${pgTextArray(exactTypes)}, ${pgTextArray(exactValues)}) AS q(id_type, id_value_norm)
                   ON i.id_type = q.id_type
-                 AND (
-                   i.id_value_norm = q.id_value_norm
-                   OR (
-                     i.id_type IN ('customer_id', 'external_id')
-                     AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-                     AND lower(i.id_value_norm) = lower(q.id_value_norm)
-                   )
-                 )
+                 AND i.id_value_norm = q.id_value_norm
                 WHERE i.workspace_id = ${workspaceId}::uuid`,
           );
           for (const r of matchedIdentities.rows) profileIds.add(canonicalUuid(String(r.profile_id)));
+
+          if (uuidTypes.length > 0) {
+            const matchedMixedUuid = await tx.db.execute<{ profile_id: string }>(
+              sql`SELECT DISTINCT i.profile_id
+                  FROM cdp_identities i
+                  JOIN unnest(${pgTextArray(uuidTypes)}, ${pgTextArray(uuidValuesLower)}) AS q(id_type, id_value_lower)
+                    ON i.id_type = q.id_type
+                   AND lower(i.id_value_norm) = q.id_value_lower
+                  WHERE i.workspace_id = ${workspaceId}::uuid
+                    AND i.id_type IN ('customer_id', 'external_id')`,
+            );
+            for (const r of matchedMixedUuid.rows) profileIds.add(canonicalUuid(String(r.profile_id)));
+          }
         }
 
         // Also match profiles via cdp_channel_endpoints so endpoint-only emails/phones are never missed.

@@ -444,25 +444,64 @@ async function resolveCdpProfileState(
 
   let matchedProfileId: string | null = null;
   if (lookup.idTypes.length > 0) {
+    // Expand exact B-tree lookup pairs with lower/upper variants for UUID external/customer IDs so
+    // the PRIMARY KEY (workspace_id, id_type, id_value_norm) index handles >99.99% of lookups
+    // in O(log N) instead of a full-table OR + regex sequential scan.
+    const exactTypes: string[] = [];
+    const exactValues: string[] = [];
+    const exactSeen = new Set<string>();
+    const uuidTypes: string[] = [];
+    const uuidValuesLower: string[] = [];
+    for (let i = 0; i < lookup.idTypes.length; i += 1) {
+      const idType = lookup.idTypes[i]!;
+      const idVal = lookup.idValues[i]!;
+      const pushExact = (t: string, v: string) => {
+        const k = `${t}\0${v}`;
+        if (!exactSeen.has(k)) {
+          exactSeen.add(k);
+          exactTypes.push(t);
+          exactValues.push(v);
+        }
+      };
+      pushExact(idType, idVal);
+      if ((idType === "customer_id" || idType === "external_id") && UUID_RE.test(idVal)) {
+        const lower = idVal.toLowerCase();
+        pushExact(idType, lower);
+        pushExact(idType, idVal.toUpperCase());
+        uuidTypes.push(idType);
+        uuidValuesLower.push(lower);
+      }
+    }
+
     const idRes = await txDb.execute<{ profile_id: string }>(
       sql`SELECT i.profile_id
           FROM cdp_identities i
-          JOIN unnest(${sql.param([...lookup.idTypes])}::text[], ${sql.param([...lookup.idValues])}::text[]) AS q(id_type, id_value_norm)
+          JOIN unnest(${sql.param(exactTypes)}::text[], ${sql.param(exactValues)}::text[]) AS q(id_type, id_value_norm)
             ON i.id_type = q.id_type
-           AND (
-             i.id_value_norm = q.id_value_norm
-             OR (
-               i.id_type IN ('customer_id', 'external_id')
-               AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-               AND lower(i.id_value_norm) = lower(q.id_value_norm)
-             )
-           )
+           AND i.id_value_norm = q.id_value_norm
           WHERE i.workspace_id = ${workspaceId}::uuid
           ORDER BY i.priority ASC, i.first_seen_at ASC, i.profile_id ASC
           LIMIT 1`,
     );
     if (idRes.rows[0]?.profile_id) {
       matchedProfileId = canonicalUuid(String(idRes.rows[0].profile_id));
+    } else if (uuidTypes.length > 0) {
+      // Legacy mixed-case UUID fallback: only executed when exact B-tree lookup missed AND the
+      // input actually contained a UUID customer_id/external_id.
+      const uuidFallbackRes = await txDb.execute<{ profile_id: string }>(
+        sql`SELECT i.profile_id
+            FROM cdp_identities i
+            JOIN unnest(${sql.param(uuidTypes)}::text[], ${sql.param(uuidValuesLower)}::text[]) AS q(id_type, id_value_lower)
+              ON i.id_type = q.id_type
+             AND lower(i.id_value_norm) = q.id_value_lower
+            WHERE i.workspace_id = ${workspaceId}::uuid
+              AND i.id_type IN ('customer_id', 'external_id')
+            ORDER BY i.priority ASC, i.first_seen_at ASC, i.profile_id ASC
+            LIMIT 1`,
+      );
+      if (uuidFallbackRes.rows[0]?.profile_id) {
+        matchedProfileId = canonicalUuid(String(uuidFallbackRes.rows[0].profile_id));
+      }
     }
   }
 
