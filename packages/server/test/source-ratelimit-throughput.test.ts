@@ -14,39 +14,102 @@ import type { TestApp } from "./helpers.ts";
 type App = { request: (path: string, init: RequestInit) => Response | Promise<Response> };
 type ListedSource = { id: string; name: string; key_prefix: string | null; rate_limit_per_minute: number };
 
-type PoolQuery = (...args: unknown[]) => Promise<unknown>;
 const sqlText = (first: unknown) => typeof first === "string" ? first : (first as { text?: string } | undefined)?.text ?? "";
 
 function watchRateWindowSql(pool: pg.Pool) {
-  const original = pool.query;
   const stats = { count: 0, inflight: 0, maxInflight: 0 };
-  (pool as unknown as { query: (...args: unknown[]) => unknown }).query = (...args: unknown[]) => {
-    const text = sqlText(args[0]);
-    const run = (original as (...a: unknown[]) => Promise<unknown>).apply(pool, args);
-    if (!text.includes("source_rate_windows")) return run;
-    stats.count += 1;
-    stats.inflight += 1;
-    stats.maxInflight = Math.max(stats.maxInflight, stats.inflight);
-    return run.finally(() => { stats.inflight -= 1; });
+  let active = true;
+  const origConnect = pool.connect.bind(pool) as (...args: unknown[]) => unknown;
+  const patchedClients = new Map<pg.PoolClient, (...args: unknown[]) => unknown>();
+  const wrapClient = (client: pg.PoolClient | undefined) => {
+    if (!client || patchedClients.has(client)) return;
+    const origQuery = client.query.bind(client) as (...args: unknown[]) => unknown;
+    patchedClients.set(client, origQuery);
+    (client as unknown as { query: (...args: unknown[]) => unknown }).query = (...args: unknown[]) => {
+      const text = sqlText(args[0]);
+      const run = origQuery(...args);
+      if (!active || !text.includes("source_rate_windows")) return run;
+      stats.count += 1;
+      stats.inflight += 1;
+      stats.maxInflight = Math.max(stats.maxInflight, stats.inflight);
+      if (run && typeof (run as Promise<unknown>).finally === "function") {
+        return (run as Promise<unknown>).finally(() => { stats.inflight -= 1; });
+      }
+      stats.inflight -= 1;
+      return run;
+    };
+  };
+  (pool as unknown as { connect: (...args: unknown[]) => unknown }).connect = (...args: unknown[]) => {
+    if (typeof args[0] === "function") {
+      const cb = args[0] as (err: Error | undefined, client: pg.PoolClient | undefined, done: unknown) => void;
+      return origConnect((err: Error | undefined, client: pg.PoolClient | undefined, done: unknown) => {
+        wrapClient(client);
+        cb(err, client, done);
+      });
+    }
+    return (origConnect(...args) as Promise<pg.PoolClient>).then((client) => {
+      wrapClient(client);
+      return client;
+    });
   };
   return Object.assign(stats, {
     reset() { stats.count = 0; stats.maxInflight = 0; },
-    restore() { pool.query = original; },
+    restore() {
+      active = false;
+      (pool as unknown as { connect: unknown }).connect = origConnect;
+      for (const [client, origQuery] of patchedClients) {
+        (client as unknown as { query: unknown }).query = origQuery;
+      }
+      patchedClients.clear();
+    },
   });
 }
 
-/** Pauses the next pool query whose SQL contains `match`, either before it reaches Postgres or after its result returns, until `release()`. */
+/** Pauses the next pool client query whose SQL contains `match`, either before it reaches Postgres or after its result returns, until `release()`. */
 function holdSql(pool: pg.Pool, match: string, when: "before" | "after") {
-  const holder = pool as unknown as { query: PoolQuery };
-  const original = holder.query;
   const reached = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<void>();
-  holder.query = (...args: unknown[]) => {
-    if (!sqlText(args[0]).includes(match)) return original.apply(pool, args);
-    holder.query = original;
-    reached.resolve();
-    if (when === "before") return gate.promise.then(() => original.apply(pool, args));
-    return original.apply(pool, args).then((result) => gate.promise.then(() => result));
+  let armed = true;
+  const origConnect = pool.connect.bind(pool) as (...args: unknown[]) => unknown;
+  const patchedClients = new Map<pg.PoolClient, (...args: unknown[]) => unknown>();
+  const restore = () => {
+    armed = false;
+    (pool as unknown as { connect: unknown }).connect = origConnect;
+    for (const [client, origQuery] of patchedClients) {
+      (client as unknown as { query: unknown }).query = origQuery;
+    }
+    patchedClients.clear();
+  };
+  const wrapClient = (client: pg.PoolClient | undefined) => {
+    if (!client || patchedClients.has(client)) return;
+    const origQuery = client.query.bind(client) as (...args: unknown[]) => unknown;
+    patchedClients.set(client, origQuery);
+    (client as unknown as { query: (...args: unknown[]) => unknown }).query = (...args: unknown[]) => {
+      if (armed && sqlText(args[0]).includes(match)) {
+        restore();
+        reached.resolve();
+        if (when === "before") return gate.promise.then(() => origQuery(...args));
+        const res = origQuery(...args);
+        if (res && typeof (res as Promise<unknown>).then === "function") {
+          return (res as Promise<unknown>).then((result) => gate.promise.then(() => result));
+        }
+        return res;
+      }
+      return origQuery(...args);
+    };
+  };
+  (pool as unknown as { connect: (...args: unknown[]) => unknown }).connect = (...args: unknown[]) => {
+    if (typeof args[0] === "function") {
+      const cb = args[0] as (err: Error | undefined, client: pg.PoolClient | undefined, done: unknown) => void;
+      return origConnect((err: Error | undefined, client: pg.PoolClient | undefined, done: unknown) => {
+        wrapClient(client);
+        cb(err, client, done);
+      });
+    }
+    return (origConnect(...args) as Promise<pg.PoolClient>).then((client) => {
+      wrapClient(client);
+      return client;
+    });
   };
   return { reached: reached.promise, release: () => gate.resolve() };
 }
@@ -209,10 +272,10 @@ describe("source rate limits at high throughput", () => {
     const baselineSource = await createSource("baseline-600k", 600_000);
     const leasedSource = await createSource("leased-600k", 600_000);
     const httpSource = await createSource("http-600k", 600_000);
-    const watch = watchRateWindowSql(t.db.$client);
+    const watch = watchRateWindowSql(t.deps.db.$client);
     try {
       let started = performance.now();
-      const baseline = await fibers(fiberCount, perFiber, () => takeSourceSlot(t.db, baselineSource.id, 600_000, now));
+      const baseline = await fibers(fiberCount, perFiber, () => takeSourceSlot(t.deps.db, baselineSource.id, 600_000, now));
       const baselineMs = performance.now() - started;
       const baselineSql = watch.count, baselineMaxInflight = watch.maxInflight;
       assert.equal(baseline.filter((r) => r.ok).length, calls);
@@ -221,7 +284,7 @@ describe("source rate limits at high throughput", () => {
       watch.reset();
       const limiter = new SourceRateLimiter();
       started = performance.now();
-      const leased = await fibers(fiberCount, perFiber, () => limiter.take(t.db, leasedSource.id, 600_000, now));
+      const leased = await fibers(fiberCount, perFiber, () => limiter.take(t.deps.db, leasedSource.id, 600_000, now));
       const leasedMs = performance.now() - started;
       const leasedSql = watch.count, leasedMaxInflight = watch.maxInflight;
       assert.equal(leased.filter((r) => r.ok).length, calls);
@@ -253,7 +316,7 @@ describe("source rate limits at high throughput", () => {
     const outcomes = await Promise.allSettled(Array.from({ length: 10 }, () => limiter.take(broken, id, 60_000, now)));
     assert.equal(attempts, 1);
     assert.ok(outcomes.every((o) => o.status === "rejected"));
-    assert.equal((await limiter.take(t.db, id, 60_000, now)).ok, true);
+    assert.equal((await limiter.take(t.deps.db, id, 60_000, now)).ok, true);
   });
 
   it("keeps every leased slot when requests reach the limiter out of timestamp order or with a stale limit", async () => {
@@ -267,10 +330,10 @@ describe("source rate limits at high throughput", () => {
       return app.request(`/v1/sources/webhooks/appsflyer/${hookId}`, { method: "POST", headers: { "content-type": "application/json", "x-appsflyer-signature": createHmac("sha256", secret).update(raw).digest("hex") }, body: raw });
     };
     const start = now.getTime();
-    const watch = watchRateWindowSql(t.db.$client);
+    const watch = watchRateWindowSql(t.deps.db.$client);
     try {
       now = new Date(start + 1_000);
-      const held = holdSql(t.db.$client, '"sources"."kind" = $2', "before");
+      const held = holdSql(t.deps.db.$client, '"sources"."kind" = $2', "before");
       const late = webhook();
       await held.reached;
       now = new Date(start + 1_005);
@@ -283,7 +346,7 @@ describe("source rate limits at high throughput", () => {
       assert.equal(await windowCount(hookId), 400);
 
       now = new Date(start + 2_000);
-      const capturedEarly = holdSql(t.db.$client, '"sources"."kind" = $2', "before");
+      const capturedEarly = holdSql(t.deps.db.$client, '"sources"."kind" = $2', "before");
       const refused = webhook();
       await capturedEarly.reached;
       now = new Date(start + 50_000);
@@ -295,13 +358,13 @@ describe("source rate limits at high throughput", () => {
       const direct = await createSource("direct-400", 400);
       const limiter = new SourceRateLimiter();
       watch.reset();
-      assert.equal((await limiter.take(t.db, direct.id, 400, new Date(start + 1_005))).ok, true);
-      assert.equal((await limiter.take(t.db, direct.id, 400, new Date(start + 1_000))).ok, true);
+      assert.equal((await limiter.take(t.deps.db, direct.id, 400, new Date(start + 1_005))).ok, true);
+      assert.equal((await limiter.take(t.deps.db, direct.id, 400, new Date(start + 1_000))).ok, true);
       assert.equal(watch.count, 1);
-      assert.equal((await limiter.take(t.db, direct.id, 400, new Date(start + 1_010))).ok, true);
-      assert.equal((await limiter.take(t.db, direct.id, 60_000, new Date(start + 1_011))).ok, true);
+      assert.equal((await limiter.take(t.deps.db, direct.id, 400, new Date(start + 1_010))).ok, true);
+      assert.equal((await limiter.take(t.deps.db, direct.id, 60_000, new Date(start + 1_011))).ok, true);
       const taken = [];
-      for (let i = 0; i < 397; i++) taken.push((await limiter.take(t.db, direct.id, 400, new Date(start + 1_020 + i))).ok);
+      for (let i = 0; i < 397; i++) taken.push((await limiter.take(t.deps.db, direct.id, 400, new Date(start + 1_020 + i))).ok);
       assert.equal(taken.filter(Boolean).length, 396);
       assert.equal(await windowCount(direct.id), 400);
     } finally {
@@ -313,16 +376,16 @@ describe("source rate limits at high throughput", () => {
     const { id } = await createSource("descending-60k", 60_000);
     const limiter = new SourceRateLimiter();
     const start = now.getTime();
-    const watch = watchRateWindowSql(t.db.$client);
+    const watch = watchRateWindowSql(t.deps.db.$client);
     try {
-      const burst = await Promise.all(Array.from({ length: 200 }, (_, i) => limiter.take(t.db, id, 60_000, new Date(start + 200 - i))));
+      const burst = await Promise.all(Array.from({ length: 200 }, (_, i) => limiter.take(t.deps.db, id, 60_000, new Date(start + 200 - i))));
       assert.equal(burst.filter((r) => r.ok).length, 200);
       assert.equal(watch.count, 1);
       assert.equal(await windowCount(id), 300);
       watch.reset();
-      for (let i = 0; i < 100; i++) assert.equal((await limiter.take(t.db, id, 60_000, new Date(start + i))).ok, true);
+      for (let i = 0; i < 100; i++) assert.equal((await limiter.take(t.deps.db, id, 60_000, new Date(start + i))).ok, true);
       assert.equal(watch.count, 0);
-      assert.equal((await limiter.take(t.db, id, 60_000, new Date(start + 300))).ok, true);
+      assert.equal((await limiter.take(t.deps.db, id, 60_000, new Date(start + 300))).ok, true);
       assert.equal(watch.count, 1);
     } finally {
       watch.restore();
@@ -332,7 +395,7 @@ describe("source rate limits at high throughput", () => {
   it("refills against the committed limit and enabled state when a PATCH lands during the refill", async () => {
     const stale = await createSource("stale-cap", 60_000);
     const a = createApp(t.deps), b = createApp(t.deps);
-    let held = holdSql(t.db.$client, "source_rate_windows", "before");
+    let held = holdSql(t.deps.db.$client, "source_rate_windows", "before");
     const paused = status(a, stale.key);
     await held.reached;
     assert.equal((await patch(stale.id, { rate_limit_per_minute: 500 })).status, 200);
@@ -346,7 +409,7 @@ describe("source rate limits at high throughput", () => {
 
     const lowered = await createSource("lowered-before-upsert", 60_000);
     const c = createApp(t.deps);
-    held = holdSql(t.db.$client, "source_rate_windows", "before");
+    held = holdSql(t.deps.db.$client, "source_rate_windows", "before");
     const first = status(c, lowered.key);
     await held.reached;
     assert.equal((await patch(lowered.id, { rate_limit_per_minute: 500 })).status, 200);
@@ -359,7 +422,7 @@ describe("source rate limits at high throughput", () => {
 
     const disabled = await createSource("disabled-before-upsert", 60_000);
     const d = createApp(t.deps);
-    held = holdSql(t.db.$client, "source_rate_windows", "before");
+    held = holdSql(t.deps.db.$client, "source_rate_windows", "before");
     const pending = status(d, disabled.key);
     await held.reached;
     assert.equal((await patch(disabled.id, { disabled: true })).status, 200);
@@ -380,7 +443,7 @@ describe("source rate limits at high throughput", () => {
     assert.equal((await patch(id, { disabled: true })).status, 200);
     assert.equal(await disabledAt(), at(1_000));
 
-    const held = holdSql(t.db.$client, '"sources"."workspace_id" = $2) limit', "after");
+    const held = holdSql(t.deps.db.$client, '"sources"."workspace_id" = $2) limit', "after");
     const delayed = patch(id, { disabled: true });
     await held.reached;
     now = new Date(start + 2_000);
@@ -417,7 +480,7 @@ describe("source disable on the real clock", () => {
     assert.equal((await patch({ disabled: true })).status, 200);
     assert.equal((await disabledAt())?.getTime(), first.getTime());
 
-    const held = holdSql(t.db.$client, 'update "sources"', "before");
+    const held = holdSql(t.deps.db.$client, 'update "sources"', "before");
     const delayed = patch({ disabled: true });
     await held.reached;
     assert.equal((await patch({ disabled: false })).json.disabled, false);

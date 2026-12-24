@@ -8,6 +8,7 @@ import { allowsIntegration, applyConsentGate, effectiveScope, personKeys, satisf
 import type { ArchwayEvent, ConsentCategory, ConsentScope } from "@archwayai/connections-spec";
 import { evaluateFilter } from "@archwayai/connections-sdk";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { currentRlsScope, runWithWorkspaceScope } from "./db/client.ts";
 import type { AnyAdapter, Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
 import { destinations, sources } from "./db/schema.ts";
@@ -22,12 +23,15 @@ export const PAIRED_BROWSER_PURCHASE_HOLD_REASON = "paired shop: browser purchas
 
 /** True when this workspace has an active signed commerce engine source (paired-shop mode). */
 export async function hasActiveEngineSource(deps: Deps, workspaceId: string): Promise<boolean> {
-  const [row] = await deps.db
-    .select({ id: sources.id })
-    .from(sources)
-    .where(and(eq(sources.workspaceId, workspaceId), eq(sources.kind, "engine"), isNull(sources.disabledAt), isNotNull(sources.hmacSecretSealed)))
-    .limit(1);
-  return row !== undefined;
+  const run = async () => {
+    const [row] = await deps.db
+      .select({ id: sources.id })
+      .from(sources)
+      .where(and(eq(sources.workspaceId, workspaceId), eq(sources.kind, "engine"), isNull(sources.disabledAt), isNotNull(sources.hmacSecretSealed)))
+      .limit(1);
+    return row !== undefined;
+  };
+  return currentRlsScope() ? run() : runWithWorkspaceScope(workspaceId, run);
 }
 
 /** A stored payload is an ArchwayEvent that passed validation at ingest and then the consent gate. The gate can remove fields validation required (an order id), so it is not parsed again. */
@@ -331,18 +335,21 @@ async function persistDeliveries(deps: Deps, values: DeliveryInsert[], opts: Rou
 
 /** Replay and per-destination routes share the same queue conflict rules as ingest. */
 export async function routeToDestination(deps: Deps, dest: DestinationRow, row: EventRow, opts: EventRouteOptions = {}): Promise<RouteDecision> {
-  const adapter = deps.adapters[dest.type];
-  if (!adapter) return { kind: "skipped", reason: `no adapter for type ${dest.type}` };
-  const now = nowOf(deps);
-  const event = storedEvent(row.payload);
-  const withdrawn = opts.withdrawn === undefined ? await withdrawalFor(deps, row.workspaceId, row.personKeys, row.occurredAt) : opts.withdrawn;
-  const isBrowserPurchase = row.trust < 2 && PURCHASE_EVENTS.has(row.eventName);
-  const pairedShop = isBrowserPurchase && !OBSERVATIONAL_DESTINATIONS.has(dest.type)
-    ? opts.pairedShop ?? await hasActiveEngineSource(deps, row.workspaceId)
-    : false;
-  const { decision, delivery } = planDelivery(adapter, dest, row, event, now, withdrawn, pairedShop);
-  if (delivery) await persistDeliveries(deps, [delivery], opts);
-  return decision;
+  const run = async (): Promise<RouteDecision> => {
+    const adapter = deps.adapters[dest.type];
+    if (!adapter) return { kind: "skipped", reason: `no adapter for type ${dest.type}` };
+    const now = nowOf(deps);
+    const event = storedEvent(row.payload);
+    const withdrawn = opts.withdrawn === undefined ? await withdrawalFor(deps, row.workspaceId, row.personKeys, row.occurredAt) : opts.withdrawn;
+    const isBrowserPurchase = row.trust < 2 && PURCHASE_EVENTS.has(row.eventName);
+    const pairedShop = isBrowserPurchase && !OBSERVATIONAL_DESTINATIONS.has(dest.type)
+      ? opts.pairedShop ?? await hasActiveEngineSource(deps, row.workspaceId)
+      : false;
+    const { decision, delivery } = planDelivery(adapter, dest, row, event, now, withdrawn, pairedShop);
+    if (delivery) await persistDeliveries(deps, [delivery], opts);
+    return decision;
+  };
+  return currentRlsScope() ? run() : runWithWorkspaceScope(row.workspaceId, run);
 }
 
 type EventToRoute = { row: EventRow; withdrawn: ConsentScope | null; pairedShop?: boolean };
@@ -350,48 +357,54 @@ type EventToRoute = { row: EventRow; withdrawn: ConsentScope | null; pairedShop?
 /** Routes events with distinct event IDs and preloaded consent to the supplied destinations. */
 export async function routeEvents(deps: Deps, eventsToRoute: readonly EventToRoute[], dests: readonly DestinationRow[], opts: RouteOptions = {}): Promise<Record<string, RouteDecision["kind"]>[]> {
   if (eventsToRoute.length === 0) return [];
-  const now = nowOf(deps);
-  const rowByEventId = new Map<string, EventRow>();
-  const toPlan: EventToPlan[] = eventsToRoute.map(({ row, withdrawn, pairedShop }) => {
-    rowByEventId.set(row.eventId, row);
-    return {
-      sourceId: row.sourceId,
-      eventId: row.eventId,
-      trust: row.trust,
-      personKeys: row.personKeys,
-      payload: row.payload,
-      withdrawn,
-      pairedShop,
-    };
-  });
-  const planned = planBatchDeliveries(deps, toPlan, dests, now);
-  const deliveriesToWrite: DeliveryInsert[] = planned.deliveries.map((d) => {
-    const row = rowByEventId.get(d.eventId)!;
-    return {
-      workspaceId: row.workspaceId,
-      destinationId: d.destinationId,
-      eventRowId: row.id,
-      eventId: d.eventId,
-      status: d.status,
-      trust: d.trust,
-      matchInputs: d.matchInputs,
-      orderingKey: d.orderingKey,
-      lastError: d.lastError,
-      nextAttemptAt: now,
-      createdAt: now,
-      updatedAt: now,
-    };
-  });
-  await persistDeliveries(deps, deliveriesToWrite, opts);
-  return planned.routed;
+  const run = async (): Promise<Record<string, RouteDecision["kind"]>[]> => {
+    const now = nowOf(deps);
+    const rowByEventId = new Map<string, EventRow>();
+    const toPlan: EventToPlan[] = eventsToRoute.map(({ row, withdrawn, pairedShop }) => {
+      rowByEventId.set(row.eventId, row);
+      return {
+        sourceId: row.sourceId,
+        eventId: row.eventId,
+        trust: row.trust,
+        personKeys: row.personKeys,
+        payload: row.payload,
+        withdrawn,
+        pairedShop,
+      };
+    });
+    const planned = planBatchDeliveries(deps, toPlan, dests, now);
+    const deliveriesToWrite: DeliveryInsert[] = planned.deliveries.map((d) => {
+      const row = rowByEventId.get(d.eventId)!;
+      return {
+        workspaceId: row.workspaceId,
+        destinationId: d.destinationId,
+        eventRowId: row.id,
+        eventId: d.eventId,
+        status: d.status,
+        trust: d.trust,
+        matchInputs: d.matchInputs,
+        orderingKey: d.orderingKey,
+        lastError: d.lastError,
+        nextAttemptAt: now,
+        createdAt: now,
+        updatedAt: now,
+      };
+    });
+    await persistDeliveries(deps, deliveriesToWrite, opts);
+    return planned.routed;
+  };
+  return currentRlsScope() ? run() : runWithWorkspaceScope(eventsToRoute[0]!.row.workspaceId, run);
 }
 
 /** Routes one stored event to every enabled destination of its workspace. */
 export async function routeEvent(deps: Deps, row: EventRow, known?: DestinationRow[], opts: EventRouteOptions = {}): Promise<Record<string, RouteDecision["kind"]>> {
-  const dests = known ?? await deps.db.select().from(destinations).where(and(eq(destinations.workspaceId, row.workspaceId), eq(destinations.enabled, true)));
-  const withdrawn = opts.withdrawn === undefined
-    ? await withdrawalFor(deps, row.workspaceId, row.personKeys, row.occurredAt) ?? null
-    : opts.withdrawn;
-  const pairedShop = row.trust < 2 && PURCHASE_EVENTS.has(row.eventName) ? opts.pairedShop ?? await hasActiveEngineSource(deps, row.workspaceId) : undefined;
-  return (await routeEvents(deps, [{ row, withdrawn, pairedShop }], dests, opts))[0]!;
+  const run = async (): Promise<Record<string, RouteDecision["kind"]>> => {
+    const dests = known ?? await deps.db.select().from(destinations).where(and(eq(destinations.workspaceId, row.workspaceId), eq(destinations.enabled, true)));
+    const withdrawn = opts.withdrawn === undefined
+      ? await withdrawalFor(deps, row.workspaceId, row.personKeys, row.occurredAt) ?? null
+      : opts.withdrawn;
+    const pairedShop = row.trust < 2 && PURCHASE_EVENTS.has(row.eventName) ? opts.pairedShop ?? await hasActiveEngineSource(deps, row.workspaceId) : undefined;
+    return (await routeEvents(deps, [{ row, withdrawn, pairedShop }], dests, opts))[0]!;
+  };
+  return currentRlsScope() ? run() : runWithWorkspaceScope(row.workspaceId, run);
 }

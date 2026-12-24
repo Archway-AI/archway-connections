@@ -15,6 +15,7 @@ import { sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
+import { currentRlsScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import type { Deps } from "../deps.ts";
@@ -358,26 +359,29 @@ async function setTraitReady(db: Db, workspaceId: string, key: string, ready: bo
 }
 
 export async function invalidateTrait(db: Db, workspaceId: string, key: string, now: string) {
-  await setTraitReady(db, workspaceId, key, false);
-  await db.execute(sql`
-    WITH deleted AS (
-      DELETE FROM cdp_profile_computed_traits WHERE workspace_id = ${workspaceId}::uuid AND trait_key = ${key}
-    )
-    UPDATE cdp_profiles
-    SET traits_cache = traits_cache - ${key}::text
-    WHERE workspace_id = ${workspaceId}::uuid AND traits_cache ? ${key}
-  `);
-  await invalidateTraitAudiences(db, workspaceId, key, now);
+  const run = async () => {
+    await setTraitReady(db, workspaceId, key, false);
+    await db.execute(sql`
+      WITH deleted AS (
+        DELETE FROM cdp_profile_computed_traits WHERE workspace_id = ${workspaceId}::uuid AND trait_key = ${key}
+      )
+      UPDATE cdp_profiles
+      SET traits_cache = traits_cache - ${key}::text
+      WHERE workspace_id = ${workspaceId}::uuid AND traits_cache ? ${key}
+    `);
+    await invalidateTraitAudiences(db, workspaceId, key, now);
+  };
+  return currentRlsScope() ? run() : runWithWorkspaceScope(workspaceId, run);
 }
 
 const traitColumns = sql`id, key, name, source_kind, event_name, entity_name, property_path, aggregation, "window", filter_json, enabled, updated_at`;
 
 async function withTraitLock<T>(deps: Deps, workspaceId: string, work: (db: Db) => Promise<T>) {
-  return inTransaction(deps, async ({ db }) => {
+  return runWithWorkspaceScope(workspaceId, () => inTransaction(deps, async ({ db }) => {
     await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(workspaceId)}, 0))`);
     await db.execute(sql`SET LOCAL TIME ZONE 'UTC'`);
     return work(db);
-  });
+  }));
 }
 
 export async function upsertTrait(

@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
 import { sql } from "drizzle-orm";
+import { runWithSystemScope } from "../src/db/client.ts";
 import { erasePerson } from "../src/lifecycle.ts";
 import { api, attrs, reset, startAttribution } from "./attribution-harness.ts";
 import type { ReadRow } from "./attribution-harness.ts";
@@ -21,13 +22,17 @@ after(async () => { await h.t.drop(); });
 
 /** Applies migration 0023 again over the rows that exist now: the tables of attribution are dropped, and the migration (with its backfill) runs. */
 async function reapplyMigration(): Promise<void> {
-  const run = (text: string) => h.t.deps.db.execute(sql.raw(text));
-  await run("drop view order_attribution_readable");
-  await run("drop function attribution_reach(uuid, text[])");
-  await run("drop table attribution_links");
-  await run("drop table attribution_refusals");
-  await run("drop table order_attribution");
-  for (const statement of readFileSync(new URL("../migrations/0023_order_attribution.sql", import.meta.url), "utf8").split("--> statement-breakpoint")) await run(statement);
+  await runWithSystemScope(async () => {
+    const run = (text: string) => h.t.runtimeDb.execute(sql.raw(text));
+    await run("drop view order_attribution_readable");
+    await run("drop function attribution_reach(uuid, text[])");
+    await run("drop table attribution_links");
+    await run("drop table attribution_refusals");
+    await run("drop table order_attribution");
+    for (const statement of readFileSync(new URL("../migrations/0023_order_attribution.sql", import.meta.url), "utf8").split("--> statement-breakpoint")) await run(statement);
+    await run("select public.archway_apply_workspace_rls()");
+    await run("select public.archway_force_workspace_rls()");
+  });
 }
 
 // The keys that an old event holds.

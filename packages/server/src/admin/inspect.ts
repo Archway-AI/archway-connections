@@ -1,5 +1,6 @@
 // Read side of the admin API: the event inspector, the delivery log and per-destination health. Nothing here returns a secret or a raw personal value.
 import { and, asc, desc, eq, inArray, lt, or, sql } from "drizzle-orm";
+import { runWithWorkspaceScope } from "../db/client.ts";
 import { matchesCommerceId } from "../db/commerce.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
@@ -26,120 +27,128 @@ export function maskEvent(payload: Record<string, unknown>): Record<string, unkn
 }
 
 export async function listEvents(deps: Deps, workspaceId: string, q: { sourceId?: string; destinationId?: string; eventName?: string; limit?: number }) {
-  const limit = Math.min(Math.max(q.limit ?? 50, 1), 200);
-  const where = and(eq(events.workspaceId, workspaceId), q.sourceId ? eq(events.sourceId, q.sourceId) : undefined, q.eventName ? eq(events.eventName, q.eventName) : undefined,
-    q.destinationId ? sql`exists (select 1 from deliveries d where d.event_row_id = ${events.id} and d.destination_id = ${q.destinationId})` : undefined);
-  const rows = await deps.db.select().from(events).where(where).orderBy(desc(events.receivedAt), desc(events.id)).limit(limit);
-  const ds = rows.length ? await deps.db.select().from(deliveries).where(inArray(deliveries.eventRowId, rows.map((r) => r.id))) : [];
-  return rows.map((r) => ({
-    id: r.id, event_id: r.eventId, event_name: r.eventName, source_id: r.sourceId, occurred_at: r.occurredAt, received_at: r.receivedAt, consent_scope: r.consentScope, payload: maskEvent(r.payload),
-    deliveries: ds.filter((d) => d.eventRowId === r.id && (!q.destinationId || d.destinationId === q.destinationId)).map((d) => ({ destination_id: d.destinationId, status: d.status, attempts: d.attempts, last_error: d.lastError })),
-  }));
+  return runWithWorkspaceScope(workspaceId, async () => {
+    const limit = Math.min(Math.max(q.limit ?? 50, 1), 200);
+    const where = and(eq(events.workspaceId, workspaceId), q.sourceId ? eq(events.sourceId, q.sourceId) : undefined, q.eventName ? eq(events.eventName, q.eventName) : undefined,
+      q.destinationId ? sql`exists (select 1 from deliveries d where d.event_row_id = ${events.id} and d.destination_id = ${q.destinationId})` : undefined);
+    const rows = await deps.db.select().from(events).where(where).orderBy(desc(events.receivedAt), desc(events.id)).limit(limit);
+    const ds = rows.length ? await deps.db.select().from(deliveries).where(inArray(deliveries.eventRowId, rows.map((r) => r.id))) : [];
+    return rows.map((r) => ({
+      id: r.id, event_id: r.eventId, event_name: r.eventName, source_id: r.sourceId, occurred_at: r.occurredAt, received_at: r.receivedAt, consent_scope: r.consentScope, payload: maskEvent(r.payload),
+      deliveries: ds.filter((d) => d.eventRowId === r.id && (!q.destinationId || d.destinationId === q.destinationId)).map((d) => ({ destination_id: d.destinationId, status: d.status, attempts: d.attempts, last_error: d.lastError })),
+    }));
+  });
 }
 
 export async function listLog(deps: Deps, workspaceId: string, q: { destinationId?: string; status?: string; eventId?: string; beforeId?: number; limit?: number }) {
-  const limit = Math.min(Math.max(q.limit ?? 100, 1), 500);
-  const rows = await deps.db.select().from(deliveryLog).where(and(
-    eq(deliveryLog.workspaceId, workspaceId), q.destinationId ? eq(deliveryLog.destinationId, q.destinationId) : undefined,
-    q.status ? sql`${deliveryLog.outcome} = ${q.status}` : undefined, q.eventId ? eq(deliveryLog.eventId, q.eventId) : undefined, q.beforeId ? lt(deliveryLog.id, q.beforeId) : undefined,
-  )).orderBy(desc(deliveryLog.id)).limit(limit);
-  return { entries: rows, next_before_id: rows.length === limit ? rows.at(-1)!.id : null };
+  return runWithWorkspaceScope(workspaceId, async () => {
+    const limit = Math.min(Math.max(q.limit ?? 100, 1), 500);
+    const rows = await deps.db.select().from(deliveryLog).where(and(
+      eq(deliveryLog.workspaceId, workspaceId), q.destinationId ? eq(deliveryLog.destinationId, q.destinationId) : undefined,
+      q.status ? sql`${deliveryLog.outcome} = ${q.status}` : undefined, q.eventId ? eq(deliveryLog.eventId, q.eventId) : undefined, q.beforeId ? lt(deliveryLog.id, q.beforeId) : undefined,
+    )).orderBy(desc(deliveryLog.id)).limit(limit);
+    return { entries: rows, next_before_id: rows.length === limit ? rows.at(-1)!.id : null };
+  });
 }
 
 export async function destinationHealth(deps: Deps, workspaceId: string, destinationId: string, hours: number) {
-  const sinceIso = new Date(nowOf(deps).getTime() - hours * 3_600_000).toISOString();
-  const res = await deps.db.execute<{
-    type: string;
-    enabled: boolean;
-    test_mode: boolean;
-    needs_reauth_at: string | Date | null;
-    paused_reason: string | null;
-    counts: Record<string, number> | null;
-    match_inputs_present: Record<string, number> | null;
-    last_error: { at: string; outcome: string; message: string | null; http_status: number | null } | null;
-    last_success_at: string | Date | null;
-  }>(sql`
-    with dest as (
-      select id, type, enabled, test_mode, needs_reauth_at, paused_reason
-      from destinations
-      where id = ${destinationId}::uuid and workspace_id = ${workspaceId}::uuid
-      limit 1
-    ),
-    window_rows as (
-      select d.status, d.match_inputs
-      from deliveries d
-      join dest on dest.id = d.destination_id
-      where d.created_at >= ${sinceIso}::timestamptz
-    ),
-    status_counts as (
-      select status, count(*)::int as n from window_rows group by status
-    ),
-    input_counts as (
-      select name, count(*)::int as n
-      from window_rows w, unnest(w.match_inputs) as name
-      where w.status in ('delivered', 'pending', 'in_flight')
-      group by name
-      order by name
-    )
-    select
-      dest.type, dest.enabled, dest.test_mode, dest.needs_reauth_at, dest.paused_reason,
-      coalesce((select jsonb_object_agg(status, n) from status_counts), '{}'::jsonb) as counts,
-      coalesce((select jsonb_object_agg(name, n order by name) from input_counts), '{}'::jsonb) as match_inputs_present,
-      (select jsonb_build_object('at', l.created_at, 'outcome', l.outcome, 'message', l.error, 'http_status', l.response_status)
-       from delivery_log l
-       where l.destination_id = dest.id and l.outcome in ('retry', 'dropped', 'dead', 'reauth')
-       order by l.id desc limit 1) as last_error,
-      (select d.delivered_at
-       from deliveries d
-       where d.destination_id = dest.id and d.status = 'delivered'
-       order by d.delivered_at desc limit 1) as last_success_at
-    from dest`);
-  const row = res.rows[0];
-  if (!row) return null;
-  const by = row.counts ?? {};
-  const delivered = by.delivered ?? 0;
-  const failed = (by.dead ?? 0) + (by.dropped ?? 0);
-  const withInputs = delivered + (by.pending ?? 0) + (by.in_flight ?? 0);
-  const presentEntries = Object.entries(row.match_inputs_present ?? {}).sort(([a], [b]) => a.localeCompare(b));
-  return {
-    destination_id: destinationId,
-    type: row.type,
-    enabled: row.enabled,
-    test_mode: row.test_mode,
-    window_hours: hours,
-    needs_reauth: row.needs_reauth_at !== null,
-    paused: row.paused_reason !== null,
-    paused_reason: row.paused_reason,
-    counts: by,
-    success_rate: delivered + failed === 0 ? null : delivered / (delivered + failed),
-    queue: { pending: by.pending ?? 0, in_flight: by.in_flight ?? 0 },
-    last_error: row.last_error
-      ? { at: new Date(row.last_error.at), outcome: row.last_error.outcome, message: row.last_error.message, http_status: row.last_error.http_status }
-      : null,
-    last_success_at: row.last_success_at ? new Date(row.last_success_at) : null,
-    /** Per identity input (for Meta: em, ph, fn, ln, ct, st, zp, country, external_id, client_ip_address, client_user_agent, fbc, fbp): how many sendable events carried it. */
-    match_inputs: { events: withInputs, present: Object.fromEntries(presentEntries) },
-  };
+  return runWithWorkspaceScope(workspaceId, async () => {
+    const sinceIso = new Date(nowOf(deps).getTime() - hours * 3_600_000).toISOString();
+    const res = await deps.db.execute<{
+      type: string;
+      enabled: boolean;
+      test_mode: boolean;
+      needs_reauth_at: string | Date | null;
+      paused_reason: string | null;
+      counts: Record<string, number> | null;
+      match_inputs_present: Record<string, number> | null;
+      last_error: { at: string; outcome: string; message: string | null; http_status: number | null } | null;
+      last_success_at: string | Date | null;
+    }>(sql`
+      with dest as (
+        select id, type, enabled, test_mode, needs_reauth_at, paused_reason
+        from destinations
+        where id = ${destinationId}::uuid and workspace_id = ${workspaceId}::uuid
+        limit 1
+      ),
+      window_rows as (
+        select d.status, d.match_inputs
+        from deliveries d
+        join dest on dest.id = d.destination_id
+        where d.created_at >= ${sinceIso}::timestamptz
+      ),
+      status_counts as (
+        select status, count(*)::int as n from window_rows group by status
+      ),
+      input_counts as (
+        select name, count(*)::int as n
+        from window_rows w, unnest(w.match_inputs) as name
+        where w.status in ('delivered', 'pending', 'in_flight')
+        group by name
+        order by name
+      )
+      select
+        dest.type, dest.enabled, dest.test_mode, dest.needs_reauth_at, dest.paused_reason,
+        coalesce((select jsonb_object_agg(status, n) from status_counts), '{}'::jsonb) as counts,
+        coalesce((select jsonb_object_agg(name, n order by name) from input_counts), '{}'::jsonb) as match_inputs_present,
+        (select jsonb_build_object('at', l.created_at, 'outcome', l.outcome, 'message', l.error, 'http_status', l.response_status)
+         from delivery_log l
+         where l.destination_id = dest.id and l.outcome in ('retry', 'dropped', 'dead', 'reauth')
+         order by l.id desc limit 1) as last_error,
+        (select d.delivered_at
+         from deliveries d
+         where d.destination_id = dest.id and d.status = 'delivered'
+         order by d.delivered_at desc limit 1) as last_success_at
+      from dest`);
+    const row = res.rows[0];
+    if (!row) return null;
+    const by = row.counts ?? {};
+    const delivered = by.delivered ?? 0;
+    const failed = (by.dead ?? 0) + (by.dropped ?? 0);
+    const withInputs = delivered + (by.pending ?? 0) + (by.in_flight ?? 0);
+    const presentEntries = Object.entries(row.match_inputs_present ?? {}).sort(([a], [b]) => a.localeCompare(b));
+    return {
+      destination_id: destinationId,
+      type: row.type,
+      enabled: row.enabled,
+      test_mode: row.test_mode,
+      window_hours: hours,
+      needs_reauth: row.needs_reauth_at !== null,
+      paused: row.paused_reason !== null,
+      paused_reason: row.paused_reason,
+      counts: by,
+      success_rate: delivered + failed === 0 ? null : delivered / (delivered + failed),
+      queue: { pending: by.pending ?? 0, in_flight: by.in_flight ?? 0 },
+      last_error: row.last_error
+        ? { at: new Date(row.last_error.at), outcome: row.last_error.outcome, message: row.last_error.message, http_status: row.last_error.http_status }
+        : null,
+      last_success_at: row.last_success_at ? new Date(row.last_success_at) : null,
+      /** Per identity input (for Meta: em, ph, fn, ln, ct, st, zp, country, external_id, client_ip_address, client_user_agent, fbc, fbp): how many sendable events carried it. */
+      match_inputs: { events: withInputs, present: Object.fromEntries(presentEntries) },
+    };
+  });
 }
 
 export async function listEngineRejections(deps: Deps, workspaceId: string, q: { orderId?: string; limit?: number } = {}) {
-  const limit = Math.min(Math.max(q.limit ?? 50, 1), 200);
-  const rows = await deps.db
-    .select()
-    .from(engineRejections)
-    .where(and(eq(engineRejections.workspaceId, workspaceId), q.orderId ? eq(engineRejections.orderId, q.orderId) : undefined))
-    .orderBy(desc(engineRejections.createdAt), desc(engineRejections.id))
-    .limit(limit);
-  return rows.map((r) => ({
-    id: r.id,
-    source_id: r.sourceId,
-    topic: r.topic,
-    code: r.code,
-    error: r.error,
-    order_id: r.orderId,
-    refund_id: r.refundId,
-    created_at: r.createdAt,
-  }));
+  return runWithWorkspaceScope(workspaceId, async () => {
+    const limit = Math.min(Math.max(q.limit ?? 50, 1), 200);
+    const rows = await deps.db
+      .select()
+      .from(engineRejections)
+      .where(and(eq(engineRejections.workspaceId, workspaceId), q.orderId ? eq(engineRejections.orderId, q.orderId) : undefined))
+      .orderBy(desc(engineRejections.createdAt), desc(engineRejections.id))
+      .limit(limit);
+    return rows.map((r) => ({
+      id: r.id,
+      source_id: r.sourceId,
+      topic: r.topic,
+      code: r.code,
+      error: r.error,
+      order_id: r.orderId,
+      refund_id: r.refundId,
+      created_at: r.createdAt,
+    }));
+  });
 }
 
 const TRACE_SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -207,6 +216,7 @@ function safeTracePayload(payload: Record<string, unknown>): Record<string, unkn
  * per-destination delivery outcomes/match input names/reasons, and any permanent/pending engine rejections.
  */
 export async function traceOrder(deps: Deps, workspaceId: string, orderId: string) {
+  return runWithWorkspaceScope(workspaceId, async () => {
   // Exact properties.order_id match when present; consent-gated rows (where properties.order_id was stripped) match unambiguously via exact purchase_<orderId> or refund_<orderId>_<properties.refund_id>.
   const [pairedShop, eventRows, rejectionRows] = await Promise.all([
     hasActiveEngineSource(deps, workspaceId),
@@ -335,4 +345,5 @@ export async function traceOrder(deps: Deps, workspaceId: string, orderId: strin
       created_at: r.createdAt,
     })),
   };
+  });
 }

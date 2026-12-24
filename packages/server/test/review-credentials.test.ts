@@ -59,7 +59,7 @@ describe("M7: the worker pauses a destination whose credentials are missing", ()
     assert.match(health.json.paused_reason, /missing credentials/);
     const noref = await t.call("GET", `/admin/v1/workspaces/${n.slug}/destinations`, { admin: true });
     assert.match(noref.json[0].paused_reason, /credential_ref/);
-    const rows = await t.deps.db.select().from(deliveries).where(eq(deliveries.destinationId, g.dests.ads!));
+    const rows = await t.db.select().from(deliveries).where(eq(deliveries.destinationId, g.dests.ads!));
     assert.equal(rows.length, 1);
     assert.equal(rows[0]!.status, "pending");
     assert.equal(rows[0]!.attempts, 0);

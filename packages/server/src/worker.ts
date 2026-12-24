@@ -12,6 +12,7 @@ import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { MissingCredentials, makeScrubber, scrubDeep } from "@archwayai/connections-sdk";
 import type { DeliveryError, ErrorClass, HttpRecord, ItemOutcome, MappedItem } from "@archwayai/connections-sdk";
 import { and, eq, isNull, sql } from "drizzle-orm";
+import { runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
 import type { Db } from "./db/client.ts";
 import type { AnyAdapter, Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
@@ -425,7 +426,9 @@ async function runDestinationCycleWithSnapshot(
   const renew = setInterval(() => {
     const t = nowFn();
     const until = new Date(t.getTime() + s.leaseMs);
-    deps.db.update(deliveries).set({ lockedUntil: until, nextAttemptAt: until, updatedAt: t }).where(and(eq(deliveries.leaseToken, claimed.token), eq(deliveries.status, "in_flight"))).then(
+    runWithWorkspaceScope(dest.workspaceId, () =>
+      deps.db.update(deliveries).set({ lockedUntil: until, nextAttemptAt: until, updatedAt: t }).where(and(eq(deliveries.leaseToken, claimed.token), eq(deliveries.status, "in_flight"))),
+    ).then(
       (r) => { m?.inc("connections_lease_renewals_total", "Lease renewals for rows whose send was still running.", labels, r.rowCount ?? 0); },
       (e: unknown) => deps.log?.({ level: "warn", msg: "lease renewal failed", ...errorFacts(e) }));
   }, Math.max(10, Math.floor(s.leaseMs / 3)));
@@ -439,13 +442,18 @@ async function runDestinationCycleWithSnapshot(
 /** One cycle for one destination. Returns what it did and, when it did nothing, how long to wait before looking again. */
 export async function runDestinationCycle(deps: Deps, destinationId: string, opts: WorkerOptions = {}): Promise<CycleOutcome> {
   const lookedAt = nowOf(deps);
-  const [destRow] = await deps.db
-    .select(destinationSnapshotSelect(lookedAt.toISOString()))
-    .from(destinations)
-    .leftJoin(rateBuckets, eq(rateBuckets.destinationId, destinations.id))
-    .leftJoin(destinationRuntime, eq(destinationRuntime.destinationId, destinations.id))
-    .where(eq(destinations.id, destinationId));
-  return runDestinationCycleWithSnapshot(deps, destRow, lookedAt, opts);
+  const [destRow] = await runWithSystemScope(() =>
+    deps.db
+      .select(destinationSnapshotSelect(lookedAt.toISOString()))
+      .from(destinations)
+      .leftJoin(rateBuckets, eq(rateBuckets.destinationId, destinations.id))
+      .leftJoin(destinationRuntime, eq(destinationRuntime.destinationId, destinations.id))
+      .where(eq(destinations.id, destinationId)),
+  );
+  if (!destRow) return runDestinationCycleWithSnapshot(deps, undefined, lookedAt, opts);
+  return runWithWorkspaceScope(destRow.dest.workspaceId, () =>
+    runDestinationCycleWithSnapshot(deps, destRow, lookedAt, opts),
+  );
 }
 
 /** How often a paused destination looks again for its credentials. */
@@ -803,13 +811,19 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
 export async function runWorkerOnce(deps: Deps, opts: WorkerOptions = {}): Promise<WorkerResult> {
   const total = emptyResult();
   const lookedAt = nowOf(deps);
-  const destRows = await deps.db
-    .select(destinationSnapshotSelect(lookedAt.toISOString()))
-    .from(destinations)
-    .leftJoin(rateBuckets, eq(rateBuckets.destinationId, destinations.id))
-    .leftJoin(destinationRuntime, eq(destinationRuntime.destinationId, destinations.id))
-    .where(eq(destinations.enabled, true));
-  const outcomes = await Promise.all(destRows.map((row) => runDestinationCycleWithSnapshot(deps, row, lookedAt, opts)));
+  const destRows = await runWithSystemScope(() =>
+    deps.db
+      .select(destinationSnapshotSelect(lookedAt.toISOString()))
+      .from(destinations)
+      .leftJoin(rateBuckets, eq(rateBuckets.destinationId, destinations.id))
+      .leftJoin(destinationRuntime, eq(destinationRuntime.destinationId, destinations.id))
+      .where(eq(destinations.enabled, true)),
+  );
+  const outcomes = await Promise.all(
+    destRows.map((row) =>
+      runWithWorkspaceScope(row.dest.workspaceId, () => runDestinationCycleWithSnapshot(deps, row, lookedAt, opts)),
+    ),
+  );
   for (const o of outcomes) add(total, o.result);
   return total;
 }
@@ -859,7 +873,9 @@ export async function workerLoop(deps: Deps, opts: WorkerOptions & { pollMs?: nu
 
   while (!opts.signal?.aborted) {
     try {
-      const enabled = await deps.db.select({ id: destinations.id }).from(destinations).where(eq(destinations.enabled, true));
+      const enabled = await runWithSystemScope(() =>
+        deps.db.select({ id: destinations.id }).from(destinations).where(eq(destinations.enabled, true)),
+      );
       for (const d of enabled) if (!loops.has(d.id)) loops.set(d.id, destinationLoop(d.id).finally(() => { loops.delete(d.id); state.activeDestinations = loops.size; }));
       state.activeDestinations = loops.size;
       state.lastCycleAt = new Date();

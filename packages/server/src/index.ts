@@ -2,14 +2,19 @@ export { createApp, isAdminSurfacePath, isProbeSurfacePath } from "./app.ts";
 export { depsFromEnv, numFromEnv, workerOptionsFromEnv } from "./config.ts";
 export {
   createDb,
+  currentRlsScope,
+  rlsScopeSql,
   runCdpMigrations,
   runMigrations,
+  runWithSystemScope,
+  runWithWorkspaceScope,
   SYSTEM_SCOPE_GUC,
+  withScopedClient,
   withSystemScope,
   withWorkspaceScope,
   WORKSPACE_ID_GUC,
 } from "./db/client.ts";
-export type { Db, DbTransactionConfig, DbTx } from "./db/client.ts";
+export type { Db, DbTransactionConfig, DbTx, RlsScope, ScopedClientOptions } from "./db/client.ts";
 export type { Deps, PgReadinessPool } from "./deps.ts";
 export { hasDuplicateRawAuthorizationHeader, startConnectionsServer } from "./http-server.ts";
 export type { StartConnectionsServerOptions, StartedConnectionsServer } from "./http-server.ts";

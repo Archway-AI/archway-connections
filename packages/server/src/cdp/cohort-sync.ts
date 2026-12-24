@@ -5,6 +5,7 @@ import { sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import type { Pool } from "pg";
 import { z } from "zod";
+import { currentRlsScope, rlsScopeSql, runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import type { Deps } from "../deps.ts";
 import { seal, sha256Hex, unseal } from "../secrets.ts";
@@ -164,7 +165,9 @@ export async function reconcileCohorts(client: Client, deps: Deps, ws: string, g
 
 export async function revokeCohorts(tx: Deps, ws: string, ids: readonly string[]) {
   if (!ids.length) return;
-  await tx.db.execute(sql`SELECT cdp_revoke_members(${ws}::uuid,${sql.param(ids)}::uuid[],${nowOf(tx).toISOString()}::timestamptz)`);
+  const run = () => tx.db.execute(sql`SELECT cdp_revoke_members(${ws}::uuid,${sql.param(ids)}::uuid[],${nowOf(tx).toISOString()}::timestamptz)`);
+  if (currentRlsScope()) await run();
+  else await runWithWorkspaceScope(ws, run);
 }
 
 // The transaction holds the sync lock through one bounded request. Revocation
@@ -265,69 +268,89 @@ async function sendNext(client: Client, deps: Deps, sync: Sync, regularDue: bool
 }
 
 export async function runCohortSync(deps: Deps, ws: string, id: string, trigger: "manual" | "cron" = "manual") {
-  // A due run can span multiple transactions. An urgent-only wake-up never
-  // advances the regular schedule or sends newly queued normal work early.
-  let regularDue: boolean | undefined;
-  const counts = { delivered: 0, pending: 0, dead_letter: 0 };
-  const client = await (deps.db.$client as Pool).connect();
-  try {
-    for (let batch = 0; batch < 20; batch++) {
-      await client.query("BEGIN");
-      const result = await client.query<Sync>(
-        "SELECT * FROM cdp_audience_syncs WHERE workspace_id=$1 AND id=$2 FOR UPDATE SKIP LOCKED",
-        [ws, id],
-      );
-      const sync = result.rows[0];
-      if (!sync) {
-        await client.query("ROLLBACK");
-        const found = await client.query("SELECT 1 FROM cdp_audience_syncs WHERE workspace_id=$1 AND id=$2", [ws, id]);
-        return found.rowCount ? counts : null;
+  return runWithWorkspaceScope(ws, async () => {
+    // A due run can span multiple transactions. An urgent-only wake-up never
+    // advances the regular schedule or sends newly queued normal work early.
+    let regularDue: boolean | undefined;
+    const counts = { delivered: 0, pending: 0, dead_letter: 0 };
+    const scopeSql = rlsScopeSql({ kind: "workspace", workspaceId: ws });
+    const client = await (deps.db.$client as Pool).connect();
+    let inTx = false;
+    let broken = false;
+    try {
+      for (let batch = 0; batch < 20; batch++) {
+        await client.query(`BEGIN; SELECT ${scopeSql}`);
+        inTx = true;
+        const result = await client.query<Sync>(
+          "SELECT * FROM cdp_audience_syncs WHERE workspace_id=$1 AND id=$2 FOR UPDATE SKIP LOCKED",
+          [ws, id],
+        );
+        const sync = result.rows[0];
+        if (!sync) {
+          // Check existence inside the workspace-scoped transaction before rolling back so lock contention
+          // does not run an unscoped query (which would fail closed under FORCE RLS and return a false 404).
+          const found = await client.query("SELECT 1 FROM cdp_audience_syncs WHERE workspace_id=$1 AND id=$2", [ws, id]);
+          await client.query("ROLLBACK");
+          inTx = false;
+          return found.rowCount ? counts : null;
+        }
+        const checkedAt = nowOf(deps);
+        regularDue ??= trigger === "manual" || !sync.last_synced_at ||
+          sync.last_synced_at.getTime() + sync.schedule_minutes * 60_000 <= checkedAt.getTime();
+        const sent = await sendNext(client, deps, sync, regularDue);
+        if (regularDue) {
+          await client.query("UPDATE cdp_audience_syncs SET last_synced_at=$3 WHERE workspace_id=$1 AND id=$2", [ws, id, checkedAt]);
+        }
+        await client.query("COMMIT");
+        inTx = false;
+        if (!sent) break;
+        counts.delivered += sent.delivered;
+        counts[sent.failureStatus] += sent.failures;
       }
-      const checkedAt = nowOf(deps);
-      regularDue ??= trigger === "manual" || !sync.last_synced_at ||
-        sync.last_synced_at.getTime() + sync.schedule_minutes * 60_000 <= checkedAt.getTime();
-      const sent = await sendNext(client, deps, sync, regularDue);
-      if (regularDue) {
-        await client.query("UPDATE cdp_audience_syncs SET last_synced_at=$3 WHERE workspace_id=$1 AND id=$2", [ws, id, checkedAt]);
+      return counts;
+    } catch (error) {
+      if (inTx) {
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          broken = true;
+        }
+      } else {
+        broken = true;
       }
-      await client.query("COMMIT");
-      if (!sent) break;
-      counts.delivered += sent.delivered;
-      counts[sent.failureStatus] += sent.failures;
+      throw error;
+    } finally {
+      client.release(broken);
     }
-    return counts;
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
+  });
 }
 
 export async function runDueCohortSyncs(deps: Deps) {
   const now = nowOf(deps).toISOString();
-  const due = await deps.db.execute<{ workspace_id: string; id: string }>(sql`
-    WITH candidates AS (
-      SELECT s.workspace_id, s.id, o.priority, o.next_attempt_at FROM cdp_audience_syncs s
-      JOIN cdp_cohort_outbox o ON o.workspace_id=s.workspace_id AND o.sync_id=s.id
-      WHERE o.status='pending' AND o.next_attempt_at<=${now}
-        AND (o.priority='urgent' OR o.attempts>0 OR s.last_synced_at IS NULL
-          OR s.last_synced_at+make_interval(mins=>s.schedule_minutes)<=${now})
-      UNION ALL
-      -- Look at live permission even on an idle sync. Router withdrawals and
-      -- ledger decisions can become effective long after their original write.
-      SELECT s.workspace_id,s.id,'urgent',${now}::timestamptz FROM cdp_audience_syncs s
-      WHERE EXISTS (
-        SELECT 1 FROM cdp_sync_members m
-        LEFT JOIN cdp_sync_candidates(s.workspace_id,s.audience_id,${now},
-          (s.config_json->>'allow_email')::boolean,(s.config_json->>'allow_phone')::boolean,
-          s.config_json->>'external_id_field',s.id) c USING(profile_id)
-        WHERE m.workspace_id=s.workspace_id AND m.sync_id=s.id
-          AND (c.in_audience IS NOT TRUE OR c.digest IS DISTINCT FROM m.payload_digest)
+  const due = await runWithSystemScope(() =>
+    deps.db.execute<{ workspace_id: string; id: string }>(sql`
+      WITH candidates AS (
+        SELECT s.workspace_id, s.id, o.priority, o.next_attempt_at FROM cdp_audience_syncs s
+        JOIN cdp_cohort_outbox o ON o.workspace_id=s.workspace_id AND o.sync_id=s.id
+        WHERE o.status='pending' AND o.next_attempt_at<=${now}
+          AND (o.priority='urgent' OR o.attempts>0 OR s.last_synced_at IS NULL
+            OR s.last_synced_at+make_interval(mins=>s.schedule_minutes)<=${now})
+        UNION ALL
+        -- Look at live permission even on an idle sync. Router withdrawals and
+        -- ledger decisions can become effective long after their original write.
+        SELECT s.workspace_id,s.id,'urgent',${now}::timestamptz FROM cdp_audience_syncs s
+        WHERE EXISTS (
+          SELECT 1 FROM cdp_sync_members m
+          LEFT JOIN cdp_sync_candidates(s.workspace_id,s.audience_id,${now},
+            (s.config_json->>'allow_email')::boolean,(s.config_json->>'allow_phone')::boolean,
+            s.config_json->>'external_id_field',s.id) c USING(profile_id)
+          WHERE m.workspace_id=s.workspace_id AND m.sync_id=s.id
+            AND (c.in_audience IS NOT TRUE OR c.digest IS DISTINCT FROM m.payload_digest)
+        )
       )
-    )
-    SELECT workspace_id,id FROM candidates GROUP BY workspace_id,id
-    ORDER BY max(priority) DESC,min(next_attempt_at),id LIMIT 25`);
+      SELECT workspace_id,id FROM candidates GROUP BY workspace_id,id
+      ORDER BY max(priority) DESC,min(next_attempt_at),id LIMIT 25`),
+  );
   let failed = 0;
   for (const sync of due.rows) {
     try {

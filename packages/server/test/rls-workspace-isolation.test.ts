@@ -1,21 +1,41 @@
-// PostgreSQL 18 two-step Row Level Security (ENABLE + opt-in FORCE), scope helpers, and least-privilege runtime role verification.
+// PostgreSQL 18 Step 2 FORCE Row Level Security, scope helpers, subtle-trap regressions, and least-privilege runtime role verification.
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
 import { sql } from "drizzle-orm";
 import pg from "pg";
+import { createApp } from "../src/app.ts";
+import { runCohortSync } from "../src/cdp/cohort-sync.ts";
 import {
   createDb,
   runCdpMigrations,
   runMigrations,
+  runWithWorkspaceScope,
   withSystemScope,
   withWorkspaceScope,
 } from "../src/db/client.ts";
-import { createTestDb } from "./helpers.ts";
+import { sources } from "../src/db/schema.ts";
+import { signShopifyShellRequest } from "../src/sources/shopify-shell-bridge.ts";
+import { runWorkerOnce } from "../src/worker.ts";
+import {
+  ADMIN_KEY,
+  SECRET_KEY,
+  createTestApp,
+  createTestDb,
+  evt,
+  fakeAdapter,
+  fakeVendor,
+  fixtureCredentials,
+  seedWorkspace,
+} from "./helpers.ts";
 
 const MIGRATION_0024_SQL = readFileSync(
   new URL("../migrations/0024_workspace_force_rls.sql", import.meta.url),
+  "utf8",
+);
+const MIGRATION_0025_SQL = readFileSync(
+  new URL("../migrations/0025_enable_force_rls.sql", import.meta.url),
   "utf8",
 );
 const SETUP_APP_ROLE_SQL = readFileSync(
@@ -37,14 +57,17 @@ function roleUrl(baseUrl: string, role: string, password: string): string {
   return u.toString();
 }
 
-describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and workspace scope helpers", () => {
-  it("enables RLS on all core tables without forcing on migration, then forces RLS idempotently via archway_force_workspace_rls()", async (ctx) => {
+describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scope helpers", () => {
+  it("enables and forces RLS on all core tables out of the box after migration 0025, idempotently", async (ctx) => {
     const t = await createTestDb({ cdpEnabled: false });
     ctx.after(() => t.drop());
 
-    // Idempotent re-run via both Drizzle migrator and direct SQL execution.
-    await runMigrations(t.db);
+    // Idempotent re-run via Drizzle migrator, 0024, 0025, and direct helper calls.
+    await runMigrations(t.runtimeDb);
     await t.pool.query(MIGRATION_0024_SQL);
+    for (const stmt of MIGRATION_0025_SQL.split("--> statement-breakpoint")) {
+      if (stmt.trim()) await t.pool.query(stmt);
+    }
 
     const queryCoreTables = () =>
       t.pool.query<{
@@ -65,15 +88,15 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
         ORDER BY t.tablename
       `);
 
-    const step1 = await queryCoreTables();
-    assert.ok(step1.rows.length >= 30, `expected at least 30 core tables, got ${step1.rows.length}`);
-    const coreTableNames = new Set(step1.rows.map((r) => r.tablename));
+    const core = await queryCoreTables();
+    assert.ok(core.rows.length >= 30, `expected at least 30 core tables, got ${core.rows.length}`);
+    const coreTableNames = new Set(core.rows.map((r) => r.tablename));
     for (const attributionTable of ["order_attribution", "attribution_refusals", "attribution_links"]) {
       assert.ok(coreTableNames.has(attributionTable), `expected ${attributionTable} in core tables`);
     }
-    for (const row of step1.rows) {
+    for (const row of core.rows) {
       assert.equal(row.relrowsecurity, true, `RLS not enabled on core table ${row.tablename}`);
-      assert.equal(row.relforcerowsecurity, false, `FORCE RLS must not be applied automatically by 0024 on ${row.tablename}`);
+      assert.equal(row.relforcerowsecurity, true, `FORCE RLS not enabled on core table ${row.tablename}`);
       assert.ok(row.policy_count >= 1, `missing RLS policy on core table ${row.tablename}`);
     }
 
@@ -91,24 +114,25 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
       );
     }
 
-    // Step 2: explicit opt-in FORCE RLS is idempotent across all core tables.
-    await t.pool.query("SELECT public.archway_force_workspace_rls()");
+    // Re-running helper functions remains idempotent and never downgrades FORCE RLS.
+    await t.pool.query("SELECT public.archway_apply_workspace_rls()");
     await t.pool.query("SELECT public.archway_force_workspace_rls()");
 
-    const step2 = await queryCoreTables();
-    assert.equal(step2.rows.length, step1.rows.length);
-    for (const row of step2.rows) {
+    const rechecked = await queryCoreTables();
+    assert.equal(rechecked.rows.length, core.rows.length);
+    for (const row of rechecked.rows) {
       assert.equal(row.relrowsecurity, true, `RLS must remain enabled on core table ${row.tablename}`);
-      assert.equal(row.relforcerowsecurity, true, `FORCE RLS not enabled on core table ${row.tablename}`);
+      assert.equal(row.relforcerowsecurity, true, `FORCE RLS must remain enabled on core table ${row.tablename}`);
       assert.ok(row.policy_count >= 1, `missing RLS policy on core table ${row.tablename}`);
     }
   });
 
-  it("enables RLS on all 66 core+CDP tables and 6 security_invoker views, then forces RLS idempotently via archway_force_workspace_rls()", async (ctx) => {
-    const t = await createTestDb({ cdpEnabled: true });
+  it("enables and forces RLS on all 66 core+CDP tables and 6 security_invoker views out of the box and after later CDP upgrade", async (ctx) => {
+    // Regression (c): start with a core-only DB (already forced by 0025), then upgrade with runCdpMigrations().
+    const t = await createTestDb({ cdpEnabled: false });
     ctx.after(() => t.drop());
 
-    const assertAllProtected = async (phase: string, expectedForced: boolean) => {
+    const assertAllProtected = async (phase: string, minTables: number, expectCdpViews: boolean) => {
       const tables = await t.pool.query<{
         tablename: string;
         relrowsecurity: boolean;
@@ -128,29 +152,30 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
         ORDER BY t.tablename
       `);
 
-      assert.ok(tables.rows.length >= 66, `[${phase}] expected at least 66 core+CDP tables, got ${tables.rows.length}`);
+      assert.ok(tables.rows.length >= minTables, `[${phase}] expected at least ${minTables} tables, got ${tables.rows.length}`);
       const allTableNames = new Set(tables.rows.map((r) => r.tablename));
       for (const attributionTable of ["order_attribution", "attribution_refusals", "attribution_links"]) {
-        assert.ok(allTableNames.has(attributionTable), `[${phase}] expected ${attributionTable} in core+CDP tables`);
+        assert.ok(allTableNames.has(attributionTable), `[${phase}] expected ${attributionTable} in tables`);
       }
       for (const row of tables.rows) {
         assert.equal(row.relrowsecurity, true, `[${phase}] RLS not enabled on table ${row.tablename}`);
-        assert.equal(
-          row.relforcerowsecurity,
-          expectedForced,
-          `[${phase}] expected relforcerowsecurity=${expectedForced} on table ${row.tablename}`,
-        );
+        assert.equal(row.relforcerowsecurity, true, `[${phase}] FORCE RLS not enabled on table ${row.tablename}`);
         assert.ok(row.policy_count >= 1, `[${phase}] missing RLS policy on table ${row.tablename}`);
       }
 
-      const expectedViews = [
-        ["public", "consent_withdrawal_times"],
-        ["public", "order_attribution_readable"],
-        ["public", "cdp_effective_consent"],
-        ["public", "cdp_consent_transitions"],
-        ["cdp_related", "account"],
-        ["cdp_related", "household"],
-      ] as const;
+      const expectedViews: ReadonlyArray<readonly [string, string]> = expectCdpViews
+        ? [
+            ["public", "consent_withdrawal_times"],
+            ["public", "order_attribution_readable"],
+            ["public", "cdp_effective_consent"],
+            ["public", "cdp_consent_transitions"],
+            ["cdp_related", "account"],
+            ["cdp_related", "household"],
+          ]
+        : [
+            ["public", "consent_withdrawal_times"],
+            ["public", "order_attribution_readable"],
+          ];
 
       for (const [schemaName, viewName] of expectedViews) {
         const res = await t.pool.query<{ reloptions: string[] | null }>(
@@ -167,24 +192,19 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
       }
     };
 
-    // Step 1: runMigrations + runCdpMigrations enable RLS + policies + security_invoker on all 66 tables and 6 views without FORCE.
-    await assertAllProtected("after runMigrations + runCdpMigrations (Step 1)", false);
+    // Core-only DB already has FORCE RLS enabled on all core tables.
+    await assertAllProtected("core-only after 0025", 30, false);
 
-    // Idempotent re-application via both runCdpMigrations and direct SQL re-execution preserves Step 1 state.
-    await runCdpMigrations(t.db);
+    // Later upgrade via runCdpMigrations() must automatically apply AND force RLS on every newly added CDP table!
+    await runCdpMigrations(t.runtimeDb);
+    await assertAllProtected("after runCdpMigrations() upgrade on forced core DB", 66, true);
+
+    // Idempotent re-application via runCdpMigrations, 0024, and helper calls preserves 66/66 FORCE RLS.
+    await runCdpMigrations(t.runtimeDb);
     await t.pool.query(MIGRATION_0024_SQL);
-    await assertAllProtected("after idempotent Step 1 re-apply", false);
-
-    // Step 2: calling archway_force_workspace_rls() sets relforcerowsecurity = true on all 66 tables idempotently.
-    await t.pool.query("SELECT public.archway_force_workspace_rls()");
-    await assertAllProtected("after first archway_force_workspace_rls() (Step 2)", true);
-
-    await t.pool.query("SELECT public.archway_force_workspace_rls()");
-    await assertAllProtected("after idempotent second archway_force_workspace_rls()", true);
-
-    // Re-running archway_apply_workspace_rls() after Step 2 never downgrades relforcerowsecurity.
     await t.pool.query("SELECT public.archway_apply_workspace_rls()");
-    await assertAllProtected("after archway_apply_workspace_rls() following Step 2", true);
+    await t.pool.query("SELECT public.archway_force_workspace_rls()");
+    await assertAllProtected("after idempotent Step 2 re-apply", 66, true);
   });
 
   it("applies deploy/single-host/setup-app-role.sql cleanly and idempotently with least-privilege NOBYPASSRLS grants", async (ctx) => {
@@ -700,7 +720,7 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
       assert.equal(afterSysRollback.count, 0);
     });
 
-    it("keeps non-superuser table-owner unscoped queries working in Step 1 and enforces fail-closed isolation on the owner after archway_force_workspace_rls()", async () => {
+    it("enforces fail-closed isolation even on the non-superuser table owner out of the box under Step 2 FORCE RLS", async () => {
       const ownerRole = `connections_owner_test_${randomBytes(5).toString("hex")}`;
       const client = await t.pool.connect();
       try {
@@ -710,26 +730,341 @@ describe("PostgreSQL 18 Row Level Security (two-step ENABLE + opt-in FORCE) and 
         await client.query(`GRANT USAGE ON SCHEMA public TO ${ownerRole}`);
         await client.query(`ALTER TABLE public.sources OWNER TO ${ownerRole}`);
 
-        // Step 1 (ENABLE RLS without FORCE): non-superuser table owner can run unscoped reads with zero downtime.
-        await client.query(`SET LOCAL ROLE ${ownerRole}`);
-        const step1OwnerRead = await client.query<{ n: number }>("SELECT count(*)::int AS n FROM public.sources");
-        assert.equal(step1OwnerRead.rows[0]?.n, 2, "Step 1 must keep table-owner unscoped queries working");
-        await client.query("RESET ROLE");
-
-        // Step 2: invoking archway_force_workspace_rls() enforces fail-closed RLS even on the table owner.
-        await client.query("SELECT public.archway_force_workspace_rls()");
+        // Under Step 2 (0025_enable_force_rls.sql), even the table owner fails closed when unscoped.
         await client.query(`SET LOCAL ROLE ${ownerRole}`);
         const step2OwnerUnscoped = await client.query<{ n: number }>("SELECT count(*)::int AS n FROM public.sources");
         assert.equal(step2OwnerUnscoped.rows[0]?.n, 0, "Step 2 must fail closed for unscoped table-owner queries");
 
+        await client.query("SAVEPOINT owner_unscoped_insert");
+        await assert.rejects(
+          client.query("INSERT INTO public.sources (id, workspace_id, kind, name) VALUES ($1, $2, 'http', 'owner-fail')", [
+            randomUUID(),
+            wsA,
+          ]),
+          isRlsViolation,
+        );
+        await client.query("ROLLBACK TO SAVEPOINT owner_unscoped_insert");
+
         await client.query("SELECT set_config('archway.workspace_id', $1, true)", [wsA]);
         const step2OwnerScoped = await client.query<{ id: string }>("SELECT id FROM public.sources");
         assert.deepEqual(step2OwnerScoped.rows.map((r) => r.id), [srcA]);
+
+        await client.query("SELECT set_config('archway.workspace_id', '', true), set_config('archway.system_scope', '1', true)");
+        const step2OwnerSystem = await client.query<{ id: string }>("SELECT id FROM public.sources ORDER BY name");
+        assert.deepEqual(step2OwnerSystem.rows.map((r) => r.id), [srcA, srcB]);
         await client.query("RESET ROLE");
       } finally {
         await client.query("ROLLBACK");
         client.release();
       }
+    });
+  });
+
+  describe("Step 2 FORCE RLS subtle-trap & runtime regressions", () => {
+    it("fails closed on unscoped deps.db queries outside ALS/scope helpers (0 rows SELECT, 42501 INSERT)", async (ctx) => {
+      const t = await createTestApp({ cdpEnabled: true });
+      ctx.after(() => t.drop());
+      const w = await seedWorkspace(t, { slug: "unscoped-fail-closed" });
+
+      // Outside ALS / withWorkspaceScope / withSystemScope, t.deps.db (NOBYPASSRLS table owner) fails closed.
+      const unscopedRead = await t.deps.db.select().from(sources);
+      assert.equal(unscopedRead.length, 0, "unscoped deps.db SELECT must return 0 rows under FORCE RLS");
+
+      await assert.rejects(
+        t.deps.db.insert(sources).values({ workspaceId: w.workspaceId, kind: "http", name: "unscoped-insert" }),
+        isRlsViolation,
+      );
+
+      // Inside runWithWorkspaceScope, the exact same deps.db sees strictly the scoped workspace's rows.
+      const scopedRead = await runWithWorkspaceScope(w.workspaceId, () => t.deps.db.select().from(sources));
+      assert.ok(scopedRead.length >= 1);
+      assert.ok(scopedRead.every((s) => s.workspaceId === w.workspaceId));
+
+      // After runWithWorkspaceScope exits, unscoped queries fail closed again.
+      const afterRead = await t.deps.db.select().from(sources);
+      assert.equal(afterRead.length, 0);
+    });
+
+    it("rejects cross-shop Shopify order body replay with 409 order_shop_mismatch under FORCE RLS", async (ctx) => {
+      const secret = "shopify-force-rls-secret-0123456789abcdef";
+      const t = await createTestApp({ cdpEnabled: true });
+      ctx.after(() => t.drop());
+      const app = createApp({ ...t.deps, shopifyShellSecret: secret, shopifyAppProfiles: true });
+
+      const shopA = { shopId: "9101", shopDomain: "rls-alpha.myshopify.com", installationGeneration: 1 };
+      const shopB = { shopId: "9102", shopDomain: "rls-beta.myshopify.com", installationGeneration: 1 };
+
+      const postBridge = async (action: string, payload: unknown) => {
+        const path = `/v1/host/shopify/shell/${action}`;
+        const raw = JSON.stringify(payload);
+        const timestamp = String(Math.floor(Date.now() / 1000));
+        const nonce = randomBytes(16).toString("hex");
+        const signature = signShopifyShellRequest(secret, { path, timestamp, nonce, body: raw });
+        const res = await app.request(path, {
+          method: "POST",
+          body: raw,
+          headers: {
+            "content-type": "application/json",
+            "x-archway-timestamp": timestamp,
+            "x-archway-nonce": nonce,
+            "x-archway-signature": signature,
+          },
+        });
+        return { status: res.status, json: (await res.json().catch(() => ({}))) as Record<string, unknown> };
+      };
+
+      assert.equal((await postBridge("provision", shopA)).status, 200);
+      assert.equal((await postBridge("provision", shopB)).status, 200);
+
+      const rawOrderBody = JSON.stringify({
+        id: 9910001,
+        number: 1,
+        order_number: 9101,
+        currency: "USD",
+        total_price: "42.00",
+        processed_at: new Date(Date.now() - 60_000).toISOString(),
+        email: "shopper@example.com",
+        customer: { id: 8801, email: "shopper@example.com" },
+        line_items: [{ product_id: 1, variant_id: 2, quantity: 1, price: "42.00" }],
+      });
+
+      const first = await postBridge("order-event", { ...shopA, topic: "orders/paid", body: rawOrderBody });
+      assert.equal(first.status, 200, JSON.stringify(first.json));
+
+      // Replaying Shop A's exact raw body under Shop B must detect the conflict and return 409 order_shop_mismatch.
+      const replayOnB = await postBridge("order-event", { ...shopB, topic: "orders/paid", body: rawOrderBody });
+      assert.equal(replayOnB.status, 409, JSON.stringify(replayOnB.json));
+      assert.equal(replayOnB.json.error, "order_shop_mismatch");
+
+      // Idempotent retry by owning Shop A still succeeds cleanly.
+      const retryOnA = await postBridge("order-event", { ...shopA, topic: "orders/paid", body: rawOrderBody });
+      assert.equal(retryOnA.status, 200, JSON.stringify(retryOnA.json));
+
+      const shopBEvents = await t.pool.query(
+        `SELECT e.event_id FROM events e
+         JOIN shopify_shops s ON s.workspace_id = e.workspace_id
+         WHERE s.shop_id = $1`,
+        [shopB.shopId],
+      );
+      assert.equal(shopBEvents.rows.length, 0, "Shop B must not store replayed order from Shop A");
+    });
+
+    it("distinguishes cohort sync row-lock contention from 404 under FORCE RLS", async (ctx) => {
+      const t = await createTestApp({ cdpEnabled: true });
+      ctx.after(() => t.drop());
+      const w = await seedWorkspace(t, { slug: "cohort-lock-rls" });
+
+      const audienceId = randomUUID();
+      const syncId = randomUUID();
+      await t.pool.query(
+        `INSERT INTO cdp_audiences (workspace_id, audience_id, name, ir_json, portability_tier, graph_usable)
+         VALUES ($1, $2, 'Lock Test Audience', '{"version":"audience-ir/1"}'::jsonb, 'shopify_core', true)`,
+        [w.workspaceId, audienceId],
+      );
+      await t.pool.query(
+        `INSERT INTO cdp_audience_syncs
+           (id, workspace_id, audience_id, name, destination_type, config_json, sealed_credentials, enabled, schedule_minutes)
+         VALUES
+           ($1, $2, $3, 'Lock Sync', 'meta_custom_audience', '{}'::jsonb, 'sealed-unused', true, 60)`,
+        [syncId, w.workspaceId, audienceId],
+      );
+
+      // Hold a FOR UPDATE lock on the sync row in a separate connection to force SKIP LOCKED to return 0 rows.
+      const holder = await t.pool.connect();
+      try {
+        await holder.query("BEGIN");
+        const locked = await holder.query(
+          "SELECT 1 FROM cdp_audience_syncs WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
+          [w.workspaceId, syncId],
+        );
+        assert.equal(locked.rowCount, 1);
+
+        // Under lock contention, runCohortSync must still see the sync via workspace-scoped existence check (NOT null / 404).
+        const contended = await runCohortSync(t.deps, w.workspaceId, syncId);
+        assert.deepEqual(contended, { delivered: 0, pending: 0, dead_letter: 0 });
+
+        const httpContended = await t.call(
+          "POST",
+          `/admin/v1/workspaces/${w.slug}/cdp/audience-syncs/${syncId}/run`,
+          { admin: true },
+        );
+        assert.equal(httpContended.status, 200, httpContended.text);
+        assert.deepEqual(httpContended.json, { delivered: 0, pending: 0, dead_letter: 0 });
+
+        // A genuinely missing syncId still returns null / 404.
+        const missingId = randomUUID();
+        assert.equal(await runCohortSync(t.deps, w.workspaceId, missingId), null);
+        const httpMissing = await t.call(
+          "POST",
+          `/admin/v1/workspaces/${w.slug}/cdp/audience-syncs/${missingId}/run`,
+          { admin: true },
+        );
+        assert.equal(httpMissing.status, 404);
+      } finally {
+        await holder.query("ROLLBACK").catch(() => {});
+        holder.release();
+      }
+    });
+
+    it("serves end-to-end HTTP, worker delivery, and Shopify bridge traffic under least-privilege connections_runtime role", async (ctx) => {
+      const db = await createTestDb({ cdpEnabled: true });
+      const runtimeRole = `connections_rt_e2e_${randomBytes(5).toString("hex")}`;
+      const runtimePassword = randomBytes(16).toString("hex");
+      const adminUrl = process.env.TEST_DATABASE_ADMIN_URL ?? "postgresql://postgres:dev@127.0.0.1:54418/postgres";
+
+      // Apply the exact setup-app-role.sql script against an isolated role name so global pg_roles stays clean.
+      await db.pool.query(SETUP_APP_ROLE_SQL.replaceAll("connections_runtime", runtimeRole));
+      await db.pool.query(`ALTER ROLE ${runtimeRole} PASSWORD '${runtimePassword}'`);
+
+      const rt = createDb(roleUrl(db.url, runtimeRole, runtimePassword), { max: 8 });
+      ctx.after(async () => {
+        await rt.pool.end().catch(() => {});
+        await db.drop();
+        const admin = new pg.Client({ connectionString: adminUrl });
+        await admin.connect();
+        try {
+          await admin.query(`DROP ROLE IF EXISTS ${runtimeRole}`);
+        } finally {
+          await admin.end();
+        }
+      });
+
+      const vendor = fakeVendor();
+      const bridgeSecret = "runtime-role-bridge-secret-0123456789abcd";
+      const runtimeDeps = {
+        db: rt.db,
+        pool: rt.pool,
+        adapters: { fake_marketing: fakeAdapter("fake_marketing", "marketing") },
+        credentials: fixtureCredentials({ CONNECTIONS_FAKE_MARKETING_TOKEN: "tok_rt_secret" }),
+        fetch: vendor.fetch,
+        secretKey: SECRET_KEY,
+        adminKey: ADMIN_KEY,
+        cdpEnabled: true,
+        shopifyShellSecret: bridgeSecret,
+        shopifyAppProfiles: true,
+      };
+      const app = createApp(runtimeDeps);
+
+      const call = async (method: string, path: string, opts: { admin?: boolean; key?: string; body?: unknown } = {}) => {
+        const headers: Record<string, string> = {};
+        if (opts.admin) headers.authorization = `Bearer ${ADMIN_KEY}`;
+        else if (opts.key) headers.authorization = `Bearer ${opts.key}`;
+        if (opts.body !== undefined) headers["content-type"] = "application/json";
+        const res = await app.request(path, {
+          method,
+          headers,
+          body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+        });
+        const text = await res.text();
+        let json: Record<string, unknown> = {};
+        try {
+          json = JSON.parse(text) as Record<string, unknown>;
+        } catch {
+          // non-JSON response
+        }
+        return { status: res.status, text, json };
+      };
+
+      // 1. Admin workspace + source + destination management.
+      const wsRes = await call("POST", "/admin/v1/workspaces", {
+        admin: true,
+        body: { slug: "rt-e2e", name: "Runtime E2E" },
+      });
+      assert.equal(wsRes.status, 201, wsRes.text);
+      const listRes = await call("GET", "/admin/v1/workspaces", { admin: true });
+      assert.equal(listRes.status, 200, listRes.text);
+      assert.equal((listRes.json as unknown as unknown[]).length, 1);
+
+      const srcRes = await call("POST", "/admin/v1/workspaces/rt-e2e/sources", {
+        admin: true,
+        body: { kind: "http", name: "web", default_consent_scope: "marketing" },
+      });
+      assert.equal(srcRes.status, 201, srcRes.text);
+      const writeKey = srcRes.json.write_key as string;
+
+      const destRes = await call("POST", "/admin/v1/workspaces/rt-e2e/destinations", {
+        admin: true,
+        body: { type: "fake_marketing", name: "ads", enabled: true, config: {} },
+      });
+      assert.equal(destRes.status, 201, destRes.text);
+
+      // 2. Public /v1/track and /v1/batch ingest + worker delivery.
+      const trackRes = await call("POST", "/v1/track", {
+        key: writeKey,
+        body: evt({ event_id: "rt_track_001", event_name: "page_view", consent: { scope: "marketing" } }),
+      });
+      assert.equal(trackRes.status, 202, trackRes.text);
+
+      const batchRes = await call("POST", "/v1/batch", {
+        key: writeKey,
+        body: {
+          events: [
+            evt({ event_id: "rt_batch_001", event_name: "add_to_cart", consent: { scope: "marketing" } }),
+            evt({
+              event_id: "rt_batch_002",
+              event_name: "purchase",
+              source: "server",
+              properties: { order_id: "rt_ord_1", currency: "USD", value_minor: 2500 },
+              consent: { scope: "marketing" },
+            }),
+          ],
+        },
+      });
+      assert.equal(batchRes.status, 202, batchRes.text);
+      assert.equal(batchRes.json.accepted, 2, batchRes.text);
+
+      const delivered = await runWorkerOnce(runtimeDeps);
+      assert.equal(delivered.delivered, 3);
+      assert.equal(vendor.received.get("rt_track_001"), 1);
+      assert.equal(vendor.received.get("rt_batch_001"), 1);
+      assert.equal(vendor.received.get("rt_batch_002"), 1);
+
+      // 3. Shopify bridge provision + order + cross-shop replay protection under connections_runtime.
+      const postBridge = async (action: string, payload: unknown) => {
+        const path = `/v1/host/shopify/shell/${action}`;
+        const raw = JSON.stringify(payload);
+        const timestamp = String(Math.floor(Date.now() / 1000));
+        const nonce = randomBytes(16).toString("hex");
+        const signature = signShopifyShellRequest(bridgeSecret, { path, timestamp, nonce, body: raw });
+        const res = await app.request(path, {
+          method: "POST",
+          body: raw,
+          headers: {
+            "content-type": "application/json",
+            "x-archway-timestamp": timestamp,
+            "x-archway-nonce": nonce,
+            "x-archway-signature": signature,
+          },
+        });
+        return { status: res.status, json: (await res.json().catch(() => ({}))) as Record<string, unknown> };
+      };
+      const shop1 = { shopId: "9201", shopDomain: "rt-shop-1.myshopify.com", installationGeneration: 1 };
+      const shop2 = { shopId: "9202", shopDomain: "rt-shop-2.myshopify.com", installationGeneration: 1 };
+      assert.equal((await postBridge("provision", shop1)).status, 200);
+      assert.equal((await postBridge("provision", shop2)).status, 200);
+
+      const orderBody = JSON.stringify({
+        id: 9920001,
+        number: 1,
+        order_number: 9201,
+        currency: "USD",
+        total_price: "19.99",
+        processed_at: new Date(Date.now() - 60_000).toISOString(),
+        email: "rt-buyer@example.com",
+        customer: { id: 8901, email: "rt-buyer@example.com" },
+        line_items: [{ product_id: 1, variant_id: 2, quantity: 1, price: "19.99" }],
+      });
+      assert.equal((await postBridge("order-event", { ...shop1, topic: "orders/paid", body: orderBody })).status, 200);
+      const crossShop = await postBridge("order-event", { ...shop2, topic: "orders/paid", body: orderBody });
+      assert.equal(crossShop.status, 409);
+      assert.equal(crossShop.json.error, "order_shop_mismatch");
+
+      // 4. Direct unscoped query on connections_runtime still fails closed.
+      assert.equal((await rt.db.select().from(sources)).length, 0);
+      await assert.rejects(
+        rt.db.insert(sources).values({ workspaceId: wsRes.json.id as string, kind: "http", name: "fail" }),
+        isRlsViolation,
+      );
     });
   });
 });

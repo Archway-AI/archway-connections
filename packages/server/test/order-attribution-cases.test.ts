@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { personKeysOf } from "@archwayai/connections-spec";
 import { eq, sql } from "drizzle-orm";
+import { runWithSystemScope } from "../src/db/client.ts";
 import { events, orderAttribution } from "../src/db/schema.ts";
 import { readFileSync } from "node:fs";
 import { erasePerson, erasureHashOf, pruneOnce } from "../src/lifecycle.ts";
@@ -28,7 +29,7 @@ before(async () => {
 after(async () => { await h.t.drop(); });
 beforeEach(async () => { await reset(h.t); });
 
-const count = async (query: ReturnType<typeof sql>) => Number((await h.t.deps.db.execute<{ n: string }>(query)).rows[0]!.n);
+const count = async (query: ReturnType<typeof sql>) => Number((await h.t.db.execute<{ n: string }>(query)).rows[0]!.n);
 const row = async (id: string) => (await a.read()).find((r) => r.order_id === id);
 const ids = async (ws: Workspace = w, from = a) => (await from.read(ws)).map((r) => r.order_id);
 const denial = (orderId: string | undefined, o: { cid?: string; checkout?: string; name?: string; id?: string } = {}) => ({
@@ -38,18 +39,22 @@ const denial = (orderId: string | undefined, o: { cid?: string; checkout?: strin
 
 /** Applies migration 0023 again over the rows that exist now, as an upgrade of a database that already holds privacy records. */
 async function reapplyMigration(): Promise<void> {
-  const run = (text: string) => h.t.deps.db.execute(sql.raw(text));
-  await run("drop view order_attribution_readable");
-  await run("drop function attribution_reach(uuid, text[])");
-  await run("drop table attribution_links");
-  await run("drop table attribution_refusals");
-  await run("drop table order_attribution");
-  for (const statement of readFileSync(new URL("../migrations/0023_order_attribution.sql", import.meta.url), "utf8").split("--> statement-breakpoint")) await run(statement);
+  await runWithSystemScope(async () => {
+    const run = (text: string) => h.t.runtimeDb.execute(sql.raw(text));
+    await run("drop view order_attribution_readable");
+    await run("drop function attribution_reach(uuid, text[])");
+    await run("drop table attribution_links");
+    await run("drop table attribution_refusals");
+    await run("drop table order_attribution");
+    for (const statement of readFileSync(new URL("../migrations/0023_order_attribution.sql", import.meta.url), "utf8").split("--> statement-breakpoint")) await run(statement);
+    await run("select public.archway_apply_workspace_rls()");
+    await run("select public.archway_force_workspace_rls()");
+  });
 }
 
 /** Makes every write of a refusal fail with a deadlock (always), fail twice and then work (twice), or work again (off). */
 async function failRefusals(mode: "always" | "twice" | "off"): Promise<void> {
-  const run = (text: string) => h.t.deps.db.execute(sql.raw(text));
+  const run = (text: string) => h.t.runtimeDb.execute(sql.raw(text));
   await run("drop trigger if exists fail_attribution on attribution_refusals");
   if (mode === "off") return;
   await run("drop sequence if exists fail_attribution_seq");
@@ -86,7 +91,7 @@ describe("cases of order attribution, group 1", () => {
     await send("8702");
     await amk.postOrder("8703", attrs("marketing"));
     assert.deepEqual(await ids(mk, amk), ["8703"]);
-    const stored = await h.t.deps.db.select({ scope: events.consentScope, stated: events.consentStated }).from(events).where(eq(events.eventName, "purchase_observed"));
+    const stored = await h.t.db.select({ scope: events.consentScope, stated: events.consentStated }).from(events).where(eq(events.eventName, "purchase_observed"));
     assert.deepEqual(stored.map((r) => [r.scope, r.stated]), [["marketing", false], ["marketing", false]], "the stored event reads no nested consent");
   });
 
@@ -118,7 +123,7 @@ describe("cases of order attribution, group 1", () => {
     const browser = denial("9101", { cid: "cid_erased_browser", id: "purchase_9101" });
     await a.track(browser);
     await erasePerson(h.t.deps, w.workspaceId, { instance_id: "cid_erased_browser" });
-    assert.equal((await h.t.deps.db.select().from(events).where(eq(events.eventId, browser.event_id))).length, 0, "the event is erased");
+    assert.equal((await h.t.db.select().from(events).where(eq(events.eventId, browser.event_id))).length, 0, "the event is erased");
     await a.postOrder("9101", attrs("marketing"));
     await a.postOrder("9102", attrs("marketing"));
     assert.deepEqual(await ids(), ["9102"]);
@@ -143,14 +148,14 @@ describe("cases of order attribution, group 1", () => {
     const lost = await a.post("orders/paid", a.order("9301", attrs("marketing"), signed));
     assert.equal(lost.status, 503, `${lost.status} ${lost.text}`);
     assert.equal(lost.headers.get("retry-after"), "1");
-    assert.equal((await h.t.deps.db.select().from(events).where(eq(events.eventId, "purchase_9301"))).length, 0, "all or nothing: no order without its refusal");
+    assert.equal((await h.t.db.select().from(events).where(eq(events.eventId, "purchase_9301"))).length, 0, "all or nothing: no order without its refusal");
     const browser = denial("9302");
     const pending = await h.t.call("POST", "/v1/track", { key: w.writeKey, body: browser });
     assert.equal(pending.status, 503, `${pending.status} ${pending.text}`);
-    assert.equal((await h.t.deps.db.select().from(events).where(eq(events.eventId, browser.event_id))).length, 0, "the browser event is not stored without its refusal");
+    assert.equal((await h.t.db.select().from(events).where(eq(events.eventId, browser.event_id))).length, 0, "the browser event is not stored without its refusal");
     await failRefusals("off");
     assert.equal((await a.post("orders/paid", a.order("9301", attrs("marketing"), signed))).status, 202, "the sender retries");
-    assert.equal((await h.t.deps.db.select().from(events).where(eq(events.eventId, "purchase_9301"))).length, 1);
+    assert.equal((await h.t.db.select().from(events).where(eq(events.eventId, "purchase_9301"))).length, 1);
     assert.equal((await h.t.call("POST", "/v1/track", { key: w.writeKey, body: browser })).status, 202);
     // The signed denial of 9301 is dated at its own time (11:00:00), and a dated refusal covers an order of that instant: 9303 is placed a second after it.
     await a.postOrder("9303", attrs("marketing"), { processed_at: "2026-12-06T11:00:01Z" });
@@ -166,7 +171,7 @@ describe("cases of order attribution, group 1", () => {
 });
 
 describe("cases of order attribution, group 2", () => {
-  const db = () => h.t.deps.db;
+  const db = () => h.t.db;
   const count = async (query: ReturnType<typeof sql>) => Number((await db().execute<{ n: string }>(query)).rows[0]!.n);
   const refuseCartMarketing = (id: string) => a.order(id, attrs("analytics"), { archway: { client_id: CID, consent_scope: "marketing" } });
   const at = (hhmm: string) => `2026-12-06T${hhmm}:00Z`;
@@ -358,7 +363,7 @@ describe("cases of order attribution, group 3", () => {
 
 describe("cases of order attribution, group 4", () => {
   const at = (hhmm: string) => `2026-12-06T${hhmm}:00Z`;
-  const count = async (query: ReturnType<typeof sql>) => Number((await h.t.deps.db.execute<{ n: string }>(query)).rows[0]!.n);
+  const count = async (query: ReturnType<typeof sql>) => Number((await h.t.db.execute<{ n: string }>(query)).rows[0]!.n);
 
   it("an order that names an erased email is rejected, and its fact still never comes back when it is sent again without the email", async () => {
     await erasePerson(h.t.deps, w.workspaceId, { email: "erased.signed@example.test" });
@@ -404,7 +409,7 @@ describe("cases of order attribution, group 4", () => {
 
 describe("growth, prune and the read path", () => {
   const at = (hhmm: string) => `2026-12-06T${hhmm}:00Z`;
-  const count = async (query: ReturnType<typeof sql>) => Number((await h.t.deps.db.execute<{ n: string }>(query)).rows[0]!.n);
+  const count = async (query: ReturnType<typeof sql>) => Number((await h.t.db.execute<{ n: string }>(query)).rows[0]!.n);
 
   it("an analytics-only shopper adds a row with every event; prune keeps the latest of each subject and scope after the retention of events, and never an absolute row", async () => {
     await a.postOrder("g01", attrs("marketing", { cid: "v_grow" }), { processed_at: at("10:00") });
@@ -436,7 +441,7 @@ describe("growth, prune and the read path", () => {
   it("the view probes the primary keys of attribution_refusals, attribution_links and the tombstones", async () => {
     await a.postOrder("x01", attrs("marketing", { cid: "v_plan" }), { checkout_token: "co_plan", email: "plan@example.test" });
     await a.track({ event_name: "page_view", occurred_at: at("11:00"), identity: { instance_id: "v_plan" }, consent: ANALYTICS });
-    const plan = await h.t.deps.db.transaction(async (tx) => {
+    const plan = await h.t.db.transaction(async (tx) => {
       await tx.execute(sql`set local enable_seqscan = off`);
       return (await tx.execute<{ "QUERY PLAN": string }>(sql`explain select * from order_attribution_readable where workspace_id = ${w.workspaceId}::uuid`)).rows.map((r) => r["QUERY PLAN"]).join("\n");
     });
@@ -457,7 +462,7 @@ const generator = (seed: number) => () => {
 type Step = { kind: "order" | "erase" | "browser"; run?: () => Promise<unknown>; event?: Record<string, unknown> };
 
 describe("cases of order attribution, group 5", () => {
-  const stored = () => h.t.deps.db.select().from(orderAttribution).where(eq(orderAttribution.workspaceId, w.workspaceId)).orderBy(orderAttribution.orderId);
+  const stored = () => h.t.db.select().from(orderAttribution).where(eq(orderAttribution.workspaceId, w.workspaceId)).orderBy(orderAttribution.orderId);
   const noVisitor = (consent: string) => attrs(consent).filter((x) => x.name !== "__archway_cid");
   const sendBatch = (ws: Workspace, events: Record<string, unknown>[], consent?: unknown) => h.t.call("POST", "/v1/b", { key: ws.writeKey, body: { events: events.map((e) => evt(e)), ...(consent ? { consent } : {}) } });
 
@@ -482,7 +487,7 @@ describe("cases of order attribution, group 5", () => {
   });
 
   it("the hash that prune computes in SQL for an order is the hash of an erasure", async () => {
-    const [{ hash }] = (await h.t.deps.db.execute<{ hash: string }>(sql`select encode(sha256(convert_to('erasure:order:' || ${"r\u00e9 9 / 1"}::text, 'UTF8')), 'hex') as hash`)).rows as [{ hash: string }];
+    const [{ hash }] = (await h.t.db.execute<{ hash: string }>(sql`select encode(sha256(convert_to('erasure:order:' || ${"r\u00e9 9 / 1"}::text, 'UTF8')), 'hex') as hash`)).rows as [{ hash: string }];
     assert.equal(hash, erasureHashOf("order:r\u00e9 9 / 1"));
   });
 
@@ -510,7 +515,7 @@ describe("cases of order attribution, group 5", () => {
     assert.equal((await sendBatch(mk, [nested(1)], DENIED)).status, 202);
     assert.equal((await sendBatch(mk, [nested(2)], { scope: "marketing", gpc: true })).status, 202);
     assert.deepEqual(await amk.shape(mk), [["r9102", "analytics", {}]], "the denied batch hides the order, the batch with GPC takes its click ids");
-    const [event] = await h.t.deps.db.select().from(events).where(eq(events.eventId, "r9101_ev"));
+    const [event] = await h.t.db.select().from(events).where(eq(events.eventId, "r9101_ev"));
     // The stored event keeps its own consent, as before. Only attribution reads the denied batch above it.
     assert.equal(event?.consentScope, "marketing", "the event's own consent wins in the stored event");
   });
@@ -522,7 +527,7 @@ describe("cases of order attribution, group 5", () => {
       assert.equal(dropped.json.dropped, 1);
     }
     assert.deepEqual(await ids(mk, amk), []);
-    assert.equal((await h.t.deps.db.select().from(events).where(eq(events.eventId, "r9201_ev"))).length, 0, "the dropped event is not stored");
+    assert.equal((await h.t.db.select().from(events).where(eq(events.eventId, "r9201_ev"))).length, 0, "the dropped event is not stored");
     await amk.postOrder("r9203", attrs("marketing", { cid: "v_r9203" }));
     assert.deepEqual(await ids(mk, amk), ["r9203"], "an event that states nothing refuses nothing");
   });
@@ -591,7 +596,7 @@ describe("the same facts and refusals in any order and in any batch split give t
         await a.postOrder("p14", attrs("marketing", { cid: "v14" }));
         await h.t.call("PUT", `/admin/v1/workspaces/${w.slug}/tracking-plans`, { admin: true, body: { name: "capped", enforcement_mode: "drop", rules: { allow_unlisted_events: true, events: { purchase: { max_per_minute: 1 } } } } });
         await a.postOrder("p14", attrs("analytics", { cid: "v14" }));
-        await h.t.deps.db.execute(sql`delete from tracking_plans`);
+        await h.t.db.execute(sql`delete from tracking_plans`);
       }),
       // An erasure by email first, then an order that names it, then a duplicate without it: nothing comes back.
       chain(async () => {

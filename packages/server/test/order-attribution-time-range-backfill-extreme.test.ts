@@ -16,7 +16,7 @@ after(async () => { await h.t.drop(); });
 beforeEach(async () => { await reset(h.t); });
 
 const RECEIPT = "2026-12-06T12:00:00.000Z";
-const rows = async (text: string): Promise<Record<string, unknown>[]> => ((await h.t.deps.db.execute(sql.raw(text))) as unknown as { rows: Record<string, unknown>[] }).rows;
+const rows = async (text: string): Promise<Record<string, unknown>[]> => ((await h.t.db.execute(sql.raw(text))) as unknown as { rows: Record<string, unknown>[] }).rows;
 /** The time of a refusal as text; an infinite time is written as `infinity`. */
 const AT = `case when isfinite(covers_until) then to_char(covers_until at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') else covers_until::text end`;
 
@@ -25,7 +25,7 @@ class Rollback extends Error {}
 async function migrated(): Promise<{ failure?: string; times: string[] }> {
   let outcome: { failure?: string; times: string[] } = { times: [] };
   try {
-    await h.t.deps.db.transaction(async (tx) => {
+    await h.t.db.transaction(async (tx) => {
       const run = (text: string) => tx.execute(sql.raw(text));
       await run("drop view order_attribution_readable");
       await run("drop function attribution_reach(uuid, text[])");

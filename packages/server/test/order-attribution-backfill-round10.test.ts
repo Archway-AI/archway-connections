@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { sql } from "drizzle-orm";
+import { runWithSystemScope } from "../src/db/client.ts";
 import { erasePerson } from "../src/lifecycle.ts";
 import { ANALYTICS, api, attrs, DENIED, MARKETING, reset, startAttribution } from "./attribution-harness.ts";
 
@@ -19,13 +20,17 @@ beforeEach(async () => { await reset(h.t); });
 
 /** Applies migration 0023 again over the rows that exist now, as an upgrade of a database that already holds privacy records. */
 async function reapplyMigration(): Promise<void> {
-  const run = (text: string) => h.t.deps.db.execute(sql.raw(text));
-  await run("drop view order_attribution_readable");
-  await run("drop function attribution_reach(uuid, text[])");
-  await run("drop table attribution_links");
-  await run("drop table attribution_refusals");
-  await run("drop table order_attribution");
-  for (const statement of readFileSync(new URL("../migrations/0023_order_attribution.sql", import.meta.url), "utf8").split("--> statement-breakpoint")) await run(statement);
+  await runWithSystemScope(async () => {
+    const run = (text: string) => h.t.runtimeDb.execute(sql.raw(text));
+    await run("drop view order_attribution_readable");
+    await run("drop function attribution_reach(uuid, text[])");
+    await run("drop table attribution_links");
+    await run("drop table attribution_refusals");
+    await run("drop table order_attribution");
+    for (const statement of readFileSync(new URL("../migrations/0023_order_attribution.sql", import.meta.url), "utf8").split("--> statement-breakpoint")) await run(statement);
+    await run("select public.archway_apply_workspace_rls()");
+    await run("select public.archway_force_workspace_rls()");
+  });
 }
 
 /** The readable rows after the old messages, the migration when `upgrade` is true, and the new messages. */
@@ -87,7 +92,7 @@ describe("P2: the backfill dates an old withdrawal in milliseconds, as the live 
       await reset(h.t);
       await denial("2026-12-06T10:00:00.000500Z")();
       if (upgrade) await reapplyMigration();
-      return (await h.t.deps.db.execute<{ t: string }>(sql`select to_char(max(covers_until) at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') as t from attribution_refusals where kind = 'visitor'`)).rows[0]!.t;
+      return (await h.t.db.execute<{ t: string }>(sql`select to_char(max(covers_until) at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') as t from attribution_refusals where kind = 'visitor'`)).rows[0]!.t;
     };
     assert.equal(await cutoff(true), await cutoff(false));
   });
@@ -150,7 +155,7 @@ describe("P3: the backfill links the order of an old group event to the email an
     await sameAfterUpgrade(group({ email: "x@example.org" }, { group_id: "grp", checkout_id: "ck_9" }), orderThenErase({ email: "x@example.org" }, marketingOrder("o5", "v1", { checkout_token: "ck_9" })), []);
   });
   it("the links of the backfill are the links of the live step, row for row, for an email and a phone that need trimming and lower-casing", async () => {
-    const links = async () => (await h.t.deps.db.execute<{ l: string }>(sql`select anchor_hash || '>' || key_hash as l from attribution_links order by 1`)).rows.map((r) => r.l);
+    const links = async () => (await h.t.db.execute<{ l: string }>(sql`select anchor_hash || '>' || key_hash as l from attribution_links order by 1`)).rows.map((r) => r.l);
     const old = group({ email: " Mixed.Case+tag@Example.ORG ", phone: "+44 (0)20 7946 0958" });
     await reset(h.t);
     await old();

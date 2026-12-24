@@ -14,7 +14,7 @@ beforeEach(async () => { await reset(h.t); });
 
 const day = (n: number) => new Date(CLOCK.getTime() + n * 86_400_000);
 const at = (n: number, hhmm: string) => `${day(n).toISOString().slice(0, 10)}T${hhmm}:00Z`;
-const count = async (query: ReturnType<typeof sql>) => Number((await h.t.deps.db.execute<{ n: string }>(query)).rows[0]!.n);
+const count = async (query: ReturnType<typeof sql>) => Number((await h.t.db.execute<{ n: string }>(query)).rows[0]!.n);
 
 /** A page view of the visitor v2 that names the order o5, received on the given day. */
 const pageView = async (n: number, id: string) => {

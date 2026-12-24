@@ -7,7 +7,7 @@
 //     owner-only permissions (0600/0700), and local retention pruning + loud prune failure reporting.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -20,14 +20,36 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { after, before, describe, it } from "node:test";
+import pg from "pg";
+import { createTestDb } from "./helpers.ts";
 
 const SCRIPT = new URL("../../../deploy/single-host/offbox-backup-and-restore-drill.sh", import.meta.url).pathname;
+const ADMIN_URL = process.env.TEST_DATABASE_ADMIN_URL ?? "postgresql://postgres:dev@127.0.0.1:54418/postgres";
 const AGE_PUBKEY = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
 const SECRET_A = "p@ss:w/ord%1-SECRET-ALPHA";
 const SECRET_B = "s3cr3t-BETA-9912";
 const VERIFY_SECRET = "verify-SECRET-7711";
+
+function findPg18BinDir(): string | null {
+  const candidates = [
+    process.env.PG18_BIN_DIR,
+    "/opt/homebrew/opt/postgresql@18/bin",
+    "/usr/local/opt/postgresql@18/bin",
+    "/usr/lib/postgresql/18/bin",
+    ...(process.env.PATH ?? "").split(delimiter),
+  ].filter((d): d is string => Boolean(d));
+  for (const dir of candidates) {
+    const pgDump = join(dir, "pg_dump");
+    const pgRestore = join(dir, "pg_restore");
+    const psql = join(dir, "psql");
+    if (!existsSync(pgDump) || !existsSync(pgRestore) || !existsSync(psql)) continue;
+    const ver = spawnSync(pgDump, ["--version"], { encoding: "utf8" });
+    if (ver.status === 0 && /\(PostgreSQL\) (1[89]|[2-9]\d)\./.test(ver.stdout)) return dir;
+  }
+  return null;
+}
 
 let root: string;
 before(() => {
@@ -65,6 +87,7 @@ function setupRun(name: string, opts: RunOpts = {}) {
       `#!/bin/sh
 printf '%s\\n' "$*" >> "${dir}/pg_dump.calls"
 printf '%s\\n' "\${PGPASSWORD-}" >> "${dir}/pg_dump.passwords"
+printf '%s\\n' "\${PGOPTIONS-}" >> "${dir}/pg_dump.pgoptions"
 for a in "$@"; do
   case "$a" in
     --file=*) printf 'PGDMP-PAYLOAD:%s\\n' "\${a#--file=}" > "\${a#--file=}" ;;
@@ -200,6 +223,7 @@ cp "$prev" "${remote}/\${last##*/}"
     remote,
     pgDumpCalls: read("pg_dump.calls"),
     pgDumpPasswords: read("pg_dump.passwords"),
+    pgDumpOptions: read("pg_dump.pgoptions"),
     ageCalls: read("age.calls"),
     pgRestoreCalls: read("pg_restore.calls"),
     pgRestorePasswords: read("pg_restore.passwords"),
@@ -315,12 +339,24 @@ describe("offbox-backup-and-restore-drill.sh", () => {
           `connections=postgresql://connections:${encodeURIComponent(SECRET_A)}@127.0.0.1:5432/connections?sslmode=require`,
           `companion_app=postgresql://companion@127.0.0.1:5432/companion_app`,
         ].join("\n"),
+        PGOPTIONS: "-c statement_timeout=30000",
         OFFBOX_S3_ENDPOINT: "https://s3.example.invalid",
         RESTORE_TEST_DATABASE_URL: `postgresql://restore_drill:${encodeURIComponent(VERIFY_SECRET)}@127.0.0.1:5432/restore_verify`,
       },
     });
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /offbox-backup 20261223T033000Z done \(databases=2, verify_restore=true\)/);
+
+    // Every pg_dump call includes --enable-row-security and preserves caller PGOPTIONS without duplicating across DB iterations.
+    const dumpCallLines = r.pgDumpCalls.trim().split("\n");
+    assert.equal(dumpCallLines.length, 2);
+    for (const line of dumpCallLines) {
+      assert.match(line, /(^| )--enable-row-security( |$)/);
+    }
+    assert.deepEqual(r.pgDumpOptions.trim().split("\n"), [
+      "-c statement_timeout=30000 -c archway.system_scope=1",
+      "-c statement_timeout=30000 -c archway.system_scope=1",
+    ]);
 
     // Passwords stayed off every argv and did not leak across DB entries (DB 2 has no password).
     assert.ok(!r.pgDumpCalls.includes("SECRET"), `password leaked into pg_dump argv:\n${r.pgDumpCalls}`);
@@ -410,5 +446,142 @@ describe("offbox-backup-and-restore-drill.sh", () => {
     assert.notEqual(r.status, 0);
     assert.match(r.stderr, /could not prune/);
     assert.ok(!/offbox-backup \S+ done/.test(r.stdout), "must not print success line on prune failure");
+  });
+
+  it("dumps and --verify-restore checks a real PG18 FORCE-RLS DB as non-superuser NOBYPASSRLS table owner across multiple workspaces", async (ctx) => {
+    const pgBin = findPg18BinDir();
+    if (!pgBin) {
+      ctx.skip("PostgreSQL 18+ pg_dump/pg_restore/psql binaries not available on host");
+      return;
+    }
+
+    const srcDb = await createTestDb({ cdpEnabled: true });
+    const verifyDbName = `connections_offbox_verify_${randomBytes(5).toString("hex")}`;
+    const inspectDbName = `connections_offbox_inspect_${randomBytes(5).toString("hex")}`;
+    const admin = new pg.Client({ connectionString: ADMIN_URL });
+    await admin.connect();
+    await admin.query(`CREATE DATABASE ${verifyDbName}`);
+    await admin.query(`CREATE DATABASE ${inspectDbName}`);
+    const verifyUrl = new URL(ADMIN_URL);
+    verifyUrl.pathname = `/${verifyDbName}`;
+    const inspectUrl = new URL(ADMIN_URL);
+    inspectUrl.pathname = `/${inspectDbName}`;
+
+    try {
+      const wsA = randomUUID();
+      const wsB = randomUUID();
+      const srcA = randomUUID();
+      const srcB = randomUUID();
+      await srcDb.pool.query(
+        "INSERT INTO workspaces (id, slug, name) VALUES ($1, 'offbox-ws-a', 'Offbox A'), ($2, 'offbox-ws-b', 'Offbox B')",
+        [wsA, wsB],
+      );
+      await srcDb.pool.query(
+        "INSERT INTO sources (id, workspace_id, kind, name) VALUES ($1, $2, 'http', 'src-a'), ($3, $4, 'http', 'src-b')",
+        [srcA, wsA, srcB, wsB],
+      );
+      await srcDb.pool.query(
+        `INSERT INTO events (id, workspace_id, source_id, event_id, event_name, type, occurred_at, trust, consent_scope, consent_stated, payload)
+         VALUES
+           (uuidv7(), $1, $2, 'offbox_evt_a1', 'purchase', 'track', now(), 1, 'marketing', true, '{}'::jsonb),
+           (uuidv7(), $3, $4, 'offbox_evt_b1', 'purchase', 'track', now(), 1, 'marketing', true, '{}'::jsonb)`,
+        [wsA, srcA, wsB, srcB],
+      );
+      await srcDb.pool.query(
+        "INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES ($1, $2), ($3, $4)",
+        [wsA, randomUUID(), wsB, randomUUID()],
+      );
+
+      // Confirm unscoped non-superuser table owner sees 0 rows under FORCE RLS.
+      const unscoped = await srcDb.runtimePool.query<{ n: number }>("SELECT count(*)::int AS n FROM events");
+      assert.equal(unscoped.rows[0]?.n, 0);
+
+      // Stub only `age` (pass-through copy so we can inspect the real custom dump) and `aws` (local copy).
+      const liveDir = join(root, "live-offbox-pg18");
+      const stubs = join(liveDir, "stubs");
+      const remote = join(liveDir, "remote");
+      const backups = join(liveDir, "backups");
+      mkdirSync(stubs, { recursive: true });
+      mkdirSync(remote, { recursive: true });
+
+      writeFileSync(
+        join(stubs, "age"),
+        `#!/bin/sh
+out=""
+in_file=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -r|-R) shift ;;
+    -o) shift; out="$1" ;;
+    *) in_file="$1" ;;
+  esac
+  shift
+done
+cp "$in_file" "$out"
+`,
+      );
+      chmodSync(join(stubs, "age"), 0o755);
+
+      writeFileSync(
+        join(stubs, "aws"),
+        `#!/bin/sh
+prev=""
+last=""
+for a in "$@"; do
+  case "$a" in
+    --*) ;;
+    *) prev="$last"; last="$a" ;;
+  esac
+done
+cp "$prev" "${remote}/\${last##*/}"
+`,
+      );
+      chmodSync(join(stubs, "aws"), 0o755);
+
+      const res = spawnSync("/bin/sh", [SCRIPT, "--verify-restore"], {
+        encoding: "utf8",
+        env: {
+          PATH: `${stubs}:${pgBin}:/usr/bin:/bin`,
+          BACKUP_DIR: backups,
+          BACKUP_STAMP: "20261223T040000Z",
+          AGE_RECIPIENT: AGE_PUBKEY,
+          OFFBOX_S3_URI: "s3://example-backups/postgres",
+          OFFBOX_UPLOADER: "aws",
+          DATABASE_URL: srcDb.runtimeUrl,
+          RESTORE_TEST_DATABASE_URL: verifyUrl.toString(),
+          PGOPTIONS: "-c application_name=offbox_rls_test",
+        },
+      });
+      assert.equal(res.status, 0, `offbox script failed:\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+      assert.match(res.stdout, /offbox-backup 20261223T040000Z done \(databases=1, verify_restore=true\)/);
+
+      // Restore the captured real custom dump and verify BOTH workspaces' rows are intact.
+      const capturedDump = join(remote, "connections.dump.age");
+      assert.ok(existsSync(capturedDump), "expected uploaded dump artifact");
+      const restoreRes = spawnSync(
+        join(pgBin, "pg_restore"),
+        ["--no-owner", "--no-privileges", "--exit-on-error", "--dbname", inspectUrl.toString(), capturedDump],
+        { encoding: "utf8" },
+      );
+      assert.equal(restoreRes.status, 0, `pg_restore failed:\n${restoreRes.stderr}`);
+
+      const inspected = new pg.Client({ connectionString: inspectUrl.toString() });
+      await inspected.connect();
+      try {
+        const wsRows = await inspected.query<{ id: string }>("SELECT id FROM workspaces ORDER BY slug");
+        assert.deepEqual(wsRows.rows.map((r) => r.id), [wsA, wsB]);
+        const evtRows = await inspected.query<{ event_id: string }>("SELECT event_id FROM events ORDER BY event_id");
+        assert.deepEqual(evtRows.rows.map((r) => r.event_id), ["offbox_evt_a1", "offbox_evt_b1"]);
+        const profCount = await inspected.query<{ n: number }>("SELECT count(*)::int AS n FROM cdp_profiles");
+        assert.equal(profCount.rows[0]?.n, 2);
+      } finally {
+        await inspected.end();
+      }
+    } finally {
+      await srcDb.drop();
+      await admin.query(`DROP DATABASE IF EXISTS ${verifyDbName} WITH (FORCE)`).catch(() => {});
+      await admin.query(`DROP DATABASE IF EXISTS ${inspectDbName} WITH (FORCE)`).catch(() => {});
+      await admin.end();
+    }
   });
 });

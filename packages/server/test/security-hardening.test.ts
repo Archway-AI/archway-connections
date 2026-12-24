@@ -265,7 +265,7 @@ describe("Server adversarial security hardening (real Postgres 18)", () => {
 
   it("P1-3: /cdp/audiences/resolve never leaks raw Postgres error text on malformed attribute cast", async () => {
     const pid = randomUUID();
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes) VALUES (${w.workspaceId}::uuid, ${pid}::uuid, '{"ltv_minor":"SENSITIVE_NOT_A_NUMBER_999"}'::jsonb)`,
     );
     const res = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/audiences/resolve`, {
@@ -366,7 +366,7 @@ describe("Server adversarial security hardening (real Postgres 18)", () => {
       body: { name: "vip", driver: "postgres", connection_ref: "wh", query_sql: "SELECT 1 AS id", primary_key_column: "id" },
     });
     assert.equal(sync.status, 201);
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO retl_sync_state (sync_id, row_key, row_hash, status, version, last_consent_scope, last_identity, last_seen_at)
           VALUES (${sync.json.id}::uuid, 'u_erase_retl', 'hash1', 'active', 1, 'analytics', '{"user_id":"u_erase_retl"}'::jsonb, now())`,
     );
@@ -388,7 +388,7 @@ describe("Server adversarial security hardening (real Postgres 18)", () => {
       assert.equal(er.status, 200);
       assert.equal(er.json.status, "partial");
       assert.ok(!JSON.stringify(er.json.sinks).includes("u_erase_retl"), `erased id leaked in sink receipt: ${JSON.stringify(er.json.sinks)}`);
-      const left = await t.deps.db.execute(sql`SELECT count(*)::int AS n FROM retl_sync_state WHERE sync_id = ${sync.json.id}::uuid`);
+      const left = await t.db.execute(sql`SELECT count(*)::int AS n FROM retl_sync_state WHERE sync_id = ${sync.json.id}::uuid`);
       assert.equal((left.rows[0] as { n: number }).n, 0, "retl_sync_state must be purged by erasePerson");
     } finally {
       t.deps.erasureSinks = undefined;
@@ -403,7 +403,7 @@ describe("Server adversarial security hardening (real Postgres 18)", () => {
       body: evt({ event_id: "xff_check_001" }),
     });
     assert.equal(xff.status, 202);
-    const evRow = await t.deps.db.execute<{ ip: string }>(sql`SELECT payload -> 'context' ->> 'ip' AS ip FROM events WHERE event_id = 'xff_check_001'`);
+    const evRow = await t.db.execute<{ ip: string }>(sql`SELECT payload -> 'context' ->> 'ip' AS ip FROM events WHERE event_id = 'xff_check_001'`);
     assert.equal(evRow.rows[0]?.ip, "203.0.113.77");
 
     // Admin query/UUID validation never returns 500
@@ -482,17 +482,17 @@ describe("Server adversarial security hardening (real Postgres 18)", () => {
     const epA = randomUUID();
     const epB = randomUUID();
     const sha = (s: string) => createHash("sha256").update(s).digest("hex");
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`
       INSERT INTO cdp_profiles (workspace_id, profile_id, attributes)
       VALUES (${w.workspaceId}::uuid, ${recipProfile}::uuid, '{"first_name":"Ada","country":"US","ssn_last4":"1234","raw_email":"secret@example.com","email_hash":"abcd"}'::jsonb)
     `);
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`
       INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at)
       VALUES (${w.workspaceId}::uuid, ${epA}::uuid, ${recipProfile}::uuid, 'email', 'a@example.com', ${sha("a@example.com")}, 'active', '2026-12-14T10:00:00Z'::timestamptz),
              (${w.workspaceId}::uuid, ${epB}::uuid, ${recipProfile}::uuid, 'email', 'b@example.com', ${sha("b@example.com")}, 'active', '2026-12-14T11:00:00Z'::timestamptz)
     `);
     // Endpoint B unsubscribed at 11:05, Endpoint A subscribed newer at 11:10 -> active endpoint is B, so B MUST stay unsubscribed!
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`
       INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, endpoint_id, channel, purpose, status, source, effective_at)
       VALUES (${randomUUID()}::uuid, ${w.workspaceId}::uuid, ${recipProfile}::uuid, ${epB}::uuid, 'email', 'marketing', 'unsubscribed', 'link', '2026-12-14T11:05:00Z'::timestamptz),
              (${randomUUID()}::uuid, ${w.workspaceId}::uuid, ${recipProfile}::uuid, ${epA}::uuid, 'email', 'marketing', 'subscribed', 'form', '2026-12-14T11:10:00Z'::timestamptz)
@@ -508,11 +508,11 @@ describe("Server adversarial security hardening (real Postgres 18)", () => {
     const bobUuid = randomUUID();
     const aliceUuid = randomUUID();
     const withdrawnUuid = randomUUID();
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`
       INSERT INTO cdp_profiles (workspace_id, profile_id)
       VALUES (${w.workspaceId}::uuid, ${bobUuid}::uuid), (${w.workspaceId}::uuid, ${aliceUuid}::uuid), (${w.workspaceId}::uuid, ${withdrawnUuid}::uuid)
     `);
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`
       INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority)
       VALUES (${w.workspaceId}::uuid, 'instance_id', 'shared_cid_uuid_rank', ${aliceUuid}::uuid, 40)
     `);
@@ -532,10 +532,10 @@ describe("Server adversarial security hardening (real Postgres 18)", () => {
       exitRules: [{ eventName: "custom_goal", matchCorrelationKey: false, reason: "goal" }],
       nodes: [{ id: "e", type: "entry", triggerKind: "event", next: null }],
     };
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`
       INSERT INTO journeys (workspace_id, journey_id, name, status) VALUES (${w.workspaceId}::uuid, ${jId}::uuid, 'RankCheck', 'active')
     `);
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`
       INSERT INTO journey_versions (workspace_id, version_id, journey_id, version_num, graph_json) VALUES (${w.workspaceId}::uuid, ${vId}::uuid, ${jId}::uuid, 1, ${JSON.stringify(graph)}::jsonb)
     `);
     const { runId: bobRun } = await runner.enroll({ workspaceId: w.workspaceId, profileId: bobUuid, graph });
@@ -554,8 +554,8 @@ describe("Server adversarial security hardening (real Postgres 18)", () => {
       }),
     });
     assert.equal(bobEv.status, 202, bobEv.text);
-    const bobStatus = (await t.deps.db.execute<{ status: string }>(sql`SELECT status FROM journey_runs WHERE run_id = ${bobRun}::uuid`)).rows[0]?.status;
-    const aliceStatus = (await t.deps.db.execute<{ status: string }>(sql`SELECT status FROM journey_runs WHERE run_id = ${aliceRun}::uuid`)).rows[0]?.status;
+    const bobStatus = (await t.db.execute<{ status: string }>(sql`SELECT status FROM journey_runs WHERE run_id = ${bobRun}::uuid`)).rows[0]?.status;
+    const aliceStatus = (await t.db.execute<{ status: string }>(sql`SELECT status FROM journey_runs WHERE run_id = ${aliceRun}::uuid`)).rows[0]?.status;
     assert.equal(bobStatus, "exited", "direct user_id UUID profile must win over shared instance_id");
     assert.notEqual(aliceStatus, "exited", "shared-browser Alice must not be exited by Bob's direct UUID event");
 
@@ -582,8 +582,8 @@ describe("Server adversarial security hardening (real Postgres 18)", () => {
       }),
     });
     assert.equal(lateRes.status, 202, lateRes.text);
-    const wdEvCount = (await t.deps.db.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM cdp_events WHERE event_id = 'late_pre_wd_bridge_1'`)).rows[0]?.n;
-    const wdStatus = (await t.deps.db.execute<{ status: string }>(sql`SELECT status FROM journey_runs WHERE run_id = ${wdRun}::uuid`)).rows[0]?.status;
+    const wdEvCount = (await t.db.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM cdp_events WHERE event_id = 'late_pre_wd_bridge_1'`)).rows[0]?.n;
+    const wdStatus = (await t.db.execute<{ status: string }>(sql`SELECT status FROM journey_runs WHERE run_id = ${wdRun}::uuid`)).rows[0]?.status;
     assert.equal(wdEvCount, 0, "late event covered by denied withdrawal must NOT project to cdp_events");
     assert.notEqual(wdStatus, "exited", "late event covered by denied withdrawal must NOT exit journey");
   });

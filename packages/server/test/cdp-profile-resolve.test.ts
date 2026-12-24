@@ -937,10 +937,10 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
       },
     };
 
-    const origConnect = t.pool.connect.bind(t.pool) as (...args: unknown[]) => unknown;
+    const origConnect = t.runtimePool.connect.bind(t.runtimePool) as (...args: unknown[]) => unknown;
     let injected = false;
     let sawRepeatableRead = false;
-    (t.pool as unknown as { connect: (...args: unknown[]) => unknown }).connect = (...args: unknown[]) => {
+    (t.runtimePool as unknown as { connect: (...args: unknown[]) => unknown }).connect = (...args: unknown[]) => {
       if (typeof args[0] === "function") return origConnect(...args);
       return (origConnect(...args) as Promise<{ query: (...qArgs: unknown[]) => Promise<unknown>; release: () => void }>).then((client) => {
         if (injected) return client;
@@ -976,7 +976,7 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
       assert.deepEqual(inFlight.json.profile.attributes, { first_name: "BeforeTightening", country: "US" });
       assert.doesNotMatch(inFlight.text, /SensitiveAfterTightening/);
     } finally {
-      (t.pool as unknown as { connect: unknown }).connect = origConnect;
+      (t.runtimePool as unknown as { connect: unknown }).connect = origConnect;
     }
 
     const afterTightening = await t.call("POST", `${base}/profiles/resolve`, {

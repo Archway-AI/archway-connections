@@ -263,14 +263,14 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     assert.equal(preview.json.added, 3);
     assert.equal(preview.json.events_emitted, 3);
     assert.equal(preview.json.sample_changes.length, 3);
-    assert.equal((await t.deps.db.select().from(retlSyncState)).length, 0);
-    assert.equal((await t.deps.db.select().from(events)).length, 0);
+    assert.equal((await t.db.select().from(retlSyncState)).length, 0);
+    assert.equal((await t.db.select().from(events)).length, 0);
 
     const run1 = await t.call("POST", `/admin/v1/workspaces/${w.slug}/retl/syncs/${syncId}/run`, { admin: true, body: {} });
     assert.equal(run1.status, 200, run1.text);
     assert.equal(run1.json.added, 3);
     assert.equal(run1.json.events_accepted, 3);
-    const stateRows = await t.deps.db.select().from(retlSyncState);
+    const stateRows = await t.db.select().from(retlSyncState);
     assert.equal(stateRows.length, 3);
     assert.equal(JSON.stringify(stateRows).includes("vip1@example.com"), false, "retl_sync_state must never store raw PII");
 
@@ -328,17 +328,17 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     assert.equal(run5.json.events_accepted, 1);
     await runWorkerOnce(t.deps);
     assert.equal(outbound.length, 0, "removal event for a denied row must remain consent-blocked and never inherit default_consent_scope");
-    const deniedExitEvents = (await t.deps.db.select().from(events)).filter((e) => e.eventName === "audience_exited" && e.consentScope === "denied");
+    const deniedExitEvents = (await t.db.select().from(events)).filter((e) => e.eventName === "audience_exited" && e.consentScope === "denied");
     assert.equal(deniedExitEvents.length, 1);
 
     const patched = await t.call("PATCH", `/admin/v1/workspaces/${w.slug}/retl/syncs/${syncId}`, { admin: true, body: { schedule_minutes: 15 } });
     assert.equal(patched.status, 200, patched.text);
     assert.equal(patched.json.schedule_minutes, 15);
 
-    const eventsBeforeDelete = (await t.deps.db.select().from(events)).length;
+    const eventsBeforeDelete = (await t.db.select().from(events)).length;
     const del = await t.call("DELETE", `/admin/v1/workspaces/${w.slug}/retl/syncs/${syncId}`, { admin: true });
     assert.equal(del.status, 200, del.text);
-    assert.equal((await t.deps.db.select().from(events)).length, eventsBeforeDelete, "deleting a sync must preserve historical event audit trail");
+    assert.equal((await t.db.select().from(events)).length, eventsBeforeDelete, "deleting a sync must preserve historical event audit trail");
   });
 
   it("Filter AST never sees unconsented traits because applyConsentGate runs before wantsEvent", async () => {
@@ -497,7 +497,7 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     const r1 = await t.call("POST", `/admin/v1/workspaces/${w.slug}/retl/syncs/${syncId}/run`, { admin: true, body: {} });
     assert.equal(r1.status, 200, r1.text);
 
-    const states = await t.deps.db.select().from(retlSyncState).where(eq(retlSyncState.syncId, syncId));
+    const states = await t.db.select().from(retlSyncState).where(eq(retlSyncState.syncId, syncId));
     assert.equal(JSON.stringify(states).includes("alice@example.com"), false);
     assert.equal(JSON.stringify(states).includes("bob@example.com"), false);
     const deniedState = states.find((s) => s.rowKey === "row_2");
@@ -508,7 +508,7 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     assert.equal(r2.status, 200, r2.text);
     assert.equal(r2.json.removed, 2);
 
-    const exitEvents = (await t.deps.db.select().from(events)).filter((e) => e.eventName === "segment_exited");
+    const exitEvents = (await t.db.select().from(events)).filter((e) => e.eventName === "segment_exited");
     assert.equal(exitEvents.length, 2);
     const marketingExit = exitEvents.find((e) => e.consentScope === "marketing");
     assert.ok(marketingExit);
@@ -543,7 +543,7 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
     });
     assert.equal(created.status, 201, created.text);
     const syncId = created.json.id as string;
-    const [syncRow] = await t.deps.db.select().from(retlSyncs).where(eq(retlSyncs.id, syncId));
+    const [syncRow] = await t.db.select().from(retlSyncs).where(eq(retlSyncs.id, syncId));
     assert.ok(syncRow);
 
     const newerToken = "00000000-0000-4000-8000-000000000099";
@@ -552,7 +552,7 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
         runRetlSync(t.deps, syncId, {
           driver: {
             async query() {
-              await t.deps.db
+              await t.db
                 .update(retlSyncs)
                 .set({ runningToken: newerToken, runningUntil: new Date(clock.getTime() + 600_000) })
                 .where(eq(retlSyncs.id, syncId));
@@ -563,20 +563,20 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
       /lease expired/,
     );
 
-    const staleEvents = await t.deps.db.select().from(events).where(eq(events.sourceId, syncRow.sourceId));
-    const staleState = await t.deps.db.select().from(retlSyncState).where(eq(retlSyncState.syncId, syncId));
+    const staleEvents = await t.db.select().from(events).where(eq(events.sourceId, syncRow.sourceId));
+    const staleState = await t.db.select().from(retlSyncState).where(eq(retlSyncState.syncId, syncId));
     assert.equal(staleEvents.length, 0, "stale runner must commit zero events");
     assert.equal(staleState.length, 0, "stale runner must commit zero diff state rows");
-    const [afterSync] = await t.deps.db.select().from(retlSyncs).where(eq(retlSyncs.id, syncId));
+    const [afterSync] = await t.db.select().from(retlSyncs).where(eq(retlSyncs.id, syncId));
     assert.equal(afterSync?.runningToken, newerToken, "stale runner must not clobber newer claimant's lease token");
 
-    await t.deps.db.update(retlSyncs).set({ runningToken: null, runningUntil: null }).where(eq(retlSyncs.id, syncId));
+    await t.db.update(retlSyncs).set({ runningToken: null, runningUntil: null }).where(eq(retlSyncs.id, syncId));
     const bulkRows = Array.from({ length: 125 }, (_, i) => ({ customer_id: `bulk_u_${i}` }));
     const okRun = await runRetlSync(t.deps, syncId, { driver: { async query() { return bulkRows; } } });
     assert.equal(okRun.added, 125);
     assert.equal(okRun.events_accepted, 125);
-    const bulkEvents = await t.deps.db.select().from(events).where(eq(events.sourceId, syncRow.sourceId));
-    const bulkState = await t.deps.db.select().from(retlSyncState).where(eq(retlSyncState.syncId, syncId));
+    const bulkEvents = await t.db.select().from(events).where(eq(events.sourceId, syncRow.sourceId));
+    const bulkState = await t.db.select().from(retlSyncState).where(eq(retlSyncState.syncId, syncId));
     assert.equal(bulkEvents.length, 125);
     assert.equal(bulkState.length, 125);
   });
@@ -618,13 +618,13 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
         tier: i % 2 === 0 ? "vip" : "member",
       }));
 
-      const counter = countPoolSql(cdpApp.db.$client);
+      const counter = countPoolSql(cdpApp.deps.db.$client);
       try {
         const res1 = await runRetlSync(cdpApp.deps, syncId, { driver: { async query() { return rows200; } } });
         assert.equal(res1.added, 200);
         assert.equal(res1.events_accepted, 200);
         assert.equal(res1.events_rejected, 0);
-        assert.ok(counter.count <= 60, `200-row CDP rETL sync expected <=60 SQL queries across 2 chunks, got ${counter.count}`);
+        assert.ok(counter.dataCount <= 60, `200-row CDP rETL sync expected <=60 SQL data queries across 2 chunks, got ${counter.dataCount}`);
 
         const counts = await cdpApp.db.execute<{ profiles: number; identities: number; endpoints: number; cdp_events: number; sync_state: number }>(sql`
           SELECT
@@ -641,7 +641,7 @@ describe("Batch 3: Reverse ETL SQL diff, Filter AST, and Action Catalog", () => 
         assert.equal(res2.updated, 100);
         assert.equal(res2.unchanged, 100);
         assert.equal(res2.events_accepted, 100);
-        assert.ok(counter.count <= 40, `100-row update CDP rETL sync expected <=40 SQL queries, got ${counter.count}`);
+        assert.ok(counter.dataCount <= 40, `100-row update CDP rETL sync expected <=40 SQL data queries, got ${counter.dataCount}`);
 
         const sampleAttr = await cdpApp.db.execute<{ attributes: Record<string, unknown> }>(sql`
           SELECT p.attributes FROM cdp_profiles p JOIN cdp_identities i USING (workspace_id, profile_id)

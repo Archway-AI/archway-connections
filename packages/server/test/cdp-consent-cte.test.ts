@@ -50,13 +50,13 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
 
   it("matches legacy correlated semantics across all identity types, re-grants, ties, multi-identity withdrawals, live_withdrawals, missing consent, suppression, split grants, and tombstones", async () => {
     const ws = w.workspaceId;
-    const pool = (t.deps.db as unknown as {
+    const pool = (t.db as unknown as {
       $client: { query: <T>(text: string, values?: readonly unknown[]) => Promise<{ rows: T[] }> };
     }).$client;
 
     const addProfile = async (opts: { suppressedAt?: string | null } = {}) => {
       const pid = randomUUID();
-      await t.deps.db.execute(sql`
+      await t.db.execute(sql`
         INSERT INTO cdp_profiles (workspace_id, profile_id, suppressed_at)
         VALUES (${ws}::uuid, ${pid}::uuid, ${opts.suppressedAt ?? null}::timestamptz)
       `);
@@ -64,7 +64,7 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
     };
 
     const addIdentity = async (pid: string, idType: string, norm: string, prio = 20) => {
-      await t.deps.db.execute(sql`
+      await t.db.execute(sql`
         INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority)
         VALUES (${ws}::uuid, ${idType}, ${norm}, ${pid}::uuid, ${prio})
       `);
@@ -72,7 +72,7 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
 
     const addConsent = async (pid: string, channel: string, purpose: string, status: string, effectiveAt: string) => {
       const cid = randomUUID();
-      await t.deps.db.execute(sql`
+      await t.db.execute(sql`
         INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, effective_at)
         VALUES (${cid}::uuid, ${ws}::uuid, ${pid}::uuid, ${channel}, ${purpose}, ${status}, 'test', ${effectiveAt}::timestamptz)
       `);
@@ -80,7 +80,7 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
     };
 
     const addWithdrawal = async (personKey: string, scope: string, effectiveAt: string, liveWithdrawals: unknown[] = []) => {
-      await t.deps.db.execute(sql`
+      await t.db.execute(sql`
         INSERT INTO consent_withdrawals (workspace_id, person_key, scope, effective_at, live_withdrawals)
         VALUES (${ws}::uuid, ${personKey}, ${scope}, ${effectiveAt}::timestamptz, ${JSON.stringify(liveWithdrawals)}::jsonb)
       `);
@@ -190,7 +190,7 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
 
     const splitInvalidatedId = await addProfile();
     const splitConsentId = await addConsent(splitInvalidatedId, "email", "marketing", "subscribed", "2026-12-10T10:00:00Z");
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`
       INSERT INTO cdp_split_grants (consent_id, audit_id) VALUES (${splitConsentId}::uuid, ${randomUUID()}::uuid)
     `);
 
@@ -427,7 +427,7 @@ describe("CDP set-based consent reconciliation CTE (Live Postgres 18)", () => {
   it("executes consent audience queries with a single set-based scan of consent_withdrawals and zero LLVM JIT", async () => {
     const w2 = await seedWorkspace(t, { slug: "consent-plan-ws", shop: "consent-plan.example.com", scope: "analytics" });
     const ws = w2.workspaceId;
-    const pool = (t.deps.db as unknown as {
+    const pool = (t.db as unknown as {
       $client: { query: <T>(text: string, values?: readonly unknown[]) => Promise<{ rows: T[] }> };
     }).$client;
 

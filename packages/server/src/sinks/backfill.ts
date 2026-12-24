@@ -10,6 +10,7 @@ import type { ClickHouseTarget } from "@archwayai/connections-destinations";
 import type { MappedItem } from "@archwayai/connections-sdk";
 import { and, asc, eq, gt, gte, lt } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
+import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import { events } from "../db/schema.ts";
 import { loadWithdrawalSnapshot } from "../consent-withdrawal.ts";
@@ -34,6 +35,7 @@ export type BackfillOptions = {
 export type BackfillResult = { read: number; sent: number; skippedConsent: number; skippedIntegration: number; skippedMap: number; batches: number };
 
 export async function backfillEvents(db: Db, ch: ClickHouseTarget, o: BackfillOptions = {}): Promise<BackfillResult> {
+  const run = async (): Promise<BackfillResult> => {
   const batchSize = Math.min(o.batchSize ?? clickhouseAdapter.limits.maxBatchSize, clickhouseAdapter.limits.maxBatchSize);
   const config = clickhouseConfig.parse({ url: ch.url, database: dbOf(ch), table: o.table });
   const credentials = { ...(ch.user ? { user: ch.user } : {}), ...(ch.password ? { password: ch.password } : {}) };
@@ -145,4 +147,6 @@ export async function backfillEvents(db: Db, ch: ClickHouseTarget, o: BackfillOp
     if (rows.length < batchSize) break;
   }
   return result;
+  };
+  return o.workspaceId ? runWithWorkspaceScope(o.workspaceId, run) : runWithSystemScope(run);
 }

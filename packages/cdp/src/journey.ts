@@ -508,6 +508,22 @@ function asPlainRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
+const JOURNEY_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+type JourneyRlsScope =
+  | { readonly kind: "workspace"; readonly workspaceId: string }
+  | { readonly kind: "system" };
+
+function journeyRlsScopeSql(scope: JourneyRlsScope): string {
+  if (scope.kind === "system") {
+    return "set_config('archway.workspace_id', '', true), set_config('archway.system_scope', '1', true)";
+  }
+  const normalized = scope.workspaceId.trim().toLowerCase();
+  if (!JOURNEY_UUID_RE.test(normalized)) {
+    throw new Error("PostgresJourneyRunner: workspaceId must be a valid UUID");
+  }
+  return `set_config('archway.system_scope', '0', true), set_config('archway.workspace_id', '${normalized}', true)`;
+}
+
 /** Structural single-connection Postgres query executor matching `pg.PoolClient` / `pg.Client`. */
 export interface JourneyQueryExecutor {
   query<R extends Record<string, unknown> = Record<string, unknown>>(
@@ -519,7 +535,7 @@ export interface JourneyQueryExecutor {
 /** Structural Postgres query client matching `pg.Pool` (preferred, with `connect()`) or a pinned `pg.Client` / `pg.PoolClient`. */
 export interface JourneySqlClient extends JourneyQueryExecutor {
   /** Optional pool checkout for pinning multi-statement transactions (present on `pg.Pool`). */
-  connect?(): Promise<JourneyQueryExecutor & { release(): void }>;
+  connect?(): Promise<JourneyQueryExecutor & { release(destroy?: boolean): void }>;
 }
 
 /** Postgres 18 SKIP LOCKED runtime for live journey runs, exit-rule retraction, and version-pinned wakeups. */
@@ -532,6 +548,36 @@ export class PostgresJourneyRunner {
     this.sql = options.sql;
     this.channelPort = options.channelPort;
     this.now = options.now ?? (() => new Date());
+  }
+
+  private async withScopedTx<T>(scope: JourneyRlsScope, fn: (client: JourneyQueryExecutor) => Promise<T>): Promise<T> {
+    const scopeSql = journeyRlsScopeSql(scope);
+    const isPool = typeof this.sql.connect === "function" && !("release" in this.sql) && !("_connected" in this.sql);
+    const pooledClient = isPool ? await this.sql.connect!() : null;
+    const client: JourneyQueryExecutor = pooledClient ?? this.sql;
+    let began = false;
+    let broken = false;
+    try {
+      await client.query(`BEGIN; SELECT ${scopeSql}`);
+      began = true;
+      const result = await fn(client);
+      await client.query("COMMIT");
+      began = false;
+      return result;
+    } catch (err) {
+      if (began) {
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          broken = true;
+        }
+      } else {
+        broken = true;
+      }
+      throw err;
+    } finally {
+      pooledClient?.release(broken);
+    }
   }
 
   /**
@@ -555,7 +601,7 @@ export class PostgresJourneyRunner {
     }
     const runId = randomUUID();
     const nowIso = this.now().toISOString();
-    const canonicalWs = params.workspaceId.toLowerCase();
+    const canonicalWs = params.workspaceId.trim().toLowerCase();
     const canonicalProfile = params.profileId.toLowerCase();
     const lockKeys = [
       `${canonicalWs}:key:uid:${canonicalProfile}`,
@@ -576,13 +622,7 @@ export class PostgresJourneyRunner {
     const subEvents = [...collapsedSubs.keys()];
     const subCorrKeys = [...collapsedSubs.values()];
 
-    const isPool = typeof this.sql.connect === "function" && !("release" in this.sql) && !("_connected" in this.sql);
-    const pooledClient = isPool ? await this.sql.connect!() : null;
-    const client: JourneyQueryExecutor = pooledClient ?? this.sql;
-    let began = false;
-    try {
-      await client.query("BEGIN");
-      began = true;
+    return this.withScopedTx({ kind: "workspace", workspaceId: canonicalWs }, async (client) => {
       // 1. Separate lock statement: waits for any concurrent erasure transaction to commit BEFORE taking the next snapshot.
       await client.query(
         `SELECT pg_advisory_xact_lock(hashtextextended(k, 0))
@@ -633,17 +673,8 @@ export class PostgresJourneyRunner {
           subCorrKeys,
         ],
       );
-      await client.query("COMMIT");
-      began = false;
       return { runId };
-    } catch (err) {
-      if (began) {
-        await client.query("ROLLBACK").catch(() => {});
-      }
-      throw err;
-    } finally {
-      pooledClient?.release();
-    }
+    });
   }
 
   /**
@@ -659,26 +690,14 @@ export class PostgresJourneyRunner {
   }): Promise<{ exitedRunIds: string[]; retractedMessageIds: string[]; failedRetractionMessageIds: string[] }> {
     const nowIso = this.now().toISOString();
     const reason = params.reason ?? `exit_event:${params.eventName}`;
-    const canonicalWs = params.workspaceId.toLowerCase();
+    const canonicalWs = params.workspaceId.trim().toLowerCase();
     const canonicalProfile = params.profileId.toLowerCase();
     const lockKeys = [
       `${canonicalWs}:key:uid:${canonicalProfile}`,
       `${canonicalWs}:profile:${canonicalProfile}`,
     ].sort();
 
-    const isPool = typeof this.sql.connect === "function" && !("release" in this.sql) && !("_connected" in this.sql);
-    const pooledClient = isPool ? await this.sql.connect!() : null;
-    const client: JourneyQueryExecutor = pooledClient ?? this.sql;
-    let began = false;
-    let row:
-      | {
-          exited_run_ids: string[] | null;
-          retracted_rows: Array<{ message_id: string; run_id: string; step_log_id: number }> | null;
-        }
-      | undefined;
-    try {
-      await client.query("BEGIN");
-      began = true;
+    const row = await this.withScopedTx({ kind: "workspace", workspaceId: canonicalWs }, async (client) => {
       await client.query(
         `SELECT pg_advisory_xact_lock(hashtextextended(k, 0))
          FROM unnest($1::text[]) WITH ORDINALITY AS t(k, ord)
@@ -743,17 +762,8 @@ export class PostgresJourneyRunner {
            COALESCE((SELECT jsonb_agg(jsonb_build_object('message_id', message_id, 'run_id', run_id, 'step_log_id', step_log_id)) FROM logged), '[]'::jsonb) AS retracted_rows`,
         [canonicalWs, canonicalProfile, params.eventName, params.correlationKey ?? "", nowIso, reason],
       );
-      row = res.rows[0];
-      await client.query("COMMIT");
-      began = false;
-    } catch (err) {
-      if (began) {
-        await client.query("ROLLBACK").catch(() => {});
-      }
-      throw err;
-    } finally {
-      pooledClient?.release();
-    }
+      return res.rows[0];
+    });
 
     const exitedRunIds = (row?.exited_run_ids ?? []).map(String);
     const pendingRetractions = Array.isArray(row?.retracted_rows) ? row.retracted_rows : [];
@@ -763,9 +773,11 @@ export class PostgresJourneyRunner {
     for (const item of pendingRetractions) {
       try {
         await this.channelPort.retract(item.message_id, reason, canonicalWs);
-        await this.sql.query(
-          `UPDATE journey_run_steps SET outcome = 'retracted', executed_at = $2::timestamptz WHERE step_log_id = $1 AND workspace_id = $3::uuid`,
-          [item.step_log_id, this.now().toISOString(), canonicalWs],
+        await this.withScopedTx({ kind: "workspace", workspaceId: canonicalWs }, (client) =>
+          client.query(
+            `UPDATE journey_run_steps SET outcome = 'retracted', executed_at = $2::timestamptz WHERE step_log_id = $1 AND workspace_id = $3::uuid`,
+            [item.step_log_id, this.now().toISOString(), canonicalWs],
+          ),
         );
         retractedMessageIds.push(item.message_id);
       } catch {
@@ -778,12 +790,15 @@ export class PostgresJourneyRunner {
 
   /** Retries any persisted `retraction_pending` channel retractions after a transient channelPort outage. */
   async retryPendingRetractions(workspaceId: string, limit = 50): Promise<{ retried: string[]; failed: string[] }> {
-    const pending = await this.sql.query<{ step_log_id: number; detail: { message_id?: string; reason?: string } }>(
-      `SELECT step_log_id, detail FROM journey_run_steps
-       WHERE workspace_id = $1::uuid AND outcome = 'retraction_pending'
-       ORDER BY step_log_id ASC
-       LIMIT $2`,
-      [workspaceId, limit],
+    const canonicalWs = workspaceId.trim().toLowerCase();
+    const pending = await this.withScopedTx({ kind: "workspace", workspaceId: canonicalWs }, (client) =>
+      client.query<{ step_log_id: number; detail: { message_id?: string; reason?: string } }>(
+        `SELECT step_log_id, detail FROM journey_run_steps
+         WHERE workspace_id = $1::uuid AND outcome = 'retraction_pending'
+         ORDER BY step_log_id ASC
+         LIMIT $2`,
+        [canonicalWs, limit],
+      ),
     );
     const retried: string[] = [];
     const failed: string[] = [];
@@ -792,10 +807,12 @@ export class PostgresJourneyRunner {
       const reason = row.detail?.reason ?? "exit_retraction_retry";
       if (!msgId) continue;
       try {
-        await this.channelPort.retract(msgId, reason, workspaceId);
-        await this.sql.query(
-          `UPDATE journey_run_steps SET outcome = 'retracted', executed_at = $2::timestamptz WHERE step_log_id = $1 AND workspace_id = $3::uuid`,
-          [row.step_log_id, this.now().toISOString(), workspaceId],
+        await this.channelPort.retract(msgId, reason, canonicalWs);
+        await this.withScopedTx({ kind: "workspace", workspaceId: canonicalWs }, (client) =>
+          client.query(
+            `UPDATE journey_run_steps SET outcome = 'retracted', executed_at = $2::timestamptz WHERE step_log_id = $1 AND workspace_id = $3::uuid`,
+            [row.step_log_id, this.now().toISOString(), canonicalWs],
+          ),
         );
         retried.push(msgId);
       } catch {
@@ -818,33 +835,35 @@ export class PostgresJourneyRunner {
     const nowIso = now.toISOString();
     const leaseUntil = new Date(now.getTime() + leaseSec * 1000).toISOString();
     const claimToken = `${workerId}:${randomUUID()}`;
-    const res = await this.sql.query<{
-      workspace_id: string;
-      run_id: string;
-      journey_id: string;
-      journey_version_id: string;
-      profile_id: string;
-      current_node_id: string;
-      context_vars: unknown;
-      trigger_payload: unknown;
-      correlation_key: string | null;
-      timeout_at: Date | string | null;
-    }>(
-      `WITH due AS (
-         SELECT workspace_id, run_id FROM journey_runs
-         WHERE (status IN ('waiting_time', 'waiting_event', 'waiting_delivery') AND next_wake_at IS NOT NULL AND next_wake_at <= $1::timestamptz)
-            OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= $1::timestamptz)
-         ORDER BY COALESCE(next_wake_at, lease_expires_at) ASC
-         FOR UPDATE SKIP LOCKED
-         LIMIT $2
-       )
-       UPDATE journey_runs r
-       SET status = 'running', lease_owner = $3, lease_expires_at = $4::timestamptz, updated_at = $1::timestamptz
-       FROM due
-       WHERE r.workspace_id = due.workspace_id AND r.run_id = due.run_id
-       RETURNING r.workspace_id, r.run_id, r.journey_id, r.journey_version_id, r.profile_id, r.current_node_id,
-                 r.context_vars, r.trigger_payload, r.correlation_key, r.timeout_at`,
-      [nowIso, limit, claimToken, leaseUntil],
+    const res = await this.withScopedTx({ kind: "system" }, (client) =>
+      client.query<{
+        workspace_id: string;
+        run_id: string;
+        journey_id: string;
+        journey_version_id: string;
+        profile_id: string;
+        current_node_id: string;
+        context_vars: unknown;
+        trigger_payload: unknown;
+        correlation_key: string | null;
+        timeout_at: Date | string | null;
+      }>(
+        `WITH due AS (
+           SELECT workspace_id, run_id FROM journey_runs
+           WHERE (status IN ('waiting_time', 'waiting_event', 'waiting_delivery') AND next_wake_at IS NOT NULL AND next_wake_at <= $1::timestamptz)
+              OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= $1::timestamptz)
+           ORDER BY COALESCE(next_wake_at, lease_expires_at) ASC
+           FOR UPDATE SKIP LOCKED
+           LIMIT $2
+         )
+         UPDATE journey_runs r
+         SET status = 'running', lease_owner = $3, lease_expires_at = $4::timestamptz, updated_at = $1::timestamptz
+         FROM due
+         WHERE r.workspace_id = due.workspace_id AND r.run_id = due.run_id
+         RETURNING r.workspace_id, r.run_id, r.journey_id, r.journey_version_id, r.profile_id, r.current_node_id,
+                   r.context_vars, r.trigger_payload, r.correlation_key, r.timeout_at`,
+        [nowIso, limit, claimToken, leaseUntil],
+      ),
     );
     return res.rows.map((r) => ({
       workspaceId: r.workspace_id,
@@ -877,33 +896,36 @@ export class PostgresJourneyRunner {
   }): Promise<boolean> {
     const now = this.now();
     const nowIso = now.toISOString();
+    const canonicalWs = params.workspaceId.trim().toLowerCase();
     const stayingRunning = params.nextStatus === "running";
     const extendedLeaseIso = stayingRunning
       ? new Date(now.getTime() + Math.max(1, params.extendLeaseSec ?? 30) * 1000).toISOString()
       : null;
-    const res = await this.sql.query<{ run_id: string }>(
-      `UPDATE journey_runs
-       SET current_node_id = $4,
-           status = $5,
-           next_wake_at = $6::timestamptz,
-           lease_owner = CASE WHEN $5 = 'running' THEN lease_owner ELSE NULL END,
-           lease_expires_at = CASE WHEN $5 = 'running' THEN GREATEST(COALESCE(lease_expires_at, $8::timestamptz), $8::timestamptz) ELSE NULL END,
-           updated_at = $7::timestamptz
-       WHERE workspace_id = $1::uuid
-         AND run_id = $2::uuid
-         AND status = 'running'
-         AND lease_owner = $3
-       RETURNING run_id`,
-      [
-        params.workspaceId,
-        params.runId,
-        params.claimToken,
-        params.nextNodeId,
-        params.nextStatus,
-        params.nextWakeAt ?? null,
-        nowIso,
-        extendedLeaseIso,
-      ],
+    const res = await this.withScopedTx({ kind: "workspace", workspaceId: canonicalWs }, (client) =>
+      client.query<{ run_id: string }>(
+        `UPDATE journey_runs
+         SET current_node_id = $4,
+             status = $5,
+             next_wake_at = $6::timestamptz,
+             lease_owner = CASE WHEN $5 = 'running' THEN lease_owner ELSE NULL END,
+             lease_expires_at = CASE WHEN $5 = 'running' THEN GREATEST(COALESCE(lease_expires_at, $8::timestamptz), $8::timestamptz) ELSE NULL END,
+             updated_at = $7::timestamptz
+         WHERE workspace_id = $1::uuid
+           AND run_id = $2::uuid
+           AND status = 'running'
+           AND lease_owner = $3
+         RETURNING run_id`,
+        [
+          canonicalWs,
+          params.runId,
+          params.claimToken,
+          params.nextNodeId,
+          params.nextStatus,
+          params.nextWakeAt ?? null,
+          nowIso,
+          extendedLeaseIso,
+        ],
+      ),
     );
     return res.rows.length === 1;
   }

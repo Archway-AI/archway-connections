@@ -423,13 +423,13 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
       errors: [],
     });
 
-    const preEvents = await t.deps.db.select().from(events).where(eq(events.workspaceId, wsA.workspaceId));
+    const preEvents = await t.db.select().from(events).where(eq(events.workspaceId, wsA.workspaceId));
     assert.equal(preEvents.length, 0, "dryRun must not insert events");
-    const preProfiles = await t.deps.db.execute<{ n: number }>(
+    const preProfiles = await t.db.execute<{ n: number }>(
       sql`SELECT count(*)::int AS n FROM cdp_profiles WHERE workspace_id = ${wsA.workspaceId}::uuid`,
     );
     assert.equal(preProfiles.rows[0]?.n, 0, "dryRun must not insert cdp_profiles");
-    const preSources = await t.deps.db
+    const preSources = await t.db
       .select()
       .from(sources)
       .where(eq(sources.name, CANONICAL_BACKFILL_SOURCE_NAME));
@@ -456,7 +456,7 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
     });
 
     // Verify canonical messageIds in events
-    const storedEvents = await t.deps.db
+    const storedEvents = await t.db
       .select({ eventId: events.eventId, eventName: events.eventName, payload: events.payload })
       .from(events)
       .where(eq(events.workspaceId, wsA.workspaceId));
@@ -494,13 +494,13 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
     assert.equal(orderProps.financial_status, "paid");
     assert.equal(orderProps.fulfillment_status, "fulfilled");
 
-    const commOrders = await t.deps.db.execute<{ order_id: string; total_minor: string; currency: string; status: string }>(
+    const commOrders = await t.db.execute<{ order_id: string; total_minor: string; currency: string; status: string }>(
       sql`SELECT order_id, total_minor::text, currency, status FROM commerce_orders WHERE workspace_id = ${wsA.workspaceId}::uuid`,
     );
     assert.deepEqual(commOrders.rows, [{ order_id: "ord_5001", total_minor: "12000", currency: "USD", status: "paid" }]);
 
     // Verify CDP profile traits, endpoints, identities, and consent ledger
-    const profRes = await t.deps.db.execute<{ profile_id: string; attributes: Record<string, unknown>; suppressed_at: unknown }>(
+    const profRes = await t.db.execute<{ profile_id: string; attributes: Record<string, unknown>; suppressed_at: unknown }>(
       sql`SELECT p.profile_id, p.attributes, p.suppressed_at
           FROM cdp_profiles p
           JOIN cdp_identities i ON i.workspace_id = p.workspace_id AND i.profile_id = p.profile_id
@@ -528,7 +528,7 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
     assert.equal("email" in prof.attributes, false, "raw email must stay in channel endpoints, not raw attributes");
     assert.equal("phone" in prof.attributes, false, "raw phone must stay in channel endpoints, not raw attributes");
 
-    const endpoints = await t.deps.db.execute<{ channel: string; address_or_token: string; status: string }>(
+    const endpoints = await t.db.execute<{ channel: string; address_or_token: string; status: string }>(
       sql`SELECT channel, address_or_token, status FROM cdp_channel_endpoints
           WHERE workspace_id = ${wsA.workspaceId}::uuid AND profile_id = ${prof.profile_id}::uuid
           ORDER BY channel ASC`,
@@ -538,7 +538,7 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
       { channel: "sms", address_or_token: "+15551234567", status: "active" },
     ]);
 
-    const consentRows = await t.deps.db.execute<{ channel: string; status: string }>(
+    const consentRows = await t.db.execute<{ channel: string; status: string }>(
       sql`SELECT channel, status FROM cdp_consent_ledger
           WHERE workspace_id = ${wsA.workspaceId}::uuid AND profile_id = ${prof.profile_id}::uuid
           ORDER BY channel ASC`,
@@ -549,7 +549,7 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
     ]);
 
     // Verify Workspace B received ZERO rows (strict tenant isolation)
-    const wsBEvents = await t.deps.db.select().from(events).where(eq(events.workspaceId, wsB.workspaceId));
+    const wsBEvents = await t.db.select().from(events).where(eq(events.workspaceId, wsB.workspaceId));
     assert.equal(wsBEvents.length, 0);
 
     // 3. Idempotent replay via application/json { records: [...] } produces 0 duplicates and 0 new creations!
@@ -568,9 +568,9 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
       errors: [],
     });
 
-    const afterReplayEvents = await t.deps.db.select().from(events).where(eq(events.workspaceId, wsA.workspaceId));
+    const afterReplayEvents = await t.db.select().from(events).where(eq(events.workspaceId, wsA.workspaceId));
     assert.equal(afterReplayEvents.length, 3);
-    const afterReplayCdpEvents = await t.deps.db.execute<{ n: number }>(
+    const afterReplayCdpEvents = await t.db.execute<{ n: number }>(
       sql`SELECT count(*)::int AS n FROM cdp_events WHERE workspace_id = ${wsA.workspaceId}::uuid`,
     );
     assert.equal(afterReplayCdpEvents.rows[0]?.n, 2); // event + order
@@ -606,7 +606,7 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
     assert.equal(crossUpdate.status, 200, crossUpdate.text);
     assert.equal(crossUpdate.json.updated, 2);
 
-    const updatedMaya = (await t.deps.db.execute<{ attributes: Record<string, unknown> }>(
+    const updatedMaya = (await t.db.execute<{ attributes: Record<string, unknown> }>(
       sql`SELECT attributes FROM cdp_profiles
           WHERE workspace_id = ${wsA.workspaceId}::uuid AND profile_id = ${prof.profile_id}::uuid`,
     )).rows[0]!;
@@ -614,7 +614,7 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
     assert.equal(updatedMaya.attributes.orders_count, 4, "null field from klaviyo must preserve shopify orders_count");
     assert.equal(updatedMaya.attributes.total_spent_minor, 18500);
 
-    const updatedOrder = (await t.deps.db.execute<{ total_minor: string; status: string }>(
+    const updatedOrder = (await t.db.execute<{ total_minor: string; status: string }>(
       sql`SELECT total_minor::text, status FROM commerce_orders
           WHERE workspace_id = ${wsA.workspaceId}::uuid AND order_id = 'ord_5001'`,
     )).rows[0]!;
@@ -702,7 +702,7 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
     });
 
     const getLiveProfile = async () => {
-      const r = await t.deps.db.execute<{ profile_id: string; attributes: Record<string, unknown> }>(
+      const r = await t.db.execute<{ profile_id: string; attributes: Record<string, unknown> }>(
         sql`SELECT p.profile_id, p.attributes
             FROM cdp_profiles p
             JOIN cdp_identities i ON i.workspace_id = p.workspace_id AND i.profile_id = p.profile_id
@@ -758,7 +758,7 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
     assert.equal(noahAfterOrder.attributes.first_name, "Noah Updated");
     assert.equal(noahAfterOrder.attributes.orders_count, 9);
 
-    const noahOrder = await t.deps.db.execute<{ profile_id: string; total_minor: string }>(
+    const noahOrder = await t.db.execute<{ profile_id: string; total_minor: string }>(
       sql`SELECT profile_id, total_minor::text FROM commerce_orders
           WHERE workspace_id = ${wsA.workspaceId}::uuid AND order_id = 'ord_noah_old'`,
     );
@@ -812,7 +812,7 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
     });
 
     // Deleted event/order must NOT appear in cdp_events or commerce_orders
-    const delCheck = await t.deps.db.execute<{ n: number }>(
+    const delCheck = await t.db.execute<{ n: number }>(
       sql`SELECT count(*)::int AS n FROM cdp_events
           WHERE workspace_id = ${wsA.workspaceId}::uuid
             AND event_id IN ('canonical:klaviyo:event:evt_deleted_1', 'canonical:shopify:order:ord_deleted_1')`,
@@ -871,7 +871,7 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
     assert.equal(olderDelete.json.skippedStale, 1);
 
     const checkClaire = async () =>
-      (await t.deps.db.execute<{ suppressed_at: Date | null }>(
+      (await t.db.execute<{ suppressed_at: Date | null }>(
         sql`SELECT p.suppressed_at FROM cdp_profiles p
             JOIN cdp_identities i ON i.workspace_id = p.workspace_id AND i.profile_id = p.profile_id
             WHERE p.workspace_id = ${wsA.workspaceId}::uuid
@@ -962,8 +962,8 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
 
   it("produces ZERO live external destination fan-out (both with CONNECTIONS_DRY_RUN_ALL unset and set, across ingest, worker, and replay)", async () => {
     // Clear any prior deliveries/events created by the earlier live /v1/identify test so we measure pure backfill fan-out.
-    await t.deps.db.execute(sql`DELETE FROM delivery_log WHERE workspace_id = ${wsA.workspaceId}::uuid`);
-    await t.deps.db.execute(sql`DELETE FROM deliveries WHERE workspace_id = ${wsA.workspaceId}::uuid`);
+    await t.db.execute(sql`DELETE FROM delivery_log WHERE workspace_id = ${wsA.workspaceId}::uuid`);
+    await t.db.execute(sql`DELETE FROM deliveries WHERE workspace_id = ${wsA.workspaceId}::uuid`);
     escapedExternalUrls.length = 0;
 
     // 1. With CONNECTIONS_DRY_RUN_ALL UNSET
@@ -983,7 +983,7 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
       assert.equal(importRes.status, 200, importRes.text);
       assert.equal(importRes.json.created, 3);
 
-      const pendingDeliveries = await t.deps.db
+      const pendingDeliveries = await t.db
         .select()
         .from(deliveries)
         .where(eq(deliveries.workspaceId, wsA.workspaceId));
@@ -1001,7 +1001,7 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
       });
       assert.equal(replayRes.status, 200, replayRes.text);
 
-      const postReplayDeliveries = await t.deps.db
+      const postReplayDeliveries = await t.db
         .select()
         .from(deliveries)
         .where(eq(deliveries.workspaceId, wsA.workspaceId));
@@ -1025,7 +1025,7 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
       assert.equal(fencedImport.status, 200, fencedImport.text);
       assert.equal(fencedImport.json.created, 3);
 
-      const fencedDeliveries = (await t.deps.db.select().from(deliveries).where(eq(deliveries.workspaceId, wsA.workspaceId)))
+      const fencedDeliveries = (await t.db.select().from(deliveries).where(eq(deliveries.workspaceId, wsA.workspaceId)))
         .filter((d) => d.eventId.startsWith("canonical:"));
       assert.equal(fencedDeliveries.length, 0);
 
@@ -1099,7 +1099,7 @@ describe("POST /v1/import/canonical-ndjson (core-only mode, cdpEnabled=false)", 
       errors: [],
     });
 
-    const deliv = await t.deps.db.select().from(deliveries).where(eq(deliveries.workspaceId, ws.workspaceId));
+    const deliv = await t.db.select().from(deliveries).where(eq(deliveries.workspaceId, ws.workspaceId));
     assert.equal(deliv.length, 0);
   });
 });

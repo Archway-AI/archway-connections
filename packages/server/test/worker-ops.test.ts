@@ -35,23 +35,23 @@ beforeEach(async () => {
   t.vendor.requests.length = 0; t.vendor.received.clear();
   t.vendor.respond = () => ({ status: 200 });
   t.deps.fetch = t.vendor.fetch;
-  await t.deps.db.execute(sql`truncate delivery_log, deliveries, events restart identity cascade`);
-  await t.deps.db.execute(sql`delete from rate_buckets`);
-  await t.deps.db.execute(sql`delete from destination_runtime`);
+  await t.db.execute(sql`truncate delivery_log, deliveries, events restart identity cascade`);
+  await t.db.execute(sql`delete from rate_buckets`);
+  await t.db.execute(sql`delete from destination_runtime`);
   await only();
   clock = undefined;
 });
 
 /** Enables only the named destinations. */
 const only = async (...names: string[]) => {
-  for (const [name, id] of Object.entries(w.dests)) await t.deps.db.update(destinations).set({ enabled: names.includes(name), maxConcurrency: null }).where(eq(destinations.id, id));
+  for (const [name, id] of Object.entries(w.dests)) await t.db.update(destinations).set({ enabled: names.includes(name), maxConcurrency: null }).where(eq(destinations.id, id));
 };
 const post = async (id: string, extra: Record<string, unknown> = {}) => {
   const r = await t.call("POST", "/v1/track", { key: w.writeKey, body: evt({ event_id: id, ...extra }) });
   assert.equal(r.status, 202, r.text);
 };
-const rowsOf = (dest: string) => t.deps.db.select().from(deliveries).where(eq(deliveries.destinationId, w.dests[dest]!));
-const runtimeOf = async (dest: string) => (await t.deps.db.select().from(destinationRuntime).where(eq(destinationRuntime.destinationId, w.dests[dest]!)))[0];
+const rowsOf = (dest: string) => t.db.select().from(deliveries).where(eq(deliveries.destinationId, w.dests[dest]!));
+const runtimeOf = async (dest: string) => (await t.db.select().from(destinationRuntime).where(eq(destinationRuntime.destinationId, w.dests[dest]!)))[0];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const urlType = (req: { url: string }) => new URL(req.url).pathname.slice(1);
 
@@ -75,7 +75,7 @@ describe("leases", () => {
     await only("slow");
     await post("lease_dead_0001");
     // Simulate the kill: claim by hand with a short lease and abandon it.
-    await t.deps.db.execute(sql`update deliveries set status = 'in_flight', attempts = 1, lease_token = gen_random_uuid(), locked_until = now() + interval '300 milliseconds', next_attempt_at = now() + interval '300 milliseconds'`);
+    await t.db.execute(sql`update deliveries set status = 'in_flight', attempts = 1, lease_token = gen_random_uuid(), locked_until = now() + interval '300 milliseconds', next_attempt_at = now() + interval '300 milliseconds'`);
     assert.equal((await runWorkerOnce(t.deps)).claimed, 0);
     await sleep(400);
     assert.equal((await runWorkerOnce(t.deps)).delivered, 1);
@@ -109,7 +109,7 @@ describe("graceful shutdown", () => {
 describe("per-destination concurrency", () => {
   it("never has more requests in flight than max_concurrency, across several workers", async () => {
     await only("slow");
-    await t.deps.db.update(destinations).set({ maxConcurrency: 2 }).where(eq(destinations.id, w.dests.slow!));
+    await t.db.update(destinations).set({ maxConcurrency: 2 }).where(eq(destinations.id, w.dests.slow!));
     for (let i = 0; i < 12; i++) await post(`conc_${String(i).padStart(5, "0")}`);
     let live = 0;
     let peak = 0;
@@ -248,12 +248,12 @@ describe("atomic fan-out", () => {
     await only("good", "boom");
     const r = await t.call("POST", "/v1/track", { key: w.writeKey, body: evt({ event_id: "boom_event_0001" }) }).catch((e: Error) => ({ status: 500, text: e.message, json: undefined }));
     assert.notEqual(r.status, 202);
-    assert.equal((await t.deps.db.select().from(events)).length, 0, "no event row without its deliveries");
-    assert.equal((await t.deps.db.select().from(deliveries)).length, 0);
+    assert.equal((await t.db.select().from(events)).length, 0, "no event row without its deliveries");
+    assert.equal((await t.db.select().from(deliveries)).length, 0);
     // The same event id with a mapper that works: accepted, and every destination has its row.
     await only("good");
     await post("boom_event_0001");
-    assert.equal((await t.deps.db.select().from(deliveries)).length, 1);
+    assert.equal((await t.db.select().from(deliveries)).length, 1);
   });
 });
 

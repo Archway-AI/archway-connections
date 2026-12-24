@@ -41,62 +41,62 @@ describe("Connections Wave 1 runtime performance & parity (Live Postgres 18)", (
 
   it("takeToken runs in 1 SQL statement per call, enforces concurrency cap, and refills cleanly", async () => {
     const destId = w.dests.ads!;
-    await t.deps.db.execute(sql`DELETE FROM rate_buckets WHERE destination_id = ${destId}`);
-    const counter = countPoolSql(t.db.$client);
+    await t.db.execute(sql`DELETE FROM rate_buckets WHERE destination_id = ${destId}`);
+    const counter = countPoolSql(t.deps.db.$client);
     try {
       counter.reset();
       const grants = await Promise.all(Array.from({ length: 5 }, () => takeToken(t.deps.db, destId, 2)));
-      assert.equal(counter.count, 5, "expected 1 SQL statement per takeToken call");
+      assert.equal(counter.dataCount, 5, "expected 1 SQL data statement per takeToken call");
       assert.equal(grants.filter((ms) => ms === 0).length, 2, `expected exactly 2 grants for rps=2, got ${JSON.stringify(grants)}`);
       assert.ok(grants.filter((ms) => ms > 0).every((ms) => ms > 0 && ms <= 1000));
     } finally {
       counter.restore();
-      await t.deps.db.execute(sql`DELETE FROM rate_buckets WHERE destination_id = ${destId}`);
+      await t.db.execute(sql`DELETE FROM rate_buckets WHERE destination_id = ${destId}`);
     }
   });
 
   it("recordRequest executes healthy ok and throttled verdicts in 1 SQL statement each", async () => {
     const destId = w.dests.ads!;
-    await t.deps.db.execute(sql`DELETE FROM destination_runtime WHERE destination_id = ${destId}`);
-    const counter = countPoolSql(t.db.$client);
+    await t.db.execute(sql`DELETE FROM destination_runtime WHERE destination_id = ${destId}`);
+    const counter = countPoolSql(t.deps.db.$client);
     try {
       counter.reset();
       const okEmpty = await recordRequest(t.deps.db, destId, "ok", clock);
       assert.deepEqual(okEmpty, { state: "closed", opened: false });
-      assert.equal(counter.count, 1);
+      assert.equal(counter.dataCount, 1);
 
       counter.reset();
       const throttled = await recordRequest(t.deps.db, destId, "throttled", clock, { retryAfterMs: 2000 });
       assert.deepEqual(throttled, { state: "closed", opened: false });
-      assert.equal(counter.count, 1);
+      assert.equal(counter.dataCount, 1);
 
       counter.reset();
       const fail1 = await recordRequest(t.deps.db, destId, "failure", clock, { breaker: { threshold: 1, openMs: 1000, capMs: 4000, probeMs: 1000 } });
       assert.deepEqual(fail1, { state: "open", opened: true });
-      assert.equal(counter.count, 1);
+      assert.equal(counter.dataCount, 1);
 
       counter.reset();
       const recover = await recordRequest(t.deps.db, destId, "ok", clock);
       assert.deepEqual(recover, { state: "closed", opened: false });
-      assert.equal(counter.count, 1);
+      assert.equal(counter.dataCount, 1);
 
-      const [rt] = await t.deps.db.select().from(destinationRuntime).where(eq(destinationRuntime.destinationId, destId));
+      const [rt] = await t.db.select().from(destinationRuntime).where(eq(destinationRuntime.destinationId, destId));
       assert.equal(rt?.breakerState, "closed");
       assert.equal(rt?.consecutiveFailures, 0);
     } finally {
       counter.restore();
-      await t.deps.db.execute(sql`DELETE FROM destination_runtime WHERE destination_id = ${destId}`);
+      await t.db.execute(sql`DELETE FROM destination_runtime WHERE destination_id = ${destId}`);
     }
   });
 
   it("idle worker cycle executes 1 SQL statement and atomic finishMany logs pre-update attempt even when attemptsDelta = -1", async () => {
     const destId = w.dests.ads!;
-    const counter = countPoolSql(t.db.$client);
+    const counter = countPoolSql(t.deps.db.$client);
     try {
       counter.reset();
       const idle = await runDestinationCycle(t.deps, destId);
       assert.equal(idle.result.claimed, 0);
-      assert.equal(counter.count, 1, "idle destination cycle must short-circuit in 1 SQL query");
+      assert.equal(counter.dataCount, 1, "idle destination cycle must short-circuit in 1 SQL data query");
     } finally {
       counter.restore();
     }
@@ -106,10 +106,10 @@ describe("Connections Wave 1 runtime performance & parity (Live Postgres 18)", (
     t.vendor.respond = () => ({ status: 401 });
     const r = await runWorkerOnce(t.deps);
     assert.equal(r.reauth, 1);
-    const [d] = await t.deps.db.select().from(deliveries).where(eq(deliveries.eventId, "evt_cte_reauth_1"));
+    const [d] = await t.db.select().from(deliveries).where(eq(deliveries.eventId, "evt_cte_reauth_1"));
     assert.equal(d?.attempts, 0);
     assert.equal(d?.status, "pending");
-    const logs = await t.deps.db.select().from(deliveryLog).where(eq(deliveryLog.eventId, "evt_cte_reauth_1"));
+    const logs = await t.db.select().from(deliveryLog).where(eq(deliveryLog.eventId, "evt_cte_reauth_1"));
     assert.equal(logs.length, 1);
     assert.equal(logs[0]?.attempt, 1);
     assert.equal(logs[0]?.outcome, "reauth");
@@ -118,11 +118,11 @@ describe("Connections Wave 1 runtime performance & parity (Live Postgres 18)", (
     t.vendor.respond = () => ({ status: 200 });
     clock = new Date(clock.getTime() + 16 * 60_000);
     await drain(t.deps);
-    const hCounter = countPoolSql(t.db.$client);
+    const hCounter = countPoolSql(t.deps.db.$client);
     try {
       hCounter.reset();
       const health = await destinationHealth(t.deps, w.workspaceId, destId, 24);
-      assert.equal(hCounter.count, 1, "destinationHealth must execute in 1 SQL query");
+      assert.equal(hCounter.dataCount, 1, "destinationHealth must execute in 1 SQL data query");
       assert.equal(health?.counts.delivered, 1);
       assert.equal(health?.success_rate, 1);
       assert.ok(health?.last_success_at instanceof Date);
@@ -164,7 +164,7 @@ describe("Connections Wave 1 runtime performance & parity (Live Postgres 18)", (
 
       // First measure pure batched backfill query count on a clean batch (should be 4 PG queries total, not 120+).
       const noopFetch = (async () => new Response("", { status: 200 })) as typeof fetch;
-      const pureCounter = countPoolSql(t.db.$client);
+      const pureCounter = countPoolSql(t.deps.db.$client);
       try {
         pureCounter.reset();
         const pureRes = await backfillEvents(
@@ -174,7 +174,7 @@ describe("Connections Wave 1 runtime performance & parity (Live Postgres 18)", (
         );
         assert.equal(pureRes.sent, 38);
         assert.equal(pureRes.skippedConsent, 2);
-        assert.equal(pureCounter.count, 4, "batched backfill must run exactly 4 PG queries (select events, pre-tombstones, withdrawals, post-tombstones)");
+        assert.equal(pureCounter.dataCount, 4, "batched backfill must run exactly 4 PG data queries (select events, pre-tombstones, withdrawals, post-tombstones)");
       } finally {
         pureCounter.restore();
       }

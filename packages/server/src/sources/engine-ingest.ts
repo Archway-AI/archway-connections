@@ -3,6 +3,7 @@
 import { fitShopifyOrder } from "./shopify-order-fit.ts";
 import { SHOPIFY_SHELL_SOURCE_NAME } from "./shopify-source-names.ts";
 import { parseEvent } from "@archwayai/connections-spec";
+import { runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { engineRejections } from "../db/schema.ts";
 import { defaultsFor, storeEngineEvent } from "../ingest.ts";
@@ -15,16 +16,18 @@ export async function recordEngineRejection(
   deps: Deps, source: SourceRow, topic: string, now: Date, code: string, error: string,
   ids?: { orderId?: string; refundId?: string }, issues?: { path: string; message: string }[],
 ): Promise<EngineRejection> {
-  await deps.db.insert(engineRejections).values({
-    workspaceId: source.workspaceId,
-    sourceId: source.id,
-    topic,
-    code,
-    error: error.slice(0, 300),
-    orderId: sanitizeEngineId(ids?.orderId) ?? null,
-    refundId: sanitizeEngineId(ids?.refundId) ?? null,
-    createdAt: now,
-  });
+  await runWithWorkspaceScope(source.workspaceId, () =>
+    deps.db.insert(engineRejections).values({
+      workspaceId: source.workspaceId,
+      sourceId: source.id,
+      topic,
+      code,
+      error: error.slice(0, 300),
+      orderId: sanitizeEngineId(ids?.orderId) ?? null,
+      refundId: sanitizeEngineId(ids?.refundId) ?? null,
+      createdAt: now,
+    }),
+  );
   return { status: "rejected", code, error, ...(issues ? { issues } : {}) };
 }
 
@@ -32,18 +35,20 @@ export async function recordEngineRejection(
 export async function ingestEnginePayload(
   deps: Deps, source: SourceRow, topic: string, payload: unknown, now: Date,
 ): Promise<{ accepted: true; result: IngestResult } | { accepted: false; rejection: EngineRejection }> {
-  const reject = async (...args: [code: string, error: string, ids?: { orderId?: string; refundId?: string }, issues?: { path: string; message: string }[]]) =>
-    ({ accepted: false as const, rejection: await recordEngineRejection(deps, source, topic, now, ...args) });
-  const mapped = engineEventFrom(topic, payload, now);
-  if (!mapped) return reject("unmapped_payload", "payload does not map to an event", extractEngineIds(topic, payload));
-  if ("rejected" in mapped) return reject(mapped.code, mapped.rejected, { orderId: mapped.orderId, refundId: mapped.refundId });
-  // A store's own order or refund is made to fit, not refused.
-  const event = source.name === SHOPIFY_SHELL_SOURCE_NAME ? fitShopifyOrder(mapped.event) : mapped.event;
-  const parsed = parseEvent(event, defaultsFor(source, {}, deps));
-  if (!parsed.ok) {
-    const safePaths = [...new Set(parsed.issues.map((i) => i.path).filter((p) => p && /^[a-z0-9_]+(?:\.[a-z0-9_]+)*$/i.test(p)))].slice(0, 6);
-    const safeMsg = safePaths.length > 0 ? `invalid event payload (${safePaths.join(", ")})` : "invalid event payload";
-    return reject("invalid_event", safeMsg, { orderId: mapped.orderId, refundId: mapped.refundId }, parsed.issues);
-  }
-  return { accepted: true, result: await storeEngineEvent(deps, source, parsed.event, mapped.ownConsent) };
+  return runWithWorkspaceScope(source.workspaceId, async () => {
+    const reject = async (...args: [code: string, error: string, ids?: { orderId?: string; refundId?: string }, issues?: { path: string; message: string }[]]) =>
+      ({ accepted: false as const, rejection: await recordEngineRejection(deps, source, topic, now, ...args) });
+    const mapped = engineEventFrom(topic, payload, now);
+    if (!mapped) return reject("unmapped_payload", "payload does not map to an event", extractEngineIds(topic, payload));
+    if ("rejected" in mapped) return reject(mapped.code, mapped.rejected, { orderId: mapped.orderId, refundId: mapped.refundId });
+    // A store's own order or refund is made to fit, not refused.
+    const event = source.name === SHOPIFY_SHELL_SOURCE_NAME ? fitShopifyOrder(mapped.event) : mapped.event;
+    const parsed = parseEvent(event, defaultsFor(source, {}, deps));
+    if (!parsed.ok) {
+      const safePaths = [...new Set(parsed.issues.map((i) => i.path).filter((p) => p && /^[a-z0-9_]+(?:\.[a-z0-9_]+)*$/i.test(p)))].slice(0, 6);
+      const safeMsg = safePaths.length > 0 ? `invalid event payload (${safePaths.join(", ")})` : "invalid event payload";
+      return reject("invalid_event", safeMsg, { orderId: mapped.orderId, refundId: mapped.refundId }, parsed.issues);
+    }
+    return { accepted: true, result: await storeEngineEvent(deps, source, parsed.event, mapped.ownConsent) };
+  });
 }
