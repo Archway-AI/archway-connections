@@ -9,8 +9,8 @@ const PIXEL_PROPERTIES = ["currency", "value_minor", "order_total_minor", "items
 const ITEM_FIELDS = ["item_id", "variant_id", "sku", "name", "brand", "category", "variant", "price_minor", "quantity"] as const;
 const EMAIL_OR_PHONE = /@|%40|(\d[\s().-]*){7}/i;
 
-// Bounded lengths, so that a long string costs time in proportion to its length.
-const EMAIL = /[^\s/?#<>()"',;:]{1,64}(?:@|%40)[^\s/?#<>()"',;:]{1,255}\.[^\s/?#<>()"',;:]{1,63}/gi;
+/** A run of characters that an email address can have. */
+const WORD = /[^\s/?#<>()"',;:]+/g;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** After one of these, a segment with a digit is an order, checkout or account key. */
 const KEY_ROUTES = new Set(["checkouts", "orders", "activate", "reset"]);
@@ -46,7 +46,15 @@ export function maskPath(address: string): string {
   return origin.replace(/\/\/[^/]*@/, "//") + segments.join("/");
 }
 
-const maskEmails = (value: unknown): unknown => (typeof value === "string" ? value.replace(EMAIL, "redacted") : value);
+/** Whether a word has an `@`, also as `%40`, with text before it and a dotted name after it. It reads the word a fixed number of times. */
+function isEmailWord(word: string): boolean {
+  const at = word.slice(1).search(/@|%40/i) + 1;
+  if (at === 0) return false;
+  const domain = at + (word[at] === "@" ? 1 : 3);
+  return word.lastIndexOf(".", word.length - 2) > domain;
+}
+const maskEmails = (value: unknown): unknown =>
+  (typeof value === "string" ? value.replace(WORD, (word) => (isEmailWord(word) ? "redacted" : word)) : value);
 const maskFields = <T extends object>(value: T): T => Object.fromEntries(Object.entries(value).map(([key, field]) => [key, maskEmails(field)])) as T;
 
 /** What the store's pixel sends. Its key is public, so any other name or type is refused. */
