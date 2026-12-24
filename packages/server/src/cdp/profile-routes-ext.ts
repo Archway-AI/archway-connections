@@ -7,6 +7,7 @@ import { z } from "zod";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, erasureHashOf, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
+import { invalidateProfileDecisionCache } from "./decision-api.ts";
 import { loadDataGraph } from "./data-graph.ts";
 import { ProfileUpsertSchema, upsertProfile } from "./profile-upsert.ts";
 import { TcpaEvidenceSchema } from "./tcpa.ts";
@@ -162,6 +163,7 @@ export function mountProfileRoutesExt(
       return confirmation(inserted!, 201);
     });
     if ("error" in out) return c.json({ error: out.error }, out.status);
+    if (out.status === 201) invalidateProfileDecisionCache(w.id, { settle: false });
     return c.json({
       consent_id: out.consentId, profile_id: profileId, channel, purpose, status: "subscribed", confirms: out.confirms, effective_at: out.effectiveAt,
     }, out.status);

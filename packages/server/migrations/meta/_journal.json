@@ -162,6 +162,13 @@
       "when": 1798257600000,
       "tag": "0027_cdp_campaigns_parity",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1798344000000,
+      "tag": "0028_cdp_identities_lower_uuid_idx",
+      "breakpoints": true
     }
   ]
 }

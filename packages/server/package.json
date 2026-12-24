@@ -23,6 +23,7 @@
   },
   "devDependencies": {
     "@archwayai/connections-mcp": "workspace:*",
-    "@archwayai/connections-node": "workspace:*"
+    "@archwayai/connections-node": "workspace:*",
+    "@archwayai/connections-web": "workspace:*"
   }
 }

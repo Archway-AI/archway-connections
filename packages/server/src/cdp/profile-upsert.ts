@@ -7,6 +7,7 @@ import { z } from "zod";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
+import { invalidateProfileDecisionCache } from "./decision-api.ts";
 import { poisonIdentityFromRaw, refuseUnsafeLink } from "./idr.ts";
 import { requireTcpaEvidence, TcpaEvidenceSchema } from "./tcpa.ts";
 
@@ -84,7 +85,7 @@ export async function upsertProfile(deps: Deps, workspaceId: string, input: Prof
   const lockKeys = [...new Set([...guards.lockKeys, profileLockKey(workspaceId, profileId)])];
 
   try {
-    return await inTransaction(deps, async (tx): Promise<ProfileUpsertResult> => {
+    const res = await inTransaction(deps, async (tx): Promise<ProfileUpsertResult> => {
       await acquireErasureLocks(tx.db, lockKeys);
       if (
         (await isProfileTombstoned(tx.db, workspaceId, profileId)) ||
@@ -142,6 +143,8 @@ export async function upsertProfile(deps: Deps, workspaceId: string, input: Prof
       }
       return { status: 201, profile_id: profileId };
     });
+    if (res.status === 201) invalidateProfileDecisionCache(workspaceId, { settle: false });
+    return res;
   } catch (err) {
     if (err instanceof OwnershipConflict) return { status: 409, error: err.code };
     throw err;

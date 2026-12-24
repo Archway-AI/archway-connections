@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const TSC = join(ROOT, "node_modules", ".bin", process.platform === "win32" ? "tsc.cmd" : "tsc");
-const PACKAGES = ["spec", "sdk", "destinations", "node", "mcp", "cdp", "links", "studio"];
+const PACKAGES = ["spec", "sdk", "destinations", "node", "mcp", "cdp", "links", "studio", "web"];
 
 for (const pkg of PACKAGES) {
   const pkgDir = join(ROOT, "packages", pkg);

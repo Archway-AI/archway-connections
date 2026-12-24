@@ -8,6 +8,7 @@ import { legacyPhonePersonKeys, personKeysOf } from "@archwayai/connections-spec
 import type { PersonSubject } from "@archwayai/connections-spec";
 import { and, arrayOverlaps, asc, desc, eq, inArray, lte, or, sql, type SQL } from "drizzle-orm";
 import { deleteConflicts } from "./cdp/idr.ts";
+import { invalidateProfileDecisionCache } from "./cdp/decision-api.ts";
 import { orderRefs } from "./sources/shopify-order-refs.ts";
 import { SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
 import { currentRlsScope, runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
@@ -776,6 +777,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       throw err;
     }
   }
+  invalidateProfileDecisionCache(workspaceId);
   const safeSinkError = (e: unknown): string => {
     const status = typeof (e as { status?: unknown })?.status === "number" ? (e as { status: number }).status : undefined;
     const label = errorLabel(e);
@@ -862,6 +864,7 @@ export async function eraseOrders(deps: Deps, workspaceId: string, orderIds: rea
       }
       await eraseGraphRows(tx, workspaceId, { eventIds: [...eventIds, ...orderIds.map((id) => `purchase_${id}`)], orderIds });
     });
+    invalidateProfileDecisionCache(workspaceId);
     return eventIds.length;
   });
 }
@@ -929,6 +932,7 @@ export async function eraseBrowserVisits(deps: Deps, workspaceId: string, browse
       }
       await eraseGraphRows(tx, workspaceId, { eventIds, browsers });
     });
+    invalidateProfileDecisionCache(workspaceId);
     return eventIds.length;
   });
 }
@@ -953,6 +957,7 @@ export async function eraseWorkspace(deps: Deps, workspaceId: string): Promise<v
         await tx.db.execute(sql`DELETE FROM ${sql.identifier(table_name)} WHERE workspace_id::text = ${workspaceId}`);
       }
     });
+    invalidateProfileDecisionCache(workspaceId);
   });
 }
 

@@ -14,6 +14,7 @@ COPY packages/mcp/package.json packages/mcp/package.json
 COPY packages/cdp/package.json packages/cdp/package.json
 COPY packages/links/package.json packages/links/package.json
 COPY packages/studio/package.json packages/studio/package.json
+COPY packages/web/package.json packages/web/package.json
 COPY packages/server/package.json packages/server/package.json
 
 RUN pnpm install --frozen-lockfile --prod=false

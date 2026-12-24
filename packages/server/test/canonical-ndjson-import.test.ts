@@ -1104,8 +1104,9 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
     const planText = planRes.rows.map((r) => r["QUERY PLAN"]).join("\n");
     assert.match(planText, /Index Scan.*cdp_identities_pkey|Index Only Scan.*cdp_identities_pkey/);
     assert.doesNotMatch(planText, /Seq Scan on cdp_identities/);
+  });
 
-    // Priority precedence: a legacy mixed-case UUID customer_id (priority 10) must win over an exact email match (priority 20) on a different profile.
+  it("prefers higher-priority legacy mixed-case UUID over lower-priority exact email match", async () => {
     const uuidProfileId = randomUUID();
     const emailProfileId = randomUUID();
     const mixedPrefUuid = "11223344-AaBb-4CcD-8EeF-556677889900";
