@@ -419,6 +419,9 @@ export async function runCdpMigrations(db: Db): Promise<void> {
         { migration: "0012_cdp_v1_1b_traits_and_cohort_outbox.sql" },
         { migration: "0013_cdp_cohort_consent.sql" },
         { migration: "0014_cdp_lists.sql", ddl: CDP_LISTS_SQL },
+        // Also in the core journal: there they only refresh the RLS functions/collation on a core-only database (CDP DDL is guarded).
+        { migration: "0027_cdp_campaigns_parity.sql" },
+        { migration: "0028_cdp_identities_lower_uuid_idx.sql" },
       ];
       let applied = 0;
       for (const { migration, ddl } of migrations) {

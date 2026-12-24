@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
@@ -149,7 +150,8 @@ describe("compliance certificates (PG18 + loopback HTTP)", () => {
       (SELECT count(*)::int FROM drizzle.__drizzle_migrations) AS applied`);
     assert.equal(rows[0]!.certs, "compliance_erasure_certificates");
     assert.equal(rows[0]!.fanout, "compliance_erasure_fanout");
-    assert.ok(rows[0]!.applied >= 22, `expected at least 22 migrations applied (including 0026), got ${rows[0]!.applied}`);
+    const journal = JSON.parse(readFileSync(new URL("../migrations/meta/_journal.json", import.meta.url), "utf8")) as { entries: unknown[] };
+    assert.equal(rows[0]!.applied, journal.entries.length);
   });
 
   it("issues a signed certificate with vendor and cross-wedge fan-out, and refuses private and redirected targets", async () => {

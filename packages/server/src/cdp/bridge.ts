@@ -9,12 +9,15 @@ import {
   JourneyGraphSchema,
 } from "@archwayai/connections-cdp";
 import type { IdentityPolicy, IdentityType, JourneyGraph, NormalizedIdentityKey, ProfilePatchOp } from "@archwayai/connections-cdp";
-import { isPoisonIdentityId, reconcileEffectiveAt } from "@archwayai/connections-spec";
+import { canonicalPhoneDigits, isPoisonIdentityId, legacyPhonePersonKeys, reconcileEffectiveAt } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
+import { needsOrderedChannelProjection, projectChannelEffects, pushEndpointOf } from "./channel-projection.ts";
+import { COOKIE_CONSENT_SOURCE, COOKIE_MARKETING_CHANNELS } from "./consent-channels.ts";
 import { linkGroups, logConflict, moveMemberships, refuseUnsafeLink, splitProtected } from "./idr.ts";
 import type { PoisonIdentity } from "./idr.ts";
 import { revokeCohorts } from "./cohort-sync.ts";
+import { enrollJourneyRuns } from "./journey-enroll.ts";
 import { withdrawalFor } from "../consent-withdrawal.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
@@ -45,10 +48,11 @@ const EMPTY_RESULT: CdpProjectionResult = {
 
 const sha256Hex = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
 const FORBIDDEN_ATTR_KEYS = new Set(["__proto__", "constructor", "prototype", "email", "raw_email", "phone", "ssn_last4", "password", "secret"]);
+// Profile attributes copied from an event. Scores read `timezone` for the best send hour, and date-property triggers read `birthdate`.
+const PROFILE_TRAIT_KEYS = ["first_name", "last_name", "city", "region", "postal_code", "country", "birthdate", "gender"] as const;
+const PROFILE_CONTEXT_KEYS = ["timezone", "locale"] as const;
 
 function extractSafeAttributeOps(event: ArchwayEvent): ProfilePatchOp[] {
-  const traits = event.traits;
-  if (!traits || typeof traits !== "object") return [];
   const ops: ProfilePatchOp[] = [];
   const pushSafe = (key: string, val: unknown) => {
     if (!key || FORBIDDEN_ATTR_KEYS.has(key) || val === undefined || val === null) return;
@@ -56,12 +60,10 @@ function extractSafeAttributeOps(event: ArchwayEvent): ProfilePatchOp[] {
       ops.push({ op: "set", key, value: val });
     }
   };
-  pushSafe("first_name", traits.first_name);
-  pushSafe("last_name", traits.last_name);
-  pushSafe("city", traits.city);
-  pushSafe("region", traits.region);
-  pushSafe("postal_code", traits.postal_code);
-  pushSafe("country", traits.country);
+  for (const key of PROFILE_CONTEXT_KEYS) pushSafe(key, event.context?.[key]);
+  const traits = event.traits;
+  if (!traits || typeof traits !== "object") return ops;
+  for (const key of PROFILE_TRAIT_KEYS) pushSafe(key, traits[key]);
   if (traits.extra && typeof traits.extra === "object" && !Array.isArray(traits.extra)) {
     for (const [k, v] of Object.entries(traits.extra as Record<string, unknown>)) {
       if (k.length <= 64 && /^[A-Za-z0-9_.-]+$/.test(k)) pushSafe(k, v);
@@ -163,8 +165,7 @@ async function mergeAnonProfileIntoKnown(
             WHERE t.workspace_id = f.workspace_id
               AND t.journey_id = f.journey_id
               AND t.profile_id = ${toProfileId}::uuid
-              AND t.correlation_key = f.correlation_key
-              AND t.entry_seq = f.entry_seq
+              AND ((t.correlation_key = f.correlation_key AND t.entry_seq = f.entry_seq) OR t.enrollment_key = f.enrollment_key)
           )`,
   );
   await tx.db.execute(
@@ -404,6 +405,8 @@ type PreparedBulkEntry = {
   readonly event: ArchwayEvent;
   readonly normalizedIds: readonly NormalizedIdentityKey[];
   readonly lookup: { readonly idTypes: string[]; readonly idValues: string[]; readonly directProfileIds: string[] };
+  /** The legacy bare 10-digit hash of a US/CA phone. It is looked up in the slice's one identity query; a hit sends the event to the ordered path. */
+  readonly legacyPhoneHashes: readonly string[];
   readonly attrPatch: Record<string, string | number | boolean> | null;
 };
 
@@ -425,6 +428,7 @@ function prepareStaticBulkEntry(
   if (scope !== "marketing" && scope !== "analytics") return { kind: "skip" };
 
   const event = storedEvent(row.payload);
+  if (needsOrderedChannelProjection(event)) return { kind: "ordered" };
   const normalizedIds = extractNormalizedIdentities({
     customerId: event.identity?.user_id ?? null,
     email: event.traits?.email ?? null,
@@ -454,6 +458,7 @@ function prepareStaticBulkEntry(
       event,
       normalizedIds,
       lookup,
+      legacyPhoneHashes: legacyPhonePersonKeys(event.traits?.phone).map((key) => key.slice(3)),
       attrPatch: extractSafeAttributePatch(event),
     },
   };
@@ -482,6 +487,14 @@ async function projectSafeBatchSlice(
         seenLookupPair.add(dedupKey);
         allIdTypes.push(idType);
         allIdValues.push(idValue);
+      }
+    }
+    for (const hash of entry.legacyPhoneHashes) {
+      const dedupKey = `phone_hash\0${hash}`;
+      if (!seenLookupPair.has(dedupKey)) {
+        seenLookupPair.add(dedupKey);
+        allIdTypes.push("phone_hash");
+        allIdValues.push(hash);
       }
     }
     for (const pid of entry.lookup.directProfileIds) directProfileIdSet.add(pid);
@@ -639,7 +652,9 @@ async function projectSafeBatchSlice(
       }
     }
 
-    let needsFallback = matchedPids.size > 1;
+    // An existing profile under the legacy phone hash is stitched by the ordered path, which prefers the canonical identity.
+    let needsFallback = matchedPids.size > 1
+      || entry.legacyPhoneHashes.some((hash) => dbIdentityMap.has(canonicalIdentityLookupKey("phone_hash", hash)));
     if (!needsFallback) {
       for (const pid of matchedPids) {
         if (unlockedProfiles.has(pid) || journeyBusyProfiles.has(pid)) {
@@ -716,20 +731,29 @@ async function projectSafeBatchSlice(
     string,
     { idType: IdentityType; idValueNorm: string; profileId: string; priority: number; firstSeen: string; lastSeen: string; eventId: string }
   >();
-  const endpoints = new Map<
-    string,
-    { endpointId: string; profileId: string; channel: "email" | "sms"; address: string; addressHash: string; lastSeen: string; createdAt: string }
-  >();
+  type BulkEndpoint = {
+    endpointId: string; profileId: string; channel: string; address: string; addressHash: string; lastSeen: string; createdAt: string;
+    platform: string | null; appVersion: string | null; osPermission: string | null;
+  };
+  const endpoints = new Map<string, BulkEndpoint>();
   const cdpEvents: CdpEventProjection[] = [];
 
-  const recordEndpoint = (channel: "email" | "sms", address: string, addressHash: string, profileId: string, now: string) => {
+  const recordEndpoint = (
+    channel: string, address: string, addressHash: string, profileId: string, now: string,
+    device: Pick<BulkEndpoint, "platform" | "appVersion" | "osPermission"> = { platform: null, appVersion: null, osPermission: null },
+  ) => {
     const epKey = `${channel}\0${addressHash}`;
     const existing = endpoints.get(epKey);
     if (existing) {
-      if (existing.profileId === profileId) existing.lastSeen = now;
+      if (existing.profileId === profileId) {
+        existing.lastSeen = now;
+        existing.platform = device.platform ?? existing.platform;
+        existing.appVersion = device.appVersion ?? existing.appVersion;
+        existing.osPermission = device.osPermission ?? existing.osPermission;
+      }
       return;
     }
-    endpoints.set(epKey, { endpointId: randomUUID(), profileId, channel, address, addressHash, lastSeen: now, createdAt: now });
+    endpoints.set(epKey, { endpointId: randomUUID(), profileId, channel, address, addressHash, lastSeen: now, createdAt: now, ...device });
   };
 
   for (const { entry, profileId, isFresh } of resolvedItems) {
@@ -771,8 +795,13 @@ async function projectSafeBatchSlice(
     if (rawEmail && rawEmail.includes("@")) recordEndpoint("email", rawEmail, sha256Hex(rawEmail), profileId, now);
 
     const rawPhone = entry.event.traits?.phone?.trim();
-    const phoneDigits = rawPhone?.replace(/\D/g, "") ?? "";
-    if (rawPhone && phoneDigits.length >= 7) recordEndpoint("sms", rawPhone, sha256Hex(phoneDigits), profileId, now);
+    const phoneDigits = canonicalPhoneDigits(rawPhone);
+    if (rawPhone && phoneDigits) recordEndpoint("sms", rawPhone, sha256Hex(phoneDigits), profileId, now);
+
+    const push = pushEndpointOf(entry.event);
+    if (push) {
+      recordEndpoint(push.channel, push.token, push.tokenHash, profileId, now, { platform: push.platform, appVersion: push.appVersion, osPermission: push.osPermission });
+    }
 
     cdpEvents.push({ row: entry.row, event: entry.event, profileId, effectiveAt: projectionEffectiveAt(entry.row, entry.event), createdAt: now });
   }
@@ -804,7 +833,8 @@ async function projectSafeBatchSlice(
             ${sql.param(rows.map(([, u]) => u.updatedAt))}::timestamptz[]
           ) AS v(profile_id, patch, updated_at)
           WHERE p.workspace_id = ${workspaceId}::uuid
-            AND p.profile_id = v.profile_id`,
+            AND p.profile_id = v.profile_id
+            AND NOT COALESCE(p.attributes, '{}'::jsonb) @> v.patch`,
     );
   }
 
@@ -831,19 +861,25 @@ async function projectSafeBatchSlice(
   if (endpoints.size > 0) {
     const rows = [...endpoints.values()];
     await tx.db.execute(
-      sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
-          SELECT ${workspaceId}::uuid, v.endpoint_id, v.profile_id, v.channel, v.address, v.address_hash, 'active', v.last_seen, v.created_at
+      sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, platform, app_version, os_permission, status, last_seen_at, created_at)
+          SELECT ${workspaceId}::uuid, v.endpoint_id, v.profile_id, v.channel, v.address, v.address_hash, v.platform, v.app_version, v.os_permission, 'active', v.last_seen, v.created_at
           FROM unnest(
             ${sql.param(rows.map((r) => r.endpointId))}::uuid[],
             ${sql.param(rows.map((r) => r.profileId))}::uuid[],
             ${sql.param(rows.map((r) => r.channel))}::text[],
             ${sql.param(rows.map((r) => r.address))}::text[],
             ${sql.param(rows.map((r) => r.addressHash))}::text[],
+            ${sql.param(rows.map((r) => r.platform))}::text[],
+            ${sql.param(rows.map((r) => r.appVersion))}::text[],
+            ${sql.param(rows.map((r) => r.osPermission))}::text[],
             ${sql.param(rows.map((r) => r.lastSeen))}::timestamptz[],
             ${sql.param(rows.map((r) => r.createdAt))}::timestamptz[]
-          ) AS v(endpoint_id, profile_id, channel, address, address_hash, last_seen, created_at)
+          ) AS v(endpoint_id, profile_id, channel, address, address_hash, platform, app_version, os_permission, last_seen, created_at)
           ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE
-          SET last_seen_at = EXCLUDED.last_seen_at
+          SET last_seen_at = EXCLUDED.last_seen_at,
+              platform = COALESCE(EXCLUDED.platform, cdp_channel_endpoints.platform),
+              app_version = COALESCE(EXCLUDED.app_version, cdp_channel_endpoints.app_version),
+              os_permission = COALESCE(EXCLUDED.os_permission, cdp_channel_endpoints.os_permission)
           WHERE cdp_channel_endpoints.profile_id = EXCLUDED.profile_id`,
     );
   }
@@ -927,7 +963,7 @@ export async function recordCdpConsentWithdrawal(tx: Deps, input: {
     occurredAt: input.occurredAt.toISOString(), sentAt: input.sentAt ?? null, receivedAt: input.receivedAt.toISOString(),
   }).effectiveAt;
   const evidence = JSON.stringify({ event_id: eventId, scope });
-  const channels = ["email", "sms", "push", "in_app", "ads"];
+  const channels: string[] = [...COOKIE_MARKETING_CHANNELS];
   if (scope !== "analytics") channels.push("analytics");
   for (const pid of profiles) {
     if (await isProfileTombstoned(tx.db, workspaceId, pid)) continue;
@@ -1011,7 +1047,7 @@ export async function projectEventToCdpAndJourneys(
   ) {
     await recordCdpConsentWithdrawal(tx, {
       workspaceId: row.workspaceId, eventId: row.eventId, scope: row.consentScope,
-      personKeys: [...new Set([...row.personKeys, ...(options?.revocationKeys ?? [])])],
+      personKeys: [...new Set([...row.personKeys, ...legacyPhonePersonKeys(storedEvent(row.payload).traits?.phone), ...(options?.revocationKeys ?? [])])],
       occurredAt: row.occurredAt, sentAt: storedEvent(row.payload).sent_at ?? undefined, receivedAt: row.receivedAt,
     });
     return EMPTY_RESULT;
@@ -1044,9 +1080,12 @@ export async function projectEventToCdpAndJourneys(
     await logConflict(tx, row.workspaceId, { reason: "denylisted_identifier", idType: "instance_id", idValueNorm: deniedPrevious.slice(4) }, row.eventId);
     return EMPTY_RESULT;
   }
+  // A profile written before phones were canonical holds the bare 10-digit hash: match it too, behind the canonical one.
+  const legacyPhoneKeys = profileRef ? [] : legacyPhonePersonKeys(event.traits?.phone);
+  const legacyPhoneHashes = new Set(legacyPhoneKeys.map((key) => key.slice(3)));
   const currentLookup = profileRef
     ? { idTypes: [], idValues: [], directProfileIds: [canonicalUuid(uid)] }
-    : identityPairsFromPersonKeys(row.personKeys);
+    : identityPairsFromPersonKeys([...row.personKeys, ...legacyPhoneKeys]);
   const prevLookup = aliasPrevKeys.length > 0 ? identityPairsFromPersonKeys(aliasPrevKeys) : { idTypes: [], idValues: [], directProfileIds: [] };
   if (
     currentLookup.idTypes.length === 0 &&
@@ -1063,15 +1102,15 @@ export async function projectEventToCdpAndJourneys(
 const AUTHORITATIVE_IDENTITY_PRIORITY = 10;
 const ANONYMOUS_IDENTITY_PRIORITY = 40;
 
-  const candidates: Array<{ profileId: string; priority: number; firstSeenMs: number; fromCurrentKnown: boolean }> = [];
+  const candidates: Array<{ profileId: string; priority: number; firstSeenMs: number; fromCurrentKnown: boolean; legacy: boolean }> = [];
 
   const queryIdentityCandidates = async (
     lk: { idTypes: string[]; idValues: string[]; directProfileIds: string[] },
     isCurrentEventKey: boolean,
   ) => {
     if (lk.idTypes.length > 0) {
-      const res = await tx.db.execute<{ profile_id: string; priority: number; first_seen_at: Date | string }>(
-        sql`SELECT i.profile_id, i.priority, i.first_seen_at
+      const res = await tx.db.execute<{ profile_id: string; priority: number; first_seen_at: Date | string; id_type: string; id_value_norm: string }>(
+        sql`SELECT i.profile_id, i.priority, i.first_seen_at, i.id_type, i.id_value_norm
             FROM cdp_identities i
             JOIN unnest(${pgTextArray(lk.idTypes)}, ${pgTextArray(lk.idValues)}) AS q(id_type, id_value_norm)
               ON i.id_type = q.id_type
@@ -1094,6 +1133,7 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
           priority: isCurrentEventKey ? prio : Math.max(prio, ANONYMOUS_IDENTITY_PRIORITY),
           firstSeenMs: Number.isFinite(ts) ? ts : 0,
           fromCurrentKnown: isCurrentEventKey && prio < ANONYMOUS_IDENTITY_PRIORITY,
+          legacy: isCurrentEventKey && r.id_type === "phone_hash" && legacyPhoneHashes.has(String(r.id_value_norm)),
         });
       }
     }
@@ -1110,6 +1150,7 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
           priority: isCurrentEventKey ? AUTHORITATIVE_IDENTITY_PRIORITY : ANONYMOUS_IDENTITY_PRIORITY,
           firstSeenMs: Number.isFinite(ts) ? ts : 0,
           fromCurrentKnown: isCurrentEventKey,
+          legacy: false,
         });
       }
     }
@@ -1124,6 +1165,7 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
     (a, b) =>
       Number(b.fromCurrentKnown) - Number(a.fromCurrentKnown) ||
       a.priority - b.priority ||
+      Number(a.legacy) - Number(b.legacy) ||
       a.firstSeenMs - b.firstSeenMs ||
       a.profileId.localeCompare(b.profileId),
   );
@@ -1227,11 +1269,13 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
     const curProf = await tx.db.execute<{ attributes: Record<string, unknown> | null }>(
       sql`SELECT attributes FROM cdp_profiles WHERE workspace_id = ${row.workspaceId}::uuid AND profile_id = ${primaryProfile}::uuid LIMIT 1`,
     );
-    const mergedAttrs = applyProfilePatch(curProf.rows[0]?.attributes ?? {}, attrOps);
-    await tx.db.execute(
-      sql`UPDATE cdp_profiles SET attributes = ${JSON.stringify(mergedAttrs)}::jsonb, updated_at = ${nowIso}::timestamptz
-          WHERE workspace_id = ${row.workspaceId}::uuid AND profile_id = ${primaryProfile}::uuid`,
-    );
+    const current = curProf.rows[0]?.attributes ?? {};
+    if (attrOps.some((op) => op.op !== "set" || current[op.key] !== op.value)) {
+      await tx.db.execute(
+        sql`UPDATE cdp_profiles SET attributes = ${JSON.stringify(applyProfilePatch(current, attrOps))}::jsonb, updated_at = ${nowIso}::timestamptz
+            WHERE workspace_id = ${row.workspaceId}::uuid AND profile_id = ${primaryProfile}::uuid`,
+      );
+    }
   }
 
   const rawEmail = event.traits?.email?.trim().toLowerCase();
@@ -1246,8 +1290,8 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
     );
   }
   const rawPhone = event.traits?.phone?.trim();
-  const phoneDigits = rawPhone?.replace(/\D/g, "") ?? "";
-  if (rawPhone && phoneDigits.length >= 7) {
+  const phoneDigits = canonicalPhoneDigits(rawPhone);
+  if (rawPhone && phoneDigits) {
     const phoneHash = sha256Hex(phoneDigits);
     await tx.db.execute(
       sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
@@ -1257,6 +1301,10 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
           WHERE cdp_channel_endpoints.profile_id = ${primaryProfile}::uuid`,
     );
   }
+  await projectChannelEffects(tx, {
+    workspaceId: row.workspaceId, profileId: primaryProfile, event, eventId: row.eventId,
+    trusted: row.trust >= 2, effectiveAt: effectiveAtIso, now: nowIso,
+  });
 
   if (row.eventName === "consent_updated" && row.consentStated) {
     const mktStatus = effectiveConsent === "marketing" ? "subscribed" : "unsubscribed";
@@ -1264,13 +1312,12 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
       await revokeCohorts(tx, row.workspaceId, [primaryProfile]);
     }
     const evJson = JSON.stringify({ event_id: row.eventId, scope: effectiveConsent });
-    for (const ch of ["email", "sms", "push", "in_app", "ads"] as const) {
-      if (ch === "email" || mktStatus === "unsubscribed") {
-        await tx.db.execute(
-          sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
-              VALUES (${randomUUID()}::uuid, ${row.workspaceId}::uuid, ${primaryProfile}::uuid, ${ch}, 'marketing', ${mktStatus}, 'v1_consent', ${evJson}::jsonb, ${effectiveAtIso}::timestamptz)`,
-        );
-      }
+    // A cookie grant still grants email. A cookie downgrade ends that grant through the withdrawal it records, and writes only the channels it governs.
+    for (const ch of mktStatus === "subscribed" ? ["email"] : COOKIE_MARKETING_CHANNELS) {
+      await tx.db.execute(
+        sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
+            VALUES (${randomUUID()}::uuid, ${row.workspaceId}::uuid, ${primaryProfile}::uuid, ${ch}, 'marketing', ${mktStatus}, ${COOKIE_CONSENT_SOURCE}, ${evJson}::jsonb, ${effectiveAtIso}::timestamptz)`,
+      );
     }
     await tx.db.execute(
       sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
@@ -1415,48 +1462,13 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
         corrField && typeof event.properties?.[corrField] === "string" && event.properties[corrField].trim()
           ? event.properties[corrField].trim()
           : entryCorrKey;
-      const requiresCorr = graph.exitRules.some((r) => r.matchCorrelationKey);
-      if (requiresCorr && !resolvedCorr) continue;
-
-      const collapsedSubs = new Map<string, string>();
-      for (const rule of graph.exitRules) {
-        const ruleCorr = rule.matchCorrelationKey ? resolvedCorr : "";
-        const prev = collapsedSubs.get(rule.eventName);
-        if (prev === undefined || ruleCorr === "") collapsedSubs.set(rule.eventName, ruleCorr);
-      }
-      const subEvents = [...collapsedSubs.keys()];
-      const subCorrKeys = [...collapsedSubs.values()];
-      const runId = randomUUID();
-      const triggerPayloadJson = JSON.stringify({
-        ...(event.properties ?? {}),
-        trigger_event_id: row.eventId,
-        trigger_event_name: row.eventName,
-      });
-
-      const insRes = await tx.db.execute<{ run_id: string }>(
-        sql`INSERT INTO journey_runs (
-              workspace_id, run_id, journey_id, journey_version_id, profile_id,
-              correlation_key, entry_seq, trigger_event_id, trigger_payload,
-              current_node_id, status, next_wake_at, created_at, updated_at
-            ) VALUES (
-              ${row.workspaceId}::uuid, ${runId}::uuid, ${graph.journeyId}::uuid, ${graph.versionId}::uuid, ${primaryProfile}::uuid,
-              ${resolvedCorr}, 1, ${row.eventId}, ${triggerPayloadJson}::jsonb,
-              ${graph.entryNodeId}, 'waiting_time', ${nowIso}::timestamptz, ${nowIso}::timestamptz, ${nowIso}::timestamptz
-            )
-            ON CONFLICT (workspace_id, journey_id, profile_id, correlation_key, entry_seq) DO NOTHING
-            RETURNING run_id`,
-      );
-      if (insRes.rows[0]?.run_id) {
-        if (subEvents.length > 0) {
-          await tx.db.execute(
-            sql`INSERT INTO journey_exit_subscriptions (workspace_id, run_id, profile_id, event_name, correlation_key, created_at)
-                SELECT ${row.workspaceId}::uuid, ${runId}::uuid, ${primaryProfile}::uuid, sub.event_name, sub.correlation_key, ${nowIso}::timestamptz
-                FROM unnest(${pgTextArray(subEvents)}, ${pgTextArray(subCorrKeys)}) AS sub(event_name, correlation_key)
-                ON CONFLICT DO NOTHING`,
-          );
-        }
-        enrolledRunIds.push(String(insRes.rows[0].run_id));
-      }
+      const runIds = await enrollJourneyRuns(tx.db, row.workspaceId, graph, [{
+        profileId: primaryProfile,
+        correlationKey: resolvedCorr,
+        triggerEventId: row.eventId,
+        triggerPayload: { ...(event.properties ?? {}), trigger_event_id: row.eventId, trigger_event_name: row.eventName },
+      }], nowIso);
+      enrolledRunIds.push(...runIds);
     }
   }
 

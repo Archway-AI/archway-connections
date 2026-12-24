@@ -60,6 +60,8 @@ test("scores only the selected workspace and derives local-time affinity from hu
     assert.ok(Number(scoredHuman.predicted_clv_365d) > 0);
     assert.equal(scoredProxy.engagement_status, "sunset_candidate");
     assert.equal(scoredProxy.predicted_clv_365d, null);
+    assert.ok(Number(scoredHuman.predicted_aov) > 0);
+    assert.equal(scoredProxy.predicted_aov, null);
     const cached = await t.db.execute<{ traits_cache: Record<string, unknown> }>(sql`
       SELECT traits_cache FROM cdp_profiles WHERE workspace_id = ${w.workspaceId}::uuid AND profile_id = ${human}::uuid
     `);
@@ -133,6 +135,81 @@ test("requires mixed-currency workspaces to choose a currency and refuses unclas
   const refused = await request({ asOf, currency: "USD" });
   assert.equal(refused.status, 400, refused.text);
   assert.equal(refused.json.error, "unsupported_scoring_graph");
+});
+
+test("scores every profile of a workspace larger than the chunk size exactly as one chunk", async (ctx) => {
+  const t = await createTestApp({ cdpEnabled: true });
+  ctx.after(() => t.drop());
+  const w = await seedWorkspace(t, { slug: "scoring-large" });
+  const asOf = "2026-06-26T00:00:00Z";
+  const ids = Array.from({ length: 10 }, () => randomUUID());
+  await t.db.execute(sql`
+    INSERT INTO cdp_profiles (workspace_id, profile_id, created_at)
+    VALUES ${sql.join(ids.map((id) => sql`(${w.workspaceId}::uuid, ${id}::uuid, '2026-01-01')`), sql`, `)}
+  `);
+  // Profile i spends 1000 on its first order and 1000 * (i + 1) on its second, so its mean repeat spend is 1000 * (i + 1).
+  await t.db.execute(sql`
+    INSERT INTO commerce_orders (workspace_id, profile_id, order_id, status, currency, total_minor, created_at)
+    VALUES ${sql.join(ids.flatMap((id, i) => [
+      sql`(${w.workspaceId}::uuid, ${id}::uuid, ${`first-${i}`}, 'paid', 'USD', 1000, '2026-01-02')`,
+      sql`(${w.workspaceId}::uuid, ${id}::uuid, ${`second-${i}`}, 'paid', 'USD', ${1000 * (i + 1)}, '2026-03-01')`,
+    ]), sql`, `)}
+  `);
+  const stored = async () => (await t.db.execute<{ profile_id: string; trait_key: string; value_json: unknown }>(sql`
+    SELECT profile_id, trait_key, value_json FROM cdp_profile_computed_traits
+    WHERE workspace_id = ${w.workspaceId}::uuid ORDER BY profile_id, trait_key
+  `)).rows;
+  const run = (chunkSize?: number) => computeScores(t.deps, w.workspaceId, { asOf, ...(chunkSize ? { chunkSize } : {}) });
+
+  const streamed = await run(3);
+  assert.equal(streamed.scanned, 10);
+  assert.equal(streamed.scored, 10);
+  assert.equal(streamed.chunks, 4);
+  const rows = await stored();
+  assert.equal(streamed.persisted, rows.length);
+  assert.equal(new Set(rows.map((row) => row.profile_id)).size, 10);
+  assert.equal(rows.filter((row) => row.trait_key === "predicted_aov" && Number(row.value_json) > 0).length, 10);
+  const cached = await t.db.execute<{ traits_cache: Record<string, unknown> }>(sql`
+    SELECT traits_cache FROM cdp_profiles WHERE workspace_id = ${w.workspaceId}::uuid
+  `);
+  assert.ok(cached.rows.every((row) => typeof row.traits_cache.predicted_aov === "number"));
+
+  // Chunks are ranked and calibrated against the whole cohort, so the chunk size does not change a score.
+  for (const chunkSize of [4, 100, undefined]) {
+    const again = await run(chunkSize);
+    assert.deepEqual(again.calibration, streamed.calibration);
+    assert.deepEqual(await stored(), rows);
+  }
+
+  await assert.rejects(run(-1), { code: "invalid_score_options" });
+  await assert.rejects(computeScores(t.deps, w.workspaceId, { asOf, chunkSize: 20_001 }), { code: "invalid_score_options" });
+});
+
+test("picks one currency for the whole workspace even when each chunk holds a single currency", async (ctx) => {
+  const t = await createTestApp({ cdpEnabled: true });
+  ctx.after(() => t.drop());
+  const w = await seedWorkspace(t, { slug: "scoring-chunk-currency" });
+  const [eur, usd] = [randomUUID(), randomUUID()];
+  const asOf = "2026-06-26T00:00:00Z";
+  await t.db.execute(sql`
+    INSERT INTO cdp_profiles (workspace_id, profile_id, created_at) VALUES
+      (${w.workspaceId}::uuid, ${usd}::uuid, '2026-01-01'), (${w.workspaceId}::uuid, ${eur}::uuid, '2026-01-01')
+  `);
+  await t.db.execute(sql`
+    INSERT INTO commerce_orders (workspace_id, profile_id, order_id, status, currency, total_minor, created_at) VALUES
+      (${w.workspaceId}::uuid, ${usd}::uuid, 'usd-order', 'paid', 'USD', 400, '2026-02-01'),
+      (${w.workspaceId}::uuid, ${eur}::uuid, 'eur-order', 'paid', 'EUR', 200, '2026-02-01')
+  `);
+  await assert.rejects(computeScores(t.deps, w.workspaceId, { asOf, chunkSize: 1 }), { code: "ambiguous_currency" });
+  assert.equal((await t.db.execute(sql`SELECT 1 FROM cdp_profile_computed_traits`)).rowCount, 0);
+  const result = await computeScores(t.deps, w.workspaceId, { asOf, currency: "EUR", chunkSize: 1 });
+  assert.equal(result.scanned, 2);
+  assert.equal(result.currency, "EUR");
+  const aov = (await t.db.execute<{ profile_id: string; value_json: number | null }>(sql`
+    SELECT profile_id, value_json FROM cdp_profile_computed_traits WHERE trait_key = 'predicted_aov'
+  `)).rows;
+  assert.equal(aov.find((row) => row.profile_id === usd)!.value_json, null);
+  assert.ok(Number(aov.find((row) => row.profile_id === eur)!.value_json) > 0);
 });
 
 test("keeps scoring unavailable in router-only mode", async (ctx) => {

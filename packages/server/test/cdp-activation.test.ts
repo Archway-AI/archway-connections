@@ -9,6 +9,9 @@ import { runCdpMigrations } from "../src/db/client.ts";
 import { erasePerson } from "../src/lifecycle.ts";
 import { createTestApp, seedWorkspace } from "./helpers.ts";
 
+// The admin API needs proof of an SMS marketing opt-in.
+const tcpa_evidence = { opt_in_method: "import", sender_id: "SHOP", disclosure_copy_hash: "d".repeat(64) };
+
 it("gates activation DDL, preserves pending legacy events and serializes optional upgrades", async (ctx) => {
   const t = await createTestApp();
   ctx.after(() => t.drop());
@@ -502,7 +505,7 @@ it("reactivates only a newly granted channel after a router withdrawal", async (
     attributes: { country: "US" },
     email: "again@example.test",
     phone: "+15551234567",
-    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed" }],
+    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed", tcpa_evidence }],
   });
   assert.equal(profile.status, 201, profile.text);
   const id = profile.json.profile_id;
@@ -538,7 +541,7 @@ it("honors the schedule after the Data Graph narrows sync identifiers", async (c
     attributes: { country: "US" },
     email: "narrow@example.test",
     phone: "+15551234567",
-    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed" }],
+    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed", tcpa_evidence }],
   });
   assert.equal(profile.status, 201, profile.text);
   await f.materialize();
@@ -598,7 +601,7 @@ it("keeps email-only membership after an SMS unsubscribe and never re-exports th
     email: "allowed@example.test",
     phone: "+15551234567",
     attributes: { country: "US" },
-    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed" }],
+    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed", tcpa_evidence }],
   });
   assert.equal(profile.status, 201, profile.text);
   const path = "/profiles/" + profile.json.profile_id + "/consent";
@@ -738,6 +741,14 @@ it("retries missing HubSpot adds with ciphertext intact and accepts already abse
 it("applies the first of two scheduled downgrades to audiences and recipients even after raw retention", async (ctx) => {
   const f = await fixture(ctx);
   const pid = await f.profile("twice@example.test");
+  assert.equal((await f.api("POST", "/profiles/" + pid + "/consent", { channel: "in_app", status: "subscribed" })).status, 201);
+  const recipientConsent = async (channel: string) => {
+    const recipient = await f.api("GET", "/profiles/" + pid + "/recipient?purpose=marketing&channel=" + channel);
+    assert.equal(recipient.status, 200, recipient.text);
+    return recipient.json.has_marketing_consent;
+  };
+  // [email audience, email recipient, in_app recipient, email trait]. An explicit email opt-in stands through a cookie
+  // downgrade in the audience, the recipient lookup and traits_cache alike; only the cookie-governed in_app channel ends.
   const state = async () => {
     await f.materialize();
     const audience = await f.api("POST", "/audiences/resolve", {
@@ -747,10 +758,9 @@ it("applies the first of two scheduled downgrades to audiences and recipients ev
       },
     });
     assert.equal(audience.status, 200, audience.text);
-    const recipient = await f.api("GET", "/profiles/" + pid + "/recipient?channel=email&purpose=marketing");
-    assert.equal(recipient.status, 200, recipient.text);
     const profile = await f.pool.query("SELECT traits_cache FROM cdp_profiles WHERE profile_id=$1", [pid]);
-    return [audience.json.profile_ids.includes(pid), recipient.json.has_marketing_consent, profile.rows[0].traits_cache.email_subscribed];
+    return [audience.json.profile_ids.includes(pid), await recipientConsent("email"), await recipientConsent("in_app"),
+      profile.rows[0].traits_cache.email_subscribed];
   };
   for (const minute of ["19", "17"]) {
     const track = await f.t.call("POST", "/v1/track", {
@@ -763,21 +773,21 @@ it("applies the first of two scheduled downgrades to audiences and recipients ev
     assert.ok(track.status < 300, track.text);
   }
   await f.pool.query("DELETE FROM events WHERE workspace_id=$1 AND event_id LIKE 'twice-%'", [f.w.workspaceId]);
-  assert.deepEqual(await state(), [true, true, true]);
+  assert.deepEqual(await state(), [true, true, true, true]);
   f.tick(2);
-  assert.deepEqual(await state(), [false, false, false]);
+  assert.deepEqual(await state(), [true, true, false, true]);
   f.tick(1);
   assert.equal((await f.api("POST", "/profiles/" + pid + "/consent", { channel: "email", status: "subscribed" })).status, 201);
-  assert.deepEqual(await state(), [true, true, true]);
+  assert.deepEqual(await state(), [true, true, false, true]);
   f.tick(1);
-  assert.deepEqual(await state(), [false, false, false]);
+  assert.deepEqual(await state(), [true, true, false, true]);
 });
 
 it("rechecks a CRM audience's email requirement even when the contact ID and SMS grant are unchanged", async (ctx) => {
   const f = await fixture(ctx);
   const profile = await f.api("POST", "/profiles", {
     email: "crm-consent@example.test", phone: "+15551234567", attributes: { country: "US", tier: "12345" },
-    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed" }],
+    consent: [{ channel: "email", status: "subscribed" }, { channel: "sms", status: "subscribed", tcpa_evidence }],
   });
   assert.equal(profile.status, 201, profile.text);
   const audience = await f.api("POST", "/audiences", {
@@ -824,8 +834,9 @@ it("rechecks a CRM audience's email requirement even when the contact ID and SMS
   const latest = await f.pool.query("SELECT action,status FROM cdp_cohort_outbox WHERE sync_id=$1 ORDER BY generation DESC LIMIT 1", [restricted]);
   assert.deepEqual(latest.rows, [{ action: "remove", status: "delivered" }]);
 
-  // Both decisions become effective before the next worker run. Only SMS
-  // should recover, even though the email ledger still says subscribed.
+  // Both decisions become effective before the next worker run. The
+  // analytics-only cookie scope does not end the explicit email opt-in,
+  // so the run recheck keeps the contact in the email audience.
   f.tick(1);
   await consent("subscribed");
   await f.materialize();
@@ -839,13 +850,13 @@ it("rechecks a CRM audience's email requirement even when the contact ID and SMS
   });
   assert.ok(tracked.status < 300, tracked.text);
   const sms = await f.api("POST", "/profiles/" + profile.json.profile_id + "/consent", {
-    channel: "sms", status: "subscribed", effective_at: "2026-12-11T20:20:00Z",
+    channel: "sms", status: "subscribed", effective_at: "2026-12-11T20:20:00Z", tcpa_evidence,
   });
   assert.equal(sms.status, 201, sms.text);
   f.tick(3);
   assert.equal((await run()).json.delivered, 1);
   const afterWithdrawal = await f.pool.query("SELECT action,status FROM cdp_cohort_outbox WHERE sync_id=$1 ORDER BY generation DESC LIMIT 1", [restricted]);
-  assert.deepEqual(afterWithdrawal.rows, [{ action: "remove", status: "delivered" }]);
+  assert.deepEqual(afterWithdrawal.rows, [{ action: "add", status: "delivered" }]);
 });
 
 it("preserves actual analytics scopes across scheduled decisions in either arrival order", async (ctx) => {

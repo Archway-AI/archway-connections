@@ -6,6 +6,8 @@ import { erasePerson, erasureHashOf } from "../src/lifecycle.ts";
 import { createTestApp, evt, seedWorkspace } from "./helpers.ts";
 
 const sha256Hex = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
+// The admin API needs proof of an SMS marketing opt-in.
+const tcpa_evidence = { opt_in_method: "import", sender_id: "SHOP", disclosure_copy_hash: "e".repeat(64) };
 
 describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
   it("resolves by normalized email, formatted phone, customer_id, external_id, instance_id, and profile_id", async (ctx) => {
@@ -375,7 +377,7 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
         consent: [
           { channel: "email", purpose: "marketing", status: "subscribed", effective_at: "2026-06-20T00:00:00.000Z" },
           { channel: "email", purpose: "marketing", status: "unsubscribed", effective_at: "2026-06-22T00:00:00.000Z" },
-          { channel: "sms", purpose: "marketing", status: "subscribed", effective_at: "2026-06-20T00:00:00.000Z" },
+          { channel: "sms", purpose: "marketing", status: "subscribed", effective_at: "2026-06-20T00:00:00.000Z", tcpa_evidence },
           { channel: "sms", purpose: "marketing", status: "unsubscribed", effective_at: "2026-07-01T00:00:00.000Z" },
           { channel: "analytics", purpose: "analytics", status: "subscribed", effective_at: "2026-06-20T00:00:00.000Z" },
         ],
@@ -489,8 +491,9 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
 
     assert.deepEqual(
       Object.keys(p).sort(),
-      ["account", "attributes", "consent", "identities", "matched_by", "profile_id", "recent_events", "scores", "segments"],
+      ["account", "attributes", "consent", "identities", "matched_by", "objects", "profile_id", "recent_events", "scores", "segments"],
     );
+    assert.deepEqual(p.objects, {});
     assert.deepEqual(p.attributes, {
       first_name: "Elena",
       country: "US",
@@ -558,7 +561,7 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
     clock = new Date("2026-06-26T01:00:00.000Z");
     await t.call("POST", `${base}/profiles/${profileId}/consent`, {
       admin: true,
-      body: { channel: "sms", purpose: "marketing", status: "subscribed", effective_at: clock.toISOString() },
+      body: { channel: "sms", purpose: "marketing", status: "subscribed", effective_at: clock.toISOString(), tcpa_evidence },
     });
     const afterRegrant = await resolve({ customer_id: "vip_360_1" });
     assert.equal(afterRegrant.json.profile.consent["sms:marketing"], "subscribed");
@@ -1204,6 +1207,7 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
           ...extra,
           consent: [
             { channel: "email", purpose: "marketing", status: "subscribed", effective_at: "2026-12-14T10:00:00Z" },
+            { channel: "in_app", purpose: "marketing", status: "subscribed", effective_at: "2026-12-14T10:00:00Z" },
             { channel: "analytics", purpose: "analytics", status: "subscribed", effective_at: "2026-12-14T10:00:00Z" },
           ],
         },
@@ -1236,11 +1240,17 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
       assert.equal(res.json.profile.consent["email:marketing"], "unsubscribed", `expected unsubscribed for ${pid}`);
       assert.equal(res.json.profile.consent["analytics:analytics"], "unsubscribed", `expected analytics unsubscribed for ${pid}`);
 
+      // /recipient matches every padded withdrawal key on a cookie-governed channel, and keeps the explicit email opt-in.
+      const inApp = await t.call("GET", `${base}/profiles/${pid}/recipient?channel=in_app&purpose=marketing`, {
+        admin: true,
+      });
+      assert.equal(inApp.status, 200, inApp.text);
+      assert.equal(inApp.json.consent_status, "unsubscribed", `expected /recipient in_app unsubscribed for ${pid}`);
       const recip = await t.call("GET", `${base}/profiles/${pid}/recipient?channel=email&purpose=marketing`, {
         admin: true,
       });
       assert.equal(recip.status, 200, recip.text);
-      assert.equal(recip.json.consent_status, "unsubscribed", `expected /recipient unsubscribed for ${pid}`);
+      assert.equal(recip.json.consent_status, "subscribed", `expected /recipient email subscribed for ${pid}`);
     }
   });
 
@@ -1393,7 +1403,8 @@ describe("POST /admin/v1/workspaces/:ws/cdp/profiles/resolve", () => {
 
     const recipDoiAfter = await t.call("GET", `${base}/profiles/${pidDoi}/recipient?channel=email&purpose=marketing`, { admin: true });
     const resolveDoiAfter = await t.call("POST", `${base}/profiles/resolve`, { admin: true, body: { profile_id: pidDoi } });
-    assert.equal(recipDoiAfter.json.consent_status, "unsubscribed");
+    // A cookie withdrawal leaves the explicit form rows alone on /recipient; /profiles/resolve still applies it to email.
+    assert.equal(recipDoiAfter.json.consent_status, "pending_double_opt_in");
     assert.equal(resolveDoiAfter.json.profile.consent["email:marketing"], "unsubscribed");
   });
 

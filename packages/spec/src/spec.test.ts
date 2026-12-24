@@ -781,9 +781,9 @@ describe("archway.event.v1 convergence", () => {
     assert.equal(native.event.protocol_version, "archway.event.v1");
   });
 
-  it("registers all 9 families (61 canonical events) including messaging, experiment, reviews, support, and pixel commerce/content events", () => {
-    assert.equal(CANONICAL_EVENT_NAMES.length, 61);
-    assert.equal(Object.keys(EVENT_REGISTRY).length, 61);
+  it("registers all 9 families (91 canonical events) including messaging, experiment, reviews, support, fulfillment, SMS, subscriptions, and pixel commerce/content events", () => {
+    assert.equal(CANONICAL_EVENT_NAMES.length, 91);
+    assert.equal(Object.keys(EVENT_REGISTRY).length, 91);
     const counts = new Map<string, number>();
     for (const name of CANONICAL_EVENT_NAMES) {
       const fam = familyOf(name);
@@ -791,11 +791,11 @@ describe("archway.event.v1 convergence", () => {
     }
     assert.deepEqual(Object.fromEntries(counts), {
       page: 2,
-      commerce: 19,
-      lifecycle: 5,
+      commerce: 33,
+      lifecycle: 14,
       content: 5,
       system: 4,
-      messaging: 12,
+      messaging: 19,
       experiment: 1,
       reviews: 9,
       support: 4,

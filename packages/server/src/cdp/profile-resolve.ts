@@ -9,6 +9,7 @@ import {
   SCORE_KEYS,
 } from "@archwayai/connections-cdp";
 import type { ConsentLedgerEntry, IdentityType, SchemaColumn, SchemaGraph } from "@archwayai/connections-cdp";
+import { legacyPhoneHashCandidates } from "@archwayai/connections-spec";
 import { z } from "zod";
 import { withScopedClient } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
@@ -74,6 +75,17 @@ export type ResolvedAccount = {
   linked_at: string;
 };
 
+/** A custom-object record linked to the profile. */
+export type ResolvedObjectRecord = {
+  record_id: string;
+  attributes: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+};
+
+/** Records linked to a profile, keyed by object type slug: the most recently updated first, at most this many per type. */
+export const RESOLVED_OBJECT_RECORDS_PER_TYPE = 25;
+
 export type ResolvedProfilePayload = {
   profile_id: string;
   matched_by: ResolvedMatchedBy;
@@ -84,6 +96,7 @@ export type ResolvedProfilePayload = {
   consent: Record<string, ConsentLedgerEntry["status"]>;
   account: ResolvedAccount | null;
   recent_events: Record<string, unknown>[];
+  objects: Record<string, ResolvedObjectRecord[]>;
 };
 
 export type ResolveProfileResponse =
@@ -119,6 +132,7 @@ type RawProfileBundle = {
     effective_at: string;
     properties: unknown;
   }>;
+  objects: Record<string, Array<{ record_id: string; attributes: unknown; created_at: string; updated_at: string }>>;
 };
 
 type ResolveQueryRow = {
@@ -606,7 +620,25 @@ SELECT
             ) r
           ), '[]'::jsonb)
           ELSE '[]'::jsonb
-          END AS recent_events
+          END AS recent_events,
+          coalesce((
+            SELECT jsonb_object_agg(per_type.slug, per_type.records)
+            FROM (
+              SELECT ot.slug, jsonb_agg(jsonb_build_object(
+                'record_id', rec.record_id, 'attributes', rec.attributes, 'created_at', rec.created_at, 'updated_at', rec.updated_at
+              ) ORDER BY rec.updated_at DESC, rec.record_id ASC) AS records
+              FROM cdp_custom_object_types ot
+              CROSS JOIN LATERAL (
+                SELECT cor.record_id, cor.attributes, cor.created_at, cor.updated_at
+                FROM cdp_custom_object_records cor
+                WHERE cor.workspace_id = ot.workspace_id AND cor.object_type_id = ot.object_type_id AND cor.profile_id = p.profile_id
+                ORDER BY cor.updated_at DESC, cor.record_id ASC
+                LIMIT ${RESOLVED_OBJECT_RECORDS_PER_TYPE}
+              ) rec
+              WHERE ot.workspace_id = p.workspace_id
+              GROUP BY ot.slug
+            ) per_type
+          ), '{}'::jsonb) AS objects
         FROM matched m
         JOIN cdp_profiles p
           ON p.workspace_id = $1::uuid
@@ -859,6 +891,24 @@ function filterResolvedEvents(
   return filtered;
 }
 
+/** Object attributes are merchant JSON, so they pass the same per-key firewall as nested event properties. */
+function filterResolvedObjects(graph: SchemaGraph, raw: RawProfileBundle["objects"]): Record<string, ResolvedObjectRecord[]> {
+  const out: Record<string, ResolvedObjectRecord[]> = {};
+  for (const [slug, records] of Object.entries(raw)) {
+    const value = records.map((record) => {
+      const cleaned = isPlainRecord(record.attributes) ? sanitizeNestedJsonValue(graph, record.attributes, 0) : undefined;
+      return {
+        record_id: String(record.record_id),
+        attributes: cleaned?.keep && isPlainRecord(cleaned.value) ? cleaned.value : {},
+        created_at: toIsoString(record.created_at),
+        updated_at: toIsoString(record.updated_at),
+      };
+    });
+    Object.defineProperty(out, slug, { value, enumerable: true });
+  }
+  return out;
+}
+
 export async function resolveWorkspaceProfile(
   deps: Deps,
   workspaceId: string,
@@ -866,13 +916,17 @@ export async function resolveWorkspaceProfile(
 ): Promise<ResolveProfileResponse> {
   const asOfIso = nowOf(deps).toISOString();
   const requestedProfileId = input.profile_id ? canonicalUuid(input.profile_id) : null;
+  // A phone is also looked up under its legacy bare 10-digit hash, right behind the canonical one so the canonical identity wins when both exist.
+  const legacyPhoneHashes = legacyPhoneHashCandidates(input.phone).slice(1);
   const normalizedKeys = extractNormalizedIdentities({
     customerId: input.customer_id ?? null,
     email: input.email ?? null,
     phone: input.phone ?? null,
     externalId: input.external_id ?? null,
     instanceId: input.instance_id ?? null,
-  });
+  }).flatMap((key) => key.idType === "phone_hash"
+    ? [key, ...legacyPhoneHashes.map((idValueNorm) => ({ ...key, idValueNorm }))]
+    : [key]);
 
   if (requestedProfileId === null && normalizedKeys.length === 0) {
     return { status: "not_found", as_of: asOfIso };
@@ -975,6 +1029,7 @@ export async function resolveWorkspaceProfile(
           }
         : null,
       recent_events: filterResolvedEvents(graph, input.include_events, prof.recent_events),
+      objects: filterResolvedObjects(graph, prof.objects ?? {}),
     },
   };
 }

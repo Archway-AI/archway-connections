@@ -199,7 +199,8 @@ describe("CDP Journey Worker batching, concurrency, and fail-closed safety (Live
     assert.deepEqual(tileSteps.rows, [
       { node_id: "entry", outcome: "advanced", tile_type: null },
       { node_id: "dest", outcome: "advanced", tile_type: "send_to_destination" },
-      { node_id: "coupon", outcome: "advanced", tile_type: "assign_coupon" },
+      // A coupon tile allocates only when live; this one has no status, so it is a draft.
+      { node_id: "coupon", outcome: "skipped_draft", tile_type: null },
       { node_id: "gov", outcome: "advanced", tile_type: "invoke_governed_action" },
       { node_id: "join", outcome: "advanced", tile_type: null },
       { node_id: "send", outcome: "sent", tile_type: null },

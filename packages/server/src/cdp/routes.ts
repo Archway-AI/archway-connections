@@ -48,6 +48,9 @@ import { mountCohortRoutes } from "./cohort-sync.ts";
 import { mountIdrRoutes } from "./idr-routes.ts";
 import { mountAdminCdpAssetRoutes } from "./assets.ts";
 import { mountAdminCdpCrudRoutes } from "./admin-crud.ts";
+import { mountAudienceCountRoute } from "./audience-count.ts";
+import { mountCatalogRoutes } from "./catalog.ts";
+import { mountCustomObjectRoutes } from "./custom-objects.ts";
 import type { ConfigAuditActor } from "../config-as-code.ts";
 import { loadDataGraph, loadDataGraphSnapshot } from "./data-graph.ts";
 import { errorFacts } from "../safe-error.ts";
@@ -1114,6 +1117,7 @@ export function mountAdminCdpRoutes(
 
   admin.post("/workspaces/:ws/cdp/audiences/resolve", async (c) =>
     resolveAudience(c, c.req.param("ws"), await c.req.json().catch(() => null)));
+  mountAudienceCountRoute(admin, deps, workspaceOf, audienceContext);
   admin.get("/workspaces/:ws/cdp/lists/:listId/members", (c) =>
     resolveAudience(c, c.req.param("ws"), { include_list_ids: [c.req.param("listId")], context: c.req.query("context") }));
   admin.post("/workspaces/:ws/cdp/lists/:listId/resolve", async (c) => {
@@ -1198,6 +1202,8 @@ export function mountAdminCdpRoutes(
   mountAdminCdpAssetRoutes(admin, deps, workspaceOf, getAuditActor);
   mountAdminCdpCrudRoutes(admin, deps, workspaceOf, getAuditActor);
   mountIdrRoutes(admin, deps, workspaceOf);
+  mountCatalogRoutes(admin, deps, workspaceOf);
+  mountCustomObjectRoutes(admin, deps, workspaceOf);
   mountCohortRoutes(admin, deps, workspaceOf);
   mountTraitRoutes(admin, deps, workspaceOf);
   mountWarehouseRoutes(admin, deps, workspaceOf);

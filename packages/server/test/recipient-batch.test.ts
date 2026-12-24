@@ -39,6 +39,11 @@ it("resolves ordered recipients with GET privacy and consent, scoped to one work
   ] });
   await t.db.execute(sql`INSERT INTO consent_withdrawals (workspace_id, person_key, scope, effective_at)
     VALUES (${w.workspaceId}, ${"uid:" + id}, 'denied', '2026-12-05T12:00:00Z')`);
+  assert.equal((await batch([id])).json.recipients[0].has_marketing_consent, true, "a cookie withdrawal must not end an explicit email opt-in");
+  const unsubscribed = await t.call("POST", base + "/" + id + "/consent", {
+    admin: true, body: { channel: "email", status: "unsubscribed", effective_at: "2026-12-05T12:00:00Z" },
+  });
+  assert.equal(unsubscribed.status, 201, unsubscribed.text);
   assert.equal((await batch([id])).json.recipients[0].has_marketing_consent, false);
   await t.db.execute(sql`UPDATE workspaces SET slug = ${w.workspaceId} WHERE id = ${other.workspaceId}::uuid`);
   const ambiguous = base.replace(w.slug, w.workspaceId);

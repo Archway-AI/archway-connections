@@ -7,7 +7,7 @@ export * from "./holdout-lift.ts";
 
 export const SCORE_KEYS = [
   "rfm_recency", "rfm_frequency", "rfm_monetary", "rfm_segment",
-  "p_alive", "predicted_orders_90d", "predicted_clv_365d", "expected_next_order_days",
+  "p_alive", "predicted_orders_90d", "predicted_clv_365d", "predicted_aov", "expected_next_order_days",
   "engagement_score", "engagement_status", "best_send_hour", "send_time_confidence", "send_time_distribution",
 ] as const;
 
@@ -45,6 +45,8 @@ export interface ProfileScore {
   pAlive: number;
   predictedOrders90d: number;
   predictedClv365d: number;
+  /** Gamma-Gamma expected spend per order, in the monetary unit supplied. Independent of `pAlive`. */
+  predictedAov: number;
   expectedNextOrderDays: number | null;
   engagementScore: number;
   engagementStatus: typeof STATUSES[number];
@@ -332,27 +334,39 @@ function scoreRows(rows: readonly ScoringFeatures[], cohort: SealedCohort): Prof
     const rate = m.alpha + age;
     const pAlive = x === 0 ? 1 : Math.exp(-softplus(logDropout(x, recency, age, m)));
     const [days90, days365] = expectedTransactions(shape, rate, m.a, m.b + x);
-    const observed = monetaryAvg > 0 ? x : 0;
-    const spend = m.p * (m.gamma + observed * monetaryAvg) / (m.p * observed + m.q - 1);
+    const spend = expectedSpend(m, x, monetaryAvg);
     const weighted = 0.1 * boundedPositive(engagement.verifiedOpens, 1e6)
       + 0.3 * boundedPositive(engagement.humanClicks, 1e6)
       + 0.4 * boundedPositive(engagement.sessions, 1e6)
       + 0.8 * boundedPositive(engagement.purchases, 1e6);
     const engagementScore = -100 * Math.expm1(-weighted) + 0;
-    const bins = Array.from({ length: 24 }, (_, h) => boundedPositive(localHours[h] ?? 0, 1e6));
-    const samples = bins.reduce((sum, count) => sum + count, 0);
-    const distribution = bins.map((count, h) => (count + 12 * (prior[h]! / priorTotal)) / (samples + 12));
-    const hour = distribution.reduce((best, probability, h) => probability > distribution[best]! ? h : best, 0);
+    const { hour, confidence, distribution } = sendTime(histogram(localHours), prior, priorTotal);
     return {
       rfmRecency: r, rfmFrequency: f, rfmMonetary: net, rfmSegment: segment(count, r, f, net),
       pAlive,
       predictedOrders90d: pAlive * days90,
-      predictedClv365d: pAlive * days365 * spend,
+      predictedClv365d: pAlive * days365 * spend, predictedAov: spend,
       expectedNextOrderDays: shape > 1 ? rate / (shape - 1) : null,
       engagementScore, engagementStatus: engagementScore >= 60 ? "active" : engagementScore >= 20 ? "cooling" : "sunset_candidate",
-      bestLocalHour: hour, sendTimeConfidence: samples / (samples + 12), sendTimeDistribution: distribution,
+      bestLocalHour: hour, sendTimeConfidence: confidence, sendTimeDistribution: distribution,
     };
   });
+}
+
+/** Gamma-Gamma expected spend per order for normalized CLV inputs, the same expression as the Rust crate. */
+function expectedSpend(m: ScoringModel, x: number, monetaryAvg: number): number {
+  const observed = monetaryAvg > 0 ? x : 0;
+  return m.p * (m.gamma + observed * monetaryAvg) / (m.p * observed + m.q - 1);
+}
+
+const histogram = (localHours: readonly number[]) => Array.from({ length: 24 }, (_, h) => boundedPositive(localHours[h] ?? 0, 1e6));
+
+/** `prior` holds the cohort's hourly counts plus one; it carries the weight of 12 observations. */
+function sendTime(bins: readonly number[], prior: readonly number[], priorTotal: number) {
+  const samples = bins.reduce((sum, count) => sum + count, 0);
+  const distribution = bins.map((count, h) => (count + 12 * (prior[h]! / priorTotal)) / (samples + 12));
+  const hour = distribution.reduce((best, probability, h) => probability > distribution[best]! ? h : best, 0);
+  return { hour, confidence: samples / (samples + 12), distribution };
 }
 
 function referenceCohortScorer(): CohortScorer {
@@ -396,6 +410,65 @@ export function scoreProfilesReference(rows: readonly ScoringFeatures[], options
   cohort.push(rows);
   const { model } = cohort.calibrate(options);
   return { engine: "typescript", model, scores: cohort.score(rows) };
+}
+
+/**
+ * The cohort-relative inputs of a scoring run: the sorted RFM keys behind the quintiles and the hourly counts behind the
+ * send-time prior. Built from a calibration sample, it ranks chunks of a cohort of any size against one common
+ * population. `createCohortScorer` is exact up to `MAX_COHORT_ROWS`; this trades exactness for unbounded size.
+ */
+export interface ScoringReference {
+  readonly size: number;
+  readonly recency: Float64Array;
+  readonly frequency: Float64Array;
+  readonly monetary: Float64Array;
+  readonly hourCounts: readonly number[];
+}
+
+export function buildScoringReference(rows: readonly ScoringFeatures[]): ScoringReference {
+  const sorted = (key: (rfm: ScoringFeatures["rfm"]) => number) => Float64Array.from(rows, ({ rfm }) => key(rfm)).sort();
+  const hourCounts = Array<number>(24).fill(0);
+  for (const { localHours } of rows) histogram(localHours).forEach((count, h) => { hourCounts[h]! += count; });
+  return { size: rows.length, recency: sorted(recencyKey), frequency: sorted(frequencyKey), monetary: sorted(monetaryKey), hourCounts };
+}
+
+/** The midrank quintile of `value` among the sorted `keys`, clamped to 1-5 for a value outside the sample. */
+function quintileAmong(keys: Float64Array, value: number): number {
+  const search = (inclusive: boolean) => {
+    let low = 0;
+    let high = keys.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (keys[mid]! < value || (inclusive && keys[mid]! === value)) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  };
+  return Math.min(5, Math.max(1, 1 + Math.floor(5 * (search(false) + search(true)) / (2 * keys.length))));
+}
+
+/** Scores one chunk of a cohort with a fixed model. RFM quintiles and send-time priors come from `reference`, not the chunk. */
+export function scoreProfilesWithReference(
+  rows: readonly ScoringFeatures[],
+  options: { model: ScoringModel; reference: ScoringReference },
+): ScoresBatch {
+  const { reference } = options;
+  if (rows.length > 0 && reference.size === 0) throw new RangeError("Scoring reference is empty");
+  const batch = scoreProfilesBatch(rows, { model: options.model });
+  const prior = reference.hourCounts.map((count) => count + 1);
+  const priorTotal = prior.reduce((sum, count) => sum + count, 0);
+  const scores = batch.scores.map((score, i): ProfileScore => {
+    const { rfm, localHours } = rows[i]!;
+    const r = quintileAmong(reference.recency, recencyKey(rfm));
+    const f = quintileAmong(reference.frequency, frequencyKey(rfm));
+    const m = quintileAmong(reference.monetary, monetaryKey(rfm));
+    const { hour, confidence, distribution } = sendTime(histogram(localHours), prior, priorTotal);
+    return {
+      ...score, rfmRecency: r, rfmFrequency: f, rfmMonetary: m, rfmSegment: segment(frequencyKey(rfm), r, f, m),
+      bestLocalHour: hour, sendTimeConfidence: confidence, sendTimeDistribution: distribution,
+    };
+  });
+  return { ...batch, scores };
 }
 
 interface ScoringWasm {
@@ -463,21 +536,25 @@ function readModel(view: DataView): ScoringModel {
   return model;
 }
 
-function readScores(kernel: ScoringWasm, pointer: number, rows: number): ScoresBatch {
+/** The WASM frame has no AOV column. AOV depends only on the model the kernel returns and the row's CLV inputs. */
+function readScores(kernel: ScoringWasm, pointer: number, rows: readonly ScoringFeatures[]): ScoresBatch {
   if (pointer === 0) throw new Error("Scoring kernel rejected the input frame");
-  const output = new DataView(kernel.memory.buffer, pointer, (OUTPUT_HEADER + rows * OUTPUT_WIDTH) * 8);
-  const scores = Array.from({ length: rows }, (_, row): ProfileScore => {
+  const output = new DataView(kernel.memory.buffer, pointer, (OUTPUT_HEADER + rows.length * OUTPUT_WIDTH) * 8);
+  const model = readModel(output);
+  const scores = rows.map((features, row): ProfileScore => {
     const offset = OUTPUT_HEADER + row * OUTPUT_WIDTH;
     const read = (i: number) => output.getFloat64((offset + i) * 8, true);
     const next = read(7);
+    const { frequency, monetaryAvg } = normalizeClv(features.clv);
     return {
       rfmRecency: read(0), rfmFrequency: read(1), rfmMonetary: read(2), rfmSegment: SEGMENTS[read(3)]!,
-      pAlive: read(4), predictedOrders90d: read(5), predictedClv365d: read(6), expectedNextOrderDays: next < 0 ? null : next,
+      pAlive: read(4), predictedOrders90d: read(5), predictedClv365d: read(6),
+      predictedAov: expectedSpend(model, frequency, monetaryAvg), expectedNextOrderDays: next < 0 ? null : next,
       engagementScore: read(8), engagementStatus: STATUSES[read(9)]!,
       bestLocalHour: read(10), sendTimeConfidence: read(11), sendTimeDistribution: Array.from({ length: 24 }, (_, h) => read(h + 12)),
     };
   });
-  return { engine: "wasm", model: readModel(output), scores };
+  return { engine: "wasm", model, scores };
 }
 
 export function scoreProfilesBatch(rows: readonly ScoringFeatures[], options: { model?: ScoringModel } = {}): ScoresBatch {
@@ -485,7 +562,7 @@ export function scoreProfilesBatch(rows: readonly ScoringFeatures[], options: { 
   const kernel = loadScoringWasm();
   if (!kernel) return scoreProfilesReference(rows, options);
   writeFrame(kernel, rows, options.model);
-  return readScores(kernel, kernel.score_profiles(rows.length), rows.length);
+  return readScores(kernel, kernel.score_profiles(rows.length), rows);
 }
 
 function frames<T>(rows: readonly T[]): (readonly T[])[] {
@@ -526,7 +603,7 @@ function wasmCohortScorer(kernel: ScoringWasm): CohortScorer {
       if (!calibrated) throw new Error("Scoring cohort is not calibrated");
       return frames(chunk).flatMap((frame) => {
         writeFrame(kernel, frame);
-        return readScores(kernel, kernel.score_profiles_with_model(frame.length), frame.length).scores;
+        return readScores(kernel, kernel.score_profiles_with_model(frame.length), frame).scores;
       });
     },
   };

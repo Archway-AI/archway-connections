@@ -1,4 +1,4 @@
-// Profile & Decisioning API: migration 0027, privacy firewall, journey holdouts, cache + ETag, invalidation, public auth, and FORCE RLS.
+// Profile & Decisioning API: migration 0028, privacy firewall, journey holdouts, cache + ETag, invalidation, public auth, and FORCE RLS.
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -25,7 +25,7 @@ const STEPS_INDEX = "journey_run_steps_workspace_run_split_ix";
 const JOURNAL = JSON.parse(readFileSync(new URL("../migrations/meta/_journal.json", import.meta.url), "utf8")) as {
   entries: { idx: number; when: number; tag: string }[];
 };
-const MIGRATION_0026_SQL = readFileSync(new URL("../migrations/0026_compliance_certificates.sql", import.meta.url), "utf8");
+const MIGRATION_0027_SQL = readFileSync(new URL("../migrations/0027_cdp_campaigns_parity.sql", import.meta.url), "utf8");
 
 type PlanNode = { "Node Type": string; "Index Name"?: string; Plans?: PlanNode[] };
 const planNodes = (node: PlanNode): PlanNode[] => [node, ...(node.Plans ?? []).flatMap(planNodes)];
@@ -50,40 +50,44 @@ function assertIndexShape(def: string | undefined): void {
   assert.match(def, /WHERE \(id_type = ANY \(ARRAY\['customer_id'::text, 'external_id'::text\]\)\)/);
 }
 
-describe("migration 0027_cdp_identities_lower_uuid_idx", () => {
-  it("is journaled after 0026 with a later timestamp", () => {
-    const e26 = JOURNAL.entries.find((e) => e.tag === "0026_compliance_certificates")!;
-    const e27 = JOURNAL.entries.find((e) => e.tag === "0027_cdp_identities_lower_uuid_idx");
+describe("migration 0028_cdp_identities_lower_uuid_idx", () => {
+  it("is journaled after 0027_cdp_campaigns_parity with a strictly later timestamp", () => {
+    const e27 = JOURNAL.entries.find((e) => e.tag === "0027_cdp_campaigns_parity")!;
+    const e28 = JOURNAL.entries.find((e) => e.tag === "0028_cdp_identities_lower_uuid_idx");
     assert.ok(e27);
-    assert.equal(e27.idx, 22);
-    assert.equal(e27.when, 1798257600000);
-    assert.ok(e27.when > e26.when);
-    assert.equal(JOURNAL.entries.at(-1)?.tag, e27.tag);
+    assert.ok(e28);
+    assert.equal(e28.idx, 23);
+    assert.equal(e28.when, 1798344000000);
+    assert.ok(e28.when > e27.when);
+    assert.equal(JOURNAL.entries.at(-1)?.tag, e28.tag);
   });
 
-  it("creates the index on a fresh CDP database and on upgrade from 0026, and every RLS table stays FORCE RLS", async (ctx) => {
+  it("creates the indexes on a fresh CDP database and on upgrade from main's 0027_cdp_campaigns_parity, keeping every RLS table FORCE RLS", async (ctx) => {
     const t = await createTestDb({ cdpEnabled: true });
     ctx.after(() => t.drop());
     assertIndexShape(await indexDef(t.pool));
     assert.ok(await indexDef(t.pool, RUNS_INDEX), `${RUNS_INDEX} must exist`);
     assert.ok(await indexDef(t.pool, STEPS_INDEX), `${STEPS_INDEX} must exist`);
     const fresh = await rlsState(t.pool);
-    assert.ok(fresh.rls >= 66, `expected at least 66 RLS tables, got ${fresh.rls}`);
+    assert.ok(fresh.rls >= 70, `expected at least 70 RLS tables (including 0027 W0-D tables), got ${fresh.rls}`);
     assert.equal(fresh.forced, fresh.rls);
 
-    // Roll the database back to its 0026 state: no 0027 indexes, no collation, 0026's helper function, no journal row for 0027.
+    // Roll the database back to main's 0027_cdp_campaigns_parity state: keep 0027 tables and journal row,
+    // remove only 0028's indexes, collation, and journal row, and restore 0027's helper function.
     await t.pool.query(`DROP INDEX ${INDEX}`);
     await t.pool.query(`DROP INDEX ${RUNS_INDEX}`);
     await t.pool.query(`DROP INDEX ${STEPS_INDEX}`);
     await t.pool.query("DROP COLLATION IF EXISTS public.archway_ci");
-    for (const stmt of MIGRATION_0026_SQL.split("--> statement-breakpoint")) if (stmt.trim()) await t.pool.query(stmt);
-    await t.pool.query("DELETE FROM drizzle.__drizzle_migrations WHERE created_at = $1", [1798257600000]);
+    for (const stmt of MIGRATION_0027_SQL.split("--> statement-breakpoint")) if (stmt.trim()) await t.pool.query(stmt);
+    await t.pool.query("DELETE FROM drizzle.__drizzle_migrations WHERE created_at = $1", [1798344000000]);
     assert.equal(await indexDef(t.pool), undefined);
+    const hasCustomObjects = await t.pool.query<{ t: string | null }>("SELECT to_regclass('public.cdp_custom_object_types')::text AS t");
+    assert.equal(hasCustomObjects.rows[0]!.t, "cdp_custom_object_types");
 
     await runMigrations(t.runtimeDb);
     assertIndexShape(await indexDef(t.pool));
-    assert.ok(await indexDef(t.pool, RUNS_INDEX), `${RUNS_INDEX} must be restored on upgrade`);
-    assert.ok(await indexDef(t.pool, STEPS_INDEX), `${STEPS_INDEX} must be restored on upgrade`);
+    assert.ok(await indexDef(t.pool, RUNS_INDEX), `${RUNS_INDEX} must be restored on upgrade from 0027`);
+    assert.ok(await indexDef(t.pool, STEPS_INDEX), `${STEPS_INDEX} must be restored on upgrade from 0027`);
     const upgraded = await rlsState(t.pool);
     assert.deepEqual(upgraded, fresh);
     const applied = await t.pool.query<{ n: number }>("SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations");
@@ -461,6 +465,43 @@ describe("Profile & Decisioning API", () => {
       assert.doesNotMatch(erased.text, new RegExp(erProfile));
       assert.equal(erased.headers.get("x-decision-cache"), "MISS");
     }
+
+    // PR #54 batch profile upsert and confirm-doi invalidate the Decision API cache immediately without a settle freeze,
+    // and custom object records linked to a profile never leak onto Decision API responses.
+    const doiCreated = await t.call("POST", `${base}/profiles`, {
+      admin: true,
+      body: {
+        customer_id: "doi_cust",
+        email: "doi@example.test",
+        attributes: { tier: "silver" },
+        consent: [{ channel: "email", purpose: "marketing", status: "pending_double_opt_in", effective_at: "2026-12-01T00:00:00.000Z" }],
+      },
+    });
+    assert.equal(doiCreated.status, 201, doiCreated.text);
+    const doiProfileId = doiCreated.json.profile_id as string;
+    const warmDoi = await warm("doi_cust");
+    assert.equal(warmDoi.json.consent["email:marketing"], "pending_double_opt_in");
+    assert.equal(warmDoi.json.traits.tier, "silver");
+
+    const batchUpsert = await t.call("POST", `${base}/profiles/batch`, {
+      admin: true,
+      body: { profiles: [{ profile_id: doiProfileId, customer_id: "doi_cust", attributes: { tier: "gold" } }] },
+    });
+    assert.equal(batchUpsert.status, 200, batchUpsert.text);
+    const afterBatch = await decide(w.slug, { customer_id: "doi_cust" });
+    assert.equal(afterBatch.headers.get("x-decision-cache"), "MISS");
+    assert.equal(afterBatch.json.traits.tier, "gold");
+    assert.equal((await decide(w.slug, { customer_id: "doi_cust" })).headers.get("x-decision-cache"), "HIT");
+
+    const confirmed = await t.call("POST", `${base}/profiles/${doiProfileId}/consent/confirm-doi`, {
+      admin: true,
+      body: { channel: "email", purpose: "marketing" },
+    });
+    assert.equal(confirmed.status, 201, confirmed.text);
+    const afterDoi = await decide(w.slug, { customer_id: "doi_cust" });
+    assert.equal(afterDoi.headers.get("x-decision-cache"), "MISS");
+    assert.equal(afterDoi.json.consent["email:marketing"], "subscribed");
+    assert.equal("objects" in afterDoi.json, false);
   });
 
   it("refuses a cached decision once a tombstone exists, also when another process wrote it", async () => {
@@ -542,7 +583,7 @@ describe("Profile & Decisioning API", () => {
     assert.deepEqual(res.json, { error: "cdp_disabled" });
   });
 
-  it("runs under a least-privilege NOBYPASSRLS runtime role with FORCE RLS, plans mixed-case UUID lookups on the 0027 index outside RLS, and isolates workspaces", async (ctx) => {
+  it("runs under a least-privilege NOBYPASSRLS runtime role with FORCE RLS, plans mixed-case UUID lookups on the 0028 index outside RLS, and isolates workspaces", async (ctx) => {
     const role = `connections_runtime_decision_${randomBytes(5).toString("hex")}`;
     const password = randomBytes(16).toString("hex");
     const dbName = (await t.pool.query<{ db: string }>("SELECT current_database() AS db")).rows[0]!.db;
@@ -582,7 +623,7 @@ describe("Profile & Decisioning API", () => {
     const unscoped = await runtime.pool.query<{ n: number }>("SELECT count(*)::int AS n FROM cdp_profiles");
     assert.equal(unscoped.rows[0]!.n, 0);
 
-    // Mixed-case UUID lookups use the 0027 partial index.
+    // Mixed-case UUID lookups use the 0028 partial index.
     const uuidCustomer = randomUUID();
     const created = await t.call("POST", `/admin/v1/workspaces/${a.slug}/cdp/profiles`, { admin: true, body: { customer_id: uuidCustomer } });
     assert.equal(created.status, 201, created.text);
@@ -682,7 +723,7 @@ describe("Profile & Decisioning API", () => {
       importClient.release();
     }
 
-    // Verify the REAL imported HOLDOUTS_SQL (journey_runs + journey_run_steps) is eligible for the 0027 indexes under NOBYPASSRLS FORCE RLS.
+    // Verify the REAL imported HOLDOUTS_SQL (journey_runs + journey_run_steps) is eligible for the 0028 indexes under NOBYPASSRLS FORCE RLS.
     await t.pool.query("ANALYZE journey_runs");
     await t.pool.query("ANALYZE journey_run_steps");
     const holdoutClient = await runtime.pool.connect();

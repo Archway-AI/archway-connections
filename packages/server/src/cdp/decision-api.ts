@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash } from "node:crypto";
 import { erasurePersonKeyForIdentity, extractNormalizedIdentities } from "@archwayai/connections-cdp";
+import { legacyPhonePersonKeys } from "@archwayai/connections-spec";
 import { z } from "zod";
 import { withScopedClient } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
@@ -153,17 +154,18 @@ export class DecisionCache {
     }
   }
 
-  invalidate(workspaceId?: string): void {
+  invalidate(workspaceId?: string, opts: { settle?: boolean } = {}): void {
+    const settle = opts.settle !== false;
     const at = this.clock();
     if (workspaceId === undefined) {
       this.epoch += 1;
-      this.epochInvalidatedAt = at;
+      if (settle) this.epochInvalidatedAt = at;
       this.entries.clear();
       return;
     }
     const ws = workspaceId.toLowerCase();
     this.generations.set(ws, (this.generations.get(ws) ?? 0) + 1);
-    this.invalidatedAt.set(ws, at);
+    if (settle) this.invalidatedAt.set(ws, at);
   }
 
   get size(): number {
@@ -174,8 +176,8 @@ export class DecisionCache {
 const decisionCache = new DecisionCache();
 
 /** Makes every cached decision of the workspace (or of every workspace, when omitted) unreachable. */
-export function invalidateProfileDecisionCache(workspaceId?: string): void {
-  decisionCache.invalidate(workspaceId);
+export function invalidateProfileDecisionCache(workspaceId?: string, opts?: { settle?: boolean }): void {
+  decisionCache.invalidate(workspaceId, opts);
 }
 
 const sha256Hex = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
@@ -335,6 +337,7 @@ export async function decideProfile(deps: Deps, workspaceId: string, input: Prof
     `profile:${profile.profile_id}`,
     ...profile.identities.map((i) => erasurePersonKeyForIdentity({ idType: i.id_type, idValueNorm: i.id_value_norm, priority: i.priority })),
     ...keys.identities.map(erasurePersonKeyForIdentity),
+    ...legacyPhonePersonKeys(input.phone),
     ...(keys.profileId ? [`uid:${keys.profileId}`, `profile:${keys.profileId}`] : []),
   ];
   decisionCache.set(ws, token, startedAt, cacheKey, {

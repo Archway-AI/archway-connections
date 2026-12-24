@@ -1,7 +1,8 @@
 // HTTP ChannelActionPort bridging Connections' Unified JourneyEngine to Archway Campaigns'
-// `/internal/channels/send` & `/internal/channels/retract` boundary, plus direct local writes for `in_app_feed`.
+// `/internal/channels/send`, `/internal/channels/retract` and `/internal/coupons/allocate` boundary, plus direct local
+// writes for `in_app_feed`.
 import { createHash } from "node:crypto";
-import type { ChannelActionPort } from "@archwayai/connections-cdp";
+import type { ChannelActionPort, CouponAllocation } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import { runWithWorkspaceScope } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
@@ -36,7 +37,77 @@ export function deterministicInAppMessageId(workspaceId: string, idempotencyKey:
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
+type CampaignsChannel = "email" | "sms" | "push";
+type ContextVars = Readonly<Record<string, unknown>>;
+
+const text = (vars: ContextVars, key: string): string | undefined => {
+  const value = vars[key];
+  return typeof value === "string" && value.trim() ? value : undefined;
+};
+const optional = (key: string, value: unknown) => (value === undefined ? {} : { [key]: value });
+
+const capped = (value: string | undefined, max: number) => value?.trim().slice(0, max);
+
+const SMS_BODY_MAX = 1600;
+const PUSH_BODY_MAX = 2000;
+const PUSH_TITLE_MAX = 200;
+const URL_MAX = 2048;
+const MEDIA_URLS_MAX = 10;
+
+/** A deep link longer than the limit is dropped, not cut: a truncated link opens the wrong place. */
+const deepLink = (vars: ContextVars): string | undefined => {
+  const link = text(vars, "deep_link")?.trim();
+  return link && link.length <= URL_MAX ? link : undefined;
+};
+
+/** The journey context Campaigns renders a stored template version with, without the engine's `__` keys. */
+const triggerProps = (vars: ContextVars): Record<string, unknown> | undefined => {
+  const props = Object.fromEntries(Object.entries(vars).filter(([key]) => !key.startsWith("__")));
+  return Object.keys(props).length ? props : undefined;
+};
+
+/** `media_urls` passes through only as a non-empty array of http(s) URL strings, capped at Campaigns' limit of 10. */
+const mediaUrls = (vars: ContextVars): string[] | undefined => {
+  const value = vars.media_urls;
+  if (!Array.isArray(value)) return undefined;
+  const urls = value.filter((u): u is string => {
+    if (typeof u !== "string" || u.length > URL_MAX) return false;
+    try {
+      const protocol = new URL(u).protocol;
+      return protocol === "https:" || protocol === "http:";
+    } catch {
+      return false;
+    }
+  });
+  return urls.length ? urls.slice(0, MEDIA_URLS_MAX) : undefined;
+};
+
 export class HttpCampaignsChannelActionPort implements ChannelActionPort {
+  /** The fields each channel adds to `/internal/channels/send`. Email names no channel: Campaigns reads its absence as email. */
+  private readonly channelFields: Record<CampaignsChannel, (vars: ContextVars) => Record<string, unknown>> = {
+    email: (vars) => ({
+      subject: text(vars, "subject") ?? "Update from your store",
+      from_name: text(vars, "from_name") ?? this.defaultFromName,
+      from_email: text(vars, "from_email") ?? this.defaultFromEmail,
+    }),
+    // SMS and push carry text only when the journey context has it. Campaigns renders what is missing from
+    // `template_version_id` with `trigger_props`, and `send` skips a node that can be neither, so no placeholder text
+    // ever reaches a person. SMS rejects push-only fields, and push rejects `media_urls`.
+    sms: (vars) => ({
+      channel: "sms",
+      ...optional("body", capped(text(vars, "body") ?? text(vars, "message"), SMS_BODY_MAX)),
+      ...optional("media_urls", mediaUrls(vars)),
+      ...optional("trigger_props", triggerProps(vars)),
+    }),
+    push: (vars) => ({
+      channel: "push",
+      ...optional("title", capped(text(vars, "title"), PUSH_TITLE_MAX)),
+      ...optional("body", capped(text(vars, "body") ?? text(vars, "message"), PUSH_BODY_MAX)),
+      ...optional("deep_link", deepLink(vars)),
+      ...optional("trigger_props", triggerProps(vars)),
+    }),
+  };
+
   private readonly db: Db;
   private readonly baseUrl: string | null;
   private readonly adminKey: string | null;
@@ -132,11 +203,16 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
       return { sendId: `inapp:${messageId}`, status: "delivered" };
     }
 
-    // 2. Email dispatches over the clean HTTP boundary to Archway Campaigns `/internal/channels/send`.
-    // Reject non-email external channels cleanly rather than misrouting SMS/push through the email endpoint.
-    if (req.channel !== "email") {
-      return { sendId: `unsupported:${req.channel}:${req.idempotencyKey}`, status: "skipped" };
+    // 2. Email, SMS and push dispatch over the HTTP boundary to Archway Campaigns `/internal/channels/send`.
+    // Campaigns fills an omitted SMS body, or push title or body, only from a stored template version, which must be a
+    // UUID. Without one an SMS needs its own body and a push its own title and body. Anything less is skipped here.
+    const fields = this.channelFields[req.channel](req.contextVars);
+    const fromTemplate = UUID_RE.test(req.templateVersionId);
+    const ownText = req.channel === "sms" ? fields.body !== undefined : fields.title !== undefined && fields.body !== undefined;
+    if (req.channel !== "email" && !fromTemplate && !ownText) {
+      return { sendId: req.idempotencyKey, status: "skipped" };
     }
+    // Under CONNECTIONS_DRY_RUN_ALL none of them leaves the box: the shadow sink gets a summary instead.
     const fence = resolveShadowFence(this.shadowFence);
     if (fence.dryRunAll) {
       if (fence.shadowSinkUrl) {
@@ -178,18 +254,6 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
       req.contextVars.__node_mode === "disabled"
         ? req.contextVars.__node_mode
         : undefined;
-    const subject =
-      typeof req.contextVars.subject === "string" && req.contextVars.subject.trim()
-        ? req.contextVars.subject
-        : "Update from your store";
-    const fromName =
-      typeof req.contextVars.from_name === "string" && req.contextVars.from_name.trim()
-        ? req.contextVars.from_name
-        : this.defaultFromName;
-    const fromEmail =
-      typeof req.contextVars.from_email === "string" && req.contextVars.from_email.trim()
-        ? req.contextVars.from_email
-        : this.defaultFromEmail;
 
     let res: Response;
     try {
@@ -207,10 +271,9 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
           journey_run_id: req.journeyRunId,
           node_id: req.nodeId,
           profile_id: req.profileId,
-          template_version_id: req.templateVersionId,
-          subject,
-          from_name: fromName,
-          from_email: fromEmail,
+          // Campaigns refuses an SMS or push whose template_version_id is not a UUID.
+          ...(req.channel === "email" || fromTemplate ? { template_version_id: req.templateVersionId } : {}),
+          ...fields,
           idempotency_key: req.idempotencyKey,
           ...(nodeMode ? { node_mode: nodeMode } : {}),
           ...(typeof req.contextVars.__exit_event === "string" ? { exit_event: req.contextVars.__exit_event } : {}),
@@ -252,6 +315,74 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
       return { sendId: req.idempotencyKey, status: "skipped" };
     }
     return { sendId: req.idempotencyKey, status: "suppressed" };
+  }
+
+  /**
+   * POST `/internal/coupons/allocate`. 200 `{ code }` is a code for this idempotency key, 404 or 409 means the pool has no
+   * code to give, and 429, 5xx, a timeout or no Campaigns configuration defer the tile. Any other answer is an error.
+   */
+  async allocateCoupon(req: Parameters<NonNullable<ChannelActionPort["allocateCoupon"]>>[0]): Promise<CouponAllocation> {
+    // Under CONNECTIONS_DRY_RUN_ALL no real code leaves the pool. The run gets a placeholder so it carries on exactly as a
+    // live run would, and every later send of the run is fenced too, so the placeholder never reaches a person.
+    const fence = resolveShadowFence(this.shadowFence);
+    if (fence.dryRunAll) {
+      if (fence.shadowSinkUrl) {
+        await sendShadowSinkSummary({
+          baseUrl: fence.shadowSinkUrl,
+          destinationKind: "campaigns_channel",
+          payload: {
+            shadow_mode: true,
+            source: "cdp_campaigns",
+            action: "allocate_coupon",
+            workspace_id: req.workspaceId,
+            flow_id: req.journeyId,
+            journey_run_id: req.journeyRunId,
+            node_id: req.nodeId,
+            profile_id: req.profileId,
+            pool_id: req.poolId,
+            idempotency_key: req.idempotencyKey,
+            recorded_at: this.now().toISOString(),
+          },
+          fetchImpl: this.fetchImpl,
+          timeoutMs: this.timeoutMs,
+        });
+      }
+      return { status: "allocated", code: `dry_run:${req.idempotencyKey}` };
+    }
+    if (!this.baseUrl || !this.adminKey) return { status: "deferred" };
+    let res: Response;
+    try {
+      res = await this.fetchImpl(`${this.baseUrl}/internal/coupons/allocate`, {
+        method: "POST",
+        redirect: "error",
+        headers: { authorization: `Bearer ${this.adminKey}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          workspace_id: req.workspaceId,
+          pool_id: req.poolId,
+          profile_id: req.profileId,
+          flow_id: req.journeyId,
+          journey_run_id: req.journeyRunId,
+          node_id: req.nodeId,
+          idempotency_key: req.idempotencyKey,
+        }),
+        ...(this.timeoutMs > 0 ? { signal: AbortSignal.timeout(this.timeoutMs) } : {}),
+      });
+    } catch {
+      return { status: "deferred" };
+    }
+    if (res.status === 429 || res.status >= 500) {
+      await res.body?.cancel().catch(() => {});
+      return { status: "deferred" };
+    }
+    if (res.status === 404 || res.status === 409) {
+      await res.body?.cancel().catch(() => {});
+      return { status: "exhausted" };
+    }
+    const body = (await res.json().catch(() => null)) as { code?: unknown } | null;
+    if (!res.ok || typeof body?.code !== "string" || !body.code) {
+      throw new Error(`Campaigns /internal/coupons/allocate failed (${res.status})`);
+    }
+    return { status: "allocated", code: body.code };
   }
 
   async retract(sendId: string, reason: string, workspaceId?: string): Promise<void> {

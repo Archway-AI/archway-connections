@@ -76,15 +76,15 @@ Each server process keeps a bounded LRU cache of resolved decisions: 4,096 entri
 
 Send the last `ETag` in `If-None-Match` to get `304 Not Modified` with no body when nothing changed.
 
-**Invalidation.** `invalidateProfileDecisionCache(workspaceId)` bumps the workspace's generation, which makes every cached decision for it unreachable. Every erasure in `lifecycle.ts` calls it after its transaction commits. A consent withdrawal in `consent-withdrawal.ts` calls it when it records the withdrawal. A read that starts within 2 seconds of an invalidation is answered but not cached, because the withdrawal's ingest transaction commits after the bump. A read that began before an invalidation is never cached either.
+**Invalidation.** `invalidateProfileDecisionCache(workspaceId)` bumps the workspace's generation, which makes every cached decision for it unreachable. Every erasure in `lifecycle.ts` calls it after its transaction commits. A consent withdrawal in `consent-withdrawal.ts` calls it when it records the withdrawal. A read that starts within 2 seconds of an invalidation is answered but not cached, because the withdrawal's ingest transaction commits after the bump. Committed admin profile upserts (`POST /cdp/profiles`, `POST /cdp/profiles/batch`) and double opt-in confirmations (`POST /cdp/profiles/:id/consent/confirm-doi`) call `invalidateProfileDecisionCache(workspaceId, { settle: false })` after commit so cached entries drop immediately without freezing subsequent reads. A read that began before an invalidation is never cached either.
 
-**Across processes.** Every cache hit first checks the erasure tombstones for the profile and the request's identifiers, a primary-key lookup. An erasure handled by another server process is therefore refused at once. Other changes made in another process, such as a consent withdrawal or a trait update, show after at most 10 seconds. Admin profile edits (attributes, consent ledger, suppression) also show after at most 10 seconds; use `bypass_cache: true` on the admin route to read through.
+**Across processes.** Every cache hit first checks the erasure tombstones for the profile and the request's identifiers (including legacy bare 10-digit phone hashes), a primary-key lookup. An erasure handled by another server process is therefore refused at once. Other changes made in another process, such as a consent withdrawal or a trait update, show after at most 10 seconds. Other admin edits (PATCH/merge/suppression) also show after at most 10 seconds; use `bypass_cache: true` on the admin route to read through.
 
 **Hit rate.** The generation is per workspace. A workspace that records consent withdrawals all the time (for example, many events with stated `analytics` or `denied` consent) clears its cache that often, and most reads then miss.
 
-## Migration 0027
+## Migration 0028
 
-`0027_cdp_identities_lower_uuid_idx.sql` creates a nondeterministic case-insensitive ICU collation `public.archway_ci` (`und-u-ks-level2`) and adds a partial index on `cdp_identities`:
+`0028_cdp_identities_lower_uuid_idx.sql` creates a nondeterministic case-insensitive ICU collation `public.archway_ci` (`und-u-ks-level2`), adds a partial index on `cdp_identities`, and indexes `journey_runs` and `journey_run_steps` for low-latency holdout lookups:
 
 ```sql
 CREATE COLLATION IF NOT EXISTS public.archway_ci (
@@ -96,8 +96,15 @@ CREATE COLLATION IF NOT EXISTS public.archway_ci (
 CREATE INDEX IF NOT EXISTS cdp_identities_lower_uuid_ix
   ON public.cdp_identities (workspace_id, id_type, id_value_norm COLLATE public.archway_ci)
   WHERE id_type IN ('customer_id', 'external_id');
+
+CREATE INDEX IF NOT EXISTS journey_runs_workspace_profile_ix
+  ON public.journey_runs (workspace_id, profile_id);
+
+CREATE INDEX IF NOT EXISTS journey_run_steps_workspace_run_split_ix
+  ON public.journey_run_steps (workspace_id, run_id)
+  WHERE outcome = 'random_split';
 ```
 
-Core migrations run before the optional CDP tables exist, so the migration creates the index when `cdp_identities` is present and also wires it into `archway_force_workspace_rls()` and `CDP_BASE_SQL` for fresh or deferred CDP installs. Every RLS table stays under `FORCE ROW LEVEL SECURITY`.
+Core migrations run before the optional CDP tables exist, so `0028` creates these indexes when the CDP tables are present and also runs in `runCdpMigrations()` (after `0027_cdp_campaigns_parity.sql`) and wires them into `archway_force_workspace_rls()`, `CDP_BASE_SQL`, and `CDP_OPTIONAL_SQL` for fresh or deferred CDP installs. Every RLS table stays under `FORCE ROW LEVEL SECURITY`.
 
-**Why ICU collation instead of `lower()`.** PostgreSQL cannot push `lower(id_value_norm)` into an index condition ahead of a `FORCE ROW LEVEL SECURITY` policy because `lower()` is not leakproof (`proleakproof = false`). Equality under `COLLATE public.archway_ci` uses leakproof `texteq` (`proleakproof = true`), so both `canonical-import.ts` and `profile-resolve.ts` plan an `Index Scan` on `cdp_identities_lower_uuid_ix` even for `NOBYPASSRLS` runtime roles (`connections_runtime`), with a post-index ASCII UUID regex filter preventing non-ASCII collation false positives.
+**Why ICU collation instead of `lower()`.** PostgreSQL cannot push `lower(id_value_norm)` into an index condition ahead of a `FORCE ROW LEVEL SECURITY` policy because `lower()` is not leakproof (`proleakproof = false`). Equality under `COLLATE public.archway_ci` uses leakproof `texteq` (`proleakproof = true`), so both `canonical-import.ts` and `profile-resolve.ts` are eligible for an `Index Scan` on `cdp_identities_lower_uuid_ix` even for `NOBYPASSRLS` runtime roles (`connections_runtime`), with a post-index ASCII UUID regex filter preventing non-ASCII collation false positives.
