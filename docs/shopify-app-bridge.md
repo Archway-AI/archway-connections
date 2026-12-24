@@ -51,6 +51,12 @@ app sends the order again, which answers `duplicate` and records the fact. An or
 has its fact too, because the bridge does not check the order's own date. A customer redaction deletes the facts of the
 customer's orders and refuses those orders for good. A shop redaction deletes every fact of the shop.
 
+Every paid order gets a row in `order_attribution`, whatever its consent. Without consent the row holds no visitor id,
+touch, ad id or click id. It holds the order ID, the checkout token in plain text, and SHA-256 hashes, without a key, of
+the email, phone and customer ID that the order names. They let a later refusal or erasure find the order. An order whose
+cart has no `__archway_consent` states nothing: it reads as `marketing` with no visitor and no touches, which does not
+mean that the shopper agreed.
+
 ## Web pixel
 
 `provision` answers `pixel.publishableKey` and `pixel.lastEventAt`. The key is the same on every call and writes only to
@@ -81,7 +87,8 @@ title, are replaced with `redacted`. Customer and order IDs stay under `analytic
 
 An order without consent still holds its order number and ID (inside the event ID), amounts, currency and items. It also
 holds two keyed hashes, in columns of the event row: one of the checkout token and one of the customer ID. They are
-pseudonymous and are never sent to a destination or a copy. They are deleted with the row.
+pseudonymous and are never sent to a destination or a copy. They are deleted with the row. Its
+attribution row is described under "Order attribution".
 
 A later withdrawal of marketing consent stops further sends to marketing destinations. It does not rewrite events that are
 already stored: their contact details stay until pruning (events older than 90 days by default, where the deployment runs
