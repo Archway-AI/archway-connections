@@ -12,7 +12,7 @@ import { withoutPii } from "../clickhouse/map.ts";
 
 export const WAREHOUSE_SCHEMA_VERSION = 1;
 
-export type WarehouseSinkType = "bigquery_sink" | "snowflake_sink" | "object_storage_sink";
+export type WarehouseSinkType = "bigquery_sink" | "snowflake_sink" | "object_storage_sink" | "databricks_sink";
 
 /** One event as every warehouse sink stores it. Field order is column order. */
 export type WarehouseEventRow = {

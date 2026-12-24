@@ -630,6 +630,15 @@ describe("CMP adapters", () => {
       ],
     });
     assert.equal(run(createGoogleConsentModeAdapter(), winStringReg).last()?.scope, "unknown");
+    // Malformed region strings inside dataLayer commands must not falsely match valid visitor regions (including country-only US vs US-INVALID).
+    const winBadDataLayerReg = makeWindow(LANDING, {
+      dataLayer: [
+        ["consent", "default", { region: ["US-INVALID", "US-1234", ""], analytics_storage: "denied", ad_storage: "denied" }],
+        ["consent", "default", { region: ["US"], analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted", ad_personalization: "granted" }],
+      ],
+    });
+    assert.equal(run(createGoogleConsentModeAdapter({ region: "US" }), winBadDataLayerReg).last()?.scope, "marketing");
+    assert.equal(run(createGoogleConsentModeAdapter({ region: "US-CA" }), winBadDataLayerReg).last()?.scope, "marketing");
 
     // Global denial + US regional grant -> unknown without region or in DE, marketing in US-CA; update resolves.
     const winUs = makeWindow(LANDING, {

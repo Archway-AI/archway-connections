@@ -1,6 +1,6 @@
-// The warehouse event sinks. Not yet in the package's ADAPTERS map: the integration wave adds WAREHOUSE_SINK_ADAPTERS there.
 import type { DestinationAdapter } from "@archwayai/connections-sdk";
 import { bigQuerySinkAdapter } from "./bigquery-sink.ts";
+import { databricksSinkAdapter } from "./databricks-sink.ts";
 import { objectStorageSinkAdapter } from "./object-storage-sink.ts";
 import { snowflakeSinkAdapter } from "./snowflake-sink.ts";
 
@@ -15,11 +15,15 @@ export { snowflakeAuth, snowflakeErasureSql, snowflakeEventsTableDdl, snowflakeM
 export type { SnowflakeBindings, SnowflakeSinkConfig } from "./snowflake-sink.ts";
 export { awsUriEncode, buildObjectBatch, icebergEventsTableDdl, objectStorageEndpointProblem, objectStorageSinkAdapter, objectStorageSinkConfig, resolveObjectStorageEndpointFetch, signV4 } from "./object-storage-sink.ts";
 export type { ObjectBatch, ObjectStorageSinkConfig, SigV4Input } from "./object-storage-sink.ts";
+export * from "./parquet-writer.ts";
+export * from "./iceberg-catalog.ts";
+export * from "./databricks-sink.ts";
 
-/** The three warehouse sinks by `type`, for the package's ADAPTERS map. */
+/** The warehouse sinks by `type`, for the package's ADAPTERS map. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export const WAREHOUSE_SINK_ADAPTERS: Record<string, DestinationAdapter<any>> = {
   [bigQuerySinkAdapter.type]: bigQuerySinkAdapter,
   [snowflakeSinkAdapter.type]: snowflakeSinkAdapter,
   [objectStorageSinkAdapter.type]: objectStorageSinkAdapter,
+  [databricksSinkAdapter.type]: databricksSinkAdapter,
 };

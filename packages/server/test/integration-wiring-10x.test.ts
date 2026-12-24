@@ -1,7 +1,7 @@
 // End-to-end integration test proving all wired Connections 10x surfaces mount and answer through the real createApp(deps)
 // on PostgreSQL 18 without route shadowing, broken exports, or CSP header clobbering.
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { createHmac, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { resolve } from "node:path";
@@ -57,15 +57,15 @@ describe("Connections 10x integrated app wiring", () => {
     assert.equal(postRes.headers.get("allow"), "GET, HEAD");
   });
 
-  it("exposes all 25 adapters in /admin/v1/destinations/catalog (core + 9 growth + 3 warehouse sinks)", async () => {
+  it("exposes all 26 adapters in /admin/v1/destinations/catalog (core + 9 growth + 4 warehouse sinks)", async () => {
     const res = await t.call("GET", "/admin/v1/destinations/catalog", { admin: true });
     assert.equal(res.status, 200);
     const types = (res.json.destinations as { type: string }[]).map((d) => d.type).sort();
-    assert.equal(types.length, 25);
+    assert.equal(types.length, 26);
     for (const expected of [
       "tiktok", "pinterest_ads", "snapchat_ads", "linkedin_ads", "microsoft_ads",
       "braze", "amplitude", "mixpanel", "customer_io",
-      "bigquery_sink", "snowflake_sink", "object_storage_sink",
+      "bigquery_sink", "snowflake_sink", "object_storage_sink", "databricks_sink",
     ]) {
       assert.ok(types.includes(expected), `missing adapter in catalog: ${expected}`);
     }
@@ -129,7 +129,7 @@ describe("Connections 10x integrated app wiring", () => {
     assert.equal(plan.json.plan.dialect, "postgres");
   });
 
-  it("exposes SDK post-consent transforms, 107 MCP tools, and verified committed agent-pack", async () => {
+  it("exposes SDK post-consent transforms, 109 MCP tools, and verified committed agent-pack", async () => {
     const parsed = parseEvent({
       event_id: "evt_wire_1",
       event_name: "page_view",
@@ -155,9 +155,11 @@ describe("Connections 10x integrated app wiring", () => {
     assert.equal("email" in transformed.result.event.properties, false, "post-transform consent re-gate must strip email under unknown consent");
 
     const tools = createConnectionsTools();
-    assert.equal(tools.size, 107);
+    assert.equal(tools.size, 109);
     assert.equal(tools.get("connections_import_segment_plan")?.annotations.readOnlyHint, true);
     assert.equal(tools.get("connections_shadow_parity_report")?.annotations.readOnlyHint, true);
+    assert.equal(tools.get("connections_dual_run_parity_diff")?.annotations.readOnlyHint, true);
+    assert.equal(tools.get("connections_synthesize_cutover")?.annotations.readOnlyHint, true);
     assert.equal(tools.get("cdp_profile_decision")?.annotations.readOnlyHint, true);
     assert.equal(tools.get("connections_reconciliation_report")?.annotations.readOnlyHint, true);
 
@@ -523,5 +525,526 @@ describe("Connections 10x integrated app wiring", () => {
     assert.equal(reconOut.workspace?.id, ws.workspaceId);
     assert.equal(reconOut.workspace?.slug, ws.slug);
     assert.equal(reconOut.window?.days, 7);
+  });
+
+  it("wires Wave 2B source connectors (Stripe/HubSpot/Recharge) and dual-run cutover MCP tools end-to-end", async () => {
+    const catalog = await t.call("GET", "/admin/v1/sources/connectors", { admin: true });
+    assert.equal(catalog.status, 200, catalog.text);
+    const providers = (catalog.json.connectors as { provider: string }[]).map((c) => c.provider).sort();
+    assert.deepEqual(providers, ["hubspot", "recharge", "stripe"]);
+
+    // Provision a connector_stripe source via admin API and deliver a signed live webhook into PG18.
+    const signingSecret = "whsec_wave2b_live_e2e_secret_123456";
+    const created = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/sources`, {
+      admin: true,
+      body: {
+        kind: "connector_stripe",
+        name: "stripe-live-connector",
+        default_consent_scope: "marketing",
+        hmac_secret: signingSecret,
+      },
+    });
+    assert.equal(created.status, 201, created.text);
+    const sourceId = created.json.id as string;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const stripeBody = JSON.stringify({
+      id: "evt_wave2b_pi_1",
+      object: "event",
+      type: "payment_intent.succeeded",
+      created: nowSec,
+      data: {
+        object: {
+          id: "pi_wave2b_1",
+          object: "payment_intent",
+          amount_received: 4999,
+          currency: "usd",
+          customer: "cus_wave2b_1",
+          metadata: { order_id: "ord_wave2b_1" },
+        },
+      },
+    });
+    const sig = createHmac("sha256", signingSecret).update(`${nowSec}.${stripeBody}`).digest("hex");
+    const hookRes = await t.app.request(`/v1/sources/connectors/stripe/${sourceId}/webhook`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "stripe-signature": `t=${nowSec},v1=${sig}`,
+      },
+      body: stripeBody,
+    });
+    assert.equal(hookRes.status, 202, await hookRes.clone().text());
+    const receipt = await hookRes.json() as { status: string; received: number; events: { event_name: string; status: string }[] };
+    assert.equal(receipt.status, "accepted");
+    assert.equal(receipt.received, 1);
+    assert.equal(receipt.events[0]!.event_name, "purchase");
+    assert.equal(receipt.events[0]!.status, "accepted");
+
+    // Replaying the exact signed webhook deduplicates cleanly.
+    const dupRes = await t.app.request(`/v1/sources/connectors/stripe/${sourceId}/webhook`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "stripe-signature": `t=${nowSec},v1=${sig}`,
+      },
+      body: stripeBody,
+    });
+    assert.equal(dupRes.status, 202);
+    const dupReceipt = await dupRes.json() as { events: { status: string }[] };
+    assert.equal(dupReceipt.events[0]!.status, "deduplicated");
+
+    // Preview route works without writes and never echoes raw PII.
+    const preview = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/sources/connectors/stripe/preview`, {
+      admin: true,
+      body: { payload: JSON.parse(stripeBody) },
+    });
+    assert.equal(preview.status, 200, preview.text);
+    assert.equal(preview.json.writes, 0);
+    assert.equal(preview.json.mapped.ok, true);
+    assert.equal(preview.json.mapped.events[0].event_name, "purchase");
+
+    // Round 3 P1 #1 & #2: Paid Stripe Checkout emits `stripe_checkout_completed` (never aliased to `purchase_observed`),
+    // enriches guest purchases with buyer email in BOTH arrival orders (PI-first and Checkout-first) so Klaviyo queues
+    // exactly 1 "Placed Order" per sale (never 0, never 2), Mixpanel gets no duplicate revenue on checkout/invoice events,
+    // and refunds without `metadata.order_id` inherit `order_id` from the stored purchase via `payment_intent_id`.
+    const klaviyoDest = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/destinations`, {
+      admin: true,
+      body: { type: "klaviyo", name: "Klaviyo Stripe Test", enabled: true, test_mode: true, event_filter: { source_ids: [sourceId] }, config: {} },
+    });
+    assert.equal(klaviyoDest.status, 201, klaviyoDest.text);
+    const sendStripe = async (payload: Record<string, unknown>) => {
+      const body = JSON.stringify(payload);
+      const s = createHmac("sha256", signingSecret).update(`${nowSec}.${body}`).digest("hex");
+      const res = await t.app.request(`/v1/sources/connectors/stripe/${sourceId}/webhook`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "stripe-signature": `t=${nowSec},v1=${s}` },
+        body,
+      });
+      assert.equal(res.status, 202, await res.clone().text());
+      return res.json() as Promise<{ events: { idempotency_key: string; event_name: string; status: string }[] }>;
+    };
+
+    // Order A: Guest payment_intent.succeeded arrives FIRST (no email, metadata.order_id = "MERCH-GUEST-1"),
+    // then checkout.session.completed arrives SECOND with customer_details.email.
+    const guestPi1 = await sendStripe({
+      id: "evt_guest_pi_1", object: "event", type: "payment_intent.succeeded", created: nowSec,
+      data: { object: { id: "pi_guest_1", object: "payment_intent", amount_received: 5000, currency: "usd", metadata: { order_id: "MERCH-GUEST-1" } } },
+    });
+    const guestPi1Key = guestPi1.events[0]!.idempotency_key;
+    const guestCs1 = await sendStripe({
+      id: "evt_guest_cs_1", object: "event", type: "checkout.session.completed", created: nowSec,
+      data: {
+        object: {
+          id: "cs_guest_1", object: "checkout.session", mode: "payment", payment_status: "paid",
+          amount_total: 5000, currency: "usd", payment_intent: "pi_guest_1", client_reference_id: "order-77",
+          customer_details: { email: "guest.pi.first@example.com" },
+        },
+      },
+    });
+    assert.equal(guestCs1.events[0]!.event_name, "stripe_checkout_completed");
+    const storedCs1 = (await t.db.execute<{ event_name: string; payload: Record<string, unknown> }>(
+      sql`SELECT event_name, payload FROM events WHERE workspace_id = ${ws.workspaceId}::uuid AND event_id = ${guestCs1.events[0]!.idempotency_key}`,
+    )).rows[0]!;
+    assert.equal(storedCs1.event_name, "stripe_checkout_completed", "stored Checkout event must not alias to purchase_observed");
+    const storedPi1 = (await t.db.execute<{ payload: { traits: Record<string, unknown>; properties: Record<string, unknown> } }>(
+      sql`SELECT payload FROM events WHERE workspace_id = ${ws.workspaceId}::uuid AND event_id = ${guestPi1Key}`,
+    )).rows[0]!;
+    assert.equal(storedPi1.payload.traits.email, "guest.pi.first@example.com", "late Checkout must enrich guest purchase with buyer email");
+    assert.equal(storedPi1.payload.properties.order_id, "MERCH-GUEST-1");
+    const klaviyoDeliveries1 = (await t.db.execute<{ event_id: string; status: string }>(
+      sql`SELECT event_id, status FROM deliveries
+          WHERE workspace_id = ${ws.workspaceId}::uuid AND destination_id = ${klaviyoDest.json.id}::uuid
+            AND event_id IN (${guestPi1Key}, ${guestCs1.events[0]!.idempotency_key}) AND status = 'pending'`,
+    )).rows;
+    assert.equal(klaviyoDeliveries1.length, 1, `expected exactly 1 pending Klaviyo delivery, got ${JSON.stringify(klaviyoDeliveries1)}`);
+    assert.equal(klaviyoDeliveries1[0]!.event_id, guestPi1Key);
+    const klaviyoMapped1 = ADAPTERS.klaviyo!.map(storedPi1.payload as never, { config: ADAPTERS.klaviyo!.configSchema.parse({}), testMode: true, now: new Date() });
+    assert.equal(klaviyoMapped1.kind, "item");
+    if (klaviyoMapped1.kind === "item") assert.equal(klaviyoMapped1.vendorEventName, "Placed Order");
+    const klaviyoMappedCs1 = ADAPTERS.klaviyo!.map(storedCs1.payload as never, { config: ADAPTERS.klaviyo!.configSchema.parse({}), testMode: true, now: new Date() });
+    assert.equal(klaviyoMappedCs1.kind, "skip");
+
+    // Round 3 P1 #2: Refund without metadata.order_id inherits "MERCH-GUEST-1" from stored purchase:pi_guest_1.
+    const guestRefund1 = await sendStripe({
+      id: "evt_guest_re_1", object: "event", type: "refund.updated", created: nowSec,
+      data: { object: { id: "re_guest_1", object: "refund", status: "succeeded", amount: 5000, currency: "usd", payment_intent: "pi_guest_1" } },
+    });
+    const storedRef1 = (await t.db.execute<{ payload: { properties: Record<string, unknown> } }>(
+      sql`SELECT payload FROM events WHERE workspace_id = ${ws.workspaceId}::uuid AND event_id = ${guestRefund1.events[0]!.idempotency_key}`,
+    )).rows[0]!;
+    assert.equal(storedRef1.payload.properties.order_id, "MERCH-GUEST-1", "refund must inherit stored purchase order_id via payment_intent_id");
+
+    // Order B: Guest checkout.session.completed arrives FIRST, then payment_intent.succeeded arrives SECOND (no email).
+    const guestCs2 = await sendStripe({
+      id: "evt_guest_cs_2", object: "event", type: "checkout.session.completed", created: nowSec,
+      data: {
+        object: {
+          id: "cs_guest_2", object: "checkout.session", mode: "payment", payment_status: "paid",
+          amount_total: 6200, currency: "usd", payment_intent: "pi_guest_2",
+          customer_details: { email: "guest.cs.first@example.com" },
+        },
+      },
+    });
+    const guestPi2 = await sendStripe({
+      id: "evt_guest_pi_2", object: "event", type: "payment_intent.succeeded", created: nowSec,
+      data: { object: { id: "pi_guest_2", object: "payment_intent", amount_received: 6200, currency: "usd" } },
+    });
+    const guestPi2Key = guestPi2.events[0]!.idempotency_key;
+    const storedPi2 = (await t.db.execute<{ payload: { traits: Record<string, unknown> } }>(
+      sql`SELECT payload FROM events WHERE workspace_id = ${ws.workspaceId}::uuid AND event_id = ${guestPi2Key}`,
+    )).rows[0]!;
+    assert.equal(storedPi2.payload.traits.email, "guest.cs.first@example.com");
+    const klaviyoDeliveries2 = (await t.db.execute<{ event_id: string; status: string }>(
+      sql`SELECT event_id, status FROM deliveries
+          WHERE workspace_id = ${ws.workspaceId}::uuid AND destination_id = ${klaviyoDest.json.id}::uuid
+            AND event_id IN (${guestPi2Key}, ${guestCs2.events[0]!.idempotency_key}) AND status = 'pending'`,
+    )).rows;
+    assert.equal(klaviyoDeliveries2.length, 1);
+    assert.equal(klaviyoDeliveries2[0]!.event_id, guestPi2Key);
+
+    // Round 4 P1: Concurrent overlapping payment_intent.succeeded and checkout.session.completed NEVER lose guest email.
+    for (let k = 0; k < 6; k++) {
+      const piId = `pi_conc_${k}`;
+      const csId = `cs_conc_${k}`;
+      const email = `guest.conc.${k}@example.com`;
+      const [piRes, csRes] = await Promise.all([
+        sendStripe({
+          id: `evt_conc_pi_${k}`, object: "event", type: "payment_intent.succeeded", created: nowSec,
+          data: { object: { id: piId, object: "payment_intent", amount_received: 3100 + k, currency: "usd" } },
+        }),
+        sendStripe({
+          id: `evt_conc_cs_${k}`, object: "event", type: "checkout.session.completed", created: nowSec,
+          data: {
+            object: {
+              id: csId, object: "checkout.session", mode: "payment", payment_status: "paid",
+              amount_total: 3100 + k, currency: "usd", payment_intent: piId,
+              customer_details: { email },
+            },
+          },
+        }),
+      ]);
+      const piKey = piRes.events[0]!.idempotency_key;
+      const storedConcPi = (await t.db.execute<{ payload: { traits: Record<string, unknown> } }>(
+        sql`SELECT payload FROM events WHERE workspace_id = ${ws.workspaceId}::uuid AND event_id = ${piKey}`,
+      )).rows[0]!;
+      assert.equal(storedConcPi.payload.traits.email, email, `concurrent overlap iteration ${k} lost guest email`);
+      const concDeliveries = (await t.db.execute<{ event_id: string }>(
+        sql`SELECT event_id FROM deliveries
+            WHERE workspace_id = ${ws.workspaceId}::uuid AND destination_id = ${klaviyoDest.json.id}::uuid
+              AND event_id IN (${piKey}, ${csRes.events[0]!.idempotency_key}) AND status = 'pending'`,
+      )).rows;
+      assert.equal(concDeliveries.length, 1, `concurrent overlap iteration ${k} must queue exactly 1 Klaviyo delivery`);
+      assert.equal(concDeliveries[0]!.event_id, piKey);
+    }
+
+    // Same-batch live replay containing both purchase (with metadata.order_id) and refund (without it) aligns refund order_id.
+    const sameBatchReplay = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/sources/connectors/stripe/replay-plan`, {
+      admin: true,
+      body: {
+        source_id: sourceId,
+        mode: "live",
+        deliveries: [
+          {
+            payload: {
+              id: "evt_rep_pi_1", object: "event", type: "payment_intent.succeeded", created: nowSec - 20,
+              data: { object: { id: "pi_rep_1", object: "payment_intent", amount_received: 7500, currency: "usd", metadata: { order_id: "REPLAY-ORD-9" } } },
+            },
+          },
+          {
+            payload: {
+              id: "evt_rep_re_1", object: "event", type: "refund.updated", created: nowSec - 10,
+              data: { object: { id: "re_rep_1", object: "refund", status: "succeeded", amount: 7500, currency: "usd", payment_intent: "pi_rep_1" } },
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(sameBatchReplay.status, 200, sameBatchReplay.text);
+    const replayRefKey = (sameBatchReplay.json.plan.emit as { idempotency_key: string; event_name: string }[]).find((e) => e.event_name === "refund")!.idempotency_key;
+    const storedReplayRef = (await t.db.execute<{ payload: { properties: Record<string, unknown> } }>(
+      sql`SELECT payload FROM events WHERE workspace_id = ${ws.workspaceId}::uuid AND event_id = ${replayRefKey}`,
+    )).rows[0]!;
+    assert.equal(storedReplayRef.payload.properties.order_id, "REPLAY-ORD-9");
+
+    // Minimal Basil+ invoice.paid + stripe_checkout_completed carry no revenue/value_minor into Mixpanel.
+    const basilInv = await sendStripe({
+      id: "evt_basil_inv_1", object: "event", type: "invoice.paid", created: nowSec,
+      data: {
+        object: {
+          id: "in_basil_e2e_1", object: "invoice", amount_paid: 5000, currency: "usd", customer: "cus_wave2b_1",
+          parent: { type: "subscription_details", subscription_details: { subscription: "sub_basil_e2e_1" } },
+        },
+      },
+    });
+    const storedInv = (await t.db.execute<{ payload: Record<string, unknown> }>(
+      sql`SELECT payload FROM events WHERE workspace_id = ${ws.workspaceId}::uuid AND event_id = ${basilInv.events[0]!.idempotency_key}`,
+    )).rows[0]!;
+    for (const nonPurchase of [storedCs1.payload, storedInv.payload]) {
+      const mpMapped = ADAPTERS.mixpanel!.map(nonPurchase as never, { config: { projectId: "123456", region: "us", eventMap: {} }, testMode: true, now: new Date() });
+      if (mpMapped.kind === "item") {
+        const props = (mpMapped.item as { body?: { properties?: Record<string, unknown> } }).body?.properties ?? {};
+        assert.equal("revenue" in props, false, "non-purchase Stripe event must not emit Mixpanel revenue");
+        assert.equal("$amount" in props, false);
+      }
+    }
+
+    // P1 #3: HubSpot and Recharge opt-outs persist to cdp_consent_ledger and immediately invalidate Decision API cache.
+    const subscribedEmail = "connector.optout@example.com";
+    const seededProfile = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/profiles`, {
+      admin: true,
+      body: {
+        customer_id: "cust_connector_optout",
+        email: subscribedEmail,
+        consent: [{ channel: "email", purpose: "marketing", status: "subscribed", source: "shopify", effective_at: "2026-12-01T00:00:00.000Z" }],
+      },
+    });
+    assert.equal(seededProfile.status, 201, seededProfile.text);
+    const decisionBefore = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/profiles/decision`, {
+      admin: true,
+      body: { email: subscribedEmail },
+    });
+    assert.equal(decisionBefore.status, 200, decisionBefore.text);
+    assert.equal(decisionBefore.json.consent["email:marketing"], "subscribed");
+    // Warm Decision API cache before opt-out.
+    const decisionWarm = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/profiles/decision`, {
+      admin: true,
+      body: { email: subscribedEmail },
+    });
+    assert.equal(decisionWarm.headers.get("x-decision-cache"), "HIT");
+
+    const rechargeSecret = "rc_live_webhook_secret_wave2b_012345";
+    const rechargeSource = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/sources`, {
+      admin: true,
+      body: { kind: "connector_recharge", name: "recharge-live-connector", default_consent_scope: "marketing", hmac_secret: rechargeSecret },
+    });
+    assert.equal(rechargeSource.status, 201, rechargeSource.text);
+    const rechargeBody = JSON.stringify({
+      customer: { id: 8801, email: subscribedEmail, accepts_marketing: false, updated_at: new Date(nowSec * 1000).toISOString() },
+    });
+    const rechargeSig = createHmac("sha256", rechargeSecret).update(`${nowSec}.${rechargeBody}`).digest("hex");
+    const rcRes = await t.app.request(`/v1/sources/connectors/recharge/${rechargeSource.json.id}/webhook`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-recharge-topic": "customer/updated",
+        "x-recharge-webhook-timestamp": String(nowSec),
+        "x-recharge-webhook-signature": `t=${nowSec},v1=${rechargeSig}`,
+      },
+      body: rechargeBody,
+    });
+    assert.equal(rcRes.status, 202, await rcRes.clone().text());
+    const decisionAfterRecharge = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/profiles/decision`, {
+      admin: true,
+      body: { email: subscribedEmail },
+    });
+    assert.equal(decisionAfterRecharge.status, 200, decisionAfterRecharge.text);
+    assert.equal(decisionAfterRecharge.json.consent["email:marketing"], "unsubscribed");
+
+    // Round 2 P1 #3: Recharge customer/updated with accepts_marketing=true / accepts_sms_marketing=true MUST NOT re-subscribe
+    // an opted-out or spam-suppressed profile and MUST NOT write an SMS opt-in without TCPA evidence.
+    const rcResubBody = JSON.stringify({
+      customer: {
+        id: 8801, email: subscribedEmail, phone: "+14155550142",
+        accepts_marketing: true, accepts_sms_marketing: true,
+        updated_at: new Date((nowSec + 1) * 1000).toISOString(),
+      },
+    });
+    const rcResubSig = createHmac("sha256", rechargeSecret).update(`${nowSec}.${rcResubBody}`).digest("hex");
+    const rcResubRes = await t.app.request(`/v1/sources/connectors/recharge/${rechargeSource.json.id}/webhook`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-recharge-topic": "customer/updated",
+        "x-recharge-webhook-timestamp": String(nowSec),
+        "x-recharge-webhook-signature": `t=${nowSec},v1=${rcResubSig}`,
+      },
+      body: rcResubBody,
+    });
+    assert.equal(rcResubRes.status, 202, await rcResubRes.clone().text());
+    const decisionAfterRcTrue = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/profiles/decision`, {
+      admin: true,
+      body: { email: subscribedEmail, bypass_cache: true },
+    });
+    assert.equal(decisionAfterRcTrue.status, 200, decisionAfterRcTrue.text);
+    assert.equal(decisionAfterRcTrue.json.consent["email:marketing"], "unsubscribed", "Recharge must never re-subscribe an opted-out person");
+    assert.notEqual(decisionAfterRcTrue.json.consent["sms:marketing"], "subscribed", "Recharge must never write SMS opt-in without TCPA evidence");
+
+    // HubSpot contact email + hs_email_optout=true also persists to cdp_consent_ledger and invalidates Decision API cache.
+    const hsEmail = "hubspot.optout@example.com";
+    const hsProfile = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/profiles`, {
+      admin: true,
+      body: {
+        customer_id: "cust_hs_optout",
+        email: hsEmail,
+        consent: [{ channel: "email", purpose: "marketing", status: "subscribed", source: "shopify", effective_at: "2026-12-01T00:00:00.000Z" }],
+      },
+    });
+    assert.equal(hsProfile.status, 201, hsProfile.text);
+    const hsSecret = "hs_client_secret_wave2b_0123456789";
+    const hsSource = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/sources`, {
+      admin: true,
+      body: { kind: "connector_hubspot", name: "hubspot-live-connector", default_consent_scope: "marketing", hmac_secret: hsSecret },
+    });
+    assert.equal(hsSource.status, 201, hsSource.text);
+    const hsPath = `/v1/sources/connectors/hubspot/${hsSource.json.id}/webhook`;
+    const hsTs = String(nowSec * 1000);
+    const hsBody = JSON.stringify([
+      { eventId: 901, subscriptionType: "contact.propertyChange", objectId: 7001, occurredAt: nowSec * 1000 - 2000, propertyName: "email", propertyValue: hsEmail },
+      { eventId: 902, subscriptionType: "contact.propertyChange", objectId: 7001, occurredAt: nowSec * 1000 - 1500, propertyName: "hs_email_optout", propertyValue: "true" },
+    ]);
+    const hsSig = createHmac("sha256", hsSecret).update(`POSThttp://localhost${hsPath}${hsBody}${hsTs}`).digest("base64");
+    const hsRes = await t.app.request(hsPath, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-hubspot-signature-v3": hsSig,
+        "x-hubspot-request-timestamp": hsTs,
+      },
+      body: hsBody,
+    });
+    assert.equal(hsRes.status, 202, await hsRes.clone().text());
+    const decisionAfterHubspot = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/profiles/decision`, {
+      admin: true,
+      body: { email: hsEmail },
+    });
+    assert.equal(decisionAfterHubspot.status, 200, decisionAfterHubspot.text);
+    assert.equal(decisionAfterHubspot.json.consent["email:marketing"], "unsubscribed");
+
+    // Round 2 P1 #2a: Re-subscribe via another source, then opt out in HubSpot a SECOND time -> second opt-out MUST persist (onChange: false).
+    const resubViaAdmin = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/profiles/${hsProfile.json.profile_id}/consent`, {
+      admin: true,
+      body: { channel: "email", purpose: "marketing", status: "subscribed", source: "shopify", effective_at: new Date((nowSec - 1) * 1000).toISOString() },
+    });
+    assert.equal(resubViaAdmin.status, 201, resubViaAdmin.text);
+    const decisionResub = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/profiles/decision`, {
+      admin: true,
+      body: { email: hsEmail },
+    });
+    assert.equal(decisionResub.json.consent["email:marketing"], "subscribed");
+
+    const hsSecondOptOutBody = JSON.stringify([
+      { eventId: 903, subscriptionType: "contact.propertyChange", objectId: 7001, occurredAt: nowSec * 1000, propertyName: "hs_email_optout", propertyValue: "true" },
+    ]);
+    const hsSecondSig = createHmac("sha256", hsSecret).update(`POSThttp://localhost${hsPath}${hsSecondOptOutBody}${hsTs}`).digest("base64");
+    const hsSecondRes = await t.app.request(hsPath, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-hubspot-signature-v3": hsSecondSig,
+        "x-hubspot-request-timestamp": hsTs,
+      },
+      body: hsSecondOptOutBody,
+    });
+    assert.equal(hsSecondRes.status, 202, await hsSecondRes.clone().text());
+    const decisionAfterSecondHs = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/profiles/decision`, {
+      admin: true,
+      body: { email: hsEmail },
+    });
+    assert.equal(decisionAfterSecondHs.status, 200, decisionAfterSecondHs.text);
+    assert.equal(decisionAfterSecondHs.json.consent["email:marketing"], "unsubscribed", "second HubSpot opt-out after re-subscribe must persist");
+
+    // Round 2 P1 #2b: Unlinked HubSpot contact ID with enriched properties.email resolves directly to existing Shopify-subscribed profile.
+    const hsEnrichedEmail = "hubspot.enriched@example.com";
+    const hsEnrichedProfile = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/profiles`, {
+      admin: true,
+      body: {
+        customer_id: "cust_hs_enriched",
+        email: hsEnrichedEmail,
+        consent: [{ channel: "email", purpose: "marketing", status: "subscribed", source: "shopify", effective_at: "2026-12-01T00:00:00.000Z" }],
+      },
+    });
+    assert.equal(hsEnrichedProfile.status, 201, hsEnrichedProfile.text);
+    const hsEnrichedBody = JSON.stringify([
+      { eventId: 904, subscriptionType: "contact.propertyChange", objectId: 9999, occurredAt: nowSec * 1000, propertyName: "hs_email_optout", propertyValue: "true", properties: { email: hsEnrichedEmail } },
+    ]);
+    const hsEnrichedSig = createHmac("sha256", hsSecret).update(`POSThttp://localhost${hsPath}${hsEnrichedBody}${hsTs}`).digest("base64");
+    const hsEnrichedRes = await t.app.request(hsPath, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-hubspot-signature-v3": hsEnrichedSig,
+        "x-hubspot-request-timestamp": hsTs,
+      },
+      body: hsEnrichedBody,
+    });
+    assert.equal(hsEnrichedRes.status, 202, await hsEnrichedRes.clone().text());
+    const decisionEnrichedHs = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/profiles/decision`, {
+      admin: true,
+      body: { email: hsEnrichedEmail },
+    });
+    assert.equal(decisionEnrichedHs.json.consent["email:marketing"], "unsubscribed");
+
+    // P1 #1: Privacy erasure reports `partial` (not `completed`) when a databricks_sink destination exists without a wired erasure sink.
+    const dbxDest = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/destinations`, {
+      admin: true,
+      body: {
+        type: "databricks_sink",
+        name: "Databricks Lakehouse",
+        enabled: true,
+        test_mode: true,
+        credential_ref: "dbxws",
+        config: { host: "https://adb-1234567890.12.azuredatabricks.net", warehouseId: "wh1234567890abcdef", catalog: "main", schema: "archway", table: "events" },
+      },
+    });
+    assert.equal(dbxDest.status, 201, dbxDest.text);
+    const dbxErased = await erasePerson(t.deps, ws.workspaceId, { email: subscribedEmail }, "DSAR-DBX-1");
+    assert.equal(dbxErased.status, "partial");
+    assert.equal(dbxErased.sinks[`databricks_sink:${dbxDest.json.id}`]?.ok, false);
+    assert.equal(dbxErased.sinks[`databricks_sink:${dbxDest.json.id}`]?.error, "warehouse_erasure_sink_not_configured");
+
+    // Dual-run parity diff + one-command cutover synthesis MCP tools run end-to-end and fail closed until secrets confirmed.
+    const tools = createConnectionsTools();
+    const diffTool = tools.get("connections_dual_run_parity_diff")!;
+    const synthTool = tools.get("connections_synthesize_cutover")!;
+    const ctx = { allowMutations: false, env: {}, now: () => new Date("2026-12-24T12:00:00Z") };
+    const sampleEvent = {
+      event_id: "ev_dual_1",
+      event_name: "purchase",
+      order_id: "ord_dual_1",
+      currency: "USD",
+      revenue_minor: 5000,
+      occurred_at: "2026-12-24T12:00:00Z",
+      received_at: "2026-12-24T12:00:01Z",
+      consent_scope: "marketing",
+      delivery_status: "delivered",
+    };
+    const diffOut = await diffTool.execute({
+      incumbent: "segment",
+      incumbent_stream: [sampleEvent],
+      archway_stream: [sampleEvent],
+    }, ctx) as { status: string; diff: Record<string, unknown> & { verdict: string; diff_sha256: string } };
+    assert.equal(diffOut.status, "ready_for_cutover");
+    assert.equal(diffOut.diff.verdict, "ready_for_cutover");
+
+    const targets = [{
+      incumbent_destination: "Meta CAPI",
+      mode: "direct_enable",
+      archway_destination: "meta-prod",
+      archway_type: "meta",
+      relay_destination: null,
+      segment_target: null,
+    }];
+    const heldOut = await synthTool.execute({
+      incumbent: "segment",
+      workspace_id: ws.slug,
+      config_sha256: "a".repeat(64),
+      dual_run_diff: diffOut.diff,
+      cutover_targets: targets,
+      secrets_env_confirmed: false,
+    }, ctx) as { status: string; bundle: { status: string; one_command_script: string | null }; decision_cards: unknown[] };
+    assert.equal(heldOut.status, "cutover_held");
+    assert.equal(heldOut.bundle.one_command_script, null);
+    assert.deepEqual(heldOut.decision_cards, []);
+
+    const readyOut = await synthTool.execute({
+      incumbent: "segment",
+      workspace_id: ws.slug,
+      config_sha256: "a".repeat(64),
+      dual_run_diff: diffOut.diff,
+      cutover_targets: targets,
+      secrets_env_confirmed: true,
+    }, ctx) as { status: string; bundle: { status: string; one_command_script: string | null }; decision_cards: unknown[] };
+    assert.equal(readyOut.status, "cutover_ready");
+    assert.ok(readyOut.bundle.one_command_script && readyOut.bundle.one_command_script.includes("set -euo pipefail"));
+    assert.ok(readyOut.decision_cards.length > 0);
   });
 });

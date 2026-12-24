@@ -5,7 +5,7 @@
 import type { FilterNode } from "@archwayai/connections-sdk";
 import { sql } from "drizzle-orm";
 import { bigint, boolean, date, doublePrecision, index, integer, jsonb, pgTable, primaryKey, smallint, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
-import { WEBHOOK_PROVIDERS } from "../sources/providers.ts";
+import { CONNECTOR_SOURCE_KINDS, WEBHOOK_PROVIDERS } from "../sources/providers.ts";
 
 const id = () => uuid("id").primaryKey().default(sql`uuidv7()`);
 const ts = (name: string) => timestamp(name, { withTimezone: true, mode: "date" });
@@ -19,7 +19,7 @@ export const workspaces = pgTable("workspaces", {
   createdAt: ts("created_at").notNull().defaultNow(),
 });
 
-export const SOURCE_KINDS = ["http", "engine", "pixel", "reverse_etl", ...WEBHOOK_PROVIDERS] as const;
+export const SOURCE_KINDS = ["http", "engine", "pixel", "reverse_etl", ...WEBHOOK_PROVIDERS, ...CONNECTOR_SOURCE_KINDS] as const;
 export const sources = pgTable("sources", {
   id: id(),
   workspaceId: uuid("workspace_id").notNull().references(() => workspaces.id, { onDelete: "cascade" }),

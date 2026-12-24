@@ -1,10 +1,9 @@
 import { createHash, createPublicKey } from "node:crypto";
 import type { KeyObject } from "node:crypto";
-import {
-  AudienceCompileError, compileWarehouseAudience, EXTERNAL_WAREHOUSE_CAPABILITIES,
-} from "@archwayai/connections-cdp";
+import { compileWarehouseAudience, EXTERNAL_WAREHOUSE_CAPABILITIES } from "@archwayai/connections-cdp";
 import type {
-  AudienceIR, CompileAudienceOptions, ExternalWarehouseKind, SchemaGraph, WarehouseBinding, WarehouseDriver, WarehouseParameter, WarehouseQuery,
+  AudienceIR, CompileAudienceOptions, ExternalWarehouseKind, SchemaGraph, WarehouseAudienceTables, WarehouseBinding, WarehouseDriver,
+  WarehouseParameter, WarehouseQuery,
 } from "@archwayai/connections-cdp";
 import type { z } from "zod";
 import {
@@ -17,22 +16,22 @@ import { warehouseConfigs } from "./config.ts";
 
 type QueryOptions = { maxRows: number };
 
+/** `tables` names the membership and consent tables in the driver's namespace. Without them, exclusions and consent stay refused. */
+export type ExternalWarehouseRuntime = WarehouseDriverRuntime & { readonly tables?: WarehouseAudienceTables };
+
 abstract class ExternalWarehouseDriver implements WarehouseDriver {
   abstract readonly kind: ExternalWarehouseKind;
   readonly capabilities = EXTERNAL_WAREHOUSE_CAPABILITIES;
   protected readonly runtime: WarehouseDriverRuntime;
   readonly #binding: WarehouseBinding;
 
-  constructor(runtime: WarehouseDriverRuntime, binding: WarehouseBinding) {
+  constructor(runtime: ExternalWarehouseRuntime, namespace: WarehouseBinding["namespace"]) {
     loopbackOrigin(runtime);
     this.runtime = { ...runtime };
-    this.#binding = binding;
+    this.#binding = { ...runtime.tables, namespace };
   }
 
   compileAudience(ir: AudienceIR, graph: SchemaGraph, options: CompileAudienceOptions = {}) {
-    if (options.excludeAudienceIds?.length || options.holdout || options.audienceMemberships || options.reconcileConsentWithdrawals) {
-      throw new AudienceCompileError("Local audience membership, holdout and withdrawal options are not supported in warehouse mode.");
-    }
     return compileWarehouseAudience(this.kind, ir, graph, this.#binding, options);
   }
 
@@ -52,10 +51,10 @@ export class BigQueryWarehouseDriver extends ExternalWarehouseDriver {
   readonly #config: z.output<typeof warehouseConfigs.bigquery>;
   readonly #key: KeyObject;
 
-  constructor(config: BigQueryWarehouseConfig, runtime: WarehouseDriverRuntime = {}) {
+  constructor(config: BigQueryWarehouseConfig, runtime: ExternalWarehouseRuntime = {}) {
     const parsed = warehouseConfigs.bigquery.safeParse(config);
     if (!parsed.success) throw invalidConfig("bigquery");
-    super(runtime, { namespace: [parsed.data.projectId, parsed.data.dataset] });
+    super(runtime, [parsed.data.projectId, parsed.data.dataset]);
     this.#key = loadRsaKey(parsed.data.privateKey, this.kind);
     this.#config = parsed.data;
   }
@@ -140,11 +139,11 @@ export class SnowflakeWarehouseDriver extends ExternalWarehouseDriver {
   readonly #config: z.output<typeof warehouseConfigs.snowflake>;
   readonly #key?: KeyObject;
 
-  constructor(config: SnowflakeWarehouseConfig, runtime: WarehouseDriverRuntime = {}) {
+  constructor(config: SnowflakeWarehouseConfig, runtime: ExternalWarehouseRuntime = {}) {
     const parsed = warehouseConfigs.snowflake.safeParse(config);
     if (!parsed.success) throw invalidConfig("snowflake");
     const { database, schema, auth } = parsed.data;
-    super(runtime, { namespace: [database, schema] });
+    super(runtime, [database, schema]);
     this.#config = parsed.data;
     if (auth.kind === "key_pair") this.#key = loadRsaKey(auth.privateKey, this.kind, auth.passphrase);
   }
@@ -211,10 +210,10 @@ export class DatabricksWarehouseDriver extends ExternalWarehouseDriver {
   readonly kind = "databricks";
   readonly #config: z.output<typeof warehouseConfigs.databricks>;
 
-  constructor(config: DatabricksWarehouseConfig, runtime: WarehouseDriverRuntime = {}) {
+  constructor(config: DatabricksWarehouseConfig, runtime: ExternalWarehouseRuntime = {}) {
     const parsed = warehouseConfigs.databricks.safeParse(config);
     if (!parsed.success) throw invalidConfig("databricks");
-    super(runtime, { namespace: [parsed.data.catalog, parsed.data.schema] });
+    super(runtime, [parsed.data.catalog, parsed.data.schema]);
     this.#config = parsed.data;
   }
 
@@ -260,7 +259,7 @@ export class DatabricksWarehouseDriver extends ExternalWarehouseDriver {
   }
 }
 
-export function warehouseDriver(kind: ExternalWarehouseKind, config: unknown, runtime: WarehouseDriverRuntime) {
+export function warehouseDriver(kind: ExternalWarehouseKind, config: unknown, runtime: ExternalWarehouseRuntime) {
   switch (kind) {
     case "bigquery": return new BigQueryWarehouseDriver(config as BigQueryWarehouseConfig, runtime);
     case "snowflake": return new SnowflakeWarehouseDriver(config as SnowflakeWarehouseConfig, runtime);

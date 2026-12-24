@@ -54,8 +54,77 @@ pub struct HoldoutLift {
     pub insufficient_sample: bool,
 }
 
+/// Pre-experiment covariate statistics per arm for CUPED variance reduction.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CupedCovariates {
+    pub treatment_pre_mean: f64,
+    pub holdout_pre_mean: f64,
+    pub treatment_pre_variance: f64,
+    pub holdout_pre_variance: f64,
+    pub treatment_covariance: f64,
+    pub holdout_covariance: f64,
+}
+
+/// Optional controls for CUPED, sequential always-valid testing (mSPRT), and SRM checks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AdvancedLiftOptions {
+    pub min_profiles_per_arm: f64,
+    pub cuped: Option<CupedCovariates>,
+    pub expected_holdout_share: Option<f64>,
+    pub sequential_alpha: Option<f64>,
+    pub conversion_mixing_variance: Option<f64>,
+    pub revenue_mixing_variance: Option<f64>,
+}
+
+/// Pearson chi-squared goodness-of-fit check (1 df) for Sample-Ratio Mismatch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SrmCheck {
+    pub expected_holdout_share: f64,
+    pub observed_holdout_share: f64,
+    pub chi_squared: f64,
+    pub p_value: f64,
+    pub detected: bool,
+}
+
+/// CUPED-adjusted net revenue per user lift using pre-experiment covariate regression.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CupedLift {
+    pub theta: f64,
+    pub variance_reduction_pct: f64,
+    pub adjusted_lift: f64,
+    pub adjusted_relative_lift_pct: Option<f64>,
+    pub adjusted_ci95: (f64, f64),
+    pub adjusted_t: Option<f64>,
+    pub adjusted_df: f64,
+    pub adjusted_p_value: f64,
+    pub adjusted_significant: bool,
+    pub incremental_net_revenue: f64,
+    pub incremental_net_revenue_ci95: (f64, f64),
+}
+
+/// Normal-mixture Sequential Probability Ratio Test (mSPRT) always-valid inference.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SequentialInference {
+    pub mixing_variance: f64,
+    pub always_valid_p_value: f64,
+    pub confidence_sequence: (f64, f64),
+    pub significant: bool,
+}
+
+/// Combined base holdout lift plus SRM, CUPED, and sequential always-valid inference.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdvancedHoldoutLift {
+    pub base: HoldoutLift,
+    pub srm: Option<SrmCheck>,
+    pub cuped: Option<CupedLift>,
+    pub sequential_conversion: Option<SequentialInference>,
+    pub sequential_revenue: Option<SequentialInference>,
+}
+
 const Z_95: f64 = 1.959963984540054;
 const ALPHA: f64 = 0.05;
+const SRM_ALPHA: f64 = 0.001;
+const MIN_SRM_TOTAL: f64 = 20.;
 const TINY: f64 = 1e-300;
 const EPSILON: f64 = 1e-16;
 
@@ -181,7 +250,20 @@ fn student_critical_95(df: f64) -> f64 {
 }
 
 fn relative_pct(lift: f64, base: f64) -> Option<f64> {
-    (base > 0.).then(|| 100. * lift / base)
+    (base > 0.).then(|| 100. * lift / base).filter(|v| v.is_finite())
+}
+
+fn welch_se_and_df(vt: f64, nt: f64, vh: f64, nh: f64) -> (f64, f64) {
+    let scale = vt.max(vh);
+    if scale <= 0. || !scale.is_finite() {
+        return (0., nt + nh - 2.);
+    }
+    let a = vt / scale;
+    let b = vh / scale;
+    let sum = a + b;
+    let se = scale.sqrt() * sum.sqrt();
+    let df = (sum * sum) / (a * a / (nt - 1.) + b * b / (nh - 1.));
+    (se, df)
 }
 
 /// Two-proportion z test (pooled standard error for the test, unpooled for the Wald interval) on
@@ -257,16 +339,14 @@ pub fn compute_holdout_lift(
         t.net_revenue_variance / t.profiles,
         h.net_revenue_variance / h.profiles,
     );
-    let se = (vt + vh).sqrt();
+    let (se, welch_df) = welch_se_and_df(vt, t.profiles, vh, h.profiles);
     let (statistic, df, p, half_width) = if se > 0. {
-        let df = (vt + vh) * (vt + vh)
-            / (vt * vt / (t.profiles - 1.) + vh * vh / (h.profiles - 1.));
         let statistic = difference / se;
         (
             statistic,
-            df,
-            student_p_value(statistic, df),
-            student_critical_95(df) * se,
+            welch_df,
+            student_p_value(statistic, welch_df),
+            student_critical_95(welch_df) * se,
         )
     } else {
         // Both arms are constant: the difference is exact.
@@ -282,6 +362,320 @@ pub fn compute_holdout_lift(
         (difference + half_width) * t.profiles,
     ));
     lift
+}
+
+fn clamp_covariance(cov: f64, var_y: f64, var_x: f64) -> f64 {
+    if !cov.is_finite() {
+        return 0.;
+    }
+    let limit = var_y.sqrt() * var_x.sqrt();
+    if limit.is_finite() {
+        cov.clamp(-limit, limit)
+    } else {
+        0.
+    }
+}
+
+/// Pearson chi-squared goodness-of-fit test (1 df) detecting Sample-Ratio Mismatch at p < 0.001.
+pub fn compute_srm(
+    treatment_profiles: f64,
+    holdout_profiles: f64,
+    expected_holdout_share: f64,
+) -> Option<SrmCheck> {
+    if !expected_holdout_share.is_finite()
+        || expected_holdout_share <= 0.
+        || expected_holdout_share >= 1.
+    {
+        return None;
+    }
+    let n_t = bounded_positive(treatment_profiles, 1e12).floor();
+    let n_h = bounded_positive(holdout_profiles, 1e12).floor();
+    let total = n_t + n_h;
+    if total <= 0. {
+        return None;
+    }
+    let expected_h = total * expected_holdout_share;
+    let expected_t = total - expected_h;
+    let chi_squared = (n_t - expected_t).powi(2) / expected_t
+        + (n_h - expected_h).powi(2) / expected_h;
+    let p_value = gamma_q(0.5, chi_squared / 2.);
+    if !chi_squared.is_finite() || !p_value.is_finite() {
+        return None;
+    }
+    Some(SrmCheck {
+        expected_holdout_share,
+        observed_holdout_share: n_h / total,
+        chi_squared,
+        p_value,
+        detected: total >= MIN_SRM_TOTAL && p_value < SRM_ALPHA,
+    })
+}
+
+/// Normal-mixture SPRT (Johari et al.) always-valid p-value and (1 - alpha) confidence sequence.
+fn compute_msprt(
+    diff: f64,
+    variance_v: f64,
+    mixing_variance: f64,
+    alpha: f64,
+    allow_significant: bool,
+) -> Option<SequentialInference> {
+    if !diff.is_finite()
+        || !variance_v.is_finite()
+        || variance_v <= 0.
+        || !mixing_variance.is_finite()
+        || mixing_variance <= 0.
+    {
+        return None;
+    }
+    let r = mixing_variance / variance_v;
+    let inv_r = variance_v / mixing_variance;
+    let w = 1. / (1. + inv_r);
+    let ln_ratio = if r.is_finite() {
+        r.ln_1p()
+    } else {
+        mixing_variance.ln() - variance_v.ln()
+    };
+    let z = diff / variance_v.sqrt();
+    let log_lambda = -0.5 * ln_ratio + 0.5 * z.powi(2) * w;
+    if log_lambda.is_nan() {
+        return None;
+    }
+    let always_valid_p_value = if log_lambda <= 0. {
+        1.
+    } else {
+        (-log_lambda).exp().clamp(0., 1.)
+    };
+    let half_width = variance_v.sqrt()
+        * ((1. + inv_r) * (2. * (1. / alpha).ln() + ln_ratio)).sqrt();
+    let low = diff - half_width;
+    let high = diff + half_width;
+    if !always_valid_p_value.is_finite()
+        || !half_width.is_finite()
+        || !low.is_finite()
+        || !high.is_finite()
+    {
+        return None;
+    }
+    Some(SequentialInference {
+        mixing_variance,
+        always_valid_p_value,
+        confidence_sequence: (low, high),
+        significant: allow_significant && always_valid_p_value < alpha,
+    })
+}
+
+/// Computes base holdout lift alongside Sample-Ratio Mismatch, CUPED variance reduction,
+/// and normal-mixture sequential always-valid p-values (mSPRT).
+pub fn compute_advanced_holdout_lift(
+    treatment: ArmStats,
+    holdout: ArmStats,
+    options: AdvancedLiftOptions,
+) -> AdvancedHoldoutLift {
+    let mut base = compute_holdout_lift(treatment, holdout, options.min_profiles_per_arm);
+    let (t, h) = (treatment.normalized(), holdout.normalized());
+    let minimum = bounded_positive(options.min_profiles_per_arm, 1e12).max(2.);
+    let alpha = match options.sequential_alpha {
+        Some(a) if a.is_finite() && a >= 0.001 && a <= 0.25 => a,
+        _ => ALPHA,
+    };
+
+    let srm = options
+        .expected_holdout_share
+        .and_then(|share| compute_srm(t.profiles, h.profiles, share));
+    let srm_detected = srm.is_some_and(|s| s.detected);
+    if srm_detected {
+        base.conversion_significant = false;
+        base.revenue_per_user_significant = false;
+    }
+    let allow_significant = !base.insufficient_sample && !srm_detected;
+
+    // Sequential mSPRT on conversion rate (unpooled sampling variance of rate difference).
+    let sequential_conversion = if t.profiles > 0. && h.profiles > 0. {
+        let pt = t.converters / t.profiles;
+        let ph = h.converters / h.profiles;
+        let diff = pt - ph;
+        let v = pt * (1. - pt) / t.profiles + ph * (1. - ph) / h.profiles;
+        let pooled = (t.converters + h.converters) / (t.profiles + h.profiles);
+        let default_tau_sq = (2. * pooled * (1. - pooled) / minimum).max(1e-6);
+        let tau_sq = match options.conversion_mixing_variance {
+            Some(x) if x.is_finite() && x > 0. => x,
+            _ => default_tau_sq,
+        };
+        compute_msprt(diff, v, tau_sq, alpha, allow_significant)
+    } else {
+        None
+    };
+
+    // CUPED variance reduction on net revenue per user.
+    let mut rev_var_t_used = t.net_revenue_variance;
+    let mut rev_var_h_used = h.net_revenue_variance;
+    let mut rev_diff_used = base.revenue_per_user_lift;
+
+    let cuped = if let (Some(cov), Some(raw_diff)) = (options.cuped, base.revenue_per_user_lift) {
+        if t.profiles >= 2. && h.profiles >= 2. && raw_diff.is_finite() {
+            let pre_mean_t = if cov.treatment_pre_mean.is_finite() {
+                cov.treatment_pre_mean
+            } else {
+                0.
+            };
+            let pre_mean_h = if cov.holdout_pre_mean.is_finite() {
+                cov.holdout_pre_mean
+            } else {
+                0.
+            };
+            let var_x_t = bounded_positive(cov.treatment_pre_variance, f64::MAX);
+            let var_x_h = bounded_positive(cov.holdout_pre_variance, f64::MAX);
+            let cov_t = clamp_covariance(cov.treatment_covariance, t.net_revenue_variance, var_x_t);
+            let cov_h = clamp_covariance(cov.holdout_covariance, h.net_revenue_variance, var_x_h);
+            let denom = (t.profiles - 1.) + (h.profiles - 1.);
+            let wt = (t.profiles - 1.) / denom;
+            let wh = (h.profiles - 1.) / denom;
+            let pooled_var_x = wt * var_x_t + wh * var_x_h;
+            let pooled_cov_xy = wt * cov_t + wh * cov_h;
+            let theta = if pooled_var_x > 0. {
+                pooled_cov_xy / pooled_var_x
+            } else {
+                0.
+            };
+            let quad_t = if var_x_t > 0. {
+                theta * (theta * var_x_t)
+            } else {
+                0.
+            };
+            let quad_h = if var_x_h > 0. {
+                theta * (theta * var_x_h)
+            } else {
+                0.
+            };
+            let raw_adj_t = t.net_revenue_variance - 2. * theta * cov_t + quad_t;
+            let raw_adj_h = h.net_revenue_variance - 2. * theta * cov_h + quad_h;
+            let adjusted_lift = raw_diff - theta * (pre_mean_t - pre_mean_h);
+            if !theta.is_finite()
+                || !raw_adj_t.is_finite()
+                || !raw_adj_h.is_finite()
+                || !adjusted_lift.is_finite()
+            {
+                None
+            } else {
+                let var_adj_t = if raw_adj_t <= 1e-12 * t.net_revenue_variance {
+                    0.
+                } else {
+                    raw_adj_t
+                };
+                let var_adj_h = if raw_adj_h <= 1e-12 * h.net_revenue_variance {
+                    0.
+                } else {
+                    raw_adj_h
+                };
+                let vt_raw = t.net_revenue_variance / t.profiles;
+                let vh_raw = h.net_revenue_variance / h.profiles;
+                let vt_adj = var_adj_t / t.profiles;
+                let vh_adj = var_adj_h / h.profiles;
+                let (se_adj, welch_df) = welch_se_and_df(vt_adj, t.profiles, vh_adj, h.profiles);
+                if !se_adj.is_finite() || !welch_df.is_finite() {
+                    None
+                } else {
+                    let scale_raw = vt_raw.max(vh_raw);
+                    let variance_reduction_pct = if scale_raw > 0. {
+                        let ratio = (vt_adj / scale_raw + vh_adj / scale_raw)
+                            / (vt_raw / scale_raw + vh_raw / scale_raw);
+                        if ratio.is_finite() {
+                            (100. * (1. - ratio)).clamp(0., 100.)
+                        } else {
+                            0.
+                        }
+                    } else {
+                        0.
+                    };
+                    let (adjusted_t, adjusted_df, adjusted_p_value, half_width) = if se_adj > 0. {
+                        let stat = adjusted_lift / se_adj;
+                        (
+                            Some(stat),
+                            welch_df,
+                            student_p_value(stat, welch_df),
+                            student_critical_95(welch_df) * se_adj,
+                        )
+                    } else {
+                        (
+                            None,
+                            t.profiles + h.profiles - 2.,
+                            if adjusted_lift == 0. { 1. } else { 0. },
+                            0.,
+                        )
+                    };
+                    let ci_low = adjusted_lift - half_width;
+                    let ci_high = adjusted_lift + half_width;
+                    let inc_rev = adjusted_lift * t.profiles;
+                    let inc_ci_low = ci_low * t.profiles;
+                    let inc_ci_high = ci_high * t.profiles;
+                    if !adjusted_df.is_finite()
+                        || !adjusted_p_value.is_finite()
+                        || !half_width.is_finite()
+                        || !ci_low.is_finite()
+                        || !ci_high.is_finite()
+                        || !inc_rev.is_finite()
+                        || !inc_ci_low.is_finite()
+                        || !inc_ci_high.is_finite()
+                        || adjusted_t.is_some_and(|s| !s.is_finite())
+                    {
+                        None
+                    } else {
+                        rev_var_t_used = var_adj_t;
+                        rev_var_h_used = var_adj_h;
+                        rev_diff_used = Some(adjusted_lift);
+                        Some(CupedLift {
+                            theta,
+                            variance_reduction_pct,
+                            adjusted_lift,
+                            adjusted_relative_lift_pct: relative_pct(
+                                adjusted_lift,
+                                h.net_revenue / h.profiles,
+                            ),
+                            adjusted_ci95: (ci_low, ci_high),
+                            adjusted_t,
+                            adjusted_df,
+                            adjusted_p_value,
+                            adjusted_significant: allow_significant && adjusted_p_value < ALPHA,
+                            incremental_net_revenue: inc_rev,
+                            incremental_net_revenue_ci95: (inc_ci_low, inc_ci_high),
+                        })
+                    }
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Sequential mSPRT on RPU (uses CUPED-adjusted lift & variance when CUPED is active).
+    let sequential_revenue = if let Some(diff) = rev_diff_used {
+        if t.profiles >= 2. && h.profiles >= 2. {
+            let v = rev_var_t_used / t.profiles + rev_var_h_used / h.profiles;
+            let denom = (t.profiles - 1.) + (h.profiles - 1.);
+            let pooled_unit_var = ((t.profiles - 1.) / denom) * rev_var_t_used
+                + ((h.profiles - 1.) / denom) * rev_var_h_used;
+            let default_tau_sq = (2. * pooled_unit_var / minimum).max(1e-6);
+            let tau_sq = match options.revenue_mixing_variance {
+                Some(x) if x.is_finite() && x > 0. => x,
+                _ => default_tau_sq,
+            };
+            compute_msprt(diff, v, tau_sq, alpha, allow_significant)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    AdvancedHoldoutLift {
+        base,
+        srm,
+        cuped,
+        sequential_conversion,
+        sequential_revenue,
+    }
 }
 
 #[cfg(test)]

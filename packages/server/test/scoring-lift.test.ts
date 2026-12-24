@@ -360,6 +360,133 @@ test("holdout lift counts exact verified net revenue and tests it against the ho
   assert.equal((await call("GET", `/workspaces/nope/cdp/journeys/${journeyId}/lift?currency=USD`)).status, 404);
 });
 
+test("holdout lift computes CUPED variance reduction, mSPRT sequential p-values, and automatic journey-graph SRM on PG18", async (ctx) => {
+  const t = await createTestApp({ cdpEnabled: true });
+  ctx.after(() => t.drop());
+  const w = await seedWorkspace(t, { slug: "holdout-cuped-srm" });
+  const call = liftApi(t);
+  const journeyId = randomUUID();
+  const versionId = randomUUID();
+  const enrolledAt = "2026-11-01T00:00:00.000Z";
+
+  await t.db.execute(sql`INSERT INTO journeys (workspace_id, journey_id, name, status) VALUES (${w.workspaceId}::uuid, ${journeyId}::uuid, 'VIP Holdout', 'active')`);
+  const graph = {
+    journeyId,
+    versionId,
+    versionNum: 1,
+    entryNodeId: "entry",
+    nodes: [
+      { id: "entry", type: "entry", triggerKind: "event", eventName: "checkout_started", next: "split_main" },
+      {
+        id: "split_main",
+        type: "random_split",
+        salt: "vip_salt",
+        arms: [
+          { key: "variant", weightPct: 50, isHoldout: false, next: null },
+          { key: "control", weightPct: 50, isHoldout: true, next: null },
+        ],
+      },
+    ],
+  };
+  await t.db.execute(sql`
+    INSERT INTO journey_versions (workspace_id, version_id, journey_id, version_num, graph_json, actor_kind, actor_id, published_at)
+    VALUES (${w.workspaceId}::uuid, ${versionId}::uuid, ${journeyId}::uuid, 1, ${JSON.stringify(graph)}::jsonb, 'admin_api', 'test', '2026-10-01T00:00:00Z'::timestamptz)
+  `);
+
+  // 150 treatment + 150 holdout (clean 50/50 split) where post revenue = baseline + noise + treatment lift,
+  // strongly correlated with pre-enrollment 30d revenue so CUPED cuts variance substantially.
+  const profiles = (["treatment", "holdout"] as const).flatMap((arm) =>
+    Array.from({ length: 150 }, (_, i) => ({ arm, i, id: randomUUID(), run: randomUUID() })));
+  await t.db.execute(sql`
+    INSERT INTO cdp_profiles (workspace_id, profile_id, created_at)
+    SELECT ${w.workspaceId}::uuid, id, '2026-01-01' FROM unnest(${sql.param(profiles.map((p) => p.id))}::uuid[]) id
+  `);
+  await t.db.execute(sql`
+    INSERT INTO journey_runs (workspace_id, run_id, journey_id, journey_version_id, profile_id, entry_seq, current_node_id, status, created_at)
+    SELECT ${w.workspaceId}::uuid, r.run, ${journeyId}::uuid, ${versionId}::uuid, r.id, 1, 'split_main', 'completed', ${enrolledAt}::timestamptz
+    FROM jsonb_to_recordset(${JSON.stringify(profiles)}::jsonb) AS r(run uuid, id uuid)
+  `);
+  await t.db.execute(sql`
+    INSERT INTO journey_run_steps (workspace_id, run_id, node_id, outcome, detail, executed_at)
+    SELECT ${w.workspaceId}::uuid, r.run, 'split_main', 'random_split',
+      jsonb_build_object('arm', CASE WHEN r.arm = 'holdout' THEN 'control' ELSE 'variant' END, 'is_holdout', r.arm = 'holdout', 'bucket', 1),
+      ${enrolledAt}::timestamptz
+    FROM jsonb_to_recordset(${JSON.stringify(profiles)}::jsonb) AS r(run uuid, arm text)
+  `);
+
+  const events: Array<{ event_id: string; profile_id: string; event_name: string; effective_at: string; properties: Record<string, unknown>; source_trust: number }> = [];
+  for (const { arm, i, id } of profiles) {
+    const preSpend = 1000 + (i % 15) * 1000;
+    const postSpend = preSpend + (arm === "treatment" ? 450 : 0) + (i % 3) * 100;
+    events.push({
+      event_id: `pre-${arm}-${i}`, profile_id: id, event_name: "purchase",
+      effective_at: "2026-10-15T00:00:00Z",
+      properties: { order_id: `pre-o-${arm}-${i}`, currency: "USD", value_minor: preSpend },
+      source_trust: 2,
+    });
+    events.push({
+      event_id: `post-${arm}-${i}`, profile_id: id, event_name: "purchase",
+      effective_at: "2026-11-10T00:00:00Z",
+      properties: { order_id: `post-o-${arm}-${i}`, currency: "USD", value_minor: postSpend },
+      source_trust: 2,
+    });
+  }
+  await t.db.execute(sql`
+    INSERT INTO cdp_events (workspace_id, event_id, profile_id, event_name, effective_at, properties, source_trust)
+    SELECT ${w.workspaceId}::uuid, e.event_id, e.profile_id, e.event_name, e.effective_at, e.properties, e.source_trust
+    FROM jsonb_to_recordset(${JSON.stringify(events)}::jsonb)
+      AS e(event_id text, profile_id uuid, event_name text, effective_at timestamptz, properties jsonb, source_trust int)
+  `);
+
+  const cleanRes = await call(
+    "GET",
+    `/workspaces/${w.slug}/cdp/journeys/${journeyId}/lift?currency=USD&windowDays=30&cupedLookbackDays=30&asOf=2026-12-15T00:00:00Z`,
+  );
+  assert.equal(cleanRes.status, 200, cleanRes.text);
+  const clean = cleanRes.json;
+  assert.equal(clean.engine, "wasm");
+  assert.equal(clean.srm.expected_holdout_share, 0.5);
+  assert.equal(clean.srm.observed_holdout_share, 0.5);
+  assert.equal(clean.srm.detected, false);
+  assert.equal(clean.cuped.lookback_days, 30);
+  assert.ok(clean.cuped.variance_reduction_pct > 95, `expected strong CUPED reduction, got ${clean.cuped.variance_reduction_pct}`);
+  assert.ok(clean.cuped.p_value < clean.net_revenue_per_user.p_value);
+  assert.equal(clean.cuped.statistically_significant, true);
+  assert.equal(clean.statistically_significant, true);
+  assert.equal(clean.sequential.method, "msprt");
+  assert.equal(clean.sequential.revenue_basis, "cuped");
+  assert.equal(clean.sequential.net_revenue_per_user.statistically_significant, true);
+  assert.deepEqual(clean.warnings, []);
+
+  // Inject 120 extra treatment enrollments so split skews to 270 vs 150 (expected 50/50 => chi2 = 34.28, SRM fires automatically).
+  const extraTreatment = Array.from({ length: 120 }, () => ({ id: randomUUID(), run: randomUUID() }));
+  await t.db.execute(sql`
+    INSERT INTO cdp_profiles (workspace_id, profile_id, created_at)
+    SELECT ${w.workspaceId}::uuid, id, '2026-01-01' FROM unnest(${sql.param(extraTreatment.map((p) => p.id))}::uuid[]) id
+  `);
+  await t.db.execute(sql`
+    INSERT INTO journey_runs (workspace_id, run_id, journey_id, journey_version_id, profile_id, entry_seq, current_node_id, status, created_at)
+    SELECT ${w.workspaceId}::uuid, r.run, ${journeyId}::uuid, ${versionId}::uuid, r.id, 1, 'split_main', 'completed', ${enrolledAt}::timestamptz
+    FROM jsonb_to_recordset(${JSON.stringify(extraTreatment)}::jsonb) AS r(run uuid, id uuid)
+  `);
+  await t.db.execute(sql`
+    INSERT INTO journey_run_steps (workspace_id, run_id, node_id, outcome, detail, executed_at)
+    SELECT ${w.workspaceId}::uuid, r.run, 'split_main', 'random_split',
+      jsonb_build_object('arm', 'variant', 'is_holdout', false, 'bucket', 1), ${enrolledAt}::timestamptz
+    FROM jsonb_to_recordset(${JSON.stringify(extraTreatment)}::jsonb) AS r(run uuid)
+  `);
+
+  const skewedRes = await call(
+    "GET",
+    `/workspaces/${w.slug}/cdp/journeys/${journeyId}/lift?currency=USD&windowDays=30&cupedLookbackDays=30&asOf=2026-12-15T00:00:00Z`,
+  );
+  assert.equal(skewedRes.status, 200, skewedRes.text);
+  assert.equal(skewedRes.json.srm.detected, true);
+  assert.deepEqual(skewedRes.json.warnings, ["srm_detected"]);
+  assert.equal(skewedRes.json.statistically_significant, false);
+  assert.equal(skewedRes.json.cuped.statistically_significant, false);
+});
+
 test("predictive triggers return consented candidates with their best send hour", async (ctx) => {
   const t = await createTestApp({ cdpEnabled: true });
   ctx.after(() => t.drop());

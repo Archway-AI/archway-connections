@@ -7,7 +7,11 @@ pub use clv::{
     ClvFeatures, ClvScore, MAX_CALIBRATION_ROWS, Model, calibrate, calibrate_from_sample,
     calibration_sample, score_clv_bgnbd_batch,
 };
-pub use lift::{ArmStats, HoldoutLift, compute_holdout_lift};
+pub use lift::{
+    AdvancedHoldoutLift, AdvancedLiftOptions, ArmStats, CupedCovariates, CupedLift, HoldoutLift,
+    SequentialInference, SrmCheck, compute_advanced_holdout_lift, compute_holdout_lift,
+    compute_srm,
+};
 
 #[cfg(target_arch = "wasm32")]
 mod wasm;

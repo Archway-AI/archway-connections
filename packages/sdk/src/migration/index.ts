@@ -18,3 +18,18 @@ export type {
   ConsentSummary, CutoverPlanEntry, CutoverStep, EventCountRow, IdentifierCause, IdentifierRow, ParityFinding,
   ParitySample, ParitySampleEvent, ParityVerdict, RevenueCause, RevenueRow, ShadowParityOptions, ShadowParityReport,
 } from "./parity-report.ts";
+export {
+  diffDualRunEvents, DualRunDiffOptionsSchema, DualRunEventSchema, DualRunPropertiesSchema, DualRunStreamSchema,
+} from "./dual-run-diff.ts";
+export type {
+  AutoRollbackTrigger, DualRunConsentDivergence, DualRunDelivery, DualRunDiffOptions, DualRunEvent, DualRunEventDelta,
+  DualRunLatencySkew, DualRunParityDiff, DualRunPropertyDrift, DualRunPropertyValue, DualRunRevenueDelta,
+  DualRunSampleDiff, DualRunStream, DualRunSummary,
+} from "./dual-run-diff.ts";
+export {
+  CutoverSynthesisInputSchema, CutoverTargetSchema, DualRunDiffEnvelopeSchema, synthesizeCutoverPlan,
+} from "./cutover-synthesis.ts";
+export type {
+  CutoverPhase, CutoverPhaseName, CutoverSynthesisAction, CutoverSynthesisBundle,
+  CutoverSynthesisInput, CutoverSynthesisStep, PreflightCheck, PreflightCheckId,
+} from "./cutover-synthesis.ts";

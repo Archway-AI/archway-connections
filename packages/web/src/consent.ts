@@ -126,6 +126,7 @@ function regionRank(regions: readonly unknown[], visitor: string, isDeny: boolea
   for (const r of regions) {
     if (typeof r !== "string") continue;
     const code = r.trim().toUpperCase();
+    if (!REGION_CODE.test(code)) continue;
     if (code === visitor) best = Math.max(best, code.includes("-") ? 2 : 1);
     else if (code === c) best = Math.max(best, 1);
     else if (!hasSub && isDeny && code.startsWith(`${c}-`)) best = Math.max(best, 2);

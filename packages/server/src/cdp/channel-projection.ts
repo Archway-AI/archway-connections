@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { canonicalPhoneDigits, type ArchwayEvent } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import type { Deps } from "../deps.ts";
+import { invalidateProfileDecisionCache } from "./decision-api.ts";
 
 const sha256Hex = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
 
@@ -103,11 +104,21 @@ type ConsentStatement = {
   readonly onChange: boolean;
 };
 
-const SHOPIFY_CONSENT_PROPERTIES = [["email_marketing_consent", "email"], ["sms_marketing_consent", "sms"]] as const;
+const PROVIDER_CONSENT_PROPERTIES = [["email_marketing_consent", "email"], ["sms_marketing_consent", "sms"]] as const;
+const CONNECTOR_OPTOUT_PROVIDERS: Readonly<Record<string, { readonly onChange: boolean }>> = {
+  // HubSpot never emits "subscribed" (false maps to "unknown"), so write every opt-out event (deduped by event_id).
+  hubspot: { onChange: false },
+  // Recharge sends accepts_marketing=false on every customer/updated (e.g. address change), so record once on change
+  // rather than repeatedly overwriting a newer opt-in from Shopify or another channel.
+  recharge: { onChange: true },
+};
 
 /**
  * The marketing consent an event states. A complaint suppresses its channel; an unsubscribe or an SMS opt-out ends it.
- * A Shopify customer record states email and SMS consent, but only from a server source (trust 2), because a browser could forge it.
+ * A trusted Shopify customer record (source_trust >= 2) states email and SMS consent on change.
+ * Trusted HubSpot and Recharge connector identify events (source_trust >= 2) write opt-outs (`unsubscribed`) only
+ * and NEVER write `subscribed`, so they cannot re-subscribe an opted-out or spam-suppressed profile and cannot bypass
+ * TCPA SMS opt-in requirements.
  */
 export function consentStatementsOf(event: ArchwayEvent, trusted: boolean): ConsentStatement[] {
   const name = event.event_name;
@@ -116,11 +127,23 @@ export function consentStatementsOf(event: ArchwayEvent, trusted: boolean): Cons
     if (!channel) return [];
     return [{ channel, status: name === "message_complained" ? "suppressed" : "unsubscribed", source: MESSAGING_FEEDBACK_SOURCE, onChange: false }];
   }
-  if (name !== "identify" || !trusted || text(event.properties?.provider)?.toLowerCase() !== "shopify") return [];
+  const provider = text(event.properties?.provider)?.toLowerCase();
+  if (name !== "identify" || !trusted || !provider) return [];
+  if (provider === SHOPIFY_CONSENT_SOURCE) {
+    const statements: ConsentStatement[] = [];
+    for (const [property, channel] of PROVIDER_CONSENT_PROPERTIES) {
+      const status = event.properties?.[property];
+      if (status === "subscribed" || status === "unsubscribed") statements.push({ channel, status, source: SHOPIFY_CONSENT_SOURCE, onChange: true });
+    }
+    return statements;
+  }
+  const connectorRule = Object.hasOwn(CONNECTOR_OPTOUT_PROVIDERS, provider) ? CONNECTOR_OPTOUT_PROVIDERS[provider] : undefined;
+  if (!connectorRule) return [];
   const statements: ConsentStatement[] = [];
-  for (const [property, channel] of SHOPIFY_CONSENT_PROPERTIES) {
-    const status = event.properties?.[property];
-    if (status === "subscribed" || status === "unsubscribed") statements.push({ channel, status, source: SHOPIFY_CONSENT_SOURCE, onChange: true });
+  for (const [property, channel] of PROVIDER_CONSENT_PROPERTIES) {
+    if (event.properties?.[property] === "unsubscribed") {
+      statements.push({ channel, status: "unsubscribed", source: provider, onChange: connectorRule.onChange });
+    }
   }
   return statements;
 }
@@ -140,6 +163,7 @@ export async function projectChannelEffects(tx: Deps, input: {
   const { workspaceId, profileId, event, eventId, effectiveAt, now } = input;
   await projectPushEndpoint(tx, workspaceId, profileId, event, now);
   let recheck = false;
+  let consentChanged = false;
   const bounce = hardBounceOf(event);
   if (bounce) {
     // Without the address, the bounce is about the endpoint a send would use now (see lookupRecipients).
@@ -167,7 +191,9 @@ export async function projectChannelEffects(tx: Deps, input: {
       SELECT ${randomUUID()}::uuid, ${workspaceId}::uuid, ${profileId}::uuid, ${statement.channel}, 'marketing', ${statement.status},
         ${statement.source}, ${evidence}::jsonb, ${effectiveAt}::timestamptz
       WHERE NOT (EXISTS (SELECT 1 FROM cdp_consent_ledger l WHERE ${sameSource} AND l.evidence->>'event_id' = ${eventId}) ${unchanged})`);
+    if ((written.rowCount ?? 0) > 0) consentChanged = true;
     if (statement.status !== "subscribed" && (written.rowCount ?? 0) > 0 && Date.parse(effectiveAt) <= Date.parse(now)) recheck = true;
   }
   if (recheck) await tx.db.execute(sql`SELECT cdp_recheck_member(${workspaceId}::uuid, ${profileId}::uuid, ${now}::timestamptz)`);
+  if (recheck || consentChanged) invalidateProfileDecisionCache(workspaceId);
 }
