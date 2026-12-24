@@ -9,6 +9,16 @@ The engine's outbox (`src/webhooks/outbox.ts` in `archway-commerce`) already del
 Topics mapped: `orders/paid` to `purchase` (event id `purchase_<order id>`), `refunds/create` to `refund`, `customers/create` to `customer_created`, `checkouts/abandoned` to `checkout_abandoned`. Other topics answer `200 {status: "ignored"}`.
 A payload that does not map answers `200 {status: "rejected"}` on purpose: the engine retries every non-2xx for days.
 
+A `purchase` holds the discount codes that the buyer entered. They come from the order's `discount_applications` entries of
+type `discount_code`. Automatic discounts and discounts that staff set are left out. The order's own `discount_codes` list
+is not read, because it can hold the title of a discount that staff set.
+
+- `discount_codes` lists each code once, in the order of the body. Codes are trimmed. Their case is kept. At most 20 codes
+  are kept. A code longer than 255 characters is left out.
+- `coupon` is the first of these codes that has at most 128 characters. A code is never cut short.
+
+An order with no such code has neither property.
+
 ## What the signature covers
 
 Only the body. The `x-shopify-topic` and `x-shopify-webhook-id` headers are not signed, so anyone who captured one signed delivery could resend the body with other headers. The source therefore:

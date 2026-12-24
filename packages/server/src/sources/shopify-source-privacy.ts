@@ -93,6 +93,9 @@ export function restrictShopifyAppEvent(sourceName: string, event: ArchwayEvent,
   delete properties.phone;
   if (scope !== "marketing") delete properties.email;
   if (typeof properties.title === "string") properties.title = maskEmails(properties.title) as string;
+  // A code with an email address is left out: "redacted" would reach a destination as if it were a code.
+  if (maskEmails(properties.coupon) !== properties.coupon) delete properties.coupon;
+  if (Array.isArray(properties.discount_codes)) properties.discount_codes = properties.discount_codes.filter((code) => maskEmails(code) === code);
   if (Array.isArray(properties.items)) properties.items = properties.items.map((item) => maskFields(item as object));
   const restricted: ArchwayEvent = {
     ...event,

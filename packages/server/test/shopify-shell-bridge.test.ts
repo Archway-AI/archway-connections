@@ -271,6 +271,43 @@ describe("Shopify app bridge", () => {
     });
   }
 
+  for (const [when, shopId] of [["before", "1041"], ["after", "1042"]] as const) {
+    it(`stores the entered discount codes, without an email address, when the consented pixel checkout arrives ${when} the order`, async () => {
+      const shop = { shopId, shopDomain: `codes-${when}.myshopify.com` };
+      const { publishableKey } = (await post("provision", shop)).json.pixel as unknown as { publishableKey: string };
+      const token = `tok-codes-${when}`;
+      const pixel = async () => {
+        const res = await app.request("/v1/batch", { method: "POST", body: JSON.stringify({ writeKey: publishableKey, events: [{
+          event_id: `purchase_${shopId}`, event_name: "checkout_completed", occurred_at: minutesAgo(1), clientId: "browser-codes",
+          consent: { scope: "marketing", analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted", ad_personalization: "granted" },
+          data: { checkout: { token, currencyCode: "USD", totalPrice: { amount: 25, currencyCode: "USD" }, order: { id: shopId } } },
+        }] }) });
+        assert.equal(res.status, 202, await res.text());
+      };
+      const stored = async () => (await eventsOf(shop)).find((e) => e.event_id === `purchase_${shopId}` && e.payload.properties.items?.length)!;
+      // As in the samples of https://shopify.dev/docs/api/admin-rest/latest/resources/order (retrieved 2026-12-24).
+      const long = "L".repeat(200);
+      const body = order(shopId, {
+        checkout_token: token, order_status_url: undefined,
+        discount_applications: [long, "TenOff", "buyer@example.com"].map((code) => ({ type: "discount_code", code }))
+          .concat({ type: "manual", code: "STAFF" }),
+      });
+      const codes = { coupon: "TenOff", discount_codes: [long, "TenOff"] };
+      if (when === "before") await pixel();
+      assert.equal((await paid(shop, body)).json.status, "accepted");
+      if (when === "after") {
+        const unconsented = await stored();
+        assert.equal(unconsented.consent_scope, "unknown");
+        const { coupon, discount_codes, value_minor, order_total_minor } = unconsented.payload.properties;
+        assert.deepEqual({ coupon, discount_codes, value_minor, order_total_minor }, { ...codes, value_minor: 2500, order_total_minor: 2500 });
+        await pixel();
+      }
+      const merged = await stored();
+      assert.equal(merged.consent_scope, "marketing", "the pixel completed the order");
+      assert.deepEqual({ coupon: merged.payload.properties.coupon, discount_codes: merged.payload.properties.discount_codes }, codes);
+    });
+  }
+
   it("keeps a redaction until the copies outside Postgres are erased", async () => {
     const { calls, state, deps } = fakeSink();
     const D = { shopId: "1005", shopDomain: "delta-store.myshopify.com" };

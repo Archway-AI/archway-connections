@@ -203,6 +203,20 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
     assert.ok(!names.some((row) => row.name === "order_completed" || row.name === "order_refunded"));
   });
 
+  it("stores a paid order with the discount codes that were entered, also one too long for `coupon`", async () => {
+    // As in the samples of https://shopify.dev/docs/api/admin-rest/latest/resources/order (retrieved 2026-12-24).
+    const long = "L".repeat(200);
+    const purchase = await accept(hooks.shopify!, {
+      ...order, id: 9003,
+      discount_applications: [{ type: "discount_code", code: long }, { type: "manual", title: "FAKE30" }],
+      discount_codes: [{ code: long }, { code: "FAKE30" }],
+    }, "purchase", "orders/paid");
+    assert.deepEqual(purchase.properties.discount_codes, [long]);
+    assert.equal(purchase.properties.coupon, undefined);
+    assert.equal(purchase.properties.value_minor, 3001);
+    assert.equal(purchase.properties.order_total_minor, 3400);
+  });
+
   it("keeps Shopify channel states separate and never turns a partial opt-in into marketing permission", async () => {
     const customer = { id: 919, updated_at: at, email: "customer@example.test",
       email_marketing_consent: { state: "subscribed" }, sms_marketing_consent: { state: "unsubscribed" } };
