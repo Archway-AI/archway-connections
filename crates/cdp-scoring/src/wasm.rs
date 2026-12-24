@@ -12,6 +12,8 @@ const OUT_HEADER: usize = 7;
 const OUT_WIDTH: usize = 36;
 const LIFT_IN: usize = 9;
 const LIFT_OUT: usize = 23;
+const LIFT_V2_IN: usize = 20;
+const LIFT_V2_OUT: usize = 28;
 
 enum Session {
     Idle,
@@ -25,6 +27,8 @@ struct State {
     session: Session,
     lift_input: [f64; LIFT_IN],
     lift_output: [f64; LIFT_OUT],
+    lift_v2_input: [f64; LIFT_V2_IN],
+    lift_v2_output: [f64; LIFT_V2_OUT],
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -33,6 +37,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     session: Session::Idle,
     lift_input: [0.; LIFT_IN],
     lift_output: [0.; LIFT_OUT],
+    lift_v2_input: [0.; LIFT_V2_IN],
+    lift_v2_output: [0.; LIFT_V2_OUT],
 });
 
 fn frame(state: &State, rows: usize) -> Option<Vec<ProfileFeatures>> {
@@ -231,4 +237,91 @@ pub extern "C" fn compute_holdout_lift() -> *const f64 {
         flag(l.insufficient_sample),
     ];
     state.lift_output.as_ptr()
+}
+
+/// Advanced lift input layout (20 f64s):
+/// 0..4 treatment arm, 4..8 holdout arm, 8 min_profiles_per_arm, 9 has_cuped (1/0),
+/// 10..16 cuped (t_pre_mean, h_pre_mean, t_pre_var, h_pre_var, t_cov, h_cov),
+/// 16 expected_holdout_share (NaN if omitted), 17 sequential_alpha (NaN for default 0.05),
+/// 18 conversion_mixing_variance (NaN for auto), 19 revenue_mixing_variance (NaN for auto).
+#[unsafe(no_mangle)]
+pub extern "C" fn holdout_lift_v2_input() -> *mut f64 {
+    STATE.lock().unwrap().lift_v2_input.as_mut_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compute_holdout_lift_v2() -> *const f64 {
+    let state = &mut *STATE.lock().unwrap();
+    let v = state.lift_v2_input;
+    let arm = |i: usize| ArmStats {
+        profiles: v[i],
+        converters: v[i + 1],
+        net_revenue: v[i + 2],
+        net_revenue_variance: v[i + 3],
+    };
+    let opt = |x: f64| if x.is_nan() { None } else { Some(x) };
+    let cuped = if v[9] == 1. {
+        Some(CupedCovariates {
+            treatment_pre_mean: v[10],
+            holdout_pre_mean: v[11],
+            treatment_pre_variance: v[12],
+            holdout_pre_variance: v[13],
+            treatment_covariance: v[14],
+            holdout_covariance: v[15],
+        })
+    } else {
+        None
+    };
+    let adv = super::compute_advanced_holdout_lift(
+        arm(0),
+        arm(4),
+        AdvancedLiftOptions {
+            min_profiles_per_arm: v[8],
+            cuped,
+            expected_holdout_share: opt(v[16]),
+            sequential_alpha: opt(v[17]),
+            conversion_mixing_variance: opt(v[18]),
+            revenue_mixing_variance: opt(v[19]),
+        },
+    );
+    let flag = |b: bool| if b { 1. } else { 0. };
+    let srm = adv.srm;
+    let c = adv.cuped;
+    let sc = adv.sequential_conversion;
+    let sr = adv.sequential_revenue;
+    state.lift_v2_output = [
+        // 0..5 SRM
+        srm.map_or(f64::NAN, |s| s.expected_holdout_share),
+        srm.map_or(f64::NAN, |s| s.observed_holdout_share),
+        srm.map_or(f64::NAN, |s| s.chi_squared),
+        srm.map_or(f64::NAN, |s| s.p_value),
+        srm.map_or(f64::NAN, |s| flag(s.detected)),
+        // 5..18 CUPED
+        c.map_or(f64::NAN, |x| x.theta),
+        c.map_or(f64::NAN, |x| x.variance_reduction_pct),
+        c.map_or(f64::NAN, |x| x.adjusted_lift),
+        c.and_then(|x| x.adjusted_relative_lift_pct).unwrap_or(f64::NAN),
+        c.map_or(f64::NAN, |x| x.adjusted_ci95.0),
+        c.map_or(f64::NAN, |x| x.adjusted_ci95.1),
+        c.and_then(|x| x.adjusted_t).unwrap_or(f64::NAN),
+        c.map_or(f64::NAN, |x| x.adjusted_df),
+        c.map_or(f64::NAN, |x| x.adjusted_p_value),
+        c.map_or(f64::NAN, |x| flag(x.adjusted_significant)),
+        c.map_or(f64::NAN, |x| x.incremental_net_revenue),
+        c.map_or(f64::NAN, |x| x.incremental_net_revenue_ci95.0),
+        c.map_or(f64::NAN, |x| x.incremental_net_revenue_ci95.1),
+        // 18..23 Sequential conversion
+        sc.map_or(f64::NAN, |x| x.mixing_variance),
+        sc.map_or(f64::NAN, |x| x.always_valid_p_value),
+        sc.map_or(f64::NAN, |x| x.confidence_sequence.0),
+        sc.map_or(f64::NAN, |x| x.confidence_sequence.1),
+        sc.map_or(f64::NAN, |x| flag(x.significant)),
+        // 23..28 Sequential revenue
+        sr.map_or(f64::NAN, |x| x.mixing_variance),
+        sr.map_or(f64::NAN, |x| x.always_valid_p_value),
+        sr.map_or(f64::NAN, |x| x.confidence_sequence.0),
+        sr.map_or(f64::NAN, |x| x.confidence_sequence.1),
+        sr.map_or(f64::NAN, |x| flag(x.significant)),
+    ];
+    state.lift_v2_output.as_ptr()
 }

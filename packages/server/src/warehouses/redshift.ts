@@ -1,6 +1,6 @@
 import { createHash, createHmac } from "node:crypto";
 import { setTimeout as pause } from "node:timers/promises";
-import { EXTERNAL_WAREHOUSE_CAPABILITIES } from "@archwayai/connections-cdp";
+import { compileWarehouseAudience, EXTERNAL_WAREHOUSE_CAPABILITIES } from "@archwayai/connections-cdp";
 import type { SchemaGraph, WarehouseAudienceOptions, WarehouseBinding, WarehouseParameter, WarehouseQuery } from "@archwayai/connections-cdp";
 import { z } from "zod";
 import { seal } from "../secrets.ts";
@@ -9,9 +9,9 @@ import {
   resultColumns, rowLimit, vendorArray, vendorCount, vendorHandle, vendorObject, WarehouseSafeError,
 } from "./common.ts";
 import type { VendorObject, WarehouseDriverRuntime, WarehouseRow } from "./common.ts";
+import type { ExternalWarehouseRuntime } from "./drivers.ts";
 import { managed } from "./in-warehouse-diff.ts";
 import type { InWarehouseExecutor, ManagedSql } from "./in-warehouse-diff.ts";
-import { compileAudienceMembers } from "./warehouse-materialize.ts";
 
 const identifier = z.string().regex(/^[A-Za-z_][A-Za-z_0-9]{0,62}$/);
 
@@ -97,18 +97,19 @@ export class RedshiftWarehouseDriver {
   readonly #runtime: WarehouseDriverRuntime;
   readonly #host: string;
 
-  constructor(config: RedshiftWarehouseConfig, runtime: WarehouseDriverRuntime = {}) {
+  constructor(config: RedshiftWarehouseConfig, runtime: ExternalWarehouseRuntime = {}) {
     const parsed = redshiftConfigSchema.safeParse(config);
     if (!parsed.success) throw new WarehouseSafeError("invalid redshift warehouse configuration");
     loopbackOrigin(runtime);
     this.#config = parsed.data;
     this.#runtime = { ...runtime };
     this.#host = `redshift-data.${parsed.data.region}.amazonaws.com`;
-    this.binding = { namespace: [parsed.data.database, parsed.data.schema] };
+    this.binding = { ...runtime.tables, namespace: [parsed.data.database, parsed.data.schema] };
   }
 
+  /** Holdouts, exclusions and consent compile natively; exclusions and consent need `runtime.tables`. */
   compileAudience(ir: unknown, graph: SchemaGraph, options: WarehouseAudienceOptions = {}) {
-    return compileAudienceMembers("redshift", ir, graph, this.binding, options);
+    return compileWarehouseAudience("redshift", ir, graph, this.binding, options);
   }
 
   /** Read-only: the shared guard refuses mutations, multiple statements, comments and forbidden functions before any request. */

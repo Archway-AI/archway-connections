@@ -31,6 +31,7 @@ import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, erasureHashOf
 import { errorFacts } from "../safe-error.ts";
 import { canonicalJson } from "../retl/runner.ts";
 import { loadDataGraph, loadDataGraphSnapshot, materializerLockKey, validateDataGraph, validateDataGraphStorage } from "./data-graph.ts";
+import { invalidateProfileDecisionCache } from "./decision-api.ts";
 import { moveMemberships, refuseUnsafeLink } from "./idr.ts";
 import { revokeCohorts } from "./cohort-sync.ts";
 import { materializeWorkspaceCdp } from "./materializer.ts";
@@ -430,6 +431,7 @@ export function mountAdminCdpCrudRoutes(
     });
     if (out.status === "erased") return c.json({ error: "profile_erased" }, 404);
     if (out.status === "not_found") return c.json({ error: "not_found" }, 404);
+    invalidateProfileDecisionCache(w.id, { settle: false });
     const { graph } = await loadDataGraph(deps.db, w.id);
     return c.json({
       profile_id: profileId,
@@ -539,6 +541,7 @@ export function mountAdminCdpCrudRoutes(
       return { ok: true as const, mergeId };
     });
     if (!mergeRes.ok) return c.json({ error: mergeRes.error }, mergeRes.status);
+    invalidateProfileDecisionCache(w.id, { settle: false });
     return c.json({ merge_id: mergeRes.mergeId, from_profile_id: fromId, to_profile_id: toId, merged_at: nowIso }, 201);
   });
 
@@ -584,6 +587,7 @@ export function mountAdminCdpCrudRoutes(
     });
     if (out === "erased") return c.json({ error: "profile_erased" }, 409);
     if (out === "not_found") return c.json({ error: "not_found" }, 404);
+    invalidateProfileDecisionCache(w.id, { settle: false });
     return c.json({ consent_id: consentId, profile_id: profileId, channel: body.data.channel, purpose: body.data.purpose, status: body.data.status, effective_at: effectiveAt }, 201);
   });
 
@@ -678,6 +682,7 @@ export function mountAdminCdpCrudRoutes(
     if (out.status === "erased") return c.json({ error: "profile_erased" }, 409);
     if (out.status === "not_found") return c.json({ error: "not_found" }, 404);
     if (out.status === "conflict") return c.json({ error: "endpoint_owned_by_another_profile" }, 409);
+    invalidateProfileDecisionCache(w.id, { settle: false });
     return c.json({ endpoint_id: out.endpointId, profile_id: profileId, channel: body.data.channel, status: body.data.status }, 201);
   });
 

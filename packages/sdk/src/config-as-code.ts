@@ -23,6 +23,9 @@ export const CONFIG_SOURCE_KINDS = [
   "adjust",
   "branch",
   "airbridge",
+  "connector_stripe",
+  "connector_hubspot",
+  "connector_recharge",
 ] as const;
 
 export const CONFIG_RETL_DRIVERS = [

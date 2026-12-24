@@ -50,6 +50,25 @@ export type ParityReportOutcome = {
   };
 };
 
+/** What the tools read from a dual-run diff. The SDK's `DualRunParityDiff` satisfies it. */
+export type DualRunDiffOutcome = {
+  readonly verdict: "ready_for_cutover" | "review_required" | "blocked";
+  readonly diff_sha256: string;
+  readonly readiness_score_0_100: number;
+  readonly blockers: readonly unknown[];
+  readonly reviews: readonly unknown[];
+  readonly auto_rollback_triggers: readonly unknown[];
+};
+
+/** What the tools read from a cutover bundle. The SDK's `CutoverSynthesisBundle` satisfies it. */
+export type CutoverBundleOutcome = {
+  readonly status: "ready" | "held";
+  readonly bundle_sha256: string;
+  readonly held_by: readonly string[];
+  readonly phases: readonly { readonly phase: string; readonly steps: readonly (CutoverStepView & { readonly cli_command?: string })[] }[];
+  readonly one_command_script: string | null;
+};
+
 /** The SDK migration functions, injected so this package does not depend on an unexported SDK path. */
 export type MigrationToolDeps = {
   importSegmentPlan(input: { tracking_plan?: unknown; catalog?: unknown; region?: "us" | "eu"; workspace_id?: string }): MigrationImportOutcome;
@@ -60,6 +79,10 @@ export type MigrationToolDeps = {
     archwaySample: unknown,
     options?: { incumbent?: Incumbent; targets?: readonly z.output<typeof CutoverTargetInput>[] },
   ): ParityReportOutcome;
+  /** Optional until Studio wires it. Registers `connections_dual_run_parity_diff`. */
+  diffDualRunEvents?(incumbentStream: unknown, archwayStream: unknown, options?: { incumbent?: Incumbent } & z.output<typeof DualRunThresholds>): DualRunDiffOutcome;
+  /** Optional until Studio wires it. Registers `connections_synthesize_cutover`. Throws on input its schema rejects. */
+  synthesizeCutoverPlan?(input: z.output<typeof CutoverInput>): CutoverBundleOutcome;
 };
 
 const READ_LOCAL: ToolAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
@@ -104,10 +127,50 @@ const ParityInput = z.strictObject({
   workspace_id: WorkspaceId.optional(),
 });
 
+const Ppm = z.number().int().min(0).max(1_000_000);
+const DualRunThresholds = z.strictObject({
+  maxCountDriftPpm: Ppm.optional(),
+  maxRevenueDriftPpm: Ppm.optional(),
+  maxMissingRatePpm: Ppm.optional(),
+  maxLatencySkewMs: z.number().int().min(0).max(86_400_000).optional(),
+  maxPropertyDriftRatePpm: Ppm.optional(),
+  maxSampleDiffs: z.number().int().min(0).max(100).optional(),
+});
+const DualRunStream = z.union([z.array(ExportObject).max(100_000), z.strictObject({ events: z.array(ExportObject).max(100_000) })]);
+
+const DualRunInput = z.strictObject({
+  incumbent: z.enum(["segment", "rudderstack", "elevar"]),
+  incumbent_stream: DualRunStream.describe("Events the incumbent delivered during the dual run: [...] or { events: [...] }"),
+  archway_stream: DualRunStream.describe("Events Archway produced for the same traffic, with delivery_status"),
+  thresholds: DualRunThresholds.optional().describe("Overrides for the ppm, latency and sample limits"),
+});
+
+const CutoverInput = z.strictObject({
+  incumbent: z.enum(["segment", "rudderstack", "elevar"]),
+  workspace_id: WorkspaceId,
+  config_sha256: z.string().regex(/^[a-fA-F0-9]{64}$/).describe("content_sha256 of the reviewed config"),
+  dual_run_diff: ExportObject.describe("The diff connections_dual_run_parity_diff returned, unmodified"),
+  cutover_targets: z.array(CutoverTargetInput).max(500).describe("cutover_targets from the matching import tool"),
+  canary_pct: z.number().int().min(1).max(100).optional().describe("Share of switchable targets in the canary wave (default 10)"),
+  soak_minutes: z.number().int().min(5).max(1_440).optional().describe("Soak after the canary and after the handoff (default 60)"),
+  min_canary_deliveries: z.number().int().min(1).max(1_000_000).optional().describe("Minimum settled deliveries required after soak before proceeding (default 1)"),
+  secrets_env_confirmed: z.boolean().optional().describe("A human confirmed every required_secrets env var is provisioned"),
+});
+
+/** Paths and codes of a schema error. Values are never echoed. */
+function schemaIssues(err: unknown): { path: string; code: string }[] | null {
+  if (!err || typeof err !== "object" || !Array.isArray((err as { issues?: unknown }).issues)) return null;
+  return ((err as { issues: { path?: readonly PropertyKey[]; code?: string }[] }).issues).map((i) => ({
+    path: (i.path ?? []).map(String).join("."), code: i.code ?? "invalid",
+  }));
+}
+
 const APPLY_HOW_TO =
   "Provision every env var in payload.required_env_vars. Run connections_config_diff with this config, review the plan, then run connections_config_apply with confirm=true, plan_hash and expected_revision after a human approves. Every destination starts disabled and in test mode.";
 const CUTOVER_HOW_TO =
   "A human approves each card in order. Run its api call or mcp_tool with the exact body after the previous step verified. This tool never changes anything.";
+const SYNTHESIS_HOW_TO =
+  "A human approves every card for this bundle_sha256, then either runs each step in order or runs one_command_script with ARCHWAY_ADMIN_KEY and CONNECTIONS_URL exported. The script stops on the first failure and rolls back. This tool never changes anything.";
 
 /** Re-validates an injected importer's config across the package boundary and attaches the apply proposal. */
 function importResponse(result: MigrationImportOutcome, workspace: string | undefined) {
@@ -140,7 +203,8 @@ function importResponse(result: MigrationImportOutcome, workspace: string | unde
 /**
  * Creates the four offline migration tools. Wave 3B registers them next to `createConnectionsTools()` with the
  * SDK functions as `deps`: `importSegmentPlan`, `importRudderstackConfig`, `importElevarConfig` and
- * `computeShadowParityReport` from `@archwayai/connections-sdk`.
+ * `computeShadowParityReport` from `@archwayai/connections-sdk`. `diffDualRunEvents` and `synthesizeCutoverPlan`
+ * add the two dual-run tools when present.
  */
 export function createMigrationTools(deps: MigrationToolDeps): Map<string, ToolDefinition<unknown>> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -213,5 +277,54 @@ export function createMigrationTools(deps: MigrationToolDeps): Map<string, ToolD
       },
     },
   ];
+  const { diffDualRunEvents, synthesizeCutoverPlan } = deps;
+  if (diffDualRunEvents) {
+    list.push({
+      name: "connections_dual_run_parity_diff",
+      description:
+        "Offline. Join live incumbent and Archway event streams by event_id, then by order ID for purchases and refunds, and diff them event by event: counts, revenue/tax/shipping/refund minor-unit drift, identifier hash parity, consent divergence, property key drift and received_at latency skew. Returns ready_for_cutover, review_required or blocked with a 0-100 readiness score, blockers, and auto_rollback_triggers for connections_synthesize_cutover. Output holds no raw identifiers, hashes, order IDs or property values.",
+      inputSchema: DualRunInput,
+      annotations: READ_LOCAL,
+      async execute(input: z.infer<typeof DualRunInput>) {
+        const diff = diffDualRunEvents(input.incumbent_stream, input.archway_stream, { incumbent: input.incumbent, ...input.thresholds });
+        return { status: diff.verdict, diff };
+      },
+    });
+  }
+  if (synthesizeCutoverPlan) {
+    list.push({
+      name: "connections_synthesize_cutover",
+      description:
+        "Offline. Turn an unmodified connections_dual_run_parity_diff result and import cutover_targets into one cutover bundle: preflight checks, canary, handoff, verify and retire_incumbent phases, a fail-fast bash script that reads $ARCHWAY_ADMIN_KEY, and a rollback plan with auto_rollback_triggers. Fails closed: unless the diff is intact and ready_for_cutover, has no consent violation, secrets_env_confirmed is true and a target can switch, it returns held with no switching step, no script and no Decision Cards.",
+      inputSchema: CutoverInput,
+      annotations: READ_LOCAL,
+      async execute(input: z.infer<typeof CutoverInput>) {
+        let bundle: CutoverBundleOutcome;
+        try {
+          bundle = synthesizeCutoverPlan(input);
+        } catch (err) {
+          const issues = schemaIssues(err);
+          if (!issues) throw err;
+          return { ok: false as const, status: "invalid", issues };
+        }
+        if (bundle.status !== "ready") return { status: "cutover_held", bundle, decision_cards: [] };
+        const decision_cards = bundle.phases.flatMap(({ phase, steps }) => steps.filter((step) => step.decision_card).map((step) => {
+          const card = buildDecisionCard({
+            action: step.action,
+            title: `${phase === "canary" ? "Canary" : "Hand off"}: ${step.action === "switch_handoff" ? "switch" : "enable"} an Archway destination`,
+            summary: step.detail,
+            risk: "high",
+            workspace: input.workspace_id,
+            impact: { incumbent: input.incumbent, phase },
+            preview: { bundle_sha256: bundle.bundle_sha256 },
+            payload: { bundle_sha256: bundle.bundle_sha256, step: step.order, ...(step.api ? { api: step.api } : {}), body: step.body ?? {} },
+          });
+          card.how_to_approve = SYNTHESIS_HOW_TO;
+          return card;
+        }));
+        return { status: "cutover_ready", bundle, decision_cards };
+      },
+    });
+  }
   return new Map(list.map((tool) => [tool.name, tool as ToolDefinition<unknown>]));
 }

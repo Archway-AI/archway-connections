@@ -37,6 +37,7 @@ export const ResolveProfileRequestSchema = z
     instance_id: nonEmptyId(128).optional(),
     include_events: z.boolean().default(false),
     events_limit: z.number().int().min(1).max(25).default(10),
+    include_objects: z.boolean().default(true),
   })
   .refine(
     (body) =>
@@ -621,7 +622,8 @@ SELECT
           ), '[]'::jsonb)
           ELSE '[]'::jsonb
           END AS recent_events,
-          coalesce((
+          CASE WHEN $13::boolean
+          THEN coalesce((
             SELECT jsonb_object_agg(per_type.slug, per_type.records)
             FROM (
               SELECT ot.slug, jsonb_agg(jsonb_build_object(
@@ -638,7 +640,9 @@ SELECT
               WHERE ot.workspace_id = p.workspace_id
               GROUP BY ot.slug
             ) per_type
-          ), '{}'::jsonb) AS objects
+          ), '{}'::jsonb)
+          ELSE '{}'::jsonb
+          END AS objects
         FROM matched m
         JOIN cdp_profiles p
           ON p.workspace_id = $1::uuid
@@ -943,6 +947,7 @@ export async function resolveWorkspaceProfile(
   const inputEmailHash = normalizedKeys.find((key) => key.idType === "email_hash")?.idValueNorm ?? null;
   const inputPhoneHash = normalizedKeys.find((key) => key.idType === "phone_hash")?.idValueNorm ?? null;
 
+  const includeObjects = input.include_objects ?? true;
   const { row, graphSnapshot } = await withScopedClient(
     deps.db,
     { kind: "workspace", workspaceId },
@@ -961,6 +966,7 @@ export async function resolveWorkspaceProfile(
         asOfIso,
         input.include_events,
         input.events_limit,
+        includeObjects,
       ]);
       return { row: queryRes.rows[0], graphSnapshot: snapshot };
     },
@@ -1029,7 +1035,7 @@ export async function resolveWorkspaceProfile(
           }
         : null,
       recent_events: filterResolvedEvents(graph, input.include_events, prof.recent_events),
-      objects: filterResolvedObjects(graph, prof.objects ?? {}),
+      objects: includeObjects ? filterResolvedObjects(graph, prof.objects ?? {}) : {},
     },
   };
 }

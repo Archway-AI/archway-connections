@@ -15,6 +15,8 @@
     "connections_import_rudderstack_config",
     "connections_import_elevar_config",
     "connections_shadow_parity_report",
+    "connections_dual_run_parity_diff",
+    "connections_synthesize_cutover",
     "connections_destination_health",
     "connections_inspect_log",
     "connections_reconciliation_report",

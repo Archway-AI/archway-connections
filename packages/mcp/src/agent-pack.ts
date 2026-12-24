@@ -106,6 +106,8 @@ export const KNOWN_CONNECTIONS_MCP_TOOLS: ReadonlySet<string> = new Set([
   "connections_import_rudderstack_config",
   "connections_import_elevar_config",
   "connections_shadow_parity_report",
+  "connections_dual_run_parity_diff",
+  "connections_synthesize_cutover",
   "connections_reconciliation_report",
   "connections_google_ads_diagnostics",
   "connections_links_attribution_report",

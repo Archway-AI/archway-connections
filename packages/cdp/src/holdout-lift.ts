@@ -39,8 +39,71 @@ export interface HoldoutLiftStats {
   insufficientSample: boolean;
 }
 
+/** Pre-experiment covariate statistics per arm for CUPED variance reduction. */
+export interface CupedCovariates {
+  treatmentPreMean: number;
+  holdoutPreMean: number;
+  treatmentPreVariance: number;
+  holdoutPreVariance: number;
+  treatmentCovariance: number;
+  holdoutCovariance: number;
+}
+
+/** Optional controls for CUPED, sequential always-valid testing (mSPRT), and SRM checks. */
+export interface AdvancedHoldoutLiftOptions {
+  minProfilesPerArm?: number;
+  cuped?: CupedCovariates;
+  expectedHoldoutShare?: number;
+  sequentialAlpha?: number;
+  conversionMixingVariance?: number;
+  revenueMixingVariance?: number;
+}
+
+/** Pearson chi-squared goodness-of-fit check (1 df) for Sample-Ratio Mismatch. */
+export interface SrmCheckStats {
+  expectedHoldoutShare: number;
+  observedHoldoutShare: number;
+  chiSquared: number;
+  pValue: number;
+  detected: boolean;
+}
+
+/** CUPED-adjusted net revenue per user lift. */
+export interface CupedLiftStats {
+  theta: number;
+  varianceReductionPct: number;
+  adjustedLift: number;
+  adjustedRelativeLiftPct: number | null;
+  adjustedCi95: [number, number];
+  adjustedT: number | null;
+  adjustedDf: number;
+  adjustedPValue: number;
+  adjustedSignificant: boolean;
+  incrementalNetRevenue: number;
+  incrementalNetRevenueCi95: [number, number];
+}
+
+/** Normal-mixture SPRT (Johari et al.) always-valid inference. */
+export interface SequentialInferenceStats {
+  mixingVariance: number;
+  alwaysValidPValue: number;
+  confidenceSequence: [number, number];
+  significant: boolean;
+}
+
+/** Base holdout lift plus SRM, CUPED, and sequential always-valid inference. */
+export interface AdvancedHoldoutLiftStats {
+  base: HoldoutLiftStats;
+  srm: SrmCheckStats | null;
+  cuped: CupedLiftStats | null;
+  sequentialConversion: SequentialInferenceStats | null;
+  sequentialRevenue: SequentialInferenceStats | null;
+}
+
 const Z_95 = 1.959963984540054;
 const ALPHA = 0.05;
+const SRM_ALPHA = 0.001;
+const MIN_SRM_TOTAL = 20;
 const TINY = 1e-300;
 const EPSILON = 1e-16;
 
@@ -144,7 +207,22 @@ function studentCritical95(df: number): number {
   return 0.5 * (low + high);
 }
 
-const relativePct = (lift: number, base: number) => base > 0 ? 100 * lift / base : null;
+const relativePct = (lift: number, base: number) => {
+  if (base <= 0) return null;
+  const pct = 100 * lift / base;
+  return Number.isFinite(pct) ? pct : null;
+};
+
+function welchSeAndDf(vt: number, nt: number, vh: number, nh: number): [number, number] {
+  const scale = Math.max(vt, vh);
+  if (scale <= 0 || !Number.isFinite(scale)) return [0, nt + nh - 2];
+  const a = vt / scale;
+  const b = vh / scale;
+  const sum = a + b;
+  const se = Math.sqrt(scale) * Math.sqrt(sum);
+  const df = (sum * sum) / (a * a / (nt - 1) + b * b / (nh - 1));
+  return [se, df];
+}
 
 function normalizeArm(arm: HoldoutArmStats): HoldoutArmStats {
   const profiles = Math.floor(boundedPositive(arm.profiles, 1e12));
@@ -203,14 +281,14 @@ export function computeHoldoutLiftReference(
   if (t.profiles < 2 || h.profiles < 2) return lift;
   const vt = t.netRevenueVariance / t.profiles;
   const vh = h.netRevenueVariance / h.profiles;
-  const se = Math.sqrt(vt + vh);
+  const [se, welchDf] = welchSeAndDf(vt, t.profiles, vh, h.profiles);
   let statistic = 0;
   let df = t.profiles + h.profiles - 2;
   // Both arms constant: the difference is exact.
   let pValue = difference === 0 ? 1 : 0;
   let halfWidth = 0;
   if (se > 0) {
-    df = (vt + vh) * (vt + vh) / (vt * vt / (t.profiles - 1) + vh * vh / (h.profiles - 1));
+    df = welchDf;
     statistic = difference / se;
     pValue = studentPValue(statistic, df);
     halfWidth = studentCritical95(df) * se;
@@ -224,10 +302,198 @@ export function computeHoldoutLiftReference(
   return lift;
 }
 
+function clampCovariance(cov: number, varY: number, varX: number): number {
+  if (!Number.isFinite(cov)) return 0;
+  const limit = Math.sqrt(varY) * Math.sqrt(varX);
+  return Number.isFinite(limit) ? Math.min(Math.max(cov, -limit), limit) : 0;
+}
+
+/** Pearson chi-squared goodness-of-fit test (1 df) detecting Sample-Ratio Mismatch at p < 0.001. */
+export function computeSrmReference(
+  treatmentProfiles: number, holdoutProfiles: number, expectedHoldoutShare: number,
+): SrmCheckStats | null {
+  if (!Number.isFinite(expectedHoldoutShare) || expectedHoldoutShare <= 0 || expectedHoldoutShare >= 1) return null;
+  const nT = Math.floor(boundedPositive(treatmentProfiles, 1e12));
+  const nH = Math.floor(boundedPositive(holdoutProfiles, 1e12));
+  const total = nT + nH;
+  if (total <= 0) return null;
+  const expectedH = total * expectedHoldoutShare;
+  const expectedT = total - expectedH;
+  const chiSquared = (nT - expectedT) ** 2 / expectedT + (nH - expectedH) ** 2 / expectedH;
+  const pValue = gammaQ(0.5, chiSquared / 2);
+  if (!Number.isFinite(chiSquared) || !Number.isFinite(pValue)) return null;
+  return {
+    expectedHoldoutShare,
+    observedHoldoutShare: nH / total,
+    chiSquared,
+    pValue,
+    detected: total >= MIN_SRM_TOTAL && pValue < SRM_ALPHA,
+  };
+}
+
+function computeMsprtReference(
+  diff: number, varianceV: number, mixingVariance: number, alpha: number, allowSignificant: boolean,
+): SequentialInferenceStats | null {
+  if (!Number.isFinite(diff) || !Number.isFinite(varianceV) || varianceV <= 0
+    || !Number.isFinite(mixingVariance) || mixingVariance <= 0) return null;
+  const r = mixingVariance / varianceV;
+  const invR = varianceV / mixingVariance;
+  const w = 1 / (1 + invR);
+  const lnRatio = Number.isFinite(r) ? Math.log1p(r) : Math.log(mixingVariance) - Math.log(varianceV);
+  const z = diff / Math.sqrt(varianceV);
+  const logLambda = -0.5 * lnRatio + 0.5 * z * z * w;
+  if (Number.isNaN(logLambda)) return null;
+  const alwaysValidPValue = logLambda <= 0 ? 1 : Math.min(Math.max(Math.exp(-logLambda), 0), 1);
+  const halfWidth = Math.sqrt(varianceV) * Math.sqrt((1 + invR) * (2 * Math.log(1 / alpha) + lnRatio));
+  const low = diff - halfWidth;
+  const high = diff + halfWidth;
+  if (!Number.isFinite(alwaysValidPValue) || !Number.isFinite(halfWidth) || !Number.isFinite(low) || !Number.isFinite(high)) {
+    return null;
+  }
+  return {
+    mixingVariance,
+    alwaysValidPValue,
+    confidenceSequence: [low, high],
+    significant: allowSignificant && alwaysValidPValue < alpha,
+  };
+}
+
+/** TypeScript reference matching the Rust/WASM `compute_advanced_holdout_lift` kernel within 1e-9. */
+export function computeAdvancedHoldoutLiftReference(
+  treatment: HoldoutArmStats, holdout: HoldoutArmStats, options: AdvancedHoldoutLiftOptions = {},
+): AdvancedHoldoutLiftStats {
+  const minProfilesPerArm = options.minProfilesPerArm ?? DEFAULT_MIN_PROFILES_PER_ARM;
+  const base = computeHoldoutLiftReference(treatment, holdout, { minProfilesPerArm });
+  const t = normalizeArm(treatment);
+  const h = normalizeArm(holdout);
+  const minimum = Math.max(boundedPositive(minProfilesPerArm, 1e12), 2);
+  const alpha = options.sequentialAlpha !== undefined && Number.isFinite(options.sequentialAlpha)
+    && options.sequentialAlpha >= 0.001 && options.sequentialAlpha <= 0.25 ? options.sequentialAlpha : ALPHA;
+
+  const srm = options.expectedHoldoutShare !== undefined
+    ? computeSrmReference(t.profiles, h.profiles, options.expectedHoldoutShare)
+    : null;
+  const srmDetected = srm?.detected === true;
+  if (srmDetected) {
+    base.conversionSignificant = false;
+    base.revenuePerUserSignificant = false;
+  }
+  const allowSignificant = !base.insufficientSample && !srmDetected;
+
+  let sequentialConversion: SequentialInferenceStats | null = null;
+  if (t.profiles > 0 && h.profiles > 0) {
+    const pt = t.converters / t.profiles;
+    const ph = h.converters / h.profiles;
+    const diff = pt - ph;
+    const v = pt * (1 - pt) / t.profiles + ph * (1 - ph) / h.profiles;
+    const pooled = (t.converters + h.converters) / (t.profiles + h.profiles);
+    const defaultTauSq = Math.max(2 * pooled * (1 - pooled) / minimum, 1e-6);
+    const tauSq = options.conversionMixingVariance !== undefined
+      && Number.isFinite(options.conversionMixingVariance) && options.conversionMixingVariance > 0
+      ? options.conversionMixingVariance : defaultTauSq;
+    sequentialConversion = computeMsprtReference(diff, v, tauSq, alpha, allowSignificant);
+  }
+
+  let revVarTUsed = t.netRevenueVariance;
+  let revVarHUsed = h.netRevenueVariance;
+  let revDiffUsed = base.revenuePerUserLift;
+  let cuped: CupedLiftStats | null = null;
+  if (options.cuped && base.revenuePerUserLift !== null && Number.isFinite(base.revenuePerUserLift) && t.profiles >= 2 && h.profiles >= 2) {
+    const preMeanT = Number.isFinite(options.cuped.treatmentPreMean) ? options.cuped.treatmentPreMean : 0;
+    const preMeanH = Number.isFinite(options.cuped.holdoutPreMean) ? options.cuped.holdoutPreMean : 0;
+    const varXT = boundedPositive(options.cuped.treatmentPreVariance, Number.MAX_VALUE);
+    const varXH = boundedPositive(options.cuped.holdoutPreVariance, Number.MAX_VALUE);
+    const covT = clampCovariance(options.cuped.treatmentCovariance, t.netRevenueVariance, varXT);
+    const covH = clampCovariance(options.cuped.holdoutCovariance, h.netRevenueVariance, varXH);
+    const denom = (t.profiles - 1) + (h.profiles - 1);
+    const wt = (t.profiles - 1) / denom;
+    const wh = (h.profiles - 1) / denom;
+    const pooledVarX = wt * varXT + wh * varXH;
+    const pooledCovXy = wt * covT + wh * covH;
+    const theta = pooledVarX > 0 ? pooledCovXy / pooledVarX : 0;
+    const quadT = varXT > 0 ? theta * (theta * varXT) : 0;
+    const quadH = varXH > 0 ? theta * (theta * varXH) : 0;
+    const rawAdjT = t.netRevenueVariance - 2 * theta * covT + quadT;
+    const rawAdjH = h.netRevenueVariance - 2 * theta * covH + quadH;
+    const adjustedLift = base.revenuePerUserLift - theta * (preMeanT - preMeanH);
+    if (Number.isFinite(theta) && Number.isFinite(rawAdjT) && Number.isFinite(rawAdjH) && Number.isFinite(adjustedLift)) {
+      const varAdjT = rawAdjT <= 1e-12 * t.netRevenueVariance ? 0 : rawAdjT;
+      const varAdjH = rawAdjH <= 1e-12 * h.netRevenueVariance ? 0 : rawAdjH;
+      const vtRaw = t.netRevenueVariance / t.profiles;
+      const vhRaw = h.netRevenueVariance / h.profiles;
+      const vtAdj = varAdjT / t.profiles;
+      const vhAdj = varAdjH / h.profiles;
+      const [seAdj, welchDf] = welchSeAndDf(vtAdj, t.profiles, vhAdj, h.profiles);
+      if (Number.isFinite(seAdj) && Number.isFinite(welchDf)) {
+        const scaleRaw = Math.max(vtRaw, vhRaw);
+        let varianceReductionPct = 0;
+        if (scaleRaw > 0) {
+          const ratio = (vtAdj / scaleRaw + vhAdj / scaleRaw) / (vtRaw / scaleRaw + vhRaw / scaleRaw);
+          if (Number.isFinite(ratio)) varianceReductionPct = Math.min(Math.max(100 * (1 - ratio), 0), 100);
+        }
+        let adjustedT: number | null = null;
+        let adjustedDf = t.profiles + h.profiles - 2;
+        let adjustedPValue = adjustedLift === 0 ? 1 : 0;
+        let halfWidth = 0;
+        if (seAdj > 0) {
+          adjustedDf = welchDf;
+          adjustedT = adjustedLift / seAdj;
+          adjustedPValue = studentPValue(adjustedT, adjustedDf);
+          halfWidth = studentCritical95(adjustedDf) * seAdj;
+        }
+        const ciLow = adjustedLift - halfWidth;
+        const ciHigh = adjustedLift + halfWidth;
+        const incRev = adjustedLift * t.profiles;
+        const incCiLow = ciLow * t.profiles;
+        const incCiHigh = ciHigh * t.profiles;
+        if (
+          Number.isFinite(adjustedDf) && Number.isFinite(adjustedPValue) && Number.isFinite(halfWidth)
+          && Number.isFinite(ciLow) && Number.isFinite(ciHigh)
+          && Number.isFinite(incRev) && Number.isFinite(incCiLow) && Number.isFinite(incCiHigh)
+          && (adjustedT === null || Number.isFinite(adjustedT))
+        ) {
+          revVarTUsed = varAdjT;
+          revVarHUsed = varAdjH;
+          revDiffUsed = adjustedLift;
+          cuped = {
+            theta,
+            varianceReductionPct,
+            adjustedLift,
+            adjustedRelativeLiftPct: relativePct(adjustedLift, h.netRevenue / h.profiles),
+            adjustedCi95: [ciLow, ciHigh],
+            adjustedT,
+            adjustedDf,
+            adjustedPValue,
+            adjustedSignificant: allowSignificant && adjustedPValue < ALPHA,
+            incrementalNetRevenue: incRev,
+            incrementalNetRevenueCi95: [incCiLow, incCiHigh],
+          };
+        }
+      }
+    }
+  }
+
+  let sequentialRevenue: SequentialInferenceStats | null = null;
+  if (revDiffUsed !== null && t.profiles >= 2 && h.profiles >= 2) {
+    const v = revVarTUsed / t.profiles + revVarHUsed / h.profiles;
+    const denom = (t.profiles - 1) + (h.profiles - 1);
+    const pooledUnitVar = ((t.profiles - 1) / denom) * revVarTUsed + ((h.profiles - 1) / denom) * revVarHUsed;
+    const defaultTauSq = Math.max(2 * pooledUnitVar / minimum, 1e-6);
+    const tauSq = options.revenueMixingVariance !== undefined
+      && Number.isFinite(options.revenueMixingVariance) && options.revenueMixingVariance > 0
+      ? options.revenueMixingVariance : defaultTauSq;
+    sequentialRevenue = computeMsprtReference(revDiffUsed, v, tauSq, alpha, allowSignificant);
+  }
+
+  return { base, srm, cuped, sequentialConversion, sequentialRevenue };
+}
+
 interface LiftWasm {
   readonly memory: WebAssembly.Memory;
   holdout_lift_input(): number;
   compute_holdout_lift(): number;
+  holdout_lift_v2_input?(): number;
+  compute_holdout_lift_v2?(): number;
 }
 
 let kernel: LiftWasm | null | undefined;
@@ -259,7 +525,7 @@ export function computeHoldoutLift(
   const output = new DataView(wasm.memory.buffer, wasm.compute_holdout_lift(), 23 * 8);
   const read = (i: number) => {
     const value = output.getFloat64(i * 8, true);
-    return Number.isNaN(value) ? null : value;
+    return Number.isFinite(value) ? value : null;
   };
   const interval = (i: number): [number, number] | null => {
     const [low, high] = [read(i), read(i + 1)];
@@ -273,6 +539,83 @@ export function computeHoldoutLift(
     revenuePerUserRelativeLiftPct: read(12), revenuePerUserCi95: interval(13), revenuePerUserT: read(15),
     revenuePerUserDf: read(16), revenuePerUserPValue: read(17), revenuePerUserSignificant: read(18) === 1,
     incrementalNetRevenue: read(19), incrementalNetRevenueCi95: interval(20), insufficientSample: read(22) === 1,
+    engine: "wasm",
+  };
+}
+
+/** The WASM v2 kernel's SRM, CUPED, and sequential mSPRT inference, or TypeScript reference if unavailable. */
+export function computeAdvancedHoldoutLift(
+  treatment: HoldoutArmStats, holdout: HoldoutArmStats, options: AdvancedHoldoutLiftOptions = {},
+): AdvancedHoldoutLiftStats & { engine: "wasm" | "typescript" } {
+  const wasm = loadLiftWasm();
+  if (!wasm?.holdout_lift_v2_input || !wasm?.compute_holdout_lift_v2) {
+    return { ...computeAdvancedHoldoutLiftReference(treatment, holdout, options), engine: "typescript" };
+  }
+  const { engine: _baseEngine, ...base } = computeHoldoutLift(treatment, holdout, {
+    ...(options.minProfilesPerArm !== undefined ? { minProfilesPerArm: options.minProfilesPerArm } : {}),
+  });
+  const input = new DataView(wasm.memory.buffer, wasm.holdout_lift_v2_input(), 20 * 8);
+  const c = options.cuped;
+  const vals = [
+    treatment.profiles, treatment.converters, treatment.netRevenue, treatment.netRevenueVariance,
+    holdout.profiles, holdout.converters, holdout.netRevenue, holdout.netRevenueVariance,
+    options.minProfilesPerArm ?? DEFAULT_MIN_PROFILES_PER_ARM,
+    c ? 1 : 0,
+    c ? c.treatmentPreMean : 0, c ? c.holdoutPreMean : 0,
+    c ? c.treatmentPreVariance : 0, c ? c.holdoutPreVariance : 0,
+    c ? c.treatmentCovariance : 0, c ? c.holdoutCovariance : 0,
+    options.expectedHoldoutShare ?? Number.NaN,
+    options.sequentialAlpha ?? Number.NaN,
+    options.conversionMixingVariance ?? Number.NaN,
+    options.revenueMixingVariance ?? Number.NaN,
+  ];
+  vals.forEach((value, idx) => input.setFloat64(idx * 8, value, true));
+  const output = new DataView(wasm.memory.buffer, wasm.compute_holdout_lift_v2(), 28 * 8);
+  const read = (i: number) => {
+    const value = output.getFloat64(i * 8, true);
+    return Number.isFinite(value) ? value : null;
+  };
+  const srmExpected = read(0);
+  const srm: SrmCheckStats | null = srmExpected === null ? null : {
+    expectedHoldoutShare: srmExpected,
+    observedHoldoutShare: read(1)!,
+    chiSquared: read(2)!,
+    pValue: read(3)!,
+    detected: read(4) === 1,
+  };
+  if (srm?.detected) {
+    base.conversionSignificant = false;
+    base.revenuePerUserSignificant = false;
+  }
+  const cupedTheta = read(5);
+  const cuped: CupedLiftStats | null = cupedTheta === null ? null : {
+    theta: cupedTheta,
+    varianceReductionPct: read(6)!,
+    adjustedLift: read(7)!,
+    adjustedRelativeLiftPct: read(8),
+    adjustedCi95: [read(9)!, read(10)!],
+    adjustedT: read(11),
+    adjustedDf: read(12)!,
+    adjustedPValue: read(13)!,
+    adjustedSignificant: read(14) === 1,
+    incrementalNetRevenue: read(15)!,
+    incrementalNetRevenueCi95: [read(16)!, read(17)!],
+  };
+  const readSeq = (offset: number): SequentialInferenceStats | null => {
+    const tau = read(offset);
+    return tau === null ? null : {
+      mixingVariance: tau,
+      alwaysValidPValue: read(offset + 1)!,
+      confidenceSequence: [read(offset + 2)!, read(offset + 3)!],
+      significant: read(offset + 4) === 1,
+    };
+  };
+  return {
+    base,
+    srm,
+    cuped,
+    sequentialConversion: readSeq(18),
+    sequentialRevenue: readSeq(23),
     engine: "wasm",
   };
 }
@@ -329,8 +672,46 @@ export interface JourneyHoldoutLiftReport {
   incremental_net_revenue_ci95_minor: [number, number] | null;
   statistically_significant: boolean;
   insufficient_sample: boolean;
-  warnings: "insufficient_sample"[];
+  warnings: ("insufficient_sample" | "srm_detected")[];
   excluded_profiles: { suppressed: number; erased: number };
+  srm?: {
+    expected_holdout_share: number;
+    observed_holdout_share: number;
+    chi_squared: number;
+    p_value: number;
+    detected: boolean;
+  };
+  cuped?: {
+    lookback_days?: number;
+    theta: number;
+    variance_reduction_pct: number;
+    adjusted_lift_minor: number;
+    adjusted_relative_lift_pct: number | null;
+    adjusted_ci95_minor: [number, number];
+    t: number | null;
+    df: number;
+    p_value: number;
+    statistically_significant: boolean;
+    incremental_net_revenue_minor: number;
+    incremental_net_revenue_ci95_minor: [number, number];
+  };
+  sequential?: {
+    method: "msprt";
+    alpha: number;
+    revenue_basis: "cuped" | "raw";
+    conversion: {
+      mixing_variance: number;
+      always_valid_p_value: number;
+      confidence_sequence: [number, number];
+      statistically_significant: boolean;
+    } | null;
+    net_revenue_per_user: {
+      mixing_variance: number;
+      always_valid_p_value: number;
+      confidence_sequence_minor: [number, number];
+      statistically_significant: boolean;
+    } | null;
+  };
 }
 
 export function buildJourneyHoldoutLiftReport(input: {
@@ -343,23 +724,37 @@ export function buildJourneyHoldoutLiftReport(input: {
   treatment: HoldoutArmRevenue;
   holdout: HoldoutArmRevenue;
   excluded: { suppressed: number; erased: number };
+  cuped?: CupedCovariates & { lookbackDays?: number };
+  expectedHoldoutShare?: number;
+  sequentialAlpha?: number;
 }): JourneyHoldoutLiftReport {
   const minProfilesPerArm = input.minProfilesPerArm ?? DEFAULT_MIN_PROFILES_PER_ARM;
+  const sequentialAlpha = input.sequentialAlpha ?? ALPHA;
   const stats = (arm: HoldoutArmRevenue): HoldoutArmStats => ({
     profiles: arm.profiles, converters: arm.converters, netRevenue: arm.netRevenueMinor, netRevenueVariance: arm.netRevenueVariance,
   });
-  const lift = computeHoldoutLift(stats(input.treatment), stats(input.holdout), { minProfilesPerArm });
+  const adv = computeAdvancedHoldoutLift(stats(input.treatment), stats(input.holdout), {
+    minProfilesPerArm,
+    ...(input.cuped ? { cuped: input.cuped } : {}),
+    ...(input.expectedHoldoutShare !== undefined ? { expectedHoldoutShare: input.expectedHoldoutShare } : {}),
+    sequentialAlpha,
+  });
+  const lift = adv.base;
   const arm = (revenue: HoldoutArmRevenue, rate: number | null, rpu: number | null): HoldoutArmReport => ({
     profiles: revenue.profiles, converters: revenue.converters, conversion_rate: rate,
     gross_revenue_minor: revenue.grossRevenueMinor, refunds_minor: revenue.refundsMinor,
     net_revenue_minor: revenue.netRevenueMinor, net_revenue_per_user_minor: rpu,
   });
   const round = (pair: [number, number] | null): [number, number] | null => pair && [Math.round(pair[0]), Math.round(pair[1])];
+  const warnings: ("insufficient_sample" | "srm_detected")[] = [];
+  if (lift.insufficientSample) warnings.push("insufficient_sample");
+  if (adv.srm?.detected) warnings.push("srm_detected");
+  const primarySignificant = adv.cuped ? adv.cuped.adjustedSignificant : lift.revenuePerUserSignificant;
   return {
     journey_id: input.journeyId,
     ...(input.splitNodeId !== undefined ? { split_node_id: input.splitNodeId } : {}),
     currency: input.currency, window_days: input.windowDays, as_of: input.asOf,
-    engine: lift.engine, primary_metric: "net_revenue_per_user", min_profiles_per_arm: minProfilesPerArm,
+    engine: adv.engine, primary_metric: "net_revenue_per_user", min_profiles_per_arm: minProfilesPerArm,
     arms: {
       treatment: arm(input.treatment, lift.treatmentConversionRate, lift.treatmentRevenuePerUser),
       holdout: arm(input.holdout, lift.holdoutConversionRate, lift.holdoutRevenuePerUser),
@@ -375,9 +770,56 @@ export function buildJourneyHoldoutLiftReport(input: {
     },
     incremental_net_revenue_minor: lift.incrementalNetRevenue === null ? null : Math.round(lift.incrementalNetRevenue),
     incremental_net_revenue_ci95_minor: round(lift.incrementalNetRevenueCi95),
-    statistically_significant: lift.revenuePerUserSignificant,
+    statistically_significant: primarySignificant,
     insufficient_sample: lift.insufficientSample,
-    warnings: lift.insufficientSample ? ["insufficient_sample"] : [],
+    warnings,
     excluded_profiles: input.excluded,
+    ...(adv.srm ? {
+      srm: {
+        expected_holdout_share: adv.srm.expectedHoldoutShare,
+        observed_holdout_share: adv.srm.observedHoldoutShare,
+        chi_squared: adv.srm.chiSquared,
+        p_value: adv.srm.pValue,
+        detected: adv.srm.detected,
+      },
+    } : {}),
+    ...(adv.cuped ? {
+      cuped: {
+        ...(input.cuped?.lookbackDays !== undefined ? { lookback_days: input.cuped.lookbackDays } : {}),
+        theta: adv.cuped.theta,
+        variance_reduction_pct: adv.cuped.varianceReductionPct,
+        adjusted_lift_minor: adv.cuped.adjustedLift,
+        adjusted_relative_lift_pct: adv.cuped.adjustedRelativeLiftPct,
+        adjusted_ci95_minor: adv.cuped.adjustedCi95,
+        t: adv.cuped.adjustedT,
+        df: adv.cuped.adjustedDf,
+        p_value: adv.cuped.adjustedPValue,
+        statistically_significant: adv.cuped.adjustedSignificant,
+        incremental_net_revenue_minor: Math.round(adv.cuped.incrementalNetRevenue),
+        incremental_net_revenue_ci95_minor: [
+          Math.round(adv.cuped.incrementalNetRevenueCi95[0]),
+          Math.round(adv.cuped.incrementalNetRevenueCi95[1]),
+        ],
+      },
+    } : {}),
+    ...(adv.sequentialConversion || adv.sequentialRevenue ? {
+      sequential: {
+        method: "msprt",
+        alpha: sequentialAlpha,
+        revenue_basis: adv.cuped ? "cuped" : "raw",
+        conversion: adv.sequentialConversion ? {
+          mixing_variance: adv.sequentialConversion.mixingVariance,
+          always_valid_p_value: adv.sequentialConversion.alwaysValidPValue,
+          confidence_sequence: adv.sequentialConversion.confidenceSequence,
+          statistically_significant: adv.sequentialConversion.significant,
+        } : null,
+        net_revenue_per_user: adv.sequentialRevenue ? {
+          mixing_variance: adv.sequentialRevenue.mixingVariance,
+          always_valid_p_value: adv.sequentialRevenue.alwaysValidPValue,
+          confidence_sequence_minor: adv.sequentialRevenue.confidenceSequence,
+          statistically_significant: adv.sequentialRevenue.significant,
+        } : null,
+      },
+    } : {}),
   };
 }

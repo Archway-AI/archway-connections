@@ -4,6 +4,7 @@
 // A partitioned table can only enforce a unique index that includes the partition key, so partitioning by time would let the same event id in twice. Pruning in small
 // batches keeps both indexes whole. Each batch is one short statement, so it never holds locks the worker needs.
 import { createHash, randomUUID } from "node:crypto";
+import { WAREHOUSE_SINK_ADAPTERS } from "@archwayai/connections-destinations";
 import { legacyPhonePersonKeys, personKeysOf } from "@archwayai/connections-spec";
 import type { PersonSubject } from "@archwayai/connections-spec";
 import { and, arrayOverlaps, asc, desc, eq, inArray, lte, or, sql, type SQL } from "drizzle-orm";
@@ -714,7 +715,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     const currentWarehouseDests = await tx.db
       .select({ id: destinations.id, type: destinations.type })
       .from(destinations)
-      .where(and(eq(destinations.workspaceId, workspaceId), inArray(destinations.type, ["bigquery_sink", "snowflake_sink", "object_storage_sink"])));
+      .where(and(eq(destinations.workspaceId, workspaceId), inArray(destinations.type, Object.keys(WAREHOUSE_SINK_ADAPTERS))));
     const allPendingWarehouses = [...new Set([
       ...pendingWarehouseSet,
       ...currentWarehouseDests.map((wd) => `${wd.type}:${wd.id}`),
