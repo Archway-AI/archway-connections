@@ -86,7 +86,7 @@ The field names follow the collector's `archway.event.v1` schema in `@archwayai/
 - The page title goes in `context.title`.
 - `li_fat_id` goes in `properties.li_fat_id`. `context.click_ids` is a closed list without it, and an unknown key rejects the event.
 
-`traits` are sent only on `identify`. Known spec traits (`email`, `phone`, `first_name` and so on) stay at the top level. Other primitive traits go in `traits.extra`. Traits are kept in memory and never written to storage.
+`traits` are sent only on `identify`. Known spec traits (`email`, `phone`, `first_name` and so on) stay at the top level. Other primitive traits go in `traits.extra`. Traits are kept in memory and never written to storage. Switching to a different `userId` via `identify(newUserId, traits)` clears the previous user's in-memory traits even if `reset()` was not called.
 
 ## Storage and attribution
 
@@ -105,20 +105,20 @@ The client holds one consent state: `unknown`, `denied`, `analytics` or `marketi
 | State | Events |
 | --- | --- |
 | `unknown` (with `requireConsent: true`) | Wait in a buffer of at most `maxPendingConsent`. Never sent. |
-| `denied` | The buffer is cleared. New events are dropped. Both count in `stats().droppedByConsent`. |
-| `analytics` | Buffered events are stamped and queued. Only `_ga` stays in `click_ids`. |
+| `denied` | Both the pending buffer and queued batches are purged, active flush timers are cleared, in-flight retries abort, and `_awc` storage is deleted. New events are dropped. All purged and dropped events count in `stats().droppedByConsent`. Nothing is sent to the collector on `denied`; if a site requires a server-side withdrawal record, the site's backend should call Connections' consent withdrawal API. |
+| `analytics` | Buffered and already-queued events are stamped and trimmed. Only `_ga` stays in `click_ids`, `li_fat_id` is removed, and marketing click-ID query parameters are stripped from `page_url` and `referrer`. |
 | `marketing` | Buffered events are stamped and queued. All click ids are sent. |
 
-Events are stamped with the state at the moment they are queued, so buffered events carry the scope that released them. With Global Privacy Control on (`navigator.globalPrivacyControl`), `marketing` is capped at `analytics` and the event carries `gpc: true`. The collector applies the same rules again; the client trims identifiers first so they never leave the browser.
+Events are stamped with the active consent state before queueing and re-checked before every send, retry, requeue and unload. Downgrading from `marketing` to `analytics` re-trims queued events (including stripping click-ID query parameters from `page_url` and `referrer`). With Global Privacy Control on (`navigator.globalPrivacyControl`), `marketing` is capped at `analytics` and the event carries `gpc: true`. The collector applies the same rules again; the client trims identifiers first so they never leave the browser.
 
 Each adapter emits a state only when its CMP has one, so a CMP that has not loaded leaves the client at `unknown`. An adapter that throws also leaves it at `unknown`.
 
 | Adapter | Reads | Follows |
 | --- | --- | --- |
-| `createOneTrustAdapter({ analyticsCategory = "C0002", marketingCategory = "C0004" })` | `OnetrustActiveGroups`. No granted category means `denied` only after `IsAlertBoxClosed()` or the `OptanonAlertBoxClosed` cookie; before that it is `unknown`. | `OptanonWrapper` (chained), `OneTrust.OnConsentChanged`, `OneTrustGroupsUpdated` |
-| `createCookiebotAdapter()` | `Cookiebot.consent.marketing` and `.statistics`. No grant means `denied` only once `Cookiebot.hasResponse` is true. | `CookiebotOnAccept`, `CookiebotOnDecline`, `CookiebotOnConsentReady` |
-| `createGoogleConsentModeAdapter()` | Every `gtag("consent", "default" \| "update", …)` entry in `dataLayer`, in order. The scope follows the spec's `scopeFromPurposes`. A denial stated only by `default` is the pre-banner state, so it is `unknown`. The purposes are sent on the wire. | `dataLayer.push` (chained) |
-| `createShopifyPrivacyAdapter()` | `Shopify.customerPrivacy.marketingAllowed()` and `.analyticsProcessingAllowed()`. `denied` when `currentVisitorConsent().analytics` is `"no"`. | `visitorConsentCollected` |
+| `createOneTrustAdapter({ analyticsCategory = "C0002", marketingCategory = "C0004" })` | `OnetrustActiveGroups`. Emits per-purpose consent and derives scope via `scopeFromPurposes` (refusing analytics resolves to `denied` even if marketing is granted). No granted category means `denied` only after `IsAlertBoxClosed()` or the `OptanonAlertBoxClosed` cookie; before that it is `unknown`. | `OptanonWrapper` (chained), `OneTrust.OnConsentChanged`, `OneTrustGroupsUpdated` |
+| `createCookiebotAdapter()` | `Cookiebot.consent.marketing` and `.statistics`. Emits per-purpose consent and derives scope via `scopeFromPurposes` (refusing statistics resolves to `denied`). No grant means `denied` only once `Cookiebot.hasResponse` is true. | `CookiebotOnAccept`, `CookiebotOnDecline`, `CookiebotOnConsentReady` |
+| `createGoogleConsentModeAdapter({ region? })` | Every `gtag("consent", "default" \| "update", …)` entry in `dataLayer`, in order. The scope follows the spec's `scopeFromPurposes`. A denial stated only by `default` is the pre-banner state, so it is `unknown`. Any `default` entry carrying `region` fails closed to `unknown` until an `update` arrives unless `opts.region` is configured to match the visitor's region. The purposes are sent on the wire. | `dataLayer.push` (chained) |
+| `createShopifyPrivacyAdapter()` | `Shopify.customerPrivacy.marketingAllowed()` and `.analyticsProcessingAllowed()`. Emits per-purpose consent and derives scope via `scopeFromPurposes` (refusing analytics resolves to `denied`). | `visitorConsentCollected` |
 | `createStaticConsentAdapter(scope)` | A fixed scope. | nothing |
 
 Every adapter takes `{ source }` to override the `consent.source` label. Stopping an adapter removes its listeners and restores a wrapped function, unless another script wrapped it after the adapter did.
@@ -152,6 +152,6 @@ const collect = createFirstPartyCollectHandler({
 | Traversal | The raw request target is checked before URL normalization. `..`, `%2e`, `%2f`, `%5c`, `\` and `//` are 404. |
 | Upstream | `upstreamOrigin` must be a bare https origin, or http on `localhost`, `127.0.0.1` or `[::1]`. Anything else throws at setup. |
 | CORS | Same-origin requests and requests without `Origin` pass. A cross-origin caller must be in `allowedOrigins`, or it gets 403. Allowed callers get their own origin echoed, never `*`. Every response has `Vary: Origin`. `OPTIONS` answers preflight. |
-| Request headers | Built from an allowlist: `Content-Type`, `Content-Encoding`, `X-Write-Key`, `Authorization`, `User-Agent`. `Cookie` is never forwarded. The client IP goes upstream as one `X-Forwarded-For` value, taken from `CF-Connecting-IP`, then `X-Real-IP`, then the last `X-Forwarded-For` hop. Pass `clientIp(request)` on Node. |
+| Request headers | Built from an allowlist: `Content-Type`, `Content-Encoding`, `X-Write-Key`, `User-Agent`. `Cookie` is never forwarded. `Authorization` is omitted by default so site session Bearer tokens never leak upstream (opt in with `forwardAuthorization: true`). The client IP goes upstream as one `X-Forwarded-For` value, taken from `X-Real-IP`, then the last `X-Forwarded-For` hop (`CF-Connecting-IP` is honored only when `trustCloudflareHeaders: true`). Pass `clientIp(request)` on Node. |
 | Body | Over `maxBodyBytes` is 413. Streamed bodies are counted as they are read. |
 | Response | `redirect: "manual"`. An upstream 3xx is 502 and the redirect is never followed. A network failure is 502. Only `Content-Type` and `Retry-After` come back, so collector `Set-Cookie` headers never reach the site's domain. |

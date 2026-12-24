@@ -2,8 +2,22 @@ import { attempt, readCookie } from "./storage.ts";
 import type { AdCookieKey, Attribution, ClickIdKey, Touch, UtmKey } from "./types.ts";
 
 export const CLICK_ID_KEYS: readonly ClickIdKey[] = ["gclid", "gbraid", "wbraid", "fbclid", "ttclid", "msclkid", "li_fat_id", "rdt_cid", "twclid"];
+const CLICK_ID_PARAMS = new Set([...CLICK_ID_KEYS, "dclid", "gclsrc", "_gl", "sccid", "sclid", "epik", "_kx", "kx", "aleid", "alart"]);
 const UTM_KEYS: readonly UtmKey[] = ["source", "medium", "campaign", "term", "content"];
 const AD_COOKIES: readonly [AdCookieKey, string][] = [["fbp", "_fbp"], ["fbc", "_fbc"], ["ga", "_ga"]];
+
+/** Strips marketing click-id query params from a URL while keeping other params and hash. */
+export function stripClickIdParams(raw: string | undefined): string | undefined {
+  const q = raw ? raw.indexOf("?") : -1;
+  if (!raw || q < 0) return raw;
+  const h = raw.indexOf("#", q);
+  const end = h < 0 ? raw.length : h;
+  const kept = raw.slice(q + 1, end).split("&").filter((p) => {
+    const k = p.split("=", 1)[0] ?? "";
+    return !CLICK_ID_PARAMS.has((attempt(() => decodeURIComponent(k.replaceAll("+", " "))) ?? k).toLowerCase());
+  });
+  return raw.slice(0, q) + (kept.length ? `?${kept.join("&")}` : "") + raw.slice(end);
+}
 
 /** Strips control characters and lone surrogates, trims, and caps the length. Empty results become undefined. */
 export function clean(value: unknown, max = 256): string | undefined {

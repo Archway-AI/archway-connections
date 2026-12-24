@@ -69,6 +69,14 @@ export interface OneTrustOptions extends AdapterOptions {
   marketingCategory?: string;
 }
 
+function pairToState(analyticsOn: boolean, marketingOn: boolean, answered: boolean): Reading {
+  if (!analyticsOn && !marketingOn && !answered) return { scope: "unknown" };
+  const a: PurposeState = analyticsOn ? "granted" : "denied";
+  const m: PurposeState = marketingOn ? "granted" : "denied";
+  const p: ConsentPurposes = { analytics_storage: a, ad_storage: m, ad_user_data: m, ad_personalization: m };
+  return { ...p, scope: scopeFromPurposes(p) };
+}
+
 /** OneTrust: reads `OnetrustActiveGroups`. Missing categories mean `denied` only after the banner was closed. */
 export function createOneTrustAdapter(opts: OneTrustOptions = {}): ConsentAdapter {
   const analytics = opts.analyticsCategory ?? "C0002";
@@ -83,7 +91,7 @@ export function createOneTrustAdapter(opts: OneTrustOptions = {}): ConsentAdapte
       const has = groups.split(",").map((g) => g.trim());
       const ot = w.OneTrust as { IsAlertBoxClosed?: () => boolean } | undefined;
       const closed = ot?.IsAlertBoxClosed?.() ?? /(^|;\s*)OptanonAlertBoxClosed=/.test(w.document?.cookie ?? "");
-      return { scope: has.includes(marketing) ? "marketing" : has.includes(analytics) ? "analytics" : closed ? "denied" : "unknown" };
+      return pairToState(has.includes(analytics), has.includes(marketing), closed);
     },
     (w, run) => {
       (w.OneTrust as { OnConsentChanged?: (cb: () => void) => void } | undefined)?.OnConsentChanged?.(run);
@@ -98,17 +106,30 @@ export function createCookiebotAdapter(opts: AdapterOptions = {}): ConsentAdapte
     const cb = w.Cookiebot as { consent?: { statistics?: boolean; marketing?: boolean }; hasResponse?: boolean } | undefined;
     const c = cb?.consent;
     if (!c) return undefined;
-    return { scope: c.marketing ? "marketing" : c.statistics ? "analytics" : cb.hasResponse ? "denied" : "unknown" };
+    return pairToState(Boolean(c.statistics), Boolean(c.marketing), Boolean(cb.hasResponse));
   });
 }
 
 const PURPOSES = ["analytics_storage", "ad_storage", "ad_user_data", "ad_personalization"] as const;
 
+export interface GoogleConsentModeOptions extends AdapterOptions {
+  /** Visitor ISO-3166 region code (for example `US` or `US-CA`) used to evaluate regional `default` commands. */
+  region?: string;
+}
+
+function regionMatches(regions: unknown, visitor: string): boolean {
+  if (!Array.isArray(regions)) return false;
+  const v = visitor.trim().toUpperCase();
+  const country = v.split("-", 1)[0]!;
+  return regions.some((r) => typeof r === "string" && (r.trim().toUpperCase() === v || r.trim().toUpperCase() === country));
+}
+
 /**
  * Google Consent Mode v2: replays `gtag("consent", "default" | "update", {...})` commands from `dataLayer` and follows new pushes.
  * A denial that only a `default` command states is the pre-banner state, so it reads as `unknown`, not `denied`.
+ * When any `default` carries a `region` and no `opts.region` was supplied, stays `unknown` until an `update` arrives.
  */
-export function createGoogleConsentModeAdapter(opts: AdapterOptions = {}): ConsentAdapter {
+export function createGoogleConsentModeAdapter(opts: GoogleConsentModeOptions = {}): ConsentAdapter {
   return adapter(
     "google_consent_mode",
     opts,
@@ -116,14 +137,23 @@ export function createGoogleConsentModeAdapter(opts: AdapterOptions = {}): Conse
     (w) => {
       const p: ConsentPurposes = {};
       let updated = false;
+      let unresolvedRegional = false;
       for (const entry of Array.isArray(w.dataLayer) ? (w.dataLayer as unknown[]) : []) {
         const e = entry as ArrayLike<unknown> | null;
         const cmd = e?.[1];
         const values = e?.[2] as Record<string, unknown> | undefined;
         if (e?.[0] !== "consent" || (cmd !== "default" && cmd !== "update") || !values || typeof values !== "object") continue;
+        if (cmd === "default" && Array.isArray(values.region)) {
+          if (!opts.region) {
+            unresolvedRegional = true;
+            continue;
+          }
+          if (!regionMatches(values.region, opts.region)) continue;
+        }
         updated ||= cmd === "update";
         for (const k of PURPOSES) if (values[k] === "granted" || values[k] === "denied") p[k] = values[k] as PurposeState;
       }
+      if (unresolvedRegional && !updated) return { scope: "unknown" };
       if (!Object.keys(p).length) return undefined;
       const scope = scopeFromPurposes(p);
       return { ...p, scope: scope === "denied" && !updated ? "unknown" : scope };
@@ -140,8 +170,11 @@ export function createShopifyPrivacyAdapter(opts: AdapterOptions = {}): ConsentA
   return adapter("shopify", opts, ["visitorConsentCollected"], (w) => {
     const cp = (w.Shopify as { customerPrivacy?: Record<string, (() => unknown) | undefined> } | undefined)?.customerPrivacy;
     if (!cp) return undefined;
-    const answered = cp.currentVisitorConsent?.() as { analytics?: string } | undefined;
-    return { scope: cp.marketingAllowed?.() ? "marketing" : cp.analyticsProcessingAllowed?.() ? "analytics" : answered?.analytics === "no" ? "denied" : "unknown" };
+    const answered = cp.currentVisitorConsent?.() as { analytics?: string; marketing?: string } | undefined;
+    const analyticsOn = cp.analyticsProcessingAllowed?.() === true;
+    const marketingOn = cp.marketingAllowed?.() === true;
+    const declined = answered?.analytics === "no" || answered?.marketing === "no";
+    return pairToState(analyticsOn, marketingOn, declined);
   });
 }
 

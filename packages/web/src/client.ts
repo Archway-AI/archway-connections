@@ -1,4 +1,4 @@
-import { captureTouch, clean, CLICK_ID_KEYS, mergeTouches, parseUrl, readAdCookies } from "./attribution.ts";
+import { captureTouch, clean, CLICK_ID_KEYS, mergeTouches, parseUrl, readAdCookies, stripClickIdParams } from "./attribution.ts";
 import type { ConsentAdapter } from "./consent.ts";
 import { attempt, createFirstPartyStore, uuid } from "./storage.ts";
 import type { FirstPartyStore } from "./storage.ts";
@@ -99,7 +99,7 @@ function retryAfterMs(header: string | null | undefined, nowMs: number): number 
 function resolveEndpoint(endpoint: string, path: string, base: string): string {
   const u = parseUrl(endpoint, base);
   if (!u || u.username || u.password || u.search || !(u.protocol === "https:" || (u.protocol === "http:" && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(u.hostname)))) {
-    throw new TypeError("endpoint must be an https URL or path without credentials or query");
+    throw new TypeError("endpoint must be https without credentials or query");
   }
   return u.origin + u.pathname.replace(/\/+$/, "") + path;
 }
@@ -200,6 +200,7 @@ export class ConnectionsWebClient {
   identify(userId: string, traits: Record<string, unknown> = {}): string | undefined {
     const uid = clean(userId, 128);
     if (!uid) return this.invalid("identify needs a user id");
+    if (this.state.uid && this.state.uid !== uid) this.traits = {};
     this.state.uid = uid;
     this.traits = { ...this.traits, ...traits };
     this.persist();
@@ -212,11 +213,11 @@ export class ConnectionsWebClient {
     if (!orderId) return this.invalid("order needs an orderId");
     if (!/^[A-Z]{3}$/.test(currency ?? "")) return this.invalid("order currency must be a 3-letter ISO 4217 code");
     for (const [k, v] of [["valueMinor", input.valueMinor], ["shippingMinor", input.shippingMinor ?? 0], ["taxMinor", input.taxMinor ?? 0]] as const) {
-      if (!isMinor(v)) return this.invalid(`order ${k} must be a non-negative integer in minor units`);
+      if (!isMinor(v)) return this.invalid(`invalid order ${k}`);
     }
     for (const item of input.items ?? []) {
       if (!clean(item?.item_id, 128) || (item.price_minor !== undefined && !isMinor(item.price_minor)) || (item.quantity !== undefined && !(isMinor(item.quantity) && item.quantity > 0))) {
-        return this.invalid("order items need an item_id, integer price_minor and a positive integer quantity");
+        return this.invalid("invalid order item");
       }
     }
     const props = {
@@ -345,13 +346,17 @@ export class ConnectionsWebClient {
     this.consent = { ...next, scope: gpc && next.scope === "marketing" ? "analytics" : next.scope };
     const scope = this.consent.scope;
     if (scope === "denied") {
-      this.counts.droppedByConsent += this.pending.length;
+      clearTimeout(this.timer);
+      this.timer = undefined;
+      this.counts.droppedByConsent += this.pending.length + this.queue.length;
       this.pending = [];
+      this.queue = [];
       this.store.clear();
       return;
     }
     if (scope === "unknown" && this.opts.requireConsent !== false) return;
     this.persist();
+    if (this.queue.length) this.queue = this.filterForSend(this.queue);
     for (const ev of this.pending.splice(0)) this.enqueue(ev);
     if (this.opts.emitConsentEvent && scope !== prev && scope !== "unknown") this.capture("consent", "consent_updated");
   }
@@ -402,14 +407,44 @@ export class ConnectionsWebClient {
     return ev.event_id;
   }
 
-  /** Stamps the current consent and keeps only the identifiers it allows (marketing ids need `marketing`, `_ga` needs `analytics`). */
-  private enqueue(ev: WireEvent): void {
+  /** Stamps the current consent and trims identifiers and URL click-id parameters it forbids. Returns null on denial. */
+  private stampAndTrim(ev: WireEvent): WireEvent | null {
     const { scope, source, ...purposes } = this.consent;
+    if (scope === "denied" || (scope === "unknown" && this.opts.requireConsent !== false)) return null;
     const { li_fat_id, ...ids } = ev.context.click_ids as Record<string, string>;
     ev.consent = { ...purposes, scope, source, ...(this.win.navigator?.globalPrivacyControl ? { gpc: true } : {}) };
     ev.context.click_ids = scope === "marketing" ? ids : scope === "analytics" && ids.ga ? { ga: ids.ga } : {};
-    if (scope === "marketing" && li_fat_id) ev.properties = { li_fat_id, ...ev.properties };
-    if (this.queue.push(ev) > this.cfg.maxQueueSize) {
+    if (scope === "marketing") {
+      if (li_fat_id) ev.properties = { li_fat_id, ...ev.properties };
+    } else {
+      if (typeof ev.context.page_url === "string") ev.context.page_url = stripClickIdParams(ev.context.page_url);
+      if (typeof ev.context.referrer === "string") ev.context.referrer = stripClickIdParams(ev.context.referrer);
+      if (ev.properties && "li_fat_id" in ev.properties) {
+        const rest = { ...ev.properties };
+        delete rest.li_fat_id;
+        ev.properties = Object.keys(rest).length ? rest : undefined;
+      }
+    }
+    return ev;
+  }
+
+  private filterForSend(batch: WireEvent[]): WireEvent[] {
+    const kept: WireEvent[] = [];
+    for (const ev of batch) {
+      const trimmed = this.stampAndTrim(ev);
+      if (trimmed) kept.push(trimmed);
+      else this.counts.droppedByConsent++;
+    }
+    return kept;
+  }
+
+  private enqueue(ev: WireEvent): void {
+    const ready = this.stampAndTrim(ev);
+    if (!ready) {
+      this.counts.droppedByConsent++;
+      return;
+    }
+    if (this.queue.push(ready) > this.cfg.maxQueueSize) {
       this.queue.shift();
       this.counts.droppedOverflow++;
     }
@@ -424,7 +459,9 @@ export class ConnectionsWebClient {
   }
 
   private requeue(batch: WireEvent[]): void {
-    this.queue.unshift(...batch);
+    const allowed = this.filterForSend(batch);
+    if (!allowed.length) return;
+    this.queue.unshift(...allowed);
     const over = this.queue.length - this.cfg.maxQueueSize;
     if (over > 0) {
       this.queue.splice(0, over);
@@ -464,10 +501,14 @@ export class ConnectionsWebClient {
 
   private async drain(): Promise<void> {
     while (this.queue.length && !this.destroyed) {
-      const batch = this.queue.splice(0, this.cfg.maxBatchSize);
-      const body = this.body(batch);
+      let batch = this.filterForSend(this.queue.splice(0, this.cfg.maxBatchSize));
+      if (!batch.length) continue;
       for (let attempt = 0; ; attempt++) {
-        const res = await this.request(body).catch(() => undefined);
+        if (attempt > 0) {
+          batch = this.filterForSend(batch);
+          if (!batch.length || this.destroyed) break;
+        }
+        const res = await this.request(this.body(batch)).catch(() => undefined);
         if (this.settle(batch, res)) break;
         if (attempt >= this.cfg.maxRetries) {
           this.counts.failedBatches++;
@@ -487,7 +528,8 @@ export class ConnectionsWebClient {
     const beaconUrl = this.opts.beaconUrl ?? (this.opts.allowBeaconFallback ? this.url : undefined);
     let budget = KEEPALIVE_BUDGET;
     while (this.queue.length) {
-      const batch = this.queue.splice(0, this.cfg.maxBatchSize);
+      const batch = this.filterForSend(this.queue.splice(0, this.cfg.maxBatchSize));
+      if (!batch.length) continue;
       const body = this.body(batch);
       const size = new TextEncoder().encode(body).length;
       if (this.fetchImpl && size <= budget) {

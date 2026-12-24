@@ -12,13 +12,17 @@ export interface FirstPartyCollectOptions {
   fetch?: typeof fetch;
   /** Largest request body forwarded. Default 512 KiB, the collector's own limit. */
   maxBodyBytes?: number;
-  /** Client IP for runtimes whose `Request` carries none in headers (Node). Default: `CF-Connecting-IP`, `X-Real-IP`, then the last `X-Forwarded-For` hop. */
+  /** Client IP for runtimes whose `Request` carries none in headers (Node). Default: `X-Real-IP`, then last `X-Forwarded-For` hop (plus `CF-Connecting-IP` only when `trustCloudflareHeaders: true`). */
   clientIp?: (request: Request) => string | undefined;
+  /** Trust `CF-Connecting-IP` when running behind Cloudflare. Default false so non-Cloudflare hosts cannot be IP-spoofed. */
+  trustCloudflareHeaders?: boolean;
+  /** Forward incoming `Authorization` header to the collector. Default false so site session Bearer JWTs never leak upstream. */
+  forwardAuthorization?: boolean;
 }
 
 const POST_PATHS = new Set(["/v1/batch", "/v1/b", "/v1/track", "/v1/t", "/v1/page", "/v1/p", "/v1/identify", "/v1/i", "/v1/consent"]);
 const SETTINGS_PATH = /^\/v1\/projects\/[A-Za-z0-9_.-]{1,256}\/settings$/;
-const FORWARD_HEADERS = ["content-type", "content-encoding", "x-write-key", "authorization", "user-agent"];
+const BASE_FORWARD_HEADERS = ["content-type", "content-encoding", "x-write-key", "user-agent"];
 const RETURN_HEADERS = ["content-type", "retry-after"];
 const LOOPBACK = /^(localhost|127\.0\.0\.1|\[::1\])$/;
 const IP = /^[0-9A-Fa-f:.]{2,45}$/;
@@ -35,10 +39,10 @@ function parseUpstream(raw: string): string {
   return u.origin;
 }
 
-function defaultClientIp(req: Request): string | undefined {
+function defaultClientIp(req: Request, trustCf: boolean): string | undefined {
   const h = req.headers;
   const xff = h.get("x-forwarded-for");
-  return h.get("cf-connecting-ip") ?? h.get("x-real-ip") ?? xff?.slice(xff.lastIndexOf(",") + 1);
+  return (trustCf ? h.get("cf-connecting-ip") : null) ?? h.get("x-real-ip") ?? xff?.slice(xff.lastIndexOf(",") + 1);
 }
 
 async function readCapped(req: Request, max: number): Promise<Uint8Array | undefined> {
@@ -72,7 +76,10 @@ export function createFirstPartyCollectHandler(opts: FirstPartyCollectOptions): 
   if (prefix && !/^\/[A-Za-z0-9_\-/]+$/.test(prefix)) throw new TypeError("pathPrefix must be a plain path such as /collect");
   const doFetch = opts.fetch ?? fetch;
   const maxBody = opts.maxBodyBytes ?? 512 * 1024;
-  const clientIp = opts.clientIp ?? defaultClientIp;
+  const trustCf = opts.trustCloudflareHeaders === true;
+  const forwardAuth = opts.forwardAuthorization === true;
+  const forwardHeaders = forwardAuth ? [...BASE_FORWARD_HEADERS, "authorization"] : BASE_FORWARD_HEADERS;
+  const clientIp = opts.clientIp ?? ((req: Request) => defaultClientIp(req, trustCf));
 
   return async (req) => {
     const url = new URL(req.url);
@@ -101,7 +108,7 @@ export function createFirstPartyCollectHandler(opts: FirstPartyCollectOptions): 
     }
     if (req.method === "OPTIONS") {
       cors.set("Access-Control-Allow-Methods", `${method}, OPTIONS`);
-      cors.set("Access-Control-Allow-Headers", "Content-Type, Content-Encoding, X-Write-Key, Authorization");
+      cors.set("Access-Control-Allow-Headers", forwardAuth ? "Content-Type, Content-Encoding, X-Write-Key, Authorization" : "Content-Type, Content-Encoding, X-Write-Key");
       cors.set("Access-Control-Max-Age", "600");
       return new Response(null, { status: 204, headers: cors });
     }
@@ -117,9 +124,9 @@ export function createFirstPartyCollectHandler(opts: FirstPartyCollectOptions): 
       if (!body) return reply(413, "payload_too_large");
     }
 
-    // Headers are built from an allowlist, so the site's Cookie header never reaches the collector.
+    // Headers are built from an allowlist, so Cookie and site Authorization headers never leak to the collector by default.
     const headers = new Headers();
-    for (const name of FORWARD_HEADERS) {
+    for (const name of forwardHeaders) {
       const v = req.headers.get(name);
       if (v !== null) headers.set(name, v);
     }

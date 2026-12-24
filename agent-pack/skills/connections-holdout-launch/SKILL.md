@@ -17,7 +17,7 @@ Use this to prove that a journey earns revenue it would not earn anyway. The age
 
 ## Loop
 
-1. **Pick the audience.** Run `cdp_evaluate_predictive_triggers` (always a dry run). Use its `candidates` count and `excluded` counts to size the test. If fewer than 2 × `minProfilesPerArm` (default 100) consented candidates qualify, stop: the test cannot reach significance.
+1. **Pick the audience.** Run `cdp_evaluate_predictive_triggers` (always a dry run). Use its `candidates` count and `excluded` counts to size the test. For a holdout share `h` (0.10 to 0.20), you need at least `minProfilesPerArm / h` consented candidates so the smaller holdout arm meets `minProfilesPerArm` (default 100 — meaning at least 1,000 candidates for a 10% holdout or 500 for a 20% holdout); otherwise stop because the test cannot reach significance.
 2. **Design the split.** Add one `random_split` node to the journey graph with a fixed `salt`, a treatment arm and an arm with `isHoldout: true`. Weights must total 100. Use a holdout of 10% to 20%. Give the split node a stable `id`, such as `holdout_q1`. Never reuse a salt from an earlier test.
 3. **Simulate.** Run `cdp_simulate_journey` with the graph and synthetic profiles only. Check that holdout profiles reach no `send_message` node and that treatment profiles exit on the conversion event. Fix the graph and simulate again until both hold.
 4. **Check the ledger.** Run `connections_governance_attention`. If `ledger` is `unavailable` and `mode` is `enforced`, stop: the launch would be refused.

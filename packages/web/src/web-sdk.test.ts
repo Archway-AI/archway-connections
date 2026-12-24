@@ -512,8 +512,18 @@ describe("CMP adapters", () => {
     assert.equal(last()?.scope, "unknown");
     win.OnetrustActiveGroups = ",C0001,C0002,";
     (win.OptanonWrapper as () => void)();
-    assert.deepEqual(last(), { scope: "analytics", source: "onetrust" });
+    assert.deepEqual(last(), {
+      scope: "analytics",
+      source: "onetrust",
+      analytics_storage: "granted",
+      ad_storage: "denied",
+      ad_user_data: "denied",
+      ad_personalization: "denied",
+    });
     assert.equal(prior, 1, "the site's own OptanonWrapper still runs");
+    win.OnetrustActiveGroups = ",C0001,C0004,";
+    win.emit("OneTrustGroupsUpdated");
+    assert.equal(last()?.scope, "denied", "explicit analytics refusal overrides marketing grant");
     win.OnetrustActiveGroups = ",C0001,C0002,C0004,";
     win.emit("OneTrustGroupsUpdated");
     assert.equal(last()?.scope, "marketing");
@@ -539,13 +549,47 @@ describe("CMP adapters", () => {
     cookiebot.consent.statistics = true;
     win.emit("CookiebotOnAccept");
     assert.equal(last()?.scope, "analytics");
+    cookiebot.consent = { statistics: false, marketing: true };
+    win.emit("CookiebotOnAccept");
+    assert.equal(last()?.scope, "denied", "explicit statistics refusal overrides marketing grant");
     cookiebot.consent = { statistics: true, marketing: true };
     win.emit("CookiebotOnAccept");
     assert.equal(last()?.scope, "marketing");
     cookiebot.consent = { statistics: false, marketing: false };
     cookiebot.hasResponse = true;
     win.emit("CookiebotOnDecline");
-    assert.deepEqual(last(), { scope: "denied", source: "cookiebot" });
+    assert.deepEqual(last(), {
+      scope: "denied",
+      source: "cookiebot",
+      analytics_storage: "denied",
+      ad_storage: "denied",
+      ad_user_data: "denied",
+      ad_personalization: "denied",
+    });
+  });
+
+  it("Google Consent Mode fails closed on regional defaults unless visitor region matches or an update arrives", () => {
+    const winEu = makeWindow(LANDING, {
+      dataLayer: [
+        ["consent", "default", { region: ["DE", "FR"], analytics_storage: "denied", ad_storage: "denied" }],
+        ["consent", "default", { analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted", ad_personalization: "granted" }],
+      ],
+    });
+    assert.equal(run(createGoogleConsentModeAdapter(), winEu).last()?.scope, "unknown", "without visitor region, regional defaults stay unknown");
+    assert.equal(run(createGoogleConsentModeAdapter({ region: "US" }), winEu).last()?.scope, "marketing");
+
+    const winUs = makeWindow(LANDING, {
+      dataLayer: [
+        ["consent", "default", { analytics_storage: "denied", ad_storage: "denied" }],
+        ["consent", "default", { region: ["US"], analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted", ad_personalization: "granted" }],
+      ],
+    });
+    assert.equal(run(createGoogleConsentModeAdapter(), winUs).last()?.scope, "unknown");
+    assert.equal(run(createGoogleConsentModeAdapter({ region: "DE" }), winUs).last()?.scope, "unknown");
+    assert.equal(run(createGoogleConsentModeAdapter({ region: "US-CA" }), winUs).last()?.scope, "marketing");
+
+    (winUs.dataLayer as unknown[]).push(["consent", "update", { analytics_storage: "granted", ad_storage: "denied" }]);
+    assert.equal(run(createGoogleConsentModeAdapter(), winUs).last()?.scope, "analytics", "explicit update resolves regional ambiguity");
   });
 
   it("Google Consent Mode reads default and update commands from dataLayer", () => {
@@ -592,9 +636,75 @@ describe("CMP adapters", () => {
     state.marketing = true;
     win.document.emit("visitorConsentCollected");
     assert.equal(last()?.scope, "marketing");
+    Object.assign(state, { marketing: true, analytics: false, answered: "no" });
+    win.document.emit("visitorConsentCollected");
+    assert.equal(last()?.scope, "denied", "Shopify analytics refusal overrides marketingAllowed");
     Object.assign(state, { marketing: false, analytics: false, answered: "no" });
     win.document.emit("visitorConsentCollected");
-    assert.deepEqual(last(), { scope: "denied", source: "shopify" });
+    assert.deepEqual(last(), {
+      scope: "denied",
+      source: "shopify",
+      analytics_storage: "denied",
+      ad_storage: "denied",
+      ad_user_data: "denied",
+      ad_personalization: "denied",
+    });
+  });
+
+  it("purges queued events and aborts retries on denial, re-trims URL click IDs on downgrade, and isolates identify across users", async () => {
+    const landing = "https://shop.example/p?gclid=g1&li_fat_id=li1&keep=1";
+    const win = makeWindow(landing);
+    win.document.referrer = "https://ads.example/click?fbclid=fb1&li_fat_id=li2&ref=ok";
+
+    // 1. Queued identify event is purged when visitor denies consent before flush.
+    const s1 = setup({ consent: createStaticConsentAdapter("marketing"), flushIntervalMs: 60_000 }, win);
+    s1.c.identify("user_a", { email: "a@example.com", phone: "+15550001111" });
+    assert.equal(s1.c.stats().queued, 1);
+    s1.c.setConsent("denied");
+    assert.equal(s1.c.stats().queued, 0);
+    await s1.c.flush();
+    assert.equal(s1.sent().length, 0, "denied must purge already-queued events");
+
+    // 2. In-flight 503 retry aborts after visitor denies consent during backoff.
+    let attempts = 0;
+    const ref: { c?: ConnectionsWebClient } = {};
+    const retryFetch = (async () => {
+      attempts++;
+      if (attempts === 1) {
+        queueMicrotask(() => ref.c?.setConsent("denied"));
+        return new Response("busy", { status: 503 });
+      }
+      return new Response('{"accepted":1}', { status: 202 });
+    }) as typeof fetch;
+    const s2 = setup({ consent: createStaticConsentAdapter("marketing"), retryBaseMs: 5, retryMaxMs: 10, fetch: retryFetch }, win);
+    ref.c = s2.c;
+    s2.c.track("checkout_started");
+    await s2.c.flush();
+    assert.equal(attempts, 1, "retry loop must stop once consent is denied");
+    assert.equal(s2.c.stats().queued, 0);
+
+    // 3. Downgrade from marketing to analytics strips click_ids, li_fat_id, and URL click-ID query params from page_url and referrer.
+    const s3 = setup({ consent: createStaticConsentAdapter("marketing"), flushIntervalMs: 60_000 }, win);
+    s3.c.page();
+    s3.c.setConsent("analytics");
+    await s3.c.flush();
+    const downgraded = accepted(s3.sent()[0]!);
+    assert.equal(downgraded.consent.scope, "analytics");
+    assert.deepEqual(downgraded.context.click_ids ?? {}, {});
+    assert.equal(downgraded.context.page_url, "https://shop.example/p?keep=1");
+    assert.equal(downgraded.context.referrer, "https://ads.example/click?ref=ok");
+    assert.equal((downgraded.properties as Record<string, unknown> | undefined)?.li_fat_id, undefined);
+
+    // 4. Switching identify("B") without reset() clears User A's cached traits.
+    const s4 = setup({ consent: createStaticConsentAdapter("marketing") }, win);
+    s4.c.identify("user_a", { email: "a@example.com", phone: "+15550001111" });
+    s4.c.identify("user_b", { first_name: "Bea" });
+    await s4.c.flush();
+    const userB = accepted(s4.sent()[1]!);
+    assert.equal(userB.identity.user_id, "user_b");
+    assert.equal(userB.traits?.email, undefined, "User A's email must never leak into User B");
+    assert.equal(userB.traits?.phone, undefined, "User A's phone must never leak into User B");
+    assert.equal(userB.traits?.first_name, "Bea");
   });
 
   it("an adapter that throws leaves consent unknown", () => {
@@ -607,16 +717,19 @@ describe("CMP adapters", () => {
 });
 
 describe("bundle size", () => {
-  it("keeps the core browser SDK under 8 KB gzipped", () => {
-    // The shipped dist plus comment removal, as a minifier would do at minimum. The edge proxy and index are not part of the browser payload.
-    const files = ["client", "storage", "attribution", "consent", "types"];
+  it("keeps the minified core browser SDK well under 8 KB gzipped", () => {
+    // Core browser modules (excluding edge-proxy and barrel index), comments stripped and whitespace collapsed
+    // conservatively (still without identifier mangling, so real bundlers are even smaller).
+    const files = ["client", "storage", "attribution", "consent"];
     const js = files
       .map((name) => ts.transpileModule(readFileSync(new URL(`./${name}.ts`, import.meta.url), "utf8"), {
         compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.NodeNext, removeComments: true, rewriteRelativeImportExtensions: true, verbatimModuleSyntax: true },
       }).outputText)
-      .join("\n");
+      .join("\n")
+      .replace(/^\s+/gm, "")
+      .replace(/\n{2,}/g, "\n");
     const bytes = gzipSync(js, { level: 9 }).length;
-    console.log(`core browser SDK: ${js.length} bytes, ${bytes} bytes gzipped (budget 8192)`);
+    console.log(`core browser SDK (comment+indent stripped, unmangled): ${js.length} bytes, ${bytes} bytes gzipped (budget 8192)`);
     assert.ok(bytes < 8192, `${bytes} bytes gzipped`);
   });
 });

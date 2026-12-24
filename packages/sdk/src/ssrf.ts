@@ -173,7 +173,7 @@ export async function publicDnsProblem(hostname: string, lookupFn: DnsLookupFn =
 }
 
 export type PinnedFetch = typeof fetch & {
-  /** Destroys any idle sockets in this pinned transport's scoped connection pool. */
+  /** Destroys all sockets held by this pinned transport's scoped connection pool. */
   close(): void;
 };
 
@@ -221,6 +221,7 @@ export function createPinnedFetch(
   let scopedHttpAgent: HttpAgent | undefined;
   let scopedHttpsAgent: HttpsAgent | undefined;
   const idleTimers = new WeakMap<object, ReturnType<typeof setTimeout>>();
+  const closeHookedSockets = new WeakSet<object>();
   const clearIdleTimer = (socket: object) => {
     const timer = idleTimers.get(socket);
     if (timer) {
@@ -238,7 +239,10 @@ export function createPinnedFetch(
       }, IDLE_SOCKET_TTL_MS);
       timer.unref();
       idleTimers.set(socket, timer);
-      socket.once("close", () => clearIdleTimer(socket));
+      if (!closeHookedSockets.has(socket)) {
+        closeHookedSockets.add(socket);
+        socket.once("close", () => clearIdleTimer(socket));
+      }
     });
   };
   const getAgent = (isHttps: boolean): HttpAgent => {

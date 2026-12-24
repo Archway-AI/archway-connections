@@ -105,11 +105,15 @@ describe("10x MCP tools", () => {
       ["cdp_evaluate_predictive_triggers", { dry_run: false }],
       ["connections_export_consent_audit", { days: 401 }],
       ["connections_governance_propose", { action_type: "connections.anything", risk_tier: "high", summary: "x" }],
+      ["connections_governance_propose", { action_type: "connections.config.apply", risk_tier: "high", summary: "x", actor_kind: "person" }],
       ["cdp_preview_warehouse_materialize", { connection_ref: "wh", driver: "postgres", audience_id: "a", ir: {}, holdout: { bps: 1, salt: "s" } }],
       ["cdp_preview_warehouse_materialize", { connection_ref: "wh", driver: "bigquery", audience_id: "a", ir: {}, holdout: { bps: 1, salt: "s" }, dry_run: true }],
       ["cdp_profile_decision", { fields: ["traits"] }],
-      ["cdp_profile_decision", { profile_id: "p1", trait_keys: ["Bad-Key"] }],
-      ["cdp_profile_decision", { profile_id: "p1", fields: ["secrets"] }],
+      ["cdp_profile_decision", { profile_id: "not-a-uuid" }],
+      ["cdp_profile_decision", { customer_id: "c".repeat(129) }],
+      ["cdp_profile_decision", { profile_id: UUID, trait_keys: Array.from({ length: 51 }, (_, i) => `k_${i}`) }],
+      ["cdp_profile_decision", { profile_id: UUID, trait_keys: ["Bad-Key"] }],
+      ["cdp_profile_decision", { profile_id: UUID, fields: ["secrets"] }],
     ];
     for (const [name, args] of bad) {
       const res = await h.call(name, { workspace: WS, ...args });

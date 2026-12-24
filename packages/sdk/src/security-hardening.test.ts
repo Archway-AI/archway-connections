@@ -181,11 +181,26 @@ describe("SDK adversarial security hardening", () => {
       assert.equal(seenHost, `hooks.pinned.invalid:${port}`);
       assert.equal(tcpConnections, 2, "createPinnedFetch must open a fresh pinned socket rather than reusing globalAgent keep-alive");
 
-      // Second sequential call on the SAME pinnedA instance safely reuses its scoped keep-alive socket.
-      const resp2 = await pinnedA(`http://hooks.pinned.invalid:${port}/hook-2`, { method: "POST", body: "{}" });
-      assert.equal(resp2.status, 200);
-      assert.equal(await resp2.text(), '{"pinned":true}');
+      // Second sequential call on the SAME pinnedA instance safely reuses its scoped keep-alive socket,
+      // and 35 sequential keep-alive requests must not accumulate close listeners (MaxListenersExceededWarning).
+      const warnings: string[] = [];
+      const onWarning = (w: Error) => warnings.push(`${w.name}:${w.message}`);
+      process.on("warning", onWarning);
+      try {
+        for (let i = 0; i < 35; i++) {
+          const resp = await pinnedA(`http://hooks.pinned.invalid:${port}/hook-${i}`, { method: "POST", body: "{}" });
+          assert.equal(resp.status, 200);
+          assert.equal(await resp.text(), '{"pinned":true}');
+        }
+      } finally {
+        process.off("warning", onWarning);
+      }
       assert.equal(tcpConnections, 2, "sequential calls on the same createPinnedFetch instance should reuse its scoped pinned socket");
+      assert.deepEqual(
+        warnings.filter((w) => w.includes("MaxListenersExceededWarning")),
+        [],
+        `must not leak socket close listeners across keep-alive reuse: ${warnings.join("; ")}`,
+      );
 
       // A separate createPinnedFetch instance must NEVER share sockets with pinnedA or globalAgent.
       const resp3 = await pinnedB(`http://hooks.pinned.invalid:${port}/hook-3`, { method: "POST", body: "{}" });

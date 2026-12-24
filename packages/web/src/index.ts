@@ -8,7 +8,7 @@ export {
   createStaticConsentAdapter,
   scopeFromPurposes,
 } from "./consent.ts";
-export type { AdapterOptions, ConsentAdapter, OneTrustOptions } from "./consent.ts";
+export type { AdapterOptions, ConsentAdapter, GoogleConsentModeOptions, OneTrustOptions } from "./consent.ts";
 export { captureTouch, CLICK_ID_KEYS, mergeTouches, readAdCookies } from "./attribution.ts";
 export { createFirstPartyStore, uuid } from "./storage.ts";
 export type { FirstPartyStore, StoreOptions } from "./storage.ts";

@@ -13,12 +13,12 @@ import type { ProfileDecision } from "./decision-api.ts";
 
 const MAX_DECISION_BODY_BYTES = 16 * 1024;
 
-/** True when `If-None-Match` names the current ETag. A weak tag matches too, as RFC 9110 requires for this header. */
+/** True when `If-None-Match` names the current ETag. A weak tag matches too; wildcard `*` is refused so erased/missing states never short-circuit to 304. */
 function ifNoneMatchHits(header: string | undefined, etag: string): boolean {
   if (!header) return false;
   return header.split(",").some((raw) => {
     const tag = raw.trim();
-    return tag === "*" || tag.replace(/^W\//, "") === etag;
+    return tag !== "*" && tag.replace(/^W\//, "") === etag;
   });
 }
 
@@ -30,7 +30,7 @@ function respond(c: Context, decision: ProfileDecision): Response {
     "x-decision-cache": decision.cache,
     vary: "Authorization, X-Write-Key",
   };
-  if (ifNoneMatchHits(c.req.header("if-none-match"), decision.etag)) return c.body(null, 304, headers);
+  if (resolved && ifNoneMatchHits(c.req.header("if-none-match"), decision.etag)) return c.body(null, 304, headers);
   const { status, ...rest } = decision.state;
   const body = resolved
     ? { status, as_of: decision.as_of, ...rest, cache: { hit: decision.cache === "HIT" } }

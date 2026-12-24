@@ -19,10 +19,10 @@ const post = (path: string, headers: Record<string, string> = {}, body = '{"batc
   new Request(SITE + path, { method: "POST", headers: { "content-type": "application/json", "x-write-key": "wk", ...headers }, body });
 
 describe("first-party collect handler", () => {
-  it("forwards an allowed POST without cookies, with the client IP, and refuses to follow redirects", async () => {
+  it("forwards an allowed POST without cookies or auth by default, ignores spoofed CF-Connecting-IP, and refuses redirects", async () => {
     const f = recorder();
     const handle = createFirstPartyCollectHandler({ upstreamOrigin: "https://collect.archway.example", pathPrefix: "/collect", fetch: f });
-    const res = await handle(post("/collect/v1/batch?x=1", { cookie: "session=secret", "cf-connecting-ip": "203.0.113.9", "user-agent": "UA/1", authorization: "Bearer t", origin: SITE }));
+    const res = await handle(post("/collect/v1/batch?x=1", { cookie: "session=secret", "cf-connecting-ip": "198.51.100.99", "x-real-ip": "203.0.113.9", "user-agent": "UA/1", authorization: "Bearer site-jwt", origin: SITE }));
     assert.equal(res.status, 202);
     assert.deepEqual(await res.json(), { accepted: 1 });
     assert.equal(res.headers.get("set-cookie"), null, "collector cookies never land on the site's domain");
@@ -32,10 +32,21 @@ describe("first-party collect handler", () => {
     assert.equal(call!.init.redirect, "manual");
     assert.equal(call!.headers.get("cookie"), null);
     assert.equal(call!.headers.get("x-write-key"), "wk");
-    assert.equal(call!.headers.get("authorization"), "Bearer t");
+    assert.equal(call!.headers.get("authorization"), null, "site Authorization header must not leak upstream by default");
     assert.equal(call!.headers.get("user-agent"), "UA/1");
-    assert.equal(call!.headers.get("x-forwarded-for"), "203.0.113.9");
+    assert.equal(call!.headers.get("x-forwarded-for"), "203.0.113.9", "CF-Connecting-IP is ignored unless trustCloudflareHeaders is true");
     assert.equal(new TextDecoder().decode(call!.init.body as Uint8Array), '{"batch":[]}');
+
+    const cf = recorder();
+    const cfHandle = createFirstPartyCollectHandler({
+      upstreamOrigin: "https://collect.archway.example",
+      trustCloudflareHeaders: true,
+      forwardAuthorization: true,
+      fetch: cf,
+    });
+    assert.equal((await cfHandle(post("/v1/batch", { "cf-connecting-ip": "198.51.100.77", authorization: "Bearer wk_token" }))).status, 202);
+    assert.equal(cf.calls[0]!.headers.get("x-forwarded-for"), "198.51.100.77");
+    assert.equal(cf.calls[0]!.headers.get("authorization"), "Bearer wk_token");
   });
 
   it("allows only the collection routes and the settings GET", async () => {

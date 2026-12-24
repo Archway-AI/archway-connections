@@ -24,7 +24,7 @@ const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const noNullByte = (value: string): boolean => !value.includes("\0");
 const nonEmptyId = (maxLen: number) => z.string().trim().min(1).max(maxLen).refine(noNullByte);
 /** Raw contact and network identifiers never leave the Decision API, whatever the Data Graph allows. */
-const RAW_PII_KEY_RE = /(?:^|_)(?:email|e_mail|phone|mobile|msisdn|ip|ip_address|ipv4|ipv6)(?:$|_)/i;
+const RAW_PII_KEY_RE = /(?:^|_)(?:email|e_mail|phone|phone_?number|mobile|mobile_?number|msisdn|tel|telephone|ip|ip_address|ipv4|ipv6)(?:$|_)/i;
 const EMAIL_VALUE_RE = /[^\s@]+@[^\s@]+\.[^\s@]+/;
 
 export const ProfileDecisionRequestSchema = z

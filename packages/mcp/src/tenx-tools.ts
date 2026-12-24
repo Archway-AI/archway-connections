@@ -188,15 +188,15 @@ function propertyKeys(properties: Record<string, unknown>): string[] {
 const DECISION_IDENTIFIERS = ["profile_id", "customer_id", "email", "phone", "external_id", "instance_id"] as const;
 const ProfileDecisionInput = z.strictObject({
   workspace: WorkspaceRef,
-  profile_id: z.string().min(1).max(128).optional(),
-  customer_id: z.string().min(1).max(256).optional(),
-  email: z.string().min(3).max(320).optional(),
-  phone: z.string().min(7).max(40).optional(),
-  external_id: z.string().min(1).max(256).optional(),
-  instance_id: z.string().min(1).max(256).optional(),
+  profile_id: ServerUuid.optional(),
+  customer_id: z.string().trim().min(1).max(128).optional(),
+  email: z.string().trim().email().max(320).optional(),
+  phone: z.string().trim().min(7).max(40).optional(),
+  external_id: z.string().trim().min(1).max(128).optional(),
+  instance_id: z.string().trim().min(1).max(128).optional(),
   fields: z.array(z.enum(["traits", "audiences", "scores", "holdouts", "consent"])).min(1).max(5).optional()
     .describe("Sections to return. The server default applies when omitted."),
-  trait_keys: z.array(z.string().refine(isCdpTraitKey, "Invalid trait key")).max(100).optional(),
+  trait_keys: z.array(z.string().refine(isCdpTraitKey, "Invalid trait key")).max(50).optional(),
   bypass_cache: z.boolean().optional(),
 }).refine((input) => DECISION_IDENTIFIERS.some((key) => input[key] !== undefined), "Supply at least one identifier: profile_id, customer_id, email, phone, external_id or instance_id");
 
@@ -230,7 +230,7 @@ const GovernanceProposeInput = z.strictObject({
   summary: z.string().trim().min(1).max(280).describe("What the mutation does. No personal data or secrets: the server refuses them."),
   impact_preview: z.record(z.string().min(1).max(64), z.unknown()).optional().default({})
     .describe("Counts, names and flags the approver needs. No personal data or secrets."),
-  actor_kind: z.enum(["person", "agent"]).optional().default("agent"),
+  actor_kind: z.literal("agent").optional().default("agent"),
   actor_id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/, "Opaque id, never an email").optional().default("connections-mcp"),
   idempotency_key: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$/).optional()
     .describe("Defaults to a digest of the proposal, so the same proposal retried is one ledger action"),

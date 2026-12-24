@@ -204,6 +204,9 @@ CREATE INDEX IF NOT EXISTS journey_runs_profile_active_ix
   ON journey_runs (workspace_id, profile_id)
   WHERE status IN ('running', 'waiting_time', 'waiting_event', 'waiting_delivery', 'awaiting_review');
 
+CREATE INDEX IF NOT EXISTS journey_runs_workspace_profile_ix
+  ON journey_runs (workspace_id, profile_id);
+
 CREATE TABLE IF NOT EXISTS journey_exit_subscriptions (
   workspace_id UUID NOT NULL,
   run_id       UUID NOT NULL,
@@ -226,6 +229,10 @@ CREATE TABLE IF NOT EXISTS journey_run_steps (
   detail       JSONB NOT NULL DEFAULT '{}'::jsonb,
   executed_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE INDEX IF NOT EXISTS journey_run_steps_workspace_run_split_ix
+  ON journey_run_steps (workspace_id, run_id)
+  WHERE outcome = 'random_split';
 
 CREATE TABLE IF NOT EXISTS in_app_campaigns (
   workspace_id           UUID NOT NULL,

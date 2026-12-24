@@ -76,7 +76,7 @@ export type AnalyticsIdentifierField = (typeof ANALYTICS_IDENTIFIER_FIELDS)[numb
 
 // Query parameters that carry the same click ids inside a URL (matched without case; Snapchat sends ScCid). Google's cross-domain `_gl` encodes the gclid cookie.
 export const CLICK_ID_QUERY_PARAMS: ReadonlySet<string> = new Set([
-  "gclid", "gbraid", "wbraid", "dclid", "gclsrc", "_gl", "fbclid", "ttclid", "msclkid", "sccid", "sclid", "epik", "rdt_cid", "twclid", "_kx", "kx", "aleid", "alart",
+  "gclid", "gbraid", "wbraid", "dclid", "gclsrc", "_gl", "fbclid", "ttclid", "msclkid", "li_fat_id", "sccid", "sclid", "epik", "rdt_cid", "twclid", "_kx", "kx", "aleid", "alart",
 ]);
 
 function queryPartName(part: string): string {

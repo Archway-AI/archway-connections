@@ -19,6 +19,8 @@ import type { TestApp } from "./helpers.ts";
 
 const sha256Hex = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
 const INDEX = "cdp_identities_lower_uuid_ix";
+const RUNS_INDEX = "journey_runs_workspace_profile_ix";
+const STEPS_INDEX = "journey_run_steps_workspace_run_split_ix";
 const JOURNAL = JSON.parse(readFileSync(new URL("../migrations/meta/_journal.json", import.meta.url), "utf8")) as {
   entries: { idx: number; when: number; tag: string }[];
 };
@@ -27,8 +29,8 @@ const MIGRATION_0026_SQL = readFileSync(new URL("../migrations/0026_compliance_c
 type PlanNode = { "Node Type": string; "Index Name"?: string; Plans?: PlanNode[] };
 const planNodes = (node: PlanNode): PlanNode[] => [node, ...(node.Plans ?? []).flatMap(planNodes)];
 
-async function indexDef(pool: pg.Pool): Promise<string | undefined> {
-  const res = await pool.query<{ indexdef: string }>("SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND indexname = $1", [INDEX]);
+async function indexDef(pool: pg.Pool, name: string = INDEX): Promise<string | undefined> {
+  const res = await pool.query<{ indexdef: string }>("SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND indexname = $1", [name]);
   return res.rows[0]?.indexdef;
 }
 
@@ -62,12 +64,16 @@ describe("migration 0027_cdp_identities_lower_uuid_idx", () => {
     const t = await createTestDb({ cdpEnabled: true });
     ctx.after(() => t.drop());
     assertIndexShape(await indexDef(t.pool));
+    assert.ok(await indexDef(t.pool, RUNS_INDEX), `${RUNS_INDEX} must exist`);
+    assert.ok(await indexDef(t.pool, STEPS_INDEX), `${STEPS_INDEX} must exist`);
     const fresh = await rlsState(t.pool);
     assert.ok(fresh.rls >= 66, `expected at least 66 RLS tables, got ${fresh.rls}`);
     assert.equal(fresh.forced, fresh.rls);
 
-    // Roll the database back to its 0026 state: no index, no collation, 0026's helper function, no journal row for 0027.
+    // Roll the database back to its 0026 state: no 0027 indexes, no collation, 0026's helper function, no journal row for 0027.
     await t.pool.query(`DROP INDEX ${INDEX}`);
+    await t.pool.query(`DROP INDEX ${RUNS_INDEX}`);
+    await t.pool.query(`DROP INDEX ${STEPS_INDEX}`);
     await t.pool.query("DROP COLLATION IF EXISTS public.archway_ci");
     for (const stmt of MIGRATION_0026_SQL.split("--> statement-breakpoint")) if (stmt.trim()) await t.pool.query(stmt);
     await t.pool.query("DELETE FROM drizzle.__drizzle_migrations WHERE created_at = $1", [1798257600000]);
@@ -75,6 +81,8 @@ describe("migration 0027_cdp_identities_lower_uuid_idx", () => {
 
     await runMigrations(t.runtimeDb);
     assertIndexShape(await indexDef(t.pool));
+    assert.ok(await indexDef(t.pool, RUNS_INDEX), `${RUNS_INDEX} must be restored on upgrade`);
+    assert.ok(await indexDef(t.pool, STEPS_INDEX), `${STEPS_INDEX} must be restored on upgrade`);
     const upgraded = await rlsState(t.pool);
     assert.deepEqual(upgraded, fresh);
     const applied = await t.pool.query<{ n: number }>("SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations");
@@ -90,6 +98,8 @@ describe("migration 0027_cdp_identities_lower_uuid_idx", () => {
 
     await runCdpMigrations(t.runtimeDb);
     assertIndexShape(await indexDef(t.pool));
+    assert.ok(await indexDef(t.pool, RUNS_INDEX), `${RUNS_INDEX} must exist after deferred CDP install`);
+    assert.ok(await indexDef(t.pool, STEPS_INDEX), `${STEPS_INDEX} must exist after deferred CDP install`);
     const state = await rlsState(t.pool);
     assert.equal(state.forced, state.rls);
   });
@@ -611,6 +621,76 @@ describe("Profile & Decisioning API", () => {
     );
     const crossed = await explainIn(runtime.pool, b.workspaceId);
     assert.deepEqual(crossed.found, [], "workspace B's scope cannot read workspace A's identities");
+
+    // Also verify the real unnest(...) JOIN branch used by PROFILE_RESOLVE_SQL uses the 0027 index under NOBYPASSRLS FORCE RLS.
+    const realResolveBranch = `
+      SELECT i.profile_id
+      FROM unnest($2::text[], $3::text[]) WITH ORDINALITY AS q(id_type, id_value_norm, ord)
+      JOIN cdp_identities i
+        ON i.workspace_id = $1::uuid
+       AND i.id_type = q.id_type
+       AND (i.id_value_norm COLLATE public.archway_ci) = (q.id_value_norm COLLATE public.archway_ci)
+      WHERE q.id_type IN ('customer_id', 'external_id')
+        AND i.id_type IN ('customer_id', 'external_id')
+        AND q.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`;
+    const resolveBranchClient = await runtime.pool.connect();
+    try {
+      await resolveBranchClient.query("BEGIN");
+      await resolveBranchClient.query("SELECT set_config('archway.workspace_id', $1, true)", [a.workspaceId]);
+      await resolveBranchClient.query("SET LOCAL enable_seqscan = off");
+      const explainBranch = await resolveBranchClient.query<{ "QUERY PLAN": { Plan: PlanNode }[] }>(
+        `EXPLAIN (FORMAT JSON) ${realResolveBranch}`,
+        [a.workspaceId, ["customer_id"], [uuidCustomer.toUpperCase()]],
+      );
+      const branchRows = await resolveBranchClient.query<{ profile_id: string }>(
+        realResolveBranch,
+        [a.workspaceId, ["customer_id"], [uuidCustomer.toUpperCase()]],
+      );
+      await resolveBranchClient.query("ROLLBACK");
+      assert.deepEqual(branchRows.rows.map((r) => r.profile_id), [created.json.profile_id]);
+      assert.ok(
+        usesIndex(explainBranch.rows[0]!["QUERY PLAN"][0]!.Plan).some((type) => /Index Scan|Index Only Scan/.test(type)),
+        `real PROFILE_RESOLVE_SQL unnest join must use ${INDEX}, got: ${JSON.stringify(explainBranch.rows[0]!["QUERY PLAN"][0]!.Plan)}`,
+      );
+    } finally {
+      resolveBranchClient.release();
+    }
+
+    // Verify the real holdout query (journey_runs + journey_run_steps) uses the new 0027 indexes under NOBYPASSRLS FORCE RLS.
+    const holdoutSql = `
+      SELECT DISTINCT ON (r.journey_id, s.node_id)
+        r.journey_id::text AS journey_id, s.node_id AS split_node_id, s.executed_at AS assigned_at
+      FROM journey_runs r
+      JOIN journeys j ON j.workspace_id = r.workspace_id AND j.journey_id = r.journey_id AND j.status = 'active'
+      JOIN journey_run_steps s ON s.workspace_id = r.workspace_id AND s.run_id = r.run_id
+       AND s.outcome = 'random_split' AND jsonb_typeof(s.detail -> 'is_holdout') = 'boolean'
+      WHERE r.workspace_id = $1::uuid AND r.profile_id = $2::uuid
+      ORDER BY r.journey_id, s.node_id, s.executed_at, s.step_log_id`;
+    await t.pool.query("ANALYZE journey_runs");
+    await t.pool.query("ANALYZE journey_run_steps");
+    const holdoutClient = await runtime.pool.connect();
+    try {
+      await holdoutClient.query("BEGIN");
+      await holdoutClient.query("SELECT set_config('archway.workspace_id', $1, true)", [a.workspaceId]);
+      await holdoutClient.query("SET LOCAL enable_seqscan = off");
+      const explainHoldout = await holdoutClient.query<{ "QUERY PLAN": { Plan: PlanNode }[] }>(`EXPLAIN (FORMAT JSON) ${holdoutSql}`, [a.workspaceId, profileA]);
+      await holdoutClient.query("ROLLBACK");
+      const usedIndexes = new Set(planNodes(explainHoldout.rows[0]!["QUERY PLAN"][0]!.Plan).map((n) => n["Index Name"]).filter(Boolean));
+      assert.ok(usedIndexes.has(RUNS_INDEX) || usedIndexes.has("journey_runs_profile_active_ix"), `holdout lookup must index journey_runs, used: ${[...usedIndexes].join(", ")}`);
+      assert.ok(usedIndexes.has(STEPS_INDEX), `holdout lookup must index journey_run_steps via ${STEPS_INDEX}, used: ${[...usedIndexes].join(", ")}`);
+    } finally {
+      holdoutClient.release();
+    }
+
+    // Wildcard If-None-Match: * must never turn missing/erased responses into 304 Not Modified.
+    const notFoundWildcard = await t.call("POST", `/admin/v1/workspaces/${a.slug}/cdp/profiles/decision`, {
+      admin: true,
+      body: { customer_id: "never_existed_wildcard" },
+      headers: { "if-none-match": "*" },
+    });
+    assert.equal(notFoundWildcard.status, 200);
+    assert.equal(notFoundWildcard.json.status, "not_found");
 
     // The whole decision path runs as this role.
     const deps: Deps = {
