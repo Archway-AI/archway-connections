@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { describe, it } from "node:test";
 import {
   createPinnedFetch,
@@ -137,21 +137,48 @@ describe("SDK adversarial security hardening", () => {
       ],
     });
     let seenHost = "";
+    let tcpConnections = 0;
     const srv = createServer((req, res) => {
       seenHost = String(req.headers.host ?? "");
       res.writeHead(200, { "content-type": "application/json" });
       res.end('{"pinned":true}');
     });
+    srv.on("connection", () => { tcpConnections += 1; });
     await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
     try {
       const port = (srv.address() as { port: number }).port;
+      // Warm http.globalAgent with a keep-alive socket for hooks.pinned.invalid:port; createPinnedFetch must NOT reuse it.
+      await new Promise<void>((resolve, reject) => {
+        const warm = httpRequest(
+          {
+            hostname: "hooks.pinned.invalid",
+            port,
+            path: "/warm",
+            headers: { connection: "keep-alive" },
+            lookup: ((_h: string, opts: unknown, cb?: unknown) => {
+              if (typeof opts === "function") (opts as (err: null, addr: string, fam: number) => void)(null, "127.0.0.1", 4);
+              else (cb as (err: null, recs: { address: string; family: number }[]) => void)(null, [{ address: "127.0.0.1", family: 4 }]);
+            }) as never,
+          },
+          (res) => {
+            res.resume();
+            res.once("end", resolve);
+          },
+        );
+        warm.once("error", reject);
+        warm.end();
+      });
+      assert.equal(tcpConnections, 1);
+
       const pinned = createPinnedFetch("hooks.pinned.invalid", [{ address: "127.0.0.1", family: 4 }]);
       const resp = await pinned(`http://hooks.pinned.invalid:${port}/hook`, { method: "POST", body: "{}" });
       assert.equal(resp.status, 200);
       assert.equal(await resp.text(), '{"pinned":true}');
       assert.equal(seenHost, `hooks.pinned.invalid:${port}`);
+      assert.equal(tcpConnections, 2, "createPinnedFetch must open a fresh pinned socket rather than reusing globalAgent keep-alive");
       await assert.rejects(() => pinned(`http://other.invalid:${port}/hook`), /mismatched hostname/);
     } finally {
+      srv.closeAllConnections();
       await new Promise<void>((r) => srv.close(() => r()));
     }
   });
