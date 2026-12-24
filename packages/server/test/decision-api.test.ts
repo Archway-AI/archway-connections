@@ -506,6 +506,132 @@ describe("Profile & Decisioning API", () => {
     assert.equal(afterDoi.headers.get("x-decision-cache"), "MISS");
     assert.equal(afterDoi.json.consent["email:marketing"], "subscribed");
     assert.equal("objects" in afterDoi.json, false);
+
+    // Seed a real linked custom-object record: /cdp/profiles/resolve returns it, while Decision API omits it and skips scanning it.
+    const petTypeId = randomUUID();
+    await t.pool.query(
+      "INSERT INTO cdp_custom_object_types (workspace_id, object_type_id, slug, name) VALUES ($1, $2, 'pets', 'Pets')",
+      [wb.workspaceId, petTypeId],
+    );
+    await t.pool.query(
+      "INSERT INTO cdp_custom_object_records (workspace_id, object_type_id, record_id, profile_id, attributes) VALUES ($1, $2, 'pet-1', $3, $4::jsonb)",
+      [wb.workspaceId, petTypeId, doiProfileId, JSON.stringify({ pet_name: "Mochi", species: "dog" })],
+    );
+    const resolvedWithObj = await t.call("POST", `${baseB}/profiles/resolve`, { admin: true, body: { customer_id: "doi_cust" } });
+    assert.equal(resolvedWithObj.status, 200, resolvedWithObj.text);
+    assert.equal(resolvedWithObj.json.profile.objects.pets[0].attributes.pet_name, "Mochi");
+    const decisionWithSeededObj = await decide(wb.slug, { customer_id: "doi_cust", bypass_cache: true });
+    assert.equal(decisionWithSeededObj.status, 200);
+    assert.equal("objects" in decisionWithSeededObj.json, false);
+    assert.doesNotMatch(decisionWithSeededObj.text, /Mochi/);
+
+    // PATCH, admin consent write, endpoint suppression, and profile merge invalidate Decision API cache immediately ({ settle: false }).
+    // Cache is already warm from `afterDoi` (`bypass_cache: true` above bypassed without evicting).
+    assert.equal((await decide(wb.slug, { customer_id: "doi_cust" })).headers.get("x-decision-cache"), "HIT");
+    const patched = await t.call("PATCH", `${baseB}/profiles/${doiProfileId}`, {
+      admin: true,
+      body: { ops: [{ op: "set", key: "tier", value: "diamond" }] },
+    });
+    assert.equal(patched.status, 200, patched.text);
+    const afterPatch = await decide(wb.slug, { customer_id: "doi_cust" });
+    assert.equal(afterPatch.headers.get("x-decision-cache"), "MISS");
+    assert.equal(afterPatch.json.traits.tier, "diamond");
+    assert.equal((await decide(wb.slug, { customer_id: "doi_cust" })).headers.get("x-decision-cache"), "HIT");
+
+    const adminConsent = await t.call("POST", `${baseB}/profiles/${doiProfileId}/consent`, {
+      admin: true,
+      body: { channel: "email", purpose: "marketing", status: "unsubscribed" },
+    });
+    assert.equal(adminConsent.status, 201, adminConsent.text);
+    const afterAdminConsent = await decide(wb.slug, { customer_id: "doi_cust" });
+    assert.equal(afterAdminConsent.headers.get("x-decision-cache"), "MISS");
+    assert.equal(afterAdminConsent.json.consent["email:marketing"], "unsubscribed");
+    assert.equal((await decide(wb.slug, { customer_id: "doi_cust" })).headers.get("x-decision-cache"), "HIT");
+
+    const epWrite = await t.call("POST", `${baseB}/profiles/${doiProfileId}/endpoints`, {
+      admin: true,
+      body: { channel: "email", address_or_token: "doi@example.test", status: "suppressed" },
+    });
+    assert.equal(epWrite.status, 201, epWrite.text);
+    const afterEp = await decide(wb.slug, { customer_id: "doi_cust" });
+    assert.equal(afterEp.headers.get("x-decision-cache"), "MISS");
+    assert.equal(afterEp.json.consent["email:marketing"], "suppressed");
+    assert.equal((await decide(wb.slug, { customer_id: "doi_cust" })).headers.get("x-decision-cache"), "HIT");
+
+    const dupCreated = await t.call("POST", `${baseB}/profiles`, { admin: true, body: { customer_id: "doi_dup", attributes: { tier: "bronze" } } });
+    assert.equal(dupCreated.status, 201, dupCreated.text);
+    assert.equal((await decide(wb.slug, { customer_id: "doi_dup" })).headers.get("x-decision-cache"), "MISS");
+    assert.equal((await decide(wb.slug, { customer_id: "doi_dup" })).headers.get("x-decision-cache"), "HIT");
+    const merged = await t.call("POST", `${baseB}/profiles/merge`, {
+      admin: true,
+      body: { from_profile_id: dupCreated.json.profile_id, to_profile_id: doiProfileId },
+    });
+    assert.equal(merged.status, 201, merged.text);
+    const afterMerge = await decide(wb.slug, { customer_id: "doi_dup" });
+    assert.equal(afterMerge.headers.get("x-decision-cache"), "MISS");
+    assert.equal(afterMerge.json.profile_id, doiProfileId);
+
+    // Event-path channel projection opt-out (message_unsubscribed) invalidates the Decision API cache immediately.
+    const wOpt = await seedWorkspace(t, { slug: "decision-event-optout", scope: "marketing" });
+    const optProfile = await t.call("POST", `/admin/v1/workspaces/${wOpt.slug}/cdp/profiles`, {
+      admin: true,
+      body: {
+        customer_id: "opt_cust",
+        email: "opt@example.test",
+        consent: [{ channel: "email", purpose: "marketing", status: "subscribed", effective_at: "2026-12-01T00:00:00.000Z" }],
+      },
+    });
+    assert.equal(optProfile.status, 201, optProfile.text);
+    assert.equal((await decide(wOpt.slug, { customer_id: "opt_cust" })).headers.get("x-decision-cache"), "MISS");
+    const warmOpt = await decide(wOpt.slug, { customer_id: "opt_cust" });
+    assert.equal(warmOpt.headers.get("x-decision-cache"), "HIT");
+    assert.equal(warmOpt.json.consent["email:marketing"], "subscribed");
+    const unsubEvent = await t.call("POST", "/v1/batch", {
+      key: wOpt.writeKey,
+      body: {
+        batch: [{
+          event_id: "ev_unsub_0001",
+          event_name: "message_unsubscribed",
+          occurred_at: clock.toISOString(),
+          identity: { user_id: "opt_cust" },
+          consent: { scope: "marketing" },
+          properties: { channel: "email" },
+        }],
+      },
+    });
+    assert.equal(unsubEvent.status, 202, unsubEvent.text);
+    const afterUnsub = await decide(wOpt.slug, { customer_id: "opt_cust" });
+    assert.equal(afterUnsub.headers.get("x-decision-cache"), "MISS");
+    assert.equal(afterUnsub.json.consent["email:marketing"], "unsubscribed");
+
+    // Legacy bare 10-digit phone hash lookup + cross-process erasure refusal on Decision API.
+    const wPhone = await seedWorkspace(t, { slug: "decision-legacy-phone", scope: "marketing" });
+    const legacyProfile = await t.call("POST", `/admin/v1/workspaces/${wPhone.slug}/cdp/profiles`, {
+      admin: true,
+      body: { customer_id: "legacy_phone_cust", attributes: { tier: "gold" } },
+    });
+    assert.equal(legacyProfile.status, 201, legacyProfile.text);
+    const legacyPid = legacyProfile.json.profile_id as string;
+    const legacyTenDigitHash = sha256Hex("4155550199");
+    await t.pool.query(
+      "INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority) VALUES ($1, 'phone_hash', $2, $3, 30)",
+      [wPhone.workspaceId, legacyTenDigitHash, legacyPid],
+    );
+    const firstPhone = await decide(wPhone.slug, { phone: "+1 (415) 555-0199" });
+    assert.equal(firstPhone.status, 200);
+    assert.equal(firstPhone.headers.get("x-decision-cache"), "MISS");
+    assert.equal(firstPhone.json.status, "resolved");
+    assert.equal(firstPhone.json.profile_id, legacyPid);
+    assert.equal(firstPhone.json.matched_by.id_type, "phone_hash");
+    assert.equal(firstPhone.json.matched_by.id_value_norm, legacyTenDigitHash);
+    assert.equal((await decide(wPhone.slug, { phone: "+1 (415) 555-0199" })).headers.get("x-decision-cache"), "HIT");
+    // Another process writes an erasure tombstone under the legacy bare 10-digit phone hash.
+    await t.db.execute(sql`INSERT INTO privacy_erasure_tombstones (workspace_id, person_key_hash, request_id)
+      VALUES (${wPhone.workspaceId}::uuid, ${erasureHashOf(`ph:${legacyTenDigitHash}`)}, 'other-process-legacy-phone')`);
+    const erasedPhone = await decide(wPhone.slug, { phone: "+1 (415) 555-0199" });
+    assert.equal(erasedPhone.status, 200);
+    assert.equal(erasedPhone.json.status, "erased");
+    assert.equal(erasedPhone.headers.get("x-decision-cache"), "MISS");
   });
 
   it("refuses a cached decision once a tombstone exists, also when another process wrote it", async () => {
@@ -673,7 +799,7 @@ describe("Profile & Decisioning API", () => {
     const crossed = await explainIn(runtime.pool, b.workspaceId);
     assert.deepEqual(crossed.found, [], "workspace B's scope cannot read workspace A's identities");
 
-    // Verify the REAL imported PROFILE_RESOLVE_SQL (all 12 parameters) plans cdp_identities_lower_uuid_ix under NOBYPASSRLS FORCE RLS.
+    // Verify the REAL imported PROFILE_RESOLVE_SQL (all 13 parameters, include_objects = false) plans cdp_identities_lower_uuid_ix under NOBYPASSRLS FORCE RLS.
     // Note: enable_seqscan = off proves index eligibility on small 400-row fixtures (non-leakproof lower() fails even with enable_seqscan = off).
     const resolveClient = await runtime.pool.connect();
     try {
@@ -681,14 +807,21 @@ describe("Profile & Decisioning API", () => {
       await resolveClient.query("SELECT set_config('archway.workspace_id', $1, true)", [a.workspaceId]);
       await resolveClient.query("SET LOCAL enable_seqscan = off");
       const explainResolve = await resolveClient.query<{ "QUERY PLAN": { Plan: PlanNode }[] }>(
-        `EXPLAIN (FORMAT JSON) ${PROFILE_RESOLVE_SQL}`,
-        [a.workspaceId, null, [], [], ["customer_id"], [uuidCustomer.toUpperCase()], null, null, [], clock.toISOString(), false, 10],
+        `EXPLAIN (ANALYZE, FORMAT JSON) ${PROFILE_RESOLVE_SQL}`,
+        [a.workspaceId, null, [], [], ["customer_id"], [uuidCustomer.toUpperCase()], null, null, [], clock.toISOString(), false, 10, false],
       );
       await resolveClient.query("ROLLBACK");
+      const resolvePlan = explainResolve.rows[0]!["QUERY PLAN"][0]!.Plan;
       assert.ok(
-        usesIndex(explainResolve.rows[0]!["QUERY PLAN"][0]!.Plan).some((type) => /Index Scan|Index Only Scan/.test(type)),
-        `real PROFILE_RESOLVE_SQL must be eligible for ${INDEX} under NOBYPASSRLS FORCE RLS, got: ${JSON.stringify(explainResolve.rows[0]!["QUERY PLAN"][0]!.Plan)}`,
+        usesIndex(resolvePlan).some((type) => /Index Scan|Index Only Scan/.test(type)),
+        `real PROFILE_RESOLVE_SQL must be eligible for ${INDEX} under NOBYPASSRLS FORCE RLS, got: ${JSON.stringify(resolvePlan)}`,
       );
+      const customObjExecuted = planNodes(resolvePlan).some((n) => {
+        const rec = n as Record<string, unknown>;
+        return (rec["Relation Name"] === "cdp_custom_object_records" || rec["Relation Name"] === "cdp_custom_object_types")
+          && Number(rec["Actual Loops"] ?? 0) > 0;
+      });
+      assert.equal(customObjExecuted, false, "include_objects=false must execute zero loops on custom object tables");
     } finally {
       resolveClient.release();
     }

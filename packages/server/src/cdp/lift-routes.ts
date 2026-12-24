@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import { buildJourneyHoldoutLiftReport, DEFAULT_MIN_PROFILES_PER_ARM, evaluateTraitAccess } from "@archwayai/connections-cdp";
-import type { HoldoutArmRevenue, JourneyHoldoutLiftReport } from "@archwayai/connections-cdp";
+import { buildJourneyHoldoutLiftReport, DEFAULT_MIN_PROFILES_PER_ARM, evaluateTraitAccess, JourneyGraphSchema } from "@archwayai/connections-cdp";
+import type { CupedCovariates, HoldoutArmRevenue, JourneyHoldoutLiftReport } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
@@ -19,6 +19,9 @@ export const LiftOptionsSchema = z.strictObject({
   minProfilesPerArm: z.coerce.number().int().min(2).max(1_000_000).default(DEFAULT_MIN_PROFILES_PER_ARM),
   asOf: instant.optional(),
   splitNodeId: z.string().min(1).max(128).optional(),
+  cupedLookbackDays: z.coerce.number().int().min(1).max(365).optional(),
+  expectedHoldoutShare: z.coerce.number().gt(0).lt(1).optional(),
+  sequentialAlpha: z.coerce.number().min(0.001).max(0.25).default(0.05),
 });
 
 export class LiftInputError extends Error {
@@ -31,7 +34,30 @@ export class LiftInputError extends Error {
   }
 }
 
-type ArmRow = { is_holdout: boolean; profiles: number; converters: number; gross: string; refunds: string; net: string; variance: number };
+type ArmRow = {
+  is_holdout: boolean;
+  profiles: number;
+  converters: number;
+  gross: string;
+  refunds: string;
+  net: string;
+  variance: number;
+  pre_mean: number;
+  pre_variance: number;
+  covariance: number;
+};
+
+function expectedHoldoutShareFromGraph(graphJson: unknown, splitNodeId: string | null): number | undefined {
+  if (!splitNodeId || !graphJson) return undefined;
+  const parsed = JourneyGraphSchema.safeParse(graphJson);
+  if (!parsed.success) return undefined;
+  const node = parsed.data.nodes.find((n) => n.type === "random_split" && n.id === splitNodeId);
+  if (!node || node.type !== "random_split") return undefined;
+  const totalWeight = node.arms.reduce((sum, a) => sum + a.weightPct, 0);
+  const holdoutWeight = node.arms.filter((a) => a.isHoldout).reduce((sum, a) => sum + a.weightPct, 0);
+  if (totalWeight <= 0 || holdoutWeight <= 0 || holdoutWeight >= totalWeight) return undefined;
+  return holdoutWeight / totalWeight;
+}
 
 /**
  * Verified net revenue per profile in each `random_split` arm of a journey. When a journey contains multiple
@@ -39,15 +65,17 @@ type ArmRow = { is_holdout: boolean; profiles: number; converters: number; gross
  * throws `LiftInputError("ambiguous_split_node")`. A profile's first assignment at the selected split node is its
  * enrollment. Revenue counts verified (`source_trust >= 2`) purchases in the report currency from enrollment until
  * `windowDays` later, less verified refunds of those orders in the same window, with each order's net floored at
- * zero. Suppressed and erased profiles are left out. Returns null for an unknown journey.
+ * zero. When `cupedLookbackDays` is supplied, pre-period verified net revenue over `[enrolled_at - lookback, enrolled_at)`
+ * drives CUPED variance reduction. Suppressed and erased profiles are left out. Returns null for an unknown journey.
  */
 export async function computeJourneyHoldoutLift(
   deps: Deps, workspaceId: string, journeyId: string, options: z.output<typeof LiftOptionsSchema>,
 ): Promise<JourneyHoldoutLiftReport | null> {
   const asOf = options.asOf ?? nowOf(deps).toISOString();
   const splitNodeId = options.splitNodeId ?? null;
+  const cupedLookbackDays = options.cupedLookbackDays ?? 0;
   const result = await runWithWorkspaceScope(workspaceId, () =>
-    deps.db.execute<{ journey_found: boolean; split_nodes: string[]; arms: ArmRow[] | null; suppressed: number; erased: number }>(sql`
+    deps.db.execute<{ journey_found: boolean; split_nodes: string[]; arms: ArmRow[] | null; suppressed: number; erased: number; graph_json: unknown }>(sql`
     WITH split_steps AS (
       SELECT r.profile_id, s.node_id, (s.detail ->> 'is_holdout')::boolean AS is_holdout,
         s.executed_at, s.step_log_id
@@ -74,6 +102,7 @@ export async function computeJourneyHoldoutLift(
       LEFT JOIN cdp_profiles p ON p.workspace_id = ${workspaceId}::uuid AND p.profile_id = a.profile_id
     ), enrolled AS MATERIALIZED (
       SELECT profile_id, is_holdout, enrolled_at,
+        enrolled_at - make_interval(days => ${cupedLookbackDays}::int) AS pre_window_start,
         least(enrolled_at + make_interval(days => ${options.windowDays}::int), ${asOf}::timestamptz) AS window_end
       FROM classified WHERE NOT erased AND NOT suppressed
     ), first_purchases AS (
@@ -113,19 +142,58 @@ export async function computeJourneyHoldoutLift(
         sum(greatest(amount, 0)) FILTER (WHERE NOT snapshot), max(amount) FILTER (WHERE snapshot), 0
       ) AS refunded
       FROM refund_events GROUP BY profile_id, order_key
+    ), pre_purchases AS (
+      SELECT f.profile_id, f.order_key, f.order_id, f.purchased_at, n.enrolled_at, (f.value #>> '{}')::numeric AS gross
+      FROM first_purchases f JOIN enrolled n USING (profile_id)
+      WHERE ${cupedLookbackDays}::int > 0
+        AND f.purchased_at >= n.pre_window_start AND f.purchased_at < n.enrolled_at
+        AND f.currency = ${options.currency}
+        AND jsonb_typeof(f.value) = 'number' AND (f.value #>> '{}') ~ '^[0-9]{1,16}$'
+    ), pre_refund_events AS (
+      SELECT DISTINCT ON (p.profile_id, p.order_key, coalesce(nullif(e.properties ->> 'refund_id', ''), e.event_id))
+        p.profile_id, p.order_key,
+        CASE WHEN jsonb_typeof(e.properties -> 'refund_minor') = 'number' AND (e.properties ->> 'refund_minor') ~ '^[0-9]{1,16}$'
+             THEN (e.properties ->> 'refund_minor')::numeric
+             ELSE (e.properties ->> 'value_minor')::numeric END AS amount,
+        coalesce(jsonb_typeof(e.properties -> 'cumulative_refund_minor') = 'number'
+          AND e.properties -> 'cumulative_refund_minor' = e.properties -> 'value_minor'
+          AND NOT e.properties ? 'refund_minor', false) AS snapshot
+      FROM pre_purchases p
+      JOIN cdp_events e ON e.workspace_id = ${workspaceId}::uuid AND e.profile_id = p.profile_id
+        AND e.event_name = 'refund' AND e.source_trust >= 2 AND e.properties ->> 'order_id' = p.order_id
+        AND e.effective_at >= p.purchased_at AND e.effective_at < p.enrolled_at
+      WHERE e.properties ->> 'currency' = ${options.currency} AND jsonb_typeof(e.properties -> 'value_minor') = 'number'
+      ORDER BY p.profile_id, p.order_key, coalesce(nullif(e.properties ->> 'refund_id', ''), e.event_id),
+        e.effective_at DESC, e.event_id DESC
+    ), pre_order_refunds AS (
+      SELECT profile_id, order_key, greatest(
+        sum(greatest(amount, 0)) FILTER (WHERE NOT snapshot), max(amount) FILTER (WHERE snapshot), 0
+      ) AS refunded
+      FROM pre_refund_events GROUP BY profile_id, order_key
+    ), per_profile_pre AS (
+      SELECT p.profile_id,
+        coalesce(sum(p.gross - least(coalesce(r.refunded, 0), p.gross)), 0) AS pre_net
+      FROM pre_purchases p
+      LEFT JOIN pre_order_refunds r USING (profile_id, order_key)
+      GROUP BY p.profile_id
     ), per_profile AS (
       SELECT n.profile_id, n.is_holdout,
         coalesce(sum(p.gross), 0) AS gross,
         coalesce(sum(least(coalesce(r.refunded, 0), p.gross)), 0) AS refunds,
-        coalesce(sum(p.gross - least(coalesce(r.refunded, 0), p.gross)), 0) AS net
+        coalesce(sum(p.gross - least(coalesce(r.refunded, 0), p.gross)), 0) AS net,
+        coalesce(max(pp.pre_net), 0) AS pre_net
       FROM enrolled n
       LEFT JOIN purchases p USING (profile_id)
       LEFT JOIN order_refunds r USING (profile_id, order_key)
+      LEFT JOIN per_profile_pre pp USING (profile_id)
       GROUP BY n.profile_id, n.is_holdout
     ), arms AS (
       SELECT is_holdout, count(*)::int AS profiles, count(*) FILTER (WHERE net > 0)::int AS converters,
         sum(gross)::text AS gross, sum(refunds)::text AS refunds, sum(net)::text AS net,
-        coalesce(var_samp(net), 0)::float8 AS variance
+        coalesce(var_samp(net), 0)::float8 AS variance,
+        coalesce(avg(pre_net), 0)::float8 AS pre_mean,
+        coalesce(var_samp(pre_net), 0)::float8 AS pre_variance,
+        coalesce(covar_samp(net, pre_net), 0)::float8 AS covariance
       FROM per_profile GROUP BY is_holdout
     )
     SELECT EXISTS (
@@ -134,7 +202,10 @@ export async function computeJourneyHoldoutLift(
       coalesce((SELECT array_agg(node_id ORDER BY node_id) FROM split_nodes), ARRAY[]::text[]) AS split_nodes,
       (SELECT jsonb_agg(arms) FROM arms) AS arms,
       (SELECT count(*) FILTER (WHERE suppressed AND NOT erased) FROM classified)::int AS suppressed,
-      (SELECT count(*) FILTER (WHERE erased) FROM classified)::int AS erased
+      (SELECT count(*) FILTER (WHERE erased) FROM classified)::int AS erased,
+      (SELECT jv.graph_json FROM journey_versions jv
+       WHERE jv.workspace_id = ${workspaceId}::uuid AND jv.journey_id = ${journeyId}::uuid
+       ORDER BY jv.version_num DESC LIMIT 1) AS graph_json
   `),
   );
   const row = result.rows[0]!;
@@ -143,17 +214,31 @@ export async function computeJourneyHoldoutLift(
     throw new LiftInputError("ambiguous_split_node", row.split_nodes);
   }
   const resolvedSplitNodeId = splitNodeId ?? (row.split_nodes.length === 1 ? row.split_nodes[0]! : null);
+  const foundArm = (isHoldout: boolean) => row.arms?.find((a) => a.is_holdout === isHoldout);
   const arm = (isHoldout: boolean): HoldoutArmRevenue => {
-    const found = row.arms?.find((a) => a.is_holdout === isHoldout);
+    const found = foundArm(isHoldout);
     return {
       profiles: found?.profiles ?? 0, converters: found?.converters ?? 0,
       grossRevenueMinor: Number(found?.gross ?? 0), refundsMinor: Number(found?.refunds ?? 0),
       netRevenueMinor: Number(found?.net ?? 0), netRevenueVariance: found?.variance ?? 0,
     };
   };
+  const cuped: (CupedCovariates & { lookbackDays: number }) | undefined = options.cupedLookbackDays ? {
+    lookbackDays: options.cupedLookbackDays,
+    treatmentPreMean: foundArm(false)?.pre_mean ?? 0,
+    holdoutPreMean: foundArm(true)?.pre_mean ?? 0,
+    treatmentPreVariance: foundArm(false)?.pre_variance ?? 0,
+    holdoutPreVariance: foundArm(true)?.pre_variance ?? 0,
+    treatmentCovariance: foundArm(false)?.covariance ?? 0,
+    holdoutCovariance: foundArm(true)?.covariance ?? 0,
+  } : undefined;
+  const expectedHoldoutShare = options.expectedHoldoutShare ?? expectedHoldoutShareFromGraph(row.graph_json, resolvedSplitNodeId);
   return buildJourneyHoldoutLiftReport({
     journeyId, splitNodeId: resolvedSplitNodeId, currency: options.currency, windowDays: options.windowDays, asOf, minProfilesPerArm: options.minProfilesPerArm,
     treatment: arm(false), holdout: arm(true), excluded: { suppressed: row.suppressed, erased: row.erased },
+    ...(cuped ? { cuped } : {}),
+    ...(expectedHoldoutShare !== undefined ? { expectedHoldoutShare } : {}),
+    sequentialAlpha: options.sequentialAlpha,
   });
 }
 

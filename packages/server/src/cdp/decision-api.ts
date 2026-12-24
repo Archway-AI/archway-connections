@@ -311,6 +311,7 @@ export async function decideProfile(deps: Deps, workspaceId: string, input: Prof
     ...(input.instance_id !== undefined ? { instance_id: input.instance_id } : {}),
     include_events: false,
     events_limit: 1,
+    include_objects: false,
   });
 
   if (resolved.status !== "resolved") {

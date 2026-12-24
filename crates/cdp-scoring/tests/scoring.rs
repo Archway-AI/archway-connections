@@ -345,3 +345,87 @@ fn holdout_lift_matches_closed_form_tests() {
     assert_eq!(hostile.treatment_conversion_rate, None);
     assert_eq!(hostile.holdout_conversion_rate, Some(1.));
 }
+
+#[test]
+fn advanced_holdout_lift_supports_cuped_msprt_and_srm() {
+    // High pre/post correlation (r = 0.8 => 64% variance reduction).
+    let t = arm(500., 90., 550_000., 1_000_000.);
+    let h = arm(500., 70., 500_000., 1_000_000.);
+    let cuped_in = CupedCovariates {
+        treatment_pre_mean: 900.,
+        holdout_pre_mean: 900.,
+        treatment_pre_variance: 1_000_000.,
+        holdout_pre_variance: 1_000_000.,
+        treatment_covariance: 800_000.,
+        holdout_covariance: 800_000.,
+    };
+    let adv = compute_advanced_holdout_lift(
+        t,
+        h,
+        AdvancedLiftOptions {
+            min_profiles_per_arm: 100.,
+            cuped: Some(cuped_in),
+            expected_holdout_share: Some(0.5),
+            sequential_alpha: Some(0.05),
+            conversion_mixing_variance: None,
+            revenue_mixing_variance: None,
+        },
+    );
+    let srm = adv.srm.unwrap();
+    assert!(!srm.detected);
+    close(srm.chi_squared, 0., 1e-12);
+    close(srm.p_value, 1., 1e-12);
+
+    let cuped = adv.cuped.unwrap();
+    close(cuped.theta, 0.8, 1e-12);
+    close(cuped.variance_reduction_pct, 64., 1e-9);
+    close(cuped.adjusted_lift, 100., 1e-12);
+    assert!(cuped.adjusted_p_value < adv.base.revenue_per_user_p_value.unwrap());
+    assert!(cuped.adjusted_significant);
+
+    // mSPRT duality: p < alpha iff 0 is strictly outside the confidence sequence.
+    let seq_rev = adv.sequential_revenue.unwrap();
+    assert!(seq_rev.always_valid_p_value > 0. && seq_rev.always_valid_p_value <= 1.);
+    assert_eq!(
+        seq_rev.always_valid_p_value < 0.05,
+        seq_rev.confidence_sequence.0 > 0. || seq_rev.confidence_sequence.1 < 0.
+    );
+
+    // Severe SRM (600 vs 400 when 50/50 expected => chi2 = 40, p < 1e-9) fires and suppresses significance.
+    let skewed = compute_advanced_holdout_lift(
+        arm(600., 150., 600_000., 1_000_000.),
+        arm(400., 40., 200_000., 1_000_000.),
+        AdvancedLiftOptions {
+            min_profiles_per_arm: 100.,
+            cuped: Some(cuped_in),
+            expected_holdout_share: Some(0.5),
+            sequential_alpha: Some(0.05),
+            conversion_mixing_variance: None,
+            revenue_mixing_variance: None,
+        },
+    );
+    let srm_bad = skewed.srm.unwrap();
+    close(srm_bad.chi_squared, 40., 1e-12);
+    assert!(srm_bad.p_value < 1e-9);
+    assert!(srm_bad.detected);
+    assert!(!skewed.base.conversion_significant);
+    assert!(!skewed.base.revenue_per_user_significant);
+    assert!(!skewed.cuped.unwrap().adjusted_significant);
+    assert!(!skewed.sequential_revenue.unwrap().significant);
+
+    // Impossible covariance exceeding Cauchy-Schwarz bound clamps safely to zero adjusted variance without NaN.
+    let clamped = compute_advanced_holdout_lift(
+        arm(200., 20., 100_000., 500_000.),
+        arm(200., 20., 100_000., 500_000.),
+        AdvancedLiftOptions {
+            min_profiles_per_arm: 100.,
+            cuped: Some(cuped_in),
+            expected_holdout_share: Some(0.5),
+            sequential_alpha: Some(0.05),
+            conversion_mixing_variance: None,
+            revenue_mixing_variance: None,
+        },
+    );
+    close(clamped.cuped.unwrap().variance_reduction_pct, 100., 1e-9);
+    assert_eq!(clamped.sequential_revenue, None);
+}

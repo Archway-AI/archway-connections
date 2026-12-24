@@ -151,13 +151,13 @@ import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { parseEvent, applyConsentGate, hasStatedConsent, lookupEventFields, EVENT_FIELD_CATALOG, moneyView } from "@archwayai/connections-spec";
 import schema from "@archwayai/connections-spec/schema.json" with { type: "json" };
-import { EnvCredentialSource, MoneyMappingSchema, selectDestinationMoney, sha256Hex, parseFilterExpression, evaluateFilter, describeAdapter, validateReadOnlySql, validateConnectionsConfig, validateConnectionsConfigV1, getConnectionsConfigJsonSchema, validateConnectionsAsset, compileTransformPipeline, previewTransform } from "@archwayai/connections-sdk";
+import { EnvCredentialSource, MoneyMappingSchema, selectDestinationMoney, sha256Hex, parseFilterExpression, evaluateFilter, describeAdapter, validateReadOnlySql, validateConnectionsConfig, validateConnectionsConfigV1, getConnectionsConfigJsonSchema, validateConnectionsAsset, compileTransformPipeline, previewTransform, verifyConnectorWebhook, diffDualRunEvents, synthesizeCutoverPlan } from "@archwayai/connections-sdk";
 import { recordingFetch } from "@archwayai/connections-sdk/testing";
-import { ADAPTERS, SCHEMA_DIR, signWebhookBody, verifyWebhookSignature, retrieveDataManagerRequestStatus } from "@archwayai/connections-destinations";
+import { ADAPTERS, SCHEMA_DIR, signWebhookBody, verifyWebhookSignature, retrieveDataManagerRequestStatus, encodeWarehouseParquet, buildIcebergTableMetadata } from "@archwayai/connections-destinations";
 import { TEST_CLICKHOUSE_URL } from "@archwayai/connections-destinations/clickhouse/testing";
 import { ConnectionsClient, LIBRARY_VERSION, verifyWebhookSignature as verifyFromNode } from "@archwayai/connections-node";
 import { ConnectionsMcpServer, MCP_SERVER_VERSION } from "@archwayai/connections-mcp";
-import { scoreProfilesBatch, createCohortScorer, computeHoldoutLift, PostgresWarehouseDriver, ClickHouseWarehouseDriver, DEFAULT_COMMERCE_SCHEMA_GRAPH, DataGraphSchema, signCustomerToken, verifyCustomerToken } from "@archwayai/connections-cdp";
+import { scoreProfilesBatch, createCohortScorer, computeHoldoutLift, computeAdvancedHoldoutLift, evaluateFrequencyCap, PostgresWarehouseDriver, ClickHouseWarehouseDriver, DEFAULT_COMMERCE_SCHEMA_GRAPH, DataGraphSchema, signCustomerToken, verifyCustomerToken } from "@archwayai/connections-cdp";
 import { buildAppleAppSiteAssociation, buildAndroidAssetLinks, generateShortCode, renderQrSvg, buildPlayStoreDeferredUrl, validateSafeLinkUrl } from "@archwayai/connections-links";
 import { renderStudioHtml, createStudioRouter } from "@archwayai/connections-studio";
 import { createConnectionsWebClient, createFirstPartyCollectHandler, createStaticConsentAdapter, LIBRARY_VERSION as WEB_LIBRARY_VERSION } from "@archwayai/connections-web";
@@ -165,6 +165,8 @@ import { createConnectionsWebClient, createFirstPartyCollectHandler, createStati
 assert.equal(scoreProfilesBatch([]).engine, "wasm");
 assert.equal(createCohortScorer().engine, "wasm");
 assert.equal(computeHoldoutLift({ profiles: 100, converters: 20, netRevenue: 2000, netRevenueVariance: 500 }, { profiles: 100, converters: 10, netRevenue: 1000, netRevenueVariance: 200 }).engine, "wasm");
+assert.equal(computeAdvancedHoldoutLift({ profiles: 100, converters: 20, netRevenue: 2000, netRevenueVariance: 500 }, { profiles: 100, converters: 10, netRevenue: 1000, netRevenueVariance: 200 }, { expectedHoldoutShare: 0.5 }).engine, "wasm");
+assert.equal(typeof evaluateFrequencyCap, "function");
 const parsed = parseEvent({
   protocol_version: "archway.event.v1",
   event_id: "evt_smoke_0001",
@@ -199,9 +201,15 @@ assert.ok(Object.keys(ADAPTERS).includes("braze"));
 assert.ok(Object.keys(ADAPTERS).includes("bigquery_sink"));
 assert.ok(Object.keys(ADAPTERS).includes("snowflake_sink"));
 assert.ok(Object.keys(ADAPTERS).includes("object_storage_sink"));
+assert.ok(Object.keys(ADAPTERS).includes("databricks_sink"));
 assert.equal(typeof retrieveDataManagerRequestStatus, "function");
 assert.equal(typeof compileTransformPipeline, "function");
 assert.equal(typeof previewTransform, "function");
+assert.equal(typeof verifyConnectorWebhook, "function");
+assert.equal(typeof diffDualRunEvents, "function");
+assert.equal(typeof synthesizeCutoverPlan, "function");
+assert.equal(typeof encodeWarehouseParquet, "function");
+assert.equal(typeof buildIcebergTableMetadata, "function");
 assert.ok(renderStudioHtml().html.includes("Connections Studio"));
 assert.equal(typeof createStudioRouter().fetch, "function");
 assert.equal(typeof createConnectionsWebClient, "function");
@@ -224,7 +232,7 @@ const flushed = await nodeSdk.close();
 assert.equal(flushed.accepted, 1);
 const mcp = new ConnectionsMcpServer({ ctx: { allowMutations: false, env: {}, now: () => new Date("2026-12-11T12:00:00Z") } });
 const listRes = await mcp.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-assert.equal(listRes.result.tools.length, 107);
+assert.equal(listRes.result.tools.length, 109);
 for (const kind of ["list", "segment", "journey"]) {
   assert.equal(listRes.result.tools.find(t => t.name === "cdp_export_" + kind)?.annotations.readOnlyHint, true);
   assert.equal(listRes.result.tools.find(t => t.name === "cdp_import_" + kind)?.annotations.readOnlyHint, false);
@@ -235,6 +243,7 @@ for (const name of [
   "connections_validate_config", "connections_export_config", "connections_diff_config", "connections_apply_config",
   "connections_config_schema", "connections_config_export", "connections_config_validate", "connections_config_diff", "connections_config_apply", "connections_permissions_audit", "connections_pack_verify",
   "connections_import_segment_plan", "connections_import_rudderstack_config", "connections_import_elevar_config", "connections_shadow_parity_report",
+  "connections_dual_run_parity_diff", "connections_synthesize_cutover",
   "cdp_list_lists", "cdp_get_list", "cdp_list_members", "cdp_resolve_list", "cdp_resolve_audiences",
   "cdp_create_list", "cdp_update_list", "cdp_delete_list", "cdp_add_list_members", "cdp_remove_list_members",
   "cdp_get_data_graph", "cdp_put_data_graph", "cdp_get_idr_policy", "cdp_put_idr_policy",

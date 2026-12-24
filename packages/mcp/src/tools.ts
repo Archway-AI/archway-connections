@@ -7,9 +7,9 @@ import {
 } from "@archwayai/connections-spec";
 import {
   CdpListSchema, computeShadowParityReport, CONFIG_V1_REVISION_PATTERN, CONNECTIONS_CONFIG_V1_SCHEMA_ID, CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
-  ConnectionsConfigOverlayError, evaluateFilter, FilterInputSchema, formatFilterExpression,
+  ConnectionsConfigOverlayError, diffDualRunEvents, evaluateFilter, FilterInputSchema, formatFilterExpression,
   getConnectionsConfigJsonSchema, importElevarConfig, importRudderstackConfig, importSegmentPlan, mergeConnectionsConfigOverlay, MoneyMappingSchema,
-  validateConnectionsAsset, validateConnectionsConfig, validateConnectionsConfigV1,
+  synthesizeCutoverPlan, validateConnectionsAsset, validateConnectionsConfig, validateConnectionsConfigV1,
   validateExternalWarehouseSql, validateReadOnlySql,
 } from "@archwayai/connections-sdk";
 import { z } from "zod";
@@ -1550,6 +1550,8 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       importRudderstackConfig,
       importElevarConfig,
       computeShadowParityReport,
+      diffDualRunEvents,
+      synthesizeCutoverPlan,
     }).values(),
     ...createTenxTools().values(),
   ];

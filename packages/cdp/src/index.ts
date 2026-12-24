@@ -5,4 +5,5 @@ export * from "./profiles.ts";
 export * from "./journey.ts";
 export * from "./inapp.ts";
 export * from "./warehouse-audience.ts";
+export * from "./frequency-cap.ts";
 export * from "./scoring.ts";

@@ -40,7 +40,9 @@ import { DEFAULT_REPLAY_WINDOW_MS, ENGINE_TOPICS, extractEngineIds, replayWindow
 import { ingestEnginePayload, recordEngineRejection } from "./sources/engine-ingest.ts";
 import { mountShopifyShellBridge } from "./sources/shopify-shell-bridge.ts";
 import { SHOPIFY_PIXEL_MAX_BATCH_EVENTS, SHOPIFY_PIXEL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
-import { isWebhookProvider, WEBHOOK_PROVIDERS, webhookAad } from "./sources/providers.ts";
+import { CONNECTOR_SOURCE_KINDS, connectorProviderOfKind, isWebhookProvider, WEBHOOK_PROVIDERS, webhookAad } from "./sources/providers.ts";
+import { connectorAad } from "./sources/connector-runtime.ts";
+import { mountAdminSourceConnectorRoutes, mountSourceConnectorWebhookRoute } from "./sources/connector-routes.ts";
 import { authenticateWebhook, readWebhookBytes } from "./sources/webhook-auth.ts";
 import { mapWebhook } from "./sources/webhook-events.ts";
 import { drain } from "./worker.ts";
@@ -1566,6 +1568,7 @@ export function createApp(deps: Deps) {
   }
 
   // Before `pub`, whose write-key check covers every other /v1 path.
+  mountSourceConnectorWebhookRoute(app, deps);
   mountShopifyShellBridge(app, deps, sourceLimiter);
 
   const settingsPath = "/v1/projects/:writeKey/settings";
@@ -1912,7 +1915,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
     const b = z.object({
-      kind: z.enum(["http", "engine", "pixel", ...WEBHOOK_PROVIDERS]),
+      kind: z.enum(["http", "engine", "pixel", ...WEBHOOK_PROVIDERS, ...CONNECTOR_SOURCE_KINDS]),
       name: z.string().min(1),
       default_consent_scope: z.enum(["marketing", "analytics", "denied", "unknown"]).optional(),
       environment: z.enum(["test", "preview", "production"]).optional(),
@@ -1930,6 +1933,12 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       if (!supplied?.trim()) return c.json({ error: "hmac_secret_required" }, 400);
       sealed = seal(supplied, deps.secretKey, { aad: webhookAad(w.id, id, kind) });
       keyHash = `webhook:${sha256Hex(supplied)}`;
+    }
+    const connectorProvider = connectorProviderOfKind(kind);
+    if (connectorProvider) {
+      if (!supplied?.trim()) return c.json({ error: "hmac_secret_required" }, 400);
+      sealed = seal(supplied, deps.secretKey, { aad: connectorAad(w.id, id, connectorProvider) });
+      keyHash = `connector:${connectorProvider}:${sha256Hex(`${w.id}:${id}:${supplied}`)}`;
     }
     const [s] = await deps.db.insert(sources).values({
       id, workspaceId: w.id, kind, name: b.data.name, keyPrefix: key?.prefix ?? null, keyHash, hmacSecretSealed: sealed,
@@ -1998,6 +2007,12 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       if (!body.data.hmac_secret?.trim()) return c.json({ error: "hmac_secret_required" }, 400);
       sealed = seal(body.data.hmac_secret, deps.secretKey, { aad: webhookAad(w.id, existing.id, existing.kind) });
       keyHash = `webhook:${sha256Hex(body.data.hmac_secret)}`;
+    }
+    const connectorProvider = connectorProviderOfKind(existing.kind);
+    if (connectorProvider) {
+      if (!body.data.hmac_secret?.trim()) return c.json({ error: "hmac_secret_required" }, 400);
+      sealed = seal(body.data.hmac_secret, deps.secretKey, { aad: connectorAad(w.id, existing.id, connectorProvider) });
+      keyHash = `connector:${connectorProvider}:${sha256Hex(`${w.id}:${existing.id}:${body.data.hmac_secret}`)}`;
     }
     try {
       const [updated] = await deps.db.update(sources).set({
@@ -2637,6 +2652,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
   mountComplianceRoutes(admin, deps, workspaceOf);
   mountGovernanceRoutes(admin, deps, workspaceOf, helpers.governanceBridge, getGovernanceActor);
   mountWarehouseScaleRoutes(admin, deps, workspaceOf);
+  mountAdminSourceConnectorRoutes(admin, deps, workspaceOf);
   if (deps.cdpEnabled) {
     mountAdminCdpRoutes(admin, deps, workspaceOf, getAuditActor);
     mountLiftRoutes(admin, deps, workspaceOf);
