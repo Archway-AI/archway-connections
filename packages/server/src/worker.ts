@@ -344,13 +344,20 @@ async function claim(deps: Deps, dest: DestinationRow, adapter: AnyAdapter, s: S
     const ordered = adapter.ordering === "person"
       ? sql`and (${deliveries.orderingKey} is null or not exists (select 1 from deliveries p where p.destination_id = ${deliveries.destinationId} and p.ordering_key = ${deliveries.orderingKey} and p.seq < ${deliveries.seq} and p.status in ('pending', 'in_flight')))`
       : sql``;
+    // Materialize the SKIP LOCKED selection once so PostgreSQL never plans `WHERE id IN (...)` as a
+    // Nested Loop Semi Join that re-runs LockRows per outer tuple after ANALYZE and claims past `limit`.
     const rows = await db.execute<{ id: string; workspace_id: string; event_id: string; attempts: number; isolate: boolean; created_at: Date; send_started_at: Date | null; payload: Record<string, unknown> | null; trust: number | null }>(sql`
-      with claimed as (
-        update deliveries set status = 'in_flight', attempts = attempts + 1, lease_token = ${token}, locked_until = ${untilIso}::timestamptz, next_attempt_at = ${untilIso}::timestamptz, updated_at = ${nowIso}::timestamptz
-        where id in (
-          select id from deliveries where destination_id = ${dest.id} and status in ('pending', 'in_flight') and next_attempt_at <= ${nowIso}::timestamptz ${ordered}
-          order by next_attempt_at, id limit ${limit} for update skip locked)
-        returning id, workspace_id, event_id, attempts, isolate, created_at, event_row_id, send_started_at
+      with picked as materialized (
+        select id from deliveries
+        where destination_id = ${dest.id} and status in ('pending', 'in_flight') and next_attempt_at <= ${nowIso}::timestamptz ${ordered}
+        order by next_attempt_at, id limit ${limit} for update skip locked
+      ),
+      claimed as (
+        update deliveries d
+        set status = 'in_flight', attempts = d.attempts + 1, lease_token = ${token}, locked_until = ${untilIso}::timestamptz, next_attempt_at = ${untilIso}::timestamptz, updated_at = ${nowIso}::timestamptz
+        from picked
+        where d.id = picked.id
+        returning d.id, d.workspace_id, d.event_id, d.attempts, d.isolate, d.created_at, d.event_row_id, d.send_started_at
       )
       select c.id, c.workspace_id, c.event_id, c.attempts, c.isolate, c.created_at, c.send_started_at, e.payload, e.trust
       from claimed c
@@ -514,9 +521,16 @@ async function claimWithoutAdapter(deps: Deps, dest: DestinationRow, s: Settings
   const token = randomUUID();
   const until = new Date(now.getTime() + s.leaseMs);
   const res = await deps.db.execute<{ id: string; workspace_id: string; event_id: string; attempts: number; isolate: boolean; created_at: Date }>(sql`
-    update deliveries set status = 'in_flight', attempts = attempts + 1, lease_token = ${token}, locked_until = ${until}, next_attempt_at = ${until}, updated_at = ${now}
-    where id in (select id from deliveries where destination_id = ${dest.id} and status in ('pending', 'in_flight') and next_attempt_at <= ${now} order by next_attempt_at, id limit 100 for update skip locked)
-    returning id, workspace_id, event_id, attempts, isolate, created_at`);
+    with picked as materialized (
+      select id from deliveries
+      where destination_id = ${dest.id} and status in ('pending', 'in_flight') and next_attempt_at <= ${now}
+      order by next_attempt_at, id limit 100 for update skip locked
+    )
+    update deliveries d
+    set status = 'in_flight', attempts = d.attempts + 1, lease_token = ${token}, locked_until = ${until}, next_attempt_at = ${until}, updated_at = ${now}
+    from picked
+    where d.id = picked.id
+    returning d.id, d.workspace_id, d.event_id, d.attempts, d.isolate, d.created_at`);
   return { token, rows: res.rows.map((r) => ({ id: r.id, destinationId: dest.id, workspaceId: r.workspace_id, eventId: r.event_id, attempts: r.attempts, isolate: r.isolate, createdAt: new Date(r.created_at), leaseToken: token, payload: {}, trust: 0, sendStartedAt: null })) };
 }
 
