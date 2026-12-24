@@ -163,23 +163,36 @@ candidate_matches AS (
     i.id_type AS matched_id_type,
     i.id_value_norm AS matched_id_value_norm,
     q.ord::int AS ord,
+    true AS exact_match,
+    (p.profile_id IS NOT NULL) AS has_profile
+  FROM unnest($5::text[], $6::text[]) WITH ORDINALITY AS q(id_type, id_value_norm, ord)
+  JOIN cdp_identities i
+    ON i.workspace_id = $1::uuid
+   AND i.id_type = q.id_type
+   AND i.id_value_norm = q.id_value_norm
+  LEFT JOIN cdp_profiles p
+    ON p.workspace_id = i.workspace_id
+   AND p.profile_id = i.profile_id
+  UNION ALL
+  SELECT
+    i.profile_id,
+    i.id_type AS matched_id_type,
+    i.id_value_norm AS matched_id_value_norm,
+    q.ord::int AS ord,
     (i.id_value_norm = q.id_value_norm) AS exact_match,
     (p.profile_id IS NOT NULL) AS has_profile
   FROM unnest($5::text[], $6::text[]) WITH ORDINALITY AS q(id_type, id_value_norm, ord)
   JOIN cdp_identities i
     ON i.workspace_id = $1::uuid
    AND i.id_type = q.id_type
-   AND (
-     i.id_value_norm = q.id_value_norm
-     OR (
-       i.id_type IN ('customer_id', 'external_id')
-       AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-       AND lower(i.id_value_norm) = lower(q.id_value_norm)
-     )
-   )
+   AND (i.id_value_norm COLLATE public.archway_ci) = (q.id_value_norm COLLATE public.archway_ci)
   LEFT JOIN cdp_profiles p
     ON p.workspace_id = i.workspace_id
    AND p.profile_id = i.profile_id
+  WHERE q.id_type IN ('customer_id', 'external_id')
+    AND i.id_type IN ('customer_id', 'external_id')
+    AND q.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 ),
 candidate_profiles AS (
   SELECT DISTINCT ON (profile_id) profile_id, ord, exact_match

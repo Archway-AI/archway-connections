@@ -16,6 +16,7 @@ const PACKAGES = [
   { dir: "cdp", name: "@archwayai/connections-cdp" },
   { dir: "links", name: "@archwayai/connections-links" },
   { dir: "studio", name: "@archwayai/connections-studio" },
+  { dir: "web", name: "@archwayai/connections-web" },
 ];
 
 const FORBIDDEN_PATTERNS = [
@@ -125,7 +126,7 @@ try {
     }
   }
   // Link transitive runtime deps inside pnpm virtual store if needed via package directories
-  for (const pkg of ["sdk", "destinations", "node", "mcp", "cdp", "links", "studio"]) {
+  for (const pkg of ["sdk", "destinations", "node", "mcp", "cdp", "links", "studio", "web"]) {
     const pkgNodeModules = join(ROOT, "packages", pkg, "node_modules");
     if (!existsSync(pkgNodeModules)) continue;
     for (const entry of readdirSync(pkgNodeModules)) {
@@ -159,6 +160,7 @@ import { ConnectionsMcpServer, MCP_SERVER_VERSION } from "@archwayai/connections
 import { scoreProfilesBatch, createCohortScorer, computeHoldoutLift, PostgresWarehouseDriver, ClickHouseWarehouseDriver, DEFAULT_COMMERCE_SCHEMA_GRAPH, DataGraphSchema, signCustomerToken, verifyCustomerToken } from "@archwayai/connections-cdp";
 import { buildAppleAppSiteAssociation, buildAndroidAssetLinks, generateShortCode, renderQrSvg, buildPlayStoreDeferredUrl, validateSafeLinkUrl } from "@archwayai/connections-links";
 import { renderStudioHtml, createStudioRouter } from "@archwayai/connections-studio";
+import { createConnectionsWebClient, createFirstPartyCollectHandler, createStaticConsentAdapter, LIBRARY_VERSION as WEB_LIBRARY_VERSION } from "@archwayai/connections-web";
 
 assert.equal(scoreProfilesBatch([]).engine, "wasm");
 assert.equal(createCohortScorer().engine, "wasm");
@@ -202,6 +204,10 @@ assert.equal(typeof compileTransformPipeline, "function");
 assert.equal(typeof previewTransform, "function");
 assert.ok(renderStudioHtml().html.includes("Connections Studio"));
 assert.equal(typeof createStudioRouter().fetch, "function");
+assert.equal(typeof createConnectionsWebClient, "function");
+assert.equal(typeof createFirstPartyCollectHandler, "function");
+assert.equal(typeof createStaticConsentAdapter, "function");
+assert.equal(WEB_LIBRARY_VERSION, JSON.parse(readFileSync("./node_modules/@archwayai/connections-web/package.json", "utf8")).version);
 const filterAst = parseFilterExpression('event_name == "page_view" && consent.scope == "analytics"');
 assert.equal(evaluateFilter(filterAst, parsed.event), true);
 assert.equal(describeAdapter(ADAPTERS.webhook).actions.length, 1);
@@ -218,7 +224,7 @@ const flushed = await nodeSdk.close();
 assert.equal(flushed.accepted, 1);
 const mcp = new ConnectionsMcpServer({ ctx: { allowMutations: false, env: {}, now: () => new Date("2026-12-11T12:00:00Z") } });
 const listRes = await mcp.handleMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
-assert.equal(listRes.result.tools.length, 87);
+assert.equal(listRes.result.tools.length, 107);
 for (const kind of ["list", "segment", "journey"]) {
   assert.equal(listRes.result.tools.find(t => t.name === "cdp_export_" + kind)?.annotations.readOnlyHint, true);
   assert.equal(listRes.result.tools.find(t => t.name === "cdp_import_" + kind)?.annotations.readOnlyHint, false);
@@ -235,6 +241,10 @@ for (const name of [
   "cdp_list_idr_conflicts", "cdp_list_accounts", "cdp_get_account", "cdp_split_profile",
   "cdp_list_traits", "cdp_upsert_trait", "cdp_delete_trait", "cdp_compute_traits", "cdp_compute_scores",
   "cdp_list_audience_syncs", "cdp_create_audience_sync", "cdp_patch_audience_sync", "cdp_delete_audience_sync", "cdp_run_audience_sync", "cdp_list_cohort_outbox",
+  "connections_reconciliation_report", "connections_google_ads_diagnostics", "cdp_journey_lift", "cdp_evaluate_predictive_triggers",
+  "connections_list_erasure_certificates", "connections_verify_erasure_chain", "connections_export_consent_audit",
+  "connections_links_attribution_report", "connections_governance_attention", "connections_dry_run_transform",
+  "connections_list_growth_packs", "connections_preview_growth_pack", "cdp_profile_decision",
 ]) assert.ok(listRes.result.tools.some((tool) => tool.name === name), name);
 assert.equal(DataGraphSchema.safeParse({}).success, false);
 const cliVer = execFileSync(process.execPath, ["./node_modules/@archwayai/connections-mcp/dist/cli-main.js", "--version"], { encoding: "utf8" }).trim();
@@ -299,6 +309,8 @@ import { buildAppleAppSiteAssociation, buildAndroidAssetLinks, renderQrSvg } fro
 import type { AppleAppSiteAssociationDocument, DomainVerificationResult } from "@archwayai/connections-links";
 import { renderStudioHtml, createStudioRouter } from "@archwayai/connections-studio";
 import type { RenderedStudio, StudioRouterOptions } from "@archwayai/connections-studio";
+import { createConnectionsWebClient, createFirstPartyCollectHandler, createOneTrustAdapter } from "@archwayai/connections-web";
+import type { ConnectionsWebOptions, FirstPartyCollectOptions, ConsentAdapter } from "@archwayai/connections-web";
 
 export type Check = {
   event: ArchwayEvent;
@@ -315,6 +327,9 @@ export type Check = {
   domainCheck: DomainVerificationResult;
   studioDoc: RenderedStudio;
   studioOpts: StudioRouterOptions;
+  webOpts: ConnectionsWebOptions;
+  edgeOpts: FirstPartyCollectOptions;
+  cmpAdapter: ConsentAdapter;
 };
 
 export const runtimeRef = {
@@ -336,6 +351,9 @@ export const runtimeRef = {
   renderQrSvg,
   renderStudioHtml,
   createStudioRouter,
+  createConnectionsWebClient,
+  createFirstPartyCollectHandler,
+  createOneTrustAdapter,
 };
 `,
   );

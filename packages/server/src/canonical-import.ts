@@ -505,9 +505,10 @@ async function resolveCdpProfileState(
                 FROM cdp_identities i
                 JOIN unnest(${sql.param(uuidTypes)}::text[], ${sql.param(uuidValuesLower)}::text[]) AS q(id_type, id_value_lower)
                   ON i.id_type = q.id_type
-                 AND lower(i.id_value_norm) = q.id_value_lower
+                 AND (i.id_value_norm COLLATE public.archway_ci) = (q.id_value_lower COLLATE public.archway_ci)
                 WHERE i.workspace_id = ${workspaceId}::uuid
                   AND i.id_type IN ('customer_id', 'external_id')
+                  AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
                 ORDER BY i.priority ASC, i.first_seen_at ASC, i.profile_id ASC
                 LIMIT 1
               )

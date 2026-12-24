@@ -46,8 +46,18 @@ CREATE TABLE IF NOT EXISTS cdp_identities (
   PRIMARY KEY (workspace_id, id_type, id_value_norm)
 );
 
+CREATE COLLATION IF NOT EXISTS public.archway_ci (
+  provider = icu,
+  locale = 'und-u-ks-level2',
+  deterministic = false
+);
+
 CREATE INDEX IF NOT EXISTS cdp_identities_profile_ix
   ON cdp_identities (workspace_id, profile_id);
+
+CREATE INDEX IF NOT EXISTS cdp_identities_lower_uuid_ix
+  ON cdp_identities (workspace_id, id_type, id_value_norm COLLATE public.archway_ci)
+  WHERE id_type IN ('customer_id', 'external_id');
 
 CREATE TABLE IF NOT EXISTS cdp_profile_merges (
   merge_id        UUID PRIMARY KEY,

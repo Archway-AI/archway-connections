@@ -8,7 +8,8 @@ import { resolve } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { ADAPTERS } from "@archwayai/connections-destinations";
 import { computeHoldoutLift, createCohortScorer } from "@archwayai/connections-cdp";
-import { createConnectionsTools, verifyConnectionsAgentPack } from "@archwayai/connections-mcp";
+import { ConnectionsAdminClient, createConnectionsTools, verifyConnectionsAgentPack } from "@archwayai/connections-mcp";
+import { createConnectionsWebClient, createFirstPartyCollectHandler, createStaticConsentAdapter } from "@archwayai/connections-web";
 import { previewTransform } from "@archwayai/connections-sdk";
 import { parseEvent } from "@archwayai/connections-spec";
 import { createApp } from "../src/app.ts";
@@ -128,7 +129,7 @@ describe("Connections 10x integrated app wiring", () => {
     assert.equal(plan.json.plan.dialect, "postgres");
   });
 
-  it("exposes SDK post-consent transforms, 87 MCP tools, and verified committed agent-pack", async () => {
+  it("exposes SDK post-consent transforms, 107 MCP tools, and verified committed agent-pack", async () => {
     const parsed = parseEvent({
       event_id: "evt_wire_1",
       event_name: "page_view",
@@ -154,9 +155,11 @@ describe("Connections 10x integrated app wiring", () => {
     assert.equal("email" in transformed.result.event.properties, false, "post-transform consent re-gate must strip email under unknown consent");
 
     const tools = createConnectionsTools();
-    assert.equal(tools.size, 87);
+    assert.equal(tools.size, 107);
     assert.equal(tools.get("connections_import_segment_plan")?.annotations.readOnlyHint, true);
     assert.equal(tools.get("connections_shadow_parity_report")?.annotations.readOnlyHint, true);
+    assert.equal(tools.get("cdp_profile_decision")?.annotations.readOnlyHint, true);
+    assert.equal(tools.get("connections_reconciliation_report")?.annotations.readOnlyHint, true);
 
     const pack = verifyConnectionsAgentPack(AGENT_PACK_DIR);
     assert.equal(pack.ok, true, JSON.stringify(pack.issues));
@@ -451,5 +454,61 @@ describe("Connections 10x integrated app wiring", () => {
     } finally {
       await app.drop();
     }
+  });
+
+  it("wires @archwayai/connections-web through first-party edge proxy into live /v1/batch and resolves via live MCP cdp_profile_decision", async () => {
+    const appFetch: typeof fetch = async (input, init) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      return t.app.fetch(req);
+    };
+    const edgeHandler = createFirstPartyCollectHandler({
+      upstreamOrigin: "http://127.0.0.1:8787",
+      allowedOrigins: ["https://shop.example"],
+      pathPrefix: "/collect",
+      fetch: appFetch,
+    });
+    const proxyFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      headers.set("origin", "https://shop.example");
+      headers.set("cookie", "session_secret=must_be_stripped");
+      return edgeHandler(new Request(url, { method: init?.method ?? "POST", headers, body: init?.body }));
+    };
+
+    const web = createConnectionsWebClient({
+      endpoint: "https://shop.example/collect",
+      writeKey: ws.writeKey,
+      consent: createStaticConsentAdapter("marketing"),
+      flushIntervalMs: 0,
+      fetch: proxyFetch,
+    });
+    web.identify("cust_wave2a_e2e", { first_name: "Grace" });
+    web.track("product_viewed", { sku: "SKU-42" });
+    await web.flush();
+    assert.equal(web.stats().sent, 2);
+    web.destroy();
+
+    const adminClient = new ConnectionsAdminClient({
+      baseUrl: "http://127.0.0.1:8787",
+      adminKey: ADMIN_KEY,
+      fetch: appFetch,
+    });
+    const ctx = { client: adminClient, allowMutations: false, env: {}, now: () => new Date("2026-12-23T12:00:00Z") };
+    const tools = createConnectionsTools();
+    const decisionTool = tools.get("cdp_profile_decision");
+    assert.ok(decisionTool);
+    const decisionOut = await decisionTool.execute({
+      workspace: ws.slug,
+      customer_id: "cust_wave2a_e2e",
+      fields: ["traits", "consent", "holdouts"],
+    }, ctx) as { status: string; profile_id?: string; traits?: Record<string, unknown> };
+    assert.equal(decisionOut.status, "resolved");
+    assert.ok(decisionOut.profile_id);
+    assert.equal(decisionOut.traits?.first_name, "Grace");
+
+    const reconTool = tools.get("connections_reconciliation_report");
+    assert.ok(reconTool);
+    const reconOut = await reconTool.execute({ workspace: ws.slug, days: 7 }, ctx) as { workspace_id?: string };
+    assert.ok(reconOut.workspace_id);
   });
 });

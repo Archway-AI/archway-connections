@@ -43,7 +43,7 @@ async function rlsState(pool: pg.Pool): Promise<{ rls: number; forced: number }>
 
 function assertIndexShape(def: string | undefined): void {
   assert.ok(def, `${INDEX} must exist`);
-  assert.match(def, /\(workspace_id, id_type, lower\(id_value_norm\)\)/);
+  assert.match(def, /\(workspace_id, id_type, id_value_norm COLLATE (?:public\.)?archway_ci\)/);
   assert.match(def, /WHERE \(id_type = ANY \(ARRAY\['customer_id'::text, 'external_id'::text\]\)\)/);
 }
 
@@ -66,8 +66,9 @@ describe("migration 0027_cdp_identities_lower_uuid_idx", () => {
     assert.ok(fresh.rls >= 66, `expected at least 66 RLS tables, got ${fresh.rls}`);
     assert.equal(fresh.forced, fresh.rls);
 
-    // Roll the database back to its 0026 state: no index, 0026's helper function, no journal row for 0027.
+    // Roll the database back to its 0026 state: no index, no collation, 0026's helper function, no journal row for 0027.
     await t.pool.query(`DROP INDEX ${INDEX}`);
+    await t.pool.query("DROP COLLATION IF EXISTS public.archway_ci");
     for (const stmt of MIGRATION_0026_SQL.split("--> statement-breakpoint")) if (stmt.trim()) await t.pool.query(stmt);
     await t.pool.query("DELETE FROM drizzle.__drizzle_migrations WHERE created_at = $1", [1798257600000]);
     assert.equal(await indexDef(t.pool), undefined);
@@ -580,7 +581,7 @@ describe("Profile & Decisioning API", () => {
     await t.pool.query("ANALYZE cdp_identities");
     assertIndexShape(await indexDef(t.pool));
 
-    const lookup = "SELECT profile_id FROM cdp_identities WHERE workspace_id = $1::uuid AND id_type = 'customer_id' AND lower(id_value_norm) = lower($2)";
+    const lookup = "SELECT profile_id FROM cdp_identities WHERE workspace_id = $1::uuid AND id_type = 'customer_id' AND (id_value_norm COLLATE public.archway_ci) = ($2 COLLATE public.archway_ci) AND id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'";
     const explainIn = async (pool: pg.Pool, scopeWorkspace: string) => {
       const client = await pool.connect();
       try {
@@ -597,19 +598,19 @@ describe("Profile & Decisioning API", () => {
     };
     const usesIndex = (plan: PlanNode) => planNodes(plan).filter((n) => n["Index Name"] === INDEX).map((n) => n["Node Type"]);
 
-    // A session outside RLS (the BYPASSRLS test superuser) plans the mixed-case lookup on the 0027 index.
+    // Both BYPASSRLS and NOBYPASSRLS (FORCE RLS) sessions plan the mixed-case UUID lookup on the leakproof ICU collation index.
     const unrestricted = await explainIn(t.pool, a.workspaceId);
     assert.deepEqual(unrestricted.found, [created.json.profile_id]);
     assert.ok(usesIndex(unrestricted.plan).some((type) => /Index Scan|Index Only Scan/.test(type)), JSON.stringify(unrestricted.plan));
-    console.log(`EXPLAIN bypassrls session: ${INDEX} ${usesIndex(unrestricted.plan).join(", ")}`);
 
-    // Under FORCE RLS the NOBYPASSRLS role still finds the row and only in its own workspace. PostgreSQL does not use an
-    // index condition built on lower(), which is not leakproof, ahead of the RLS policy; the plan is logged as evidence.
     const scoped = await explainIn(runtime.pool, a.workspaceId);
     assert.deepEqual(scoped.found, [created.json.profile_id]);
+    assert.ok(
+      usesIndex(scoped.plan).some((type) => /Index Scan|Index Only Scan/.test(type)),
+      `NOBYPASSRLS FORCE RLS role must use ${INDEX}, got: ${JSON.stringify(scoped.plan)}`,
+    );
     const crossed = await explainIn(runtime.pool, b.workspaceId);
     assert.deepEqual(crossed.found, [], "workspace B's scope cannot read workspace A's identities");
-    console.log(`EXPLAIN nobypassrls session: ${JSON.stringify(planNodes(scoped.plan).map((n) => [n["Node Type"], n["Index Name"] ?? null]))}`);
 
     // The whole decision path runs as this role.
     const deps: Deps = {

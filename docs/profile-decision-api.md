@@ -84,14 +84,20 @@ Send the last `ETag` in `If-None-Match` to get `304 Not Modified` with no body w
 
 ## Migration 0027
 
-`0027_cdp_identities_lower_uuid_idx.sql` adds
+`0027_cdp_identities_lower_uuid_idx.sql` creates a nondeterministic case-insensitive ICU collation `public.archway_ci` (`und-u-ks-level2`) and adds a partial index on `cdp_identities`:
 
 ```sql
+CREATE COLLATION IF NOT EXISTS public.archway_ci (
+  provider = icu,
+  locale = 'und-u-ks-level2',
+  deterministic = false
+);
+
 CREATE INDEX IF NOT EXISTS cdp_identities_lower_uuid_ix
-  ON cdp_identities (workspace_id, id_type, lower(id_value_norm))
+  ON public.cdp_identities (workspace_id, id_type, id_value_norm COLLATE public.archway_ci)
   WHERE id_type IN ('customer_id', 'external_id');
 ```
 
-Core migrations run before the optional CDP tables exist, so the migration creates the index only when `cdp_identities` is there. It also redefines `archway_force_workspace_rls()`, which `runCdpMigrations` calls after creating the CDP tables, to create the index. Every RLS table stays under `FORCE ROW LEVEL SECURITY`.
+Core migrations run before the optional CDP tables exist, so the migration creates the index when `cdp_identities` is present and also wires it into `archway_force_workspace_rls()` and `CDP_BASE_SQL` for fresh or deferred CDP installs. Every RLS table stays under `FORCE ROW LEVEL SECURITY`.
 
-**Limit under row level security.** PostgreSQL does not use an index condition built on a function that is not leakproof ahead of an RLS policy, and `lower()` is not leakproof. A session that bypasses RLS plans the mixed-case lookup on this index. The NOBYPASSRLS runtime role does not: it scans `cdp_identities_profile_ix` for the workspace and filters. A case-insensitive ICU collation index (`id_value_norm COLLATE <nondeterministic collation>`) does give an index scan under RLS, but the lookup in `profile-resolve.ts` would have to use that collation.
+**Why ICU collation instead of `lower()`.** PostgreSQL cannot push `lower(id_value_norm)` into an index condition ahead of a `FORCE ROW LEVEL SECURITY` policy because `lower()` is not leakproof (`proleakproof = false`). Equality under `COLLATE public.archway_ci` uses leakproof `texteq` (`proleakproof = true`), so both `canonical-import.ts` and `profile-resolve.ts` plan an `Index Scan` on `cdp_identities_lower_uuid_ix` even for `NOBYPASSRLS` runtime roles (`connections_runtime`), with a post-index ASCII UUID regex filter preventing non-ASCII collation false positives.
