@@ -184,7 +184,7 @@ test("governed traits require explicit result permissions and traverse scoped re
   const profile = randomUUID();
   const offer = randomUUID();
   const remoteOffer = randomUUID();
-  await t.db.execute(sql`
+  await t.runtimeDb.execute(sql`
     CREATE SCHEMA IF NOT EXISTS cdp_related;
     CREATE TABLE cdp_related.offers (workspace_id uuid, offer_id uuid, created_at timestamptz, amount int, private_hint text);
     CREATE TABLE cdp_related.links (workspace_id uuid, link_id uuid, profile_id uuid, offer_id uuid);

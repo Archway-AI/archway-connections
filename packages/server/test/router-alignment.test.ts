@@ -67,7 +67,7 @@ describe("Router alignment: paired purchases, real Commerce refunds, standalone 
 
   beforeEach(async () => {
     vendors.reset();
-    await t.deps.db.execute(sql`delete from rate_buckets`);
+    await t.db.execute(sql`delete from rate_buckets`);
   });
 
   const postEngine = (topic: string, payload: unknown, webhookId: string) => {
@@ -492,7 +492,7 @@ describe("Router alignment: paired purchases, real Commerce refunds, standalone 
     assert.equal(rMixed.json.code, "refund_mixed_currencies");
 
     // Verify stored refund total for order 8010 is EXACTLY 500 + 700 = 1200 ($12.00)!
-    const storedRefunds = await t.deps.db.select().from(events).where(eq(events.eventName, "refund"));
+    const storedRefunds = await t.db.select().from(events).where(eq(events.eventName, "refund"));
     const order8010Refunds = storedRefunds.filter((e) => (e.payload as { properties?: { order_id?: string } }).properties?.order_id === "8010");
     assert.deepEqual(
       order8010Refunds.map((e) => ({ id: e.eventId, minor: (e.payload as { properties: { value_minor: number } }).properties.value_minor })).sort((a, b) => a.id.localeCompare(b.id)),
@@ -529,7 +529,7 @@ describe("Router alignment: paired purchases, real Commerce refunds, standalone 
     const leg2 = await postEngine("refunds/create", { id: 8011, currency: "USD", amountMinor: "700", refundedMinor: "1200", refundId: "ref_b", stripeRefundId: "re_b", processed_at: clock.toISOString(), archway: { consent_scope: "marketing" } }, "wh_leg_2");
     assert.equal(leg1.status, 202);
     assert.equal(leg2.status, 202);
-    const legRows = (await t.deps.db.select().from(events).where(eq(events.eventName, "refund"))).filter((e) => (e.payload as { properties?: { order_id?: string } }).properties?.order_id === "8011");
+    const legRows = (await t.db.select().from(events).where(eq(events.eventName, "refund"))).filter((e) => (e.payload as { properties?: { order_id?: string } }).properties?.order_id === "8011");
     const legSum = legRows.reduce((s, e) => s + Number((e.payload as { properties: { value_minor: number } }).properties.value_minor), 0);
     assert.equal(legSum, 1200, "must sum per-refund amountMinor (500 + 700 = 1200), never cumulative refundedMinor (1700)");
 
@@ -703,7 +703,7 @@ describe("Router alignment: paired purchases, real Commerce refunds, standalone 
       t.call("POST", "/v1/batch", { key: pixelKey, body: fbpOnly }),
     ]);
     await drain(t.deps);
-    const [srv8050] = await t.deps.db.select().from(events).where(eq(events.eventId, "purchase_8050"));
+    const [srv8050] = await t.db.select().from(events).where(eq(events.eventId, "purchase_8050"));
     const click8050 = ((srv8050!.payload as { context?: { click_ids?: Record<string, string> } }).context?.click_ids) ?? {};
     assert.equal(click8050.ga, "GA1.1.8050.1700000050", "concurrent browser enrichment must preserve _ga");
     assert.equal(click8050.fbp, "fb.1.1733500000000.8050", "concurrent browser enrichment must preserve fbp");
@@ -713,8 +713,8 @@ describe("Router alignment: paired purchases, real Commerce refunds, standalone 
     clock = new Date("2026-12-13T13:30:00Z");
     await t.call("POST", "/v1/batch", { key: pixelKey, body: pixelPurchaseObserved("8060", { eventId: "px_legacy_8060", amountMinor: 2400 }) });
     // Simulate pre-0008 row state (consent_stated = false) and run the exact 0008 backfill statement.
-    await t.deps.db.execute(sql`update events set consent_stated = false where event_id = 'px_legacy_8060'`);
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`update events set consent_stated = false where event_id = 'px_legacy_8060'`);
+    await t.db.execute(sql`
       update events e
       set consent_stated = true
       from sources s
@@ -794,7 +794,7 @@ describe("Router alignment: paired purchases, real Commerce refunds, standalone 
       body: { from: "2026-12-13T14:05:30Z", to: "2026-12-13T14:07:00Z", mode: "all" },
     });
     assert.equal(replayRes.status, 200, replayRes.text);
-    const metaRow8073 = (await t.deps.db.execute<{ status: string; trust: number }>(
+    const metaRow8073 = (await t.db.execute<{ status: string; trust: number }>(
       sql`select status, trust from deliveries where event_id = 'purchase_8073' and destination_id = ${w.dests.meta}::uuid`,
     )).rows[0];
     assert.equal(metaRow8073?.status, "delivered", "replay of browser row must never overwrite delivered trust=2 purchase");
@@ -838,7 +838,7 @@ describe("Router alignment: paired purchases, real Commerce refunds, standalone 
 
     // 6. Two timely browser observations BEFORE Commerce (_ga in one, fbp+gclid in the other) merge complementary attribution!
     await drain(t.deps);
-    await t.deps.db.execute(sql`delete from rate_buckets`);
+    await t.db.execute(sql`delete from rate_buckets`);
     vendors.reset();
     clock = new Date("2026-12-13T14:20:00Z");
     const preGa = pixelPurchaseObserved("8075", { eventId: "px_8075_pre_ga", amountMinor: 2400, ga: "GA1.1.8075.1700000075" });
@@ -856,7 +856,7 @@ describe("Router alignment: paired purchases, real Commerce refunds, standalone 
 
     // 7. Late browser enrichment reconciles previously stored same-order refund blocked on unknown consent!
     await drain(t.deps);
-    await t.deps.db.execute(sql`delete from rate_buckets`);
+    await t.db.execute(sql`delete from rate_buckets`);
     vendors.reset();
     clock = new Date("2026-12-13T14:25:00Z");
     const srv8076 = await postEngine("orders/paid", commercePaid(8076, { amountMinor: "2500" }), "wh_8076_paid");

@@ -53,14 +53,19 @@ describe("order attribution: the read, the just-in-time compiler and the connect
   let deps: Deps;
   let rec: ReturnType<typeof recordStatements>;
   const ordersOf = (page: Awaited<ReturnType<typeof listOrderAttribution>>) => page?.rows.map((r) => r.order_id);
-  const named = () => rec.seen.map((x) => (x.text.startsWith("SELECT order_id") ? "the read" : x.text));
+  const named = () =>
+    rec.seen.map((x) => {
+      if (x.text.startsWith("SELECT order_id")) return "the read";
+      if (/^BEGIN; SELECT set_config\([^;]+\); SET LOCAL jit = off$/i.test(x.text)) return "BEGIN+RLS+SET_LOCAL_JIT_OFF";
+      return x.text;
+    });
 
   before(async () => {
     s = await startAttribution();
     const a = api(s.t, s.w);
     await a.postOrder("j1", attrs("marketing", { cid: "v_j1" }));
     await a.postOrder("j2", attrs("analytics", { cid: "v_j2" }));
-    one = createDb(s.t.url, { max: 1 });
+    one = createDb(s.t.runtimeUrl, { max: 1 });
     deps = { ...s.t.deps, db: one.db };
     rec = recordStatements(one.pool);
   });
@@ -77,8 +82,8 @@ describe("order attribution: the read, the just-in-time compiler and the connect
     rec.seen.length = 0;
     const page = await read({ limit: 500 });
     assert.deepEqual(page?.rows.map((r) => [r.order_id, r.consent_scope]), [["j1", "marketing"], ["j2", "analytics"]]);
-    assert.deepEqual(named(), ["BEGIN", "SET LOCAL jit = off", "the read", "COMMIT"]);
-    assert.deepEqual(rec.seen.map((x) => x.connection), [1, 1, 1, 1]);
+    assert.deepEqual(named(), ["BEGIN+RLS+SET_LOCAL_JIT_OFF", "the read", "COMMIT"]);
+    assert.deepEqual(rec.seen.map((x) => x.connection), [1, 1, 1]);
     assert.equal((await soon(one.pool.query<{ jit: string }>("SHOW jit"))).rows[0]!.jit, "on", "SET LOCAL ended with the transaction");
     assert.deepEqual(last(), { connection: 1, text: "SHOW jit" }, "asked on the connection of the read, which was given back and not replaced");
     const first = await read({ limit: 1 });
@@ -98,11 +103,11 @@ describe("order attribution: the read, the just-in-time compiler and the connect
     rec.seen.length = 0;
     assert.deepEqual(ordersOf(await read({ limit: 500 })), ["j1", "j2"]);
     assert.ok(rec.seen.every((x) => x.connection !== failed), "the connection of the failed read is not used again");
-    assert.deepEqual(named(), ["BEGIN", "SET LOCAL jit = off", "the read", "COMMIT"]);
+    assert.deepEqual(named(), ["BEGIN+RLS+SET_LOCAL_JIT_OFF", "the read", "COMMIT"]);
   });
 
   it("a BEGIN that fails closes the connection and frees its place: the pool of one connection still answers, on a new connection", async () => {
-    rec.fail(/^begin$/i);
+    rec.fail(/^begin\b/i);
     try {
       await assert.rejects(read(), lost);
     } finally {

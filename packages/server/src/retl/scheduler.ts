@@ -1,6 +1,7 @@
 // Scheduled Reverse ETL Poller: executes due `retl_syncs` (`schedule_minutes IS NOT NULL`) safely across
 // multiple workers using `runRetlSync`'s atomic fenced leases.
 import { and, eq, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { runWithSystemScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { retlSyncs } from "../db/schema.ts";
@@ -23,22 +24,24 @@ export async function runDueRetlSyncs(
   const nowIso = now.toISOString();
   const limit = Math.max(1, Math.min(50, options.limit ?? 10));
 
-  const due = await deps.db
-    .select()
-    .from(retlSyncs)
-    .where(
-      and(
-        eq(retlSyncs.enabled, true),
-        isNotNull(retlSyncs.scheduleMinutes),
-        or(isNull(retlSyncs.runningUntil), lte(retlSyncs.runningUntil, now)),
-        or(
-          isNull(retlSyncs.lastRunAt),
-          sql`${retlSyncs.lastRunAt} + (${retlSyncs.scheduleMinutes} * interval '1 minute') <= ${nowIso}::timestamptz`,
+  const due = await runWithSystemScope(() =>
+    deps.db
+      .select()
+      .from(retlSyncs)
+      .where(
+        and(
+          eq(retlSyncs.enabled, true),
+          isNotNull(retlSyncs.scheduleMinutes),
+          or(isNull(retlSyncs.runningUntil), lte(retlSyncs.runningUntil, now)),
+          or(
+            isNull(retlSyncs.lastRunAt),
+            sql`${retlSyncs.lastRunAt} + (${retlSyncs.scheduleMinutes} * interval '1 minute') <= ${nowIso}::timestamptz`,
+          ),
         ),
-      ),
-    )
-    .orderBy(sql`${retlSyncs.lastRunAt} ASC NULLS FIRST, ${retlSyncs.id} ASC`)
-    .limit(limit);
+      )
+      .orderBy(sql`${retlSyncs.lastRunAt} ASC NULLS FIRST, ${retlSyncs.id} ASC`)
+      .limit(limit),
+  );
 
   const results: RetlRunResult[] = [];
   let skippedRunning = 0;

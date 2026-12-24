@@ -171,7 +171,7 @@ describe("Composable CDP Engine v1.0 (Live Postgres 18)", () => {
     const nonVipId = nonVip.json.profile_id as string;
 
     // Seed verified order for VIP ($120 = 12000 minor) and small order for non-VIP ($15 = 1500 minor).
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO commerce_orders (workspace_id, order_id, profile_id, total_minor, currency, status, created_at)
           VALUES (${w.workspaceId}::uuid, 'ord_mat_vip_1', ${vipId}::uuid, 12000, 'USD', 'paid', ${clock.toISOString()}::timestamptz),
                  (${w.workspaceId}::uuid, 'ord_mat_low_1', ${nonVipId}::uuid, 1500, 'USD', 'paid', ${clock.toISOString()}::timestamptz)`,
@@ -444,7 +444,7 @@ describe("Composable CDP Engine v1.0 (Live Postgres 18)", () => {
     assert.equal(dropNameRes.json.dropped, 1);
     assert.equal(dropNameRes.json.results[0].reason, "dropped_event_name");
 
-    const storedDropped = await t.deps.db.select().from(events).where(eq(events.eventId, "bot_evt_drop_1"));
+    const storedDropped = await t.db.select().from(events).where(eq(events.eventId, "bot_evt_drop_1"));
     assert.equal(storedDropped.length, 0, "bot-dropped events must never be written to Postgres");
   });
 
@@ -586,7 +586,7 @@ describe("Composable CDP Engine v1.0 (Live Postgres 18)", () => {
     assert.equal(hw2.completed, 1);
     assert.equal(hw2.messagesSent, 1);
 
-    const holdoutRows = await t.deps.db.execute<{ arm: string; bucket: number }>(
+    const holdoutRows = await t.db.execute<{ arm: string; bucket: number }>(
       sql`SELECT arm, bucket FROM cdp_holdout_logs WHERE workspace_id = ${w.workspaceId}::uuid AND audience_id = ${jId}::uuid AND profile_id = ${holdProfId}::uuid`,
     );
     assert.equal(holdoutRows.rows.length, 1);
@@ -818,7 +818,7 @@ describe("Composable CDP Engine v1.0 (Live Postgres 18)", () => {
     assert.equal(runsFailed.json.runs.length, 0);
 
     // Queued review card is NOT visible in live inbox until approved via /resume!
-    const queuedRows = await t.deps.db.execute<{ delivery_status: string }>(
+    const queuedRows = await t.db.execute<{ delivery_status: string }>(
       sql`SELECT delivery_status FROM in_app_messages WHERE workspace_id = ${w.workspaceId}::uuid AND journey_run_id = ${runId}::uuid`,
     );
     assert.equal(queuedRows.rows.length, 1);

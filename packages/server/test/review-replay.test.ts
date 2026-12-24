@@ -20,10 +20,10 @@ before(async () => {
 after(async () => { await t.drop(); });
 beforeEach(async () => {
   t.vendor.requests.length = 0; t.vendor.received.clear();
-  await t.deps.db.execute(sql`truncate delivery_log, deliveries, events restart identity cascade`);
-  await t.deps.db.execute(sql`delete from rate_buckets`);
-  await t.deps.db.execute(sql`delete from destination_runtime`);
-  await t.deps.db.update(destinations).set({ deliveriesPrunedThrough: null, createdAt: new Date("2026-01-01T00:00:00Z") });
+  await t.db.execute(sql`truncate delivery_log, deliveries, events restart identity cascade`);
+  await t.db.execute(sql`delete from rate_buckets`);
+  await t.db.execute(sql`delete from destination_runtime`);
+  await t.db.update(destinations).set({ deliveriesPrunedThrough: null, createdAt: new Date("2026-01-01T00:00:00Z") });
   clock = new Date("2026-10-01T12:00:00Z");
 });
 const post = async (id: string, occurredAt: string) => { const r = await t.call("POST", "/v1/track", { key: w.writeKey, body: evt({ event_id: id, occurred_at: occurredAt }) }); assert.equal(r.status, 202, r.text); };
@@ -58,25 +58,25 @@ describe("M5: replay after the delivery rows were pruned", () => {
   });
   it("an event from before the destination existed is still replayable (a backfill for a new destination)", async () => {
     await post("m5_early_00001", "2026-10-01T11:00:00Z");
-    await t.deps.db.execute(sql`delete from deliveries`);
-    await t.deps.db.update(destinations).set({ createdAt: new Date("2026-10-15T00:00:00Z"), deliveriesPrunedThrough: new Date("2026-11-20T00:00:00Z") });
+    await t.db.execute(sql`delete from deliveries`);
+    await t.db.update(destinations).set({ createdAt: new Date("2026-10-15T00:00:00Z"), deliveriesPrunedThrough: new Date("2026-11-20T00:00:00Z") });
     const r = await replay("failed");
     assert.equal(r.json.requeued, 1);
     assert.equal(r.json.past_retention, 0);
   });
   it("events newer than the pruned horizon with no delivery are replayed as before", async () => {
     await post("m5_new_000001", "2026-10-01T11:00:00Z");
-    await t.deps.db.execute(sql`delete from deliveries`);
-    await t.deps.db.update(destinations).set({ deliveriesPrunedThrough: new Date("2026-09-01T00:00:00Z") });
+    await t.db.execute(sql`delete from deliveries`);
+    await t.db.update(destinations).set({ deliveriesPrunedThrough: new Date("2026-09-01T00:00:00Z") });
     assert.equal((await replay("failed")).json.requeued, 1);
   });
   it("prune records the horizon only for destinations whose rows it deleted", async () => {
     await post("m5_old_000003", "2026-10-01T11:00:00Z");
     await runWorkerOnce(t.deps);
-    assert.equal((await t.deps.db.select().from(destinations).where(eq(destinations.id, w.dests.ads!)))[0]!.deliveriesPrunedThrough, null);
+    assert.equal((await t.db.select().from(destinations).where(eq(destinations.id, w.dests.ads!)))[0]!.deliveriesPrunedThrough, null);
     clock = new Date(clock.getTime() + 31 * DAY);
     await pruneOnce(t.deps);
-    const [d] = await t.deps.db.select().from(destinations).where(eq(destinations.id, w.dests.ads!));
+    const [d] = await t.db.select().from(destinations).where(eq(destinations.id, w.dests.ads!));
     assert.ok(d!.deliveriesPrunedThrough);
     assert.equal(d!.deliveriesPrunedThrough!.getTime(), clock.getTime() - 30 * DAY);
   });

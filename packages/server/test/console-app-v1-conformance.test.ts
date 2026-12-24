@@ -526,7 +526,7 @@ describe("live PG18 conformance: /healthz, /readyz single-flight, deep-links, OI
 
   it("enforces /healthz (zero DB), /readyz stall-safe single-flight, real /admin/money deep-link, no .well-known, and PROBE_SECURITY_HEADERS on GET & non-GET 404s", async () => {
     // 1. /healthz never queries PostgreSQL
-    const sqlCounter = countPoolSql(t.pool);
+    const sqlCounter = countPoolSql(t.runtimePool);
     try {
       const h = await t.call("GET", "/healthz");
       assert.equal(h.status, 200);
@@ -754,7 +754,7 @@ describe("live PG18 conformance: /healthz, /readyz single-flight, deep-links, OI
     assert.equal(queryConflict.status, 403);
 
     // Cross-tenant UUID (zero DB lookup) and cross-tenant/non-existent slug (zero existence oracle -> both 403!)
-    const sqlCounter = countPoolSql(t.pool);
+    const sqlCounter = countPoolSql(t.runtimePool);
     try {
       const crossUuid = await callOn(appNoOrgGrant, "GET", `/admin/v1/workspaces/${wsB.workspaceId}/destinations`, {
         token: storeAOperatorTok,
@@ -989,7 +989,7 @@ describe("live PG18 conformance: /healthz, /readyz single-flight, deep-links, OI
     assert.equal(applyRes.status, 200, applyRes.text);
     assertAdminHeaders(applyRes.headers, "POST /v1/config/apply");
 
-    const configVersionRows = await t.deps.db.execute<{ actor_kind: string; actor_id: string | null }>(
+    const configVersionRows = await t.db.execute<{ actor_kind: string; actor_id: string | null }>(
       sql`SELECT v.actor_kind, v.actor_id
           FROM journey_versions v
           JOIN journeys j ON j.workspace_id = v.workspace_id AND j.journey_id = v.journey_id
@@ -1009,7 +1009,7 @@ describe("live PG18 conformance: /healthz, /readyz single-flight, deep-links, OI
     assert.equal(cdpJourneyRes.status, 201, cdpJourneyRes.text);
     assertAdminHeaders(cdpJourneyRes.headers, "POST cdp/journeys");
 
-    const cdpVersionRows = await t.deps.db.execute<{ actor_kind: string; actor_id: string | null }>(
+    const cdpVersionRows = await t.db.execute<{ actor_kind: string; actor_id: string | null }>(
       sql`SELECT v.actor_kind, v.actor_id
           FROM journey_versions v
           JOIN journeys j ON j.workspace_id = v.workspace_id AND j.journey_id = v.journey_id
@@ -1032,7 +1032,7 @@ describe("live PG18 conformance: /healthz, /readyz single-flight, deep-links, OI
       },
     });
     assert.equal(importRes.status, 200, importRes.text);
-    const importedVersionRows = await t.deps.db.execute<{ actor_kind: string; actor_id: string | null }>(
+    const importedVersionRows = await t.db.execute<{ actor_kind: string; actor_id: string | null }>(
       sql`SELECT v.actor_kind, v.actor_id
           FROM journey_versions v
           JOIN journeys j ON j.workspace_id = v.workspace_id AND j.journey_id = v.journey_id
@@ -1075,7 +1075,7 @@ describe("live PG18 conformance: /healthz, /readyz single-flight, deep-links, OI
       body: { graph: makeMinimalDataGraph("public") },
     });
     assert.equal(putGraphRes.status, 200, putGraphRes.text);
-    const graphAfterPut = await t.deps.db.execute<{ updated_by: string }>(
+    const graphAfterPut = await t.db.execute<{ updated_by: string }>(
       sql`SELECT updated_by FROM cdp_data_graphs WHERE workspace_id = ${wsA.workspaceId}::uuid`,
     );
     assert.equal(graphAfterPut.rows[0]?.updated_by, "console:usr_dave_04");
@@ -1117,7 +1117,7 @@ describe("live PG18 conformance: /healthz, /readyz single-flight, deep-links, OI
       },
     });
     assert.equal(graphApplyV1.status, 200, graphApplyV1.text);
-    const graphAfterV1Apply = await t.deps.db.execute<{ updated_by: string }>(
+    const graphAfterV1Apply = await t.db.execute<{ updated_by: string }>(
       sql`SELECT updated_by FROM cdp_data_graphs WHERE workspace_id = ${wsA.workspaceId}::uuid`,
     );
     assert.equal(graphAfterV1Apply.rows[0]?.updated_by, "console:usr_eve_05");
@@ -1134,7 +1134,7 @@ describe("live PG18 conformance: /healthz, /readyz single-flight, deep-links, OI
       },
     });
     assert.equal(legacyApplyGraph.status, 200, legacyApplyGraph.text);
-    const graphAfterLegacyApply = await t.deps.db.execute<{ updated_by: string }>(
+    const graphAfterLegacyApply = await t.db.execute<{ updated_by: string }>(
       sql`SELECT updated_by FROM cdp_data_graphs WHERE workspace_id = ${wsA.workspaceId}::uuid`,
     );
     assert.equal(graphAfterLegacyApply.rows[0]?.updated_by, "console:usr_frank_06");
@@ -1201,10 +1201,10 @@ describe("live PG18 conformance: /healthz, /readyz single-flight, deep-links, OI
       const attackerVsMissing = await seedWorkspace(iso, { slug: "attacker-missing-tmp" });
 
       // Force attacker workspaces to take UUID-shaped slugs matching victim.workspaceId and missingBoundId.
-      await iso.deps.db.execute(
+      await iso.db.execute(
         sql`UPDATE workspaces SET slug = ${victim.workspaceId} WHERE id = ${attackerVsExisting.workspaceId}::uuid`,
       );
-      await iso.deps.db.execute(
+      await iso.db.execute(
         sql`UPDATE workspaces SET slug = ${missingBoundId} WHERE id = ${attackerVsMissing.workspaceId}::uuid`,
       );
 

@@ -191,18 +191,20 @@ async function check(set: (typeof SETS)[number], mutate?: () => Promise<void>): 
 }
 
 const VIEW_SQL = readFileSync(new URL("../migrations/0023_order_attribution.sql", import.meta.url), "utf8").split("--> statement-breakpoint").pop()!;
-const run = (text: string) => h.t.deps.db.execute(sql.raw(text));
+const run = (text: string) => h.t.runtimeDb.execute(sql.raw(text));
 /** The view broken: a refusal that arrived before the fact does not hide it. The tables get a write time, and the view looks at it. */
 async function breakView(on: boolean): Promise<void> {
   await run("drop view if exists order_attribution_readable");
   if (!on) {
     await run("alter table order_attribution drop column if exists wrote_at"); await run("alter table attribution_refusals drop column if exists wrote_at");
     await run(VIEW_SQL);
+    await run("alter view order_attribution_readable set (security_invoker = true)");
     return;
   }
   await run("alter table order_attribution add column wrote_at timestamptz default clock_timestamp()"); await run("alter table attribution_refusals add column wrote_at timestamptz default clock_timestamp()");
   const later = "r.wrote_at >= (SELECT wrote_at FROM order_attribution o WHERE o.workspace_id = a.workspace_id AND o.order_id = a.order_id) AND";
   await run(VIEW_SQL.replaceAll("r.covers_until FROM attribution_refusals r WHERE", `r.covers_until FROM attribution_refusals r WHERE ${later}`));
+  await run("alter view order_attribution_readable set (security_invoker = true)");
 }
 
 const REACH_PROBE = "SELECT r.scope, r.covers_until FROM attribution_refusals r WHERE r.workspace_id = a.workspace_id AND r.kind = ANY (ARRAY['order', 'checkout', 'visitor']) AND r.subject_hash = ANY (fx.hashes)";
@@ -214,6 +216,7 @@ async function breakReach(on: boolean): Promise<void> {
   await run("drop view if exists order_attribution_readable");
   assert.ok(VIEW_SQL.includes(REACH_PROBE), "the probe of the view that the break replaces");
   await run(on ? VIEW_SQL.replace(REACH_PROBE, OWN_VISITOR_PROBES) : VIEW_SQL);
+  await run("alter view order_attribution_readable set (security_invoker = true)");
 }
 
 describe("every order of arrival gives the same readable rows", () => {
@@ -291,7 +294,7 @@ describe("the browser messages of a set, sent together in one batch, give the ro
 });
 
 describe("a dated message that is sent again 8 days later changes nothing, with or without a prune pass before it", () => {
-  const datedRows = async () => Number((await h.t.deps.db.execute<{ n: number }>(sql`select count(*)::int as n from attribution_refusals where covers_until < 'infinity'`)).rows[0]!.n);
+  const datedRows = async () => Number((await h.t.db.execute<{ n: number }>(sql`select count(*)::int as n from attribution_refusals where covers_until < 'infinity'`)).rows[0]!.n);
   let replayed = 0;
   for (const set of SETS) {
     it(set.name, async () => {

@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { sql } from "drizzle-orm";
+import { runWithSystemScope } from "../src/db/client.ts";
 import { erasureGuardsForKeys, erasureHashOf } from "../src/lifecycle.ts";
 import { ANALYTICS, api, attrs, DENIED, MARKETING, reset, startAttribution } from "./attribution-harness.ts";
 
@@ -17,13 +18,17 @@ beforeEach(async () => { await reset(h.t); });
 
 /** Applies migration 0023 again over the rows that exist now, as an upgrade of a database that already holds privacy records. */
 async function reapplyMigration(): Promise<void> {
-  const run = (text: string) => h.t.deps.db.execute(sql.raw(text));
-  await run("drop view order_attribution_readable");
-  await run("drop function attribution_reach(uuid, text[])");
-  await run("drop table attribution_links");
-  await run("drop table attribution_refusals");
-  await run("drop table order_attribution");
-  for (const statement of readFileSync(new URL("../migrations/0023_order_attribution.sql", import.meta.url), "utf8").split("--> statement-breakpoint")) await run(statement);
+  await runWithSystemScope(async () => {
+    const run = (text: string) => h.t.runtimeDb.execute(sql.raw(text));
+    await run("drop view order_attribution_readable");
+    await run("drop function attribution_reach(uuid, text[])");
+    await run("drop table attribution_links");
+    await run("drop table attribution_refusals");
+    await run("drop table order_attribution");
+    for (const statement of readFileSync(new URL("../migrations/0023_order_attribution.sql", import.meta.url), "utf8").split("--> statement-breakpoint")) await run(statement);
+    await run("select public.archway_apply_workspace_rls()");
+    await run("select public.archway_force_workspace_rls()");
+  });
 }
 
 /** What the readable rows are after `before` (a message that arrives first), then `after`; the migration is applied between them when `upgrade` is true. */
@@ -58,7 +63,7 @@ describe("the backfill names an order and a checkout by every form that the step
   it("a retained event with an order gid in its properties, then the paid order by its bare id (the stored event of an older build)", async () => {
     await reset(h.t);
     await a.track(a.browserPurchase("seed", ANALYTICS, { event_id: randomUUID(), properties: { order_id: "o1", currency: "USD", value_minor: 1 } }));
-    await h.t.deps.db.execute(sql`update events set payload = jsonb_set(payload, '{properties,order_id}', '"gid://shopify/Order/12345"')`);
+    await h.t.db.execute(sql`update events set payload = jsonb_set(payload, '{properties,order_id}', '"gid://shopify/Order/12345"')`);
     await reapplyMigration();
     await a.postOrder("12345", attrs("marketing", { cid: "v_cart" }));
     assert.deepEqual(await a.shape(), [["12345", "analytics", {}]], "the bare form of the order gid is refused at analytics");
@@ -98,7 +103,7 @@ describe("the backfill links every form of the order and the checkout of a retai
   it("an event that names an order only, in one form, has no link between forms of the order: it links the order to the person keys that the event holds, and nothing else", async () => {
     await reset(h.t);
     await a.track(a.browserPurchase("o21", MARKETING));
-    const rows = async () => (await h.t.deps.db.execute<{ l: string }>(sql`select anchor_hash || '>' || key_hash as l from attribution_links order by 1`)).rows.map((r) => r.l);
+    const rows = async () => (await h.t.db.execute<{ l: string }>(sql`select anchor_hash || '>' || key_hash as l from attribution_links order by 1`)).rows.map((r) => r.l);
     const live = await rows();
     await reapplyMigration();
     const upgraded = await rows();
@@ -128,22 +133,22 @@ describe("the backfill links the order and the checkout of a retained event to e
     await reset(h.t);
     const uid = "A1B2C3D4-E5F6-4A7B-8C9D-0E1F2A3B4C5D";
     await retained({ identity: { instance_id: "v2", user_id: uid }, consent: MARKETING, event_id: "checkout_3", traits: { email: "backfill.hash@example.test", phone: "+15125550123" }, properties: { checkout_id: "ck_9" } })();
-    const stored = (await h.t.deps.db.execute<{ person_keys: string[] }>(sql`select person_keys from events where event_id = 'checkout_3'`)).rows[0]!.person_keys;
+    const stored = (await h.t.db.execute<{ person_keys: string[] }>(sql`select person_keys from events where event_id = 'checkout_3'`)).rows[0]!.person_keys;
     assert.ok(stored.length >= 3, `the event holds its person keys: ${stored.join(",")}`);
     assert.ok(stored.some((key) => key === `uid:${uid}`), "the user id is held as written");
     await reapplyMigration();
     const expected = new Set(erasureGuardsForKeys(h.w.workspaceId, stored).tombstoneHashes);
     assert.ok(expected.size > stored.length, "a UUID user id adds its lower-case and profile forms");
     const anchor = erasureHashOf("checkout:ck_9");
-    const linked = new Set((await h.t.deps.db.execute<{ key_hash: string }>(sql`select key_hash from attribution_links where anchor_hash = ${anchor}`)).rows.map((r) => r.key_hash));
+    const linked = new Set((await h.t.db.execute<{ key_hash: string }>(sql`select key_hash from attribution_links where anchor_hash = ${anchor}`)).rows.map((r) => r.key_hash));
     assert.deepEqual([...linked].sort(), [...expected].sort());
   });
   /** The links as rows: the anchor and the key of each. */
-  const links = async () => (await h.t.deps.db.execute<{ l: string }>(sql`select anchor_hash || '>' || key_hash as l from attribution_links order by 1`)).rows.map((r) => r.l);
+  const links = async () => (await h.t.db.execute<{ l: string }>(sql`select anchor_hash || '>' || key_hash as l from attribution_links order by 1`)).rows.map((r) => r.l);
   it("an event below analytics keeps no checkout id, so it has no anchor and writes no link, whatever person keys it holds", async () => {
     await reset(h.t);
     await retained({ identity: { instance_id: "v2" }, consent: DENIED, event_id: "checkout_4", properties: { checkout_id: "ck_9" } })();
-    const row = (await h.t.deps.db.execute<{ person_keys: string[]; checkout: unknown }>(sql`select person_keys, payload -> 'properties' -> 'checkout_id' as checkout from events where event_id = 'checkout_4'`)).rows[0]!;
+    const row = (await h.t.db.execute<{ person_keys: string[]; checkout: unknown }>(sql`select person_keys, payload -> 'properties' -> 'checkout_id' as checkout from events where event_id = 'checkout_4'`)).rows[0]!;
     assert.equal(row.checkout, null, "the gate removed the checkout id");
     await reapplyMigration();
     assert.deepEqual(await links(), []);

@@ -61,10 +61,10 @@ describe("engine outbox delivery to five fake vendors", () => {
   it("a marketing-consent order reaches Meta, GA4, Google Ads (both APIs) and Klaviyo, each mapped to its own API, exactly once", async () => {
     const res = await outbox("orders/paid", order(7001, MARKETING), "wh_7001");
     assert.equal(res.status, 202, res.text);
-    const why = (await t.deps.db.execute<{ type: string; status: string; last_error: string | null }>(sql`select x.type, d.status, d.last_error from deliveries d join destinations x on x.id = d.destination_id where d.event_id = 'purchase_7001'`)).rows;
+    const why = (await t.db.execute<{ type: string; status: string; last_error: string | null }>(sql`select x.type, d.status, d.last_error from deliveries d join destinations x on x.id = d.destination_id where d.event_id = 'purchase_7001'`)).rows;
     assert.deepEqual(Object.values(res.json.routed).sort(), ["pending", "pending", "pending", "pending", "pending"], JSON.stringify(why));
     const r = await drain(t.deps);
-    const st = (await t.deps.db.execute(sql`select x.type, d.status, d.last_error, d.last_error_class from deliveries d join destinations x on x.id = d.destination_id where d.event_id = 'purchase_7001'`)).rows;
+    const st = (await t.db.execute(sql`select x.type, d.status, d.last_error, d.last_error_class from deliveries d join destinations x on x.id = d.destination_id where d.event_id = 'purchase_7001'`)).rows;
     assert.equal(r.delivered, 5, JSON.stringify(r) + JSON.stringify(st));
     // Run the worker again: nothing is sent twice.
     await drain(t.deps);
@@ -133,7 +133,7 @@ describe("engine outbox delivery to five fake vendors", () => {
     assert.deepEqual(Object.values(res.json.routed), ["blocked_consent", "blocked_consent", "blocked_consent", "blocked_consent", "blocked_consent"]);
     await drain(t.deps);
     assert.equal(vendors.seen.length, 0);
-    const log = await t.deps.db.execute<{ n: number }>(sql`select count(*)::int as n from delivery_log where outcome = 'blocked_consent' and event_id = 'purchase_7002'`);
+    const log = await t.db.execute<{ n: number }>(sql`select count(*)::int as n from delivery_log where outcome = 'blocked_consent' and event_id = 'purchase_7002'`);
     assert.equal(log.rows[0]!.n, 5);
   });
 
@@ -153,7 +153,7 @@ describe("engine outbox delivery to five fake vendors", () => {
     assert.equal(res.status, 202, res.text);
     await drain(t.deps);
     assert.equal(vendors.seen.length, 0, "no vendor is called");
-    const row = await t.deps.db.execute<{ status: string; last_error: string }>(sql`select d.status, d.last_error from deliveries d join destinations x on x.id = d.destination_id where d.event_id = 'purchase_7004' and x.type = 'ga4'`);
+    const row = await t.db.execute<{ status: string; last_error: string }>(sql`select d.status, d.last_error from deliveries d join destinations x on x.id = d.destination_id where d.event_id = 'purchase_7004' and x.type = 'ga4'`);
     assert.equal(row.rows[0]?.status, "skipped");
     assert.match(row.rows[0]?.last_error ?? "", /^no ga client id/);
   });
@@ -166,13 +166,13 @@ describe("engine outbox delivery to five fake vendors", () => {
     await outbox("checkouts/abandoned", { cartId: "cart_e2e", checkoutId: "ck_e2e", lastActivityAt: new Date(Date.now() - 3_600_000).toISOString(), archway }, "wh_a1");
     await drain(t.deps);
     const names = (v: string) => vendors.by(v).map((s) => { try { const b = JSON.parse(s.body); return b.data?.[0]?.event_name ?? b.events?.[0]?.name ?? b.data?.attributes?.metric?.data?.attributes?.name ?? b.data?.type; } catch { return s.path; } });
-    const dbg = (await t.deps.db.execute(sql`select d.event_id, x.type, d.status, d.last_error from deliveries d join destinations x on x.id = d.destination_id where d.event_id not like 'purchase_%' order by 1,2`)).rows;
+    const dbg = (await t.db.execute(sql`select d.event_id, x.type, d.status, d.last_error from deliveries d join destinations x on x.id = d.destination_id where d.event_id not like 'purchase_%' order by 1,2`)).rows;
     assert.ok(names("meta").includes("Refund"), JSON.stringify(dbg));
     assert.ok(names("ga4").includes("refund"));
     assert.ok(names("klaviyo").includes("Refunded Order"));
     assert.ok(vendors.by("klaviyo").some((s) => s.path === "/api/profile-import"), "customers/create becomes a profile import");
     // The abandoned checkout has no identity: Klaviyo skips it and records why.
-    const skipped = await t.deps.db.execute<{ last_error: string }>(sql`select d.last_error from deliveries d join destinations x on x.id = d.destination_id where d.event_id = 'checkout_abandoned_cart_e2e' and x.type = 'klaviyo'`);
+    const skipped = await t.db.execute<{ last_error: string }>(sql`select d.last_error from deliveries d join destinations x on x.id = d.destination_id where d.event_id = 'checkout_abandoned_cart_e2e' and x.type = 'klaviyo'`);
     assert.equal(skipped.rows[0]?.last_error?.length ? true : false, true);
   });
 
@@ -214,8 +214,8 @@ describe("engine outbox delivery to five fake vendors", () => {
 
   it("nothing secret or personal is stored in any log column, delivery row, health or inspector response", async () => {
     const dump = JSON.stringify([
-      (await t.deps.db.execute(sql`select * from delivery_log`)).rows,
-      (await t.deps.db.execute(sql`select id, status, last_error, last_error_class, match_inputs from deliveries`)).rows,
+      (await t.db.execute(sql`select * from delivery_log`)).rows,
+      (await t.db.execute(sql`select id, status, last_error, last_error_class, match_inputs from deliveries`)).rows,
       (await t.call("GET", `/admin/v1/workspaces/e2e/events?limit=50`, { admin: true })).json,
       (await t.call("GET", `/admin/v1/workspaces/e2e/log?limit=500`, { admin: true })).json,
       (await t.call("GET", `/admin/v1/workspaces/e2e/destinations/${w.dests.meta}/health`, { admin: true })).json,

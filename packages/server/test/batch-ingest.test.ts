@@ -140,7 +140,7 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
     });
     assert.equal(created.status, 201, created.text);
 
-    const counter = countPoolSql(t.db.$client);
+    const counter = countPoolSql(t.deps.db.$client);
     try {
       for (let b = 0; b < 10; b++) {
         const batch = Array.from({ length: 100 }, (_, i) =>
@@ -148,7 +148,7 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
         );
         counter.reset();
         await sendBatch(w.writeKey, batch);
-        assert.ok(counter.count <= 25, `batch ${b} expected <=25 SQL queries with unrelated active journey, got ${counter.count}`);
+        assert.ok(counter.dataCount <= 25, `batch ${b} expected <=25 SQL data queries with unrelated active journey, got ${counter.dataCount}`);
       }
     } finally {
       counter.restore();
@@ -200,11 +200,11 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
         },
       }),
     );
-    const counter = countPoolSql(t.db.$client);
+    const counter = countPoolSql(t.deps.db.$client);
     try {
       counter.reset();
       await sendBatch(w.writeKey, pureBatch);
-      assert.ok(counter.count <= 25, `known-user 100-event batch expected <=25 SQL queries, got ${counter.count}`);
+      assert.ok(counter.dataCount <= 25, `known-user 100-event batch expected <=25 SQL data queries, got ${counter.dataCount}`);
     } finally {
       counter.restore();
     }
@@ -330,22 +330,22 @@ describe("batch ingest with Postgres 18 and CDP enabled", () => {
       }),
     );
 
-    const counter = countPoolSql(t.db.$client);
+    const counter = countPoolSql(t.deps.db.$client);
     try {
       counter.reset();
       const anDistRes = await sendBatch(w.writeKey, analyticsDistinct);
-      assert.ok(counter.count <= 30, `analytics 100-distinct batch expected <=30 SQL queries, got ${counter.count}`);
+      assert.ok(counter.dataCount <= 30, `analytics 100-distinct batch expected <=30 SQL data queries, got ${counter.dataCount}`);
       assert.equal(anDistRes.every((r: { status: string }) => r.status === "accepted"), true);
       assert.deepEqual(anDistRes[0].routed, { [w.dests.ads!]: "blocked_consent", [w.dests.analytics!]: "pending" });
 
       counter.reset();
       const anSameRes = await sendBatch(w.writeKey, analyticsSamePerson);
-      assert.ok(counter.count <= 25, `analytics 100-same-person batch expected <=25 SQL queries, got ${counter.count}`);
+      assert.ok(counter.dataCount <= 25, `analytics 100-same-person batch expected <=25 SQL data queries, got ${counter.dataCount}`);
       assert.equal(anSameRes.every((r: { status: string }) => r.status === "accepted"), true);
 
       counter.reset();
       const denRes = await sendBatch(w.writeKey, deniedDistinct);
-      assert.ok(counter.count <= 20, `denied 100-distinct batch expected <=20 SQL queries, got ${counter.count}`);
+      assert.ok(counter.dataCount <= 20, `denied 100-distinct batch expected <=20 SQL data queries, got ${counter.dataCount}`);
       assert.equal(denRes.every((r: { status: string }) => r.status === "accepted"), true);
       assert.deepEqual(denRes[0].routed, { [w.dests.ads!]: "blocked_consent", [w.dests.analytics!]: "blocked_consent" });
     } finally {

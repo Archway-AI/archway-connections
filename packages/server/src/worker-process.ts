@@ -3,6 +3,7 @@ import { alertConfigFromEnv, evaluateAlerts } from "./alerts.ts";
 import { HttpCampaignsChannelActionPort } from "./cdp/campaigns-channel-port.ts";
 import { newJourneyWorkerId, runJourneyWorkerCycle } from "./cdp/journey-worker.ts";
 import { materializeWorkspaceCdp } from "./cdp/materializer.ts";
+import { runWithSystemScope } from "./db/client.ts";
 import { workspaces } from "./db/schema.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import { exportDeliveryLog } from "./sinks/clickhouse-log.ts";
@@ -88,7 +89,7 @@ export async function runWorkerProcess(deps: Deps, close: () => Promise<void>, e
       const emitCohorts = env.CDP_EMIT_COHORT_EVENTS === "1" || env.CDP_EMIT_COHORT_EVENTS === "true";
       scheduleNonOverlapping(Math.max(10_000, materializeEvery), async () => {
         try {
-          const allWs = await deps.db.select({ id: workspaces.id }).from(workspaces);
+          const allWs = await runWithSystemScope(() => deps.db.select({ id: workspaces.id }).from(workspaces));
           for (const ws of allWs) {
             if (abort.signal.aborted) break;
             try {

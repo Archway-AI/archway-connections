@@ -141,6 +141,13 @@
       "when": 1797998400000,
       "tag": "0024_workspace_force_rls",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1798084800000,
+      "tag": "0025_enable_force_rls",
+      "breakpoints": true
     }
   ]
 }

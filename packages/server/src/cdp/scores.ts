@@ -2,6 +2,7 @@
 import { MAX_SCORING_ROWS, SCORE_KEYS, scoreProfilesBatch } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
+import { runWithWorkspaceScope } from "../db/client.ts";
 import { inTransaction } from "../deps.ts";
 import type { Deps } from "../deps.ts";
 import { loadDataGraph, materializerLockKey } from "./data-graph.ts";
@@ -42,7 +43,7 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
   const parsed = ScoreOptionsSchema.safeParse(options === undefined ? {} : options);
   if (!parsed.success) throw new ScoreInputError("invalid_score_options");
   const { asOf, timezone = "UTC", currency } = parsed.data;
-  return inTransaction(deps, async (tx) => {
+  return runWithWorkspaceScope(workspaceId, () => inTransaction(deps, async (tx) => {
     await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(workspaceId)}, 0))`);
     if (!(await loadDataGraph(tx.db, workspaceId, false)).isDefault) throw new ScoreInputError("unsupported_scoring_graph");
     const clock = await tx.db.execute<{ computed_at: Date; timezone_known: boolean }>(sql`
@@ -251,5 +252,5 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
       // Refunds left out of monetary values: their currency matches neither of the order's totals.
       unconvertedRefunds: features.rows[0]?.unconverted_refunds ?? 0, engine: scored.engine, calibration: scored.model,
     };
-  });
+  }));
 }

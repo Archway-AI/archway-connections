@@ -18,7 +18,7 @@ beforeEach(async () => { await reset(h.t); });
 
 const day = (n: number) => new Date(CLOCK.getTime() + n * 86_400_000);
 const ids = async () => (await a.read()).map((r) => r.order_id);
-const count = async (query: ReturnType<typeof sql>) => Number((await h.t.deps.db.execute<{ n: string }>(query)).rows[0]!.n);
+const count = async (query: ReturnType<typeof sql>) => Number((await h.t.db.execute<{ n: string }>(query)).rows[0]!.n);
 
 describe("an order that the prune removed does not come back", () => {
   const V = "v_prune_1";

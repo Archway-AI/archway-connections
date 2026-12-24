@@ -102,9 +102,9 @@ describe("a body is read in full, or it is a refusal", () => {
       const many = Array.from({ length: 51 }, (_, i) => (kind === "email" ? { email: `identity.many${i}@example.test` } : { phone: `+1 555 050 ${String(1000 + i)}` }));
       await a.postOrder(`big3${kind}`, attrs("marketing", { cid: "v_big_3" }), { extra: many });
       assert.deepEqual((await a.read()).map((r) => r.order_id), [], `51 ${kind}s`);
-      const facts = (await h.t.deps.db.execute<{ scope: string }>(sql`select scope from order_attribution`)).rows;
+      const facts = (await h.t.db.execute<{ scope: string }>(sql`select scope from order_attribution`)).rows;
       assert.deepEqual(facts.map((f) => f.scope), ["none"], "the fact has no scope");
-      const refusals = (await h.t.deps.db.execute<{ kind: string; covers_until: string }>(sql`select kind, covers_until::text from attribution_refusals where kind = 'order'`)).rows;
+      const refusals = (await h.t.db.execute<{ kind: string; covers_until: string }>(sql`select kind, covers_until::text from attribution_refusals where kind = 'order'`)).rows;
       assert.equal(refusals.length, 1, "a refusal of the order for good");
       assert.equal(refusals[0]!.covers_until, "infinity");
     }

@@ -12,7 +12,7 @@ before(async () => { h = await startAttribution(); a = api(h.t, h.w); });
 after(async () => { await h.t.drop(); });
 beforeEach(async () => { await reset(h.t); });
 
-const count = async (table: string) => (await h.t.deps.db.execute(sql.raw(`select count(*)::int as n from ${table}`))).rows[0]!.n as number;
+const count = async (table: string) => (await h.t.db.execute(sql.raw(`select count(*)::int as n from ${table}`))).rows[0]!.n as number;
 
 /** A request whose body is withheld until `release` is called. `started` resolves when the handler asks for the body, which is after the middleware found the source. */
 function slowRequest(path: string, key: string, text: string) {

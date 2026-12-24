@@ -225,8 +225,8 @@ async function run(env: Env, c: Case, order: Spec[], o: RunOpts = {}): Promise<R
   if (env.posts + order.length > 400) { await env.h.t.drop(); Object.assign(env, await startEnv()); }
   const { t, w, mk } = env.h, ws = c.def === "unknown" ? w : mk;
   await reset(t);
-  await t.deps.db.execute(sql`delete from source_rate_windows`);
-  await t.deps.db.execute(sql`insert into source_rate_windows (source_id, window_start, count) values (${env.capped[0]!.id}, ${CLOCK.toISOString()}, 1000), (${env.capped[1]!.id}, ${CLOCK.toISOString()}, 1000)`);
+  await t.db.execute(sql`delete from source_rate_windows`);
+  await t.db.execute(sql`insert into source_rate_windows (source_id, window_start, count) values (${env.capped[0]!.id}, ${CLOCK.toISOString()}, 1000), (${env.capped[1]!.id}, ${CLOCK.toISOString()}, 1000)`);
   stats.runs++;
   const first = o.batch ? order.find((s) => o.batch!.includes(s)) : undefined;
   for (const [i, s] of order.entries()) {
@@ -243,7 +243,7 @@ async function run(env: Env, c: Case, order: Spec[], o: RunOpts = {}): Promise<R
     const status = await send(env, c, { ...c.specs[c.redo]!, clk: undefined }, { clock: later });
     if (status >= 500 || (status === 429 && !c.specs[c.redo]!.cap)) throw new Error(`answer ${status} to the message sent again ${JSON.stringify(c.specs[c.redo])}`);
   }
-  const res = await t.deps.db.execute<Obj>(sql`select order_id, visitor_id, consent_scope, touches, click_ids, ordered_at from order_attribution_readable where workspace_id = ${ws.workspaceId}::uuid order by order_id`);
+  const res = await t.db.execute<Obj>(sql`select order_id, visitor_id, consent_scope, touches, click_ids, ordered_at from order_attribution_readable where workspace_id = ${ws.workspaceId}::uuid order by order_id`);
   return JSON.stringify(res.rows.map((r) => ({ ...r, ordered_at: new Date(r.ordered_at as string).toISOString() })));
 }
 

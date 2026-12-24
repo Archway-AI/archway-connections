@@ -7,6 +7,7 @@
 import { satisfies } from "@archwayai/connections-spec";
 import type { ConsentCategory, ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
+import { currentRlsScope, runWithWorkspaceScope } from "./db/client.ts";
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
 import type { DestinationRow } from "./router.ts";
@@ -37,6 +38,7 @@ export async function recordWithdrawalsBatch(
   dests: readonly DestinationRow[],
   snapshot?: WithdrawalSnapshot,
 ): Promise<number> {
+  const run = async (): Promise<number> => {
   const active = entries.filter((e) => e.keys.length > 0 && e.scope !== "marketing");
   if (active.length === 0) return 0;
   const now = nowOf(deps);
@@ -281,6 +283,8 @@ export async function recordWithdrawalsBatch(
     SELECT count(*)::int AS stopped_count FROM logged
   `);
   return Number(res.rows[0]?.stopped_count ?? 0);
+  };
+  return currentRlsScope() ? run() : runWithWorkspaceScope(workspaceId, run);
 }
 
 /** Records the withdrawal and stops what it forbids. Returns how many deliveries it stopped. Runs in the ingest transaction. */
@@ -341,17 +345,20 @@ export class WithdrawalSnapshot {
 export async function loadWithdrawalSnapshot(deps: Deps, workspaceId: string, keys: readonly string[]): Promise<WithdrawalSnapshot> {
   const snapshot = new WithdrawalSnapshot();
   if (keys.length === 0) return snapshot;
-  const trimmedIids = trimmedPrefixed(keys, "iid:");
-  const trimmedUids = trimmedPrefixed(keys, "uid:");
-  const paddedIid = trimmedIids.length > 0 ? sql` OR (person_key LIKE 'iid:%' AND btrim(substring(person_key from 5)) = ANY(${sql.param(trimmedIids)}::text[]))` : sql``;
-  const paddedUid = trimmedUids.length > 0 ? sql` OR (person_key LIKE 'uid:%' AND btrim(substring(person_key from 5)) = ANY(${sql.param(trimmedUids)}::text[]))` : sql``;
-  const res = await deps.db.execute<WithdrawalRow>(
-    sql`SELECT person_key, scope, effective_at, btrim(substring(person_key from 5)) AS trimmed_value FROM consent_withdrawals
-        WHERE workspace_id = ${workspaceId}::uuid
-          AND (person_key = ANY(${sql.param(keys)}::text[])${paddedIid}${paddedUid})`,
-  );
-  for (const row of res.rows) snapshot.set(row);
-  return snapshot;
+  const run = async () => {
+    const trimmedIids = trimmedPrefixed(keys, "iid:");
+    const trimmedUids = trimmedPrefixed(keys, "uid:");
+    const paddedIid = trimmedIids.length > 0 ? sql` OR (person_key LIKE 'iid:%' AND btrim(substring(person_key from 5)) = ANY(${sql.param(trimmedIids)}::text[]))` : sql``;
+    const paddedUid = trimmedUids.length > 0 ? sql` OR (person_key LIKE 'uid:%' AND btrim(substring(person_key from 5)) = ANY(${sql.param(trimmedUids)}::text[]))` : sql``;
+    const res = await deps.db.execute<WithdrawalRow>(
+      sql`SELECT person_key, scope, effective_at, btrim(substring(person_key from 5)) AS trimmed_value FROM consent_withdrawals
+          WHERE workspace_id = ${workspaceId}::uuid
+            AND (person_key = ANY(${sql.param(keys)}::text[])${paddedIid}${paddedUid})`,
+    );
+    for (const row of res.rows) snapshot.set(row);
+    return snapshot;
+  };
+  return currentRlsScope() ? run() : runWithWorkspaceScope(workspaceId, run);
 }
 
 /** Matches the strictest withdrawal covering the event, including legacy whitespace-padded keys. */

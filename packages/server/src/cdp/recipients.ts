@@ -1,5 +1,6 @@
 import { filterRowByPrivacy } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
+import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import { readDataGraphRow } from "./data-graph.ts";
 
@@ -34,7 +35,7 @@ export async function lookupRecipients(
   const candidateWorkspace = isUuid
     ? sql`SELECT id FROM workspaces WHERE id = ${workspace.toLowerCase()}::uuid`
     : sql`SELECT id FROM workspaces WHERE slug = ${workspace}`;
-  const result = await db.execute<LookupRow>(sql`
+  const runQuery = () => db.execute<LookupRow>(sql`
     WITH candidates AS (
       ${candidateWorkspace}
     ), tenant AS (
@@ -181,6 +182,7 @@ export async function lookupRecipients(
     LEFT JOIN cdp_data_graphs g ON r.ord = 1 AND g.workspace_id = r.ws
     ORDER BY r.ord
   `);
+  const result = await (isUuid ? runWithWorkspaceScope(workspace, runQuery) : runWithSystemScope(runQuery));
   const first = result.rows[0];
   if (!first) return [];
   const { graph } = readDataGraphRow(first.graph_version === null ? undefined : { version: first.graph_version, graph_json: first.graph_json });

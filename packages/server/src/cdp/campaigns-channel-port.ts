@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import type { ChannelActionPort } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
+import { runWithWorkspaceScope } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
 import { resolveShadowFence, sendShadowSinkSummary } from "../shadow-fence.ts";
@@ -87,7 +88,7 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
         ]),
       ];
 
-      const outcome = await this.db.transaction(async (rawTx) => {
+      const outcome = await runWithWorkspaceScope(req.workspaceId, () => this.db.transaction(async (rawTx) => {
         const txDb = rawTx as unknown as Db;
         await acquireErasureLocks(txDb, lockKeys);
         if (await isProfileTombstoned(txDb, req.workspaceId, profileId)) {
@@ -124,7 +125,7 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
           return "delivered" as const;
         }
         return "suppressed" as const;
-      });
+      }));
       if (outcome !== "delivered") {
         return { sendId: messageId, status: "suppressed" };
       }
@@ -261,10 +262,12 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
       if (!workspaceId || !UUID_RE.test(workspaceId)) {
         throw new Error("retract requires a valid workspaceId for in-app message retraction.");
       }
-      await this.db.execute(
-        sql`UPDATE in_app_messages
-            SET delivery_status = 'retracted', retracted_at = ${nowIso}::timestamptz, retract_reason = ${reason}
-            WHERE workspace_id = ${workspaceId}::uuid AND message_id = ${msgId}::uuid AND retracted_at IS NULL`,
+      await runWithWorkspaceScope(workspaceId, () =>
+        this.db.execute(
+          sql`UPDATE in_app_messages
+              SET delivery_status = 'retracted', retracted_at = ${nowIso}::timestamptz, retract_reason = ${reason}
+              WHERE workspace_id = ${workspaceId}::uuid AND message_id = ${msgId}::uuid AND retracted_at IS NULL`,
+        ),
       );
       return;
     }

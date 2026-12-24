@@ -45,13 +45,13 @@ export async function startAttribution() {
 /** Clears everything a test can leave behind. Tables that the build under test does not have are skipped. */
 export async function reset(t: TestApp): Promise<void> {
   current = CLOCK;
-  await t.deps.db.execute(sql`drop trigger if exists fail_attribution on order_attribution`);
-  await t.deps.db.execute(sql`drop trigger if exists fail_attribution on attribution_refusals`);
-  await t.deps.db.execute(sql`drop trigger if exists fail_attribution on attribution_links`);
-  await t.deps.db.execute(sql`truncate order_attribution, attribution_refusals, attribution_links, delivery_log, deliveries, events, consent_withdrawals, privacy_erasure_tombstones, privacy_erasure_pending_sinks, tracking_plans, tracking_plan_windows restart identity cascade`);
-  await t.deps.db.execute(sql`delete from rate_buckets`);
-  await t.deps.db.execute(sql`delete from source_rate_windows`);
-  await t.deps.db.execute(sql`delete from destination_runtime`);
+  await t.db.execute(sql`drop trigger if exists fail_attribution on order_attribution`);
+  await t.db.execute(sql`drop trigger if exists fail_attribution on attribution_refusals`);
+  await t.db.execute(sql`drop trigger if exists fail_attribution on attribution_links`);
+  await t.db.execute(sql`truncate order_attribution, attribution_refusals, attribution_links, delivery_log, deliveries, events, consent_withdrawals, privacy_erasure_tombstones, privacy_erasure_pending_sinks, tracking_plans, tracking_plan_windows restart identity cascade`);
+  await t.db.execute(sql`delete from rate_buckets`);
+  await t.db.execute(sql`delete from source_rate_windows`);
+  await t.db.execute(sql`delete from destination_runtime`);
   t.vendor.requests.length = 0; t.vendor.received.clear(); t.vendor.respond = () => ({ status: 200 });
   t.deps.log = undefined;
 }

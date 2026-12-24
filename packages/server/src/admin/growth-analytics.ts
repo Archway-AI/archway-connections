@@ -4,6 +4,7 @@
 import { chQuery, chString, chTime, dbOf } from "@archwayai/connections-destinations";
 import type { ClickHouseTarget } from "@archwayai/connections-destinations";
 import { sql } from "drizzle-orm";
+import { runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 
@@ -667,6 +668,7 @@ export async function getWorkspaceGrowthOverview(
   workspace: GrowthWorkspaceRef,
   query: GrowthOverviewQuery = {},
 ): Promise<GrowthAnalyticsOverview> {
+  return runWithWorkspaceScope(workspace.id, async () => {
   const days = Math.min(Math.max(Math.trunc(query.days ?? 30), 1), 90);
   const now = nowOf(deps);
   const from = new Date(now.getTime() - days * 86_400_000);
@@ -872,4 +874,5 @@ export async function getWorkspaceGrowthOverview(
     experiments,
     destinations,
   };
+  });
 }

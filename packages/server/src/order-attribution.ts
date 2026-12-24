@@ -46,6 +46,7 @@ import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
+import { currentRlsScope, rlsScopeSql, runWithSystemScope, runWithWorkspaceScope, withScopedClient } from "./db/client.ts";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
 import { bodyReadings, idForms, idText, readableTime, stableHash, testReading } from "./attribution-id.ts";
@@ -142,11 +143,13 @@ export async function writeRefusals(tx: Deps, workspaceId: string, rows: readonl
     if (!kept || (r.until !== null && kept.until !== null && r.until > kept.until)) byKey.set(key, r);
   }
   if (byKey.size === 0) return;
-  await tx.db.execute(sql`
+  const runInsert = () => tx.db.execute(sql`
     INSERT INTO attribution_refusals (workspace_id, kind, subject_hash, scope, source, covers_until, created_at)
     SELECT ${workspaceId}::uuid, kind, hash, scope, source, until, ${nowOf(tx).toISOString()}::timestamptz FROM ${rowsOf([...byKey.values()])}
     ORDER BY kind, hash, scope, source
     ON CONFLICT DO NOTHING`);
+  if (currentRlsScope()) await runInsert();
+  else await runWithWorkspaceScope(workspaceId, runInsert);
 }
 
 /** The one writer of links: one statement, added in key order, the first write of a row wins. */
@@ -354,7 +357,7 @@ export async function recordAttribution(deps: Deps, source: SourceRow, messages:
     for (let lost = 0, tries = 1; ; ) {
       try {
         // A step that only adds links sends one INSERT ... ON CONFLICT DO NOTHING, which is atomic by itself, so a transaction of its own would add BEGIN and COMMIT and nothing else.
-        if (onlyLinks) await write(deps); else await inTransaction(deps, write);
+        await runWithWorkspaceScope(ws, () => (onlyLinks ? write(deps) : inTransaction(deps, write)));
         return;
       } catch (error) {
         if (error instanceof LostInsert) {
@@ -704,54 +707,56 @@ export function engineRequestMessage(deps: Deps, source: SourceRow, topic: strin
  *   refusals of the dated ones it keeps the latest for each subject and scope. It never removes a permanent one.
  */
 export async function pruneAttribution(deps: Deps, o: { factsBefore: Date; refusalsBefore: Date; batch: number }): Promise<{ emptied: number; facts: number; links: number; refusals: number }> {
-  const run = async (query: ReturnType<typeof sql>): Promise<number> => (await deps.db.execute(query)).rowCount ?? 0;
-  const closureKind = deps.attributionBreak === "closure" ? "order" : "closed";
-  const emptied = await run(sql`
-    WITH hidden AS (
-      SELECT a.workspace_id, a.order_id FROM order_attribution a
-      WHERE a.order_hash IS NOT NULL AND NOT EXISTS (SELECT 1 FROM order_attribution_readable r WHERE r.workspace_id = a.workspace_id AND r.order_id = a.order_id)
-      ORDER BY a.workspace_id, a.order_id LIMIT ${o.batch}),
-    closures AS (
-      INSERT INTO attribution_refusals (workspace_id, kind, subject_hash, scope, source, covers_until, created_at)
-      SELECT h.workspace_id, ${closureKind}, encode(sha256(convert_to('erasure:order:' || h.order_id, 'UTF8')), 'hex'), 'analytics', '', 'infinity', ${nowOf(deps).toISOString()}::timestamptz
-      FROM hidden h ORDER BY 1, 3
-      ON CONFLICT DO NOTHING)
-    UPDATE order_attribution a SET scope = 'none', visitor_id = NULL, checkout_id = NULL, touches = NULL, click_ids = NULL, order_hash = NULL, checkout_hash = NULL, visitor_hash = NULL, person_hashes = '{}', cart_hash = NULL, click_hash = NULL
-    FROM hidden WHERE a.workspace_id = hidden.workspace_id AND a.order_id = hidden.order_id`);
-  const facts = await run(sql`
-    WITH gone AS (
-      SELECT d.workspace_id, d.order_id FROM order_attribution d
-      WHERE d.received_at < ${o.factsBefore.toISOString()}::timestamptz
-        AND (d.order_hash IS NULL OR EXISTS (SELECT 1 FROM order_attribution_readable r WHERE r.workspace_id = d.workspace_id AND r.order_id = d.order_id))
-      ORDER BY d.workspace_id, d.order_id LIMIT ${o.batch}),
-    closures AS (
-      INSERT INTO attribution_refusals (workspace_id, kind, subject_hash, scope, source, covers_until, created_at)
-      SELECT g.workspace_id, ${closureKind}, encode(sha256(convert_to('erasure:order:' || g.order_id, 'UTF8')), 'hex'), 'analytics', '', 'infinity', ${nowOf(deps).toISOString()}::timestamptz
-      FROM gone g ORDER BY 1, 3
-      ON CONFLICT DO NOTHING)
-    DELETE FROM order_attribution a USING gone WHERE a.workspace_id = gone.workspace_id AND a.order_id = gone.order_id`);
-  const links = await run(sql`
-    WITH RECURSIVE reach(workspace_id, hash) AS (
-      SELECT workspace_id, order_hash FROM order_attribution WHERE order_hash IS NOT NULL
-      UNION SELECT workspace_id, checkout_hash FROM order_attribution WHERE checkout_hash IS NOT NULL
-      UNION SELECT l.workspace_id, l.key_hash FROM attribution_links l JOIN reach r ON r.workspace_id = l.workspace_id AND r.hash = l.anchor_hash),
-    old AS (
-      SELECT l.workspace_id, l.anchor_hash, l.key_hash, l.day FROM attribution_links l
-      WHERE l.day < ${o.factsBefore.toISOString().slice(0, 10)}::date AND NOT EXISTS (SELECT 1 FROM reach r WHERE r.workspace_id = l.workspace_id AND r.hash = l.anchor_hash)
-        AND NOT EXISTS (
-          SELECT 1 FROM attribution_reach(l.workspace_id, ARRAY[l.anchor_hash]) c
-          WHERE EXISTS (SELECT 1 FROM attribution_refusals s WHERE s.workspace_id = l.workspace_id AND s.kind IN ('order', 'checkout', 'visitor') AND s.subject_hash = c.hash)
-             OR EXISTS (SELECT 1 FROM privacy_erasure_tombstones t WHERE t.workspace_id = l.workspace_id AND t.person_key_hash = c.hash))
-      ORDER BY l.workspace_id, l.anchor_hash, l.key_hash, l.day LIMIT ${o.batch})
-    DELETE FROM attribution_links l USING old WHERE l.workspace_id = old.workspace_id AND l.anchor_hash = old.anchor_hash AND l.key_hash = old.key_hash AND l.day = old.day`);
-  const refusals = await run(sql`
-    DELETE FROM attribution_refusals s WHERE (s.workspace_id, s.kind, s.subject_hash, s.scope, s.source) IN (
-      SELECT d.workspace_id, d.kind, d.subject_hash, d.scope, d.source FROM attribution_refusals d
-      WHERE d.covers_until < 'infinity' AND d.created_at < ${o.refusalsBefore.toISOString()}::timestamptz
-        AND EXISTS (SELECT 1 FROM attribution_refusals n WHERE n.workspace_id = d.workspace_id AND n.kind = d.kind AND n.subject_hash = d.subject_hash AND n.scope = d.scope
-                    AND n.covers_until < 'infinity' AND (n.covers_until, n.source) > (d.covers_until, d.source))
-      LIMIT ${o.batch})`);
-  return { emptied, facts, links, refusals };
+  return runWithSystemScope(async () => {
+    const run = async (query: ReturnType<typeof sql>): Promise<number> => (await deps.db.execute(query)).rowCount ?? 0;
+    const closureKind = deps.attributionBreak === "closure" ? "order" : "closed";
+    const emptied = await run(sql`
+      WITH hidden AS (
+        SELECT a.workspace_id, a.order_id FROM order_attribution a
+        WHERE a.order_hash IS NOT NULL AND NOT EXISTS (SELECT 1 FROM order_attribution_readable r WHERE r.workspace_id = a.workspace_id AND r.order_id = a.order_id)
+        ORDER BY a.workspace_id, a.order_id LIMIT ${o.batch}),
+      closures AS (
+        INSERT INTO attribution_refusals (workspace_id, kind, subject_hash, scope, source, covers_until, created_at)
+        SELECT h.workspace_id, ${closureKind}, encode(sha256(convert_to('erasure:order:' || h.order_id, 'UTF8')), 'hex'), 'analytics', '', 'infinity', ${nowOf(deps).toISOString()}::timestamptz
+        FROM hidden h ORDER BY 1, 3
+        ON CONFLICT DO NOTHING)
+      UPDATE order_attribution a SET scope = 'none', visitor_id = NULL, checkout_id = NULL, touches = NULL, click_ids = NULL, order_hash = NULL, checkout_hash = NULL, visitor_hash = NULL, person_hashes = '{}', cart_hash = NULL, click_hash = NULL
+      FROM hidden WHERE a.workspace_id = hidden.workspace_id AND a.order_id = hidden.order_id`);
+    const facts = await run(sql`
+      WITH gone AS (
+        SELECT d.workspace_id, d.order_id FROM order_attribution d
+        WHERE d.received_at < ${o.factsBefore.toISOString()}::timestamptz
+          AND (d.order_hash IS NULL OR EXISTS (SELECT 1 FROM order_attribution_readable r WHERE r.workspace_id = d.workspace_id AND r.order_id = d.order_id))
+        ORDER BY d.workspace_id, d.order_id LIMIT ${o.batch}),
+      closures AS (
+        INSERT INTO attribution_refusals (workspace_id, kind, subject_hash, scope, source, covers_until, created_at)
+        SELECT g.workspace_id, ${closureKind}, encode(sha256(convert_to('erasure:order:' || g.order_id, 'UTF8')), 'hex'), 'analytics', '', 'infinity', ${nowOf(deps).toISOString()}::timestamptz
+        FROM gone g ORDER BY 1, 3
+        ON CONFLICT DO NOTHING)
+      DELETE FROM order_attribution a USING gone WHERE a.workspace_id = gone.workspace_id AND a.order_id = gone.order_id`);
+    const links = await run(sql`
+      WITH RECURSIVE reach(workspace_id, hash) AS (
+        SELECT workspace_id, order_hash FROM order_attribution WHERE order_hash IS NOT NULL
+        UNION SELECT workspace_id, checkout_hash FROM order_attribution WHERE checkout_hash IS NOT NULL
+        UNION SELECT l.workspace_id, l.key_hash FROM attribution_links l JOIN reach r ON r.workspace_id = l.workspace_id AND r.hash = l.anchor_hash),
+      old AS (
+        SELECT l.workspace_id, l.anchor_hash, l.key_hash, l.day FROM attribution_links l
+        WHERE l.day < ${o.factsBefore.toISOString().slice(0, 10)}::date AND NOT EXISTS (SELECT 1 FROM reach r WHERE r.workspace_id = l.workspace_id AND r.hash = l.anchor_hash)
+          AND NOT EXISTS (
+            SELECT 1 FROM attribution_reach(l.workspace_id, ARRAY[l.anchor_hash]) c
+            WHERE EXISTS (SELECT 1 FROM attribution_refusals s WHERE s.workspace_id = l.workspace_id AND s.kind IN ('order', 'checkout', 'visitor') AND s.subject_hash = c.hash)
+               OR EXISTS (SELECT 1 FROM privacy_erasure_tombstones t WHERE t.workspace_id = l.workspace_id AND t.person_key_hash = c.hash))
+        ORDER BY l.workspace_id, l.anchor_hash, l.key_hash, l.day LIMIT ${o.batch})
+      DELETE FROM attribution_links l USING old WHERE l.workspace_id = old.workspace_id AND l.anchor_hash = old.anchor_hash AND l.key_hash = old.key_hash AND l.day = old.day`);
+    const refusals = await run(sql`
+      DELETE FROM attribution_refusals s WHERE (s.workspace_id, s.kind, s.subject_hash, s.scope, s.source) IN (
+        SELECT d.workspace_id, d.kind, d.subject_hash, d.scope, d.source FROM attribution_refusals d
+        WHERE d.covers_until < 'infinity' AND d.created_at < ${o.refusalsBefore.toISOString()}::timestamptz
+          AND EXISTS (SELECT 1 FROM attribution_refusals n WHERE n.workspace_id = d.workspace_id AND n.kind = d.kind AND n.subject_hash = d.subject_hash AND n.scope = d.scope
+                      AND n.covers_until < 'infinity' AND (n.covers_until, n.source) > (d.covers_until, d.source))
+        LIMIT ${o.batch})`);
+    return { emptied, facts, links, refusals };
+  });
 }
 
 export type OrderAttributionRow = {
@@ -778,25 +783,21 @@ function decodeCursor(cursor: string): { at: Date; orderId: string } | undefined
  * connection out of the pool for good. A connection on which any statement of the read failed is closed and not used again: closing it ends its transaction and the setting with it.
  * A caller that is inside a transaction has no pool: the read then runs in that transaction, and the setting lasts until it ends.
  */
-async function readWithoutJit<T>(deps: Deps, read: (db: Pick<Deps["db"], "execute">) => Promise<T>): Promise<T> {
+async function readWithoutJit<T>(deps: Deps, workspaceId: string, read: (db: Pick<Deps["db"], "execute">) => Promise<T>): Promise<T> {
   const pool = (deps.db as { $client?: Pool }).$client;
   if (typeof pool?.connect !== "function") {
+    if (!currentRlsScope()) {
+      await deps.db.execute(sql.raw(`SELECT ${rlsScopeSql({ kind: "workspace", workspaceId })}`));
+    }
     await deps.db.execute(sql`SET LOCAL jit = off`);
     return read(deps.db);
   }
-  const client = await pool.connect();
-  let failed = true;
-  try {
-    const db = drizzle(client);
-    await db.execute(sql`BEGIN`);
-    await db.execute(sql`SET LOCAL jit = off`);
-    const result = await read(db);
-    await db.execute(sql`COMMIT`);
-    failed = false;
-    return result;
-  } finally {
-    client.release(failed);
-  }
+  return withScopedClient(
+    deps.db,
+    currentRlsScope() ?? { kind: "workspace", workspaceId },
+    (client) => read(drizzle(client)),
+    { setupSql: ["SET LOCAL jit = off"], destroyOnError: true },
+  );
 }
 
 /**
@@ -809,7 +810,7 @@ export async function listOrderAttribution(deps: Deps, workspaceId: string, q: {
   const limit = Math.min(Math.max(q.limit ?? 100, 1), 500);
   const after = q.cursor === undefined ? undefined : decodeCursor(q.cursor);
   if (q.cursor !== undefined && !after) return undefined;
-  const res = await readWithoutJit(deps, (db) => db.execute<Record<keyof OrderAttributionRow, unknown>>(sql`
+  const res = await readWithoutJit(deps, workspaceId, (db) => db.execute<Record<keyof OrderAttributionRow, unknown>>(sql`
     SELECT order_id, visitor_id, consent_scope, touches, click_ids, ordered_at, received_at
     FROM order_attribution_readable
     WHERE workspace_id = ${workspaceId}::uuid

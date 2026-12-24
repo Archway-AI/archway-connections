@@ -1,6 +1,7 @@
 // Runs the Shopify redactions the bridge accepted. Each is a row that stays until its erasure completes, so a crash or a
 // failing copy outside Postgres only delays it. Erasure is repeatable, so two processes running one row is harmless.
 import { eq, sql } from "drizzle-orm";
+import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { shopifyErasures, shopifyOrderBodies, shopifyShops } from "../db/schema.ts";
@@ -22,13 +23,15 @@ type Claimed = { id: string; shopId: string; workspaceId: string; kind: "shop" |
 async function claim(deps: Deps): Promise<Claimed | undefined> {
   const now = nowOf(deps);
   const at = now.toISOString();
-  const result = await deps.db.execute<Claimed>(sql`
-    UPDATE shopify_erasures SET leased_until = ${new Date(now.getTime() + LEASE_MS).toISOString()}::timestamptz, attempts = attempts + 1
-    WHERE id = (SELECT id FROM shopify_erasures
-                WHERE run_after <= ${at}::timestamptz AND (leased_until IS NULL OR leased_until < ${at}::timestamptz)
-                ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
-    RETURNING id, shop_id AS "shopId", shop_workspace_id AS "workspaceId", kind, payload_sealed AS "payloadSealed", attempts,
-      first_pass_at IS NOT NULL AS swept, scope_sealed AS "scopeSealed"`);
+  const result = await runWithSystemScope(() =>
+    deps.db.execute<Claimed>(sql`
+      UPDATE shopify_erasures SET leased_until = ${new Date(now.getTime() + LEASE_MS).toISOString()}::timestamptz, attempts = attempts + 1
+      WHERE id = (SELECT id FROM shopify_erasures
+                  WHERE run_after <= ${at}::timestamptz AND (leased_until IS NULL OR leased_until < ${at}::timestamptz)
+                  ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
+      RETURNING id, shop_id AS "shopId", shop_workspace_id AS "workspaceId", kind, payload_sealed AS "payloadSealed", attempts,
+        first_pass_at IS NOT NULL AS swept, scope_sealed AS "scopeSealed"`),
+  );
   return result.rows[0];
 }
 
@@ -104,27 +107,29 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
 export async function runShopifyErasures(deps: Deps): Promise<{ done: number; failed: number }> {
   const result = { done: 0, failed: 0 };
   for (let job = await claim(deps); job; job = await claim(deps)) {
-    try {
-      await erase(deps, job);
-      // A customer's browsers can send late, so Postgres is swept again even with no other copy to ask.
-      if (!job.swept && (job.kind === "customer" || deps.erasureSinks?.length)) {
-        const now = nowOf(deps);
+    await runWithWorkspaceScope(job.workspaceId, async () => {
+      try {
+        await erase(deps, job);
+        // A customer's browsers can send late, so Postgres is swept again even with no other copy to ask.
+        if (!job.swept && (job.kind === "customer" || deps.erasureSinks?.length)) {
+          const now = nowOf(deps);
+          await deps.db.update(shopifyErasures)
+            .set({ firstPassAt: now, attempts: 0, leasedUntil: null, runAfter: new Date(now.getTime() + ERASURE_SWEEP_DELAY_MS) })
+            .where(eq(shopifyErasures.id, job.id));
+        } else {
+          await deps.db.delete(shopifyErasures).where(eq(shopifyErasures.id, job.id));
+        }
+        result.done++;
+      } catch (err) {
+        const delay = Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** Math.min(job.attempts - 1, 12));
         await deps.db.update(shopifyErasures)
-          .set({ firstPassAt: now, attempts: 0, leasedUntil: null, runAfter: new Date(now.getTime() + ERASURE_SWEEP_DELAY_MS) })
+          .set({ leasedUntil: null, runAfter: new Date(nowOf(deps).getTime() + delay) })
           .where(eq(shopifyErasures.id, job.id));
-      } else {
-        await deps.db.delete(shopifyErasures).where(eq(shopifyErasures.id, job.id));
+        const facts = errorFacts(err);
+        log(deps, { level: "error", msg: "shopify_erasure_failed", shopId: job.shopId, kind: job.kind, attempts: job.attempts, ...facts });
+        result.failed++;
       }
-      result.done++;
-    } catch (err) {
-      const delay = Math.min(RETRY_CAP_MS, RETRY_BASE_MS * 2 ** Math.min(job.attempts - 1, 12));
-      await deps.db.update(shopifyErasures)
-        .set({ leasedUntil: null, runAfter: new Date(nowOf(deps).getTime() + delay) })
-        .where(eq(shopifyErasures.id, job.id));
-      const facts = errorFacts(err);
-      log(deps, { level: "error", msg: "shopify_erasure_failed", shopId: job.shopId, kind: job.kind, attempts: job.attempts, ...facts });
-      result.failed++;
-    }
+    });
   }
   return result;
 }

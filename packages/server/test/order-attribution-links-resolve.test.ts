@@ -12,7 +12,7 @@ before(async () => { h = await startAttribution(); a = api(h.t, h.w); });
 after(async () => { await h.t.drop(); });
 beforeEach(async () => {
   await reset(h.t);
-  await h.t.deps.db.execute(sql`delete from deferred_link_intents`);
+  await h.t.db.execute(sql`delete from deferred_link_intents`);
 });
 
 async function mint(code: string): Promise<string> {
@@ -63,7 +63,7 @@ describe("the profile-bound resolve (cdp_identity_stitch) reads what the request
   it("instance_id v_stitch and consent_scope denied: the marketing order of v_stitch is not readable", async () => {
     const shop = api(t, ws);
     assert.equal((await t.call("POST", "/v1/identify", { key: ws.writeKey, body: { userId: "shopper_oa_1", traits: { email: "oa.stitch@example.com" }, context: { consent: { categoryPreferences: { Analytics: true, Advertising: true } } } } })).status, 202);
-    const profile = await t.deps.db.execute<{ profile_id: string }>(sql`SELECT profile_id FROM cdp_identities WHERE workspace_id = ${ws.workspaceId}::uuid AND id_value_norm = 'shopper_oa_1' LIMIT 1`);
+    const profile = await t.db.execute<{ profile_id: string }>(sql`SELECT profile_id FROM cdp_identities WHERE workspace_id = ${ws.workspaceId}::uuid AND id_value_norm = 'shopper_oa_1' LIMIT 1`);
     const token = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/customer-tokens`, { admin: true, body: { profile_id: String(profile.rows[0]!.profile_id), ttl_sec: 3600 } });
     assert.equal(token.status, 201, token.text);
     const link = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/links`, { admin: true, body: { code: "oastitch", target_url: "https://shop-oa.example/drop" } });

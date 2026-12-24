@@ -131,7 +131,7 @@ describe("a message that is rejected, dropped or ignored still hides what it den
       const r = await raw("/v1/track", denial("rt10"));
       assert.equal(r.status, 202, r.text);
       assert.deepEqual(await ids(), []);
-    } finally { await h.t.deps.db.execute(sql`delete from tracking_plans`); }
+    } finally { await h.t.db.execute(sql`delete from tracking_plans`); }
   });
 });
 
