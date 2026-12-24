@@ -468,7 +468,9 @@ describe("Profile & Decisioning API", () => {
 
     // PR #54 batch profile upsert and confirm-doi invalidate the Decision API cache immediately without a settle freeze,
     // and custom object records linked to a profile never leak onto Decision API responses.
-    const doiCreated = await t.call("POST", `${base}/profiles`, {
+    const wb = await seedWorkspace(t, { slug: "decision-batch-doi", scope: "marketing" });
+    const baseB = `/admin/v1/workspaces/${wb.slug}/cdp`;
+    const doiCreated = await t.call("POST", `${baseB}/profiles`, {
       admin: true,
       body: {
         customer_id: "doi_cust",
@@ -479,26 +481,28 @@ describe("Profile & Decisioning API", () => {
     });
     assert.equal(doiCreated.status, 201, doiCreated.text);
     const doiProfileId = doiCreated.json.profile_id as string;
-    const warmDoi = await warm("doi_cust");
+    assert.equal((await decide(wb.slug, { customer_id: "doi_cust" })).headers.get("x-decision-cache"), "MISS");
+    const warmDoi = await decide(wb.slug, { customer_id: "doi_cust" });
+    assert.equal(warmDoi.headers.get("x-decision-cache"), "HIT");
     assert.equal(warmDoi.json.consent["email:marketing"], "pending_double_opt_in");
     assert.equal(warmDoi.json.traits.tier, "silver");
 
-    const batchUpsert = await t.call("POST", `${base}/profiles/batch`, {
+    const batchUpsert = await t.call("POST", `${baseB}/profiles/batch`, {
       admin: true,
       body: { profiles: [{ profile_id: doiProfileId, customer_id: "doi_cust", attributes: { tier: "gold" } }] },
     });
     assert.equal(batchUpsert.status, 200, batchUpsert.text);
-    const afterBatch = await decide(w.slug, { customer_id: "doi_cust" });
+    const afterBatch = await decide(wb.slug, { customer_id: "doi_cust" });
     assert.equal(afterBatch.headers.get("x-decision-cache"), "MISS");
     assert.equal(afterBatch.json.traits.tier, "gold");
-    assert.equal((await decide(w.slug, { customer_id: "doi_cust" })).headers.get("x-decision-cache"), "HIT");
+    assert.equal((await decide(wb.slug, { customer_id: "doi_cust" })).headers.get("x-decision-cache"), "HIT");
 
-    const confirmed = await t.call("POST", `${base}/profiles/${doiProfileId}/consent/confirm-doi`, {
+    const confirmed = await t.call("POST", `${baseB}/profiles/${doiProfileId}/consent/confirm-doi`, {
       admin: true,
       body: { channel: "email", purpose: "marketing" },
     });
     assert.equal(confirmed.status, 201, confirmed.text);
-    const afterDoi = await decide(w.slug, { customer_id: "doi_cust" });
+    const afterDoi = await decide(wb.slug, { customer_id: "doi_cust" });
     assert.equal(afterDoi.headers.get("x-decision-cache"), "MISS");
     assert.equal(afterDoi.json.consent["email:marketing"], "subscribed");
     assert.equal("objects" in afterDoi.json, false);

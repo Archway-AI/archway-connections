@@ -123,13 +123,13 @@ describe("W0-D tables under Step 2 FORCE ROW LEVEL SECURITY (PostgreSQL 18)", ()
     const t = await createTestDb({ cdpEnabled: true });
     ctx.after(() => t.drop());
     // Put the database back where upstream-main 0026 leaves it: no W0-D DDL, 0024's apply body, 0026's generic force
-    // body, 0027 not recorded.
+    // body, and neither 0027 nor subsequent migrations recorded.
     await t.pool.query(`
       DROP TABLE cdp_custom_object_records, cdp_custom_object_types, commerce_product_variants, commerce_products;
       DROP INDEX journey_runs_enrollment_key_ux;
       ALTER TABLE journey_runs DROP COLUMN enrollment_key;
-      DELETE FROM cdp_schema_migrations WHERE name = '0027_cdp_campaigns_parity.sql';
-      DELETE FROM drizzle.__drizzle_migrations WHERE created_at = (SELECT max(created_at) FROM drizzle.__drizzle_migrations)`);
+      DELETE FROM cdp_schema_migrations WHERE name IN ('0027_cdp_campaigns_parity.sql', '0028_cdp_identities_lower_uuid_idx.sql');
+      DELETE FROM drizzle.__drizzle_migrations WHERE created_at >= 1798257600000`);
     for (const migration of [MIGRATION_0024_SQL, MIGRATION_0026_SQL]) {
       for (const stmt of migration.split("--> statement-breakpoint")) if (stmt.trim()) await t.pool.query(stmt);
     }
