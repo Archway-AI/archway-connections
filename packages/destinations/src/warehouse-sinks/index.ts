@@ -13,7 +13,7 @@ export { bigQueryErasureSql, bigQueryEventsTableDdl, bigQueryInsertAllUrl, bigQu
 export type { BigQueryQueryParameter, BigQuerySinkConfig } from "./bigquery-sink.ts";
 export { snowflakeAuth, snowflakeErasureSql, snowflakeEventsTableDdl, snowflakeMergeSql, snowflakeSinkAdapter, snowflakeSinkConfig, snowflakeStatementsUrl } from "./snowflake-sink.ts";
 export type { SnowflakeBindings, SnowflakeSinkConfig } from "./snowflake-sink.ts";
-export { awsUriEncode, buildObjectBatch, icebergEventsTableDdl, objectStorageEndpointProblem, objectStorageSinkAdapter, objectStorageSinkConfig, signV4 } from "./object-storage-sink.ts";
+export { awsUriEncode, buildObjectBatch, icebergEventsTableDdl, objectStorageEndpointProblem, objectStorageSinkAdapter, objectStorageSinkConfig, resolveObjectStorageEndpointFetch, signV4 } from "./object-storage-sink.ts";
 export type { ObjectBatch, ObjectStorageSinkConfig, SigV4Input } from "./object-storage-sink.ts";
 
 /** The three warehouse sinks by `type`, for the package's ADAPTERS map. */

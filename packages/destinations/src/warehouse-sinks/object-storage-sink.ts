@@ -12,8 +12,8 @@
 //   GCS media upload: POST https://storage.googleapis.com/upload/storage/v1/b/{bucket}/o?uploadType=media&name={object}: cloud.google.com/storage/docs/uploading-objects.
 import { createHash, createHmac } from "node:crypto";
 import { gzipSync } from "node:zlib";
-import { failAll, httpError, isBlockedHostname, okAll } from "@archwayai/connections-sdk";
-import type { DeliveryError, DestinationAdapter, HttpRecord, HttpResult, MappedItem, SendContext, SendResult } from "@archwayai/connections-sdk";
+import { createPinnedFetch, failAll, httpError, isBlockedHostname, okAll, resolvePublicDns } from "@archwayai/connections-sdk";
+import type { DeliveryError, DestinationAdapter, DnsLookupFn, HttpRecord, HttpResult, MappedItem, SendContext, SendResult } from "@archwayai/connections-sdk";
 import { z } from "zod";
 import {
   batchToken, classifyWarehouseError, dryRun, googleAccessToken, forgetGoogleToken, mapWarehouseRow, requestBytes, sinkScrubber, WAREHOUSE_COLUMNS, WAREHOUSE_SCHEMA_VERSION,
@@ -68,6 +68,30 @@ export function objectStorageEndpointProblem(endpoint: string, env: Record<strin
   if (isBlockedHostname(u.hostname)) return `endpoint host ${u.hostname} is private or reserved`;
   const allowed = (env.CONNECTIONS_OBJECT_STORAGE_ALLOWED_ORIGINS ?? "").split(",").map((v) => { try { return new URL(v.trim()).origin; } catch { return undefined; } });
   return allowed.includes(u.origin) ? undefined : `endpoint ${u.origin} is not allowed: list its origin in CONNECTIONS_OBJECT_STORAGE_ALLOWED_ORIGINS`;
+}
+
+/**
+ * Resolves a custom S3 endpoint's hostname via DNS, verifies every returned A/AAAA record is a public unicast IP,
+ * and returns a fetch pinned to those addresses so DNS rebinding cannot redirect uploads to private or metadata hosts.
+ */
+export async function resolveObjectStorageEndpointFetch(
+  endpoint: string,
+  lookupFn?: DnsLookupFn,
+): Promise<{ readonly ok: true; readonly fetch: typeof fetch } | { readonly ok: false; readonly error: DeliveryError }> {
+  let hostname: string;
+  try {
+    hostname = new URL(endpoint).hostname;
+  } catch {
+    return { ok: false, error: { message: "endpoint is not a valid https url", code: "url_not_allowed" } };
+  }
+  const resolved = await resolvePublicDns(hostname, lookupFn);
+  if (!resolved.ok) {
+    if (resolved.kind === "lookup_failed") {
+      return { ok: false, error: { message: `object storage endpoint ${resolved.error}`, network: true, ambiguous: false } };
+    }
+    return { ok: false, error: { message: `object storage endpoint ${resolved.error}`, code: "url_not_allowed" } };
+  }
+  return { ok: true, fetch: createPinnedFetch(hostname, resolved.addresses) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -206,6 +230,13 @@ async function send(items: MappedItem[], ctx: SendContext<ObjectStorageSinkConfi
   const summary = { provider: config.provider, bucket: config.bucket, key: batch.dataKey, rows: batch.rows, bytes: batch.body.byteLength, batch_token: batch.token };
   if (ctx.testMode) return dryRun(items.length, { method: config.provider === "gcs" ? "POST" : "PUT", url: target.url(batch.dataKey), request: summary });
 
+  let effectiveFetch = ctx.fetch;
+  if (config.provider === "s3" && config.endpoint && ctx.fetch === globalThis.fetch) {
+    const pinned = await resolveObjectStorageEndpointFetch(config.endpoint);
+    if (!pinned.ok) return { http: [], outcomes: failAll(items.length, pinned.error) };
+    effectiveFetch = pinned.fetch;
+  }
+
   const http: HttpRecord[] = [];
   const derived: string[] = [];
   let put: Put;
@@ -215,7 +246,7 @@ async function send(items: MappedItem[], ctx: SendContext<ObjectStorageSinkConfi
     derived.push(auth.token ?? "", auth.assertion ?? "");
     if (!auth.token) return sinkScrubber(ctx.credentials, derived)({ http, outcomes: failAll(items.length, auth.error ?? { message: "no access token", code: "missing_credentials" }) });
     const token = auth.token;
-    put = (key, body, contentType, s) => requestBytes({ fetch: ctx.fetch, method: "POST", url: target.url(key), headers: { authorization: `Bearer ${token}`, "content-type": contentType }, body, summary: s, signal: ctx.signal });
+    put = (key, body, contentType, s) => requestBytes({ fetch: effectiveFetch, method: "POST", url: target.url(key), headers: { authorization: `Bearer ${token}`, "content-type": contentType }, body, summary: s, signal: ctx.signal });
   } else {
     const { access_key_id: accessKeyId, secret_access_key: secretAccessKey, session_token: sessionToken } = ctx.credentials;
     if (!accessKeyId || !secretAccessKey) return { http: [], outcomes: failAll(items.length, { message: "set access_key_id and secret_access_key", code: "missing_credentials" }) };
@@ -225,12 +256,16 @@ async function send(items: MappedItem[], ctx: SendContext<ObjectStorageSinkConfi
       const payloadHash = sha256Hex(body);
       const signed = signV4({ method: "PUT", url, headers: { "content-type": contentType, "x-amz-content-sha256": payloadHash }, payloadHash, accessKeyId, secretAccessKey, sessionToken, region, service: "s3", now: ctx.now });
       derived.push(signed.signature);
-      return requestBytes({ fetch: ctx.fetch, method: "PUT", url, headers: signed.headers, body, summary: s, signal: ctx.signal });
+      return requestBytes({ fetch: effectiveFetch, method: "PUT", url, headers: signed.headers, body, summary: s, signal: ctx.signal });
     };
   }
 
   const fail = (res: HttpResult): SendResult => {
     if (res.error) return { http, outcomes: failAll(items.length, res.error) };
+    if (res.status !== undefined && res.status >= 300 && res.status < 400) {
+      res.record.responseExcerpt = "redirect_refused";
+      return { http, outcomes: failAll(items.length, { message: `HTTP ${res.status} redirect refused`, status: res.status, code: "redirect_refused" }) };
+    }
     const code = errorCode(res.text);
     res.record.responseExcerpt = code ?? "";
     if (res.status === 401 && config.provider === "gcs") forgetGoogleToken(ctx, GCS_SCOPE);

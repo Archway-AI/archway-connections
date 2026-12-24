@@ -18,12 +18,25 @@ export const LiftOptionsSchema = z.strictObject({
   windowDays: z.coerce.number().int().min(1).max(365).default(30),
   minProfilesPerArm: z.coerce.number().int().min(2).max(1_000_000).default(DEFAULT_MIN_PROFILES_PER_ARM),
   asOf: instant.optional(),
+  splitNodeId: z.string().min(1).max(128).optional(),
 });
+
+export class LiftInputError extends Error {
+  readonly code: "ambiguous_split_node";
+  readonly splitNodeIds: string[];
+  constructor(code: "ambiguous_split_node", splitNodeIds: string[]) {
+    super(code);
+    this.code = code;
+    this.splitNodeIds = splitNodeIds;
+  }
+}
 
 type ArmRow = { is_holdout: boolean; profiles: number; converters: number; gross: string; refunds: string; net: string; variance: number };
 
 /**
- * Verified net revenue per profile in each `random_split` arm of a journey. A profile's first arm assignment is its
+ * Verified net revenue per profile in each `random_split` arm of a journey. When a journey contains multiple
+ * `random_split` nodes, `options.splitNodeId` is required so distinct experiments are never pooled; omitting it
+ * throws `LiftInputError("ambiguous_split_node")`. A profile's first assignment at the selected split node is its
  * enrollment. Revenue counts verified (`source_trust >= 2`) purchases in the report currency from enrollment until
  * `windowDays` later, less verified refunds of those orders in the same window, with each order's net floored at
  * zero. Suppressed and erased profiles are left out. Returns null for an unknown journey.
@@ -32,17 +45,24 @@ export async function computeJourneyHoldoutLift(
   deps: Deps, workspaceId: string, journeyId: string, options: z.output<typeof LiftOptionsSchema>,
 ): Promise<JourneyHoldoutLiftReport | null> {
   const asOf = options.asOf ?? nowOf(deps).toISOString();
+  const splitNodeId = options.splitNodeId ?? null;
   const result = await runWithWorkspaceScope(workspaceId, () =>
-    deps.db.execute<{ journey_found: boolean; arms: ArmRow[] | null; suppressed: number; erased: number }>(sql`
-    WITH assignments AS (
-      SELECT DISTINCT ON (r.profile_id) r.profile_id, (s.detail ->> 'is_holdout')::boolean AS is_holdout,
-        s.executed_at AS enrolled_at
+    deps.db.execute<{ journey_found: boolean; split_nodes: string[]; arms: ArmRow[] | null; suppressed: number; erased: number }>(sql`
+    WITH split_steps AS (
+      SELECT r.profile_id, s.node_id, (s.detail ->> 'is_holdout')::boolean AS is_holdout,
+        s.executed_at, s.step_log_id
       FROM journey_runs r
       JOIN journey_run_steps s ON s.workspace_id = r.workspace_id AND s.run_id = r.run_id
       WHERE r.workspace_id = ${workspaceId}::uuid AND r.journey_id = ${journeyId}::uuid
         AND s.outcome = 'random_split' AND jsonb_typeof(s.detail -> 'is_holdout') = 'boolean'
         AND s.executed_at <= ${asOf}::timestamptz
-      ORDER BY r.profile_id, s.executed_at, s.step_log_id
+    ), split_nodes AS (
+      SELECT DISTINCT node_id FROM split_steps
+    ), assignments AS (
+      SELECT DISTINCT ON (s.profile_id) s.profile_id, s.is_holdout, s.executed_at AS enrolled_at
+      FROM split_steps s
+      WHERE ${splitNodeId}::text IS NULL OR s.node_id = ${splitNodeId}::text
+      ORDER BY s.profile_id, s.executed_at, s.step_log_id
     ), classified AS (
       SELECT a.*, p.suppressed_at IS NOT NULL AS suppressed,
         p.profile_id IS NULL OR EXISTS (
@@ -111,6 +131,7 @@ export async function computeJourneyHoldoutLift(
     SELECT EXISTS (
         SELECT 1 FROM journeys WHERE workspace_id = ${workspaceId}::uuid AND journey_id = ${journeyId}::uuid
       ) AS journey_found,
+      coalesce((SELECT array_agg(node_id ORDER BY node_id) FROM split_nodes), ARRAY[]::text[]) AS split_nodes,
       (SELECT jsonb_agg(arms) FROM arms) AS arms,
       (SELECT count(*) FILTER (WHERE suppressed AND NOT erased) FROM classified)::int AS suppressed,
       (SELECT count(*) FILTER (WHERE erased) FROM classified)::int AS erased
@@ -118,6 +139,10 @@ export async function computeJourneyHoldoutLift(
   );
   const row = result.rows[0]!;
   if (!row.journey_found) return null;
+  if (splitNodeId === null && row.split_nodes.length > 1) {
+    throw new LiftInputError("ambiguous_split_node", row.split_nodes);
+  }
+  const resolvedSplitNodeId = splitNodeId ?? (row.split_nodes.length === 1 ? row.split_nodes[0]! : null);
   const arm = (isHoldout: boolean): HoldoutArmRevenue => {
     const found = row.arms?.find((a) => a.is_holdout === isHoldout);
     return {
@@ -127,7 +152,7 @@ export async function computeJourneyHoldoutLift(
     };
   };
   return buildJourneyHoldoutLiftReport({
-    journeyId, currency: options.currency, windowDays: options.windowDays, asOf, minProfilesPerArm: options.minProfilesPerArm,
+    journeyId, splitNodeId: resolvedSplitNodeId, currency: options.currency, windowDays: options.windowDays, asOf, minProfilesPerArm: options.minProfilesPerArm,
     treatment: arm(false), holdout: arm(true), excluded: { suppressed: row.suppressed, erased: row.erased },
   });
 }
@@ -255,8 +280,15 @@ export function mountLiftRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: stri
     if (!w || !UUID_RE.test(journeyId)) return c.json({ error: "not_found" }, 404);
     const options = LiftOptionsSchema.safeParse(c.req.query());
     if (!options.success) return c.json({ error: "invalid_lift_options" }, 400);
-    const report = await computeJourneyHoldoutLift(deps, w.id, journeyId.toLowerCase(), options.data);
-    return report ? c.json(report) : c.json({ error: "not_found" }, 404);
+    try {
+      const report = await computeJourneyHoldoutLift(deps, w.id, journeyId.toLowerCase(), options.data);
+      return report ? c.json(report) : c.json({ error: "not_found" }, 404);
+    } catch (error) {
+      if (error instanceof LiftInputError) {
+        return c.json({ error: error.code, split_node_ids: error.splitNodeIds }, 409);
+      }
+      throw error;
+    }
   });
 
   admin.post("/workspaces/:ws/cdp/triggers/evaluate", async (c) => {

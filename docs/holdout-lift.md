@@ -12,8 +12,9 @@ Both endpoints are admin routes on a CDP-enabled deployment. Neither sends a mes
 | `windowDays` | `30` | Days after enrollment that revenue counts, from 1 to 365. |
 | `minProfilesPerArm` | `100` | Smallest arm that can report a significant result, at least 2. |
 | `asOf` | now | UTC timestamp that ends every observation window. |
+| `splitNodeId` | auto | Optional `random_split` node ID. Required when a journey has executed more than one `random_split` node; omitting it on a multi-split journey returns `409 ambiguous_split_node` with `split_node_ids`. |
 
-**Arms.** A profile's arm is its first `random_split` assignment in the journey's `journey_runs`, from the step's `is_holdout` flag. The assignment time is the enrollment time. Later re-entries keep the first arm. Profiles that are now suppressed or erased are left out, and the report counts them under `excluded_profiles`.
+**Arms.** A profile's arm is its first `random_split` assignment at the selected split node in the journey's `journey_runs`, from the step's `is_holdout` flag. The assignment time is the enrollment time. Later re-entries keep the first arm. Profiles that are now suppressed or erased are left out, and the report counts them under `excluded_profiles`. When a journey contains multiple distinct `random_split` nodes, callers must pass `splitNodeId` so separate experiments are never pooled.
 
 **Verified net revenue.** Only `cdp_events` with `source_trust >= 2` count, so browser and pixel duplicates at trust 1 never add revenue. Each order counts once, at its earliest verified `purchase` event, with `value_minor` as its gross amount. An order counts when that purchase falls between enrollment and the end of the window. Verified `refund` events for the order in the window are subtracted once per `refund_id`, using `refund_minor` when present and `value_minor` otherwise. A cumulative refund snapshot replaces individual refunds when it is larger. An order's net amount never falls below zero. A converter is a profile with positive net revenue.
 

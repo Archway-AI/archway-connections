@@ -296,9 +296,62 @@ test("holdout lift counts exact verified net revenue and tests it against the ho
   assert.equal(report.incremental_net_revenue_minor, Math.round((211_500 / 118 - 100_000 / 120) * 118));
   assert.equal(report.insufficient_sample, false);
   assert.equal(report.engine, "wasm");
+  assert.equal(report.split_node_id, "split");
   for (const { id } of arms) assert.ok(!response.text.includes(id));
 
-  const small = await call("GET", path + "&minProfilesPerArm=500");
+  // Multi-split isolation: adding a second random_split node refuses unscoped pooling (409) and scopes cleanly when splitNodeId is supplied.
+  const secondSplitProfiles = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+  await t.db.execute(sql`
+    INSERT INTO cdp_profiles (workspace_id, profile_id, created_at)
+    SELECT ${w.workspaceId}::uuid, id, '2026-01-01' FROM unnest(${sql.param(secondSplitProfiles)}::uuid[]) id
+  `);
+  const secondRuns = secondSplitProfiles.map((id, idx) => ({
+    run: randomUUID(), id, entry: 1, at: enrolledAt, holdout: idx >= 2,
+  }));
+  await t.db.execute(sql`
+    INSERT INTO journey_runs (workspace_id, run_id, journey_id, journey_version_id, profile_id, entry_seq, current_node_id, status, created_at)
+    SELECT ${w.workspaceId}::uuid, r.run, ${journeyId}::uuid, ${versionId}::uuid, r.id, r.entry, 'done', 'completed', r.at
+    FROM jsonb_to_recordset(${JSON.stringify(secondRuns)}::jsonb) AS r(run uuid, id uuid, entry int, at timestamptz)
+  `);
+  await t.db.execute(sql`
+    INSERT INTO journey_run_steps (workspace_id, run_id, node_id, outcome, detail, executed_at)
+    SELECT ${w.workspaceId}::uuid, r.run, 'split_b', 'random_split',
+      jsonb_build_object('arm', CASE WHEN r.holdout THEN 'control' ELSE 'variant' END, 'is_holdout', r.holdout, 'bucket', 1), r.at
+    FROM jsonb_to_recordset(${JSON.stringify(secondRuns)}::jsonb) AS r(run uuid, holdout boolean, at timestamptz)
+  `);
+  await t.db.execute(sql`
+    INSERT INTO cdp_events (workspace_id, event_id, profile_id, event_name, effective_at, properties, source_trust)
+    VALUES (${w.workspaceId}::uuid, 'split_b_buy_1', ${secondSplitProfiles[0]}::uuid, 'purchase', '2026-11-10T00:00:00Z'::timestamptz,
+      '{"order_id":"o-split-b-1","currency":"USD","value_minor":9000}'::jsonb, 2)
+  `);
+
+  // Also record a split_b holdout step on an existing split-A treatment profile to prove per-split isolation on shared profiles.
+  const sharedRun = arms.find((p) => p.arm === "treatment" && p.k === 1)!;
+  await t.db.execute(sql`
+    INSERT INTO journey_run_steps (workspace_id, run_id, node_id, outcome, detail, executed_at)
+    VALUES (${w.workspaceId}::uuid, ${sharedRun.run}::uuid, 'split_b', 'random_split',
+      jsonb_build_object('arm', 'control', 'is_holdout', true, 'bucket', 1), '2026-11-02T00:00:00.000Z'::timestamptz)
+  `);
+
+  const ambiguous = await call("GET", path);
+  assert.equal(ambiguous.status, 409, ambiguous.text);
+  assert.deepEqual(ambiguous.json, { error: "ambiguous_split_node", split_node_ids: ["split", "split_b"] });
+
+  const scopedA = await call("GET", path + "&splitNodeId=split");
+  assert.equal(scopedA.status, 200, scopedA.text);
+  assert.equal(scopedA.json.split_node_id, "split");
+  assert.equal(scopedA.json.arms.treatment.profiles, 118);
+  assert.equal(scopedA.json.arms.treatment.net_revenue_minor, 211_500);
+
+  const scopedB = await call("GET", path + "&splitNodeId=split_b&minProfilesPerArm=2");
+  assert.equal(scopedB.status, 200, scopedB.text);
+  assert.equal(scopedB.json.split_node_id, "split_b");
+  assert.equal(scopedB.json.arms.treatment.profiles, 2);
+  assert.equal(scopedB.json.arms.treatment.net_revenue_minor, 9000);
+  assert.equal(scopedB.json.arms.holdout.profiles, 3);
+  assert.equal(scopedB.json.arms.holdout.net_revenue_minor, 0);
+
+  const small = await call("GET", path + "&splitNodeId=split&minProfilesPerArm=500");
   assert.equal(small.json.insufficient_sample, true);
   assert.deepEqual(small.json.warnings, ["insufficient_sample"]);
   assert.equal(small.json.statistically_significant, false);

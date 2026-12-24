@@ -300,6 +300,7 @@ export interface HoldoutArmReport {
 /** Aggregate, profile-free holdout lift for one journey. */
 export interface JourneyHoldoutLiftReport {
   journey_id: string;
+  split_node_id?: string | null;
   currency: string;
   window_days: number;
   as_of: string;
@@ -334,6 +335,7 @@ export interface JourneyHoldoutLiftReport {
 
 export function buildJourneyHoldoutLiftReport(input: {
   journeyId: string;
+  splitNodeId?: string | null;
   currency: string;
   windowDays: number;
   asOf: string;
@@ -354,7 +356,9 @@ export function buildJourneyHoldoutLiftReport(input: {
   });
   const round = (pair: [number, number] | null): [number, number] | null => pair && [Math.round(pair[0]), Math.round(pair[1])];
   return {
-    journey_id: input.journeyId, currency: input.currency, window_days: input.windowDays, as_of: input.asOf,
+    journey_id: input.journeyId,
+    ...(input.splitNodeId !== undefined ? { split_node_id: input.splitNodeId } : {}),
+    currency: input.currency, window_days: input.windowDays, as_of: input.asOf,
     engine: lift.engine, primary_metric: "net_revenue_per_user", min_profiles_per_arm: minProfilesPerArm,
     arms: {
       treatment: arm(input.treatment, lift.treatmentConversionRate, lift.treatmentRevenuePerUser),

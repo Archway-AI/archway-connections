@@ -106,7 +106,7 @@ All take `prefix` (default `archway/events`) and `writeManifest` (default `true`
 
 Credentials: S3 and R2 take `access_key_id`, `secret_access_key` and optional `session_token`, and sign with AWS Signature Version 4 (no SDK; the signer passes the AWS test-suite and S3 documentation vectors). GCS takes `access_token`, or `client_email` and `private_key` of a service account, exchanged like BigQuery's for the `devstorage.read_write` scope.
 
-**Custom S3 endpoints.** An `endpoint` (MinIO, another S3-compatible store) must be an https origin with no path, query, fragment or credentials. Its origin must be listed in `CONNECTIONS_OBJECT_STORAGE_ALLOWED_ORIGINS` (comma separated). Private, loopback, link-local and metadata hosts are refused even when listed. The check runs when a destination is saved and again on every send.
+**Custom S3 endpoints.** An `endpoint` (MinIO, another S3-compatible store) must be an https origin with no path, query, fragment or credentials. Its origin must be listed in `CONNECTIONS_OBJECT_STORAGE_ALLOWED_ORIGINS` (comma separated). Private, loopback, link-local and metadata hosts are refused even when listed. Before uploading via the default transport, the sink resolves the endpoint's DNS A/AAAA records, refuses any private/reserved address, pins both data and manifest PUTs to the validated public IP(s), and refuses HTTP 3xx redirects without following them. The origin check runs when a destination is saved and again on every send.
 
 **Layout.** One batch is one object:
 

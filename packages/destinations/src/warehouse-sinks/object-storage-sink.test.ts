@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
+import dns from "node:dns/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { loadCases, runContractCase } from "@archwayai/connections-sdk/testing";
 import type { DeliveryError, ItemOutcome, MappedItem } from "@archwayai/connections-sdk";
 import { parseEvent } from "@archwayai/connections-spec";
-import { icebergEventsTableDdl, objectStorageEndpointProblem, objectStorageSinkAdapter, objectStorageSinkConfig, signV4, WAREHOUSE_COLUMNS } from "./index.ts";
+import { icebergEventsTableDdl, objectStorageEndpointProblem, objectStorageSinkAdapter, objectStorageSinkConfig, resolveObjectStorageEndpointFetch, signV4, WAREHOUSE_COLUMNS } from "./index.ts";
 import type { ObjectStorageSinkConfig, WarehouseEventRow } from "./index.ts";
 
 const FIXTURES = fileURLToPath(new URL("../../fixtures/object_storage_sink", import.meta.url));
@@ -215,6 +217,67 @@ describe("object_storage_sink endpoints and config", () => {
     } finally {
       if (before === undefined) delete process.env.CONNECTIONS_OBJECT_STORAGE_ALLOWED_ORIGINS; else process.env.CONNECTIONS_OBJECT_STORAGE_ALLOWED_ORIGINS = before;
     }
+  });
+
+  it("pins custom S3 endpoints to validated public DNS addresses and refuses private IP rebinding or redirects", async () => {
+    // Private / metadata DNS answers fail closed as url_not_allowed (classified as reauth).
+    for (const addr of [
+      { address: "10.0.0.8", family: 4 },
+      { address: "169.254.169.254", family: 4 },
+      { address: "127.0.0.1", family: 4 },
+      { address: "::ffff:127.0.0.1", family: 6 },
+    ]) {
+      const blocked = await resolveObjectStorageEndpointFetch("https://minio.example.com", async () => [addr]);
+      assert.equal(blocked.ok, false, addr.address);
+      if (!blocked.ok) {
+        assert.equal(blocked.error.code, "url_not_allowed");
+        assert.equal(objectStorageSinkAdapter.classify(blocked.error), "reauth");
+      }
+    }
+
+    // Transient DNS lookup failure retries without tripping reauth.
+    const transient = await resolveObjectStorageEndpointFetch("https://minio.example.com", async () => {
+      throw new Error("EAI_AGAIN");
+    });
+    assert.equal(transient.ok, false);
+    if (!transient.ok) {
+      assert.equal(transient.error.network, true);
+      assert.equal(transient.error.ambiguous, false);
+      assert.equal(objectStorageSinkAdapter.classify(transient.error), "retry");
+    }
+
+    // Valid public IP returns a pinned fetch bound strictly to the endpoint hostname.
+    const resolved = await resolveObjectStorageEndpointFetch("https://minio.example.com", async () => [{ address: "93.184.216.34", family: 4 }]);
+    assert.equal(resolved.ok, true);
+    if (resolved.ok) {
+      await assert.rejects(resolved.fetch("https://evil.example/bucket/obj"), /mismatched hostname/);
+    }
+
+    // HTTP 3xx redirects are explicitly refused without following.
+    const { fetch: redirFetch } = scripted(() => new Response(null, { status: 302, headers: { location: "https://169.254.169.254/latest/meta-data" } }));
+    const res = await send([itemOf(1)], { ...S3, writeManifest: false }, KEYS, redirFetch);
+    assert.equal(res.outcomes[0]!.ok, false);
+    assert.equal(errorOf(res.outcomes[0]).code, "redirect_refused");
+    assert.equal(res.http[0]!.responseExcerpt, "redirect_refused");
+  });
+
+  it("send() enforces DNS rebinding refusal end-to-end on globalThis.fetch for allowlisted custom S3 endpoints", async (ctx) => {
+    const before = process.env.CONNECTIONS_OBJECT_STORAGE_ALLOWED_ORIGINS;
+    process.env.CONNECTIONS_OBJECT_STORAGE_ALLOWED_ORIGINS = "https://minio-rebind.example.com";
+    const dnsMock = ctx.mock.method(dns, "lookup", async () => [{ address: "10.0.0.8", family: 4 }]);
+    syncBuiltinESMExports();
+    ctx.after(() => {
+      dnsMock.mock.restore();
+      syncBuiltinESMExports();
+      if (before === undefined) delete process.env.CONNECTIONS_OBJECT_STORAGE_ALLOWED_ORIGINS;
+      else process.env.CONNECTIONS_OBJECT_STORAGE_ALLOWED_ORIGINS = before;
+    });
+    const config = objectStorageSinkConfig.parse({ provider: "s3", bucket: "acme-lake", region: "us-east-1", endpoint: "https://minio-rebind.example.com", writeManifest: false });
+    const res = await send([itemOf(1)], config, KEYS, globalThis.fetch);
+    assert.equal(res.http.length, 0);
+    assert.equal(res.outcomes[0]!.ok, false);
+    assert.equal(errorOf(res.outcomes[0]).code, "url_not_allowed");
+    assert.equal(objectStorageSinkAdapter.classify(errorOf(res.outcomes[0])), "reauth");
   });
 
   it("rejects prefixes, buckets, regions and account ids that could escape their place in a key or host", () => {
