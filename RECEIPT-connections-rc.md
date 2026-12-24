@@ -105,12 +105,36 @@ The first diagnostic run, mid-reconcile, had 34 failures: 4 W0-D RLS/fixture fai
 - **Reason:** the test runs its Postgres half, then calls `ctx.skip(SKIP_MESSAGE)` at line 41 because ClickHouse is not reachable at `http://127.0.0.1:18123` on this host.
 - **Same cause, not counted:** node does not count skipped suites as skipped tests. Three whole suites are skipped for the same reason: `clickhouse against a real server` (`packages/destinations/src/clickhouse/adapter.test.ts:229`), `clickhouse sinks` (`packages/server/test/clickhouse-sink.test.ts:23`) and `Shopify customer redaction sweep` (`packages/server/test/shopify-erasure-sweep.test.ts:26`). CI runs them with its ClickHouse service.
 
+## Joint E2E Wire Contract Fix (Defect C)
+
+**Commit:** `edb6794` `fix(cdp): send SMS body and push title+body to Campaigns /internal/channels/send`, on top of `fbc37dc`.
+
+**Cause.** The live 3-repo Joint E2E against `archway-campaigns` `df17818` showed JourneyEngine SMS sends failing with `400 invalid_body`. `HttpCampaignsChannelActionPort` sent `{ channel: "sms" }` with no `body`, and Campaigns' `JourneyChannelSendBodySchema` (`packages/runtime/src/http-api.ts`) requires a non-empty `body` for sms, `title` plus `body` for push, and refuses push-only fields on sms and `media_urls` on push.
+
+**Fix** (`packages/server/src/cdp/campaigns-channel-port.ts`):
+- SMS sends `body` = `contextVars.body`, else `contextVars.message`, else `"Update from your store"`, cut to 1600 characters. `media_urls` passes through only as a non-empty array of http(s) URL strings (at most 10, invalid entries dropped). No `title`, `deep_link` or other push field is ever added.
+- Push sends `title` (default `"Update from your store"`, at most 200) and `body` (`body`, then `message`, then the default, at most 2000), plus `deep_link` when present. It never sends `media_urls`.
+
+**Engine check (`packages/cdp/src/journey.ts`, `packages/server/src/cdp/journey-worker.ts`).** No code change needed there. A `send_message` node carries only `channel` and `templateVersionId`, so there is no node-level `body`, `message`, `title`, `deep_link` or `media_urls` to forward. The worker already passes the run's personalization-scoped context vars (`graphView("personalization").attributes(contextVars)`) into `ChannelActionPort.send(...).contextVars`, so a rendered `body`, `message`, `title`, `deep_link` or `media_urls` set on the run (for example by a `set_variable` node) reaches the port. No `{{...}}` interpolation exists in the engine, and I did not add any. Without a rendered body the SMS goes out with the default text rather than failing. Whether Campaigns should render the template text itself from `template_version_id` is a Campaigns-side question.
+
+**Tests** (`packages/server/test/cdp-journey-runtime.test.ts`, suite `Campaigns channel port`): the existing wire test now expects SMS `body`. A new test, `meets Campaigns' JourneyChannelSendBodySchema: SMS always carries a non-empty body, push always carries title and body`, covers the body/message/default fallbacks, whitespace-only `body`, `media_urls` filtering and omission when empty, the 1600-character cap, no push-only fields on SMS, and push `title` + `body` defaults with no `media_urls`.
+
+**Fresh verification (head `edb6794`, native PG18):**
+
+| Command | Result |
+|---|---|
+| `pnpm typecheck` | `$ tsc -p tsconfig.json`, exit 0, no diagnostics |
+| `pnpm lint` | `$ eslint .`, exit 0, no findings |
+| `pnpm test` | exit 0: `ℹ tests 3117` · `ℹ suites 386` · `ℹ pass 3116` · `ℹ fail 0` · `ℹ cancelled 0` · `ℹ skipped 1` · `ℹ todo 0` · `ℹ duration_ms 393634` |
+
+The skipped test is the same ClickHouse one described above. Not re-run live against Campaigns from this session: the wire shape is checked against the schema in a Campaigns worktree (`campaigns-rc-rebased`), not by a live POST.
+
 ## Blockers
 
 None for this scope.
 
 ## Remaining owner actions
 
-1. Review and push `feat/connections-cdp-campaigns-parity-rc` (`e10d4a1`) and open or refresh the PR from the Studio under the devex-pr-run / cmux workflow. This host does no GitHub PR operations.
+1. Review and push `feat/connections-cdp-campaigns-parity-rc` (head includes `edb6794`) and open or refresh the PR from the Studio under the devex-pr-run / cmux workflow. This host does no GitHub PR operations.
 2. Optional: run the suite with ClickHouse up (`docker compose up -d clickhouse`) or let CI run it, to exercise the one skipped test and three skipped suites.
 3. Deploy note: on a live upgrade, the core migrator applies 0026 and forces RLS on the four W0-D tables right away. Runtime code needs no other change. `setup-app-role.sql` should be re-run after migrating so `connections_runtime` gets DML grants on the new tables (it loops over `pg_tables`).
