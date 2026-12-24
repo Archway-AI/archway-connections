@@ -7,6 +7,7 @@ import { nowOf } from "../deps.ts";
 import { MemoryRateLimiter } from "../ratelimit.ts";
 import { dbConnectorStore, planConnectorReplay, previewConnector, receiveConnectorWebhook } from "./connector-runtime.ts";
 import type { ConnectorStore } from "./connector-runtime.ts";
+import { connectorProviderOfKind } from "./providers.ts";
 
 const PREAUTH_PER_MIN = 1200;
 const uuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
@@ -92,14 +93,16 @@ export function mountAdminSourceConnectorRoutes(
     return c.json({ connectors: DECLARATIVE_SOURCE_CONNECTORS });
   });
 
-  /** The workspace, the provider, and (when named) a source of that workspace. 404 for any of them missing. */
+  /** The workspace, the provider, and (when named) a matching connector source of that workspace. 404 for any of them missing. */
   const scoped = async (c: Context, sourceId?: string) => {
     const w = await workspaceOf(c.req.param("ws")!);
     const provider = c.req.param("provider")!;
     if (!w || !isSourceConnectorProvider(provider)) return undefined;
     if (sourceId === undefined) return { w, provider, source: undefined };
     const source = await store.findSource(sourceId);
-    return source && source.workspaceId === w.id ? { w, provider, source } : undefined;
+    return source && source.workspaceId === w.id && connectorProviderOfKind(source.kind) === provider
+      ? { w, provider, source }
+      : undefined;
   };
 
   admin.post("/workspaces/:ws/sources/connectors/:provider/preview", async (c) => {

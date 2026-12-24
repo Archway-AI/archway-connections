@@ -234,3 +234,85 @@ test("WASM v2 and TypeScript reference agree within 1e-9 across 20+ CUPED, mSPRT
   assert.equal(srmReport.cuped?.statistically_significant, false);
   assert.equal(srmReport.sequential?.net_revenue_per_user?.statistically_significant, false);
 });
+
+test("WASM and TS resist Welch df 1e200, CUPED 1e20/1e-300/1e-140, and mSPRT 1e200/1e-300 overflow without NaN or false significance", () => {
+  // 1. Welch df at 1e200 and 1e-300 variance.
+  for (const [tArm, hArm] of [
+    [arm(500, 50, 500_000, 1e200), arm(500, 50, 450_000, 1e200)],
+    [arm(500, 50, 500, 1e-300), arm(500, 50, 500, 1e-300)],
+  ] as const) {
+    const wasm = computeHoldoutLift(tArm, hArm);
+    const ref = computeHoldoutLiftReference(tArm, hArm);
+    assert.equal(wasm.engine, "wasm");
+    assert.ok(Number.isFinite(wasm.revenuePerUserDf) && Math.abs(wasm.revenuePerUserDf! - 998) < 1e-6);
+    assert.ok(Number.isFinite(ref.revenuePerUserDf) && Math.abs(ref.revenuePerUserDf! - 998) < 1e-6);
+    assert.ok(Number.isFinite(wasm.revenuePerUserPValue));
+    assert.ok(Number.isFinite(ref.revenuePerUserPValue));
+    assert.equal(wasm.revenuePerUserSignificant, false);
+    assert.equal(ref.revenuePerUserSignificant, false);
+  }
+
+  // 2. CUPED extreme scale: 1e20 / 1e-300 / 1e-140 (and one-arm zero pre-variance + overflowing adjustedLift).
+  const extremeCases: [HoldoutArmStats, HoldoutArmStats, AdvancedHoldoutLiftOptions, { expectCuped: boolean; expectSeqRev: boolean }][] = [
+    [
+      arm(500, 50, 500_000, 1e20), arm(500, 50, 450_000, 1e20),
+      { cuped: { treatmentPreMean: 100, holdoutPreMean: 100, treatmentPreVariance: 1e-300, holdoutPreVariance: 1e-300, treatmentCovariance: 0.8e-140, holdoutCovariance: 0.8e-140 } },
+      { expectCuped: true, expectSeqRev: true },
+    ],
+    [
+      arm(500, 50, 500_000, 1e20), arm(500, 50, 450_000, 1e20),
+      { cuped: { treatmentPreMean: 100, holdoutPreMean: 100, treatmentPreVariance: 1e-300, holdoutPreVariance: 0, treatmentCovariance: 1e-140, holdoutCovariance: 0 } },
+      { expectCuped: true, expectSeqRev: true },
+    ],
+    [
+      arm(500, 50, 500_000, 1e20), arm(500, 50, 450_000, 1e20),
+      { cuped: { treatmentPreMean: 1e200, holdoutPreMean: 0, treatmentPreVariance: 1e-300, holdoutPreVariance: 1e-300, treatmentCovariance: 0.8e-140, holdoutCovariance: 0.8e-140 } },
+      { expectCuped: false, expectSeqRev: true },
+    ],
+    // 3. mSPRT at 1e200 and 1e-300 variances, plus extreme mismatch returning null.
+    [
+      arm(500, 50, 5e102, 1e200), arm(500, 50, 0, 1e200),
+      { revenueMixingVariance: 1e200 },
+      { expectCuped: false, expectSeqRev: true },
+    ],
+    [
+      arm(500, 50, 5e-147, 1e-297), arm(500, 50, 0, 1e-297),
+      { revenueMixingVariance: 1e-300 },
+      { expectCuped: false, expectSeqRev: true },
+    ],
+    [
+      arm(500, 50, 500_000, 1e200), arm(500, 50, 450_000, 1e200),
+      { revenueMixingVariance: 1e-300 },
+      { expectCuped: false, expectSeqRev: false },
+    ],
+  ];
+
+  const assertAllFinite = (value: unknown, label: string): void => {
+    if (typeof value === "number") assert.ok(Number.isFinite(value), `${label} is non-finite: ${value}`);
+    else if (Array.isArray(value)) value.forEach((v, i) => assertAllFinite(v, `${label}[${i}]`));
+    else if (value && typeof value === "object") {
+      for (const [k, v] of Object.entries(value)) assertAllFinite(v, `${label}.${k}`);
+    }
+  };
+
+  for (let i = 0; i < extremeCases.length; i++) {
+    const [tArm, hArm, opts, expect] = extremeCases[i]!;
+    const wasm = computeAdvancedHoldoutLift(tArm, hArm, opts);
+    const ref = computeAdvancedHoldoutLiftReference(tArm, hArm, opts);
+    assert.equal(wasm.engine, "wasm", `extreme[${i}]`);
+    assertAllFinite(wasm, `wasm[${i}]`);
+    assertAllFinite(ref, `ref[${i}]`);
+    assert.equal(wasm.cuped !== null, expect.expectCuped, `wasm[${i}].cuped`);
+    assert.equal(ref.cuped !== null, expect.expectCuped, `ref[${i}].cuped`);
+    assert.equal(wasm.sequentialRevenue !== null, expect.expectSeqRev, `wasm[${i}].sequentialRevenue`);
+    assert.equal(ref.sequentialRevenue !== null, expect.expectSeqRev, `ref[${i}].sequentialRevenue`);
+    if (wasm.cuped && ref.cuped) {
+      assert.equal(wasm.cuped.adjustedSignificant, false, `extreme[${i}] must not be falsely significant`);
+      assert.equal(ref.cuped.adjustedSignificant, false, `extreme[${i}] ref must not be falsely significant`);
+      assert.ok(Math.abs(wasm.cuped.varianceReductionPct - ref.cuped.varianceReductionPct) <= 1e-6);
+    }
+    if (wasm.sequentialRevenue && ref.sequentialRevenue) {
+      assert.ok(Math.abs(wasm.sequentialRevenue.alwaysValidPValue - ref.sequentialRevenue.alwaysValidPValue) <= 1e-9);
+    }
+  }
+});

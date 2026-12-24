@@ -8,7 +8,7 @@ import type { Deps } from "../src/deps.ts";
 import type { SourceRow } from "../src/ingest.ts";
 import { seal } from "../src/secrets.ts";
 import { mountSourceConnectorRoutes } from "../src/sources/connector-routes.ts";
-import { canonicalConnectorEvent, connectorAad } from "../src/sources/connector-runtime.ts";
+import { canonicalConnectorEvent, connectorAad, planConnectorReplay } from "../src/sources/connector-runtime.ts";
 import type { CanonicalConnectorEvent, ConnectorIngestStatus, ConnectorStore } from "../src/sources/connector-runtime.ts";
 import { webhookAad } from "../src/sources/providers.ts";
 
@@ -27,7 +27,7 @@ function sourceRow(provider: typeof providers[number], over: Partial<SourceRow> 
   const id = over.id ?? randomUUID();
   const workspaceId = over.workspaceId ?? WS;
   return {
-    id, workspaceId, kind: "http", name: `${provider}-${id.slice(0, 8)}`, keyPrefix: null, keyHash: null,
+    id, workspaceId, kind: `connector_${provider}`, name: `${provider}-${id.slice(0, 8)}`, keyPrefix: null, keyHash: null,
     hmacSecretSealed: seal(SIGNING, SECRET_KEY, { aad: connectorAad(workspaceId, id, provider) }),
     defaultConsentScope: "marketing", environment: "production", rateLimitPerMinute: 600, disabledAt: null, createdAt: NOW,
     ...over,
@@ -270,10 +270,12 @@ describe("connector replay plan", () => {
     assert.equal(windowed.json.plan.emit.length, 2);
   });
 
-  it("refuses tampered, foreign and mismatched checkpoints", async () => {
+  it("refuses tampered, foreign, cross-kind and mismatched checkpoints", async () => {
     const t = setup();
     const stripe = t.add(sourceRow("stripe"));
     const other = t.add(sourceRow("stripe"));
+    const hubspot = t.add(sourceRow("hubspot"));
+    const httpSource = t.add(sourceRow("stripe", { kind: "http" }));
     const path = `/workspaces/${WS}/sources/connectors/stripe/replay-plan`;
     const { json } = await t.adminPost(path, { source_id: stripe.id, deliveries });
     const tampered = await t.adminPost(path, { source_id: stripe.id, deliveries, checkpoint: { ...json.checkpoint, cursorTimestamp: "2020-01-01T00:00:00.000Z" } });
@@ -281,8 +283,20 @@ describe("connector replay plan", () => {
     const foreign = await t.adminPost(path, { source_id: other.id, deliveries, checkpoint: json.checkpoint });
     assert.deepEqual([foreign.status, foreign.json], [409, { error: "checkpoint_scope_mismatch" }]);
     assert.equal((await t.adminPost(path, { source_id: randomUUID(), deliveries })).status, 404);
+    assert.equal((await t.adminPost(path, { source_id: httpSource.id, deliveries })).status, 404);
+    assert.equal((await t.adminPost(path, { source_id: hubspot.id, deliveries })).status, 404);
+    assert.equal((await t.adminPost(`/workspaces/${WS}/sources/connectors/stripe/preview`, { signature: { source_id: httpSource.id, raw_body: purchase, headers: {} } })).status, 404);
+    assert.equal((await t.adminPost(`/workspaces/${WS}/sources/connectors/stripe/preview`, { signature: { source_id: hubspot.id, raw_body: purchase, headers: {} } })).status, 404);
     assert.equal((await t.adminPost(path, { source_id: stripe.id, deliveries: [] })).status, 400);
     assert.equal((await t.adminPost(path, { source_id: stripe.id, deliveries, window: { since: "2026-06-02T00:00:00Z", until: "2026-06-01T00:00:00Z" } })).status, 400);
+
+    // Defensive check in planConnectorReplay directly rejects cross-kind sources with 400.
+    const dummyStore: ConnectorStore = { findSource: async () => undefined, ingest: async () => [] };
+    for (const mismatched of [httpSource, hubspot]) {
+      const direct = await planConnectorReplay(dummyStore, { provider: "stripe", source: mismatched, deliveries, mode: "dry_run" });
+      assert.deepEqual(direct, { ok: false, status: 400, error: "source_kind_mismatch" });
+    }
+    assert.equal(t.ingested.length, 0);
   });
 });
 

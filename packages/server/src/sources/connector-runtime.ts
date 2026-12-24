@@ -21,6 +21,7 @@ import type { IngestResult, SourceRow } from "../ingest.ts";
 import { acquireErasureLocks, erasureGuardsForKeys, hasAnyErasureTombstone } from "../lifecycle.ts";
 import { routeEvent, storedEvent } from "../router.ts";
 import { unseal } from "../secrets.ts";
+import { connectorProviderOfKind } from "./providers.ts";
 import { readWebhookBytes } from "./webhook-auth.ts";
 
 export const CONNECTOR_MAX_BODY_BYTES = 512 * 1024;
@@ -309,7 +310,7 @@ export async function receiveConnectorWebhook(deps: Deps, store: ConnectorStore,
   const raw = await readWebhookBytes(req.body, CONNECTOR_MAX_BODY_BYTES);
   if (!raw) return { status: 413, error: "payload_too_large" };
   const source = await store.findSource(req.sourceId);
-  const secret = source && connectorSecret(deps, source, provider);
+  const secret = source && connectorProviderOfKind(source.kind) === provider ? connectorSecret(deps, source, provider) : undefined;
   if (!source || !secret) return { status: 401, error: "unauthorized" };
   const verified = verifyConnectorWebhook(provider, { secret, headers: req.headers, rawBody: raw, now: req.now, method: req.method, uri: req.uri });
   if (!verified.ok) {
@@ -414,6 +415,9 @@ export type ReplayOutcome =
  */
 export async function planConnectorReplay(store: ConnectorStore, input: ReplayInput): Promise<ReplayOutcome> {
   const { source, provider } = input;
+  if (connectorProviderOfKind(source.kind) !== provider) {
+    return { ok: false, status: 400, error: "source_kind_mismatch" };
+  }
   let checkpoint: CursorCheckpoint;
   if (input.checkpoint === undefined) {
     checkpoint = createInitialCursor({ workspaceId: source.workspaceId, sourceId: source.id, provider });

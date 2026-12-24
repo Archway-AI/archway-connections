@@ -460,9 +460,14 @@ export function diffDualRunEvents(incumbentStream: unknown, archwayStream: unkno
         markIntentional(a);
         if (match) intentional.add(match);
       }
-    } else if (match?.e.consent_scope === "denied" && (status === "delivered" || status === undefined)) {
+    } else if ((a.e.consent_scope === "denied" || match?.e.consent_scope === "denied") && (status === "delivered" || status === undefined)) {
       consent.delivered_despite_incumbent_denial++;
-      sample({ event_name: a.name, kind: "consent_violation", cause: "delivered_despite_incumbent_denial", numeric_delta: null });
+      sample({
+        event_name: a.name,
+        kind: "consent_violation",
+        cause: a.e.consent_scope === "denied" && match?.e.consent_scope !== "denied" ? "delivered_despite_archway_denial" : "delivered_despite_incumbent_denial",
+        numeric_delta: null,
+      });
     }
     if (match && match.e.consent_scope && a.e.consent_scope && match.e.consent_scope !== a.e.consent_scope) consent.scope_mismatch++;
   }
@@ -480,7 +485,7 @@ export function diffDualRunEvents(incumbentStream: unknown, archwayStream: unkno
     add({ code: "consent_signal_lost", severity: "blocker", count: consent.consent_signal_lost, detail: "The incumbent saw a marketing grant that Archway did not receive. Map the consent categories in the collector before cutover." });
   }
   if (consent.delivered_despite_incumbent_denial > 0) {
-    add({ code: "consent_conflict", severity: "blocker", count: consent.delivered_despite_incumbent_denial, detail: "Archway delivered events the incumbent recorded as denied. Reconcile the consent source before cutover." });
+    add({ code: "consent_conflict", severity: "blocker", count: consent.delivered_despite_incumbent_denial, detail: "Archway delivered events marked as denied. Reconcile the consent gate and consent source before cutover." });
   }
   if (consent.scope_mismatch > 0) {
     add({ code: "consent_scope_mismatch", severity: "review", count: consent.scope_mismatch, detail: "Joined events carry a different consent scope on each side. Confirm both pipelines read the same consent source." });

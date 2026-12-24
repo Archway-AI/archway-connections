@@ -207,7 +207,22 @@ function studentCritical95(df: number): number {
   return 0.5 * (low + high);
 }
 
-const relativePct = (lift: number, base: number) => base > 0 ? 100 * lift / base : null;
+const relativePct = (lift: number, base: number) => {
+  if (base <= 0) return null;
+  const pct = 100 * lift / base;
+  return Number.isFinite(pct) ? pct : null;
+};
+
+function welchSeAndDf(vt: number, nt: number, vh: number, nh: number): [number, number] {
+  const scale = Math.max(vt, vh);
+  if (scale <= 0 || !Number.isFinite(scale)) return [0, nt + nh - 2];
+  const a = vt / scale;
+  const b = vh / scale;
+  const sum = a + b;
+  const se = Math.sqrt(scale) * Math.sqrt(sum);
+  const df = (sum * sum) / (a * a / (nt - 1) + b * b / (nh - 1));
+  return [se, df];
+}
 
 function normalizeArm(arm: HoldoutArmStats): HoldoutArmStats {
   const profiles = Math.floor(boundedPositive(arm.profiles, 1e12));
@@ -266,14 +281,14 @@ export function computeHoldoutLiftReference(
   if (t.profiles < 2 || h.profiles < 2) return lift;
   const vt = t.netRevenueVariance / t.profiles;
   const vh = h.netRevenueVariance / h.profiles;
-  const se = Math.sqrt(vt + vh);
+  const [se, welchDf] = welchSeAndDf(vt, t.profiles, vh, h.profiles);
   let statistic = 0;
   let df = t.profiles + h.profiles - 2;
   // Both arms constant: the difference is exact.
   let pValue = difference === 0 ? 1 : 0;
   let halfWidth = 0;
   if (se > 0) {
-    df = (vt + vh) * (vt + vh) / (vt * vt / (t.profiles - 1) + vh * vh / (h.profiles - 1));
+    df = welchDf;
     statistic = difference / se;
     pValue = studentPValue(statistic, df);
     halfWidth = studentCritical95(df) * se;
@@ -289,7 +304,7 @@ export function computeHoldoutLiftReference(
 
 function clampCovariance(cov: number, varY: number, varX: number): number {
   if (!Number.isFinite(cov)) return 0;
-  const limit = Math.sqrt(varY * varX);
+  const limit = Math.sqrt(varY) * Math.sqrt(varX);
   return Number.isFinite(limit) ? Math.min(Math.max(cov, -limit), limit) : 0;
 }
 
@@ -306,6 +321,7 @@ export function computeSrmReference(
   const expectedT = total - expectedH;
   const chiSquared = (nT - expectedT) ** 2 / expectedT + (nH - expectedH) ** 2 / expectedH;
   const pValue = gammaQ(0.5, chiSquared / 2);
+  if (!Number.isFinite(chiSquared) || !Number.isFinite(pValue)) return null;
   return {
     expectedHoldoutShare,
     observedHoldoutShare: nH / total,
@@ -320,14 +336,24 @@ function computeMsprtReference(
 ): SequentialInferenceStats | null {
   if (!Number.isFinite(diff) || !Number.isFinite(varianceV) || varianceV <= 0
     || !Number.isFinite(mixingVariance) || mixingVariance <= 0) return null;
-  const ratio = (varianceV + mixingVariance) / varianceV;
-  const logLambda = -0.5 * Math.log(ratio) + (mixingVariance * diff * diff) / (2 * varianceV * (varianceV + mixingVariance));
+  const r = mixingVariance / varianceV;
+  const invR = varianceV / mixingVariance;
+  const w = 1 / (1 + invR);
+  const lnRatio = Number.isFinite(r) ? Math.log1p(r) : Math.log(mixingVariance) - Math.log(varianceV);
+  const z = diff / Math.sqrt(varianceV);
+  const logLambda = -0.5 * lnRatio + 0.5 * z * z * w;
+  if (Number.isNaN(logLambda)) return null;
   const alwaysValidPValue = logLambda <= 0 ? 1 : Math.min(Math.max(Math.exp(-logLambda), 0), 1);
-  const halfWidth = Math.sqrt(varianceV * (varianceV + mixingVariance) / mixingVariance * (2 * Math.log(1 / alpha) + Math.log(ratio)));
+  const halfWidth = Math.sqrt(varianceV) * Math.sqrt((1 + invR) * (2 * Math.log(1 / alpha) + lnRatio));
+  const low = diff - halfWidth;
+  const high = diff + halfWidth;
+  if (!Number.isFinite(alwaysValidPValue) || !Number.isFinite(halfWidth) || !Number.isFinite(low) || !Number.isFinite(high)) {
+    return null;
+  }
   return {
     mixingVariance,
     alwaysValidPValue,
-    confidenceSequence: [diff - halfWidth, diff + halfWidth],
+    confidenceSequence: [low, high],
     significant: allowSignificant && alwaysValidPValue < alpha,
   };
 }
@@ -372,7 +398,7 @@ export function computeAdvancedHoldoutLiftReference(
   let revVarHUsed = h.netRevenueVariance;
   let revDiffUsed = base.revenuePerUserLift;
   let cuped: CupedLiftStats | null = null;
-  if (options.cuped && base.revenuePerUserLift !== null && t.profiles >= 2 && h.profiles >= 2) {
+  if (options.cuped && base.revenuePerUserLift !== null && Number.isFinite(base.revenuePerUserLift) && t.profiles >= 2 && h.profiles >= 2) {
     const preMeanT = Number.isFinite(options.cuped.treatmentPreMean) ? options.cuped.treatmentPreMean : 0;
     const preMeanH = Number.isFinite(options.cuped.holdoutPreMean) ? options.cuped.holdoutPreMean : 0;
     const varXT = boundedPositive(options.cuped.treatmentPreVariance, Number.MAX_VALUE);
@@ -380,52 +406,78 @@ export function computeAdvancedHoldoutLiftReference(
     const covT = clampCovariance(options.cuped.treatmentCovariance, t.netRevenueVariance, varXT);
     const covH = clampCovariance(options.cuped.holdoutCovariance, h.netRevenueVariance, varXH);
     const denom = (t.profiles - 1) + (h.profiles - 1);
-    const pooledVarX = ((t.profiles - 1) * varXT + (h.profiles - 1) * varXH) / denom;
-    const pooledCovXy = ((t.profiles - 1) * covT + (h.profiles - 1) * covH) / denom;
+    const wt = (t.profiles - 1) / denom;
+    const wh = (h.profiles - 1) / denom;
+    const pooledVarX = wt * varXT + wh * varXH;
+    const pooledCovXy = wt * covT + wh * covH;
     const theta = pooledVarX > 0 ? pooledCovXy / pooledVarX : 0;
-    const rawAdjT = t.netRevenueVariance - 2 * theta * covT + theta * theta * varXT;
-    const rawAdjH = h.netRevenueVariance - 2 * theta * covH + theta * theta * varXH;
-    const varAdjT = rawAdjT <= 1e-12 * t.netRevenueVariance ? 0 : rawAdjT;
-    const varAdjH = rawAdjH <= 1e-12 * h.netRevenueVariance ? 0 : rawAdjH;
+    const quadT = varXT > 0 ? theta * (theta * varXT) : 0;
+    const quadH = varXH > 0 ? theta * (theta * varXH) : 0;
+    const rawAdjT = t.netRevenueVariance - 2 * theta * covT + quadT;
+    const rawAdjH = h.netRevenueVariance - 2 * theta * covH + quadH;
     const adjustedLift = base.revenuePerUserLift - theta * (preMeanT - preMeanH);
-    const seRawSq = t.netRevenueVariance / t.profiles + h.netRevenueVariance / h.profiles;
-    const vtAdj = varAdjT / t.profiles;
-    const vhAdj = varAdjH / h.profiles;
-    const seAdjSq = vtAdj + vhAdj;
-    const seAdj = Math.sqrt(seAdjSq);
-    const varianceReductionPct = seRawSq > 0 ? Math.min(Math.max(100 * (1 - seAdjSq / seRawSq), 0), 100) : 0;
-    let adjustedT: number | null = null;
-    let adjustedDf = t.profiles + h.profiles - 2;
-    let adjustedPValue = adjustedLift === 0 ? 1 : 0;
-    let halfWidth = 0;
-    if (seAdj > 0) {
-      adjustedDf = seAdjSq * seAdjSq / (vtAdj * vtAdj / (t.profiles - 1) + vhAdj * vhAdj / (h.profiles - 1));
-      adjustedT = adjustedLift / seAdj;
-      adjustedPValue = studentPValue(adjustedT, adjustedDf);
-      halfWidth = studentCritical95(adjustedDf) * seAdj;
+    if (Number.isFinite(theta) && Number.isFinite(rawAdjT) && Number.isFinite(rawAdjH) && Number.isFinite(adjustedLift)) {
+      const varAdjT = rawAdjT <= 1e-12 * t.netRevenueVariance ? 0 : rawAdjT;
+      const varAdjH = rawAdjH <= 1e-12 * h.netRevenueVariance ? 0 : rawAdjH;
+      const vtRaw = t.netRevenueVariance / t.profiles;
+      const vhRaw = h.netRevenueVariance / h.profiles;
+      const vtAdj = varAdjT / t.profiles;
+      const vhAdj = varAdjH / h.profiles;
+      const [seAdj, welchDf] = welchSeAndDf(vtAdj, t.profiles, vhAdj, h.profiles);
+      if (Number.isFinite(seAdj) && Number.isFinite(welchDf)) {
+        const scaleRaw = Math.max(vtRaw, vhRaw);
+        let varianceReductionPct = 0;
+        if (scaleRaw > 0) {
+          const ratio = (vtAdj / scaleRaw + vhAdj / scaleRaw) / (vtRaw / scaleRaw + vhRaw / scaleRaw);
+          if (Number.isFinite(ratio)) varianceReductionPct = Math.min(Math.max(100 * (1 - ratio), 0), 100);
+        }
+        let adjustedT: number | null = null;
+        let adjustedDf = t.profiles + h.profiles - 2;
+        let adjustedPValue = adjustedLift === 0 ? 1 : 0;
+        let halfWidth = 0;
+        if (seAdj > 0) {
+          adjustedDf = welchDf;
+          adjustedT = adjustedLift / seAdj;
+          adjustedPValue = studentPValue(adjustedT, adjustedDf);
+          halfWidth = studentCritical95(adjustedDf) * seAdj;
+        }
+        const ciLow = adjustedLift - halfWidth;
+        const ciHigh = adjustedLift + halfWidth;
+        const incRev = adjustedLift * t.profiles;
+        const incCiLow = ciLow * t.profiles;
+        const incCiHigh = ciHigh * t.profiles;
+        if (
+          Number.isFinite(adjustedDf) && Number.isFinite(adjustedPValue) && Number.isFinite(halfWidth)
+          && Number.isFinite(ciLow) && Number.isFinite(ciHigh)
+          && Number.isFinite(incRev) && Number.isFinite(incCiLow) && Number.isFinite(incCiHigh)
+          && (adjustedT === null || Number.isFinite(adjustedT))
+        ) {
+          revVarTUsed = varAdjT;
+          revVarHUsed = varAdjH;
+          revDiffUsed = adjustedLift;
+          cuped = {
+            theta,
+            varianceReductionPct,
+            adjustedLift,
+            adjustedRelativeLiftPct: relativePct(adjustedLift, h.netRevenue / h.profiles),
+            adjustedCi95: [ciLow, ciHigh],
+            adjustedT,
+            adjustedDf,
+            adjustedPValue,
+            adjustedSignificant: allowSignificant && adjustedPValue < ALPHA,
+            incrementalNetRevenue: incRev,
+            incrementalNetRevenueCi95: [incCiLow, incCiHigh],
+          };
+        }
+      }
     }
-    revVarTUsed = varAdjT;
-    revVarHUsed = varAdjH;
-    revDiffUsed = adjustedLift;
-    cuped = {
-      theta,
-      varianceReductionPct,
-      adjustedLift,
-      adjustedRelativeLiftPct: relativePct(adjustedLift, h.netRevenue / h.profiles),
-      adjustedCi95: [adjustedLift - halfWidth, adjustedLift + halfWidth],
-      adjustedT,
-      adjustedDf,
-      adjustedPValue,
-      adjustedSignificant: allowSignificant && adjustedPValue < ALPHA,
-      incrementalNetRevenue: adjustedLift * t.profiles,
-      incrementalNetRevenueCi95: [(adjustedLift - halfWidth) * t.profiles, (adjustedLift + halfWidth) * t.profiles],
-    };
   }
 
   let sequentialRevenue: SequentialInferenceStats | null = null;
   if (revDiffUsed !== null && t.profiles >= 2 && h.profiles >= 2) {
     const v = revVarTUsed / t.profiles + revVarHUsed / h.profiles;
-    const pooledUnitVar = ((t.profiles - 1) * revVarTUsed + (h.profiles - 1) * revVarHUsed) / (t.profiles + h.profiles - 2);
+    const denom = (t.profiles - 1) + (h.profiles - 1);
+    const pooledUnitVar = ((t.profiles - 1) / denom) * revVarTUsed + ((h.profiles - 1) / denom) * revVarHUsed;
     const defaultTauSq = Math.max(2 * pooledUnitVar / minimum, 1e-6);
     const tauSq = options.revenueMixingVariance !== undefined
       && Number.isFinite(options.revenueMixingVariance) && options.revenueMixingVariance > 0
@@ -473,7 +525,7 @@ export function computeHoldoutLift(
   const output = new DataView(wasm.memory.buffer, wasm.compute_holdout_lift(), 23 * 8);
   const read = (i: number) => {
     const value = output.getFloat64(i * 8, true);
-    return Number.isNaN(value) ? null : value;
+    return Number.isFinite(value) ? value : null;
   };
   const interval = (i: number): [number, number] | null => {
     const [low, high] = [read(i), read(i + 1)];
@@ -521,7 +573,7 @@ export function computeAdvancedHoldoutLift(
   const output = new DataView(wasm.memory.buffer, wasm.compute_holdout_lift_v2(), 28 * 8);
   const read = (i: number) => {
     const value = output.getFloat64(i * 8, true);
-    return Number.isNaN(value) ? null : value;
+    return Number.isFinite(value) ? value : null;
   };
   const srmExpected = read(0);
   const srm: SrmCheckStats | null = srmExpected === null ? null : {
