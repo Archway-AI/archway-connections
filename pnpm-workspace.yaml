@@ -1,4 +1,7 @@
 packages:
   - packages/*
+  - apps/*
 allowBuilds:
   esbuild: true
+minimumReleaseAgeExclude:
+  - '@archwayai/ui@0.13.2'

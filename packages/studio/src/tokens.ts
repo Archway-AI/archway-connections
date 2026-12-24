@@ -1,16 +1,16 @@
-// Archway New v3 "Warm Stone" design tokens and the Studio stylesheet. One source: the CSS custom properties are generated from TOKENS.
+// Archway New v3 design tokens (Warm Stone light + Obsidian dark) and the Studio stylesheet. One source: the CSS custom properties are generated from TOKENS.
 
 export const TOKENS = {
   light: {
-    canvas: "#FAF9F6",
-    surface: "#F3F1EC",
+    canvas: "#F8F7F5",
+    surface: "#F3F2EF",
     raised: "#FFFFFF",
     ink: "#1C1917",
     muted: "#57534E",
     hairline: "#E7E5E0",
-    accent: "#1D4ED8",
+    accent: "#0F766E",
     accentInk: "#FFFFFF",
-    accentSoft: "#E8EEFC",
+    accentSoft: "#CCFBF1",
     success: "#15803D",
     successSoft: "#E7F4EC",
     warn: "#B45309",
@@ -19,15 +19,15 @@ export const TOKENS = {
     dangerSoft: "#FBE9E9",
   },
   dark: {
-    canvas: "#1C1917",
-    surface: "#262220",
-    raised: "#2E2926",
-    ink: "#FAF9F6",
-    muted: "#C9C4BC",
-    hairline: "#3D3733",
-    accent: "#2861E8",
-    accentInk: "#FFFFFF",
-    accentSoft: "#1E2A47",
+    canvas: "#09090B",
+    surface: "#111114",
+    raised: "#16161A",
+    ink: "#FAFAF9",
+    muted: "#D4D4D8",
+    hairline: "rgb(250 250 249 / 0.1)",
+    accent: "#5EEAD4",
+    accentInk: "#09090B",
+    accentSoft: "rgb(94 234 212 / 0.16)",
     success: "#4ADE80",
     successSoft: "#17301F",
     warn: "#F59E0B",
@@ -40,8 +40,8 @@ export const TOKENS = {
 export type ThemeName = keyof typeof TOKENS;
 export type TokenName = keyof (typeof TOKENS)["light"];
 
-export const FONT_SANS = `Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
-export const FONT_MONO = `"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
+export const FONT_SANS = `"Instrument Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+export const FONT_MONO = `"Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace`;
 
 const kebab = (name: string) => name.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
 const vars = (theme: ThemeName) =>
