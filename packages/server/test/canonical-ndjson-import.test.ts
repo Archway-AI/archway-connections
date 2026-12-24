@@ -1112,14 +1112,14 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
     const prefEmail = "precedence-uuid@northwind.example";
     const prefEmailHash = createHash("sha256").update(prefEmail, "utf8").digest("hex");
     await t.db.execute(
-      sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, traits_cache)
-          VALUES (${wsA.workspaceId}::uuid, ${uuidProfileId}::uuid, '{}'::jsonb, '{}'::jsonb),
-                 (${wsA.workspaceId}::uuid, ${emailProfileId}::uuid, '{}'::jsonb, '{}'::jsonb)`,
+      sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, traits_cache, created_at, updated_at)
+          VALUES (${wsA.workspaceId}::uuid, ${uuidProfileId}::uuid, '{}'::jsonb, '{}'::jsonb, '2026-09-01T00:00:00Z'::timestamptz, '2026-09-01T00:00:00Z'::timestamptz),
+                 (${wsA.workspaceId}::uuid, ${emailProfileId}::uuid, '{}'::jsonb, '{}'::jsonb, '2026-09-01T00:00:00Z'::timestamptz, '2026-09-01T00:00:00Z'::timestamptz)`,
     );
     await t.db.execute(
       sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at, source_event_id)
-          VALUES (${wsA.workspaceId}::uuid, 'customer_id', ${mixedPrefUuid}, ${uuidProfileId}::uuid, 10, NOW(), NOW(), 'legacy_uuid_seed'),
-                 (${wsA.workspaceId}::uuid, 'email_hash', ${prefEmailHash}, ${emailProfileId}::uuid, 20, NOW(), NOW(), 'exact_email_seed')`,
+          VALUES (${wsA.workspaceId}::uuid, 'customer_id', ${mixedPrefUuid}, ${uuidProfileId}::uuid, 10, '2026-09-01T00:00:00Z'::timestamptz, '2026-09-01T00:00:00Z'::timestamptz, 'legacy_uuid_seed'),
+                 (${wsA.workspaceId}::uuid, 'email_hash', ${prefEmailHash}, ${emailProfileId}::uuid, 20, '2026-09-01T00:00:00Z'::timestamptz, '2026-09-01T00:00:00Z'::timestamptz, 'exact_email_seed')`,
     );
 
     const prefRes = await t.call("POST", "/v1/import/canonical-ndjson", {
@@ -1136,6 +1136,8 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
       },
     });
     assert.equal(prefRes.status, 200, prefRes.text);
+    assert.equal(prefRes.json.created, 0);
+    assert.equal(prefRes.json.updated, 1);
     const uuidProfileAfter = await t.db.execute<{ first_name: string | null }>(
       sql`SELECT attributes ->> 'first_name' AS first_name FROM cdp_profiles
           WHERE workspace_id = ${wsA.workspaceId}::uuid AND profile_id = ${uuidProfileId}::uuid`,
