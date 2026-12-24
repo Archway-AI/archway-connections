@@ -1,5 +1,6 @@
 import type { ClientRequest, IncomingMessage } from "node:http";
 import type { RequestOptions } from "node:https";
+import type { LookupFunction } from "node:net";
 
 export type EnvRecord = Readonly<Record<string, string | undefined>>;
 export type HeaderMap = Headers | Readonly<Record<string, string | string[] | undefined>>;
@@ -13,6 +14,11 @@ export interface ResolvedAddress {
 }
 
 export type HostResolver = (hostname: string) => Promise<readonly ResolvedAddress[]>;
+
+export interface CanonicalUrlOptions {
+  readonly maxLength?: number | undefined;
+  readonly allowLoopbackHttp?: boolean | undefined;
+}
 
 export interface ConsoleJwksDocument {
   readonly keys: readonly Record<string, unknown>[];
@@ -136,6 +142,15 @@ export interface ConsoleOidcVerifier {
 }
 
 export declare function normalizeUuidLower(value: unknown): string | null;
+
+export declare function isBlockedIpAddress(rawIp: string): boolean;
+
+export declare function parseStrictCanonicalHttpsUrl(
+  rawUrl: string,
+  options?: CanonicalUrlOptions,
+): URL | null;
+
+export declare function createPinnedLookup(addresses: readonly ResolvedAddress[]): LookupFunction;
 
 export declare function rejectDualCredentials(
   headers: HeaderMap,

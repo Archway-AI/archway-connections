@@ -1,4 +1,8 @@
-import { proxyConnectionsGet, studioErrorResponse } from "../../../../../../lib/studio-backend.ts";
+import {
+  authorizeStudioRequest,
+  proxyAuthorizedConnectionsGet,
+  studioErrorResponse,
+} from "../../../../../../lib/studio-backend.ts";
 
 export const dynamic = "force-dynamic";
 
@@ -8,10 +12,14 @@ export async function GET(
   request: Request,
   context: { readonly params: Promise<{ readonly orderId: string }> },
 ): Promise<Response> {
+  const auth = await authorizeStudioRequest(request);
+  if (!auth.ok) {
+    return studioErrorResponse(auth.error, auth.status);
+  }
   const { orderId } = await context.params;
   const trimmed = orderId?.trim() ?? "";
   if (!trimmed || !SAFE_ORDER_ID_RE.test(trimmed)) {
     return studioErrorResponse("invalid_order_id", 400);
   }
-  return proxyConnectionsGet(request, `/orders/${encodeURIComponent(trimmed)}/trace`);
+  return proxyAuthorizedConnectionsGet(auth, request, `/orders/${encodeURIComponent(trimmed)}/trace`);
 }

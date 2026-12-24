@@ -1,5 +1,5 @@
-import { NextResponse } from "next/server";
 import {
+  BodyTooLargeError,
   exchangeOidcCodeServerSide,
   MAX_TOKEN_REQUEST_BYTES,
   readBoundedText,
@@ -12,25 +12,24 @@ import { asOidcRecord } from "../../../../lib/oidc-session.ts";
 export const dynamic = "force-dynamic";
 
 const NO_STORE_HEADERS = {
+  "Content-Type": "application/json; charset=utf-8",
   "Cache-Control": "private, no-store",
   "X-Content-Type-Options": "nosniff",
 } as const;
 
+function tokenJson(body: unknown, status: number): Response {
+  return new Response(JSON.stringify(body), { status, headers: NO_STORE_HEADERS });
+}
+
 export async function POST(request: Request): Promise<Response> {
   const config = resolveServerOidcConfig();
   if (!config) {
-    return NextResponse.json(
-      { error: "oidc_not_configured" },
-      { status: 404, headers: NO_STORE_HEADERS },
-    );
+    return tokenJson({ error: "oidc_not_configured" }, 404);
   }
 
   const originCheck = validateSameOriginPostRequest(request);
   if (!originCheck.ok) {
-    return NextResponse.json(
-      { error: "forbidden", message: originCheck.reason },
-      { status: 403, headers: NO_STORE_HEADERS },
-    );
+    return tokenJson({ error: "forbidden", message: originCheck.reason }, 403);
   }
 
   const contentLength = request.headers.get("content-length");
@@ -38,38 +37,35 @@ export async function POST(request: Request): Promise<Response> {
     contentLength !== null &&
     (!/^\d+$/.test(contentLength) || Number(contentLength) > MAX_TOKEN_REQUEST_BYTES)
   ) {
-    return NextResponse.json(
-      { error: "payload_too_large" },
-      { status: 413, headers: NO_STORE_HEADERS },
-    );
+    return tokenJson({ error: "payload_too_large" }, 413);
+  }
+
+  let rawBody: string;
+  try {
+    rawBody = await readBoundedText(request.body, MAX_TOKEN_REQUEST_BYTES);
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) {
+      return tokenJson({ error: "payload_too_large" }, 413);
+    }
+    return tokenJson({ error: "invalid_request", message: "Invalid JSON request body." }, 400);
   }
 
   let parsedBody: Record<string, unknown>;
   try {
-    const raw = await readBoundedText(request.body, MAX_TOKEN_REQUEST_BYTES);
-    parsedBody = asOidcRecord(JSON.parse(raw));
+    parsedBody = asOidcRecord(JSON.parse(rawBody));
   } catch {
-    return NextResponse.json(
-      { error: "invalid_request", message: "Invalid JSON request body." },
-      { status: 400, headers: NO_STORE_HEADERS },
-    );
+    return tokenJson({ error: "invalid_request", message: "Invalid JSON request body." }, 400);
   }
 
   const validated = validateTokenExchangeInput(parsedBody, originCheck.origin, config);
   if (!validated.ok) {
-    return NextResponse.json(
-      { error: "invalid_request", message: validated.reason },
-      { status: 400, headers: NO_STORE_HEADERS },
-    );
+    return tokenJson({ error: "invalid_request", message: validated.reason }, 400);
   }
 
   const result = await exchangeOidcCodeServerSide(config, validated.input);
   if (!result.ok) {
-    return NextResponse.json(
-      { error: "token_exchange_failed", message: result.error },
-      { status: result.status, headers: NO_STORE_HEADERS },
-    );
+    return tokenJson({ error: "token_exchange_failed", message: result.error }, result.status);
   }
 
-  return NextResponse.json(result.token, { status: 200, headers: NO_STORE_HEADERS });
+  return tokenJson(result.token, 200);
 }

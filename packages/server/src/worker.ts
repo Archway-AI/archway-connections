@@ -19,7 +19,7 @@ import { nowOf } from "./deps.ts";
 import { deliveries, destinationRuntime, destinations, rateBuckets } from "./db/schema.ts";
 import type { LOG_OUTCOMES } from "./db/schema.ts";
 import { takeTokens } from "./ratelimit.ts";
-import { errorFacts, errorLabel, isTransient } from "./safe-error.ts";
+import { errorFacts, errorLabel, extractEventPiiNeedles, isTransient, scrubDeliveryReason } from "./safe-error.ts";
 import { hasActiveEngineSource, OBSERVATIONAL_DESTINATIONS, PAIRED_BROWSER_PURCHASE_HOLD_REASON, PURCHASE_EVENTS, storedEvent } from "./router.ts";
 import { DEFAULT_BREAKER, evaluateRuntimeRow, markHalfOpen, recordRequest, verdictOf } from "./runtime.ts";
 import type { BreakerOptions, RuntimeRow } from "./runtime.ts";
@@ -641,26 +641,19 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
   try {
     for (const row of rows) {
       let event: ArchwayEvent = applyConsentGate(storedEvent(row.payload));
-      const pii: (string | undefined)[] = [
-        event.traits.email,
-        event.traits.phone,
-        event.traits.first_name,
-        event.traits.last_name,
-        event.traits.city,
-        event.traits.postal_code,
-        event.traits.birthdate,
-        event.identity.user_id ?? undefined,
-        event.context.ip ?? undefined,
-      ];
-      if (event.traits.extra && typeof event.traits.extra === "object") {
-        for (const v of Object.values(event.traits.extra)) {
-          if (typeof v === "string" && v.length >= 4) pii.push(v);
-        }
-      }
+      const pii: (string | undefined)[] = extractEventPiiNeedles(event);
       if (transformPipeline) {
         const transformed = await runTransformPipeline(event, transformPipeline);
         if (transformed.kind === "drop") {
-          early.push({ row, f: { status: "skipped", outcome: "skipped", counter: "skipped", error: `transform dropped: ${transformed.reason}`.slice(0, 300) } });
+          early.push({
+            row,
+            f: {
+              status: "skipped",
+              outcome: "skipped",
+              counter: "skipped",
+              error: scrubDeliveryReason(`transform dropped: ${transformed.reason}`, event, [...credValues, ...pii]),
+            },
+          });
           continue;
         }
         if (transformed.kind === "error") {
@@ -684,7 +677,18 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
       }
       let mapped;
       try { mapped = adapter.map(event, { config: config.data, testMode: dest.testMode, now: now0 }); } catch (e) { early.push(failFin(row, { message: `map failed: ${errorLabel(e)}` }, "drop", plain)); continue; }
-      if (mapped.kind === "skip") { early.push({ row, f: { status: "skipped", outcome: "skipped", counter: "skipped", error: mapped.reason.slice(0, 300) } }); continue; }
+      if (mapped.kind === "skip") {
+        early.push({
+          row,
+          f: {
+            status: "skipped",
+            outcome: "skipped",
+            counter: "skipped",
+            error: scrubDeliveryReason(mapped.reason, event, [...credValues, ...pii]),
+          },
+        });
+        continue;
+      }
       const item: MappedItem = { eventId: row.eventId, item: mapped.item, matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName };
       // A row whose earlier claimant started a send and then lost its lease: if the vendor cannot take this event twice, do not guess. Record the doubt.
       if (row.sendStartedAt && notIdempotent(item)) { early.push({ row, f: { status: "maybe_delivered", outcome: "maybe_delivered", counter: "maybe_delivered", error: "an earlier send of this event may have reached the vendor and the destination cannot deduplicate it; not sent again", errorClass: "ambiguous" } }); continue; }

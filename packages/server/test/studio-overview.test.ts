@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { webhookAdapter } from "@archwayai/connections-destinations";
+import { ga4Adapter, webhookAdapter } from "@archwayai/connections-destinations";
+import { parseEvent } from "@archwayai/connections-spec";
+import { and, eq, sql } from "drizzle-orm";
+import { safeTraceDeliveryError } from "../src/admin/inspect.ts";
 import { parseDeliveryStatusFilter } from "../src/admin/studio-overview.ts";
-import { createTestApp, purchaseEvt, seedWorkspace } from "./helpers.ts";
+import { deliveries } from "../src/db/schema.ts";
+import { scrubDeliveryReason } from "../src/safe-error.ts";
+import { runWorkerOnce } from "../src/worker.ts";
+import { createTestApp, evt, fakeAdapter, purchaseEvt, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
 
 describe("parseDeliveryStatusFilter", () => {
@@ -12,6 +18,82 @@ describe("parseDeliveryStatusFilter", () => {
     assert.deepEqual(parseDeliveryStatusFilter("failed"), ["dead", "dropped"]);
     assert.deepEqual(parseDeliveryStatusFilter("dlq,pending,dead"), ["dead", "dropped", "pending"]);
     assert.equal(parseDeliveryStatusFilter("bogus_status"), null);
+  });
+});
+
+describe("safeTraceDeliveryError and scrubDeliveryReason PII allowlist hardening", () => {
+  it("allowlists safe error classes and never returns arbitrary producer-controlled strings", () => {
+    assert.equal(safeTraceDeliveryError("pending", null), null);
+    assert.equal(
+      safeTraceDeliveryError("skipped", "checkout_step alice.pii@example.com has no GA4 recommended event"),
+      "unsupported checkout step",
+    );
+    assert.equal(
+      safeTraceDeliveryError("skipped", "transform dropped: customer alice@example.com blocked"),
+      "transform_dropped",
+    );
+    assert.equal(
+      safeTraceDeliveryError("skipped", "custom skip echoing alice@example.com"),
+      "adapter_skipped",
+    );
+    assert.equal(
+      safeTraceDeliveryError("blocked_consent", "needs marketing consent, event scope is analytics"),
+      "needs marketing consent, event scope is analytics",
+    );
+    assert.equal(
+      safeTraceDeliveryError("blocked_consent", "custom blocked reason with alice@example.com"),
+      "blocked_consent",
+    );
+    assert.equal(
+      safeTraceDeliveryError("dead", "HTTP 500: vendor rejected alice@example.com", "retry"),
+      "HTTP 500",
+    );
+    assert.equal(
+      safeTraceDeliveryError("dead", "upstream failed for alice@example.com", "retry"),
+      "delivery_retry_exhausted",
+    );
+    assert.equal(
+      safeTraceDeliveryError("dropped", "bad payload for alice@example.com", "drop"),
+      "delivery_dropped",
+    );
+    assert.equal(
+      safeTraceDeliveryError("pending", "token expired for alice@example.com", "reauth"),
+      "destination_reauth_required",
+    );
+    assert.equal(
+      safeTraceDeliveryError("pending", "temporary socket error for alice@example.com", "retry"),
+      "delivery_retry_scheduled",
+    );
+    assert.equal(
+      safeTraceDeliveryError("maybe_delivered", "timeout sending alice@example.com", "ambiguous"),
+      "delivery_outcome_ambiguous",
+    );
+  });
+
+  it("scrubs GA4 checkout_step producer strings, event PII, credentials, and inline emails before persistence", () => {
+    const parsed = parseEvent(
+      evt({
+        event_name: "checkout_step",
+        traits: { email: "buyer.secret@example.com", first_name: "Alexandria", phone: "+15551234567" },
+        properties: { step: "step.leak@example.com" },
+      }),
+    );
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) return;
+    const sampleEvent = parsed.event;
+    assert.equal(
+      scrubDeliveryReason("checkout_step step.leak@example.com has no GA4 recommended event", sampleEvent),
+      "unsupported checkout step",
+    );
+    const scrubbedTransform = scrubDeliveryReason(
+      "transform dropped: user Alexandria (buyer.secret@example.com / other@example.org) with key sk_live_secret_999",
+      sampleEvent,
+      ["sk_live_secret_999"],
+    );
+    assert.equal(scrubbedTransform.includes("Alexandria"), false);
+    assert.equal(scrubbedTransform.includes("buyer.secret@example.com"), false);
+    assert.equal(scrubbedTransform.includes("other@example.org"), false);
+    assert.equal(scrubbedTransform.includes("sk_live_secret_999"), false);
   });
 });
 
@@ -26,7 +108,19 @@ describe("Connections Studio server endpoints (/studio/overview and /deliveries)
     process.env.CONNECTIONS_DRY_RUN_ALL = "1";
     t = await createTestApp({
       cdpEnabled: true,
-      adapters: { webhook: webhookAdapter },
+      adapters: {
+        webhook: webhookAdapter,
+        ga4: ga4Adapter,
+        pii_skip: {
+          ...fakeAdapter("pii_skip", "marketing"),
+          map(event) {
+            return {
+              kind: "skip",
+              reason: `skipped for ${event.traits.email ?? "unknown"} (${String(event.properties["custom_note"] ?? "")})`,
+            };
+          },
+        },
+      },
       now: () => new Date("2026-12-20T12:00:00Z"),
     });
     w = await seedWorkspace(t, { slug: "studio-alpha", scope: "marketing" });
@@ -124,5 +218,143 @@ describe("Connections Studio server endpoints (/studio/overview and /deliveries)
       { admin: true },
     );
     assert.equal(badStatus.status, 400);
+  });
+
+  it("scrubs producer-controlled PII before persistence and sanitizes deliveries.last_error in listDeliveries", async () => {
+    const ga4DestRes = await t.call("POST", `/admin/v1/workspaces/${w.workspaceId}/destinations`, {
+      admin: true,
+      body: {
+        type: "ga4",
+        name: "GA4 Studio Test",
+        enabled: true,
+        config: { measurementId: "G-TEST12345" },
+      },
+    });
+    assert.equal(ga4DestRes.status, 201, ga4DestRes.text);
+    const ga4Dest = ga4DestRes.json as { id: string };
+
+    // 1. Router path: GA4 checkout_step with email in properties.step must be scrubbed before DB write AND safe in listDeliveries.
+    const ingGa4 = await t.call("POST", "/v1/track", {
+      key: w.writeKey,
+      body: {
+        event_id: "evt_ga4_step_pii_1",
+        event_name: "checkout_step",
+        occurred_at: "2026-12-20T11:50:00Z",
+        consent: { scope: "marketing" },
+        identity: { instance_id: "inst_pii_1" },
+        traits: { email: "trait.pii@example.com" },
+        context: { click_ids: { ga: "GA1.1.12345.67890" } },
+        properties: { order_id: "ord_pii_1", step: "checkout.leak@example.com" },
+      },
+    });
+    assert.equal(ingGa4.status, 202, ingGa4.text);
+
+    const [persistedGa4] = await t.db
+      .select()
+      .from(deliveries)
+      .where(and(eq(deliveries.eventId, "evt_ga4_step_pii_1"), eq(deliveries.destinationId, ga4Dest.id)));
+    assert.ok(persistedGa4);
+    assert.equal(persistedGa4.status, "skipped");
+    assert.equal(persistedGa4.lastError?.includes("checkout.leak@example.com"), false);
+    assert.equal(persistedGa4.lastError, "unsupported checkout step");
+
+    // 2. Worker path: destination with transform defers mapping to worker; both transform drop and worker map skip scrub PII before persistence.
+    const workerSkipDestRes = await t.call("POST", `/admin/v1/workspaces/${w.workspaceId}/destinations`, {
+      admin: true,
+      body: {
+        type: "pii_skip",
+        name: "Worker Skip PII Dest",
+        enabled: true,
+        config: {
+          transform: {
+            version: "archway.transform/1",
+            ops: [{ op: "drop_event", when: "properties.drop_me == true", reason: "dropped worker.drop@example.com" }],
+          },
+        },
+      },
+    });
+    assert.equal(workerSkipDestRes.status, 201, workerSkipDestRes.text);
+    const workerSkipDest = workerSkipDestRes.json as { id: string };
+
+    const ingDrop = await t.call("POST", "/v1/track", {
+      key: w.writeKey,
+      body: {
+        event_id: "evt_worker_drop_pii_1",
+        event_name: "product_view",
+        occurred_at: "2026-12-20T11:51:00Z",
+        consent: { scope: "marketing" },
+        traits: { email: "worker.trait@example.com" },
+        properties: { product_id: "sku_pii_2", drop_me: true },
+      },
+    });
+    assert.equal(ingDrop.status, 202, ingDrop.text);
+
+    const ingMapSkip = await t.call("POST", "/v1/track", {
+      key: w.writeKey,
+      body: {
+        event_id: "evt_worker_map_skip_pii_1",
+        event_name: "product_view",
+        occurred_at: "2026-12-20T11:52:00Z",
+        consent: { scope: "marketing" },
+        traits: { email: "worker.map@example.com" },
+        properties: { product_id: "sku_pii_3", custom_note: "inline.note@example.com" },
+      },
+    });
+    assert.equal(ingMapSkip.status, 202, ingMapSkip.text);
+
+    await runWorkerOnce(t.deps);
+
+    const [persistedDrop] = await t.db
+      .select()
+      .from(deliveries)
+      .where(sql`${deliveries.eventId} = 'evt_worker_drop_pii_1' and ${deliveries.destinationId} = ${workerSkipDest.id}::uuid`);
+    assert.ok(persistedDrop);
+    assert.equal(persistedDrop.status, "skipped");
+    assert.equal(persistedDrop.lastError, "transform dropped: dropped [redacted]");
+    assert.equal(persistedDrop.lastError?.includes("worker.drop@example.com"), false);
+    assert.equal(persistedDrop.lastError?.includes("worker.trait@example.com"), false);
+
+    const [persistedMapSkip] = await t.db
+      .select()
+      .from(deliveries)
+      .where(sql`${deliveries.eventId} = 'evt_worker_map_skip_pii_1' and ${deliveries.destinationId} = ${workerSkipDest.id}::uuid`);
+    assert.ok(persistedMapSkip);
+    assert.equal(persistedMapSkip.status, "skipped");
+    assert.equal(persistedMapSkip.lastError, "skipped for [redacted] ([redacted])");
+    assert.equal(persistedMapSkip.lastError?.includes("worker.map@example.com"), false);
+    assert.equal(persistedMapSkip.lastError?.includes("inline.note@example.com"), false);
+
+    // 3. Defense-in-depth read path: even if a legacy DB row holds raw PII in deliveries.last_error, listDeliveries sanitizes it via allowlist.
+    await t.db.execute(sql`
+      update deliveries
+      set last_error = 'checkout_step legacy.raw@example.com has no GA4 recommended event'
+      where id = ${persistedGa4.id}::uuid
+    `);
+    await t.db.execute(sql`
+      update deliveries
+      set status = 'dead', last_error_class = 'retry', last_error = 'vendor rejected dead.legacy@example.com'
+      where id = ${persistedMapSkip.id}::uuid
+    `);
+
+    const listRes = await t.call(
+      "GET",
+      `/admin/v1/workspaces/${w.workspaceId}/deliveries?limit=100`,
+      { admin: true },
+    );
+    assert.equal(listRes.status, 200, listRes.text);
+    assert.equal(listRes.text.includes("legacy.raw@example.com"), false);
+    assert.equal(listRes.text.includes("dead.legacy@example.com"), false);
+    assert.equal(listRes.text.includes("worker.drop@example.com"), false);
+    assert.equal(listRes.text.includes("worker.map@example.com"), false);
+
+    const items = (listRes.json as { deliveries: Array<{ event_id: string; destination_id: string; last_error: string | null }> }).deliveries;
+    const ga4Item = items.find((item) => item.event_id === "evt_ga4_step_pii_1" && item.destination_id === ga4Dest.id);
+    assert.equal(ga4Item?.last_error, "unsupported checkout step");
+
+    const dropItem = items.find((item) => item.event_id === "evt_worker_drop_pii_1" && item.destination_id === workerSkipDest.id);
+    assert.equal(dropItem?.last_error, "transform_dropped");
+
+    const deadItem = items.find((item) => item.event_id === "evt_worker_map_skip_pii_1" && item.destination_id === workerSkipDest.id);
+    assert.equal(deadItem?.last_error, "delivery_retry_exhausted");
   });
 });

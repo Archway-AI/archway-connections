@@ -8,6 +8,7 @@ import type { DeliveryStatus } from "../db/schema.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { resolveShadowFence } from "../shadow-fence.ts";
+import { safeTraceDeliveryError } from "./inspect.ts";
 
 export interface StudioWorkspaceRef {
   readonly id: string;
@@ -501,7 +502,7 @@ export async function listDeliveries(
         destination_type: row.destinationType,
         status: row.status,
         attempts: row.attempts,
-        last_error: row.lastError,
+        last_error: safeTraceDeliveryError(row.status, row.lastError, row.lastErrorClass),
         last_error_class: row.lastErrorClass,
         match_inputs: row.matchInputs ?? [],
         next_attempt_at: row.nextAttemptAt.toISOString(),
