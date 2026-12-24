@@ -82,13 +82,44 @@ describe("journey runtime (Live Postgres 18)", () => {
       const { calls, fetchImpl } = recordingFetch(() => json(200, { status: "sent", provider_message_id: "pm_1" }));
       const p = port(fetchImpl);
       assert.deepEqual(await send(p, "email", { subject: "Hi" }), { sendId: "pm_1", status: "sent" });
-      assert.deepEqual(await send(p, "sms"), { sendId: "pm_1", status: "sent" });
+      assert.deepEqual(await send(p, "sms", { body: "Your size is back", title: "ignored", deep_link: "app://x" }), { sendId: "pm_1", status: "sent" });
       assert.deepEqual(await send(p, "push", { title: "Back in stock", body: "Your size is back", deep_link: "app://p/1", ignored: 3 }), { sendId: "pm_1", status: "sent" });
       assert.deepEqual(calls.map((c) => c.url), Array(3).fill("https://campaigns.test/internal/channels/send"));
       assert.deepEqual(calls[0]!.body, { ...common("email"), subject: "Hi", from_name: "Store", from_email: "hello@store.invalid" });
-      assert.deepEqual(calls[1]!.body, { ...common("sms"), channel: "sms" });
+      assert.deepEqual(calls[1]!.body, { ...common("sms"), channel: "sms", body: "Your size is back" });
       assert.deepEqual(calls[2]!.body, { ...common("push"), channel: "push", title: "Back in stock", body: "Your size is back", deep_link: "app://p/1" });
       assert.equal(calls[1]!.headers.get("authorization"), "Bearer internal-key");
+    });
+
+    it("meets Campaigns' JourneyChannelSendBodySchema: SMS always carries a non-empty body, push always carries title and body", async () => {
+      const { calls, fetchImpl } = recordingFetch(() => json(200, { status: "sent", provider_message_id: "pm_1" }));
+      const p = port(fetchImpl);
+      await send(p, "sms"); // nothing rendered: Campaigns rejects an SMS without a body, so the default text goes out
+      await send(p, "sms", { message: "Flash sale ends tonight" }); // `message` is the fallback key
+      await send(p, "sms", { body: "  ", message: "From message" });
+      await send(p, "sms", { body: "Look", media_urls: ["https://cdn.test/a.png", "not a url", 7, "ftp://x.test/b.png"] });
+      await send(p, "sms", { body: "x".repeat(2_000), media_urls: [] });
+      await send(p, "push"); // title and body both default instead of being omitted
+      await send(p, "push", { message: "Only a message", media_urls: ["https://cdn.test/a.png"] });
+      const bodies = calls.map((c) => c.body as Record<string, unknown>);
+      assert.equal(bodies[0]!.body, "Update from your store");
+      assert.equal(bodies[1]!.body, "Flash sale ends tonight");
+      assert.equal(bodies[2]!.body, "From message");
+      assert.equal(bodies[3]!.body, "Look");
+      assert.deepEqual(bodies[3]!.media_urls, ["https://cdn.test/a.png"]);
+      assert.equal((bodies[4]!.body as string).length, 1_600);
+      assert.equal("media_urls" in bodies[4]!, false);
+      for (const b of bodies.slice(0, 5)) {
+        assert.equal(b.channel, "sms");
+        assert.ok(typeof b.body === "string" && b.body.trim().length >= 1 && b.body.length <= 1_600);
+        for (const forbidden of ["title", "deep_link", "image_url", "platform"]) assert.equal(forbidden in b, false);
+      }
+      assert.deepEqual([bodies[5]!.title, bodies[5]!.body], ["Update from your store", "Update from your store"]);
+      assert.deepEqual([bodies[6]!.title, bodies[6]!.body], ["Update from your store", "Only a message"]);
+      for (const b of bodies.slice(5)) {
+        assert.equal(b.channel, "push");
+        assert.equal("media_urls" in b, false);
+      }
     });
 
     it("defers an SMS on 5xx and 429 like email, and when Campaigns is not configured", async () => {

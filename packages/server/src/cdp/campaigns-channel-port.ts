@@ -44,7 +44,29 @@ const text = (vars: ContextVars, key: string): string | undefined => {
   const value = vars[key];
   return typeof value === "string" && value.trim() ? value : undefined;
 };
-const optional = (key: string, value: string | undefined) => (value === undefined ? {} : { [key]: value });
+const optional = (key: string, value: unknown) => (value === undefined ? {} : { [key]: value });
+
+const DEFAULT_MESSAGE = "Update from your store";
+const SMS_BODY_MAX = 1600;
+const PUSH_BODY_MAX = 2000;
+const PUSH_TITLE_MAX = 200;
+const MEDIA_URLS_MAX = 10;
+
+/** `media_urls` passes through only as a non-empty array of http(s) URL strings, capped at Campaigns' limit of 10. */
+const mediaUrls = (vars: ContextVars): string[] | undefined => {
+  const value = vars.media_urls;
+  if (!Array.isArray(value)) return undefined;
+  const urls = value.filter((u): u is string => {
+    if (typeof u !== "string" || u.length > 2048) return false;
+    try {
+      const protocol = new URL(u).protocol;
+      return protocol === "https:" || protocol === "http:";
+    } catch {
+      return false;
+    }
+  });
+  return urls.length ? urls.slice(0, MEDIA_URLS_MAX) : undefined;
+};
 
 export class HttpCampaignsChannelActionPort implements ChannelActionPort {
   /** The fields each channel adds to `/internal/channels/send`. Email names no channel: Campaigns reads its absence as email. */
@@ -54,8 +76,20 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
       from_name: text(vars, "from_name") ?? this.defaultFromName,
       from_email: text(vars, "from_email") ?? this.defaultFromEmail,
     }),
-    sms: () => ({ channel: "sms" }),
-    push: (vars) => ({ channel: "push", ...optional("title", text(vars, "title")), ...optional("body", text(vars, "body")), ...optional("deep_link", text(vars, "deep_link")) }),
+    // Campaigns' JourneyChannelSendBodySchema requires a non-empty `body` (SMS: at most 1600 chars) and rejects push-only
+    // fields on SMS. A node carries only a template id, so the text comes from the rendered `body`/`message` context vars.
+    sms: (vars) => ({
+      channel: "sms",
+      body: (text(vars, "body") ?? text(vars, "message") ?? DEFAULT_MESSAGE).trim().slice(0, SMS_BODY_MAX),
+      ...optional("media_urls", mediaUrls(vars)),
+    }),
+    // Push requires both `title` and `body` and rejects `media_urls`.
+    push: (vars) => ({
+      channel: "push",
+      title: (text(vars, "title") ?? DEFAULT_MESSAGE).trim().slice(0, PUSH_TITLE_MAX),
+      body: (text(vars, "body") ?? text(vars, "message") ?? DEFAULT_MESSAGE).trim().slice(0, PUSH_BODY_MAX),
+      ...optional("deep_link", text(vars, "deep_link")),
+    }),
   };
 
   private readonly db: Db;
