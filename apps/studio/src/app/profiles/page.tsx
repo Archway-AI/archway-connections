@@ -284,14 +284,30 @@ function ProfilesInner() {
               ) : (
                 <>
                   <div className="overflow-x-auto">
-                    <table className="w-full min-w-[30rem] text-left text-xs">
+                    <table
+                      className={`w-full text-left text-xs ${
+                        selectedProfileId ? "table-fixed" : "min-w-[30rem]"
+                      }`}
+                    >
                       <thead>
                         <tr className="border-b border-ds-line text-ds-muted">
                           <th className="py-2 pr-3 font-medium">Profile</th>
-                          <th className="py-2 pr-3 font-medium">Collection</th>
-                          <th className="py-2 pr-3 font-medium">Status</th>
-                          <th className="py-2 pr-3 text-right font-medium">Audiences</th>
-                          <th className="py-2 text-right font-medium">Updated</th>
+                          {!selectedProfileId ? (
+                            <th className="py-2 pr-3 font-medium">Collection</th>
+                          ) : null}
+                          <th
+                            className={`py-2 pr-3 font-medium ${selectedProfileId ? "w-24" : ""}`}
+                          >
+                            Status
+                          </th>
+                          {!selectedProfileId ? (
+                            <th className="py-2 pr-3 text-right font-medium">Audiences</th>
+                          ) : null}
+                          <th
+                            className={`py-2 text-right font-medium ${selectedProfileId ? "w-20" : ""}`}
+                          >
+                            Updated
+                          </th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-ds-line-soft">
@@ -308,25 +324,29 @@ function ProfilesInner() {
                                 isSelected ? "bg-ds-accent-soft" : "hover:bg-ds-subtle/60"
                               }`}
                             >
-                              <td className="py-2.5 pr-3">
-                                <div className="font-medium text-ds-foreground">
+                              <td className="min-w-0 py-2.5 pr-3">
+                                <div className="truncate font-medium text-ds-foreground">
                                   {profileDisplayName(prof)}
                                 </div>
-                                <div className="aui-mono text-[0.6875rem] text-ds-muted">
+                                <div className="aui-mono truncate text-[0.6875rem] text-ds-muted">
                                   {prof.profile_id}
                                 </div>
                               </td>
-                              <td className="py-2.5 pr-3 text-ds-muted">{prof.collection}</td>
-                              <td className="py-2.5 pr-3">
+                              {!selectedProfileId ? (
+                                <td className="py-2.5 pr-3 text-ds-muted">{prof.collection}</td>
+                              ) : null}
+                              <td className="whitespace-nowrap py-2.5 pr-3">
                                 <StatusPill
                                   status={prof.suppressed ? "suppressed" : "active"}
                                   label={prof.suppressed ? "Suppressed" : "Active"}
                                 />
                               </td>
-                              <td className="aui-num py-2.5 pr-3 text-right text-ds-foreground">
-                                {formatCount(activeAudiences)}
-                              </td>
-                              <td className="aui-num py-2.5 text-right text-ds-muted">
+                              {!selectedProfileId ? (
+                                <td className="aui-num py-2.5 pr-3 text-right text-ds-foreground">
+                                  {formatCount(activeAudiences)}
+                                </td>
+                              ) : null}
+                              <td className="aui-num whitespace-nowrap py-2.5 text-right text-ds-muted">
                                 {formatRelativeTime(prof.updated_at)}
                               </td>
                             </tr>

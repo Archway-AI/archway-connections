@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Database, RefreshCw } from "lucide-react";
 import {
@@ -25,6 +25,7 @@ import type { SyncsResponse } from "../../lib/types.ts";
 export default function SyncsPage() {
   const { fetchJson } = useStudio();
   const [activeTab, setActiveTab] = useState("retl");
+  const defaultTabAppliedRef = useRef(false);
   const [data, setData] = useState<SyncsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -36,6 +37,14 @@ export default function SyncsPage() {
     try {
       const res = await fetchJson<SyncsResponse>("/api/studio/syncs");
       setData(res);
+      if (
+        !defaultTabAppliedRef.current &&
+        res.syncs.length === 0 &&
+        res.order_attribution.rows.length > 0
+      ) {
+        setActiveTab("attribution");
+      }
+      defaultTabAppliedRef.current = true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load warehouse syncs.");
     } finally {
