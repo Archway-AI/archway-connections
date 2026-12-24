@@ -48,6 +48,7 @@ import { Metrics, renderMetrics } from "./metrics.ts";
 import { runDueCohortSyncs } from "./cdp/cohort-sync.ts";
 import { mountAdminCdpRoutes, mountShopperInAppRoutes } from "./cdp/routes.ts";
 import { mountLiftRoutes } from "./cdp/lift-routes.ts";
+import { mountPublicProfileDecisionRoute } from "./cdp/decision-routes.ts";
 import { mountAdminLinkRoutes, mountPubLinkRoutes, mountPublicLinkRoutes } from "./links/routes.ts";
 import { mountLinkAttributionRoutes } from "./links/attribution-loop-routes.ts";
 import { mountReconciliationRoutes } from "./admin/reconciliation-routes.ts";
@@ -1554,9 +1555,12 @@ export function createApp(deps: Deps) {
 
   if (deps.cdpEnabled) {
     mountShopperInAppRoutes(app, deps);
+    // Before `pub`: the Decision API takes server source keys only and refuses pixel keys.
+    mountPublicProfileDecisionRoute(app, deps, sourceLimiter, writeKeyOf);
   } else {
     const cdpOff = (c: Context) => c.json({ error: "cdp_disabled" }, 404);
     app.all("/v1/in-app/eligible", cdpOff);
+    app.all("/v1/profiles/decision", cdpOff);
     app.all("/v1/inbox", cdpOff);
     app.all("/v1/inbox/*", cdpOff);
   }

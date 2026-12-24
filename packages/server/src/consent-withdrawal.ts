@@ -7,6 +7,7 @@
 import { satisfies } from "@archwayai/connections-spec";
 import type { ConsentCategory, ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
+import { invalidateProfileDecisionCache } from "./cdp/decision-api.ts";
 import { currentRlsScope, runWithWorkspaceScope } from "./db/client.ts";
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
@@ -105,6 +106,8 @@ export async function recordWithdrawalsBatch(
       for (const row of res.rows) snapshot.set(row);
     }
   }
+  // The ingest transaction commits later. The cache's settle window keeps a read in that gap from being cached.
+  invalidateProfileDecisionCache(workspaceId);
 
   const destScopes: string[] = [];
   const destIds: string[] = [];

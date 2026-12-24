@@ -1,0 +1,97 @@
+# Profile & Decisioning API
+
+The Decision API answers one question at render time: what should this person see? It returns a person's traits, audience memberships, scores, journey holdout arms and resolved consent. It never returns raw email, phone, IP addresses or the identity list. It needs a CDP-enabled deployment.
+
+`packages/server/src/cdp/decision-api.ts` holds the request schema, the holdout lookup, the projection and the cache. `packages/server/src/cdp/decision-routes.ts` mounts both routes.
+
+## Routes
+
+| Route | Caller | Auth | `bypass_cache` |
+| --- | --- | --- | --- |
+| `POST /admin/v1/workspaces/{workspace}/cdp/profiles/decision` | Operators and back-office tools | Admin key or console session | Honored |
+| `POST /v1/profiles/decision` | Your servers, for personalization | Server (`http`) source write key | Ignored |
+
+The public route reads the key from `Authorization: Bearer <key>`, `Authorization: Basic` (the key is the user name) or `X-Write-Key`. It answers:
+
+| Status | When |
+| --- | --- |
+| `401 unauthorized` | No key, an unknown or disabled key, or a key that is not a write key (engine and webhook sources). |
+| `403 pixel_key_not_allowed` | A pixel source key. Pixel keys live in browsers, and a browser must not look up people by email or phone. |
+| `429 rate_limited` | The source spent its `rate_limit_per_minute`. Decisions and collected events share that allowance. `Retry-After` gives the wait in seconds. |
+| `404 cdp_disabled` | The deployment runs with CDP off. |
+| `400 invalid_body` | The body fails the schema below. |
+
+The lookup runs in the key's workspace scope under PostgreSQL row level security, so a key can only ever find people in its own workspace.
+
+## Request
+
+```json
+{
+  "customer_id": "cust_123",
+  "fields": ["traits", "audiences", "scores", "holdouts", "consent"],
+  "trait_keys": ["first_name", "tier"],
+  "bypass_cache": false
+}
+```
+
+Give at least one of `profile_id` (UUID), `customer_id`, `email`, `phone`, `external_id` or `instance_id`. Identifiers resolve as in `POST /cdp/profiles/resolve`. `fields` defaults to all five. `trait_keys` (at most 50) limits `traits` to those keys; `__proto__`, `constructor` and `prototype` are refused. Unknown body keys are refused.
+
+## Response
+
+```json
+{
+  "status": "resolved",
+  "as_of": "2026-12-20T12:00:00.000Z",
+  "profile_id": "0190c6e2-8f8c-7c1a-9d43-0c3e5a1b2f00",
+  "matched_by": { "id_type": "email_hash", "id_value_norm": "<sha256 of the normalized email>" },
+  "traits": { "first_name": "Ada", "tier": "platinum" },
+  "audiences": [{ "audience_id": "…", "name": "US Platinum" }],
+  "scores": { "engagement_status": "active", "predicted_clv_365d": 412.5 },
+  "holdouts": [{ "journey_id": "…", "split_node_id": "split_exp", "arm": "control", "is_holdout": true, "assigned_at": "…" }],
+  "consent": { "email:marketing": "subscribed", "sms:marketing": "unsubscribed" },
+  "cache": { "hit": false }
+}
+```
+
+Only the requested fields appear. An email or phone match reports its SHA-256 hash, never the address or number.
+
+- **traits** are the profile attributes that the Data Graph allows for personalization. The API then drops, at every depth, any email-shaped string and any non-boolean value under a key named like `email`, `phone`, `mobile`, `msisdn` or `ip`. This holds even when a custom Data Graph allows those columns.
+- **audiences** are the materialized memberships. They are empty while a Data Graph change is still rebuilding audiences.
+- **scores** are the RFM, churn and send-time scores that the Data Graph allows.
+- **holdouts** list the profile's first `random_split` assignment at each split node of each `active` journey, ordered by journey and node. `arm` is the arm key from the journey graph; `is_holdout` says whether that arm is the holdout.
+- **consent** maps `channel:purpose` to the resolved status, after suppression, inactive endpoints and consent withdrawals.
+
+An erased person always returns `{ "status": "erased", "as_of", "profile_id" }`. `profile_id` is `null` when the erasure deleted the identities that the lookup used. A person who is not there returns `{ "status": "not_found", "as_of" }`. Neither answer is ever cached.
+
+## Caching and ETags
+
+Each server process keeps a bounded LRU cache of resolved decisions: 4,096 entries, 10 seconds each. The key is the workspace, the workspace's cache generation, a hash of the normalized identifiers, the sorted `fields` and the sorted `trait_keys`. Raw identifiers are never kept in memory.
+
+| Header | Value |
+| --- | --- |
+| `ETag` | `"<first 32 hex characters of a SHA-256>"` over the decision without `as_of` and `cache`. Equal state gives an equal ETag, whether it was cached or not. |
+| `X-Decision-Cache` | `HIT` or `MISS`. |
+| `Cache-Control` | `private, max-age=10` for a resolved decision on the public route, `no-store` for erased and not-found answers. Admin responses keep the console's `private, no-store`. |
+| `Vary` | `Authorization, X-Write-Key` |
+
+Send the last `ETag` in `If-None-Match` to get `304 Not Modified` with no body when nothing changed.
+
+**Invalidation.** `invalidateProfileDecisionCache(workspaceId)` bumps the workspace's generation, which makes every cached decision for it unreachable. Every erasure in `lifecycle.ts` calls it after its transaction commits. A consent withdrawal in `consent-withdrawal.ts` calls it when it records the withdrawal. A read that starts within 2 seconds of an invalidation is answered but not cached, because the withdrawal's ingest transaction commits after the bump. A read that began before an invalidation is never cached either.
+
+**Across processes.** Every cache hit first checks the erasure tombstones for the profile and the request's identifiers, a primary-key lookup. An erasure handled by another server process is therefore refused at once. Other changes made in another process, such as a consent withdrawal or a trait update, show after at most 10 seconds. Admin profile edits (attributes, consent ledger, suppression) also show after at most 10 seconds; use `bypass_cache: true` on the admin route to read through.
+
+**Hit rate.** The generation is per workspace. A workspace that records consent withdrawals all the time (for example, many events with stated `analytics` or `denied` consent) clears its cache that often, and most reads then miss.
+
+## Migration 0027
+
+`0027_cdp_identities_lower_uuid_idx.sql` adds
+
+```sql
+CREATE INDEX IF NOT EXISTS cdp_identities_lower_uuid_ix
+  ON cdp_identities (workspace_id, id_type, lower(id_value_norm))
+  WHERE id_type IN ('customer_id', 'external_id');
+```
+
+Core migrations run before the optional CDP tables exist, so the migration creates the index only when `cdp_identities` is there. It also redefines `archway_force_workspace_rls()`, which `runCdpMigrations` calls after creating the CDP tables, to create the index. Every RLS table stays under `FORCE ROW LEVEL SECURITY`.
+
+**Limit under row level security.** PostgreSQL does not use an index condition built on a function that is not leakproof ahead of an RLS policy, and `lower()` is not leakproof. A session that bypasses RLS plans the mixed-case lookup on this index. The NOBYPASSRLS runtime role does not: it scans `cdp_identities_profile_ix` for the workspace and filters. A case-insensitive ICU collation index (`id_value_norm COLLATE <nondeterministic collation>`) does give an index scan under RLS, but the lookup in `profile-resolve.ts` would have to use that collation.
