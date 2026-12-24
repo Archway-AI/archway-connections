@@ -301,10 +301,39 @@ describe("parquet writer: added columns", () => {
       [{ name: "email", kind: "string" }], [{ name: "client_ip", kind: "string" }], [{ name: "x", kind: "decimal" }], [{ name: "x", kind: "string" }, { name: "x", kind: "int64" }],
     ] as OpenTableColumn[][]) assert.throws(() => encodeWarehouseParquet(rows, { extraColumns: bad }), JSON.stringify(bad));
     assert.throws(() => encodeWarehouseParquet([{ ...rows[0]!, ab_variant: EMAIL }], { extraColumns: extra }), /email-shaped/);
+    assert.throws(() => encodeWarehouseParquet([{ ...rows[0]!, ab_variant: `contact ${EMAIL} now` }], { extraColumns: extra }), /email-shaped/);
+    assert.throws(() => encodeWarehouseParquet([{ ...rows[0]!, segments: ["vip", `owner: ${EMAIL}`] }], { extraColumns: extra }), /email-shaped/);
+    const jsonExtra: OpenTableColumn[] = [{ name: "extra_meta", kind: "json" }];
+    assert.throws(() => encodeWarehouseParquet([{ ...rows[0]!, extra_meta: JSON.stringify({ note: `reach ${EMAIL}` }) }], { extraColumns: jsonExtra }), /email-shaped/);
+    assert.throws(() => encodeWarehouseParquet([{ ...rows[0]!, extra_meta: `{"note":"sarah.mason\\u0040example.com"}` }], { extraColumns: jsonExtra }), /email-shaped/);
+    assert.throws(() => encodeWarehouseParquet([{ ...rows[0]!, extra_meta: JSON.stringify({ phone: PHONE }) }], { extraColumns: jsonExtra }), /identity data/);
+    assert.throws(() => encodeWarehouseParquet([{ ...rows[0]!, extra_meta: JSON.stringify({ nested: { first_name: "Sarah" } }) }], { extraColumns: jsonExtra }), /identity data/);
+    assert.throws(() => encodeWarehouseParquet([{ ...rows[0]!, extra_meta: JSON.stringify([{ client_ip: "203.0.113.9" }]) }], { extraColumns: jsonExtra }), /identity data/);
+    assert.throws(() => encodeWarehouseParquet([{ ...rows[0]!, extra_meta: "{not-json" }], { extraColumns: jsonExtra }), /valid JSON/);
+    const cleanJsonBytes = encodeWarehouseParquet([{ ...rows[0]!, extra_meta: JSON.stringify({ tier: "gold", rank: 1 }) }], { extraColumns: jsonExtra }).bytes;
+    const cleanJsonFooter = inspectParquetFooter(cleanJsonBytes);
+    assert.deepEqual(readColumn(cleanJsonBytes, cleanJsonFooter, "extra_meta"), ['{"tier":"gold","rank":1}']);
     assert.throws(() => encodeWarehouseParquet([{ ...rows[0]!, ltv_minor: "12" }], { extraColumns: extra }), /safe integer/);
     assert.throws(() => encodeWarehouseParquet([{ ...rows[0]!, occurred_at: "yesterday" }]), /timestamp/);
     assert.throws(() => encodeWarehouseParquet([{ ...rows[0]!, insert_id: null } as unknown as WarehouseEventRow]), /required/);
     assert.throws(() => encodeWarehouseParquet([]), /at least one row/);
+  });
+
+  it("omits footer min/max statistics for added string columns while preserving null counts and int64 bounds", () => {
+    const rows: WarehouseParquetRow[] = [
+      { ...rowOf({ event_id: "evt_ot_s1" }), ab_variant: "cohort_alpha", ltv_minor: 5_000, segments: ["vip"] },
+      { ...rowOf({ event_id: "evt_ot_s2" }), ab_variant: "cohort_zeta", ltv_minor: 15_000, segments: ["repeat"] },
+      rowOf({ event_id: "evt_ot_s3" }),
+    ];
+    const footer = inspectParquetFooter(encodeWarehouseParquet(rows, { extraColumns: extra }).bytes);
+    const chunk = (name: string) => footer.rowGroups[0]!.columns.find((c) => c.path[0] === name)!;
+    assert.equal(chunk("ab_variant").min, undefined);
+    assert.equal(chunk("ab_variant").max, undefined);
+    assert.equal(chunk("ab_variant").nullCount, 1);
+    assert.equal(chunk("segments").min, undefined);
+    assert.equal(chunk("segments").max, undefined);
+    assert.equal(chunk("ltv_minor").min!.readBigInt64LE(0), 5_000n);
+    assert.equal(chunk("ltv_minor").max!.readBigInt64LE(0), 15_000n);
   });
 });
 
@@ -317,9 +346,57 @@ describe("parquet footer reader", () => {
     const badLength = Buffer.from(good);
     badLength.writeUInt32LE(good.byteLength, good.byteLength - 8);
     assert.throws(() => inspectParquetFooter(badLength), /footer length/);
+    const hugeLength = Buffer.from(good);
+    hugeLength.writeUInt32LE(65 * 1024 * 1024, hugeLength.byteLength - 8);
+    assert.throws(() => inspectParquetFooter(hugeLength), /footer length exceeds maximum size/);
     const shortLength = Buffer.from(good);
     shortLength.writeUInt32LE(good.readUInt32LE(good.byteLength - 8) - 10, good.byteLength - 8);
     assert.throws(() => inspectParquetFooter(shortLength));
+  });
+
+  it("rejects Thrift T.MAP and T.LIST size bombs immediately and round-trips valid boolean maps", () => {
+    // 20-byte crafted Parquet buffer: PAR1 + (field 1 T.MAP, size=0x7fffffff, kinds=0x11 [TRUE->TRUE], stop=0) + len=8 + PAR1.
+    const mapBombFooter = Buffer.from([0x1b, 0xff, 0xff, 0xff, 0xff, 0x07, 0x11, 0x00]);
+    const mapBombLen = Buffer.alloc(4);
+    mapBombLen.writeUInt32LE(mapBombFooter.byteLength, 0);
+    const mapBomb = Buffer.concat([Buffer.from("PAR1"), mapBombFooter, mapBombLen, Buffer.from("PAR1")]);
+    assert.equal(mapBomb.byteLength, 20);
+    const started = performance.now();
+    assert.throws(() => inspectParquetFooter(mapBomb), /map exceeds remaining bytes/);
+    assert.ok(performance.now() - started < 500, "map bomb must fail immediately without allocating");
+
+    // Crafted T.LIST size bomb: field 1 T.LIST (0x19), head=0xf1 (long list of T.TRUE), size=0x7fffffff, stop=0.
+    const listBombFooter = Buffer.from([0x19, 0xf1, 0xff, 0xff, 0xff, 0xff, 0x07, 0x00]);
+    const listBombLen = Buffer.alloc(4);
+    listBombLen.writeUInt32LE(listBombFooter.byteLength, 0);
+    const listBomb = Buffer.concat([Buffer.from("PAR1"), listBombFooter, listBombLen, Buffer.from("PAR1")]);
+    assert.throws(() => inspectParquetFooter(listBomb), /collection exceeds remaining bytes/);
+
+    // Valid boolean map (2 entries: true->false, false->true) + empty map (size 0) injected as unknown FileMetaData fields.
+    const base = encodeWarehouseParquet(sampleRows()).bytes;
+    const baseFooterLen = base.readUInt32LE(base.byteLength - 8);
+    const baseFooterStart = base.byteLength - 8 - baseFooterLen;
+    const prefix = base.subarray(0, baseFooterStart);
+    const baseFooterBody = base.subarray(baseFooterStart, base.byteLength - 9); // strip trailing struct stop byte 0x00
+    assert.equal(base[base.byteLength - 9], 0x00);
+    // Field id 99 (delta=0, type=T.MAP=11 -> 0x0b, zigzag(99)=198 -> [0xc6, 0x01]), size=2, kinds=0x11, entries=[1,0, 0,1].
+    // Field id 100 (delta=1, type=T.MAP=11 -> 0x1b), size=0.
+    const boolMapFields = Buffer.from([0x0b, 0xc6, 0x01, 0x02, 0x11, 0x01, 0x00, 0x00, 0x01, 0x1b, 0x00, 0x00]);
+    const newFooter = Buffer.concat([baseFooterBody, boolMapFields]);
+    const newLen = Buffer.alloc(4);
+    newLen.writeUInt32LE(newFooter.byteLength, 0);
+    const withBoolMap = Buffer.concat([prefix, newFooter, newLen, Buffer.from("PAR1")]);
+    const parsed = inspectParquetFooter(withBoolMap);
+    assert.equal(parsed.numRows, 3);
+    assert.equal(parsed.footerLength, newFooter.byteLength);
+
+    // Truncating 1 value byte from the boolean map must fail (proving boolean map entries consume 1 byte each).
+    const truncatedFields = Buffer.from([0x0b, 0xc6, 0x01, 0x02, 0x11, 0x01, 0x00, 0x00, 0x00]);
+    const truncatedFooter = Buffer.concat([baseFooterBody, truncatedFields]);
+    const truncLen = Buffer.alloc(4);
+    truncLen.writeUInt32LE(truncatedFooter.byteLength, 0);
+    const truncated = Buffer.concat([prefix, truncatedFooter, truncLen, Buffer.from("PAR1")]);
+    assert.throws(() => inspectParquetFooter(truncated));
   });
 });
 
@@ -347,6 +424,17 @@ describe("iceberg v2 metadata", () => {
     assert.deepEqual(verifyIcebergMetadata(m), { ok: true, problems: [] });
     assert.throws(() => buildIcebergTableMetadata({ tableUuid: "not-a-uuid", location: LOCATION, now: NOW }));
     assert.throws(() => buildIcebergTableMetadata({ tableUuid: TABLE_UUID, location: "http://evil.example/x", now: NOW }));
+    for (const traversal of [
+      "s3://bucket/tenant-a/../../tenant-b/events",
+      "s3://bucket/..",
+      "s3://bucket/.",
+      "s3://bucket/./a",
+      "abfss://container@account.dfs.core.windows.net/tenant-a/../tenant-b",
+    ]) {
+      assert.throws(() => buildIcebergTableMetadata({ tableUuid: TABLE_UUID, location: traversal, now: NOW }), traversal);
+      assert.match(verifyIcebergMetadata({ ...m, location: traversal }).problems.join("; "), /location is not a plain object-store path/, traversal);
+    }
+    assert.equal(verifyIcebergMetadata(buildIcebergTableMetadata({ tableUuid: TABLE_UUID, location: "s3://bucket/v1.2/events..archive", now: NOW })).ok, true);
   });
 
   it("adds nullable columns with fresh ids, keeps the old schema, and is a no-op when run again", () => {
@@ -548,6 +636,22 @@ describe("delta lake commit log", () => {
     assert.match(problems(withAdd({ path: "/etc/passwd" })), /not a relative path/);
     assert.match(problems(withAdd({ path: "../outside.parquet" })), /not a relative path/);
     assert.match(problems(withAdd({ path: "s3://other/x.parquet" })), /not a relative path/);
+    for (const badPath of [
+      "workspace_id=ws\\..\\outside.parquet",
+      "./workspace_id=ws/file.parquet",
+      "workspace_id=ws/./file.parquet",
+      "workspace_id=ws/%2e%2e/outside.parquet",
+      "workspace_id=ws/%2E%2E/outside.parquet",
+      "workspace_id=ws/a%2fb.parquet",
+      "workspace_id=ws/a%2Fb.parquet",
+      "workspace_id=ws/a%5cb.parquet",
+      "workspace_id=ws/a%5Cb.parquet",
+      "workspace_id=ws/a\u0000b.parquet",
+      "workspace_id=ws/a\nb.parquet",
+      "workspace_id=ws/a\u007fb.parquet",
+    ]) {
+      assert.match(problems(withAdd({ path: badPath })), /not a relative path/, badPath);
+    }
     assert.match(problems(withAdd({ partitionValues: { workspace_id: WORKSPACE } })), /partition values do not match/);
     assert.match(problems(withAdd({ stats: "{}" })), /stats need numRecords/);
     assert.match(problems(withAdd({ dataChange: false })), /must set dataChange/);
@@ -656,25 +760,25 @@ describe("databricks_sink config and host", () => {
 });
 
 describe("databricks_sink DDL and schema evolution SQL", () => {
-  it("creates a Delta or managed Iceberg table with every column, clustered by workspace and time", () => {
+  it("creates a Delta or managed Iceberg table with every column backtick-quoted, clustered by workspace and time", () => {
     const delta = databricksEventsTableDdl(CONFIG);
     assert.match(delta, /^CREATE TABLE IF NOT EXISTS `main`\.`archway`\.`events` \(/);
-    assert.match(delta, /\nUSING DELTA\nCLUSTER BY \(workspace_id, occurred_at\)\nTBLPROPERTIES \('delta\.columnMapping\.mode' = 'name'/);
-    assert.match(delta, /occurred_at TIMESTAMP NOT NULL,/);
-    assert.match(delta, /person_key_hashes ARRAY<STRING>,/);
-    assert.match(delta, /value_minor BIGINT,/);
-    assert.match(delta, /properties_json STRING NOT NULL\n/);
-    for (const c of WAREHOUSE_COLUMNS) assert.match(delta, new RegExp(`\\n  ${c.name} `));
-    const iceberg = databricksEventsTableDdl({ ...CONFIG, tableFormat: "iceberg" }, [{ name: "ab_variant", kind: "string" }]);
+    assert.match(delta, /\nUSING DELTA\nCLUSTER BY \(`workspace_id`, `occurred_at`\)\nTBLPROPERTIES \('delta\.columnMapping\.mode' = 'name'/);
+    assert.match(delta, /`occurred_at` TIMESTAMP NOT NULL,/);
+    assert.match(delta, /`person_key_hashes` ARRAY<STRING>,/);
+    assert.match(delta, /`value_minor` BIGINT,/);
+    assert.match(delta, /`properties_json` STRING NOT NULL\n/);
+    for (const c of WAREHOUSE_COLUMNS) assert.match(delta, new RegExp(`\\n  \`${c.name}\` `));
+    const iceberg = databricksEventsTableDdl({ ...CONFIG, tableFormat: "iceberg" }, [{ name: "ab_variant", kind: "string" }, { name: "order", kind: "string" }]);
     assert.match(iceberg, /\nUSING ICEBERG\n/);
-    assert.ok(iceberg.includes("\n  ab_variant STRING\n)"));
+    assert.ok(iceberg.includes("\n  `ab_variant` STRING,\n  `order` STRING\n)"));
     assert.throws(() => databricksEventsTableDdl({ ...CONFIG, table: "events (x INT); DROP TABLE y" }));
   });
 
-  it("adds nullable columns with ALTER TABLE ... ADD COLUMNS and refuses breaking changes", () => {
+  it("adds nullable columns with ALTER TABLE ... ADD COLUMNS and backtick-quotes identifiers", () => {
     assert.equal(
-      databricksSchemaEvolutionSql(CONFIG, [{ name: "ab_variant", kind: "string" }, { name: "segments", kind: "string_array" }, { name: "first_seen_at", kind: "timestamp" }]),
-      "ALTER TABLE `main`.`archway`.`events` ADD COLUMNS (ab_variant STRING, segments ARRAY<STRING>, first_seen_at TIMESTAMP)",
+      databricksSchemaEvolutionSql(CONFIG, [{ name: "ab_variant", kind: "string" }, { name: "segments", kind: "string_array" }, { name: "first_seen_at", kind: "timestamp" }, { name: "select", kind: "int64" }]),
+      "ALTER TABLE `main`.`archway`.`events` ADD COLUMNS (`ab_variant` STRING, `segments` ARRAY<STRING>, `first_seen_at` TIMESTAMP, `select` BIGINT)",
     );
     for (const bad of [[], [{ name: "insert_id", kind: "string" }], [{ name: "x", kind: "string", required: true }], [{ name: "x INT); DROP TABLE y; --", kind: "string" }], [{ name: "phone", kind: "string" }]] as OpenTableColumn[][]) {
       assert.throws(() => databricksSchemaEvolutionSql(CONFIG, bad), JSON.stringify(bad));
@@ -686,14 +790,16 @@ describe("databricks_sink MERGE", () => {
   const HOSTILE = ["'); DROP TABLE main.archway.events; --", "` ; DELETE FROM events", ":rows :workspace_id", "\\'; SELECT 1; --"];
 
   it("deduplicates on (workspace_id, insert_id) and replaces a stored row only with a higher row_version", () => {
-    const { sql, parameters } = databricksMergeSql(CONFIG, [rowOf()]);
+    const { sql, parameters } = databricksMergeSql(CONFIG, [rowOf()], [{ name: "order", kind: "string" }]);
     assert.match(sql, /^MERGE INTO `main`\.`archway`\.`events` AS t\n/);
-    assert.match(sql, /QUALIFY ROW_NUMBER\(\) OVER \(PARTITION BY workspace_id, insert_id ORDER BY row_version DESC\) = 1/);
-    assert.match(sql, /ON t\.workspace_id = s\.workspace_id AND t\.insert_id = s\.insert_id/);
-    assert.match(sql, /WHEN MATCHED AND s\.row_version > t\.row_version THEN UPDATE SET t\.insert_id = s\.insert_id,/);
-    assert.match(sql, /WHEN NOT MATCHED THEN INSERT \(insert_id, schema_version,/);
-    assert.match(sql, /FROM inline\(from_json\(:rows, 'ARRAY<STRUCT<insert_id: STRING, schema_version: BIGINT,/);
-    for (const c of WAREHOUSE_COLUMNS) assert.ok(sql.includes(`t.${c.name} = s.${c.name}`), c.name);
+    assert.match(sql, /QUALIFY ROW_NUMBER\(\) OVER \(PARTITION BY `workspace_id`, `insert_id` ORDER BY `row_version` DESC\) = 1/);
+    assert.match(sql, /ON t\.`workspace_id` = s\.`workspace_id` AND t\.`insert_id` = s\.`insert_id`/);
+    assert.match(sql, /WHEN MATCHED AND s\.`row_version` > t\.`row_version` THEN UPDATE SET t\.`insert_id` = s\.`insert_id`,/);
+    assert.match(sql, /WHEN NOT MATCHED THEN INSERT \(`insert_id`, `schema_version`,/);
+    assert.match(sql, /FROM inline\(from_json\(:rows, 'ARRAY<STRUCT<`insert_id`: STRING, `schema_version`: BIGINT,/);
+    assert.ok(sql.includes("`order`: STRING>>'"));
+    assert.ok(sql.includes("t.`order` = s.`order`"));
+    for (const c of WAREHOUSE_COLUMNS) assert.ok(sql.includes(`t.\`${c.name}\` = s.\`${c.name}\``), c.name);
     assert.deepEqual(parameters.map((p) => [p.name, p.type]), [["rows", "STRING"]]);
   });
 
@@ -723,7 +829,7 @@ describe("databricks_sink MERGE", () => {
     assert.match(sql, /^MERGE WITH SCHEMA EVOLUTION INTO `main`\.`archway`\.`events` AS t/);
     assert.match(sql, /THEN UPDATE SET \*\n/);
     assert.match(sql, /THEN INSERT \*$/);
-    assert.match(sql, /ab_variant: STRING>>'/);
+    assert.match(sql, /`ab_variant`: STRING>>'/);
   });
 });
 
@@ -889,6 +995,23 @@ describe("databricks_sink auth, scrubbing and test mode", () => {
     const { fetch, calls } = scripted([]);
     assert.deepEqual(await databricksSinkAdapter.send([], { config: CONFIG, credentials: PAT, testMode: false, fetch, now: NOW }), { http: [], outcomes: [] });
     assert.equal(calls.length, 0);
+  });
+
+  it("always closes a closeable fetch in finally even when an unexpected error is thrown mid-send", async () => {
+    let closed = 0;
+    const { fetch } = scripted([state("SUCCEEDED")]);
+    const closeable = Object.assign(fetch, { close: () => { closed++; } });
+    const throwingAdapter = createDatabricksSinkAdapter({
+      clock: () => { throw new Error("clock exploded"); },
+      lookup: async () => { throw new Error("DNS unused"); },
+    });
+    await assert.rejects(() => throwingAdapter.send([itemOf()], { config: CONFIG, credentials: PAT, testMode: false, fetch: closeable, now: NOW }), /clock exploded/);
+    assert.equal(closed, 1, "close() must run in finally on throw");
+
+    const { adapter } = instantAdapter();
+    const okRes = await adapter.send([itemOf()], { config: CONFIG, credentials: PAT, testMode: false, fetch: closeable, now: NOW });
+    assert.deepEqual(okRes.outcomes, [{ ok: true }]);
+    assert.equal(closed, 2, "close() must run exactly once on normal return");
   });
 });
 

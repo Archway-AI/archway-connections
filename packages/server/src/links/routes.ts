@@ -38,6 +38,7 @@ import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTomb
 import { attributeRequest } from "../order-attribution.ts";
 import { errorFacts } from "../safe-error.ts";
 import { sha256Hex } from "../secrets.ts";
+import { isCountedClick, withIncomingClickIds } from "./visitor.ts";
 
 const LINKS_SYSTEM_SOURCE_NAME = "__archway_links_system";
 const CLICK_FLUSH_INTERVAL_MS = 250;
@@ -48,6 +49,8 @@ const SHORT_CODE_RE = /^[A-Za-z0-9_-]{4,64}$/;
 const CUSTOM_DOMAIN_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const DEFERRED_TTL_MS = 24 * 3600_000;
 const DNS_TIMEOUT_MS = 10_000;
+// A repeat click in the same browser within a minute does not come back to the server. An edited or disabled link reaches that browser at most a minute late.
+const CLICK_REUSE_CACHE_CONTROL = "private, max-age=60";
 
 type WorkspaceRow = typeof workspaces.$inferSelect;
 type LinkDomainConfigRow = typeof linkDomainConfigs.$inferSelect;
@@ -126,7 +129,7 @@ async function ensureLinksSystemSource(tx: Deps, workspaceId: string): Promise<S
       workspaceId,
       kind: "engine",
       name: LINKS_SYSTEM_SOURCE_NAME,
-      defaultConsentScope: "analytics",
+      defaultConsentScope: "unknown",
       environment: "production",
     })
     .onConflictDoNothing({ target: [sources.workspaceId, sources.name] });
@@ -431,6 +434,9 @@ export function mountPublicLinkRoutes(
     const forceWebFallback = c.req.query("fallback") === "web";
     const stitchTokenParam = c.req.query("stitch_token")?.trim();
     const resolvedWebTarget = appendUtmParams(link.targetUrl, link.utmParams);
+    // Only the visitor's redirect gets the ad click IDs. The deferred intents and the click event never do.
+    const visitorWebTarget = withIncomingClickIds(resolvedWebTarget, new URL(c.req.url).searchParams);
+    const counted = isCountedClick(c.req.method, (name) => c.req.header(name));
     const expiresAt = new Date(now.getTime() + DEFERRED_TTL_MS);
 
     const verifiedStitch =
@@ -460,7 +466,7 @@ export function mountPublicLinkRoutes(
         source: "server",
         environment: "production",
         identity: { instance_id: `lnk_clk_${clickUuid}` },
-        consent: { scope: "analytics" },
+        consent: { scope: "unknown" },
         properties: {
           link_id: link.id,
           code: link.code,
@@ -472,7 +478,7 @@ export function mountPublicLinkRoutes(
           ...(Object.keys(link.utmParams).length > 0 ? { utm_params: link.utmParams } : {}),
         },
       },
-      { now, source: "server", environment: "production", consent: { scope: "analytics" } },
+      { now, source: "server", environment: "production", consent: { scope: "unknown" } },
     );
 
     if (verifiedStitch?.ok || (deferredMechanism && deferredToken)) {
@@ -516,7 +522,7 @@ export function mountPublicLinkRoutes(
       }));
     }
 
-    clickBuffer.record(link.workspaceId, link.id, now, parsedClick.ok ? parsedClick.event : undefined);
+    if (counted) clickBuffer.record(link.workspaceId, link.id, now, parsedClick.ok ? parsedClick.event : undefined);
 
     if (!forceWebFallback && platform === "android" && link.androidFallbackUrl) {
       c.header("cache-control", "no-store");
@@ -535,7 +541,7 @@ export function mountPublicLinkRoutes(
       const html = buildAppStoreFallbackHtml({
         brandName: cfg?.brandName ?? "Archway",
         appStoreUrl,
-        webFallbackUrl: resolvedWebTarget,
+        webFallbackUrl: visitorWebTarget,
         deferredToken,
         scriptNonce,
       });
@@ -547,9 +553,9 @@ export function mountPublicLinkRoutes(
       });
     }
 
-    c.header("cache-control", "no-store");
+    c.header("cache-control", counted && stitchTokenParam === undefined ? CLICK_REUSE_CACHE_CONTROL : "no-store");
     c.header("referrer-policy", "no-referrer");
-    return c.redirect(resolvedWebTarget, 302);
+    return c.redirect(visitorWebTarget, 302);
   });
 
   return { flushPendingLinkClicks: clickBuffer.flush };

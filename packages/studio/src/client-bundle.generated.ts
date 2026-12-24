@@ -3900,7 +3900,7 @@ export const CLIENT_BUNDLE: string = [
   "function logo()             {",
   "  return svg(\"svg\", { width: 28, height: 28, viewBox: \"0 0 30 30\", \"aria-hidden\": \"true\" },",
   "    svg(\"path\", { fill: \"currentColor\", \"fill-rule\": \"evenodd\", d: \"M2 27V15a13 13 0 0 1 26 0v12h-5V15a8 8 0 0 0-16 0v12z\" }),",
-  "    svg(\"path\", { fill: \"#2861E8\", d: \"M11 27V15a4 4 0 0 1 8 0v12z\" }));",
+  "    svg(\"path\", { fill: \"#0F766E\", d: \"M11 27V15a4 4 0 0 1 8 0v12z\" }));",
   "}",
   "",
   "return { CONSOLE_FRAME_SCHEMA, readConfig, boot };",

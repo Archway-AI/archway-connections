@@ -232,7 +232,7 @@ async function withoutErasedIdentity(tx: Deps, workspaceId: string, event: Archw
   const emailGone = await erased({ email });
   // A guest order under an erased email is the erased buyer's too.
   if (userGone || (!user_id && emailGone)) {
-    const { checkout_id: _checkout, ...properties } = event.properties;
+    const { checkout_id: _checkout, coupon: _coupon, discount_codes: _codes, ...properties } = event.properties;
     return { ...event, identity: { instance_id: null, session_id: null, user_id: null }, traits: {}, context: { click_ids: {} }, consent: { scope: "unknown" }, properties };
   }
   const browserGone = await erased({ instance_id });

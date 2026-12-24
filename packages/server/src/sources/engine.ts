@@ -15,6 +15,7 @@ import type { ConsentScope } from "@archwayai/connections-spec";
 import { idForms, idText, readableTime } from "../attribution-id.ts";
 import { readCartAttributes } from "./cart-attributes.ts";
 import type { CartAttributes } from "./cart-attributes.ts";
+import { discountCodes } from "./discount-codes.ts";
 
 type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj | undefined => (v && typeof v === "object" && !Array.isArray(v) ? (v as Obj) : undefined);
@@ -413,7 +414,7 @@ export function engineEventFrom(topic: string, payload: unknown, now: Date): Eng
     }
     const value = minor ?? converted;
     const cart = readCartAttributes(p, Date.parse(at) || now.getTime());
-    return { ownConsent, orderId: id, ...(cart.consentScope ? { cart } : {}), event: { ...common, event_id: `purchase_${id}`, event_name: "purchase", occurred_at: at, identity: { ...common.identity, user_id: str(obj(p.customer)?.id) }, traits: traitsOf(p), properties: { order_id: id, order_number: str(p.order_number) ?? str(p.number), currency, value_minor: value, order_total_minor: value, ...presentmentTotal(p, currency), checkout_id: str(p.checkout_token), items: lineItems(p, currency) } } };
+    return { ownConsent, orderId: id, ...(cart.consentScope ? { cart } : {}), event: { ...common, event_id: `purchase_${id}`, event_name: "purchase", occurred_at: at, identity: { ...common.identity, user_id: str(obj(p.customer)?.id) }, traits: traitsOf(p), properties: { order_id: id, order_number: str(p.order_number) ?? str(p.number), currency, value_minor: value, order_total_minor: value, ...presentmentTotal(p, currency), checkout_id: str(p.checkout_token), items: lineItems(p, currency), ...discountCodes(p) } } };
   }
   if (topic === "refunds/create") {
     if (isShopifyRefundShape(p)) return mapShopifyRefund(p, common, ownConsent, at);

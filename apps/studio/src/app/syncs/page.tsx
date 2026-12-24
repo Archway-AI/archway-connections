@@ -1,0 +1,267 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { Database, RefreshCw } from "lucide-react";
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+  EmptyState,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from "@archwayai/ui/ui";
+import { ConsentPill, StatusPill } from "../../components/StatusPill.tsx";
+import { useStudio } from "../../components/StudioProvider.tsx";
+import { formatCount, formatRelativeTime, formatTimestamp } from "../../lib/format.ts";
+import type { SyncsResponse } from "../../lib/types.ts";
+
+export default function SyncsPage() {
+  const { fetchJson } = useStudio();
+  const [activeTab, setActiveTab] = useState("retl");
+  const defaultTabAppliedRef = useRef(false);
+  const [data, setData] = useState<SyncsResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [expandedSqlId, setExpandedSqlId] = useState<string | null>(null);
+
+  const loadSyncs = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetchJson<SyncsResponse>("/api/studio/syncs");
+      setData(res);
+      if (
+        !defaultTabAppliedRef.current &&
+        res.syncs.length === 0 &&
+        res.order_attribution.rows.length > 0
+      ) {
+        setActiveTab("attribution");
+      }
+      defaultTabAppliedRef.current = true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load warehouse syncs.");
+    } finally {
+      setLoading(false);
+    }
+  }, [fetchJson]);
+
+  useEffect(() => {
+    void loadSyncs();
+  }, [loadSyncs]);
+
+  const syncs = data?.syncs ?? [];
+  const attributionRows = data?.order_attribution.rows ?? [];
+
+  return (
+    <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-w-0 flex-col gap-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <TabsList>
+          <TabsTrigger value="retl">
+            Warehouse syncs ({formatCount(syncs.length)})
+          </TabsTrigger>
+          <TabsTrigger value="attribution">
+            Order attribution ({formatCount(attributionRows.length)})
+          </TabsTrigger>
+        </TabsList>
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled={loading}
+          onClick={() => void loadSyncs()}
+          className="gap-1.5"
+        >
+          <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
+          <span>Refresh</span>
+        </Button>
+      </div>
+
+      {error ? (
+        <div
+          role="alert"
+          className="rounded-ds-sm border border-ds-danger/40 bg-ds-danger-soft px-3.5 py-2.5 text-xs text-ds-danger"
+        >
+          {error}
+        </div>
+      ) : null}
+
+      <TabsContent value="retl" className="m-0">
+        <Card>
+          <CardHeader>
+            <CardTitle>Reverse ETL warehouse syncs</CardTitle>
+            <CardDescription>
+              Scheduled SQL queries pulling modeled warehouse rows into Connections events and
+              destinations.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            {!loading && syncs.length === 0 ? (
+              <EmptyState
+                icon={<Database className="size-5 text-ds-muted" aria-hidden="true" />}
+                title="No warehouse syncs configured"
+                description="Configure Reverse ETL syncs for PostgreSQL, BigQuery, Snowflake, or Databricks via the Connections API."
+              />
+            ) : (
+              <div className="space-y-3">
+                {syncs.map((sync) => {
+                  const sqlOpen = expandedSqlId === sync.id;
+                  const summary = sync.last_run_summary;
+                  return (
+                    <div
+                      key={sync.id}
+                      className="rounded-ds-md border border-ds-line bg-ds-subtle/40 p-4"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-semibold text-ds-foreground">
+                              {sync.name}
+                            </span>
+                            <StatusPill
+                              status={sync.enabled ? "active" : "disabled"}
+                              label={sync.enabled ? "Enabled" : "Disabled"}
+                            />
+                            <Badge tone="neutral">{sync.driver}</Badge>
+                            <Badge tone="neutral">{sync.sync_mode}</Badge>
+                            <ConsentPill scope={sync.default_consent_scope} />
+                          </div>
+                          <p className="text-xs text-ds-muted">
+                            Emits <span className="aui-mono text-ds-foreground">{sync.event_name}</span>{" "}
+                            · PK <span className="aui-mono text-ds-foreground">{sync.primary_key_column}</span>{" "}
+                            ·{" "}
+                            {sync.schedule_minutes
+                              ? `Every ${formatCount(sync.schedule_minutes)} min`
+                              : "Manual run"}
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          {sync.last_run_status ? (
+                            <StatusPill status={sync.last_run_status} />
+                          ) : (
+                            <Badge tone="neutral">Never run</Badge>
+                          )}
+                          <span className="aui-num text-ds-muted">
+                            {formatRelativeTime(sync.last_run_at)}
+                          </span>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => setExpandedSqlId(sqlOpen ? null : sync.id)}
+                          >
+                            {sqlOpen ? "Hide SQL" : "Inspect SQL"}
+                          </Button>
+                        </div>
+                      </div>
+
+                      {sync.last_run_error ? (
+                        <p className="mt-2 text-xs text-ds-danger">{sync.last_run_error}</p>
+                      ) : null}
+
+                      {summary && Object.keys(summary).length > 0 ? (
+                        <div className="mt-2 flex flex-wrap gap-3 text-[0.75rem] text-ds-muted">
+                          {Object.entries(summary).map(([k, v]) => (
+                            <span key={k} className="aui-num">
+                              {k.replaceAll("_", " ")}:{" "}
+                              <strong className="font-medium text-ds-foreground">
+                                {typeof v === "number" ? formatCount(v) : String(v)}
+                              </strong>
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+
+                      {sqlOpen ? (
+                        <pre className="aui-mono mt-3 overflow-x-auto rounded-ds-sm border border-ds-line bg-ds-card p-3 text-[0.75rem] text-ds-foreground">
+                          {sync.query_sql}
+                        </pre>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      </TabsContent>
+
+      <TabsContent value="attribution" className="m-0">
+        <Card>
+          <CardHeader>
+            <CardTitle>Order attribution</CardTitle>
+            <CardDescription>
+              Consent-governed paid order attribution facts linking verified orders to touchpoints
+              and click IDs.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            {!loading && attributionRows.length === 0 ? (
+              <EmptyState
+                title="No attributed orders recorded yet"
+                description="Signed paid orders with analytics or marketing consent will appear here."
+              />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[42rem] text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-ds-line text-ds-muted">
+                      <th className="py-2 pr-3 font-medium">Order ID</th>
+                      <th className="py-2 pr-3 font-medium">Consent scope</th>
+                      <th className="py-2 pr-3 text-right font-medium">Click IDs</th>
+                      <th className="py-2 pr-3 text-right font-medium">Touches</th>
+                      <th className="py-2 pr-3 text-right font-medium">Ordered at</th>
+                      <th className="py-2 text-right font-medium">Trace</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-ds-line-soft">
+                    {attributionRows.map((row) => {
+                      const clickKeys = Object.keys(row.click_ids ?? {});
+                      return (
+                        <tr key={row.order_id} className="hover:bg-ds-subtle/60">
+                          <td className="aui-mono py-2.5 pr-3 font-medium text-ds-foreground">
+                            {row.order_id}
+                          </td>
+                          <td className="py-2.5 pr-3">
+                            <ConsentPill scope={row.consent_scope} />
+                          </td>
+                          <td className="aui-num py-2.5 pr-3 text-right text-ds-foreground">
+                            {formatCount(clickKeys.length)}
+                            {clickKeys.length > 0 ? (
+                              <span className="aui-mono ml-1.5 text-[0.6875rem] text-ds-muted">
+                                ({clickKeys.slice(0, 3).join(", ")})
+                              </span>
+                            ) : null}
+                          </td>
+                          <td className="aui-num py-2.5 pr-3 text-right text-ds-foreground">
+                            {formatCount(row.touches?.length ?? 0)}
+                          </td>
+                          <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">
+                            {formatTimestamp(row.ordered_at)}
+                          </td>
+                          <td className="py-2.5 text-right">
+                            <Link
+                              href={`/debugger?tab=trace&order=${encodeURIComponent(row.order_id)}`}
+                              className="font-medium text-ds-accent hover:underline"
+                            >
+                              Trace
+                            </Link>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      </TabsContent>
+    </Tabs>
+  );
+}

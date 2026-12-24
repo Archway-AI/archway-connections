@@ -193,7 +193,7 @@ describe("dual-run migration tools", () => {
 
     const forged = await call("connections_synthesize_cutover", { ...base, dual_run_diff: { ...(blockedDiff as object), verdict: "ready_for_cutover", blockers: [], reviews: [] } });
     assert.equal(forged.status, "cutover_held");
-    assert.deepEqual((forged.bundle as { held_by: string[] }).held_by, ["parity_digest_intact"]);
+    assert.deepEqual((forged.bundle as { held_by: string[] }).held_by, ["parity_digest_intact", "parity_verdict_ready"]);
 
     const garbage = await call("connections_synthesize_cutover", { ...base, dual_run_diff: { verdict: "ready_for_cutover" } });
     assert.equal(garbage.status, "invalid");

@@ -180,6 +180,13 @@ class ThriftReader {
     const v = this.varint();
     return (v & 1n) === 0n ? v >> 1n : -((v + 1n) >> 1n);
   }
+  private readCollectionValue(type: number, depth: number): TDecoded {
+    if (type === T.TRUE || type === T.FALSE) {
+      if (depth > 32) throw new Error("Parquet footer nests deeper than 32 levels");
+      return this.byte() === T.TRUE;
+    }
+    return this.value(type, depth);
+  }
   private value(type: number, depth: number): TDecoded {
     if (depth > 32) throw new Error("Parquet footer nests deeper than 32 levels");
     switch (type) {
@@ -201,8 +208,8 @@ class ThriftReader {
       }
       case T.BINARY: {
         const len = Number(this.varint());
+        if (!Number.isSafeInteger(len) || len > this.buf.byteLength - this.pos) throw new Error("Parquet footer binary runs past the footer");
         const end = this.pos + len;
-        if (end > this.buf.byteLength) throw new Error("Parquet footer binary runs past the footer");
         const v = this.buf.subarray(this.pos, end);
         this.pos = end;
         return v;
@@ -212,16 +219,24 @@ class ThriftReader {
         const head = this.byte();
         const size = head >> 4 === 15 ? Number(this.varint()) : head >> 4;
         const elem = head & 0x0f;
+        if (!Number.isSafeInteger(size) || size > this.buf.byteLength - this.pos) {
+          throw new Error("Parquet footer collection exceeds remaining bytes");
+        }
         const items: TDecoded[] = [];
-        for (let i = 0; i < size; i++) items.push(elem === T.TRUE || elem === T.FALSE ? this.byte() === T.TRUE : this.value(elem, depth + 1));
+        for (let i = 0; i < size; i++) items.push(this.readCollectionValue(elem, depth + 1));
         return items;
       }
       case T.MAP: {
         const size = Number(this.varint());
         if (size === 0) return [];
         const kinds = this.byte();
+        if (!Number.isSafeInteger(size) || size * 2 > this.buf.byteLength - this.pos) {
+          throw new Error("Parquet footer map exceeds remaining bytes");
+        }
         const items: TDecoded[] = [];
-        for (let i = 0; i < size; i++) items.push([this.value(kinds >> 4, depth + 1), this.value(kinds & 0x0f, depth + 1)]);
+        for (let i = 0; i < size; i++) {
+          items.push([this.readCollectionValue(kinds >> 4, depth + 1), this.readCollectionValue(kinds & 0x0f, depth + 1)]);
+        }
         return items;
       }
       case T.STRUCT: return this.struct(depth + 1);
@@ -345,11 +360,18 @@ function plainOf(leaf: Leaf, value: unknown): Buffer {
   return Buffer.from(value, "utf8");
 }
 
-const EMAIL_LIKE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const EMBEDDED_EMAIL = /[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/;
 /** High-cardinality / URL / commerce columns whose raw min/max values are omitted from Parquet footer statistics. */
 const OMIT_FOOTER_MIN_MAX: ReadonlySet<string> = new Set([
   "order_id", "page_url", "page_path", "referrer", "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
 ]);
+
+function hasEmbeddedEmail(value: unknown): boolean {
+  if (typeof value === "string") return EMBEDDED_EMAIL.test(value);
+  if (Array.isArray(value)) return value.some(hasEmbeddedEmail);
+  if (value && typeof value === "object") return Object.values(value).some(hasEmbeddedEmail);
+  return false;
+}
 
 type Chunk = { leaf: Leaf; numValues: number; nullCount: number; min?: Buffer; max?: Buffer; page: Buffer; uncompressedBody: number; compressedBody: number };
 
@@ -362,11 +384,26 @@ function encodeChunk(leaf: Leaf, rows: readonly Record<string, unknown>[], codec
   const values: Buffer[] = [];
   let min: Buffer | undefined;
   let max: Buffer | undefined;
+  const omitStats = leaf.column.kind === "json"
+    || OMIT_FOOTER_MIN_MAX.has(leaf.column.name)
+    || (isAdded && (leaf.column.kind === "string" || leaf.column.kind === "string_array"));
   const take = (v: unknown) => {
-    if (isAdded && typeof v === "string" && EMAIL_LIKE.test(v.trim())) throw new TypeError(`column ${leaf.column.name} holds an email-shaped value`);
+    if (isAdded && typeof v === "string") {
+      if (EMBEDDED_EMAIL.test(v)) throw new TypeError(`column ${leaf.column.name} holds an email-shaped value`);
+      if (leaf.column.kind === "json") {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(v);
+        } catch {
+          throw new TypeError(`column ${leaf.column.name} needs valid JSON`);
+        }
+        if (hasEmbeddedEmail(parsed)) throw new TypeError(`column ${leaf.column.name} holds an email-shaped value`);
+        if (JSON.stringify(stripPii(parsed)) !== JSON.stringify(parsed)) throw new TypeError(`column ${leaf.column.name} holds identity data`);
+      }
+    }
     const plain = plainOf(leaf, v);
     values.push(plain);
-    if (leaf.column.kind !== "json" && !OMIT_FOOTER_MIN_MAX.has(leaf.column.name)) {
+    if (!omitStats) {
       if (!min || compare(leaf, plain, min) < 0) min = plain;
       if (!max || compare(leaf, plain, max) > 0) max = plain;
     }
@@ -587,6 +624,8 @@ const need = <V>(v: V | undefined, what: string): V => {
   return v;
 };
 
+const MAX_PARQUET_FOOTER_BYTES = 64 * 1024 * 1024;
+
 /** Reads the trailing length and magic, then decodes the Thrift FileMetaData. Throws on anything that is not a Parquet file. */
 export function inspectParquetFooter(bytes: Uint8Array): ParquetFooter {
   const buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -594,6 +633,7 @@ export function inspectParquetFooter(bytes: Uint8Array): ParquetFooter {
   if (!buf.subarray(0, 4).equals(MAGIC)) throw new Error("missing leading PAR1 magic");
   if (!buf.subarray(buf.byteLength - 4).equals(MAGIC)) throw new Error("missing trailing PAR1 magic");
   const footerLength = buf.readUInt32LE(buf.byteLength - 8);
+  if (footerLength > MAX_PARQUET_FOOTER_BYTES) throw new Error("Parquet footer length exceeds maximum size");
   const footerStart = buf.byteLength - 8 - footerLength;
   if (footerLength === 0 || footerStart < 4) throw new Error("footer length does not fit the file");
   const reader = new ThriftReader(buf.subarray(footerStart, buf.byteLength - 8));

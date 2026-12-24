@@ -339,6 +339,10 @@ describe("recharge mapping", () => {
     assert.equal(updated.eventKey, `subscription:31:updated:${rechargeAt}`);
     const cancelled = only(map("subscription/cancelled", { subscription: { ...sub, cancellation_reason: "Too expensive", cancelled_at: rechargeAt } }));
     assert.deepEqual([cancelled.eventName, cancelled.properties.reason], ["subscription_cancelled", "Too expensive"]);
+    const cancelledByStatus = only(map("subscription/cancelled", { subscription: { ...sub, status: "CANCELLED" } }));
+    assert.equal(cancelledByStatus.eventName, "subscription_cancelled");
+    const spoofedCancel = map("subscription/cancelled", { subscription: sub });
+    assert.ok(spoofedCancel.ok && spoofedCancel.events.length === 0 && spoofedCancel.ignored.length === 1, "active subscription without cancelled_at must be ignored");
   });
 
   it("maps paid and refunded charges without floating-point math", () => {
@@ -348,6 +352,12 @@ describe("recharge mapping", () => {
       currency: "USD", order_id: "recharge_charge_900", charge_id: "900", customer_id: "8", ecommerce_order_id: "5551",
       value_minor: 30, order_total_minor: 30, subtotal_minor: 10, tax_minor: 20,
     });
+    assert.equal(only(map("charge/paid", { charge: { ...charge, status: "SUCCESS" } })).eventName, "purchase");
+    assert.equal(only(map("charge/paid", { charge: { ...charge, status: "paid" } })).eventName, "purchase");
+    for (const nonPaidStatus of ["REFUNDED", "PARTIALLY_REFUNDED", "ERROR", "QUEUED", "SKIPPED", "FAILED"]) {
+      const ignored = map("charge/paid", { charge: { ...charge, status: nonPaidStatus } });
+      assert.ok(ignored.ok && ignored.events.length === 0 && ignored.ignored.length === 1, `charge/paid with status ${nonPaidStatus} must be ignored`);
+    }
     const first = only(map("charge/refunded", { charge: { ...charge, status: "partially_refunded", total_refunds: "0.10" } }));
     const second = only(map("charge/refunded", { charge: { ...charge, status: "refunded", total_refunds: "0.30" } }));
     assert.deepEqual([first.properties.cumulative_refund_minor, second.properties.cumulative_refund_minor], [10, 30]);

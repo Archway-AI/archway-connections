@@ -4,6 +4,7 @@ import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import { trackingPlanViolations, trackingPlanWindows } from "../db/schema.ts";
 import type { Deps } from "../deps.ts";
+import { DISCOUNT_PROPERTIES } from "../sources/discount-codes.ts";
 import type { activeTrackingPlan } from "./plans.ts";
 import { evaluateProperties, MAX_MINUTE_LIMIT, SAMPLE_PATH } from "./rules.ts";
 import type { RuleCode } from "./rules.ts";
@@ -19,7 +20,7 @@ const fingerprint = (secret: string, scope: string, kind: string, value: string)
   createHmac("sha256", secret).update(scope).update("\0").update(kind).update("\0").update(value).digest("hex");
 
 export async function enforceTrackingPlan<T extends { event: ArchwayEvent }>(
-  tx: Deps, source: { workspaceId: string; id: string }, plan: TrackingPlan, items: readonly T[], now: Date,
+  tx: Deps, source: { workspaceId: string; id: string; kind: string }, plan: TrackingPlan, items: readonly T[], now: Date,
 ): Promise<(T & { blocked?: BlockedContract })[]> {
   const workspaceId = source.workspaceId;
   const names = new Map<string, string>();
@@ -33,8 +34,10 @@ export async function enforceTrackingPlan<T extends { event: ArchwayEvent }>(
   };
 
   const counts = new Map<string, { count: number; limit: number }>();
+  // On these sources the server itself reads the discount codes from the order. A code must not cost the order.
+  const readsOrders = source.kind === "engine" || source.kind === "shopify";
   const assessed = items.map((item) => {
-    const { event, problems } = evaluateProperties(item.event, plan.rules);
+    const { event, problems } = evaluateProperties(item.event, plan.rules, readsOrders && item.event.event_name === "purchase" ? DISCOUNT_PROPERTIES : []);
     const name = event.event_name;
     const limit = Object.hasOwn(plan.rules.events, name) ? plan.rules.events[name]?.max_per_minute : undefined;
     if (limit === undefined) return { item, event, problems };

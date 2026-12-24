@@ -160,6 +160,25 @@ describe("diffDualRunEvents", () => {
     assert.equal(diff.auto_rollback_triggers.find((t) => t.metric === "consent_gate_violations")!.observed, 1);
   });
 
+  it("treats Archway-side denied consent delivered (or status omitted) as a consent violation and blocker", () => {
+    const inc: DualRunEvent[] = [
+      { event_id: "d1", event_name: "page_view", consent_scope: "marketing" },
+      { event_id: "d2", event_name: "page_view" },
+    ];
+    const arch: DualRunEvent[] = [
+      { event_id: "d1", event_name: "page_view", consent_scope: "denied", delivery_status: "delivered" },
+      { event_id: "d2", event_name: "page_view", consent_scope: "denied" },
+      { event_id: "d3-unjoined", event_name: "page_view", consent_scope: "denied", delivery_status: "delivered" },
+    ];
+    const diff = diffDualRunEvents(inc, arch);
+    assert.equal(diff.verdict, "blocked");
+    assert.equal(diff.consent_divergence.delivered_despite_incumbent_denial, 3);
+    assert.equal(diff.consent_divergence.violations, 3);
+    assert.ok(codes(diff.blockers).includes("consent_conflict"));
+    assert.equal(diff.auto_rollback_triggers.find((t) => t.metric === "consent_gate_violations")!.observed, 3);
+    assert.ok(diff.sample_diffs.some((s) => s.kind === "consent_violation" && s.cause === "delivered_despite_archway_denial" && s.count === 3));
+  });
+
   it("never emits raw emails, phones, IPs, click IDs, identity hashes or order IDs", () => {
     const email = "Jane.Doe+promo@gmail.com";
     const archEmailHash = sha("janedoe@gmail.com");
@@ -243,10 +262,61 @@ describe("synthesizeCutoverPlan", () => {
     assert.deepEqual(synth(ready, { cutover_targets: [] }).held_by, ["cutover_targets_present"]);
     assert.deepEqual(synth(ready, { cutover_targets: [TARGETS[2]!] }).held_by, ["cutover_targets_present"]);
     assert.deepEqual(synth(ready, { secrets_env_confirmed: false }).held_by, ["secrets_env_confirmed"]);
+    const editedReady = { ...ready, readiness_score_0_100: 99 };
+    const editedBundle = synth(editedReady);
+    assertNoSwitching(editedBundle);
+    assert.deepEqual(editedBundle.held_by, ["parity_digest_intact"]);
     const forged = { ...diffDualRunEvents([{ event_id: "x", event_name: "page_view" }], []), verdict: "ready_for_cutover", blockers: [] };
     const bundle = synth(forged);
     assertNoSwitching(bundle);
-    assert.deepEqual(bundle.held_by, ["parity_digest_intact"]);
+    assert.deepEqual(bundle.held_by, ["parity_digest_intact", "parity_verdict_ready"]);
+  });
+
+  it("holds when a re-signed ready diff has remaining findings, breached rollback triggers, incumbent mismatch, or duplicate switchable targets", () => {
+    const resign = (patch: Record<string, unknown>) => {
+      const { diff_sha256: _old, ...base } = ready;
+      const body = { ...base, ...patch };
+      return { ...body, diff_sha256: sha(canonicalJsonV1(body)) };
+    };
+
+    const withBlocker = synth(resign({ blockers: [{ code: "revenue_drift", severity: "blocker", count: 1, detail: "drift" }] }));
+    assertNoSwitching(withBlocker);
+    assert.deepEqual(withBlocker.held_by, ["parity_verdict_ready", "parity:revenue_drift"]);
+
+    const withReview = synth(resign({ reviews: [{ code: "latency_skew", severity: "review", count: 1, detail: "skew" }] }));
+    assertNoSwitching(withReview);
+    assert.deepEqual(withReview.held_by, ["parity_verdict_ready", "parity:latency_skew"]);
+
+    const withBreachedTrigger = synth(resign({
+      auto_rollback_triggers: ready.auto_rollback_triggers.map((t) => (t.metric === "revenue_drift_ppm" ? { ...t, observed: t.threshold + 1 } : t)),
+    }));
+    assertNoSwitching(withBreachedTrigger);
+    assert.deepEqual(withBreachedTrigger.held_by, ["parity_verdict_ready"]);
+
+    const wrongIncumbent = synth(resign({ incumbent: "rudderstack" }), { incumbent: "segment" });
+    assertNoSwitching(wrongIncumbent);
+    assert.deepEqual(wrongIncumbent.held_by, ["parity_verdict_ready"]);
+
+    const matchingIncumbent = synth(resign({ incumbent: "segment" }), { incumbent: "segment" });
+    assert.equal(matchingIncumbent.status, "ready");
+
+    const duplicateTargets = synth(ready, {
+      cutover_targets: [
+        TARGETS[0]!,
+        { ...TARGETS[1]!, archway_destination: TARGETS[0]!.archway_destination },
+      ],
+    });
+    assertNoSwitching(duplicateTargets);
+    assert.deepEqual(duplicateTargets.held_by, ["cutover_targets_present"]);
+
+    // Multiple non-switchable targets with archway_destination: null are allowed alongside unique switchable targets.
+    const multiKeep = synth(ready, {
+      cutover_targets: [
+        ...TARGETS,
+        { incumbent_destination: "Amplitude", mode: "keep_incumbent", archway_destination: null, archway_type: null, relay_destination: null, segment_target: null },
+      ],
+    });
+    assert.equal(multiKeep.status, "ready");
   });
 
   it("plans canary, soak, handoff, verify, retire and an instant rollback when ready", () => {

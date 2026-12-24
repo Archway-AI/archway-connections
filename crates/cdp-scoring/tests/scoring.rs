@@ -429,3 +429,134 @@ fn advanced_holdout_lift_supports_cuped_msprt_and_srm() {
     close(clamped.cuped.unwrap().variance_reduction_pct, 100., 1e-9);
     assert_eq!(clamped.sequential_revenue, None);
 }
+
+#[test]
+fn holdout_lift_and_advanced_resist_extreme_scale_overflow_and_false_positives() {
+    // 1. Welch df with 1e200 variance must rescale cleanly instead of overflowing to NaN.
+    let huge = compute_holdout_lift(
+        arm(500., 50., 500_000., 1e200),
+        arm(500., 50., 450_000., 1e200),
+        100.,
+    );
+    close(huge.revenue_per_user_df.unwrap(), 998., 1e-9);
+    assert!(huge.revenue_per_user_p_value.unwrap().is_finite());
+    assert!(!huge.revenue_per_user_significant);
+    let (low, high) = huge.revenue_per_user_ci95.unwrap();
+    assert!(low.is_finite() && high.is_finite());
+
+    // Welch df with 1e-300 variance must not underflow to 0/0 = NaN.
+    let tiny = compute_holdout_lift(
+        arm(500., 50., 500., 1e-300),
+        arm(500., 50., 500., 1e-300),
+        100.,
+    );
+    close(tiny.revenue_per_user_df.unwrap(), 998., 1e-9);
+    close(tiny.revenue_per_user_p_value.unwrap(), 1., 1e-12);
+
+    // 2. CUPED extreme scale: var_y = 1e20, var_x = 1e-300, cov = 0.8e-140 (theta = 0.8e160; theta^2 overflows if left-associated).
+    let extreme_cuped = compute_advanced_holdout_lift(
+        arm(500., 50., 500_000., 1e20),
+        arm(500., 50., 450_000., 1e20),
+        AdvancedLiftOptions {
+            min_profiles_per_arm: 100.,
+            cuped: Some(CupedCovariates {
+                treatment_pre_mean: 100.,
+                holdout_pre_mean: 100.,
+                treatment_pre_variance: 1e-300,
+                holdout_pre_variance: 1e-300,
+                treatment_covariance: 0.8e-140,
+                holdout_covariance: 0.8e-140,
+            }),
+            expected_holdout_share: Some(0.5),
+            sequential_alpha: Some(0.05),
+            conversion_mixing_variance: None,
+            revenue_mixing_variance: None,
+        },
+    );
+    let c = extreme_cuped.cuped.expect("right-associated theta*(theta*var_x) stays finite");
+    close(c.theta, 0.8e160, 1e148);
+    close(c.variance_reduction_pct, 64., 1e-6);
+    close(c.adjusted_df, 998., 1e-9);
+    assert!(c.adjusted_p_value.is_finite());
+    assert!(!c.adjusted_significant);
+
+    // CUPED with one zero pre-variance arm must not compute Inf * 0 = NaN and enter constant-arm significance.
+    let zero_arm_x = compute_advanced_holdout_lift(
+        arm(500., 50., 500_000., 1e20),
+        arm(500., 50., 450_000., 1e20),
+        AdvancedLiftOptions {
+            min_profiles_per_arm: 100.,
+            cuped: Some(CupedCovariates {
+                treatment_pre_mean: 100.,
+                holdout_pre_mean: 100.,
+                treatment_pre_variance: 1e-300,
+                holdout_pre_variance: 0.,
+                treatment_covariance: 1e-140,
+                holdout_covariance: 0.,
+            }),
+            ..Default::default()
+        },
+    );
+    let cz = zero_arm_x.cuped.unwrap();
+    assert!(cz.adjusted_df.is_finite() && cz.adjusted_p_value.is_finite());
+    assert!(!cz.adjusted_significant);
+
+    // CUPED when adjusted_lift overflows to -Inf must return None (never constant-arm false-positive significance).
+    let overflow_lift = compute_advanced_holdout_lift(
+        arm(500., 50., 500_000., 1e20),
+        arm(500., 50., 450_000., 1e20),
+        AdvancedLiftOptions {
+            min_profiles_per_arm: 100.,
+            cuped: Some(CupedCovariates {
+                treatment_pre_mean: 1e200,
+                holdout_pre_mean: 0.,
+                treatment_pre_variance: 1e-300,
+                holdout_pre_variance: 1e-300,
+                treatment_covariance: 0.8e-140,
+                holdout_covariance: 0.8e-140,
+            }),
+            ..Default::default()
+        },
+    );
+    assert_eq!(overflow_lift.cuped, None);
+
+    // 3. mSPRT with 1e200 variance stays finite and never overflows to NaN/Inf.
+    let msprt_huge = compute_advanced_holdout_lift(
+        arm(500., 50., 5e102, 1e200),
+        arm(500., 50., 0., 1e200),
+        AdvancedLiftOptions {
+            min_profiles_per_arm: 100.,
+            revenue_mixing_variance: Some(1e200),
+            ..Default::default()
+        },
+    );
+    let sh = msprt_huge.sequential_revenue.expect("1e200 mSPRT must be finite");
+    assert!(sh.always_valid_p_value.is_finite() && (0. ..=1.).contains(&sh.always_valid_p_value));
+    assert!(sh.confidence_sequence.0.is_finite() && sh.confidence_sequence.1.is_finite());
+
+    // mSPRT with 1e-300 variance stays finite and accurate.
+    let msprt_tiny = compute_advanced_holdout_lift(
+        arm(500., 50., 5e-147, 1e-297),
+        arm(500., 50., 0., 1e-297),
+        AdvancedLiftOptions {
+            min_profiles_per_arm: 100.,
+            revenue_mixing_variance: Some(1e-300),
+            ..Default::default()
+        },
+    );
+    let st = msprt_tiny.sequential_revenue.expect("1e-300 mSPRT must be finite");
+    assert!(st.always_valid_p_value.is_finite() && (0. ..=1.).contains(&st.always_valid_p_value));
+    assert!(st.confidence_sequence.0.is_finite() && st.confidence_sequence.1.is_finite());
+
+    // mSPRT when variance/mixing ratio overflows half_width cleanly returns None instead of Inf.
+    let msprt_overflow = compute_advanced_holdout_lift(
+        arm(500., 50., 500_000., 1e200),
+        arm(500., 50., 450_000., 1e200),
+        AdvancedLiftOptions {
+            min_profiles_per_arm: 100.,
+            revenue_mixing_variance: Some(1e-300),
+            ..Default::default()
+        },
+    );
+    assert_eq!(msprt_overflow.sequential_revenue, None);
+}

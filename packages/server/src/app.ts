@@ -16,6 +16,7 @@ import { MoneyRequest, destinationMoney, listMoneyDestinations, preserveMoney, s
 import { moneyPage } from "./admin/money-page.ts";
 import { changeDestinations, checkPatch, destinationFilter, Handoff, segmentHandoff } from "./admin/segment-bridge.ts";
 import { destinationHealth, listEngineRejections, listEvents, listLog, traceOrder } from "./admin/inspect.ts";
+import { getStudioOverview, listDeliveries, parseDeliveryStatusFilter } from "./admin/studio-overview.ts";
 import { getWorkspaceGrowthOverview, GROWTH_ENVIRONMENTS, type GrowthEnvironment } from "./admin/growth-analytics.ts";
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
@@ -2500,6 +2501,26 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const limit = parseQueryInt(q.limit, { min: 1, max: 200 });
     if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 200" }, 400);
     return c.json(await listEvents(deps, w.id, { sourceId: q.source_id, destinationId: q.destination_id, eventName: q.event_name, limit: limit.value }));
+  });
+  admin.get("/workspaces/:ws/deliveries", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const q = c.req.query();
+    if (q.destination_id && !UUID_RE.test(q.destination_id)) return c.json({ error: "invalid_query", detail: "destination_id must be a UUID" }, 400);
+    const statuses = parseDeliveryStatusFilter(q.status);
+    if (statuses === null) {
+      return c.json({ error: "invalid_query", detail: "status must be a comma-separated list of valid delivery statuses or failed/dlq" }, 400);
+    }
+    const limit = parseQueryInt(q.limit, { min: 1, max: 200 });
+    if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 200" }, 400);
+    c.header("cache-control", "private, no-store");
+    return c.json(await listDeliveries(deps, w.id, { destinationId: q.destination_id, statuses, limit: limit.value }));
+  });
+  admin.get("/workspaces/:ws/studio/overview", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    c.header("cache-control", "private, no-store");
+    return c.json(await getStudioOverview(deps, { id: w.id, slug: w.slug, name: w.name, shopDomain: w.shopDomain }));
   });
   admin.get("/workspaces/:ws/analytics/overview", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));

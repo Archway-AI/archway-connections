@@ -36,6 +36,7 @@ const AutoRollbackTriggerSchema = z.strictObject({
 export const DualRunDiffEnvelopeSchema = z.looseObject({
   diff_sha256: z.string().regex(/^[a-f0-9]{64}$/),
   verdict: z.enum(["ready_for_cutover", "review_required", "blocked"]),
+  incumbent: z.enum(["segment", "rudderstack", "elevar"]).nullable().optional(),
   blockers: z.array(z.looseObject({ code: z.string().min(1) })),
   reviews: z.array(z.looseObject({ code: z.string().min(1) })),
   consent_divergence: z.looseObject({ violations: z.number().int().min(0) }),
@@ -309,13 +310,34 @@ export function synthesizeCutoverPlan(raw: CutoverSynthesisInput): CutoverSynthe
   const consentBlockers = diff.blockers.filter((b) => b.code.startsWith("consent")).length;
   const targets = [...input.cutover_targets].sort((a, b) => compareCodePoints(a.incumbent_destination, b.incumbent_destination));
   const switchable = targets.filter(isSwitchable);
+  const seenSwitchableDest = new Set<string>();
+  const duplicateSwitchableDests = new Set<string>();
+  for (const t of switchable) {
+    if (seenSwitchableDest.has(t.archway_destination)) duplicateSwitchableDests.add(t.archway_destination);
+    else seenSwitchableDest.add(t.archway_destination);
+  }
+  const triggersClean = diff.auto_rollback_triggers.every((t) => t.observed <= t.threshold);
+  const incumbentMatches = diff.incumbent === undefined || diff.incumbent === null || diff.incumbent === input.incumbent;
+  const findingsClear = diff.blockers.length === 0 && diff.reviews.length === 0;
+  const parityReady = diff.verdict === "ready_for_cutover" && findingsClear && triggersClean && incumbentMatches;
+  const parityProblems: string[] = [];
+  if (diff.verdict !== "ready_for_cutover") parityProblems.push(`Dual-run verdict is ${diff.verdict}.`);
+  if (!findingsClear) parityProblems.push(`${diff.blockers.length} blocker(s) and ${diff.reviews.length} review(s) remain.`);
+  if (!triggersClean) parityProblems.push("One or more auto_rollback_triggers exceed their threshold.");
+  if (!incumbentMatches) parityProblems.push(`Dual-run diff incumbent "${diff.incumbent}" does not match cutover incumbent "${input.incumbent}".`);
 
   const preflight_checks: PreflightCheck[] = [
     { id: "parity_digest_intact", status: intact ? "pass" : "fail", detail: intact ? "diff_sha256 matches the canonical diff body." : "diff_sha256 does not match the diff body. Re-run connections_dual_run_parity_diff." },
-    { id: "parity_verdict_ready", status: diff.verdict === "ready_for_cutover" ? "pass" : "fail", detail: `Dual-run verdict is ${diff.verdict}.` },
+    { id: "parity_verdict_ready", status: parityReady ? "pass" : "fail", detail: parityReady ? `Dual-run verdict is ${diff.verdict}.` : parityProblems.join(" ") },
     { id: "zero_consent_blockers", status: diff.consent_divergence.violations === 0 && consentBlockers === 0 ? "pass" : "fail", detail: `${diff.consent_divergence.violations} consent-gate violation(s), ${consentBlockers} consent blocker(s).` },
     { id: "secrets_env_confirmed", status: input.secrets_env_confirmed ? "pass" : "fail", detail: input.secrets_env_confirmed ? "A human confirmed the required_secrets env checklist." : "Confirm every required_secrets env var is provisioned on the server, then set secrets_env_confirmed." },
-    { id: "cutover_targets_present", status: switchable.length > 0 ? "pass" : "fail", detail: `${switchable.length} of ${targets.length} target(s) can switch to Archway.` },
+    {
+      id: "cutover_targets_present",
+      status: switchable.length > 0 && duplicateSwitchableDests.size === 0 ? "pass" : "fail",
+      detail: duplicateSwitchableDests.size > 0
+        ? `Duplicate switchable archway_destination target(s): ${[...duplicateSwitchableDests].sort(compareCodePoints).join(", ")}.`
+        : `${switchable.length} of ${targets.length} target(s) can switch to Archway.`,
+    },
     { id: "config_digest_match", status: "at_run", detail: `The script stops unless GET config/export returns x-archway-config-sha256 ${input.config_sha256}.` },
   ];
   const failed = preflight_checks.filter((c) => c.status === "fail").map((c) => c.id);

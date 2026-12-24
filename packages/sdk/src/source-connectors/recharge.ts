@@ -104,6 +104,11 @@ function mapOne(topic: string, r: Obj): One {
   if (topic.startsWith("subscription/")) {
     const name = { "subscription/created": "subscription_created", "subscription/updated": "subscription_updated", "subscription/cancelled": "subscription_cancelled" }[topic];
     if (!name) return { ignored: `unsupported topic ${topic}` };
+    const cancelledAt = isoFromText(r.cancelled_at);
+    const statusLower = text(r.status, 64)?.toLowerCase();
+    if (topic === "subscription/cancelled" && !cancelledAt && statusLower !== "cancelled") {
+      return { ignored: "subscription/cancelled payload has no cancelled_at or cancelled status" };
+    }
     const unit = minorOf(r.price, code);
     const quantity = typeof r.quantity === "number" ? r.quantity : Number(text(r.quantity, 8));
     const value = unit !== undefined && Number.isSafeInteger(quantity) && quantity >= 1 && Number.isSafeInteger(unit * quantity) ? unit * quantity : undefined;
@@ -112,7 +117,7 @@ function mapOne(topic: string, r: Obj): One {
       ...base,
       eventKey: topic === "subscription/updated" ? `subscription:${recordId}:updated:${updatedAt}` : `subscription:${recordId}:${topic.slice(13)}`,
       eventName: name, type: "track",
-      occurredAt: topic === "subscription/cancelled" ? isoFromText(r.cancelled_at) ?? updatedAt : updatedAt,
+      occurredAt: topic === "subscription/cancelled" ? cancelledAt ?? updatedAt : updatedAt,
       properties: props({
         subscription_id: recordId, customer_id: userId, status: text(r.status, 64),
         interval: text(r.order_interval_unit, 32), interval_count: Number.isSafeInteger(frequency) && frequency >= 1 && frequency <= 1000 ? frequency : undefined,
@@ -127,6 +132,10 @@ function mapOne(topic: string, r: Obj): One {
     const orderId = `recharge_charge_${recordId}`;
     const ecommerceOrder = id(object(r.external_order_id)?.ecommerce) ?? id(r.shopify_order_id);
     if (topic === "charge/paid") {
+      const chargeStatus = text(r.status, 64)?.toLowerCase();
+      if (chargeStatus !== undefined && chargeStatus !== "success" && chargeStatus !== "paid") {
+        return { ignored: `charge/paid ignored for non-paid status ${chargeStatus}` };
+      }
       const total = minorOf(r.total_price, code);
       if (total === undefined) return { invalid: "charge needs total_price as a decimal amount" };
       return {

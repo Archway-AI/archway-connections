@@ -2,6 +2,7 @@ import { allowsIdentityLinking, sanitizeIdentityId, toMinor } from "@archwayai/c
 import type { ConsentScope } from "@archwayai/connections-spec";
 import { canonicalJson } from "../retl/runner.ts";
 import { sha256Hex } from "../secrets.ts";
+import { discountCodes } from "./discount-codes.ts";
 import { engineEventFrom } from "./engine.ts";
 import type { WebhookProvider } from "./providers.ts";
 
@@ -96,7 +97,7 @@ function shopify(topic: string, p: Obj, at: string): Mapped | undefined {
     ...(minor(total) ? { order_total_minor: total } : {}),
   };
   return paid
-    ? { ...buyer, key: "order:" + resourceId, name: "purchase", properties: { ...money, order_id: resourceId } }
+    ? { ...buyer, key: "order:" + resourceId, name: "purchase", properties: { ...money, order_id: resourceId, ...discountCodes(p) } }
     : { ...buyer, key: `checkout:${resourceId}:${revision()}`, name: "checkout_started", properties: { ...money, checkout_id: resourceId } };
 }
 

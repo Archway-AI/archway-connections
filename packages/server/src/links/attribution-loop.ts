@@ -1,7 +1,10 @@
 // The closed loop from an owned link to verified revenue: a short link or QR click (and a deferred deep link that the app resolves) sends the shopper to the link's target with the
 // link's UTM values, the visit's `context.touch` records them, the cart carries the touches into the signed paid order, and the order's fact lands in `order_attribution`.
 // This report joins the three ends, per short link:
-//   clicks              `link_clicked` events of the link in the window (the links router writes one for each click).
+//   clicks              `link_clicked` events of the link in the window. The links router writes one for each counted click. It counts no HEAD request, no speculative load
+//                       (prefetch, prerender, preview), no crawler and no link preview. A repeat click that the browser answers from its own cache, for up to a minute, never
+//                       reaches the server. A click has consent `unknown`, so no destination that needs analytics or marketing consent receives it. Ad click ids of the request
+//                       pass through to the web destination and are not stored.
 //   deferred_resolves   deferred intents of the link consumed in the window.
 //   attributed_*        readable paid orders in the window whose last touch that a link explains carries the link's UTM values, with the verified (trust >= 2) purchase amount,
 //                       minus verified refunds, never more than the purchase.

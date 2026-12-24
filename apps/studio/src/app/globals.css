@@ -1,0 +1,60 @@
+@import "tailwindcss";
+@source "../../node_modules/@archwayai/ui/dist";
+@import "@archwayai/ui/styles.css";
+@import "@archwayai/ui/shell.css";
+@import "@archwayai/ui/tailwind.css";
+@import "@fontsource-variable/instrument-sans";
+@import "@fontsource-variable/geist-mono";
+
+/* Font family variables expected by @archwayai/ui */
+:root {
+  --font-instrument-sans: "Instrument Sans Variable";
+  --font-geist-mono: "Geist Mono Variable";
+}
+
+/* Archway New v3 Warm Stone (light) contrast refinement */
+:root,
+[data-ds-theme="archway"] {
+  --ds-dim: #5e5955;
+  --ds-font-sans: var(--font-instrument-sans), "Instrument Sans", ui-sans-serif, system-ui, sans-serif;
+  --ds-font-display: var(--ds-font-sans);
+  --ds-font-mono: var(--font-geist-mono), "Geist Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+/* Archway New v3 Obsidian / Carbon (dark) — never invert Warm Stone into dark mode */
+[data-ds-mode="dark"] {
+  --ds-ground: #09090b;
+  --ds-background: #09090b;
+  --ds-rail: #111114;
+  --ds-fill: #111114;
+  --ds-card: #16161a;
+  --ds-surface: #16161a;
+  --ds-overlay: #1a1a1f;
+  --ds-subtle: #1c1c21;
+  --ds-surface-strong: #1c1c21;
+  --ds-hover: #24242b;
+  --ds-foreground: #fafaf9;
+  --ds-muted: #d4d4d8;
+  --ds-dim: #a1a1aa;
+  --ds-line: rgb(250 250 249 / 0.1);
+  --ds-line-soft: rgb(250 250 249 / 0.06);
+  --ds-line-strong: #70707a;
+  --ds-on-brand: #09090b;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--ds-ground);
+  color: var(--ds-foreground);
+  font-family: var(--ds-font-sans);
+  -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
+}
+
+.aui-shell__main {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: clip;
+}

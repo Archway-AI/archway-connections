@@ -25,7 +25,19 @@ export function canonicalJson(value: unknown): string {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const TABLE_LOCATION = /^(?:(?:s3|s3a|gs|r2):\/\/[a-z0-9][a-z0-9._-]{1,62}|abfss:\/\/[a-z0-9-]{3,63}@[a-z0-9]{3,24}\.dfs\.core\.windows\.net)(?:\/[A-Za-z0-9._=-]+)*$/;
+const TABLE_LOCATION = /^(?:(?:s3|s3a|gs|r2):\/\/[a-z0-9][a-z0-9._-]{1,62}|abfss:\/\/[a-z0-9-]{3,63}@[a-z0-9]{3,24}\.dfs\.core\.windows\.net)(?:\/(?!\.{1,2}(?:\/|$))[A-Za-z0-9._=-]+)*$/;
+const ENCODED_TRAVERSAL = /%(?:2e|2f|5c)/i;
+
+function isSafeDeltaRelativePath(path: unknown): path is string {
+  if (typeof path !== "string" || path.length === 0) return false;
+  if (path.startsWith("/") || path.includes("://") || path.includes("\\") || ENCODED_TRAVERSAL.test(path)) return false;
+  for (let i = 0; i < path.length; i++) {
+    const code = path.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  const segments = path.split("/");
+  return !segments.some((s) => s === "" || s === "." || s === "..");
+}
 
 /** A schema change the catalog refuses. Nothing was changed. */
 export class SchemaEvolutionError extends Error {
@@ -582,7 +594,7 @@ export function verifyDeltaCommitLog(text: string, o: { version: number; metaDat
   const paths = new Set<string>();
   for (const add of of("add")) {
     const path = add.path;
-    check(typeof path === "string" && path.length > 0 && !path.startsWith("/") && !path.includes("://") && !path.split("/").includes(".."), `add path ${String(path)} is not a relative path inside the table`);
+    check(isSafeDeltaRelativePath(path), `add path ${String(path)} is not a relative path inside the table`);
     check(!paths.has(String(path)), `add path ${String(path)} repeats`);
     paths.add(String(path));
     const pv = add.partitionValues as Record<string, unknown> | undefined;

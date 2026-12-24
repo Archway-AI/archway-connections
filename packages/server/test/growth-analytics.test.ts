@@ -161,4 +161,76 @@ describe("GET /admin/v1/workspaces/:ws/analytics/overview (Postgres 18 E2E)", ()
       await t.drop();
     }
   });
+
+  it("reads link clicks from PostgreSQL while ClickHouse serves the other numbers", async () => {
+    const now = new Date("2026-12-19T16:00:00.000Z");
+    const t = await createTestApp({ now: () => now });
+    try {
+      const ws = await seedWorkspace(t, { slug: "clicks-pg" });
+      const other = await seedWorkspace(t, { slug: "clicks-other" });
+      const created = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/links`, {
+        admin: true,
+        body: { code: "c000", target_url: "https://shop.example/c" },
+      });
+      assert.equal(created.status, 201, created.text);
+
+      let seq = 0;
+      const click = (code?: string, over: Record<string, unknown> = {}) => ({
+        protocol_version: "archway.event.v1",
+        event_id: `evt_click_${(seq += 1)}`,
+        event_name: "link_clicked",
+        occurred_at: "2026-12-19T15:00:00.000Z",
+        environment: "production",
+        identity: { instance_id: `inst_${seq}` },
+        properties: code ? { code } : {},
+        ...over,
+      });
+      // 105 codes, two more clicks on the first, and one click with no code: 108. The test-environment click and the old one fall outside the first overview.
+      const batch = [
+        ...Array.from({ length: 105 }, (_, i) => click(`c${String(i).padStart(3, "0")}`)),
+        click("c000"),
+        click("c000"),
+        click(),
+        click("c000", { environment: "test" }),
+        click("c000", { occurred_at: "2026-10-01T00:00:00.000Z" }),
+      ];
+      for (let i = 0; i < batch.length; i += 100) {
+        const sent = await t.call("POST", "/v1/batch", { key: ws.writeKey, body: { batch: batch.slice(i, i + 100) } });
+        assert.equal(sent.status, 202, sent.text);
+      }
+      const foreign = await t.call("POST", "/v1/batch", { key: other.writeKey, body: { batch: [click("c000")] } });
+      assert.equal(foreign.status, 202, foreign.text);
+
+      // A ClickHouse that still answers with click numbers of its own, which the overview must not use.
+      t.deps.clickHouse = {
+        url: "http://127.0.0.1:8123",
+        database: "connections",
+        fetch: (async (_url: unknown, init?: RequestInit) => {
+          const query = String(init?.body ?? "");
+          if (query.includes("unique_sessions")) return new Response(JSON.stringify({ events: 7, link_clicks: 999 }) + "\n");
+          if (query.includes("link_clicked")) return new Response(JSON.stringify({ code: "c000", clicks: 999 }) + "\n");
+          return new Response("");
+        }) as typeof fetch,
+      };
+      const overview = await t.call("GET", `/admin/v1/workspaces/${ws.slug}/analytics/overview?days=30&environment=production`, { admin: true });
+      assert.equal(overview.status, 200, overview.text);
+      const data = overview.json as {
+        engine: string;
+        totals: { events: number; link_clicks: number };
+        short_links: Array<{ code: string; window_clicks: number }>;
+      };
+      assert.equal(data.engine, "clickhouse");
+      assert.equal(data.totals.events, 7);
+      assert.equal(data.totals.link_clicks, 108);
+      assert.equal(data.short_links.find((l) => l.code === "c000")?.window_clicks, 3);
+
+      // Both left-out clicks were stored: a wider window with every environment counts them.
+      const wide = await t.call("GET", `/admin/v1/workspaces/${ws.slug}/analytics/overview?days=90`, { admin: true });
+      const wideData = wide.json as typeof data;
+      assert.equal(wideData.totals.link_clicks, 110);
+      assert.equal(wideData.short_links.find((l) => l.code === "c000")?.window_clicks, 5);
+    } finally {
+      await t.drop();
+    }
+  });
 });

@@ -101,7 +101,7 @@ export type DatabricksStatement = { sql: string; parameters: DatabricksParameter
 
 /** The events table in Unity Catalog, Delta or managed Iceberg, clustered by workspace and time. */
 export function databricksEventsTableDdl(config: TableRef & Pick<DatabricksSinkConfig, "tableFormat">, extraColumns: readonly OpenTableColumn[] = []): string {
-  const columns = openTableColumns(extraColumns).map((c) => `  ${c.name} ${DATABRICKS_TYPES[c.kind]}${c.required ? " NOT NULL" : ""}`);
+  const columns = openTableColumns(extraColumns).map((c) => `  \`${c.name}\` ${DATABRICKS_TYPES[c.kind]}${c.required ? " NOT NULL" : ""}`);
   const properties = config.tableFormat === "delta"
     ? `TBLPROPERTIES ('delta.columnMapping.mode' = 'name', 'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5', 'archway.schema_version' = '${WAREHOUSE_SCHEMA_VERSION}')`
     : `TBLPROPERTIES ('archway.schema_version' = '${WAREHOUSE_SCHEMA_VERSION}')`;
@@ -110,7 +110,7 @@ export function databricksEventsTableDdl(config: TableRef & Pick<DatabricksSinkC
     columns.join(",\n"),
     ")",
     config.tableFormat === "delta" ? "USING DELTA" : "USING ICEBERG",
-    "CLUSTER BY (workspace_id, occurred_at)",
+    "CLUSTER BY (`workspace_id`, `occurred_at`)",
     properties,
   ].join("\n");
 }
@@ -119,7 +119,7 @@ export function databricksEventsTableDdl(config: TableRef & Pick<DatabricksSinkC
 export function databricksSchemaEvolutionSql(config: TableRef, addedColumns: readonly OpenTableColumn[]): string {
   if (addedColumns.length === 0) throw new Error("no columns to add");
   const checked = openTableColumns(addedColumns).slice(-addedColumns.length);
-  return `ALTER TABLE ${quoted(config)} ADD COLUMNS (${checked.map((c) => `${c.name} ${DATABRICKS_TYPES[c.kind]}`).join(", ")})`;
+  return `ALTER TABLE ${quoted(config)} ADD COLUMNS (${checked.map((c) => `\`${c.name}\` ${DATABRICKS_TYPES[c.kind]}`).join(", ")})`;
 }
 
 /**
@@ -134,17 +134,17 @@ export function databricksMergeSql(
   if (rows.length === 0) throw new Error("a MERGE needs at least one row");
   const columns = openTableColumns(extraColumns);
   const names = columns.map((c) => c.name);
-  const shape = `ARRAY<STRUCT<${columns.map((c) => `${c.name}: ${DATABRICKS_TYPES[c.kind]}`).join(", ")}>>`;
+  const shape = `ARRAY<STRUCT<${columns.map((c) => `\`${c.name}\`: ${DATABRICKS_TYPES[c.kind]}`).join(", ")}>>`;
   const evolve = Boolean(config.autoEvolveSchema);
   const sql = [
     `MERGE ${evolve ? "WITH SCHEMA EVOLUTION " : ""}INTO ${quoted(config)} AS t`,
     "USING (",
     `  SELECT * FROM inline(from_json(:rows, '${shape}'))`,
-    "  QUALIFY ROW_NUMBER() OVER (PARTITION BY workspace_id, insert_id ORDER BY row_version DESC) = 1",
+    "  QUALIFY ROW_NUMBER() OVER (PARTITION BY `workspace_id`, `insert_id` ORDER BY `row_version` DESC) = 1",
     ") AS s",
-    "ON t.workspace_id = s.workspace_id AND t.insert_id = s.insert_id",
-    `WHEN MATCHED AND s.row_version > t.row_version THEN UPDATE SET ${evolve ? "*" : names.map((n) => `t.${n} = s.${n}`).join(", ")}`,
-    `WHEN NOT MATCHED THEN INSERT ${evolve ? "*" : `(${names.join(", ")}) VALUES (${names.map((n) => `s.${n}`).join(", ")})`}`,
+    "ON t.`workspace_id` = s.`workspace_id` AND t.`insert_id` = s.`insert_id`",
+    `WHEN MATCHED AND s.\`row_version\` > t.\`row_version\` THEN UPDATE SET ${evolve ? "*" : names.map((n) => `t.\`${n}\` = s.\`${n}\``).join(", ")}`,
+    `WHEN NOT MATCHED THEN INSERT ${evolve ? "*" : `(${names.map((n) => `\`${n}\``).join(", ")}) VALUES (${names.map((n) => `s.\`${n}\``).join(", ")})`}`,
   ].join("\n");
   const sorted = [...rows].sort((a, b) => (a.insert_id < b.insert_id ? -1 : a.insert_id > b.insert_id ? 1 : 0));
   const value = JSON.stringify(sorted.map((r) => Object.fromEntries(names.map((n) => [n, r[n] ?? null]))));
@@ -370,75 +370,76 @@ function makeSend(deps: DatabricksSinkDeps) {
     }
     const http: HttpRecord[] = [];
     const derived: (string | undefined)[] = [];
-    const finish = (outcomes: SendResult["outcomes"]): SendResult => {
-      fetchFn.close?.();
-      return sinkScrubber(ctx.credentials, derived)({ http, outcomes });
-    };
+    const finish = (outcomes: SendResult["outcomes"]): SendResult => sinkScrubber(ctx.credentials, derived)({ http, outcomes });
     const fail = (error: DeliveryError) => finish(failAll(items.length, error));
 
-    const origin = new URL(config.host).origin;
-    const auth = await databricksToken(origin, ctx, fetchFn);
-    derived.push(auth.token, auth.basic);
-    if (auth.record) http.push(auth.record);
-    if (!auth.token) return fail(auth.error ?? { message: "no access token", code: "missing_credentials" });
-    const headers = { authorization: `Bearer ${auth.token}`, accept: "application/json" };
-    const forgetOn401 = (status: number | undefined) => {
-      if (status === 401 && auth.cacheKey) tokenCaches.get(ctx.fetch)?.delete(auth.cacheKey);
-    };
+    try {
+      const origin = new URL(config.host).origin;
+      const auth = await databricksToken(origin, ctx, fetchFn);
+      derived.push(auth.token, auth.basic);
+      if (auth.record) http.push(auth.record);
+      if (!auth.token) return fail(auth.error ?? { message: "no access token", code: "missing_credentials" });
+      const headers = { authorization: `Bearer ${auth.token}`, accept: "application/json" };
+      const forgetOn401 = (status: number | undefined) => {
+        if (status === 401 && auth.cacheKey) tokenCaches.get(ctx.fetch)?.delete(auth.cacheKey);
+      };
 
-    const deadline = clock() + config.timeoutMs;
-    const waitSeconds = Math.min(10, Math.floor(config.timeoutMs / 2000));
-    const submitted = await request({
-      fetch: fetchFn, method: "POST", url, headers,
-      json: {
-        statement: statement.sql, warehouse_id: config.warehouseId, catalog: config.catalog, schema: config.schema, parameters: statement.parameters,
-        wait_timeout: waitSeconds >= 5 ? `${waitSeconds}s` : "0s", on_wait_timeout: "CONTINUE", disposition: "INLINE", format: "JSON_ARRAY",
-      },
-      summary, excerptChars: 0, timeoutMs: config.timeoutMs, signal: ctx.signal,
-    });
-    http.push(submitted.record);
-    if (submitted.error) return fail(submitted.error);
-    if (submitted.status !== 200) {
-      forgetOn401(submitted.status);
-      return fail(httpFailure(submitted));
-    }
-    let current = parseStatement(submitted.text);
-    if (!current.state) return fail({ message: "Statement API answered without a statement state", code: "statement_pending" });
-    submitted.record.responseExcerpt = current.state;
+      const deadline = clock() + config.timeoutMs;
+      const waitSeconds = Math.min(10, Math.floor(config.timeoutMs / 2000));
+      const submitted = await request({
+        fetch: fetchFn, method: "POST", url, headers,
+        json: {
+          statement: statement.sql, warehouse_id: config.warehouseId, catalog: config.catalog, schema: config.schema, parameters: statement.parameters,
+          wait_timeout: waitSeconds >= 5 ? `${waitSeconds}s` : "0s", on_wait_timeout: "CONTINUE", disposition: "INLINE", format: "JSON_ARRAY",
+        },
+        summary, excerptChars: 0, timeoutMs: config.timeoutMs, signal: ctx.signal,
+      });
+      http.push(submitted.record);
+      if (submitted.error) return fail(submitted.error);
+      if (submitted.status !== 200) {
+        forgetOn401(submitted.status);
+        return fail(httpFailure(submitted));
+      }
+      let current = parseStatement(submitted.text);
+      if (!current.state) return fail({ message: "Statement API answered without a statement state", code: "statement_pending" });
+      submitted.record.responseExcerpt = current.state;
 
-    let delay = POLL_FIRST_MS;
-    while (current.state === "PENDING" || current.state === "RUNNING") {
-      if (!current.id) return fail({ message: "Statement API answered without a statement id", code: "statement_pending" });
-      if (clock() + delay >= deadline) {
-        const cancel = await request({ fetch: fetchFn, method: "POST", url: `${url}/${current.id}/cancel`, headers, summary: { cancel: true }, excerptChars: 0, timeoutMs: 10_000, signal: ctx.signal });
-        http.push(cancel.record);
-        return fail({ message: `statement still ${current.state} after ${config.timeoutMs} ms; canceled, and the MERGE is safe to run again`, code: "statement_timeout" });
+      let delay = POLL_FIRST_MS;
+      while (current.state === "PENDING" || current.state === "RUNNING") {
+        if (!current.id) return fail({ message: "Statement API answered without a statement id", code: "statement_pending" });
+        if (clock() + delay >= deadline) {
+          const cancel = await request({ fetch: fetchFn, method: "POST", url: `${url}/${current.id}/cancel`, headers, summary: { cancel: true }, excerptChars: 0, timeoutMs: 10_000, signal: ctx.signal });
+          http.push(cancel.record);
+          return fail({ message: `statement still ${current.state} after ${config.timeoutMs} ms; canceled, and the MERGE is safe to run again`, code: "statement_timeout" });
+        }
+        try {
+          await sleep(delay, ctx.signal);
+        } catch {
+          return fail({ message: "send aborted while the statement was running", network: true, ambiguous: true });
+        }
+        delay = Math.min(delay * 2, POLL_MAX_MS);
+        const polled = await request({ fetch: fetchFn, method: "GET", url: `${url}/${current.id}`, headers, summary: { poll: true }, excerptChars: 0, timeoutMs: 15_000, signal: ctx.signal });
+        http.push(polled.record);
+        if (polled.error) return fail(polled.error);
+        if (polled.status !== 200) {
+          forgetOn401(polled.status);
+          return fail(httpFailure(polled));
+        }
+        const next = parseStatement(polled.text);
+        polled.record.responseExcerpt = next.state ?? "";
+        if (!next.state) return fail({ message: "Statement API answered without a statement state", code: "statement_pending" });
+        current = { ...next, id: next.id ?? current.id };
       }
-      try {
-        await sleep(delay, ctx.signal);
-      } catch {
-        return fail({ message: "send aborted while the statement was running", network: true, ambiguous: true });
+      if (current.state === "SUCCEEDED") return finish(okAll(items.length));
+      if (current.state === "FAILED") {
+        const error = statementError(current.error);
+        http.at(-1)!.responseExcerpt = error.message;
+        return fail(error);
       }
-      delay = Math.min(delay * 2, POLL_MAX_MS);
-      const polled = await request({ fetch: fetchFn, method: "GET", url: `${url}/${current.id}`, headers, summary: { poll: true }, excerptChars: 0, timeoutMs: 15_000, signal: ctx.signal });
-      http.push(polled.record);
-      if (polled.error) return fail(polled.error);
-      if (polled.status !== 200) {
-        forgetOn401(polled.status);
-        return fail(httpFailure(polled));
-      }
-      const next = parseStatement(polled.text);
-      polled.record.responseExcerpt = next.state ?? "";
-      if (!next.state) return fail({ message: "Statement API answered without a statement state", code: "statement_pending" });
-      current = { ...next, id: next.id ?? current.id };
+      return fail({ message: `statement ${current.state}; the MERGE is safe to run again`, code: "statement_canceled" });
+    } finally {
+      fetchFn.close?.();
     }
-    if (current.state === "SUCCEEDED") return finish(okAll(items.length));
-    if (current.state === "FAILED") {
-      const error = statementError(current.error);
-      http.at(-1)!.responseExcerpt = error.message;
-      return fail(error);
-    }
-    return fail({ message: `statement ${current.state}; the MERGE is safe to run again`, code: "statement_canceled" });
   };
 }
 

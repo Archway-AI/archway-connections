@@ -250,7 +250,20 @@ fn student_critical_95(df: f64) -> f64 {
 }
 
 fn relative_pct(lift: f64, base: f64) -> Option<f64> {
-    (base > 0.).then(|| 100. * lift / base)
+    (base > 0.).then(|| 100. * lift / base).filter(|v| v.is_finite())
+}
+
+fn welch_se_and_df(vt: f64, nt: f64, vh: f64, nh: f64) -> (f64, f64) {
+    let scale = vt.max(vh);
+    if scale <= 0. || !scale.is_finite() {
+        return (0., nt + nh - 2.);
+    }
+    let a = vt / scale;
+    let b = vh / scale;
+    let sum = a + b;
+    let se = scale.sqrt() * sum.sqrt();
+    let df = (sum * sum) / (a * a / (nt - 1.) + b * b / (nh - 1.));
+    (se, df)
 }
 
 /// Two-proportion z test (pooled standard error for the test, unpooled for the Wald interval) on
@@ -326,16 +339,14 @@ pub fn compute_holdout_lift(
         t.net_revenue_variance / t.profiles,
         h.net_revenue_variance / h.profiles,
     );
-    let se = (vt + vh).sqrt();
+    let (se, welch_df) = welch_se_and_df(vt, t.profiles, vh, h.profiles);
     let (statistic, df, p, half_width) = if se > 0. {
-        let df = (vt + vh) * (vt + vh)
-            / (vt * vt / (t.profiles - 1.) + vh * vh / (h.profiles - 1.));
         let statistic = difference / se;
         (
             statistic,
-            df,
-            student_p_value(statistic, df),
-            student_critical_95(df) * se,
+            welch_df,
+            student_p_value(statistic, welch_df),
+            student_critical_95(welch_df) * se,
         )
     } else {
         // Both arms are constant: the difference is exact.
@@ -357,7 +368,7 @@ fn clamp_covariance(cov: f64, var_y: f64, var_x: f64) -> f64 {
     if !cov.is_finite() {
         return 0.;
     }
-    let limit = (var_y * var_x).sqrt();
+    let limit = var_y.sqrt() * var_x.sqrt();
     if limit.is_finite() {
         cov.clamp(-limit, limit)
     } else {
@@ -388,6 +399,9 @@ pub fn compute_srm(
     let chi_squared = (n_t - expected_t).powi(2) / expected_t
         + (n_h - expected_h).powi(2) / expected_h;
     let p_value = gamma_q(0.5, chi_squared / 2.);
+    if !chi_squared.is_finite() || !p_value.is_finite() {
+        return None;
+    }
     Some(SrmCheck {
         expected_holdout_share,
         observed_holdout_share: n_h / total,
@@ -413,21 +427,39 @@ fn compute_msprt(
     {
         return None;
     }
-    let ratio = (variance_v + mixing_variance) / variance_v;
-    let log_lambda = -0.5 * ratio.ln()
-        + (mixing_variance * diff * diff) / (2. * variance_v * (variance_v + mixing_variance));
+    let r = mixing_variance / variance_v;
+    let inv_r = variance_v / mixing_variance;
+    let w = 1. / (1. + inv_r);
+    let ln_ratio = if r.is_finite() {
+        r.ln_1p()
+    } else {
+        mixing_variance.ln() - variance_v.ln()
+    };
+    let z = diff / variance_v.sqrt();
+    let log_lambda = -0.5 * ln_ratio + 0.5 * z.powi(2) * w;
+    if log_lambda.is_nan() {
+        return None;
+    }
     let always_valid_p_value = if log_lambda <= 0. {
         1.
     } else {
         (-log_lambda).exp().clamp(0., 1.)
     };
-    let half_width = (variance_v * (variance_v + mixing_variance) / mixing_variance
-        * (2. * (1. / alpha).ln() + ratio.ln()))
-    .sqrt();
+    let half_width = variance_v.sqrt()
+        * ((1. + inv_r) * (2. * (1. / alpha).ln() + ln_ratio)).sqrt();
+    let low = diff - half_width;
+    let high = diff + half_width;
+    if !always_valid_p_value.is_finite()
+        || !half_width.is_finite()
+        || !low.is_finite()
+        || !high.is_finite()
+    {
+        return None;
+    }
     Some(SequentialInference {
         mixing_variance,
         always_valid_p_value,
-        confidence_sequence: (diff - half_width, diff + half_width),
+        confidence_sequence: (low, high),
         significant: allow_significant && always_valid_p_value < alpha,
     })
 }
@@ -480,7 +512,7 @@ pub fn compute_advanced_holdout_lift(
     let mut rev_diff_used = base.revenue_per_user_lift;
 
     let cuped = if let (Some(cov), Some(raw_diff)) = (options.cuped, base.revenue_per_user_lift) {
-        if t.profiles >= 2. && h.profiles >= 2. {
+        if t.profiles >= 2. && h.profiles >= 2. && raw_diff.is_finite() {
             let pre_mean_t = if cov.treatment_pre_mean.is_finite() {
                 cov.treatment_pre_mean
             } else {
@@ -496,75 +528,120 @@ pub fn compute_advanced_holdout_lift(
             let cov_t = clamp_covariance(cov.treatment_covariance, t.net_revenue_variance, var_x_t);
             let cov_h = clamp_covariance(cov.holdout_covariance, h.net_revenue_variance, var_x_h);
             let denom = (t.profiles - 1.) + (h.profiles - 1.);
-            let pooled_var_x = ((t.profiles - 1.) * var_x_t + (h.profiles - 1.) * var_x_h) / denom;
-            let pooled_cov_xy = ((t.profiles - 1.) * cov_t + (h.profiles - 1.) * cov_h) / denom;
+            let wt = (t.profiles - 1.) / denom;
+            let wh = (h.profiles - 1.) / denom;
+            let pooled_var_x = wt * var_x_t + wh * var_x_h;
+            let pooled_cov_xy = wt * cov_t + wh * cov_h;
             let theta = if pooled_var_x > 0. {
                 pooled_cov_xy / pooled_var_x
             } else {
                 0.
             };
-            let raw_adj_t = t.net_revenue_variance - 2. * theta * cov_t + theta * theta * var_x_t;
-            let raw_adj_h = h.net_revenue_variance - 2. * theta * cov_h + theta * theta * var_x_h;
-            let var_adj_t = if raw_adj_t <= 1e-12 * t.net_revenue_variance {
-                0.
+            let quad_t = if var_x_t > 0. {
+                theta * (theta * var_x_t)
             } else {
-                raw_adj_t
-            };
-            let var_adj_h = if raw_adj_h <= 1e-12 * h.net_revenue_variance {
                 0.
-            } else {
-                raw_adj_h
             };
+            let quad_h = if var_x_h > 0. {
+                theta * (theta * var_x_h)
+            } else {
+                0.
+            };
+            let raw_adj_t = t.net_revenue_variance - 2. * theta * cov_t + quad_t;
+            let raw_adj_h = h.net_revenue_variance - 2. * theta * cov_h + quad_h;
             let adjusted_lift = raw_diff - theta * (pre_mean_t - pre_mean_h);
-            let vt_raw = t.net_revenue_variance / t.profiles;
-            let vh_raw = h.net_revenue_variance / h.profiles;
-            let se_raw_sq = vt_raw + vh_raw;
-            let vt_adj = var_adj_t / t.profiles;
-            let vh_adj = var_adj_h / h.profiles;
-            let se_adj_sq = vt_adj + vh_adj;
-            let se_adj = se_adj_sq.sqrt();
-            let variance_reduction_pct = if se_raw_sq > 0. {
-                (100. * (1. - se_adj_sq / se_raw_sq)).clamp(0., 100.)
+            if !theta.is_finite()
+                || !raw_adj_t.is_finite()
+                || !raw_adj_h.is_finite()
+                || !adjusted_lift.is_finite()
+            {
+                None
             } else {
-                0.
-            };
-            let (adjusted_t, adjusted_df, adjusted_p_value, half_width) = if se_adj > 0. {
-                let df = se_adj_sq * se_adj_sq
-                    / (vt_adj * vt_adj / (t.profiles - 1.) + vh_adj * vh_adj / (h.profiles - 1.));
-                let stat = adjusted_lift / se_adj;
-                (
-                    Some(stat),
-                    df,
-                    student_p_value(stat, df),
-                    student_critical_95(df) * se_adj,
-                )
-            } else {
-                (
-                    None,
-                    t.profiles + h.profiles - 2.,
-                    if adjusted_lift == 0. { 1. } else { 0. },
-                    0.,
-                )
-            };
-            rev_var_t_used = var_adj_t;
-            rev_var_h_used = var_adj_h;
-            rev_diff_used = Some(adjusted_lift);
-            Some(CupedLift {
-                theta,
-                variance_reduction_pct,
-                adjusted_lift,
-                adjusted_relative_lift_pct: relative_pct(adjusted_lift, h.net_revenue / h.profiles),
-                adjusted_ci95: (adjusted_lift - half_width, adjusted_lift + half_width),
-                adjusted_t,
-                adjusted_df,
-                adjusted_p_value,
-                adjusted_significant: allow_significant && adjusted_p_value < ALPHA,
-                incremental_net_revenue: adjusted_lift * t.profiles,
-                incremental_net_revenue_ci95: (
-                    (adjusted_lift - half_width) * t.profiles,
-                    (adjusted_lift + half_width) * t.profiles,
-                ),
-            })
+                let var_adj_t = if raw_adj_t <= 1e-12 * t.net_revenue_variance {
+                    0.
+                } else {
+                    raw_adj_t
+                };
+                let var_adj_h = if raw_adj_h <= 1e-12 * h.net_revenue_variance {
+                    0.
+                } else {
+                    raw_adj_h
+                };
+                let vt_raw = t.net_revenue_variance / t.profiles;
+                let vh_raw = h.net_revenue_variance / h.profiles;
+                let vt_adj = var_adj_t / t.profiles;
+                let vh_adj = var_adj_h / h.profiles;
+                let (se_adj, welch_df) = welch_se_and_df(vt_adj, t.profiles, vh_adj, h.profiles);
+                if !se_adj.is_finite() || !welch_df.is_finite() {
+                    None
+                } else {
+                    let scale_raw = vt_raw.max(vh_raw);
+                    let variance_reduction_pct = if scale_raw > 0. {
+                        let ratio = (vt_adj / scale_raw + vh_adj / scale_raw)
+                            / (vt_raw / scale_raw + vh_raw / scale_raw);
+                        if ratio.is_finite() {
+                            (100. * (1. - ratio)).clamp(0., 100.)
+                        } else {
+                            0.
+                        }
+                    } else {
+                        0.
+                    };
+                    let (adjusted_t, adjusted_df, adjusted_p_value, half_width) = if se_adj > 0. {
+                        let stat = adjusted_lift / se_adj;
+                        (
+                            Some(stat),
+                            welch_df,
+                            student_p_value(stat, welch_df),
+                            student_critical_95(welch_df) * se_adj,
+                        )
+                    } else {
+                        (
+                            None,
+                            t.profiles + h.profiles - 2.,
+                            if adjusted_lift == 0. { 1. } else { 0. },
+                            0.,
+                        )
+                    };
+                    let ci_low = adjusted_lift - half_width;
+                    let ci_high = adjusted_lift + half_width;
+                    let inc_rev = adjusted_lift * t.profiles;
+                    let inc_ci_low = ci_low * t.profiles;
+                    let inc_ci_high = ci_high * t.profiles;
+                    if !adjusted_df.is_finite()
+                        || !adjusted_p_value.is_finite()
+                        || !half_width.is_finite()
+                        || !ci_low.is_finite()
+                        || !ci_high.is_finite()
+                        || !inc_rev.is_finite()
+                        || !inc_ci_low.is_finite()
+                        || !inc_ci_high.is_finite()
+                        || adjusted_t.is_some_and(|s| !s.is_finite())
+                    {
+                        None
+                    } else {
+                        rev_var_t_used = var_adj_t;
+                        rev_var_h_used = var_adj_h;
+                        rev_diff_used = Some(adjusted_lift);
+                        Some(CupedLift {
+                            theta,
+                            variance_reduction_pct,
+                            adjusted_lift,
+                            adjusted_relative_lift_pct: relative_pct(
+                                adjusted_lift,
+                                h.net_revenue / h.profiles,
+                            ),
+                            adjusted_ci95: (ci_low, ci_high),
+                            adjusted_t,
+                            adjusted_df,
+                            adjusted_p_value,
+                            adjusted_significant: allow_significant && adjusted_p_value < ALPHA,
+                            incremental_net_revenue: inc_rev,
+                            incremental_net_revenue_ci95: (inc_ci_low, inc_ci_high),
+                        })
+                    }
+                }
+            }
         } else {
             None
         }
@@ -576,9 +653,9 @@ pub fn compute_advanced_holdout_lift(
     let sequential_revenue = if let Some(diff) = rev_diff_used {
         if t.profiles >= 2. && h.profiles >= 2. {
             let v = rev_var_t_used / t.profiles + rev_var_h_used / h.profiles;
-            let pooled_unit_var = ((t.profiles - 1.) * rev_var_t_used
-                + (h.profiles - 1.) * rev_var_h_used)
-                / (t.profiles + h.profiles - 2.);
+            let denom = (t.profiles - 1.) + (h.profiles - 1.);
+            let pooled_unit_var = ((t.profiles - 1.) / denom) * rev_var_t_used
+                + ((h.profiles - 1.) / denom) * rev_var_h_used;
             let default_tau_sq = (2. * pooled_unit_var / minimum).max(1e-6);
             let tau_sq = match options.revenue_mixing_variance {
                 Some(x) if x.is_finite() && x > 0. => x,

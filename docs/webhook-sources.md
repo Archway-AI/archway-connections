@@ -38,10 +38,17 @@ cannot emit that format. No collector follows URLs or fetches enrichment data.
 
 - Shopify uses `X-Shopify-Topic` and checks the signed resource shape. Orders
   need an order number, financial status or order GraphQL ID, a currency and
-  a subtotal. `orders/create` and `orders/paid` share one `order_completed` per
+  a subtotal. `orders/create` and `orders/paid` share one `purchase` per
   order. The first accepted report supplies the net subtotal in `value_minor`
-  and the normalized items. `refunds/create` requires an order ID and settled,
-  single-currency refund transactions and emits `order_refunded`.
+  and the normalized items. It also holds the discount codes that the buyer
+  entered, from the `discount_applications` entries of type `discount_code`.
+  `discount_codes` lists each code once, trimmed, at most 20 codes of at most 255
+  characters. `coupon` is the first of them with at most 128 characters.
+  A code that holds an email address, or a phone number that starts with `+`, is
+  left out, as in the [engine source](engine-source.md).
+  Automatic discounts and discounts that staff set are left out, and the order's
+  own `discount_codes` list is not read. `refunds/create` requires an order ID
+  and settled, single-currency refund transactions and emits `order_refunded`.
   `checkouts/create` and `checkouts/update` produce `checkout_started`.
   `customers/create` and `customers/update` produce `identify`. Customer and
   checkout keys include a canonical digest of the signed JSON so two edits within
