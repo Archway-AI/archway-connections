@@ -106,6 +106,26 @@ export const KNOWN_CONNECTIONS_MCP_TOOLS: ReadonlySet<string> = new Set([
   "connections_import_rudderstack_config",
   "connections_import_elevar_config",
   "connections_shadow_parity_report",
+  "connections_reconciliation_report",
+  "connections_google_ads_diagnostics",
+  "connections_links_attribution_report",
+  "connections_dry_run_transform",
+  "cdp_journey_lift",
+  "cdp_evaluate_predictive_triggers",
+  "cdp_preview_warehouse_materialize",
+  "cdp_profile_decision",
+  "connections_list_erasure_certificates",
+  "connections_get_erasure_certificate",
+  "connections_verify_erasure_chain",
+  "connections_export_consent_audit",
+  "connections_issue_erasure_certificate",
+  "connections_retry_erasure_fanout",
+  "connections_governance_attention",
+  "connections_governance_propose",
+  "connections_plan_in_warehouse_retl",
+  "connections_preview_retl_object_actions",
+  "connections_list_growth_packs",
+  "connections_preview_growth_pack",
 ]);
 
 export const MUTATING_CONNECTIONS_MCP_TOOLS: ReadonlySet<string> = new Set([
@@ -140,6 +160,8 @@ export const MUTATING_CONNECTIONS_MCP_TOOLS: ReadonlySet<string> = new Set([
   "cdp_import_list",
   "cdp_import_segment",
   "cdp_import_journey",
+  "connections_issue_erasure_certificate",
+  "connections_retry_erasure_fanout",
 ]);
 
 export type PackIssue = {

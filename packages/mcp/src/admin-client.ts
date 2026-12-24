@@ -12,6 +12,8 @@ type CdpUseContext = z.output<typeof CdpUseContext>;
 export const CDP_ASSET_KINDS = ["list", "segment", "journey"] as const;
 type CdpAssetKind = (typeof CDP_ASSET_KINDS)[number];
 type ListMetadata = { name: string; description?: string | null };
+/** The person an erasure removed. The server hashes these; they never appear in a certificate. */
+export type ErasureSubject = { email?: string; phone?: string; user_id?: string };
 
 export const DestinationMoneyRevision = z.string().regex(/^[a-f0-9]{64}$/);
 const DestinationMoneyResponse = z.object({
@@ -462,6 +464,89 @@ export class ConnectionsAdminClient {
 
   materializeCdp(workspace: string, body: { emit_cohort_events?: boolean } = {}): Promise<unknown> {
     return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/materialize`, body);
+  }
+
+  // ---- Connections 10x Admin APIs. Routes that carry personal data or certificates pass `sensitive` so errors never echo a body. ----
+
+  getReconciliationReport(workspace: string, query: { days?: number; currency?: string } = {}): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/reconciliation`, undefined, query);
+  }
+
+  getDataManagerDiagnostics(workspace: string, destinationId: string, body: { request_id: string }): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/destinations/${seg(destinationId)}/diagnostics/data-manager`, body);
+  }
+
+  getCdpJourneyLift(
+    workspace: string,
+    journeyId: string,
+    query: { currency: string; windowDays?: number; minProfilesPerArm?: number; asOf?: string; splitNodeId?: string },
+  ): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/cdp/journeys/${seg(journeyId)}/lift`, undefined, query);
+  }
+
+  /** Evaluation never sends or enrolls: the server accepts only `dry_run: true`, and this client always sends it. */
+  evaluateCdpPredictiveTriggers(workspace: string, body: Record<string, unknown>): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/triggers/evaluate`, { ...body, dry_run: true });
+  }
+
+  listErasureCertificates(workspace: string, query: { limit?: number; before_seq?: number } = {}): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/compliance/certificates`, undefined, query, true);
+  }
+
+  getErasureCertificate(workspace: string, certificateId: string): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/compliance/certificates/${seg(certificateId)}`, undefined, undefined, true);
+  }
+
+  verifyErasureChain(workspace: string, body: { certificates?: unknown[] } = {}): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/compliance/certificates/verify-chain`, body, undefined, true);
+  }
+
+  exportConsentAudit(workspace: string, query: { days?: number } = {}): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/compliance/consent-audit`, undefined, query, true);
+  }
+
+  issueErasureCertificate(workspace: string, receiptId: string, body: { fanout?: boolean; subject?: ErasureSubject }): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/compliance/erasures/${seg(receiptId)}/certificate`, body, undefined, true);
+  }
+
+  retryErasureFanout(workspace: string, certificateId: string, body: { subject?: ErasureSubject }): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/compliance/certificates/${seg(certificateId)}/fanout/retry`, body, undefined, true);
+  }
+
+  getLinkAttributionReport(workspace: string, query: { days?: number; currency?: string } = {}): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/links/attribution`, undefined, query);
+  }
+
+  getGovernanceAttention(workspace: string): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/governance/attention`);
+  }
+
+  proposeGovernedAction(workspace: string, body: {
+    actor_kind: "person" | "agent";
+    actor_id: string;
+    action_type: string;
+    idempotency_key: string;
+    risk_tier: "medium" | "high";
+    summary: string;
+    impact_preview: Record<string, unknown>;
+  }): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/governance/propose`, body);
+  }
+
+  planInWarehouseRetl(workspace: string, body: Record<string, unknown>): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/retl/in-warehouse-plan`, body);
+  }
+
+  previewRetlObjectActions(workspace: string, body: { spec: unknown; rows: Record<string, unknown>[] }): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/retl/object-actions/preview`, body, undefined, true);
+  }
+
+  previewWarehouseMaterialize(workspace: string, body: Record<string, unknown>): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/audiences/warehouse-materialize`, body);
+  }
+
+  getCdpProfileDecision(workspace: string, body: Record<string, unknown>): Promise<unknown> {
+    return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/cdp/profiles/decision`, body, undefined, true);
   }
 
   exportWorkspaceConfig(workspace: string): Promise<unknown> {

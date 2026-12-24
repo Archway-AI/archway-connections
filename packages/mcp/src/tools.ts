@@ -18,6 +18,7 @@ import type { ConnectionsAdminClient } from "./admin-client.ts";
 import { auditConnectionsPermissions, verifyConnectionsAgentPack } from "./agent-pack.ts";
 import { buildDecisionCard, gateMutation } from "./decision.ts";
 import { createMigrationTools } from "./migration-tools.ts";
+import { createTenxTools } from "./tenx-tools.ts";
 
 export type ToolAnnotations = {
   readOnlyHint: boolean;
@@ -1550,6 +1551,7 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       importElevarConfig,
       computeShadowParityReport,
     }).values(),
+    ...createTenxTools().values(),
   ];
 
   return new Map(list.map((t) => [t.name, t]));

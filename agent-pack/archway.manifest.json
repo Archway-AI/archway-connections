@@ -13,8 +13,8 @@
       "bytes": 3470
     },
     "evals/config-pack-evals.json": {
-      "sha256": "sha256:64f8cde71a0a3f8185b7a8e16d5f98dbe6580f89f4df8cad1b798c1ec0993948",
-      "bytes": 5087
+      "sha256": "sha256:0425b69f84c4a8e276e41dfbe58f1fefa33a508fcfd2a21541d9356c7cb3c25a",
+      "bytes": 15717
     },
     "growth-packs/README.md": {
       "sha256": "sha256:9a69c86178b5ce7afe0dcfacab32f63128999cc3398470c567da8871f77ca2a3",
@@ -45,16 +45,28 @@
       "bytes": 661
     },
     "permissions.json": {
-      "sha256": "sha256:a91d3c8c075a56143631513fadcf57ad448912ba6ff29d549f2302b5493f3192",
-      "bytes": 824
+      "sha256": "sha256:aa003d0dcc9b076988ac871cd841a8356ab5be2e9f831684cfeda96663bdf910",
+      "bytes": 1733
+    },
+    "skills/connections-compliance-proof/SKILL.md": {
+      "sha256": "sha256:9031ad48b3f7ec1d8673fec9a31dd4a4309e476b43a5b4e08c18e10d688b04d6",
+      "bytes": 2790
     },
     "skills/connections-config-ops/SKILL.md": {
       "sha256": "sha256:b60e2dd6d556a517dfa41c438ea2ecb1adb69dda12ddecc916c086039c143366",
       "bytes": 1223
     },
+    "skills/connections-holdout-launch/SKILL.md": {
+      "sha256": "sha256:3410ada0214c64a57c7efb6807a2c19d871938120198cc9cc1b46ab63cbfa594",
+      "bytes": 3127
+    },
     "skills/connections-migrate/SKILL.md": {
       "sha256": "sha256:ab1403aaf9f347d706e16cb5b740b4201c71aaf868d2c62dce58e9474883f32b",
       "bytes": 1374
+    },
+    "skills/connections-roas-diagnose/SKILL.md": {
+      "sha256": "sha256:582edb5f2c3c0d61968d23a28c88eccffe5032429e1c270524cdcf06b78c0c3a",
+      "bytes": 3370
     },
     "templates/tracking-plan-policy.md": {
       "sha256": "sha256:90ac64f8f3d0f3cb6bc0c94bfec1283003d041fbb1417047b96a14f3a1cd0714",

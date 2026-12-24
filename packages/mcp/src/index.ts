@@ -18,6 +18,8 @@ export { createConnectionsTools, isToolResultFailure } from "./tools.ts";
 export type { ToolAnnotations, ToolContext, ToolDefinition } from "./tools.ts";
 export { createMigrationTools } from "./migration-tools.ts";
 export type { MigrationImportOutcome, MigrationToolDeps, ParityReportOutcome } from "./migration-tools.ts";
+export { createTenxTools, GOVERNED_ACTION_TYPES, GROWTH_PACK_NAMES } from "./tenx-tools.ts";
+export type { ErasureSubject } from "./admin-client.ts";
 export { ConnectionsMcpServer, MCP_SERVER_NAME, MCP_SERVER_VERSION } from "./mcp-server.ts";
 export type { McpServerOptions } from "./mcp-server.ts";
 export { buildContextFromEnv, runCli } from "./cli.ts";

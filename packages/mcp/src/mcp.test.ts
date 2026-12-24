@@ -136,8 +136,8 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
 
     // tools/list returns all tools with clean JSON Schemas and annotations
     const tools = (replies[2]!.result as { tools: { name: string; inputSchema: unknown; annotations: { readOnlyHint: boolean } }[] }).tools;
-    assert.equal(tools.length, 87);
-    assert.equal(new Set(tools.map(t => t.name)).size, 87);
+    assert.equal(tools.length, 107);
+    assert.equal(new Set(tools.map(t => t.name)).size, 107);
     assert.deepEqual([...new Set(tools.map((t) => t.name))].sort(), [...KNOWN_CONNECTIONS_MCP_TOOLS].sort());
     for (const name of [
       "connections_validate_config",
@@ -485,7 +485,7 @@ describe("@archwayai/connections-mcp server, tools, safety gates, and CLI", () =
   it("exposes Estate Config-as-Code v1 MCP tools, resource URI, CLI commands, drift exit codes, and invocation logging", async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), "connections-mcp-v1-"));
     try {
-      assert.equal(createConnectionsTools().size, 87);
+      assert.equal(createConnectionsTools().size, 107);
       const packDir = resolve(import.meta.dirname, "..", "..", "..", "agent-pack");
       const configPath = join(packDir, "config.json");
       const stagingPath = join(packDir, "overlays", "staging.json");
