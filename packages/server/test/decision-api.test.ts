@@ -334,7 +334,7 @@ describe("Profile & Decisioning API", () => {
           nickname: col("nickname", "string", "public"),
           email: col("email", "string", "pii"),
           mobile_phone: col("mobile_phone", "string", "pii"),
-          homePhone: col("homePhone", "string", "pii"),
+          metadata: col("metadata", "jsonb", "public"),
           ip_address: col("ip_address", "string", "internal"),
           contact_line: col("contact_line", "string", "pii"),
           email_opt_in: col("email_opt_in", "boolean", "public"),
@@ -344,13 +344,13 @@ describe("Profile & Decisioning API", () => {
     assert.equal(put.status, 200, put.text);
     const gp = await t.call("POST", `/admin/v1/workspaces/${g.slug}/cdp/profiles`, {
       admin: true,
-      body: { customer_id: "graph_1", attributes: { nickname: "Ace", email: "ace@example.test", mobile_phone: "15125550000", homePhone: "15125550001", ip_address: "203.0.113.7", contact_line: "write to ace@example.test", email_opt_in: true } },
+      body: { customer_id: "graph_1", attributes: { nickname: "Ace", email: "ace@example.test", mobile_phone: "15125550000", metadata: { homePhone: "15125550001", tier: "gold" }, ip_address: "203.0.113.7", contact_line: "write to ace@example.test", email_opt_in: true } },
     });
     assert.equal(gp.status, 201, gp.text);
     const viaResolve = await t.call("POST", `/admin/v1/workspaces/${g.slug}/cdp/profiles/resolve`, { admin: true, body: { customer_id: "graph_1" } });
     assert.equal(viaResolve.json.profile.attributes.email, "ace@example.test", "the graph itself allows the column");
     const viaDecision = await decide(g.slug, { customer_id: "graph_1", fields: ["traits"] });
-    assert.deepEqual(viaDecision.json.traits, { nickname: "Ace", email_opt_in: true });
+    assert.deepEqual(viaDecision.json.traits, { nickname: "Ace", metadata: { tier: "gold" }, email_opt_in: true });
     assert.doesNotMatch(viaDecision.text, /@|203\.0\.113\.7|15125550000|15125550001/);
   });
 
@@ -662,11 +662,11 @@ describe("Profile & Decisioning API", () => {
       await importClient.query("SET LOCAL enable_seqscan = off");
       const explainImport = await importClient.query<{ "QUERY PLAN": { Plan: PlanNode }[] }>(
         `EXPLAIN (FORMAT JSON) ${importFallbackSql}`,
-        [a.workspaceId, ["customer_id"], [uuidCustomer.toLowerCase()], [`customer_id\0${uuidCustomer.toLowerCase()}`]],
+        [a.workspaceId, ["customer_id"], [uuidCustomer.toLowerCase()], [`customer_id:${uuidCustomer.toLowerCase()}`]],
       );
       const importRows = await importClient.query<{ profile_id: string }>(
         importFallbackSql,
-        [a.workspaceId, ["customer_id"], [uuidCustomer.toLowerCase()], [`customer_id\0${uuidCustomer.toLowerCase()}`]],
+        [a.workspaceId, ["customer_id"], [uuidCustomer.toLowerCase()], [`customer_id:${uuidCustomer.toLowerCase()}`]],
       );
       await importClient.query("ROLLBACK");
       assert.deepEqual(importRows.rows.map((r) => r.profile_id), [created.json.profile_id]);
