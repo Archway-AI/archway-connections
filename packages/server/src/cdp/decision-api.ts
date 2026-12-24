@@ -196,7 +196,7 @@ export function decisionEtag(state: DecisionState): string {
 }
 
 /** Drops email-shaped strings, and values other than flags under raw-PII keys, at every depth. */
-function scrubRawPii(value: unknown): { keep: true; value: unknown } | { keep: false } {
+export function scrubRawPii(value: unknown): { keep: true; value: unknown } | { keep: false } {
   if (typeof value === "string") return EMAIL_VALUE_RE.test(value) ? { keep: false } : { keep: true, value };
   if (Array.isArray(value)) {
     return { keep: true, value: value.flatMap((item) => { const s = scrubRawPii(item); return s.keep ? [s.value] : []; }) };

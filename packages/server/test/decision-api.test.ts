@@ -9,7 +9,7 @@ import { sql } from "drizzle-orm";
 import type pg from "pg";
 import { createApp } from "../src/app.ts";
 import { HttpCampaignsChannelActionPort } from "../src/cdp/campaigns-channel-port.ts";
-import { DecisionCache, HOLDOUTS_SQL } from "../src/cdp/decision-api.ts";
+import { DecisionCache, HOLDOUTS_SQL, scrubRawPii } from "../src/cdp/decision-api.ts";
 import { PROFILE_RESOLVE_SQL } from "../src/cdp/profile-resolve.ts";
 import { runJourneyWorkerCycle } from "../src/cdp/journey-worker.ts";
 import { createDb, runCdpMigrations, runMigrations } from "../src/db/client.ts";
@@ -334,7 +334,7 @@ describe("Profile & Decisioning API", () => {
           nickname: col("nickname", "string", "public"),
           email: col("email", "string", "pii"),
           mobile_phone: col("mobile_phone", "string", "pii"),
-          metadata: col("metadata", "jsonb", "public"),
+          telephone: col("telephone", "string", "pii"),
           ip_address: col("ip_address", "string", "internal"),
           contact_line: col("contact_line", "string", "pii"),
           email_opt_in: col("email_opt_in", "boolean", "public"),
@@ -344,14 +344,18 @@ describe("Profile & Decisioning API", () => {
     assert.equal(put.status, 200, put.text);
     const gp = await t.call("POST", `/admin/v1/workspaces/${g.slug}/cdp/profiles`, {
       admin: true,
-      body: { customer_id: "graph_1", attributes: { nickname: "Ace", email: "ace@example.test", mobile_phone: "15125550000", metadata: { homePhone: "15125550001", tier: "gold" }, ip_address: "203.0.113.7", contact_line: "write to ace@example.test", email_opt_in: true } },
+      body: { customer_id: "graph_1", attributes: { nickname: "Ace", email: "ace@example.test", mobile_phone: "15125550000", telephone: "15125550001", ip_address: "203.0.113.7", contact_line: "write to ace@example.test", email_opt_in: true } },
     });
     assert.equal(gp.status, 201, gp.text);
     const viaResolve = await t.call("POST", `/admin/v1/workspaces/${g.slug}/cdp/profiles/resolve`, { admin: true, body: { customer_id: "graph_1" } });
     assert.equal(viaResolve.json.profile.attributes.email, "ace@example.test", "the graph itself allows the column");
     const viaDecision = await decide(g.slug, { customer_id: "graph_1", fields: ["traits"] });
-    assert.deepEqual(viaDecision.json.traits, { nickname: "Ace", metadata: { tier: "gold" }, email_opt_in: true });
+    assert.deepEqual(viaDecision.json.traits, { nickname: "Ace", email_opt_in: true });
     assert.doesNotMatch(viaDecision.text, /@|203\.0\.113\.7|15125550000|15125550001/);
+    assert.deepEqual(
+      scrubRawPii({ nickname: "Ace", phoneNumber: "15125550002", mobileNumber: "15125550003", metadata: { homePhone: "15125550004", workEmail: "ace@example.test", tier: "gold" } }),
+      { keep: true, value: { nickname: "Ace", metadata: { tier: "gold" } } },
+    );
   });
 
   it("validates the request and never caches not_found", async () => {
