@@ -117,16 +117,18 @@ export interface GoogleConsentModeOptions extends AdapterOptions {
   region?: string;
 }
 
-function regionRank(regions: unknown, visitor: string): number {
-  if (!Array.isArray(regions)) return -1;
-  const v = visitor.trim().toUpperCase();
-  const c = v.split("-", 1)[0]!;
+const REGION_CODE = /^[A-Z]{2}(?:-[A-Z0-9]{1,3})?$/;
+
+function regionRank(regions: readonly unknown[], visitor: string, isDeny: boolean): number {
+  const hasSub = visitor.includes("-");
+  const c = visitor.split("-", 1)[0]!;
   let best = -1;
   for (const r of regions) {
     if (typeof r !== "string") continue;
     const code = r.trim().toUpperCase();
-    if (code === v) best = Math.max(best, code.includes("-") ? 2 : 1);
+    if (code === visitor) best = Math.max(best, code.includes("-") ? 2 : 1);
     else if (code === c) best = Math.max(best, 1);
+    else if (!hasSub && isDeny && code.startsWith(`${c}-`)) best = Math.max(best, 2);
   }
   return best;
 }
@@ -134,10 +136,13 @@ function regionRank(regions: unknown, visitor: string): number {
 /**
  * Google Consent Mode v2: replays `gtag("consent", "default" | "update", {...})` commands from `dataLayer` and follows new pushes.
  * A denial that only a `default` command states is the pre-banner state, so it reads as `unknown`, not `denied`.
- * With `opts.region`, more specific regional `default` matches (subregion > country > global) win regardless of order.
- * Without `opts.region`, regional denials fail closed over global grants while regional grants are ignored; `update` resolves only the purposes it names.
+ * With a valid `opts.region` (`XX` or `XX-YY`), more specific regional `default` matches (subregion > country > global) win regardless of order;
+ * a country-only code still fails closed on `<country>-*` denials while ignoring `<country>-*` grants.
+ * Without a valid `opts.region`, regional denials fail closed over global grants while regional grants are ignored; `update` resolves only the purposes it names.
  */
 export function createGoogleConsentModeAdapter(opts: GoogleConsentModeOptions = {}): ConsentAdapter {
+  const rawVisitor = opts.region?.trim().toUpperCase();
+  const visitor = rawVisitor && REGION_CODE.test(rawVisitor) ? rawVisitor : undefined;
   return adapter(
     "google_consent_mode",
     opts,
@@ -154,17 +159,21 @@ export function createGoogleConsentModeAdapter(opts: GoogleConsentModeOptions = 
         const v = e?.[2] as Record<string, unknown> | undefined;
         if (e?.[0] !== "consent" || (cmd !== "default" && cmd !== "update") || !v || typeof v !== "object") continue;
         if (cmd === "update") {
-          updated = true;
-          for (const k of PURPOSES) if (v[k] === "granted" || v[k] === "denied") upd[k] = v[k] as PurposeState;
+          for (const k of PURPOSES) {
+            if (v[k] === "granted" || v[k] === "denied") {
+              upd[k] = v[k] as PurposeState;
+              updated = true;
+            }
+          }
           continue;
         }
-        const reg = Array.isArray(v.region);
-        if (reg) sawRegional = true;
-        const m = !reg ? 0 : opts.region ? regionRank(v.region, opts.region) : -1;
+        const regions = Array.isArray(v.region) ? v.region : typeof v.region === "string" ? [v.region] : undefined;
+        if (regions) sawRegional = true;
         for (const k of PURPOSES) {
           const val = v[k];
           if (val !== "granted" && val !== "denied") continue;
-          const r = !reg || opts.region ? m : val === "denied" ? 1 : -1;
+          const isDeny = val === "denied";
+          const r = !regions ? 0 : visitor ? regionRank(regions, visitor, isDeny) : isDeny ? 1 : -1;
           if (r >= (rank[k] ?? -1) && r >= 0) {
             def[k] = val;
             rank[k] = r;

@@ -599,7 +599,7 @@ describe("CMP adapters", () => {
     assert.equal(run(createGoogleConsentModeAdapter({ region: "DE" }), winEu).last()?.scope, "unknown", "EU regional denial beats later global grant for DE");
     assert.equal(run(createGoogleConsentModeAdapter({ region: "US" }), winEu).last()?.scope, "marketing");
 
-    // Row 4 (subregion vs country): US-CA denial followed by US grant -> US-CA stays unknown, US-NY gets marketing.
+    // Row 4 (subregion vs country): US-CA denial followed by US grant -> US-CA AND country-only US stay unknown, US-NY gets marketing.
     const winCa = makeWindow(LANDING, {
       dataLayer: [
         ["consent", "default", { region: ["US-CA"], analytics_storage: "denied", ad_storage: "denied" }],
@@ -607,8 +607,29 @@ describe("CMP adapters", () => {
       ],
     });
     assert.equal(run(createGoogleConsentModeAdapter(), winCa).last()?.scope, "unknown");
+    assert.equal(run(createGoogleConsentModeAdapter({ region: "US" }), winCa).last()?.scope, "unknown", "country-only US must fail closed on US-CA state denial");
     assert.equal(run(createGoogleConsentModeAdapter({ region: "US-CA" }), winCa).last()?.scope, "unknown", "US-CA subregion denial beats later US country grant");
     assert.equal(run(createGoogleConsentModeAdapter({ region: "US-NY" }), winCa).last()?.scope, "marketing");
+    // Country-only US with global grant + US-CA denial also fails closed until update.
+    const winCaGlobal = makeWindow(LANDING, {
+      dataLayer: [
+        ["consent", "default", { region: ["US-CA"], analytics_storage: "denied", ad_storage: "denied" }],
+        ["consent", "default", { analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted", ad_personalization: "granted" }],
+      ],
+    });
+    assert.equal(run(createGoogleConsentModeAdapter({ region: "US" }), winCaGlobal).last()?.scope, "unknown", "country-only US must not ignore US-CA denial over global grant");
+    assert.equal(run(createGoogleConsentModeAdapter({ region: "CA" }), winCaGlobal).last()?.scope, "marketing");
+    // Malformed region strings, string region commands, and empty updates fail closed.
+    assert.equal(run(createGoogleConsentModeAdapter({ region: "US_CA" }), winCaGlobal).last()?.scope, "unknown");
+    assert.equal(run(createGoogleConsentModeAdapter({ region: "  " }), winCaGlobal).last()?.scope, "unknown");
+    const winStringReg = makeWindow(LANDING, {
+      dataLayer: [
+        ["consent", "default", { region: "DE", analytics_storage: "denied", ad_storage: "denied" }],
+        ["consent", "default", { analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted", ad_personalization: "granted" }],
+        ["consent", "update", {}],
+      ],
+    });
+    assert.equal(run(createGoogleConsentModeAdapter(), winStringReg).last()?.scope, "unknown");
 
     // Global denial + US regional grant -> unknown without region or in DE, marketing in US-CA; update resolves.
     const winUs = makeWindow(LANDING, {
