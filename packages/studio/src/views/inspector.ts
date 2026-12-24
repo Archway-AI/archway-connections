@@ -1,13 +1,17 @@
-// View 1: live event inspector (masked envelopes, per-destination outcomes) and order trace (browser vs verified, refunds, consent).
+// View 1: live event inspector (masked envelopes, per-destination outcomes), order trace (browser vs verified, refunds, consent),
+// the Profile Decision API, and write-free source connector previews and replay plans.
 
-import type { Destination, InspectedEvent, OrderTrace, Source } from "../api-client.ts";
+import type { Destination, InspectedEvent, Json, JsonRecord, OrderTrace, Source, SourceConnectorSummary } from "../api-client.ts";
+import { isCdpDisabled, StudioApiError } from "../api-client.ts";
 import { badge, button, el, empty, field, input, json, kv, metrics, replace, select, table, when } from "../dom.ts";
+import { DECISION_LOOKUPS, decisionRequest, formatDecisionSummary, STUDIO_CONNECTOR_SAMPLES } from "../model/experiments-and-caps.ts";
+import type { DecisionLookup, DecisionSummary } from "../model/experiments-and-caps.ts";
 import { deliveryTally, filterEvents, mergeEvents } from "../model/operations.ts";
 import type { EventFilter } from "../model/operations.ts";
 import { summarizeTrace } from "../model/order-trace.ts";
 import type { TimelineEntry } from "../model/order-trace.ts";
 import type { ViewContext } from "./context.ts";
-import { section } from "./context.ts";
+import { cdpDisabledState, section } from "./context.ts";
 
 export const POLL_MS = 5_000;
 
@@ -221,5 +225,186 @@ export function inspectorView(ctx: ViewContext): HTMLElement {
       el("div", { class: "row" }, field("Order", orderInput), button("Trace order", () => void runTrace())),
       traceBox,
       el("div", { class: "row" }, button("Recent attributed orders", () => void loadAttribution(), { class: "ghost" })),
-      attributionBox));
+      attributionBox),
+    el("div", { class: "split" }, decisionSection(ctx), connectorSection(ctx)));
+}
+
+// ---- Profile Decision API
+
+function decisionSection(ctx: ViewContext): HTMLElement {
+  let lookup: DecisionLookup = "profile_id";
+  const valueInput = input({ class: "mono", placeholder: "Identifier", autocomplete: "off", spellcheck: "false", "aria-label": "Identifier" });
+  const bypass = el("input", { type: "checkbox" });
+  const resultBox = el("div", { class: "stack" });
+
+  const render = (s: DecisionSummary) => replace(resultBox,
+    el("div", { class: "row" }, badge(s.status, s.statusTone), badge(`cache ${s.cache}`, s.cacheTone), el("span", { class: "muted" }, s.statusText)),
+    kv([["Profile", s.profileId ? el("span", { class: "mono" }, s.profileId) : "—"], ["Matched by", s.matchedBy ?? "—"], ["As of", when(s.asOf)]]),
+    s.status === "resolved" || s.status === "suppressed" ? [
+      el("h3", undefined, `Audiences (${s.audienceCount})`),
+      s.audiences.length ? el("div", { class: "row" }, s.audiences.map((a) => badge(a.name, "accent"))) : empty("In no audience."),
+      el("h3", undefined, "Holdouts"),
+      s.holdouts.length ? table(["Journey", "Split node", "Arm", "Assigned"], s.holdouts.map((h) => ({
+        cells: [el("span", { class: "mono" }, h.journey_id), el("span", { class: "mono" }, h.split_node_id), badge(h.label, h.is_holdout ? "warn" : "ok"), when(h.assigned_at)],
+      }))) : empty("In no holdout."),
+      el("h3", undefined, "Consent"),
+      s.consent.length ? el("div", { class: "row" }, s.consent.map((c) => badge(`${c.channel}: ${c.status}`, c.tone))) : empty("No consent recorded."),
+      el("h3", undefined, "Traits"),
+      el("p", { class: "muted" }, "The server drops raw email, phone and IP traits before answering."),
+      json(s.traits),
+      el("h3", undefined, "Scores"),
+      json(s.scores),
+    ] : null);
+
+  const run = async () => {
+    const req = decisionRequest(lookup, valueInput.value, { bypassCache: bypass.checked });
+    // The identifier is read once and cleared, like the admin key. It is never kept in storage or the URL.
+    valueInput.value = "";
+    if (!req.ok) return ctx.status(req.message, "warn");
+    replace(resultBox, el("p", { class: "muted" }, "Deciding…"));
+    try {
+      render(formatDecisionSummary(await ctx.api.decideProfile(req.input)));
+    } catch (err) {
+      replace(resultBox, isCdpDisabled(err) ? cdpDisabledState() : null);
+      if (!isCdpDisabled(err)) ctx.fail(err, "decide for this profile");
+    }
+  };
+  valueInput.addEventListener("keydown", (ev) => {
+    if ((ev as KeyboardEvent).key === "Enter") void run();
+  });
+
+  return section("Profile Decision API",
+    el("p", { class: "muted" }, "What server-side personalization sees for one person: audiences, holdout arms, consent, traits and scores. The identifier is cleared after each lookup."),
+    el("div", { class: "row" },
+      field("Look up by", select(DECISION_LOOKUPS, lookup, (v) => { lookup = v; })),
+      field("Identifier", valueInput),
+      el("label", { class: "row" }, bypass, "Bypass cache"),
+      button("Decide", () => void run())),
+    resultBox);
+}
+
+// ---- Source connectors: write-free preview and dry-run cursor replay
+
+const SAMPLE_PAYLOADS = STUDIO_CONNECTOR_SAMPLES;
+
+function connectorSection(ctx: ViewContext): HTMLElement {
+  let connectors: readonly SourceConnectorSummary[] = [];
+  let provider = "";
+  let sourceId = "";
+  const pickerBox = el("div", { class: "row" }, el("p", { class: "muted" }, "Loading connectors…"));
+  const eventsBox = el("div", { class: "stack" });
+  const payloadText = el("textarea", { class: "mono", spellcheck: "false", "aria-label": "Webhook payload JSON" });
+  const topicInput = input({ class: "mono", placeholder: "Topic header, when the body has none", autocomplete: "off" });
+  const checkpointText = el("textarea", { class: "mono", spellcheck: "false", "aria-label": "Replay checkpoint JSON" });
+  const resultBox = el("div", { class: "stack" });
+
+  const useSample = () => {
+    const sample = SAMPLE_PAYLOADS[provider];
+    payloadText.value = JSON.stringify(sample?.payload ?? {}, null, 2);
+    topicInput.value = sample?.topic ?? "";
+    checkpointText.value = "";
+    replace(resultBox);
+  };
+  const renderEvents = () => {
+    const spec = connectors.find((c) => c.provider === provider);
+    replace(eventsBox, spec ? [
+      el("p", { class: "muted" }, `Signed with ${spec.signature.scheme} in ${spec.signature.headers.join(", ")}, ${spec.signature.toleranceSec}s tolerance.${spec.topicHeader ? ` Topic header: ${spec.topicHeader}.` : ""}`),
+      table(["Topic", "Event", "Type", "What it means"], spec.events.map((e) => ({ cells: [el("span", { class: "mono" }, e.topic), el("span", { class: "mono" }, e.eventName), e.type, e.description] }))),
+    ] : null);
+  };
+  const payload = (): Json | undefined => {
+    try {
+      return JSON.parse(payloadText.value) as Json;
+    } catch {
+      ctx.status("The payload must be valid JSON.", "warn");
+      return undefined;
+    }
+  };
+  const topic = () => topicInput.value.trim() || undefined;
+
+  const preview = async () => {
+    const body = payload();
+    if (body === undefined || !provider) return;
+    replace(resultBox, el("p", { class: "muted" }, "Mapping…"));
+    try {
+      const r = await ctx.api.previewSourceConnector(provider, { payload: body, ...(topic() ? { topic: topic() } : {}) });
+      const mapped = r.mapped as { ok: boolean; reason?: string; events?: readonly JsonRecord[]; ignored?: readonly JsonRecord[] } | undefined;
+      replace(resultBox,
+        el("div", { class: "row" }, badge(`writes ${String(r.writes ?? 0)}`, "ok"), mapped?.ok ? badge(`${mapped.events?.length ?? 0} event(s)`, "accent") : badge(`not mapped: ${mapped?.reason ?? "unknown"}`, "danger")),
+        mapped?.ok && mapped.events?.length ? table(["Event", "Type", "Occurred", "Trait keys", "Issues"], mapped.events.map((e) => ({
+          cells: [el("span", { class: "mono" }, String(e.event_name)), String(e.type), when(typeof e.occurred_at === "string" ? e.occurred_at : null),
+            Array.isArray(e.trait_keys) && e.trait_keys.length ? e.trait_keys.join(", ") : "—",
+            Array.isArray(e.canonical_issues) && e.canonical_issues.length ? badge(e.canonical_issues.map(String).join("; "), "warn") : badge("canonical", "ok")],
+        }))) : null,
+        mapped?.ignored?.length ? [el("h3", undefined, "Ignored"), json(mapped.ignored)] : null,
+        el("p", { class: "muted" }, "Raw names, emails and phones stay out of the preview: it lists trait keys only."),
+        json(r));
+    } catch (err) {
+      replace(resultBox);
+      ctx.fail(err, "preview this connector");
+    }
+  };
+
+  const plan = async () => {
+    const body = payload();
+    if (body === undefined || !provider) return;
+    if (!sourceId) return ctx.status("Choose the source the replay is for.", "warn");
+    let checkpoint: Json | undefined;
+    if (checkpointText.value.trim()) {
+      try {
+        checkpoint = JSON.parse(checkpointText.value) as Json;
+      } catch {
+        return ctx.status("The checkpoint must be valid JSON, or empty to start from the beginning.", "warn");
+      }
+    }
+    replace(resultBox, el("p", { class: "muted" }, "Planning…"));
+    try {
+      const r = await ctx.api.planSourceConnectorReplay(provider, {
+        source_id: sourceId, deliveries: [{ payload: body, ...(topic() ? { topic: topic() } : {}) }], ...(checkpoint !== undefined ? { checkpoint } : {}),
+      });
+      const p = (r.plan ?? {}) as { emit?: readonly JsonRecord[]; suppressed?: readonly JsonRecord[]; deferred?: number; unmapped?: readonly JsonRecord[] };
+      replace(resultBox,
+        el("div", { class: "row" }, badge(`mode ${String(r.mode)}`, "ok"), badge("nothing ingested", "ok")),
+        metrics([["Would emit", p.emit?.length ?? 0], ["Suppressed", p.suppressed?.length ?? 0], ["Deferred", p.deferred ?? 0], ["Unmapped", p.unmapped?.length ?? 0]]),
+        p.emit?.length ? table(["Event", "Position", "Idempotency key"], p.emit.map((e) => ({
+          cells: [el("span", { class: "mono" }, String(e.event_name)), when((e.position as JsonRecord | undefined)?.timestamp as string | undefined), el("span", { class: "mono" }, String(e.idempotency_key).slice(0, 16) + "…")],
+        }))) : null,
+        p.suppressed?.length ? [el("h3", undefined, "Suppressed"), table(["Reason", "Idempotency key"], p.suppressed.map((s) => ({ cells: [badge(String(s.reason), "warn"), el("span", { class: "mono" }, s.idempotency_key ? String(s.idempotency_key).slice(0, 16) + "…" : "—")] })))] : null,
+        p.unmapped?.length ? [el("h3", undefined, "Unmapped"), json(p.unmapped)] : null,
+        kv([["Next checkpoint digest", el("span", { class: "mono" }, String(r.checkpoint_digest ?? "—"))]]),
+        el("div", { class: "row" }, button("Use this checkpoint", () => {
+          checkpointText.value = JSON.stringify(r.checkpoint ?? null, null, 2);
+          ctx.status("Checkpoint loaded. Plan the same payload again: it should emit nothing.", "ok");
+        }, { class: "ghost" })));
+    } catch (err) {
+      replace(resultBox);
+      ctx.fail(err, "plan this replay");
+    }
+  };
+
+  void Promise.all([ctx.api.listSourceConnectors(), ctx.api.listSources()]).then(([{ connectors: list }, sources]) => {
+    connectors = list;
+    provider = list[0]?.provider ?? "";
+    sourceId = sources[0]?.id ?? "";
+    replace(pickerBox, list.length ? [
+      field("Connector", select<string>(list.map((c) => [c.provider, c.label] as const), provider, (v) => { provider = v; useSample(); renderEvents(); })),
+      field("Source", select<string>([["", "Choose a source"], ...sources.map((s) => [s.id, `${s.name} (${s.kind})`] as const)], sourceId, (v) => { sourceId = v; })),
+    ] : empty("This server ships no declarative connectors."));
+    useSample();
+    renderEvents();
+  }).catch((err) => {
+    if (err instanceof StudioApiError && err.code === "not_found") return replace(pickerBox, empty("This server does not serve declarative source connectors."));
+    replace(pickerBox);
+    ctx.fail(err, "load source connectors");
+  });
+
+  return section("Source connectors (preview & replay)",
+    el("p", { class: "muted" }, "Paste a sample webhook body to see the canonical events it maps to, or plan a cursor replay. Both are read-only: nothing is ingested."),
+    pickerBox,
+    eventsBox,
+    field("Payload", payloadText),
+    field("Topic", topicInput),
+    field("Checkpoint (optional)", checkpointText, "Paste a checkpoint from an earlier plan to see what it suppresses."),
+    el("div", { class: "row" }, button("Preview mapping", () => void preview()), button("Dry-run replay plan", () => void plan(), { class: "ghost" }), button("Reset sample", useSample, { class: "ghost" })),
+    resultBox);
 }

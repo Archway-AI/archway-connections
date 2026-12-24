@@ -40,6 +40,7 @@ import { MemoryRateLimiter } from "../ratelimit.ts";
 import { lookupRecipients } from "./recipients.ts";
 import { ResolveProfileRequestSchema, resolveWorkspaceProfile } from "./profile-resolve.ts";
 import { mountAdminProfileDecisionRoute } from "./decision-routes.ts";
+import { mountFrequencyCapRoutes } from "./frequency-cap-runtime.ts";
 import { profileConsentKeys } from "./idr.ts";
 import { computeScores, ScoreInputError } from "./scores.ts";
 import { mountWarehouseRoutes } from "../warehouses/routes.ts";
@@ -1150,6 +1151,7 @@ export function mountAdminCdpRoutes(
   });
 
   mountAdminProfileDecisionRoute(admin, deps, workspaceOf);
+  mountFrequencyCapRoutes(admin, deps, workspaceOf);
 
   admin.get("/workspaces/:ws/cdp/profiles/:profileId/recipient", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));

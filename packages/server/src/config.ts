@@ -115,6 +115,7 @@ export async function depsFromEnv(
   const shadowFence = shadowFenceFromEnv(env);
   const clickHouse = env.CLICKHOUSE_URL ? clickHouseFromEnv(env) : undefined;
   const erasureSinks = clickHouse ? [clickHouseErasureSink(env)] : undefined;
+  const autoWarehouseErasure = env.CONNECTIONS_AUTO_WAREHOUSE_ERASURE === "1" || env.CONNECTIONS_AUTO_WAREHOUSE_ERASURE?.toLowerCase() === "true";
   const reportKey = authMode.mode === "oidc" ? undefined : env.CONNECTIONS_REPORT_KEY?.trim() || undefined;
   const cdpEnabled = env.CONNECTIONS_CDP_ENABLED === "1" || env.CONNECTIONS_CDP_ENABLED?.toLowerCase() === "true";
   const trustProxy = env.TRUST_PROXY === "1" || env.TRUST_PROXY?.toLowerCase() === "true";
@@ -144,6 +145,7 @@ export async function depsFromEnv(
     ...(replayHours ? { engineReplayWindowMs: replayHours * 3600_000 } : {}),
     // With CLICKHOUSE_URL set, an erasure also deletes the person from ClickHouse.
     ...(erasureSinks ? { erasureSinks } : {}),
+    ...(autoWarehouseErasure ? { autoWarehouseErasure: true } : {}),
     // One JSON line per event. Never request bodies, never credentials.
     log: (line) => process.stdout.write(JSON.stringify(line) + "\n"),
   };

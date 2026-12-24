@@ -2152,7 +2152,12 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
           actionType: "connections.segment.handoff",
           riskTier: "high",
           summary: `Switch Segment handoff for destination ${destId} to ${input.data.to}`,
-          impactPreview: { destination_id: destId, target: input.data.target, to: input.data.to },
+          impactPreview: {
+            destination_id: destId,
+            target: input.data.target,
+            to: input.data.to,
+            ...(input.data.allow_unsettled_rollback ? { allow_unsettled_rollback: true } : {}),
+          },
           ...(auditActor ? { actor: { kind: auditActor.actorKind === "person" ? "person" as const : "agent" as const, id: auditActor.actorId } } : {}),
         },
         runHandoff,
@@ -2167,7 +2172,17 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!w || !UUID_RE.test(id)) return c.json({ error: "not_found" }, 404);
     const parsedHours = parseQueryInt(c.req.query("hours"), { min: 1, max: 24 * 30 });
     if (!parsedHours.ok) return c.json({ error: "invalid_query", detail: "hours must be an integer between 1 and 720" }, 400);
-    const h = await destinationHealth(deps, w.id, id, parsedHours.value ?? 24);
+    const rawSince = c.req.query("since");
+    let since: Date | undefined;
+    if (rawSince !== undefined) {
+      const sinceMs = z.iso.datetime({ offset: true }).safeParse(rawSince).success ? Date.parse(rawSince) : NaN;
+      const nowMs = nowOf(deps).getTime();
+      if (!(sinceMs <= nowMs + 60_000 && sinceMs >= nowMs - 30 * 86_400_000)) {
+        return c.json({ error: "invalid_query", detail: "since must be an ISO-8601 datetime with an offset, at most 60 seconds ahead and 30 days behind the server clock" }, 400);
+      }
+      since = new Date(sinceMs);
+    }
+    const h = await destinationHealth(deps, w.id, id, parsedHours.value ?? 24, since);
     return h ? c.json(h) : c.json({ error: "not_found" }, 404);
   });
 

@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { AudienceIRSchema, simulateJourney, validateJourneyGraph } from "@archwayai/connections-cdp";
-import type { JourneyGraph } from "@archwayai/connections-cdp";
+import { AudienceIRSchema, buildJourneyHoldoutLiftReport, FrequencyCapPolicySchema, simulateJourney, validateJourneyGraph } from "@archwayai/connections-cdp";
+import type { HoldoutArmRevenue, JourneyGraph } from "@archwayai/connections-cdp";
 // Differential oracle: the server's own tracking plan parser. The Studio validator must accept and refuse the same documents.
 import { parseTrackingPlan } from "../../server/src/contracts/rules.ts";
-import type { DestinationHealth, GrowthOverview, InspectedEvent, OrderTrace } from "./api-client.ts";
+import type { DestinationHealth, GrowthOverview, InspectedEvent, JourneyHoldoutLiftResponse, OrderTrace, ProfileDecisionResponse } from "./api-client.ts";
+import {
+  decisionRequest, describeFrequencyCaps, formatDecisionSummary, liftQueryFromForm, signedMinor, STARTER_FREQUENCY_CAPS, summarizeHoldoutLift, validateFrequencyCapDraft,
+} from "./model/experiments-and-caps.ts";
 import {
   addChild, CONDITION_KINDS, emptyAudience, formatValueText, fromAudienceIr, newCondition, newGroup, parseValueText, removeNode, toAudienceIr,
 } from "./model/audience-builder.ts";
@@ -304,5 +307,171 @@ describe("inspector and destination models", () => {
     const ok = replayRange("2026-05-08T12:00:00Z", "2026-05-10T11:00:00Z", now);
     assert.ok(ok.ok);
     assert.deepEqual([ok.from, ok.to, ok.days], ["2026-05-08T12:00:00.000Z", "2026-05-10T11:00:00.000Z", 2]);
+  });
+});
+
+describe("holdout lift summary", () => {
+  const arm = (profiles: number, converters: number, net: number, variance: number): HoldoutArmRevenue =>
+    ({ profiles, converters, grossRevenueMinor: net + 1_000, refundsMinor: 1_000, netRevenueMinor: net, netRevenueVariance: variance });
+  // The real report builder is the oracle: the summary reads what the server sends.
+  const report = (over: { expectedHoldoutShare?: number; cuped?: boolean } = {}) => buildJourneyHoldoutLiftReport({
+    journeyId: "j1", splitNodeId: "split", currency: "USD", windowDays: 30, asOf: "2026-02-01T00:00:00Z", minProfilesPerArm: 100,
+    treatment: arm(4_000, 600, 4_000 * 900, 250_000), holdout: arm(1_000, 100, 1_000 * 600, 250_000),
+    excluded: { suppressed: 3, erased: 1 },
+    ...(over.cuped ? { cuped: { lookbackDays: 30, treatmentPreMean: 500, holdoutPreMean: 505, treatmentPreVariance: 200_000, holdoutPreVariance: 200_000, treatmentCovariance: 150_000, holdoutCovariance: 150_000 } } : {}),
+    ...(over.expectedHoldoutShare !== undefined ? { expectedHoldoutShare: over.expectedHoldoutShare } : {}),
+    sequentialAlpha: 0.05,
+  }) as unknown as JourneyHoldoutLiftResponse;
+
+  it("formats arms and raw lift as signed money in the report currency", () => {
+    const r = report();
+    const s = summarizeHoldoutLift(r);
+    assert.deepEqual(s.arms.map((a) => [a.arm, a.profiles, a.perUser]), [["Treatment", 4_000, "9.00 USD"], ["Holdout", 1_000, "6.00 USD"]]);
+    assert.equal(s.raw.lift, "+3.00 USD");
+    assert.equal(s.raw.lift, signedMinor(r.net_revenue_per_user.absolute_lift_minor, "USD"));
+    assert.equal(s.cuped, null);
+    assert.equal(s.srm.tone, "neutral", "no expected share means SRM was not checked, which is not the same as healthy");
+    assert.match(s.notes.join(" "), /Left out 3 suppressed and 1 erased/);
+  });
+
+  it("shows CUPED variance reduction and the mSPRT verdict", () => {
+    const r = report({ cuped: true, expectedHoldoutShare: 0.2 });
+    const s = summarizeHoldoutLift(r);
+    assert.ok(r.cuped && r.sequential?.net_revenue_per_user);
+    assert.equal(s.cuped!.varianceReduction, `${r.cuped.variance_reduction_pct.toFixed(1)}%`);
+    assert.ok(r.cuped.variance_reduction_pct > 0);
+    assert.equal(s.cuped!.lookbackDays, 30);
+    assert.equal(s.srm.tone, "ok");
+    const seq = r.sequential.net_revenue_per_user;
+    assert.equal(s.sequential.tone, seq.statistically_significant ? "ok" : "neutral");
+    assert.match(s.sequential.badge, seq.statistically_significant ? /safe to stop/ : /keep collecting/);
+    assert.equal(s.sequential.basis, "CUPED-adjusted revenue");
+    assert.equal(s.verdict.tone, r.cuped.statistically_significant ? "ok" : "neutral");
+  });
+
+  it("raises a danger SRM alert and refuses to call the test when assignment is broken", () => {
+    const r = report({ cuped: true, expectedHoldoutShare: 0.5 });
+    assert.equal(r.srm?.detected, true);
+    const s = summarizeHoldoutLift(r);
+    assert.equal(s.srm.tone, "danger");
+    assert.match(s.srm.text, /Sample ratio mismatch: holdout is 20\.0% of profiles, expected 50\.0%/);
+    assert.deepEqual(s.verdict, { tone: "danger", text: "Not trustworthy: sample ratio mismatch." });
+    assert.notEqual(s.sequential.tone, "ok");
+  });
+
+  it("shows neutral not-tested SRM status when total profiles across arms is below 20", () => {
+    const small = buildJourneyHoldoutLiftReport({
+      journeyId: "j1", splitNodeId: "split", currency: "USD", windowDays: 30, asOf: "2026-02-01T00:00:00Z", minProfilesPerArm: 100,
+      treatment: arm(12, 2, 12 * 900, 100), holdout: arm(4, 1, 4 * 600, 100),
+      excluded: { suppressed: 0, erased: 0 }, expectedHoldoutShare: 0.2, sequentialAlpha: 0.05,
+    }) as unknown as JourneyHoldoutLiftResponse;
+    const s = summarizeHoldoutLift(small);
+    assert.equal(s.srm.tone, "neutral");
+    assert.match(s.srm.text, /Sample ratio not tested yet/);
+  });
+
+  it("checks the lift form against the server's bounds", () => {
+    const form = { currency: "usd", windowDays: "30", cupedLookbackDays: "30", expectedHoldoutShare: "", sequentialAlpha: "0.05", splitNodeId: " " };
+    assert.deepEqual(liftQueryFromForm(form), { ok: true, query: { currency: "USD", windowDays: 30, sequentialAlpha: 0.05, cupedLookbackDays: 30 } });
+    assert.deepEqual(liftQueryFromForm({ ...form, cupedLookbackDays: "", expectedHoldoutShare: "0.1", splitNodeId: "split" }),
+      { ok: true, query: { currency: "USD", windowDays: 30, sequentialAlpha: 0.05, expectedHoldoutShare: 0.1, splitNodeId: "split" } });
+    for (const bad of [{ currency: "US" }, { windowDays: "0" }, { windowDays: "1.5" }, { cupedLookbackDays: "400" }, { expectedHoldoutShare: "1" }, { sequentialAlpha: "0.5" }]) {
+      assert.equal(liftQueryFromForm({ ...form, ...bad }).ok, false, JSON.stringify(bad));
+    }
+  });
+});
+
+describe("frequency cap draft validation", () => {
+  const rule = { id: "r1", scope: "email", maxSends: 2, windowSec: 86_400 };
+  const drafts: unknown[] = [
+    STARTER_FREQUENCY_CAPS,
+    { rules: [] },
+    { rules: [rule], cooldownSec: { sms: 60 }, quietHours: { startHour: 22, endHour: 8, timezone: "Europe/Berlin" } },
+    { rules: [rule], quietHours: { startHour: 0, endHour: 23, timezone: "UTC" } },
+    { rules: [{ ...rule, allowTransactionalOverride: true }] },
+    { rules: [rule, { ...rule }] },
+    { rules: [{ ...rule, scope: "fax" }] },
+    { rules: [{ ...rule, maxSends: 0 }] },
+    { rules: [{ ...rule, maxSends: 10_001 }] },
+    { rules: [{ ...rule, maxSends: 1.5 }] },
+    { rules: [{ ...rule, windowSec: 0 }] },
+    { rules: [{ ...rule, windowSec: 366 * 86_400 + 1 }] },
+    { rules: [{ ...rule, id: "-bad" }] },
+    { rules: [{ ...rule, extra: 1 }] },
+    { rules: [{ ...rule, allowTransactionalOverride: "yes" }] },
+    { rules: Array.from({ length: 51 }, (_, i) => ({ ...rule, id: `r${i}` })) },
+    { rules: [rule], cooldownSec: { fax: 60 } },
+    { rules: [rule], cooldownSec: { email: 0 } },
+    { rules: [rule], quietHours: { startHour: 5, endHour: 5, timezone: "UTC" } },
+    { rules: [rule], quietHours: { startHour: 24, endHour: 5, timezone: "UTC" } },
+    { rules: [rule], quietHours: { startHour: 22, endHour: 8, timezone: "Mars/Base" } },
+    { rules: [rule], quietHours: { startHour: 22, endHour: 8, timezone: "Europe/Berlin", extra: true } },
+    { rules: "none" },
+    { rules: [rule], extra: true },
+    {},
+  ];
+
+  it("accepts and refuses exactly what the server's policy schema does", () => {
+    for (const draft of drafts) {
+      const server = FrequencyCapPolicySchema.safeParse({ workspaceId: "00000000-0000-4000-8000-000000000001", ...(draft as object) }).success;
+      assert.equal(validateFrequencyCapDraft(JSON.stringify(draft)).ok, server, JSON.stringify(draft).slice(0, 120));
+    }
+  });
+
+  it("lists every problem, not just the first", () => {
+    const r = validateFrequencyCapDraft(JSON.stringify({ rules: [rule, { ...rule, maxSends: 0 }], quietHours: { startHour: 5, endHour: 5, timezone: "Mars/Base" } }));
+    assert.deepEqual(r.ok ? [] : r.errors, [
+      "Rule 2: id r1 is used twice. Rule ids must be unique.",
+      "Rule 2: maxSends is a whole number from 1 to 10000.",
+      "quietHours needs distinct start and end hours.",
+      "quietHours.timezone is an IANA timezone, such as Europe/Berlin (got Mars/Base).",
+    ]);
+    const broken = validateFrequencyCapDraft("{");
+    assert.match(broken.ok ? "" : broken.errors[0]!, /^Not valid JSON/);
+  });
+
+  it("reads a policy back in plain words", () => {
+    assert.deepEqual(describeFrequencyCaps(STARTER_FREQUENCY_CAPS), [
+      "all-daily: at most 3 all channels sends per 1d",
+      "sms-weekly: at most 2 sms sends per 7d",
+      "cooldown: 1h after the last all channels send",
+      "quiet hours: 21:00 to 08:00 America/New_York",
+    ]);
+  });
+});
+
+describe("profile decision summary", () => {
+  const resolved = (over: Partial<Extract<ProfileDecisionResponse, { status: "resolved" }>> = {}): ProfileDecisionResponse => ({
+    status: "resolved", as_of: "2026-01-02T00:00:00Z", profile_id: "p1", matched_by: { id_type: "email_hash", id_value_norm: "ab".repeat(32) },
+    traits: { tier: "gold" }, scores: { p_alive: 0.4 }, audiences: [{ audience_id: "a1", name: "VIP" }, { audience_id: "a2", name: null }],
+    holdouts: [{ journey_id: "j1", split_node_id: "s", arm: "control", is_holdout: true, assigned_at: "2026-01-01T00:00:00Z" }],
+    consent: { sms: "subscribed", email: "unsubscribed" }, cache: { hit: true }, ...over,
+  });
+
+  it("summarizes a resolved decision without the matched identifier value", () => {
+    const s = formatDecisionSummary(resolved());
+    assert.deepEqual([s.status, s.statusTone, s.cache, s.cacheTone, s.profileId, s.matchedBy, s.audienceCount], ["resolved", "ok", "HIT", "ok", "p1", "email_hash", 2]);
+    assert.deepEqual(s.audiences.map((a) => a.name), ["VIP", "a2"]);
+    assert.deepEqual(s.holdouts.map((h) => h.label), ["holdout · control"]);
+    assert.deepEqual(s.consent.map((c) => [c.channel, c.status, c.tone]), [["email", "unsubscribed", "warn"], ["sms", "subscribed", "ok"]]);
+    assert.equal(JSON.stringify(s).includes("ab".repeat(32)), false);
+  });
+
+  it("calls out suppression, erasure, misses and cache misses", () => {
+    const suppressed = formatDecisionSummary(resolved({ consent: { email: "suppressed" }, cache: { hit: false } }));
+    assert.deepEqual([suppressed.status, suppressed.statusTone, suppressed.cache, suppressed.statusText], ["suppressed", "warn", "MISS", "Resolved, but suppressed on email."]);
+    const erased = formatDecisionSummary({ status: "erased", as_of: "2026-01-02T00:00:00Z", profile_id: "p1" });
+    assert.deepEqual([erased.status, erased.statusTone, erased.cache, erased.audienceCount], ["erased", "danger", "MISS", 0]);
+    const missing = formatDecisionSummary({ status: "not_found", as_of: "2026-01-02T00:00:00Z" });
+    assert.deepEqual([missing.status, missing.profileId, missing.cache], ["not_found", null, "MISS"]);
+  });
+
+  it("builds the strict request body the decision route accepts", () => {
+    assert.deepEqual(decisionRequest("user_id", " u-42 ", { bypassCache: false }), { ok: true, input: { customer_id: "u-42" } });
+    assert.deepEqual(decisionRequest("email", "ada@example.com", { bypassCache: true }), { ok: true, input: { email: "ada@example.com", bypass_cache: true } });
+    assert.deepEqual(decisionRequest("profile_id", "9F0C0C3E-0000-4000-8000-000000000001", { bypassCache: false }), { ok: true, input: { profile_id: "9F0C0C3E-0000-4000-8000-000000000001" } });
+    for (const [lookup, value] of [["profile_id", "p1"], ["email", "ada"], ["phone", "123"], ["user_id", ""], ["user_id", "x".repeat(129)]] as const) {
+      assert.equal(decisionRequest(lookup, value, { bypassCache: false }).ok, false, `${lookup} ${value}`);
+    }
   });
 });

@@ -115,6 +115,8 @@ export const JourneyNodeSchema = z.discriminatedUnion("type", [
     type: z.literal("send_message"),
     channel: z.enum(["email", "sms", "push", "in_app_modal", "in_app_feed"]),
     templateVersionId: z.string().min(1),
+    /** When true, bypasses frequency cap rules with `allowTransactionalOverride: true` and does not count against them. */
+    transactional: z.boolean().optional(),
     next: z.string().nullable(),
   }),
   z.object({

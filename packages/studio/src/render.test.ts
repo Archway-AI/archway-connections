@@ -11,6 +11,26 @@ import { STUDIO_TABS } from "./tabs.ts";
 
 const SRC = fileURLToPath(new URL(".", import.meta.url));
 
+const JOURNEY = "6d1f7a2e-0000-4000-8000-0000000000aa";
+const LIFT_WITH_SRM = {
+  journey_id: JOURNEY, split_node_id: "split", currency: "USD", window_days: 30, as_of: "2026-02-01T00:00:00Z", engine: "wasm",
+  primary_metric: "net_revenue_per_user", min_profiles_per_arm: 100,
+  arms: {
+    treatment: { profiles: 1900, converters: 190, conversion_rate: 0.1, gross_revenue_minor: 400_000, refunds_minor: 20_000, net_revenue_minor: 380_000, net_revenue_per_user_minor: 200 },
+    holdout: { profiles: 100, converters: 8, conversion_rate: 0.08, gross_revenue_minor: 15_000, refunds_minor: 0, net_revenue_minor: 15_000, net_revenue_per_user_minor: 150 },
+  },
+  conversion: { absolute_lift: 0.02, relative_lift_pct: 25, ci95: [0.001, 0.04], z: 2.1, p_value: 0.03, statistically_significant: false },
+  net_revenue_per_user: { absolute_lift_minor: 50, relative_lift_pct: 33.3, ci95_minor: [5, 95], t: 2.2, df: 140, p_value: 0.03, statistically_significant: false },
+  incremental_net_revenue_minor: 95_000, incremental_net_revenue_ci95_minor: [9_500, 180_500],
+  statistically_significant: false, insufficient_sample: false, warnings: ["srm_detected"], excluded_profiles: { suppressed: 2, erased: 1 },
+  srm: { expected_holdout_share: 0.1, observed_holdout_share: 0.05, chi_squared: 55.6, p_value: 0.00001, detected: true },
+  cuped: {
+    lookback_days: 30, theta: 0.61, variance_reduction_pct: 38, adjusted_lift_minor: 48, adjusted_relative_lift_pct: 31.8, adjusted_ci95_minor: [12, 84],
+    t: 2.6, df: 150, p_value: 0.01, statistically_significant: false, incremental_net_revenue_minor: 91_200, incremental_net_revenue_ci95_minor: [22_800, 159_600],
+  },
+  sequential: { method: "msprt", alpha: 0.05, revenue_basis: "cuped", conversion: null, net_revenue_per_user: { mixing_variance: 900, always_valid_p_value: 0.02, confidence_sequence_minor: [3, 93], statistically_significant: true } },
+};
+
 function cspOf(headers: Record<string, string> | Headers): Map<string, string> {
   const policy = headers instanceof Headers ? headers.get("content-security-policy") : headers["Content-Security-Policy"];
   return new Map(policy!.split(";").map((d) => d.trim()).map((d) => {
@@ -266,7 +286,19 @@ describe("the page script in a browser-like DOM", () => {
       [`${W}/cdp/lists`]: { lists: [] },
       [`${W}/cdp/audience-syncs`]: [],
       [`${W}/cdp/cohort-outbox`]: { counts: { pending: 0, leased: 0, delivered: 0, dead_letter: 0 }, rows: [] },
-      [`${W}/cdp/journeys`]: { journeys: [] },
+      [`${W}/cdp/journeys`]: { journeys: [{ journey_id: JOURNEY, name: "Winback", status: "active", updated_at: "2026-01-01T00:00:00Z", latest_version_num: 2, active_runs: 4 }] },
+      [`${W}/cdp/journeys/${JOURNEY}/runs`]: { journey_id: JOURNEY, runs: [] },
+      [`${W}/cdp/journeys/${JOURNEY}/lift`]: LIFT_WITH_SRM,
+      [`${W}/cdp/profiles/decision`]: {
+        status: "resolved", as_of: "2026-01-02T00:00:00Z", profile_id: "9f0c0c3e-0000-4000-8000-000000000001",
+        matched_by: { id_type: "email_hash", id_value_norm: "ab".repeat(32) }, traits: { tier: hostile }, scores: { p_alive: 0.42 },
+        audiences: [{ audience_id: "a1", name: "VIP" }],
+        holdouts: [{ journey_id: JOURNEY, split_node_id: "split", arm: "control", is_holdout: true, assigned_at: "2026-01-01T00:00:00Z" }],
+        consent: { email: "suppressed", sms: "subscribed" }, cache: { hit: true },
+      },
+      "/admin/v1/sources/connectors": { connectors: [{ provider: "stripe", label: "Stripe", version: 1, signature: { scheme: "stripe_v1", headers: ["stripe-signature"], encoding: "hex", timestamp: "header", toleranceSec: 300 }, events: [{ topic: "invoice.paid", eventName: "invoice_paid", type: "track", description: hostile }], consent: [] }] },
+      [`${W}/sources/connectors/stripe/preview`]: { provider: "stripe", mapped: { ok: true, events: [{ event_name: "invoice_paid", type: "track", occurred_at: "2026-01-01T00:00:00Z", idempotency_key: null, properties: {}, trait_keys: ["email"], consent: null, canonical_issues: [] }], ignored: [] }, signature: { checked: false }, writes: 0 },
+      [`${W}/sources/connectors/stripe/replay-plan`]: { mode: "dry_run", provider: "stripe", source_id: "s1", plan: { emit: [{ idempotency_key: "c".repeat(64), event_name: "invoice_paid", position: { timestamp: "2026-01-01T00:00:00Z", id: "c".repeat(64) } }], suppressed: [], deferred: 0, unmapped: [] }, checkpoint: { version: 1 }, checkpoint_digest: "d".repeat(64), ingest: null },
     };
     let cdpOn = true;
     const windowListeners = new Map<string, Listener[]>();
@@ -286,8 +318,10 @@ describe("the page script in a browser-like DOM", () => {
       fetch: async (url: string, init: RequestInit) => {
         requests.push({ url, init });
         const path = url.split("?")[0]!;
-        const known = Object.hasOwn(answers, path) && (cdpOn || !path.includes("/cdp/"));
-        return new Response(JSON.stringify(known ? answers[path] : { error: "not_found" }), { status: known ? 200 : 404, headers: { "content-type": "application/json" } });
+        // A method-specific answer ("PUT /path") wins over the path's answer.
+        const key = Object.hasOwn(answers, `${init.method} ${path}`) ? `${init.method} ${path}` : path;
+        const known = Object.hasOwn(answers, key) && (cdpOn || !path.includes("/cdp/"));
+        return new Response(JSON.stringify(known ? answers[key] : { error: "not_found" }), { status: known ? 200 : 404, headers: { "content-type": "application/json" } });
       },
     };
     const context = vm.createContext(sandbox);
@@ -323,11 +357,11 @@ describe("the page script in a browser-like DOM", () => {
     // Every surface renders against the API without an error, and API text stays text everywhere.
     const statusLine = all(root, (e) => e.getAttribute("role") === "status")[0]!;
     const expectations: Record<string, RegExp> = {
-      inspector: /Live events[\s\S]*Order trace/,
+      inspector: /Live events[\s\S]*Order trace[\s\S]*Profile Decision API[\s\S]*Source connectors \(preview & replay\)[\s\S]*invoice_paid/,
       destinations: /Ads[\s\S]*circuit open[\s\S]*Reconciliation and signal quality/,
       governance: /Tracking plan[\s\S]*Contract violations[\s\S]*Consent audit[\s\S]*Erasure requests/,
       audiences: /Audience builder[\s\S]*audience-ir\/1[\s\S]*sync blocked[\s\S]*Static lists[\s\S]*Cohort sync outbox/,
-      journeys: /Journey canvas[\s\S]*30-day virtual clock/,
+      journeys: /Journey canvas[\s\S]*30-day virtual clock[\s\S]*Holdout lift \(CUPED · mSPRT · SRM\)[\s\S]*Frequency caps & quiet hours[\s\S]*does not serve frequency caps yet/,
     };
     for (const tab of tabs) {
       tab.fire("click");
@@ -339,6 +373,95 @@ describe("the page script in a browser-like DOM", () => {
       assert.equal(all(root, (e) => e.tagName === "IMG").length, 0);
     }
     assert.equal(all(root, (e) => e.tagName === "G" && e.className.startsWith("tile")).length, 13, "the sample journey draws 13 tiles");
+
+    const buttonNamed = (label: string, scope: FakeNode = body) => all(scope, (e) => e.tagName === "BUTTON" && e.textContent === label)[0]!;
+    const labelled = (label: string) => all(root, (e) => e.getAttribute("aria-label") === label)[0]!;
+    const sent = (suffix: string) => requests.filter((r) => r.url.split("?")[0]!.endsWith(suffix));
+    const openTab = async (name: string) => {
+      tabs.find((t) => t.getAttribute("data-tab") === name)!.fire("click");
+      await settle();
+    };
+
+    // Frequency caps on a server without the routes: the editor still validates, and the server buttons are off.
+    assert.match(labelled("Frequency cap policy JSON").value, /"all-daily"/, "the starter draft fills the editor");
+    assert.equal(buttonNamed("Save policy").disabled, true);
+    const editor = labelled("Frequency cap policy JSON");
+    editor.value = JSON.stringify({ rules: [{ id: "a", scope: "fax", maxSends: 0, windowSec: 60 }], quietHours: { startHour: 5, endHour: 5, timezone: "Mars/Base" } });
+    editor.fire("input");
+    assert.match(text(), /scope is one of[\s\S]*maxSends is a whole number[\s\S]*distinct start and end hours[\s\S]*IANA timezone/);
+
+    // Holdout lift for the selected saved journey, with the SRM alarm raised.
+    all(root, (e) => e.tagName === "TR" && e.textContent.includes("Winback"))[0]!.fire("click");
+    await settle();
+    buttonNamed("Measure lift").fire("click");
+    await settle();
+    const [lift] = sent("/lift");
+    assert.equal(new URL(lift!.url, "https://x").search, "?currency=USD&windowDays=30&sequentialAlpha=0.05&cupedLookbackDays=30");
+    assert.match(text(), /Sample ratio mismatch: holdout is 5\.0% of profiles, expected 10\.0%/);
+    assert.equal(all(root, (e) => e.getAttribute("role") === "alert").length, 1, "SRM is announced as an alert");
+    assert.match(text(), /mSPRT significant at α=0\.05, but SRM voids it[\s\S]*void \(SRM\)[\s\S]*Variance reduction38\.0%/);
+    assert.doesNotMatch(statusLine.textContent, /Could not/);
+
+    // The same view against a server that serves frequency caps: load, save, dry-run and a confirmed delete.
+    const caps = `${W}/cdp/frequency-caps`;
+    const saved = { workspaceId: "ws", rules: [{ id: "email-daily", scope: "email", maxSends: 1, windowSec: 86_400 }] };
+    answers[caps] = { policy: saved };
+    answers[`PUT ${caps}`] = { policy: saved };
+    answers[`DELETE ${caps}`] = { deleted: true };
+    answers[`${caps}/evaluate`] = { verdict: { allowed: false, reason: "channel_cap", retryAfterSec: 3_600, matchedRuleId: "email-daily" }, policy_applied: true, prior_send_count: 2, at: "2026-01-15T12:00:00Z" };
+    await openTab("journeys");
+    assert.match(text(), /The saved workspace policy[\s\S]*email-daily: at most 1 email send per 1d/);
+    buttonNamed("Save policy").fire("click");
+    await settle();
+    assert.deepEqual(JSON.parse(String(sent("/frequency-caps").find((r) => r.init.method === "PUT")!.init.body)), saved);
+    buttonNamed("Dry-run this draft").fire("click");
+    await settle();
+    const evaluation = JSON.parse(String(sent("/frequency-caps/evaluate")[0]!.init.body)) as { policy: unknown; channel: string; at: string; prior_sends: unknown[] };
+    assert.deepEqual(evaluation.policy, saved, "the dry run tests the draft in the editor");
+    assert.equal(evaluation.channel, "email");
+    assert.equal(evaluation.at, "2026-01-15T12:00:00Z");
+    assert.equal(evaluation.prior_sends.length, 2);
+    assert.match(text(), /blocked: channel_cap[\s\S]*rule email-daily/);
+    buttonNamed("Delete policy").fire("click");
+    assert.equal(sent("/frequency-caps").some((r) => r.init.method === "DELETE"), false, "nothing is deleted before the operator confirms");
+    buttonNamed("Delete", body).fire("click");
+    await settle();
+    assert.equal(sent("/frequency-caps").filter((r) => r.init.method === "DELETE").length, 1);
+    assert.equal(statusLine.textContent, "Frequency caps deleted.");
+
+    // Profile Decision API: the identifier goes only into the POST body and is cleared from the form.
+    await openTab("inspector");
+    const lookup = all(root, (e) => e.tagName === "SELECT" && e.children.some((o) => o.getAttribute("value") === "user_id"))[0]!;
+    lookup.value = "email";
+    lookup.fire("change");
+    const identifier = labelled("Identifier");
+    identifier.value = "ada@example.com";
+    buttonNamed("Decide").fire("click");
+    await settle();
+    const [decision] = sent("/cdp/profiles/decision");
+    assert.equal(decision!.init.method, "POST");
+    assert.deepEqual(JSON.parse(String(decision!.init.body)), { email: "ada@example.com" });
+    assert.equal(identifier.value, "");
+    assert.equal(requests.some((r) => r.url.includes("ada@example")), false, "no identifier in any URL");
+    assert.equal(text().includes("ada@example.com"), false, "the identifier is not echoed on the page");
+    assert.match(text(), /suppressed[\s\S]*cache HIT[\s\S]*Resolved, but suppressed on email[\s\S]*email_hash[\s\S]*VIP[\s\S]*holdout · control[\s\S]*email: suppressed/);
+    assert.ok(text().includes(hostile), "trait values stay text");
+
+    // Source connectors: preview and a dry-run plan, never a live replay.
+    buttonNamed("Preview mapping").fire("click");
+    await settle();
+    const [preview] = sent("/sources/connectors/stripe/preview");
+    assert.equal((JSON.parse(String(preview!.init.body)) as { payload: { type: string } }).payload.type, "invoice.paid");
+    assert.match(text(), /writes 0[\s\S]*1 event\(s\)/);
+    buttonNamed("Dry-run replay plan").fire("click");
+    await settle();
+    const plan = JSON.parse(String(sent("/replay-plan")[0]!.init.body)) as { mode: string; source_id: string; deliveries: unknown[] };
+    assert.equal(plan.mode, "dry_run");
+    assert.equal(plan.source_id, "s1");
+    assert.equal(plan.deliveries.length, 1);
+    assert.match(text(), /Would emit1[\s\S]*nothing ingested|nothing ingested[\s\S]*Would emit1/);
+    assert.equal(statusLine.textContent, "");
+    assert.equal(all(root, (e) => e.tagName === "IMG").length, 0);
 
     cdpOn = false;
     tabs.find((t) => t.getAttribute("data-tab") === "audiences")!.fire("click");

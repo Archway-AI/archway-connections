@@ -195,6 +195,30 @@ describe("circuit breaker", () => {
     assert.equal((await runtimeOf("bad"))?.breakerState ?? "closed", "closed");
     assert.equal((await rowsOf("bad")).filter((r) => r.status === "dropped").length, 6);
   });
+
+  it("honors half-open probe and claim limits after ANALYZE deliveries populates small-table stats", async () => {
+    await only("bad", "good");
+    for (let i = 0; i < 12; i++) await post(`brka_${String(i).padStart(5, "0")}`);
+    t.vendor.respond = (req) => (urlType(req) === "bad" ? { status: 503 } : { status: 200 });
+    const first = await runWorkerOnce(t.deps, { breaker });
+    assert.equal(first.delivered, 12);
+    assert.equal((await runtimeOf("bad"))!.breakerState, "open");
+
+    // Force PG18 planner stats on a small deliveries table so an unmaterialized IN (SELECT ... LIMIT n FOR UPDATE SKIP LOCKED)
+    // would degrade to a Nested Loop Semi Join and re-run LockRows per outer tuple, claiming far more than LIMIT.
+    await t.db.execute(sql`analyze deliveries`);
+
+    t.vendor.respond = () => ({ status: 200 });
+    clock = new Date(Date.now() + 40 * 60_000);
+    const probe = await runWorkerOnce(t.deps, { breaker });
+    assert.equal(probe.claimed, 1, "half-open probe claims strictly one row after ANALYZE");
+    assert.equal(probe.delivered, 1);
+    assert.equal((await runtimeOf("bad"))!.breakerState, "closed");
+
+    const capped = await runWorkerOnce(t.deps, { breaker, limit: 2 });
+    assert.equal(capped.claimed, 2, "explicit claim limit holds after ANALYZE");
+    assert.equal(capped.delivered, 2);
+  });
 });
 
 describe("per-person order", () => {

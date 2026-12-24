@@ -169,6 +169,13 @@
       "when": 1798344000000,
       "tag": "0028_cdp_identities_lower_uuid_idx",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1798430400000,
+      "tag": "0029_frequency_caps_and_stripe_idx",
+      "breakpoints": true
     }
   ]
 }

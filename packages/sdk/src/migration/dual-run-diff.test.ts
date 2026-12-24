@@ -337,6 +337,8 @@ describe("synthesizeCutoverPlan", () => {
     });
     const orders = bundle.phases.flatMap((p) => p.steps.map((s) => s.order));
     assert.deepEqual(orders, orders.map((_, i) => i + 1));
+    const healthApis = bundle.phases.flatMap((p) => p.steps).filter((s) => s.api?.includes("/health")).map((s) => s.api!.split("/health")[1]);
+    assert.deepEqual(healthApis, ["?hours=1", "?hours=1", "?hours=1&since={canary switch time}", "?hours=1&since={handoff switch time}"]);
     assert.deepEqual(bundle.phases[1]!.steps[1]!.body, { soak_minutes: 30, auto_rollback_triggers: ["delivery_error_rate_ppm", "revenue_drift_ppm", "missing_event_ppm", "consent_gate_violations"] });
     assert.deepEqual(bundle.rollback_plan.steps.map((s) => [s.order, s.action, s.decision_card]), [[1, "rollback_handoff", true], [2, "disable_direct", true]]);
     assert.deepEqual(bundle.rollback_plan.auto_rollback_triggers, ready.auto_rollback_triggers);
@@ -388,6 +390,8 @@ else if (path.includes("/health")) {
     out({ success_rate: null, counts: {}, queue: { pending: 0, in_flight: 0 }, needs_reauth: false, paused: false });
   } else if (id === process.env.STUB_RETRY_ONLY && calls > 1) {
     out({ success_rate: null, counts: { pending: 12 }, queue: { pending: 12, in_flight: 0 }, needs_reauth: false, paused: false });
+  } else if (id === process.env.STUB_QUEUED && calls > 1) {
+    out({ success_rate: 1, counts: { delivered: 10, pending: 30, in_flight: 10 }, queue: { pending: 30, in_flight: 10 }, needs_reauth: false, paused: false });
   } else if (id === process.env.STUB_UNHEALTHY && calls > 1) {
     out({ success_rate: 0.5, counts: { delivered: 5, dead: 5 }, queue: { pending: 0, in_flight: 0 }, needs_reauth: false, paused: false });
   } else if (calls === 1) {
@@ -402,14 +406,18 @@ else if (method === "PATCH") out({ id: path.split("/")[2] });
 else process.exit(22);
 `;
 
-    function run(opts: { unhealthy?: string; emptyHealth?: string; retryOnly?: string; soakMinutes?: number } = {}): { status: number | null; calls: { method: string; path: string; body?: Record<string, string | boolean> }[]; log: string } {
+    function run(opts: { unhealthy?: string; emptyHealth?: string; retryOnly?: string; queued?: string; soakMinutes?: number; maxQueuedRatio?: number } = {}): { status: number | null; calls: { method: string; path: string; body?: Record<string, string | boolean> }[]; log: string } {
       const dir = mkdtempSync(join(tmpdir(), "cutover-script-"));
       try {
         writeFileSync(join(dir, "curl"), STUB_CURL);
         writeFileSync(join(dir, "sleep"), "#!/bin/sh\nexit 0\n");
         chmodSync(join(dir, "curl"), 0o755);
         chmodSync(join(dir, "sleep"), 0o755);
-        const script = synth(ready, { canary_pct: 50, ...(opts.soakMinutes ? { soak_minutes: opts.soakMinutes } : {}) }).one_command_script!;
+        const script = synth(ready, {
+          canary_pct: 50,
+          ...(opts.soakMinutes ? { soak_minutes: opts.soakMinutes } : {}),
+          ...(opts.maxQueuedRatio !== undefined ? { max_queued_ratio: opts.maxQueuedRatio } : {}),
+        }).one_command_script!;
         writeFileSync(join(dir, "cutover.sh"), script);
         const log = join(dir, "calls.ndjson");
         writeFileSync(log, "");
@@ -420,6 +428,7 @@ else process.exit(22);
             ...(opts.unhealthy ? { STUB_UNHEALTHY: opts.unhealthy } : {}),
             ...(opts.emptyHealth ? { STUB_EMPTY_HEALTH: opts.emptyHealth } : {}),
             ...(opts.retryOnly ? { STUB_RETRY_ONLY: opts.retryOnly } : {}),
+            ...(opts.queued ? { STUB_QUEUED: opts.queued } : {}),
           },
         });
         const text = readFileSync(log, "utf8");
@@ -428,8 +437,13 @@ else process.exit(22);
         rmSync(dir, { recursive: true, force: true });
       }
     }
+    /** Calls in order, with each `since` value replaced by `<since>`. `sinceOf` reads the real value. */
     const summary = (calls: ReturnType<typeof run>["calls"]) =>
-      calls.map((c) => `${c.method} ${c.path}${c.body?.to ? ` to=${c.body.to}` : ""}${c.body?.revision ? " apply" : ""}${c.body?.enabled !== undefined ? ` enabled=${c.body.enabled}` : ""}`);
+      calls.map((c) => `${c.method} ${c.path.replace(/since=[^&]+/, "since=<since>")}${c.body?.to ? ` to=${c.body.to}` : ""}${c.body?.revision ? " apply" : ""}${c.body?.enabled !== undefined ? ` enabled=${c.body.enabled}` : ""}`);
+    const sinceOf = (path: string) => {
+      const raw = new URL(path, "http://x").searchParams.get("since");
+      return raw === null ? null : Date.parse(raw);
+    };
 
     it("runs the canary, soak, handoff and verify in order and keeps the key off argv", () => {
       const res = run();
@@ -441,11 +455,48 @@ else process.exit(22);
         "GET /config/export", "GET /destinations", "GET /destinations", "GET /destinations",
         `GET /destinations/${meta}/health?hours=1`, `GET /destinations/${ga4}/health?hours=1`,
         `PATCH /destinations/${meta} enabled=true`,
-        `GET /destinations/${meta}/health?hours=1`,
+        `GET /destinations/${meta}/health?hours=1&since=<since>`,
         `POST /destinations/${relay}/segment-handoff to=direct`, `POST /destinations/${relay}/segment-handoff to=direct apply`,
-        `GET /destinations/${meta}/health?hours=1`, `GET /destinations/${ga4}/health?hours=1`,
+        `GET /destinations/${meta}/health?hours=1&since=<since>`, `GET /destinations/${ga4}/health?hours=1&since=<since>`,
       ]);
       assert.equal(res.log.includes(KEY), false);
+    });
+
+    it("windows each post-soak health check from its own wave's switch time with ?since=", () => {
+      const started = Date.now();
+      const res = run();
+      assert.equal(res.status, 0, res.log);
+      const health = res.calls.filter((c) => c.path.includes("/health"));
+      assert.deepEqual(health.slice(0, 2).map((c) => sinceOf(c.path)), [null, null], "preflight checks the plain hours window");
+      const post = health.slice(2);
+      assert.ok(post.every((c) => /&since=\d{4}-\d{2}-\d{2}T\d{2}%3A\d{2}%3A\d{2}\.\d{3}Z$/.test(c.path)), "since is a URI-encoded ISO timestamp");
+      const [canarySoak, canaryVerify, handoffVerify] = post.map((c) => sinceOf(c.path)!);
+      assert.equal(canaryVerify, canarySoak, "the canary keeps its canary switch time through verify");
+      assert.ok(canarySoak! >= started && handoffVerify! >= canarySoak!, "handoff targets count from the later handoff switch");
+      const enable = res.calls.findIndex((c) => c.method === "PATCH");
+      const preview = res.calls.findIndex((c) => c.path.endsWith("/segment-handoff"));
+      assert.ok(enable > 0 && preview > enable, "switch times are taken right before each wave");
+    });
+
+    it("fails closed and rolls back when the post-soak queued share exceeds max_queued_ratio", () => {
+      const meta = "33333333-3333-4333-8333-333333333333";
+      const res = run({ queued: meta });
+      assert.notEqual(res.status, 0);
+      assert.match(res.log, /queued ratio 0\.8000 > max_queued_ratio 0\.5 \(queued=40, settled=10\)/);
+      assert.match(res.log, /rolling back 1 target/);
+      const calls = summary(res.calls);
+      assert.equal(calls.some((c) => c.includes("segment-handoff")), false);
+      assert.equal(calls.at(-1), `PATCH /destinations/${meta} enabled=false`);
+
+      const tolerant = run({ queued: meta, maxQueuedRatio: 0.9 });
+      assert.equal(tolerant.status, 0, tolerant.log);
+    });
+
+    it("bakes max_queued_ratio into the script and rejects ratios outside 0..1", () => {
+      assert.ok(synth(ready).one_command_script!.includes("\nMAX_QUEUED_RATIO=0.5\n"));
+      assert.ok(synth(ready, { max_queued_ratio: 0.25 }).one_command_script!.includes("\nMAX_QUEUED_RATIO=0.25\n"));
+      assert.throws(() => synth(ready, { max_queued_ratio: 1.5 }));
+      assert.throws(() => synth(ready, { max_queued_ratio: -0.1 }));
     });
 
     it("rolls the canary back when its health breaches the error-rate trigger", () => {
@@ -453,7 +504,7 @@ else process.exit(22);
       const res = run({ unhealthy: meta });
       assert.notEqual(res.status, 0);
       const calls = summary(res.calls);
-      assert.deepEqual(calls.slice(-3), [`PATCH /destinations/${meta} enabled=true`, `GET /destinations/${meta}/health?hours=1`, `PATCH /destinations/${meta} enabled=false`]);
+      assert.deepEqual(calls.slice(-3), [`PATCH /destinations/${meta} enabled=true`, `GET /destinations/${meta}/health?hours=1&since=<since>`, `PATCH /destinations/${meta} enabled=false`]);
       assert.equal(calls.some((c) => c.includes("segment-handoff")), false);
       assert.match(res.log, /rolling back 1 target/);
     });
@@ -477,7 +528,7 @@ else process.exit(22);
       const res = run({ soakMinutes: 180 });
       assert.equal(res.status, 0, res.log);
       const healthCalls = res.calls.filter((c) => c.path.includes("/health"));
-      assert.ok(healthCalls.length > 0 && healthCalls.every((c) => c.path.endsWith("/health?hours=3")));
+      assert.ok(healthCalls.length > 0 && healthCalls.every((c) => /\/health\?hours=3(&since=[^&]+)?$/.test(c.path)));
     });
   });
 });

@@ -2,13 +2,19 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { describe, it } from "node:test";
+import { DECLARATIVE_SOURCE_CONNECTORS, mapConnectorWebhook } from "@archwayai/connections-sdk";
+import type { ConnectorMappedEvent } from "@archwayai/connections-sdk";
+import { STUDIO_CONNECTOR_SAMPLES } from "@archwayai/connections-studio";
 import { EventEnvelope } from "@archwayai/connections-spec";
+import { getTableColumns } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
 import { Hono } from "hono";
+import * as schema from "../src/db/schema.ts";
 import type { Deps } from "../src/deps.ts";
 import type { SourceRow } from "../src/ingest.ts";
 import { seal } from "../src/secrets.ts";
 import { mountSourceConnectorRoutes } from "../src/sources/connector-routes.ts";
-import { canonicalConnectorEvent, connectorAad, planConnectorReplay } from "../src/sources/connector-runtime.ts";
+import { canonicalConnectorEvent, connectorAad, planConnectorReplay, reconcileStripeAfterIngest } from "../src/sources/connector-runtime.ts";
 import type { CanonicalConnectorEvent, ConnectorIngestStatus, ConnectorStore } from "../src/sources/connector-runtime.ts";
 import { webhookAad } from "../src/sources/providers.ts";
 
@@ -21,7 +27,7 @@ const WS = "11111111-1111-4111-8111-111111111111";
 const OTHER_WS = "22222222-2222-4222-8222-222222222222";
 const EMAIL = "grace.hopper@example.com";
 const PHONE = "+14155550199";
-const providers = ["stripe", "hubspot", "recharge"] as const;
+const providers = ["stripe", "hubspot", "recharge", "klaviyo", "attentive", "gorgias"] as const;
 
 function sourceRow(provider: typeof providers[number], over: Partial<SourceRow> = {}): SourceRow {
   const id = over.id ?? randomUUID();
@@ -82,7 +88,7 @@ function assertScrubbed(t: ReturnType<typeof setup>, rows: SourceRow[]) {
 }
 
 describe("connector catalog and admin auth", () => {
-  it("lists the three connector specs without secrets, only to an admin", async () => {
+  it("lists all six connector specs without secrets, only to an admin", async () => {
     const t = setup();
     assert.equal((await t.request("/admin/v1/sources/connectors")).status, 401);
     const res = await t.request("/admin/v1/sources/connectors", { headers: { authorization: `Bearer ${ADMIN}` } });
@@ -309,5 +315,237 @@ describe("canonical events", () => {
     });
     assert.equal(EventEnvelope.safeParse(e.event).success, true);
     assert.equal((e.event.identity as { user_id: unknown }).user_id, null);
+  });
+});
+
+// Post-commit Stripe reconciliation against a fake pg client under the real Drizzle session. It holds `events` rows only and records
+// every statement, so the tests can read the lock order and the stored rows. Unknown statements return no rows.
+type EventRow = typeof schema.events.$inferSelect;
+const eventColumnKeys = new Map(Object.entries(getTableColumns(schema.events)).map(([key, col]) => [col.name, key as keyof EventRow]));
+
+function fakeEventsDb(rows: EventRow[], hooks: { onUnlockedRead?: (row: EventRow) => void } = {}) {
+  const statements: string[] = [];
+  const locks: string[][] = [];
+  const keysOf = (list: string) => list.split(", ").map((name) => eventColumnKeys.get(name.replace(/"/g, "").replace(/^events\./, ""))!);
+  const toDriver = (row: EventRow, keys: (keyof EventRow)[]) => keys.map((k) => (row[k] instanceof Date ? (row[k] as Date).toISOString() : row[k]));
+  const pgArray = (v: unknown) => (Array.isArray(v) ? v.map(String) : String(v).replace(/^\{|\}$/g, "").split(",").filter(Boolean).map((s) => s.replace(/^"|"$/g, "")));
+  const answer = (text: string, p: unknown[]): unknown[] => {
+    const select = /^select (.+?) from "events"/.exec(text);
+    if (select) {
+      const keys = keysOf(select[1]!);
+      const matched = rows.filter((r) => p.includes(r.eventId) ||
+        (r.eventName === "stripe_checkout_completed" && p.includes("stripe_checkout_completed") && p.includes((r.payload.properties as Record<string, unknown>).payment_intent_id)));
+      const result = matched.slice(0, 1).map((r) => toDriver(r, keys));
+      // A concurrent writer changes the row right after the unlocked read returned it.
+      if (!/ for update$/.test(text) && keys.length === eventColumnKeys.size) matched.forEach((r) => hooks.onUnlockedRead?.(r));
+      return result;
+    }
+    if (text.includes("pg_advisory_xact_lock")) {
+      locks.push(p[0] as string[]);
+      return [];
+    }
+    const update = /^update "events" set (.+) where "events"\."id" = \$(\d+) returning (.+)$/.exec(text);
+    if (update) {
+      const row = rows.find((r) => r.id === p[Number(update[2]) - 1]);
+      if (!row) return [];
+      for (const [, name, idx] of update[1]!.matchAll(/"(\w+)" = \$(\d+)/g)) {
+        const value = p[Number(idx) - 1];
+        if (name === "payload") row.payload = JSON.parse(String(value));
+        else if (name === "person_keys") row.personKeys = pgArray(value);
+        else if (name === "consent_scope") row.consentScope = String(value);
+      }
+      return [toDriver(row, keysOf(update[3]!))];
+    }
+    if (/UPDATE events\s+SET payload = jsonb_set\(payload, '\{properties,order_id\}'/.test(text)) {
+      const [orderId, ws, sourceId, pi] = p as string[];
+      for (const r of rows) {
+        const props = r.payload.properties as Record<string, unknown>;
+        if (r.workspaceId === ws && r.sourceId === sourceId && r.eventName === "refund" && props.payment_intent_id === pi && props.order_id === pi) props.order_id = orderId;
+      }
+      return [];
+    }
+    return [];
+  };
+  const client = {
+    query: async (config: string | { text: string }, params: unknown[] = []) => {
+      const text = typeof config === "string" ? config : config.text;
+      statements.push(text);
+      const result = answer(text, params);
+      return { rows: result, rowCount: result.length, command: "", fields: [] };
+    },
+  };
+  const db = drizzle({ client: client as never, schema });
+  const deps = { db, now: () => NOW, cdpEnabled: false, adapters: {}, secretKey: SECRET_KEY, log: () => {} } as unknown as Deps;
+  return { deps, statements, locks };
+}
+
+describe("Stripe post-commit reconciliation", () => {
+  const PI = "pi_1";
+  const emKey = `em:${createHash("sha256").update(EMAIL).digest("hex")}`;
+  const mapped = (eventKey: string, eventName: string, properties: ConnectorMappedEvent["properties"], traits: ConnectorMappedEvent["traits"] = {}, userId?: string): ConnectorMappedEvent =>
+    ({ provider: "stripe", eventKey, eventName, type: "track", occurredAt: NOW.toISOString(), cursorAt: NOW.toISOString(), traits, properties, ...(userId ? { userId } : {}) });
+  const purchaseItem = (s: SourceRow, traits: Record<string, unknown> = {}, orderId = "9001") =>
+    canonicalConnectorEvent(s, mapped(`purchase:${PI}`, "purchase", { currency: "USD", value_minor: 2599, order_id: orderId, payment_intent_id: PI }, traits, "cus_7"));
+  const refundItem = (s: SourceRow, orderId = PI) =>
+    canonicalConnectorEvent(s, mapped("refund:re_1", "refund", { currency: "USD", value_minor: 300, order_id: orderId, payment_intent_id: PI }));
+  const checkoutItem = (s: SourceRow) =>
+    canonicalConnectorEvent(s, mapped("checkout:cs_1", "stripe_checkout_completed", { payment_intent_id: PI }, { email: EMAIL }));
+  /** The row ingest stored for `item`. */
+  const storedFor = (s: SourceRow, item: CanonicalConnectorEvent): EventRow => {
+    const userId = (item.event.identity as { user_id: string | null }).user_id;
+    return {
+      id: randomUUID(), workspaceId: WS, sourceId: s.id, eventId: item.idempotencyKey, eventName: String(item.event.event_name), type: "track",
+      occurredAt: NOW, receivedAt: NOW, trust: 1, consentScope: item.scope, consentStated: false,
+      payload: structuredClone(item.event), personKeys: userId ? [`uid:${userId}`] : [], checkoutRef: null, customerRef: null,
+    };
+  };
+  const traitsOf = (row: EventRow) => row.payload.traits as Record<string, unknown>;
+  const orderIdOf = (row: EventRow) => (row.payload.properties as Record<string, unknown>).order_id;
+
+  it("repairs the stored email when a purchase retry is deduplicated after a first delivery committed without it", async () => {
+    const s = sourceRow("stripe");
+    const purchaseRow = storedFor(s, purchaseItem(s));
+    const db = fakeEventsDb([purchaseRow]);
+    // reconcileStripeBeforeIngest put the checkout email on the retry in memory. The stored row from the first delivery has none.
+    await reconcileStripeAfterIngest(db.deps, s, purchaseItem(s, { email: EMAIL }), "deduplicated");
+    assert.equal(traitsOf(purchaseRow).email, EMAIL);
+    assert.ok(purchaseRow.personKeys.includes(emKey));
+    assert.ok(purchaseRow.personKeys.includes(`uid:stripe:${s.id}:cus_7`), "existing keys are kept");
+    // Idempotent: another deduplicated retry finds the email and writes nothing.
+    const before = db.statements.length;
+    await reconcileStripeAfterIngest(db.deps, s, purchaseItem(s, { email: EMAIL }), "deduplicated");
+    assert.ok(!db.statements.slice(before).some((q) => q.startsWith("update")));
+  });
+
+  it("repairs a deduplicated purchase from the stored checkout when the retry has no email in memory either", async () => {
+    const s = sourceRow("stripe");
+    const purchaseRow = storedFor(s, purchaseItem(s));
+    const db = fakeEventsDb([purchaseRow, storedFor(s, checkoutItem(s))]);
+    await reconcileStripeAfterIngest(db.deps, s, purchaseItem(s), "deduplicated");
+    assert.equal(traitsOf(purchaseRow).email, EMAIL);
+  });
+
+  it("leaves an accepted purchase that already carried its email alone", async () => {
+    const s = sourceRow("stripe");
+    const db = fakeEventsDb([storedFor(s, purchaseItem(s, { email: EMAIL }))]);
+    await reconcileStripeAfterIngest(db.deps, s, purchaseItem(s, { email: EMAIL }), "accepted");
+    assert.ok(!db.statements.some((q) => /from "events"|pg_advisory/.test(q)), "no lookup, no lock");
+  });
+
+  it("aligns a refund stored before its purchase when the purchase arrives", async () => {
+    const s = sourceRow("stripe");
+    const refundRow = storedFor(s, refundItem(s));
+    const db = fakeEventsDb([refundRow]);
+    await reconcileStripeAfterIngest(db.deps, s, purchaseItem(s, { email: EMAIL }), "accepted");
+    assert.equal(orderIdOf(refundRow), "9001");
+  });
+
+  it("aligns a refund whose purchase committed while the refund was being ingested", async () => {
+    const s = sourceRow("stripe");
+    // Before ingest the refund saw no purchase and fell back to the payment intent. The purchase committed before the post-commit check.
+    const refundRow = storedFor(s, refundItem(s));
+    const db = fakeEventsDb([storedFor(s, purchaseItem(s, { email: EMAIL })), refundRow]);
+    await reconcileStripeAfterIngest(db.deps, s, refundItem(s), "accepted");
+    assert.equal(orderIdOf(refundRow), "9001");
+    // A refund that already carries the real order id needs no lookup.
+    const aligned = fakeEventsDb([]);
+    await reconcileStripeAfterIngest(aligned.deps, s, refundItem(s, "9001"), "accepted");
+    assert.equal(aligned.statements.length, 0);
+  });
+
+  it("keeps a refund on the payment intent when the stored purchase has no other order id", async () => {
+    const s = sourceRow("stripe");
+    const refundRow = storedFor(s, refundItem(s));
+    const db = fakeEventsDb([storedFor(s, purchaseItem(s, {}, PI)), refundRow]);
+    await reconcileStripeAfterIngest(db.deps, s, refundItem(s), "accepted");
+    assert.equal(orderIdOf(refundRow), PI);
+    assert.ok(!db.statements.some((q) => q.includes("jsonb_set")));
+  });
+
+  /** The statements of each transaction, from begin to commit. */
+  const transactions = (statements: string[]) => {
+    const out: string[][] = [];
+    for (const q of statements) {
+      if (/^begin/.test(q)) out.push([]);
+      else out.at(-1)?.push(q);
+    }
+    return out;
+  };
+
+  it("takes erasure locks before the purchase row lock, as erasePerson does, covering the new email key and the stored keys", async () => {
+    const s = sourceRow("stripe");
+    const purchaseRow = storedFor(s, purchaseItem(s));
+    const db = fakeEventsDb([purchaseRow]);
+    await reconcileStripeAfterIngest(db.deps, s, checkoutItem(s), "accepted");
+    assert.equal(traitsOf(purchaseRow).email, EMAIL);
+    const [tx] = transactions(db.statements);
+    const lock = tx!.findIndex((q) => q.includes("pg_advisory_xact_lock"));
+    const rowLock = tx!.findIndex((q) => / for update$/.test(q));
+    assert.ok(lock >= 0 && rowLock >= 0, "both locks were taken");
+    assert.ok(lock < rowLock, "acquireErasureLocks runs before SELECT ... FOR UPDATE");
+    assert.ok(tx!.slice(0, lock).some((q) => /^select .* from "events"/.test(q) && !/ for update$/.test(q)), "an unlocked read names the keys first");
+    assert.ok(!tx!.slice(rowLock).some((q) => q.includes("pg_advisory_xact_lock")), "no lock after the row lock");
+    const [lockKeys] = db.locks;
+    assert.ok(lockKeys!.includes(`${WS}:key:${emKey}`), "the candidate email key is locked");
+    assert.ok(lockKeys!.includes(`${WS}:key:uid:stripe:${s.id}:cus_7`), "the stored person key is locked");
+    assert.deepEqual(lockKeys, [...lockKeys!].sort(), "in one sorted order");
+  });
+
+  it("starts over instead of locking late when the row gains a person key between the unlocked read and the row lock", async () => {
+    const s = sourceRow("stripe");
+    const purchaseRow = storedFor(s, purchaseItem(s));
+    let raced = false;
+    const db = fakeEventsDb([purchaseRow], {
+      onUnlockedRead: (row) => {
+        if (raced) return;
+        raced = true;
+        row.personKeys = [...row.personKeys, "uid:late_writer"];
+      },
+    });
+    await reconcileStripeAfterIngest(db.deps, s, checkoutItem(s), "accepted");
+    const txs = transactions(db.statements);
+    assert.equal(txs.length, 2, "the first attempt ended without writing and the second one wrote");
+    assert.ok(!txs[0]!.some((q) => q.startsWith("update")));
+    for (const tx of txs) {
+      const rowLock = tx.findIndex((q) => / for update$/.test(q));
+      assert.ok(tx.findIndex((q) => q.includes("pg_advisory_xact_lock")) < rowLock);
+      assert.ok(!tx.slice(rowLock).some((q) => q.includes("pg_advisory_xact_lock")));
+    }
+    assert.equal(traitsOf(purchaseRow).email, EMAIL);
+    assert.ok(purchaseRow.personKeys.includes("uid:late_writer") && purchaseRow.personKeys.includes(emKey));
+  });
+
+  it("repairs a stored refund order_id on a deduplicated refund retry even after pre-ingest mutated in-memory order_id", async () => {
+    const s = sourceRow("stripe");
+    const purchaseRow = storedFor(s, purchaseItem(s));
+    const refundItem = canonicalConnectorEvent(s, {
+      provider: "stripe",
+      eventName: "refund",
+      type: "track",
+      eventKey: "refund:re_retry_1",
+      occurredAt: NOW.toISOString(),
+      cursorAt: NOW.toISOString(),
+      traits: {},
+      properties: { provider: "stripe", payment_intent_id: PI, order_id: PI, value_minor: 500, currency: "USD" },
+    });
+    const refundRow = storedFor(s, refundItem);
+    // Simulate pre-ingest mutating in-memory order_id from PI -> ORDER while stored row still holds PI.
+    (refundItem.event.properties as Record<string, unknown>).order_id = "9001";
+    const db = fakeEventsDb([purchaseRow, refundRow]);
+    await reconcileStripeAfterIngest(db.deps, s, refundItem, "deduplicated");
+    assert.equal(orderIdOf(refundRow), "9001");
+  });
+
+  it("maps every Studio connector sample payload through its real SDK mapper", () => {
+    for (const spec of DECLARATIVE_SOURCE_CONNECTORS) {
+      const sample = STUDIO_CONNECTOR_SAMPLES[spec.provider];
+      assert.ok(sample, `missing STUDIO_CONNECTOR_SAMPLES entry for ${spec.provider}`);
+      const mapped = mapConnectorWebhook(spec.provider, {
+        payload: sample.payload,
+        ...(sample.topic ? { topic: sample.topic } : {}),
+      });
+      assert.equal(mapped.ok, true, `${spec.provider}: ${!mapped.ok ? mapped.reason : ""}`);
+      if (mapped.ok) assert.ok(mapped.events.length > 0, `${spec.provider} sample mapped 0 events`);
+    }
   });
 });

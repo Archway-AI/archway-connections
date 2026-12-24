@@ -5,7 +5,11 @@
 // groupKey keeps one batch inside one (workspace, day, hour) partition. The object name is the batch token, so a retry overwrites the same object
 // with the same events: the end state is one object per batch, however many attempts it took. The manifest is written after the data, so a
 // manifest never names a missing object; when the manifest write fails the batch is retried and both are written again.
-// This sink sends up to two requests per batch (data, then manifest), where the adapter contract expects one. The manifest can be turned off.
+// With fileFormat `parquet` the data object is one GZIP Parquet file, `{batch_token}.parquet` in the same partition, and tableFormat picks the artifact:
+//   manifest_only  {prefix}/_manifests/dt=YYYY-MM-DD/{batch_token}.manifest.json      (file_format PARQUET)
+//   iceberg_v2     {prefix}/_iceberg_commits/dt=YYYY-MM-DD/{batch_token}.iceberg.json  (an append snapshot and the table metadata after it)
+//   delta          {prefix}/_delta_commits/dt=YYYY-MM-DD/{batch_token}.delta.json      (protocol, metaData and add actions, one per line)
+// This sink sends up to two requests per batch (data, then manifest or commit), where the adapter contract expects one. The manifest can be turned off.
 // Facts:
 //   S3 PutObject with Signature Version 4: docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html (x-amz-content-sha256 is required by S3).
 //   R2 speaks the S3 API at https://{account_id}.r2.cloudflarestorage.com, region `auto`: developers.cloudflare.com/r2/api/s3/api/.
@@ -19,11 +23,19 @@ import {
   batchToken, classifyWarehouseError, dryRun, googleAccessToken, forgetGoogleToken, mapWarehouseRow, requestBytes, sinkScrubber, WAREHOUSE_COLUMNS, WAREHOUSE_SCHEMA_VERSION,
 } from "./common.ts";
 import type { ColumnKind, WarehouseEventRow } from "./common.ts";
+import { buildDeltaCommitLog, buildIcebergSnapshotCommit, buildIcebergTableMetadata, canonicalJson, deltaTableMetaData, icebergFieldIds } from "./iceberg-catalog.ts";
+import { encodeWarehouseParquet } from "./parquet-writer.ts";
 
 const PREFIX = z.string().max(512).regex(/^(?:[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)?$/).refine((p) => !p.split("/").some((s) => s === "." || s === ".."), "no . or .. segments");
 const S3_BUCKET = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 const S3_REGION = /^[a-z]{2}(?:-[a-z]+)+-\d{1,2}$/;
 const GCS_BUCKET = /^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$/;
+
+/** How each batch's data object is encoded, and which commit artifact describes it. Iceberg and Delta read Parquet only. */
+const FORMATS = {
+  fileFormat: z.enum(["ndjson_gz", "parquet"]).default("ndjson_gz"),
+  tableFormat: z.enum(["manifest_only", "iceberg_v2", "delta"]).default("manifest_only"),
+};
 
 export const objectStorageSinkConfig = z.discriminatedUnion("provider", [
   z.object({
@@ -34,6 +46,7 @@ export const objectStorageSinkConfig = z.discriminatedUnion("provider", [
     endpoint: z.url().optional(),
     prefix: PREFIX.default("archway/events"),
     writeManifest: z.boolean().default(true),
+    ...FORMATS,
   }),
   z.object({
     provider: z.literal("r2"),
@@ -41,14 +54,20 @@ export const objectStorageSinkConfig = z.discriminatedUnion("provider", [
     bucket: z.string().regex(S3_BUCKET),
     prefix: PREFIX.default("archway/events"),
     writeManifest: z.boolean().default(true),
+    ...FORMATS,
   }),
   z.object({
     provider: z.literal("gcs"),
     bucket: z.string().regex(GCS_BUCKET),
     prefix: PREFIX.default("archway/events"),
     writeManifest: z.boolean().default(true),
+    ...FORMATS,
   }),
-]);
+]).superRefine((c, ctx) => {
+  if (c.tableFormat !== "manifest_only" && c.fileFormat !== "parquet") {
+    ctx.addIssue({ code: "custom", path: ["tableFormat"], message: "iceberg_v2 and delta table formats require fileFormat 'parquet'" });
+  }
+});
 export type ObjectStorageSinkConfig = z.infer<typeof objectStorageSinkConfig>;
 
 /**
@@ -148,24 +167,17 @@ export function signV4(o: SigV4Input): { headers: Record<string, string>; signat
 // Batches, keys and manifests
 
 const partitionOf = (row: WarehouseEventRow) => ({ workspace_id: row.workspace_id, dt: row.occurred_at.slice(0, 10), hr: row.occurred_at.slice(11, 13) });
+const byInsertId = (rows: readonly WarehouseEventRow[]): WarehouseEventRow[] => [...rows].sort((a, b) => (a.insert_id < b.insert_id ? -1 : a.insert_id > b.insert_id ? 1 : 0));
+const dataKeyOf = (base: string, p: ReturnType<typeof partitionOf>, file: string) => `${base}workspace_id=${encodeURIComponent(p.workspace_id)}/dt=${p.dt}/hr=${p.hr}/${file}`;
 
-export type ObjectBatch = { token: string; dataKey: string; manifestKey: string; body: Uint8Array<ArrayBuffer>; manifest: string; rows: number };
-
-/** The gzip NDJSON object and manifest for one batch. Rows are sorted by insert_id, so a batch's bytes do not depend on the order the worker sent them in. */
-export function buildObjectBatch(prefix: string, rows: readonly WarehouseEventRow[], location: (key: string) => string): ObjectBatch {
-  const sorted = [...rows].sort((a, b) => (a.insert_id < b.insert_id ? -1 : a.insert_id > b.insert_id ? 1 : 0));
-  const token = batchToken(sorted);
-  const { workspace_id, dt, hr } = partitionOf(sorted[0]!);
-  const base = prefix ? `${prefix}/` : "";
-  const dataKey = `${base}workspace_id=${encodeURIComponent(workspace_id)}/dt=${dt}/hr=${hr}/${token}.ndjson.gz`;
-  const manifestKey = `${base}_manifests/dt=${dt}/${token}.manifest.json`;
-  const body = gzipSync(Buffer.from(sorted.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8"));
-  const times = sorted.map((r) => r.occurred_at).sort();
-  const manifest = JSON.stringify({
+function manifestJson(o: { token: string; location: string; fileFormat: "NDJSON" | "PARQUET"; body: Uint8Array; sorted: readonly WarehouseEventRow[] }): string {
+  const { workspace_id, dt, hr } = partitionOf(o.sorted[0]!);
+  const times = o.sorted.map((r) => r.occurred_at).sort();
+  return JSON.stringify({
     format: "archway.warehouse_manifest.v1",
     schema_version: WAREHOUSE_SCHEMA_VERSION,
-    batch_token: token,
-    data_file: { location: location(dataKey), file_format: "NDJSON", compression: "gzip", record_count: sorted.length, file_size_in_bytes: body.byteLength, content_sha256: sha256Hex(body) },
+    batch_token: o.token,
+    data_file: { location: o.location, file_format: o.fileFormat, compression: "gzip", record_count: o.sorted.length, file_size_in_bytes: o.body.byteLength, content_sha256: sha256Hex(o.body) },
     partition: { workspace_id, dt, hr },
     partition_spec: [
       { name: "workspace_id", source_column: "workspace_id", transform: "identity" },
@@ -175,7 +187,86 @@ export function buildObjectBatch(prefix: string, rows: readonly WarehouseEventRo
     min_occurred_at: times[0],
     max_occurred_at: times.at(-1),
   });
+}
+
+export type ObjectBatch = { token: string; dataKey: string; manifestKey: string; body: Uint8Array<ArrayBuffer>; manifest: string; rows: number };
+
+/** The gzip NDJSON object and manifest for one batch. Rows are sorted by insert_id, so a batch's bytes do not depend on the order the worker sent them in. */
+export function buildObjectBatch(prefix: string, rows: readonly WarehouseEventRow[], location: (key: string) => string): ObjectBatch {
+  const sorted = byInsertId(rows);
+  const token = batchToken(sorted);
+  const partition = partitionOf(sorted[0]!);
+  const base = prefix ? `${prefix}/` : "";
+  const dataKey = dataKeyOf(base, partition, `${token}.ndjson.gz`);
+  const manifestKey = `${base}_manifests/dt=${partition.dt}/${token}.manifest.json`;
+  const body = gzipSync(Buffer.from(sorted.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8"));
+  const manifest = manifestJson({ token, location: location(dataKey), fileFormat: "NDJSON", body, sorted });
   return { token, dataKey, manifestKey, body, manifest, rows: sorted.length };
+}
+
+export type ObjectUploadRole = "data" | "manifest" | "iceberg_commit" | "delta_commit";
+export type ObjectUpload = { role: ObjectUploadRole; key: string; body: Uint8Array<ArrayBuffer>; contentType: string };
+
+export type OpenTableObjectBatch = {
+  token: string;
+  rows: number;
+  fileFormat: ObjectStorageSinkConfig["fileFormat"];
+  tableFormat: ObjectStorageSinkConfig["tableFormat"];
+  /** The data object first, then its manifest or commit artifact. Uploaded in this order, so an artifact never names a missing object. */
+  uploads: ObjectUpload[];
+};
+
+/** A UUID-shaped name derived from `seed`: the same table root always gets the same table id. */
+function uuidFrom(seed: string): string {
+  const h = sha256Hex(seed);
+  const variant = ((Number.parseInt(h[16]!, 16) & 0x3) | 0x8).toString(16);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-${variant}${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+const json = (value: unknown, contentType: string, role: ObjectUploadRole, key: string): ObjectUpload => ({ role, key, body: Buffer.from(typeof value === "string" ? value : JSON.stringify(value), "utf8"), contentType });
+
+/**
+ * The objects for one batch in the configured file and table format. NDJSON is `buildObjectBatch`, unchanged. Parquet is one GZIP Parquet file,
+ * plus a manifest (manifest_only), an Iceberg v2 snapshot commit (iceberg_v2) or Delta actions (delta). Commits read the real Parquet footer.
+ * Every timestamp in a commit is the batch's latest occurred_at and every table id comes from the table root, so a retry writes the same bytes.
+ */
+export function buildOpenTableObjectBatch(
+  config: Pick<ObjectStorageSinkConfig, "prefix" | "writeManifest" | "fileFormat" | "tableFormat">,
+  rows: readonly WarehouseEventRow[],
+  location: (key: string) => string,
+): OpenTableObjectBatch {
+  const { fileFormat, tableFormat } = config;
+  if (fileFormat === "ndjson_gz") {
+    const b = buildObjectBatch(config.prefix, rows, location);
+    const uploads: ObjectUpload[] = [{ role: "data", key: b.dataKey, body: b.body, contentType: "application/gzip" }];
+    if (config.writeManifest) uploads.push(json(b.manifest, "application/json", "manifest", b.manifestKey));
+    return { token: b.token, rows: b.rows, fileFormat, tableFormat, uploads };
+  }
+  const sorted = byInsertId(rows);
+  const token = batchToken(sorted);
+  const partition = partitionOf(sorted[0]!);
+  const base = config.prefix ? `${config.prefix}/` : "";
+  const dataKey = dataKeyOf(base, partition, `${token}.parquet`);
+  const tableRoot = location(config.prefix).replace(/\/$/, "");
+  const clock = new Date(sorted.map((r) => r.occurred_at).sort().at(-1)!);
+  const iceberg = tableFormat === "iceberg_v2" ? buildIcebergTableMetadata({ tableUuid: uuidFrom(`archway.iceberg:${tableRoot}`), location: tableRoot, now: clock }) : undefined;
+  const file = encodeWarehouseParquet(sorted, { compression: "GZIP", ...(iceberg ? { fieldIds: icebergFieldIds(iceberg) } : {}) });
+  const uploads: ObjectUpload[] = [{ role: "data", key: dataKey, body: new Uint8Array(file.bytes), contentType: "application/vnd.apache.parquet" }];
+
+  if (iceberg) {
+    const built = buildIcebergSnapshotCommit(iceberg, { dataFiles: [{ bytes: file.bytes }], now: clock });
+    // The catalog puts data files under `<location>/data/`; this sink keeps the Hive layout under the prefix, which Iceberg allows as an absolute path.
+    const { commit_sha256: _digest, ...body } = { ...built, data_files: built.data_files.map((f) => ({ ...f, "file-path": location(dataKey) })) };
+    uploads.push(json({ ...body, commit_sha256: sha256Hex(canonicalJson(body)) }, "application/json", "iceberg_commit", `${base}_iceberg_commits/dt=${partition.dt}/${token}.iceberg.json`));
+  } else if (tableFormat === "delta") {
+    // Version 0 of a table rooted at the prefix: `add.path` is the data key relative to the root. A loader renumbers it when it appends to `_delta_log`.
+    const metaData = deltaTableMetaData({ tableId: uuidFrom(`archway.delta:${tableRoot}`), now: clock });
+    const log = buildDeltaCommitLog({ version: 0, metaData, dataFiles: [{ bytes: file.bytes }], now: clock });
+    uploads.push(json(log.text, "application/x-ndjson", "delta_commit", `${base}_delta_commits/dt=${partition.dt}/${token}.delta.json`));
+  } else if (config.writeManifest) {
+    uploads.push(json(manifestJson({ token, location: location(dataKey), fileFormat: "PARQUET", body: file.bytes, sorted }), "application/json", "manifest", `${base}_manifests/dt=${partition.dt}/${token}.manifest.json`));
+  }
+  return { token, rows: sorted.length, fileFormat, tableFormat, uploads };
 }
 
 type Target = { url: (key: string) => string; location: (key: string) => string };
@@ -226,64 +317,81 @@ async function send(items: MappedItem[], ctx: SendContext<ObjectStorageSinkConfi
     if (problem) return { http: [], outcomes: failAll(items.length, { message: problem, code: "url_not_allowed" }) };
   }
   const target = targetOf(config);
-  const batch = buildObjectBatch(config.prefix, items.map((i) => i.item as WarehouseEventRow), target.location);
-  const summary = { provider: config.provider, bucket: config.bucket, key: batch.dataKey, rows: batch.rows, bytes: batch.body.byteLength, batch_token: batch.token };
-  if (ctx.testMode) return dryRun(items.length, { method: config.provider === "gcs" ? "POST" : "PUT", url: target.url(batch.dataKey), request: summary });
+  let batch: OpenTableObjectBatch;
+  try {
+    batch = buildOpenTableObjectBatch(config, items.map((i) => i.item as WarehouseEventRow), target.location);
+  } catch {
+    // The writer's message can name a column; the value never leaves. A batch that does not encode will not encode on a retry either.
+    return { http: [], outcomes: failAll(items.length, { message: `the batch could not be encoded as ${config.fileFormat} / ${config.tableFormat}`, code: "encode_failed" }) };
+  }
+  const [data, ...artifacts] = batch.uploads as [ObjectUpload, ...ObjectUpload[]];
+  const summary = {
+    provider: config.provider, bucket: config.bucket, key: data.key, rows: batch.rows, bytes: data.body.byteLength, batch_token: batch.token,
+    file_format: batch.fileFormat, table_format: batch.tableFormat,
+  };
+  if (ctx.testMode) {
+    return dryRun(items.length, { method: config.provider === "gcs" ? "POST" : "PUT", url: target.url(data.key), request: { ...summary, artifacts: artifacts.map((a) => ({ role: a.role, key: a.key, bytes: a.body.byteLength })) } });
+  }
 
-  let effectiveFetch = ctx.fetch;
+  let effectiveFetch: typeof fetch & { close?: () => void } = ctx.fetch;
+  let ownsPinnedFetch = false;
   if (config.provider === "s3" && config.endpoint && ctx.fetch === globalThis.fetch) {
     const pinned = await resolveObjectStorageEndpointFetch(config.endpoint);
     if (!pinned.ok) return { http: [], outcomes: failAll(items.length, pinned.error) };
     effectiveFetch = pinned.fetch;
+    ownsPinnedFetch = true;
   }
 
-  const http: HttpRecord[] = [];
-  const derived: string[] = [];
-  let put: Put;
-  if (config.provider === "gcs") {
-    const auth = await googleAccessToken(ctx, GCS_SCOPE);
-    if (auth.record) http.push(auth.record);
-    derived.push(auth.token ?? "", auth.assertion ?? "");
-    if (!auth.token) return sinkScrubber(ctx.credentials, derived)({ http, outcomes: failAll(items.length, auth.error ?? { message: "no access token", code: "missing_credentials" }) });
-    const token = auth.token;
-    put = (key, body, contentType, s) => requestBytes({ fetch: effectiveFetch, method: "POST", url: target.url(key), headers: { authorization: `Bearer ${token}`, "content-type": contentType }, body, summary: s, signal: ctx.signal });
-  } else {
-    const { access_key_id: accessKeyId, secret_access_key: secretAccessKey, session_token: sessionToken } = ctx.credentials;
-    if (!accessKeyId || !secretAccessKey) return { http: [], outcomes: failAll(items.length, { message: "set access_key_id and secret_access_key", code: "missing_credentials" }) };
-    const region = config.provider === "r2" ? "auto" : config.region;
-    put = (key, body, contentType, s) => {
-      const url = target.url(key);
-      const payloadHash = sha256Hex(body);
-      const signed = signV4({ method: "PUT", url, headers: { "content-type": contentType, "x-amz-content-sha256": payloadHash }, payloadHash, accessKeyId, secretAccessKey, sessionToken, region, service: "s3", now: ctx.now });
-      derived.push(signed.signature);
-      return requestBytes({ fetch: effectiveFetch, method: "PUT", url, headers: signed.headers, body, summary: s, signal: ctx.signal });
-    };
-  }
-
-  const fail = (res: HttpResult): SendResult => {
-    if (res.error) return { http, outcomes: failAll(items.length, res.error) };
-    if (res.status !== undefined && res.status >= 300 && res.status < 400) {
-      res.record.responseExcerpt = "redirect_refused";
-      return { http, outcomes: failAll(items.length, { message: `HTTP ${res.status} redirect refused`, status: res.status, code: "redirect_refused" }) };
+  try {
+    const http: HttpRecord[] = [];
+    const derived: string[] = [];
+    let put: Put;
+    if (config.provider === "gcs") {
+      const auth = await googleAccessToken(ctx, GCS_SCOPE);
+      if (auth.record) http.push(auth.record);
+      derived.push(auth.token ?? "", auth.assertion ?? "");
+      if (!auth.token) return sinkScrubber(ctx.credentials, derived)({ http, outcomes: failAll(items.length, auth.error ?? { message: "no access token", code: "missing_credentials" }) });
+      const token = auth.token;
+      put = (key, body, contentType, s) => requestBytes({ fetch: effectiveFetch, method: "POST", url: target.url(key), headers: { authorization: `Bearer ${token}`, "content-type": contentType }, body, summary: s, signal: ctx.signal });
+    } else {
+      const { access_key_id: accessKeyId, secret_access_key: secretAccessKey, session_token: sessionToken } = ctx.credentials;
+      if (!accessKeyId || !secretAccessKey) return { http: [], outcomes: failAll(items.length, { message: "set access_key_id and secret_access_key", code: "missing_credentials" }) };
+      const region = config.provider === "r2" ? "auto" : config.region;
+      put = (key, body, contentType, s) => {
+        const url = target.url(key);
+        const payloadHash = sha256Hex(body);
+        const signed = signV4({ method: "PUT", url, headers: { "content-type": contentType, "x-amz-content-sha256": payloadHash }, payloadHash, accessKeyId, secretAccessKey, sessionToken, region, service: "s3", now: ctx.now });
+        derived.push(signed.signature);
+        return requestBytes({ fetch: effectiveFetch, method: "PUT", url, headers: signed.headers, body, summary: s, signal: ctx.signal });
+      };
     }
-    const code = errorCode(res.text);
-    res.record.responseExcerpt = code ?? "";
-    if (res.status === 401 && config.provider === "gcs") forgetGoogleToken(ctx, GCS_SCOPE);
-    const error: DeliveryError = { ...httpError(res, code), message: `HTTP ${res.status}${code ? ` ${code}` : ""}` };
-    return { http, outcomes: failAll(items.length, error) };
-  };
-  const ok = (res: HttpResult) => !res.error && res.status !== undefined && res.status >= 200 && res.status < 300;
-  const scrub = (r: SendResult) => sinkScrubber(ctx.credentials, derived)(r);
 
-  const data = await put(batch.dataKey, batch.body, "application/gzip", summary);
-  http.push(data.record);
-  if (!ok(data)) return scrub(fail(data));
-  if (config.writeManifest) {
-    const manifest = await put(batch.manifestKey, Buffer.from(batch.manifest, "utf8"), "application/json", { ...summary, key: batch.manifestKey, manifest: true });
-    http.push(manifest.record);
-    if (!ok(manifest)) return scrub(fail(manifest));
+    const fail = (res: HttpResult): SendResult => {
+      if (res.error) return { http, outcomes: failAll(items.length, res.error) };
+      if (res.status !== undefined && res.status >= 300 && res.status < 400) {
+        res.record.responseExcerpt = "redirect_refused";
+        return { http, outcomes: failAll(items.length, { message: `HTTP ${res.status} redirect refused`, status: res.status, code: "redirect_refused" }) };
+      }
+      const code = errorCode(res.text);
+      res.record.responseExcerpt = code ?? "";
+      if (res.status === 401 && config.provider === "gcs") forgetGoogleToken(ctx, GCS_SCOPE);
+      const error: DeliveryError = { ...httpError(res, code), message: `HTTP ${res.status}${code ? ` ${code}` : ""}` };
+      return { http, outcomes: failAll(items.length, error) };
+    };
+    const ok = (res: HttpResult) => !res.error && res.status !== undefined && res.status >= 200 && res.status < 300;
+    const scrub = (r: SendResult) => sinkScrubber(ctx.credentials, derived)(r);
+
+    // In order: the data object, then the artifact that names it. A failed artifact fails the batch, and the retry writes both again under the same keys.
+    for (const up of batch.uploads) {
+      const s = up.role === "data" ? summary : { ...summary, key: up.key, ...(up.role === "manifest" ? { manifest: true } : { artifact: up.role }) };
+      const res = await put(up.key, up.body, up.contentType, s);
+      http.push(res.record);
+      if (!ok(res)) return scrub(fail(res));
+    }
+    return scrub({ http, outcomes: okAll(items.length) });
+  } finally {
+    if (ownsPinnedFetch) effectiveFetch.close?.();
   }
-  return scrub({ http, outcomes: okAll(items.length) });
 }
 
 export const objectStorageSinkAdapter: DestinationAdapter<ObjectStorageSinkConfig> = {
@@ -301,7 +409,7 @@ export const objectStorageSinkAdapter: DestinationAdapter<ObjectStorageSinkConfi
     return `${p.workspace_id}/${p.dt}/${p.hr}`;
   },
   send,
-  classify: classifyWarehouseError,
+  classify: (error) => (error.code === "encode_failed" ? "drop" : classifyWarehouseError(error)),
 };
 
 // ---------------------------------------------------------------------------------------------------------------------------------

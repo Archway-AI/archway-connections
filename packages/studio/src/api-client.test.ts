@@ -116,6 +116,20 @@ describe("StudioApiClient against a loopback Admin API", () => {
       [() => api.simulateJourney({ graph: { entryNodeId: "e" }, profiles: [{ profileId: "p" }], horizon_sec: 2_592_000 }), "POST", `${W}/cdp/journeys/simulate`, { graph: { entryNodeId: "e" }, profiles: [{ profileId: "p" }], horizon_sec: 2_592_000 }],
       [() => api.journeyRuns("j1", { limit: 50 }), "GET", `${W}/cdp/journeys/j1/runs?limit=50`],
       [() => api.setJourneyNodeStatus("j1", "send email", "live"), "PATCH", `${W}/cdp/journeys/j1/nodes/send%20email/status`, { status: "live" }],
+      [() => api.journeyHoldoutLift("j/1", { currency: "USD", windowDays: 30, cupedLookbackDays: 30, sequentialAlpha: 0.05, splitNodeId: "split a" }), "GET",
+        `${W}/cdp/journeys/j%2F1/lift?currency=USD&windowDays=30&cupedLookbackDays=30&sequentialAlpha=0.05&splitNodeId=split+a`],
+      // Decisions and frequency caps
+      [() => api.decideProfile({ email: "a@example.com", bypass_cache: true }), "POST", `${W}/cdp/profiles/decision`, { email: "a@example.com", bypass_cache: true }],
+      [() => api.getFrequencyCaps(), "GET", `${W}/cdp/frequency-caps`],
+      [() => api.putFrequencyCaps({ rules: [{ id: "r1", scope: "sms", maxSends: 1, windowSec: 86_400 }] }), "PUT", `${W}/cdp/frequency-caps`, { rules: [{ id: "r1", scope: "sms", maxSends: 1, windowSec: 86_400 }] }],
+      [() => api.deleteFrequencyCaps(), "DELETE", `${W}/cdp/frequency-caps`],
+      [() => api.evaluateFrequencyCaps({ channel: "sms", at: "2026-01-15T12:00:00Z", prior_sends: [{ channel: "sms", sent_at: "2026-01-15T09:05:00Z" }] }), "POST", `${W}/cdp/frequency-caps/evaluate`,
+        { channel: "sms", at: "2026-01-15T12:00:00Z", prior_sends: [{ channel: "sms", sent_at: "2026-01-15T09:05:00Z" }] }],
+      // Source connectors
+      [() => api.listSourceConnectors(), "GET", "/admin/v1/sources/connectors"],
+      [() => api.previewSourceConnector("re/charge", { payload: { id: 1 }, topic: "charge/paid" }), "POST", `${W}/sources/connectors/re%2Fcharge/preview`, { payload: { id: 1 }, topic: "charge/paid" }],
+      [() => api.planSourceConnectorReplay("stripe", { source_id: "s1", deliveries: [{ payload: { id: "evt_1" } }] }), "POST", `${W}/sources/connectors/stripe/replay-plan`,
+        { source_id: "s1", deliveries: [{ payload: { id: "evt_1" } }], mode: "dry_run" }],
       // Reverse ETL and config-as-code
       [() => api.listRetlSyncs(), "GET", `${W}/retl/syncs`],
       [() => api.runRetlSync("r1", { dry_run: true }), "POST", `${W}/retl/syncs/r1/run`, { dry_run: true }],
@@ -138,6 +152,20 @@ describe("StudioApiClient against a loopback Admin API", () => {
     await client().testSend("d1");
     assert.deepEqual(seen[0]?.body, {});
     assert.equal(Object.hasOwn(seen[0]?.body as object, "live"), false);
+  });
+
+  it("never asks the server for a live connector replay", async () => {
+    const sneaky = { source_id: "s1", deliveries: [{ payload: {} }], mode: "live" } as unknown as Parameters<StudioApiClient["planSourceConnectorReplay"]>[1];
+    await client().planSourceConnectorReplay("stripe", sneaky);
+    assert.equal((seen[0]?.body as { mode: string }).mode, "dry_run");
+  });
+
+  it("keeps frequency caps and decisions as real 404s when the server lacks them, so views can say so", async () => {
+    cdpEnabled = false;
+    const api = client();
+    for (const call of [() => api.getFrequencyCaps(), () => api.decideProfile({ profile_id: "p" }), () => api.journeyHoldoutLift("j1", { currency: "USD" })]) {
+      await assert.rejects(call(), (err: unknown) => err instanceof StudioApiError && err.code === "not_found" && err.status === 404);
+    }
   });
 
   it("maps 401 to unauthorized, and a forgotten credential never reaches the network", async () => {

@@ -4,7 +4,7 @@
 // Cursor replay (cursor-replay.ts) orders and deduplicates the mapped events by `cursor` and `eventKey`.
 import { z } from "zod";
 
-export const SOURCE_CONNECTOR_PROVIDERS = ["stripe", "hubspot", "recharge"] as const;
+export const SOURCE_CONNECTOR_PROVIDERS = ["stripe", "hubspot", "recharge", "klaviyo", "attentive", "gorgias"] as const;
 export const SourceConnectorProviderSchema = z.enum(SOURCE_CONNECTOR_PROVIDERS);
 export type SourceConnectorProvider = z.infer<typeof SourceConnectorProviderSchema>;
 
@@ -21,8 +21,8 @@ export const SourceConnectorSpecSchema = z.strictObject({
   label: z.string().min(1).max(64),
   version: z.literal(1),
   signature: z.strictObject({
-    /** `stripe_v1`: hex HMAC of `t.body`. `hubspot_v3`: base64 HMAC of method+uri+body+timestamp. `recharge_sha256`: hex SHA-256 of secret+body. */
-    scheme: z.enum(["stripe_v1", "hubspot_v3", "recharge_sha256"]),
+    /** `stripe_v1`: hex HMAC of `t.body`. `hubspot_v3`: base64 HMAC of method+uri+body+timestamp. `recharge_sha256`: hex SHA-256 of secret+body. `klaviyo_hmac_sha256`: hex HMAC of body+timestamp header. `attentive_hmac_sha256` and `gorgias_hmac_sha256`: hex HMAC of the body. */
+    scheme: z.enum(["stripe_v1", "hubspot_v3", "recharge_sha256", "klaviyo_hmac_sha256", "attentive_hmac_sha256", "gorgias_hmac_sha256"]),
     /** Lowercase header names the provider sends the signature (and its signed time) in. */
     headers: z.array(z.string().regex(/^[a-z0-9-]+$/)).min(1).max(4),
     encoding: z.enum(["hex", "base64"]),

@@ -12,7 +12,7 @@ import { failAll, httpError, okAll, request } from "@archwayai/connections-sdk";
 import type { DeliveryError, DestinationAdapter, MappedItem, SendContext, SendResult } from "@archwayai/connections-sdk";
 import { z } from "zod";
 import {
-  batchToken, classifyWarehouseError, dryRun, erasureHashes, erasureReceipt, loadRsaPrivateKey, mapWarehouseRow, parseJsonObject, signJwtRs256, sinkScrubber, WAREHOUSE_COLUMNS,
+  batchToken, classifyWarehouseError, dryRun, erasureEventIdHashes, erasureEventIds, erasureHashes, erasureReceipt, loadRsaPrivateKey, mapWarehouseRow, parseJsonObject, signJwtRs256, sinkScrubber, WAREHOUSE_COLUMNS,
 } from "./common.ts";
 import type { ColumnKind, WarehouseErasure, WarehouseEventRow } from "./common.ts";
 
@@ -153,10 +153,41 @@ export function snowflakeEventsTableDdl(database: string, schema: string, table:
 export type SnowflakeBindings = Record<string, { type: "TEXT"; value: string }>;
 
 /** The DELETE for one person's rows in one workspace, as an SQL API statement with bindings. No value is in the SQL text. */
-export function snowflakeErasureSql(database: string, schema: string, table: string, workspaceId: string, personKeyList: readonly string[], requestedAt: Date = new Date()): WarehouseErasure<SnowflakeBindings> {
+export function snowflakeErasureSql(
+  database: string,
+  schema: string,
+  table: string,
+  workspaceId: string,
+  personKeyList: readonly string[],
+  requestedAt: Date = new Date(),
+  eventIdList: readonly string[] = [],
+): WarehouseErasure<SnowflakeBindings> {
   const target = snowflakeTable(database, schema, table);
-  const hashes = erasureHashes(workspaceId, personKeyList);
-  const sql = `DELETE FROM ${target} WHERE workspace_id = ? AND ARRAYS_OVERLAP(person_key_hashes, PARSE_JSON(?)::ARRAY)`;
-  const params: SnowflakeBindings = { 1: { type: "TEXT", value: workspaceId }, 2: { type: "TEXT", value: JSON.stringify(hashes) } };
-  return { sql, params, receipt: erasureReceipt({ sink: "snowflake_sink", workspaceId, target, personKeyHashes: hashes, sql, requestedAt }) };
+  const cleanEventIds = erasureEventIds(eventIdList);
+  const hashes = erasureHashes(workspaceId, personKeyList, cleanEventIds.length > 0);
+  const hashClause = "ARRAYS_OVERLAP(person_key_hashes, PARSE_JSON(?)::ARRAY)";
+  const eventClause = "ARRAY_CONTAINS(event_id::VARIANT, PARSE_JSON(?)::ARRAY)";
+  const predicate = hashes.length > 0 && cleanEventIds.length > 0
+    ? `(${hashClause} OR ${eventClause})`
+    : hashes.length > 0
+      ? hashClause
+      : eventClause;
+  const sql = `DELETE FROM ${target} WHERE workspace_id = ? AND ${predicate}`;
+  const params: SnowflakeBindings = { 1: { type: "TEXT", value: workspaceId } };
+  let idx = 2;
+  if (hashes.length > 0) params[idx++] = { type: "TEXT", value: JSON.stringify(hashes) };
+  if (cleanEventIds.length > 0) params[idx] = { type: "TEXT", value: JSON.stringify(cleanEventIds) };
+  return {
+    sql,
+    params,
+    receipt: erasureReceipt({
+      sink: "snowflake_sink",
+      workspaceId,
+      target,
+      personKeyHashes: hashes,
+      ...(cleanEventIds.length > 0 ? { eventIdHashes: erasureEventIdHashes(workspaceId, cleanEventIds) } : {}),
+      sql,
+      requestedAt,
+    }),
+  };
 }

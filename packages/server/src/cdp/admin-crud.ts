@@ -32,6 +32,7 @@ import { errorFacts } from "../safe-error.ts";
 import { canonicalJson } from "../retl/runner.ts";
 import { loadDataGraph, loadDataGraphSnapshot, materializerLockKey, validateDataGraph, validateDataGraphStorage } from "./data-graph.ts";
 import { invalidateProfileDecisionCache } from "./decision-api.ts";
+import { loadWorkspaceFrequencyCapPolicy, mapJourneyChannelToCapChannel, recordFrequencyCapSend } from "./frequency-cap-runtime.ts";
 import { moveMemberships, refuseUnsafeLink } from "./idr.ts";
 import { revokeCohorts } from "./cohort-sync.ts";
 import { materializeWorkspaceCdp } from "./materializer.ts";
@@ -503,6 +504,12 @@ export function mountAdminCdpCrudRoutes(
       await tx.db.execute(sql`UPDATE cdp_consent_ledger SET profile_id = ${toId}::uuid WHERE workspace_id = ${w.id}::uuid AND profile_id = ${fromId}::uuid`);
       await tx.db.execute(sql`UPDATE cdp_channel_endpoints SET profile_id = ${toId}::uuid, last_seen_at = ${nowIso}::timestamptz WHERE workspace_id = ${w.id}::uuid AND profile_id = ${fromId}::uuid`);
       await tx.db.execute(sql`UPDATE in_app_messages SET profile_id = ${toId}::uuid WHERE workspace_id = ${w.id}::uuid AND profile_id = ${fromId}::uuid`);
+      const hasFreqSends = await tx.db.execute<{ exists: boolean }>(
+        sql`SELECT to_regclass('public.cdp_frequency_sends') IS NOT NULL AS exists`,
+      );
+      if (hasFreqSends.rows[0]?.exists) {
+        await tx.db.execute(sql`UPDATE cdp_frequency_sends SET profile_id = ${toId}::uuid WHERE workspace_id = ${w.id}::uuid AND profile_id = ${fromId}::uuid`);
+      }
       await tx.db.execute(
         sql`INSERT INTO cdp_holdout_logs (workspace_id, audience_id, profile_id, arm, bucket, assigned_at)
             SELECT workspace_id, audience_id, ${toId}::uuid, arm, bucket, assigned_at
@@ -1476,6 +1483,26 @@ export function mountAdminCdpCrudRoutes(
             WHERE workspace_id = ${w.id}::uuid AND journey_run_id = ${runId}::uuid AND delivery_status = 'queued' AND retracted_at IS NULL
             RETURNING message_id`,
       );
+      if (releasedRes.rows.length > 0 && curNode?.type === "send_message") {
+        const capChannel = mapJourneyChannelToCapChannel(curNode.channel);
+        if (capChannel) {
+          const capPolicy = await loadWorkspaceFrequencyCapPolicy(tx.db, w.id);
+          if (capPolicy) {
+            const freqLockKey = `freqcap:${w.id.toLowerCase()}:${profileId.toLowerCase()}`;
+            await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${freqLockKey}, 0))`);
+            await recordFrequencyCapSend(tx.db, {
+              workspaceId: w.id,
+              profileId,
+              channel: capChannel,
+              transactional: Boolean(curNode.transactional),
+              journeyRunId: runId,
+              nodeId: run.current_node_id,
+              idempotencyKey: `journey:${journeyId}:run:${runId}:node:${run.current_node_id}`,
+              sentAt: new Date(nowIso),
+            });
+          }
+        }
+      }
       const nextStatus = nextNodeId ? "waiting_time" : "completed";
       await tx.db.execute(
         sql`UPDATE journey_runs

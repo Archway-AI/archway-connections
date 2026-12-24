@@ -20,6 +20,7 @@ import { pruneAttribution, refuseErasedEvents } from "./order-attribution.ts";
 import { DEFAULT_REPLAY_WINDOW_MS } from "./sources/engine.ts";
 import { errorFacts, errorLabel } from "./safe-error.ts";
 import { seal, unseal } from "./secrets.ts";
+import { createWorkspaceWarehouseErasureRunner } from "./warehouses/erasure-executors.ts";
 
 export type Retention = { eventsDays: number; deliveriesDays: number; logDays: number };
 export const DEFAULT_RETENTION: Retention = { eventsDays: 90, deliveriesDays: 30, logDays: 30 };
@@ -787,6 +788,34 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
   const sinks: ErasureResult["sinks"] = {};
   for (const sink of deps.erasureSinks ?? []) {
     try { await sink.erase({ workspaceId, personKeys: done.expandedKeys, eventIds: done.eventIds, ...(o.keepOtherPeople ? { keepOtherPeople: true } : {}) }); sinks[sink.name] = { ok: true }; } catch (e) { sinks[sink.name] = { ok: false, error: safeSinkError(e) }; }
+  }
+  const unresolvedWarehouses = done.warehouseDests.filter((wd) => {
+    const key = `${wd.type}:${wd.id}`;
+    return !sinks[wd.type] && !sinks[key] && !sinks[`warehouse:${wd.id}`];
+  });
+  if (deps.autoWarehouseErasure && unresolvedWarehouses.length > 0) {
+    const candidateIds = unresolvedWarehouses.filter((wd) => wd.type !== "object_storage_sink").map((wd) => wd.id);
+    if (candidateIds.length > 0) {
+      const destRows = await deps.db
+        .select({ id: destinations.id, type: destinations.type, config: destinations.config, credentialRef: destinations.credentialRef })
+        .from(destinations)
+        .where(and(eq(destinations.workspaceId, workspaceId), inArray(destinations.id, candidateIds)));
+      const runWarehouseErasure = createWorkspaceWarehouseErasureRunner({
+        credentials: deps.credentials,
+        fetch: deps.fetch,
+        now: () => nowOf(deps),
+      });
+      const outcomes = await runWarehouseErasure({
+        workspaceId,
+        destinations: destRows,
+        personKeys: done.expandedKeys,
+        eventIds: done.eventIds,
+        ...(o.keepOtherPeople ? { keepOtherPeople: true } : {}),
+      });
+      for (const [key, outcome] of Object.entries(outcomes)) {
+        sinks[key] = outcome.ok ? { ok: true } : { ok: false, error: outcome.error ?? "erasure_failed" };
+      }
+    }
   }
   for (const wd of done.warehouseDests) {
     const key = `${wd.type}:${wd.id}`;

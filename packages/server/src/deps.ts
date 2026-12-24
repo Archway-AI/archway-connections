@@ -64,6 +64,8 @@ export type Deps = {
   metrics?: Metrics;
   /** Stores that hold copies of events outside Postgres (ClickHouse). An erasure asks each one to delete the person's rows. */
   erasureSinks?: ErasureSink[];
+  /** When true, `erasePerson` automatically executes parameterized DELETE statements on configured BigQuery, Snowflake, and Databricks sinks via `deps.credentials`. */
+  autoWarehouseErasure?: boolean;
   /** How old (or how far in the future) the signed timestamp of an engine webhook may be. Absent: 7 days. */
   engineReplayWindowMs?: number;
   /** Tests only: switches one rule of order attribution off, to show that the arrival-order tests notice (order-attribution.ts). */

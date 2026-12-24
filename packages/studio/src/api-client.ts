@@ -1,5 +1,6 @@
 // Typed client for the Connections Admin API (`/admin/v1`). Runs unchanged in Node (tests, scripts) and in the Studio page.
-// Every path here is a route mounted by packages/server/src/app.ts, cdp/admin-crud.ts, cdp/routes.ts or cdp/cohort-sync.ts.
+// Every path here is a route mounted by packages/server/src/app.ts, cdp/admin-crud.ts, cdp/routes.ts, cdp/cohort-sync.ts,
+// cdp/decision-routes.ts, cdp/lift-routes.ts, cdp/frequency-cap-runtime.ts and sources/connector-routes.ts.
 
 export type Json = null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json };
 export type JsonRecord = { readonly [key: string]: Json };
@@ -215,6 +216,118 @@ export interface RetlSync {
   readonly last_run_status: "ok" | "error" | null; readonly last_run_error: string | null; readonly last_run_summary: Json;
 }
 
+// Profile Decision API (cdp/decision-routes.ts). The body is strict: unknown keys answer 400.
+export type DecisionField = "traits" | "audiences" | "scores" | "holdouts" | "consent";
+export interface ProfileDecisionInput {
+  readonly profile_id?: string; readonly customer_id?: string; readonly email?: string; readonly phone?: string;
+  readonly external_id?: string; readonly instance_id?: string;
+  readonly fields?: readonly DecisionField[]; readonly trait_keys?: readonly string[]; readonly bypass_cache?: boolean;
+}
+export interface DecisionHoldout { readonly journey_id: string; readonly split_node_id: string; readonly arm: string; readonly is_holdout: boolean; readonly assigned_at: string }
+export type ProfileDecisionResponse =
+  | { readonly status: "not_found"; readonly as_of: string }
+  | { readonly status: "erased"; readonly as_of: string; readonly profile_id: string | null }
+  | {
+    readonly status: "resolved"; readonly as_of: string; readonly profile_id: string;
+    /** For email and phone matches the value is a hash, never the raw identifier. */
+    readonly matched_by: { readonly id_type: string; readonly id_value_norm: string };
+    readonly traits?: JsonRecord; readonly audiences?: readonly { readonly audience_id: string; readonly name: string | null }[];
+    readonly scores?: JsonRecord; readonly holdouts?: readonly DecisionHoldout[];
+    readonly consent?: Readonly<Record<string, string>>;
+    /** Only resolved decisions are cached, so only they say whether this read was a hit. */
+    readonly cache: { readonly hit: boolean };
+  };
+
+// Journey holdout lift (cdp/lift-routes.ts, report built by connections-cdp holdout-lift.ts). Money is in minor units.
+export type JourneyLiftQuery = {
+  readonly currency: string; readonly windowDays?: number; readonly minProfilesPerArm?: number; readonly asOf?: string;
+  readonly splitNodeId?: string; readonly cupedLookbackDays?: number; readonly expectedHoldoutShare?: number; readonly sequentialAlpha?: number;
+};
+export interface HoldoutArmReport {
+  readonly profiles: number; readonly converters: number; readonly conversion_rate: number | null; readonly gross_revenue_minor: number;
+  readonly refunds_minor: number; readonly net_revenue_minor: number; readonly net_revenue_per_user_minor: number | null;
+}
+export interface JourneyHoldoutLiftResponse {
+  readonly journey_id: string; readonly split_node_id?: string | null; readonly currency: string; readonly window_days: number; readonly as_of: string;
+  readonly engine: "wasm" | "typescript"; readonly primary_metric: "net_revenue_per_user"; readonly min_profiles_per_arm: number;
+  readonly arms: { readonly treatment: HoldoutArmReport; readonly holdout: HoldoutArmReport };
+  readonly conversion: {
+    readonly absolute_lift: number | null; readonly relative_lift_pct: number | null; readonly ci95: readonly [number, number] | null;
+    readonly z: number | null; readonly p_value: number | null; readonly statistically_significant: boolean;
+  };
+  readonly net_revenue_per_user: {
+    readonly absolute_lift_minor: number | null; readonly relative_lift_pct: number | null; readonly ci95_minor: readonly [number, number] | null;
+    readonly t: number | null; readonly df: number | null; readonly p_value: number | null; readonly statistically_significant: boolean;
+  };
+  readonly incremental_net_revenue_minor: number | null; readonly incremental_net_revenue_ci95_minor: readonly [number, number] | null;
+  readonly statistically_significant: boolean; readonly insufficient_sample: boolean;
+  readonly warnings: readonly ("insufficient_sample" | "srm_detected")[];
+  readonly excluded_profiles: { readonly suppressed: number; readonly erased: number };
+  readonly srm?: { readonly expected_holdout_share: number; readonly observed_holdout_share: number; readonly chi_squared: number; readonly p_value: number; readonly detected: boolean };
+  readonly cuped?: {
+    readonly lookback_days?: number; readonly theta: number; readonly variance_reduction_pct: number; readonly adjusted_lift_minor: number;
+    readonly adjusted_relative_lift_pct: number | null; readonly adjusted_ci95_minor: readonly [number, number]; readonly t: number | null; readonly df: number;
+    readonly p_value: number; readonly statistically_significant: boolean; readonly incremental_net_revenue_minor: number;
+    readonly incremental_net_revenue_ci95_minor: readonly [number, number];
+  };
+  readonly sequential?: {
+    readonly method: "msprt"; readonly alpha: number; readonly revenue_basis: "cuped" | "raw";
+    readonly conversion: { readonly mixing_variance: number; readonly always_valid_p_value: number; readonly confidence_sequence: readonly [number, number]; readonly statistically_significant: boolean } | null;
+    readonly net_revenue_per_user: { readonly mixing_variance: number; readonly always_valid_p_value: number; readonly confidence_sequence_minor: readonly [number, number]; readonly statistically_significant: boolean } | null;
+  };
+}
+
+// Workspace frequency caps (policy shape from connections-cdp frequency-cap.ts). The server fills workspaceId.
+export type FrequencyCapChannel = "email" | "sms" | "push" | "in_app";
+export type FrequencyCapScope = "all_channels" | FrequencyCapChannel;
+export interface FrequencyCapRuleDto { readonly id: string; readonly scope: FrequencyCapScope; readonly maxSends: number; readonly windowSec: number; readonly allowTransactionalOverride?: boolean }
+export interface FrequencyCapPolicyDto {
+  readonly workspaceId?: string;
+  readonly rules: readonly FrequencyCapRuleDto[];
+  readonly cooldownSec?: Readonly<Partial<Record<FrequencyCapScope, number>>>;
+  readonly quietHours?: { readonly startHour: number; readonly endHour: number; readonly timezone: string };
+}
+export interface FrequencyCapEvalInput {
+  readonly profile_id?: string;
+  readonly channel: FrequencyCapChannel;
+  readonly at?: string;
+  readonly transactional?: boolean;
+  /** A draft policy to dry-run instead of the saved workspace policy. */
+  readonly policy?: FrequencyCapPolicyDto;
+  readonly prior_sends?: readonly { readonly channel: FrequencyCapChannel; readonly sent_at: string; readonly transactional?: boolean }[];
+}
+export type FrequencyCapVerdictDto =
+  | { readonly allowed: true }
+  | { readonly allowed: false; readonly reason: "channel_cap" | "global_cap" | "cooldown" | "quiet_hours"; readonly retryAfterSec: number; readonly matchedRuleId?: string };
+export interface FrequencyCapEvalResponse {
+  readonly verdict: FrequencyCapVerdictDto;
+  readonly policy_applied: boolean;
+  readonly prior_send_count: number;
+  readonly at: string;
+}
+
+// Declarative source connectors (sources/connector-routes.ts). Preview and the Studio's replay plans write nothing.
+export interface SourceConnectorSummary {
+  readonly provider: string; readonly label: string; readonly version: number;
+  readonly signature: { readonly scheme: string; readonly headers: readonly string[]; readonly encoding: string; readonly timestamp: string; readonly toleranceSec: number };
+  readonly topicHeader?: string;
+  readonly events: readonly { readonly topic: string; readonly eventName: string; readonly type: "track" | "identify"; readonly description: string }[];
+  readonly consent: readonly string[];
+}
+export interface SourceConnectorPreviewInput {
+  readonly payload?: Json;
+  /** The topic header, for providers whose body does not name it (Recharge). */
+  readonly topic?: string;
+  /** Checks a captured delivery's signature against the source's sealed secret. */
+  readonly signature?: { readonly source_id: string; readonly headers: Readonly<Record<string, string>>; readonly raw_body: string; readonly method?: string; readonly uri?: string };
+}
+export interface SourceConnectorReplayInput {
+  readonly source_id: string;
+  readonly deliveries: readonly { readonly payload: Json; readonly topic?: string }[];
+  readonly checkpoint?: Json;
+  readonly window?: { readonly since?: string; readonly until?: string; readonly limit?: number };
+}
+
 // ---- Client ---------------------------------------------------------------------------------------------------------
 
 export interface StudioApiClientOptions {
@@ -424,6 +537,27 @@ export class StudioApiClient {
   }
   listAudienceSyncs() { return this.#cdpCollection<readonly AudienceSync[]>("/cdp/audience-syncs"); }
   cohortOutbox() { return this.#cdpCollection<CohortOutbox>("/cdp/cohort-outbox"); }
+
+  // Decisions, experiments, frequency caps
+  decideProfile(input: ProfileDecisionInput) { return this.#call<ProfileDecisionResponse>("POST", `${this.#ws}/cdp/profiles/decision`, input); }
+  /** 409 `ambiguous_split_node` when the journey has several random splits and `splitNodeId` is missing. */
+  journeyHoldoutLift(journeyId: string, query: JourneyLiftQuery) {
+    return this.#call<JourneyHoldoutLiftResponse>("GET", `${this.#ws}/cdp/journeys/${this.#id(journeyId)}/lift`, undefined, query);
+  }
+  getFrequencyCaps() { return this.#call<{ readonly policy: FrequencyCapPolicyDto | null }>("GET", `${this.#ws}/cdp/frequency-caps`); }
+  putFrequencyCaps(policy: FrequencyCapPolicyDto) { return this.#call<{ readonly policy: FrequencyCapPolicyDto }>("PUT", `${this.#ws}/cdp/frequency-caps`, policy); }
+  deleteFrequencyCaps() { return this.#call<{ readonly deleted: boolean }>("DELETE", `${this.#ws}/cdp/frequency-caps`); }
+  evaluateFrequencyCaps(input: FrequencyCapEvalInput) { return this.#call<FrequencyCapEvalResponse>("POST", `${this.#ws}/cdp/frequency-caps/evaluate`, input); }
+
+  // Declarative source connectors
+  listSourceConnectors() { return this.#call<{ readonly connectors: readonly SourceConnectorSummary[] }>("GET", "/sources/connectors"); }
+  previewSourceConnector(provider: string, input: SourceConnectorPreviewInput) {
+    return this.#call<JsonRecord>("POST", `${this.#ws}/sources/connectors/${this.#id(provider)}/preview`, input);
+  }
+  /** Always a dry run: the Studio never sends `mode: "live"`, so nothing is ingested. */
+  planSourceConnectorReplay(provider: string, input: SourceConnectorReplayInput) {
+    return this.#call<JsonRecord>("POST", `${this.#ws}/sources/connectors/${this.#id(provider)}/replay-plan`, { ...input, mode: "dry_run" });
+  }
 
   // Reverse ETL and config-as-code
   listRetlSyncs() { return this.#call<readonly RetlSync[]>("GET", `${this.#ws}/retl/syncs`); }

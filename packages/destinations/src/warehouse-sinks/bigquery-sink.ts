@@ -11,7 +11,7 @@ import { failAll, httpError, okAll, request } from "@archwayai/connections-sdk";
 import type { DeliveryError, DestinationAdapter, ItemOutcome, MappedItem, SendContext, SendResult } from "@archwayai/connections-sdk";
 import { z } from "zod";
 import {
-  batchToken, classifyWarehouseError, dryRun, erasureHashes, erasureReceipt, forgetGoogleToken, googleAccessToken, mapWarehouseRow, parseJsonObject, sinkScrubber, WAREHOUSE_COLUMNS,
+  batchToken, classifyWarehouseError, dryRun, erasureEventIdHashes, erasureEventIds, erasureHashes, erasureReceipt, forgetGoogleToken, googleAccessToken, mapWarehouseRow, parseJsonObject, sinkScrubber, WAREHOUSE_COLUMNS,
 } from "./common.ts";
 import type { ColumnKind, WarehouseErasure, WarehouseEventRow } from "./common.ts";
 
@@ -130,13 +130,46 @@ export type BigQueryQueryParameter =
  * The DELETE for one person's rows in one workspace, with named parameters for `jobs.query` (`parameterMode: "NAMED"`). No value is in the SQL text.
  * BigQuery refuses DML on rows still in the streaming buffer (about the last 30 minutes): run it again after that window if it fails so.
  */
-export function bigQueryErasureSql(projectId: string, datasetId: string, tableId: string, workspaceId: string, personKeyList: readonly string[], requestedAt: Date = new Date()): WarehouseErasure<BigQueryQueryParameter[]> {
+export function bigQueryErasureSql(
+  projectId: string,
+  datasetId: string,
+  tableId: string,
+  workspaceId: string,
+  personKeyList: readonly string[],
+  requestedAt: Date = new Date(),
+  eventIdList: readonly string[] = [],
+): WarehouseErasure<BigQueryQueryParameter[]> {
   const target = bigQueryTable(projectId, datasetId, tableId);
-  const hashes = erasureHashes(workspaceId, personKeyList);
-  const sql = `DELETE FROM ${target} WHERE workspace_id = @workspace_id AND EXISTS (SELECT 1 FROM UNNEST(person_key_hashes) AS k WHERE k IN UNNEST(@person_key_hashes))`;
+  const cleanEventIds = erasureEventIds(eventIdList);
+  const hashes = erasureHashes(workspaceId, personKeyList, cleanEventIds.length > 0);
+  const hashClause = "EXISTS (SELECT 1 FROM UNNEST(person_key_hashes) AS k WHERE k IN UNNEST(@person_key_hashes))";
+  const eventClause = "event_id IN UNNEST(@event_ids)";
+  const predicate = hashes.length > 0 && cleanEventIds.length > 0
+    ? `(${hashClause} OR ${eventClause})`
+    : hashes.length > 0
+      ? hashClause
+      : eventClause;
+  const sql = `DELETE FROM ${target} WHERE workspace_id = @workspace_id AND ${predicate}`;
   const params: BigQueryQueryParameter[] = [
     { name: "workspace_id", parameterType: { type: "STRING" }, parameterValue: { value: workspaceId } },
-    { name: "person_key_hashes", parameterType: { type: "ARRAY", arrayType: { type: "STRING" } }, parameterValue: { arrayValues: hashes.map((value) => ({ value })) } },
+    ...(hashes.length > 0
+      ? [{ name: "person_key_hashes", parameterType: { type: "ARRAY" as const, arrayType: { type: "STRING" as const } }, parameterValue: { arrayValues: hashes.map((value) => ({ value })) } }]
+      : []),
+    ...(cleanEventIds.length > 0
+      ? [{ name: "event_ids", parameterType: { type: "ARRAY" as const, arrayType: { type: "STRING" as const } }, parameterValue: { arrayValues: cleanEventIds.map((value) => ({ value })) } }]
+      : []),
   ];
-  return { sql, params, receipt: erasureReceipt({ sink: "bigquery_sink", workspaceId, target: `${projectId}.${datasetId}.${tableId}`, personKeyHashes: hashes, sql, requestedAt }) };
+  return {
+    sql,
+    params,
+    receipt: erasureReceipt({
+      sink: "bigquery_sink",
+      workspaceId,
+      target: `${projectId}.${datasetId}.${tableId}`,
+      personKeyHashes: hashes,
+      ...(cleanEventIds.length > 0 ? { eventIdHashes: erasureEventIdHashes(workspaceId, cleanEventIds) } : {}),
+      sql,
+      requestedAt,
+    }),
+  };
 }

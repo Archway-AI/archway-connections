@@ -15,6 +15,11 @@ export const Handoff = z.strictObject({
   direct_id: z.uuid().toLowerCase(),
   to: z.enum(["direct", "segment"]),
   revision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  /** Emergency rollback escape hatch: allows moving future traffic back to `segment` even while `direct` still has pending/retrying deliveries. Never allowed for `to: "direct"`. */
+  allow_unsettled_rollback: z.boolean().optional(),
+}).refine((v) => !v.allow_unsettled_rollback || v.to === "segment", {
+  message: "allow_unsettled_rollback is only allowed when rolling back to segment",
+  path: ["allow_unsettled_rollback"],
 });
 
 function conflict(error: string): never {
@@ -166,8 +171,9 @@ export function segmentHandoff(deps: Deps, workspaceId: string, id: string, inpu
       .groupBy(deliveries.destinationId, deliveries.status);
     const totals = (id: string) => Object.fromEntries(counts.filter(r => r.id === id).map(r => [r.status, r.n]));
     const unsettled = counts.filter(r => open.some(status => status === r.status)).reduce((n, r) => n + r.n, 0);
-    if (applied && unsettled) conflict("unsettled_deliveries");
+    if (applied && unsettled && !(input.to === "segment" && input.allow_unsettled_rollback === true)) conflict("unsettled_deliveries");
     const comparison = await compare(tx, relay, direct, input.target);
+    let droppedOnRollback = 0;
     if (applied) {
       const next = toDirect ? direct : relay;
       if (next.needsReauthAt || next.pausedReason) conflict("destination_paused");
@@ -181,6 +187,15 @@ export function segmentHandoff(deps: Deps, workspaceId: string, id: string, inpu
       const targets = toDirect ? config.targets.filter(t => t !== input.target) : [...(relay.enabled ? config.targets : []), input.target];
       const updatedAt = nowOf(tx);
       const handoff = { at: updatedAt.toISOString(), relay: relay.id, target: input.target, owner: input.to };
+      if (!toDirect && input.allow_unsettled_rollback === true && unsettled > 0) {
+        // Emergency rollback disables `direct` so the worker would return `gone` and strand pending direct deliveries
+        // forever, blocking every future cutover with 409 unsettled_deliveries. Settle direct's open queue cleanly.
+        const dropped = await tx.db.update(deliveries)
+          .set({ status: "dropped", leaseToken: null, lockedUntil: null, lastError: "handoff_rollback", lastErrorClass: "drop", updatedAt })
+          .where(and(eq(deliveries.workspaceId, workspaceId), eq(deliveries.destinationId, direct.id), inArray(deliveries.status, [...open])))
+          .returning({ id: deliveries.id });
+        droppedOnRollback = dropped.length;
+      }
       await tx.db.update(destinations).set({
         enabled: targets.length > 0, config: targets.length ? { ...config, targets } : config, updatedAt,
         eventFilter: { ...relay.eventFilter, handoff: { ...handoff, empty: targets.length === 0 } },
@@ -189,6 +204,14 @@ export function segmentHandoff(deps: Deps, workspaceId: string, id: string, inpu
         enabled: toDirect, eventFilter: { ...direct.eventFilter, handoff }, updatedAt,
       }).where(eq(destinations.id, direct.id));
     }
-    return { revision, applied, unsettled, segment: totals(relay.id), direct: totals(direct.id), comparison };
+    return {
+      revision,
+      applied,
+      unsettled,
+      ...(droppedOnRollback > 0 ? { dropped_on_rollback: droppedOnRollback } : {}),
+      segment: totals(relay.id),
+      direct: totals(direct.id),
+      comparison,
+    };
   });
 }
