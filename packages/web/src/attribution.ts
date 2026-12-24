@@ -1,9 +1,9 @@
 import { attempt, readCookie } from "./storage.ts";
 import type { AdCookieKey, Attribution, ClickIdKey, Touch, UtmKey } from "./types.ts";
 
-export const CLICK_ID_KEYS: readonly ClickIdKey[] = ["gclid", "gbraid", "wbraid", "fbclid", "ttclid", "msclkid", "li_fat_id", "rdt_cid", "twclid"];
-const CLICK_ID_PARAMS = new Set([...CLICK_ID_KEYS, "dclid", "gclsrc", "_gl", "sccid", "sclid", "epik", "_kx", "kx", "aleid", "alart"]);
-const UTM_KEYS: readonly UtmKey[] = ["source", "medium", "campaign", "term", "content"];
+export const CLICK_ID_KEYS: readonly ClickIdKey[] = "gclid,gbraid,wbraid,fbclid,ttclid,msclkid,li_fat_id,rdt_cid,twclid".split(",") as ClickIdKey[];
+const CLICK_ID_PARAMS = new Set([...CLICK_ID_KEYS, ..."dclid,gclsrc,_gl,sccid,sclid,epik,_kx,kx,aleid,alart".split(",")]);
+const UTM_KEYS: readonly UtmKey[] = "source,medium,campaign,term,content".split(",") as UtmKey[];
 const AD_COOKIES: readonly [AdCookieKey, string][] = [["fbp", "_fbp"], ["fbc", "_fbc"], ["ga", "_ga"]];
 
 /** Strips marketing click-id query params from a URL while keeping other params and hash. */

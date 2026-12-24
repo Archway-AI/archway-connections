@@ -128,7 +128,7 @@ type ResolveQueryRow = {
   profile: RawProfileBundle | null;
 };
 
-const PROFILE_RESOLVE_SQL = `
+export const PROFILE_RESOLVE_SQL = `
 WITH
 requested_tombstone AS (
   SELECT EXISTS (

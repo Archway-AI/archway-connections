@@ -25,6 +25,7 @@ const noNullByte = (value: string): boolean => !value.includes("\0");
 const nonEmptyId = (maxLen: number) => z.string().trim().min(1).max(maxLen).refine(noNullByte);
 /** Raw contact and network identifiers never leave the Decision API, whatever the Data Graph allows. */
 const RAW_PII_KEY_RE = /(?:^|_)(?:email|e_mail|phone|phone_?number|mobile|mobile_?number|msisdn|tel|telephone|ip|ip_address|ipv4|ipv6)(?:$|_)/i;
+const CAMEL_PII_KEY_RE = /(?:Email|Phone|Mobile|Telephone|IpAddress)(?:Number)?$/;
 const EMAIL_VALUE_RE = /[^\s@]+@[^\s@]+\.[^\s@]+/;
 
 export const ProfileDecisionRequestSchema = z
@@ -204,7 +205,7 @@ function scrubRawPii(value: unknown): { keep: true; value: unknown } | { keep: f
     const out: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(value)) {
       if (FORBIDDEN_KEYS.has(key)) continue;
-      if (RAW_PII_KEY_RE.test(key) && entry !== null && typeof entry !== "boolean") continue;
+      if ((RAW_PII_KEY_RE.test(key) || CAMEL_PII_KEY_RE.test(key)) && entry !== null && typeof entry !== "boolean") continue;
       const s = scrubRawPii(entry);
       if (s.keep) Object.defineProperty(out, key, { value: s.value, enumerable: true });
     }
@@ -230,7 +231,7 @@ type HoldoutRow = { journey_id: string; split_node_id: string; arm: string; is_h
  * The first `random_split` assignment of the profile at each split node of each active journey, ordered by journey
  * and node. The journey worker logs one step per assignment with `{ arm, is_holdout, bucket }` in its detail.
  */
-const HOLDOUTS_SQL = `
+export const HOLDOUTS_SQL = `
 SELECT DISTINCT ON (r.journey_id, s.node_id)
   r.journey_id::text AS journey_id,
   s.node_id AS split_node_id,

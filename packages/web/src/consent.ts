@@ -117,17 +117,25 @@ export interface GoogleConsentModeOptions extends AdapterOptions {
   region?: string;
 }
 
-function regionMatches(regions: unknown, visitor: string): boolean {
-  if (!Array.isArray(regions)) return false;
+function regionRank(regions: unknown, visitor: string): number {
+  if (!Array.isArray(regions)) return -1;
   const v = visitor.trim().toUpperCase();
-  const country = v.split("-", 1)[0]!;
-  return regions.some((r) => typeof r === "string" && (r.trim().toUpperCase() === v || r.trim().toUpperCase() === country));
+  const c = v.split("-", 1)[0]!;
+  let best = -1;
+  for (const r of regions) {
+    if (typeof r !== "string") continue;
+    const code = r.trim().toUpperCase();
+    if (code === v) best = Math.max(best, code.includes("-") ? 2 : 1);
+    else if (code === c) best = Math.max(best, 1);
+  }
+  return best;
 }
 
 /**
  * Google Consent Mode v2: replays `gtag("consent", "default" | "update", {...})` commands from `dataLayer` and follows new pushes.
  * A denial that only a `default` command states is the pre-banner state, so it reads as `unknown`, not `denied`.
- * When any `default` carries a `region` and no `opts.region` was supplied, stays `unknown` until an `update` arrives.
+ * With `opts.region`, more specific regional `default` matches (subregion > country > global) win regardless of order.
+ * Without `opts.region`, regional denials fail closed over global grants while regional grants are ignored; `update` resolves only the purposes it names.
  */
 export function createGoogleConsentModeAdapter(opts: GoogleConsentModeOptions = {}): ConsentAdapter {
   return adapter(
@@ -135,26 +143,36 @@ export function createGoogleConsentModeAdapter(opts: GoogleConsentModeOptions = 
     opts,
     [],
     (w) => {
-      const p: ConsentPurposes = {};
+      const def: ConsentPurposes = {};
+      const rank: Partial<Record<(typeof PURPOSES)[number], number>> = {};
+      const upd: ConsentPurposes = {};
       let updated = false;
-      let unresolvedRegional = false;
+      let sawRegional = false;
       for (const entry of Array.isArray(w.dataLayer) ? (w.dataLayer as unknown[]) : []) {
         const e = entry as ArrayLike<unknown> | null;
         const cmd = e?.[1];
-        const values = e?.[2] as Record<string, unknown> | undefined;
-        if (e?.[0] !== "consent" || (cmd !== "default" && cmd !== "update") || !values || typeof values !== "object") continue;
-        if (cmd === "default" && Array.isArray(values.region)) {
-          if (!opts.region) {
-            unresolvedRegional = true;
-            continue;
-          }
-          if (!regionMatches(values.region, opts.region)) continue;
+        const v = e?.[2] as Record<string, unknown> | undefined;
+        if (e?.[0] !== "consent" || (cmd !== "default" && cmd !== "update") || !v || typeof v !== "object") continue;
+        if (cmd === "update") {
+          updated = true;
+          for (const k of PURPOSES) if (v[k] === "granted" || v[k] === "denied") upd[k] = v[k] as PurposeState;
+          continue;
         }
-        updated ||= cmd === "update";
-        for (const k of PURPOSES) if (values[k] === "granted" || values[k] === "denied") p[k] = values[k] as PurposeState;
+        const reg = Array.isArray(v.region);
+        if (reg) sawRegional = true;
+        const m = !reg ? 0 : opts.region ? regionRank(v.region, opts.region) : -1;
+        for (const k of PURPOSES) {
+          const val = v[k];
+          if (val !== "granted" && val !== "denied") continue;
+          const r = !reg || opts.region ? m : val === "denied" ? 1 : -1;
+          if (r >= (rank[k] ?? -1) && r >= 0) {
+            def[k] = val;
+            rank[k] = r;
+          }
+        }
       }
-      if (unresolvedRegional && !updated) return { scope: "unknown" };
-      if (!Object.keys(p).length) return undefined;
+      const p: ConsentPurposes = { ...def, ...upd };
+      if (!Object.keys(p).length) return sawRegional ? { scope: "unknown" } : undefined;
       const scope = scopeFromPurposes(p);
       return { ...p, scope: scope === "denied" && !updated ? "unknown" : scope };
     },

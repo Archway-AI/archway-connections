@@ -568,16 +568,49 @@ describe("CMP adapters", () => {
     });
   });
 
-  it("Google Consent Mode fails closed on regional defaults unless visitor region matches or an update arrives", () => {
+  it("Google Consent Mode enforces regional specificity and partial updates without leaking global grants", () => {
+    // Row 1 & 2 (no region option): global grant + EU denial; partial update only resolves purposes it names.
+    const winPartialAnalytics = makeWindow(LANDING, {
+      dataLayer: [
+        ["consent", "default", { analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted", ad_personalization: "granted" }],
+        ["consent", "default", { region: ["DE", "FR"], analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ad_personalization: "denied" }],
+        ["consent", "update", { analytics_storage: "granted" }],
+      ],
+    });
+    assert.equal(run(createGoogleConsentModeAdapter(), winPartialAnalytics).last()?.scope, "analytics", "partial analytics update must not unlock regionally denied ads");
+
+    const winPartialAds = makeWindow(LANDING, {
+      dataLayer: [
+        ["consent", "default", { analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted", ad_personalization: "granted" }],
+        ["consent", "default", { region: ["DE", "FR"], analytics_storage: "denied", ad_storage: "denied", ad_user_data: "denied", ad_personalization: "denied" }],
+        ["consent", "update", { ad_storage: "granted", ad_user_data: "granted", ad_personalization: "granted" }],
+      ],
+    });
+    assert.equal(run(createGoogleConsentModeAdapter(), winPartialAds).last()?.scope, "denied", "partial ads update must not override regionally denied analytics");
+
+    // Row 3 (with region): EU denial followed by global grant -> DE stays unknown (more specific wins), US gets marketing.
     const winEu = makeWindow(LANDING, {
       dataLayer: [
         ["consent", "default", { region: ["DE", "FR"], analytics_storage: "denied", ad_storage: "denied" }],
         ["consent", "default", { analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted", ad_personalization: "granted" }],
       ],
     });
-    assert.equal(run(createGoogleConsentModeAdapter(), winEu).last()?.scope, "unknown", "without visitor region, regional defaults stay unknown");
+    assert.equal(run(createGoogleConsentModeAdapter(), winEu).last()?.scope, "unknown", "without visitor region, regional denials stay unknown");
+    assert.equal(run(createGoogleConsentModeAdapter({ region: "DE" }), winEu).last()?.scope, "unknown", "EU regional denial beats later global grant for DE");
     assert.equal(run(createGoogleConsentModeAdapter({ region: "US" }), winEu).last()?.scope, "marketing");
 
+    // Row 4 (subregion vs country): US-CA denial followed by US grant -> US-CA stays unknown, US-NY gets marketing.
+    const winCa = makeWindow(LANDING, {
+      dataLayer: [
+        ["consent", "default", { region: ["US-CA"], analytics_storage: "denied", ad_storage: "denied" }],
+        ["consent", "default", { region: ["US"], analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted", ad_personalization: "granted" }],
+      ],
+    });
+    assert.equal(run(createGoogleConsentModeAdapter(), winCa).last()?.scope, "unknown");
+    assert.equal(run(createGoogleConsentModeAdapter({ region: "US-CA" }), winCa).last()?.scope, "unknown", "US-CA subregion denial beats later US country grant");
+    assert.equal(run(createGoogleConsentModeAdapter({ region: "US-NY" }), winCa).last()?.scope, "marketing");
+
+    // Global denial + US regional grant -> unknown without region or in DE, marketing in US-CA; update resolves.
     const winUs = makeWindow(LANDING, {
       dataLayer: [
         ["consent", "default", { analytics_storage: "denied", ad_storage: "denied" }],
@@ -587,7 +620,6 @@ describe("CMP adapters", () => {
     assert.equal(run(createGoogleConsentModeAdapter(), winUs).last()?.scope, "unknown");
     assert.equal(run(createGoogleConsentModeAdapter({ region: "DE" }), winUs).last()?.scope, "unknown");
     assert.equal(run(createGoogleConsentModeAdapter({ region: "US-CA" }), winUs).last()?.scope, "marketing");
-
     (winUs.dataLayer as unknown[]).push(["consent", "update", { analytics_storage: "granted", ad_storage: "denied" }]);
     assert.equal(run(createGoogleConsentModeAdapter(), winUs).last()?.scope, "analytics", "explicit update resolves regional ambiguity");
   });
@@ -665,13 +697,16 @@ describe("CMP adapters", () => {
     await s1.c.flush();
     assert.equal(s1.sent().length, 0, "denied must purge already-queued events");
 
-    // 2. In-flight 503 retry aborts after visitor denies consent during backoff.
+    // 2. In-flight 503 retry aborts after visitor denies consent during backoff (even if later re-granted).
     let attempts = 0;
     const ref: { c?: ConnectionsWebClient } = {};
     const retryFetch = (async () => {
       attempts++;
       if (attempts === 1) {
-        queueMicrotask(() => ref.c?.setConsent("denied"));
+        queueMicrotask(() => {
+          ref.c?.setConsent("denied");
+          ref.c?.setConsent("marketing");
+        });
         return new Response("busy", { status: 503 });
       }
       return new Response('{"accepted":1}', { status: 202 });
@@ -680,8 +715,19 @@ describe("CMP adapters", () => {
     ref.c = s2.c;
     s2.c.track("checkout_started");
     await s2.c.flush();
-    assert.equal(attempts, 1, "retry loop must stop once consent is denied");
+    assert.equal(attempts, 1, "retry loop must stay aborted after denial even if consent is later re-granted");
     assert.equal(s2.c.stats().queued, 0);
+
+    // 2b. Moving from granted back to unknown holds queued events in pending instead of dropping them.
+    const s2b = setup({ consent: createStaticConsentAdapter("marketing"), flushIntervalMs: 60_000 }, win);
+    s2b.c.track("held_on_unknown");
+    s2b.c.setConsent("unknown");
+    assert.equal(s2b.c.stats().queued, 0);
+    assert.equal(s2b.c.stats().pendingConsent, 1);
+    s2b.c.setConsent("analytics");
+    await s2b.c.flush();
+    assert.equal(s2b.sent().length, 1);
+    assert.equal(accepted(s2b.sent()[0]!).consent.scope, "analytics");
 
     // 3. Downgrade from marketing to analytics strips click_ids, li_fat_id, and URL click-ID query params from page_url and referrer.
     const s3 = setup({ consent: createStaticConsentAdapter("marketing"), flushIntervalMs: 60_000 }, win);
@@ -718,18 +764,18 @@ describe("CMP adapters", () => {
 
 describe("bundle size", () => {
   it("keeps the minified core browser SDK well under 8 KB gzipped", () => {
-    // Core browser modules (excluding edge-proxy and barrel index), comments stripped and whitespace collapsed
-    // conservatively (still without identifier mangling, so real bundlers are even smaller).
+    // Core browser modules (excluding edge-proxy and barrel index) transpiled to ESM (matching package.json
+    // type=module and dist/*.js), with comments and leading indentation removed (unmangled, so real bundlers are smaller).
     const files = ["client", "storage", "attribution", "consent"];
     const js = files
       .map((name) => ts.transpileModule(readFileSync(new URL(`./${name}.ts`, import.meta.url), "utf8"), {
-        compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.NodeNext, removeComments: true, rewriteRelativeImportExtensions: true, verbatimModuleSyntax: true },
+        compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, removeComments: true, rewriteRelativeImportExtensions: true, verbatimModuleSyntax: true },
       }).outputText)
       .join("\n")
       .replace(/^\s+/gm, "")
       .replace(/\n{2,}/g, "\n");
     const bytes = gzipSync(js, { level: 9 }).length;
-    console.log(`core browser SDK (comment+indent stripped, unmangled): ${js.length} bytes, ${bytes} bytes gzipped (budget 8192)`);
+    console.log(`core browser SDK ESM (comment+indent stripped, unmangled): ${js.length} bytes, ${bytes} bytes gzipped (budget 8192)`);
     assert.ok(bytes < 8192, `${bytes} bytes gzipped`);
   });
 });

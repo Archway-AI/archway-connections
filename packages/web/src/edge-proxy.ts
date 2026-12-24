@@ -14,7 +14,7 @@ export interface FirstPartyCollectOptions {
   maxBodyBytes?: number;
   /** Client IP for runtimes whose `Request` carries none in headers (Node). Default: `X-Real-IP`, then last `X-Forwarded-For` hop (plus `CF-Connecting-IP` only when `trustCloudflareHeaders: true`). */
   clientIp?: (request: Request) => string | undefined;
-  /** Trust `CF-Connecting-IP` when running behind Cloudflare. Default false so non-Cloudflare hosts cannot be IP-spoofed. */
+  /** Trust `CF-Connecting-IP` when running behind Cloudflare. Default false so non-Cloudflare hosts cannot spoof `CF-Connecting-IP`; supply `clientIp` on hosts without a trusted proxy stripping `X-Real-IP`/`X-Forwarded-For`. */
   trustCloudflareHeaders?: boolean;
   /** Forward incoming `Authorization` header to the collector. Default false so site session Bearer JWTs never leak upstream. */
   forwardAuthorization?: boolean;

@@ -85,7 +85,7 @@ interface Persisted {
   last?: Touch;
 }
 
-const TRAIT_KEYS = ["email", "phone", "first_name", "last_name", "city", "region", "postal_code", "country", "birthdate", "gender"];
+const TRAIT_KEYS = "email,phone,first_name,last_name,city,region,postal_code,country,birthdate,gender".split(",");
 const KEEPALIVE_BUDGET = 60_000;
 const isMinor = (n: unknown) => Number.isSafeInteger(n) && (n as number) >= 0;
 
@@ -99,7 +99,7 @@ function retryAfterMs(header: string | null | undefined, nowMs: number): number 
 function resolveEndpoint(endpoint: string, path: string, base: string): string {
   const u = parseUrl(endpoint, base);
   if (!u || u.username || u.password || u.search || !(u.protocol === "https:" || (u.protocol === "http:" && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(u.hostname)))) {
-    throw new TypeError("endpoint must be https without credentials or query");
+    throw new TypeError("invalid endpoint");
   }
   return u.origin + u.pathname.replace(/\/+$/, "") + path;
 }
@@ -133,10 +133,11 @@ export class ConnectionsWebClient {
   private readonly url: string;
   private readonly fetchImpl?: typeof fetch;
   private readonly store: FirstPartyStore;
-  private readonly cfg: Required<Pick<ConnectionsWebOptions, "maxBatchSize" | "flushIntervalMs" | "maxQueueSize" | "maxPendingConsent" | "maxRetries" | "retryBaseMs" | "retryMaxMs" | "attributionWindowDays">>;
+  private readonly cfg: { batch: number; flushMs: number; maxQ: number; maxP: number; retries: number; baseMs: number; maxMs: number; winDays: number };
   private state: Persisted;
   private traits: Record<string, unknown> = {};
   private consent: ConsentState = { scope: "unknown", source: "default" };
+  private consentGen = 0;
   private queue: WireEvent[] = [];
   private pending: WireEvent[] = [];
   private timer?: ReturnType<typeof setTimeout>;
@@ -151,19 +152,19 @@ export class ConnectionsWebClient {
   constructor(opts: ConnectionsWebOptions) {
     this.opts = opts;
     const win = (this.win = opts.window ?? (globalThis as unknown as BrowserLikeWindow));
-    if (!win.location) throw new TypeError("ConnectionsWebClient needs a browser window");
-    if (!opts.writeKey?.trim()) throw new TypeError("writeKey is required");
+    if (!win.location) throw new TypeError("window required");
+    if (!opts.writeKey?.trim()) throw new TypeError("writeKey required");
     this.url = resolveEndpoint(opts.endpoint, opts.batchPath ?? "/v1/batch", win.location.href);
     this.fetchImpl = opts.fetch ?? (typeof fetch === "function" ? fetch.bind(globalThis) : undefined);
     this.cfg = {
-      maxBatchSize: Math.min(Math.max(opts.maxBatchSize ?? 20, 1), 100),
-      flushIntervalMs: opts.flushIntervalMs ?? 5000,
-      maxQueueSize: opts.maxQueueSize ?? 200,
-      maxPendingConsent: opts.maxPendingConsent ?? 100,
-      maxRetries: opts.maxRetries ?? 3,
-      retryBaseMs: opts.retryBaseMs ?? 500,
-      retryMaxMs: opts.retryMaxMs ?? 30_000,
-      attributionWindowDays: opts.attributionWindowDays ?? 90,
+      batch: Math.min(Math.max(opts.maxBatchSize ?? 20, 1), 100),
+      flushMs: opts.flushIntervalMs ?? 5000,
+      maxQ: opts.maxQueueSize ?? 200,
+      maxP: opts.maxPendingConsent ?? 100,
+      retries: opts.maxRetries ?? 3,
+      baseMs: opts.retryBaseMs ?? 500,
+      maxMs: opts.retryMaxMs ?? 30_000,
+      winDays: opts.attributionWindowDays ?? 90,
     };
     this.store = createFirstPartyStore(win, { key: opts.storageKey, cookieDomain: opts.cookieDomain, cookieMaxAgeDays: opts.cookieMaxAgeDays });
     const saved = attempt(() => JSON.parse(this.store.read() ?? "") as Persisted);
@@ -193,13 +194,12 @@ export class ConnectionsWebClient {
 
   track(eventName: string, properties?: Record<string, unknown>, opts?: EventOptions): string | undefined {
     const name = clean(eventName, 128);
-    if (!name) return this.invalid("track needs an event name");
-    return this.capture("track", name, properties, opts);
+    return name ? this.capture("track", name, properties, opts) : this.invalid("eventName required");
   }
 
   identify(userId: string, traits: Record<string, unknown> = {}): string | undefined {
     const uid = clean(userId, 128);
-    if (!uid) return this.invalid("identify needs a user id");
+    if (!uid) return this.invalid("userId required");
     if (this.state.uid && this.state.uid !== uid) this.traits = {};
     this.state.uid = uid;
     this.traits = { ...this.traits, ...traits };
@@ -210,26 +210,19 @@ export class ConnectionsWebClient {
   order(input: OrderInput): string | undefined {
     const orderId = clean(input.orderId, 128);
     const currency = input.currency?.trim().toUpperCase();
-    if (!orderId) return this.invalid("order needs an orderId");
-    if (!/^[A-Z]{3}$/.test(currency ?? "")) return this.invalid("order currency must be a 3-letter ISO 4217 code");
-    for (const [k, v] of [["valueMinor", input.valueMinor], ["shippingMinor", input.shippingMinor ?? 0], ["taxMinor", input.taxMinor ?? 0]] as const) {
-      if (!isMinor(v)) return this.invalid(`invalid order ${k}`);
+    if (!orderId || !/^[A-Z]{3}$/.test(currency ?? "") || !isMinor(input.valueMinor) || !isMinor(input.shippingMinor ?? 0) || !isMinor(input.taxMinor ?? 0)) {
+      return this.invalid("invalid order");
     }
     for (const item of input.items ?? []) {
       if (!clean(item?.item_id, 128) || (item.price_minor !== undefined && !isMinor(item.price_minor)) || (item.quantity !== undefined && !(isMinor(item.quantity) && item.quantity > 0))) {
         return this.invalid("invalid order item");
       }
     }
-    const props = {
-      ...input.properties,
-      order_id: orderId,
-      currency,
-      value_minor: input.valueMinor,
-      ...(input.items ? { items: input.items } : {}),
-      ...(input.coupon ? { coupon: input.coupon } : {}),
-      ...(input.shippingMinor !== undefined ? { shipping_minor: input.shippingMinor } : {}),
-      ...(input.taxMinor !== undefined ? { tax_minor: input.taxMinor } : {}),
-    };
+    const props: Record<string, unknown> = { ...input.properties, order_id: orderId, currency, value_minor: input.valueMinor };
+    if (input.items) props.items = input.items;
+    if (input.coupon) props.coupon = input.coupon;
+    if (input.shippingMinor !== undefined) props.shipping_minor = input.shippingMinor;
+    if (input.taxMinor !== undefined) props.tax_minor = input.taxMinor;
     // The server SDK derives the same id, so a browser purchase and a server purchase deduplicate.
     const eventId = /^[A-Za-z0-9_.:-]{1,119}$/.test(orderId) ? `purchase_${orderId}` : undefined;
     return this.capture("track", "purchase", props, { eventId });
@@ -288,8 +281,7 @@ export class ConnectionsWebClient {
    * then `sendBeacon` only when `allowBeaconFallback` or `beaconUrl` is set. Events still waiting for consent never leave.
    */
   flush(opts: { useBeacon?: boolean } = {}): Promise<void> {
-    clearTimeout(this.timer);
-    this.timer = undefined;
+    this.clearTimer();
     if (opts.useBeacon) {
       this.unload();
       return Promise.resolve();
@@ -308,7 +300,7 @@ export class ConnectionsWebClient {
   /** Stops timers, listeners, the CMP adapter and auto page views. Queued events are not sent; call `flush` first. */
   destroy(): void {
     this.destroyed = true;
-    clearTimeout(this.timer);
+    this.clearTimer();
     for (const c of this.cleanups.splice(0)) c();
   }
 
@@ -320,7 +312,7 @@ export class ConnectionsWebClient {
   private captureAttribution(): void {
     const loc = this.win.location;
     const touch = captureTouch(loc.href, this.win.document?.referrer, loc.hostname, this.now().toISOString());
-    Object.assign(this.state, mergeTouches(this.state, touch, this.now().getTime(), this.cfg.attributionWindowDays));
+    Object.assign(this.state, mergeTouches(this.state, touch, this.now().getTime(), this.cfg.winDays));
     if (touch) this.persist();
   }
 
@@ -339,22 +331,42 @@ export class ConnectionsWebClient {
     this.store.write(JSON.stringify(this.state), JSON.stringify({ id, uid }));
   }
 
+  private clearTimer(): void {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+
+  private trimCap(list: WireEvent[], max: number): void {
+    const over = list.length - max;
+    if (over > 0) {
+      list.splice(0, over);
+      this.counts.droppedOverflow += over;
+    }
+  }
+
   private applyConsent(next: ConsentState): void {
     if (this.destroyed) return;
     const gpc = this.win.navigator?.globalPrivacyControl === true;
     const prev = this.consent.scope;
-    this.consent = { ...next, scope: gpc && next.scope === "marketing" ? "analytics" : next.scope };
-    const scope = this.consent.scope;
+    const scope = gpc && next.scope === "marketing" ? "analytics" : next.scope;
+    this.consent = { ...next, scope };
     if (scope === "denied") {
-      clearTimeout(this.timer);
-      this.timer = undefined;
+      this.consentGen++;
+      this.clearTimer();
       this.counts.droppedByConsent += this.pending.length + this.queue.length;
       this.pending = [];
       this.queue = [];
       this.store.clear();
       return;
     }
-    if (scope === "unknown" && this.opts.requireConsent !== false) return;
+    if (scope === "unknown" && this.opts.requireConsent !== false) {
+      this.clearTimer();
+      if (this.queue.length) {
+        this.pending.push(...this.queue.splice(0));
+        this.trimCap(this.pending, this.cfg.maxP);
+      }
+      return;
+    }
     this.persist();
     if (this.queue.length) this.queue = this.filterForSend(this.queue);
     for (const ev of this.pending.splice(0)) this.enqueue(ev);
@@ -364,7 +376,7 @@ export class ConnectionsWebClient {
   private capture(type: WireEvent["type"], name: string, properties?: Record<string, unknown>, opts: EventOptions = {}, traits?: Record<string, unknown>): string | undefined {
     if (this.destroyed) return undefined;
     const props = attempt(() => JSON.parse(JSON.stringify(properties ?? {})) as Record<string, unknown>);
-    if (!props) return this.invalid("properties must be JSON-serializable");
+    if (!props) return this.invalid("invalid properties");
     const win = this.win;
     const doc = win.document;
     const href = win.location.href;
@@ -396,18 +408,17 @@ export class ConnectionsWebClient {
     if (scope === "denied") {
       this.counts.droppedByConsent++;
       return undefined;
-    } else if (scope === "unknown" && this.opts.requireConsent !== false) {
-      if (this.pending.push(ev) > this.cfg.maxPendingConsent) {
-        this.pending.shift();
-        this.counts.droppedOverflow++;
-      }
+    }
+    if (scope === "unknown" && this.opts.requireConsent !== false) {
+      this.pending.push(ev);
+      this.trimCap(this.pending, this.cfg.maxP);
     } else {
       this.enqueue(ev);
     }
     return ev.event_id;
   }
 
-  /** Stamps the current consent and trims identifiers and URL click-id parameters it forbids. Returns null on denial. */
+  /** Stamps active consent and trims identifiers and URL click-id parameters it forbids. Returns null on denial. */
   private stampAndTrim(ev: WireEvent): WireEvent | null {
     const { scope, source, ...purposes } = this.consent;
     if (scope === "denied" || (scope === "unknown" && this.opts.requireConsent !== false)) return null;
@@ -417,11 +428,9 @@ export class ConnectionsWebClient {
     if (scope === "marketing") {
       if (li_fat_id) ev.properties = { li_fat_id, ...ev.properties };
     } else {
-      if (typeof ev.context.page_url === "string") ev.context.page_url = stripClickIdParams(ev.context.page_url);
-      if (typeof ev.context.referrer === "string") ev.context.referrer = stripClickIdParams(ev.context.referrer);
+      for (const k of ["page_url", "referrer"] as const) if (typeof ev.context[k] === "string") ev.context[k] = stripClickIdParams(ev.context[k]);
       if (ev.properties && "li_fat_id" in ev.properties) {
-        const rest = { ...ev.properties };
-        delete rest.li_fat_id;
+        const { li_fat_id: _, ...rest } = ev.properties;
         ev.properties = Object.keys(rest).length ? rest : undefined;
       }
     }
@@ -440,33 +449,25 @@ export class ConnectionsWebClient {
 
   private enqueue(ev: WireEvent): void {
     const ready = this.stampAndTrim(ev);
-    if (!ready) {
-      this.counts.droppedByConsent++;
-      return;
-    }
-    if (this.queue.push(ready) > this.cfg.maxQueueSize) {
-      this.queue.shift();
-      this.counts.droppedOverflow++;
-    }
-    if (this.queue.length >= this.cfg.maxBatchSize) void this.flush();
+    if (!ready) return void this.counts.droppedByConsent++;
+    this.queue.push(ready);
+    this.trimCap(this.queue, this.cfg.maxQ);
+    if (this.queue.length >= this.cfg.batch) void this.flush();
     else this.schedule();
   }
 
   private schedule(): void {
     if (!this.timer && this.queue.length && !this.destroyed && !this.inflight) {
-      this.timer = setTimeout(() => void this.flush(), this.cfg.flushIntervalMs);
+      this.timer = setTimeout(() => void this.flush(), this.cfg.flushMs);
     }
   }
 
-  private requeue(batch: WireEvent[]): void {
+  private requeue(batch: WireEvent[], gen?: number): void {
+    if (gen !== undefined && this.consentGen !== gen) return void (this.counts.droppedByConsent += batch.length);
     const allowed = this.filterForSend(batch);
     if (!allowed.length) return;
     this.queue.unshift(...allowed);
-    const over = this.queue.length - this.cfg.maxQueueSize;
-    if (over > 0) {
-      this.queue.splice(0, over);
-      this.counts.droppedOverflow += over;
-    }
+    this.trimCap(this.queue, this.cfg.maxQ);
     this.schedule();
   }
 
@@ -493,7 +494,7 @@ export class ConnectionsWebClient {
     }
     if (res && res.status !== 408 && res.status !== 429 && res.status < 500) {
       this.counts.rejected += batch.length;
-      this.opts.onError?.({ code: "rejected", status: res.status, message: `collector refused a batch of ${batch.length}` });
+      this.opts.onError?.({ code: "rejected", status: res.status, message: `batch refused (${batch.length})` });
       return true;
     }
     return false;
@@ -501,24 +502,31 @@ export class ConnectionsWebClient {
 
   private async drain(): Promise<void> {
     while (this.queue.length && !this.destroyed) {
-      let batch = this.filterForSend(this.queue.splice(0, this.cfg.maxBatchSize));
+      const gen = this.consentGen;
+      let batch = this.filterForSend(this.queue.splice(0, this.cfg.batch));
       if (!batch.length) continue;
+      const aborted = () => {
+        if (this.consentGen === gen) return false;
+        this.counts.droppedByConsent += batch.length;
+        return true;
+      };
       for (let attempt = 0; ; attempt++) {
         if (attempt > 0) {
+          if (aborted()) break;
           batch = this.filterForSend(batch);
           if (!batch.length || this.destroyed) break;
         }
         const res = await this.request(this.body(batch)).catch(() => undefined);
-        if (this.settle(batch, res)) break;
-        if (attempt >= this.cfg.maxRetries) {
+        if (this.settle(batch, res) || aborted()) break;
+        if (attempt >= this.cfg.retries) {
           this.counts.failedBatches++;
-          this.requeue(batch);
-          this.opts.onError?.({ code: "failed", status: res?.status, message: `batch of ${batch.length} kept for a later flush` });
+          this.requeue(batch, gen);
+          this.opts.onError?.({ code: "failed", status: res?.status, message: `batch failed (${batch.length})` });
           return;
         }
         this.counts.retries++;
-        const wait = retryAfterMs(res?.headers.get("retry-after"), this.now().getTime()) ?? this.cfg.retryBaseMs * 2 ** attempt * (0.5 + Math.random() / 2);
-        await new Promise((r) => setTimeout(r, Math.min(wait, this.cfg.retryMaxMs)));
+        const wait = retryAfterMs(res?.headers.get("retry-after"), this.now().getTime()) ?? this.cfg.baseMs * 2 ** attempt * (0.5 + Math.random() / 2);
+        await new Promise((r) => setTimeout(r, Math.min(wait, this.cfg.maxMs)));
       }
     }
   }
@@ -528,20 +536,21 @@ export class ConnectionsWebClient {
     const beaconUrl = this.opts.beaconUrl ?? (this.opts.allowBeaconFallback ? this.url : undefined);
     let budget = KEEPALIVE_BUDGET;
     while (this.queue.length) {
-      const batch = this.filterForSend(this.queue.splice(0, this.cfg.maxBatchSize));
+      const gen = this.consentGen;
+      const batch = this.filterForSend(this.queue.splice(0, this.cfg.batch));
       if (!batch.length) continue;
       const body = this.body(batch);
       const size = new TextEncoder().encode(body).length;
       if (this.fetchImpl && size <= budget) {
         budget -= size;
         this.request(body, true).then(
-          (res) => this.settle(batch, res) || this.requeue(batch),
-          () => this.requeue(batch),
+          (res) => this.settle(batch, res) || this.requeue(batch, gen),
+          () => this.requeue(batch, gen),
         );
       } else if (beaconUrl && attempt(() => nav?.sendBeacon?.(beaconUrl, new Blob([this.body(batch, true)], { type: "text/plain" })))) {
         this.counts.sent += batch.length;
       } else {
-        this.requeue(batch);
+        this.requeue(batch, gen);
         return;
       }
     }

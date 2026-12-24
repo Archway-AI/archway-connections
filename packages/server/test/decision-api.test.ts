@@ -9,7 +9,8 @@ import { sql } from "drizzle-orm";
 import type pg from "pg";
 import { createApp } from "../src/app.ts";
 import { HttpCampaignsChannelActionPort } from "../src/cdp/campaigns-channel-port.ts";
-import { DecisionCache } from "../src/cdp/decision-api.ts";
+import { DecisionCache, HOLDOUTS_SQL } from "../src/cdp/decision-api.ts";
+import { PROFILE_RESOLVE_SQL } from "../src/cdp/profile-resolve.ts";
 import { runJourneyWorkerCycle } from "../src/cdp/journey-worker.ts";
 import { createDb, runCdpMigrations, runMigrations } from "../src/db/client.ts";
 import type { Deps } from "../src/deps.ts";
@@ -333,6 +334,7 @@ describe("Profile & Decisioning API", () => {
           nickname: col("nickname", "string", "public"),
           email: col("email", "string", "pii"),
           mobile_phone: col("mobile_phone", "string", "pii"),
+          homePhone: col("homePhone", "string", "pii"),
           ip_address: col("ip_address", "string", "internal"),
           contact_line: col("contact_line", "string", "pii"),
           email_opt_in: col("email_opt_in", "boolean", "public"),
@@ -342,14 +344,14 @@ describe("Profile & Decisioning API", () => {
     assert.equal(put.status, 200, put.text);
     const gp = await t.call("POST", `/admin/v1/workspaces/${g.slug}/cdp/profiles`, {
       admin: true,
-      body: { customer_id: "graph_1", attributes: { nickname: "Ace", email: "ace@example.test", mobile_phone: "15125550000", ip_address: "203.0.113.7", contact_line: "write to ace@example.test", email_opt_in: true } },
+      body: { customer_id: "graph_1", attributes: { nickname: "Ace", email: "ace@example.test", mobile_phone: "15125550000", homePhone: "15125550001", ip_address: "203.0.113.7", contact_line: "write to ace@example.test", email_opt_in: true } },
     });
     assert.equal(gp.status, 201, gp.text);
     const viaResolve = await t.call("POST", `/admin/v1/workspaces/${g.slug}/cdp/profiles/resolve`, { admin: true, body: { customer_id: "graph_1" } });
     assert.equal(viaResolve.json.profile.attributes.email, "ace@example.test", "the graph itself allows the column");
     const viaDecision = await decide(g.slug, { customer_id: "graph_1", fields: ["traits"] });
     assert.deepEqual(viaDecision.json.traits, { nickname: "Ace", email_opt_in: true });
-    assert.doesNotMatch(viaDecision.text, /@|203\.0\.113\.7|15125550000/);
+    assert.doesNotMatch(viaDecision.text, /@|203\.0\.113\.7|15125550000|15125550001/);
   });
 
   it("validates the request and never caches not_found", async () => {
@@ -622,51 +624,61 @@ describe("Profile & Decisioning API", () => {
     const crossed = await explainIn(runtime.pool, b.workspaceId);
     assert.deepEqual(crossed.found, [], "workspace B's scope cannot read workspace A's identities");
 
-    // Also verify the real unnest(...) JOIN branch used by PROFILE_RESOLVE_SQL uses the 0027 index under NOBYPASSRLS FORCE RLS.
-    const realResolveBranch = `
-      SELECT i.profile_id
-      FROM unnest($2::text[], $3::text[]) WITH ORDINALITY AS q(id_type, id_value_norm, ord)
+    // Verify the REAL imported PROFILE_RESOLVE_SQL (all 12 parameters) plans cdp_identities_lower_uuid_ix under NOBYPASSRLS FORCE RLS.
+    // Note: enable_seqscan = off proves index eligibility on small 400-row fixtures (non-leakproof lower() fails even with enable_seqscan = off).
+    const resolveClient = await runtime.pool.connect();
+    try {
+      await resolveClient.query("BEGIN");
+      await resolveClient.query("SELECT set_config('archway.workspace_id', $1, true)", [a.workspaceId]);
+      await resolveClient.query("SET LOCAL enable_seqscan = off");
+      const explainResolve = await resolveClient.query<{ "QUERY PLAN": { Plan: PlanNode }[] }>(
+        `EXPLAIN (FORMAT JSON) ${PROFILE_RESOLVE_SQL}`,
+        [a.workspaceId, null, [], [], ["customer_id"], [uuidCustomer.toUpperCase()], null, null, [], clock.toISOString(), false, 10],
+      );
+      await resolveClient.query("ROLLBACK");
+      assert.ok(
+        usesIndex(explainResolve.rows[0]!["QUERY PLAN"][0]!.Plan).some((type) => /Index Scan|Index Only Scan/.test(type)),
+        `real PROFILE_RESOLVE_SQL must be eligible for ${INDEX} under NOBYPASSRLS FORCE RLS, got: ${JSON.stringify(explainResolve.rows[0]!["QUERY PLAN"][0]!.Plan)}`,
+      );
+    } finally {
+      resolveClient.release();
+    }
+
+    // Verify the canonical-import.ts batched UNNEST UUID fallback query is also eligible for cdp_identities_lower_uuid_ix under NOBYPASSRLS FORCE RLS.
+    const importFallbackSql = `
+      SELECT q.lookup_key, i.profile_id, i.priority, i.first_seen_at
+      FROM unnest($2::text[], $3::text[], $4::text[]) AS q(id_type, id_value_lower, lookup_key)
       JOIN cdp_identities i
         ON i.workspace_id = $1::uuid
        AND i.id_type = q.id_type
-       AND (i.id_value_norm COLLATE public.archway_ci) = (q.id_value_norm COLLATE public.archway_ci)
-      WHERE q.id_type IN ('customer_id', 'external_id')
-        AND i.id_type IN ('customer_id', 'external_id')
-        AND q.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-        AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`;
-    const resolveBranchClient = await runtime.pool.connect();
+       AND (i.id_value_norm COLLATE public.archway_ci) = (q.id_value_lower COLLATE public.archway_ci)
+      WHERE i.id_type IN ('customer_id', 'external_id')
+        AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      ORDER BY i.priority ASC, i.first_seen_at ASC, i.profile_id ASC`;
+    const importClient = await runtime.pool.connect();
     try {
-      await resolveBranchClient.query("BEGIN");
-      await resolveBranchClient.query("SELECT set_config('archway.workspace_id', $1, true)", [a.workspaceId]);
-      await resolveBranchClient.query("SET LOCAL enable_seqscan = off");
-      const explainBranch = await resolveBranchClient.query<{ "QUERY PLAN": { Plan: PlanNode }[] }>(
-        `EXPLAIN (FORMAT JSON) ${realResolveBranch}`,
-        [a.workspaceId, ["customer_id"], [uuidCustomer.toUpperCase()]],
+      await importClient.query("BEGIN");
+      await importClient.query("SELECT set_config('archway.workspace_id', $1, true)", [a.workspaceId]);
+      await importClient.query("SET LOCAL enable_seqscan = off");
+      const explainImport = await importClient.query<{ "QUERY PLAN": { Plan: PlanNode }[] }>(
+        `EXPLAIN (FORMAT JSON) ${importFallbackSql}`,
+        [a.workspaceId, ["customer_id"], [uuidCustomer.toLowerCase()], [`customer_id\0${uuidCustomer.toLowerCase()}`]],
       );
-      const branchRows = await resolveBranchClient.query<{ profile_id: string }>(
-        realResolveBranch,
-        [a.workspaceId, ["customer_id"], [uuidCustomer.toUpperCase()]],
+      const importRows = await importClient.query<{ profile_id: string }>(
+        importFallbackSql,
+        [a.workspaceId, ["customer_id"], [uuidCustomer.toLowerCase()], [`customer_id\0${uuidCustomer.toLowerCase()}`]],
       );
-      await resolveBranchClient.query("ROLLBACK");
-      assert.deepEqual(branchRows.rows.map((r) => r.profile_id), [created.json.profile_id]);
+      await importClient.query("ROLLBACK");
+      assert.deepEqual(importRows.rows.map((r) => r.profile_id), [created.json.profile_id]);
       assert.ok(
-        usesIndex(explainBranch.rows[0]!["QUERY PLAN"][0]!.Plan).some((type) => /Index Scan|Index Only Scan/.test(type)),
-        `real PROFILE_RESOLVE_SQL unnest join must use ${INDEX}, got: ${JSON.stringify(explainBranch.rows[0]!["QUERY PLAN"][0]!.Plan)}`,
+        usesIndex(explainImport.rows[0]!["QUERY PLAN"][0]!.Plan).some((type) => /Index Scan|Index Only Scan/.test(type)),
+        `canonical-import UNNEST fallback must be eligible for ${INDEX}, got: ${JSON.stringify(explainImport.rows[0]!["QUERY PLAN"][0]!.Plan)}`,
       );
     } finally {
-      resolveBranchClient.release();
+      importClient.release();
     }
 
-    // Verify the real holdout query (journey_runs + journey_run_steps) uses the new 0027 indexes under NOBYPASSRLS FORCE RLS.
-    const holdoutSql = `
-      SELECT DISTINCT ON (r.journey_id, s.node_id)
-        r.journey_id::text AS journey_id, s.node_id AS split_node_id, s.executed_at AS assigned_at
-      FROM journey_runs r
-      JOIN journeys j ON j.workspace_id = r.workspace_id AND j.journey_id = r.journey_id AND j.status = 'active'
-      JOIN journey_run_steps s ON s.workspace_id = r.workspace_id AND s.run_id = r.run_id
-       AND s.outcome = 'random_split' AND jsonb_typeof(s.detail -> 'is_holdout') = 'boolean'
-      WHERE r.workspace_id = $1::uuid AND r.profile_id = $2::uuid
-      ORDER BY r.journey_id, s.node_id, s.executed_at, s.step_log_id`;
+    // Verify the REAL imported HOLDOUTS_SQL (journey_runs + journey_run_steps) is eligible for the 0027 indexes under NOBYPASSRLS FORCE RLS.
     await t.pool.query("ANALYZE journey_runs");
     await t.pool.query("ANALYZE journey_run_steps");
     const holdoutClient = await runtime.pool.connect();
@@ -674,7 +686,7 @@ describe("Profile & Decisioning API", () => {
       await holdoutClient.query("BEGIN");
       await holdoutClient.query("SELECT set_config('archway.workspace_id', $1, true)", [a.workspaceId]);
       await holdoutClient.query("SET LOCAL enable_seqscan = off");
-      const explainHoldout = await holdoutClient.query<{ "QUERY PLAN": { Plan: PlanNode }[] }>(`EXPLAIN (FORMAT JSON) ${holdoutSql}`, [a.workspaceId, profileA]);
+      const explainHoldout = await holdoutClient.query<{ "QUERY PLAN": { Plan: PlanNode }[] }>(`EXPLAIN (FORMAT JSON) ${HOLDOUTS_SQL}`, [a.workspaceId, profileA]);
       const explainRunsByProfile = await holdoutClient.query<{ "QUERY PLAN": { Plan: PlanNode }[] }>(
         "EXPLAIN (FORMAT JSON) SELECT run_id FROM journey_runs WHERE workspace_id = $1::uuid AND profile_id = $2::uuid",
         [a.workspaceId, profileA],

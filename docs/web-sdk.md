@@ -2,7 +2,7 @@
 
 `@archwayai/connections-web` (`packages/web`) is the first-party browser collection SDK for Connections. It has no runtime dependencies. It compiles without the DOM lib: every browser object it touches has a small structural type (`BrowserLikeWindow`, `DocumentLike`, `StorageLike`, `NavigatorLike`), so tests drive it with plain objects in Node.
 
-The core browser payload (`client`, `storage`, `attribution`, `consent`, `types`) must stay under 8,192 bytes gzipped. `web-sdk.test.ts` transpiles those five modules with comments removed, gzips them at level 9 and fails above the budget. The edge proxy is not part of the browser payload.
+The core browser payload (`client`, `storage`, `attribution`, `consent`) must stay under 8,192 bytes gzipped. `web-sdk.test.ts` transpiles those four modules to ESM (matching the shipped `type: "module"` package) with comments and leading indentation removed (still unmangled), gzips them at level 9, and fails above the budget. Real app bundlers that minify and mangle identifiers produce a smaller payload. The edge proxy is not part of the browser payload.
 
 ## Setup
 
@@ -104,8 +104,8 @@ The client holds one consent state: `unknown`, `denied`, `analytics` or `marketi
 
 | State | Events |
 | --- | --- |
-| `unknown` (with `requireConsent: true`) | Wait in a buffer of at most `maxPendingConsent`. Never sent. |
-| `denied` | Both the pending buffer and queued batches are purged, active flush timers are cleared, in-flight retries abort, and `_awc` storage is deleted. New events are dropped. All purged and dropped events count in `stats().droppedByConsent`. Nothing is sent to the collector on `denied`; if a site requires a server-side withdrawal record, the site's backend should call Connections' consent withdrawal API. |
+| `unknown` (with `requireConsent: true`) | Wait in a buffer of at most `maxPendingConsent`. Never sent. If consent transitions from granted back to `unknown`, queued events move back into the pending buffer. |
+| `denied` | Both the pending buffer and queued batches are purged, active flush timers are cleared, in-flight retries abort (even if consent is later re-granted before backoff finishes), and `_awc` storage is deleted. New events are dropped. All purged and dropped events count in `stats().droppedByConsent`. Nothing is sent to the collector on `denied`; if a site requires a server-side withdrawal record, the site's backend should call Connections' consent withdrawal API. |
 | `analytics` | Buffered and already-queued events are stamped and trimmed. Only `_ga` stays in `click_ids`, `li_fat_id` is removed, and marketing click-ID query parameters are stripped from `page_url` and `referrer`. |
 | `marketing` | Buffered events are stamped and queued. All click ids are sent. |
 
@@ -117,7 +117,7 @@ Each adapter emits a state only when its CMP has one, so a CMP that has not load
 | --- | --- | --- |
 | `createOneTrustAdapter({ analyticsCategory = "C0002", marketingCategory = "C0004" })` | `OnetrustActiveGroups`. Emits per-purpose consent and derives scope via `scopeFromPurposes` (refusing analytics resolves to `denied` even if marketing is granted). No granted category means `denied` only after `IsAlertBoxClosed()` or the `OptanonAlertBoxClosed` cookie; before that it is `unknown`. | `OptanonWrapper` (chained), `OneTrust.OnConsentChanged`, `OneTrustGroupsUpdated` |
 | `createCookiebotAdapter()` | `Cookiebot.consent.marketing` and `.statistics`. Emits per-purpose consent and derives scope via `scopeFromPurposes` (refusing statistics resolves to `denied`). No grant means `denied` only once `Cookiebot.hasResponse` is true. | `CookiebotOnAccept`, `CookiebotOnDecline`, `CookiebotOnConsentReady` |
-| `createGoogleConsentModeAdapter({ region? })` | Every `gtag("consent", "default" \| "update", …)` entry in `dataLayer`, in order. The scope follows the spec's `scopeFromPurposes`. A denial stated only by `default` is the pre-banner state, so it is `unknown`. Any `default` entry carrying `region` fails closed to `unknown` until an `update` arrives unless `opts.region` is configured to match the visitor's region. The purposes are sent on the wire. | `dataLayer.push` (chained) |
+| `createGoogleConsentModeAdapter({ region? })` | Every `gtag("consent", "default" \| "update", …)` entry in `dataLayer`, in order. The scope follows the spec's `scopeFromPurposes`. A denial stated only by `default` is the pre-banner state, so it is `unknown`. With `opts.region`, more specific regional `default` matches (subregion > country > global) win regardless of order. Without `opts.region`, regional denials fail closed over global grants while regional grants are ignored, and `update` resolves only the purposes it names. The purposes are sent on the wire. | `dataLayer.push` (chained) |
 | `createShopifyPrivacyAdapter()` | `Shopify.customerPrivacy.marketingAllowed()` and `.analyticsProcessingAllowed()`. Emits per-purpose consent and derives scope via `scopeFromPurposes` (refusing analytics resolves to `denied`). | `visitorConsentCollected` |
 | `createStaticConsentAdapter(scope)` | A fixed scope. | nothing |
 
