@@ -9,6 +9,7 @@ import {
   type EnvRecord,
   type OperatorPrincipal,
 } from "@archwayai/connections-server";
+import { BodyTooLargeError, readBoundedText } from "./oidc-server.ts";
 import type { StudioSessionContext } from "./types.ts";
 
 export const STUDIO_NO_STORE_HEADERS = {
@@ -16,6 +17,14 @@ export const STUDIO_NO_STORE_HEADERS = {
   Vary: "Authorization",
   "X-Content-Type-Options": "nosniff",
 } as const;
+
+export const MAX_BACKEND_RESPONSE_BYTES = 5 * 1024 * 1024;
+
+const WORKSPACE_HEADER_NAMES = [
+  "x-archway-workspace",
+  "x-archway-workspace-id",
+  "x-workspace-id",
+] as const;
 
 interface CachedVerifierEntry {
   readonly fingerprint: string;
@@ -61,7 +70,7 @@ export function buildStudioOidcEnv(env: EnvRecord = process.env): EnvRecord {
   };
 }
 
-function getOrCreateStudioVerifier(env: EnvRecord = process.env): ConsoleOidcVerifier | null {
+export function getOrCreateStudioVerifier(env: EnvRecord = process.env): ConsoleOidcVerifier | null {
   const normalized = buildStudioOidcEnv(env);
   const fingerprint = JSON.stringify([
     normalized["CONSOLE_OIDC_ISSUER"] ?? "",
@@ -96,37 +105,116 @@ function getOrCreateStudioVerifier(env: EnvRecord = process.env): ConsoleOidcVer
   return verifier;
 }
 
+export type VerifiedStudioBearerResult =
+  | { readonly ok: true; readonly principal: OperatorPrincipal; readonly token: string }
+  | { readonly ok: false; readonly status: 401 | 403 | 503; readonly error: string };
+
+/**
+ * Rejects dual credentials, extracts a strict single Bearer token, and locally verifies the
+ * Console OIDC JWT signature/claims via Studio's cached verifier.
+ */
+export async function verifyStudioBearerRequest(
+  request: Request,
+  options: {
+    readonly env?: EnvRecord | undefined;
+    readonly verifier?: ConsoleOidcVerifier | undefined;
+  } = {},
+): Promise<VerifiedStudioBearerResult> {
+  const dual = rejectDualCredentials(request.headers);
+  if (!dual.ok) {
+    return { ok: false, status: dual.status, error: dual.error };
+  }
+
+  const token = extractBearerToken(request.headers);
+  if (!token) {
+    return { ok: false, status: 401, error: "unauthorized" };
+  }
+
+  const verifier = options.verifier ?? getOrCreateStudioVerifier(options.env ?? process.env);
+  if (!verifier) {
+    return { ok: false, status: 503, error: "console_oidc_unconfigured" };
+  }
+
+  const verified = await verifier.verify(token, { allowOrgScope: true });
+  if (!verified.ok) {
+    const errCode =
+      verified.error === "org_scope_unconfigured" ? "store_selection_required" : verified.error;
+    return { ok: false, status: verified.status, error: errCode };
+  }
+
+  return { ok: true, principal: verified.principal, token };
+}
+
 export type WorkspaceResolutionResult =
   | { readonly ok: true; readonly workspaceId: string }
   | { readonly ok: false; readonly status: 403; readonly error: string };
 
 /**
  * Resolves the authorized target workspace UUID for a verified Console OIDC principal.
- * Fails closed (`403`) on any cross-workspace request, malformed UUID, or conflicting query/header hints.
+ * Fails closed (`403`) on any cross-workspace request, malformed UUID, duplicate distinct
+ * `?workspace=` params, or conflicting workspace/store headers.
  */
 export function resolveAuthorizedWorkspaceId(
-  principal: Pick<OperatorPrincipal, "scope" | "tenantId" | "allowedTenantIds">,
+  principal: Pick<OperatorPrincipal, "scope" | "tenantId" | "allowedTenantIds"> & {
+    readonly storeId?: string | null | undefined;
+  },
   requested: {
     readonly queryWorkspace?: string | null | undefined;
+    readonly queryWorkspaces?: readonly string[] | undefined;
     readonly headerWorkspace?: string | null | undefined;
+    readonly headerWorkspaces?: readonly (string | null | undefined)[] | undefined;
+    readonly storeIdHeader?: string | null | undefined;
   } = {},
 ): WorkspaceResolutionResult {
-  const rawQuery = requested.queryWorkspace?.trim() || null;
-  const rawHeader = requested.headerWorkspace?.trim() || null;
-
-  let requestedUuid: string | null = null;
-  if (rawQuery !== null) {
-    const lowerQuery = normalizeUuidLower(rawQuery);
-    if (!lowerQuery) return { ok: false, status: 403, error: "forbidden" };
-    requestedUuid = lowerQuery;
-  }
-  if (rawHeader !== null) {
-    const lowerHeader = normalizeUuidLower(rawHeader);
-    if (!lowerHeader) return { ok: false, status: 403, error: "forbidden" };
-    if (requestedUuid !== null && requestedUuid !== lowerHeader) {
+  if (requested.storeIdHeader !== undefined && requested.storeIdHeader !== null) {
+    const trimmedStore = requested.storeIdHeader.trim();
+    if (!trimmedStore) {
       return { ok: false, status: 403, error: "forbidden" };
     }
-    requestedUuid = lowerHeader;
+    const normalizedHeaderStore = normalizeUuidLower(trimmedStore) ?? trimmedStore;
+    const principalStore = principal.storeId
+      ? (normalizeUuidLower(principal.storeId) ?? principal.storeId)
+      : null;
+    if (!principalStore || normalizedHeaderStore !== principalStore) {
+      return { ok: false, status: 403, error: "forbidden" };
+    }
+  }
+
+  let requestedUuid: string | null = null;
+  const recordWorkspaceHint = (raw: string): boolean => {
+    const trimmed = raw.trim();
+    if (!trimmed) return false;
+    const lower = normalizeUuidLower(trimmed);
+    if (!lower) return false;
+    if (requestedUuid !== null && requestedUuid !== lower) return false;
+    requestedUuid = lower;
+    return true;
+  };
+
+  if (requested.queryWorkspaces !== undefined) {
+    for (const val of requested.queryWorkspaces) {
+      if (!recordWorkspaceHint(val)) {
+        return { ok: false, status: 403, error: "forbidden" };
+      }
+    }
+  } else if (requested.queryWorkspace !== undefined && requested.queryWorkspace !== null) {
+    if (!recordWorkspaceHint(requested.queryWorkspace)) {
+      return { ok: false, status: 403, error: "forbidden" };
+    }
+  }
+
+  if (requested.headerWorkspaces !== undefined) {
+    for (const val of requested.headerWorkspaces) {
+      if (val === undefined || val === null) continue;
+      if (!recordWorkspaceHint(val)) {
+        return { ok: false, status: 403, error: "forbidden" };
+      }
+    }
+  }
+  if (requested.headerWorkspace !== undefined && requested.headerWorkspace !== null) {
+    if (!recordWorkspaceHint(requested.headerWorkspace)) {
+      return { ok: false, status: 403, error: "forbidden" };
+    }
   }
 
   if (principal.scope === "store") {
@@ -185,39 +273,24 @@ export async function authorizeStudioRequest(
     readonly verifier?: ConsoleOidcVerifier | undefined;
   } = {},
 ): Promise<StudioAuthResult> {
-  const dual = rejectDualCredentials(request.headers);
-  if (!dual.ok) {
-    return { ok: false, status: dual.status, error: dual.error };
-  }
-
-  const token = extractBearerToken(request.headers);
-  if (!token) {
-    return { ok: false, status: 401, error: "unauthorized" };
-  }
-
-  const verifier = options.verifier ?? getOrCreateStudioVerifier(options.env ?? process.env);
-  if (!verifier) {
-    return { ok: false, status: 503, error: "console_oidc_unconfigured" };
-  }
-
-  const verified = await verifier.verify(token, { allowOrgScope: true });
+  const verified = await verifyStudioBearerRequest(request, options);
   if (!verified.ok) {
-    const errCode =
-      verified.error === "org_scope_unconfigured" ? "store_selection_required" : verified.error;
-    return { ok: false, status: verified.status, error: errCode };
+    return verified;
   }
 
-  let queryWorkspace: string | null;
+  let queryWorkspaces: readonly string[];
   try {
-    queryWorkspace = new URL(request.url).searchParams.get("workspace");
+    queryWorkspaces = new URL(request.url).searchParams.getAll("workspace");
   } catch {
     return { ok: false, status: 403, error: "forbidden" };
   }
-  const headerWorkspace = request.headers.get("x-workspace-id");
+  const headerWorkspaces = WORKSPACE_HEADER_NAMES.map((name) => request.headers.get(name));
+  const storeIdHeader = request.headers.get("x-store-id");
 
   const resolvedWs = resolveAuthorizedWorkspaceId(verified.principal, {
-    queryWorkspace,
-    headerWorkspace,
+    queryWorkspaces,
+    headerWorkspaces,
+    storeIdHeader,
   });
   if (!resolvedWs.ok) {
     return resolvedWs;
@@ -235,7 +308,7 @@ export async function authorizeStudioRequest(
   return {
     ok: true,
     principal: verified.principal,
-    token,
+    token: verified.token,
     workspaceId: resolvedWs.workspaceId,
     sessionContext,
   };
@@ -271,8 +344,21 @@ function resolveBackendTarget(
   } catch {
     return { ok: false, status: 503, error: "connections_api_unconfigured" };
   }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return { ok: false, status: 503, error: "connections_api_unconfigured" };
+  }
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
     return { ok: false, status: 503, error: "connections_api_unconfigured" };
+  }
+  if (parsed.protocol === "http:" && env["NODE_ENV"] === "production") {
+    const isLoopback =
+      parsed.hostname === "localhost" ||
+      parsed.hostname === "127.0.0.1" ||
+      parsed.hostname === "[::1]";
+    const allowInternalHttp = env["CONNECTIONS_API_ALLOW_INSECURE_HTTP"]?.trim() === "true";
+    if (!isLoopback && !allowInternalHttp) {
+      return { ok: false, status: 503, error: "connections_api_unconfigured" };
+    }
   }
   const baseUrl = rawBase.replace(/\/+$/, "");
 
@@ -299,6 +385,7 @@ export async function fetchConnectionsBackendJson<T = unknown>(
     readonly env?: EnvRecord | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
     readonly timeoutMs?: number | undefined;
+    readonly maxResponseBytes?: number | undefined;
   } = {},
 ): Promise<BackendJsonResult<T>> {
   const target = resolveBackendTarget(options.env ?? process.env, auth);
@@ -318,6 +405,7 @@ export async function fetchConnectionsBackendJson<T = unknown>(
     }
   }
 
+  const maxBytes = options.maxResponseBytes ?? MAX_BACKEND_RESPONSE_BYTES;
   const fetcher = options.fetchImpl ?? fetch;
   let upstream: Response;
   try {
@@ -336,8 +424,28 @@ export async function fetchConnectionsBackendJson<T = unknown>(
     return { ok: false, status: 502, error: "connections_backend_unreachable" };
   }
 
+  const contentLength = upstream.headers.get("content-length");
+  if (
+    contentLength !== null &&
+    (!/^\d+$/.test(contentLength.trim()) || Number(contentLength.trim()) > maxBytes)
+  ) {
+    void upstream.body?.cancel().catch(() => {});
+    return { ok: false, status: 502, error: "connections_backend_response_too_large" };
+  }
+
+  let text = "";
+  try {
+    text = await readBoundedText(upstream.body, maxBytes);
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) {
+      return { ok: false, status: 502, error: "connections_backend_response_too_large" };
+    }
+    if (upstream.ok) {
+      return { ok: false, status: 502, error: "connections_backend_invalid_response" };
+    }
+  }
+
   let body: unknown = null;
-  const text = await upstream.text().catch(() => "");
   if (text.trim().length > 0) {
     try {
       body = JSON.parse(text);
@@ -360,15 +468,12 @@ export async function fetchConnectionsBackendJson<T = unknown>(
   return { ok: true, status: upstream.status, data: body as T };
 }
 
-export async function proxyConnectionsGet(
+export async function proxyAuthorizedConnectionsGet(
+  auth: AuthorizedStudioContext,
   request: Request,
   relativePath: string,
   allowedQueryKeys: readonly string[] = [],
 ): Promise<Response> {
-  const auth = await authorizeStudioRequest(request);
-  if (!auth.ok) {
-    return studioErrorResponse(auth.error, auth.status);
-  }
   const incomingUrl = new URL(request.url);
   const query: Record<string, string | null> = {};
   for (const key of allowedQueryKeys) {
@@ -382,4 +487,16 @@ export async function proxyConnectionsGet(
     return studioErrorResponse(res.error, res.status);
   }
   return studioJsonResponse(res.data, 200);
+}
+
+export async function proxyConnectionsGet(
+  request: Request,
+  relativePath: string,
+  allowedQueryKeys: readonly string[] = [],
+): Promise<Response> {
+  const auth = await authorizeStudioRequest(request);
+  if (!auth.ok) {
+    return studioErrorResponse(auth.error, auth.status);
+  }
+  return proxyAuthorizedConnectionsGet(auth, request, relativePath, allowedQueryKeys);
 }

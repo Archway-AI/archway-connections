@@ -153,19 +153,64 @@ export async function listEngineRejections(deps: Deps, workspaceId: string, q: {
 
 const TRACE_SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const TRACE_SAFE_CURRENCY_RE = /^[A-Z]{3}$/;
-/** Maps delivery lastError to PII-safe allowlisted diagnostic text so producer-controlled adapter skip strings (e.g. arbitrary checkout step names) never leak in order traces. */
-function safeTraceDeliveryError(status: string, lastError: string | null): string | null {
+
+const STATIC_SAFE_DELIVERY_ERRORS = new Set<string>([
+  PAIRED_BROWSER_PURCHASE_HOLD_REASON,
+  "invalid destination config",
+  "invalid destination transform config",
+  "consent withdrawn",
+  "source disconnected",
+  "event skipped by eventMap",
+  "no tenant_id (workspace) on the event",
+  "occurred_at is not a date",
+  "no click id or identifier",
+  "no profile identifier (email, phone_number or external_id)",
+  "Segment forwarding requires marketing consent",
+  "Segment excluded",
+  "No eligible Segment destination",
+  "Segment requires userId or anonymousId",
+  "Segment messageId exceeds 100 characters",
+  "Unsupported or incomplete Segment message",
+  "Segment event exceeds payload limit",
+  "Reverse ETL output (properties.retl_sync) never loops back into a warehouse",
+  "event_time older than Meta accepts (Meta rejects the whole request)",
+  "website events need client_user_agent and an absolute event_source_url (Meta required parameters)",
+  "an earlier send of this event may have reached the vendor before paired-shop hold; not sent again",
+  "an earlier send of this event may have reached the vendor and the destination cannot deduplicate it; not sent again",
+]);
+
+/**
+ * Maps delivery `lastError` to strictly allowlisted, PII-safe diagnostic text so producer-controlled
+ * adapter skip strings, transform drop reasons, or upstream vendor error bodies never leak in
+ * operator APIs (`traceOrder`, `listDeliveries`).
+ */
+export function safeTraceDeliveryError(
+  status: string,
+  lastError: string | null,
+  lastErrorClass?: string | null,
+): string | null {
   if (!lastError) return null;
-  if (lastError === PAIRED_BROWSER_PURCHASE_HOLD_REASON) return lastError;
+  if (STATIC_SAFE_DELIVERY_ERRORS.has(lastError)) return lastError;
   if (/^consent withdrawn: needs (marketing|analytics|service), the person is now at (denied|unknown|analytics|marketing)$/.test(lastError)) return lastError;
   if (/^needs (marketing|analytics|service) consent, event scope is (denied|unknown|analytics|marketing)$/.test(lastError)) return lastError;
-  if (lastError === "invalid destination config" || lastError === "consent withdrawn") return lastError;
-  if (/^no adapter for type [a-z0-9_-]+$/i.test(lastError)) return lastError;
+  if (/^consent scope (denied|unknown|analytics|marketing) does not allow (marketing|analytics|service)$/.test(lastError)) return lastError;
+  if (/^no adapter for (?:destination )?type [a-z0-9_-]+$/i.test(lastError)) return lastError;
   if (/^no ga client id\b/i.test(lastError)) return "no ga client id";
   if (/^(?:unsupported checkout step\b|checkout_step\b.*has no GA4 recommended event$)/i.test(lastError)) return "unsupported checkout step";
-  if (/^HTTP \d{3}$/.test(lastError)) return lastError;
+  const httpMatch = /^HTTP ([1-5]\d{2})(?:$|\b)/.exec(lastError);
+  if (httpMatch) return `HTTP ${httpMatch[1]}`;
+  if (/^transform failed: [a-z0-9_:-]{1,64}$/i.test(lastError)) return lastError;
+  if (/^transform dropped\b/i.test(lastError)) return "transform_dropped";
+  if (/^(?:map failed|transform compile failed|credential source failed|adapter threw):? [A-Za-z][A-Za-z0-9_]{0,63}$/.test(lastError)) return lastError;
+  if (/^(?:eventMap|conversionNames) skips\b/i.test(lastError)) return "event_skipped_by_event_map";
+  if (/^user_data \([a-z0-9_, ]*\) is below Meta's baseline for matching$/.test(lastError)) return lastError;
   if (status === "skipped") return "adapter_skipped";
   if (status === "blocked_consent") return "blocked_consent";
+  if (status === "maybe_delivered" || lastErrorClass === "ambiguous") return "delivery_outcome_ambiguous";
+  if (lastErrorClass === "reauth") return "destination_reauth_required";
+  if (status === "dead") return lastErrorClass === "retry" ? "delivery_retry_exhausted" : "delivery_dead";
+  if (status === "dropped" || lastErrorClass === "drop") return "delivery_dropped";
+  if (status === "pending" && lastErrorClass === "retry") return "delivery_retry_scheduled";
   return "delivery_error_redacted";
 }
 
@@ -332,7 +377,7 @@ export async function traceOrder(deps: Deps, workspaceId: string, orderId: strin
         status: d.delivery.status,
         attempts: d.delivery.attempts,
         delivered_at: d.delivery.deliveredAt,
-        last_error: safeTraceDeliveryError(d.delivery.status, d.delivery.lastError),
+        last_error: safeTraceDeliveryError(d.delivery.status, d.delivery.lastError, d.delivery.lastErrorClass),
         match_inputs: d.delivery.matchInputs,
       };
     }),

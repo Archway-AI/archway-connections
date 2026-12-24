@@ -15,6 +15,7 @@ import { destinations, sources } from "./db/schema.ts";
 import type { deliveries, events } from "./db/schema.ts";
 import type { DeliveryStatus } from "./db/schema.ts";
 import { WITHDRAWN, stricter, withdrawalFor } from "./consent-withdrawal.ts";
+import { scrubDeliveryReason } from "./safe-error.ts";
 
 /** Raw observational sinks that mirror incoming telemetry rather than counting conversions/revenue. */
 export const OBSERVATIONAL_DESTINATIONS = new Set(["webhook", "clickhouse"]);
@@ -86,7 +87,7 @@ function decideWithGated(
   const checked = adapter.route
     ? adapter.route(gated, { config: parsed.data, testMode: dest.testMode, now })
     : adapter.map(gated, { config: parsed.data, testMode: dest.testMode, now });
-  if (checked.kind === "skip") return { kind: "skipped", reason: checked.reason.slice(0, 300) };
+  if (checked.kind === "skip") return { kind: "skipped", reason: scrubDeliveryReason(checked.reason, gated) };
   return { kind: "pending", matchInputs: checked.matchInputs, vendorEventName: checked.vendorEventName };
 }
 
@@ -151,7 +152,9 @@ function finalizePlannedDecision(
   const matchInputs = finalDecision.kind === "pending" ? finalDecision.matchInputs : null;
   const orderingKey = finalDecision.kind === "pending" && adapter.ordering === "person" ? (personKeysList[0] ?? personKeys(event)[0] ?? null) : null;
   const reason = finalDecision.kind === "skipped"
-    ? finalDecision.reason
+    ? (finalDecision.reason === PAIRED_BROWSER_PURCHASE_HOLD_REASON
+      ? finalDecision.reason
+      : scrubDeliveryReason(finalDecision.reason, event))
     : finalDecision.kind === "blocked_consent"
       ? (finalDecision.withdrawn ? `${WITHDRAWN}: needs ${finalDecision.category}, the person is now at ${finalDecision.scope}` : `needs ${finalDecision.category} consent, event scope is ${finalDecision.scope}`)
       : null;
