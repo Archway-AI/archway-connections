@@ -675,10 +675,23 @@ describe("Profile & Decisioning API", () => {
       await holdoutClient.query("SELECT set_config('archway.workspace_id', $1, true)", [a.workspaceId]);
       await holdoutClient.query("SET LOCAL enable_seqscan = off");
       const explainHoldout = await holdoutClient.query<{ "QUERY PLAN": { Plan: PlanNode }[] }>(`EXPLAIN (FORMAT JSON) ${holdoutSql}`, [a.workspaceId, profileA]);
+      const explainRunsByProfile = await holdoutClient.query<{ "QUERY PLAN": { Plan: PlanNode }[] }>(
+        "EXPLAIN (FORMAT JSON) SELECT run_id FROM journey_runs WHERE workspace_id = $1::uuid AND profile_id = $2::uuid",
+        [a.workspaceId, profileA],
+      );
       await holdoutClient.query("ROLLBACK");
-      const usedIndexes = new Set(planNodes(explainHoldout.rows[0]!["QUERY PLAN"][0]!.Plan).map((n) => n["Index Name"]).filter(Boolean));
-      assert.ok(usedIndexes.has(RUNS_INDEX) || usedIndexes.has("journey_runs_profile_active_ix"), `holdout lookup must index journey_runs, used: ${[...usedIndexes].join(", ")}`);
+      const holdoutNodes = planNodes(explainHoldout.rows[0]!["QUERY PLAN"][0]!.Plan);
+      assert.equal(holdoutNodes.some((n) => n["Node Type"] === "Seq Scan"), false, `holdout lookup must not Seq Scan: ${JSON.stringify(holdoutNodes)}`);
+      const usedIndexes = new Set(holdoutNodes.map((n) => n["Index Name"]).filter(Boolean));
+      assert.ok(
+        usedIndexes.has(RUNS_INDEX)
+          || usedIndexes.has("journey_runs_workspace_id_journey_id_profile_id_correlation_key")
+          || usedIndexes.has("journey_runs_profile_active_ix"),
+        `holdout lookup must index journey_runs, used: ${[...usedIndexes].join(", ")}`,
+      );
       assert.ok(usedIndexes.has(STEPS_INDEX), `holdout lookup must index journey_run_steps via ${STEPS_INDEX}, used: ${[...usedIndexes].join(", ")}`);
+      const runsProfileIndexes = new Set(planNodes(explainRunsByProfile.rows[0]!["QUERY PLAN"][0]!.Plan).map((n) => n["Index Name"]).filter(Boolean));
+      assert.ok(runsProfileIndexes.has(RUNS_INDEX), `profile-keyed journey_runs lookup must use ${RUNS_INDEX}, used: ${[...runsProfileIndexes].join(", ")}`);
     } finally {
       holdoutClient.release();
     }
