@@ -16,6 +16,7 @@ COPY packages/links/package.json packages/links/package.json
 COPY packages/studio/package.json packages/studio/package.json
 COPY packages/web/package.json packages/web/package.json
 COPY packages/server/package.json packages/server/package.json
+COPY apps/studio/package.json apps/studio/package.json
 
 RUN pnpm install --frozen-lockfile --prod=false
 
