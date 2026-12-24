@@ -345,6 +345,19 @@ describe("Shopify app bridge", () => {
     assert.deepEqual(await rows("select * from shopify_erasures where shop_id = $1", [H.shopId]), []);
   });
 
+  it("keeps an order whose discount code breaks the workspace's tracking plan", async () => {
+    const shop = { shopId: "1043", shopDomain: "codes-plan.myshopify.com" };
+    await post("provision", shop);
+    const plan = await t.call("PUT", `/admin/v1/workspaces/${await workspaceOf(shop)}/tracking-plans`, { admin: true, body: {
+      name: "codes", enforcement_mode: "quarantine", rules: { events: { purchase: { properties: { coupon: { enum: ["WELCOME10"] }, discount_codes: { type: "string" } } } } },
+    } });
+    assert.equal(plan.status, 200, plan.text);
+    const sent = await paid(shop, order("1043", { order_status_url: undefined, discount_applications: [{ type: "discount_code", code: "OTHER5" }] }));
+    assert.equal(sent.json.status, "accepted");
+    const { coupon, discount_codes, value_minor } = (await eventsOf(shop)).find((e) => e.event_id === "purchase_1043")!.payload.properties;
+    assert.deepEqual({ coupon, discount_codes, value_minor }, { coupon: undefined, discount_codes: undefined, value_minor: 2500 });
+  });
+
   it("sweeps only the copies for a customer, so a newer order from the same buyer stays", async () => {
     const { calls, deps } = fakeSink();
     const J = { shopId: "1020", shopDomain: "lambda-store.myshopify.com" };
