@@ -233,7 +233,7 @@ describe("Connections 10x integrated app wiring", () => {
         { fetch, loopbackOrigin: ledgerOrigin },
       );
       const govApp = createApp({
-        db: testDb.db, pool: testDb.pool, adapters: ADAPTERS, credentials: fixtureCredentials({}), fetch, secretKey: SECRET_KEY,
+        db: testDb.runtimeDb, pool: testDb.runtimePool, adapters: ADAPTERS, credentials: fixtureCredentials({}), fetch, secretKey: SECRET_KEY,
         adminKey: ADMIN_KEY, cdpEnabled: true, actionLedgerBridge: bridge,
       });
       const call = async (method: string, path: string, body?: unknown, extraHeaders: Record<string, string> = {}) => {
@@ -400,12 +400,12 @@ describe("Connections 10x integrated app wiring", () => {
       });
       assert.equal(engRes.status, 202, engRes.text);
       await runWorkerOnce(app.deps);
-      const dryLogs = (await app.deps.db.execute<{ outcome: string }>(
+      const dryLogs = (await app.db.execute<{ outcome: string }>(
         sql`SELECT outcome FROM delivery_log WHERE workspace_id = ${seeded.workspaceId}::uuid AND destination_id = ${dryDest.json.id}::uuid`,
       )).rows;
       assert.ok(dryLogs.some((r) => r.outcome === "dry_run"), `expected dry_run log row, got ${JSON.stringify(dryLogs)}`);
       // Reconciliation excludes dry_run deliveries on a test-mode destination (even after delivery_log is pruned!).
-      await app.deps.db.execute(sql`DELETE FROM delivery_log WHERE workspace_id = ${seeded.workspaceId}::uuid AND destination_id = ${dryDest.json.id}::uuid`);
+      await app.db.execute(sql`DELETE FROM delivery_log WHERE workspace_id = ${seeded.workspaceId}::uuid AND destination_id = ${dryDest.json.id}::uuid`);
       const recon = await app.call("GET", `/admin/v1/workspaces/${seeded.slug}/reconciliation?days=30`, { admin: true });
       assert.equal(recon.status, 200);
       const bqRow = (recon.json.destinations as { id: string; eligible_verified_orders: number; orders_delivered: number; money: { delivered_revenue_minor: number }[] }[]).find((d) => d.id === dryDest.json.id);
@@ -418,7 +418,7 @@ describe("Connections 10x integrated app wiring", () => {
       assert.equal(erased.status, "partial");
       assert.equal(erased.sinks[`bigquery_sink:${dryDest.json.id}`]?.ok, false);
       assert.equal(erased.sinks[`bigquery_sink:${dryDest.json.id}`]?.error, "warehouse_erasure_sink_not_configured");
-      await app.deps.db.execute(sql`DELETE FROM destinations WHERE id = ${dryDest.json.id}::uuid`);
+      await app.db.execute(sql`DELETE FROM destinations WHERE id = ${dryDest.json.id}::uuid`);
       const retriedErasure = await erasePerson(app.deps, seeded.workspaceId, { email: "erase.wh@example.com" }, "DSAR-WH-2");
       assert.equal(retriedErasure.status, "partial");
       assert.equal(retriedErasure.sinks[`bigquery_sink:${dryDest.json.id}`]?.ok, false);

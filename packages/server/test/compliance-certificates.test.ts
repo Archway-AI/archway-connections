@@ -87,7 +87,7 @@ describe("compliance certificates (PG18 + loopback HTTP)", () => {
 
     testDb = await createTestDb({ cdpEnabled: true });
     deps = {
-      db: testDb.db, adapters: {}, credentials, fetch, secretKey: SECRET_KEY,
+      db: testDb.runtimeDb, pool: testDb.runtimePool, adapters: {}, credentials, fetch, secretKey: SECRET_KEY,
       erasureSinks: [{ name: "clickhouse", erase: async () => {} }],
       complianceFanout: {
         targets: () => targets,
@@ -143,13 +143,13 @@ describe("compliance certificates (PG18 + loopback HTTP)", () => {
     await testDb.drop();
   });
 
-  it("applies 0025_compliance_certificates through runMigrations, with an append-only certificate table", async () => {
+  it("applies 0026_compliance_certificates through runMigrations, with an append-only certificate table", async () => {
     const { rows } = await testDb.db.execute<{ certs: string | null; fanout: string | null; applied: number }>(sql`SELECT
       to_regclass('public.compliance_erasure_certificates')::text AS certs, to_regclass('public.compliance_erasure_fanout')::text AS fanout,
       (SELECT count(*)::int FROM drizzle.__drizzle_migrations) AS applied`);
     assert.equal(rows[0]!.certs, "compliance_erasure_certificates");
     assert.equal(rows[0]!.fanout, "compliance_erasure_fanout");
-    assert.equal(rows[0]!.applied, 21);
+    assert.equal(rows[0]!.applied, 22);
   });
 
   it("issues a signed certificate with vendor and cross-wedge fan-out, and refuses private and redirected targets", async () => {

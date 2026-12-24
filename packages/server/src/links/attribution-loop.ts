@@ -19,6 +19,7 @@
 // the sum of the individual refund amounts, or the largest cumulative refund snapshot, whichever is larger, never more than the purchase. The report is in one currency: the one
 // asked for, else the currency of the most attributed orders (alphabetical on a tie). An order in another currency is counted in `other_currency_orders` and adds no money.
 import { sql } from "drizzle-orm";
+import { runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 
@@ -84,7 +85,8 @@ export async function linkAttributionReport(deps: Deps, workspaceId: string, q: 
   const ws = workspaceId;
   const [fromIso, toIso] = [from.toISOString(), to.toISOString()];
 
-  const read = await deps.db.transaction(async (tx) => {
+  const read = await runWithWorkspaceScope(ws, () =>
+    deps.db.transaction(async (tx) => {
     await tx.execute(sql`SET LOCAL jit = off`);
     const links = await tx.execute<LinkRow>(sql`
       SELECT l.id, l.code, l.campaign_id, l.created_at, u.utm
@@ -161,7 +163,8 @@ export async function linkAttributionReport(deps: Deps, workspaceId: string, q: 
       LEFT JOIN refunds f ON f.order_id = c.order_id
       GROUP BY 1, 2, 3`);
     return { links: links.rows, clicks: clicks.rows, resolves: resolves.rows, orders: orders.rows };
-  }, { isolationLevel: "repeatable read", accessMode: "read only" });
+  }, { isolationLevel: "repeatable read", accessMode: "read only" }),
+  );
 
   const verified = read.orders.filter((o) => o.verified);
   const asked = q.currency?.trim().toUpperCase();

@@ -4,6 +4,7 @@ import { and, eq } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import { REQUEST_ID_PATTERN, retrieveDataManagerRequestStatus } from "@archwayai/connections-destinations";
+import { runWithWorkspaceScope } from "../db/client.ts";
 import { destinations } from "../db/schema.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
@@ -36,7 +37,9 @@ export function mountReconciliationRoutes(
     const w = await workspaceOf(c.req.param("ws"));
     const id = c.req.param("id");
     if (!w || !UUID_RE.test(id)) return c.json({ error: "not_found" }, 404);
-    const [d] = await deps.db.select().from(destinations).where(and(eq(destinations.id, id), eq(destinations.workspaceId, w.id)));
+    const [d] = await runWithWorkspaceScope(w.id, () =>
+      deps.db.select().from(destinations).where(and(eq(destinations.id, id), eq(destinations.workspaceId, w.id))),
+    );
     if (!d) return c.json({ error: "not_found" }, 404);
     const adapter = Object.hasOwn(deps.adapters, d.type) ? deps.adapters[d.type] : undefined;
     if (d.type !== "google_ads_data_manager" || !adapter) return c.json({ error: "unsupported_destination" }, 400);

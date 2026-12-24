@@ -919,7 +919,7 @@ describe("Warehouse scale admin routes", () => {
   let app: Hono;
   let sealed = "";
   const deps = () => ({
-    db: db.db, cdpEnabled: true, secretKey: SECRET_KEY, fetch, warehouseLoopbackOrigin: origin, now,
+    db: db.runtimeDb, cdpEnabled: true, secretKey: SECRET_KEY, fetch, warehouseLoopbackOrigin: origin, now,
     credentials: {
       get: async (request: { workspaceId: string; type: string; ref?: string }) => {
         if (request.workspaceId !== WS || request.type !== "retl_redshift" || request.ref !== "wh_main") throw new Error("missing");

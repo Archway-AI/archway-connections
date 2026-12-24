@@ -8,7 +8,7 @@ Connections records each erasure as a receipt that holds hashes only (see `lifec
 
 None of these documents holds an email, phone number, name or user id. The tests check this on every stored row and every response.
 
-Code: `packages/server/src/compliance/`. Migration: `packages/server/migrations/0025_compliance_certificates.sql`. Tests: `packages/server/test/compliance-certificates.test.ts`.
+Code: `packages/server/src/compliance/`. Migration: `packages/server/migrations/0026_compliance_certificates.sql`. Tests: `packages/server/test/compliance-certificates.test.ts`.
 
 ## Erasure certificate v1
 

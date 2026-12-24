@@ -291,7 +291,7 @@ describe("growth packs, governance routes and the links attribution loop on Post
   let w: Awaited<ReturnType<typeof seedWorkspace>>;
   let admin: Hono;
   let ledger: Awaited<ReturnType<typeof startLedger>>;
-  const workspaceOf = async (ref: string) => (await t.deps.db.select().from(workspaces).where(eq(workspaces.slug, ref)).limit(1))[0];
+  const workspaceOf = async (ref: string) => (await t.db.select().from(workspaces).where(eq(workspaces.slug, ref)).limit(1))[0];
 
   before(async () => {
     t = await createTestApp({ cdpEnabled: true, now: () => clock });
@@ -460,7 +460,7 @@ describe("growth packs, governance routes and the links attribution loop on Post
     assert.equal(withdrawal.status, 202, withdrawal.text);
     const afterWithdrawal = row(await report(), "spring-qr");
     assert.deepEqual([afterWithdrawal.attributed_orders, afterWithdrawal.attributed_gross_revenue_minor, afterWithdrawal.attributed_refunds_minor, afterWithdrawal.attributed_net_revenue_minor], [1, 6000, 0, 6000]);
-    const stored = await t.deps.db.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM order_attribution WHERE workspace_id = ${w.workspaceId}::uuid AND order_id = '9001'`);
+    const stored = await t.db.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM order_attribution WHERE workspace_id = ${w.workspaceId}::uuid AND order_id = '9001'`);
     assert.equal(stored.rows[0]!.n, 1, "the raw fact is still there: only the view hides it");
 
     // An erasure of the second shopper hides the second order.

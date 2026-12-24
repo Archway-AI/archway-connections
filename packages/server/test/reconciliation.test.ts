@@ -165,7 +165,7 @@ describe("reconciliation scorecard and Data Manager diagnostics (PostgreSQL)", (
     await drain(t.deps);
 
     routes = new Hono();
-    const workspaceOf = async (ref: string) => (await t.deps.db.select().from(workspaces).where(or(eq(workspaces.slug, ref), sql`${workspaces.id}::text = ${ref}`)))[0];
+    const workspaceOf = async (ref: string) => (await t.db.select().from(workspaces).where(or(eq(workspaces.slug, ref), sql`${workspaces.id}::text = ${ref}`)))[0];
     mountReconciliationRoutes(routes, { ...t.deps, fetch: dm.fetch }, workspaceOf);
   });
 
@@ -250,7 +250,7 @@ describe("reconciliation scorecard and Data Manager diagnostics (PostgreSQL)", (
   });
 
   it("a refusal that hides an order's attribution counts the order as withdrawn", async () => {
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`
       insert into attribution_refusals (workspace_id, kind, subject_hash, scope, source, covers_until)
       select workspace_id, 'closed', order_hash, 'analytics', 'reconciliation-test', 'infinity' from order_attribution where order_id = '8006'`);
     const r = await scorecard("?currency=EUR");
@@ -265,7 +265,7 @@ describe("reconciliation scorecard and Data Manager diagnostics (PostgreSQL)", (
 
   it("Data Manager diagnostics: reads requestStatus for the request id the delivery logged, over loopback HTTP, and answers with counts only", async () => {
     const destId = w.dests.google_ads_dm!;
-    const logged = await t.deps.db.execute<{ response_excerpt: string }>(sql`select response_excerpt from delivery_log where destination_id = ${destId}::uuid and outcome = 'delivered' order by id limit 1`);
+    const logged = await t.db.execute<{ response_excerpt: string }>(sql`select response_excerpt from delivery_log where destination_id = ${destId}::uuid and outcome = 'delivered' order by id limit 1`);
     const requestId = JSON.parse(logged.rows[0]!.response_excerpt).requestId as string;
     assert.equal(requestId, "fake-request-id-0001");
 

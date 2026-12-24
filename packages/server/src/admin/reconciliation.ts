@@ -13,6 +13,7 @@ import { LEGACY_MONEY, MoneyMappingSchema } from "@archwayai/connections-sdk";
 import type { MoneyMapping } from "@archwayai/connections-sdk";
 import { and, eq, sql } from "drizzle-orm";
 import { WITHDRAWN } from "../consent-withdrawal.ts";
+import { runWithWorkspaceScope } from "../db/client.ts";
 import { destinations } from "../db/schema.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
@@ -352,12 +353,14 @@ export async function reconciliationScorecard(
   const from = new Date(to.getTime() - q.days * 86_400_000);
   const currency = q.currency ?? null;
   // One snapshot for every read. The view's read-time lookups are priced high, so the just-in-time compiler is kept out (see listOrderAttribution).
-  const [parts, dests, pairedShop] = await deps.db.transaction(async (tx) => {
-    await tx.execute(sql`set local jit = off`);
-    const res = await tx.execute<LedgerParts>(readParts(workspace.id, from, to, currency));
-    const rows = await tx.select().from(destinations).where(and(eq(destinations.workspaceId, workspace.id), eq(destinations.enabled, true))).orderBy(destinations.name, destinations.id);
-    return [res.rows[0]!, rows, await hasActiveEngineSource({ ...deps, db: tx as unknown as Deps["db"] }, workspace.id)] as const;
-  }, { isolationLevel: "repeatable read", accessMode: "read only" });
+  const [parts, dests, pairedShop] = await runWithWorkspaceScope(workspace.id, () =>
+    deps.db.transaction(async (tx) => {
+      await tx.execute(sql`set local jit = off`);
+      const res = await tx.execute<LedgerParts>(readParts(workspace.id, from, to, currency));
+      const rows = await tx.select().from(destinations).where(and(eq(destinations.workspaceId, workspace.id), eq(destinations.enabled, true))).orderBy(destinations.name, destinations.id);
+      return [res.rows[0]!, rows, await hasActiveEngineSource({ ...deps, db: tx as unknown as Deps["db"] }, workspace.id)] as const;
+    }, { isolationLevel: "repeatable read", accessMode: "read only" }),
+  );
 
   const currencies = [...new Set([...parts.verified, ...parts.refunds, ...parts.browser, ...parts.held, ...parts.purchases].map((r) => r.currency))].sort();
   return {

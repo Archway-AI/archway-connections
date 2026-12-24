@@ -4,6 +4,7 @@ import type { HoldoutArmRevenue, JourneyHoldoutLiftReport } from "@archwayai/con
 import { sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
+import { runWithWorkspaceScope } from "../db/client.ts";
 import { nowOf } from "../deps.ts";
 import type { Deps } from "../deps.ts";
 import { loadDataGraph } from "./data-graph.ts";
@@ -31,7 +32,8 @@ export async function computeJourneyHoldoutLift(
   deps: Deps, workspaceId: string, journeyId: string, options: z.output<typeof LiftOptionsSchema>,
 ): Promise<JourneyHoldoutLiftReport | null> {
   const asOf = options.asOf ?? nowOf(deps).toISOString();
-  const result = await deps.db.execute<{ journey_found: boolean; arms: ArmRow[] | null; suppressed: number; erased: number }>(sql`
+  const result = await runWithWorkspaceScope(workspaceId, () =>
+    deps.db.execute<{ journey_found: boolean; arms: ArmRow[] | null; suppressed: number; erased: number }>(sql`
     WITH assignments AS (
       SELECT DISTINCT ON (r.profile_id) r.profile_id, (s.detail ->> 'is_holdout')::boolean AS is_holdout,
         s.executed_at AS enrolled_at
@@ -112,7 +114,8 @@ export async function computeJourneyHoldoutLift(
       (SELECT jsonb_agg(arms) FROM arms) AS arms,
       (SELECT count(*) FILTER (WHERE suppressed AND NOT erased) FROM classified)::int AS suppressed,
       (SELECT count(*) FILTER (WHERE erased) FROM classified)::int AS erased
-  `);
+  `),
+  );
   const row = result.rows[0]!;
   if (!row.journey_found) return null;
   const arm = (isHoldout: boolean): HoldoutArmRevenue => {
@@ -180,12 +183,13 @@ export async function evaluatePredictiveTriggers(deps: Deps, workspaceId: string
   if (!parsed.success) throw new TriggerInputError("invalid_trigger_options");
   const { triggers: { churn_risk: churn, reorder_window: reorder }, channel, limit, cursor, dry_run } = parsed.data;
   if (!churn.enabled && !reorder.enabled) throw new TriggerInputError("invalid_trigger_options");
-  const { graph } = await loadDataGraph(deps.db, workspaceId);
-  if (TRIGGER_SCORES.some((key) => !evaluateTraitAccess(graph, graph.parentModel, key, "segmentation").allowed)) {
-    throw new TriggerInputError("scores_blocked_by_data_graph");
-  }
-  const asOf = parsed.data.asOf ?? nowOf(deps).toISOString();
-  const matches = await deps.db.execute<TriggerRow>(sql`
+  return runWithWorkspaceScope(workspaceId, async () => {
+    const { graph } = await loadDataGraph(deps.db, workspaceId);
+    if (TRIGGER_SCORES.some((key) => !evaluateTraitAccess(graph, graph.parentModel, key, "segmentation").allowed)) {
+      throw new TriggerInputError("scores_blocked_by_data_graph");
+    }
+    const asOf = parsed.data.asOf ?? nowOf(deps).toISOString();
+    const matches = await deps.db.execute<TriggerRow>(sql`
     WITH scores AS (
       SELECT t.profile_id,
         max(t.value_json #>> '{}') FILTER (WHERE t.trait_key = 'p_alive')::float8 AS p_alive,
@@ -209,38 +213,39 @@ export async function evaluatePredictiveTriggers(deps: Deps, workspaceId: string
     )
     SELECT * FROM matched WHERE churn_risk OR reorder_window ORDER BY profile_id LIMIT ${limit}
   `);
-  const rows = matches.rows;
-  const recipients = rows.length === 0 ? [] : await lookupRecipients(deps.db, workspaceId, rows.map((r) => r.profile_id), channel, "marketing", asOf);
-  const excluded = { erased: 0, not_found: 0, suppressed: 0, unconsented: 0 };
-  const candidates = rows.flatMap((row, i) => {
-    const recipient = recipients[i];
-    if (!recipient || recipient.status === "not_found") return excluded.not_found++, [];
-    if (recipient.status === "erased") return excluded.erased++, [];
-    if (recipient.suppressed) return excluded.suppressed++, [];
-    if (!recipient.has_marketing_consent) return excluded.unconsented++, [];
-    const send = {
-      recommended_send_hour: row.best_send_hour, send_time_confidence: row.send_time_confidence,
-      consent_status: recipient.consent_status,
+    const rows = matches.rows;
+    const recipients = rows.length === 0 ? [] : await lookupRecipients(deps.db, workspaceId, rows.map((r) => r.profile_id), channel, "marketing", asOf);
+    const excluded = { erased: 0, not_found: 0, suppressed: 0, unconsented: 0 };
+    const candidates = rows.flatMap((row, i) => {
+      const recipient = recipients[i];
+      if (!recipient || recipient.status === "not_found") return excluded.not_found++, [];
+      if (recipient.status === "erased") return excluded.erased++, [];
+      if (recipient.suppressed) return excluded.suppressed++, [];
+      if (!recipient.has_marketing_consent) return excluded.unconsented++, [];
+      const send = {
+        recommended_send_hour: row.best_send_hour, send_time_confidence: row.send_time_confidence,
+        consent_status: recipient.consent_status,
+      };
+      return [
+        ...(row.churn_risk ? [{
+          profile_id: row.profile_id, trigger: "churn_risk" as const,
+          reason: `p_alive ${row.p_alive} <= ${churn.maxPAlive}, rfm_monetary ${row.rfm_monetary} >= ${churn.minMonetaryQuintile}, engagement_status ${row.engagement_status}`,
+          signals: { p_alive: row.p_alive, rfm_monetary: row.rfm_monetary, engagement_status: row.engagement_status },
+          ...send,
+        }] : []),
+        ...(row.reorder_window ? [{
+          profile_id: row.profile_id, trigger: "reorder_window" as const,
+          reason: `expected_next_order_days ${row.expected_next_order_days} <= ${reorder.windowDays}, p_alive ${row.p_alive} >= ${reorder.minPAlive}`,
+          signals: { expected_next_order_days: row.expected_next_order_days, p_alive: row.p_alive },
+          ...send,
+        }] : []),
+      ];
+    });
+    return {
+      dry_run, as_of: asOf, channel, purpose: "marketing" as const, thresholds: { churn_risk: churn, reorder_window: reorder },
+      candidates, excluded, next_cursor: rows.length === limit ? rows[rows.length - 1]!.profile_id : null,
     };
-    return [
-      ...(row.churn_risk ? [{
-        profile_id: row.profile_id, trigger: "churn_risk" as const,
-        reason: `p_alive ${row.p_alive} <= ${churn.maxPAlive}, rfm_monetary ${row.rfm_monetary} >= ${churn.minMonetaryQuintile}, engagement_status ${row.engagement_status}`,
-        signals: { p_alive: row.p_alive, rfm_monetary: row.rfm_monetary, engagement_status: row.engagement_status },
-        ...send,
-      }] : []),
-      ...(row.reorder_window ? [{
-        profile_id: row.profile_id, trigger: "reorder_window" as const,
-        reason: `expected_next_order_days ${row.expected_next_order_days} <= ${reorder.windowDays}, p_alive ${row.p_alive} >= ${reorder.minPAlive}`,
-        signals: { expected_next_order_days: row.expected_next_order_days, p_alive: row.p_alive },
-        ...send,
-      }] : []),
-    ];
   });
-  return {
-    dry_run, as_of: asOf, channel, purpose: "marketing" as const, thresholds: { churn_risk: churn, reorder_window: reorder },
-    candidates, excluded, next_cursor: rows.length === limit ? rows[rows.length - 1]!.profile_id : null,
-  };
 }
 
 export function mountLiftRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: string) => Promise<{ id: string } | undefined>) {

@@ -6,6 +6,7 @@ import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import { loadDataGraph } from "../cdp/data-graph.ts";
+import { runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { ObjectActionError, runObjectActions } from "../retl/object-actions.ts";
@@ -124,7 +125,7 @@ export function mountWarehouseScaleRoutes(
     if (!input.success) return c.json({ error: "invalid_body" }, 400);
     try {
       // Without the CDP there is no workspace Data Graph; the default classifications still apply, fail-closed.
-      const graph = deps.cdpEnabled === true ? (await loadDataGraph(deps.db, workspace.id)).graph : DEFAULT_COMMERCE_SCHEMA_GRAPH;
+      const graph = deps.cdpEnabled === true ? (await runWithWorkspaceScope(workspace.id, () => loadDataGraph(deps.db, workspace.id))).graph : DEFAULT_COMMERCE_SCHEMA_GRAPH;
       return c.json(await runObjectActions({ spec: input.data.spec, graph, rows: input.data.rows, dryRun: true }));
     } catch (error) {
       return failure(c, error);
@@ -139,7 +140,7 @@ export function mountWarehouseScaleRoutes(
     if (!input.success) return c.json({ error: "invalid_body" }, 400);
     const body = input.data;
     try {
-      const { graph } = await loadDataGraph(deps.db, workspace.id);
+      const { graph } = await runWithWorkspaceScope(workspace.id, () => loadDataGraph(deps.db, workspace.id));
       const driver = await openScaleWarehouse(deps, workspace.id, body.driver, body.connection_ref);
       const ir = body.ir && typeof body.ir === "object" ? { ...body.ir, workspaceId: workspace.id } : body.ir;
       const compiled = driver.compileAudience(ir as never, graph, { nowIso: nowOf(deps).toISOString() });
