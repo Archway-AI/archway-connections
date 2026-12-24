@@ -1045,11 +1045,11 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
     const lowerUuid = mixedUuid.toLowerCase();
     const profileId = randomUUID();
 
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, created_at, updated_at)
           VALUES (${wsA.workspaceId}::uuid, ${profileId}::uuid, '{}'::jsonb, '2026-09-01T00:00:00Z'::timestamptz, '2026-09-01T00:00:00Z'::timestamptz)`,
     );
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at, source_event_id)
           VALUES (${wsA.workspaceId}::uuid, 'customer_id', ${mixedUuid}, ${profileId}::uuid, 10, '2026-09-01T00:00:00Z'::timestamptz, '2026-09-01T00:00:00Z'::timestamptz, 'legacy_mixed_uuid_evt')`,
     );
@@ -1074,7 +1074,7 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
     assert.equal(importRes.json.rejected, 0);
 
     // Email endpoint must be attached to the existing legacy profile, not a duplicate profile.
-    const emailLink = await t.deps.db.execute<{ profile_id: string }>(
+    const emailLink = await t.db.execute<{ profile_id: string }>(
       sql`SELECT profile_id FROM cdp_channel_endpoints
           WHERE workspace_id = ${wsA.workspaceId}::uuid
             AND channel = 'email'
@@ -1083,14 +1083,14 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
     assert.equal(emailLink.rows[0]?.profile_id, profileId);
 
     // Populate enough rows so PostgreSQL planner uses real selectivity, then verify exact join uses PRIMARY KEY index.
-    await t.deps.db.execute(
+    await t.db.execute(
       sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at, source_event_id)
           SELECT ${wsA.workspaceId}::uuid, 'email_hash', md5('bulk_' || g || '@northwind.example'), ${profileId}::uuid, 20, NOW(), NOW(), 'bulk_seed'
           FROM generate_series(1, 500) AS g
           ON CONFLICT DO NOTHING`,
     );
-    await t.deps.db.execute(sql`ANALYZE cdp_identities`);
-    const planRes = await t.deps.db.execute<{ "QUERY PLAN": string }>(
+    await t.db.execute(sql`ANALYZE cdp_identities`);
+    const planRes = await t.db.execute<{ "QUERY PLAN": string }>(
       sql`EXPLAIN
           SELECT i.profile_id
           FROM cdp_identities i
