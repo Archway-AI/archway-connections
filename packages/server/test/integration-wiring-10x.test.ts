@@ -516,7 +516,12 @@ describe("Connections 10x integrated app wiring", () => {
 
     const reconTool = tools.get("connections_reconciliation_report");
     assert.ok(reconTool);
-    const reconOut = await reconTool.execute({ workspace: ws.slug, days: 7 }, ctx) as { workspace_id?: string };
-    assert.ok(reconOut.workspace_id);
+    const reconOut = await reconTool.execute({ workspace: ws.slug, days: 7 }, ctx) as {
+      workspace?: { id?: string; slug?: string };
+      window?: { days?: number };
+    };
+    assert.equal(reconOut.workspace?.id, ws.workspaceId);
+    assert.equal(reconOut.workspace?.slug, ws.slug);
+    assert.equal(reconOut.window?.days, 7);
   });
 });
