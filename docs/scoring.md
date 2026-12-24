@@ -2,14 +2,32 @@
 
 Send `POST /admin/v1/workspaces/{workspace}/cdp/scores/compute` with an admin key on a CDP-enabled deployment. Omit the body or supply `asOf` (UTC timestamp), `timezone` (IANA timezone), and `currency` (three uppercase letters) as needed. The default cutoff is the database clock and the default timezone is UTC. A valid profile `timezone` attribute overrides that default for the profile's histogram. Scores reflect the latest successful run, including when a historical cutoff is requested.
 
-If the paid-order cohort contains multiple currencies, supply one currency for the RFM and purchase forecasts. Scores use its minor units. Purchases in other currencies still contribute to activity and local-time signals. The response reports the cohort size, number of saved traits, cutoff, write time, currency, engine, and fitted model parameters.
+If the paid-order cohort contains multiple currencies, supply one currency for the RFM and purchase forecasts. Scores use its minor units. Purchases in other currencies still contribute to activity and local-time signals. The response reports the cohort size (`scanned`), rescored profiles (`scored`), number of saved traits, cutoff, write time, currency, engine, fitted model parameters, calibration rows, and chunk count.
 
-Postgres aggregates the verified order and projected event histories into one feature row per profile. It excludes suppressed profiles, future events, and profiles created after the cutoff. An eligible workspace may have up to 20,000 profiles. The built-in commerce Data Graph defines the source columns for scoring. Requests for custom graphs return `unsupported_scoring_graph` until scoring can honor their source-column policies.
+Postgres aggregates the verified order and projected event histories into one feature row per profile. It excludes suppressed profiles, future events, and profiles created after the cutoff.
+
+## Large cohorts
+
+A workspace may have up to 250,000 eligible profiles. Scoring runs in two passes over keyset-paginated chunks of `chunkSize` profiles (default 10,000, maximum 20,000), so no statement reads or locks more than one chunk. Pass one aggregates every chunk and records the cohort's exact RFM value distributions, its hourly send-time prior and its fitting rows. The model is then fitted once. Pass two scores each chunk against those cohort-wide statistics and saves it. Any chunking of a cohort produces the same scores as one batch: the Rust tests check this bit for bit, and the Node tests check it within `1e-9` of the TypeScript reference.
+
+Up to 20,000 buyers, calibration uses every buyer. Above that, it uses a deterministic stratified sample of 20,000: the buyers sorted by repeat orders, age, recency and spend, taking row `floor(i * n / 20000)` for each `i`. The sample does not depend on row or chunk order. The response's `calibrationRows` reports the rows used. Supply `maxProfiles` (up to 250,000) to refuse larger cohorts with `scoring_cohort_too_large`. Pass one keeps about 280 bytes per profile between passes. The WASM module stays within 128 MiB, and each run uses its own module instance.
+
+`incrementalSince` (UTC timestamp) rescores only profiles with a profile update, order or projected event recorded after that time, plus profiles without saved scores. Pass one still covers the whole cohort, so a rescored profile receives exactly the values a full run would give it. Other profiles keep their saved values, which do not reflect later shifts in cohort ranks or activity decay. Run a full computation periodically.
+
+## Data Graph policy
+
+Scoring honors the workspace Data Graph. The parent model must map `cdp_profiles` and allow `profile_id` for segmentation. The models that map `commerce_orders` and `cdp_events` must allow these fields for segmentation:
+
+- Orders: `order_id`, `profile_id`, `total_minor`, `currency`, `status`, `created_at`.
+- Events: `event_id`, `profile_id`, `event_name`, `effective_at`, `properties`.
+- Event properties: `order_id`, `refund_id`, `refund_minor`, `value_minor`, `cumulative_refund_minor`, `currency`, `presentment_currency`, `presentment_total_minor`, `channel`, `verified_human`, `is_bot`, `apple_mpp`, `is_mpp`.
+
+Scoring returns `unsupported_scoring_graph` when a graph leaves out any of these fields, blocks it, marks it `secret`, or omits `segmentation` from its allowed uses. A graph that classifies `events.properties` must register each listed property under `eventProperties`. When the parent model does not allow `timezone`, local hours use the request timezone. The built-in commerce graph allows every field.
 
 | Scores | Interpretation |
 | --- | --- |
 | `rfm_recency`, `rfm_frequency`, `rfm_monetary`, `rfm_segment` | Cohort quintiles from 1 to 5, with 5 indicating more recent, more frequent, or higher net spend. Equal inputs share a quintile. Segment labels are `champions`, `loyal`, `potential_loyalist`, `at_risk`, `hibernating`, and `new`. |
-| `p_alive`, `predicted_orders_90d`, `predicted_clv_365d`, `expected_next_order_days` | BG/NBD purchase forecasts with Gamma-Gamma spend. CLV is undiscounted. The next-order delay is conditional on the buyer still being active. Profiles with no paid order have null purchase forecasts. A divergent expected delay also produces null. |
+| `p_alive`, `predicted_orders_90d`, `predicted_clv_365d`, `predicted_aov`, `expected_next_order_days` | BG/NBD purchase forecasts with Gamma-Gamma spend. CLV is undiscounted. `predicted_aov` is the Gamma-Gamma expected spend per order; the WASM frame does not carry it, so the Node package derives it from the kernel's model. The next-order delay is conditional on the buyer still being active. Profiles with no paid order have null purchase forecasts. A divergent expected delay also produces null. |
 | `engagement_score`, `engagement_status` | Saturating score from 0 to 100 based on decayed activity. A score of at least 60 is `active`, a score of at least 20 is `cooling`, and a lower score is `sunset_candidate`. |
 | `best_send_hour`, `send_time_confidence`, `send_time_distribution` | Integer local hour, confidence from 0 to 1, and 24 hourly probabilities. Workspace hourly counts form a smoothed prior with the weight of 12 profile observations. Confidence is the fraction of posterior weight drawn from the profile's own observations. The earliest hour wins ties. |
 
@@ -28,7 +46,9 @@ cargo test --offline --manifest-path crates/cdp-scoring/Cargo.toml
 RUSTFLAGS="--remap-path-prefix=$PWD=. --remap-path-prefix=$HOME=/local -C link-arg=--max-memory=134217728" \
   cargo build --offline --release --target wasm32-unknown-unknown --manifest-path crates/cdp-scoring/Cargo.toml
 install -m 644 crates/cdp-scoring/target/wasm32-unknown-unknown/release/archway_cdp_scoring.wasm packages/cdp/wasm/archway_cdp_scoring.wasm
-node --test packages/cdp/src/scoring.test.ts
+node --test packages/cdp/src/scoring.test.ts packages/cdp/src/holdout-lift.test.ts
 ```
 
-The Node package uses the bundled WASM with a TypeScript fallback if the module is unavailable. The parity test requires a real WebAssembly instance, checks discrete values exactly, and compares numeric outputs within an absolute tolerance of `1e-9`.
+The Node package uses the bundled WASM with a TypeScript fallback if the module is unavailable. The parity tests require a real WebAssembly instance. They check discrete values exactly and compare numeric outputs within an absolute tolerance of `1e-9`, for single batches and for a 25,000-profile cohort scored in 10,000-profile chunks. The lift tests compare WASM and TypeScript within `1e-9`, as an absolute difference up to 1 and a relative difference above it.
+
+The module embeds standard-library paths that include the rustc commit hash, so its bytes depend on the Rust toolchain. The crate's own source paths are relative. See [holdout lift](holdout-lift.md) for the experiment and trigger APIs that read these scores.

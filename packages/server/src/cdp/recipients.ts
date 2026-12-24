@@ -30,7 +30,8 @@ type LookupRow = {
 export const TRANSACTIONAL_PURPOSE = "transactional";
 
 export type Recipient =
-  | { readonly profile_id: string; readonly status: "erased" | "not_found" }
+  | { readonly profile_id: string; readonly status: "erased" }
+  | { readonly profile_id: string; readonly status: "not_found" }
   | {
     readonly profile_id: string;
     readonly status: "ok";

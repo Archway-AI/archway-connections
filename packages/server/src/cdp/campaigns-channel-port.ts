@@ -46,18 +46,32 @@ const text = (vars: ContextVars, key: string): string | undefined => {
 };
 const optional = (key: string, value: unknown) => (value === undefined ? {} : { [key]: value });
 
-const DEFAULT_MESSAGE = "Update from your store";
+const capped = (value: string | undefined, max: number) => value?.trim().slice(0, max);
+
 const SMS_BODY_MAX = 1600;
 const PUSH_BODY_MAX = 2000;
 const PUSH_TITLE_MAX = 200;
+const URL_MAX = 2048;
 const MEDIA_URLS_MAX = 10;
+
+/** A deep link longer than the limit is dropped, not cut: a truncated link opens the wrong place. */
+const deepLink = (vars: ContextVars): string | undefined => {
+  const link = text(vars, "deep_link")?.trim();
+  return link && link.length <= URL_MAX ? link : undefined;
+};
+
+/** The journey context Campaigns renders a stored template version with, without the engine's `__` keys. */
+const triggerProps = (vars: ContextVars): Record<string, unknown> | undefined => {
+  const props = Object.fromEntries(Object.entries(vars).filter(([key]) => !key.startsWith("__")));
+  return Object.keys(props).length ? props : undefined;
+};
 
 /** `media_urls` passes through only as a non-empty array of http(s) URL strings, capped at Campaigns' limit of 10. */
 const mediaUrls = (vars: ContextVars): string[] | undefined => {
   const value = vars.media_urls;
   if (!Array.isArray(value)) return undefined;
   const urls = value.filter((u): u is string => {
-    if (typeof u !== "string" || u.length > 2048) return false;
+    if (typeof u !== "string" || u.length > URL_MAX) return false;
     try {
       const protocol = new URL(u).protocol;
       return protocol === "https:" || protocol === "http:";
@@ -76,19 +90,21 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
       from_name: text(vars, "from_name") ?? this.defaultFromName,
       from_email: text(vars, "from_email") ?? this.defaultFromEmail,
     }),
-    // Campaigns' JourneyChannelSendBodySchema requires a non-empty `body` (SMS: at most 1600 chars) and rejects push-only
-    // fields on SMS. A node carries only a template id, so the text comes from the rendered `body`/`message` context vars.
+    // SMS and push carry text only when the journey context has it. Campaigns renders what is missing from
+    // `template_version_id` with `trigger_props`, and `send` skips a node that can be neither, so no placeholder text
+    // ever reaches a person. SMS rejects push-only fields, and push rejects `media_urls`.
     sms: (vars) => ({
       channel: "sms",
-      body: (text(vars, "body") ?? text(vars, "message") ?? DEFAULT_MESSAGE).trim().slice(0, SMS_BODY_MAX),
+      ...optional("body", capped(text(vars, "body") ?? text(vars, "message"), SMS_BODY_MAX)),
       ...optional("media_urls", mediaUrls(vars)),
+      ...optional("trigger_props", triggerProps(vars)),
     }),
-    // Push requires both `title` and `body` and rejects `media_urls`.
     push: (vars) => ({
       channel: "push",
-      title: (text(vars, "title") ?? DEFAULT_MESSAGE).trim().slice(0, PUSH_TITLE_MAX),
-      body: (text(vars, "body") ?? text(vars, "message") ?? DEFAULT_MESSAGE).trim().slice(0, PUSH_BODY_MAX),
-      ...optional("deep_link", text(vars, "deep_link")),
+      ...optional("title", capped(text(vars, "title"), PUSH_TITLE_MAX)),
+      ...optional("body", capped(text(vars, "body") ?? text(vars, "message"), PUSH_BODY_MAX)),
+      ...optional("deep_link", deepLink(vars)),
+      ...optional("trigger_props", triggerProps(vars)),
     }),
   };
 
@@ -188,6 +204,14 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
     }
 
     // 2. Email, SMS and push dispatch over the HTTP boundary to Archway Campaigns `/internal/channels/send`.
+    // Campaigns fills an omitted SMS body, or push title or body, only from a stored template version, which must be a
+    // UUID. Without one an SMS needs its own body and a push its own title and body. Anything less is skipped here.
+    const fields = this.channelFields[req.channel](req.contextVars);
+    const fromTemplate = UUID_RE.test(req.templateVersionId);
+    const ownText = req.channel === "sms" ? fields.body !== undefined : fields.title !== undefined && fields.body !== undefined;
+    if (req.channel !== "email" && !fromTemplate && !ownText) {
+      return { sendId: req.idempotencyKey, status: "skipped" };
+    }
     // Under CONNECTIONS_DRY_RUN_ALL none of them leaves the box: the shadow sink gets a summary instead.
     const fence = resolveShadowFence(this.shadowFence);
     if (fence.dryRunAll) {
@@ -247,8 +271,9 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
           journey_run_id: req.journeyRunId,
           node_id: req.nodeId,
           profile_id: req.profileId,
-          template_version_id: req.templateVersionId,
-          ...this.channelFields[req.channel](req.contextVars),
+          // Campaigns refuses an SMS or push whose template_version_id is not a UUID.
+          ...(req.channel === "email" || fromTemplate ? { template_version_id: req.templateVersionId } : {}),
+          ...fields,
           idempotency_key: req.idempotencyKey,
           ...(nodeMode ? { node_mode: nodeMode } : {}),
           ...(typeof req.contextVars.__exit_event === "string" ? { exit_event: req.contextVars.__exit_event } : {}),

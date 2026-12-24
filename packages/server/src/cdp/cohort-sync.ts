@@ -14,6 +14,7 @@ import type { CohortDestination, CohortMember } from "./cohort-adapters.ts";
 import { planWorkspaceAudiences } from "./audience-plan.ts";
 import type { SavedAudienceRow } from "./audience-plan.ts";
 import { loadDataGraph, loadDataGraphSnapshot, materializerLockKey } from "./data-graph.ts";
+import { governAdminMutation } from "../governance/routes.ts";
 
 type Client = { query: <T>(text: string, values?: readonly unknown[]) => Promise<{ rows: T[] }> };
 type Sync = {
@@ -383,7 +384,7 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
     }
     const id = randomUUID();
     const sealed = seal(JSON.stringify({ config, credentials }), deps.secretKey, { aad: aad(w.id, id) });
-    return inTransaction(deps, async (tx) => {
+    const runCreate = () => inTransaction(deps, async (tx) => {
       await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(w.id)}, 0))`);
       const { graph } = await loadDataGraph(tx.db, w.id);
       const [allow_email, allow_phone, external_id_field] = columns(graph, type, config);
@@ -403,6 +404,21 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
       ON CONFLICT DO NOTHING RETURNING *`);
       return result.rows[0] ? c.json(publicSync(result.rows[0]), 201) : c.json({ error: "sync_conflict" }, 409);
     });
+    if ((body.enabled ?? true) === true) {
+      return governAdminMutation(
+        c,
+        deps,
+        {
+          workspaceId: w.id,
+          actionType: "connections.audience_sync.activate",
+          riskTier: "high",
+          summary: `Activate audience sync to ${type}`,
+          impactPreview: { audience_id: body.audience_id, destination_type: type, enabled: true },
+        },
+        runCreate,
+      );
+    }
+    return runCreate();
   });
   admin.patch(`${path}/:syncId`, async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
@@ -410,33 +426,50 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
     if (!w || !z.uuid().safeParse(id).success) return c.json({ error: "not_found" }, 404);
     const body = settings.safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_sync" }, 400);
-    const updated = await inTransaction(deps, async (tx) => {
-      const found = await tx.db.execute<Sync>(sql`SELECT * FROM cdp_audience_syncs WHERE workspace_id=${w.id} AND id=${id} FOR UPDATE`);
-      const sync = found.rows[0];
-      if (!sync) return null;
-      let sealed = sync.sealed_credentials;
-      if (body.data.credentials) {
-        let config: Record<string, unknown>;
-        try {
-          config = openSettings(deps, sync).config;
-          validateCohortDestination(sync.destination_type, config, body.data.credentials, deps.cohortLoopbackOrigin);
-        } catch {
-          return "invalid";
+    const runPatch = async () => {
+      const updated = await inTransaction(deps, async (tx) => {
+        const found = await tx.db.execute<Sync>(sql`SELECT * FROM cdp_audience_syncs WHERE workspace_id=${w.id} AND id=${id} FOR UPDATE`);
+        const sync = found.rows[0];
+        if (!sync) return null;
+        let sealed = sync.sealed_credentials;
+        if (body.data.credentials) {
+          let config: Record<string, unknown>;
+          try {
+            config = openSettings(deps, sync).config;
+            validateCohortDestination(sync.destination_type, config, body.data.credentials, deps.cohortLoopbackOrigin);
+          } catch {
+            return "invalid";
+          }
+          sealed = seal(JSON.stringify({ config, credentials: body.data.credentials }), deps.secretKey, { aad: aad(w.id, sync.id) });
         }
-        sealed = seal(JSON.stringify({ config, credentials: body.data.credentials }), deps.secretKey, { aad: aad(w.id, sync.id) });
-      }
-      if (body.data.enabled === false) {
-        await tx.db.execute(sql`SELECT cdp_remove_members(${w.id},${id}, ARRAY(
-          SELECT profile_id FROM cdp_sync_members WHERE workspace_id=${w.id} AND sync_id=${id}),true,${nowOf(tx).toISOString()})`);
-      }
-      const result = await tx.db.execute<Sync>(sql`UPDATE cdp_audience_syncs SET enabled=${body.data.enabled ?? sync.enabled},
-        name=${body.data.name ?? sync.name}, schedule_minutes=${body.data.schedule_minutes ?? sync.schedule_minutes},
-        sealed_credentials=${sealed} WHERE workspace_id=${w.id} AND id=${id} RETURNING *`);
-      return result.rows[0]!;
-    });
-    if (!updated) return c.json({ error: "not_found" }, 404);
-    if (updated === "invalid") return c.json({ error: "invalid_destination" }, 400);
-    return c.json(publicSync(updated));
+        if (body.data.enabled === false) {
+          await tx.db.execute(sql`SELECT cdp_remove_members(${w.id},${id}, ARRAY(
+            SELECT profile_id FROM cdp_sync_members WHERE workspace_id=${w.id} AND sync_id=${id}),true,${nowOf(tx).toISOString()})`);
+        }
+        const result = await tx.db.execute<Sync>(sql`UPDATE cdp_audience_syncs SET enabled=${body.data.enabled ?? sync.enabled},
+          name=${body.data.name ?? sync.name}, schedule_minutes=${body.data.schedule_minutes ?? sync.schedule_minutes},
+          sealed_credentials=${sealed} WHERE workspace_id=${w.id} AND id=${id} RETURNING *`);
+        return result.rows[0]!;
+      });
+      if (!updated) return c.json({ error: "not_found" }, 404);
+      if (updated === "invalid") return c.json({ error: "invalid_destination" }, 400);
+      return c.json(publicSync(updated));
+    };
+    if (body.data.enabled === true) {
+      return governAdminMutation(
+        c,
+        deps,
+        {
+          workspaceId: w.id,
+          actionType: "connections.audience_sync.activate",
+          riskTier: "high",
+          summary: `Enable audience sync ${id}`,
+          impactPreview: { sync_id: id, enabled: true },
+        },
+        runPatch,
+      );
+    }
+    return runPatch();
   });
   admin.delete(`${path}/:syncId`, async (c) => {
     const w = await workspaceOf(c.req.param("ws"));

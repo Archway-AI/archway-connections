@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
 import { applyBatchIntegrations, applyConsentGate, BatchBody, parseEvent, personKeysOf } from "@archwayai/connections-spec";
-import { buildConnectionsMcpManifest, CONFIG_V1_REVISION_PATTERN, DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE, describeAdapter, FilterInputSchema, getConnectionsConfigJsonSchema, makeScrubber, MAX_SOURCE_RATE_LIMIT_PER_MINUTE, MissingCredentials, scrubDeep } from "@archwayai/connections-sdk";
-import type { ActionDestinationAdapter } from "@archwayai/connections-sdk";
+import { buildConnectionsMcpManifest, compileTransformPipeline, CONFIG_V1_REVISION_PATTERN, DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE, describeAdapter, FilterInputSchema, getConnectionsConfigJsonSchema, makeScrubber, MAX_SOURCE_RATE_LIMIT_PER_MINUTE, MissingCredentials, parseTransformSpec, runTransformPipeline, scrubDeep, TransformSpecError } from "@archwayai/connections-sdk";
+import type { ActionDestinationAdapter, CompiledTransformPipeline } from "@archwayai/connections-sdk";
+import { createStudioRouter } from "@archwayai/connections-studio";
 import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -46,7 +47,15 @@ import { drain } from "./worker.ts";
 import { Metrics, renderMetrics } from "./metrics.ts";
 import { runDueCohortSyncs } from "./cdp/cohort-sync.ts";
 import { mountAdminCdpRoutes, mountShopperInAppRoutes } from "./cdp/routes.ts";
+import { mountLiftRoutes } from "./cdp/lift-routes.ts";
 import { mountAdminLinkRoutes, mountPubLinkRoutes, mountPublicLinkRoutes } from "./links/routes.ts";
+import { mountLinkAttributionRoutes } from "./links/attribution-loop-routes.ts";
+import { mountReconciliationRoutes } from "./admin/reconciliation-routes.ts";
+import { mountComplianceRoutes } from "./compliance/routes.ts";
+import { governAdminMutation, mountGovernanceRoutes, resolveGovernanceBridge, setRequestGovernanceActor, setRequestGovernanceBridge } from "./governance/routes.ts";
+import type { GovernanceActor } from "./governance/routes.ts";
+import type { ActionLedgerBridge } from "./governance/action-ledger-bridge.ts";
+import { mountWarehouseScaleRoutes } from "./warehouses/scale-routes.ts";
 import { evaluateIngressGuard } from "./ingress-guard.ts";
 import { listTrackingPlans, listTrackingViolations, MAX_TRACKING_VIOLATIONS, putTrackingPlan } from "./contracts/plans.ts";
 import { parseTrackingPlan } from "./contracts/rules.ts";
@@ -532,43 +541,63 @@ async function handleConfigV1Apply(
   const idempotencyKey = headerIdem ?? bodyIdempotencyKey;
 
   c.header("cache-control", "no-store");
-  try {
-    const res = await applyWorkspaceConfigV1(deps, workspaceId, config, {
-      overlay,
-      dryRun,
-      prune,
-      expectedRevision,
-      expectedPlanHash,
-      idempotencyKey,
-      ...(auditActor ? { auditActor } : {}),
-    });
-    if (!res.ok) {
-      if (res.cdpDisabled) return c.json({ error: { code: "CDP_DISABLED", message: "CDP is disabled on this server" } }, 404);
-      return c.json(
-        {
-          error: { code: "CONFIG_INVALID", message: "Desired config failed validation" },
-          issues: res.issues,
-          warnings: res.warnings,
-          ...(res.adapted_from ? { adapted_from: res.adapted_from } : {}),
-        },
-        400,
-      );
+  const runApply = async () => {
+    try {
+      const res = await applyWorkspaceConfigV1(deps, workspaceId, config, {
+        overlay,
+        dryRun,
+        prune,
+        expectedRevision,
+        expectedPlanHash,
+        idempotencyKey,
+        ...(auditActor ? { auditActor } : {}),
+      });
+      if (!res.ok) {
+        if (res.cdpDisabled) return c.json({ error: { code: "CDP_DISABLED", message: "CDP is disabled on this server" } }, 404);
+        return c.json(
+          {
+            error: { code: "CONFIG_INVALID", message: "Desired config failed validation" },
+            issues: res.issues,
+            warnings: res.warnings,
+            ...(res.adapted_from ? { adapted_from: res.adapted_from } : {}),
+          },
+          400,
+        );
+      }
+      c.header("etag", `"${res.receipt.revision}"`);
+      c.header("x-archway-config-sha256", res.receipt.content_sha256);
+      return c.json({ ok: true, ...res.receipt });
+    } catch (err) {
+      if (err instanceof ConfigExportSecretError) {
+        return c.json({ error: { code: "EXPORT_BLOCKED_RAW_SECRET", message: err.message }, path: err.fieldPath }, 409);
+      }
+      if (err instanceof ConfigV1ApplyError) {
+        return c.json({ error: { code: err.code, message: err.message }, code: err.code }, err.status);
+      }
+      throw err;
     }
-    c.header("etag", `"${res.receipt.revision}"`);
-    c.header("x-archway-config-sha256", res.receipt.content_sha256);
-    return c.json({ ok: true, ...res.receipt });
-  } catch (err) {
-    if (err instanceof ConfigExportSecretError) {
-      return c.json({ error: { code: "EXPORT_BLOCKED_RAW_SECRET", message: err.message }, path: err.fieldPath }, 409);
-    }
-    if (err instanceof ConfigV1ApplyError) {
-      return c.json({ error: { code: err.code, message: err.message }, code: err.code }, err.status);
-    }
-    throw err;
+  };
+  if (!dryRun) {
+    return governAdminMutation(
+      c,
+      deps,
+      {
+        workspaceId,
+        actionType: "connections.config.apply",
+        riskTier: "high",
+        summary: `Apply workspace config v1 (prune=${prune})`,
+        impactPreview: { dry_run: false, prune, has_expected_plan_hash: expectedPlanHash !== undefined },
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+        ...(auditActor ? { actor: { kind: auditActor.actorKind === "person" ? "person" as const : "agent" as const, id: auditActor.actorId } } : {}),
+      },
+      runApply,
+    );
   }
+  return runApply();
 }
 
 export function createApp(deps: Deps) {
+  const governanceBridge = deps.actionLedgerBridge ?? resolveGovernanceBridge(deps);
   const hasStaticAdminKey = typeof deps.adminKey === "string" && deps.adminKey.trim().length > 0;
   const hasStaticReportKey =
     !deps.consoleOidc &&
@@ -766,6 +795,7 @@ export function createApp(deps: Deps) {
   const app = new Hono<Env>();
 
   app.use("*", async (c, next) => {
+    setRequestGovernanceBridge(c.req.raw, governanceBridge);
     await next();
     if (c.res) {
       c.res = decorateSurfaceResponse(c.req.path, c.res);
@@ -1011,6 +1041,12 @@ export function createApp(deps: Deps) {
     }
     const target = await resolveV1WorkspaceHeaderOrQuery(c, auth.principal, true);
     if (!target.ok) return target.res;
+    setRequestGovernanceActor(
+      c.req.raw,
+      auth.principal.authSource === "console_oidc"
+        ? { kind: "person", id: auth.principal.actor }
+        : { kind: "agent", id: auth.principal.actor },
+    );
     return runWithWorkspaceScope(target.workspaceId!, () =>
       handleConfigV1Apply(c, deps, target.workspaceId!, undefined, auditActorOf(auth.principal)),
     );
@@ -1590,6 +1626,9 @@ export function createApp(deps: Deps) {
     app.post("/internal/cron/cohorts", cohortCron);
   }
 
+  const studio = createStudioRouter({ frameAncestors: deps.studioFrameAncestors });
+  app.all("/studio", (c) => studio.fetch(c.req.raw));
+  app.all("/studio/*", (c) => studio.fetch(c.req.raw));
   app.get("/admin/money", () => moneyPage());
   app.route("/admin/v1", adminApp(deps, {
     resolveAdminCaller,
@@ -1598,6 +1637,7 @@ export function createApp(deps: Deps) {
     rejectConflictingWorkspaceHeaders,
     rejectConflictingUuidOnlyHeadersBeforeDb,
     strictUuidIdOnly: Boolean(oidcResolver),
+    governanceBridge,
   }));
   return Object.assign(app, {
     flushLinks: flushPendingLinkClicks,
@@ -1655,6 +1695,7 @@ type AdminAppHelpers = {
     targetIdLower: string,
   ) => Response | null;
   readonly strictUuidIdOnly: boolean;
+  readonly governanceBridge: ActionLedgerBridge;
 };
 
 function adminApp(deps: Deps, helpers: AdminAppHelpers) {
@@ -1677,6 +1718,12 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       return;
     }
     principalByRequest.set(c.req.raw, auth.principal);
+    setRequestGovernanceActor(
+      c.req.raw,
+      auth.principal.authSource === "console_oidc"
+        ? { kind: "person", id: auth.principal.actor }
+        : { kind: "agent", id: auth.principal.actor },
+    );
     if (auth.principal.allowedTenantIds !== "all") {
       const storeConflict = helpers.rejectConflictingStoreHeader(c, auth.principal);
       if (storeConflict) return storeConflict;
@@ -1831,8 +1878,23 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!w) return c.json({ error: "not_found" }, 404);
     const plan = parseTrackingPlan(await c.req.json().catch(() => null));
     if (!plan) return c.json({ error: "invalid_tracking_plan" }, 400);
-    const saved = await putTrackingPlan(deps, w.id, plan);
-    return saved ? c.json(saved) : c.json({ error: "tracking_plan_limit" }, 409);
+    const auditActor = getAuditActor(c);
+    return governAdminMutation(
+      c,
+      deps,
+      {
+        workspaceId: w.id,
+        actionType: "connections.tracking_plan.put",
+        riskTier: "medium",
+        summary: `Update tracking plan ${plan.name} (${plan.status})`,
+        impactPreview: { name: plan.name, status: plan.status, event_rule_count: Object.keys(plan.rules.events).length, allow_unlisted_events: plan.rules.allow_unlisted_events },
+        ...(auditActor ? { actor: { kind: auditActor.actorKind === "person" ? "person" as const : "agent" as const, id: auditActor.actorId } } : {}),
+      },
+      async () => {
+        const saved = await putTrackingPlan(deps, w.id, plan);
+        return saved ? c.json(saved) : c.json({ error: "tracking_plan_limit" }, 409);
+      },
+    );
   });
   admin.get("/workspaces/:ws/tracking-plans/violations", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
@@ -1963,10 +2025,31 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const adapter = adapterOf(type);
     if (!adapter) return { ok: false as const, error: `unknown destination type ${type}` };
     if (Object.hasOwn(config, "money") && !supportsMoney(adapter)) return { ok: false as const, error: "unsupported_money_destination" };
-    const r = adapter.configSchema.safeParse(config);
+    const hasTransform = Object.hasOwn(config, "transform") && config.transform !== undefined;
+    let validatedTransform: unknown;
+    if (hasTransform) {
+      const parsedT = parseTransformSpec(config.transform);
+      if (!parsedT.ok) {
+        return { ok: false as const, error: "invalid config", issues: parsedT.issues.map((i) => ({ path: `transform.${i.path}`, message: i.message })) };
+      }
+      try {
+        const compiled = compileTransformPipeline(parsedT.spec, { wasmModules: deps.transformWasmModules });
+        void compiled.dispose();
+      } catch (e) {
+        if (e instanceof TransformSpecError) {
+          return { ok: false as const, error: "invalid config", issues: e.issues.map((i) => ({ path: `transform.${i.path}`, message: i.message })) };
+        }
+        return { ok: false as const, error: "invalid config", issues: [{ path: "transform", message: "transform validation failed" }] };
+      }
+      validatedTransform = parsedT.spec;
+    }
+    const { transform: _ignoredTransform, ...adapterConfigRaw } = config;
+    const r = adapter.configSchema.safeParse(adapterConfigRaw);
     if (!r.success) return { ok: false as const, error: "invalid config", issues: r.error.issues.map((i) => ({ path: i.path.join("."), message: i.message })) };
     const problem = changed ? adapter.configProblem?.(r.data as never) : undefined;
-    return problem ? { ok: false as const, error: "invalid config", issues: [{ path: "", message: problem }] } : { ok: true as const, data: r.data as Record<string, unknown> };
+    if (problem) return { ok: false as const, error: "invalid config", issues: [{ path: "", message: problem }] };
+    const data = r.data as Record<string, unknown>;
+    return { ok: true as const, data: hasTransform ? { ...data, transform: validatedTransform } : data };
   };
   const sourcesInWorkspace = async (workspaceId: string, ids: string[]) => {
     const rows = await deps.db.select({ id: sources.id }).from(sources).where(and(eq(sources.workspaceId, workspaceId), inArray(sources.id, ids)));
@@ -2037,7 +2120,25 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!w) return c.json({ error: "not_found" }, 404);
     const input = Handoff.safeParse(await c.req.json().catch(() => null));
     if (!input.success) return c.json({ error: "invalid_body" }, 400);
-    return c.json(await segmentHandoff(deps, w.id, c.req.param("id"), input.data));
+    const destId = c.req.param("id");
+    const runHandoff = async () => c.json(await segmentHandoff(deps, w.id, destId, input.data));
+    if (input.data.revision !== undefined) {
+      const auditActor = getAuditActor(c);
+      return governAdminMutation(
+        c,
+        deps,
+        {
+          workspaceId: w.id,
+          actionType: "connections.segment.handoff",
+          riskTier: "high",
+          summary: `Switch Segment handoff for destination ${destId} to ${input.data.to}`,
+          impactPreview: { destination_id: destId, target: input.data.target, to: input.data.to },
+          ...(auditActor ? { actor: { kind: auditActor.actorKind === "person" ? "person" as const : "agent" as const, id: auditActor.actorId } } : {}),
+        },
+        runHandoff,
+      );
+    }
+    return runHandoff();
   });
 
   admin.get("/workspaces/:ws/destinations/:id/health", async (c) => {
@@ -2075,10 +2176,29 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const testMode = b.data.live ? d.testMode : true;
     const decision = decide(adapter, { ...d, testMode }, parsed.event, now, b.data.source_id);
     if (decision.kind !== "pending") return c.json({ decision });
-    const event = applyConsentGate(parsed.event);
-    const config = adapter.configSchema.parse(d.config);
+    let event = applyConsentGate(parsed.event);
+    const { transform: rawTransform, ...adapterConfigRaw } = (d.config ?? {}) as Record<string, unknown>;
+    const config = adapter.configSchema.parse(adapterConfigRaw);
+    let transformTrace: unknown;
+    if (rawTransform !== undefined) {
+      let pipeline: CompiledTransformPipeline;
+      try {
+        pipeline = compileTransformPipeline(rawTransform, { wasmModules: deps.transformWasmModules });
+      } catch {
+        return c.json({ error: "invalid_transform" }, 422);
+      }
+      try {
+        const tr = await runTransformPipeline(event, pipeline);
+        if (tr.kind === "drop") return c.json({ decision: { kind: "skipped", reason: `transform dropped: ${tr.reason}` }, transform_trace: tr.trace });
+        if (tr.kind === "error") return c.json({ error: "transform_failed", code: tr.code }, 422);
+        event = tr.event;
+        transformTrace = tr.trace;
+      } finally {
+        await pipeline.dispose();
+      }
+    }
     const mapped = adapter.map(event, { config, testMode, now });
-    if (mapped.kind === "skip") return c.json({ decision: { kind: "skipped", reason: mapped.reason } });
+    if (mapped.kind === "skip") return c.json({ decision: { kind: "skipped", reason: mapped.reason }, ...(transformTrace ? { transform_trace: transformTrace } : {}) });
     const fence = resolveShadowFence(deps.shadowFence);
     const fenced = isDestinationFenced(d.type, fence);
     let credentials: Record<string, string>;
@@ -2116,11 +2236,11 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       const record = fence.shadowSinkUrl
         ? (await sendShadowSinkSummary({ baseUrl: fence.shadowSinkUrl, destinationKind: d.type, payload: summary, fetchImpl: deps.fetch })).record
         : buildDryRunHttpRecord(d.type, summary);
-      return c.json({ decision, test_mode: testMode, dry_run: true, vendor_event: mapped.vendorEventName, match_inputs: mapped.matchInputs, http: scrubDeep([record], scrub), outcomes: [{ ok: true }] });
+      return c.json({ decision, test_mode: testMode, dry_run: true, vendor_event: mapped.vendorEventName, match_inputs: mapped.matchInputs, ...(transformTrace ? { transform_trace: transformTrace } : {}), http: scrubDeep([record], scrub), outcomes: [{ ok: true }] });
     }
     const sent = await adapter.send([{ eventId: event.event_id, item: mapped.item, matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName }], { config, credentials, testMode, fetch: deps.fetch, now });
     const outcomes = sent.outcomes.map((o) => (o.ok ? { ok: true } : { ok: false, class: adapter.classify(o.error), message: scrub(o.error.message), status: o.error.status ?? null }));
-    return c.json({ decision, test_mode: testMode, dry_run: !!sent.dryRun, vendor_event: mapped.vendorEventName, match_inputs: mapped.matchInputs, http: scrubDeep(sent.http, scrub), outcomes });
+    return c.json({ decision, test_mode: testMode, dry_run: !!sent.dryRun, vendor_event: mapped.vendorEventName, match_inputs: mapped.matchInputs, ...(transformTrace ? { transform_trace: transformTrace } : {}), http: scrubDeep(sent.http, scrub), outcomes });
   });
 
   admin.post("/workspaces/:ws/destinations/:id/dynamic-fields/:action/:field", async (c) => {
@@ -2129,7 +2249,8 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!w || !d) return c.json({ error: "not_found" }, 404);
     const adapter = adapterOf(d.type) as ActionDestinationAdapter | undefined;
     if (!adapter?.resolveDynamicField) return c.json({ error: "unsupported", detail: "destination does not provide dynamic fields" }, 400);
-    const parsedConfig = adapter.configSchema.safeParse(d.config);
+    const { transform: _ignoredTransform, ...adapterConfigRaw } = d.config;
+    const parsedConfig = adapter.configSchema.safeParse(adapterConfigRaw);
     if (!parsedConfig.success) return c.json({ error: "invalid_config" }, 400);
     let credentials: Record<string, string>;
     try {
@@ -2464,27 +2585,57 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     } else {
       desired = rec;
     }
-    try {
-      const res = await applyWorkspaceConfig(deps, w.id, desired, {
-        dryRun,
-        ...(auditActor ? { auditActor } : {}),
-      });
-      if (!res.ok) {
-        if (res.cdpDisabled) return c.json({ error: "cdp_disabled" }, 404);
-        return c.json({ error: "invalid_config", validation: res.validation }, 400);
+    const runLegacyApply = async () => {
+      try {
+        const res = await applyWorkspaceConfig(deps, w.id, desired, {
+          dryRun,
+          ...(auditActor ? { auditActor } : {}),
+        });
+        if (!res.ok) {
+          if (res.cdpDisabled) return c.json({ error: "cdp_disabled" }, 404);
+          return c.json({ error: "invalid_config", validation: res.validation }, 400);
+        }
+        return c.json({ ok: true, result: res.result });
+      } catch (err) {
+        if (err instanceof ConfigExportSecretError) {
+          return c.json({ error: "export_blocked_raw_secret", path: err.fieldPath, detail: err.message }, 409);
+        }
+        throw err;
       }
-      return c.json({ ok: true, result: res.result });
-    } catch (err) {
-      if (err instanceof ConfigExportSecretError) {
-        return c.json({ error: "export_blocked_raw_secret", path: err.fieldPath, detail: err.message }, 409);
-      }
-      throw err;
+    };
+    if (!dryRun) {
+      return governAdminMutation(
+        c,
+        deps,
+        {
+          workspaceId: w.id,
+          actionType: "connections.config.apply",
+          riskTier: "high",
+          summary: "Apply workspace config",
+          impactPreview: { dry_run: false, format: "legacy" },
+          ...(auditActor ? { actor: { kind: auditActor.actorKind === "person" ? "person" as const : "agent" as const, id: auditActor.actorId } } : {}),
+        },
+        runLegacyApply,
+      );
     }
+    return runLegacyApply();
   });
 
+  const getGovernanceActor = (c: Context): GovernanceActor | undefined => {
+    const p = principalByRequest.get(c.req.raw);
+    if (!p) return undefined;
+    return p.authSource === "console_oidc" ? { kind: "person", id: p.actor } : { kind: "agent", id: p.actor };
+  };
+
+  mountLinkAttributionRoutes(admin, deps, workspaceOf);
   mountAdminLinkRoutes(admin, deps, workspaceOf);
+  mountReconciliationRoutes(admin, deps, workspaceOf);
+  mountComplianceRoutes(admin, deps, workspaceOf);
+  mountGovernanceRoutes(admin, deps, workspaceOf, helpers.governanceBridge, getGovernanceActor);
+  mountWarehouseScaleRoutes(admin, deps, workspaceOf);
   if (deps.cdpEnabled) {
     mountAdminCdpRoutes(admin, deps, workspaceOf, getAuditActor);
+    mountLiftRoutes(admin, deps, workspaceOf);
   }
   return admin;
 }

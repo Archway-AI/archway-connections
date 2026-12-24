@@ -91,8 +91,9 @@ export function destinationMoney(deps: Deps, workspaceId: string, id: string, in
     if (!dest) fail(404, "not_found");
     const adapter = tx.adapters[dest.type];
     if (!adapter || !supportsMoney(adapter)) fail(400, "unsupported_money_destination");
-    const config = { ...dest.config, money: input.money };
-    if (!adapter.configSchema.safeParse(config).success) fail(400, "invalid_config");
+    const config: Record<string, unknown> = { ...dest.config, money: input.money };
+    const { transform: _ignoredTransform, ...adapterConfigRaw } = config;
+    if (!adapter.configSchema.safeParse(adapterConfigRaw).success) fail(400, "invalid_config");
     const before = currentMoney(dest);
     const applied = input.revision !== undefined;
     if (applied) {

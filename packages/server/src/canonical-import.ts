@@ -37,7 +37,7 @@ import type {
 import { and, eq, sql } from "drizzle-orm";
 import { withWorkspaceScope } from "./db/client.ts";
 import type { Db } from "./db/client.ts";
-import { events, sources } from "./db/schema.ts";
+import { sources } from "./db/schema.ts";
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
 import {
@@ -45,8 +45,7 @@ import {
   canonicalUuid,
   erasureGuardsForKeys,
   erasureHashOf,
-  hasAnyErasureTombstone,
-  isProfileTombstoned,
+  findErasureTombstones,
   profileLockKey,
 } from "./lifecycle.ts";
 
@@ -372,64 +371,168 @@ async function ensureBackfillSource(txDb: Db, workspaceId: string, dryRun: boole
   return src?.id ?? null;
 }
 
-async function loadExistingEventState(
-  txDb: Db,
-  workspaceId: string,
-  sourceId: string | null,
-  messageId: string,
-  cdpEnabled: boolean,
-  overlay: BatchOverlay,
-): Promise<EventState> {
-  const cached = overlay.eventsByMessageId.get(messageId);
-  if (cached) return cached;
-
-  let exists = false;
-  let deleted = false;
-  let watermarkUs: bigint | null = null;
-
-  if (sourceId) {
-    const [ev] = await txDb
-      .select({ payload: events.payload, occurredAt: events.occurredAt })
-      .from(events)
-      .where(and(eq(events.sourceId, sourceId), eq(events.eventId, messageId)))
-      .limit(1);
-    if (ev) {
-      exists = true;
-      const props = (ev.payload?.properties ?? {}) as Record<string, unknown>;
-      deleted = props.is_deleted === true;
-      const rawWatermark = typeof props.source_updated_at === "string" ? props.source_updated_at : null;
-      watermarkUs = rawWatermark ? parseCanonicalTimestampUs(rawWatermark) : null;
-    }
-  }
-
-  if (!exists && cdpEnabled) {
-    const cdpEv = await txDb.execute<{ effective_at: Date | string; properties: Record<string, unknown> | null }>(
-      sql`SELECT effective_at, properties FROM cdp_events
-          WHERE workspace_id = ${workspaceId}::uuid AND event_id = ${messageId}
-          LIMIT 1`,
-    );
-    const row = cdpEv.rows[0];
-    if (row) {
-      exists = true;
-      const props = row.properties ?? {};
-      deleted = props.is_deleted === true;
-      const rawWatermark = typeof props.source_updated_at === "string" ? props.source_updated_at : null;
-      watermarkUs = rawWatermark ? parseCanonicalTimestampUs(rawWatermark) : parseCanonicalTimestampUs(row.effective_at);
-    }
-  }
-
-  const state: EventState = { exists, deleted, watermarkUs };
-  overlay.eventsByMessageId.set(messageId, state);
-  return state;
+interface DbIdentityMatch {
+  readonly profileId: string;
+  readonly priority: number;
+  readonly firstSeenAtMs: number;
 }
 
-async function resolveCdpProfileState(
-  txDb: Db,
-  workspaceId: string,
+interface BatchPrefetch {
+  readonly overlay: BatchOverlay;
+  readonly dbIdentityMatchByKey: Map<string, DbIdentityMatch>;
+  readonly directProfileCreatedAtById: Map<string, number>;
+  readonly tombstonedHashes: Set<string>;
+}
+
+type ProfileWriteOp =
+  | {
+      readonly kind: "stub";
+      readonly profileId: string;
+      readonly attributes: Record<string, unknown>;
+      readonly createdAtIso: string;
+      readonly updatedAtIso: string;
+    }
+  | {
+      readonly kind: "active";
+      readonly profileId: string;
+      readonly attributes: Record<string, unknown>;
+      readonly createdAtIso: string;
+      readonly updatedAtIso: string;
+    }
+  | {
+      readonly kind: "tombstone";
+      readonly profileId: string;
+      readonly attributes: Record<string, unknown>;
+      readonly suppressedAtIso: string;
+      readonly createdAtIso: string;
+      readonly updatedAtIso: string;
+      readonly mergeAttributes: boolean;
+    };
+
+interface IdentityWriteRow {
+  readonly idType: IdentityType;
+  readonly idValueNorm: string;
+  readonly profileId: string;
+  readonly priority: number;
+  readonly firstSeenAtIso: string;
+  readonly lastSeenAtIso: string;
+  readonly sourceEventId: string;
+}
+
+interface EndpointWriteRow {
+  readonly endpointId: string;
+  readonly profileId: string;
+  readonly channel: "email" | "sms";
+  readonly addressOrToken: string;
+  readonly addressHash: string;
+  readonly lastSeenAtIso: string;
+  readonly createdAtIso: string;
+}
+
+interface ConsentWriteRow {
+  readonly consentId: string;
+  readonly profileId: string;
+  readonly channel: "email" | "sms";
+  readonly status: "subscribed" | "unsubscribed";
+  readonly evidenceJson: string;
+  readonly effectiveAtIso: string;
+}
+
+type EventTableOp =
+  | {
+      readonly kind: "insert_only" | "upsert";
+      readonly eventId: string;
+      readonly eventName: string;
+      readonly type: "identify" | "track";
+      readonly occurredAtIso: string;
+      readonly consentScope: "marketing" | "analytics" | "unknown";
+      readonly payload: Record<string, unknown>;
+      readonly personKeys: readonly string[];
+    }
+  | {
+      readonly kind: "update_deleted";
+      readonly eventId: string;
+      readonly occurredAtIso: string;
+      readonly payload: Record<string, unknown>;
+    }
+  | {
+      readonly kind: "delete";
+      readonly eventId: string;
+    };
+
+type CdpEventOp =
+  | {
+      readonly kind: "insert_only" | "upsert";
+      readonly eventId: string;
+      readonly profileId: string;
+      readonly eventName: string;
+      readonly effectiveAtIso: string;
+      readonly properties: Record<string, unknown>;
+      readonly erasureHashes: readonly string[];
+    }
+  | {
+      readonly kind: "delete";
+      readonly eventId: string;
+    };
+
+type CommerceOrderOp =
+  | {
+      readonly kind: "insert_only" | "upsert";
+      readonly orderId: string;
+      readonly profileId: string;
+      readonly totalMinor: number;
+      readonly currency: string;
+      readonly status: string;
+      readonly createdAtIso: string;
+    }
+  | {
+      readonly kind: "delete";
+      readonly orderId: string;
+    };
+
+interface BatchWriteQueue {
+  readonly profileWrites: Map<string, ProfileWriteOp>;
+  readonly suppressEndpointsProfileIds: Set<string>;
+  readonly identityUpserts: Map<string, IdentityWriteRow>;
+  readonly endpointUpserts: Map<string, EndpointWriteRow>;
+  readonly consentInserts: ConsentWriteRow[];
+  readonly eventOps: Map<string, EventTableOp>;
+  readonly cdpEventOps: Map<string, CdpEventOp>;
+  readonly commerceOrderOps: Map<string, CommerceOrderOp>;
+}
+
+interface PreparedCanonicalRecord {
+  readonly record: ConnectionsCanonicalRecord;
+  readonly messageId: string;
+  readonly pKeys: readonly string[];
+  readonly guards: { readonly lockKeys: readonly string[]; readonly tombstoneHashes: readonly string[] };
+  readonly lookup: {
+    readonly idTypes: readonly IdentityType[];
+    readonly idValues: readonly string[];
+    readonly directProfileIds: readonly string[];
+  } | null;
+  readonly lookupKeys: readonly string[];
+}
+
+function compareIdentityMatches(a: DbIdentityMatch, b: DbIdentityMatch): number {
+  if (a.priority !== b.priority) return a.priority - b.priority;
+  if (a.firstSeenAtMs !== b.firstSeenAtMs) return a.firstSeenAtMs - b.firstSeenAtMs;
+  return a.profileId < b.profileId ? -1 : a.profileId > b.profileId ? 1 : 0;
+}
+
+function toEpochMs(value: Date | string): number {
+  if (value instanceof Date) return value.getTime();
+  const ms = Date.parse(String(value));
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function resolveCdpProfileInMemory(
   lookup: { readonly idTypes: readonly IdentityType[]; readonly idValues: readonly string[]; readonly directProfileIds: readonly string[] },
-  overlay: BatchOverlay,
-): Promise<ProfileState | null> {
-  const lookupKeys = identityKeyStrings(lookup);
+  lookupKeys: readonly string[],
+  prefetch: BatchPrefetch,
+): ProfileState | null {
+  const { overlay, dbIdentityMatchByKey, directProfileCreatedAtById } = prefetch;
+
   for (const key of lookupKeys) {
     const cachedPid = overlay.profileIdByIdentityKey.get(key);
     if (cachedPid) {
@@ -439,162 +542,345 @@ async function resolveCdpProfileState(
   }
   for (const directPid of lookup.directProfileIds) {
     const cachedState = overlay.profilesById.get(directPid);
-    if (cachedState) return cachedState;
+    if (cachedState) {
+      for (const key of lookupKeys) overlay.profileIdByIdentityKey.set(key, directPid);
+      return cachedState;
+    }
   }
 
-  let matchedProfileId: string | null = null;
-  if (lookup.idTypes.length > 0) {
-    // Expand exact B-tree lookup pairs with lower/upper variants for UUID external/customer IDs so
-    // the PRIMARY KEY (workspace_id, id_type, id_value_norm) index handles >99.99% of lookups
-    // in O(log N) instead of a full-table OR + regex sequential scan.
+  let bestIdentityMatch: DbIdentityMatch | null = null;
+  for (const key of lookupKeys) {
+    const m = dbIdentityMatchByKey.get(key);
+    if (!m) continue;
+    if (!bestIdentityMatch || compareIdentityMatches(m, bestIdentityMatch) < 0) {
+      bestIdentityMatch = m;
+    }
+  }
+  if (bestIdentityMatch) {
+    const state = overlay.profilesById.get(bestIdentityMatch.profileId) ?? null;
+    if (state) {
+      for (const key of lookupKeys) overlay.profileIdByIdentityKey.set(key, state.profileId);
+      return state;
+    }
+  }
+
+  let bestDirectPid: string | null = null;
+  let bestDirectCreatedAt = Number.POSITIVE_INFINITY;
+  for (const directPid of lookup.directProfileIds) {
+    const createdAtMs = directProfileCreatedAtById.get(directPid);
+    if (createdAtMs === undefined) continue;
+    if (
+      bestDirectPid === null ||
+      createdAtMs < bestDirectCreatedAt ||
+      (createdAtMs === bestDirectCreatedAt && directPid < bestDirectPid)
+    ) {
+      bestDirectPid = directPid;
+      bestDirectCreatedAt = createdAtMs;
+    }
+  }
+  if (bestDirectPid) {
+    const state = overlay.profilesById.get(bestDirectPid) ?? null;
+    if (state) {
+      for (const key of lookupKeys) overlay.profileIdByIdentityKey.set(key, state.profileId);
+      return state;
+    }
+  }
+
+  return null;
+}
+
+async function prefetchCanonicalBatch(
+  txDb: Db,
+  workspaceId: string,
+  sourceId: string | null,
+  prepared: readonly PreparedCanonicalRecord[],
+  cdpEnabled: boolean,
+  dryRun: boolean,
+): Promise<BatchPrefetch> {
+  const overlay: BatchOverlay = {
+    profilesById: new Map(),
+    profileIdByIdentityKey: new Map(),
+    eventsByMessageId: new Map(),
+  };
+  const dbIdentityMatchByKey = new Map<string, DbIdentityMatch>();
+  const directProfileCreatedAtById = new Map<string, number>();
+
+  const uniqueMessageIds = [...new Set(prepared.map((p) => p.messageId))];
+
+  // 1. Batch prefetch existing events rows
+  if (sourceId && uniqueMessageIds.length > 0) {
+    const evRes = await txDb.execute<{
+      event_id: string;
+      occurred_at: Date | string;
+      payload: Record<string, unknown> | null;
+    }>(
+      sql`SELECT event_id, occurred_at, payload
+          FROM events
+          WHERE source_id = ${sourceId}::uuid
+            AND event_id = ANY(${sql.param(uniqueMessageIds)}::text[])`,
+    );
+    for (const row of evRes.rows) {
+      const payload = row.payload ?? {};
+      const props = (payload.properties && typeof payload.properties === "object" ? payload.properties : {}) as Record<string, unknown>;
+      const rawWatermark = typeof props.source_updated_at === "string" ? props.source_updated_at : null;
+      overlay.eventsByMessageId.set(String(row.event_id), {
+        exists: true,
+        deleted: props.is_deleted === true,
+        watermarkUs: rawWatermark ? parseCanonicalTimestampUs(rawWatermark) : null,
+      });
+    }
+  }
+
+  // 2. Batch prefetch existing cdp_events rows for messageIds not found in events
+  if (cdpEnabled && uniqueMessageIds.length > 0) {
+    const missingMessageIds = uniqueMessageIds.filter((id) => !overlay.eventsByMessageId.has(id));
+    if (missingMessageIds.length > 0) {
+      const cdpEvRes = await txDb.execute<{
+        event_id: string;
+        effective_at: Date | string;
+        properties: Record<string, unknown> | null;
+      }>(
+        sql`SELECT event_id, effective_at, properties
+            FROM cdp_events
+            WHERE workspace_id = ${workspaceId}::uuid
+              AND event_id = ANY(${sql.param(missingMessageIds)}::text[])`,
+      );
+      for (const row of cdpEvRes.rows) {
+        const props = row.properties ?? {};
+        const rawWatermark = typeof props.source_updated_at === "string" ? props.source_updated_at : null;
+        overlay.eventsByMessageId.set(String(row.event_id), {
+          exists: true,
+          deleted: props.is_deleted === true,
+          watermarkUs: rawWatermark ? parseCanonicalTimestampUs(rawWatermark) : parseCanonicalTimestampUs(row.effective_at),
+        });
+      }
+    }
+  }
+
+  for (const id of uniqueMessageIds) {
+    if (!overlay.eventsByMessageId.has(id)) {
+      overlay.eventsByMessageId.set(id, { exists: false, deleted: false, watermarkUs: null });
+    }
+  }
+
+  const allLockKeys = new Set<string>();
+  const allTombstoneHashes = new Set<string>();
+  for (const item of prepared) {
+    for (const k of item.guards.lockKeys) allLockKeys.add(k);
+    for (const h of item.guards.tombstoneHashes) allTombstoneHashes.add(h);
+  }
+
+  // 3. Batch prefetch CDP identities, profiles, and live-event watermarks
+  if (cdpEnabled) {
     const exactTypes: string[] = [];
     const exactValues: string[] = [];
+    const exactLookupKeys: string[] = [];
     const exactSeen = new Set<string>();
-    const uuidTypes: string[] = [];
-    const uuidValuesLower: string[] = [];
-    for (let i = 0; i < lookup.idTypes.length; i += 1) {
-      const idType = lookup.idTypes[i]!;
-      const idVal = lookup.idValues[i]!;
-      const pushExact = (t: string, v: string) => {
-        const k = `${t}\0${v}`;
-        if (!exactSeen.has(k)) {
-          exactSeen.add(k);
-          exactTypes.push(t);
-          exactValues.push(v);
+    const uuidFallbackCandidates = new Map<string, { readonly idType: string; readonly lower: string; readonly lookupKey: string }>();
+    const directProfileIdSet = new Set<string>();
+
+    for (const item of prepared) {
+      const lookup = item.lookup;
+      if (!lookup) continue;
+      for (let i = 0; i < lookup.idTypes.length; i += 1) {
+        const idType = lookup.idTypes[i]!;
+        const idVal = lookup.idValues[i]!;
+        const lookupKey = item.lookupKeys[i]!;
+        const pushExact = (t: string, v: string) => {
+          const k = `${t}\0${v}\0${lookupKey}`;
+          if (!exactSeen.has(k)) {
+            exactSeen.add(k);
+            exactTypes.push(t);
+            exactValues.push(v);
+            exactLookupKeys.push(lookupKey);
+          }
+        };
+        pushExact(idType, idVal);
+        if ((idType === "customer_id" || idType === "external_id") && UUID_RE.test(idVal)) {
+          const lower = idVal.toLowerCase();
+          pushExact(idType, lower);
+          pushExact(idType, idVal.toUpperCase());
+          if (!uuidFallbackCandidates.has(lookupKey)) {
+            uuidFallbackCandidates.set(lookupKey, { idType, lower, lookupKey });
+          }
         }
-      };
-      pushExact(idType, idVal);
-      if ((idType === "customer_id" || idType === "external_id") && UUID_RE.test(idVal)) {
-        const lower = idVal.toLowerCase();
-        pushExact(idType, lower);
-        pushExact(idType, idVal.toUpperCase());
-        uuidTypes.push(idType);
-        uuidValuesLower.push(lower);
+      }
+      for (const directPid of lookup.directProfileIds) {
+        directProfileIdSet.add(directPid);
       }
     }
 
-    const idRes = await txDb.execute<{ profile_id: string }>(
-      sql`SELECT i.profile_id
-          FROM cdp_identities i
-          JOIN unnest(${sql.param(exactTypes)}::text[], ${sql.param(exactValues)}::text[]) AS q(id_type, id_value_norm)
-            ON i.id_type = q.id_type
-           AND i.id_value_norm = q.id_value_norm
-          WHERE i.workspace_id = ${workspaceId}::uuid
-          ORDER BY i.priority ASC, i.first_seen_at ASC, i.profile_id ASC
-          LIMIT 1`,
-    );
-    if (idRes.rows[0]?.profile_id) {
-      matchedProfileId = canonicalUuid(String(idRes.rows[0].profile_id));
-    } else if (uuidTypes.length > 0) {
-      // Legacy mixed-case UUID fallback: only executed when exact B-tree lookup missed AND the
-      // input actually contained a UUID customer_id/external_id.
-      const uuidFallbackRes = await txDb.execute<{ profile_id: string }>(
-        sql`SELECT i.profile_id
-            FROM cdp_identities i
-            JOIN unnest(${sql.param(uuidTypes)}::text[], ${sql.param(uuidValuesLower)}::text[]) AS q(id_type, id_value_lower)
-              ON i.id_type = q.id_type
-             AND lower(i.id_value_norm) = q.id_value_lower
-            WHERE i.workspace_id = ${workspaceId}::uuid
-              AND i.id_type IN ('customer_id', 'external_id')
-            ORDER BY i.priority ASC, i.first_seen_at ASC, i.profile_id ASC
-            LIMIT 1`,
+    const recordIdentityMatch = (lookupKey: string, match: DbIdentityMatch) => {
+      const prev = dbIdentityMatchByKey.get(lookupKey);
+      if (!prev || compareIdentityMatches(match, prev) < 0) {
+        dbIdentityMatchByKey.set(lookupKey, match);
+      }
+    };
+
+    if (exactTypes.length > 0) {
+      const idRes = await txDb.execute<{
+        lookup_key: string;
+        profile_id: string;
+        priority: number;
+        first_seen_at: Date | string;
+      }>(
+        sql`SELECT q.lookup_key, i.profile_id, i.priority, i.first_seen_at
+            FROM unnest(
+              ${sql.param(exactTypes)}::text[],
+              ${sql.param(exactValues)}::text[],
+              ${sql.param(exactLookupKeys)}::text[]
+            ) AS q(id_type, id_value_norm, lookup_key)
+            JOIN cdp_identities i
+              ON i.workspace_id = ${workspaceId}::uuid
+             AND i.id_type = q.id_type
+             AND i.id_value_norm = q.id_value_norm
+            ORDER BY i.priority ASC, i.first_seen_at ASC, i.profile_id ASC`,
       );
-      if (uuidFallbackRes.rows[0]?.profile_id) {
-        matchedProfileId = canonicalUuid(String(uuidFallbackRes.rows[0].profile_id));
+      for (const row of idRes.rows) {
+        recordIdentityMatch(String(row.lookup_key), {
+          profileId: canonicalUuid(String(row.profile_id)),
+          priority: Number(row.priority),
+          firstSeenAtMs: toEpochMs(row.first_seen_at),
+        });
+      }
+    }
+
+    // Legacy mixed-case UUID fallback: executed whenever any input record supplies a UUID customer_id/external_id,
+    // preserving exact (priority, first_seen_at, profile_id) precedence across both exact PK index hits and
+    // legacy mixed-case UUID rows (so a lower-priority exact email match never overrides a higher-priority UUID).
+    if (uuidFallbackCandidates.size > 0) {
+      const uuidList = [...uuidFallbackCandidates.values()];
+      const fbRes = await txDb.execute<{
+        lookup_key: string;
+        profile_id: string;
+        priority: number;
+        first_seen_at: Date | string;
+      }>(
+        sql`SELECT q.lookup_key, i.profile_id, i.priority, i.first_seen_at
+            FROM unnest(
+              ${sql.param(uuidList.map((c) => c.idType))}::text[],
+              ${sql.param(uuidList.map((c) => c.lower))}::text[],
+              ${sql.param(uuidList.map((c) => c.lookupKey))}::text[]
+            ) AS q(id_type, id_value_lower, lookup_key)
+            JOIN cdp_identities i
+              ON i.workspace_id = ${workspaceId}::uuid
+             AND i.id_type = q.id_type
+             AND lower(i.id_value_norm) = q.id_value_lower
+            WHERE i.id_type IN ('customer_id', 'external_id')
+            ORDER BY i.priority ASC, i.first_seen_at ASC, i.profile_id ASC`,
+      );
+      for (const row of fbRes.rows) {
+        recordIdentityMatch(String(row.lookup_key), {
+          profileId: canonicalUuid(String(row.profile_id)),
+          priority: Number(row.priority),
+          firstSeenAtMs: toEpochMs(row.first_seen_at),
+        });
+      }
+    }
+
+    const candidateProfileIds = new Set<string>(directProfileIdSet);
+    for (const m of dbIdentityMatchByKey.values()) {
+      candidateProfileIds.add(m.profileId);
+    }
+
+    if (candidateProfileIds.size > 0) {
+      const candidateList = [...candidateProfileIds];
+      const profRes = await txDb.execute<{
+        profile_id: string;
+        attributes: Record<string, unknown> | null;
+        suppressed_at: Date | string | null;
+        created_at: Date | string;
+        updated_at: Date | string;
+      }>(
+        sql`SELECT profile_id, attributes, suppressed_at, created_at, updated_at
+            FROM cdp_profiles
+            WHERE workspace_id = ${workspaceId}::uuid
+              AND profile_id = ANY(${sql.param(candidateList)}::uuid[])`,
+      );
+
+      const foundProfileIds = profRes.rows.map((r) => canonicalUuid(String(r.profile_id)));
+      const liveWatermarkByProfile = new Map<
+        string,
+        { readonly liveMaxEffectiveUs: bigint | null; readonly liveMaxCreatedUs: bigint | null }
+      >();
+
+      if (foundProfileIds.length > 0) {
+        const liveRes = await txDb.execute<{
+          profile_id: string;
+          live_max_effective_at: Date | string | null;
+          live_max_created_at: Date | string | null;
+        }>(
+          sql`SELECT profile_id,
+                     MAX(effective_at) AS live_max_effective_at,
+                     MAX(created_at) AS live_max_created_at
+              FROM cdp_events
+              WHERE workspace_id = ${workspaceId}::uuid
+                AND profile_id = ANY(${sql.param(foundProfileIds)}::uuid[])
+                AND COALESCE(properties ->> 'backfill', 'false') <> 'true'
+              GROUP BY profile_id`,
+        );
+        for (const row of liveRes.rows) {
+          liveWatermarkByProfile.set(canonicalUuid(String(row.profile_id)), {
+            liveMaxEffectiveUs: parseCanonicalTimestampUs(row.live_max_effective_at),
+            liveMaxCreatedUs: parseCanonicalTimestampUs(row.live_max_created_at),
+          });
+        }
+      }
+
+      for (const row of profRes.rows) {
+        const pid = canonicalUuid(String(row.profile_id));
+        if (directProfileIdSet.has(pid)) {
+          directProfileCreatedAtById.set(pid, toEpochMs(row.created_at));
+        }
+        allLockKeys.add(profileLockKey(workspaceId, pid));
+        allTombstoneHashes.add(erasureHashOf(`profile:${pid}`));
+        allTombstoneHashes.add(erasureHashOf(`uid:${pid}`));
+
+        const attrs = row.attributes ?? {};
+        const meta = readBackfillMeta(attrs);
+        const liveWm = liveWatermarkByProfile.get(pid);
+        const liveEventMaxUs = liveWm?.liveMaxEffectiveUs ?? null;
+        const liveEventCreatedMaxUs = liveWm?.liveMaxCreatedUs ?? null;
+        const profileUpdatedUs = parseCanonicalTimestampUs(row.updated_at);
+
+        let effectiveWatermarkUs: bigint | null;
+        if (!meta) {
+          effectiveWatermarkUs = liveEventMaxUs ?? profileUpdatedUs;
+        } else {
+          const metaWatermarkUs = parseCanonicalTimestampUs(meta.source_updated_at);
+          const metaWrittenUs = parseCanonicalTimestampUs(meta.written_at);
+          const touchedExternallyAfterBackfill =
+            profileUpdatedUs !== null && metaWrittenUs !== null && profileUpdatedUs > metaWrittenUs;
+          const liveEventAfterBackfill =
+            liveEventCreatedMaxUs !== null && metaWrittenUs !== null && liveEventCreatedMaxUs > metaWrittenUs;
+          const externalWriteUs = touchedExternallyAfterBackfill
+            ? (liveEventAfterBackfill ? liveEventMaxUs : profileUpdatedUs)
+            : null;
+          effectiveWatermarkUs = maxTimestampUs(metaWatermarkUs, liveEventMaxUs, externalWriteUs);
+        }
+
+        overlay.profilesById.set(pid, {
+          profileId: pid,
+          exists: true,
+          deleted: row.suppressed_at !== null || meta?.deleted === true,
+          watermarkUs: effectiveWatermarkUs,
+          sourceSystem: meta?.source_system ?? (typeof attrs.source_system === "string" ? attrs.source_system : null),
+          attributes: { ...attrs },
+        });
       }
     }
   }
 
-  if (!matchedProfileId && lookup.directProfileIds.length > 0) {
-    const profRes = await txDb.execute<{ profile_id: string }>(
-      sql`SELECT profile_id FROM cdp_profiles
-          WHERE workspace_id = ${workspaceId}::uuid
-            AND profile_id = ANY(${sql.param([...lookup.directProfileIds])}::uuid[])
-          ORDER BY created_at ASC, profile_id ASC
-          LIMIT 1`,
-    );
-    if (profRes.rows[0]?.profile_id) {
-      matchedProfileId = canonicalUuid(String(profRes.rows[0].profile_id));
-    }
+  // 4. Acquire all advisory erasure locks once (live mode), then batch-check all erasure tombstones once
+  if (!dryRun && allLockKeys.size > 0) {
+    await acquireErasureLocks(txDb, [...allLockKeys]);
   }
+  const tombstonedHashes =
+    allTombstoneHashes.size > 0
+      ? await findErasureTombstones(txDb, workspaceId, [...allTombstoneHashes])
+      : new Set<string>();
 
-  if (!matchedProfileId) return null;
-
-  const existingCached = overlay.profilesById.get(matchedProfileId);
-  if (existingCached) {
-    for (const key of lookupKeys) overlay.profileIdByIdentityKey.set(key, matchedProfileId);
-    return existingCached;
-  }
-
-  const profRowRes = await txDb.execute<{
-    attributes: Record<string, unknown> | null;
-    suppressed_at: Date | string | null;
-    updated_at: Date | string;
-    live_max_effective_at: Date | string | null;
-    live_max_created_at: Date | string | null;
-  }>(
-    sql`SELECT
-          p.attributes,
-          p.suppressed_at,
-          p.updated_at,
-          (
-            SELECT MAX(e.effective_at)
-            FROM cdp_events e
-            WHERE e.workspace_id = p.workspace_id
-              AND e.profile_id = p.profile_id
-              AND COALESCE(e.properties ->> 'backfill', 'false') <> 'true'
-          ) AS live_max_effective_at,
-          (
-            SELECT MAX(e.created_at)
-            FROM cdp_events e
-            WHERE e.workspace_id = p.workspace_id
-              AND e.profile_id = p.profile_id
-              AND COALESCE(e.properties ->> 'backfill', 'false') <> 'true'
-          ) AS live_max_created_at
-        FROM cdp_profiles p
-        WHERE p.workspace_id = ${workspaceId}::uuid
-          AND p.profile_id = ${matchedProfileId}::uuid
-        LIMIT 1`,
-  );
-  const row = profRowRes.rows[0];
-  if (!row) return null;
-
-  const attrs = row.attributes ?? {};
-  const meta = readBackfillMeta(attrs);
-  const liveEventMaxUs = parseCanonicalTimestampUs(row.live_max_effective_at);
-  const liveEventCreatedMaxUs = parseCanonicalTimestampUs(row.live_max_created_at);
-  const profileUpdatedUs = parseCanonicalTimestampUs(row.updated_at);
-
-  let effectiveWatermarkUs: bigint | null;
-  if (!meta) {
-    // Profile created/updated solely by Fast-Start live events or admin API:
-    // prefer the live event timestamp when present so live events protect against older historical backfills
-    // even under unmocked wall-clock tests; fall back to profile.updated_at for admin-created profiles.
-    effectiveWatermarkUs = liveEventMaxUs ?? profileUpdatedUs;
-  } else {
-    const metaWatermarkUs = parseCanonicalTimestampUs(meta.source_updated_at);
-    const metaWrittenUs = parseCanonicalTimestampUs(meta.written_at);
-    const touchedExternallyAfterBackfill =
-      profileUpdatedUs !== null && metaWrittenUs !== null && profileUpdatedUs > metaWrittenUs;
-    const liveEventAfterBackfill =
-      liveEventCreatedMaxUs !== null && metaWrittenUs !== null && liveEventCreatedMaxUs > metaWrittenUs;
-    const externalWriteUs = touchedExternallyAfterBackfill
-      ? (liveEventAfterBackfill ? liveEventMaxUs : profileUpdatedUs)
-      : null;
-    effectiveWatermarkUs = maxTimestampUs(metaWatermarkUs, liveEventMaxUs, externalWriteUs);
-  }
-
-  const state: ProfileState = {
-    profileId: matchedProfileId,
-    exists: true,
-    deleted: row.suppressed_at !== null || meta?.deleted === true,
-    watermarkUs: effectiveWatermarkUs,
-    sourceSystem: meta?.source_system ?? (typeof attrs.source_system === "string" ? attrs.source_system : null),
-    attributes: { ...attrs },
-  };
-  overlay.profilesById.set(matchedProfileId, state);
-  for (const key of lookupKeys) overlay.profileIdByIdentityKey.set(key, matchedProfileId);
-  return state;
+  return { overlay, dbIdentityMatchByKey, directProfileCreatedAtById, tombstonedHashes };
 }
 
 function buildCustomerAttributes(
@@ -658,9 +944,8 @@ function buildCustomerAttributes(
   return next;
 }
 
-async function upsertIdentitiesAndEndpoints(
-  txDb: Db,
-  workspaceId: string,
+function queueIdentitiesAndEndpoints(
+  queue: BatchWriteQueue,
   profileId: string,
   identities: readonly NormalizedIdentityKey[],
   email: string | null,
@@ -668,40 +953,114 @@ async function upsertIdentitiesAndEndpoints(
   messageId: string,
   nowIso: string,
   activeEndpoints: boolean,
-): Promise<void> {
+): void {
   for (const id of identities) {
-    await txDb.execute(
-      sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at, source_event_id)
-          VALUES (${workspaceId}::uuid, ${id.idType}, ${id.idValueNorm}, ${profileId}::uuid, ${id.priority}, ${nowIso}::timestamptz, ${nowIso}::timestamptz, ${messageId})
-          ON CONFLICT (workspace_id, id_type, id_value_norm) DO UPDATE
-          SET last_seen_at = EXCLUDED.last_seen_at
-          WHERE cdp_identities.profile_id = ${profileId}::uuid`,
-    );
+    const key = `${id.idType}\0${id.idValueNorm}`;
+    const existing = queue.identityUpserts.get(key);
+    if (!existing) {
+      queue.identityUpserts.set(key, {
+        idType: id.idType,
+        idValueNorm: id.idValueNorm,
+        profileId,
+        priority: id.priority,
+        firstSeenAtIso: nowIso,
+        lastSeenAtIso: nowIso,
+        sourceEventId: messageId,
+      });
+    } else if (existing.profileId === profileId) {
+      queue.identityUpserts.set(key, {
+        ...existing,
+        lastSeenAtIso: nowIso,
+      });
+    }
   }
   if (!activeEndpoints) return;
 
   const emailLower = email?.trim().toLowerCase();
   if (emailLower && emailLower.includes("@")) {
-    await txDb.execute(
-      sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
-          VALUES (${workspaceId}::uuid, ${randomUUID()}::uuid, ${profileId}::uuid, 'email', ${emailLower}, ${sha256Hex(emailLower)}, 'active', ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-          ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE
-          SET last_seen_at = EXCLUDED.last_seen_at
-          WHERE cdp_channel_endpoints.profile_id = ${profileId}::uuid`,
-    );
+    const hash = sha256Hex(emailLower);
+    const key = `email\0${hash}`;
+    const existing = queue.endpointUpserts.get(key);
+    if (!existing) {
+      queue.endpointUpserts.set(key, {
+        endpointId: randomUUID(),
+        profileId,
+        channel: "email",
+        addressOrToken: emailLower,
+        addressHash: hash,
+        lastSeenAtIso: nowIso,
+        createdAtIso: nowIso,
+      });
+    } else if (existing.profileId === profileId) {
+      queue.endpointUpserts.set(key, {
+        ...existing,
+        lastSeenAtIso: nowIso,
+      });
+    }
   }
 
   const phoneTrimmed = phone?.trim();
   const phoneDigits = phoneTrimmed?.replace(/\D/g, "") ?? "";
   if (phoneTrimmed && phoneDigits.length >= 7) {
-    await txDb.execute(
-      sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
-          VALUES (${workspaceId}::uuid, ${randomUUID()}::uuid, ${profileId}::uuid, 'sms', ${phoneTrimmed}, ${sha256Hex(phoneDigits)}, 'active', ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-          ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE
-          SET last_seen_at = EXCLUDED.last_seen_at
-          WHERE cdp_channel_endpoints.profile_id = ${profileId}::uuid`,
-    );
+    const hash = sha256Hex(phoneDigits);
+    const key = `sms\0${hash}`;
+    const existing = queue.endpointUpserts.get(key);
+    if (!existing) {
+      queue.endpointUpserts.set(key, {
+        endpointId: randomUUID(),
+        profileId,
+        channel: "sms",
+        addressOrToken: phoneTrimmed,
+        addressHash: hash,
+        lastSeenAtIso: nowIso,
+        createdAtIso: nowIso,
+      });
+    } else if (existing.profileId === profileId) {
+      queue.endpointUpserts.set(key, {
+        ...existing,
+        lastSeenAtIso: nowIso,
+      });
+    }
   }
+}
+
+function queueProfileWrite(queue: BatchWriteQueue, op: ProfileWriteOp): void {
+  const prev = queue.profileWrites.get(op.profileId);
+  if (!prev) {
+    queue.profileWrites.set(op.profileId, op);
+    return;
+  }
+  if (op.kind === "stub") return;
+  if (op.kind === "active") {
+    queue.profileWrites.set(op.profileId, {
+      ...op,
+      createdAtIso: prev.createdAtIso,
+    });
+    return;
+  }
+  queue.profileWrites.set(op.profileId, {
+    ...op,
+    createdAtIso: prev.createdAtIso,
+    mergeAttributes: false,
+  });
+}
+
+function queueEventOp(queue: BatchWriteQueue, op: EventTableOp): void {
+  const prev = queue.eventOps.get(op.eventId);
+  if (op.kind === "update_deleted" && prev && (prev.kind === "upsert" || prev.kind === "insert_only")) {
+    queue.eventOps.set(op.eventId, {
+      kind: "upsert",
+      eventId: op.eventId,
+      eventName: "identify",
+      type: "identify",
+      occurredAtIso: op.occurredAtIso,
+      consentScope: "unknown",
+      payload: op.payload,
+      personKeys: [],
+    });
+    return;
+  }
+  queue.eventOps.set(op.eventId, op);
 }
 
 function buildCanonicalEventEnvelope(input: {
@@ -740,47 +1099,47 @@ function buildCanonicalEventEnvelope(input: {
 
 type RecordOutcome = "created" | "updated" | "skippedStale" | "skippedDeleted";
 
-async function processCustomerRecord(
-  txDb: Db,
+function isAnyTombstoned(tombstonedHashes: ReadonlySet<string>, hashes: readonly string[]): boolean {
+  for (const h of hashes) {
+    if (tombstonedHashes.has(h)) return true;
+  }
+  return false;
+}
+
+function isProfileTombstonedInMemory(tombstonedHashes: ReadonlySet<string>, profileId: string): boolean {
+  const lower = canonicalUuid(profileId);
+  return tombstonedHashes.has(erasureHashOf(`profile:${lower}`)) || tombstonedHashes.has(erasureHashOf(`uid:${lower}`));
+}
+
+function processCustomerRecordInMemory(
   workspaceId: string,
   sourceId: string | null,
+  item: PreparedCanonicalRecord,
   record: CanonicalCustomerRecord,
   cdpEnabled: boolean,
   dryRun: boolean,
-  now: Date,
-  overlay: BatchOverlay,
-): Promise<RecordOutcome> {
-  const messageId = canonicalMessageId(record);
-  const nowIso = now.toISOString();
+  nowIso: string,
+  prefetch: BatchPrefetch,
+  queue: BatchWriteQueue,
+): RecordOutcome {
+  const { messageId, pKeys, guards, lookup, lookupKeys } = item;
+  const { overlay, tombstonedHashes } = prefetch;
   const updatedTs = parseOptionalTs(record.source_updated_at);
   const createdTs = parseOptionalTs(record.source_created_at);
   const incomingWatermarkUs = updatedTs?.epochUs ?? null;
   const effectiveTsIso = updatedTs?.iso ?? createdTs?.iso ?? nowIso;
-  const effectiveDate = updatedTs?.date ?? createdTs?.date ?? now;
 
   const parsedAddressRes = parseCanonicalJsonObject(record.default_address_json);
   const parsedPayloadRes = parseCanonicalJsonObject(record.payload_json);
   const parsedAddress = parsedAddressRes.ok ? parsedAddressRes.value : null;
   const parsedPayload = parsedPayloadRes.ok ? parsedPayloadRes.value : null;
 
-  const pKeys = personKeysForCustomer(record);
-  const guards = erasureGuardsForKeys(workspaceId, pKeys);
-  const lookup = customerLookupPairs(record.source_system, record.external_id, record.email, record.phone);
-  const lookupKeys = identityKeyStrings(lookup);
-
   if (cdpEnabled) {
-    const existing = await resolveCdpProfileState(txDb, workspaceId, lookup, overlay);
-    if (!dryRun) {
-      const lockKeys = [
-        ...guards.lockKeys,
-        ...(existing ? [profileLockKey(workspaceId, existing.profileId)] : []),
-      ];
-      await acquireErasureLocks(txDb, lockKeys);
-    }
+    const existing = lookup ? resolveCdpProfileInMemory(lookup, lookupKeys, prefetch) : null;
 
     if (
-      (await hasAnyErasureTombstone(txDb, workspaceId, guards.tombstoneHashes)) ||
-      (existing && (await isProfileTombstoned(txDb, workspaceId, existing.profileId)))
+      isAnyTombstoned(tombstonedHashes, guards.tombstoneHashes) ||
+      (existing && isProfileTombstonedInMemory(tombstonedHashes, existing.profileId))
     ) {
       return "skippedDeleted";
     }
@@ -797,7 +1156,6 @@ async function processCustomerRecord(
     if (record.is_deleted) {
       if (existing) {
         if (!existing.deleted && isStrictlyOlder(incomingWatermarkUs, existing.watermarkUs)) {
-          // Newer active profile is protected by monotonic watermark against an older historical delete.
           return "skippedStale";
         }
         const nextWatermarkUs = maxTimestampUs(existing.watermarkUs, incomingWatermarkUs);
@@ -816,21 +1174,16 @@ async function processCustomerRecord(
           } satisfies BackfillProfileMeta,
         };
         if (!dryRun && (!existing.deleted || isStrictlyNewer(incomingWatermarkUs, existing.watermarkUs))) {
-          await txDb.execute(
-            sql`UPDATE cdp_profiles
-                SET suppressed_at = COALESCE(suppressed_at, ${effectiveTsIso}::timestamptz),
-                    attributes = ${JSON.stringify(nextAttrs)}::jsonb,
-                    updated_at = ${nowIso}::timestamptz
-                WHERE workspace_id = ${workspaceId}::uuid
-                  AND profile_id = ${existing.profileId}::uuid`,
-          );
-          await txDb.execute(
-            sql`UPDATE cdp_channel_endpoints
-                SET status = 'suppressed', last_seen_at = ${nowIso}::timestamptz
-                WHERE workspace_id = ${workspaceId}::uuid
-                  AND profile_id = ${existing.profileId}::uuid
-                  AND status = 'active'`,
-          );
+          queueProfileWrite(queue, {
+            kind: "tombstone",
+            profileId: existing.profileId,
+            attributes: nextAttrs,
+            suppressedAtIso: effectiveTsIso,
+            createdAtIso: effectiveTsIso,
+            updatedAtIso: nowIso,
+            mergeAttributes: false,
+          });
+          queue.suppressEndpointsProfileIds.add(existing.profileId);
           if (sourceId) {
             const deletedEnvelope = buildCanonicalEventEnvelope({
               workspaceId,
@@ -851,10 +1204,12 @@ async function processCustomerRecord(
               },
               consentScope: "unknown",
             });
-            await txDb
-              .update(events)
-              .set({ occurredAt: effectiveDate, receivedAt: now, payload: deletedEnvelope, personKeys: [] })
-              .where(and(eq(events.sourceId, sourceId), eq(events.eventId, messageId)));
+            queueEventOp(queue, {
+              kind: "update_deleted",
+              eventId: messageId,
+              occurredAtIso: effectiveTsIso,
+              payload: deletedEnvelope,
+            });
           }
         }
         existing.deleted = true;
@@ -878,15 +1233,16 @@ async function processCustomerRecord(
         } satisfies BackfillProfileMeta,
       };
       if (!dryRun) {
-        await txDb.execute(
-          sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, suppressed_at, created_at, updated_at)
-              VALUES (${workspaceId}::uuid, ${tombstoneProfileId}::uuid, ${JSON.stringify(tombstoneAttrs)}::jsonb, ${effectiveTsIso}::timestamptz, ${effectiveTsIso}::timestamptz, ${nowIso}::timestamptz)
-              ON CONFLICT (workspace_id, profile_id) DO UPDATE
-              SET suppressed_at = COALESCE(cdp_profiles.suppressed_at, EXCLUDED.suppressed_at),
-                  attributes = cdp_profiles.attributes || EXCLUDED.attributes,
-                  updated_at = EXCLUDED.updated_at`,
-        );
-        await upsertIdentitiesAndEndpoints(txDb, workspaceId, tombstoneProfileId, identities, null, null, messageId, nowIso, false);
+        queueProfileWrite(queue, {
+          kind: "tombstone",
+          profileId: tombstoneProfileId,
+          attributes: tombstoneAttrs,
+          suppressedAtIso: effectiveTsIso,
+          createdAtIso: effectiveTsIso,
+          updatedAtIso: nowIso,
+          mergeAttributes: true,
+        });
+        queueIdentitiesAndEndpoints(queue, tombstoneProfileId, identities, null, null, messageId, nowIso, false);
       }
       overlay.profilesById.set(tombstoneProfileId, {
         profileId: tombstoneProfileId,
@@ -903,7 +1259,6 @@ async function processCustomerRecord(
     // Active (is_deleted === false) customer record.
     if (existing) {
       if (existing.deleted) {
-        // Never resurrect a soft-deleted profile from historical backfill.
         return "skippedDeleted";
       }
       if (!isStrictlyNewer(incomingWatermarkUs, existing.watermarkUs)) {
@@ -971,26 +1326,15 @@ async function processCustomerRecord(
     });
 
     if (!dryRun) {
-      if (isCreate) {
-        await txDb.execute(
-          sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, created_at, updated_at)
-              VALUES (${workspaceId}::uuid, ${targetProfileId}::uuid, ${JSON.stringify(nextAttrs)}::jsonb, ${createdTs?.iso ?? effectiveTsIso}::timestamptz, ${nowIso}::timestamptz)
-              ON CONFLICT (workspace_id, profile_id) DO UPDATE
-              SET attributes = EXCLUDED.attributes, updated_at = EXCLUDED.updated_at`,
-        );
-      } else {
-        await txDb.execute(
-          sql`UPDATE cdp_profiles
-              SET attributes = ${JSON.stringify(nextAttrs)}::jsonb,
-                  updated_at = ${nowIso}::timestamptz
-              WHERE workspace_id = ${workspaceId}::uuid
-                AND profile_id = ${targetProfileId}::uuid`,
-        );
-      }
-
-      await upsertIdentitiesAndEndpoints(
-        txDb,
-        workspaceId,
+      queueProfileWrite(queue, {
+        kind: "active",
+        profileId: targetProfileId,
+        attributes: nextAttrs,
+        createdAtIso: createdTs?.iso ?? effectiveTsIso,
+        updatedAtIso: nowIso,
+      });
+      queueIdentitiesAndEndpoints(
+        queue,
         targetProfileId,
         identities,
         record.email,
@@ -1006,45 +1350,37 @@ async function processCustomerRecord(
         source_updated_at: updatedTs?.iso ?? null,
       });
       if (record.accepts_email_marketing !== null) {
-        await txDb.execute(
-          sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
-              VALUES (${randomUUID()}::uuid, ${workspaceId}::uuid, ${targetProfileId}::uuid, 'email', 'marketing', ${record.accepts_email_marketing ? "subscribed" : "unsubscribed"}, 'canonical_backfill', ${consentEvidence}::jsonb, ${effectiveTsIso}::timestamptz)`,
-        );
+        queue.consentInserts.push({
+          consentId: randomUUID(),
+          profileId: targetProfileId,
+          channel: "email",
+          status: record.accepts_email_marketing ? "subscribed" : "unsubscribed",
+          evidenceJson: consentEvidence,
+          effectiveAtIso: effectiveTsIso,
+        });
       }
       if (record.accepts_sms_marketing !== null) {
-        await txDb.execute(
-          sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
-              VALUES (${randomUUID()}::uuid, ${workspaceId}::uuid, ${targetProfileId}::uuid, 'sms', 'marketing', ${record.accepts_sms_marketing ? "subscribed" : "unsubscribed"}, 'canonical_backfill', ${consentEvidence}::jsonb, ${effectiveTsIso}::timestamptz)`,
-        );
+        queue.consentInserts.push({
+          consentId: randomUUID(),
+          profileId: targetProfileId,
+          channel: "sms",
+          status: record.accepts_sms_marketing ? "subscribed" : "unsubscribed",
+          evidenceJson: consentEvidence,
+          effectiveAtIso: effectiveTsIso,
+        });
       }
 
       if (sourceId) {
-        await txDb
-          .insert(events)
-          .values({
-            workspaceId,
-            sourceId,
-            eventId: messageId,
-            eventName: "identify",
-            type: "identify",
-            occurredAt: effectiveDate,
-            receivedAt: now,
-            trust: 2,
-            consentScope,
-            consentStated: false,
-            payload: envelope,
-            personKeys: pKeys,
-          })
-          .onConflictDoUpdate({
-            target: [events.sourceId, events.eventId],
-            set: {
-              occurredAt: effectiveDate,
-              receivedAt: now,
-              consentScope,
-              payload: envelope,
-              personKeys: pKeys,
-            },
-          });
+        queueEventOp(queue, {
+          kind: "upsert",
+          eventId: messageId,
+          eventName: "identify",
+          type: "identify",
+          occurredAtIso: effectiveTsIso,
+          consentScope,
+          payload: envelope,
+          personKeys: pKeys,
+        });
       }
     }
 
@@ -1063,13 +1399,10 @@ async function processCustomerRecord(
   }
 
   // Core-only mode (cdpEnabled === false): track canonical customer state & watermarks in `events`.
-  if (!dryRun) {
-    await acquireErasureLocks(txDb, guards.lockKeys);
-  }
-  if (await hasAnyErasureTombstone(txDb, workspaceId, guards.tombstoneHashes)) {
+  if (isAnyTombstoned(tombstonedHashes, guards.tombstoneHashes)) {
     return "skippedDeleted";
   }
-  const existingEv = await loadExistingEventState(txDb, workspaceId, sourceId, messageId, false, overlay);
+  const existingEv = overlay.eventsByMessageId.get(messageId) ?? { exists: false, deleted: false, watermarkUs: null };
 
   if (record.is_deleted) {
     if (existingEv.exists && !existingEv.deleted && isStrictlyOlder(incomingWatermarkUs, existingEv.watermarkUs)) {
@@ -1096,26 +1429,16 @@ async function processCustomerRecord(
         },
         consentScope: "unknown",
       });
-      await txDb
-        .insert(events)
-        .values({
-          workspaceId,
-          sourceId,
-          eventId: messageId,
-          eventName: "identify",
-          type: "identify",
-          occurredAt: effectiveDate,
-          receivedAt: now,
-          trust: 2,
-          consentScope: "unknown",
-          consentStated: false,
-          payload: deletedEnvelope,
-          personKeys: [],
-        })
-        .onConflictDoUpdate({
-          target: [events.sourceId, events.eventId],
-          set: { occurredAt: effectiveDate, receivedAt: now, payload: deletedEnvelope, personKeys: [] },
-        });
+      queueEventOp(queue, {
+        kind: "upsert",
+        eventId: messageId,
+        eventName: "identify",
+        type: "identify",
+        occurredAtIso: effectiveTsIso,
+        consentScope: "unknown",
+        payload: deletedEnvelope,
+        personKeys: [],
+      });
     }
     overlay.eventsByMessageId.set(messageId, { exists: true, deleted: true, watermarkUs: nextWatermarkUs });
     return "skippedDeleted";
@@ -1163,55 +1486,43 @@ async function processCustomerRecord(
   });
 
   if (!dryRun && sourceId) {
-    await txDb
-      .insert(events)
-      .values({
-        workspaceId,
-        sourceId,
-        eventId: messageId,
-        eventName: "identify",
-        type: "identify",
-        occurredAt: effectiveDate,
-        receivedAt: now,
-        trust: 2,
-        consentScope,
-        consentStated: false,
-        payload: envelope,
-        personKeys: pKeys,
-      })
-      .onConflictDoUpdate({
-        target: [events.sourceId, events.eventId],
-        set: { occurredAt: effectiveDate, receivedAt: now, consentScope, payload: envelope, personKeys: pKeys },
-      });
+    queueEventOp(queue, {
+      kind: "upsert",
+      eventId: messageId,
+      eventName: "identify",
+      type: "identify",
+      occurredAtIso: effectiveTsIso,
+      consentScope,
+      payload: envelope,
+      personKeys: pKeys,
+    });
   }
   const outcome: RecordOutcome = existingEv.exists ? "updated" : "created";
   overlay.eventsByMessageId.set(messageId, { exists: true, deleted: false, watermarkUs: incomingWatermarkUs });
   return outcome;
 }
 
-async function processEventRecord(
-  txDb: Db,
+function processEventRecordInMemory(
   workspaceId: string,
   sourceId: string | null,
+  item: PreparedCanonicalRecord,
   record: CanonicalEventRecord,
   cdpEnabled: boolean,
   dryRun: boolean,
-  now: Date,
-  overlay: BatchOverlay,
-): Promise<RecordOutcome> {
-  const messageId = canonicalMessageId(record);
-  const nowIso = now.toISOString();
+  nowIso: string,
+  prefetch: BatchPrefetch,
+  queue: BatchWriteQueue,
+): RecordOutcome {
+  const { messageId, pKeys, guards, lookup, lookupKeys } = item;
+  const { overlay, tombstonedHashes } = prefetch;
   const occurredTs = parseOptionalTs(record.occurred_at);
   const createdTs = parseOptionalTs(record.source_created_at);
   const updatedTs = parseOptionalTs(record.source_updated_at);
   const incomingWatermarkUs = updatedTs?.epochUs ?? occurredTs?.epochUs ?? createdTs?.epochUs ?? null;
   const effectiveTs = occurredTs ?? createdTs ?? updatedTs;
   const effectiveIso = effectiveTs?.iso ?? nowIso;
-  const effectiveDate = effectiveTs?.date ?? now;
 
-  const pKeys = personKeysForEvent(record);
-  const guards = erasureGuardsForKeys(workspaceId, pKeys);
-  const existingEv = await loadExistingEventState(txDb, workspaceId, sourceId, messageId, cdpEnabled, overlay);
+  const existingEv = overlay.eventsByMessageId.get(messageId) ?? { exists: false, deleted: false, watermarkUs: null };
 
   if (record.is_deleted) {
     if (existingEv.exists && !existingEv.deleted && isStrictlyOlder(incomingWatermarkUs, existingEv.watermarkUs)) {
@@ -1219,12 +1530,10 @@ async function processEventRecord(
     }
     if (!dryRun && existingEv.exists) {
       if (cdpEnabled) {
-        await txDb.execute(
-          sql`DELETE FROM cdp_events WHERE workspace_id = ${workspaceId}::uuid AND event_id = ${messageId}`,
-        );
+        queue.cdpEventOps.set(messageId, { kind: "delete", eventId: messageId });
       }
       if (sourceId) {
-        await txDb.delete(events).where(and(eq(events.sourceId, sourceId), eq(events.eventId, messageId)));
+        queueEventOp(queue, { kind: "delete", eventId: messageId });
       }
     }
     overlay.eventsByMessageId.set(messageId, {
@@ -1236,20 +1545,12 @@ async function processEventRecord(
   }
 
   let matchedProfile: ProfileState | null = null;
-  const lookup = customerLookupPairs(record.source_system, record.person_external_id, null, null);
-  if (cdpEnabled && record.person_external_id) {
-    matchedProfile = await resolveCdpProfileState(txDb, workspaceId, lookup, overlay);
-  }
-  if (!dryRun) {
-    const lockKeys = [
-      ...guards.lockKeys,
-      ...(matchedProfile ? [profileLockKey(workspaceId, matchedProfile.profileId)] : []),
-    ];
-    await acquireErasureLocks(txDb, lockKeys);
+  if (cdpEnabled && record.person_external_id && lookup) {
+    matchedProfile = resolveCdpProfileInMemory(lookup, lookupKeys, prefetch);
   }
   if (
-    (await hasAnyErasureTombstone(txDb, workspaceId, guards.tombstoneHashes)) ||
-    (matchedProfile && (await isProfileTombstoned(txDb, workspaceId, matchedProfile.profileId)))
+    isAnyTombstoned(tombstonedHashes, guards.tombstoneHashes) ||
+    (matchedProfile && isProfileTombstonedInMemory(tombstonedHashes, matchedProfile.profileId))
   ) {
     return "skippedDeleted";
   }
@@ -1301,23 +1602,16 @@ async function processEventRecord(
 
   if (!dryRun) {
     if (sourceId) {
-      await txDb
-        .insert(events)
-        .values({
-          workspaceId,
-          sourceId,
-          eventId: messageId,
-          eventName: canonicalName,
-          type: "track",
-          occurredAt: effectiveDate,
-          receivedAt: now,
-          trust: 2,
-          consentScope: record.person_external_id ? "analytics" : "unknown",
-          consentStated: false,
-          payload: envelope,
-          personKeys: pKeys,
-        })
-        .onConflictDoNothing({ target: [events.sourceId, events.eventId] });
+      queueEventOp(queue, {
+        kind: "insert_only",
+        eventId: messageId,
+        eventName: canonicalName,
+        type: "track",
+        occurredAtIso: effectiveIso,
+        consentScope: record.person_external_id ? "analytics" : "unknown",
+        payload: envelope,
+        personKeys: pKeys,
+      });
     }
 
     if (cdpEnabled) {
@@ -1339,15 +1633,16 @@ async function processEventRecord(
             deleted: false,
           } satisfies BackfillProfileMeta,
         };
-        await txDb.execute(
-          sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, created_at, updated_at)
-              VALUES (${workspaceId}::uuid, ${profileId}::uuid, ${JSON.stringify(stubAttrs)}::jsonb, ${effectiveIso}::timestamptz, ${nowIso}::timestamptz)
-              ON CONFLICT (workspace_id, profile_id) DO NOTHING`,
-        );
+        queueProfileWrite(queue, {
+          kind: "stub",
+          profileId,
+          attributes: stubAttrs,
+          createdAtIso: effectiveIso,
+          updatedAtIso: nowIso,
+        });
         const namespaced = `${record.source_system}:${record.person_external_id}`;
-        await upsertIdentitiesAndEndpoints(
-          txDb,
-          workspaceId,
+        queueIdentitiesAndEndpoints(
+          queue,
           profileId,
           [{ idType: "external_id", idValueNorm: namespaced, priority: 35 }],
           null,
@@ -1364,17 +1659,21 @@ async function processEventRecord(
           sourceSystem: record.source_system,
           attributes: stubAttrs,
         });
-        for (const k of identityKeyStrings(lookup)) overlay.profileIdByIdentityKey.set(k, profileId);
+        for (const k of lookupKeys) overlay.profileIdByIdentityKey.set(k, profileId);
       } else {
         profileId = deterministicUuid(`canonical:unattributed:${workspaceId}:${messageId}`);
       }
 
       const erasureHashes = [...new Set([...pKeys.map(erasureHashOf), erasureHashOf(`profile:${profileId}`)])];
-      await txDb.execute(
-        sql`INSERT INTO cdp_events (workspace_id, event_id, profile_id, event_name, effective_at, properties, created_at, erasure_hashes, source_trust)
-            VALUES (${workspaceId}::uuid, ${messageId}, ${profileId}::uuid, ${canonicalName}, ${effectiveIso}::timestamptz, ${JSON.stringify(eventProperties)}::jsonb, ${nowIso}::timestamptz, ${sql.param(erasureHashes)}::text[], 2)
-            ON CONFLICT (workspace_id, event_id) DO NOTHING`,
-      );
+      queue.cdpEventOps.set(messageId, {
+        kind: "insert_only",
+        eventId: messageId,
+        profileId,
+        eventName: canonicalName,
+        effectiveAtIso: effectiveIso,
+        properties: eventProperties,
+        erasureHashes,
+      });
     }
   } else if (cdpEnabled && !matchedProfile && record.person_external_id) {
     const stubId = deterministicUuid(`dryrun:profile:${workspaceId}:${record.source_system}:${record.person_external_id}`);
@@ -1386,25 +1685,26 @@ async function processEventRecord(
       sourceSystem: record.source_system,
       attributes: {},
     });
-    for (const k of identityKeyStrings(lookup)) overlay.profileIdByIdentityKey.set(k, stubId);
+    for (const k of lookupKeys) overlay.profileIdByIdentityKey.set(k, stubId);
   }
 
   overlay.eventsByMessageId.set(messageId, { exists: true, deleted: false, watermarkUs: incomingWatermarkUs });
   return "created";
 }
 
-async function processOrderRecord(
-  txDb: Db,
+function processOrderRecordInMemory(
   workspaceId: string,
   sourceId: string | null,
+  item: PreparedCanonicalRecord,
   record: CanonicalOrderRecord,
   cdpEnabled: boolean,
   dryRun: boolean,
-  now: Date,
-  overlay: BatchOverlay,
-): Promise<RecordOutcome> {
-  const messageId = canonicalMessageId(record);
-  const nowIso = now.toISOString();
+  nowIso: string,
+  prefetch: BatchPrefetch,
+  queue: BatchWriteQueue,
+): RecordOutcome {
+  const { messageId, pKeys, guards, lookup, lookupKeys } = item;
+  const { overlay, tombstonedHashes } = prefetch;
   const updatedTs = parseOptionalTs(record.source_updated_at);
   const createdTs = parseOptionalTs(record.source_created_at);
   const cancelledTs = parseOptionalTs(record.cancelled_at);
@@ -1412,11 +1712,8 @@ async function processOrderRecord(
   const incomingWatermarkUs = updatedTs?.epochUs ?? null;
   const effectiveTs = createdTs ?? updatedTs;
   const effectiveIso = effectiveTs?.iso ?? nowIso;
-  const effectiveDate = effectiveTs?.date ?? now;
 
-  const pKeys = personKeysForOrder(record);
-  const guards = erasureGuardsForKeys(workspaceId, pKeys);
-  const existingEv = await loadExistingEventState(txDb, workspaceId, sourceId, messageId, cdpEnabled, overlay);
+  const existingEv = overlay.eventsByMessageId.get(messageId) ?? { exists: false, deleted: false, watermarkUs: null };
 
   if (record.is_deleted) {
     if (existingEv.exists && !existingEv.deleted && isStrictlyOlder(incomingWatermarkUs, existingEv.watermarkUs)) {
@@ -1424,15 +1721,11 @@ async function processOrderRecord(
     }
     if (!dryRun && existingEv.exists) {
       if (cdpEnabled) {
-        await txDb.execute(
-          sql`DELETE FROM cdp_events WHERE workspace_id = ${workspaceId}::uuid AND event_id = ${messageId}`,
-        );
-        await txDb.execute(
-          sql`DELETE FROM commerce_orders WHERE workspace_id = ${workspaceId}::uuid AND order_id = ${record.external_id}`,
-        );
+        queue.cdpEventOps.set(messageId, { kind: "delete", eventId: messageId });
+        queue.commerceOrderOps.set(record.external_id, { kind: "delete", orderId: record.external_id });
       }
       if (sourceId) {
-        await txDb.delete(events).where(and(eq(events.sourceId, sourceId), eq(events.eventId, messageId)));
+        queueEventOp(queue, { kind: "delete", eventId: messageId });
       }
     }
     overlay.eventsByMessageId.set(messageId, {
@@ -1443,22 +1736,13 @@ async function processOrderRecord(
     return "skippedDeleted";
   }
 
-  const lookup = customerLookupPairs(record.source_system, record.customer_external_id, record.email, null);
   let matchedProfile: ProfileState | null = null;
-  if (cdpEnabled && (record.customer_external_id || record.email)) {
-    matchedProfile = await resolveCdpProfileState(txDb, workspaceId, lookup, overlay);
-  }
-
-  if (!dryRun) {
-    const lockKeys = [
-      ...guards.lockKeys,
-      ...(matchedProfile ? [profileLockKey(workspaceId, matchedProfile.profileId)] : []),
-    ];
-    await acquireErasureLocks(txDb, lockKeys);
+  if (cdpEnabled && (record.customer_external_id || record.email) && lookup) {
+    matchedProfile = resolveCdpProfileInMemory(lookup, lookupKeys, prefetch);
   }
   if (
-    (await hasAnyErasureTombstone(txDb, workspaceId, guards.tombstoneHashes)) ||
-    (matchedProfile && (await isProfileTombstoned(txDb, workspaceId, matchedProfile.profileId)))
+    isAnyTombstoned(tombstonedHashes, guards.tombstoneHashes) ||
+    (matchedProfile && isProfileTombstonedInMemory(tombstonedHashes, matchedProfile.profileId))
   ) {
     return "skippedDeleted";
   }
@@ -1524,32 +1808,21 @@ async function processOrderRecord(
 
   if (!dryRun) {
     if (sourceId) {
-      await txDb
-        .insert(events)
-        .values({
-          workspaceId,
-          sourceId,
-          eventId: messageId,
-          eventName: "purchase",
-          type: "track",
-          occurredAt: effectiveDate,
-          receivedAt: now,
-          trust: 2,
-          consentScope: record.customer_external_id || record.email ? "analytics" : "unknown",
-          consentStated: false,
-          payload: envelope,
-          personKeys: pKeys,
-        })
-        .onConflictDoUpdate({
-          target: [events.sourceId, events.eventId],
-          set: { occurredAt: effectiveDate, receivedAt: now, payload: envelope, personKeys: pKeys },
-        });
+      queueEventOp(queue, {
+        kind: "upsert",
+        eventId: messageId,
+        eventName: "purchase",
+        type: "track",
+        occurredAtIso: effectiveIso,
+        consentScope: record.customer_external_id || record.email ? "analytics" : "unknown",
+        payload: envelope,
+        personKeys: pKeys,
+      });
     }
 
     if (cdpEnabled) {
       let profileId: string;
       if (matchedProfile) {
-        // Link order to existing profile WITHOUT clobbering its newer traits or watermark!
         profileId = matchedProfile.profileId;
       } else if (record.customer_external_id || record.email) {
         profileId =
@@ -1567,27 +1840,19 @@ async function processOrderRecord(
             deleted: false,
           } satisfies BackfillProfileMeta,
         };
-        await txDb.execute(
-          sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, created_at, updated_at)
-              VALUES (${workspaceId}::uuid, ${profileId}::uuid, ${JSON.stringify(stubAttrs)}::jsonb, ${effectiveIso}::timestamptz, ${nowIso}::timestamptz)
-              ON CONFLICT (workspace_id, profile_id) DO NOTHING`,
-        );
+        queueProfileWrite(queue, {
+          kind: "stub",
+          profileId,
+          attributes: stubAttrs,
+          createdAtIso: effectiveIso,
+          updatedAtIso: nowIso,
+        });
         const stubIds = extractNormalizedIdentities({
           customerId: record.customer_external_id,
           email: record.email,
           externalId: record.customer_external_id ? `${record.source_system}:${record.customer_external_id}` : null,
         });
-        await upsertIdentitiesAndEndpoints(
-          txDb,
-          workspaceId,
-          profileId,
-          stubIds,
-          record.email,
-          null,
-          messageId,
-          nowIso,
-          true,
-        );
+        queueIdentitiesAndEndpoints(queue, profileId, stubIds, record.email, null, messageId, nowIso, true);
         overlay.profilesById.set(profileId, {
           profileId,
           exists: true,
@@ -1596,38 +1861,31 @@ async function processOrderRecord(
           sourceSystem: record.source_system,
           attributes: stubAttrs,
         });
-        for (const k of identityKeyStrings(lookup)) overlay.profileIdByIdentityKey.set(k, profileId);
+        for (const k of lookupKeys) overlay.profileIdByIdentityKey.set(k, profileId);
       } else {
         profileId = deterministicUuid(`canonical:unattributed:${workspaceId}:${messageId}`);
       }
 
       const erasureHashes = [...new Set([...pKeys.map(erasureHashOf), erasureHashOf(`profile:${profileId}`)])];
-      await txDb.execute(
-        sql`INSERT INTO cdp_events (workspace_id, event_id, profile_id, event_name, effective_at, properties, created_at, erasure_hashes, source_trust)
-            VALUES (${workspaceId}::uuid, ${messageId}, ${profileId}::uuid, 'purchase', ${effectiveIso}::timestamptz, ${JSON.stringify(orderProperties)}::jsonb, ${nowIso}::timestamptz, ${sql.param(erasureHashes)}::text[], 2)
-            ON CONFLICT (workspace_id, event_id) DO UPDATE
-            SET effective_at = EXCLUDED.effective_at,
-                properties = EXCLUDED.properties,
-                erasure_hashes = EXCLUDED.erasure_hashes`,
-      );
+      queue.cdpEventOps.set(messageId, {
+        kind: "upsert",
+        eventId: messageId,
+        profileId,
+        eventName: "purchase",
+        effectiveAtIso: effectiveIso,
+        properties: orderProperties,
+        erasureHashes,
+      });
 
-      if (existingEv.exists) {
-        await txDb.execute(
-          sql`INSERT INTO commerce_orders (workspace_id, order_id, profile_id, total_minor, currency, status, created_at)
-              VALUES (${workspaceId}::uuid, ${record.external_id}, ${profileId}::uuid, ${orderTotalMinor}, ${currency ?? "USD"}, ${orderStatus}, ${effectiveIso}::timestamptz)
-              ON CONFLICT (workspace_id, order_id) DO UPDATE
-              SET total_minor = EXCLUDED.total_minor,
-                  currency = EXCLUDED.currency,
-                  status = EXCLUDED.status`,
-        );
-      } else {
-        // First-time canonical backfill insert must never overwrite a newer live Fast-Start commerce_orders row.
-        await txDb.execute(
-          sql`INSERT INTO commerce_orders (workspace_id, order_id, profile_id, total_minor, currency, status, created_at)
-              VALUES (${workspaceId}::uuid, ${record.external_id}, ${profileId}::uuid, ${orderTotalMinor}, ${currency ?? "USD"}, ${orderStatus}, ${effectiveIso}::timestamptz)
-              ON CONFLICT (workspace_id, order_id) DO NOTHING`,
-        );
-      }
+      queue.commerceOrderOps.set(record.external_id, {
+        kind: existingEv.exists ? "upsert" : "insert_only",
+        orderId: record.external_id,
+        profileId,
+        totalMinor: orderTotalMinor,
+        currency: currency ?? "USD",
+        status: orderStatus,
+        createdAtIso: effectiveIso,
+      });
     }
   } else if (cdpEnabled && !matchedProfile && (record.customer_external_id || record.email)) {
     const stubId = deterministicUuid(
@@ -1641,12 +1899,369 @@ async function processOrderRecord(
       sourceSystem: record.source_system,
       attributes: {},
     });
-    for (const k of identityKeyStrings(lookup)) overlay.profileIdByIdentityKey.set(k, stubId);
+    for (const k of lookupKeys) overlay.profileIdByIdentityKey.set(k, stubId);
   }
 
   const outcome: RecordOutcome = existingEv.exists ? "updated" : "created";
   overlay.eventsByMessageId.set(messageId, { exists: true, deleted: false, watermarkUs: incomingWatermarkUs });
   return outcome;
+}
+
+async function flushCanonicalBatchWrites(
+  txDb: Db,
+  workspaceId: string,
+  sourceId: string | null,
+  cdpEnabled: boolean,
+  nowIso: string,
+  queue: BatchWriteQueue,
+): Promise<void> {
+  if (cdpEnabled) {
+    // 1. Flush cdp_profiles (disjoint sets by profileId: stub -> active -> tombstone)
+    const stubProfiles: Extract<ProfileWriteOp, { kind: "stub" }>[] = [];
+    const activeProfiles: Extract<ProfileWriteOp, { kind: "active" }>[] = [];
+    const tombstoneProfiles: Extract<ProfileWriteOp, { kind: "tombstone" }>[] = [];
+    for (const op of queue.profileWrites.values()) {
+      if (op.kind === "stub") stubProfiles.push(op);
+      else if (op.kind === "active") activeProfiles.push(op);
+      else tombstoneProfiles.push(op);
+    }
+
+    if (stubProfiles.length > 0) {
+      await txDb.execute(
+        sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, created_at, updated_at)
+            SELECT ${workspaceId}::uuid, u.profile_id, u.attributes::jsonb, u.created_at::timestamptz, u.updated_at::timestamptz
+            FROM unnest(
+              ${sql.param(stubProfiles.map((p) => p.profileId))}::uuid[],
+              ${sql.param(stubProfiles.map((p) => JSON.stringify(p.attributes)))}::text[],
+              ${sql.param(stubProfiles.map((p) => p.createdAtIso))}::text[],
+              ${sql.param(stubProfiles.map((p) => p.updatedAtIso))}::text[]
+            ) AS u(profile_id, attributes, created_at, updated_at)
+            ON CONFLICT (workspace_id, profile_id) DO NOTHING`,
+      );
+    }
+
+    if (activeProfiles.length > 0) {
+      await txDb.execute(
+        sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, created_at, updated_at)
+            SELECT ${workspaceId}::uuid, u.profile_id, u.attributes::jsonb, u.created_at::timestamptz, u.updated_at::timestamptz
+            FROM unnest(
+              ${sql.param(activeProfiles.map((p) => p.profileId))}::uuid[],
+              ${sql.param(activeProfiles.map((p) => JSON.stringify(p.attributes)))}::text[],
+              ${sql.param(activeProfiles.map((p) => p.createdAtIso))}::text[],
+              ${sql.param(activeProfiles.map((p) => p.updatedAtIso))}::text[]
+            ) AS u(profile_id, attributes, created_at, updated_at)
+            ON CONFLICT (workspace_id, profile_id) DO UPDATE
+            SET attributes = EXCLUDED.attributes,
+                updated_at = EXCLUDED.updated_at`,
+      );
+    }
+
+    if (tombstoneProfiles.length > 0) {
+      const replaceTombstones = tombstoneProfiles.filter((p) => !p.mergeAttributes);
+      const mergeTombstones = tombstoneProfiles.filter((p) => p.mergeAttributes);
+      if (replaceTombstones.length > 0) {
+        await txDb.execute(
+          sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, suppressed_at, created_at, updated_at)
+              SELECT ${workspaceId}::uuid, u.profile_id, u.attributes::jsonb, u.suppressed_at::timestamptz, u.created_at::timestamptz, u.updated_at::timestamptz
+              FROM unnest(
+                ${sql.param(replaceTombstones.map((p) => p.profileId))}::uuid[],
+                ${sql.param(replaceTombstones.map((p) => JSON.stringify(p.attributes)))}::text[],
+                ${sql.param(replaceTombstones.map((p) => p.suppressedAtIso))}::text[],
+                ${sql.param(replaceTombstones.map((p) => p.createdAtIso))}::text[],
+                ${sql.param(replaceTombstones.map((p) => p.updatedAtIso))}::text[]
+              ) AS u(profile_id, attributes, suppressed_at, created_at, updated_at)
+              ON CONFLICT (workspace_id, profile_id) DO UPDATE
+              SET suppressed_at = COALESCE(cdp_profiles.suppressed_at, EXCLUDED.suppressed_at),
+                  attributes = EXCLUDED.attributes,
+                  updated_at = EXCLUDED.updated_at`,
+        );
+      }
+      if (mergeTombstones.length > 0) {
+        await txDb.execute(
+          sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, suppressed_at, created_at, updated_at)
+              SELECT ${workspaceId}::uuid, u.profile_id, u.attributes::jsonb, u.suppressed_at::timestamptz, u.created_at::timestamptz, u.updated_at::timestamptz
+              FROM unnest(
+                ${sql.param(mergeTombstones.map((p) => p.profileId))}::uuid[],
+                ${sql.param(mergeTombstones.map((p) => JSON.stringify(p.attributes)))}::text[],
+                ${sql.param(mergeTombstones.map((p) => p.suppressedAtIso))}::text[],
+                ${sql.param(mergeTombstones.map((p) => p.createdAtIso))}::text[],
+                ${sql.param(mergeTombstones.map((p) => p.updatedAtIso))}::text[]
+              ) AS u(profile_id, attributes, suppressed_at, created_at, updated_at)
+              ON CONFLICT (workspace_id, profile_id) DO UPDATE
+              SET suppressed_at = COALESCE(cdp_profiles.suppressed_at, EXCLUDED.suppressed_at),
+                  attributes = cdp_profiles.attributes || EXCLUDED.attributes,
+                  updated_at = EXCLUDED.updated_at`,
+        );
+      }
+    }
+
+    // 2. Flush cdp_identities via UNNEST
+    if (queue.identityUpserts.size > 0) {
+      const rows = [...queue.identityUpserts.values()];
+      await txDb.execute(
+        sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at, source_event_id)
+            SELECT ${workspaceId}::uuid, u.id_type, u.id_value_norm, u.profile_id, u.priority, u.first_seen_at::timestamptz, u.last_seen_at::timestamptz, u.source_event_id
+            FROM unnest(
+              ${sql.param(rows.map((r) => r.idType))}::text[],
+              ${sql.param(rows.map((r) => r.idValueNorm))}::text[],
+              ${sql.param(rows.map((r) => r.profileId))}::uuid[],
+              ${sql.param(rows.map((r) => r.priority))}::smallint[],
+              ${sql.param(rows.map((r) => r.firstSeenAtIso))}::text[],
+              ${sql.param(rows.map((r) => r.lastSeenAtIso))}::text[],
+              ${sql.param(rows.map((r) => r.sourceEventId))}::text[]
+            ) AS u(id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at, source_event_id)
+            ON CONFLICT (workspace_id, id_type, id_value_norm) DO UPDATE
+            SET last_seen_at = EXCLUDED.last_seen_at
+            WHERE cdp_identities.profile_id = EXCLUDED.profile_id`,
+      );
+    }
+
+    // 3. Flush cdp_channel_endpoints upserts, then suppress endpoints for soft-deleted profiles
+    if (queue.endpointUpserts.size > 0) {
+      const rows = [...queue.endpointUpserts.values()];
+      await txDb.execute(
+        sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
+            SELECT ${workspaceId}::uuid, u.endpoint_id, u.profile_id, u.channel, u.address_or_token, u.address_hash, 'active', u.last_seen_at::timestamptz, u.created_at::timestamptz
+            FROM unnest(
+              ${sql.param(rows.map((r) => r.endpointId))}::uuid[],
+              ${sql.param(rows.map((r) => r.profileId))}::uuid[],
+              ${sql.param(rows.map((r) => r.channel))}::text[],
+              ${sql.param(rows.map((r) => r.addressOrToken))}::text[],
+              ${sql.param(rows.map((r) => r.addressHash))}::text[],
+              ${sql.param(rows.map((r) => r.lastSeenAtIso))}::text[],
+              ${sql.param(rows.map((r) => r.createdAtIso))}::text[]
+            ) AS u(endpoint_id, profile_id, channel, address_or_token, address_hash, last_seen_at, created_at)
+            ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE
+            SET last_seen_at = EXCLUDED.last_seen_at
+            WHERE cdp_channel_endpoints.profile_id = EXCLUDED.profile_id`,
+      );
+    }
+
+    if (queue.suppressEndpointsProfileIds.size > 0) {
+      await txDb.execute(
+        sql`UPDATE cdp_channel_endpoints
+            SET status = 'suppressed', last_seen_at = ${nowIso}::timestamptz
+            WHERE workspace_id = ${workspaceId}::uuid
+              AND profile_id = ANY(${sql.param([...queue.suppressEndpointsProfileIds])}::uuid[])
+              AND status = 'active'`,
+      );
+    }
+
+    // 4. Flush cdp_consent_ledger inserts
+    if (queue.consentInserts.length > 0) {
+      const rows = queue.consentInserts;
+      await txDb.execute(
+        sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
+            SELECT u.consent_id, ${workspaceId}::uuid, u.profile_id, u.channel, 'marketing', u.status, 'canonical_backfill', u.evidence::jsonb, u.effective_at::timestamptz
+            FROM unnest(
+              ${sql.param(rows.map((r) => r.consentId))}::uuid[],
+              ${sql.param(rows.map((r) => r.profileId))}::uuid[],
+              ${sql.param(rows.map((r) => r.channel))}::text[],
+              ${sql.param(rows.map((r) => r.status))}::text[],
+              ${sql.param(rows.map((r) => r.evidenceJson))}::text[],
+              ${sql.param(rows.map((r) => r.effectiveAtIso))}::text[]
+            ) AS u(consent_id, profile_id, channel, status, evidence, effective_at)`,
+      );
+    }
+  }
+
+  // 5. Flush events table (disjoint sets by eventId: delete -> insert_only -> upsert -> update_deleted)
+  if (sourceId && queue.eventOps.size > 0) {
+    const deleteIds: string[] = [];
+    const insertOnlyEvents: Extract<EventTableOp, { kind: "insert_only" | "upsert" }>[] = [];
+    const upsertEvents: Extract<EventTableOp, { kind: "insert_only" | "upsert" }>[] = [];
+    const updateDeletedEvents: Extract<EventTableOp, { kind: "update_deleted" }>[] = [];
+
+    for (const op of queue.eventOps.values()) {
+      if (op.kind === "delete") deleteIds.push(op.eventId);
+      else if (op.kind === "insert_only") insertOnlyEvents.push(op);
+      else if (op.kind === "upsert") upsertEvents.push(op);
+      else if (op.kind === "update_deleted") updateDeletedEvents.push(op);
+    }
+
+    if (deleteIds.length > 0) {
+      await txDb.execute(
+        sql`DELETE FROM events
+            WHERE source_id = ${sourceId}::uuid
+              AND event_id = ANY(${sql.param(deleteIds)}::text[])`,
+      );
+    }
+
+    if (insertOnlyEvents.length > 0) {
+      await txDb.execute(
+        sql`INSERT INTO events (workspace_id, source_id, event_id, event_name, type, occurred_at, received_at, trust, consent_scope, consent_stated, payload, person_keys)
+            SELECT ${workspaceId}::uuid, ${sourceId}::uuid, u.event_id, u.event_name, u.type, u.occurred_at::timestamptz, ${nowIso}::timestamptz, 2, u.consent_scope, false, u.payload::jsonb,
+                   ARRAY(SELECT jsonb_array_elements_text(u.person_keys_json::jsonb))
+            FROM unnest(
+              ${sql.param(insertOnlyEvents.map((r) => r.eventId))}::text[],
+              ${sql.param(insertOnlyEvents.map((r) => r.eventName))}::text[],
+              ${sql.param(insertOnlyEvents.map((r) => r.type))}::text[],
+              ${sql.param(insertOnlyEvents.map((r) => r.occurredAtIso))}::text[],
+              ${sql.param(insertOnlyEvents.map((r) => r.consentScope))}::text[],
+              ${sql.param(insertOnlyEvents.map((r) => JSON.stringify(r.payload)))}::text[],
+              ${sql.param(insertOnlyEvents.map((r) => JSON.stringify(r.personKeys)))}::text[]
+            ) AS u(event_id, event_name, type, occurred_at, consent_scope, payload, person_keys_json)
+            ON CONFLICT (source_id, event_id) DO NOTHING`,
+      );
+    }
+
+    if (upsertEvents.length > 0) {
+      await txDb.execute(
+        sql`INSERT INTO events (workspace_id, source_id, event_id, event_name, type, occurred_at, received_at, trust, consent_scope, consent_stated, payload, person_keys)
+            SELECT ${workspaceId}::uuid, ${sourceId}::uuid, u.event_id, u.event_name, u.type, u.occurred_at::timestamptz, ${nowIso}::timestamptz, 2, u.consent_scope, false, u.payload::jsonb,
+                   ARRAY(SELECT jsonb_array_elements_text(u.person_keys_json::jsonb))
+            FROM unnest(
+              ${sql.param(upsertEvents.map((r) => r.eventId))}::text[],
+              ${sql.param(upsertEvents.map((r) => r.eventName))}::text[],
+              ${sql.param(upsertEvents.map((r) => r.type))}::text[],
+              ${sql.param(upsertEvents.map((r) => r.occurredAtIso))}::text[],
+              ${sql.param(upsertEvents.map((r) => r.consentScope))}::text[],
+              ${sql.param(upsertEvents.map((r) => JSON.stringify(r.payload)))}::text[],
+              ${sql.param(upsertEvents.map((r) => JSON.stringify(r.personKeys)))}::text[]
+            ) AS u(event_id, event_name, type, occurred_at, consent_scope, payload, person_keys_json)
+            ON CONFLICT (source_id, event_id) DO UPDATE
+            SET occurred_at = EXCLUDED.occurred_at,
+                received_at = EXCLUDED.received_at,
+                consent_scope = EXCLUDED.consent_scope,
+                payload = EXCLUDED.payload,
+                person_keys = EXCLUDED.person_keys`,
+      );
+    }
+
+    if (updateDeletedEvents.length > 0) {
+      await txDb.execute(
+        sql`UPDATE events AS e
+            SET occurred_at = u.occurred_at::timestamptz,
+                received_at = ${nowIso}::timestamptz,
+                payload = u.payload::jsonb,
+                person_keys = '{}'::text[]
+            FROM unnest(
+              ${sql.param(updateDeletedEvents.map((r) => r.eventId))}::text[],
+              ${sql.param(updateDeletedEvents.map((r) => r.occurredAtIso))}::text[],
+              ${sql.param(updateDeletedEvents.map((r) => JSON.stringify(r.payload)))}::text[]
+            ) AS u(event_id, occurred_at, payload)
+            WHERE e.source_id = ${sourceId}::uuid
+              AND e.event_id = u.event_id`,
+      );
+    }
+  }
+
+  if (cdpEnabled) {
+    // 6. Flush cdp_events (disjoint sets by eventId: delete -> insert_only -> upsert)
+    if (queue.cdpEventOps.size > 0) {
+      const deleteIds: string[] = [];
+      const insertOnlyCdpEvents: Extract<CdpEventOp, { kind: "insert_only" | "upsert" }>[] = [];
+      const upsertCdpEvents: Extract<CdpEventOp, { kind: "insert_only" | "upsert" }>[] = [];
+
+      for (const op of queue.cdpEventOps.values()) {
+        if (op.kind === "delete") deleteIds.push(op.eventId);
+        else if (op.kind === "insert_only") insertOnlyCdpEvents.push(op);
+        else upsertCdpEvents.push(op);
+      }
+
+      if (deleteIds.length > 0) {
+        await txDb.execute(
+          sql`DELETE FROM cdp_events
+              WHERE workspace_id = ${workspaceId}::uuid
+                AND event_id = ANY(${sql.param(deleteIds)}::text[])`,
+        );
+      }
+
+      if (insertOnlyCdpEvents.length > 0) {
+        await txDb.execute(
+          sql`INSERT INTO cdp_events (workspace_id, event_id, profile_id, event_name, effective_at, properties, created_at, erasure_hashes, source_trust)
+              SELECT ${workspaceId}::uuid, u.event_id, u.profile_id, u.event_name, u.effective_at::timestamptz, u.properties::jsonb, ${nowIso}::timestamptz,
+                     ARRAY(SELECT jsonb_array_elements_text(u.erasure_hashes_json::jsonb)), 2
+              FROM unnest(
+                ${sql.param(insertOnlyCdpEvents.map((r) => r.eventId))}::text[],
+                ${sql.param(insertOnlyCdpEvents.map((r) => r.profileId))}::uuid[],
+                ${sql.param(insertOnlyCdpEvents.map((r) => r.eventName))}::text[],
+                ${sql.param(insertOnlyCdpEvents.map((r) => r.effectiveAtIso))}::text[],
+                ${sql.param(insertOnlyCdpEvents.map((r) => JSON.stringify(r.properties)))}::text[],
+                ${sql.param(insertOnlyCdpEvents.map((r) => JSON.stringify(r.erasureHashes)))}::text[]
+              ) AS u(event_id, profile_id, event_name, effective_at, properties, erasure_hashes_json)
+              ON CONFLICT (workspace_id, event_id) DO NOTHING`,
+        );
+      }
+
+      if (upsertCdpEvents.length > 0) {
+        await txDb.execute(
+          sql`INSERT INTO cdp_events (workspace_id, event_id, profile_id, event_name, effective_at, properties, created_at, erasure_hashes, source_trust)
+              SELECT ${workspaceId}::uuid, u.event_id, u.profile_id, u.event_name, u.effective_at::timestamptz, u.properties::jsonb, ${nowIso}::timestamptz,
+                     ARRAY(SELECT jsonb_array_elements_text(u.erasure_hashes_json::jsonb)), 2
+              FROM unnest(
+                ${sql.param(upsertCdpEvents.map((r) => r.eventId))}::text[],
+                ${sql.param(upsertCdpEvents.map((r) => r.profileId))}::uuid[],
+                ${sql.param(upsertCdpEvents.map((r) => r.eventName))}::text[],
+                ${sql.param(upsertCdpEvents.map((r) => r.effectiveAtIso))}::text[],
+                ${sql.param(upsertCdpEvents.map((r) => JSON.stringify(r.properties)))}::text[],
+                ${sql.param(upsertCdpEvents.map((r) => JSON.stringify(r.erasureHashes)))}::text[]
+              ) AS u(event_id, profile_id, event_name, effective_at, properties, erasure_hashes_json)
+              ON CONFLICT (workspace_id, event_id) DO UPDATE
+              SET effective_at = EXCLUDED.effective_at,
+                  properties = EXCLUDED.properties,
+                  erasure_hashes = EXCLUDED.erasure_hashes`,
+        );
+      }
+    }
+
+    // 7. Flush commerce_orders (disjoint sets by orderId: delete -> insert_only -> upsert)
+    if (queue.commerceOrderOps.size > 0) {
+      const deleteOrderIds: string[] = [];
+      const insertOnlyOrders: Extract<CommerceOrderOp, { kind: "insert_only" | "upsert" }>[] = [];
+      const upsertOrders: Extract<CommerceOrderOp, { kind: "insert_only" | "upsert" }>[] = [];
+
+      for (const op of queue.commerceOrderOps.values()) {
+        if (op.kind === "delete") deleteOrderIds.push(op.orderId);
+        else if (op.kind === "insert_only") insertOnlyOrders.push(op);
+        else upsertOrders.push(op);
+      }
+
+      if (deleteOrderIds.length > 0) {
+        await txDb.execute(
+          sql`DELETE FROM commerce_orders
+              WHERE workspace_id = ${workspaceId}::uuid
+                AND order_id = ANY(${sql.param(deleteOrderIds)}::text[])`,
+        );
+      }
+
+      if (insertOnlyOrders.length > 0) {
+        // First-time canonical backfill insert must never overwrite a newer live Fast-Start commerce_orders row.
+        await txDb.execute(
+          sql`INSERT INTO commerce_orders (workspace_id, order_id, profile_id, total_minor, currency, status, created_at)
+              SELECT ${workspaceId}::uuid, u.order_id, u.profile_id, u.total_minor, u.currency, u.status, u.created_at::timestamptz
+              FROM unnest(
+                ${sql.param(insertOnlyOrders.map((r) => r.orderId))}::text[],
+                ${sql.param(insertOnlyOrders.map((r) => r.profileId))}::uuid[],
+                ${sql.param(insertOnlyOrders.map((r) => r.totalMinor))}::bigint[],
+                ${sql.param(insertOnlyOrders.map((r) => r.currency))}::text[],
+                ${sql.param(insertOnlyOrders.map((r) => r.status))}::text[],
+                ${sql.param(insertOnlyOrders.map((r) => r.createdAtIso))}::text[]
+              ) AS u(order_id, profile_id, total_minor, currency, status, created_at)
+              ON CONFLICT (workspace_id, order_id) DO NOTHING`,
+        );
+      }
+
+      if (upsertOrders.length > 0) {
+        await txDb.execute(
+          sql`INSERT INTO commerce_orders (workspace_id, order_id, profile_id, total_minor, currency, status, created_at)
+              SELECT ${workspaceId}::uuid, u.order_id, u.profile_id, u.total_minor, u.currency, u.status, u.created_at::timestamptz
+              FROM unnest(
+                ${sql.param(upsertOrders.map((r) => r.orderId))}::text[],
+                ${sql.param(upsertOrders.map((r) => r.profileId))}::uuid[],
+                ${sql.param(upsertOrders.map((r) => r.totalMinor))}::bigint[],
+                ${sql.param(upsertOrders.map((r) => r.currency))}::text[],
+                ${sql.param(upsertOrders.map((r) => r.status))}::text[],
+                ${sql.param(upsertOrders.map((r) => r.createdAtIso))}::text[]
+              ) AS u(order_id, profile_id, total_minor, currency, status, created_at)
+              ON CONFLICT (workspace_id, order_id) DO UPDATE
+              SET total_minor = EXCLUDED.total_minor,
+                  currency = EXCLUDED.currency,
+                  status = EXCLUDED.status`,
+        );
+      }
+    }
+  }
 }
 
 export interface ImportCanonicalOptions {
@@ -1656,8 +2271,9 @@ export interface ImportCanonicalOptions {
 
 /**
  * Validates and imports canonical `archway.migration.v1` records (`event`, `customer`, `order`)
- * into Connections idempotent event and CDP stores with monotonic watermark protection, soft-delete
- * handling, GDPR tombstone enforcement, and zero live external destination fan-out.
+ * into Connections idempotent event and CDP stores with batch prefetches + set-based PostgreSQL
+ * `UNNEST` writes, monotonic watermark protection, soft-delete handling, GDPR tombstone
+ * enforcement, and zero live external destination fan-out.
  */
 export async function importCanonicalItems(
   deps: Deps,
@@ -1667,6 +2283,7 @@ export async function importCanonicalItems(
   const dryRun = options.dryRun === true;
   const cdpEnabled = deps.cdpEnabled === true;
   const now = nowOf(deps);
+  const nowIso = now.toISOString();
 
   let created = 0;
   let updated = 0;
@@ -1674,7 +2291,7 @@ export async function importCanonicalItems(
   let skippedDeleted = 0;
   let rejected = 0;
   const errors: CanonicalImportError[] = [];
-  const validRecords: ConnectionsCanonicalRecord[] = [];
+  const prepared: PreparedCanonicalRecord[] = [];
 
   const pushError = (index: number, line: number | undefined, message: string) => {
     rejected += 1;
@@ -1693,33 +2310,113 @@ export async function importCanonicalItems(
       pushError(item.index, item.line, validated.message);
       continue;
     }
-    validRecords.push(validated.record);
+    const record = validated.record;
+    const messageId = canonicalMessageId(record);
+    if (record.entity_type === "customer") {
+      const pKeys = personKeysForCustomer(record);
+      const lookup = customerLookupPairs(record.source_system, record.external_id, record.email, record.phone);
+      prepared.push({
+        record,
+        messageId,
+        pKeys,
+        guards: erasureGuardsForKeys(options.workspaceId, pKeys),
+        lookup,
+        lookupKeys: identityKeyStrings(lookup),
+      });
+    } else if (record.entity_type === "event") {
+      const pKeys = personKeysForEvent(record);
+      const lookup = record.person_external_id
+        ? customerLookupPairs(record.source_system, record.person_external_id, null, null)
+        : null;
+      prepared.push({
+        record,
+        messageId,
+        pKeys,
+        guards: erasureGuardsForKeys(options.workspaceId, pKeys),
+        lookup,
+        lookupKeys: lookup ? identityKeyStrings(lookup) : [],
+      });
+    } else {
+      const pKeys = personKeysForOrder(record);
+      const lookup =
+        record.customer_external_id || record.email
+          ? customerLookupPairs(record.source_system, record.customer_external_id, record.email, null)
+          : null;
+      prepared.push({
+        record,
+        messageId,
+        pKeys,
+        guards: erasureGuardsForKeys(options.workspaceId, pKeys),
+        lookup,
+        lookupKeys: lookup ? identityKeyStrings(lookup) : [],
+      });
+    }
   }
 
-  if (validRecords.length > 0) {
-    const overlay: BatchOverlay = {
-      profilesById: new Map(),
-      profileIdByIdentityKey: new Map(),
-      eventsByMessageId: new Map(),
-    };
-
+  if (prepared.length > 0) {
     await withWorkspaceScope(deps.db, options.workspaceId, async (tx) => {
       const txDb = tx as unknown as Db;
       const sourceId = await ensureBackfillSource(txDb, options.workspaceId, dryRun);
+      const prefetch = await prefetchCanonicalBatch(txDb, options.workspaceId, sourceId, prepared, cdpEnabled, dryRun);
 
-      for (const record of validRecords) {
+      const queue: BatchWriteQueue = {
+        profileWrites: new Map(),
+        suppressEndpointsProfileIds: new Set(),
+        identityUpserts: new Map(),
+        endpointUpserts: new Map(),
+        consentInserts: [],
+        eventOps: new Map(),
+        cdpEventOps: new Map(),
+        commerceOrderOps: new Map(),
+      };
+
+      for (const item of prepared) {
         let outcome: RecordOutcome;
-        if (record.entity_type === "customer") {
-          outcome = await processCustomerRecord(txDb, options.workspaceId, sourceId, record, cdpEnabled, dryRun, now, overlay);
-        } else if (record.entity_type === "event") {
-          outcome = await processEventRecord(txDb, options.workspaceId, sourceId, record, cdpEnabled, dryRun, now, overlay);
+        if (item.record.entity_type === "customer") {
+          outcome = processCustomerRecordInMemory(
+            options.workspaceId,
+            sourceId,
+            item,
+            item.record,
+            cdpEnabled,
+            dryRun,
+            nowIso,
+            prefetch,
+            queue,
+          );
+        } else if (item.record.entity_type === "event") {
+          outcome = processEventRecordInMemory(
+            options.workspaceId,
+            sourceId,
+            item,
+            item.record,
+            cdpEnabled,
+            dryRun,
+            nowIso,
+            prefetch,
+            queue,
+          );
         } else {
-          outcome = await processOrderRecord(txDb, options.workspaceId, sourceId, record, cdpEnabled, dryRun, now, overlay);
+          outcome = processOrderRecordInMemory(
+            options.workspaceId,
+            sourceId,
+            item,
+            item.record,
+            cdpEnabled,
+            dryRun,
+            nowIso,
+            prefetch,
+            queue,
+          );
         }
         if (outcome === "created") created += 1;
         else if (outcome === "updated") updated += 1;
         else if (outcome === "skippedStale") skippedStale += 1;
         else skippedDeleted += 1;
+      }
+
+      if (!dryRun) {
+        await flushCanonicalBatchWrites(txDb, options.workspaceId, sourceId, cdpEnabled, nowIso, queue);
       }
     });
   }

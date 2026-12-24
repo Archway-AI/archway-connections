@@ -1,0 +1,29 @@
+{
+  "name": "02-eu-207-partial",
+  "description": "EU region. Two events in one batch; Customer.io answers 207 naming batch_index 1, which drops, while entry 0 is accepted. Email is the identifier when there is no user id. Response body is synthetic, shaped like the documented 207 answer.",
+  "sources": [
+    {
+      "url": "https://docs.customer.io/api/track/#operation/batch",
+      "retrievedOn": "2026-12-23",
+      "note": "EU host track-eu.customer.io; 207 {errors:[{batch_index, reason, field, message}]} names rejected entries. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": { "region": "eu" },
+  "credentials": { "site_id": "site_fake_0002", "api_key": "cio_fake_api_key_0002" },
+  "events": [
+    { "event_id": "login_evt_0001", "event_name": "user_logged_in", "occurred_at": "2026-12-06T11:59:00Z", "traits": { "email": "a@example.com" } },
+    { "event_id": "login_evt_0002", "event_name": "user_logged_in", "occurred_at": "2026-12-06T11:59:00Z", "traits": { "email": "b@example.com" } }
+  ],
+  "expect": {
+    "map": [
+      { "kind": "item", "vendorEventName": "user_logged_in", "matchInputs": ["email"] },
+      { "kind": "item", "vendorEventName": "user_logged_in", "matchInputs": ["email"] }
+    ],
+    "requests": [{ "method": "POST", "url": "https://track-eu.customer.io/api/v2/batch" }]
+  },
+  "responses": [
+    { "status": 207, "body": { "errors": [{ "batch_index": 1, "reason": "invalid", "field": "identifiers.email", "message": "b@example.com is suppressed" }] } }
+  ],
+  "outcomes": [{ "ok": true }, { "ok": false, "class": "drop" }]
+}

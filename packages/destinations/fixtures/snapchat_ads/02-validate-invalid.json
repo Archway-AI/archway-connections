@@ -1,0 +1,25 @@
+{
+  "name": "02-validate-invalid",
+  "description": "testMode posts to /events/validate. A 200 answer with status INVALID fails the item and drops it. The response body is synthetic.",
+  "sources": [
+    {
+      "url": "https://developers.snap.com/api/marketing-api/Conversions-API/UsingTheAPI",
+      "retrievedOn": "2026-12-23",
+      "note": "The validate endpoint checks a payload without recording it and returns a status with a reason. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "testMode": true,
+  "config": { "pixelId": "6f0b3c2a-1d4e-4f5a-9b8c-7d6e5f4a3b2c" },
+  "credentials": { "access_token": "snap_fake_capi_token_0002" },
+  "events": [
+    { "event_id": "signup_evt_0002", "event_name": "sign_up", "occurred_at": "2026-12-06T11:59:00Z", "traits": { "email": "b@example.com" } }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "SIGN_UP", "matchInputs": ["em"] }],
+    "requests": [{ "method": "POST", "url": "https://tr.snapchat.com/v3/6f0b3c2a-1d4e-4f5a-9b8c-7d6e5f4a3b2c/events/validate" }]
+  },
+  "responses": [{ "status": 200, "body": { "status": "INVALID", "reason": "event_time is outside the accepted window" } }],
+  "outcomes": [{ "ok": false, "class": "drop" }],
+  "dryRun": false
+}

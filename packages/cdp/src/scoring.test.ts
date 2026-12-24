@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
-  buildScoringReference, MAX_SCORING_ROWS, SCORE_KEYS, scoreProfilesBatch, scoreProfilesReference, scoreProfilesWithReference,
+  buildScoringReference, createCohortScorer, MAX_CALIBRATION_ROWS, MAX_COHORT_ROWS, MAX_SCORING_ROWS, SCORE_KEYS,
+  scoreProfilesBatch, scoreProfilesReference, scoreProfilesWithReference,
 } from "./scoring.ts";
-import type { ScoringFeatures, ScoringModel } from "./scoring.ts";
+import type { CohortScorer, ProfileScore, ScoringFeatures, ScoringModel } from "./scoring.ts";
 
 const model: ScoringModel = { r: 2, alpha: 15, a: 1, b: 1, p: 4, q: 3, gamma: 10 };
 
@@ -153,4 +154,104 @@ test("bounds WASM input and validates the whole frame before scoring", () => {
   assert.equal(score(3), 0);
   assert.throws(() => scoreProfilesBatch(new Array(MAX_SCORING_ROWS + 1)), RangeError);
   assert.throws(() => scoreProfilesReference(new Array(MAX_SCORING_ROWS + 1)), RangeError);
+});
+
+function cohortFixture(i: number): ScoringFeatures {
+  // A fixed LCG gives a repeatable, unsorted cohort with many ties and many non-buyers.
+  let seed = (i * 2654435761 + 1013904223) >>> 0;
+  const next = (modulus: number) => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed % modulus;
+  };
+  const orders = next(7);
+  const hours = Array<number>(24).fill(0);
+  hours[next(24)] = next(9);
+  return {
+    rfm: { recencyDays: orders > 0 ? next(400) : Infinity, frequencyCount: orders, monetaryNet: orders * next(9000) },
+    clv: { frequency: Math.max(0, orders - 1), recency: next(200), age: 200 + next(300), monetaryAvg: next(9000) },
+    engagement: { verifiedOpens: next(5) / 3, humanClicks: next(3) / 4, sessions: next(4) / 5, purchases: orders / 6 },
+    localHours: hours,
+  };
+}
+
+function runCohort(scorer: CohortScorer, rows: readonly ScoringFeatures[], chunk: number) {
+  for (let start = 0; start < rows.length; start += chunk) scorer.push(rows.slice(start, start + chunk));
+  const calibration = scorer.calibrate();
+  const scores: ProfileScore[] = [];
+  for (let start = 0; start < rows.length; start += chunk) scores.push(...scorer.score(rows.slice(start, start + chunk)));
+  return { calibration, scores };
+}
+
+function assertParity(actual: readonly ProfileScore[], expected: readonly ProfileScore[]) {
+  assert.equal(actual.length, expected.length);
+  let maxError = 0;
+  actual.forEach((score, i) => {
+    const other = expected[i]!;
+    for (const key of Object.keys(score) as (keyof ProfileScore)[]) {
+      const [a, b] = [score[key], other[key]];
+      if (typeof a === "number" && typeof b === "number" && !/^(rfm|bestLocalHour)/.test(key)) {
+        maxError = Math.max(maxError, Math.abs(a - b));
+        assert.ok(Math.abs(a - b) <= 1e-9, `${i}.${key}: ${a} != ${b}`);
+      } else if (Array.isArray(a) && Array.isArray(b)) {
+        a.forEach((value, h) => assert.ok(Math.abs(value - b[h]!) <= 1e-9, `${i}.${key}[${h}]`));
+      } else {
+        assert.equal(a, b, `${i}.${key}`);
+      }
+    }
+  });
+  return maxError;
+}
+
+test("a 25,000-profile cohort scores in 10,000-profile WASM chunks within 1e-9 of the TypeScript reference", () => {
+  const rows = Array.from({ length: 25_000 }, (_, i) => cohortFixture(i));
+  const wasm = runCohort(createCohortScorer(), rows, 10_000);
+  assert.equal(wasm.calibration.rows, 25_000);
+  assert.ok(wasm.calibration.fittingRows > MAX_CALIBRATION_ROWS);
+  assert.equal(wasm.calibration.calibrationRows, MAX_CALIBRATION_ROWS);
+  const reference = runCohort(createCohortScorer({ engine: "typescript" }), rows, 7_000);
+  const { model: wasmModel, ...wasmCounts } = wasm.calibration;
+  const { model: referenceModel, ...referenceCounts } = reference.calibration;
+  assert.deepEqual(wasmCounts, referenceCounts);
+  for (const key of Object.keys(model) as (keyof ScoringModel)[]) {
+    assert.ok(Math.abs(wasmModel[key] - referenceModel[key]) <= 1e-9, key);
+  }
+  const maxError = assertParity(wasm.scores, reference.scores);
+  // The same cohort chunked differently in the same engine is bit-for-bit identical.
+  assert.deepEqual(runCohort(createCohortScorer(), rows, 3_333).scores, wasm.scores);
+  console.log(`25,000-profile multi-chunk WASM/TS maximum absolute deviation (tolerance 1e-9): ${maxError}`);
+});
+
+test("multi-chunk cohorts within one batch match single-batch scoring exactly", () => {
+  const rows = Array.from({ length: 4_001 }, (_, i) => cohortFixture(i));
+  const single = scoreProfilesBatch(rows);
+  for (const chunk of [1_000, 4_001]) {
+    const chunked = runCohort(createCohortScorer(), rows, chunk);
+    assert.deepEqual(chunked.calibration.model, single.model);
+    assert.deepEqual(chunked.scores, single.scores);
+  }
+  const reference = scoreProfilesReference(rows);
+  assert.deepEqual(runCohort(createCohortScorer({ engine: "typescript" }), rows, 999).scores, reference.scores);
+  assertParity(single.scores, reference.scores);
+  const fixed = createCohortScorer();
+  fixed.push(rows);
+  assert.deepEqual(fixed.calibrate({ model }).model, scoreProfilesBatch(rows, { model }).model);
+  assert.deepEqual(fixed.score(rows), scoreProfilesBatch(rows, { model }).scores);
+});
+
+test("concurrent cohorts keep separate kernel state and enforce the two-pass order", () => {
+  const first = createCohortScorer();
+  const second = createCohortScorer();
+  const rows = Array.from({ length: 50 }, (_, i) => cohortFixture(i));
+  first.push(rows.slice(0, 25));
+  second.push(rows.slice(25));
+  first.push(rows.slice(25));
+  assert.throws(() => first.score(rows), /not calibrated/);
+  first.calibrate();
+  second.calibrate();
+  assert.throws(() => first.push(rows), /already calibrated/);
+  assert.deepEqual(first.score(rows), scoreProfilesBatch(rows).scores);
+  assert.deepEqual(second.score(rows.slice(25)), scoreProfilesBatch(rows.slice(25)).scores);
+  const reference = createCohortScorer({ engine: "typescript" });
+  assert.equal(reference.engine, "typescript");
+  assert.throws(() => reference.push(new Array(MAX_COHORT_ROWS + 1)), RangeError);
 });

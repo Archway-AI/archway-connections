@@ -25,7 +25,9 @@ import { createTestApp, createTestDb, evt, fakeAdapter, seedWorkspace } from "./
 import type { TestApp } from "./helpers.ts";
 
 const W0D_TABLES = ["commerce_products", "commerce_product_variants", "cdp_custom_object_types", "cdp_custom_object_records"] as const;
+const COMPLIANCE_TABLES = ["compliance_erasure_certificates", "compliance_erasure_fanout"] as const;
 const MIGRATION_0024_SQL = readFileSync(new URL("../migrations/0024_workspace_force_rls.sql", import.meta.url), "utf8");
+const MIGRATION_0026_SQL = readFileSync(new URL("../migrations/0026_compliance_certificates.sql", import.meta.url), "utf8");
 const ADMIN_URL = process.env.TEST_DATABASE_ADMIN_URL ?? "postgresql://postgres:dev@127.0.0.1:54418/postgres";
 
 const sqlState = (error: unknown): string | undefined => {
@@ -105,37 +107,44 @@ describe("W0-D tables under Step 2 FORCE ROW LEVEL SECURITY (PostgreSQL 18)", ()
     ctx.after(() => t.drop());
     const exists = async (table: string) => (await t.pool.query<{ r: string | null }>("SELECT to_regclass($1) AS r", [`public.${table}`])).rows[0]!.r !== null;
     for (const table of [...W0D_TABLES, "cdp_profiles"]) assert.equal(await exists(table), false, table);
-    // The journal ran 0026 here: both functions already list the W0-D tables.
-    for (const fn of ["archway_apply_workspace_rls", "archway_force_workspace_rls"]) {
-      const body = await functionBody(t.pool, fn);
-      for (const table of W0D_TABLES) assert.ok(body.includes(`'${table}'`), `${fn} lists ${table}`);
-    }
+    // The journal ran 0027 here: the apply function lists the W0-D and compliance tables, and the force function
+    // keeps 0026's generic catalog loop over every RLS-enabled public table instead of a hardcoded list.
+    const apply = await functionBody(t.pool, "archway_apply_workspace_rls");
+    for (const table of [...W0D_TABLES, ...COMPLIANCE_TABLES]) assert.ok(apply.includes(`'${table}'`), `apply lists ${table}`);
+    const force = await functionBody(t.pool, "archway_force_workspace_rls");
+    assert.match(force, /FROM pg_class c/);
+    assert.match(force, /c\.relrowsecurity = true/);
+    assert.ok(!force.includes("ARRAY["), "force function has no hardcoded table list");
     await runCdpMigrations(t.runtimeDb);
     assert.deepEqual(await rlsState(t.pool, W0D_TABLES), forcedEverywhere(W0D_TABLES));
   });
 
-  it("upgrades a CDP database at 0025 through the core journal, and runCdpMigrations then changes nothing", async (ctx) => {
+  it("upgrades a CDP database at 0026 through the core journal, and runCdpMigrations then changes nothing", async (ctx) => {
     const t = await createTestDb({ cdpEnabled: true });
     ctx.after(() => t.drop());
-    // Put the database back where upstream-main 0025 leaves it: no W0-D DDL, 0024's function bodies, 0026 not recorded.
+    // Put the database back where upstream-main 0026 leaves it: no W0-D DDL, 0024's apply body, 0026's generic force
+    // body, 0027 not recorded.
     await t.pool.query(`
       DROP TABLE cdp_custom_object_records, cdp_custom_object_types, commerce_product_variants, commerce_products;
       DROP INDEX journey_runs_enrollment_key_ux;
       ALTER TABLE journey_runs DROP COLUMN enrollment_key;
-      DELETE FROM cdp_schema_migrations WHERE name = '0026_cdp_campaigns_parity.sql';
+      DELETE FROM cdp_schema_migrations WHERE name = '0027_cdp_campaigns_parity.sql';
       DELETE FROM drizzle.__drizzle_migrations WHERE created_at = (SELECT max(created_at) FROM drizzle.__drizzle_migrations)`);
-    for (const stmt of MIGRATION_0024_SQL.split("--> statement-breakpoint")) if (stmt.trim()) await t.pool.query(stmt);
-    assert.ok(!(await functionBody(t.pool, "archway_force_workspace_rls")).includes("'commerce_products'"));
+    for (const migration of [MIGRATION_0024_SQL, MIGRATION_0026_SQL]) {
+      for (const stmt of migration.split("--> statement-breakpoint")) if (stmt.trim()) await t.pool.query(stmt);
+    }
+    assert.ok(!(await functionBody(t.pool, "archway_apply_workspace_rls")).includes("'commerce_products'"));
 
     await runMigrations(t.runtimeDb);
     assert.deepEqual(await rlsState(t.pool, W0D_TABLES), forcedEverywhere(W0D_TABLES));
+    assert.deepEqual(await rlsState(t.pool, COMPLIANCE_TABLES), forcedEverywhere(COMPLIANCE_TABLES));
     const column = await t.pool.query("SELECT 1 FROM information_schema.columns WHERE table_name = 'journey_runs' AND column_name = 'enrollment_key'");
     assert.equal(column.rowCount, 1);
 
     await runCdpMigrations(t.runtimeDb);
     await runCdpMigrations(t.runtimeDb);
     assert.deepEqual(await rlsState(t.pool, W0D_TABLES), forcedEverywhere(W0D_TABLES));
-    const recorded = await t.pool.query("SELECT 1 FROM cdp_schema_migrations WHERE name = '0026_cdp_campaigns_parity.sql'");
+    const recorded = await t.pool.query("SELECT 1 FROM cdp_schema_migrations WHERE name = '0027_cdp_campaigns_parity.sql'");
     assert.equal(recorded.rowCount, 1);
   });
 
@@ -267,7 +276,7 @@ describe("W0-D tables under Step 2 FORCE ROW LEVEL SECURITY (PostgreSQL 18)", ()
           nodes: [
             { id: "entry", type: "entry", triggerKind: "event", eventName: "start", next: "feed" },
             { id: "feed", type: "send_message", channel: "in_app_feed", templateVersionId: "tv_feed", next: "sms" },
-            { id: "sms", type: "send_message", channel: "sms", templateVersionId: "tv_sms", next: null },
+            { id: "sms", type: "send_message", channel: "sms", templateVersionId: randomUUID(), next: null },
           ],
         });
         const runs: { ws: string; profile: string; runId: string }[] = [];
@@ -421,7 +430,7 @@ describe("W0-D tables under Step 2 FORCE ROW LEVEL SECURITY (PostgreSQL 18)", ()
       for (const channel of ["email", "sms", "push"] as const) {
         const res = await port.send({
           workspaceId: "w1", journeyId: "j1", journeyRunId: "r1", nodeId: `n_${channel}`, profileId: "p1", channel,
-          templateVersionId: "tv", idempotencyKey: `k_${channel}`, contextVars: { subject: "secret subject", body: "secret body" },
+          templateVersionId: "tv", idempotencyKey: `k_${channel}`, contextVars: { subject: "secret subject", title: "secret title", body: "secret body" },
         });
         assert.deepEqual(res, { sendId: `dry_run:k_${channel}`, status: "sent" });
       }

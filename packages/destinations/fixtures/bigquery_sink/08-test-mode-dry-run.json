@@ -1,0 +1,59 @@
+{
+  "name": "test mode is a dry run: no request",
+  "sources": [
+    {
+      "url": "https://cloud.google.com/bigquery/docs/reference/rest/v2/tabledata/insertAll",
+      "retrievedOn": "2026-12-23",
+      "note": "insertAll request (skipInvalidRows, ignoreUnknownValues, rows[].insertId/json) and response (insertErrors[].index/errors[].reason)"
+    },
+    {
+      "url": "https://cloud.google.com/bigquery/docs/error-messages",
+      "retrievedOn": "2026-12-23",
+      "note": "reasons: invalid 400, accessDenied 403, rateLimitExceeded 403, backendError 5xx, stopped"
+    }
+  ],
+  "config": {
+    "projectId": "acme-analytics",
+    "datasetId": "archway",
+    "tableId": "events"
+  },
+  "credentials": {
+    "access_token": "ya29.fixture_access_token_0123456789"
+  },
+  "testMode": true,
+  "tenantId": "0198a000-0000-7000-8000-000000000001",
+  "events": [
+    {
+      "event_id": "evt_page_0001",
+      "event_name": "page_view",
+      "type": "page",
+      "occurred_at": "2026-12-06T10:05:00Z",
+      "identity": {
+        "instance_id": "cid_2"
+      },
+      "context": {
+        "page_url": "https://shop.example.com/",
+        "page_path": "/"
+      },
+      "consent": {
+        "scope": "analytics"
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "page_view"
+      }
+    ],
+    "requests": []
+  },
+  "responses": [],
+  "outcomes": [
+    {
+      "ok": true
+    }
+  ],
+  "dryRun": true
+}

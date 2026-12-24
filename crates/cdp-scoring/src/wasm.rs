@@ -3,108 +3,232 @@
 use super::*;
 use std::sync::Mutex;
 
+/// Rows in one input frame. Larger cohorts stream through `cohort_push` in frames of this size.
 const MAX_ROWS: usize = 20_000;
+const MAX_COHORT_ROWS: usize = 250_000;
 const IN_HEADER: usize = 8;
 const IN_WIDTH: usize = 35;
 const OUT_HEADER: usize = 7;
-const OUT_WIDTH: usize = 37;
+const OUT_WIDTH: usize = 36;
+const LIFT_IN: usize = 9;
+const LIFT_OUT: usize = 23;
 
-struct Buffers {
-    input: Vec<f64>,
-    output: Vec<f64>,
+enum Session {
+    Idle,
+    Building(CohortBuilder),
+    Ready(Cohort),
 }
 
-static BUFFERS: Mutex<Buffers> = Mutex::new(Buffers {
+struct State {
+    input: Vec<f64>,
+    output: Vec<f64>,
+    session: Session,
+    lift_input: [f64; LIFT_IN],
+    lift_output: [f64; LIFT_OUT],
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
     input: Vec::new(),
     output: Vec::new(),
+    session: Session::Idle,
+    lift_input: [0.; LIFT_IN],
+    lift_output: [0.; LIFT_OUT],
 });
+
+fn frame(state: &State, rows: usize) -> Option<Vec<ProfileFeatures>> {
+    if rows > MAX_ROWS || state.input.len() != IN_HEADER + rows * IN_WIDTH {
+        return None;
+    }
+    Some(
+        state.input[IN_HEADER..]
+            .chunks_exact(IN_WIDTH)
+            .map(|values| ProfileFeatures {
+                rfm: RfmFeatures {
+                    recency_days: values[0],
+                    frequency_count: values[1],
+                    monetary_net: values[2],
+                },
+                clv: ClvFeatures {
+                    frequency: values[3],
+                    recency: values[4],
+                    age: values[5],
+                    monetary_avg: values[6],
+                },
+                engagement: EngagementFeatures {
+                    verified_opens: values[7],
+                    human_clicks: values[8],
+                    sessions: values[9],
+                    purchases: values[10],
+                },
+                local_hours: values[11..].try_into().unwrap(),
+            })
+            .collect(),
+    )
+}
+
+/// Header slot 0 selects calibration (0) or the model in slots 1 to 7 (1).
+fn header_model(state: &State) -> Option<Option<Model>> {
+    match state.input.first() {
+        Some(0.) => Some(None),
+        Some(1.) => Some(Some(Model::from_array(
+            state.input[1..IN_HEADER].try_into().unwrap(),
+        ))),
+        _ => None,
+    }
+}
+
+fn write_scores(output: &mut Vec<f64>, model: Model, scores: &[ProfileScore]) -> *const f64 {
+    output.clear();
+    output.reserve(OUT_HEADER + scores.len() * OUT_WIDTH);
+    output.extend_from_slice(&model.as_array());
+    for s in scores {
+        output.extend_from_slice(&[
+            f64::from(s.rfm.recency),
+            f64::from(s.rfm.frequency),
+            f64::from(s.rfm.monetary),
+            f64::from(s.rfm.segment as u8),
+            s.clv.p_alive,
+            s.clv.predicted_orders_90d,
+            s.clv.predicted_clv_365d,
+            s.clv.expected_next_order_days.unwrap_or(-1.),
+            s.engagement.score_0_100,
+            f64::from(s.engagement.status as u8),
+            s.send_time.best_local_hour as f64,
+            s.send_time.confidence_0_1,
+        ]);
+        output.extend_from_slice(&s.send_time.distribution);
+    }
+    output.as_ptr()
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn scoring_input(rows: usize) -> *mut f64 {
-    let mut buffers = BUFFERS.lock().unwrap();
-    buffers.input.clear();
-    buffers.output.clear();
+    let mut state = STATE.lock().unwrap();
+    state.input.clear();
+    state.output.clear();
     if rows > MAX_ROWS {
         return std::ptr::null_mut();
     }
-    buffers.input.resize(IN_HEADER + rows * IN_WIDTH, 0.);
-    buffers.input.as_mut_ptr()
+    state.input.resize(IN_HEADER + rows * IN_WIDTH, 0.);
+    state.input.as_mut_ptr()
+}
+
+/// Scores one frame as a whole cohort.
+#[unsafe(no_mangle)]
+pub extern "C" fn score_profiles(rows: usize) -> *const f64 {
+    let state = &mut *STATE.lock().unwrap();
+    let (Some(features), Some(model)) = (frame(state, rows), header_model(state)) else {
+        return std::ptr::null();
+    };
+    let (model, scores) = super::score_profiles(&features, model);
+    write_scores(&mut state.output, model, &scores)
+}
+
+/// Starts pass one of a chunked cohort, discarding any earlier cohort.
+#[unsafe(no_mangle)]
+pub extern "C" fn cohort_begin() -> u32 {
+    STATE.lock().unwrap().session = Session::Building(CohortBuilder::default());
+    1
+}
+
+/// Adds the current frame to the cohort. A rejected frame ends the cohort.
+#[unsafe(no_mangle)]
+pub extern "C" fn cohort_push(rows: usize) -> u32 {
+    let state = &mut *STATE.lock().unwrap();
+    let features = frame(state, rows);
+    match (&mut state.session, features) {
+        (Session::Building(builder), Some(features))
+            if builder.rows() + features.len() <= MAX_COHORT_ROWS =>
+        {
+            builder.push(&features);
+            1
+        }
+        _ => {
+            state.session = Session::Idle;
+            0
+        }
+    }
+}
+
+/// Ends pass one. Returns the model, then the cohort, fitting and calibration row counts.
+#[unsafe(no_mangle)]
+pub extern "C" fn calibrate_from_sample() -> *const f64 {
+    let state = &mut *STATE.lock().unwrap();
+    let model = header_model(state);
+    let session = std::mem::replace(&mut state.session, Session::Idle);
+    let (Session::Building(builder), Some(model)) = (session, model) else {
+        return std::ptr::null();
+    };
+    let cohort = builder.finish(model);
+    state.output.clear();
+    state.output.extend_from_slice(&cohort.model.as_array());
+    state.output.extend_from_slice(&[
+        cohort.rows as f64,
+        cohort.fitting_rows as f64,
+        cohort.calibration_rows as f64,
+    ]);
+    state.session = Session::Ready(cohort);
+    state.output.as_ptr()
+}
+
+/// Pass two: scores the current frame against the calibrated cohort.
+#[unsafe(no_mangle)]
+pub extern "C" fn score_profiles_with_model(rows: usize) -> *const f64 {
+    let state = &mut *STATE.lock().unwrap();
+    let (Session::Ready(cohort), Some(features)) = (&state.session, frame(state, rows)) else {
+        return std::ptr::null();
+    };
+    let scores = cohort.score(&features);
+    let model = cohort.model;
+    write_scores(&mut state.output, model, &scores)
+}
+
+/// Treatment then holdout as (profiles, converters, net revenue, net revenue variance), then the
+/// minimum profiles per arm.
+#[unsafe(no_mangle)]
+pub extern "C" fn holdout_lift_input() -> *mut f64 {
+    STATE.lock().unwrap().lift_input.as_mut_ptr()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn score_profiles(rows: usize) -> *const f64 {
-    let mut buffers = BUFFERS.lock().unwrap();
-    if rows > MAX_ROWS || buffers.input.len() != IN_HEADER + rows * IN_WIDTH {
-        return std::ptr::null();
-    }
-    let input = &buffers.input;
-    let (mut rfm, mut clv, mut engagement, mut histograms) = (
-        Vec::with_capacity(rows),
-        Vec::with_capacity(rows),
-        Vec::with_capacity(rows),
-        Vec::with_capacity(rows),
-    );
-    let mut prior = [0.; 24];
-    for values in input[IN_HEADER..].chunks_exact(IN_WIDTH) {
-        rfm.push(RfmFeatures {
-            recency_days: values[0],
-            frequency_count: values[1],
-            monetary_net: values[2],
-        });
-        clv.push(ClvFeatures {
-            frequency: values[3],
-            recency: values[4],
-            age: values[5],
-            monetary_avg: values[6],
-        });
-        engagement.push(EngagementFeatures {
-            verified_opens: values[7],
-            human_clicks: values[8],
-            sessions: values[9],
-            purchases: values[10],
-        });
-        let histogram: [f64; 24] = values[11..].try_into().unwrap();
-        for (sum, &events) in prior.iter_mut().zip(&histogram) {
-            *sum += bounded_positive(events, 1e6);
-        }
-        histograms.push(histogram);
-    }
-    let fitting_cohort: Vec<_> = clv
-        .iter()
-        .zip(&rfm)
-        .filter_map(|(clv, rfm)| (rfm.frequency_count >= 1.).then_some(*clv))
-        .collect();
-    let model = match input[0] {
-        0. => calibrate(&fitting_cohort),
-        1. => Model::from_array(input[1..IN_HEADER].try_into().unwrap()).normalized(),
-        _ => return std::ptr::null(),
+pub extern "C" fn compute_holdout_lift() -> *const f64 {
+    let state = &mut *STATE.lock().unwrap();
+    let v = state.lift_input;
+    let arm = |i: usize| ArmStats {
+        profiles: v[i],
+        converters: v[i + 1],
+        net_revenue: v[i + 2],
+        net_revenue_variance: v[i + 3],
     };
-
-    let rfm = score_rfm_batch(&rfm);
-    let clv = score_clv_bgnbd_batch(&clv, model);
-    let engagement = score_engagement_sunset_batch(&engagement);
-    let send = score_send_time_affinity_batch(&histograms, prior);
-    buffers.output.clear();
-    buffers.output.reserve(OUT_HEADER + rows * OUT_WIDTH);
-    buffers.output.extend_from_slice(&model.as_array());
-    for (((r, c), e), h) in rfm.into_iter().zip(clv).zip(engagement).zip(send) {
-        buffers.output.extend_from_slice(&[
-            f64::from(r.recency),
-            f64::from(r.frequency),
-            f64::from(r.monetary),
-            f64::from(r.segment as u8),
-            c.p_alive,
-            c.predicted_orders_90d,
-            c.predicted_clv_365d,
-            c.expected_next_order_days.unwrap_or(-1.),
-            e.score_0_100,
-            f64::from(e.status as u8),
-            h.best_local_hour as f64,
-            h.confidence_0_1,
-        ]);
-        buffers.output.extend_from_slice(&h.distribution);
-        // Appended last so the existing column offsets stay put.
-        buffers.output.push(c.predicted_aov);
-    }
-    buffers.output.as_ptr()
+    let l = super::compute_holdout_lift(arm(0), arm(4), v[8]);
+    let n = |value: Option<f64>| value.unwrap_or(f64::NAN);
+    let low = |ci: Option<(f64, f64)>| ci.map_or(f64::NAN, |c| c.0);
+    let high = |ci: Option<(f64, f64)>| ci.map_or(f64::NAN, |c| c.1);
+    let flag = |value: bool| if value { 1. } else { 0. };
+    state.lift_output = [
+        n(l.treatment_conversion_rate),
+        n(l.holdout_conversion_rate),
+        n(l.conversion_lift),
+        n(l.conversion_relative_lift_pct),
+        low(l.conversion_ci95),
+        high(l.conversion_ci95),
+        n(l.conversion_z),
+        n(l.conversion_p_value),
+        flag(l.conversion_significant),
+        n(l.treatment_revenue_per_user),
+        n(l.holdout_revenue_per_user),
+        n(l.revenue_per_user_lift),
+        n(l.revenue_per_user_relative_lift_pct),
+        low(l.revenue_per_user_ci95),
+        high(l.revenue_per_user_ci95),
+        n(l.revenue_per_user_t),
+        n(l.revenue_per_user_df),
+        n(l.revenue_per_user_p_value),
+        flag(l.revenue_per_user_significant),
+        n(l.incremental_net_revenue),
+        low(l.incremental_net_revenue_ci95),
+        high(l.incremental_net_revenue_ci95),
+        flag(l.insufficient_sample),
+    ];
+    state.lift_output.as_ptr()
 }

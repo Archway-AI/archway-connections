@@ -6,7 +6,7 @@
 | Worktree | `/Users/archwayai/Projects/worktrees/connections-rc-rebased` |
 | Branch | `feat/connections-cdp-campaigns-parity-rc` (not pushed) |
 | Start | `af5b0a0` |
-| Upstream merged | `upstream-main` = `38123e15` (11 commits since merge base `597ce43`) |
+| Upstream merged | `upstream-main` = `38123e15` (11 commits since merge base `597ce43`), then `c6458d30` (#52, #53; see the final section) |
 | Commits added | `cb58fa0` merge commit, `e10d4a1` feat(cdp) |
 | Database | PostgreSQL 18.7 (Homebrew), native, `127.0.0.1:54418`. Server `TimeZone` = `America/Chicago` |
 | Tooling | node v26.15.0, pnpm 11.6.0 |
@@ -129,12 +129,71 @@ The first diagnostic run, mid-reconcile, had 34 failures: 4 W0-D RLS/fixture fai
 
 The skipped test is the same ClickHouse one described above. Not re-run live against Campaigns from this session: the wire shape is checked against the schema in a Campaigns worktree (`campaigns-rc-rebased`), not by a live POST.
 
+## Final RC convergence with upstream-main `c6458d30` (#52 Connections 10x, #53 UNNEST NDJSON)
+
+Start `d78ae1b`. `git merge --no-ff upstream-main` (`c6458d30`, merge base `38123e15`) conflicted in six files.
+
+| File | Resolution |
+|---|---|
+| `crates/cdp-scoring/src/wasm.rs`, `packages/cdp/wasm/archway_cdp_scoring.wasm` | Upstream's, byte-identical (250k cohort session, `compute_holdout_lift`, 36-wide output frame). See "WASM not rebuilt" below |
+| `packages/cdp/src/scoring.ts` | Upstream's base (`createCohortScorer`, exact `RankSketch` quintiles already clamped to 1-5, stratified calibration sample, holdout lift re-export). Added W0-D: `predicted_aov` in `SCORE_KEYS` and `ProfileScore`, a shared `expectedSpend` used by the TS path and derived on the WASM path from the model the kernel returns, and the W0-D reference API (`buildScoringReference`, `scoreProfilesWithReference`, `quintileAmong` with its `[1, 5]` clamp) on upstream's key functions |
+| `packages/cdp/src/scoring.test.ts` | Union of both import lists. Both sides' tests run unchanged |
+| `packages/server/src/cdp/scores.ts` | Upstream's two-pass exact chunked scorer (keyset chunks, `chunkSize`/`maxProfiles`/`incrementalSince`, currency resolved once per workspace), plus the `predicted_aov` trait |
+| `packages/server/migrations/meta/_journal.json` | Upstream `0026_compliance_certificates` kept at `idx 21 / 1798171200000`. Added `0027_cdp_campaigns_parity` at `idx 22 / 1798257600000` |
+
+`admin-crud.ts`, `cohort-sync.ts`, `ingest.ts` and `lifecycle.ts` auto-merged. Typecheck found one merge interaction: upstream's new `lift-routes.ts` narrows `Recipient` on `"not_found"` and then `"erased"`, and W0-D's single `"erased" | "not_found"` variant could not narrow that way. W0-D's `Recipient` now has the two as separate variants. Upstream's code is unchanged.
+
+**Chunked scoring.** W0-D's server chunking (calibrate on the 20,000 profiles with the smallest md5, rank chunks against that sample) is replaced by upstream's exact cohort scorer. Upstream ranks every chunk against the whole cohort, so scores do not depend on the chunk size. The two W0-D server tests were rewritten for upstream's `chunkSize` option and now assert chunk-size invariance and `predicted_aov` on every chunk. **Tradeoff:** a workspace above 250,000 eligible profiles now gets `scoring_cohort_too_large`, as on upstream-main. The W0-D sample path had no limit. The sample-reference functions stay exported from `@archwayai/connections-cdp` for any caller that needs unbounded size.
+
+**WASM not rebuilt.** This session could not run `cargo` (the command needed an approval prompt, and this run is non-interactive). So the binary is upstream's, and `wasm.rs` matches it. `predicted_aov` stays in the Rust crate (`clv.rs` and its tests). The Node wrapper computes it with the crate's exact expression from the kernel's returned model, because AOV depends only on the model and the row's CLV inputs. WASM/TS parity tests pass (max deviation 4.4e-16, and 3.6e-12 on the 25,000-profile chunked cohort). The Rust crate tests were not run.
+
+**Migration `0027_cdp_campaigns_parity.sql`** (was `0026_cdp_campaigns_parity.sql`, `git mv`). References updated in `client.ts`, `consent-channels.ts`, `cdp-optional-upgrade.test.ts` and `w0d-rls-isolation.test.ts`. `0026_compliance_certificates.sql` is byte-identical to upstream.
+- `archway_apply_workspace_rls()`: every 0024 table, plus `compliance_erasure_certificates`, `compliance_erasure_fanout`, `commerce_products`, `commerce_product_variants`, `cdp_custom_object_types` and `cdp_custom_object_records`.
+- `archway_force_workspace_rls()`: 0026's generic `pg_class` loop over every `relrowsecurity = true` table in `public`, with the same body. No hardcoded array.
+- The file still ends with `SELECT public.archway_apply_workspace_rls();` and `SELECT public.archway_force_workspace_rls();`.
+- `w0d-rls-isolation.test.ts` now checks that the force function is the catalog loop (no `ARRAY[`). The upgrade test starts from an upstream-main 0026 database (0024 then 0026 replayed, 0027 unrecorded), and checks that both W0-D and compliance tables come out forced. Two other tests had hardcoded counts: `compliance-certificates.test.ts` hardcoded 22 journal entries and now reads the journal, and `scoring-lift.test.ts` hardcoded 13 score keys and now uses `SCORE_KEYS.length`.
+
+### No placeholder SMS or push text (`campaigns-channel-port.ts`)
+
+Checked against Campaigns' current `JourneyChannelSendBodySchema` (`campaigns-rc-rebased`, `packages/runtime/src/http-api.ts:318`). It now accepts an SMS without `body`, or a push without `title`/`body`, when `template_version_id` (a UUID) is given. It renders the stored template with `trigger_props`.
+
+- `"Update from your store"` is gone from SMS and push.
+- SMS: `body` = trimmed `body`, else `message`, at most 1600, sent only when present. `media_urls` as before (at most 10 http(s) URLs of at most 2048).
+- Push: `title` (at most 200), `body`/`message` (at most 2000) and `deep_link` (at most 2048), each sent only when present. **Choice:** a `deep_link` over 2048 is dropped, not cut, because a truncated link opens the wrong place.
+- `trigger_props` = the context vars without `__`-prefixed engine keys, on SMS and push when non-empty.
+- Fail closed (`{ sendId: idempotencyKey, status: "skipped" }`, no Campaigns call, also under dry run and when unconfigured):
+  - SMS with no body and no UUID `templateVersionId`.
+  - Push with no UUID template and not both title and body. **Choice:** stricter than "no text at all" because Campaigns rejects a template-less push missing either field.
+- **Choice:** a non-UUID `templateVersionId` is no longer sent on SMS or push, because Campaigns returns 400 for it even when a body is present. Email is unchanged.
+- Not changed: the email `subject` fallback `"Update from your store"` (outside this task's SMS/push scope).
+
+Tests (`cdp-journey-runtime.test.ts`, suite `Campaigns channel port`):
+1. Explicit `body`/`message` sent, trimmed and capped. Media filtering, including the 10-URL and 2048-character limits.
+2. No body plus UUID template: no `body`/`title`, `template_version_id` and `trigger_props` (`coupon_code`) sent, no `__` keys, no placeholder anywhere.
+3. No text and no UUID template: `skipped`, zero fetches. Also covers half a push, link-only, dry run and unconfigured.
+4. Push `title` 200, `body` 2000, a 2048-character `deep_link` kept, a 2049-character one dropped.
+
+`w0d-rls-isolation.test.ts`: the SMS journey node now uses a UUID template, and the dry-run push carries a title.
+
+### Verification (final tree, native PG18 `127.0.0.1:54418`)
+
+| Command | Result |
+|---|---|
+| `pnpm typecheck` | `$ tsc -p tsconfig.json`, exit 0, no diagnostics |
+| `pnpm lint` | `$ eslint .`, exit 0, no findings |
+| `pnpm test` | exit 0: `ℹ tests 3546` · `ℹ suites 486` · `ℹ pass 3545` · `ℹ fail 0` · `ℹ cancelled 0` · `ℹ skipped 1` · `ℹ todo 0` · `ℹ duration_ms 572905` |
+| `node --test packages/cdp/src/scoring.test.ts packages/cdp/src/holdout-lift.test.ts` | 13/13 pass |
+
+The skipped test is the same ClickHouse one (`event-fields.test.ts`), and the same three ClickHouse suites are skipped. An earlier full run, made while I ran other PG suites in parallel, had one failure: `worker-ops.test.ts` circuit breaker, "a probe is one row" (9 !== 1). That file and `worker.ts` are byte-identical to upstream. It passed 12/12 alone and passed in the clean final run above. This looks like a timing flake under load.
+
 ## Blockers
 
 None for this scope.
 
 ## Remaining owner actions
 
-1. Review and push `feat/connections-cdp-campaigns-parity-rc` (head includes `edb6794`) and open or refresh the PR from the Studio under the devex-pr-run / cmux workflow. This host does no GitHub PR operations.
-2. Optional: run the suite with ClickHouse up (`docker compose up -d clickhouse`) or let CI run it, to exercise the one skipped test and three skipped suites.
-3. Deploy note: on a live upgrade, the core migrator applies 0026 and forces RLS on the four W0-D tables right away. Runtime code needs no other change. `setup-app-role.sql` should be re-run after migrating so `connections_runtime` gets DML grants on the new tables (it loops over `pg_tables`).
+1. Rebuild the WASM with the documented `cargo` commands (`docs/scoring.md`) and run `cargo test` for `crates/cdp-scoring`. This host's session could not run cargo. Expected: the binary is unchanged in behavior, because the frame stays 36 wide.
+2. Review and push `feat/connections-cdp-campaigns-parity-rc` and open or refresh the PR from the Studio under the devex-pr-run / cmux workflow. This host does no GitHub PR operations.
+3. Optional: run the suite with ClickHouse up, or let CI run it, for the one skipped test and three skipped suites.
+4. Deploy note: the core migrator applies `0027` on upgrade. A database that ran this branch's old `0026_cdp_campaigns_parity.sql` re-runs the idempotent `0027` once, under its new name, in `runCdpMigrations`. Re-run `setup-app-role.sql` after migrating.
+5. Decide whether workspaces above 250,000 profiles need the sample-reference scoring path wired back in as a fallback.

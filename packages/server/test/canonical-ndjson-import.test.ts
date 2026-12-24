@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomUUID, sign as signBytes } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, sign as signBytes } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import {
   ga4Adapter,
@@ -1104,6 +1104,222 @@ describe("POST /v1/import/canonical-ndjson (CDP enabled)", () => {
     const planText = planRes.rows.map((r) => r["QUERY PLAN"]).join("\n");
     assert.match(planText, /Index Scan.*cdp_identities_pkey|Index Only Scan.*cdp_identities_pkey/);
     assert.doesNotMatch(planText, /Seq Scan on cdp_identities/);
+
+    // Priority precedence: a legacy mixed-case UUID customer_id (priority 10) must win over an exact email match (priority 20) on a different profile.
+    const uuidProfileId = randomUUID();
+    const emailProfileId = randomUUID();
+    const mixedPrefUuid = "11223344-AaBb-4CcD-8EeF-556677889900";
+    const prefEmail = "precedence-uuid@northwind.example";
+    const prefEmailHash = createHash("sha256").update(prefEmail, "utf8").digest("hex");
+    await t.db.execute(
+      sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, traits_cache, created_at, updated_at)
+          VALUES (${wsA.workspaceId}::uuid, ${uuidProfileId}::uuid, '{}'::jsonb, '{}'::jsonb, '2026-09-01T00:00:00Z'::timestamptz, '2026-09-01T00:00:00Z'::timestamptz),
+                 (${wsA.workspaceId}::uuid, ${emailProfileId}::uuid, '{}'::jsonb, '{}'::jsonb, '2026-09-01T00:00:00Z'::timestamptz, '2026-09-01T00:00:00Z'::timestamptz)`,
+    );
+    await t.db.execute(
+      sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at, source_event_id)
+          VALUES (${wsA.workspaceId}::uuid, 'customer_id', ${mixedPrefUuid}, ${uuidProfileId}::uuid, 10, '2026-09-01T00:00:00Z'::timestamptz, '2026-09-01T00:00:00Z'::timestamptz, 'legacy_uuid_seed'),
+                 (${wsA.workspaceId}::uuid, 'email_hash', ${prefEmailHash}, ${emailProfileId}::uuid, 20, '2026-09-01T00:00:00Z'::timestamptz, '2026-09-01T00:00:00Z'::timestamptz, 'exact_email_seed')`,
+    );
+
+    const prefRes = await t.call("POST", "/v1/import/canonical-ndjson", {
+      key: wsA.writeKey,
+      body: {
+        records: [
+          makeCustomer({
+            external_id: mixedPrefUuid.toLowerCase(),
+            email: prefEmail,
+            first_name: "UuidWins",
+            source_updated_at: "2026-10-12 00:00:00+00",
+          }),
+        ],
+      },
+    });
+    assert.equal(prefRes.status, 200, prefRes.text);
+    assert.equal(prefRes.json.created, 0);
+    assert.equal(prefRes.json.updated, 1);
+    const uuidProfileAfter = await t.db.execute<{ first_name: string | null }>(
+      sql`SELECT attributes ->> 'first_name' AS first_name FROM cdp_profiles
+          WHERE workspace_id = ${wsA.workspaceId}::uuid AND profile_id = ${uuidProfileId}::uuid`,
+    );
+    assert.equal(uuidProfileAfter.rows[0]?.first_name, "UuidWins", "higher-priority mixed-case UUID must beat lower-priority exact email");
+    const emailProfileAfter = await t.db.execute<{ first_name: string | null }>(
+      sql`SELECT attributes ->> 'first_name' AS first_name FROM cdp_profiles
+          WHERE workspace_id = ${wsA.workspaceId}::uuid AND profile_id = ${emailProfileId}::uuid`,
+    );
+    assert.equal(emailProfileAfter.rows[0]?.first_name, null, "lower-priority email profile must not receive higher-priority UUID record");
+  });
+
+  it("imports a 600-record mixed batch (200 customers + 200 orders + 200 events) via set-based PG18 UNNEST in a fixed SQL budget with exact dryRun and replay parity", async (ctx) => {
+    const batchDb = await createTestDb({ cdpEnabled: true });
+    ctx.after(() => batchDb.drop());
+
+    const wsId = randomUUID();
+    const slug = "bulk-unnest-shop";
+    await batchDb.pool.query("INSERT INTO workspaces (id, slug, name) VALUES ($1, $2, 'Bulk Unnest Shop')", [wsId, slug]);
+
+    // Track SQL statements executed on the RLS-enforced app pool (batchDb.appPool / batchDb.pool).
+    const statements: string[] = [];
+    const instrumentPool = (pool: typeof batchDb.pool) => {
+      pool.on("connect", (client) => {
+        const orig = client.query.bind(client) as (...args: unknown[]) => unknown;
+        (client as unknown as { query: (...args: unknown[]) => unknown }).query = (...args: unknown[]) => {
+          const first = args[0];
+          statements.push(typeof first === "string" ? first : String((first as { text?: string })?.text ?? ""));
+          return orig(...args);
+        };
+      });
+    };
+    instrumentPool(batchDb.pool);
+
+    const batchApp = createApp({
+      db: batchDb.db,
+      pool: batchDb.pool,
+      adapters: {},
+      credentials: fixtureCredentials({}),
+      fetch: guardedFetch,
+      secretKey: SECRET_KEY,
+      adminKey: "bulk-unnest-admin-key",
+      cdpEnabled: true,
+      now: () => clock,
+    });
+
+    const records: Record<string, unknown>[] = [];
+    // 10 orders arriving BEFORE their customer in the same batch (tests stub profile creation -> full customer upgrade)
+    for (let i = 0; i < 10; i += 1) {
+      records.push(
+        makeOrder({
+          external_id: `bulk_ord_early_${i}`,
+          customer_external_id: `bulk_cust_${i}`,
+          email: `bulk-${i}@northwind.example`,
+          source_updated_at: "2026-10-05 10:00:00+00",
+          total_minor: 5000 + i * 100,
+        }),
+      );
+    }
+    // 190 active customers + 10 soft-deleted customers = 200 customers
+    for (let i = 0; i < 190; i += 1) {
+      records.push(
+        makeCustomer({
+          external_id: `bulk_cust_${i}`,
+          email: `bulk-${i}@northwind.example`,
+          phone: `+1555000${String(1000 + i).padStart(4, "0")}`,
+          first_name: `BulkFirst${i}`,
+          source_updated_at: "2026-10-10 12:00:00+00",
+        }),
+      );
+    }
+    for (let i = 190; i < 200; i += 1) {
+      records.push(
+        makeCustomer({
+          external_id: `bulk_cust_${i}`,
+          email: `bulk-${i}@northwind.example`,
+          is_deleted: true,
+          source_updated_at: "2026-10-10 12:00:00+00",
+        }),
+      );
+    }
+    // 190 more orders (total 200 orders, including 5 newer updates to bulk_ord_early_0..4)
+    for (let i = 10; i < 195; i += 1) {
+      records.push(
+        makeOrder({
+          external_id: `bulk_ord_${i}`,
+          customer_external_id: `bulk_cust_${i % 190}`,
+          email: `bulk-${i % 190}@northwind.example`,
+          source_updated_at: "2026-10-11 10:00:00+00",
+          total_minor: 8000 + i * 10,
+        }),
+      );
+    }
+    for (let i = 0; i < 5; i += 1) {
+      records.push(
+        makeOrder({
+          external_id: `bulk_ord_early_${i}`,
+          customer_external_id: `bulk_cust_${i}`,
+          email: `bulk-${i}@northwind.example`,
+          source_updated_at: "2026-10-12 10:00:00+00",
+          financial_status: "refunded",
+          total_minor: 0,
+        }),
+      );
+    }
+    // 200 events (190 attributed to bulk_cust_0..189 via klaviyo person_external_id + 10 unattributed)
+    for (let i = 0; i < 200; i += 1) {
+      records.push(
+        makeEvent({
+          external_id: `bulk_evt_${i}`,
+          person_external_id: i < 190 ? `bulk_cust_${i}` : null,
+          occurred_at: "2026-10-11 15:00:00+00",
+          source_updated_at: "2026-10-11 15:00:00+00",
+        }),
+      );
+    }
+
+    assert.equal(records.length, 600);
+    const ndjson = `${records.map((r) => JSON.stringify(r)).join("\n")}\n`;
+
+    // 1. Dry-run preview: fixed SQL budget & zero writes
+    statements.length = 0;
+    const dryRes = await batchApp.request(`/v1/import/canonical-ndjson?workspace=${slug}&dryRun=1`, {
+      method: "POST",
+      headers: { authorization: "Bearer bulk-unnest-admin-key", "content-type": "application/x-ndjson" },
+      body: ndjson,
+    });
+    assert.equal(dryRes.status, 200);
+    const dryJson = (await dryRes.json()) as Record<string, unknown>;
+    assert.ok(statements.length <= 16, `expected <= 16 SQL statements for 600-row dryRun, got ${statements.length}`);
+
+    // 2. Live 600-row import: fixed SQL budget & exact parity with dryRun!
+    statements.length = 0;
+    const liveRes = await batchApp.request(`/v1/import/canonical-ndjson?workspace=${slug}`, {
+      method: "POST",
+      headers: { authorization: "Bearer bulk-unnest-admin-key", "content-type": "application/x-ndjson" },
+      body: ndjson,
+    });
+    assert.equal(liveRes.status, 200);
+    const liveJson = (await liveRes.json()) as Record<string, unknown>;
+    assert.ok(statements.length <= 32, `expected <= 32 SQL statements for 600-row live import, got ${statements.length}`);
+    assert.deepEqual(liveJson, dryJson);
+    // 10 early orders created stub profiles, so bulk_cust_0..9 upgrade those 10 stubs (updated += 10)
+    // plus 5 early orders updated (updated += 5) -> created = 575, updated = 15, skippedDeleted = 10
+    assert.equal(liveJson.accepted, 600);
+    assert.equal(liveJson.created, 575);
+    assert.equal(liveJson.updated, 15);
+    assert.equal(liveJson.skippedDeleted, 10);
+    assert.equal(liveJson.skippedStale, 0);
+    assert.equal(liveJson.rejected, 0);
+
+    // Verify upgraded stub profile has full customer attributes & updated early order has status=refunded
+    const stubUpgraded = await batchDb.pool.query<{ first_name: string }>(
+      `SELECT p.attributes->>'first_name' AS first_name
+       FROM cdp_profiles p
+       JOIN cdp_identities i ON i.workspace_id = p.workspace_id AND i.profile_id = p.profile_id
+       WHERE p.workspace_id = $1::uuid AND i.id_type = 'customer_id' AND i.id_value_norm = 'bulk_cust_0'`,
+      [wsId],
+    );
+    assert.equal(stubUpgraded.rows[0]?.first_name, "BulkFirst0");
+
+    const updatedEarlyOrder = await batchDb.pool.query<{ status: string; total_minor: string }>(
+      `SELECT status, total_minor::text FROM commerce_orders WHERE workspace_id = $1::uuid AND order_id = 'bulk_ord_early_0'`,
+      [wsId],
+    );
+    assert.deepEqual(updatedEarlyOrder.rows, [{ status: "refunded", total_minor: "0" }]);
+
+    // 3. Replay all 600 rows -> 0 created, 0 updated, <= 18 SQL statements!
+    statements.length = 0;
+    const replayRes = await batchApp.request(`/v1/import/canonical-ndjson?workspace=${slug}`, {
+      method: "POST",
+      headers: { authorization: "Bearer bulk-unnest-admin-key", "content-type": "application/x-ndjson" },
+      body: ndjson,
+    });
+    assert.equal(replayRes.status, 200);
+    const replayJson = (await replayRes.json()) as Record<string, unknown>;
+    assert.ok(statements.length <= 18, `expected <= 18 SQL statements for 600-row replay, got ${statements.length}`);
+    assert.equal(replayJson.created, 0);
+    assert.equal(replayJson.updated, 0);
+    assert.equal(replayJson.skippedStale, 590);
+    assert.equal(replayJson.skippedDeleted, 10);
+    assert.equal(replayJson.rejected, 0);
   });
 });
 

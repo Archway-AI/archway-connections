@@ -13,7 +13,7 @@ import { SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
 import { currentRlsScope, runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
-import { deliveries, erasureReceipts, events, sources, workspaces } from "./db/schema.ts";
+import { deliveries, destinations, erasureReceipts, events, sources, workspaces } from "./db/schema.ts";
 import { pruneAttribution, refuseErasedEvents } from "./order-attribution.ts";
 import { DEFAULT_REPLAY_WINDOW_MS } from "./sources/engine.ts";
 import { errorFacts, errorLabel } from "./safe-error.ts";
@@ -49,6 +49,14 @@ export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETEN
     return total;
   };
   const del = async (query: ReturnType<typeof sql>): Promise<number> => (await deps.db.execute(query)).rowCount ?? 0;
+  // Backfill durable dry_run provenance onto deliveries before pruning delivery_log rows (covers legacy rows created before worker stamped last_error_class = 'dry_run').
+  await deps.db.execute(sql`UPDATE deliveries d SET last_error_class = 'dry_run'
+    WHERE d.status = 'delivered' AND d.last_error_class IS NULL
+      AND d.id IN (
+        SELECT l.delivery_id FROM delivery_log l
+        WHERE l.created_at < ${cutoff(retention.logDays)} AND l.outcome = 'dry_run'
+          AND NOT EXISTS (SELECT 1 FROM delivery_log l2 WHERE l2.delivery_id = l.delivery_id AND l2.outcome = 'delivered' AND l2.id > l.id)
+      )`);
   const log = await loop(() => del(sql`delete from delivery_log where id in (select id from delivery_log where created_at < ${cutoff(retention.logDays)} order by id limit ${batch})`));
   await loop(() => del(sql`DELETE FROM tracking_plan_violations WHERE id IN (
     SELECT id FROM tracking_plan_violations WHERE occurred_at < ${cutoff(retention.logDays)} ORDER BY occurred_at LIMIT ${batch})`));
@@ -545,6 +553,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     const lookupHashes = [...new Set([...guards.tombstoneHashes, ...erasedProfiles.map((pid) => hashKey(`profile:${pid}`))])];
     const pendingKeySet = new Set<string>(expandedKeys);
     const pendingEventIdSet = new Set<string>();
+    const pendingWarehouseSet = new Set<string>();
     if (lookupHashes.length > 0) {
       const pendingRows = await tx.db.execute<{ encrypted_payload: string }>(
         sql`SELECT DISTINCT encrypted_payload
@@ -554,9 +563,10 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       for (const row of pendingRows.rows) {
         const decoded = JSON.parse(
           unseal(String(row.encrypted_payload), deps.secretKey, { previousSecretKeys: deps.previousSecretKeys }),
-        ) as { keys?: string[]; eventIds?: string[] };
+        ) as { keys?: string[]; eventIds?: string[]; pendingWarehouses?: string[] };
         for (const k of decoded.keys ?? []) pendingKeySet.add(k);
         for (const eid of decoded.eventIds ?? []) pendingEventIdSet.add(eid);
+        for (const wh of decoded.pendingWarehouses ?? []) pendingWarehouseSet.add(wh);
       }
     }
     const allExpandedKeys = [...pendingKeySet];
@@ -700,6 +710,18 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     const blocked = o.keepOtherPeople ? erasureGuardsForKeys(workspaceId, finalExpandedKeys.filter((k) => !k.startsWith("iid:"))) : allGuards;
     const tombstoneHashes = [...new Set([...blocked.tombstoneHashes, ...erasedProfiles.map((pid) => hashKey(`profile:${pid}`))])].sort();
     const finalEventIds = [...pendingEventIdSet];
+    const currentWarehouseDests = await tx.db
+      .select({ id: destinations.id, type: destinations.type })
+      .from(destinations)
+      .where(and(eq(destinations.workspaceId, workspaceId), inArray(destinations.type, ["bigquery_sink", "snowflake_sink", "object_storage_sink"])));
+    const allPendingWarehouses = [...new Set([
+      ...pendingWarehouseSet,
+      ...currentWarehouseDests.map((wd) => `${wd.type}:${wd.id}`),
+    ])];
+    const warehouseTargets = allPendingWarehouses.map((entry) => {
+      const sep = entry.indexOf(":");
+      return { type: entry.slice(0, sep), id: entry.slice(sep + 1) };
+    });
     let sealedPayload: string | null = null;
     if (tombstoneHashes.length > 0) {
       await tx.db.execute(
@@ -708,8 +730,15 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
             FROM unnest(${pgTextArray(tombstoneHashes)}) AS t(h)
             ON CONFLICT (workspace_id, person_key_hash) DO NOTHING`,
       );
-      if ((deps.erasureSinks?.length ?? 0) > 0) {
-        sealedPayload = seal(JSON.stringify({ keys: finalExpandedKeys, eventIds: finalEventIds }), deps.secretKey);
+      if ((deps.erasureSinks?.length ?? 0) > 0 || allPendingWarehouses.length > 0) {
+        sealedPayload = seal(
+          JSON.stringify({
+            keys: finalExpandedKeys,
+            eventIds: finalEventIds,
+            ...(allPendingWarehouses.length > 0 ? { pendingWarehouses: allPendingWarehouses } : {}),
+          }),
+          deps.secretKey,
+        );
         await tx.db.execute(
           sql`INSERT INTO privacy_erasure_pending_sinks (workspace_id, key_hash, encrypted_payload, updated_at)
               SELECT ${workspaceId}::uuid, h, ${sealedPayload}, ${now.toISOString()}::timestamptz
@@ -726,6 +755,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         expandedKeys: finalExpandedKeys,
         tombstoneHashes,
         sealedPayload,
+        warehouseDests: warehouseTargets,
         cancelled: cancelledCount,
         stopped: cancelledCount - sending,
         sending,
@@ -754,6 +784,14 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
   const sinks: ErasureResult["sinks"] = {};
   for (const sink of deps.erasureSinks ?? []) {
     try { await sink.erase({ workspaceId, personKeys: done.expandedKeys, eventIds: done.eventIds, ...(o.keepOtherPeople ? { keepOtherPeople: true } : {}) }); sinks[sink.name] = { ok: true }; } catch (e) { sinks[sink.name] = { ok: false, error: safeSinkError(e) }; }
+  }
+  for (const wd of done.warehouseDests) {
+    const key = `${wd.type}:${wd.id}`;
+    if (sinks[wd.type] || sinks[key] || sinks[`warehouse:${wd.id}`]) continue;
+    sinks[key] = {
+      ok: false,
+      error: wd.type === "object_storage_sink" ? "object_storage_rewrite_pending" : "warehouse_erasure_sink_not_configured",
+    };
   }
   const status = Object.values(sinks).every((s) => s.ok) ? "completed" : "partial";
   const pgTextArrayTop = (items: readonly string[]) => sql`ARRAY[${sql.join(items.map((v) => sql`${v}`), sql`, `)}]::text[]`;

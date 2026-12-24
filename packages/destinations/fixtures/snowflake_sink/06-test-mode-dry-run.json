@@ -1,0 +1,61 @@
+{
+  "name": "test mode is a dry run: no request",
+  "sources": [
+    {
+      "url": "https://docs.snowflake.com/en/developer-guide/sql-api/reference",
+      "retrievedOn": "2026-12-23",
+      "note": "POST /api/v2/statements, bindings, 200/202/422 answers, error body code/sqlState"
+    },
+    {
+      "url": "https://docs.snowflake.com/en/developer-guide/sql-api/authenticating",
+      "retrievedOn": "2026-12-23",
+      "note": "X-Snowflake-Authorization-Token-Type: KEYPAIR_JWT, OAUTH, PROGRAMMATIC_ACCESS_TOKEN"
+    }
+  ],
+  "config": {
+    "account": "acme-prod",
+    "database": "ANALYTICS",
+    "schema": "ARCHWAY",
+    "table": "EVENTS",
+    "warehouse": "LOAD_WH"
+  },
+  "credentials": {
+    "programmatic_access_token": "pat_fixture_0123456789abcdef"
+  },
+  "testMode": true,
+  "tenantId": "0198a000-0000-7000-8000-000000000001",
+  "events": [
+    {
+      "event_id": "evt_page_0001",
+      "event_name": "page_view",
+      "type": "page",
+      "occurred_at": "2026-12-06T10:05:00Z",
+      "identity": {
+        "instance_id": "cid_2"
+      },
+      "context": {
+        "page_url": "https://shop.example.com/",
+        "page_path": "/"
+      },
+      "consent": {
+        "scope": "analytics"
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      {
+        "kind": "item",
+        "vendorEventName": "page_view"
+      }
+    ],
+    "requests": []
+  },
+  "responses": [],
+  "outcomes": [
+    {
+      "ok": true
+    }
+  ],
+  "dryRun": true
+}

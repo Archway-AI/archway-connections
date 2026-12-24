@@ -102,6 +102,10 @@ export const KNOWN_CONNECTIONS_MCP_TOOLS: ReadonlySet<string> = new Set([
   "connections_export_config",
   "connections_diff_config",
   "connections_apply_config",
+  "connections_import_segment_plan",
+  "connections_import_rudderstack_config",
+  "connections_import_elevar_config",
+  "connections_shadow_parity_report",
 ]);
 
 export const MUTATING_CONNECTIONS_MCP_TOOLS: ReadonlySet<string> = new Set([

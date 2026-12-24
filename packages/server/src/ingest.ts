@@ -30,7 +30,7 @@ import type { PoisonIdentity } from "./cdp/idr.ts";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TIMELY_BROWSER_BEFORE_MS = 24 * 3600_000;
 const TIMELY_BROWSER_AFTER_MS = 5 * 60_000;
-const PURCHASE_EVENTS = new Set(["purchase", "purchase_observed"]);
+const PURCHASE_EVENTS = new Set(["purchase", "purchase_observed", "order_completed"]);
 
 /** The public Shopify app's sources are stored and routed as on an install without the CDP, unless `shopifyAppProfiles` is set. */
 const withProfileScope = (tx: Deps, source: SourceRow): Deps =>

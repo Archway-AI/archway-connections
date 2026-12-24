@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { sql } from "drizzle-orm";
 import { computeScores } from "../src/cdp/scores.ts";
@@ -137,7 +137,7 @@ test("requires mixed-currency workspaces to choose a currency and refuses unclas
   assert.equal(refused.json.error, "unsupported_scoring_graph");
 });
 
-test("scores every profile of a workspace larger than the calibration sample and the chunk size", async (ctx) => {
+test("scores every profile of a workspace larger than the chunk size exactly as one chunk", async (ctx) => {
   const t = await createTestApp({ cdpEnabled: true });
   ctx.after(() => t.drop());
   const w = await seedWorkspace(t, { slug: "scoring-large" });
@@ -159,16 +159,12 @@ test("scores every profile of a workspace larger than the calibration sample and
     SELECT profile_id, trait_key, value_json FROM cdp_profile_computed_traits
     WHERE workspace_id = ${w.workspaceId}::uuid ORDER BY profile_id, trait_key
   `)).rows;
-  const run = (limits?: { sampleSize?: number; chunkSize?: number }) => computeScores(t.deps, w.workspaceId, { asOf }, limits);
+  const run = (chunkSize?: number) => computeScores(t.deps, w.workspaceId, { asOf, ...(chunkSize ? { chunkSize } : {}) });
 
-  // A sample below the cohort size picks the profiles with the smallest md5 of their id. With fewer than five rows
-  // calibration keeps the default transaction model, so gamma is the sample's mean repeat spend times (q - 1) / p.
-  const sampled = ids.map((id, i) => ({ key: createHash("md5").update(id).digest("hex"), spend: 1000 * (i + 1) }))
-    .sort((a, b) => a.key < b.key ? -1 : 1).slice(0, 4);
-  const expectedGamma = sampled.reduce((sum, row) => sum + row.spend, 0) / sampled.length * 2 / 4;
-  const streamed = await run({ sampleSize: 4, chunkSize: 3 });
+  const streamed = await run(3);
   assert.equal(streamed.scanned, 10);
-  assert.ok(Math.abs(streamed.calibration.gamma - expectedGamma) < 1e-9, `${streamed.calibration.gamma} != ${expectedGamma}`);
+  assert.equal(streamed.scored, 10);
+  assert.equal(streamed.chunks, 4);
   const rows = await stored();
   assert.equal(streamed.persisted, rows.length);
   assert.equal(new Set(rows.map((row) => row.profile_id)).size, 10);
@@ -178,33 +174,22 @@ test("scores every profile of a workspace larger than the calibration sample and
   `);
   assert.ok(cached.rows.every((row) => typeof row.traits_cache.predicted_aov === "number"));
 
-  // The same sample is chosen on every run, and the chunk size does not change a score.
-  const again = await run({ sampleSize: 4, chunkSize: 4 });
-  assert.deepEqual(again.calibration, streamed.calibration);
-  assert.deepEqual(await stored(), rows);
-  assert.deepEqual((await run({ sampleSize: 4, chunkSize: 100 })).calibration, streamed.calibration);
-  assert.deepEqual(await stored(), rows);
+  // Chunks are ranked and calibrated against the whole cohort, so the chunk size does not change a score.
+  for (const chunkSize of [4, 100, undefined]) {
+    const again = await run(chunkSize);
+    assert.deepEqual(again.calibration, streamed.calibration);
+    assert.deepEqual(await stored(), rows);
+  }
 
-  // A sample that holds the whole cohort scores it exactly as one batch would, however the writes are chunked.
-  const whole = await run();
-  const wholeRows = await stored();
-  assert.equal(whole.scanned, 10);
-  assert.notDeepEqual(whole.calibration, streamed.calibration);
-  assert.deepEqual((await run({ sampleSize: 20, chunkSize: 3 })).calibration, whole.calibration);
-  assert.deepEqual(await stored(), wholeRows);
-
-  await assert.rejects(run({ chunkSize: 0 }), RangeError);
-  await assert.rejects(run({ sampleSize: 20_001 }), RangeError);
+  await assert.rejects(run(-1), { code: "invalid_score_options" });
+  await assert.rejects(computeScores(t.deps, w.workspaceId, { asOf, chunkSize: 20_001 }), { code: "invalid_score_options" });
 });
 
 test("picks one currency for the whole workspace even when each chunk holds a single currency", async (ctx) => {
   const t = await createTestApp({ cdpEnabled: true });
   ctx.after(() => t.drop());
   const w = await seedWorkspace(t, { slug: "scoring-chunk-currency" });
-  // A one-profile calibration sample takes the smallest md5 of the id. Make it the EUR buyer, so the EUR model has a
-  // spend prior; a sample with no EUR spend would put every one-order EUR buyer's predicted_aov at 0.
-  const md5 = (id: string) => createHash("md5").update(id).digest("hex");
-  const [eur, usd] = [randomUUID(), randomUUID()].sort((a, b) => (md5(a) < md5(b) ? -1 : 1));
+  const [eur, usd] = [randomUUID(), randomUUID()];
   const asOf = "2026-06-26T00:00:00Z";
   await t.db.execute(sql`
     INSERT INTO cdp_profiles (workspace_id, profile_id, created_at) VALUES
@@ -215,10 +200,9 @@ test("picks one currency for the whole workspace even when each chunk holds a si
       (${w.workspaceId}::uuid, ${usd}::uuid, 'usd-order', 'paid', 'USD', 400, '2026-02-01'),
       (${w.workspaceId}::uuid, ${eur}::uuid, 'eur-order', 'paid', 'EUR', 200, '2026-02-01')
   `);
-  const limits = { sampleSize: 1, chunkSize: 1 };
-  await assert.rejects(computeScores(t.deps, w.workspaceId, { asOf }, limits), { code: "ambiguous_currency" });
+  await assert.rejects(computeScores(t.deps, w.workspaceId, { asOf, chunkSize: 1 }), { code: "ambiguous_currency" });
   assert.equal((await t.db.execute(sql`SELECT 1 FROM cdp_profile_computed_traits`)).rowCount, 0);
-  const result = await computeScores(t.deps, w.workspaceId, { asOf, currency: "EUR" }, limits);
+  const result = await computeScores(t.deps, w.workspaceId, { asOf, currency: "EUR", chunkSize: 1 });
   assert.equal(result.scanned, 2);
   assert.equal(result.currency, "EUR");
   const aov = (await t.db.execute<{ profile_id: string; value_json: number | null }>(sql`

@@ -56,7 +56,8 @@ Tailscale only: bind the API to the Tailscale address with `HOST` and keep the f
 ## Start, stop, logs
 
 ```sh
-sudo systemctl restart connections-api                  # migrations run here
+# Apply migrations once using the `connections` owner DSN, then restart runtime services running as `connections_runtime` with CONNECTIONS_MIGRATE=0:
+sudo systemctl restart connections-api
 sudo systemctl restart connections-worker@{1,2}         # graceful: sends in flight finish, up to WORKER_SHUTDOWN_GRACE_MS
 sudo systemctl stop connections-worker@{1,2} connections-api
 journalctl -u connections-api -f
@@ -78,23 +79,23 @@ Alert on `connections_queue_lag_seconds` above a few minutes, `connections_dead_
 
 ## Row Level Security and least-privilege runtime role
 
-Migration `0024_workspace_force_rls.sql` rolls out PostgreSQL 18 Row Level Security across every workspace-scoped core and optional CDP table in two zero-downtime steps:
+PostgreSQL 18 Row Level Security is enabled and forced across all workspace-scoped core, optional CDP, and compliance tables:
 
-1. **Step 1 — immediate enforcement on runtime roles (applied automatically by migration `0024`):** `public.archway_apply_workspace_rls()` runs `ENABLE ROW LEVEL SECURITY`, installs fail-closed `USING`/`WITH CHECK` policies on all workspace-scoped core and optional CDP tables, and configures views with `security_invoker = true`. Non-owner `NOBYPASSRLS` roles (`connections_runtime`) are immediately fail-closed and strictly workspace-isolated while existing table-owner routes continue operating with zero downtime during staged rollout.
-2. **Step 2 — table-owner enforcement (opt-in after scoping all routes):** Once every runtime route and background worker wraps database access in `withWorkspaceScope` / `withSystemScope`, enforce RLS even on the table owner by running as the database owner:
-   ```sh
-   psql -v ON_ERROR_STOP=1 -d connections -c "SELECT public.archway_force_workspace_rls();"
-   ```
-   `archway_force_workspace_rls()` idempotently applies `ALTER TABLE ... FORCE ROW LEVEL SECURITY` across all present core and optional CDP tables. Re-run it after enabling optional CDP migrations if Step 2 is already active.
+1. **Migration `0024_workspace_force_rls.sql` (Step 1):** Installs `public.archway_apply_workspace_rls()`, enables RLS with fail-closed `USING`/`WITH CHECK` policies on core and optional CDP tables, and sets `security_invoker = true` on security-sensitive views.
+2. **Migration `0025_enable_force_rls.sql` (Step 2 — active automatically):** Invokes `public.archway_apply_workspace_rls()` and `public.archway_force_workspace_rls()`, enforcing `FORCE ROW LEVEL SECURITY` on all core and optional CDP tables (including table-owner connections) now that runtime HTTP routes, workers, CLIs, and backup scripts establish explicit transaction-local RLS scope. `runCdpMigrations()` automatically forces RLS on newly migrated CDP tables whenever `workspaces` is forced.
+3. **Migration `0026_compliance_certificates.sql`:** Enables and forces RLS on `compliance_erasure_certificates` and `compliance_erasure_fanout` and updates `public.archway_force_workspace_rls()` dynamically across every RLS-enabled `public` table.
 
-- **Fail-closed default:** When a `NOBYPASSRLS` role (or the table owner after Step 2) connects without setting a transaction-local scope, `SELECT`/`UPDATE`/`DELETE` return 0 rows and `INSERT` raises SQLSTATE `42501`.
-- **Workspace scope:** Transactions set `SELECT set_config('archway.workspace_id', '<workspace-uuid>', true)` (or use `withWorkspaceScope(db, workspaceId, fn)` in TypeScript) so reads and writes are isolated strictly to that workspace.
-- **System scope:** Cross-workspace background workers and maintenance tasks set `SELECT set_config('archway.system_scope', '1', true)` (or use `withSystemScope(db, fn)`).
-- **Role separation:** Keep schema ownership and migrations on the `connections` owner role, and run application traffic as the least-privilege `NOBYPASSRLS` role `connections_runtime` provisioned by `deploy/single-host/setup-app-role.sql` (DML only on application tables, `USAGE, SELECT` on sequences, no `TRUNCATE`, no DDL, and no access to migration metadata tables or RLS administration functions). Re-run `setup-app-role.sql` idempotently after enabling optional CDP migrations.
+- **Deployment order:** Apply migrations using the `connections` table-owner DSN first (or a one-shot migration job), then run `connections-api` and `connections-worker@*` as the least-privilege `NOBYPASSRLS` role `connections_runtime` with `CONNECTIONS_MIGRATE=0`. Before switching `/etc/connections/connections.env` to `connections_runtime`, put the owner-role `DATABASE_URL` in `/etc/connections/backup.env` (`root:connections`, mode `0640`) so `connections-backup.service` can dump `drizzle.*` and `public.cdp_schema_migrations`.
+- **Fail-closed default:** When `connections_runtime` or the table owner connects without setting a transaction-local scope, `SELECT`/`UPDATE`/`DELETE` return 0 rows and `INSERT` raises SQLSTATE `42501`.
+- **Workspace scope:** Transactions set `SELECT set_config('archway.workspace_id', '<workspace-uuid>', true)` (or use `runWithWorkspaceScope` / `withWorkspaceScope` in TypeScript) so reads and writes are isolated strictly to that workspace.
+- **System scope:** Cross-workspace background workers, migrations, and backup jobs set `SELECT set_config('archway.system_scope', '1', true)` (or use `runWithSystemScope` / `withSystemScope`).
+- **Role separation:** Keep schema ownership and migrations on the `connections` owner role, and run application traffic as `connections_runtime` provisioned by `deploy/single-host/setup-app-role.sql` (DML only on application tables, `USAGE, SELECT` on sequences, no `TRUNCATE`, no DDL, and no access to migration metadata tables or RLS administration functions). Re-run `setup-app-role.sql` idempotently after enabling optional CDP migrations.
 
 ## Backup and restore
 
 `connections-backup.timer` runs `backup.sh` nightly: a custom-format `pg_dump` into `/var/backups/connections` (files readable by their owner only) and a ClickHouse `BACKUP DATABASE` into `/var/backups/clickhouse`, 14 days kept. Copy both directories off the host: a backup on the same disk is not a backup.
+
+Because `connections_runtime` intentionally has no access to migration metadata (`drizzle.*`, `public.cdp_schema_migrations`), keep `/etc/connections/backup.env` (`root:connections`, mode `0640`) holding the `connections` owner-role `DATABASE_URL` whenever `/etc/connections/connections.env` uses `connections_runtime`. `connections-backup.service` loads `/etc/connections/backup.env` after `/etc/connections/connections.env` when present so full database dumps succeed cleanly.
 
 ### Encrypted off-box backups and restore verification drills
 

@@ -1,0 +1,39 @@
+{
+  "name": "03-partial-failure",
+  "description": "A 200 answer with one processed and one failed event: the processed item is delivered, the failed item drops. The response body is synthetic, shaped like the documented per-event status list.",
+  "sources": [
+    {
+      "url": "https://developers.pinterest.com/docs/api/v5/events-create/",
+      "retrievedOn": "2026-12-23",
+      "note": "200 response {num_events_received, num_events_processed, events:[{status: processed|failed, error_message, warning_message}]} in request order. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": { "adAccountId": "549755885175" },
+  "credentials": { "access_token": "pina_fake_conversion_token_0003" },
+  "events": [
+    { "event_id": "view_evt_0003", "event_name": "page_view", "occurred_at": "2026-12-06T11:59:00Z", "traits": { "email": "a@example.com" } },
+    { "event_id": "view_evt_0004", "event_name": "page_view", "occurred_at": "2026-12-06T11:59:00Z", "traits": { "email": "b@example.com" } }
+  ],
+  "expect": {
+    "map": [
+      { "kind": "item", "vendorEventName": "page_visit", "matchInputs": ["em"] },
+      { "kind": "item", "vendorEventName": "page_visit", "matchInputs": ["em"] }
+    ],
+    "requests": [{ "method": "POST", "url": "https://api.pinterest.com/v5/ad_accounts/549755885175/events" }]
+  },
+  "responses": [
+    {
+      "status": 200,
+      "body": {
+        "num_events_received": 2,
+        "num_events_processed": 1,
+        "events": [
+          { "status": "processed", "error_message": null, "warning_message": null },
+          { "status": "failed", "error_message": "event_time is too far in the past", "warning_message": null }
+        ]
+      }
+    }
+  ],
+  "outcomes": [{ "ok": true }, { "ok": false, "class": "drop" }]
+}

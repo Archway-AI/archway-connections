@@ -1,16 +1,17 @@
 -- CDP parity with archway-campaigns, plus Step 2 FORCE ROW LEVEL SECURITY for the tables it adds.
 --
 -- This file runs from two places, and both must stay safe:
---   1. The core Drizzle journal, after 0025_enable_force_rls. A core-only database has no CDP tables, so every CDP
---      section below sits in one DO block that does nothing until cdp_profiles exists. On a database that already
---      has CDP (an upgrade from 0025), the block creates the new tables here.
+--   1. The core Drizzle journal, after 0026_compliance_certificates. A core-only database has no CDP tables, so every
+--      CDP section below sits in one DO block that does nothing until cdp_profiles exists. On a database that already
+--      has CDP (an upgrade from 0026), the block creates the new tables here.
 --   2. runCdpMigrations, after 0014_cdp_lists.sql. On a fresh install the core journal runs first, before the CDP
 --      tables exist, so this is where the CDP sections first apply.
 -- Every statement is idempotent (IF NOT EXISTS / DROP ... IF EXISTS / CREATE OR REPLACE), so the second run is a no-op.
 --
--- The file ends by redefining public.archway_apply_workspace_rls() and public.archway_force_workspace_rls() with
--- every table 0024 lists plus the four tenant tables below, and calling both. Either path therefore leaves
--- ENABLE + FORCE ROW LEVEL SECURITY and the archway_workspace_isolation policy on every core, CDP and W0-D table.
+-- The file ends by redefining public.archway_apply_workspace_rls() with every table 0024 lists, the two 0026
+-- compliance tables and the four tenant tables below, keeping 0026's generic public.archway_force_workspace_rls(),
+-- and calling both. Either path therefore leaves ENABLE + FORCE ROW LEVEL SECURITY and the
+-- archway_workspace_isolation policy on every core, compliance, CDP and W0-D table.
 
 DO $cdp_parity$
 BEGIN
@@ -217,8 +218,8 @@ $cdp_parity$;
 --> statement-breakpoint
 
 -- ===== Section: Step 2 FORCE ROW LEVEL SECURITY for the W0-D tables =====
--- Same bodies as 0024, with the W0-D tenant tables added to both lists. Every table is looked up with to_regclass,
--- so the functions stay safe on core-only installs and pick the CDP tables up when runCdpMigrations calls them again.
+-- The apply body is 0024's with the 0026 compliance tables and the W0-D tenant tables added. Every table is looked up
+-- with to_regclass, so it stays safe on core-only installs and picks the CDP tables up when runCdpMigrations calls it again.
 CREATE OR REPLACE FUNCTION public.archway_apply_workspace_rls()
 RETURNS void
 LANGUAGE plpgsql
@@ -250,6 +251,9 @@ DECLARE
     'order_attribution',
     'attribution_refusals',
     'attribution_links',
+    -- Erasure certificate ledger and its fan-out (0026_compliance_certificates)
+    'compliance_erasure_certificates',
+    'compliance_erasure_fanout',
     -- Optional CDP, JourneyEngine, In-App / Bell Inbox, and Lists tables
     'cdp_profiles',
     'cdp_identities',
@@ -496,93 +500,25 @@ $$;
 --> statement-breakpoint
 REVOKE ALL ON FUNCTION public.archway_apply_workspace_rls() FROM PUBLIC;
 --> statement-breakpoint
+-- The generic loop from 0026_compliance_certificates, unchanged: it forces every RLS-enabled public table, so the
+-- W0-D tables are covered once archway_apply_workspace_rls() above has enabled RLS on them.
 CREATE OR REPLACE FUNCTION public.archway_force_workspace_rls()
 RETURNS void
 LANGUAGE plpgsql
 AS $$
 DECLARE
   tbl text;
-  all_workspace_tables text[] := ARRAY[
-    -- Root tenant table
-    'workspaces',
-    -- Core routing, privacy, governance, links, config, and Shopify bridge tables
-    'sources',
-    'destinations',
-    'events',
-    'deliveries',
-    'delivery_log',
-    'erasure_receipts',
-    'consent_withdrawals',
-    'retl_syncs',
-    'engine_rejections',
-    'privacy_erasure_tombstones',
-    'privacy_erasure_pending_sinks',
-    'tracking_plans',
-    'tracking_plan_violations',
-    'tracking_plan_windows',
-    'link_domain_configs',
-    'short_links',
-    'deferred_link_intents',
-    'config_apply_receipts',
-    'shopify_shops',
-    'shopify_erasures',
-    'shopify_order_bodies',
-    'order_attribution',
-    'attribution_refusals',
-    'attribution_links',
-    'rate_buckets',
-    'destination_runtime',
-    'source_rate_windows',
-    'retl_sync_state',
-    'alert_state',
-    -- Optional CDP, JourneyEngine, In-App / Bell Inbox, Lists, and split grant tables
-    'cdp_profiles',
-    'cdp_identities',
-    'cdp_profile_merges',
-    'cdp_channel_endpoints',
-    'cdp_consent_ledger',
-    'cdp_audiences',
-    'cdp_holdout_logs',
-    'journeys',
-    'journey_versions',
-    'journey_node_status',
-    'journey_runs',
-    'journey_exit_subscriptions',
-    'journey_run_steps',
-    'in_app_campaigns',
-    'in_app_messages',
-    'cdp_events',
-    'commerce_orders',
-    'cdp_cohort_outbox',
-    'cdp_lists',
-    'cdp_list_memberships',
-    'cdp_data_graphs',
-    'cdp_idr_policies',
-    'cdp_identity_edges',
-    'cdp_idr_conflicts',
-    'cdp_profile_splits',
-    'cdp_accounts',
-    'cdp_account_memberships',
-    'cdp_households',
-    'cdp_household_memberships',
-    'cdp_managed_trait_keys',
-    'cdp_computed_traits',
-    'cdp_profile_computed_traits',
-    'cdp_audience_syncs',
-    'cdp_sync_members',
-    'cdp_split_grants',
-    'cdp_split_event_grants',
-    -- W0-D CDP Campaigns parity: product catalog and merchant custom objects
-    'commerce_products',
-    'commerce_product_variants',
-    'cdp_custom_object_types',
-    'cdp_custom_object_records'
-  ];
 BEGIN
-  FOREACH tbl IN ARRAY all_workspace_tables LOOP
-    IF to_regclass(format('public.%I', tbl)) IS NOT NULL THEN
-      EXECUTE format('ALTER TABLE public.%I FORCE ROW LEVEL SECURITY', tbl);
-    END IF;
+  FOR tbl IN
+    SELECT c.relname
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relkind IN ('r', 'p')
+      AND c.relrowsecurity = true
+    ORDER BY c.relname
+  LOOP
+    EXECUTE format('ALTER TABLE public.%I FORCE ROW LEVEL SECURITY', tbl);
   END LOOP;
 END;
 $$;

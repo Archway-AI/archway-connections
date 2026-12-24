@@ -1,0 +1,42 @@
+{
+  "name": "02-test-mode-query",
+  "description": "testMode adds ?test=true. A lead with only IP and user agent is a usable match. The response body is synthetic.",
+  "sources": [
+    {
+      "url": "https://developers.pinterest.com/docs/api/v5/events-create/",
+      "retrievedOn": "2026-12-23",
+      "note": "Query parameter test=true sends test events that are not attributed. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "testMode": true,
+  "config": { "adAccountId": "549755885175" },
+  "credentials": { "access_token": "pina_fake_conversion_token_0002" },
+  "events": [
+    { "event_id": "lead_evt_0002", "event_name": "lead", "occurred_at": "2026-12-06T11:59:00Z", "context": { "ip": "192.0.2.9", "user_agent": "Mozilla/5.0 Lead" } }
+  ],
+  "expect": {
+    "map": [{ "kind": "item", "vendorEventName": "lead", "matchInputs": ["client_ip_address", "client_user_agent"] }],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://api.pinterest.com/v5/ad_accounts/549755885175/events?test=true",
+        "body": {
+          "data": [
+            {
+              "event_name": "lead",
+              "action_source": "web",
+              "event_time": 1796558340,
+              "event_id": "lead_evt_0002",
+              "opt_out": false,
+              "user_data": { "client_ip_address": "192.0.2.9", "client_user_agent": "Mozilla/5.0 Lead" }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [{ "status": 200, "body": { "num_events_received": 1, "num_events_processed": 1, "events": [{ "status": "processed" }] } }],
+  "outcomes": [{ "ok": true }],
+  "dryRun": false
+}

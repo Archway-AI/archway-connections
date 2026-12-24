@@ -6,9 +6,9 @@ import {
   lookupEventFields, parseEvent, PROTOCOL_VERSION, toMinor, verifyWebhookSignature,
 } from "@archwayai/connections-spec";
 import {
-  CdpListSchema, CONFIG_V1_REVISION_PATTERN, CONNECTIONS_CONFIG_V1_SCHEMA_ID, CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
+  CdpListSchema, computeShadowParityReport, CONFIG_V1_REVISION_PATTERN, CONNECTIONS_CONFIG_V1_SCHEMA_ID, CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
   ConnectionsConfigOverlayError, evaluateFilter, FilterInputSchema, formatFilterExpression,
-  getConnectionsConfigJsonSchema, mergeConnectionsConfigOverlay, MoneyMappingSchema,
+  getConnectionsConfigJsonSchema, importElevarConfig, importRudderstackConfig, importSegmentPlan, mergeConnectionsConfigOverlay, MoneyMappingSchema,
   validateConnectionsAsset, validateConnectionsConfig, validateConnectionsConfigV1,
   validateExternalWarehouseSql, validateReadOnlySql,
 } from "@archwayai/connections-sdk";
@@ -17,6 +17,7 @@ import { AdminApiError, CDP_ASSET_KINDS, CdpUseContext, DestinationMoneyRevision
 import type { ConnectionsAdminClient } from "./admin-client.ts";
 import { auditConnectionsPermissions, verifyConnectionsAgentPack } from "./agent-pack.ts";
 import { buildDecisionCard, gateMutation } from "./decision.ts";
+import { createMigrationTools } from "./migration-tools.ts";
 
 export type ToolAnnotations = {
   readOnlyHint: boolean;
@@ -1543,6 +1544,12 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
         return verifyConnectionsAgentPack(input.dir);
       },
     },
+    ...createMigrationTools({
+      importSegmentPlan,
+      importRudderstackConfig,
+      importElevarConfig,
+      computeShadowParityReport,
+    }).values(),
   ];
 
   return new Map(list.map((t) => [t.name, t]));

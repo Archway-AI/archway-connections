@@ -1,0 +1,76 @@
+{
+  "name": "01-purchase-full-identity",
+  "description": "Server purchase with ScCid click id, _scid cookie, hashed em/ph/external_id arrays, raw IP/UA, major-unit value. The response body is synthetic.",
+  "sources": [
+    {
+      "url": "https://developers.snap.com/api/marketing-api/Conversions-API/UsingTheAPI",
+      "retrievedOn": "2026-12-23",
+      "note": "POST https://tr.snapchat.com/v3/{pixel_id}/events with Bearer token; body {data:[{event_name, action_source, event_time, event_id, event_source_url, user_data, custom_data}]}. Cited from the vendor's documented contract; not re-fetched live in this lane."
+    },
+    {
+      "url": "https://developers.snap.com/api/marketing-api/Conversions-API/Parameters",
+      "retrievedOn": "2026-12-23",
+      "note": "em lowercase SHA-256; ph digits with country code SHA-256; client_ip_address and client_user_agent unhashed; sc_click_id and sc_cookie1 raw."
+    }
+  ],
+  "now": "2026-12-06T12:00:00Z",
+  "config": { "pixelId": "6f0b3c2a-1d4e-4f5a-9b8c-7d6e5f4a3b2c" },
+  "credentials": { "access_token": "snap_fake_capi_token_0001" },
+  "events": [
+    {
+      "event_id": "purchase_1001",
+      "event_name": "purchase",
+      "occurred_at": "2026-12-06T11:59:00Z",
+      "source": "server",
+      "identity": { "instance_id": "cid_1", "user_id": "customer12345" },
+      "traits": { "email": "Alice@Example.com", "phone": "+1 512 555 0199" },
+      "context": {
+        "page_url": "https://shop.example/thanks?ScCid=snap-click-0001",
+        "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)",
+        "ip": "192.0.2.1"
+      },
+      "properties": {
+        "order_id": "1001",
+        "currency": "USD",
+        "value_minor": 12345,
+        "sc_cookie1": "b1d2c3e4-0000-4a5b-8c9d-0e1f2a3b4c5d",
+        "items": [{ "item_id": "product123", "price_minor": 12345, "quantity": 1 }]
+      }
+    }
+  ],
+  "expect": {
+    "map": [
+      { "kind": "item", "vendorEventName": "PURCHASE", "matchInputs": ["em", "ph", "external_id", "client_ip_address", "client_user_agent", "sc_click_id", "sc_cookie1"] }
+    ],
+    "requests": [
+      {
+        "method": "POST",
+        "url": "https://tr.snapchat.com/v3/6f0b3c2a-1d4e-4f5a-9b8c-7d6e5f4a3b2c/events",
+        "headers": { "authorization": "Bearer snap_fake_capi_token_0001", "content-type": "application/json" },
+        "body": {
+          "data": [
+            {
+              "event_name": "PURCHASE",
+              "action_source": "WEB",
+              "event_time": 1796558340,
+              "event_id": "purchase_1001",
+              "event_source_url": "https://shop.example/thanks?ScCid=snap-click-0001",
+              "user_data": {
+                "em": ["ff8d9819fc0e12bf0d24892e45987e249a28dce836a85cad60e28eaaa8c6d976"],
+                "ph": ["c9fdf3e8a3d229dc0dd11ad56ae66a2252ad03f140acd52f071f471f26bc3b74"],
+                "external_id": ["a4cc2fc5adf58a029291c1514d273989113a1d05e1d753c1d0c3a848af7109cc"],
+                "client_ip_address": "192.0.2.1",
+                "client_user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)",
+                "sc_click_id": "snap-click-0001",
+                "sc_cookie1": "b1d2c3e4-0000-4a5b-8c9d-0e1f2a3b4c5d"
+              },
+              "custom_data": { "currency": "USD", "value": 123.45, "content_ids": ["product123"], "num_items": 1, "order_id": "1001" }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "responses": [{ "status": 200, "body": { "status": "SUCCESS", "reason": "synthetic" } }],
+  "outcomes": [{ "ok": true }]
+}
