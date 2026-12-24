@@ -31,8 +31,9 @@ const checkout = withItems.extend({
 });
 const order = checkout.extend({ order_id: id, currency, value_minor: minor, revenue_minor: minor.optional() });
 const promotion = base.extend({ promotion_id: id.optional(), promotion_name: z.string().max(256).optional(), creative: z.string().max(256).optional(), slot: z.string().max(128).optional() });
+const messagingChannel = z.enum(["email", "sms", "whatsapp", "push", "in_app", "feed"]);
 const messaging = base.extend({
-  channel: z.enum(["email", "sms", "push", "in_app", "feed"]).optional(),
+  channel: messagingChannel.optional(),
   message_id: id.optional(),
   campaign_id: id.optional(),
   flow_id: id.optional(),
@@ -41,6 +42,21 @@ const messaging = base.extend({
   step_id: id.optional(),
   template_id: id.optional(),
   provider: z.string().max(64).optional(),
+});
+// Commerce and fulfillment events that archway-campaigns flows start from. Each belongs to one order, so the order id is required.
+const orderEvent = withItems.extend({ order_id: id, customer_id: id.optional(), reason: z.string().max(256).optional() });
+const shipment = orderEvent.extend({
+  fulfillment_id: id.optional(), carrier: z.string().max(128).optional(), tracking_number: z.string().max(128).optional(), tracking_url: z.string().max(2048).optional(),
+});
+const orderReturn = orderEvent.extend({ return_id: id.optional() });
+const stockWatch = withItems.extend({ product_id: id.optional(), channel: messagingChannel.optional() });
+const priceDrop = withItems.extend({ product_id: id.optional(), new_price_minor: minor.optional(), previous_price_minor: minor.optional() });
+const sms = messaging.extend({ keyword: z.string().max(64).optional(), reason: z.string().max(256).optional() });
+// The consent gate removes `subscription_id` below the identity-linking scope, so it is optional.
+const subscription = withItems.extend({
+  subscription_id: id.optional(), customer_id: id.optional(), interval: z.string().max(32).optional(),
+  interval_count: z.number().int().min(1).max(1000).optional(), next_charge_at: z.iso.datetime({ offset: true }).optional(),
+  reason: z.string().max(256).optional(),
 });
 const review = base.extend({
   review_id: id.optional(),
@@ -87,12 +103,36 @@ export const EVENT_REGISTRY = {
   refund: { family: "commerce", properties: withItems.extend({ order_id: id, currency, value_minor: minor, refund_id: id.optional(), refund_minor: minor.optional(), cumulative_refund_minor: minor.optional() }) },
   checkout_abandoned: { family: "commerce", properties: checkout.extend({ cart_id: id.optional(), recovery_url: z.string().max(2048).optional() }) },
   fulfillment_created: { family: "commerce", properties: base.extend({ order_id: id }) },
-  // Lifecycle (5)
+  // Commerce, fulfillment and back in stock (14 — archway-campaigns flow triggers)
+  ordered_product: { family: "commerce", properties: orderEvent },
+  order_cancelled: { family: "commerce", properties: orderEvent },
+  order_partially_fulfilled: { family: "commerce", properties: shipment },
+  order_fulfilled: { family: "commerce", properties: shipment },
+  shipment_in_transit: { family: "commerce", properties: shipment },
+  out_for_delivery: { family: "commerce", properties: shipment },
+  order_delivered: { family: "commerce", properties: shipment },
+  delivery_exception: { family: "commerce", properties: shipment },
+  return_requested: { family: "commerce", properties: orderReturn },
+  return_completed: { family: "commerce", properties: orderReturn },
+  subscribed_to_back_in_stock: { family: "commerce", properties: stockWatch },
+  back_in_stock_notified: { family: "commerce", properties: stockWatch },
+  back_in_stock_ready: { family: "commerce", properties: stockWatch },
+  price_dropped: { family: "commerce", properties: priceDrop },
+  // Lifecycle (5 + 9 subscription events)
   customer_created: { family: "lifecycle", properties: base.extend({ customer_id: id.optional(), accepts_marketing: z.boolean().optional() }) },
   lead: { family: "lifecycle", properties: base.extend({ form_id: z.string().max(128).optional(), ...money }) },
   sign_up: { family: "lifecycle", properties: base.extend({ method: z.string().max(64).optional() }) },
   user_logged_in: { family: "lifecycle", properties: base.extend({ method: z.string().max(64).optional() }) },
   form_submitted: { family: "lifecycle", properties: base.extend({ form_id: id, form_name: z.string().max(256).optional() }) },
+  subscription_created: { family: "lifecycle", properties: subscription },
+  subscription_renewed: { family: "lifecycle", properties: subscription },
+  subscription_upcoming_charge: { family: "lifecycle", properties: subscription },
+  subscription_paused: { family: "lifecycle", properties: subscription },
+  subscription_resumed: { family: "lifecycle", properties: subscription },
+  subscription_skipped: { family: "lifecycle", properties: subscription },
+  subscription_swapped: { family: "lifecycle", properties: subscription },
+  subscription_cancelled: { family: "lifecycle", properties: subscription },
+  subscription_payment_failed: { family: "lifecycle", properties: subscription.extend({ error_code: z.string().max(64).optional() }) },
   // Content (5)
   content_view: { family: "content", properties: base.extend({ content_id: id.optional(), content_type: z.string().max(64).optional() }) },
   video_started: { family: "content", properties: base.extend({ video_id: id, title: z.string().max(512).optional(), provider: z.string().max(128).optional(), duration_s: z.number().min(0).optional() }) },
@@ -115,6 +155,14 @@ export const EVENT_REGISTRY = {
   message_complained: { family: "messaging", properties: messaging },
   message_unsubscribed: { family: "messaging", properties: messaging.extend({ list_id: id.optional(), reason: z.string().max(256).optional() }) },
   message_retracted: { family: "messaging", properties: messaging.extend({ reason: z.string().max(128).optional() }) },
+  // SMS and WhatsApp (7). The message body is never a property, so a reply carries only its keyword.
+  sms_opt_in: { family: "messaging", properties: sms },
+  sms_double_opt_in_sent: { family: "messaging", properties: sms },
+  sms_double_opt_in_confirmed: { family: "messaging", properties: sms },
+  sms_opt_out: { family: "messaging", properties: sms },
+  sms_reply_received: { family: "messaging", properties: sms },
+  sms_keyword_received: { family: "messaging", properties: sms.extend({ keyword: z.string().min(1).max(64) }) },
+  sms_failed_delivery: { family: "messaging", properties: sms.extend({ error_code: z.string().max(64).optional() }) },
   push_token_registered: { family: "messaging", properties: base.extend({ platform: z.enum(["ios", "android", "web"]).optional(), app_version: z.string().max(64).optional() }) },
   push_token_revoked: { family: "messaging", properties: base.extend({ platform: z.enum(["ios", "android", "web"]).optional(), reason: z.string().max(128).optional() }) },
   // Experiment (1 — holdouts & feature/journey splits)

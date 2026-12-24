@@ -57,7 +57,7 @@ function shopify(topic: string, p: Obj, at: string): Mapped | undefined {
     if (!result || !("event" in result)) return;
     const properties = object(object(result.event)?.properties);
     if (!properties || !minor(properties.value_minor)) return;
-    return { ...buyer, key: "refund:" + resourceId, name: "order_refunded", properties };
+    return { ...buyer, key: "refund:" + resourceId, name: "refund", properties };
   }
   if (refund) return;
   if (topic === "customers/create" || topic === "customers/update") {
@@ -96,7 +96,7 @@ function shopify(topic: string, p: Obj, at: string): Mapped | undefined {
     ...(minor(total) ? { order_total_minor: total } : {}),
   };
   return paid
-    ? { ...buyer, key: "order:" + resourceId, name: "order_completed", properties: { ...money, order_id: resourceId } }
+    ? { ...buyer, key: "order:" + resourceId, name: "purchase", properties: { ...money, order_id: resourceId } }
     : { ...buyer, key: `checkout:${resourceId}:${revision()}`, name: "checkout_started", properties: { ...money, checkout_id: resourceId } };
 }
 
@@ -130,14 +130,14 @@ function stripe(p: Obj): Mapped | "ignored" | undefined {
     const orderId = order ?? id(object(record.charge)?.id) ?? id(record.charge);
     if (!orderId || record.status !== "succeeded") return;
     // Creation and subsequent updates use distinct event IDs for the same refund.
-    return { ...common, key: "refund:" + objectId, name: "order_refunded",
+    return { ...common, key: "refund:" + objectId, name: "refund",
       properties: { currency: code, order_id: orderId, refund_id: objectId, value_minor: record.amount, refund_minor: record.amount } };
   }
   const properties = { currency: code, order_id: order ?? objectId };
   if (p.type !== "checkout.session.completed" && p.type !== "invoice.paid") return;
   const amount = p.type === "invoice.paid" ? record.amount_paid : record.amount_total;
   if (!minor(amount)) return;
-  return { ...common, name: "order_completed", properties: {
+  return { ...common, name: "purchase", properties: {
     ...properties, value_minor: amount, ...(p.type === "checkout.session.completed" ? { order_total_minor: amount } : {}),
   } };
 }

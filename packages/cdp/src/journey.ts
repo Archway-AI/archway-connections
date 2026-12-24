@@ -44,6 +44,21 @@ export const JourneyExitRuleSchema = z.object({
 });
 export type JourneyExitRule = z.infer<typeof JourneyExitRuleSchema>;
 
+/** Where a date trigger reads its date: a profile attribute, or a field of a custom object record linked to the profile. */
+export const JourneyDatePropertySchema = z.object({
+  source: z.enum(["profile", "object"]),
+  field: SafeKey,
+  objectType: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/).optional(),
+  // yearly: the month and day recur (birthdays, anniversaries). once: the exact date (a renewal date).
+  recurrence: z.enum(["yearly", "once"]),
+});
+export type JourneyDateProperty = z.infer<typeof JourneyDatePropertySchema>;
+
+// Identities and secrets are never profile attributes a journey may write.
+const PROFILE_UPDATE_FORBIDDEN_KEYS = new Set(["email", "raw_email", "phone", "password", "secret", "ssn_last4", "profile_id"]);
+const ProfileUpdateKey = SafeKey.refine((k) => !PROFILE_UPDATE_FORBIDDEN_KEYS.has(k) && !k.startsWith("__"), { message: "this attribute cannot be set by a journey" });
+const ProfileUpdateValue = z.union([z.string().max(1024), z.number().finite(), z.boolean(), z.null()]);
+
 export const JourneyNodeSchema = z.discriminatedUnion("type", [
   z.object({
     id: SafeKey,
@@ -51,6 +66,8 @@ export const JourneyNodeSchema = z.discriminatedUnion("type", [
     triggerKind: z.enum(["event", "audience_enter", "audience_exit", "date_property", "criteria_met"]),
     eventName: z.string().optional(),
     correlationField: z.string().optional(),
+    audienceId: z.uuid().optional(),
+    dateProperty: JourneyDatePropertySchema.optional(),
     next: z.string().nullable(),
   }),
   z.object({
@@ -138,8 +155,19 @@ export const JourneyNodeSchema = z.discriminatedUnion("type", [
     url: z.string().max(2048).refine(isSafeJourneyWebhookUrl, { message: "webhook url must be a public credential-free https:// URL" }),
     next: z.string().nullable(),
   }),
+  z.object({
+    id: SafeKey,
+    type: z.literal("update_profile"),
+    // A value sets the attribute; null removes it.
+    set: z.record(ProfileUpdateKey, ProfileUpdateValue).refine((set) => {
+      const n = Object.keys(set).length;
+      return n >= 1 && n <= 50;
+    }, { message: "update_profile sets 1 to 50 attributes" }),
+    next: z.string().nullable(),
+  }),
 ]);
 export type JourneyNode = z.infer<typeof JourneyNodeSchema>;
+export type JourneyEntryNode = Extract<JourneyNode, { type: "entry" }>;
 
 export const JourneyGraphSchema = z.object({
   journeyId: z.string().min(1).max(128),
@@ -148,8 +176,67 @@ export const JourneyGraphSchema = z.object({
   entryNodeId: SafeKey,
   nodes: z.array(JourneyNodeSchema).min(1).max(200),
   exitRules: z.array(JourneyExitRuleSchema).max(50).default([]),
+  // Unset: a profile enters at most once per correlation key. Set either to let it enter again once its last run has
+  // ended and the cooldown, counted from its last entry, has passed.
+  allowReentry: z.boolean().optional(),
+  reentryCooldownSeconds: z.number().int().min(0).max(31_536_000).optional(),
+}).superRefine((graph, ctx) => {
+  if (graph.allowReentry === false && graph.reentryCooldownSeconds !== undefined) {
+    ctx.addIssue({ code: "custom", path: ["reentryCooldownSeconds"], message: "a re-entry cooldown needs allowReentry" });
+  }
+  for (const [index, node] of graph.nodes.entries()) {
+    if (node.type !== "entry") continue;
+    const path = ["nodes", index];
+    if ((node.triggerKind === "audience_enter" || node.triggerKind === "audience_exit") && !node.audienceId) {
+      ctx.addIssue({ code: "custom", path: [...path, "audienceId"], message: `${node.triggerKind} needs an audienceId` });
+    }
+    if (node.triggerKind === "date_property" && !node.dateProperty) {
+      ctx.addIssue({ code: "custom", path: [...path, "dateProperty"], message: "date_property needs a dateProperty" });
+    }
+    if (node.dateProperty?.source === "object" && !node.dateProperty.objectType) {
+      ctx.addIssue({ code: "custom", path: [...path, "dateProperty", "objectType"], message: "an object date needs its objectType" });
+    }
+  }
 });
 export type JourneyGraph = z.infer<typeof JourneyGraphSchema>;
+
+export type JourneyReentryPolicy = { readonly kind: "once" } | { readonly kind: "reenter"; readonly cooldownSec: number };
+
+export function journeyReentryPolicy(graph: JourneyGraph): JourneyReentryPolicy {
+  if (graph.allowReentry !== true && graph.reentryCooldownSeconds === undefined) return { kind: "once" };
+  return { kind: "reenter", cooldownSec: graph.reentryCooldownSeconds ?? 0 };
+}
+
+export function journeyEntryNode(graph: JourneyGraph): JourneyEntryNode | undefined {
+  const node = graph.nodes.find((n) => n.id === graph.entryNodeId);
+  return node?.type === "entry" ? node : undefined;
+}
+
+const isLeapYear = (year: number) => (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+
+/**
+ * Which stored dates (YYYY-MM-DD, or an ISO timestamp starting with one) are due on the UTC day of `nowIso`.
+ * `occurrence` is that day: one enrollment per date property and occurrence.
+ */
+export function dateTriggerMatch(
+  nowIso: string,
+  recurrence: JourneyDateProperty["recurrence"],
+): { readonly occurrence: string; readonly monthDays: readonly string[] } | { readonly occurrence: string; readonly date: string } {
+  const occurrence = new Date(nowIso).toISOString().slice(0, 10);
+  if (recurrence === "once") return { occurrence, date: occurrence };
+  const monthDay = occurrence.slice(5);
+  const year = Number(occurrence.slice(0, 4));
+  return { occurrence, monthDays: monthDay === "02-28" && !isLeapYear(year) ? ["02-28", "02-29"] : [monthDay] };
+}
+
+/** A webhook tile tries this many times in all when the receiver answers 429 or 5xx or cannot be reached. */
+export const WEBHOOK_MAX_ATTEMPTS = 5;
+
+/** Seconds before webhook retry number `attempt` (1-based): 30s doubling to one hour, never sooner than Retry-After. */
+export function journeyWebhookRetryDelaySec(attempt: number, retryAfterSec: number | null): number {
+  const backoff = Math.min(3_600, 30 * 2 ** Math.max(0, attempt - 1));
+  return retryAfterSec === null ? backoff : Math.min(3_600, Math.max(backoff, retryAfterSec));
+}
 
 /** Validates that a JourneyGraph has unique node IDs, a valid entryNodeId, and no dangling next/branch targets. */
 export function validateJourneyGraph(rawGraph: JourneyGraph): { readonly graph: JourneyGraph; readonly nodeMap: Map<string, JourneyNode> } {
@@ -201,7 +288,22 @@ export interface ChannelActionPort {
     readonly contextVars: Readonly<Record<string, unknown>>;
   }): Promise<{ readonly sendId: string; readonly status: "queued" | "sent" | "delivered" | "suppressed" | "deferred" | "held_for_review" | "skipped" }>;
   retract(sendId: string, reason: string, workspaceId?: string): Promise<void>;
+  /** Takes one code from a coupon pool. The same idempotency key returns the same code. A port without it cannot assign coupons. */
+  allocateCoupon?(req: {
+    readonly workspaceId: string;
+    readonly journeyId: string;
+    readonly journeyRunId: string;
+    readonly nodeId: string;
+    readonly profileId: string;
+    readonly poolId: string;
+    readonly idempotencyKey: string;
+  }): Promise<CouponAllocation>;
 }
+
+export type CouponAllocation =
+  | { readonly status: "allocated"; readonly code: string }
+  | { readonly status: "exhausted" }
+  | { readonly status: "deferred" };
 
 /** Deterministic salted bucket in [0, 9999] using unsigned 32-bit big-endian SHA-256 prefix (bit-identical across JS, Postgres 18, and ClickHouse). */
 export function deterministicBucket(salt: string, profileId: string): number {
@@ -313,6 +415,7 @@ export function simulateJourney(
     const messagesWouldSend: { nodeId: string; channel: MessagingChannel; templateVersionId: string }[] = [];
     const holdoutArms: { nodeId: string; armKey: string; isHoldout: boolean; bucket: number }[] = [];
     const contextVars: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    let attributes: Readonly<Record<string, unknown>> = profile.attributes;
     let currentId: string | null = graph.entryNodeId;
     let clockSec = 0;
     let finalStatus: SimulationProfileResult["finalStatus"] = "completed";
@@ -414,7 +517,7 @@ export function simulateJourney(
           break;
         }
         case "conditional_split": {
-          const scope = { profile: profile.attributes, context_vars: contextVars };
+          const scope = { profile: attributes, context_vars: contextVars };
           const hit = node.branches.find((b) => evalSplitPredicate(readPath(scope, b.field), b.op, b.value));
           trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: hit ? `branch:${hit.label}` : "branch:else" });
           currentId = hit ? hit.next : node.elseNext;
@@ -454,6 +557,17 @@ export function simulateJourney(
           trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: `coupon:${node.poolId}` });
           currentId = node.next;
           break;
+        case "update_profile": {
+          const next: Record<string, unknown> = { ...attributes };
+          for (const [key, value] of Object.entries(node.set)) {
+            if (value === null) delete next[key];
+            else next[key] = value;
+          }
+          attributes = next;
+          trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: `updated_profile:${Object.keys(node.set).join(",")}` });
+          currentId = node.next;
+          break;
+        }
         case "send_to_destination":
         case "invoke_governed_action":
         case "path_join":

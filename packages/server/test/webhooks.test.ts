@@ -143,7 +143,7 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
     assert.equal(results[0]!.json.event_id, results[1]!.json.event_id);
     const rows = await t.db.select().from(events).where(eq(events.eventId, results[0]!.json.event_id));
     assert.equal(rows.length, 1);
-    assert.equal(rows[0]!.eventName, kind === "shopify" || kind === "stripe" ? "order_completed" :
+    assert.equal(rows[0]!.eventName, kind === "shopify" || kind === "stripe" ? "purchase" :
       mmps.includes(kind) ? "application_installed" : "support_ticket_created");
   });
 
@@ -162,7 +162,7 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
 
   it("normalizes Shopify net money, customer, lines, refund legs and checkouts", async () => {
     const h = hooks.shopify!;
-    const event = await accept(h, order, "order_completed", "orders/create");
+    const event = await accept(h, order, "purchase", "orders/create");
     assert.equal(event.properties.value_minor, 3001);
     assert.equal(event.properties.subtotal_minor, 3001);
     assert.equal(event.properties.order_total_minor, 3400);
@@ -175,7 +175,7 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
     assert.equal((await send(h, order)).json.status, "deduplicated");
     const tx = { kind: "refund", status: "success", amount: "1.55", currency: "USD" };
     const refund = { id: 42, order_id: 512, created_at: at, transactions: [tx, tx, { ...tx, kind: "sale" }] };
-    const refunded = await accept(h, refund, "order_refunded", "refunds/create");
+    const refunded = await accept(h, refund, "refund", "refunds/create");
     assert.equal(refunded.properties.order_id, "512");
     assert.equal(refunded.properties.value_minor, 310);
     assert.equal(refunded.properties.refund_minor, 310);
@@ -186,6 +186,21 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
       const checkout = { id: 839, token: "opaque", currency: "USD", subtotal_price: "9.99", updated_at: op === "create" ? iso(-10) : at };
       assert.equal((await accept(h, checkout, "checkout_started", "checkouts/" + op)).properties.checkout_id, "839");
     }
+  });
+
+  it("stores order webhooks under the canonical purchase and refund names the CDP bridge reads", async () => {
+    const shopify = hooks.shopify!;
+    const purchase = await accept(shopify, { ...order, id: 9001 }, "purchase", "orders/paid");
+    assert.equal(purchase.event_name, "purchase");
+    assert.equal(purchase.properties.order_id, "9001");
+    const tx = { kind: "refund", status: "success", amount: "2.00", currency: "USD" };
+    const refund = await accept(shopify, { id: 9002, order_id: 9001, created_at: at, transactions: [tx] }, "refund", "refunds/create");
+    assert.equal(refund.event_name, "refund");
+    assert.equal(refund.properties.order_id, "9001");
+    const paid = await accept(hooks.stripe!, stripe("evt_canonical_paid"), "purchase");
+    assert.equal(paid.event_name, "purchase");
+    const names = await t.db.select({ name: events.eventName }).from(events).where(eq(events.sourceId, shopify.id));
+    assert.ok(!names.some((row) => row.name === "order_completed" || row.name === "order_refunded"));
   });
 
   it("keeps Shopify channel states separate and never turns a partial opt-in into marketing permission", async () => {
@@ -255,7 +270,7 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
       const helpdesk = await provision("zendesk", options);
       const refund = await accept(shop, { id: "ref_private", order_id: 511, created_at: at, transactions: [
         { status: "success", kind: "refund", amount: "1.00", currency: "USD" },
-      ] }, "order_refunded", "refunds/create");
+      ] }, "refund", "refunds/create");
       const sub = await accept(payments, stripe("sub_evt", "customer.subscription.deleted"), "subscription_cancelled");
       const support = await accept(helpdesk, ticket("evt_ticket"), "support_ticket_created");
       assert.deepEqual([refund.properties.refund_id, sub.properties.subscription_id, support.properties.ticket_id],
@@ -323,11 +338,11 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
     });
     const aggregate = await send(h, charge);
     assert.deepEqual([aggregate.code, aggregate.json.status], [202, "ignored"]);
-    const first = await accept(h, refund("evt_first", "refund.created"), "order_refunded");
+    const first = await accept(h, refund("evt_first", "refund.created"), "refund");
     assert.deepEqual([first.properties.refund_id, first.properties.order_id, first.properties.currency,
       first.properties.value_minor], ["re_one", "pi_order", "USD", 700]);
     const next = { id: "re_two", amount: 150, payment_intent: { id: "pi_order" } };
-    const second = await accept(h, refund("evt_next", "charge.refund.updated", next), "order_refunded");
+    const second = await accept(h, refund("evt_next", "charge.refund.updated", next), "refund");
     assert.equal(second.properties.value_minor, 150);
     assert.equal(second.properties.refund_minor, 150);
     assert.equal(second.properties.order_id, "pi_order");
@@ -346,14 +361,14 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
     }
     assert.equal((await t.db.select().from(events).where(eq(events.sourceId, h.id))).length, 0);
     const settled = refund("evt_success", "refund.updated", { payment_intent: null, charge: { id: "ch_order" } });
-    const first = await accept(h, settled, "order_refunded");
+    const first = await accept(h, settled, "refund");
     assert.equal(first.properties.order_id, "ch_order");
     const other = await accept(h, refund("evt_other", "refund.created", {
       id: "re_other", metadata: { order_id: "merchant-order" },
-    }), "order_refunded");
+    }), "refund");
     assert.equal(other.properties.order_id, "merchant-order");
     const denied = await provision("stripe", { default_consent_scope: "denied" });
-    const gated = await accept(denied, settled, "order_refunded");
+    const gated = await accept(denied, settled, "refund");
     assert.equal(gated.properties.refund_id, undefined);
     assert.equal(gated.properties.order_id, undefined);
   });
@@ -373,8 +388,8 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
   it("maps Stripe checkout, invoice and subscription events", async () => {
     const h = hooks.stripe!;
     for (const [kind, name, fields, amount] of [
-      ["checkout.session.completed", "order_completed", { amount_total: 203 }, 203],
-      ["invoice.paid", "order_completed", {}, 581],
+      ["checkout.session.completed", "purchase", { amount_total: 203 }, 203],
+      ["invoice.paid", "purchase", {}, 581],
       ["customer.subscription.updated", "subscription_updated", {}, undefined],
       ["customer.subscription.deleted", "subscription_cancelled", {}, undefined],
     ] as const) {
@@ -409,7 +424,7 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
     assert.equal((await send(h, stripe("rate"))).code, 202);
     assert.equal((await send(h, stripe("second"))).code, 429);
     const guard = t.deps.ingressGuard!;
-    t.deps.ingressGuard = { ...guard, sampleRates: { order_completed: 0 } };
+    t.deps.ingressGuard = { ...guard, sampleRates: { purchase: 0 } };
     assert.equal((await send(hooks.stripe!, stripe("guard"))).json.status, "dropped_guardrail");
     t.deps.ingressGuard = guard;
     const plan = await t.call("PUT", "/admin/v1/workspaces/shop/tracking-plans", { admin: true, body: {

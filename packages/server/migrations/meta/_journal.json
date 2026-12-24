@@ -155,6 +155,13 @@
       "when": 1798171200000,
       "tag": "0026_compliance_certificates",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1798257600000,
+      "tag": "0027_cdp_campaigns_parity",
+      "breakpoints": true
     }
   ]
 }

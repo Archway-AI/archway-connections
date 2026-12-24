@@ -8,7 +8,6 @@ import {
   AudienceIRSchema,
   classifyPortabilityTier,
   evaluateColumnAccess,
-  extractNormalizedIdentities,
   filterRowByPrivacy,
   filterTraitsByPrivacy,
   JourneyGraphSchema,
@@ -19,6 +18,7 @@ import {
 } from "@archwayai/connections-cdp";
 import type { AudienceCondition, AudienceIR, ConsentLedgerEntry, ProfilePatchOp } from "@archwayai/connections-cdp";
 import { CdpListSchema } from "@archwayai/connections-sdk";
+import { canonicalPhoneDigits, legacyPhonePersonKeys } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
@@ -31,11 +31,14 @@ import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, erasureHashOf
 import { errorFacts } from "../safe-error.ts";
 import { canonicalJson } from "../retl/runner.ts";
 import { loadDataGraph, loadDataGraphSnapshot, materializerLockKey, validateDataGraph, validateDataGraphStorage } from "./data-graph.ts";
-import { moveMemberships, poisonIdentityFromRaw, refuseUnsafeLink } from "./idr.ts";
+import { moveMemberships, refuseUnsafeLink } from "./idr.ts";
 import { revokeCohorts } from "./cohort-sync.ts";
 import { materializeWorkspaceCdp } from "./materializer.ts";
 import { planWorkspaceAudiences } from "./audience-plan.ts";
 import type { SavedAudienceRow } from "./audience-plan.ts";
+import { mountProfileRoutesExt } from "./profile-routes-ext.ts";
+import { CONSENT_CHANNELS, ProfileUpsertSchema, upsertProfile } from "./profile-upsert.ts";
+import { requireTcpaEvidence, TcpaEvidenceSchema } from "./tcpa.ts";
 
 // Read the publication flag and the cache in the same PostgreSQL snapshot. Legacy
 // workspaces without a saved graph have no rebuild barrier.
@@ -97,6 +100,10 @@ function describeNode(node: AudienceCondition): string {
       return `audience:${node.audienceId} (${node.member ? "member" : "not_member"})`;
     case "consent":
       return `consent:${node.channel}:${node.purpose ?? "*"} == ${node.status}`;
+    case "list_ref":
+      return `list:${node.listId} (${node.member ? "member" : "not_member"})`;
+    case "object":
+      return `object:${node.slug} (${node.exists ? "exists" : "not_exists"})`;
   }
 }
 
@@ -375,129 +382,11 @@ export function mountAdminCdpCrudRoutes(
   admin.post("/workspaces/:ws/cdp/profiles", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
-    const body = z
-      .object({
-        profile_id: z.string().uuid().optional(),
-        customer_id: z.string().min(1).max(128).optional(),
-        email: z.string().email().max(320).optional(),
-        phone: z.string().min(7).max(40).optional(),
-        external_id: z.string().min(1).max(128).optional(),
-        instance_id: z.string().min(1).max(128).optional(),
-        attributes: z.record(z.string(), z.unknown()).default({}),
-        consent: z
-          .array(
-            z.object({
-              channel: z.enum(["email", "sms", "push", "in_app", "ads", "analytics"]),
-              purpose: z.string().min(1).max(64).default("marketing"),
-              status: z.enum(["subscribed", "not_subscribed", "unsubscribed", "suppressed", "pending_double_opt_in"]),
-              source: z.string().min(1).max(64).default("admin_api"),
-              effective_at: z.iso.datetime({ offset: true }).optional(),
-            }),
-          )
-          .max(20)
-          .optional(),
-      })
-      .safeParse(await c.req.json().catch(() => null));
+    const body = ProfileUpsertSchema.safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
-
-    const profileId = canonicalUuid(body.data.profile_id ?? randomUUID());
-    const nowIso = nowOf(deps).toISOString();
-    const safeAttrs: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(body.data.attributes)) {
-      if (!FORBIDDEN_KEYS.has(k)) safeAttrs[k] = v;
-    }
-    const ids = extractNormalizedIdentities({
-      customerId: body.data.customer_id ?? null,
-      email: body.data.email ?? null,
-      phone: body.data.phone ?? null,
-      externalId: body.data.external_id ?? null,
-      instanceId: body.data.instance_id ?? null,
-    });
-    const subjectKeys: string[] = [];
-    for (const id of ids) {
-      if (id.idType === "email_hash") subjectKeys.push(`em:${id.idValueNorm}`);
-      else if (id.idType === "phone_hash") subjectKeys.push(`ph:${id.idValueNorm}`);
-      else if (id.idType === "instance_id") subjectKeys.push(`iid:${id.idValueNorm}`);
-      else subjectKeys.push(`uid:${id.idValueNorm}`);
-    }
-    const guards = erasureGuardsForKeys(w.id, subjectKeys);
-    const lockKeys = [...new Set([...guards.lockKeys, profileLockKey(w.id, profileId)])];
-
-    let result: { erased: boolean } | { conflict: true };
-    try {
-      result = await inTransaction(deps, async (tx) => {
-        await acquireErasureLocks(tx.db, lockKeys);
-        if (
-          (await isProfileTombstoned(tx.db, w.id, profileId)) ||
-          (await hasAnyErasureTombstone(tx.db, w.id, guards.tombstoneHashes))
-        ) {
-          return { erased: true as const };
-        }
-        if (await refuseUnsafeLink(tx, w.id, [profileId], ids, { poison: poisonIdentityFromRaw(body.data) })) {
-          return { conflict: true as const };
-        }
-        await tx.db.execute(
-          sql`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, created_at, updated_at)
-              VALUES (${w.id}::uuid, ${profileId}::uuid, ${JSON.stringify(safeAttrs)}::jsonb, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-              ON CONFLICT (workspace_id, profile_id) DO UPDATE
-              SET attributes = cdp_profiles.attributes || EXCLUDED.attributes, updated_at = EXCLUDED.updated_at`,
-        );
-        for (const id of ids) {
-          const idRes = await tx.db.execute<{ profile_id: string }>(
-            sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at)
-                VALUES (${w.id}::uuid, ${id.idType}, ${id.idValueNorm}, ${profileId}::uuid, ${id.priority}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-                ON CONFLICT (workspace_id, id_type, id_value_norm) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at WHERE cdp_identities.profile_id = ${profileId}::uuid
-                RETURNING profile_id`,
-          );
-          if (!idRes.rows[0]) {
-            throw new OwnershipConflictError("identity_owned_by_another_profile");
-          }
-        }
-        if (body.data.email) {
-          const lower = body.data.email.trim().toLowerCase();
-          const epRes = await tx.db.execute<{ endpoint_id: string }>(
-            sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
-                VALUES (${w.id}::uuid, ${randomUUID()}::uuid, ${profileId}::uuid, 'email', ${lower}, ${sha256Hex(lower)}, 'active', ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-                ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at WHERE cdp_channel_endpoints.profile_id = ${profileId}::uuid
-                RETURNING endpoint_id`,
-          );
-          if (!epRes.rows[0]) {
-            throw new OwnershipConflictError("endpoint_owned_by_another_profile");
-          }
-        }
-        if (body.data.phone) {
-          const digits = body.data.phone.replace(/\D/g, "");
-          if (digits.length >= 7) {
-            const epRes = await tx.db.execute<{ endpoint_id: string }>(
-              sql`INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at, created_at)
-                  VALUES (${w.id}::uuid, ${randomUUID()}::uuid, ${profileId}::uuid, 'sms', ${body.data.phone.trim()}, ${sha256Hex(digits)}, 'active', ${nowIso}::timestamptz, ${nowIso}::timestamptz)
-                  ON CONFLICT (workspace_id, channel, address_hash) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at WHERE cdp_channel_endpoints.profile_id = ${profileId}::uuid
-                  RETURNING endpoint_id`,
-            );
-            if (!epRes.rows[0]) {
-              throw new OwnershipConflictError("endpoint_owned_by_another_profile");
-            }
-          }
-        }
-        for (const entry of body.data.consent ?? []) {
-          await tx.db.execute(
-            sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
-                VALUES (${randomUUID()}::uuid, ${w.id}::uuid, ${profileId}::uuid, ${entry.channel}, ${entry.purpose}, ${entry.status}, ${entry.source}, '{}'::jsonb, ${entry.effective_at ?? nowIso}::timestamptz)`,
-          );
-        }
-        if (body.data.consent?.some(entry => entry.purpose === "marketing" && entry.status !== "subscribed"
-          && Date.parse(entry.effective_at ?? nowIso) <= Date.parse(nowIso))) {
-          await tx.db.execute(sql`SELECT cdp_recheck_member(${w.id},${profileId},${nowIso}::timestamptz)`);
-        }
-        return { erased: false as const };
-      });
-    } catch (err) {
-      if (err instanceof OwnershipConflictError) return c.json({ error: err.code }, 409);
-      throw err;
-    }
-    if ("conflict" in result) return c.json({ error: "identity_policy_conflict" }, 409);
-    if (result.erased) return c.json({ error: "profile_erased" }, 409);
-    return c.json({ profile_id: profileId }, 201);
+    const result = await upsertProfile(deps, w.id, body.data);
+    if (result.status === 409) return c.json({ error: result.error }, 409);
+    return c.json({ profile_id: result.profile_id }, 201);
   });
 
   admin.patch("/workspaces/:ws/cdp/profiles/:profileId", async (c) => {
@@ -629,8 +518,7 @@ export function mountAdminCdpCrudRoutes(
                 WHERE t.workspace_id = f.workspace_id
                   AND t.journey_id = f.journey_id
                   AND t.profile_id = ${toId}::uuid
-                  AND t.correlation_key = f.correlation_key
-                  AND t.entry_seq = f.entry_seq
+                  AND ((t.correlation_key = f.correlation_key AND t.entry_seq = f.entry_seq) OR t.enrollment_key = f.enrollment_key)
               )`,
       );
       await tx.db.execute(
@@ -662,16 +550,19 @@ export function mountAdminCdpCrudRoutes(
     const profileId = canonicalUuid(rawPid);
     const body = z
       .object({
-        channel: z.enum(["email", "sms", "push", "in_app", "ads", "analytics"]),
+        channel: z.enum(CONSENT_CHANNELS),
         purpose: z.string().min(1).max(64).default("marketing"),
         status: z.enum(["subscribed", "not_subscribed", "unsubscribed", "suppressed", "pending_double_opt_in"]),
         source: z.string().min(1).max(64).default("admin_api"),
         endpoint_id: z.string().uuid().optional(),
         evidence: z.record(z.string(), z.unknown()).default({}),
         effective_at: z.iso.datetime({ offset: true }).optional(),
+        tcpa_evidence: TcpaEvidenceSchema.optional(),
       })
+      .superRefine(requireTcpaEvidence)
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
+    const evidence = body.data.tcpa_evidence ? { ...body.data.evidence, tcpa: body.data.tcpa_evidence } : body.data.evidence;
 
     const consentId = randomUUID();
     const effectiveAt = body.data.effective_at ?? nowOf(deps).toISOString();
@@ -684,7 +575,7 @@ export function mountAdminCdpCrudRoutes(
       if (exists.rows.length === 0) return "not_found" as const;
       await tx.db.execute(
         sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, endpoint_id, channel, purpose, status, source, evidence, effective_at)
-            VALUES (${consentId}::uuid, ${w.id}::uuid, ${profileId}::uuid, ${body.data.endpoint_id ?? null}::uuid, ${body.data.channel}, ${body.data.purpose}, ${body.data.status}, ${body.data.source}, ${JSON.stringify(body.data.evidence)}::jsonb, ${effectiveAt}::timestamptz)`,
+            VALUES (${consentId}::uuid, ${w.id}::uuid, ${profileId}::uuid, ${body.data.endpoint_id ?? null}::uuid, ${body.data.channel}, ${body.data.purpose}, ${body.data.status}, ${body.data.source}, ${JSON.stringify(evidence)}::jsonb, ${effectiveAt}::timestamptz)`,
       );
       if (body.data.purpose === "marketing" && body.data.status !== "subscribed" && Date.parse(effectiveAt) <= nowOf(tx).getTime()) {
         await tx.db.execute(sql`SELECT cdp_recheck_member(${w.id},${profileId},${nowOf(tx).toISOString()}::timestamptz)`);
@@ -716,12 +607,13 @@ export function mountAdminCdpCrudRoutes(
     const addrNorm = body.data.channel === "email"
       ? body.data.address_or_token.trim().toLowerCase()
       : body.data.channel === "sms"
-        ? body.data.address_or_token.replace(/\D/g, "")
+        ? canonicalPhoneDigits(body.data.address_or_token) ?? body.data.address_or_token.replace(/\D/g, "")
         : body.data.address_or_token.trim();
     const addrHash = sha256Hex(addrNorm);
     const keyGuards = erasureGuardsForKeys(
       w.id,
-      body.data.channel === "email" ? [`em:${addrHash}`] : body.data.channel === "sms" && addrNorm.length >= 7 ? [`ph:${addrHash}`] : [],
+      body.data.channel === "email" ? [`em:${addrHash}`]
+        : body.data.channel === "sms" && addrNorm.length >= 7 ? [`ph:${addrHash}`, ...legacyPhonePersonKeys(body.data.address_or_token)] : [],
     );
     const lockKeys = [...new Set([...keyGuards.lockKeys, profileLockKey(w.id, profileId)])];
     const endpointId = randomUUID();
@@ -1634,4 +1526,6 @@ export function mountAdminCdpCrudRoutes(
     const result = await materializeWorkspaceCdp(deps, w.id, { emitCohortEvents: body.data.emit_cohort_events });
     return c.json(result);
   });
+
+  mountProfileRoutesExt(admin, deps, workspaceOf);
 }

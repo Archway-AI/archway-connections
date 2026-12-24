@@ -1,7 +1,8 @@
-import { filterRowByPrivacy } from "@archwayai/connections-cdp";
+import { filterRowByPrivacy, filterTraitsByPrivacy } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
+import { COOKIE_CONSENT_SOURCE, isMessagingChannel } from "./consent-channels.ts";
 import { readDataGraphRow } from "./data-graph.ts";
 
 const endpointChannels = {
@@ -16,21 +17,55 @@ type LookupRow = {
   erased: boolean;
   found: boolean;
   suppressed: boolean;
+  channel_suppressed: boolean;
   attributes: Record<string, unknown> | null;
+  traits_cache: Record<string, unknown> | null;
   address: string | null;
   status: string | null;
   graph_version: number | null;
   graph_json: unknown;
 };
 
+/** The purpose a message needs no marketing consent for, such as a receipt or a password reset. */
+export const TRANSACTIONAL_PURPOSE = "transactional";
+
+export type Recipient =
+  | { readonly profile_id: string; readonly status: "erased" }
+  | { readonly profile_id: string; readonly status: "not_found" }
+  | {
+    readonly profile_id: string;
+    readonly status: "ok";
+    readonly channel: Channel;
+    readonly purpose: string;
+    /** The channel endpoint a send would use: the most recently seen active one, or null. */
+    readonly address: string | null;
+    readonly suppressed: boolean;
+    readonly consent_status: string;
+    readonly has_marketing_consent: boolean;
+    /**
+     * True when a message for `purpose` may go to `address` now. It needs an active endpoint (a hard bounce retires
+     * one), a profile that is not suppressed, and a channel whose latest consent row for any purpose is not
+     * `suppressed` (a complaint suppresses it). A transactional message needs nothing more; any other purpose
+     * also needs `consent_status` "subscribed". An erased or unknown profile is never sendable.
+     */
+    readonly sendable: boolean;
+    readonly attributes: Record<string, unknown>;
+    /** Computed traits from the profile's traits cache, filtered by the Data Graph for personalization. */
+    readonly traits: Record<string, unknown>;
+  };
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** A single statement gives all recipients the same workspace, privacy and consent snapshot. */
 export async function lookupRecipients(
   db: Db, workspace: string, profileIds: string[], channel: Channel, purpose: string, asOf: string,
-) {
+): Promise<Recipient[]> {
   const forbidden = purpose === "marketing" ? ["denied", "unknown", "analytics"] : ["denied", "unknown"];
   const grants = purpose === "marketing" ? ["marketing"] : ["marketing", "analytics"];
+  // On a messaging channel, cookie/tracking withdrawals end only grants that cookie consent wrote, and its non-grant rows are ignored.
+  const messaging = isMessagingChannel(channel);
+  const followsCookies = sql`(NOT ${messaging}::boolean OR c.source = ${COOKIE_CONSENT_SOURCE})`;
+  const ledgerRow = sql`(NOT ${messaging}::boolean OR c.source <> ${COOKIE_CONSENT_SOURCE} OR c.status = 'subscribed')`;
   const isUuid = UUID_RE.test(workspace);
   const candidateWorkspace = isUuid
     ? sql`SELECT id FROM workspaces WHERE id = ${workspace.toLowerCase()}::uuid`
@@ -42,7 +77,7 @@ export async function lookupRecipients(
       SELECT id FROM candidates WHERE (SELECT count(*) FROM candidates) = 1
     ), recipients_base AS MATERIALIZED (
       SELECT w.id AS ws, r.pid AS profile_id, r.ord, p.profile_id IS NOT NULL AS found,
-        p.attributes, p.suppressed_at IS NOT NULL AS suppressed,
+        p.attributes, p.traits_cache, p.suppressed_at IS NOT NULL AS suppressed,
         ep.endpoint_id AS active_endpoint_id, ep.address_or_token AS address,
         EXISTS (SELECT 1 FROM privacy_erasure_tombstones t WHERE t.workspace_id = w.id
           AND t.person_key_hash IN (encode(sha256(convert_to('erasure:profile:' || r.pid, 'UTF8')), 'hex'),
@@ -64,6 +99,7 @@ export async function lookupRecipients(
             AND c.channel = ${channel} AND c.purpose = ${purpose}
             AND c.status = 'subscribed' AND c.effective_at <= ${asOf}::timestamptz
             AND (c.endpoint_id IS NULL OR c.endpoint_id = r.active_endpoint_id)
+            AND ${followsCookies}
         )
     ), handles AS MATERIALIZED (
       SELECT s.*, ARRAY['uid:' || s.profile_id] || ARRAY(
@@ -134,10 +170,23 @@ export async function lookupRecipients(
           )
       ) ev
     )
-    SELECT r.profile_id, r.erased, r.found, r.suppressed, r.attributes, r.address,
-      ledger.resolved_status AS status, g.version AS graph_version, g.graph_json
+    SELECT r.profile_id, r.erased, r.found, r.suppressed, r.attributes, r.traits_cache, r.address,
+      ledger.resolved_status AS status, coalesce(sup.channel_suppressed, false) AS channel_suppressed,
+      g.version AS graph_version, g.graph_json
     FROM recipients_base r
     LEFT JOIN transitions t USING (ws, profile_id)
+    LEFT JOIN LATERAL (
+      SELECT bool_or(latest.status = 'suppressed') AS channel_suppressed
+      FROM (
+        SELECT DISTINCT ON (c.purpose) c.status
+        FROM cdp_effective_consent c
+        WHERE c.workspace_id = r.ws AND c.profile_id = r.profile_id AND c.channel = ${channel}
+          AND c.effective_at <= ${asOf}::timestamptz
+          AND (c.endpoint_id IS NULL OR c.endpoint_id = r.active_endpoint_id)
+          AND ${ledgerRow}
+        ORDER BY c.purpose, c.effective_at DESC, (c.endpoint_id IS NOT NULL) DESC, (c.status = 'suppressed') DESC
+      ) latest
+    ) sup ON r.found AND NOT r.erased
     LEFT JOIN LATERAL (
       SELECT ev_c.resolved_status
       FROM (
@@ -145,7 +194,7 @@ export async function lookupRecipients(
           c.effective_at,
           c.endpoint_id,
           CASE
-            WHEN c.status = 'subscribed' AND NOT r.suppressed AND ${purpose}::text IN ('marketing','analytics') AND (
+            WHEN c.status = 'subscribed' AND NOT r.suppressed AND ${purpose}::text IN ('marketing','analytics') AND ${followsCookies} AND (
               (t.downgrade_at IS NOT NULL
                 AND t.downgrade_at >= greatest(c.effective_at, coalesce(t.grant_at, '-infinity'::timestamptz)))
               OR (
@@ -167,6 +216,7 @@ export async function lookupRecipients(
           AND c.channel = ${channel} AND c.purpose = ${purpose}
           AND c.effective_at <= ${asOf}::timestamptz
           AND (c.endpoint_id IS NULL OR c.endpoint_id = r.active_endpoint_id)
+          AND ${ledgerRow}
       ) ev_c
       ORDER BY ev_c.effective_at DESC, (ev_c.endpoint_id IS NOT NULL) DESC,
         CASE ev_c.resolved_status
@@ -185,17 +235,20 @@ export async function lookupRecipients(
   const result = await (isUuid ? runWithWorkspaceScope(workspace, runQuery) : runWithSystemScope(runQuery));
   const first = result.rows[0];
   if (!first) return [];
-  const { graph } = readDataGraphRow(first.graph_version === null ? undefined : { version: first.graph_version, graph_json: first.graph_json });
-  return result.rows.map((row) => {
+  const { graph, isDefault } = readDataGraphRow(first.graph_version === null ? undefined : { version: first.graph_version, graph_json: first.graph_json });
+  return result.rows.map((row): Recipient => {
     const profile_id = row.profile_id;
-    if (row.erased) return { profile_id, status: "erased" } as const;
-    if (!row.found) return { profile_id, status: "not_found" } as const;
+    if (row.erased) return { profile_id, status: "erased" };
+    if (!row.found) return { profile_id, status: "not_found" };
     const consent_status = row.status ?? "not_subscribed";
+    const reachable = row.address !== null && !row.suppressed && !row.channel_suppressed;
     return {
-      profile_id, status: "ok" as const, channel, purpose, address: row.address,
+      profile_id, status: "ok", channel, purpose, address: row.address,
       suppressed: row.suppressed, consent_status,
       has_marketing_consent: !row.suppressed && consent_status === "subscribed",
+      sendable: reachable && (purpose === TRANSACTIONAL_PURPOSE || consent_status === "subscribed"),
       attributes: filterRowByPrivacy(graph, graph.parentModel, row.attributes ?? {}, "internal_personalization").row,
+      traits: isDefault ? row.traits_cache ?? {} : filterTraitsByPrivacy(graph, row.traits_cache ?? {}, "personalization"),
     };
   });
 }

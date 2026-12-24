@@ -2,13 +2,17 @@ import { randomUUID } from "node:crypto";
 import { planWorkspaceAudiences } from "./audience-plan.ts";
 import type { SavedAudienceRow } from "./audience-plan.ts";
 import { and, eq, isNull, sql } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
 import { runWithWorkspaceScope, withScopedClient } from "../db/client.ts";
+import type { Db } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { sources } from "../db/schema.ts";
 import { ingestRaw } from "../ingest.ts";
 import { reconcileCohorts } from "./cohort-sync.ts";
 import { loadDataGraphSnapshot, materializerLockKey } from "./data-graph.ts";
+import { enrollAudienceTransitions } from "./journey-enroll.ts";
+import type { AudienceTransitions } from "./journey-enroll.ts";
 
 const COHORT_SYSTEM_SOURCE_NAME = "__archway_cdp_cohorts";
 const COHORT_INGEST_CHUNK_SIZE = 100;
@@ -21,6 +25,8 @@ export interface MaterializeResult {
   readonly audience_entries: number;
   readonly audience_exits: number;
   readonly cohort_events_emitted: number;
+  /** Journey runs started by this pass's audience entries and exits. */
+  readonly journeys_enrolled: number;
 }
 
 async function ensureCohortSource(deps: Deps, workspaceId: string) {
@@ -78,12 +84,14 @@ export async function materializeWorkspaceCdp(
          GROUP BY profile_id
        ),
        email_consent AS (
-         SELECT DISTINCT ON (profile_id) profile_id, status, effective_at
+         SELECT DISTINCT ON (profile_id) profile_id, status, effective_at, source
          FROM cdp_effective_consent
          WHERE workspace_id = $1::uuid
            AND channel = 'email'
            AND purpose = 'marketing'
            AND effective_at <= $2::timestamptz
+           -- An explicit email row stands through a cookie withdrawal; only a grant that cookie consent wrote (v1_consent) ends with the cookie.
+           AND (source <> 'v1_consent' OR status = 'subscribed')
          ORDER BY profile_id, effective_at DESC
        ),
        analytics_consent AS (
@@ -126,7 +134,7 @@ export async function materializeWorkspaceCdp(
                 coalesce(
                   p2.suppressed_at IS NULL
                   AND coalesce(c.status = 'subscribed', false)
-                  AND (pw.max_marketing_withdrawal_at IS NULL OR pw.max_marketing_withdrawal_at < c.effective_at),
+                  AND (c.source <> 'v1_consent' OR pw.max_marketing_withdrawal_at IS NULL OR pw.max_marketing_withdrawal_at < c.effective_at),
                   false
                 ) AS email_subscribed,
                 coalesce(
@@ -143,7 +151,7 @@ export async function materializeWorkspaceCdp(
                   'email_subscribed', coalesce(
                     p2.suppressed_at IS NULL
                     AND coalesce(c.status = 'subscribed', false)
-                    AND (pw.max_marketing_withdrawal_at IS NULL OR pw.max_marketing_withdrawal_at < c.effective_at),
+                    AND (c.source <> 'v1_consent' OR pw.max_marketing_withdrawal_at IS NULL OR pw.max_marketing_withdrawal_at < c.effective_at),
                     false
                   )
                 ) AS next_traits_cache
@@ -216,6 +224,7 @@ export async function materializeWorkspaceCdp(
 
     let audienceEntries = 0;
     let audienceExits = 0;
+    const transitions: AudienceTransitions[] = [];
 
     for (const aud of orderedAudiences) {
       const baseParams = aud.compiled ? [...aud.compiled.params] : [];
@@ -255,6 +264,12 @@ export async function materializeWorkspaceCdp(
          WHERE is_now <> was_before`,
         [...baseParams, workspaceId, aud.audienceId, nowIso],
       );
+      transitions.push({
+        audienceId: aud.audienceId,
+        audienceName: aud.name,
+        entered: diffRes.rows.filter((row) => row.is_now).map((row) => String(row.profile_id)),
+        exited: diffRes.rows.filter((row) => !row.is_now).map((row) => String(row.profile_id)),
+      });
 
       for (const row of diffRes.rows) {
         const pid = String(row.profile_id);
@@ -299,6 +314,9 @@ export async function materializeWorkspaceCdp(
     }
 
     await reconcileCohorts(client, deps, workspaceId, graph, nowIso);
+    // In this transaction, so a committed audience transition and the journey runs it starts cannot part.
+    const txDb = drizzle(client) as unknown as Db;
+    const journeysEnrolled = await enrollAudienceTransitions(txDb, workspaceId, transitions, nowIso);
 
     if (options.emitCohortEvents && cohortEventsToEmit.length > 0) {
       const evIds = cohortEventsToEmit.map((e) => String(e.event_id));
@@ -317,6 +335,7 @@ export async function materializeWorkspaceCdp(
       audiencesEvaluated: orderedAudiences.length,
       audienceEntries,
       audienceExits,
+      journeysEnrolled,
     };
   });
 
@@ -330,6 +349,7 @@ export async function materializeWorkspaceCdp(
     audience_entries: summary.audienceEntries,
     audience_exits: summary.audienceExits,
     cohort_events_emitted: cohortEventsEmitted,
+    journeys_enrolled: summary.journeysEnrolled,
   };
 }
 

@@ -118,6 +118,7 @@ function traits(s: ProfileScore, hasPurchase: boolean) {
     p_alive: hasPurchase ? s.pAlive : null,
     predicted_orders_90d: hasPurchase ? s.predictedOrders90d : null,
     predicted_clv_365d: hasPurchase ? s.predictedClv365d : null,
+    predicted_aov: hasPurchase ? s.predictedAov : null,
     expected_next_order_days: hasPurchase ? s.expectedNextOrderDays : null,
     engagement_score: s.engagementScore, engagement_status: s.engagementStatus,
     best_send_hour: s.bestLocalHour, send_time_confidence: s.sendTimeConfidence, send_time_distribution: s.sendTimeDistribution,

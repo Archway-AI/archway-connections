@@ -50,6 +50,8 @@ export async function createTestDb(opts: { cdpEnabled?: boolean } = {}) {
   const admin = new pg.Client({ connectionString: ADMIN_URL });
   await admin.connect();
   await admin.query(`create database ${name} owner ${TEST_OWNER_ROLE}`);
+  // CI's postgres:18 image runs in UTC. A native server takes the host's zone, which changes how timestamptz renders as text.
+  await admin.query(`alter database ${name} set timezone to 'UTC'`);
   const parsedUrl = new URL(ADMIN_URL);
   parsedUrl.pathname = `/${name}`;
   const url = parsedUrl.toString();

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { test } from "node:test";
-import { computeHoldoutLiftReference } from "@archwayai/connections-cdp";
+import { computeHoldoutLiftReference, SCORE_KEYS } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { mountLiftRoutes } from "../src/cdp/lift-routes.ts";
@@ -150,7 +150,7 @@ test("scores cohorts above 20,000 profiles in keyset chunks and rescoring only c
     SELECT count(DISTINCT profile_id)::int AS profiles, count(*)::int AS rows FROM cdp_profile_computed_traits
     WHERE workspace_id = ${w.workspaceId}::uuid
   `);
-  assert.deepEqual(traits.rows[0], { profiles: 20_500, rows: 20_500 * 13 });
+  assert.deepEqual(traits.rows[0], { profiles: 20_500, rows: 20_500 * SCORE_KEYS.length });
 
   const changed = "00000000-0000-4000-8000-000000000001";
   await t.db.execute(sql`
@@ -165,7 +165,7 @@ test("scores cohorts above 20,000 profiles in keyset chunks and rescoring only c
   const after = await t.db.execute<{ rows: number }>(sql`
     SELECT count(*)::int AS rows FROM cdp_profile_computed_traits WHERE workspace_id = ${w.workspaceId}::uuid
   `);
-  assert.equal(after.rows[0]!.rows, 20_501 * 13);
+  assert.equal(after.rows[0]!.rows, 20_501 * SCORE_KEYS.length);
 });
 
 test("holdout lift counts exact verified net revenue and tests it against the holdout arm", async (ctx) => {

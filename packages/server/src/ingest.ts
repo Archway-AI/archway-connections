@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { MONEY_EVENT_NAMES } from "@archwayai/connections-sdk";
-import { applyConsentGate, ConsentBlock, consentFromCategories, effectiveScope, firstUnstorable, hasStatedConsent, legacyPersonKeyAliases, parseEvent, personKeys, personKeysOf, sourceTrust } from "@archwayai/connections-spec";
+import { applyConsentGate, ConsentBlock, consentFromCategories, effectiveScope, firstUnstorable, hasStatedConsent, legacyPersonKeyAliases, legacyPhonePersonKeys, parseEvent, personKeys, personKeysOf, sourceTrust } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope, NormalizeDefaults, PersonSubject } from "@archwayai/connections-spec";
 import { and, desc, eq, gte, lt, lte, ne, or, sql, type SQL } from "drizzle-orm";
 import { currentRlsScope, runWithWorkspaceScope } from "./db/client.ts";
@@ -55,7 +55,9 @@ export function canonicalStoredPersonKeys(gated: ArchwayEvent, raw?: unknown): s
  */
 export function guardKeysOf(event: ArchwayEvent, raw?: unknown): string[] {
   const group = event.type === "group" || event.event_name === "group";
-  return [...new Set([...canonicalStoredPersonKeys(group ? { ...event, traits: {} } : event, raw), ...aliasPreviousPersonKeys(event)])];
+  // Ingest also guards a phone's legacy bare 10-digit hash, so an erasure under that hash hides the order too.
+  const legacyPhoneKeys = group ? [] : legacyPhonePersonKeys(event.traits?.phone);
+  return [...new Set([...canonicalStoredPersonKeys(group ? { ...event, traits: {} } : event, raw), ...aliasPreviousPersonKeys(event), ...legacyPhoneKeys])];
 }
 
 export function prepareEvent(tx: Deps, source: SourceRow, received: ArchwayEvent, stated: boolean, raw?: unknown) {
@@ -64,12 +66,15 @@ export function prepareEvent(tx: Deps, source: SourceRow, received: ArchwayEvent
   const gated = applyConsentGate({ ...event, tenant_id: source.workspaceId }, scope);
   const group = gated.type === "group" || gated.event_name === "group";
   const keys = canonicalStoredPersonKeys(group ? { ...gated, traits: {} } : gated, raw);
+  const revocationSubject = group || gated.event_name !== "consent_updated" ? { ...event, traits: {} } : event;
+  // Data written before phones were canonical sits under the bare 10-digit hash: guard and look it up too, but never store it.
+  const legacyPhoneKeys = group ? [] : legacyPhonePersonKeys(gated.traits?.phone);
   const revocationKeys = stated && (scope === "denied" || scope === "unknown")
-    ? canonicalStoredPersonKeys(group || gated.event_name !== "consent_updated" ? { ...event, traits: {} } : event)
+    ? [...canonicalStoredPersonKeys(revocationSubject), ...legacyPhonePersonKeys(revocationSubject.traits?.phone)]
     : undefined;
   // A denied user identifier is confined to suppression and erasure checks, never the stored event.
   // Lock it without letting its tombstone suppress a live device's withdrawal.
-  const storedKeys = [...keys, ...aliasPreviousPersonKeys(gated)];
+  const storedKeys = [...keys, ...aliasPreviousPersonKeys(gated), ...legacyPhoneKeys];
   const guardKeys = [...new Set([...storedKeys, ...(revocationKeys ?? [])])];
   const guards = erasureGuardsForKeys(source.workspaceId, guardKeys);
   if (tx.cdpEnabled && group) guards.lockKeys.push(...groupLockKeys(source.workspaceId, gated));
@@ -86,6 +91,7 @@ export function prepareEvent(tx: Deps, source: SourceRow, received: ArchwayEvent
       payload: gated as unknown as Record<string, unknown>, personKeys: keys,
     },
     guardKeys,
+    legacyPhoneKeys,
     poison: poisonIdentityFromRaw(raw),
     guards,
     revocationKeys,
@@ -286,9 +292,10 @@ const isBrowserPurchase = ({ trust, eventName }: Pick<EventRow, "trust" | "event
 
 function withdrawalKeysFor(item: PreparedEvent, tombstones: ReadonlySet<string>): string[] {
   const uids = item.revocationUids;
-  if (!uids?.length) return item.values.personKeys;
+  const personKeys = [...item.values.personKeys, ...item.legacyPhoneKeys];
+  if (!uids?.length) return personKeys;
   const uidErased = item.revocationUidTombstoneHashes?.some((hash) => tombstones.has(hash)) ?? false;
-  return uidErased ? item.values.personKeys : [...new Set([...item.values.personKeys, ...uids])];
+  return uidErased ? personKeys : [...new Set([...personKeys, ...uids])];
 }
 
 async function applyEventWithdrawal(
@@ -301,9 +308,10 @@ async function applyEventWithdrawal(
     keys = withdrawalKeysFor(item, tombstones);
   } else {
     const uids = item.revocationUids;
+    const withLegacy = [...personKeys, ...item.legacyPhoneKeys];
     keys = uids?.length && !await hasAnyErasureTombstone(tx.db, workspaceId, item.revocationUidTombstoneHashes!)
-      ? [...new Set([...personKeys, ...uids])]
-      : personKeys;
+      ? [...new Set([...withLegacy, ...uids])]
+      : withLegacy;
   }
   if (!keys.length) return dests;
   dests ??= await tx.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId));
@@ -325,7 +333,7 @@ async function applyBlockedWithdrawal(
     workspaceId,
     eventId: blocked.event_id,
     scope: consentScope,
-    personKeys: [...new Set([...personKeys, ...(item.revocationKeys ?? [])])],
+    personKeys: [...new Set([...personKeys, ...item.legacyPhoneKeys, ...(item.revocationKeys ?? [])])],
     occurredAt,
     receivedAt: nowOf(tx),
     sentAt: storedEvent(payload).sent_at,
@@ -338,7 +346,13 @@ async function finishEvent(
   tombstones?: ReadonlySet<string>, preloadedPairedShop?: boolean, skipLateEnrichment?: boolean,
 ): Promise<IngestResult> {
   dests = await applyEventWithdrawal(tx, item, dests, withdrawals, tombstones);
-  const withdrawn = withdrawals ? withdrawals.forEvent(row.personKeys, row.occurredAt) ?? null : undefined;
+  // Without a batch snapshot, look the withdrawal up once here under the canonical and legacy phone keys, and hand it to routing
+  // and CDP projection so neither falls back to the canonical-only `row.personKeys`. `events.person_keys` stays canonical.
+  const withdrawn = withdrawals
+    ? withdrawals.forEvent([...row.personKeys, ...item.legacyPhoneKeys], row.occurredAt) ?? null
+    : item.legacyPhoneKeys.length
+      ? await withdrawalFor(tx, row.workspaceId, [...row.personKeys, ...item.legacyPhoneKeys], row.occurredAt) ?? null
+      : undefined;
   const pairedShop = isBrowserPurchase(row) ? (preloadedPairedShop ?? await hasActiveEngineSource(tx, row.workspaceId)) : undefined;
   const routed = await routeEvent(tx, row, dests, { withdrawn, pairedShop });
   if (!skipCdpProjection) {
@@ -517,7 +531,8 @@ async function loadPostLockReadBundle(
     }
   }
   const allTombstoneHashes = [...tombstoneHashSet];
-  const allPersonKeys = [...new Set(items.flatMap((item) => item.values.personKeys))];
+  // A withdrawal recorded under a phone's legacy bare 10-digit hash still covers a late event of that phone.
+  const allPersonKeys = [...new Set(items.flatMap((item) => [...item.values.personKeys, ...item.legacyPhoneKeys]))];
   const hasBrowserPurchase = items.some((item) => !item.blocked && isBrowserPurchase(item.values));
 
   const purchaseEventIds = new Set<string>();
@@ -716,7 +731,7 @@ async function storePreparedBatch(
       const { item } = uniquePending[i]!;
       // Capture pre-existing withdrawal coverage BEFORE applying this slice's withdrawals
       // so monotonic same-person events preserve exact sequential routing error reasons.
-      const withdrawn = withdrawals.forEvent(item.values.personKeys, item.values.occurredAt) ?? null;
+      const withdrawn = withdrawals.forEvent([...item.values.personKeys, ...item.legacyPhoneKeys], item.values.occurredAt) ?? null;
       const pairedShop = isBrowserPurchase(item.values) ? hasActiveEngine : undefined;
       withdrawnPerEntry[i] = withdrawn;
       pairedShopPerEntry[i] = pairedShop;
