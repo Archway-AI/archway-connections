@@ -108,6 +108,10 @@ Code: `packages/server/src/links/attribution-loop.ts`, `packages/server/src/link
 ### The loop
 
 1. A shopper clicks a short link or scans its QR code. A native app may instead resolve a deferred deep link. The click is recorded as a `link_clicked` event, and the resolve is recorded on the deferred intent.
+   - Not counted: `HEAD` requests, speculative loads (prefetch, prerender, preview), known crawlers, link previews and command-line clients. They get the same redirect.
+   - A browser reuses a counted plain web redirect for one minute. A repeat click in that minute does not reach the server, so it is not counted. An edited or disabled link reaches that browser at most a minute late. Click counts are not unique visitors.
+   - A click states no consent, so it has consent `unknown`. It is not sent to destinations that need analytics or marketing consent, such as ClickHouse. The analytics overview reads click numbers from PostgreSQL, also when ClickHouse is configured.
+   - Ad click IDs on the short link, such as `gclid` and `fbclid`, pass through to the web destination. The click event and the deferred intent do not store them. They are not added to app store or Android fallback redirects. They are also left out when the URL would be longer than 2048 characters.
 2. The redirect adds the link's UTM values to the target URL.
 3. The Pixel records the visit as `context.touch`, and the cart carries the touches in `__archway_touches`.
 4. The signed paid order writes its fact to `order_attribution`.
