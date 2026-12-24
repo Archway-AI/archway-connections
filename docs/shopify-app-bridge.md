@@ -65,7 +65,7 @@ Email, first name and last name are stored only under `marketing` consent. Phone
 are never stored. This also holds for a purchase merged from an order and a checkout, and for its refunds. From the pixel
 source only the fields that Shopify's customer events convert to are kept, without a customer ID. For both sources, page
 addresses keep only campaign and click parameters. Email addresses and long keys in a page path, and email addresses in a
-title, are replaced with `redacted`. A discount code that holds an email address is left out. Customer and order IDs stay
+title, are replaced with `redacted`. A discount code that holds an email address, or a phone number that starts with `+`, is left out. Customer and order IDs stay
 under `analytics`, so erasure can find the person.
 
 An order without consent still holds its order number and ID (inside the event ID), amounts, currency and items. It also

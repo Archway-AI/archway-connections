@@ -109,6 +109,14 @@ describe("discount codes of a paid order", () => {
     assert.deepEqual(codesOf({ discount_applications: [...bad, entered("KEPT")] }), { coupon: "KEPT", discount_codes: ["KEPT"] });
   });
 
+  it("leaves out a code that holds an email address or a phone number, wherever it is in the list", () => {
+    const contact = ["buyer@example.com", "VIP-Buyer%40example.co.uk", "+15551234567", "+44 (0)20 7946 0958"];
+    assert.deepEqual(codesOf({ discount_applications: contact.map(entered) }), {});
+    assert.deepEqual(codesOf({ discount_applications: [...contact, "TenOff", ...contact].map(entered) }), { coupon: "TenOff", discount_codes: ["TenOff"] });
+    const codes = ["SAVE@10", "+10", "20261224", "A+B"];
+    assert.deepEqual(codesOf({ discount_applications: codes.map(entered) }), { coupon: "SAVE@10", discount_codes: codes });
+  });
+
   it("takes as `coupon` the first code that fits it, and never cuts one", () => {
     const long = "L".repeat(200);
     assert.deepEqual(codesOf({ discount_applications: [entered(long)] }), { discount_codes: [long] });

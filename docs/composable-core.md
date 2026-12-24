@@ -36,7 +36,8 @@ before changing enforcement.
 - Rules use canonical event names. Rate limits count incoming events per source and event name
   by receipt minute, including duplicates. An ordinary batch performs one active-plan lookup.
 - Observe records drift and keeps the original event. Quarantine and drop strip unlisted
-  properties when configured. If the event still breaks a rule, its result is
+  properties when configured. They also remove `coupon` and `discount_codes` when these break a rule on a `purchase`
+  that an engine or Shopify webhook source reads from an order. If the event still breaks a rule, its result is
   `quarantined_contract` or `dropped_contract`. Neither action stores a raw quarantine payload.
   Consent withdrawals still apply. Reverse ETL counts blocked rows as rejected and can retry them.
 - Violation records use keyed fingerprints for producer IDs and custom event names.

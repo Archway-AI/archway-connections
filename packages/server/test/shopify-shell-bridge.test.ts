@@ -289,7 +289,7 @@ describe("Shopify app bridge", () => {
       const long = "L".repeat(200);
       const body = order(shopId, {
         checkout_token: token, order_status_url: undefined,
-        discount_applications: [long, "TenOff", "buyer@example.com"].map((code) => ({ type: "discount_code", code }))
+        discount_applications: ["buyer@example.com", long, "TenOff"].map((code) => ({ type: "discount_code", code }))
           .concat({ type: "manual", code: "STAFF" }),
       });
       const codes = { coupon: "TenOff", discount_codes: [long, "TenOff"] };

@@ -203,6 +203,16 @@ for (const cdpEnabled of [false, true]) describe(`signed webhook sources, CDP=${
     assert.ok(!names.some((row) => row.name === "order_completed" || row.name === "order_refunded"));
   });
 
+  it("stores an order with 200 items and 20 codes of the longest length", async () => {
+    const codes = Array.from({ length: 20 }, (_, i) => `${String.fromCharCode(0x4e00 + i)}`.repeat(255));
+    const purchase = await accept(hooks.shopify!, {
+      ...order, id: 9004, line_items: Array.from({ length: 200 }, (_, i) => ({ ...order.line_items[0], variant_id: i + 1, quantity: 1 })),
+      discount_applications: codes.map((code) => ({ type: "discount_code", code })),
+    }, "purchase", "orders/paid");
+    assert.deepEqual(purchase.properties.discount_codes, codes);
+    assert.equal((purchase.properties.items as unknown[]).length, 200);
+  });
+
   it("stores a paid order with the discount codes that were entered, also one too long for `coupon`", async () => {
     // As in the samples of https://shopify.dev/docs/api/admin-rest/latest/resources/order (retrieved 2026-12-24).
     const long = "L".repeat(200);

@@ -14,10 +14,12 @@ type `discount_code`. Automatic discounts and discounts that staff set are left 
 is not read, because it can hold the title of a discount that staff set.
 
 - `discount_codes` lists each code once, in the order of the body. Codes are trimmed. Their case is kept. At most 20 codes
-  are kept. A code longer than 255 characters is left out.
+  are kept. A code longer than 255 characters is left out. So is a code that holds an email address, or a phone number that
+  starts with `+`.
 - `coupon` is the first of these codes that has at most 128 characters. A code is never cut short.
 
-An order with no such code has neither property.
+An order with no such code has neither property. A discount code never costs an order: when `coupon` or `discount_codes`
+breaks a rule of the tracking plan, that property is removed and the order is kept.
 
 ## What the signature covers
 

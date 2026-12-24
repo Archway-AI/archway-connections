@@ -73,6 +73,10 @@ const PEOPLE: ReadonlyArray<readonly [string, string]> = [
 ];
 
 const FETCHERS: readonly string[] = [
+  "Pinterest/0.2 (+https://www.pinterest.com/bot.html)",
+  "Mozilla/5.0 (compatible; Embedly/0.2; +http://support.embed.ly/)",
+  "Mozilla/5.0 (Windows NT 5.1; rv:11.0) Gecko Firefox/11.0 (via ggpht.com GoogleImageProxy)",
+  "axios/1.7.9",
   "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
   "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
   "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",

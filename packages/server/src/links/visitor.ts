@@ -7,7 +7,7 @@ const MAX_LINK_URL_LENGTH = 2048;
 
 // Fetchers that `isBotUserAgent` does not name. It stays as it is, because it also decides what the ingest guard drops.
 const LINK_FETCHER_UA_RE =
-  /(?:bot|crawler|spider)\/\d|slackbot|slack-imgproxy|^whatsapp\/|skypeuripreview|meta-externalagent|meta-externalfetcher|adsbot-google|google-inspectiontool|mediapartners-google|googleother|bingpreview|chatgpt-user|snap url preview|bluesky cardyb|^(?:curl|wget|python-requests|go-http-client)\//i;
+  /(?:bot|crawler|spider)\/\d|slackbot|slack-imgproxy|^whatsapp\/|skypeuripreview|meta-externalagent|meta-externalfetcher|adsbot-google|google-inspectiontool|mediapartners-google|googleother|bingpreview|chatgpt-user|snap url preview|bluesky cardyb|embedly|googleimageproxy|^(?:pinterest|curl|wget|python-requests|go-http-client|axios)\//i;
 const SPECULATIVE_PURPOSE_RE = /prefetch|prerender|preview/i;
 const PURPOSE_HEADERS = ["sec-purpose", "purpose", "x-purpose", "x-moz"];
 
