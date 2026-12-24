@@ -146,6 +146,15 @@ async function mergeAnonProfileIntoKnown(
     sql`UPDATE in_app_messages SET profile_id = ${toProfileId}::uuid
         WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid`,
   );
+  const hasFreqSends = await tx.db.execute<{ exists: boolean }>(
+    sql`SELECT to_regclass('public.cdp_frequency_sends') IS NOT NULL AS exists`,
+  );
+  if (hasFreqSends.rows[0]?.exists) {
+    await tx.db.execute(
+      sql`UPDATE cdp_frequency_sends SET profile_id = ${toProfileId}::uuid
+          WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${fromProfileId}::uuid`,
+    );
+  }
   await tx.db.execute(
     sql`INSERT INTO cdp_holdout_logs (workspace_id, audience_id, profile_id, arm, bucket, assigned_at)
         SELECT workspace_id, audience_id, ${toProfileId}::uuid, arm, bucket, assigned_at

@@ -8,7 +8,7 @@ Three modules carry warehouse rows into open table formats. None of them has a d
 | `iceberg-catalog.ts` | Builds Iceberg v2 table metadata and Delta Lake commit logs for those files, with additive schema evolution. |
 | `databricks-sink.ts` | `databricks_sink`: a destination that MERGEs each batch into a Unity Catalog table through the Statement Execution API. |
 
-The modules live in `packages/destinations/src/warehouse-sinks/` and are exported from `@archwayai/connections-destinations`. `databricks_sink` is registered in `WAREHOUSE_SINK_ADAPTERS` / `ADAPTERS`, included in `WarehouseSinkType`, and tracked by server privacy erasure in `packages/server/src/lifecycle.ts` (reporting `partial` when no erasure sink is wired). The Parquet, Iceberg v2, and Delta Lake writers are pure library APIs ready for catalog/object-storage callers and are not yet scheduled by a background server cron.
+The modules live in `packages/destinations/src/warehouse-sinks/` and are exported from `@archwayai/connections-destinations`. `databricks_sink` is registered in `WAREHOUSE_SINK_ADAPTERS` / `ADAPTERS`, included in `WarehouseSinkType`, and tracked by server privacy erasure in `packages/server/src/lifecycle.ts` (reporting `partial` when no erasure sink is wired). `object_storage_sink` uses the Parquet, Iceberg v2 and Delta Lake writers when its config asks for them: see [Object storage sink output](#object-storage-sink-output-parquet-iceberg-v2-delta). No background server job compacts the per-batch commits into a catalog yet.
 
 The rows are the same rows every warehouse sink stores (see [warehouse-sinks.md](warehouse-sinks.md)). They come from `mapWarehouseRow`, so they hold no raw identity data.
 
@@ -88,6 +88,40 @@ This module does not write Avro. The loader writes the manifest and the manifest
 
 **`verifyDeltaCommitLog(text, { version, metaData? })`** returns `{ ok, problems }`. It checks that each line holds one known action, protocol and metaData exist at version 0, the column mapping is complete and unique, partition columns are in the schema, and each `add` has a relative path that does not escape the table and does not repeat, partition values that match, a positive size, `dataChange`, and `numRecords`.
 
+## Object storage sink output: Parquet, Iceberg v2, Delta
+
+`object_storage_sink` (S3, R2, GCS) takes two config fields on every provider:
+
+| Field | Values | Default |
+| --- | --- | --- |
+| `fileFormat` | `"ndjson_gz"`, `"parquet"` | `"ndjson_gz"` |
+| `tableFormat` | `"manifest_only"`, `"iceberg_v2"`, `"delta"` | `"manifest_only"` |
+
+`iceberg_v2` and `delta` need `fileFormat: "parquet"`. Any other pairing fails config validation with `iceberg_v2 and delta table formats require fileFormat 'parquet'`. A stored config without the fields keeps the defaults, and its NDJSON objects and manifests are byte-for-byte what they were before.
+
+Each batch is one (workspace, day, hour) partition. `{base}` is the prefix and a slash, or nothing when the prefix is empty. The sink uploads the data object first, then at most one artifact:
+
+| `fileFormat` / `tableFormat` | Data object | Artifact |
+| --- | --- | --- |
+| `ndjson_gz` / `manifest_only` | `{base}workspace_id={ws}/dt={dt}/hr={hr}/{token}.ndjson.gz` (`application/gzip`) | `{base}_manifests/dt={dt}/{token}.manifest.json`, when `writeManifest` |
+| `parquet` / `manifest_only` | `{base}workspace_id={ws}/dt={dt}/hr={hr}/{token}.parquet` (`application/vnd.apache.parquet`) | the same manifest with `file_format: "PARQUET"`, when `writeManifest` |
+| `parquet` / `iceberg_v2` | the same `.parquet` object | `{base}_iceberg_commits/dt={dt}/{token}.iceberg.json` (`application/json`) |
+| `parquet` / `delta` | the same `.parquet` object | `{base}_delta_commits/dt={dt}/{token}.delta.json` (`application/x-ndjson`) |
+
+`writeManifest` controls the manifest only. The Iceberg and Delta artifacts are always written, because they are what the table format is for.
+
+**Parquet.** Rows are sorted by `insert_id` and written with `encodeWarehouseParquet(rows, { compression: "GZIP" })`. The footer keeps no min/max for URL, order, UTM or JSON columns, so neither does any artifact built from it. With `iceberg_v2`, the file also carries the table's Iceberg field ids.
+
+**Iceberg artifact.** The JSON is a `buildIcebergSnapshotCommit` result for a table rooted at the prefix (`s3://bucket/prefix`). The snapshot reads the uploaded Parquet bytes, so record counts, null counts and the `TIMESTAMP_MICROS` partition values come from the file. One field changes: `data_files[].file-path` is the object's real location, not `<location>/data/...`, because the sink keeps the Hive layout. Iceberg accepts absolute data file paths. `commit_sha256` is recomputed after that change, so `verifyIcebergCommit` passes. The loader turns the artifact into Avro manifests or a REST catalog append.
+
+**Delta artifact.** The text is a `buildDeltaCommitLog` version 0 for a table rooted at the prefix: `commitInfo`, `protocol`, `metaData`, then one `add` whose `path` is the data key relative to the prefix. A loader renumbers the actions when it appends them to `_delta_log`, or compacts many artifacts into one commit.
+
+**Retries.** The table id comes from the table root. Every timestamp in an artifact is the batch's latest `occurred_at`, not the send time. So a retry of the same events writes the same keys and the same bytes. A failed artifact upload fails the batch as a retry, and the retry uploads both objects again.
+
+**Test mode.** `testMode` sends nothing. The dry-run record holds `file_format`, `table_format`, `key`, `rows`, `bytes`, `batch_token`, and `artifacts` (`role`, `key`, `bytes`).
+
+**Failures.** A batch the writer cannot encode fails with code `encode_failed`, which drops it: a retry would fail the same way. The error names the formats, never a value. Every other result goes through `sinkScrubber`, as for NDJSON.
+
 ## Databricks SQL sink (`databricks_sink`)
 
 **Config** (`databricksSinkConfig`):
@@ -134,6 +168,8 @@ This module does not write Avro. The loader writes the manifest and the manifest
 ## Not covered
 
 - No Avro manifests for Iceberg; the loader or a REST catalog writes them.
+- No compaction of per-batch Iceberg or Delta artifacts into a live table; a loader does that.
+- Warehouse erasure for Parquet objects is not automated: see [warehouse-erasure.md](warehouse-erasure.md).
 - No Delta checkpoints or `txn` actions; a log of JSON commits is valid without them.
 - The Databricks sink does not create or alter the table on its own. Run the DDL once. Run `databricksSchemaEvolutionSql`, or set `autoEvolveSchema`, when columns are added.
 - The Databricks API behaviour is tested against scripted responses, not a live workspace.

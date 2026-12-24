@@ -225,6 +225,8 @@ export type WarehouseErasureReceipt = {
   target: string;
   /** Sorted, unique. */
   person_key_hashes: string[];
+  /** Sorted, unique sha256 hashes of deleted event_ids when event_id deletion is included. */
+  event_id_hashes?: string[];
   statement_sha256: string;
   requested_at: string;
   /** sha256 over every field above: recomputing it shows the receipt was not edited. */
@@ -234,15 +236,29 @@ export type WarehouseErasureReceipt = {
 export type WarehouseErasure<P> = { sql: string; params: P; receipt: WarehouseErasureReceipt };
 
 const receiptId = (r: Omit<WarehouseErasureReceipt, "receipt_id">): string =>
-  sha256(JSON.stringify([r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at]));
+  sha256(JSON.stringify(
+    r.event_id_hashes !== undefined
+      ? [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at, r.event_id_hashes]
+      : [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at],
+  ));
 
-export function erasureReceipt(o: { sink: WarehouseSinkType; workspaceId: string; target: string; personKeyHashes: readonly string[]; sql: string; requestedAt: Date }): WarehouseErasureReceipt {
-  const body = {
-    kind: "archway.warehouse_erasure.v1" as const,
+export function erasureReceipt(o: {
+  sink: WarehouseSinkType;
+  workspaceId: string;
+  target: string;
+  personKeyHashes: readonly string[];
+  eventIdHashes?: readonly string[];
+  sql: string;
+  requestedAt: Date;
+}): WarehouseErasureReceipt {
+  const eventIdHashes = o.eventIdHashes && o.eventIdHashes.length > 0 ? [...new Set(o.eventIdHashes)].sort() : undefined;
+  const body: Omit<WarehouseErasureReceipt, "receipt_id"> = {
+    kind: "archway.warehouse_erasure.v1",
     sink: o.sink,
     workspace_id: o.workspaceId,
     target: o.target,
     person_key_hashes: [...new Set(o.personKeyHashes)].sort(),
+    ...(eventIdHashes ? { event_id_hashes: eventIdHashes } : {}),
     statement_sha256: sha256(o.sql),
     requested_at: isoMs(o.requestedAt),
   };
@@ -254,11 +270,24 @@ export const verifyErasureReceipt = (r: WarehouseErasureReceipt): boolean => {
   return receipt_id === receiptId(body);
 };
 
-/** Person keys (as the erasure subsystem holds them) to the hashes stored in `person_key_hashes`. Throws on an empty list: a DELETE with no person would match nothing or, worse, everything. */
-export function erasureHashes(workspaceId: string, personKeyList: readonly string[]): string[] {
+/** Deduplicated, non-empty event ids sorted deterministically for bound DELETE parameters. */
+export function erasureEventIds(eventIdList: readonly string[] = []): string[] {
+  return [...new Set(eventIdList.filter((id) => typeof id === "string" && id.length > 0))].sort();
+}
+
+/** Workspace-scoped hashes of event ids for tamper-evident erasure receipts (no raw event ids in receipts). */
+export function erasureEventIdHashes(workspaceId: string, eventIds: readonly string[]): string[] {
+  return eventIds.map((id) => scopedHash(workspaceId, "eid", id));
+}
+
+/** Person keys (as the erasure subsystem holds them) to the hashes stored in `person_key_hashes`. Throws on an empty list unless event ids are provided. */
+export function erasureHashes(workspaceId: string, personKeyList: readonly string[], allowEmpty = false): string[] {
   const keys = personKeyList.filter((k) => typeof k === "string" && k.length > 0);
   if (!workspaceId) throw new Error("erasure needs a workspace id");
-  if (keys.length === 0) throw new Error("erasure needs at least one person key");
+  if (keys.length === 0) {
+    if (allowEmpty) return [];
+    throw new Error("erasure needs at least one person key");
+  }
   return [...new Set(keys.map((k) => personKeyHash(workspaceId, k)))].sort();
 }
 

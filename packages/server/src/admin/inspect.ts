@@ -51,9 +51,12 @@ export async function listLog(deps: Deps, workspaceId: string, q: { destinationI
   });
 }
 
-export async function destinationHealth(deps: Deps, workspaceId: string, destinationId: string, hours: number) {
+/** Counts deliveries created in the last `hours`. A later `since` (a cutover switch time) narrows the window; it never widens it. */
+export async function destinationHealth(deps: Deps, workspaceId: string, destinationId: string, hours: number, since?: Date) {
   return runWithWorkspaceScope(workspaceId, async () => {
-    const sinceIso = new Date(nowOf(deps).getTime() - hours * 3_600_000).toISOString();
+    const hoursCutoff = new Date(nowOf(deps).getTime() - hours * 3_600_000);
+    const effectiveSince = since && since.getTime() > hoursCutoff.getTime() ? since : hoursCutoff;
+    const sinceIso = effectiveSince.toISOString();
     const res = await deps.db.execute<{
       type: string;
       enabled: boolean;
@@ -113,6 +116,7 @@ export async function destinationHealth(deps: Deps, workspaceId: string, destina
       enabled: row.enabled,
       test_mode: row.test_mode,
       window_hours: hours,
+      window_since: sinceIso,
       needs_reauth: row.needs_reauth_at !== null,
       paused: row.paused_reason !== null,
       paused_reason: row.paused_reason,

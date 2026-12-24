@@ -26,6 +26,9 @@ export const CONFIG_SOURCE_KINDS = [
   "connector_stripe",
   "connector_hubspot",
   "connector_recharge",
+  "connector_klaviyo",
+  "connector_attentive",
+  "connector_gorgias",
 ] as const;
 
 export const CONFIG_RETL_DRIVERS = [

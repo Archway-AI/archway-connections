@@ -7,3 +7,4 @@ export * from "./model/journey-layout.ts";
 export * from "./model/operations.ts";
 export * from "./model/order-trace.ts";
 export * from "./model/tracking-plan.ts";
+export { STUDIO_CONNECTOR_SAMPLES } from "./model/experiments-and-caps.ts";

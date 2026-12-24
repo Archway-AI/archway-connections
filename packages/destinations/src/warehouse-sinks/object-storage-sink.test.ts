@@ -8,8 +8,11 @@ import { gunzipSync } from "node:zlib";
 import { loadCases, runContractCase } from "@archwayai/connections-sdk/testing";
 import type { DeliveryError, ItemOutcome, MappedItem } from "@archwayai/connections-sdk";
 import { parseEvent } from "@archwayai/connections-spec";
-import { icebergEventsTableDdl, objectStorageEndpointProblem, objectStorageSinkAdapter, objectStorageSinkConfig, resolveObjectStorageEndpointFetch, signV4, WAREHOUSE_COLUMNS } from "./index.ts";
-import type { ObjectStorageSinkConfig, WarehouseEventRow } from "./index.ts";
+import {
+  icebergEventsTableDdl, inspectParquetFooter, objectStorageEndpointProblem, objectStorageSinkAdapter, objectStorageSinkConfig, resolveObjectStorageEndpointFetch, signV4,
+  verifyDeltaCommitLog, verifyIcebergCommit, WAREHOUSE_COLUMNS,
+} from "./index.ts";
+import type { IcebergSnapshotCommit, ObjectStorageSinkConfig, ParquetFooter, WarehouseEventRow } from "./index.ts";
 
 const FIXTURES = fileURLToPath(new URL("../../fixtures/object_storage_sink", import.meta.url));
 const WORKSPACE = "0198a000-0000-7000-8000-000000000001";
@@ -326,5 +329,349 @@ describe("Iceberg DDL", () => {
     assert.throws(() => icebergEventsTableDdl("lake", "archway", "events", "file:///etc"));
     assert.throws(() => icebergEventsTableDdl("lake", "archway; DROP", "events", "s3://acme-lake/x"));
     assert.throws(() => icebergEventsTableDdl("lake", "archway", "ev`ents", "s3://acme-lake/x"));
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Parquet, Iceberg v2 and Delta. A small reader for the uploaded bytes: page headers (Thrift compact, i32 and struct fields), RLE/bit-packed levels, PLAIN values.
+
+function readPageHeader(buf: Buffer, start: number): { end: number; fields: Map<number, number | Map<number, number>> } {
+  let pos = start;
+  const varint = () => {
+    let r = 0n;
+    for (let s = 0n; ; s += 7n) {
+      const b = buf[pos++]!;
+      r |= BigInt(b & 0x7f) << s;
+      if (!(b & 0x80)) return r;
+    }
+  };
+  const zz = () => { const v = varint(); return Number((v & 1n) === 0n ? v >> 1n : -((v + 1n) >> 1n)); };
+  const struct = (): Map<number, number | Map<number, number>> => {
+    const out = new Map<number, number | Map<number, number>>();
+    let last = 0;
+    for (;;) {
+      const head = buf[pos++]!;
+      if (head === 0) return out;
+      const id = head >> 4 ? last + (head >> 4) : zz();
+      last = id;
+      if ((head & 0x0f) === 5) out.set(id, zz());
+      else if ((head & 0x0f) === 12) out.set(id, struct() as Map<number, number>);
+      else throw new Error(`unexpected page header field type ${head & 0x0f}`);
+    }
+  };
+  const fields = struct();
+  return { end: pos, fields };
+}
+
+function decodeLevels(buf: Buffer, bitWidth: number, count: number): number[] {
+  const out: number[] = [];
+  let pos = 0;
+  while (out.length < count) {
+    let header = 0n;
+    for (let s = 0n; ; s += 7n) { const b = buf[pos++]!; header |= BigInt(b & 0x7f) << s; if (!(b & 0x80)) break; }
+    if ((header & 1n) === 0n) {
+      const run = Number(header >> 1n);
+      let v = 0;
+      for (let b = 0; b < Math.ceil(bitWidth / 8); b++) v |= buf[pos++]! << (8 * b);
+      for (let k = 0; k < run; k++) out.push(v);
+    } else {
+      const n = Number(header >> 1n) * 8;
+      for (let k = 0; k < n; k++) {
+        let v = 0;
+        for (let bit = 0; bit < bitWidth; bit++) { const at = k * bitWidth + bit; if ((buf[pos + (at >> 3)]! >> (at & 7)) & 1) v |= 1 << bit; }
+        out.push(v);
+      }
+      pos += Number(header >> 1n) * bitWidth;
+    }
+  }
+  return out.slice(0, count);
+}
+
+function readColumn(bytes: Buffer, footer: ParquetFooter, name: string): unknown[] {
+  const schema = footer.columns.find((c) => c.name === name)!;
+  const isList = schema.convertedType === 3;
+  const maxRep = isList ? 1 : 0;
+  const maxDef = (schema.repetition === "OPTIONAL" ? 1 : 0) + (isList ? 1 : 0);
+  const out: unknown[] = [];
+  for (const group of footer.rowGroups) {
+    const chunk = group.columns.find((c) => c.path[0] === name)!;
+    const { end, fields } = readPageHeader(bytes, chunk.dataPageOffset);
+    const compressed = bytes.subarray(end, end + (fields.get(3) as number));
+    const body = chunk.codec === "GZIP" ? gunzipSync(compressed) : compressed;
+    const numValues = (fields.get(5) as Map<number, number>).get(1)!;
+    let pos = 0;
+    const levels = (max: number) => {
+      if (max === 0) return Array<number>(numValues).fill(0);
+      const len = body.readUInt32LE(pos);
+      const v = decodeLevels(body.subarray(pos + 4, pos + 4 + len), 32 - Math.clz32(max), numValues);
+      pos += 4 + len;
+      return v;
+    };
+    const reps = levels(maxRep);
+    const defs = levels(maxDef);
+    const value = () => {
+      if (chunk.physicalType === "INT64") {
+        const raw = body.readBigInt64LE(pos);
+        pos += 8;
+        if (schema.logicalType === "TIMESTAMP") return new Date(schema.timestamp?.unit === "MICROS" ? Number(raw / 1000n) : Number(raw)).toISOString();
+        return Number(raw);
+      }
+      const len = body.readUInt32LE(pos);
+      const v = body.subarray(pos + 4, pos + 4 + len).toString("utf8");
+      pos += 4 + len;
+      return v;
+    };
+    for (let i = 0; i < numValues; i++) {
+      if (!isList) { out.push(defs[i] === maxDef ? value() : null); continue; }
+      if (reps[i] === 0) out.push(defs[i] === 0 && maxDef === 2 ? null : []);
+      if (defs[i] === maxDef) (out.at(-1) as unknown[]).push(value());
+    }
+    assert.equal(pos, body.byteLength, `every byte of the ${name} page is read`);
+  }
+  return out;
+}
+
+/** Every row of an uploaded Parquet object, decoded column by column from its data pages. */
+function decodeParquetRows(bytes: Buffer): WarehouseEventRow[] {
+  const footer = inspectParquetFooter(bytes);
+  const columns = WAREHOUSE_COLUMNS.map((c) => [c.name, readColumn(bytes, footer, c.name)] as const);
+  return Array.from({ length: footer.numRows }, (_, i) => Object.fromEntries(columns.map(([name, values]) => [name, values[i]])) as WarehouseEventRow);
+}
+
+const RAW_URL = "https://shop.example.com/checkout/thanks";
+function richItemOf(i: number): MappedItem {
+  const r = parseEvent({
+    event_id: `evt_os_pq_${String(i).padStart(4, "0")}`, event_name: "purchase", source: "server", occurred_at: `2026-12-06T10:${String(10 + i).padStart(2, "0")}:00Z`,
+    identity: { user_id: `cust_pq_${i}`, instance_id: `cid_${i}` }, traits: { email: "lake.person@example.com" },
+    context: { page_url: `${RAW_URL}?utm_source=newsletter_q4&utm_campaign=winter_launch_${i}`, referrer: "https://ref.example.org/landing" },
+    properties: { order_id: `order_pq_${1000 + i}`, currency: "USD", value_minor: 1999 + i },
+  }, { consent: { scope: "analytics" }, now: NOW });
+  assert.ok(r.ok, JSON.stringify(!r.ok && r.issues));
+  const m = objectStorageSinkAdapter.map({ ...r.event, tenant_id: WORKSPACE }, { config: S3, testMode: false, now: NOW });
+  assert.equal(m.kind, "item");
+  if (m.kind !== "item") throw new Error("unreachable");
+  return { eventId: r.event.event_id, item: m.item, matchInputs: m.matchInputs, vendorEventName: m.vendorEventName };
+}
+const sortedRows = (items: MappedItem[]) => items.map((i) => i.item as WarehouseEventRow).sort((a, b) => (a.insert_id < b.insert_id ? -1 : 1));
+const pq = (extra: Record<string, unknown>) => objectStorageSinkConfig.parse({ provider: "s3", bucket: "acme-lake", region: "eu-west-1", fileFormat: "parquet", ...extra });
+const GCS_TOKEN = { access_token: "ya29.gcs_parquet_token_0123456789" };
+
+describe("object_storage_sink Parquet data objects", () => {
+  const providers = [
+    { name: "S3", config: { provider: "s3", bucket: "acme-lake", region: "eu-west-1" }, credentials: KEYS, objectKey: (c: Call) => decodeURIComponent(new URL(c.url).pathname.replace(/^\/(?:acme-lake\/)?/, "")), location: "s3://acme-lake/" },
+    { name: "R2", config: { provider: "r2", accountId: "0123456789abcdef0123456789abcdef", bucket: "acme-lake" }, credentials: KEYS, objectKey: (c: Call) => decodeURIComponent(new URL(c.url).pathname.replace(/^\/acme-lake\//, "")), location: "r2://acme-lake/" },
+    { name: "GCS", config: { provider: "gcs", bucket: "acme.lake_eu" }, credentials: GCS_TOKEN, objectKey: (c: Call) => new URL(c.url).searchParams.get("name")!, location: "gs://acme.lake_eu/" },
+  ] as const;
+
+  for (const p of providers) {
+    it(`${p.name}: uploads one GZIP Parquet object whose decoded rows equal the batch, then a PARQUET manifest that describes it`, async () => {
+      const items = [richItemOf(2), richItemOf(1), richItemOf(3)];
+      const { fetch, calls } = scripted(() => new Response("{}", { status: 200 }));
+      const res = await send(items, objectStorageSinkConfig.parse({ ...p.config, fileFormat: "parquet" }), p.credentials, fetch);
+      assert.deepEqual(res.outcomes, [{ ok: true }, { ok: true }, { ok: true }]);
+      assert.equal(calls.length, 2);
+      const [data, manifestCall] = calls;
+      const key = p.objectKey(data!);
+      assert.match(key, /^archway\/events\/workspace_id=0198a000-0000-7000-8000-000000000001\/dt=2026-12-06\/hr=10\/[a-f0-9]{64}\.parquet$/);
+      assert.equal(data!.headers["content-type"], "application/vnd.apache.parquet");
+
+      assert.deepEqual(decodeParquetRows(data!.bytes), sortedRows(items));
+      const footer = inspectParquetFooter(data!.bytes);
+      for (const c of footer.rowGroups[0]!.columns) assert.equal(c.codec, "GZIP", c.path.join("."));
+      assert.deepEqual(footer.columns.find((c) => c.name === "occurred_at")!.timestamp, { isAdjustedToUTC: true, unit: "MICROS" });
+      assert.equal(footer.columns.find((c) => c.name === "occurred_at")!.convertedType, 10, "TIMESTAMP_MICROS");
+      assert.ok(!data!.bytes.includes(Buffer.from("lake.person@example.com")));
+
+      const token = /([a-f0-9]{64})\.parquet$/.exec(key)![1]!;
+      assert.equal(p.objectKey(manifestCall!), `archway/events/_manifests/dt=2026-12-06/${token}.manifest.json`);
+      assert.equal(manifestCall!.headers["content-type"], "application/json");
+      const manifest = JSON.parse(manifestCall!.bytes.toString("utf8"));
+      assert.deepEqual(manifest.data_file, {
+        location: `${p.location}${key}`, file_format: "PARQUET", compression: "gzip", record_count: 3, file_size_in_bytes: data!.bytes.byteLength, content_sha256: sha(data!.bytes),
+      });
+      assert.equal(manifest.batch_token, token);
+      assert.equal(manifest.min_occurred_at, "2026-12-06T10:11:00.000Z");
+      assert.equal(manifest.max_occurred_at, "2026-12-06T10:13:00.000Z");
+      const logged = JSON.stringify(res);
+      for (const secret of Object.values(p.credentials)) assert.ok(!logged.includes(secret), "credentials are scrubbed");
+    });
+  }
+
+  it("writes the same key and bytes for the same events in any order and at any send time", async () => {
+    const a = scripted();
+    const b = scripted();
+    await send([richItemOf(1), richItemOf(2)], pq({}), KEYS, a.fetch);
+    await objectStorageSinkAdapter.send([richItemOf(2), richItemOf(1)], { config: pq({}), credentials: KEYS, testMode: false, fetch: b.fetch, now: new Date("2026-12-07T03:00:00Z") });
+    assert.equal(a.calls[0]!.url, b.calls[0]!.url);
+    assert.ok(a.calls[0]!.bytes.equals(b.calls[0]!.bytes));
+    assert.ok(a.calls[1]!.bytes.equals(b.calls[1]!.bytes));
+  });
+
+  it("writeManifest false uploads the Parquet object alone", async () => {
+    const { fetch, calls } = scripted();
+    await send([richItemOf(1)], pq({ writeManifest: false }), KEYS, fetch);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0]!.url, /\.parquet$/);
+  });
+});
+
+describe("object_storage_sink Iceberg v2 commits", () => {
+  it("uploads the Parquet object, then a verified Iceberg v2 snapshot commit that names it, read from the real footer", async () => {
+    const items = [richItemOf(1), richItemOf(2), richItemOf(3)];
+    const { fetch, calls } = scripted();
+    const res = await send(items, pq({ tableFormat: "iceberg_v2" }), KEYS, fetch);
+    assert.deepEqual(res.outcomes, [{ ok: true }, { ok: true }, { ok: true }]);
+    assert.equal(calls.length, 2, "data, then commit: no manifest");
+    const [data, commitCall] = calls;
+    const token = /([a-f0-9]{64})\.parquet$/.exec(data!.url)![1]!;
+    assert.equal(commitCall!.url, `https://acme-lake.s3.eu-west-1.amazonaws.com/archway/events/_iceberg_commits/dt%3D2026-12-06/${token}.iceberg.json`);
+    assert.equal(commitCall!.headers["content-type"], "application/json");
+
+    const commit = JSON.parse(commitCall!.bytes.toString("utf8")) as IcebergSnapshotCommit;
+    assert.deepEqual(verifyIcebergCommit(commit), { ok: true, problems: [] });
+    assert.equal(commit.kind, "archway.iceberg_commit.v1");
+    assert.equal(commit.metadata["format-version"], 2);
+    assert.equal(commit.metadata.location, "s3://acme-lake/archway/events");
+    assert.equal(commit.already_committed, false);
+    const [file] = commit.data_files;
+    assert.equal(file!["file-path"], `s3://acme-lake/archway/events/workspace_id=${WORKSPACE}/dt=2026-12-06/hr=10/${token}.parquet`);
+    assert.equal(file!["file-format"], "PARQUET");
+    assert.equal(file!["record-count"], 3);
+    assert.equal(file!["file-size-in-bytes"], data!.bytes.byteLength);
+    assert.equal(file!["archway.batch_token"], token);
+    const hour = Math.floor(Date.parse("2026-12-06T10:00:00Z") / 3_600_000);
+    assert.deepEqual(file!.partition, { workspace_id: WORKSPACE, dt: Math.floor(hour / 24), hr: hour }, "partition values come from the TIMESTAMP_MICROS footer bounds");
+    assert.equal(commit.snapshot.summary["added-records"], "3");
+
+    // The data file maps to the table by Iceberg field id, and its footer keeps no raw URL, order or UTM bounds.
+    const footer = inspectParquetFooter(data!.bytes);
+    const ids = Object.fromEntries(commit.metadata.schemas[0]!.fields.map((f) => [f.name, f.id]));
+    assert.equal(footer.columns.find((c) => c.name === "insert_id")!.fieldId, ids.insert_id);
+    for (const name of ["page_url", "page_path", "referrer", "order_id", "utm_source", "utm_campaign"]) {
+      const chunk = footer.rowGroups[0]!.columns.find((c) => c.path[0] === name)!;
+      assert.equal(chunk.min, undefined, `${name} min`);
+      assert.equal(chunk.max, undefined, `${name} max`);
+    }
+    const text = commitCall!.bytes.toString("utf8");
+    for (const raw of ["shop.example.com", "order_pq_", "newsletter_q4", "winter_launch", "ref.example.org"]) assert.ok(!text.includes(raw), `${raw} is not in the commit`);
+  });
+
+  it("a retry builds the same commit bytes, whatever the send time", async () => {
+    const a = scripted();
+    const b = scripted();
+    await send([richItemOf(1), richItemOf(2)], pq({ tableFormat: "iceberg_v2" }), KEYS, a.fetch);
+    await objectStorageSinkAdapter.send([richItemOf(2), richItemOf(1)], { config: pq({ tableFormat: "iceberg_v2" }), credentials: KEYS, testMode: false, fetch: b.fetch, now: new Date("2027-01-01T00:00:00Z") });
+    assert.equal(a.calls[1]!.url, b.calls[1]!.url);
+    assert.ok(a.calls[0]!.bytes.equals(b.calls[0]!.bytes));
+    assert.ok(a.calls[1]!.bytes.equals(b.calls[1]!.bytes));
+  });
+
+  it("a failed commit upload fails the batch as a retry, and the retry uploads both objects again under the same keys", async () => {
+    const failing = scripted((c) => new Response(c.url.includes("_iceberg_commits") ? "<Error><Code>SlowDown</Code></Error>" : null, { status: c.url.includes("_iceberg_commits") ? 503 : 200 }));
+    const res = await send([richItemOf(1)], pq({ tableFormat: "iceberg_v2" }), KEYS, failing.fetch);
+    assert.equal(failing.calls.length, 2);
+    assert.equal(objectStorageSinkAdapter.classify(errorOf(res.outcomes[0])), "retry");
+    assert.equal(res.http[1]!.responseExcerpt, "SlowDown");
+    const retry = scripted();
+    const again = await send([richItemOf(1)], pq({ tableFormat: "iceberg_v2" }), KEYS, retry.fetch);
+    assert.deepEqual(again.outcomes, [{ ok: true }]);
+    assert.deepEqual(retry.calls.map((c) => c.url), failing.calls.map((c) => c.url));
+    assert.ok(retry.calls[1]!.bytes.equals(failing.calls[1]!.bytes));
+  });
+});
+
+describe("object_storage_sink Delta commits", () => {
+  it("uploads the Parquet object, then protocol, metaData and add actions whose path is the data key under the prefix", async () => {
+    const items = [richItemOf(1), richItemOf(2)];
+    const GCS = objectStorageSinkConfig.parse({ provider: "gcs", bucket: "acme.lake_eu", prefix: "lake/events", fileFormat: "parquet", tableFormat: "delta" });
+    const { fetch, calls } = scripted(() => new Response("{}", { status: 200 }));
+    const res = await send(items, GCS, GCS_TOKEN, fetch);
+    assert.deepEqual(res.outcomes, [{ ok: true }, { ok: true }]);
+    assert.equal(calls.length, 2);
+    const dataKey = new URL(calls[0]!.url).searchParams.get("name")!;
+    const token = /([a-f0-9]{64})\.parquet$/.exec(dataKey)![1]!;
+    assert.equal(new URL(calls[1]!.url).searchParams.get("name"), `lake/events/_delta_commits/dt=2026-12-06/${token}.delta.json`);
+    assert.equal(calls[1]!.headers["content-type"], "application/x-ndjson");
+    assert.deepEqual(decodeParquetRows(calls[0]!.bytes), sortedRows(items));
+
+    const text = calls[1]!.bytes.toString("utf8");
+    assert.deepEqual(verifyDeltaCommitLog(text, { version: 0 }), { ok: true, problems: [] });
+    const actions = text.trimEnd().split("\n").map((l) => JSON.parse(l) as Record<string, Record<string, unknown>>);
+    assert.deepEqual(actions.map((a) => Object.keys(a)[0]), ["commitInfo", "protocol", "metaData", "add"]);
+    const add = actions[3]!.add!;
+    assert.equal(`lake/events/${String(add.path)}`, dataKey);
+    assert.deepEqual(add.partitionValues, { workspace_id: WORKSPACE, dt: "2026-12-06", hr: "10" });
+    assert.equal(add.size, calls[0]!.bytes.byteLength);
+    assert.equal(JSON.parse(String(add.stats)).numRecords, 2);
+    for (const raw of ["shop.example.com", "order_pq_", "newsletter_q4"]) assert.ok(!text.includes(raw), `${raw} is not in the commit`);
+    assert.ok(!JSON.stringify(res).includes(GCS_TOKEN.access_token));
+  });
+
+  it("a retry builds the same Delta actions, whatever the send time", async () => {
+    const a = scripted();
+    const b = scripted();
+    await send([richItemOf(1)], pq({ tableFormat: "delta" }), KEYS, a.fetch);
+    await objectStorageSinkAdapter.send([richItemOf(1)], { config: pq({ tableFormat: "delta" }), credentials: KEYS, testMode: false, fetch: b.fetch, now: new Date("2027-01-01T00:00:00Z") });
+    assert.ok(a.calls[1]!.bytes.equals(b.calls[1]!.bytes));
+  });
+
+  it("a failed commit upload fails the batch as a retry", async () => {
+    const { fetch, calls } = scripted((c) => new Response(null, { status: c.url.includes("_delta_commits") ? 500 : 200 }));
+    const res = await send([richItemOf(1)], pq({ tableFormat: "delta" }), KEYS, fetch);
+    assert.equal(calls.length, 2);
+    assert.equal(objectStorageSinkAdapter.classify(errorOf(res.outcomes[0])), "retry");
+  });
+});
+
+describe("object_storage_sink file and table format config", () => {
+  it("defaults to ndjson_gz and manifest_only, so stored configs keep their behavior", () => {
+    for (const c of [{ provider: "s3", bucket: "acme-lake", region: "us-east-1" }, { provider: "r2", accountId: "0123456789abcdef0123456789abcdef", bucket: "acme-lake" }, { provider: "gcs", bucket: "acme-lake" }]) {
+      const parsed = objectStorageSinkConfig.parse(c);
+      assert.equal(parsed.fileFormat, "ndjson_gz");
+      assert.equal(parsed.tableFormat, "manifest_only");
+    }
+  });
+
+  it("refuses iceberg_v2 or delta without parquet, with a clear message", () => {
+    for (const provider of [{ provider: "s3", bucket: "acme-lake", region: "us-east-1" }, { provider: "r2", accountId: "0123456789abcdef0123456789abcdef", bucket: "acme-lake" }, { provider: "gcs", bucket: "acme-lake" }]) {
+      for (const tableFormat of ["iceberg_v2", "delta"]) {
+        for (const fileFormat of [undefined, "ndjson_gz"]) {
+          const r = objectStorageSinkConfig.safeParse({ ...provider, tableFormat, ...(fileFormat ? { fileFormat } : {}) });
+          assert.equal(r.success, false, `${provider.provider} ${tableFormat} ${fileFormat}`);
+          assert.match(r.error!.issues[0]!.message, /iceberg_v2 and delta table formats require fileFormat 'parquet'/);
+        }
+        assert.equal(objectStorageSinkConfig.safeParse({ ...provider, fileFormat: "parquet", tableFormat }).success, true);
+      }
+    }
+    assert.equal(objectStorageSinkConfig.safeParse({ provider: "s3", bucket: "acme-lake", region: "us-east-1", fileFormat: "orc" }).success, false);
+    assert.equal(objectStorageSinkConfig.safeParse({ provider: "s3", bucket: "acme-lake", region: "us-east-1", fileFormat: "parquet", tableFormat: "hudi" }).success, false);
+  });
+
+  it("test mode reports the Parquet key, rows, bytes, batch token and commit artifact with no request", async () => {
+    for (const tableFormat of ["manifest_only", "iceberg_v2", "delta"] as const) {
+      const fetch = (async () => { throw new Error("network call in test mode"); }) as typeof globalThis.fetch;
+      const res = await send([richItemOf(1), richItemOf(2)], pq({ tableFormat }), KEYS, fetch, true);
+      assert.equal(res.dryRun, true);
+      assert.deepEqual(res.outcomes, [{ ok: true }, { ok: true }]);
+      const request = res.http[0]!.request as Record<string, unknown> & { artifacts: { role: string; key: string; bytes: number }[] };
+      assert.equal(request.file_format, "parquet");
+      assert.equal(request.table_format, tableFormat);
+      assert.equal(request.rows, 2);
+      assert.match(String(request.batch_token), /^[a-f0-9]{64}$/);
+      assert.equal(request.key, `archway/events/workspace_id=${WORKSPACE}/dt=2026-12-06/hr=10/${String(request.batch_token)}.parquet`);
+      assert.ok(Number(request.bytes) > 0);
+      const role = { manifest_only: "manifest", iceberg_v2: "iceberg_commit", delta: "delta_commit" }[tableFormat];
+      assert.deepEqual(request.artifacts.map((a) => a.role), [role]);
+      assert.ok(!JSON.stringify(res).includes(KEYS.secret_access_key));
+    }
+  });
+
+  it("test mode for NDJSON reports its formats too", async () => {
+    const fetch = (async () => { throw new Error("network call in test mode"); }) as typeof globalThis.fetch;
+    const res = await send([itemOf(1)], S3, KEYS, fetch, true);
+    const request = res.http[0]!.request as Record<string, unknown>;
+    assert.equal(request.file_format, "ndjson_gz");
+    assert.equal(request.table_format, "manifest_only");
+    assert.match(String(request.key), /\.ndjson\.gz$/);
   });
 });

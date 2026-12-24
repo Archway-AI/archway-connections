@@ -60,6 +60,32 @@ async function findStripeCheckoutEmail(deps: Deps, source: SourceRow, pi: string
   return typeof email === "string" && email.trim() ? email.trim() : undefined;
 }
 
+const stripePurchaseEventId = (source: SourceRow, pi: string) =>
+  connectorEventIdempotencyKey({ workspaceId: source.workspaceId, sourceId: source.id, provider: "stripe", eventKey: `purchase:${pi}` });
+
+async function findStoredPurchaseOrderId(deps: Deps, source: SourceRow, pi: string): Promise<string | undefined> {
+  const [storedPurchase] = await deps.db
+    .select({ payload: eventsTable.payload })
+    .from(eventsTable)
+    .where(and(eq(eventsTable.workspaceId, source.workspaceId), eq(eventsTable.sourceId, source.id), eq(eventsTable.eventId, stripePurchaseEventId(source, pi))))
+    .limit(1);
+  const storedProps = storedPurchase?.payload?.properties as Record<string, unknown> | undefined;
+  return typeof storedProps?.order_id === "string" && storedProps.order_id ? storedProps.order_id : undefined;
+}
+
+/** A refund stored before its purchase fell back to the payment intent as its order_id. Idempotent: only rows still on that fallback change. */
+async function alignStoredRefundOrderIds(deps: Deps, source: SourceRow, pi: string, orderId: string): Promise<void> {
+  await deps.db.execute(sql`
+    UPDATE events
+    SET payload = jsonb_set(payload, '{properties,order_id}', to_jsonb(${orderId}::text), true)
+    WHERE workspace_id = ${source.workspaceId}::uuid
+      AND source_id = ${source.id}::uuid
+      AND event_name = 'refund'
+      AND (payload -> 'properties' ->> 'payment_intent_id') = ${pi}
+      AND (payload -> 'properties' ->> 'order_id') = ${pi}
+  `);
+}
+
 async function reconcileStripeBeforeIngest(
   deps: Deps,
   source: SourceRow,
@@ -75,20 +101,8 @@ async function reconcileStripeBeforeIngest(
 
   if (ev.event_name === "refund") {
     // Prefer a purchase in the same batch (e.g. live replay), else copy order_id from the stored purchase for this payment intent.
-    const sameBatchOrderId = batchOrderByPi.get(pi);
-    if (sameBatchOrderId) {
-      props.order_id = sameBatchOrderId;
-      return;
-    }
-    const purchaseEventId = connectorEventIdempotencyKey({ workspaceId: source.workspaceId, sourceId: source.id, provider: "stripe", eventKey: `purchase:${pi}` });
-    const [storedPurchase] = await deps.db
-      .select({ payload: eventsTable.payload })
-      .from(eventsTable)
-      .where(and(eq(eventsTable.workspaceId, source.workspaceId), eq(eventsTable.sourceId, source.id), eq(eventsTable.eventId, purchaseEventId)))
-      .limit(1);
-    const storedProps = storedPurchase?.payload?.properties as Record<string, unknown> | undefined;
-    const storedOrderId = typeof storedProps?.order_id === "string" && storedProps.order_id ? storedProps.order_id : undefined;
-    if (storedOrderId) props.order_id = storedOrderId;
+    const orderId = batchOrderByPi.get(pi) ?? await findStoredPurchaseOrderId(deps, source, pi);
+    if (orderId) props.order_id = orderId;
     return;
   }
 
@@ -102,78 +116,101 @@ async function reconcileStripeBeforeIngest(
   }
 }
 
+type EmailEnrichment = {
+  merged: ReturnType<typeof storedEvent>;
+  gated: ReturnType<typeof applyConsentGate>;
+  addedKeys: string[];
+  /** Every person key the update can touch: the row's own plus the ones the email adds. */
+  lockKeys: string[];
+};
+
+/** What adding the email would change on a stored purchase, or undefined when there is nothing to add. */
+function planEmailEnrichment(source: SourceRow, row: typeof eventsTable.$inferSelect, checkoutEmail: string): EmailEnrichment | undefined {
+  if (!allowsIdentityLinking(row.consentScope as ConsentScope)) return undefined;
+  const p = storedEvent(row.payload);
+  if (typeof p.traits?.email === "string" && p.traits.email.trim()) return undefined;
+  const merged = { ...p, traits: { ...p.traits, email: checkoutEmail } };
+  const gated = applyConsentGate(merged, row.consentScope as ConsentScope);
+  const addedKeys = canonicalStoredPersonKeys(gated);
+  return { merged, gated, addedKeys, lockKeys: erasureGuardsForKeys(source.workspaceId, [...row.personKeys, ...addedKeys]).lockKeys };
+}
+
+const ENRICH_ATTEMPTS = 3;
+
+/**
+ * Adds the checkout email to a stored guest purchase. Takes locks in erasePerson's order, erasure locks first and the row lock second,
+ * so the two cannot deadlock. An unlocked read names the keys to lock. When the row changed between the reads and now names a key
+ * not yet locked, the transaction ends and the next attempt starts over: no lock is ever taken after the row lock.
+ */
 async function enrichStoredStripePurchaseEmail(deps: Deps, source: SourceRow, pi: string, checkoutEmail: string): Promise<void> {
-  const purchaseEventId = connectorEventIdempotencyKey({ workspaceId: source.workspaceId, sourceId: source.id, provider: "stripe", eventKey: `purchase:${pi}` });
-  await inTransaction(deps, async (tx) => {
-    const [purchaseRow] = await tx.db
-      .select()
-      .from(eventsTable)
-      .where(and(eq(eventsTable.workspaceId, source.workspaceId), eq(eventsTable.sourceId, source.id), eq(eventsTable.eventId, purchaseEventId)))
-      .limit(1)
-      .for("update");
-    if (!purchaseRow || !allowsIdentityLinking(purchaseRow.consentScope as ConsentScope)) return;
-    const p = storedEvent(purchaseRow.payload);
-    if (typeof p.traits?.email === "string" && p.traits.email.trim()) return;
-    const merged = { ...p, traits: { ...p.traits, email: checkoutEmail } };
-    const gated = applyConsentGate(merged, purchaseRow.consentScope as ConsentScope);
-    const addedKeys = canonicalStoredPersonKeys(gated);
-    const guards = erasureGuardsForKeys(source.workspaceId, addedKeys);
-    // Lock erasure keys before checking tombstones so a concurrent DSAR erasure cannot commit between check and update.
-    await acquireErasureLocks(tx.db, guards.lockKeys);
-    if (await hasAnyErasureTombstone(tx.db, source.workspaceId, guards.tombstoneHashes)) return;
-    const withdrawn = await withdrawalFor(tx, source.workspaceId, addedKeys, purchaseRow.occurredAt);
-    if (withdrawn === "denied" || withdrawn === "unknown") return;
-    const nextScope: ConsentScope = withdrawn ?? (purchaseRow.consentScope as ConsentScope);
-    const finalGated = nextScope === purchaseRow.consentScope ? gated : applyConsentGate(merged, nextScope);
-    const mergedKeys = [...new Set([...purchaseRow.personKeys, ...canonicalStoredPersonKeys(finalGated)])];
-    const [updated] = await tx.db
-      .update(eventsTable)
-      .set({ consentScope: nextScope, payload: finalGated as unknown as Record<string, unknown>, personKeys: mergedKeys })
-      .where(eq(eventsTable.id, purchaseRow.id))
-      .returning();
-    if (!updated) return;
-    await routeEvent(tx, updated, undefined, { allowSkippedUpgrade: true });
-    if (tx.cdpEnabled) await projectEventToCdpAndJourneys(tx, updated);
-  });
+  const purchase = and(eq(eventsTable.workspaceId, source.workspaceId), eq(eventsTable.sourceId, source.id), eq(eventsTable.eventId, stripePurchaseEventId(source, pi)));
+  for (let attempt = 0; attempt < ENRICH_ATTEMPTS; attempt++) {
+    const outcome = await inTransaction(deps, async (tx): Promise<"done" | "retry"> => {
+      const [seen] = await tx.db.select().from(eventsTable).where(purchase).limit(1);
+      const planned = seen && planEmailEnrichment(source, seen, checkoutEmail);
+      if (!planned) return "done";
+      await acquireErasureLocks(tx.db, planned.lockKeys);
+      const [purchaseRow] = await tx.db.select().from(eventsTable).where(purchase).limit(1).for("update");
+      const plan = purchaseRow && planEmailEnrichment(source, purchaseRow, checkoutEmail);
+      if (!plan) return "done";
+      const locked = new Set(planned.lockKeys);
+      if (plan.lockKeys.some((key) => !locked.has(key))) return "retry";
+      // The erasure locks are held, so a concurrent DSAR erasure cannot commit between this check and the update.
+      if (await hasAnyErasureTombstone(tx.db, source.workspaceId, erasureGuardsForKeys(source.workspaceId, plan.addedKeys).tombstoneHashes)) return "done";
+      const withdrawn = await withdrawalFor(tx, source.workspaceId, plan.addedKeys, purchaseRow.occurredAt);
+      if (withdrawn === "denied" || withdrawn === "unknown") return "done";
+      const nextScope: ConsentScope = withdrawn ?? (purchaseRow.consentScope as ConsentScope);
+      const finalGated = nextScope === purchaseRow.consentScope ? plan.gated : applyConsentGate(plan.merged, nextScope);
+      const mergedKeys = [...new Set([...purchaseRow.personKeys, ...canonicalStoredPersonKeys(finalGated)])];
+      const [updated] = await tx.db
+        .update(eventsTable)
+        .set({ consentScope: nextScope, payload: finalGated as unknown as Record<string, unknown>, personKeys: mergedKeys })
+        .where(eq(eventsTable.id, purchaseRow.id))
+        .returning();
+      if (!updated) return "done";
+      await routeEvent(tx, updated, undefined, { allowSkippedUpgrade: true });
+      if (tx.cdpEnabled) await projectEventToCdpAndJourneys(tx, updated);
+      return "done";
+    });
+    if (outcome === "done") return;
+  }
 }
 
 /**
  * Reciprocal post-commit Stripe reconciliation.
  * Running after ingest on BOTH `stripe_checkout_completed` and `purchase` ensures that even when the two webhooks
  * overlap concurrently, whichever transaction commits second sees the other's committed row and enriches the guest purchase.
- * Also aligns any out-of-order stored refund whose order_id fell back to the payment intent before the purchase arrived.
+ * A deduplicated purchase is reconciled too: its first delivery may have committed without the email before failing.
+ * Out-of-order refunds are aligned from both sides: the purchase fixes refunds stored before it, and a refund fixes itself
+ * when its purchase committed while the refund was being ingested.
  */
-async function reconcileStripeAfterIngest(deps: Deps, source: SourceRow, item: CanonicalConnectorEvent): Promise<void> {
+export async function reconcileStripeAfterIngest(deps: Deps, source: SourceRow, item: CanonicalConnectorEvent, status: ConnectorIngestStatus): Promise<void> {
   const ev = item.event;
   const props = ev.properties && typeof ev.properties === "object" ? (ev.properties as Record<string, unknown>) : undefined;
   const traitsObj = ev.traits && typeof ev.traits === "object" ? (ev.traits as Record<string, unknown>) : undefined;
   if (!props || props.provider !== "stripe") return;
   const pi = typeof props.payment_intent_id === "string" && props.payment_intent_id ? props.payment_intent_id : undefined;
   if (!pi) return;
+  const email = typeof traitsObj?.email === "string" && traitsObj.email.trim() ? traitsObj.email.trim() : undefined;
 
   if (ev.event_name === "stripe_checkout_completed" && allowsIdentityLinking(item.scope)) {
-    const checkoutEmail = typeof traitsObj?.email === "string" && traitsObj.email.trim() ? traitsObj.email.trim() : undefined;
-    if (checkoutEmail) await enrichStoredStripePurchaseEmail(deps, source, pi, checkoutEmail);
+    if (email) await enrichStoredStripePurchaseEmail(deps, source, pi, email);
     return;
   }
 
   if (ev.event_name === "purchase") {
-    if (allowsIdentityLinking(item.scope) && !(typeof traitsObj?.email === "string" && traitsObj.email.trim())) {
-      const checkoutEmail = await findStripeCheckoutEmail(deps, source, pi);
+    if (allowsIdentityLinking(item.scope) && (status === "deduplicated" || !email)) {
+      const checkoutEmail = email ?? await findStripeCheckoutEmail(deps, source, pi);
       if (checkoutEmail) await enrichStoredStripePurchaseEmail(deps, source, pi, checkoutEmail);
     }
     const orderId = typeof props.order_id === "string" && props.order_id ? props.order_id : undefined;
-    if (orderId && orderId !== pi) {
-      await deps.db.execute(sql`
-        UPDATE events
-        SET payload = jsonb_set(payload, '{properties,order_id}', to_jsonb(${orderId}::text), true)
-        WHERE workspace_id = ${source.workspaceId}::uuid
-          AND source_id = ${source.id}::uuid
-          AND event_name = 'refund'
-          AND (payload -> 'properties' ->> 'payment_intent_id') = ${pi}
-          AND (payload -> 'properties' ->> 'order_id') = ${pi}
-      `);
-    }
+    if (orderId && orderId !== pi) await alignStoredRefundOrderIds(deps, source, pi, orderId);
+    return;
+  }
+
+  if (ev.event_name === "refund" && (status === "deduplicated" || props.order_id === pi)) {
+    const orderId = await findStoredPurchaseOrderId(deps, source, pi);
+    if (orderId && orderId !== pi) await alignStoredRefundOrderIds(deps, source, pi, orderId);
   }
 }
 
@@ -216,8 +253,9 @@ export function dbConnectorStore(deps: Deps): ConnectorStore {
           start = end;
         }
         for (let i = 0; i < events.length; i++) {
-          if (out[i] === "accepted" || out[i] === "deduplicated") {
-            await reconcileStripeAfterIngest(deps, source, events[i]!);
+          const status = out[i];
+          if (status === "accepted" || status === "deduplicated") {
+            await reconcileStripeAfterIngest(deps, source, events[i]!, status);
           }
         }
         return out;

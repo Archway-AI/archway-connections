@@ -14,6 +14,8 @@ import { previewTransform } from "@archwayai/connections-sdk";
 import { parseEvent } from "@archwayai/connections-spec";
 import { createApp } from "../src/app.ts";
 import { createActionLedgerBridge, receiptSigningBytes, WARRANT_HEADER } from "../src/governance/action-ledger-bridge.ts";
+import { recordFrequencyCapSend, reserveFrequencyCapSend } from "../src/cdp/frequency-cap-runtime.ts";
+import { runWithWorkspaceScope } from "../src/db/client.ts";
 import { erasePerson } from "../src/lifecycle.ts";
 import { signShopifyBody } from "../src/sources/engine.ts";
 import { runWorkerOnce } from "../src/worker.ts";
@@ -531,7 +533,7 @@ describe("Connections 10x integrated app wiring", () => {
     const catalog = await t.call("GET", "/admin/v1/sources/connectors", { admin: true });
     assert.equal(catalog.status, 200, catalog.text);
     const providers = (catalog.json.connectors as { provider: string }[]).map((c) => c.provider).sort();
-    assert.deepEqual(providers, ["hubspot", "recharge", "stripe"]);
+    assert.deepEqual(providers, ["attentive", "gorgias", "hubspot", "klaviyo", "recharge", "stripe"]);
 
     // Provision a connector_stripe source via admin API and deliver a signed live webhook into PG18.
     const signingSecret = "whsec_wave2b_live_e2e_secret_123456";
@@ -1046,5 +1048,333 @@ describe("Connections 10x integrated app wiring", () => {
     assert.equal(readyOut.status, "cutover_ready");
     assert.ok(readyOut.bundle.one_command_script && readyOut.bundle.one_command_script.includes("set -euo pipefail"));
     assert.ok(readyOut.decision_cards.length > 0);
+  });
+
+  it("wires Wave 3 frequency caps Admin API, Klaviyo/Attentive/Gorgias connectors, ?since= health, and autoWarehouseErasure on PG18", async () => {
+    // 1. Workspace frequency caps Admin API (GET -> PUT -> GET -> evaluate -> DELETE) under PG18 FORCE RLS.
+    const emptyCap = await t.call("GET", `/admin/v1/workspaces/${ws.slug}/cdp/frequency-caps`, { admin: true });
+    assert.equal(emptyCap.status, 200, emptyCap.text);
+    assert.equal(emptyCap.json.policy, null);
+
+    const capPolicy = {
+      rules: [
+        { id: "email_day", scope: "email", maxSends: 1, windowSec: 86_400, allowTransactionalOverride: true },
+        { id: "global_day", scope: "all_channels", maxSends: 3, windowSec: 86_400, allowTransactionalOverride: false },
+      ],
+      cooldownSec: { all_channels: 3600 },
+      quietHours: { startHour: 22, endHour: 8, timezone: "America/New_York" },
+    };
+    const savedCap = await t.call("PUT", `/admin/v1/workspaces/${ws.slug}/cdp/frequency-caps`, { admin: true, body: capPolicy });
+    assert.equal(savedCap.status, 200, savedCap.text);
+    assert.equal(savedCap.json.policy.workspaceId, ws.workspaceId);
+    assert.equal(savedCap.json.policy.rules.length, 2);
+
+    const evalBlocked = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/frequency-caps/evaluate`, {
+      admin: true,
+      body: {
+        channel: "email",
+        at: "2026-06-01T18:00:00Z",
+        transactional: false,
+        prior_sends: [{ channel: "email", sent_at: "2026-06-01T15:00:00Z", transactional: false }],
+      },
+    });
+    assert.equal(evalBlocked.status, 200, evalBlocked.text);
+    assert.equal(evalBlocked.json.verdict.allowed, false);
+    assert.equal(evalBlocked.json.verdict.reason, "channel_cap");
+
+    const evalTx = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/frequency-caps/evaluate`, {
+      admin: true,
+      body: {
+        channel: "email",
+        at: "2026-06-01T18:00:00Z",
+        transactional: true,
+        prior_sends: [{ channel: "email", sent_at: "2026-06-01T15:00:00Z", transactional: false }],
+      },
+    });
+    assert.equal(evalTx.status, 200, evalTx.text);
+    assert.equal(evalTx.json.verdict.allowed, true);
+
+    const evalDraft = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/frequency-caps/evaluate`, {
+      admin: true,
+      body: {
+        policy: { rules: [{ id: "draft_sms", scope: "sms", maxSends: 1, windowSec: 3600 }] },
+        channel: "sms",
+        at: "2026-06-01T18:00:00Z",
+        prior_sends: [{ channel: "sms", sent_at: "2026-06-01T17:30:00Z" }],
+      },
+    });
+    assert.equal(evalDraft.status, 200, evalDraft.text);
+    assert.equal(evalDraft.json.verdict.allowed, false);
+    assert.equal(evalDraft.json.verdict.matchedRuleId, "draft_sms");
+
+    const delCap = await t.call("DELETE", `/admin/v1/workspaces/${ws.slug}/cdp/frequency-caps`, { admin: true });
+    assert.equal(delCap.status, 200, delCap.text);
+    assert.equal(delCap.json.deleted, true);
+
+    // 2. Provision Klaviyo, Attentive, and Gorgias connectors and deliver live signed webhooks into PG18.
+    const w3Email = "wave3-buyer@example.com";
+    const w3Phone = "+14155550177";
+    const seedProfile = await t.call("POST", "/v1/identify", {
+      key: ws.writeKey,
+      body: {
+        event_id: `ev_w3_seed_${randomUUID()}`,
+        event_name: "identify",
+        type: "identify",
+        source: "server",
+        occurred_at: new Date().toISOString(),
+        identity: { user_id: "cust_w3_multi" },
+        traits: { email: w3Email, phone: w3Phone },
+        properties: { provider: "shopify", email_marketing_consent: "subscribed", sms_marketing_consent: "subscribed" },
+      },
+    });
+    assert.equal(seedProfile.status, 202, seedProfile.text);
+
+    const klSecret = "whsec_klaviyo_live_secret_12345678";
+    const klSrc = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/sources`, {
+      admin: true,
+      body: { kind: "connector_klaviyo", name: "klaviyo-live-connector", default_consent_scope: "marketing", hmac_secret: klSecret },
+    });
+    assert.equal(klSrc.status, 201, klSrc.text);
+    const tsSec = String(Math.floor(Date.now() / 1000));
+    const klBody = JSON.stringify({
+      id: "kl_evt_1",
+      topic: "email.unsubscribed",
+      occurred_at: new Date().toISOString(),
+      profile: { id: "kl_p_1", email: w3Email },
+    });
+    const klSig = createHmac("sha256", klSecret).update(klBody).update(tsSec).digest("hex");
+    const klRes = await t.call("POST", `/v1/sources/connectors/klaviyo/${klSrc.json.id}/webhook`, {
+      raw: klBody,
+      headers: { "content-type": "application/json", "klaviyo-signature": klSig, "klaviyo-timestamp": tsSec },
+    });
+    assert.equal(klRes.status, 202, klRes.text);
+    assert.equal(klRes.json.events[0].status, "accepted");
+
+    // Decision API shows email unsubscribed while SMS remains subscribed (no cross-channel cookie clobbering!).
+    const decAfterKl = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/profiles/decision`, {
+      admin: true,
+      body: { email: w3Email },
+    });
+    assert.equal(decAfterKl.status, 200, decAfterKl.text);
+    assert.equal(decAfterKl.json.consent["email:marketing"], "unsubscribed");
+    assert.equal(decAfterKl.json.consent["sms:marketing"], "subscribed");
+
+    const attSecret = "whsec_attentive_live_secret_123456";
+    const attSrc = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/sources`, {
+      admin: true,
+      body: { kind: "connector_attentive", name: "attentive-live-connector", default_consent_scope: "marketing", hmac_secret: attSecret },
+    });
+    assert.equal(attSrc.status, 201, attSrc.text);
+    const attBody = JSON.stringify({
+      id: "att_evt_1",
+      type: "sms.opt_out",
+      timestamp: Date.now(),
+      subscriber: { external_id: "att_s_1", phone: w3Phone },
+    });
+    const attSig = createHmac("sha256", attSecret).update(attBody).digest("hex");
+    const attRes = await t.call("POST", `/v1/sources/connectors/attentive/${attSrc.json.id}/webhook`, {
+      raw: attBody,
+      headers: { "content-type": "application/json", "x-attentive-hmac-sha256": attSig },
+    });
+    assert.equal(attRes.status, 202, attRes.text);
+    assert.equal(attRes.json.events[0].status, "accepted");
+
+    const decAfterAtt = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/profiles/decision`, {
+      admin: true,
+      body: { email: w3Email },
+    });
+    assert.equal(decAfterAtt.json.consent["sms:marketing"], "unsubscribed");
+
+    const gorgSecret = "whsec_gorgias_live_secret_12345678";
+    const gorgSrc = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/sources`, {
+      admin: true,
+      body: { kind: "connector_gorgias", name: "gorgias-live-connector", default_consent_scope: "marketing", hmac_secret: gorgSecret },
+    });
+    assert.equal(gorgSrc.status, 201, gorgSrc.text);
+    const gorgBody = JSON.stringify({
+      event: "ticket-created",
+      ticket: {
+        id: 88421,
+        status: "open",
+        channel: "email",
+        created_datetime: new Date().toISOString(),
+        customer: { id: 991, email: w3Email },
+        meta: { order_id: "ORD-W3-1" },
+      },
+    });
+    const gorgSig = createHmac("sha256", gorgSecret).update(gorgBody).digest("hex");
+    const gorgRes = await t.call("POST", `/v1/sources/connectors/gorgias/${gorgSrc.json.id}/webhook`, {
+      raw: gorgBody,
+      headers: { "content-type": "application/json", "x-gorgias-hmac-sha256": gorgSig },
+    });
+    assert.equal(gorgRes.status, 202, gorgRes.text);
+    assert.equal(gorgRes.json.events[0].event_name, "support_ticket_created");
+
+    // 3. Automated BigQuery + Databricks warehouse DSAR erasure executes live DELETEs and completes erasePerson end-to-end.
+    const whCalls: string[] = [];
+    const mockWarehouseFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      whCalls.push(url);
+      if (url.includes("bigquery.googleapis.com")) {
+        return new Response(JSON.stringify({ jobComplete: true, numDmlAffectedRows: "1", jobReference: { jobId: "bq-w3-job-1" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ statement_id: "stmt-w3-ok", status: { state: "SUCCEEDED" }, result: { data_array: [["1"]] } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const autoErased = await erasePerson(
+      {
+        ...t.deps,
+        autoWarehouseErasure: true,
+        fetch: mockWarehouseFetch,
+        credentials: {
+          get: async (req): Promise<Record<string, string>> => req.type === "bigquery_sink"
+            ? { access_token: "fixture-bq-token-not-secret" }
+            : { personal_access_token: "fixture-databricks-pat-token-not-secret" },
+        },
+      },
+      ws.workspaceId,
+      { email: w3Email },
+      "DSAR-W3-AUTO-1",
+    );
+    assert.equal(autoErased.status, "completed", JSON.stringify(autoErased.sinks));
+    assert.ok(whCalls.some((u) => u.includes("/api/2.0/sql/statements")));
+    assert.ok(Object.entries(autoErased.sinks).some(([k, v]) => k.startsWith("databricks_sink:") && v.ok === true));
+
+    // 4. Destination health ?since= query narrows window and validates timestamps on live PG18.
+    const destList = await t.call("GET", `/admin/v1/workspaces/${ws.slug}/destinations`, { admin: true });
+    const anyDestId = (destList.json as { id: string }[])[0]!.id;
+    const sinceIso = new Date(Date.now() - 60_000).toISOString();
+    const healthOk = await t.call("GET", `/admin/v1/workspaces/${ws.slug}/destinations/${anyDestId}/health?hours=1&since=${encodeURIComponent(sinceIso)}`, { admin: true });
+    assert.equal(healthOk.status, 200, healthOk.text);
+    assert.equal(healthOk.json.window_since, sinceIso);
+    const healthBad = await t.call("GET", `/admin/v1/workspaces/${ws.slug}/destinations/${anyDestId}/health?hours=1&since=not-a-date`, { admin: true });
+    assert.equal(healthBad.status, 400);
+
+    // 5. Profile merge migrates cdp_frequency_sends onto the surviving profile so caps/cooldowns cannot be bypassed.
+    const mergeEmailFrom = "w3-merge-from@example.com";
+    const mergeEmailTo = "w3-merge-to@example.com";
+    for (const [uid, email] of [["cust_w3_from", mergeEmailFrom], ["cust_w3_to", mergeEmailTo]] as const) {
+      const r = await t.call("POST", "/v1/identify", {
+        key: ws.writeKey,
+        body: {
+          event_id: `ev_w3_${uid}_${randomUUID()}`,
+          event_name: "identify",
+          type: "identify",
+          source: "server",
+          occurred_at: new Date().toISOString(),
+          identity: { user_id: uid },
+          traits: { email },
+        },
+      });
+      assert.equal(r.status, 202, r.text);
+    }
+    const decFrom = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/profiles/decision`, { admin: true, body: { email: mergeEmailFrom } });
+    const decTo = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/profiles/decision`, { admin: true, body: { email: mergeEmailTo } });
+    const fromPid = decFrom.json.profile_id as string;
+    const toPid = decTo.json.profile_id as string;
+    assert.ok(fromPid && toPid && fromPid !== toPid);
+    await recordFrequencyCapSend(t.deps.db, {
+      workspaceId: ws.workspaceId,
+      profileId: fromPid,
+      channel: "email",
+      transactional: false,
+      idempotencyKey: "merge_test_send_1",
+      sentAt: new Date(),
+    });
+    const merged = await t.call("POST", `/admin/v1/workspaces/${ws.slug}/cdp/profiles/merge`, {
+      admin: true,
+      body: { from_profile_id: fromPid, to_profile_id: toPid, reason: "governed_manual_merge" },
+    });
+    assert.equal(merged.status, 201, merged.text);
+    const afterMergeSends = await runWithWorkspaceScope(ws.workspaceId, () =>
+      t.deps.db.execute<{ profile_id: string }>(
+        sql`SELECT profile_id::text FROM cdp_frequency_sends WHERE workspace_id = ${ws.workspaceId}::uuid AND idempotency_key = 'merge_test_send_1'`,
+      ),
+    );
+    assert.deepEqual(afterMergeSends.rows, [{ profile_id: toPid }]);
+
+    // 6. Real PG18 concurrency test for reserveFrequencyCapSend (2 parallel reservations against maxSends: 1 -> 1 reserved, 1 blocked)
+    //    plus idempotent retry check (same key returns allowed: true, reserved: false and never self-blocks or deletes the prior row).
+    const raceCapPolicy = {
+      workspaceId: ws.workspaceId,
+      rules: [{ id: "sms-cap-1", scope: "sms" as const, maxSends: 1, windowSec: 3_600, allowTransactionalOverride: false }],
+    };
+    const [r1, r2] = await Promise.all([
+      reserveFrequencyCapSend(t.deps.db, {
+        workspaceId: ws.workspaceId, profileId: toPid, channel: "sms", idempotencyKey: "pg_race_a", at: new Date(), policy: raceCapPolicy,
+      }),
+      reserveFrequencyCapSend(t.deps.db, {
+        workspaceId: ws.workspaceId, profileId: toPid, channel: "sms", idempotencyKey: "pg_race_b", at: new Date(), policy: raceCapPolicy,
+      }),
+    ]);
+    const winner = r1.reserved ? r1 : r2;
+    const loser = r1.reserved ? r2 : r1;
+    assert.equal(winner.verdict.allowed, true);
+    assert.equal(winner.reserved, true);
+    assert.equal(loser.verdict.allowed, false);
+    assert.equal(loser.reserved, false);
+    const winningKey = r1.reserved ? "pg_race_a" : "pg_race_b";
+    const retryWinner = await reserveFrequencyCapSend(t.deps.db, {
+      workspaceId: ws.workspaceId, profileId: toPid, channel: "sms", idempotencyKey: winningKey, at: new Date(), policy: raceCapPolicy,
+    });
+    assert.equal(retryWinner.verdict.allowed, true, "retry of winning key does not count its own row against maxSends");
+    assert.equal(retryWinner.reserved, false, "retry did not insert a new row so retry failure will never delete the prior send");
+
+    // 7. Real PG18 emergency rollback via segment-handoff drops direct's unsettled deliveries and unblocks a subsequent forward cutover.
+    const rbWs = await seedWorkspace(t, { slug: "w3rb", scope: "marketing" });
+    const filter = { source_ids: [rbWs.httpSourceId] };
+    const relayRes = await t.call("POST", `/admin/v1/workspaces/${rbWs.slug}/destinations`, {
+      admin: true,
+      body: { credential_ref: "outbound", type: "segment", name: "W3 Relay", enabled: true, test_mode: true, event_filter: filter, config: { targets: ["Klaviyo"] } },
+    });
+    const directRes = await t.call("POST", `/admin/v1/workspaces/${rbWs.slug}/destinations`, {
+      admin: true,
+      body: { credential_ref: "direct", type: "klaviyo", name: "W3 Klaviyo Direct", enabled: false, test_mode: true, event_filter: filter, config: {} },
+    });
+    assert.equal(relayRes.status, 201, relayRes.text);
+    assert.equal(directRes.status, 201, directRes.text);
+    const handoffPath = `/admin/v1/workspaces/${rbWs.slug}/destinations/${relayRes.json.id}/segment-handoff`;
+    const fwdPrev = await t.call("POST", handoffPath, { admin: true, body: { target: "Klaviyo", direct_id: directRes.json.id, to: "direct" } });
+    assert.equal(fwdPrev.status, 200, fwdPrev.text);
+    const fwdApp = await t.call("POST", handoffPath, { admin: true, body: { target: "Klaviyo", direct_id: directRes.json.id, to: "direct", revision: fwdPrev.json.revision } });
+    assert.equal(fwdApp.status, 200, fwdApp.text);
+    // Queue a pending delivery on the direct destination without draining it (Product Viewed maps natively in Klaviyo).
+    const queuedEv = await t.call("POST", "/v1/t", {
+      key: rbWs.writeKey,
+      body: {
+        event: "Product Viewed",
+        messageId: `w3_rb_${randomUUID()}`,
+        userId: "rb_user",
+        timestamp: new Date(Date.now() + 1_000).toISOString(),
+        consent: { scope: "marketing" },
+      },
+    });
+    assert.equal(queuedEv.status, 202, queuedEv.text);
+    assert.equal(queuedEv.json.results[0].routed[directRes.json.id], "pending", queuedEv.text);
+    // Strict rollback without allow_unsettled_rollback fails closed with 409.
+    const rbPrev = await t.call("POST", handoffPath, { admin: true, body: { target: "Klaviyo", direct_id: directRes.json.id, to: "segment" } });
+    assert.equal(rbPrev.status, 200, rbPrev.text);
+    assert.ok(rbPrev.json.unsettled >= 1);
+    const rbStrict = await t.call("POST", handoffPath, { admin: true, body: { target: "Klaviyo", direct_id: directRes.json.id, to: "segment", revision: rbPrev.json.revision } });
+    assert.equal(rbStrict.status, 409);
+    // Emergency rollback settles direct's pending delivery as dropped (handoff_rollback) and unblocks a subsequent forward cutover.
+    const rbEmerg = await t.call("POST", handoffPath, {
+      admin: true,
+      body: { target: "Klaviyo", direct_id: directRes.json.id, to: "segment", revision: rbPrev.json.revision, allow_unsettled_rollback: true },
+    });
+    assert.equal(rbEmerg.status, 200, rbEmerg.text);
+    assert.equal(rbEmerg.json.applied, true);
+    assert.ok(rbEmerg.json.dropped_on_rollback >= 1);
+    const fwdAgainPrev = await t.call("POST", handoffPath, { admin: true, body: { target: "Klaviyo", direct_id: directRes.json.id, to: "direct" } });
+    assert.equal(fwdAgainPrev.status, 200, fwdAgainPrev.text);
+    assert.equal(fwdAgainPrev.json.unsettled, 0);
+    const fwdAgainApp = await t.call("POST", handoffPath, { admin: true, body: { target: "Klaviyo", direct_id: directRes.json.id, to: "direct", revision: fwdAgainPrev.json.revision } });
+    assert.equal(fwdAgainApp.status, 200, fwdAgainApp.text);
+    assert.equal(fwdAgainApp.json.applied, true);
   });
 });

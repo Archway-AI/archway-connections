@@ -15,7 +15,7 @@ import { setTimeout as sleepMs } from "node:timers/promises";
 import { createPinnedFetch, failAll, httpError, isBlockedHostname, okAll, request, resolvePublicDns } from "@archwayai/connections-sdk";
 import type { DeliveryError, DestinationAdapter, DnsLookupFn, ErrorClass, HttpRecord, HttpResult, MappedItem, SendContext, SendResult } from "@archwayai/connections-sdk";
 import { z } from "zod";
-import { batchToken, classifyWarehouseError, dryRun, erasureHashes, mapWarehouseRow, parseJsonObject, sinkScrubber, WAREHOUSE_SCHEMA_VERSION } from "./common.ts";
+import { batchToken, classifyWarehouseError, dryRun, erasureEventIdHashes, erasureEventIds, erasureHashes, mapWarehouseRow, parseJsonObject, sinkScrubber, WAREHOUSE_SCHEMA_VERSION } from "./common.ts";
 import type { ColumnKind, WarehouseErasureReceipt, WarehouseEventRow } from "./common.ts";
 import { openTableColumns } from "./parquet-writer.ts";
 import type { OpenTableColumn } from "./parquet-writer.ts";
@@ -155,15 +155,28 @@ export function databricksMergeSql(
 export type DatabricksErasureReceipt = Omit<WarehouseErasureReceipt, "sink"> & { sink: "databricks_sink" };
 
 const receiptDigest = (r: Omit<DatabricksErasureReceipt, "receipt_id">): string =>
-  sha256(JSON.stringify([r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at]));
+  sha256(JSON.stringify(
+    r.event_id_hashes !== undefined
+      ? [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at, r.event_id_hashes]
+      : [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at],
+  ));
 
-export function databricksErasureReceipt(o: { workspaceId: string; target: string; personKeyHashes: readonly string[]; sql: string; requestedAt: Date }): DatabricksErasureReceipt {
-  const body = {
-    kind: "archway.warehouse_erasure.v1" as const,
-    sink: "databricks_sink" as const,
+export function databricksErasureReceipt(o: {
+  workspaceId: string;
+  target: string;
+  personKeyHashes: readonly string[];
+  eventIdHashes?: readonly string[];
+  sql: string;
+  requestedAt: Date;
+}): DatabricksErasureReceipt {
+  const eventIdHashes = o.eventIdHashes && o.eventIdHashes.length > 0 ? [...new Set(o.eventIdHashes)].sort() : undefined;
+  const body: Omit<DatabricksErasureReceipt, "receipt_id"> = {
+    kind: "archway.warehouse_erasure.v1",
+    sink: "databricks_sink",
     workspace_id: o.workspaceId,
     target: o.target,
     person_key_hashes: [...new Set(o.personKeyHashes)].sort(),
+    ...(eventIdHashes ? { event_id_hashes: eventIdHashes } : {}),
     statement_sha256: sha256(o.sql),
     requested_at: o.requestedAt.toISOString(),
   };
@@ -176,15 +189,41 @@ export const verifyDatabricksErasureReceipt = (r: DatabricksErasureReceipt): boo
 };
 
 /** The DELETE for one person's rows in one workspace, with named parameters only, and its receipt. */
-export function databricksErasureSql(config: TableRef, workspaceId: string, personKeyList: readonly string[], requestedAt: Date = new Date()): DatabricksStatement & { receipt: DatabricksErasureReceipt } {
-  const hashes = erasureHashes(workspaceId, personKeyList);
-  const sql = `DELETE FROM ${quoted(config)} WHERE workspace_id = :workspace_id AND arrays_overlap(person_key_hashes, from_json(:person_key_hashes, 'ARRAY<STRING>'))`;
+export function databricksErasureSql(
+  config: TableRef,
+  workspaceId: string,
+  personKeyList: readonly string[],
+  requestedAt: Date = new Date(),
+  eventIdList: readonly string[] = [],
+): DatabricksStatement & { receipt: DatabricksErasureReceipt } {
+  const cleanEventIds = erasureEventIds(eventIdList);
+  const hashes = erasureHashes(workspaceId, personKeyList, cleanEventIds.length > 0);
+  const hashClause = "arrays_overlap(person_key_hashes, from_json(:person_key_hashes, 'ARRAY<STRING>'))";
+  const eventClause = "array_contains(from_json(:event_ids, 'ARRAY<STRING>'), event_id)";
+  const predicate = hashes.length > 0 && cleanEventIds.length > 0
+    ? `(${hashClause} OR ${eventClause})`
+    : hashes.length > 0
+      ? hashClause
+      : eventClause;
+  const sql = `DELETE FROM ${quoted(config)} WHERE workspace_id = :workspace_id AND ${predicate}`;
   const parameters: DatabricksParameter[] = [
     { name: "workspace_id", value: workspaceId, type: "STRING" },
-    { name: "person_key_hashes", value: JSON.stringify(hashes), type: "STRING" },
+    ...(hashes.length > 0 ? [{ name: "person_key_hashes", value: JSON.stringify(hashes), type: "STRING" as const }] : []),
+    ...(cleanEventIds.length > 0 ? [{ name: "event_ids", value: JSON.stringify(cleanEventIds), type: "STRING" as const }] : []),
   ];
   const target = `${config.catalog}.${config.schema}.${config.table}`;
-  return { sql, parameters, receipt: databricksErasureReceipt({ workspaceId, target, personKeyHashes: hashes, sql, requestedAt }) };
+  return {
+    sql,
+    parameters,
+    receipt: databricksErasureReceipt({
+      workspaceId,
+      target,
+      personKeyHashes: hashes,
+      ...(cleanEventIds.length > 0 ? { eventIdHashes: erasureEventIdHashes(workspaceId, cleanEventIds) } : {}),
+      sql,
+      requestedAt,
+    }),
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------

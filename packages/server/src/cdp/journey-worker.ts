@@ -14,6 +14,7 @@ import type {
   ChannelActionPort,
   ClaimedJourneyRun,
   ColumnAccessContext,
+  FrequencyCapPolicy,
   JourneyGraph,
   JourneyNode,
   JourneyNodeStatus,
@@ -38,6 +39,13 @@ import {
 import { resolveShadowFence, sendShadowSinkSummary } from "../shadow-fence.ts";
 import { deterministicInAppMessageId } from "./campaigns-channel-port.ts";
 import { loadDataGraph } from "./data-graph.ts";
+import {
+  evaluateProfileFrequencyCap,
+  loadWorkspaceFrequencyCapPolicy,
+  mapJourneyChannelToCapChannel,
+  releaseFrequencyCapReservation,
+  reserveFrequencyCapSend,
+} from "./frequency-cap-runtime.ts";
 
 const MAX_NODES_PER_CLAIM = 32;
 const MAX_TOTAL_NODES_PER_RUN = 250;
@@ -64,6 +72,10 @@ interface WorkspaceCyclePrefetch {
   readonly tombstonedProfiles: Set<string>;
   readonly dataGraph:
     | { readonly ok: true; readonly value: DataGraphSnapshot }
+    | { readonly ok: false; readonly error: unknown };
+  /** `null` when the workspace has no policy. A policy that fails to load fails each send that needs it, not the whole cycle. */
+  readonly frequencyCapPolicy:
+    | { readonly ok: true; readonly value: FrequencyCapPolicy | null }
     | { readonly ok: false; readonly error: unknown };
 }
 
@@ -288,7 +300,7 @@ async function prefetchWorkspaces(
         tombstoneHashes.push(h1, h2);
       }
 
-      const [verRes, statusRes, profRes, tombstoneHits, dataGraph] = await Promise.all([
+      const [verRes, statusRes, profRes, tombstoneHits, dataGraph, frequencyCapPolicy] = await Promise.all([
         db.execute<{ version_id: string; graph_json: unknown }>(
           sql`SELECT version_id, graph_json FROM journey_versions
               WHERE workspace_id = ${workspaceId}::uuid AND version_id = ANY(${sql.param(versionIds)}::uuid[])`,
@@ -308,6 +320,10 @@ async function prefetchWorkspaces(
         ),
         findErasureTombstones(db, workspaceId, tombstoneHashes),
         loadDataGraph(db, workspaceId).then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        ),
+        loadWorkspaceFrequencyCapPolicy(db, workspaceId).then(
           (value) => ({ ok: true as const, value }),
           (error: unknown) => ({ ok: false as const, error }),
         ),
@@ -353,7 +369,7 @@ async function prefetchWorkspaces(
 
       return [
         workspaceId,
-        { versions, nodeStatusesByJourney, profiles, tombstonedProfiles, dataGraph },
+        { versions, nodeStatusesByJourney, profiles, tombstonedProfiles, dataGraph, frequencyCapPolicy },
       ] as const;
     }),
   );
@@ -840,9 +856,104 @@ export async function runJourneyWorkerCycle(
                 break;
               }
               const idempotencyKey = `journey:${item.journeyId}:run:${item.runId}:node:${node.id}`;
-              const view = graphView("personalization");
-              const personalContext = view.attributes(contextVars);
-              if (nodeStatus === "manual" && (node.channel === "in_app_feed" || node.channel === "in_app_modal")) {
+              const capChannel = mapJourneyChannelToCapChannel(node.channel);
+              const deferPolicyError = async () => {
+                const wakeAt = new Date(now.getTime() + deferRetrySec * 1000).toISOString();
+                const ok = await runner.advanceClaimedRun({
+                  workspaceId: item.workspaceId,
+                  runId: item.runId,
+                  claimToken: item.claimToken,
+                  nextNodeId: node.id,
+                  nextStatus: "waiting_time",
+                  nextWakeAt: wakeAt,
+                });
+                if (ok) {
+                  logStep(node.id, "frequency_cap_policy_error", { channel: node.channel, wake_at: wakeAt });
+                  runDeferred += 1;
+                } else {
+                  stopOnLostLease();
+                }
+                settled = true;
+              };
+              if (capChannel && !ws.frequencyCapPolicy.ok) {
+                await deferPolicyError();
+                break;
+              }
+              const capPolicy = capChannel && ws.frequencyCapPolicy.ok ? ws.frequencyCapPolicy.value : null;
+              const transactional = Boolean((node as { transactional?: boolean }).transactional);
+              const isManualInApp = nodeStatus === "manual" && (node.channel === "in_app_feed" || node.channel === "in_app_modal");
+              let reservedCapSlot = false;
+              if (capChannel && capPolicy) {
+                let verdict: Awaited<ReturnType<typeof evaluateProfileFrequencyCap>>["verdict"];
+                try {
+                  if (isManualInApp) {
+                    // Manual review holds the message without delivering yet: check cap before queueing, but record only when approved.
+                    const evalRes = await evaluateProfileFrequencyCap(deps.db, {
+                      workspaceId: item.workspaceId,
+                      profileId: canonicalProfileId,
+                      channel: capChannel,
+                      transactional,
+                      at: now,
+                      policy: capPolicy,
+                    });
+                    verdict = evalRes.verdict;
+                  } else {
+                    // Live send: atomically check + reserve under per-profile advisory lock to prevent concurrent worker races.
+                    const res = await reserveFrequencyCapSend(deps.db, {
+                      workspaceId: item.workspaceId,
+                      profileId: canonicalProfileId,
+                      channel: capChannel,
+                      transactional,
+                      journeyRunId: item.runId,
+                      nodeId: node.id,
+                      idempotencyKey,
+                      at: now,
+                      policy: capPolicy,
+                    });
+                    verdict = res.verdict;
+                    reservedCapSlot = res.reserved;
+                  }
+                } catch {
+                  await deferPolicyError();
+                  break;
+                }
+                if (!verdict.allowed) {
+                  const wakeAt = new Date(now.getTime() + verdict.retryAfterSec * 1000).toISOString();
+                  const ok = await runner.advanceClaimedRun({
+                    workspaceId: item.workspaceId,
+                    runId: item.runId,
+                    claimToken: item.claimToken,
+                    nextNodeId: node.id,
+                    nextStatus: "waiting_time",
+                    nextWakeAt: wakeAt,
+                  });
+                  if (ok) {
+                    logStep(node.id, "frequency_cap_deferred", {
+                      channel: node.channel,
+                      cap_channel: capChannel,
+                      reason: verdict.reason,
+                      retry_after_sec: verdict.retryAfterSec,
+                      ...(verdict.matchedRuleId ? { matched_rule_id: verdict.matchedRuleId } : {}),
+                      wake_at: wakeAt,
+                    });
+                    runDeferred += 1;
+                  } else {
+                    stopOnLostLease();
+                  }
+                  settled = true;
+                  break;
+                }
+              }
+              const releaseReservedSlot = async () => {
+                if (!reservedCapSlot) return;
+                reservedCapSlot = false;
+                await releaseFrequencyCapReservation(deps.db, item.workspaceId, idempotencyKey).catch(() =>
+                  logStep(node.id, "frequency_cap_release_failed", { channel: node.channel }),
+                );
+              };
+              if (isManualInApp) {
+                const view = graphView("personalization");
+                const personalContext = view.attributes(contextVars);
                 const messageId = deterministicInAppMessageId(item.workspaceId, idempotencyKey);
                 const payloadJson = JSON.stringify({
                   template_version_id: node.templateVersionId,
@@ -904,26 +1015,35 @@ export async function runJourneyWorkerCycle(
                 settled = true;
                 break;
               }
-              const sendRes = await options.channelPort.send({
-                workspaceId: item.workspaceId,
-                journeyId: item.journeyId,
-                journeyRunId: item.runId,
-                nodeId: node.id,
-                profileId: item.profileId,
-                channel: node.channel,
-                templateVersionId: node.templateVersionId,
-                idempotencyKey,
-                contextVars: {
-                  ...personalContext,
-                  trigger: view.trigger,
-                  ...(typeof contextVars.__cycle_id === "string" ? { __cycle_id: contextVars.__cycle_id } : {}),
-                  __journey_version_id: item.journeyVersionId,
-                  __node_mode: nodeStatus,
-                  ...(graph.exitRules[0]?.eventName ? { __exit_event: graph.exitRules[0].eventName } : {}),
-                },
-              });
+              let sendRes: Awaited<ReturnType<ChannelActionPort["send"]>>;
+              try {
+                const view = graphView("personalization");
+                const personalContext = view.attributes(contextVars);
+                sendRes = await options.channelPort.send({
+                  workspaceId: item.workspaceId,
+                  journeyId: item.journeyId,
+                  journeyRunId: item.runId,
+                  nodeId: node.id,
+                  profileId: item.profileId,
+                  channel: node.channel,
+                  templateVersionId: node.templateVersionId,
+                  idempotencyKey,
+                  contextVars: {
+                    ...personalContext,
+                    trigger: view.trigger,
+                    ...(typeof contextVars.__cycle_id === "string" ? { __cycle_id: contextVars.__cycle_id } : {}),
+                    __journey_version_id: item.journeyVersionId,
+                    __node_mode: nodeStatus,
+                    ...(graph.exitRules[0]?.eventName ? { __exit_event: graph.exitRules[0].eventName } : {}),
+                  },
+                });
+              } catch (sendErr) {
+                await releaseReservedSlot();
+                throw sendErr;
+              }
               hasCalledExternal = true;
               if (sendRes.status === "deferred") {
+                await releaseReservedSlot();
                 const wakeAt = new Date(now.getTime() + deferRetrySec * 1000).toISOString();
                 const ok = await runner.advanceClaimedRun({
                   workspaceId: item.workspaceId,
@@ -941,6 +1061,7 @@ export async function runJourneyWorkerCycle(
                 break;
               }
               if (sendRes.status === "held_for_review") {
+                await releaseReservedSlot();
                 const ok = await runner.advanceClaimedRun({
                   workspaceId: item.workspaceId,
                   runId: item.runId,
@@ -960,6 +1081,8 @@ export async function runJourneyWorkerCycle(
               }
               if (sendRes.status === "sent" || sendRes.status === "delivered" || sendRes.status === "queued") {
                 runMessagesSent += 1;
+              } else {
+                await releaseReservedSlot();
               }
               logStep(node.id, sendRes.status, { send_id: sendRes.sendId, channel: node.channel });
               curId = node.next;

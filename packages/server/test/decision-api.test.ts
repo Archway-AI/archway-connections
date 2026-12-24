@@ -54,12 +54,15 @@ describe("migration 0028_cdp_identities_lower_uuid_idx", () => {
   it("is journaled after 0027_cdp_campaigns_parity with a strictly later timestamp", () => {
     const e27 = JOURNAL.entries.find((e) => e.tag === "0027_cdp_campaigns_parity")!;
     const e28 = JOURNAL.entries.find((e) => e.tag === "0028_cdp_identities_lower_uuid_idx");
+    const e29 = JOURNAL.entries.find((e) => e.tag === "0029_frequency_caps_and_stripe_idx");
     assert.ok(e27);
     assert.ok(e28);
+    assert.ok(e29);
     assert.equal(e28.idx, 23);
     assert.equal(e28.when, 1798344000000);
     assert.ok(e28.when > e27.when);
-    assert.equal(JOURNAL.entries.at(-1)?.tag, e28.tag);
+    assert.ok(e29.when > e28.when);
+    assert.equal(JOURNAL.entries.at(-1)?.tag, e29.tag);
   });
 
   it("creates the indexes on a fresh CDP database and on upgrade from main's 0027_cdp_campaigns_parity, keeping every RLS table FORCE RLS", async (ctx) => {
@@ -79,7 +82,7 @@ describe("migration 0028_cdp_identities_lower_uuid_idx", () => {
     await t.pool.query(`DROP INDEX ${STEPS_INDEX}`);
     await t.pool.query("DROP COLLATION IF EXISTS public.archway_ci");
     for (const stmt of MIGRATION_0027_SQL.split("--> statement-breakpoint")) if (stmt.trim()) await t.pool.query(stmt);
-    await t.pool.query("DELETE FROM drizzle.__drizzle_migrations WHERE created_at = $1", [1798344000000]);
+    await t.pool.query("DELETE FROM drizzle.__drizzle_migrations WHERE created_at >= $1", [1798344000000]);
     assert.equal(await indexDef(t.pool), undefined);
     const hasCustomObjects = await t.pool.query<{ t: string | null }>("SELECT to_regclass('public.cdp_custom_object_types')::text AS t");
     assert.equal(hasCustomObjects.rows[0]!.t, "cdp_custom_object_types");

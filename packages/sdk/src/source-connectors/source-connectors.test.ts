@@ -44,7 +44,7 @@ const stripeEvent = (type: string, object: Record<string, unknown>, id = "evt_" 
 
 describe("declarative specs", () => {
   it("every spec parses, and lookups refuse non-providers", () => {
-    assert.deepEqual(DECLARATIVE_SOURCE_CONNECTORS.map((s) => s.provider), ["stripe", "hubspot", "recharge"]);
+    assert.deepEqual(DECLARATIVE_SOURCE_CONNECTORS.map((s) => s.provider), ["stripe", "hubspot", "recharge", "klaviyo", "attentive", "gorgias"]);
     for (const spec of DECLARATIVE_SOURCE_CONNECTORS) {
       SourceConnectorSpecSchema.parse(spec);
       assert.ok(spec.signature.toleranceSec <= 300);
@@ -516,5 +516,280 @@ describe("end to end: map then replay", () => {
       }),
       { ok: false, reason: "malformed_signature" },
     );
+  });
+});
+
+// ---- Klaviyo, Attentive and Gorgias -------------------------------------------------------------------------------------------------------
+
+const hmacHex = (...parts: string[]) => parts.reduce((h, p) => h.update(p), createHmac("sha256", SECRET)).digest("hex");
+const iso = (offsetSec: number) => new Date(NOW.getTime() + offsetSec * 1000).toISOString();
+const planOf = (provider: "klaviyo" | "attentive" | "gorgias", list: ConnectorMappedEvent[]) => {
+  const cp = createInitialCursor({ workspaceId: "w", sourceId: "s", provider });
+  const first = planCursorReplay({ checkpoint: cp, records: list });
+  assert.ok(first.ok);
+  // Two topics that report one opt-out (same subscriber, channel and time) share a key and emit once.
+  assert.equal(first.emit.length, new Set(list.map((e) => e.eventKey)).size);
+  const again = planCursorReplay({ checkpoint: first.nextCheckpoint, records: list });
+  assert.ok(again.ok);
+  assert.equal(again.emit.length, 0);
+};
+/** Opt-out only: no mapped event may say subscribed, whatever the body claims. */
+const assertNoSubscribed = (list: ConnectorMappedEvent[]) => {
+  for (const e of list) for (const state of Object.values(e.consent ?? {})) assert.notEqual(state, "subscribed", e.eventName);
+  assert.ok(!JSON.stringify(list.map((e) => e.properties)).includes("\"subscribed\""));
+};
+
+describe("klaviyo signature", () => {
+  const body = JSON.stringify({ topic: "email.unsubscribed", id: "k1", occurred_at: iso(-5), profile: { id: "p1" } });
+  const stamp = String(NOW_SEC - 10);
+  const verify = (headers: Record<string, string>, raw = body) => verifyConnectorWebhook("klaviyo", { secret: SECRET, headers, rawBody: raw, now: NOW });
+  const signed = (ts = stamp, raw = body) => ({ "Klaviyo-Signature": hmacHex(raw, ts), "klaviyo-timestamp": ts });
+
+  it("accepts body + timestamp with no separator, in seconds or ISO, hex in either case", () => {
+    assert.deepEqual(verify(signed()), { ok: true, signedAt: iso(-10) });
+    assert.deepEqual(verify(signed(iso(-20))), { ok: true, signedAt: iso(-20) });
+    assert.equal(verify({ ...signed(), "klaviyo-signature": hmacHex(body, stamp).toUpperCase() }).ok, true);
+    assert.equal(verifyConnectorWebhook("klaviyo", { secret: SECRET, headers: new Headers(signed()), rawBody: new TextEncoder().encode(body), now: NOW }).ok, true);
+    assert.equal(verify({ "klaviyo-signature": createHmac("sha256", SECRET).update(`${body}.${stamp}`).digest("hex"), "klaviyo-timestamp": stamp }).ok, false);
+  });
+  it("fails closed with the fixed reasons", () => {
+    assert.deepEqual(verify(signed(), body.replace("k1", "k2")), { ok: false, reason: "signature_mismatch" });
+    assert.deepEqual(verify(signed(String(NOW_SEC - 301))), { ok: false, reason: "stale_timestamp" });
+    assert.deepEqual(verify(signed(String(NOW_SEC + 301))), { ok: false, reason: "stale_timestamp" });
+    assert.deepEqual(verify({ "klaviyo-timestamp": stamp }), { ok: false, reason: "missing_signature" });
+    assert.deepEqual(verify({ "klaviyo-signature": "zz" + "a".repeat(62), "klaviyo-timestamp": stamp }), { ok: false, reason: "malformed_signature" });
+    assert.deepEqual(verify({ "klaviyo-signature": Buffer.from(hmacHex(body, stamp), "hex").toString("base64"), "klaviyo-timestamp": stamp }), { ok: false, reason: "malformed_signature" });
+    assert.deepEqual(verify({ "klaviyo-signature": hmacHex(body, stamp) }), { ok: false, reason: "missing_timestamp" });
+    assert.deepEqual(verify({ "klaviyo-signature": hmacHex(body, "soon"), "klaviyo-timestamp": "soon" }), { ok: false, reason: "missing_timestamp" });
+    assert.deepEqual(verifyConnectorWebhook("klaviyo", { secret: "", headers: signed(), rawBody: body, now: NOW }), { ok: false, reason: "missing_secret" });
+    assert.deepEqual(verify({ "klaviyo-signature": hmacHex(body, "1" + stamp), "klaviyo-timestamp": stamp }), { ok: false, reason: "signature_mismatch" });
+  });
+});
+
+describe("klaviyo mapping", () => {
+  const map = (payload: unknown, topic?: string) => mapConnectorWebhook("klaviyo", { payload, topic });
+  const entry = (topic: string, extra: Record<string, unknown> = {}) =>
+    ({ topic, id: `evt_${topic}`, occurred_at: iso(-30), profile: { id: "p1", email: EMAIL, phone_number: PHONE }, ...extra });
+
+  it("maps every opt-out topic to consent_updated, unsubscribed only", () => {
+    const email = ["email.unsubscribed", "Unsubscribed", "Marked Email as Spam", "Bounced Email"];
+    const sms = ["sms.unsubscribed", "Unsubscribed from SMS"];
+    for (const t of email) {
+      const e = only(map(entry(t)));
+      assert.deepEqual([e.eventName, e.type, e.consent], ["consent_updated", "track", { email_marketing: "unsubscribed" }], t);
+      assert.deepEqual(e.properties, { provider: "klaviyo", consent_channel: "email", consent_status: "unsubscribed", profile_id: "p1", source_event_id: `evt_${t}` });
+      assert.deepEqual([e.userId, e.traits], ["p1", { email: EMAIL, phone: PHONE }]);
+    }
+    for (const t of sms) {
+      const e = only(map(entry(t)));
+      assert.deepEqual([e.eventName, e.consent, e.properties.consent_channel], ["consent_updated", { sms_marketing: "unsubscribed" }, "sms"], t);
+    }
+    assert.equal(only(map(entry("SMS.UNSUBSCRIBED"))).eventName, "consent_updated");
+  });
+  it("maps opens and clicks with their campaign, flow and message ids", () => {
+    const campaign = { campaign_id: "c1", flow_id: 9, properties: { message_id: "m1" } };
+    assert.deepEqual(only(map(entry("email.opened", campaign))).properties, { channel: "email", profile_id: "p1", campaign_id: "c1", flow_id: "9", message_id: "m1" });
+    assert.equal(only(map(entry("email.opened"))).eventName, "message_opened");
+    assert.deepEqual(only(map(entry("email.clicked"))).properties, { channel: "email", profile_id: "p1" });
+    const sms = only(map(entry("sms.clicked")));
+    assert.deepEqual([sms.eventName, sms.properties.channel], ["message_clicked", "sms"]);
+  });
+  it("reads times, attributes and the topic argument", () => {
+    const secs = only(map(entry("email.opened", { occurred_at: NOW_SEC - 5 })));
+    assert.equal(secs.occurredAt, iso(-5));
+    assert.equal(only(map(entry("email.opened", { occurred_at: NOW.getTime() - 5000 }))).occurredAt, iso(-5));
+    const nested = only(map({ data: { id: "d1", attributes: { topic: "sms.unsubscribed", occurred_at: iso(-1), profile: { id: "p2" } } } }));
+    assert.deepEqual([nested.eventName, nested.userId], ["consent_updated", "p2"]);
+    const { topic: _t, ...noTopic } = entry("email.clicked");
+    assert.equal(only(map(noTopic, "email.clicked")).eventName, "message_clicked");
+  });
+  it("a retry keeps the key and a repeat opt-out is a new event", () => {
+    const a = only(map(entry("email.unsubscribed")));
+    assert.equal(only(map(entry("email.unsubscribed"))).eventKey, a.eventKey);
+    assert.notEqual(only(map(entry("email.unsubscribed", { id: "evt_later", occurred_at: iso(-10) }))).eventKey, a.eventKey);
+    const noId = (at: string) => only(map({ topic: "email.unsubscribed", occurred_at: at, profile: { id: "p1" } })).eventKey;
+    assert.notEqual(noId(iso(-30)), noId(iso(-10)));
+    assert.equal(noId(iso(-30)), noId(iso(-30)));
+  });
+  it("takes a batch and ignores bad entries by index", () => {
+    const r = map({ data: [entry("email.opened"), "junk", entry("Placed Order"), { topic: "email.opened" }, entry("sms.unsubscribed")] });
+    assert.ok(r.ok);
+    assert.deepEqual(r.events.map((e) => e.eventName), ["message_opened", "consent_updated"]);
+    assert.deepEqual(r.ignored.map((i) => i.index), [1, 2, 3]);
+    assert.ok(r.ignored[1]!.reason.includes("unsupported topic placed order"));
+    assert.equal(map("nope").ok, false);
+    assert.equal(map({ data: [] }).ok, false);
+  });
+  it("is opt-out only, keeps PII out of properties and replays idempotently", () => {
+    const subscribed = { consent: "subscribed", consent_status: "subscribed", properties: { subscribed: true, consent: "subscribed" } };
+    const list = [
+      ...["email.unsubscribed", "Unsubscribed", "Marked Email as Spam", "Bounced Email", "sms.unsubscribed", "Unsubscribed from SMS", "email.opened", "email.clicked", "sms.clicked"]
+        .flatMap((t) => events(map(entry(t, subscribed)))),
+    ];
+    assert.equal(list.length, 9);
+    assertNoSubscribed(list);
+    assertPropertiesClean(list);
+    planOf("klaviyo", list);
+  });
+});
+
+describe("attentive signature", () => {
+  const payload = (extra: Record<string, unknown> = {}) => ({ type: "sms.opt_out", timestamp: NOW.getTime() - 10_000, subscriber: { phone: PHONE, external_id: "u1" }, ...extra });
+  const body = JSON.stringify(payload());
+  const verify = (headers: Record<string, string>, raw = body) => verifyConnectorWebhook("attentive", { secret: SECRET, headers, rawBody: raw, now: NOW });
+  const signed = (raw: string) => ({ "X-Attentive-Hmac-Sha256": hmacHex(raw) });
+
+  it("accepts the body HMAC and reads the signed time from the payload (ms, seconds or ISO)", () => {
+    assert.deepEqual(verify(signed(body)), { ok: true, signedAt: iso(-10) });
+    const secs = JSON.stringify(payload({ timestamp: NOW_SEC - 10 }));
+    assert.deepEqual(verify(signed(secs), secs), { ok: true, signedAt: iso(-10) });
+    const text = JSON.stringify(payload({ timestamp: iso(-10) }));
+    assert.deepEqual(verify(signed(text), text), { ok: true, signedAt: iso(-10) });
+    assert.equal(verify({ "x-attentive-hmac-sha256": hmacHex(body).toUpperCase() }).ok, true);
+  });
+  it("fails closed with the fixed reasons", () => {
+    assert.deepEqual(verify(signed(body), body.replace("u1", "u2")), { ok: false, reason: "signature_mismatch" });
+    const stale = JSON.stringify(payload({ timestamp: NOW.getTime() - 301_000 }));
+    assert.deepEqual(verify(signed(stale), stale), { ok: false, reason: "stale_timestamp" });
+    assert.deepEqual(verify({}), { ok: false, reason: "missing_signature" });
+    assert.deepEqual(verify({ "x-attentive-hmac-sha256": "xyz" }), { ok: false, reason: "malformed_signature" });
+    assert.deepEqual(verify({ "x-attentive-hmac-sha256": Buffer.from(hmacHex(body), "hex").toString("base64") }), { ok: false, reason: "malformed_signature" });
+    const untimed = JSON.stringify({ type: "sms.opt_out" });
+    assert.deepEqual(verify(signed(untimed), untimed), { ok: false, reason: "missing_timestamp" });
+    const bad = JSON.stringify(payload({ timestamp: "soon" }));
+    assert.deepEqual(verify(signed(bad), bad), { ok: false, reason: "missing_timestamp" });
+    assert.deepEqual(verify(signed("not json"), "not json"), { ok: false, reason: "invalid_payload" });
+    assert.deepEqual(verify(signed("[1]"), "[1]"), { ok: false, reason: "invalid_payload" });
+    assert.deepEqual(verifyConnectorWebhook("attentive", { secret: "", headers: signed(body), rawBody: body, now: NOW }), { ok: false, reason: "missing_secret" });
+  });
+  it("checks the signature before it reads the payload", () => {
+    const untrusted = JSON.stringify({ type: "sms.opt_out", timestamp: "garbage" });
+    assert.deepEqual(verify({ "x-attentive-hmac-sha256": "0".repeat(64) }, untrusted), { ok: false, reason: "signature_mismatch" });
+  });
+});
+
+describe("attentive mapping", () => {
+  const sub = { email: EMAIL, phone: PHONE, external_id: "u1" };
+  const map = (payload: unknown, topic?: string) => mapConnectorWebhook("attentive", { payload, topic });
+  const body = (type: string, extra: Record<string, unknown> = {}) => ({ type, timestamp: NOW.getTime() - 30_000, subscriber: sub, company: { id: "co1", display_name: "Acme" }, ...extra });
+
+  it("maps every opt-out topic to consent_updated, unsubscribed only", () => {
+    for (const [t, channel, key] of [["sms.opt_out", "sms", "sms_marketing"], ["sms.unsubscribed", "sms", "sms_marketing"], ["email.opt_out", "email", "email_marketing"], ["email.unsubscribed", "email", "email_marketing"]] as const) {
+      const e = only(map(body(t)));
+      assert.deepEqual([e.eventName, e.type, e.consent], ["consent_updated", "track", { [key]: "unsubscribed" }], t);
+      assert.deepEqual(e.properties, { provider: "attentive", consent_channel: channel, consent_status: "unsubscribed", subscriber_id: "u1", company_id: "co1" });
+      assert.deepEqual([e.userId, e.traits, e.occurredAt], ["u1", { email: EMAIL, phone: PHONE }, iso(-30)]);
+    }
+  });
+  it("maps sends and clicks with their message id and channel", () => {
+    const m = { message: { id: "msg1", text: `hi ${EMAIL}` } };
+    for (const [t, name, channel] of [["sms.sent", "message_sent", "sms"], ["sms.link_click", "message_clicked", "sms"], ["email.sent", "message_sent", "email"]] as const) {
+      const e = only(map(body(t, m)));
+      assert.deepEqual([e.eventName, e.properties], [name, { channel, subscriber_id: "u1", message_id: "msg1", company_id: "co1" }], t);
+    }
+  });
+  it("a retry keeps the key, a repeat opt-out is new, and no raw phone is in a key", () => {
+    const a = only(map(body("sms.opt_out")));
+    assert.equal(only(map(body("sms.opt_out"))).eventKey, a.eventKey);
+    assert.notEqual(only(map(body("sms.opt_out", { timestamp: NOW.getTime() - 5000 }))).eventKey, a.eventKey);
+    const anon = only(map(body("sms.opt_out", { subscriber: { phone: PHONE } })));
+    assert.ok(!anon.eventKey.includes(PHONE) && anon.userId === undefined);
+    assert.notEqual(only(map(body("sms.opt_out", { id: "ev1" }))).eventKey, a.eventKey);
+  });
+  it("ignores unknown topics and unusable bodies without failing", () => {
+    const r = map(body("sms.subscribed"));
+    assert.ok(r.ok && r.events.length === 0 && r.ignored[0]!.reason.includes("unsupported topic sms.subscribed"));
+    const none = map(body("sms.opt_out", { subscriber: {} }));
+    assert.ok(none.ok && none.events.length === 0 && none.ignored.length === 1);
+    assert.equal(map([1]).ok, false);
+    assert.equal(only(map({ timestamp: NOW_SEC - 5, subscriber: sub }, "sms.sent")).eventName, "message_sent");
+  });
+  it("is opt-out only, keeps PII out of properties and replays idempotently", () => {
+    const claims = { subscribed: true, consent: "subscribed", subscriber: { ...sub, status: "subscribed", consent: "subscribed" }, message: { id: "m1" } };
+    const list = ["sms.opt_out", "sms.unsubscribed", "email.opt_out", "email.unsubscribed", "sms.sent", "sms.link_click", "email.sent"]
+      .flatMap((t) => events(map(body(t, claims))));
+    assert.equal(list.length, 7);
+    assertNoSubscribed(list);
+    assertPropertiesClean(list);
+    planOf("attentive", list);
+  });
+});
+
+describe("gorgias signature", () => {
+  const ticket = (extra: Record<string, unknown> = {}) => ({ event: "ticket-updated", id: 7, status: "open", updated_datetime: iso(-10), created_datetime: iso(-3600), ...extra });
+  const body = JSON.stringify(ticket());
+  const verify = (headers: Record<string, string>, raw = body) => verifyConnectorWebhook("gorgias", { secret: SECRET, headers, rawBody: raw, now: NOW });
+  const signed = (raw: string) => ({ "X-Gorgias-Hmac-Sha256": hmacHex(raw) });
+
+  it("accepts the body HMAC and signs updated_datetime, else created_datetime", () => {
+    assert.deepEqual(verify(signed(body)), { ok: true, signedAt: iso(-10) });
+    const created = JSON.stringify({ id: 7, created_datetime: iso(-20) });
+    assert.deepEqual(verify(signed(created), created), { ok: true, signedAt: iso(-20) });
+    const wrapped = JSON.stringify({ event: "ticket-created", ticket: { id: 7, created_datetime: iso(-20).replace("Z", "") } });
+    assert.deepEqual(verify(signed(wrapped), wrapped), { ok: true, signedAt: iso(-20) });
+    assert.equal(verify({ "x-gorgias-hmac-sha256": hmacHex(body).toUpperCase() }).ok, true);
+  });
+  it("fails closed with the fixed reasons", () => {
+    assert.deepEqual(verify(signed(body), body.replace("open", "closed")), { ok: false, reason: "signature_mismatch" });
+    const stale = JSON.stringify(ticket({ updated_datetime: iso(-301) }));
+    assert.deepEqual(verify(signed(stale), stale), { ok: false, reason: "stale_timestamp" });
+    assert.deepEqual(verify({}), { ok: false, reason: "missing_signature" });
+    assert.deepEqual(verify({ "x-gorgias-hmac-sha256": "not-hex" }), { ok: false, reason: "malformed_signature" });
+    assert.deepEqual(verify({ "x-gorgias-hmac-sha256": hmacHex(body).slice(2) }), { ok: false, reason: "malformed_signature" });
+    const untimed = JSON.stringify({ event: "ticket-created", id: 7 });
+    assert.deepEqual(verify(signed(untimed), untimed), { ok: false, reason: "missing_timestamp" });
+    assert.deepEqual(verify(signed("nope"), "nope"), { ok: false, reason: "invalid_payload" });
+    assert.deepEqual(verifyConnectorWebhook("gorgias", { secret: "", headers: signed(body), rawBody: body, now: NOW }), { ok: false, reason: "missing_secret" });
+  });
+});
+
+describe("gorgias mapping", () => {
+  const map = (payload: unknown, topic?: string) => mapConnectorWebhook("gorgias", { payload, topic });
+  const customer = { id: 55, email: EMAIL, external_id: "shopify_cust_1", firstname: "Ada", lastname: "Lovelace" };
+  const ticket = (event: string, extra: Record<string, unknown> = {}) => ({
+    event, id: 7, status: "open", channel: "email", tags: [{ name: "vip" }, { name: "refund" }], customer,
+    created_datetime: iso(-3600), updated_datetime: iso(-60), meta: { order_id: 4242 }, ...extra,
+  });
+
+  it("maps every topic with ids, status, channel, tag count and order id", () => {
+    for (const [topic, name] of [["ticket-created", "support_ticket_created"], ["ticket-updated", "support_ticket_updated"], ["ticket-closed", "support_ticket_closed"]] as const) {
+      const e = only(map(ticket(topic)));
+      assert.deepEqual([e.eventName, e.type, e.userId, e.traits], [name, "track", "shopify_cust_1", { email: EMAIL }], topic);
+      assert.deepEqual(e.properties, { ticket_id: "7", status: "open", channel: "email", tag_count: 2, order_id: "4242", gorgias_customer_id: "55" });
+      assert.equal(e.consent, undefined);
+    }
+    assert.equal(only(map(ticket("ticket-created"))).occurredAt, iso(-3600));
+  });
+  it("reads the topic from event, then type, then the argument, and accepts a ticket wrapper", () => {
+    assert.equal(only(map({ ...ticket("ticket-created"), event: undefined, type: "ticket_created" })).eventName, "support_ticket_created");
+    const { event: _e, ...bare } = ticket("x");
+    assert.equal(only(map(bare, "ticket-closed")).eventName, "support_ticket_closed");
+    assert.equal(only(map({ event: "ticket-updated", ticket: bare }, undefined)).properties.ticket_id, "7");
+    assert.equal(only(map(ticket("ticket-created"), "ticket-closed")).eventName, "support_ticket_created");
+  });
+  it("keys updates by revision, closes by close time, and keeps a retry stable", () => {
+    const a = only(map(ticket("ticket-updated")));
+    assert.equal(only(map(ticket("ticket-updated"))).eventKey, a.eventKey);
+    assert.notEqual(only(map(ticket("ticket-updated", { updated_datetime: iso(-30) }))).eventKey, a.eventKey);
+    assert.equal(only(map(ticket("ticket-created", { updated_datetime: iso(-30) }))).eventKey, only(map(ticket("ticket-created"))).eventKey);
+    const c1 = only(map(ticket("ticket-closed", { closed_datetime: iso(-50) })));
+    assert.notEqual(only(map(ticket("ticket-closed", { closed_datetime: iso(-20) }))).eventKey, c1.eventKey);
+    assert.equal(c1.occurredAt, iso(-50));
+  });
+  it("ignores unknown topics and rejects unreadable tickets", () => {
+    const r = map(ticket("ticket-message-created"));
+    assert.ok(r.ok && r.events.length === 0 && r.ignored[0]!.reason.includes("ticket-message-created"));
+    assert.equal(map({ event: "ticket-created" }).ok, false);
+    assert.equal(map(ticket("ticket-created", { id: undefined })).ok, false);
+    assert.equal(map({ id: 1, updated_datetime: iso(-1) }).ok, false);
+    assert.equal(map("x").ok, false);
+  });
+  it("is opt-out only, keeps PII out of properties and replays idempotently", () => {
+    const claims = { status: "subscribed", customer: { ...customer, consent: "subscribed", accepts_marketing: true }, tags: [{ name: EMAIL }] };
+    const list = ["ticket-created", "ticket-updated", "ticket-closed"].flatMap((t) => events(map(ticket(t, claims))));
+    assert.equal(list.length, 3);
+    for (const e of list) assert.equal(e.consent, undefined);
+    assertPropertiesClean(list);
+    planOf("gorgias", list);
   });
 });
