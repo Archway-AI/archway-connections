@@ -9,12 +9,14 @@ import type { Context, Env } from "hono";
 import { z } from "zod";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
+import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import { destinations, events, shopifyErasures, shopifyOrderBodies, shopifyShops, sources, workspaces } from "../db/schema.ts";
 import { MemoryRateLimiter } from "../ratelimit.ts";
 import type { SourceRateLimiter } from "../ratelimit.ts";
 import { errorFacts } from "../safe-error.ts";
 import { newWriteKey, seal, unseal } from "../secrets.ts";
 import { ingestEnginePayload } from "./engine-ingest.ts";
+import { exportCustomerData } from "../lifecycle.ts";
 import type { CustomerRedaction } from "./shopify-shell-erasure.ts";
 import { SHOPIFY_PIXEL_RATE_LIMIT_PER_MINUTE, SHOPIFY_PIXEL_SOURCE_NAME, SHOPIFY_SHELL_SOURCE_NAME } from "./shopify-source-names.ts";
 import { readWebhookBytes } from "./webhook-auth.ts";
@@ -54,6 +56,7 @@ const installation = { ...shop, installationGeneration: z.int().positive() };
 const InstallationBody = z.strictObject(installation);
 const OrderEventBody = z.strictObject({ ...installation, topic: z.enum(["orders/paid", "order_transactions/create"]), body: z.string() });
 const RedactCustomerBody = z.strictObject({ ...shop, body: z.string() });
+const DataRequestBody = z.strictObject({ ...shop, body: z.string() });
 
 type Obj = Record<string, unknown>;
 const record = (value: unknown): Obj | undefined => (value && typeof value === "object" && !Array.isArray(value) ? (value as Obj) : undefined);
@@ -138,7 +141,7 @@ const disableSources = (tx: Deps, shopRow: typeof shopifyShops.$inferSelect) =>
 async function provision(deps: Deps, input: z.infer<typeof InstallationBody>) {
   const conflict = () => new Refusal(409, "workspace_conflict");
   try {
-    return await inTransaction(deps, async (tx) => {
+    return await runWithSystemScope(() => inTransaction(deps, async (tx) => {
       await lockShop(tx, input.shopId);
       const bound = await bindingFor(tx, input.shopId);
       const generation = input.installationGeneration;
@@ -177,7 +180,7 @@ async function provision(deps: Deps, input: z.infer<typeof InstallationBody>) {
       const [shopRow] = await tx.db.insert(shopifyShops)
         .values({ shopId: input.shopId, workspaceId: workspace.id, sourceId: source!.id, installationGeneration: generation }).returning();
       return answer("created", shopRow!);
-    });
+    }));
   } catch (err) {
     const facts = errorFacts(err);
     if ((facts.code ?? facts.cause_code) === "23505") throw conflict();
@@ -195,9 +198,13 @@ async function assertBodyBelongsToShop(tx: Deps, bound: { workspace: { id: strin
   const named = statusUrl ? /^https:\/\/[^/]+\/(\d+)\/orders\//.exec(statusUrl)?.[1] : undefined;
   if (named && named !== shopId) throw mismatch();
   const sha256 = createHash("sha256").update(body, "utf8").digest("hex");
-  await tx.db.insert(shopifyOrderBodies).values({ sha256, shopId, shopWorkspaceId: bound.workspace.id }).onConflictDoNothing();
+  const inserted = await tx.db.insert(shopifyOrderBodies)
+    .values({ sha256, shopId, shopWorkspaceId: bound.workspace.id })
+    .onConflictDoNothing()
+    .returning({ sha256: shopifyOrderBodies.sha256 });
+  if (inserted.length > 0) return;
   const [first] = await tx.db.select().from(shopifyOrderBodies).where(eq(shopifyOrderBodies.sha256, sha256));
-  if (first && first.shopId !== shopId) throw mismatch();
+  if (!first || first.shopId !== shopId) throw mismatch();
 }
 
 /**
@@ -237,39 +244,41 @@ async function orderEvent(deps: Deps, limiter: SourceRateLimiter, input: z.infer
 }
 
 async function storeOrder(deps: Deps, limiter: SourceRateLimiter, input: z.infer<typeof OrderEventBody>) {
-  const bound = await bindingFor(deps, input.shopId);
+  const bound = await runWithSystemScope(() => bindingFor(deps, input.shopId));
   if (bound?.shop.erasingAt) throw erasing();
   // A changed domain or a newer installation also answers this: the caller provisions, which records it, and sends again.
   if (!bound || bound.workspace.shopDomain !== input.shopDomain || bound.shop.installationGeneration < input.installationGeneration) {
     throw new Refusal(404, "shop_not_provisioned");
   }
-  const slot = await limiter.take(deps.db, bound.source.id, bound.source.rateLimitPerMinute, nowOf(deps));
-  if (!slot.disabled && !slot.ok) return { limited: slot.retryAfterSec };
-  if (!parsedObject(input.body)) throw new Refusal(400, "invalid_order_body");
-  return retryDeadlock(() => inTransaction(deps, async (tx) => {
-    // Parsed for each attempt: the fields removed below are needed again if the transaction runs a second time.
-    const payload = parsedObject(input.body)!;
-    // Shared locks: an uninstall or a redaction waits for this event, and an event after either one sees it.
-    const [shopRow] = await tx.db.select().from(shopifyShops).where(eq(shopifyShops.shopId, input.shopId)).for("share");
-    if (shopRow?.erasingAt) throw erasing();
-    const [source] = await tx.db.select().from(sources).where(eq(sources.id, bound.source.id)).for("share");
-    if (!source || source.disabledAt) throw new Refusal(409, "source_disabled");
-    await assertBodyBelongsToShop(tx, bound, input.shopId, input.body, payload);
-    // The status URL carries the order's access key, and neither block below is part of a Shopify payload.
-    delete payload.order_status_url;
-    delete payload.archway;
-    delete payload.consent_scope;
-    const refund = input.topic === "order_transactions/create";
-    const mapped = refund ? settledRefund(payload) : payload;
-    if (!mapped) return { body: { status: "ignored" } };
-    const outcome = await ingestEnginePayload(tx, source, refund ? "refunds/create" : input.topic, mapped, nowOf(tx));
-    // An erased identity is dropped from an order before it is stored. If one is refused all the same, the money must not be: ask to be sent it again.
-    if (outcome.accepted && "issues" in outcome.result && outcome.result.issues?.some((issue: { message: string }) => issue.message === "person_erased")) {
-      log(deps, { level: "error", msg: "shopify_order_not_stored", shopId: input.shopId, topic: input.topic });
-      throw new Refusal(503, "order_not_stored");
-    }
-    return { body: outcome.accepted ? outcome.result : outcome.rejection };
-  }));
+  return runWithWorkspaceScope(bound.workspace.id, async () => {
+    const slot = await limiter.take(deps.db, bound.source.id, bound.source.rateLimitPerMinute, nowOf(deps));
+    if (!slot.disabled && !slot.ok) return { limited: slot.retryAfterSec };
+    if (!parsedObject(input.body)) throw new Refusal(400, "invalid_order_body");
+    return retryDeadlock(() => inTransaction(deps, async (tx) => {
+      // Parsed for each attempt: the fields removed below are needed again if the transaction runs a second time.
+      const payload = parsedObject(input.body)!;
+      // Shared locks: an uninstall or a redaction waits for this event, and an event after either one sees it.
+      const [shopRow] = await tx.db.select().from(shopifyShops).where(eq(shopifyShops.shopId, input.shopId)).for("share");
+      if (shopRow?.erasingAt) throw erasing();
+      const [source] = await tx.db.select().from(sources).where(eq(sources.id, bound.source.id)).for("share");
+      if (!source || source.disabledAt) throw new Refusal(409, "source_disabled");
+      await assertBodyBelongsToShop(tx, bound, input.shopId, input.body, payload);
+      // The status URL carries the order's access key, and neither block below is part of a Shopify payload.
+      delete payload.order_status_url;
+      delete payload.archway;
+      delete payload.consent_scope;
+      const refund = input.topic === "order_transactions/create";
+      const mapped = refund ? settledRefund(payload) : payload;
+      if (!mapped) return { body: { status: "ignored" } };
+      const outcome = await ingestEnginePayload(tx, source, refund ? "refunds/create" : input.topic, mapped, nowOf(tx));
+      // An erased identity is dropped from an order before it is stored. If one is refused all the same, the money must not be: ask to be sent it again.
+      if (outcome.accepted && "issues" in outcome.result && outcome.result.issues?.some((issue: { message: string }) => issue.message === "person_erased")) {
+        log(deps, { level: "error", msg: "shopify_order_not_stored", shopId: input.shopId, topic: input.topic });
+        throw new Refusal(503, "order_not_stored");
+      }
+      return { body: outcome.accepted ? outcome.result : outcome.rejection };
+    }));
+  });
 }
 
 /**
@@ -288,7 +297,7 @@ async function retryDeadlock<T>(run: () => Promise<T>): Promise<T> {
 }
 
 async function uninstall(deps: Deps, input: z.infer<typeof InstallationBody>) {
-  return inTransaction(deps, async (tx) => {
+  return runWithSystemScope(() => inTransaction(deps, async (tx) => {
     await lockShop(tx, input.shopId);
     const bound = await bindingFor(tx, input.shopId);
     if (!bound) return { status: "skipped_unknown_shop" };
@@ -297,12 +306,12 @@ async function uninstall(deps: Deps, input: z.infer<typeof InstallationBody>) {
     await tx.db.update(shopifyShops).set({ installationGeneration: input.installationGeneration }).where(eq(shopifyShops.shopId, input.shopId));
     await disableSources(tx, bound.shop);
     return { status: "uninstalled" };
-  });
+  }));
 }
 
 /** The owner turned tracking off in the app. The pixel key stops working until the next provision. Orders are not sent. */
 async function disablePixel(deps: Deps, input: z.infer<typeof InstallationBody>) {
-  return inTransaction(deps, async (tx) => {
+  return runWithSystemScope(() => inTransaction(deps, async (tx) => {
     await lockShop(tx, input.shopId);
     const bound = await bindingFor(tx, input.shopId);
     if (!bound) return { status: "skipped_unknown_shop" };
@@ -311,12 +320,12 @@ async function disablePixel(deps: Deps, input: z.infer<typeof InstallationBody>)
       await tx.db.update(sources).set({ disabledAt: nowOf(tx) }).where(and(eq(sources.id, bound.shop.pixelSourceId), isNull(sources.disabledAt)));
     }
     return { status: "pixel_disabled" };
-  });
+  }));
 }
 
 /** Commits the erasing state and the request together, before anything is deleted. The runner does the deleting. */
 async function redactShop(deps: Deps, input: z.infer<typeof InstallationBody>) {
-  return inTransaction(deps, async (tx) => {
+  return runWithSystemScope(() => inTransaction(deps, async (tx) => {
     await lockShop(tx, input.shopId);
     const bound = await bindingFor(tx, input.shopId);
     if (!bound) return { status: "skipped_unknown_shop" };
@@ -329,7 +338,7 @@ async function redactShop(deps: Deps, input: z.infer<typeof InstallationBody>) {
     await tx.db.update(destinations).set({ enabled: false }).where(eq(destinations.workspaceId, bound.workspace.id));
     await tx.db.insert(shopifyErasures).values({ shopId: input.shopId, shopWorkspaceId: bound.workspace.id, kind: "shop", runAfter: nowOf(tx) });
     return { status: "accepted" };
-  });
+  }));
 }
 
 /** Stores the request, sealed because it names a buyer, and answers. A large history outlasts the caller's time limit. */
@@ -342,13 +351,35 @@ async function redactCustomer(deps: Deps, input: z.infer<typeof RedactCustomerBo
     orderIds: (Array.isArray(payload.orders_to_redact) ? payload.orders_to_redact : []).flatMap((id) => scalar(id) ?? []),
   };
   if (request.orderIds.length > 10_000) throw new Refusal(400, "invalid_redaction_body");
-  const bound = await bindingFor(deps, input.shopId);
+  const bound = await runWithSystemScope(() => bindingFor(deps, input.shopId));
   if (!bound) return { status: "skipped_unknown_shop" };
-  await deps.db.insert(shopifyErasures).values({
-    shopId: input.shopId, shopWorkspaceId: bound.workspace.id, kind: "customer",
-    payloadSealed: seal(JSON.stringify(request), deps.secretKey), runAfter: nowOf(deps),
-  });
+  await runWithWorkspaceScope(bound.workspace.id, () =>
+    deps.db.insert(shopifyErasures).values({
+      shopId: input.shopId, shopWorkspaceId: bound.workspace.id, kind: "customer",
+      payloadSealed: seal(JSON.stringify(request), deps.secretKey), runAfter: nowOf(deps),
+    }),
+  );
   return { status: "accepted" };
+}
+
+/** Returns this shop's stored events for the requested Shopify customer without crossing workspaces. */
+async function dataRequest(deps: Deps, input: z.infer<typeof DataRequestBody>) {
+  const payload = parsedObject(input.body);
+  if (!payload) throw new Refusal(400, "invalid_data_request_body");
+  const customer = record(payload.customer);
+  const subject = {
+    user_id: scalar(customer?.id),
+    email: scalar(customer?.email),
+    phone: scalar(customer?.phone),
+  };
+  const orderIds = (Array.isArray(payload.orders_requested) ? payload.orders_requested : []).flatMap((id) => scalar(id) ?? []);
+  if (orderIds.length > 10_000) throw new Refusal(400, "invalid_data_request_body");
+  const bound = await runWithSystemScope(() => bindingFor(deps, input.shopId));
+  if (!bound) return { status: "skipped_unknown_shop", events: [], truncated: false };
+  const exported = await runWithWorkspaceScope(bound.workspace.id, () =>
+    exportCustomerData(deps, bound.workspace.id, subject, orderIds),
+  );
+  return { status: "ok", workspaceId: bound.workspace.id, ...exported };
 }
 
 export function mountShopifyShellBridge<E extends Env>(app: Hono<E>, deps: Deps, sourceLimiter: SourceRateLimiter): void {
@@ -424,6 +455,7 @@ export function mountShopifyShellBridge<E extends Env>(app: Hono<E>, deps: Deps,
     action("/disable-pixel", InstallationBody, async (c, input) => c.json(await disablePixel(deps, input)));
     action("/redact-shop", InstallationBody, async (c, input) => c.json(await redactShop(deps, input)));
     action("/redact-customer", RedactCustomerBody, async (c, input) => c.json(await redactCustomer(deps, input)));
+    action("/data-request", DataRequestBody, async (c, input) => c.json(await dataRequest(deps, input)));
   }
   bridge.all("*", (c) => c.json({ error: "not_found" }, 404));
   app.route(SHOPIFY_SHELL_BRIDGE_PREFIX, bridge);

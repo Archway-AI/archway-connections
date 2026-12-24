@@ -7,6 +7,7 @@ import { chQuery, clickhouseUrlProblem } from "@archwayai/connections-destinatio
 import { and, eq, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import pg from "pg";
 import { z } from "zod";
+import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { RETL_DRIVERS, retlSyncState, retlSyncs, sources } from "../db/schema.ts";
@@ -293,54 +294,63 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
   const driver = opts.driver ?? defaultRetlDriver;
   const now = nowOf(deps);
 
+  const runLookupScope = <T>(fn: () => Promise<T>): Promise<T> =>
+    opts.workspaceId ? runWithWorkspaceScope(opts.workspaceId, fn) : runWithSystemScope(fn);
+
   let sync: RetlSyncRow | undefined;
   let leaseToken: string | undefined;
 
   if (dryRun) {
-    [sync] = await deps.db
-      .select()
-      .from(retlSyncs)
-      .where(opts.workspaceId ? and(eq(retlSyncs.id, syncId), eq(retlSyncs.workspaceId, opts.workspaceId)) : eq(retlSyncs.id, syncId))
-      .limit(1);
+    [sync] = await runLookupScope(() =>
+      deps.db
+        .select()
+        .from(retlSyncs)
+        .where(opts.workspaceId ? and(eq(retlSyncs.id, syncId), eq(retlSyncs.workspaceId, opts.workspaceId)) : eq(retlSyncs.id, syncId))
+        .limit(1),
+    );
     if (!sync) throw new RetlSafeError(`Reverse ETL sync not found: ${syncId}`);
   } else {
     leaseToken = randomUUID();
     const until = new Date(now.getTime() + SYNC_LEASE_MS);
     const nowIso = now.toISOString();
-    [sync] = await deps.db
-      .update(retlSyncs)
-      .set({ runningToken: leaseToken, runningUntil: until })
-      .where(
-        and(
-          eq(retlSyncs.id, syncId),
-          ...(opts.workspaceId ? [eq(retlSyncs.workspaceId, opts.workspaceId)] : []),
-          or(isNull(retlSyncs.runningUntil), lte(retlSyncs.runningUntil, now)),
-          ...(opts.requireScheduleDue
-            ? [
-                eq(retlSyncs.enabled, true),
-                isNotNull(retlSyncs.scheduleMinutes),
-                or(
-                  isNull(retlSyncs.lastRunAt),
-                  sql`${retlSyncs.lastRunAt} + (${retlSyncs.scheduleMinutes} * interval '1 minute') <= ${nowIso}::timestamptz`,
-                ),
-              ]
-            : []),
-        ),
-      )
-      .returning();
+    [sync] = await runLookupScope(() =>
+      deps.db
+        .update(retlSyncs)
+        .set({ runningToken: leaseToken, runningUntil: until })
+        .where(
+          and(
+            eq(retlSyncs.id, syncId),
+            ...(opts.workspaceId ? [eq(retlSyncs.workspaceId, opts.workspaceId)] : []),
+            or(isNull(retlSyncs.runningUntil), lte(retlSyncs.runningUntil, now)),
+            ...(opts.requireScheduleDue
+              ? [
+                  eq(retlSyncs.enabled, true),
+                  isNotNull(retlSyncs.scheduleMinutes),
+                  or(
+                    isNull(retlSyncs.lastRunAt),
+                    sql`${retlSyncs.lastRunAt} + (${retlSyncs.scheduleMinutes} * interval '1 minute') <= ${nowIso}::timestamptz`,
+                  ),
+                ]
+              : []),
+          ),
+        )
+        .returning(),
+    );
     if (!sync) {
-      const [exists] = await deps.db
-        .select({
-          id: retlSyncs.id,
-          name: retlSyncs.name,
-          enabled: retlSyncs.enabled,
-          scheduleMinutes: retlSyncs.scheduleMinutes,
-          lastRunAt: retlSyncs.lastRunAt,
-          runningUntil: retlSyncs.runningUntil,
-        })
-        .from(retlSyncs)
-        .where(opts.workspaceId ? and(eq(retlSyncs.id, syncId), eq(retlSyncs.workspaceId, opts.workspaceId)) : eq(retlSyncs.id, syncId))
-        .limit(1);
+      const [exists] = await runLookupScope(() =>
+        deps.db
+          .select({
+            id: retlSyncs.id,
+            name: retlSyncs.name,
+            enabled: retlSyncs.enabled,
+            scheduleMinutes: retlSyncs.scheduleMinutes,
+            lastRunAt: retlSyncs.lastRunAt,
+            runningUntil: retlSyncs.runningUntil,
+          })
+          .from(retlSyncs)
+          .where(opts.workspaceId ? and(eq(retlSyncs.id, syncId), eq(retlSyncs.workspaceId, opts.workspaceId)) : eq(retlSyncs.id, syncId))
+          .limit(1),
+      );
       if (!exists) throw new RetlSafeError(`Reverse ETL sync not found: ${syncId}`);
       if (
         opts.requireScheduleDue &&
@@ -355,20 +365,22 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
     }
   }
 
+  const activeSync = sync;
+  return runWithWorkspaceScope(activeSync.workspaceId, async () => {
   try {
-    const [source] = await deps.db.select().from(sources).where(eq(sources.id, sync.sourceId)).limit(1);
-    if (!source) throw new RetlSafeError(`Reverse ETL source not found: ${sync.sourceId}`);
+    const [source] = await deps.db.select().from(sources).where(eq(sources.id, activeSync.sourceId)).limit(1);
+    if (!source) throw new RetlSafeError(`Reverse ETL source not found: ${activeSync.sourceId}`);
 
-    const rawRows = await driver.query(sync, deps, maxRows);
+    const rawRows = await driver.query(activeSync, deps, maxRows);
     if (rawRows.length > maxRows) {
       throw new RetlSafeError(`Reverse ETL query returned more than maxRows (${maxRows}); add a filter or raise maxRows`);
     }
 
-    if (!dryRun) await assertAndRenewLease(deps, sync.id, leaseToken!);
+    if (!dryRun) await assertAndRenewLease(deps, activeSync.id, leaseToken!);
 
     const projected = new Map<string, ProjectedRow>();
     for (let offset = 0; offset < rawRows.length; offset += INGEST_CHUNK_SIZE) {
-      const rows = rawRows.slice(offset, offset + INGEST_CHUNK_SIZE).map((raw) => projectRow(raw, sync));
+      const rows = rawRows.slice(offset, offset + INGEST_CHUNK_SIZE).map((raw) => projectRow(raw, activeSync));
       const hashes = hashRetlRowsBatch(rows.map(({ identity, traits, properties, effectiveConsentScope }) =>
         ({ identity, traits, properties, consent: { scope: effectiveConsentScope } }),
       ));
@@ -378,7 +390,7 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
       });
     }
 
-    const existingRows = await deps.db.select().from(retlSyncState).where(eq(retlSyncState.syncId, sync.id));
+    const existingRows = await deps.db.select().from(retlSyncState).where(eq(retlSyncState.syncId, activeSync.id));
     const existing = new Map(existingRows.map((r) => [r.rowKey, r]));
 
     type Change =
@@ -635,9 +647,10 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
       await deps.db
         .update(retlSyncs)
         .set({ lastRunAt: nowOf(deps), lastRunStatus: "error", lastRunError: safeMsg, runningToken: null, runningUntil: null, updatedAt: nowOf(deps) })
-        .where(and(eq(retlSyncs.id, sync.id), eq(retlSyncs.runningToken, leaseToken)))
+        .where(and(eq(retlSyncs.id, activeSync.id), eq(retlSyncs.runningToken, leaseToken)))
         .catch(() => {});
     }
     throw e;
   }
+  });
 }

@@ -127,6 +127,34 @@
       "when": 1797825600000,
       "tag": "0017_shopify_order_refs",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1797912000000,
+      "tag": "0023_order_attribution",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1797998400000,
+      "tag": "0024_workspace_force_rls",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1798084800000,
+      "tag": "0025_enable_force_rls",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1798171200000,
+      "tag": "0026_cdp_campaigns_parity",
+      "breakpoints": true
     }
   ]
 }

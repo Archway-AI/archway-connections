@@ -19,8 +19,8 @@ for (const logSkippedDeliveries of [undefined, false] as const) {
     after(async () => { await t.drop(); });
 
     const track = (body: unknown) => t.call("POST", "/v1/track", { key: w.writeKey, body });
-    const deliveriesOf = (eventId: string) => t.deps.db.select().from(deliveries).where(and(eq(deliveries.destinationId, w.dests.ads!), eq(deliveries.eventId, eventId)));
-    const outcomesOf = async (eventId: string) => (await t.deps.db.select().from(deliveryLog).where(and(eq(deliveryLog.destinationId, w.dests.ads!), eq(deliveryLog.eventId, eventId))).orderBy(deliveryLog.id)).map((r) => r.outcome);
+    const deliveriesOf = (eventId: string) => t.db.select().from(deliveries).where(and(eq(deliveries.destinationId, w.dests.ads!), eq(deliveries.eventId, eventId)));
+    const outcomesOf = async (eventId: string) => (await t.db.select().from(deliveryLog).where(and(eq(deliveryLog.destinationId, w.dests.ads!), eq(deliveryLog.eventId, eventId))).orderBy(deliveryLog.id)).map((r) => r.outcome);
 
     const skip = evt({ event_name: "custom_skip_me", consent: { scope: "marketing" } });
     const blocked = evt({ consent: { scope: "analytics" } });

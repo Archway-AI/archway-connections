@@ -2,13 +2,35 @@
 //   the ClickHouse prune failed silently, the ClickHouse password sat on curl's argv (visible in `ps`), and the dump files were written with the caller's umask.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { after, before, describe, it } from "node:test";
+import pg from "pg";
+import { createTestDb } from "./helpers.ts";
 
 const SCRIPT = new URL("../../../deploy/single-host/backup.sh", import.meta.url).pathname;
+const ADMIN_URL = process.env.TEST_DATABASE_ADMIN_URL ?? "postgresql://postgres:dev@127.0.0.1:54418/postgres";
 const PASSWORD = 'p@ss"w\\ord-SECRET-8841';
+
+function findPg18BinDir(): string | null {
+  const candidates = [
+    process.env.PG18_BIN_DIR,
+    "/opt/homebrew/opt/postgresql@18/bin",
+    "/usr/local/opt/postgresql@18/bin",
+    "/usr/lib/postgresql/18/bin",
+    ...(process.env.PATH ?? "").split(delimiter),
+  ].filter((d): d is string => Boolean(d));
+  for (const dir of candidates) {
+    const pgDump = join(dir, "pg_dump");
+    const pgRestore = join(dir, "pg_restore");
+    if (!existsSync(pgDump) || !existsSync(pgRestore)) continue;
+    const ver = spawnSync(pgDump, ["--version"], { encoding: "utf8" });
+    if (ver.status === 0 && /\(PostgreSQL\) (1[89]|[2-9]\d)\./.test(ver.stdout)) return dir;
+  }
+  return null;
+}
 
 let root: string;
 before(() => { root = mkdtempSync(join(tmpdir(), "backup-script-")); });
@@ -21,7 +43,7 @@ function run(name: string, env: Record<string, string>) {
   mkdirSync(stubs, { recursive: true });
   writeFileSync(
     join(stubs, "pg_dump"),
-    `#!/bin/sh\nprintf '%s\\n' "$@" > "${dir}/pg_dump.argv"\nprintf '%s' "\${PGPASSWORD-}" > "${dir}/pg_dump.pgpassword"\nfor a in "$@"; do case "$a" in --file=*) : > "\${a#--file=}";; esac; done\n`,
+    `#!/bin/sh\nprintf '%s\\n' "$@" > "${dir}/pg_dump.argv"\nprintf '%s' "\${PGPASSWORD-}" > "${dir}/pg_dump.pgpassword"\nprintf '%s' "\${PGOPTIONS-}" > "${dir}/pg_dump.pgoptions"\nfor a in "$@"; do case "$a" in --file=*) : > "\${a#--file=}";; esac; done\n`,
   );
   writeFileSync(join(stubs, "curl"), `#!/bin/sh\nprintf '%s\\n' "$@" > "${dir}/curl.argv"\ncat > "${dir}/curl.stdin"\n`);
   chmodSync(join(stubs, "pg_dump"), 0o755);
@@ -43,6 +65,7 @@ function run(name: string, env: Record<string, string>) {
     stdin: read("curl.stdin"),
     pgArgv: read("pg_dump.argv"),
     pgPassword: read("pg_dump.pgpassword"),
+    pgOptions: read("pg_dump.pgoptions"),
   };
 }
 
@@ -124,6 +147,132 @@ describe("backup.sh", () => {
     assert.equal(passNoSlashQueryAt.status, 0, passNoSlashQueryAt.stderr);
     assert.equal(passNoSlashQueryAt.pgPassword, "p@ss");
     assert.ok(passNoSlashQueryAt.pgArgv.includes("postgresql://connections@127.0.0.1:5432?application_name=ops@prod"), passNoSlashQueryAt.pgArgv);
+  });
+
+  it("passes --enable-row-security and -c archway.system_scope=1 via PGOPTIONS while preserving pre-existing PGOPTIONS", () => {
+    const plain = run("rls-plain", { CLICKHOUSE_URL: "" });
+    assert.equal(plain.status, 0, plain.stderr);
+    assert.ok(plain.pgArgv.split("\n").includes("--enable-row-security"), plain.pgArgv);
+    assert.equal(plain.pgOptions, "-c archway.system_scope=1");
+
+    const preserved = run("rls-preserve-pgoptions", {
+      CLICKHOUSE_URL: "",
+      PGOPTIONS: "-c statement_timeout=30000",
+    });
+    assert.equal(preserved.status, 0, preserved.stderr);
+    assert.ok(preserved.pgArgv.split("\n").includes("--enable-row-security"), preserved.pgArgv);
+    assert.equal(preserved.pgOptions, "-c statement_timeout=30000 -c archway.system_scope=1");
+  });
+
+  it("dumps ALL rows across multiple workspaces from a real PG18 FORCE-RLS DB as non-superuser NOBYPASSRLS table owner and restores cleanly", async (ctx) => {
+    const pgBin = findPg18BinDir();
+    if (!pgBin) {
+      ctx.skip("PostgreSQL 18+ pg_dump/pg_restore binaries not available on host");
+      return;
+    }
+
+    const srcDb = await createTestDb({ cdpEnabled: true });
+    const restoreDbName = `connections_backup_restore_${randomBytes(5).toString("hex")}`;
+    const admin = new pg.Client({ connectionString: ADMIN_URL });
+    await admin.connect();
+    await admin.query(`CREATE DATABASE ${restoreDbName}`);
+    const restoreUrl = new URL(ADMIN_URL);
+    restoreUrl.pathname = `/${restoreDbName}`;
+
+    try {
+      // Seed rows across TWO workspaces in core, CDP, and attribution tables.
+      const wsA = randomUUID();
+      const wsB = randomUUID();
+      const srcA = randomUUID();
+      const srcB = randomUUID();
+      const destA = randomUUID();
+      const destB = randomUUID();
+      await srcDb.pool.query(
+        "INSERT INTO workspaces (id, slug, name) VALUES ($1, 'backup-ws-a', 'Backup A'), ($2, 'backup-ws-b', 'Backup B')",
+        [wsA, wsB],
+      );
+      await srcDb.pool.query(
+        "INSERT INTO sources (id, workspace_id, kind, name) VALUES ($1, $2, 'http', 'src-a'), ($3, $4, 'http', 'src-b')",
+        [srcA, wsA, srcB, wsB],
+      );
+      await srcDb.pool.query(
+        "INSERT INTO destinations (id, workspace_id, type, name) VALUES ($1, $2, 'webhook', 'dest-a'), ($3, $4, 'webhook', 'dest-b')",
+        [destA, wsA, destB, wsB],
+      );
+      await srcDb.pool.query(
+        `INSERT INTO events (id, workspace_id, source_id, event_id, event_name, type, occurred_at, trust, consent_scope, consent_stated, payload)
+         VALUES
+           (uuidv7(), $1, $2, 'bkp_evt_a1', 'purchase', 'track', now(), 1, 'marketing', true, '{"ws":"a"}'::jsonb),
+           (uuidv7(), $1, $2, 'bkp_evt_a2', 'page_view', 'track', now(), 1, 'analytics', true, '{"ws":"a"}'::jsonb),
+           (uuidv7(), $3, $4, 'bkp_evt_b1', 'purchase', 'track', now(), 1, 'marketing', true, '{"ws":"b"}'::jsonb)`,
+        [wsA, srcA, wsB, srcB],
+      );
+      await srcDb.pool.query(
+        "INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES ($1, $2), ($3, $4)",
+        [wsA, randomUUID(), wsB, randomUUID()],
+      );
+      await srcDb.pool.query(
+        `INSERT INTO order_attribution (workspace_id, order_id, scope, ordered_at)
+         VALUES ($1, 'ord-bkp-a', 'marketing', now()), ($2, 'ord-bkp-b', 'marketing', now())`,
+        [wsA, wsB],
+      );
+
+      // Verify source DB truly enforces FORCE RLS on the non-superuser table owner before running backup.sh.
+      const unscopedOwnerCount = await srcDb.runtimePool.query<{ n: number }>("SELECT count(*)::int AS n FROM events");
+      assert.equal(unscopedOwnerCount.rows[0]?.n, 0, "table owner must fail closed when unscoped under FORCE RLS");
+
+      // Execute deploy/single-host/backup.sh using srcDb.runtimeUrl (non-superuser NOBYPASSRLS table owner!).
+      const backupsDir = join(root, "live-pg18-backup");
+      const dumpRun = spawnSync("/bin/sh", [SCRIPT], {
+        encoding: "utf8",
+        env: {
+          PATH: `${pgBin}:/usr/bin:/bin`,
+          BACKUP_DIR: backupsDir,
+          DATABASE_URL: srcDb.runtimeUrl,
+          CLICKHOUSE_URL: "",
+          PGOPTIONS: "-c application_name=backup_rls_test",
+        },
+      });
+      assert.equal(dumpRun.status, 0, `backup.sh failed:\nstdout: ${dumpRun.stdout}\nstderr: ${dumpRun.stderr}`);
+      const dumpFile = join(backupsDir, onlyFile(backupsDir, /^postgres-.*\.dump$/));
+
+      // Restore the custom dump into a brand-new database and assert ALL rows across BOTH workspaces exist.
+      const restoreRun = spawnSync(
+        join(pgBin, "pg_restore"),
+        ["--no-owner", "--no-privileges", "--exit-on-error", "--dbname", restoreUrl.toString(), dumpFile],
+        { encoding: "utf8" },
+      );
+      assert.equal(restoreRun.status, 0, `pg_restore failed:\n${restoreRun.stderr}`);
+
+      const restored = new pg.Client({ connectionString: restoreUrl.toString() });
+      await restored.connect();
+      try {
+        const wsRows = await restored.query<{ id: string }>("SELECT id FROM workspaces ORDER BY slug");
+        assert.deepEqual(wsRows.rows.map((r) => r.id), [wsA, wsB]);
+
+        const evtRows = await restored.query<{ event_id: string }>("SELECT event_id FROM events ORDER BY event_id");
+        assert.deepEqual(evtRows.rows.map((r) => r.event_id), ["bkp_evt_a1", "bkp_evt_a2", "bkp_evt_b1"]);
+
+        const profCount = await restored.query<{ n: number }>("SELECT count(*)::int AS n FROM cdp_profiles");
+        assert.equal(profCount.rows[0]?.n, 2);
+
+        const attrRows = await restored.query<{ order_id: string }>("SELECT order_id FROM order_attribution ORDER BY order_id");
+        assert.deepEqual(attrRows.rows.map((r) => r.order_id), ["ord-bkp-a", "ord-bkp-b"]);
+
+        // FORCE RLS metadata itself must also be preserved on the restored database!
+        const forcedCheck = await restored.query<{ relforcerowsecurity: boolean }>(
+          `SELECT c.relforcerowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE n.nspname = 'public' AND c.relname = 'events'`,
+        );
+        assert.equal(forcedCheck.rows[0]?.relforcerowsecurity, true);
+      } finally {
+        await restored.end();
+      }
+    } finally {
+      await srcDb.drop();
+      await admin.query(`DROP DATABASE IF EXISTS ${restoreDbName} WITH (FORCE)`).catch(() => {});
+      await admin.end();
+    }
   });
 });
 

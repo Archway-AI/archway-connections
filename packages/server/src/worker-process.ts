@@ -6,6 +6,7 @@ import { runDateJourneySweep } from "./cdp/journey-enroll.ts";
 import { newJourneyWorkerId, runJourneyWorkerCycle } from "./cdp/journey-worker.ts";
 import { materializeWorkspaceCdp } from "./cdp/materializer.ts";
 import { computeScores } from "./cdp/scores.ts";
+import { runWithSystemScope } from "./db/client.ts";
 import { workspaces } from "./db/schema.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import { exportDeliveryLog } from "./sinks/clickhouse-log.ts";
@@ -80,6 +81,7 @@ export async function runWorkerProcess(deps: Deps, close: () => Promise<void>, e
         ...(env.CAMPAIGNS_BASE_URL ? { campaignsBaseUrl: env.CAMPAIGNS_BASE_URL } : {}),
         ...(env.CAMPAIGNS_ADMIN_KEY ? { campaignsAdminKey: env.CAMPAIGNS_ADMIN_KEY } : {}),
         fetch: deps.fetch,
+        shadowFence: deps.shadowFence,
       });
       scheduleNonOverlapping(Math.max(1_000, journeyEvery), async () => {
         await runJourneyWorkerCycle(deps, { workerId: journeyWorkerId, channelPort }).catch((e: unknown) => deps.log?.({ level: "warn", msg: "cdp journey cycle failed", ...errorFacts(e) }));
@@ -90,7 +92,7 @@ export async function runWorkerProcess(deps: Deps, close: () => Promise<void>, e
       const emitCohorts = env.CDP_EMIT_COHORT_EVENTS === "1" || env.CDP_EMIT_COHORT_EVENTS === "true";
       scheduleNonOverlapping(Math.max(10_000, materializeEvery), async () => {
         try {
-          const allWs = await deps.db.select({ id: workspaces.id }).from(workspaces);
+          const allWs = await runWithSystemScope(() => deps.db.select({ id: workspaces.id }).from(workspaces));
           for (const ws of allWs) {
             if (abort.signal.aborted) break;
             try {
@@ -177,7 +179,7 @@ interface ScoresRefreshHooks {
 export async function refreshWorkspaceScores(
   deps: Deps,
   signal: AbortSignal,
-  { workspaceIds = async () => (await deps.db.select({ id: workspaces.id }).from(workspaces)).map((w) => w.id), compute = computeScores }: ScoresRefreshHooks = {},
+  { workspaceIds = async () => (await runWithSystemScope(() => deps.db.select({ id: workspaces.id }).from(workspaces))).map((w) => w.id), compute = computeScores }: ScoresRefreshHooks = {},
 ): Promise<{ refreshed: number; failed: number }> {
   const result = { refreshed: 0, failed: 0 };
   let ids: string[];

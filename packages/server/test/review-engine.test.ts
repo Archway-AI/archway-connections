@@ -21,7 +21,7 @@ const post = (topic: string, payload: unknown, o: { id?: string; sigOver?: strin
   const raw = JSON.stringify(payload);
   return t.call("POST", "/v1/sources/engine", { raw, headers: { "x-shopify-topic": topic, "x-shopify-shop-domain": "shop.example.com", "x-shopify-hmac-sha256": signShopifyBody(o.sigOver ?? raw, w.engineSecret), "x-shopify-webhook-id": o.id ?? `wh_${Math.random().toString(36).slice(2)}` } });
 };
-const stored = async (prefix: string) => (await t.deps.db.select({ id: events.eventId }).from(events).where(like(events.eventId, `${prefix}%`))).map((r) => r.id).sort();
+const stored = async (prefix: string) => (await t.db.select({ id: events.eventId }).from(events).where(like(events.eventId, `${prefix}%`))).map((r) => r.id).sort();
 
 describe("M6: a replay window on the signed timestamp", () => {
   it("accepts a webhook whose signed processed_at is inside the window", async () => {

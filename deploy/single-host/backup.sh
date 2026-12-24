@@ -60,7 +60,7 @@ case "$PG_DSN" in
     ;;
 esac
 
-pg_dump --format=custom --file="$BACKUP_DIR/postgres-$STAMP.dump" "$PG_DSN"
+PGOPTIONS="${PGOPTIONS:+${PGOPTIONS} }-c archway.system_scope=1" pg_dump --enable-row-security --format=custom --file="$BACKUP_DIR/postgres-$STAMP.dump" "$PG_DSN"
 
 status=0
 find "$BACKUP_DIR" -name 'postgres-*.dump' -mtime +14 -delete || { echo "backup: could not prune $BACKUP_DIR" >&2; status=1; }

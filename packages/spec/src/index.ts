@@ -12,3 +12,4 @@ export * from "./storable.ts";
 export * from "./taxonomy.ts";
 export * from "./webhook-signature.ts";
 export * from "./fields.ts";
+export * from "./canonical-migration.ts";

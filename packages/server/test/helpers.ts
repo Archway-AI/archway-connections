@@ -11,20 +11,66 @@ import type { Deps } from "../src/deps.ts";
 const ADMIN_URL = process.env.TEST_DATABASE_ADMIN_URL ?? "postgresql://postgres:dev@127.0.0.1:54418/postgres";
 export const ADMIN_KEY = "test-admin-key-0123456789";
 export const SECRET_KEY = randomBytes(32).toString("base64");
+export const TEST_OWNER_ROLE = "connections_test_owner";
+export const TEST_OWNER_PASSWORD = "connections_test_owner_dev";
+
+let ownerRoleReady: Promise<void> | undefined;
+function ensureTestOwnerRole(): Promise<void> {
+  ownerRoleReady ??= (async () => {
+    const admin = new pg.Client({ connectionString: ADMIN_URL });
+    await admin.connect();
+    try {
+      await admin.query(`
+        DO $$
+        BEGIN
+          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${TEST_OWNER_ROLE}') THEN
+            CREATE ROLE ${TEST_OWNER_ROLE}
+              LOGIN PASSWORD '${TEST_OWNER_PASSWORD}'
+              NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+          END IF;
+        EXCEPTION
+          WHEN duplicate_object OR unique_violation THEN
+            NULL;
+        END
+        $$;
+      `);
+    } finally {
+      await admin.end();
+    }
+  })().catch((err) => {
+    ownerRoleReady = undefined;
+    throw err;
+  });
+  return ownerRoleReady;
+}
 
 export async function createTestDb(opts: { cdpEnabled?: boolean } = {}) {
+  await ensureTestOwnerRole();
   const name = `${process.env.TEST_DB_PREFIX ?? "connections_test"}_${randomBytes(5).toString("hex")}`;
   const admin = new pg.Client({ connectionString: ADMIN_URL });
   await admin.connect();
-  await admin.query(`create database ${name}`);
-  const url = ADMIN_URL.replace(/\/[^/]*$/, `/${name}`);
+  await admin.query(`create database ${name} owner ${TEST_OWNER_ROLE}`);
+  // CI's postgres:18 image runs in UTC. A native server takes the host's zone, which changes how timestamptz renders as text.
+  await admin.query(`alter database ${name} set timezone to 'UTC'`);
+  const parsedUrl = new URL(ADMIN_URL);
+  parsedUrl.pathname = `/${name}`;
+  const url = parsedUrl.toString();
+  const runtimeParsed = new URL(url);
+  runtimeParsed.username = TEST_OWNER_ROLE;
+  runtimeParsed.password = TEST_OWNER_PASSWORD;
+  const runtimeUrl = runtimeParsed.toString();
+
+  // Superuser pool (`db` / `pool`) is for test setup & assertions; non-superuser NOBYPASSRLS table-owner
+  // pool (`runtimeDb` / `runtimePool`) runs migrations and ALL runtime code under PG18 FORCE RLS.
   const { db, pool } = createDb(url, { max: 12 });
-  await runMigrations(db);
-  if (opts.cdpEnabled) await runCdpMigrations(db);
+  const { db: runtimeDb, pool: runtimePool } = createDb(runtimeUrl, { max: 12 });
+  await runMigrations(runtimeDb);
+  if (opts.cdpEnabled) await runCdpMigrations(runtimeDb);
   return {
     db, pool, url,
+    runtimeDb, runtimePool, runtimeUrl,
     async drop() {
-      await pool.end();
+      await Promise.all([pool.end(), runtimePool.end()]);
       await admin.query(`drop database ${name} with (force)`);
       await admin.end();
     },
@@ -82,7 +128,7 @@ export async function createTestApp(opts: { adapters?: Deps["adapters"]; credent
   const testDb = await createTestDb({ cdpEnabled: opts.cdpEnabled });
   const vendor = fakeVendor();
   const deps: Deps & { adminKey: string } = {
-    db: testDb.db, pool: testDb.pool, adapters: opts.adapters ?? {}, credentials: opts.credentials ?? fixtureCredentials({ CONNECTIONS_FAKE_MARKETING_TOKEN: "tok_marketing_secret_123", CONNECTIONS_FAKE_ANALYTICS_TOKEN: "tok_analytics_secret_456" }),
+    db: testDb.runtimeDb, pool: testDb.runtimePool, adapters: opts.adapters ?? {}, credentials: opts.credentials ?? fixtureCredentials({ CONNECTIONS_FAKE_MARKETING_TOKEN: "tok_marketing_secret_123", CONNECTIONS_FAKE_ANALYTICS_TOKEN: "tok_analytics_secret_456" }),
     fetch: opts.fetch ?? vendor.fetch, secretKey: SECRET_KEY,
     ...(opts.previousSecretKeys ? { previousSecretKeys: opts.previousSecretKeys } : {}),
     ...(opts.ingressGuard ? { ingressGuard: opts.ingressGuard } : {}),
@@ -134,8 +180,17 @@ export async function seedWorkspace(t: TestApp, o: { slug?: string; shop?: strin
   return { slug, workspaceId: ws.json.id as string, writeKey: http.json.write_key as string, httpSourceId: http.json.id as string, engineSecret: engine.json.hmac_secret as string, engineSourceId: engine.json.id as string, dests };
 }
 
-export function countPoolSql(pool: pg.Pool) {
+const CONTROL_STMT_RE = /^(?:begin(?:\s+[^;]*)?|commit|rollback|savepoint\s+\S+|release\s+savepoint\s+\S+|set\s+local\s+[^;]+|select\s+set_config\([^;]+\))$/i;
+
+function isTxOrScopeControlSql(text: string): boolean {
+  const parts = text.split(";").map((s) => s.trim()).filter(Boolean);
+  return parts.length > 0 && parts.every((part) => CONTROL_STMT_RE.test(part));
+}
+
+/** Counts the statements sent through the pool. `count` is all matching wire queries; `dataCount` excludes pure transaction / RLS-scope control frames. */
+export function countPoolSql(pool: pg.Pool, only?: RegExp) {
   let count = 0;
+  let dataCount = 0;
   let active = true;
   const wrapped = new WeakSet<object>();
   const wrapClient = (client: pg.PoolClient | undefined) => {
@@ -143,7 +198,11 @@ export function countPoolSql(pool: pg.Pool) {
     wrapped.add(client);
     const orig = client.query.bind(client) as (...args: unknown[]) => unknown;
     (client as unknown as { query: (...args: unknown[]) => unknown }).query = (...args: unknown[]) => {
-      if (active) count += 1;
+      const text = typeof args[0] === "string" ? args[0] : (args[0] as { text?: string } | undefined)?.text ?? "";
+      if (active && (!only || only.test(text))) {
+        count += 1;
+        if (!isTxOrScopeControlSql(text)) dataCount += 1;
+      }
       return orig(...args);
     };
   };
@@ -162,8 +221,9 @@ export function countPoolSql(pool: pg.Pool) {
     });
   };
   return {
-    reset() { count = 0; },
+    reset() { count = 0; dataCount = 0; },
     get count() { return count; },
+    get dataCount() { return dataCount; },
     restore() {
       active = false;
       (pool as unknown as { connect: unknown }).connect = origConnect;

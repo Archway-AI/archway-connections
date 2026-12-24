@@ -3,6 +3,7 @@ import { MONEY_EVENT_NAMES } from "@archwayai/connections-sdk";
 import { applyConsentGate, ConsentBlock, consentFromCategories, effectiveScope, firstUnstorable, hasStatedConsent, legacyPersonKeyAliases, legacyPhonePersonKeys, parseEvent, personKeys, personKeysOf, sourceTrust } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope, NormalizeDefaults, PersonSubject } from "@archwayai/connections-spec";
 import { and, desc, eq, gte, lt, lte, ne, or, sql, type SQL } from "drizzle-orm";
+import { currentRlsScope, runWithWorkspaceScope } from "./db/client.ts";
 import { matchesCommerceId } from "./db/commerce.ts";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
@@ -35,7 +36,7 @@ const PURCHASE_EVENTS = new Set(["purchase", "purchase_observed"]);
 const withProfileScope = (tx: Deps, source: SourceRow): Deps =>
   tx.cdpEnabled && !tx.shopifyAppProfiles && isShopifyAppSource(source.name) ? { ...tx, cdpEnabled: false } : tx;
 
-function canonicalStoredPersonKeys(gated: ArchwayEvent, raw?: unknown): string[] {
+export function canonicalStoredPersonKeys(gated: ArchwayEvent, raw?: unknown): string[] {
   const base = [...personKeys(gated), ...legacyPersonKeyAliases(raw, gated)];
   const out = new Set<string>(base);
   for (const k of base) {
@@ -47,7 +48,19 @@ function canonicalStoredPersonKeys(gated: ArchwayEvent, raw?: unknown): string[]
   return [...out];
 }
 
-function prepareEvent(tx: Deps, source: SourceRow, received: ArchwayEvent, stated: boolean, raw?: unknown) {
+/**
+ * Every person key that `prepareEvent` guards for an event (its `guardKeys`), computed from the event as it was received, before the consent gate: the keys of its identity and traits (a group's traits
+ * are not its own), the legacy spellings of its ids in the raw message, and the previous identity of an alias. The consent gate only removes keys, and the revocation keys of a denied or unknown consent
+ * are keys of the event as received, so this set holds every key that ingest guards, whatever the consent. Order attribution links an order to these keys.
+ */
+export function guardKeysOf(event: ArchwayEvent, raw?: unknown): string[] {
+  const group = event.type === "group" || event.event_name === "group";
+  // Ingest also guards a phone's legacy bare 10-digit hash, so an erasure under that hash hides the order too.
+  const legacyPhoneKeys = group ? [] : legacyPhonePersonKeys(event.traits?.phone);
+  return [...new Set([...canonicalStoredPersonKeys(group ? { ...event, traits: {} } : event, raw), ...aliasPreviousPersonKeys(event), ...legacyPhoneKeys])];
+}
+
+export function prepareEvent(tx: Deps, source: SourceRow, received: ArchwayEvent, stated: boolean, raw?: unknown) {
   const scope = effectiveScope(received.consent);
   const event = restrictShopifyAppEvent(source.name, received, scope);
   const gated = applyConsentGate({ ...event, tenant_id: source.workspaceId }, scope);
@@ -178,27 +191,31 @@ async function acquireCorrelationLocks(tx: Deps, workspaceId: string, keys: read
 }
 
 export const storeAndRoute = (deps: Deps, source: SourceRow, parsed: ArchwayEvent, stated = false, raw?: unknown): Promise<IngestResult> =>
-  inTransaction(deps, async (tx) => {
-    const plan = await activeTrackingPlan(tx, source.workspaceId);
-    const [result] = await storeIngressBatch(tx, source, [{ event: parsed, stated, raw }], plan, nowOf(tx));
-    return result!;
-  });
+  runWithWorkspaceScope(source.workspaceId, () =>
+    inTransaction(deps, async (tx) => {
+      const plan = await activeTrackingPlan(tx, source.workspaceId);
+      const [result] = await storeIngressBatch(tx, source, [{ event: parsed, stated, raw }], plan, nowOf(tx));
+      return result!;
+    }),
+  );
 
 export const storeEngineEvent = (deps: Deps, source: SourceRow, parsed: ArchwayEvent, ownConsent: boolean): Promise<IngestResult> =>
-  inTransaction(deps, async (tx) => {
-    const plan = await activeTrackingPlan(tx, source.workspaceId);
-    const item: { event: ArchwayEvent; stated: boolean; blocked?: BlockedContract } = { event: parsed, stated: ownConsent };
-    const result = plan ? (await enforceTrackingPlan(tx, source, plan, [item], nowOf(tx)))[0]! : item;
-    const { event } = result;
-    const order = source.name === SHOPIFY_SHELL_SOURCE_NAME && (event.event_name === "purchase" || event.event_name === "refund");
-    const storable = async (e: ArchwayEvent) => (order ? withoutErasedIdentity(tx, source.workspaceId, e) : e);
-    if (result.blocked && (!ownConsent || effectiveScope(event.consent) === "marketing")) {
-      return storeAndRouteIn(tx, source, await storable(event), ownConsent, undefined, undefined, { blocked: result.blocked });
-    }
-    await acquireCorrelationLocks(tx, source.workspaceId, correlationKeysFor(event));
-    const inherited = await inheritFromBrowser(tx, source, event, ownConsent);
-    return storeAndRouteIn(tx, source, await storable(inherited), ownConsent, undefined, undefined, { blocked: result.blocked });
-  });
+  runWithWorkspaceScope(source.workspaceId, () =>
+    inTransaction(deps, async (tx) => {
+      const plan = await activeTrackingPlan(tx, source.workspaceId);
+      const item: { event: ArchwayEvent; stated: boolean; blocked?: BlockedContract } = { event: parsed, stated: ownConsent };
+      const result = plan ? (await enforceTrackingPlan(tx, source, plan, [item], nowOf(tx)))[0]! : item;
+      const { event } = result;
+      const order = source.name === SHOPIFY_SHELL_SOURCE_NAME && (event.event_name === "purchase" || event.event_name === "refund");
+      const storable = async (e: ArchwayEvent) => (order ? withoutErasedIdentity(tx, source.workspaceId, e) : e);
+      if (result.blocked && (!ownConsent || effectiveScope(event.consent) === "marketing")) {
+        return storeAndRouteIn(tx, source, await storable(event), ownConsent, undefined, undefined, { blocked: result.blocked });
+      }
+      await acquireCorrelationLocks(tx, source.workspaceId, correlationKeysFor(event));
+      const inherited = await inheritFromBrowser(tx, source, event, ownConsent);
+      return storeAndRouteIn(tx, source, await storable(inherited), ownConsent, undefined, undefined, { blocked: result.blocked });
+    }),
+  );
 
 /**
  * A shop's order or refund is money that happened, so it is never refused for an erased identity: the identifiers an erasure
@@ -242,20 +259,23 @@ export async function storeAndRouteIn(
   raw?: unknown,
   opts: { prelocked?: boolean; blocked?: BlockedContract } = {},
 ): Promise<IngestResult> {
-  const tx = withProfileScope(deps, source);
-  const item = prepareEvent(tx, source, parsed, stated, raw);
-  if (!opts.prelocked) {
-    const isWithdrawal = item.values.consentStated && item.values.consentScope !== "marketing";
-    await acquireErasureLocks(tx.db, item.guards.lockKeys, { shared: !tx.cdpEnabled && !isWithdrawal });
-  }
-  if (await hasAnyErasureTombstone(tx.db, source.workspaceId, item.guards.tombstoneHashes)) return erasedEvent(opts.blocked?.event_id ?? item.values.eventId);
-  if (opts.blocked) {
-    await applyBlockedWithdrawal(tx, item, opts.blocked, dests);
-    return opts.blocked;
-  }
-  const [row] = await insertEvents(tx, [item]);
-  if (!row) return { event_id: item.values.eventId, status: "duplicate" };
-  return finishEvent(tx, source, item, row, dests);
+  const run = async (): Promise<IngestResult> => {
+    const tx = withProfileScope(deps, source);
+    const item = prepareEvent(tx, source, parsed, stated, raw);
+    if (!opts.prelocked) {
+      const isWithdrawal = item.values.consentStated && item.values.consentScope !== "marketing";
+      await acquireErasureLocks(tx.db, item.guards.lockKeys, { shared: !tx.cdpEnabled && !isWithdrawal });
+    }
+    if (await hasAnyErasureTombstone(tx.db, source.workspaceId, item.guards.tombstoneHashes)) return erasedEvent(opts.blocked?.event_id ?? item.values.eventId);
+    if (opts.blocked) {
+      await applyBlockedWithdrawal(tx, item, opts.blocked, dests);
+      return opts.blocked;
+    }
+    const [row] = await insertEvents(tx, [item]);
+    if (!row) return { event_id: item.values.eventId, status: "duplicate" };
+    return finishEvent(tx, source, item, row, dests);
+  };
+  return currentRlsScope() ? run() : runWithWorkspaceScope(source.workspaceId, run);
 }
 
 function erasedEvent(eventId: string): IngestResult {
@@ -1036,12 +1056,15 @@ export async function storeAndRouteBatchIn(
   opts: BatchIngestOptions = {},
 ): Promise<IngestResult[]> {
   if (items.length === 0) return [];
-  const tx = withProfileScope(deps, source);
-  const prepared = items.map(({ event, stated, raw, blocked }) => ({
-    ...prepareEvent(tx, source, event, stated ?? false, raw),
-    blocked,
-  }));
-  return storePreparedBatch(tx, source, prepared, opts);
+  const run = async (): Promise<IngestResult[]> => {
+    const tx = withProfileScope(deps, source);
+    const prepared = items.map(({ event, stated, raw, blocked }) => ({
+      ...prepareEvent(tx, source, event, stated ?? false, raw),
+      blocked,
+    }));
+    return storePreparedBatch(tx, source, prepared, opts);
+  };
+  return currentRlsScope() ? run() : runWithWorkspaceScope(source.workspaceId, run);
 }
 
 function restrictedReceipt(event: ArchwayEvent): boolean {
@@ -1054,6 +1077,7 @@ function restrictedReceipt(event: ArchwayEvent): boolean {
  *  - `refund`: inherits order consent, identity, traits, and browser context from the stored verified `purchase` of the same order_id (re-checked against withdrawals).
  */
 export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: ArchwayEvent, ownConsent: boolean): Promise<ArchwayEvent> {
+  const run = async (): Promise<ArchwayEvent> => {
   const orderId = strProp(event.properties, "order_id");
   if (event.event_name === "refund" && orderId) {
     const refundOccurredAt = new Date(event.occurred_at);
@@ -1179,6 +1203,8 @@ export async function inheritFromBrowser(deps: Deps, source: SourceRow, event: A
     identity: { instance_id: instanceId, session_id: sessionId, user_id: userId },
     context: { ...event.context, user_agent: userAgent, ip, page_url: pageUrl, referrer, click_ids: clickIds },
   };
+  };
+  return currentRlsScope() ? run() : runWithWorkspaceScope(source.workspaceId, run);
 }
 
 async function enrichServerPurchaseFromLateBrowser(
@@ -1324,6 +1350,14 @@ async function storeIngressBatch(
   });
 }
 
+/** The consent a batch states, as events are parsed with it. `invalid` when it cannot be read or stored. */
+export function normalizeBatchConsent(batchConsent: unknown): ConsentBlock | undefined | "invalid" {
+  if (batchConsent === undefined) return undefined;
+  const candidate = consentFromCategories(batchConsent);
+  const parsedBatch = candidate ? ConsentBlock.safeParse(candidate) : undefined;
+  return !parsedBatch?.success || firstUnstorable(parsedBatch.data) ? "invalid" : candidate;
+}
+
 export async function ingestRaw(
   deps: Deps,
   source: SourceRow,
@@ -1332,20 +1366,16 @@ export async function ingestRaw(
   batchConsent?: unknown,
   preloadedPlan?: PreloadedTrackingPlan,
 ): Promise<IngestResult[]> {
+  return runWithWorkspaceScope(source.workspaceId, async () => {
   const results: IngestResult[] = new Array<IngestResult>(raw.length);
   const todo: (ParsedIngress & { at: number })[] = [];
-  let normalizedBatchConsent: ConsentBlock | undefined;
-  if (batchConsent !== undefined) {
-    const candidate = consentFromCategories(batchConsent);
-    const parsedBatch = candidate ? ConsentBlock.safeParse(candidate) : undefined;
-    if (!parsedBatch?.success || firstUnstorable(parsedBatch.data)) {
-      return raw.map((item) => {
-        const rec = item as { event_id?: unknown; messageId?: unknown } | null | undefined;
-        const id = typeof rec?.event_id === "string" ? rec.event_id : typeof rec?.messageId === "string" ? rec.messageId : null;
-        return { event_id: id, status: "rejected", issues: [{ path: "consent", message: "invalid batch consent" }] };
-      });
-    }
-    normalizedBatchConsent = candidate;
+  const normalizedBatchConsent = normalizeBatchConsent(batchConsent);
+  if (normalizedBatchConsent === "invalid") {
+    return raw.map((item) => {
+      const rec = item as { event_id?: unknown; messageId?: unknown } | null | undefined;
+      const id = typeof rec?.event_id === "string" ? rec.event_id : typeof rec?.messageId === "string" ? rec.messageId : null;
+      return { event_id: id, status: "rejected", issues: [{ path: "consent", message: "invalid batch consent" }] };
+    });
   }
   const baseDefaults = defaultsFor(source, meta, deps);
   const parseDefaults = normalizedBatchConsent ? { ...baseDefaults, batchConsent: normalizedBatchConsent } : baseDefaults;
@@ -1391,4 +1421,5 @@ export async function ingestRaw(
   if (failed.length === todo.length) throw firstError;
   for (const at of failed) results[at] = { event_id: todo.find((x) => x.at === at)!.event.event_id, status: "rejected", issues: [{ path: "", message: "the event could not be stored" }] };
   return results;
+  });
 }

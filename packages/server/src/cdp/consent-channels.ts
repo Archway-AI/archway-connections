@@ -1,6 +1,6 @@
 // Which consent ledger channels follow web cookie/tracking consent.
 // Storefront consent events (`consent_updated`, `/v1/consent`) carry that consent. The bridge writes their ledger rows with source `v1_consent`.
-// The SQL function cdp_sync_candidates (migration 0019) repeats these lists.
+// The SQL function cdp_sync_candidates (migration 0026) repeats these lists.
 
 export const COOKIE_CONSENT_SOURCE = "v1_consent";
 

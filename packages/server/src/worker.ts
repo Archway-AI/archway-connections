@@ -12,6 +12,7 @@ import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { MissingCredentials, makeScrubber, scrubDeep } from "@archwayai/connections-sdk";
 import type { DeliveryError, ErrorClass, HttpRecord, ItemOutcome, MappedItem } from "@archwayai/connections-sdk";
 import { and, eq, isNull, sql } from "drizzle-orm";
+import { runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
 import type { Db } from "./db/client.ts";
 import type { AnyAdapter, Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
@@ -22,6 +23,7 @@ import { errorFacts, errorLabel, isTransient } from "./safe-error.ts";
 import { storedEvent } from "./router.ts";
 import { DEFAULT_BREAKER, evaluateRuntimeRow, markHalfOpen, recordRequest, verdictOf } from "./runtime.ts";
 import type { BreakerOptions, RuntimeRow } from "./runtime.ts";
+import { buildDryRunHttpRecord, isDestinationFenced, resolveShadowFence, sendShadowSinkSummary } from "./shadow-fence.ts";
 
 export const BACKOFF_BASE_MS = 30_000;
 export const BACKOFF_CAP_MS = 60 * 60_000;
@@ -424,7 +426,9 @@ async function runDestinationCycleWithSnapshot(
   const renew = setInterval(() => {
     const t = nowFn();
     const until = new Date(t.getTime() + s.leaseMs);
-    deps.db.update(deliveries).set({ lockedUntil: until, nextAttemptAt: until, updatedAt: t }).where(and(eq(deliveries.leaseToken, claimed.token), eq(deliveries.status, "in_flight"))).then(
+    runWithWorkspaceScope(dest.workspaceId, () =>
+      deps.db.update(deliveries).set({ lockedUntil: until, nextAttemptAt: until, updatedAt: t }).where(and(eq(deliveries.leaseToken, claimed.token), eq(deliveries.status, "in_flight"))),
+    ).then(
       (r) => { m?.inc("connections_lease_renewals_total", "Lease renewals for rows whose send was still running.", labels, r.rowCount ?? 0); },
       (e: unknown) => deps.log?.({ level: "warn", msg: "lease renewal failed", ...errorFacts(e) }));
   }, Math.max(10, Math.floor(s.leaseMs / 3)));
@@ -438,13 +442,18 @@ async function runDestinationCycleWithSnapshot(
 /** One cycle for one destination. Returns what it did and, when it did nothing, how long to wait before looking again. */
 export async function runDestinationCycle(deps: Deps, destinationId: string, opts: WorkerOptions = {}): Promise<CycleOutcome> {
   const lookedAt = nowOf(deps);
-  const [destRow] = await deps.db
-    .select(destinationSnapshotSelect(lookedAt.toISOString()))
-    .from(destinations)
-    .leftJoin(rateBuckets, eq(rateBuckets.destinationId, destinations.id))
-    .leftJoin(destinationRuntime, eq(destinationRuntime.destinationId, destinations.id))
-    .where(eq(destinations.id, destinationId));
-  return runDestinationCycleWithSnapshot(deps, destRow, lookedAt, opts);
+  const [destRow] = await runWithSystemScope(() =>
+    deps.db
+      .select(destinationSnapshotSelect(lookedAt.toISOString()))
+      .from(destinations)
+      .leftJoin(rateBuckets, eq(rateBuckets.destinationId, destinations.id))
+      .leftJoin(destinationRuntime, eq(destinationRuntime.destinationId, destinations.id))
+      .where(eq(destinations.id, destinationId)),
+  );
+  if (!destRow) return runDestinationCycleWithSnapshot(deps, undefined, lookedAt, opts);
+  return runWithWorkspaceScope(destRow.dest.workspaceId, () =>
+    runDestinationCycleWithSnapshot(deps, destRow, lookedAt, opts),
+  );
 }
 
 /** How often a paused destination looks again for its credentials. */
@@ -457,6 +466,11 @@ const lastLook = new Map<string, number>();
  */
 async function tryResume(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | undefined, now: Date): Promise<boolean> {
   if (!adapter) return true;
+  if (isDestinationFenced(dest.type, resolveShadowFence(deps.shadowFence))) {
+    await deps.db.update(destinations).set({ pausedReason: null, pausedAt: null }).where(eq(destinations.id, dest.id));
+    lastLook.delete(dest.id);
+    return true;
+  }
   const last = lastLook.get(dest.id);
   if (last !== undefined && now.getTime() - last < PAUSE_LOOK_MS) return false;
   lastLook.set(dest.id, now.getTime());
@@ -559,11 +573,16 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
   const config = adapter.configSchema.safeParse(dest.config);
   if (!config.success) { await flush(rows.map((r) => failFin(r, { message: "invalid destination config" }, "drop", plain))); return; }
 
+  const fence = resolveShadowFence(deps.shadowFence);
+  const fenced = isDestinationFenced(dest.type, fence);
+
   let credentials: Record<string, string>;
   try {
     credentials = await deps.credentials.get({ workspaceId: dest.workspaceId, destinationId: dest.id, type: dest.type, ref: dest.credentialRef, keys: adapter.credentialKeys });
   } catch (e) {
-    if (e instanceof MissingCredentials) {
+    if (fenced && e instanceof MissingCredentials) {
+      credentials = {};
+    } else if (e instanceof MissingCredentials) {
       // Not a failed delivery and not a reason to spend the retry window: pause the destination (nothing is claimed until the credentials exist) and give the rows back untouched.
       const t = nowFn();
       await deps.db.update(destinations).set({ pausedReason: e.message.slice(0, 300), pausedAt: t }).where(eq(destinations.id, dest.id));
@@ -571,9 +590,10 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
       deps.log?.({ level: "warn", msg: "destination paused: credentials missing", destination: dest.name, type: dest.type, missing: e.missing });
       await handBack(rows, 0);
       return;
+    } else {
+      await flush(rows.map((r) => failFin(r, { message: `credential source failed: ${errorLabel(e)}` }, "retry", plain)));
+      return;
     }
-    await flush(rows.map((r) => failFin(r, { message: `credential source failed: ${errorLabel(e)}` }, "retry", plain)));
-    return;
   }
 
   // Map every claimed row and retain each row's raw personal values so each outbound HTTP chunk builds a tightly scoped scrubber (credentials + that chunk's rows only).
@@ -673,9 +693,45 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
       let outcomes: ItemOutcome[];
       let dryRun = false;
       try {
-        const sent = await adapter.send(chunk.map((c) => c.mapped), { config: config.data, credentials, testMode: dest.testMode, fetch: deps.fetch, now: nowFn(), signal: opts.sendSignal });
-        http = sent.http; outcomes = sent.outcomes; dryRun = !!sent.dryRun;
-        if (outcomes.length !== chunk.length) throw new Error("adapter returned the wrong number of outcomes");
+        if (fenced) {
+          const summary: Record<string, unknown> = {
+            shadow_mode: true,
+            source: "worker",
+            workspace_id: dest.workspaceId,
+            destination_id: dest.id,
+            destination_name: dest.name,
+            destination_type: dest.type,
+            test_mode: dest.testMode,
+            batch_size: chunk.length,
+            events: chunk.map((c) => ({
+              event_id: c.mapped.eventId,
+              vendor_event_name: c.mapped.vendorEventName,
+              match_inputs: c.mapped.matchInputs,
+            })),
+            recorded_at: nowFn().toISOString(),
+          };
+          if (fence.shadowSinkUrl) {
+            const sunk = await sendShadowSinkSummary({
+              baseUrl: fence.shadowSinkUrl,
+              destinationKind: dest.type,
+              payload: summary,
+              fetchImpl: deps.fetch,
+              signal: opts.sendSignal,
+            });
+            if (sunk.error) {
+              deps.log?.({ level: "warn", msg: "shadow sink delivery failed", destination: dest.name, type: dest.type, error: sunk.error });
+            }
+            http = [sunk.record];
+          } else {
+            http = [buildDryRunHttpRecord(dest.type, summary)];
+          }
+          outcomes = chunk.map(() => ({ ok: true as const }));
+          dryRun = true;
+        } else {
+          const sent = await adapter.send(chunk.map((c) => c.mapped), { config: config.data, credentials, testMode: dest.testMode, fetch: deps.fetch, now: nowFn(), signal: opts.sendSignal });
+          http = sent.http; outcomes = sent.outcomes; dryRun = !!sent.dryRun;
+          if (outcomes.length !== chunk.length) throw new Error("adapter returned the wrong number of outcomes");
+        }
       } catch (e) {
         outcomes = chunk.map(() => ({ ok: false as const, error: { message: `adapter threw ${errorLabel(e)}`, network: true, ambiguous: true } }));
       }
@@ -755,13 +811,19 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
 export async function runWorkerOnce(deps: Deps, opts: WorkerOptions = {}): Promise<WorkerResult> {
   const total = emptyResult();
   const lookedAt = nowOf(deps);
-  const destRows = await deps.db
-    .select(destinationSnapshotSelect(lookedAt.toISOString()))
-    .from(destinations)
-    .leftJoin(rateBuckets, eq(rateBuckets.destinationId, destinations.id))
-    .leftJoin(destinationRuntime, eq(destinationRuntime.destinationId, destinations.id))
-    .where(eq(destinations.enabled, true));
-  const outcomes = await Promise.all(destRows.map((row) => runDestinationCycleWithSnapshot(deps, row, lookedAt, opts)));
+  const destRows = await runWithSystemScope(() =>
+    deps.db
+      .select(destinationSnapshotSelect(lookedAt.toISOString()))
+      .from(destinations)
+      .leftJoin(rateBuckets, eq(rateBuckets.destinationId, destinations.id))
+      .leftJoin(destinationRuntime, eq(destinationRuntime.destinationId, destinations.id))
+      .where(eq(destinations.enabled, true)),
+  );
+  const outcomes = await Promise.all(
+    destRows.map((row) =>
+      runWithWorkspaceScope(row.dest.workspaceId, () => runDestinationCycleWithSnapshot(deps, row, lookedAt, opts)),
+    ),
+  );
   for (const o of outcomes) add(total, o.result);
   return total;
 }
@@ -811,7 +873,9 @@ export async function workerLoop(deps: Deps, opts: WorkerOptions & { pollMs?: nu
 
   while (!opts.signal?.aborted) {
     try {
-      const enabled = await deps.db.select({ id: destinations.id }).from(destinations).where(eq(destinations.enabled, true));
+      const enabled = await runWithSystemScope(() =>
+        deps.db.select({ id: destinations.id }).from(destinations).where(eq(destinations.enabled, true)),
+      );
       for (const d of enabled) if (!loops.has(d.id)) loops.set(d.id, destinationLoop(d.id).finally(() => { loops.delete(d.id); state.activeDestinations = loops.size; }));
       state.activeDestinations = loops.size;
       state.lastCycleAt = new Date();

@@ -53,7 +53,7 @@ describe("Optional CDP OFF mode: standalone Connections works with zero CDP tabl
   });
 
   it("creates zero cdp_*, journey_*, or in_app_* tables when CDP is off, returns 404 for CDP/inbox routes, and supports ingest, withdrawal, replay, and erasure", async () => {
-    const tablesRes = await t.deps.db.execute<{ tablename: string }>(
+    const tablesRes = await t.db.execute<{ tablename: string }>(
       sql`SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`,
     );
     const tables = tablesRes.rows.map((r) => r.tablename);
@@ -140,12 +140,12 @@ describe("Optional CDP ON mode: time-bounded consent & automatic purchase journe
     const futureWithdrawId = randomUUID();
 
     for (const pid of [activeId, withdrawnId, futureGrantId, futureWithdrawId]) {
-      await t.deps.db.execute(
+      await t.db.execute(
         sql`INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES (${w.workspaceId}::uuid, ${pid}::uuid)`,
       );
     }
     const addConsent = async (profileId: string, status: string, effectiveAt: string) => {
-      await t.deps.db.execute(
+      await t.db.execute(
         sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, effective_at)
             VALUES (${randomUUID()}::uuid, ${w.workspaceId}::uuid, ${profileId}::uuid, 'email', 'marketing', ${status}, 'cmp', ${effectiveAt}::timestamptz)`,
       );
@@ -172,7 +172,7 @@ describe("Optional CDP ON mode: time-bounded consent & automatic purchase journe
       DEFAULT_COMMERCE_SCHEMA_GRAPH,
       { context: "analytics", nowIso: asOf },
     );
-    const pgClient = (t.deps.db as unknown as { $client: { query: (text: string, values: readonly unknown[]) => Promise<{ rows: { profile_id: string }[] }> } }).$client;
+    const pgClient = (t.db as unknown as { $client: { query: (text: string, values: readonly unknown[]) => Promise<{ rows: { profile_id: string }[] }> } }).$client;
     const res = await pgClient.query(compiled.sql, compiled.params);
     const matched = res.rows.map((r) => r.profile_id).sort();
     assert.deepEqual(matched, [activeId, futureWithdrawId].sort(), "at Dec 13 noon, ONLY active + unsubscribes-tomorrow should match");
@@ -219,7 +219,7 @@ describe("Optional CDP ON mode: time-bounded consent & automatic purchase journe
     const rTomorrowWithdraw = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles/${futureWithdrawId}/recipient?channel=email&purpose=marketing`, { admin: true });
     assert.equal(rTomorrowWithdraw.json.has_marketing_consent, false, "delivery-time re-check must catch withdrawal that took effect after selection");
     // Suppress activeId -> delivery-time re-check blocks immediately!
-    await t.deps.db.execute(sql`UPDATE cdp_profiles SET suppressed_at = now() WHERE workspace_id = ${w.workspaceId}::uuid AND profile_id = ${activeId}::uuid`);
+    await t.db.execute(sql`UPDATE cdp_profiles SET suppressed_at = now() WHERE workspace_id = ${w.workspaceId}::uuid AND profile_id = ${activeId}::uuid`);
     const rSuppressed = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles/${activeId}/recipient?channel=email&purpose=marketing`, { admin: true });
     assert.equal(rSuppressed.json.suppressed, true);
     assert.equal(rSuppressed.json.has_marketing_consent, false);
@@ -271,8 +271,8 @@ describe("Optional CDP ON mode: time-bounded consent & automatic purchase journe
       [shopperA, emailA, "91001"],
       [shopperB, emailB, "91002"],
     ] as const) {
-      await t.deps.db.execute(sql`INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES (${w.workspaceId}::uuid, ${pid}::uuid)`);
-      await t.deps.db.execute(
+      await t.db.execute(sql`INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES (${w.workspaceId}::uuid, ${pid}::uuid)`);
+      await t.db.execute(
         sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority)
             VALUES (${w.workspaceId}::uuid, 'email_hash', ${sha256(email)}, ${pid}::uuid, 20),
                    (${w.workspaceId}::uuid, 'customer_id', ${cid}, ${pid}::uuid, 10)`,
@@ -343,14 +343,14 @@ describe("Optional CDP ON mode: time-bounded consent & automatic purchase journe
     await drain(t.deps);
 
     // 1. Purchase automatically projected to cdp_events!
-    const cdpEv = await t.deps.db.execute<{ event_id: string; profile_id: string; event_name: string }>(
+    const cdpEv = await t.db.execute<{ event_id: string; profile_id: string; event_name: string }>(
       sql`SELECT event_id, profile_id, event_name FROM cdp_events WHERE workspace_id = ${w.workspaceId}::uuid AND event_id = 'purchase_95001'`,
     );
     assert.equal(cdpEv.rows.length, 1, "verified purchase must automatically project into cdp_events");
     assert.equal(cdpEv.rows[0]!.profile_id, shopperA);
 
     // 2. Shopper A's journey automatically exited!
-    const runARow = await t.deps.db.execute<{ status: string }>(
+    const runARow = await t.db.execute<{ status: string }>(
       sql`SELECT status FROM journey_runs WHERE workspace_id = ${w.workspaceId}::uuid AND run_id = ${runA}::uuid`,
     );
     assert.equal(runARow.rows[0]?.status, "exited");
@@ -368,7 +368,7 @@ describe("Optional CDP ON mode: time-bounded consent & automatic purchase journe
     // 4. Shopper A's Bell Inbox card automatically retracted (0 active cards)!
     const inboxAAfter = await t.call("GET", "/v1/inbox", { headers: { authorization: `Bearer ${tokA}` } });
     assert.equal(inboxAAfter.json.items.length, 0, "Shopper A's abandoned-cart Bell Inbox card must be retracted automatically");
-    const stepsA = await t.deps.db.execute<{ outcome: string }>(
+    const stepsA = await t.db.execute<{ outcome: string }>(
       sql`SELECT outcome FROM journey_run_steps WHERE workspace_id = ${w.workspaceId}::uuid AND run_id = ${runA}::uuid AND node_id = '__exit__'`,
     );
     assert.equal(stepsA.rows.length, 1, "exactly one exit retraction step recorded");
@@ -384,13 +384,13 @@ describe("Optional CDP ON mode: time-bounded consent & automatic purchase journe
       },
     });
     assert.equal(dupRes.json.status, "duplicate");
-    const stepsAAfterDup = await t.deps.db.execute<{ outcome: string }>(
+    const stepsAAfterDup = await t.db.execute<{ outcome: string }>(
       sql`SELECT outcome FROM journey_run_steps WHERE workspace_id = ${w.workspaceId}::uuid AND run_id = ${runA}::uuid AND node_id = '__exit__'`,
     );
     assert.equal(stepsAAfterDup.rows.length, 1);
 
     // 6. Negative control Shopper B is completely untouched (card still active, journey not exited)!
-    const runBRow = await t.deps.db.execute<{ status: string }>(
+    const runBRow = await t.db.execute<{ status: string }>(
       sql`SELECT status FROM journey_runs WHERE workspace_id = ${w.workspaceId}::uuid AND run_id = ${runB}::uuid`,
     );
     assert.notEqual(runBRow.rows[0]?.status, "exited", "negative control Shopper B must NOT be exited");
@@ -399,7 +399,7 @@ describe("Optional CDP ON mode: time-bounded consent & automatic purchase journe
 
     // 7. Registered string column `country eq 100` runs cleanly on real PG18 against normal `"US"` profiles without cast errors.
     const countryProfile = "bbbbbbbb-bbbb-4bbb-8bbb-000000000099";
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`
       INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, traits_cache, created_at, updated_at)
       VALUES (${w.workspaceId}::uuid, ${countryProfile}::uuid, '{"country":"US"}'::jsonb, '{}'::jsonb, ${clock.toISOString()}::timestamptz, ${clock.toISOString()}::timestamptz)
     `);
@@ -420,7 +420,7 @@ describe("Optional CDP ON mode: time-bounded consent & automatic purchase journe
 
     // 8. Explicit `analytics` re-grant after `denied` withdrawal resolves inbox telemetry to `analytics` (including batch mark-all-read).
     const regrantProfile = "bbbbbbbb-bbbb-4bbb-8bbb-000000000077";
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`
       INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, traits_cache, created_at, updated_at)
       VALUES (${w.workspaceId}::uuid, ${regrantProfile}::uuid, '{}'::jsonb, '{}'::jsonb, ${clock.toISOString()}::timestamptz, ${clock.toISOString()}::timestamptz)
     `);
@@ -461,7 +461,7 @@ describe("Optional CDP ON mode: time-bounded consent & automatic purchase journe
     const markAll = await t.call("POST", "/v1/inbox/mark-all-read", { headers: { authorization: `Bearer ${tokRegrant}` } });
     assert.equal(markAll.status, 200, markAll.text);
     assert.equal(markAll.json.updated, 2);
-    const openedScopes = await t.deps.db.execute<{ consent_scope: string }>(
+    const openedScopes = await t.db.execute<{ consent_scope: string }>(
       sql`SELECT consent_scope FROM events WHERE workspace_id = ${w.workspaceId}::uuid AND event_name = 'message_opened' AND person_keys @> ARRAY[${`uid:${regrantProfile}`}]::text[]`,
     );
     assert.equal(openedScopes.rows.length, 2, "both unread cards should emit message_opened");
@@ -482,8 +482,8 @@ describe("Optional CDP ON mode: time-bounded consent & automatic purchase journe
     clock = new Date("2026-12-13T15:10:00Z");
     const bobId = randomUUID();
     const aliceId = randomUUID();
-    await t.deps.db.execute(sql`INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES (${w.workspaceId}::uuid, ${bobId}::uuid), (${w.workspaceId}::uuid, ${aliceId}::uuid)`);
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES (${w.workspaceId}::uuid, ${bobId}::uuid), (${w.workspaceId}::uuid, ${aliceId}::uuid)`);
+    await t.db.execute(sql`
       INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority)
       VALUES (${w.workspaceId}::uuid, 'customer_id', 'bob_cust_1', ${bobId}::uuid, 10),
              (${w.workspaceId}::uuid, 'instance_id', 'shared_browser_cid', ${aliceId}::uuid, 50)
@@ -510,8 +510,8 @@ describe("Optional CDP ON mode: time-bounded consent & automatic purchase journe
       },
     });
     assert.equal(bobPaid.status, 202, bobPaid.text);
-    const bobRunState = (await t.deps.db.execute<{ status: string }>(sql`SELECT status FROM journey_runs WHERE run_id = ${runBob}::uuid`)).rows[0]?.status;
-    const aliceRunState = (await t.deps.db.execute<{ status: string }>(sql`SELECT status FROM journey_runs WHERE run_id = ${runAlice}::uuid`)).rows[0]?.status;
+    const bobRunState = (await t.db.execute<{ status: string }>(sql`SELECT status FROM journey_runs WHERE run_id = ${runBob}::uuid`)).rows[0]?.status;
+    const aliceRunState = (await t.db.execute<{ status: string }>(sql`SELECT status FROM journey_runs WHERE run_id = ${runAlice}::uuid`)).rows[0]?.status;
     assert.equal(bobRunState, "exited", "Bob's own journey must exit on Bob's purchase");
     assert.notEqual(aliceRunState, "exited", "Alice's journey must NOT exit on Bob's shared-browser purchase");
     const tokAlice = (await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/customer-tokens`, { admin: true, body: { profile_id: aliceId } })).json.token as string;
@@ -534,7 +534,7 @@ describe("Optional CDP ON mode: time-bounded consent & automatic purchase journe
       },
     });
     assert.equal(skewedRes.status, 202, skewedRes.text);
-    const skewedRow = (await t.deps.db.execute<{ effective_at: Date | string }>(
+    const skewedRow = (await t.db.execute<{ effective_at: Date | string }>(
       sql`SELECT effective_at FROM cdp_events WHERE workspace_id = ${w.workspaceId}::uuid AND event_id = 'skewed_ev_95003'`,
     )).rows[0];
     assert.equal(new Date(String(skewedRow?.effective_at)).toISOString(), "2026-12-13T12:00:00.000Z", "cdp_events.effective_at must apply 4-clock reconcileEffectiveAt");
@@ -542,8 +542,8 @@ describe("Optional CDP ON mode: time-bounded consent & automatic purchase journe
     // 12. Future-dated event does NOT match `last_days` audience window (effective_at <= nowIso)!
     clock = new Date("2026-12-13T15:20:00.000Z");
     const futureProfile = randomUUID();
-    await t.deps.db.execute(sql`INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES (${w.workspaceId}::uuid, ${futureProfile}::uuid)`);
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES (${w.workspaceId}::uuid, ${futureProfile}::uuid)`);
+    await t.db.execute(sql`
       INSERT INTO cdp_events (workspace_id, event_id, profile_id, event_name, effective_at, properties)
       VALUES (${w.workspaceId}::uuid, 'future_ev_95004', ${futureProfile}::uuid, 'future_promo_clicked', '2026-12-14T15:20:00.000Z'::timestamptz, '{}'::jsonb)
     `);
@@ -564,11 +564,11 @@ describe("Optional CDP ON mode: time-bounded consent & automatic purchase journe
     // 13. Suppressed profile receives ZERO live campaigns from /v1/in-app/eligible even with stale audiences_cache!
     const supProfile = randomUUID();
     const audId = randomUUID();
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`
       INSERT INTO cdp_profiles (workspace_id, profile_id, audiences_cache, suppressed_at)
       VALUES (${w.workspaceId}::uuid, ${supProfile}::uuid, ${JSON.stringify({ [audId]: true })}::jsonb, ${clock.toISOString()}::timestamptz)
     `);
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`
       INSERT INTO in_app_campaigns (workspace_id, campaign_id, name, status, allow_anonymous, required_audience_ids, trigger_rule, elements_json)
       VALUES (${w.workspaceId}::uuid, ${randomUUID()}::uuid, 'VIP Modal', 'live', false, ${JSON.stringify([audId])}::jsonb, '{"eventName":"page_view"}'::jsonb, '[{"type":"modal"}]'::jsonb)
     `);
@@ -580,18 +580,18 @@ describe("Optional CDP ON mode: time-bounded consent & automatic purchase journe
     // 14. /cdp/profiles/:id/recipient resolves push_apns / in_app_web endpoint families AND reconciles `/v1/consent` analytics-only downgrade!
     const recProfile = randomUUID();
     const recEmail = "recipient.downgrade@example.com";
-    await t.deps.db.execute(sql`INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES (${w.workspaceId}::uuid, ${recProfile}::uuid)`);
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES (${w.workspaceId}::uuid, ${recProfile}::uuid)`);
+    await t.db.execute(sql`
       INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority)
       VALUES (${w.workspaceId}::uuid, 'email_hash', ${sha256(recEmail)}, ${recProfile}::uuid, 20)
     `);
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`
       INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at)
       VALUES (${w.workspaceId}::uuid, ${randomUUID()}::uuid, ${recProfile}::uuid, 'email', ${recEmail}, ${sha256(recEmail)}, 'active', '2026-12-13T15:00:00Z'::timestamptz),
              (${w.workspaceId}::uuid, ${randomUUID()}::uuid, ${recProfile}::uuid, 'push_apns', 'apns_tok_999', ${sha256("apns_tok_999")}, 'active', '2026-12-13T15:00:00Z'::timestamptz),
              (${w.workspaceId}::uuid, ${randomUUID()}::uuid, ${recProfile}::uuid, 'in_app_web', 'web_inbox_999', ${sha256("web_inbox_999")}, 'active', '2026-12-13T15:00:00Z'::timestamptz)
     `);
-    await t.deps.db.execute(sql`
+    await t.db.execute(sql`
       INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, effective_at)
       VALUES (${randomUUID()}::uuid, ${w.workspaceId}::uuid, ${recProfile}::uuid, 'email', 'marketing', 'subscribed', 'checkout', '2026-12-13T15:00:00Z'::timestamptz),
              (${randomUUID()}::uuid, ${w.workspaceId}::uuid, ${recProfile}::uuid, 'push', 'marketing', 'subscribed', 'app', '2026-12-13T15:00:00Z'::timestamptz),

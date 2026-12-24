@@ -106,7 +106,7 @@ describe("CDP Journey Worker batching, concurrency, and fail-closed safety (Live
       retract: async () => {},
     };
 
-    const counter = countPoolSql(t.db.$client);
+    const counter = countPoolSql(t.deps.db.$client);
     let summary: Awaited<ReturnType<typeof runJourneyWorkerCycle>>;
     try {
       counter.reset();
@@ -115,7 +115,7 @@ describe("CDP Journey Worker batching, concurrency, and fail-closed safety (Live
         channelPort,
         limit: 100,
       });
-      assert.ok(counter.count <= 120, `expected <=120 SQL queries for 100 due runs, got ${counter.count}`);
+      assert.ok(counter.dataCount <= 120, `expected <=120 SQL data queries for 100 due runs, got ${counter.dataCount}`);
     } finally {
       counter.restore();
     }

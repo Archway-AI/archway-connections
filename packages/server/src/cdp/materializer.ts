@@ -3,7 +3,7 @@ import { planWorkspaceAudiences } from "./audience-plan.ts";
 import type { SavedAudienceRow } from "./audience-plan.ts";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
-import type pg from "pg";
+import { runWithWorkspaceScope, withScopedClient } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
@@ -28,15 +28,6 @@ export interface MaterializeResult {
   /** Journey runs started by this pass's audience entries and exits. */
   readonly journeys_enrolled: number;
 }
-
-type PgPoolClientLike = {
-  query: <T>(text: string, values?: readonly unknown[]) => Promise<{ rows: T[] }>;
-  release: () => void;
-};
-
-type PgPoolLike = {
-  connect: () => Promise<PgPoolClientLike>;
-};
 
 async function ensureCohortSource(deps: Deps, workspaceId: string) {
   await deps.db
@@ -75,20 +66,7 @@ export async function materializeWorkspaceCdp(
   const d90Iso = new Date(now.getTime() - 90 * 86_400_000).toISOString();
   const cohortEventsToEmit: Record<string, unknown>[] = [];
 
-  const pool = (deps.db as unknown as { $client: PgPoolLike }).$client;
-  const client = await pool.connect();
-  let inTx = false;
-  let summary: {
-    profilesTraitsUpdated: number;
-    audiencesEvaluated: number;
-    audienceEntries: number;
-    audienceExits: number;
-    journeysEnrolled: number;
-  };
-
-  try {
-    await client.query("BEGIN");
-    inTx = true;
+  const summary = await withScopedClient(deps.db, { kind: "workspace", workspaceId }, async (client) => {
     await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [materializerLockKey(workspaceId)]);
     const { graph, version } = await loadDataGraphSnapshot(client, workspaceId);
 
@@ -197,7 +175,7 @@ export async function materializeWorkspaceCdp(
 
     const marketingSubscribed = new Set<string>();
     const analyticsSubscribed = new Set<string>();
-    let profilesTraitsUpdated = 0;
+    let profilesTraitsUpdated: number;
 
     if (emitEvents) {
       const traitsRes = await client.query<{
@@ -337,7 +315,7 @@ export async function materializeWorkspaceCdp(
 
     await reconcileCohorts(client, deps, workspaceId, graph, nowIso);
     // In this transaction, so a committed audience transition and the journey runs it starts cannot part.
-    const txDb = drizzle(client as unknown as pg.PoolClient) as unknown as Db;
+    const txDb = drizzle(client) as unknown as Db;
     const journeysEnrolled = await enrollAudienceTransitions(txDb, workspaceId, transitions, nowIso);
 
     if (options.emitCohortEvents && cohortEventsToEmit.length > 0) {
@@ -352,21 +330,14 @@ export async function materializeWorkspaceCdp(
       );
     }
 
-    await client.query("COMMIT");
-    inTx = false;
-    summary = {
+    return {
       profilesTraitsUpdated,
       audiencesEvaluated: orderedAudiences.length,
       audienceEntries,
       audienceExits,
       journeysEnrolled,
     };
-  } catch (err) {
-    if (inTx) await client.query("ROLLBACK").catch(() => {});
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
 
   const cohortEventsEmitted = options.emitCohortEvents ? await flushCohortOutbox(deps, workspaceId) : 0;
 
@@ -383,38 +354,40 @@ export async function materializeWorkspaceCdp(
 }
 
 export async function flushCohortOutbox(deps: Deps, workspaceId: string, limit = 500): Promise<number> {
-  const pendingRes = await deps.db.execute<{ event_id: string; payload_json: Record<string, unknown> }>(
-    sql`SELECT event_id, payload_json
-        FROM cdp_cohort_outbox
-        WHERE workspace_id = ${workspaceId}::uuid AND sync_id IS NULL AND delivered_at IS NULL
-        ORDER BY created_at ASC, event_id ASC
-        LIMIT ${Math.max(1, Math.min(2_000, limit))}`,
-  );
-  if (pendingRes.rows.length === 0) return 0;
+  return runWithWorkspaceScope(workspaceId, async () => {
+    const pendingRes = await deps.db.execute<{ event_id: string; payload_json: Record<string, unknown> }>(
+      sql`SELECT event_id, payload_json
+          FROM cdp_cohort_outbox
+          WHERE workspace_id = ${workspaceId}::uuid AND sync_id IS NULL AND delivered_at IS NULL
+          ORDER BY created_at ASC, event_id ASC
+          LIMIT ${Math.max(1, Math.min(2_000, limit))}`,
+    );
+    if (pendingRes.rows.length === 0) return 0;
 
-  const src = await ensureCohortSource(deps, workspaceId);
-  const nowIso = nowOf(deps).toISOString();
-  let emitted = 0;
+    const src = await ensureCohortSource(deps, workspaceId);
+    const nowIso = nowOf(deps).toISOString();
+    let emitted = 0;
 
-  for (let i = 0; i < pendingRes.rows.length; i += COHORT_INGEST_CHUNK_SIZE) {
-    const slice = pendingRes.rows.slice(i, i + COHORT_INGEST_CHUNK_SIZE);
-    const payloads = slice.map((r) => r.payload_json);
-    const results = await ingestRaw(deps, { ...src, userIdKind: "profile" }, payloads, {});
-    const deliveredIds: string[] = [];
-    for (let j = 0; j < slice.length; j++) {
-      const r = results[j];
-      if (!r) continue;
-      if (r.status === "accepted") emitted += 1;
-      deliveredIds.push(String(slice[j]!.event_id));
+    for (let i = 0; i < pendingRes.rows.length; i += COHORT_INGEST_CHUNK_SIZE) {
+      const slice = pendingRes.rows.slice(i, i + COHORT_INGEST_CHUNK_SIZE);
+      const payloads = slice.map((r) => r.payload_json);
+      const results = await ingestRaw(deps, { ...src, userIdKind: "profile" }, payloads, {});
+      const deliveredIds: string[] = [];
+      for (let j = 0; j < slice.length; j++) {
+        const r = results[j];
+        if (!r) continue;
+        if (r.status === "accepted") emitted += 1;
+        deliveredIds.push(String(slice[j]!.event_id));
+      }
+      if (deliveredIds.length > 0) {
+        const pgIds = sql`ARRAY[${sql.join(deliveredIds.map((id) => sql`${id}`), sql`, `)}]::text[]`;
+        await deps.db.execute(
+          sql`UPDATE cdp_cohort_outbox
+              SET delivered_at = ${nowIso}::timestamptz, attempts = attempts + 1
+              WHERE workspace_id = ${workspaceId}::uuid AND event_id = ANY(${pgIds}) AND sync_id IS NULL AND delivered_at IS NULL`,
+        );
+      }
     }
-    if (deliveredIds.length > 0) {
-      const pgIds = sql`ARRAY[${sql.join(deliveredIds.map((id) => sql`${id}`), sql`, `)}]::text[]`;
-      await deps.db.execute(
-        sql`UPDATE cdp_cohort_outbox
-            SET delivered_at = ${nowIso}::timestamptz, attempts = attempts + 1
-            WHERE workspace_id = ${workspaceId}::uuid AND event_id = ANY(${pgIds}) AND sync_id IS NULL AND delivered_at IS NULL`,
-      );
-    }
-  }
-  return emitted;
+    return emitted;
+  });
 }

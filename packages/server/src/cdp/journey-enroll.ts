@@ -4,6 +4,7 @@ import { dateTriggerMatch, journeyEntryNode, JourneyGraphSchema, journeyReentryP
 import type { JourneyEntryNode, JourneyGraph } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
+import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
@@ -167,20 +168,24 @@ export async function enrollAudienceTransitions(
  */
 export async function runDateJourneySweep(deps: Deps): Promise<{ readonly journeys: number; readonly enrolled: number }> {
   const nowIso = nowOf(deps).toISOString();
-  const { rows: workspaces } = await deps.db.execute<{ workspace_id: string }>(sql`
+  // Finding the workspaces crosses tenants, so it runs in system scope. Each workspace's reads and enrollments then run in
+  // that workspace's scope only, so FORCE ROW LEVEL SECURITY keeps one workspace's sweep from touching another's rows.
+  const { rows: workspaces } = await runWithSystemScope(() => deps.db.execute<{ workspace_id: string }>(sql`
     SELECT DISTINCT j.workspace_id FROM journeys j
     JOIN journey_versions jv ON jv.workspace_id = j.workspace_id AND jv.journey_id = j.journey_id
-    WHERE j.status = 'active' AND jv.graph_json @> '{"nodes":[{"type":"entry","triggerKind":"date_property"}]}'::jsonb`);
+    WHERE j.status = 'active' AND jv.graph_json @> '{"nodes":[{"type":"entry","triggerKind":"date_property"}]}'::jsonb`));
   let journeys = 0;
   let enrolled = 0;
   for (const { workspace_id: workspaceId } of workspaces) {
-    for (const { graph, entry } of await liveJourneysStartingOn(deps.db, workspaceId, ["date_property"])) {
-      const date = entry.dateProperty;
-      if (!date) continue;
-      journeys += 1;
-      const due = await dueDateEntries(deps.db, workspaceId, date, nowIso);
-      enrolled += (await enrollJourneyRuns(deps.db, workspaceId, graph, due, nowIso)).length;
-    }
+    await runWithWorkspaceScope(String(workspaceId), async () => {
+      for (const { graph, entry } of await liveJourneysStartingOn(deps.db, workspaceId, ["date_property"])) {
+        const date = entry.dateProperty;
+        if (!date) continue;
+        journeys += 1;
+        const due = await dueDateEntries(deps.db, workspaceId, date, nowIso);
+        enrolled += (await enrollJourneyRuns(deps.db, workspaceId, graph, due, nowIso)).length;
+      }
+    });
   }
   return { journeys, enrolled };
 }

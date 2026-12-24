@@ -23,6 +23,7 @@ import { sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
 import type { ConfigAuditActor } from "../config-as-code.ts";
+import { withScopedClient } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, erasureHashOf, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
@@ -940,59 +941,57 @@ export function mountAdminCdpCrudRoutes(
     const suppressed = pre.suppressed;
     const nowIso = nowOf(deps).toISOString();
     const driver = new PostgresWarehouseDriver();
-    type PgClientLike = {
-      query: <T>(text: string, values?: readonly unknown[]) => Promise<{ rows: T[] }>;
-      release: () => void;
-    };
-    const pool = (deps.db as unknown as { $client: { connect: () => Promise<PgClientLike> } }).$client;
-    const client = await pool.connect();
-    let inReadTx = false;
     try {
-      await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      inReadTx = true;
-      await client.query("SELECT set_config('statement_timeout', '5000', true), set_config('lock_timeout', '2000', true)");
-      const { graph, version } = await loadDataGraphSnapshot(client, w.id);
-      const audience = await client.query<{ graph_usable: boolean }>(
-        "SELECT graph_usable FROM cdp_audiences WHERE workspace_id = $1::uuid AND audience_id = $2::uuid", [w.id, audienceId],
-      );
-      if (!audience.rows[0]?.graph_usable) throw new AudienceCompileError("Audience definition is unavailable under the current Data Graph.");
-      const options = { context: "internal_personalization", nowIso, reconcileConsentWithdrawals: true, audienceMemberships: version > 0 ? "published" : undefined } as const;
-      const compiledExplain = driver.compileAudienceExplain({ ...parsedIr.data, workspaceId: w.id }, graph, profileId, options);
+      const payload = await withScopedClient(
+        deps.db,
+        { kind: "workspace", workspaceId: w.id },
+        async (client) => {
+          const { graph, version } = await loadDataGraphSnapshot(client, w.id);
+          const audience = await client.query<{ graph_usable: boolean }>(
+            "SELECT graph_usable FROM cdp_audiences WHERE workspace_id = $1::uuid AND audience_id = $2::uuid", [w.id, audienceId],
+          );
+          if (!audience.rows[0]?.graph_usable) throw new AudienceCompileError("Audience definition is unavailable under the current Data Graph.");
+          const options = { context: "internal_personalization", nowIso, reconcileConsentWithdrawals: true, audienceMemberships: version > 0 ? "published" : undefined } as const;
+          const compiledExplain = driver.compileAudienceExplain({ ...parsedIr.data, workspaceId: w.id }, graph, profileId, options);
 
-      const root = parsedIr.data.root;
-      const topClauses: AudienceCondition[] = root.kind === "group" ? [...root.children] : [root];
-      let matched = false;
-      let clauseMatches: boolean[] = topClauses.map(() => false);
-      if (!suppressed) {
-        const res = await client.query<{ root_matched: boolean; clause_matches: boolean[] }>(
-          compiledExplain.sql,
-          [...compiledExplain.params],
-        );
-        const row = res.rows[0];
-        if (row) {
-          matched = Boolean(row.root_matched);
-          clauseMatches = topClauses.map((_, idx) => Boolean(row.clause_matches?.[idx]));
-        }
-      }
-      const clauses = topClauses.map((clause, idx) => ({
-        kind: clause.kind,
-        description: describeNode(clause),
-        matched: clauseMatches[idx] ?? false,
-      }));
-      await client.query("COMMIT");
-      inReadTx = false;
-      return c.json({
-        audience_id: audienceId,
-        audience_name: pre.aud_name,
-        profile_id: profileId,
-        as_of: nowIso,
-        suppressed,
-        matched,
-        logic: root.kind === "group" ? root.op : "single",
-        clauses,
-      });
+          const root = parsedIr.data.root;
+          const topClauses: AudienceCondition[] = root.kind === "group" ? [...root.children] : [root];
+          let matched = false;
+          let clauseMatches: boolean[] = topClauses.map(() => false);
+          if (!suppressed) {
+            const res = await client.query<{ root_matched: boolean; clause_matches: boolean[] }>(
+              compiledExplain.sql,
+              [...compiledExplain.params],
+            );
+            const row = res.rows[0];
+            if (row) {
+              matched = Boolean(row.root_matched);
+              clauseMatches = topClauses.map((_, idx) => Boolean(row.clause_matches?.[idx]));
+            }
+          }
+          const clauses = topClauses.map((clause, idx) => ({
+            kind: clause.kind,
+            description: describeNode(clause),
+            matched: clauseMatches[idx] ?? false,
+          }));
+          return {
+            audience_id: audienceId,
+            audience_name: pre.aud_name,
+            profile_id: profileId,
+            as_of: nowIso,
+            suppressed,
+            matched,
+            logic: root.kind === "group" ? root.op : "single",
+            clauses,
+          };
+        },
+        {
+          beginSql: "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+          setupSql: ["SELECT set_config('statement_timeout', '5000', true), set_config('lock_timeout', '2000', true)"],
+        },
+      );
+      return c.json(payload);
     } catch (err) {
-      if (inReadTx) await client.query("ROLLBACK").catch(() => {});
       if (err instanceof AudienceCompileError) {
         return c.json({ error: "explain_refused", detail: err.message }, 400);
       }
@@ -1000,8 +999,6 @@ export function mountAdminCdpCrudRoutes(
       if (pgCode === "57014") return c.json({ error: "explain_refused", detail: "query_timeout" }, 400);
       if (pgCode === "22P02" || pgCode === "22007") return c.json({ error: "explain_refused", detail: "invalid_query_value" }, 400);
       throw err;
-    } finally {
-      client.release();
     }
   });
 

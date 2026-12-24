@@ -19,10 +19,14 @@ sudo install -d -m 0750 -o root -g connections /etc/connections
 sudo -u connections git clone https://github.com/Archway-AI/archway-connections /opt/connections
 cd /opt/connections && sudo -u connections pnpm install --frozen-lockfile
 
-# 3. database: a role and a database on the existing Postgres 18
+# 3. database: migration owner role and least-privilege NOBYPASSRLS runtime role on Postgres 18
 sudo -u postgres psql -c "create role connections login password '<generate one>'"
 sudo -u postgres psql -c "create database connections owner connections"
-# DATABASE_URL=postgresql://connections:<password>@127.0.0.1:5432/connections
+# After applying migrations as `connections`, create the least-privilege `connections_runtime` role:
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d connections -f deploy/single-host/setup-app-role.sql
+sudo -u postgres psql -d connections -c "\\password connections_runtime"
+# Migration / maintenance DSN (owner):  DATABASE_URL=postgresql://connections:<password>@127.0.0.1:5432/connections
+# Runtime app DSN (NOBYPASSRLS):        DATABASE_URL=postgresql://connections_runtime:<password>@127.0.0.1:5432/connections
 
 # 4. ClickHouse from the official apt repository (https://clickhouse.com/docs/install/debian_ubuntu), then bind it to loopback and add the backup disk
 sudo apt-get install -y clickhouse-server clickhouse-client
@@ -72,11 +76,85 @@ curl -s -H "Authorization: Bearer $CONNECTIONS_ADMIN_KEY" http://$HOST:8787/metr
 
 Alert on `connections_queue_lag_seconds` above a few minutes, `connections_dead_letters` above 0 and `connections_breaker_state` of 2. With `SLACK_WEBHOOK_URL` set, the workers send those three themselves, once per cooldown.
 
+## Row Level Security and least-privilege runtime role
+
+Migration `0024_workspace_force_rls.sql` rolls out PostgreSQL 18 Row Level Security across every workspace-scoped core and optional CDP table in two zero-downtime steps:
+
+1. **Step 1 — immediate enforcement on runtime roles (applied automatically by migration `0024`):** `public.archway_apply_workspace_rls()` runs `ENABLE ROW LEVEL SECURITY`, installs fail-closed `USING`/`WITH CHECK` policies on all workspace-scoped core and optional CDP tables, and configures views with `security_invoker = true`. Non-owner `NOBYPASSRLS` roles (`connections_runtime`) are immediately fail-closed and strictly workspace-isolated while existing table-owner routes continue operating with zero downtime during staged rollout.
+2. **Step 2 — table-owner enforcement (opt-in after scoping all routes):** Once every runtime route and background worker wraps database access in `withWorkspaceScope` / `withSystemScope`, enforce RLS even on the table owner by running as the database owner:
+   ```sh
+   psql -v ON_ERROR_STOP=1 -d connections -c "SELECT public.archway_force_workspace_rls();"
+   ```
+   `archway_force_workspace_rls()` idempotently applies `ALTER TABLE ... FORCE ROW LEVEL SECURITY` across all present core and optional CDP tables. Re-run it after enabling optional CDP migrations if Step 2 is already active.
+
+- **Fail-closed default:** When a `NOBYPASSRLS` role (or the table owner after Step 2) connects without setting a transaction-local scope, `SELECT`/`UPDATE`/`DELETE` return 0 rows and `INSERT` raises SQLSTATE `42501`.
+- **Workspace scope:** Transactions set `SELECT set_config('archway.workspace_id', '<workspace-uuid>', true)` (or use `withWorkspaceScope(db, workspaceId, fn)` in TypeScript) so reads and writes are isolated strictly to that workspace.
+- **System scope:** Cross-workspace background workers and maintenance tasks set `SELECT set_config('archway.system_scope', '1', true)` (or use `withSystemScope(db, fn)`).
+- **Role separation:** Keep schema ownership and migrations on the `connections` owner role, and run application traffic as the least-privilege `NOBYPASSRLS` role `connections_runtime` provisioned by `deploy/single-host/setup-app-role.sql` (DML only on application tables, `USAGE, SELECT` on sequences, no `TRUNCATE`, no DDL, and no access to migration metadata tables or RLS administration functions). Re-run `setup-app-role.sql` idempotently after enabling optional CDP migrations.
+
 ## Backup and restore
 
-`connections-backup.timer` runs `backup.sh` nightly: a custom-format `pg_dump` into `/var/backups/connections` (files readable by their owner only) and a ClickHouse `BACKUP DATABASE` into `/var/backups/clickhouse`, 14 days kept. Copy both directories off the host (restic, rsync to another machine): a backup on the same disk is not a backup.
+`connections-backup.timer` runs `backup.sh` nightly: a custom-format `pg_dump` into `/var/backups/connections` (files readable by their owner only) and a ClickHouse `BACKUP DATABASE` into `/var/backups/clickhouse`, 14 days kept. Copy both directories off the host: a backup on the same disk is not a backup.
 
-The script exits non-zero when the dump, the ClickHouse backup or either prune fails, so `systemctl status connections-backup.service` shows it. The ClickHouse login reaches curl on stdin, not on its command line, and `backup.sh` moves any embedded `:password@` segment from `DATABASE_URL` into `PGPASSWORD` before invoking `pg_dump` so the password does not appear in `pg_dump` argv. On a host with other users, still keep `/proc` hidden (`hidepid`) or use a password-free `DATABASE_URL` with `~/.pgpass` (and avoid passing `?password=` in query parameters).
+### Encrypted off-box backups and restore verification drills
+
+For encrypted off-box PostgreSQL backups with automated restore checks, install `offbox-backup.service` and `offbox-backup.timer`, which invoke `deploy/single-host/offbox-backup-and-restore-drill.sh --verify-restore`:
+
+1. **Generate an `age` keypair off-box** (on a workstation or secrets vault — never store the private key on the database host):
+   ```sh
+   age-keygen -o connections-backup.key
+   # Keep connections-backup.key strictly off-box; copy ONLY the `age1...` public key to the host.
+   ```
+2. **Create `/etc/connections/offbox-backup.env` (`root:connections`, mode `0640`)**:
+   ```sh
+   # Single-database host:
+   DATABASE_URL=postgresql://connections:<password>@127.0.0.1:5432/connections
+
+   # Or back up multiple PostgreSQL databases on the same host in one consistent stamped run
+   # (newline-separated `name=dsn` entries; when set, overrides DATABASE_URL):
+   # BACKUP_DATABASE_URLS="connections=postgresql://connections:<password>@127.0.0.1:5432/connections
+   # companion_app=postgresql://companion:<password>@127.0.0.1:5432/companion_app"
+
+   # Public recipient key ONLY (or AGE_RECIPIENTS_FILE=/etc/connections/age-recipients.txt)
+   AGE_RECIPIENT=age1examplepublicrecipientkey...
+
+   # S3-compatible off-box bucket (uses `aws s3 cp` or `rclone copyto`; optional custom endpoint)
+   OFFBOX_S3_URI=s3://example-backups-bucket/postgres
+   # OFFBOX_S3_ENDPOINT=https://s3.example-provider.invalid
+   # OFFBOX_UPLOADER=auto   # auto | aws | rclone
+
+   BACKUP_DIR=/var/backups/connections/offbox
+   RETENTION_DAYS=14
+
+   # Optional ephemeral verification database for live restore drills under --verify-restore:
+   # RESTORE_TEST_DATABASE_URL=postgresql://restore_drill:<password>@127.0.0.1:5432/restore_verify
+   ```
+3. **Validate the configuration safely with `--dry-run` before enabling the timer**:
+   ```sh
+   sudo -u connections sh -c 'set -a && . /etc/connections/offbox-backup.env && /opt/connections/deploy/single-host/offbox-backup-and-restore-drill.sh --dry-run --verify-restore'
+   ```
+   `--dry-run` validates database names, DSN syntax, URI password redaction (rejecting query-parameter passwords and private keys), `age` recipient format, and uploader configuration without touching Postgres or remote storage.
+4. **Install and enable the systemd timer**:
+   ```sh
+   sudo cp deploy/single-host/offbox-backup.service deploy/single-host/offbox-backup.timer /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now offbox-backup.timer
+   ```
+
+Each run writes `<BACKUP_DIR>/<stamp>/<name>.dump.age` plus `<BACKUP_DIR>/<stamp>/SHA256SUMS` (mode `0600` inside `0700` directories), uploads every encrypted archive first and `SHA256SUMS` last, and prunes local stamps older than `RETENTION_DAYS`. With `--verify-restore`, every dump is checked with `pg_restore --list` before encryption (and when `RESTORE_TEST_DATABASE_URL` is configured, restored into that ephemeral database, checked for non-empty user tables, and cleaned up immediately).
+
+### Periodic off-box restore drill (on a separate machine holding the `age` private key)
+
+```sh
+aws s3 cp --recursive s3://example-backups-bucket/postgres/<stamp> ./restore-drill/<stamp>
+(cd ./restore-drill/<stamp> && sha256sum -c SHA256SUMS)
+age -d -i /secure/offline/connections-backup.key ./restore-drill/<stamp>/connections.dump.age > ./restore-drill/connections.dump
+pg_restore --list ./restore-drill/connections.dump > /dev/null
+pg_restore --clean --if-exists --no-owner --no-privileges --dbname "$DRILL_DATABASE_URL" ./restore-drill/connections.dump
+rm -f ./restore-drill/connections.dump
+```
+
+The scripts exit non-zero when a dump, restore check, encryption step, upload, ClickHouse backup, or prune fails, so `systemctl status` shows it. The ClickHouse login reaches curl on stdin, not on its command line, and both `backup.sh` and `offbox-backup-and-restore-drill.sh` move any embedded `:password@` segment from PostgreSQL URIs into `PGPASSWORD` before invoking libpq tools so passwords never appear in process `argv`. On a host with other users, still keep `/proc` hidden (`hidepid`) or use a password-free DSN with `~/.pgpass` (and avoid passing `?password=` in query parameters).
 
 **Erasure and backups.** An erased person stays in every backup taken before the erasure until that backup is pruned, up to 14 days (more for copies taken off the host). Nothing re-applies erasures after a restore: after any restore, run again every erasure requested since the dump's timestamp (keep the requests; the receipts table is restored back to the dump too). This is a known gap, not a solved one.
 

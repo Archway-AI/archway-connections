@@ -6,14 +6,17 @@
 import { createHash, randomUUID } from "node:crypto";
 import { legacyPhonePersonKeys, personKeysOf } from "@archwayai/connections-spec";
 import type { PersonSubject } from "@archwayai/connections-spec";
-import { and, arrayOverlaps, desc, eq, inArray, lte, or, sql, type SQL } from "drizzle-orm";
+import { and, arrayOverlaps, asc, desc, eq, inArray, lte, or, sql, type SQL } from "drizzle-orm";
 import { deleteConflicts } from "./cdp/idr.ts";
 import { orderRefs } from "./sources/shopify-order-refs.ts";
 import { SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
+import { currentRlsScope, runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
 import { deliveries, erasureReceipts, events, sources, workspaces } from "./db/schema.ts";
-import { errorLabel } from "./safe-error.ts";
+import { pruneAttribution, refuseErasedEvents } from "./order-attribution.ts";
+import { DEFAULT_REPLAY_WINDOW_MS } from "./sources/engine.ts";
+import { errorFacts, errorLabel } from "./safe-error.ts";
 import { seal, unseal } from "./secrets.ts";
 
 export type Retention = { eventsDays: number; deliveriesDays: number; logDays: number };
@@ -24,7 +27,8 @@ export function retentionFromEnv(env: Record<string, string | undefined> = proce
   return { eventsDays: n("RETENTION_EVENTS_DAYS", DEFAULT_RETENTION.eventsDays), deliveriesDays: n("RETENTION_DELIVERIES_DAYS", DEFAULT_RETENTION.deliveriesDays), logDays: n("RETENTION_LOG_DAYS", DEFAULT_RETENTION.logDays) };
 }
 
-export type PruneResult = { log: number; deliveries: number; events: number };
+/** `attributionFailed` is present (and true) only when the prune of attribution threw in this pass; the rest of the pass ran. */
+export type PruneResult = { log: number; deliveries: number; events: number; attributionFailed?: true };
 
 /** Far longer than Shopify retries a webhook (four hours), after which an order body is not sent again. */
 const SHOPIFY_ORDER_BODY_DAYS = 30;
@@ -34,6 +38,7 @@ const SHOPIFY_ORDER_BODY_DAYS = 30;
  * events older than `eventsDays` that no longer have any delivery; Shopify order body hashes older than 30 days. A pending or in-flight delivery is never deleted, and its event stays with it.
  */
 export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETENTION, o: { batch?: number; maxBatches?: number } = {}): Promise<PruneResult> {
+  return runWithSystemScope(async () => {
   const now = nowOf(deps);
   const cutoff = (days: number) => new Date(now.getTime() - days * 86_400_000);
   const batch = o.batch ?? 5000;
@@ -59,8 +64,33 @@ export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETEN
     with gone as (delete from deliveries where id in (select id from deliveries where status not in ('pending', 'in_flight') and updated_at < ${delCutoff} limit ${batch}) returning destination_id),
     marked as (update destinations set deliveries_pruned_through = greatest(coalesce(deliveries_pruned_through, ${delCutoff}), ${delCutoff}) where id in (select destination_id from gone) returning id)
     select count(*)::int as n from gone`)).rows[0]!.n);
-  const evs = await loop(() => del(sql`delete from events where id in (select e.id from events e where e.received_at < ${cutoff(retention.eventsDays)} and not exists (select 1 from deliveries d where d.event_row_id = e.id) limit ${batch})`));
-  return { log, deliveries: dels, events: evs };
+  // Attribution: facts that the view hides are emptied (they keep their key), and whole facts go only past both the retention of events and the replay window of orders.
+  // A dated refusal belongs to the message that stated it, and a message that is sent again while its event is retained is a duplicate of it. So a refusal is compacted only past the same time as a fact:
+  // a message that is sent again after the retention of events is a new message, as on main.
+  const replayBefore = new Date(now.getTime() - (deps.engineReplayWindowMs ?? DEFAULT_REPLAY_WINDOW_MS));
+  const retainedBefore = new Date(Math.min(cutoff(retention.eventsDays).getTime(), replayBefore.getTime()));
+  // A prune of attribution that throws (a statement timeout on a large table) does not stop the deletion of old events below, which always runs, as on main. The prune reads no event, so it needs none that
+  // the deletion removes. The next pass runs the prune again. The failure is logged with its class and code only, and the result says so. The line is written after the deletion has ended: the logger of production
+  // (`process.stdout.write`) can throw, and a logger that throws must neither stop a batch of the deletion nor hide an error of the deletion, which still reaches the caller.
+  let attributionFailure: ReturnType<typeof errorFacts> | undefined;
+  try {
+    for (let i = 0; i < maxBatches; i++) {
+      const done = await pruneAttribution(deps, { factsBefore: retainedBefore, refusalsBefore: retainedBefore, batch });
+      if (Math.max(done.emptied, done.facts, done.links, done.refusals) < batch) break;
+    }
+  } catch (e) {
+    attributionFailure = errorFacts(e);
+  }
+  let evs: number;
+  try {
+    evs = await loop(() => del(sql`delete from events where id in (select e.id from events e where e.received_at < ${cutoff(retention.eventsDays)} and not exists (select 1 from deliveries d where d.event_row_id = e.id) limit ${batch})`));
+  } finally {
+    if (attributionFailure) {
+      try { deps.log?.({ level: "warn", msg: "attribution prune failed", ...attributionFailure }); } catch { /* a logger that fails says nothing more, and it does not replace the error of the deletion */ }
+    }
+  }
+  return { log, deliveries: dels, events: evs, ...(attributionFailure ? { attributionFailed: true as const } : {}) };
+  });
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -113,33 +143,42 @@ export async function acquireErasureLocks(db: Deps["db"], lockKeys: readonly str
 
 /** Returns true if a canonical profile UUID is tombstoned (under either `profile:<uuid>` or `uid:<uuid>`). */
 export async function isProfileTombstoned(db: Deps["db"], workspaceId: string, profileId: string): Promise<boolean> {
-  const lower = canonicalUuid(profileId);
-  const hashes = [hashKey(`profile:${lower}`), hashKey(`uid:${lower}`)];
-  const arr = sql`ARRAY[${sql.join(hashes.map((v) => sql`${v}`), sql`, `)}]::text[]`;
-  const res = await db.execute(
-    sql`SELECT 1 FROM privacy_erasure_tombstones WHERE workspace_id = ${workspaceId}::uuid AND person_key_hash = ANY(${arr}) LIMIT 1`,
-  );
-  return res.rows.length > 0;
+  const run = async () => {
+    const lower = canonicalUuid(profileId);
+    const hashes = [hashKey(`profile:${lower}`), hashKey(`uid:${lower}`)];
+    const arr = sql`ARRAY[${sql.join(hashes.map((v) => sql`${v}`), sql`, `)}]::text[]`;
+    const res = await db.execute(
+      sql`SELECT 1 FROM privacy_erasure_tombstones WHERE workspace_id = ${workspaceId}::uuid AND person_key_hash = ANY(${arr}) LIMIT 1`,
+    );
+    return res.rows.length > 0;
+  };
+  return currentRlsScope() ? run() : runWithWorkspaceScope(workspaceId, run);
 }
 
 /** Returns true if ANY of the supplied tombstone hashes exists for the workspace. */
 export async function hasAnyErasureTombstone(db: Deps["db"], workspaceId: string, tombstoneHashes: readonly string[]): Promise<boolean> {
   if (tombstoneHashes.length === 0) return false;
-  const arr = sql`ARRAY[${sql.join(tombstoneHashes.map((v) => sql`${v}`), sql`, `)}]::text[]`;
-  const res = await db.execute(
-    sql`SELECT 1 FROM privacy_erasure_tombstones WHERE workspace_id = ${workspaceId}::uuid AND person_key_hash = ANY(${arr}) LIMIT 1`,
-  );
-  return res.rows.length > 0;
+  const run = async () => {
+    const arr = sql`ARRAY[${sql.join(tombstoneHashes.map((v) => sql`${v}`), sql`, `)}]::text[]`;
+    const res = await db.execute(
+      sql`SELECT 1 FROM privacy_erasure_tombstones WHERE workspace_id = ${workspaceId}::uuid AND person_key_hash = ANY(${arr}) LIMIT 1`,
+    );
+    return res.rows.length > 0;
+  };
+  return currentRlsScope() ? run() : runWithWorkspaceScope(workspaceId, run);
 }
 
 /** Matches all candidate hashes in one read after the caller has acquired the relevant locks. */
 export async function findErasureTombstones(db: Deps["db"], workspaceId: string, hashes: readonly string[]): Promise<Set<string>> {
   if (hashes.length === 0) return new Set();
-  const res = await db.execute<{ person_key_hash: string }>(
-    sql`SELECT person_key_hash FROM privacy_erasure_tombstones
-        WHERE workspace_id = ${workspaceId}::uuid AND person_key_hash = ANY(${sql.param(hashes)}::text[])`,
-  );
-  return new Set(res.rows.map((row) => row.person_key_hash));
+  const run = async () => {
+    const res = await db.execute<{ person_key_hash: string }>(
+      sql`SELECT person_key_hash FROM privacy_erasure_tombstones
+          WHERE workspace_id = ${workspaceId}::uuid AND person_key_hash = ANY(${sql.param(hashes)}::text[])`,
+    );
+    return new Set(res.rows.map((row) => row.person_key_hash));
+  };
+  return currentRlsScope() ? run() : runWithWorkspaceScope(workspaceId, run);
 }
 
 function cdpIdentityLookupPairs(subject: PersonSubject, keys: readonly string[]): { idTypes: string[]; idValues: string[]; directProfileIds: string[] } {
@@ -340,6 +379,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
    * and no instance id is blocked afterwards. It is a request to delete what is held, not to refuse what the browser does later.
    */
   o: { keepOtherPeople?: boolean } = {}): Promise<ErasureResult> {
+  return runWithWorkspaceScope(workspaceId, async () => {
   // A phone also erases what earlier releases stored under the bare 10-digit hash (identity, endpoint, events, withdrawals), and tombstones both.
   const keys = [...personKeysOf(subject), ...legacyPhonePersonKeys(subject.phone)];
   if (keys.length === 0) throw new Error("erasure needs at least one of email, phone, user_id, instance_id");
@@ -372,22 +412,54 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         const lookup = cdpIdentityLookupPairs(subject, [...currentKeys]);
         for (const pid of lookup.directProfileIds) profileIds.add(canonicalUuid(pid));
         if (lookup.idTypes.length > 0) {
+          const exactTypes: string[] = [];
+          const exactValues: string[] = [];
+          const exactSeen = new Set<string>();
+          const uuidTypes: string[] = [];
+          const uuidValuesLower: string[] = [];
+          for (let i = 0; i < lookup.idTypes.length; i += 1) {
+            const idType = lookup.idTypes[i]!;
+            const idVal = lookup.idValues[i]!;
+            const pushExact = (t: string, v: string) => {
+              const k = `${t}\0${v}`;
+              if (!exactSeen.has(k)) {
+                exactSeen.add(k);
+                exactTypes.push(t);
+                exactValues.push(v);
+              }
+            };
+            pushExact(idType, idVal);
+            if ((idType === "customer_id" || idType === "external_id") && UUID_RE.test(idVal)) {
+              const lower = idVal.toLowerCase();
+              pushExact(idType, lower);
+              pushExact(idType, idVal.toUpperCase());
+              uuidTypes.push(idType);
+              uuidValuesLower.push(lower);
+            }
+          }
+
           const matchedIdentities = await tx.db.execute<{ profile_id: string }>(
             sql`SELECT DISTINCT i.profile_id
                 FROM cdp_identities i
-                JOIN unnest(${pgTextArray(lookup.idTypes)}, ${pgTextArray(lookup.idValues)}) AS q(id_type, id_value_norm)
+                JOIN unnest(${pgTextArray(exactTypes)}, ${pgTextArray(exactValues)}) AS q(id_type, id_value_norm)
                   ON i.id_type = q.id_type
-                 AND (
-                   i.id_value_norm = q.id_value_norm
-                   OR (
-                     i.id_type IN ('customer_id', 'external_id')
-                     AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-                     AND lower(i.id_value_norm) = lower(q.id_value_norm)
-                   )
-                 )
+                 AND i.id_value_norm = q.id_value_norm
                 WHERE i.workspace_id = ${workspaceId}::uuid`,
           );
           for (const r of matchedIdentities.rows) profileIds.add(canonicalUuid(String(r.profile_id)));
+
+          if (uuidTypes.length > 0) {
+            const matchedMixedUuid = await tx.db.execute<{ profile_id: string }>(
+              sql`SELECT DISTINCT i.profile_id
+                  FROM cdp_identities i
+                  JOIN unnest(${pgTextArray(uuidTypes)}, ${pgTextArray(uuidValuesLower)}) AS q(id_type, id_value_lower)
+                    ON i.id_type = q.id_type
+                   AND lower(i.id_value_norm) = q.id_value_lower
+                  WHERE i.workspace_id = ${workspaceId}::uuid
+                    AND i.id_type IN ('customer_id', 'external_id')`,
+            );
+            for (const r of matchedMixedUuid.rows) profileIds.add(canonicalUuid(String(r.profile_id)));
+          }
         }
 
         // Also match profiles via cdp_channel_endpoints so endpoint-only emails/phones are never missed.
@@ -511,8 +583,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       ? sql` AND ((NOT EXISTS (SELECT 1 FROM unnest(person_keys) pk WHERE pk NOT LIKE 'iid:%') AND NOT ${serverOrder})
           OR person_keys && ${pgTextArray(allExpandedKeys.filter((k) => !k.startsWith("iid:")))}${eventPaddedUid}${uuidEventOverlap})`
       : sql``;
-    const foundRes = await tx.db.execute<{ id: string; event_id: string; person_keys: string[] }>(
-      sql`SELECT id, event_id, person_keys FROM events
+    const foundRes = await tx.db.execute<{ id: string; event_id: string; person_keys: string[]; order_id: unknown; checkout_id: unknown }>(
+      sql`SELECT id, event_id, person_keys, payload -> 'properties' -> 'order_id' AS order_id, payload -> 'properties' -> 'checkout_id' AS checkout_id FROM events
           WHERE workspace_id = ${workspaceId}::uuid
             AND (person_keys && ${pgTextArray(allExpandedKeys)}${eventPaddedIid}${eventPaddedUid}${uuidEventOverlap})${ownOnly}`,
     );
@@ -522,6 +594,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       personKeys: Array.isArray(r.person_keys) ? r.person_keys.map(String) : [],
     }));
     const ids = found.map((r) => r.id);
+    // The orders and checkouts of the deleted events are refused for good for ad credit, so a copy of such an order that arrives later cannot return them (order-attribution.ts).
+    await refuseErasedEvents(tx, workspaceId, foundRes.rows.map((r) => ({ eventId: String(r.event_id), orderId: r.order_id, checkoutId: r.checkout_id })));
     const trimmedIidSet = new Set(trimmedIids);
     const trimmedUidSet = new Set(trimmedUids);
     const scopedExpandedKeys = new Set<string>(allExpandedKeys);
@@ -698,6 +772,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     requestedAt: now, completedAt: nowOf(deps),
   }).returning();
   return { receipt_id: receipt!.id, status, events_deleted: done.events, deliveries_cancelled: done.cancelled, stopped_before_send: done.stopped, in_flight_cancelled: done.sending, sinks };
+  });
 }
 
 /** A server's order or refund is never an anonymous visit, also when the only key it holds is a browser's: the order can reach the server before the browser does. */
@@ -720,26 +795,37 @@ async function deleteLogRows(deps: Deps, workspaceId: string, eventIds: string[]
  */
 export async function eraseOrders(deps: Deps, workspaceId: string, orderIds: readonly string[], record?: RecordErasureScope): Promise<number> {
   if (orderIds.length === 0) return 0;
-  const named = sql`${sql.param([...orderIds])}::text[]`;
-  const match = and(
-    eq(events.workspaceId, workspaceId),
-    or(
-      sql`(octet_length(${events.payload} -> 'properties' ->> 'order_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'order_id' = ANY(${named}))`,
-      sql`${events.eventId} = ANY(${sql.param(orderIds.map((id) => `purchase_${id}`))}::text[])`,
-      sql`(${events.eventId} LIKE 'refund!_%' ESCAPE '!' AND split_part(${events.eventId}, '_', 2) = ANY(${named}))`,
-    ),
-  );
-  const eventIds = (await deps.db.select({ eventId: events.eventId }).from(events).where(match)).map((r) => r.eventId);
-  for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds, orderIds: [...orderIds] });
-  await inTransaction(deps, async (tx) => {
-    if (eventIds.length) {
-      await record?.(tx, { personKeys: [], eventIds });
-      await deleteLogRows(tx, workspaceId, eventIds, match!);
-      await tx.db.delete(events).where(match);
-    }
-    await eraseGraphRows(tx, workspaceId, { eventIds: [...eventIds, ...orderIds.map((id) => `purchase_${id}`)], orderIds });
+  return runWithWorkspaceScope(workspaceId, async () => {
+    const named = sql`${sql.param([...orderIds])}::text[]`;
+    const match = and(
+      eq(events.workspaceId, workspaceId),
+      or(
+        sql`(octet_length(${events.payload} -> 'properties' ->> 'order_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'order_id' = ANY(${named}))`,
+        sql`${events.eventId} = ANY(${sql.param(orderIds.map((id) => `purchase_${id}`))}::text[])`,
+        sql`(${events.eventId} LIKE 'refund!_%' ESCAPE '!' AND split_part(${events.eventId}, '_', 2) = ANY(${named}))`,
+      ),
+    );
+    const matched = await deps.db.select({
+      eventId: events.eventId,
+      orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
+      checkoutId: sql<unknown>`${events.payload} -> 'properties' -> 'checkout_id'`,
+    }).from(events).where(match);
+    const eventIds = matched.map((r) => r.eventId);
+    for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds, orderIds: [...orderIds] });
+    await inTransaction(deps, async (tx) => {
+      await refuseErasedEvents(tx, workspaceId, [
+        ...orderIds.map((orderId) => ({ eventId: "", orderId })),
+        ...matched,
+      ]);
+      if (eventIds.length) {
+        await record?.(tx, { personKeys: [], eventIds });
+        await deleteLogRows(tx, workspaceId, eventIds, match!);
+        await tx.db.delete(events).where(match);
+      }
+      await eraseGraphRows(tx, workspaceId, { eventIds: [...eventIds, ...orderIds.map((id) => `purchase_${id}`)], orderIds });
+    });
+    return eventIds.length;
   });
-  return eventIds.length;
 }
 
 /**
@@ -747,15 +833,17 @@ export async function eraseOrders(deps: Deps, workspaceId: string, orderIds: rea
  * stored without it keeps. A redaction request need not list them. Only the store's own server orders count.
  */
 export async function linkedOrderIds(deps: Deps, workspaceId: string, userId: string): Promise<string[]> {
-  const refs = orderRefs(deps, workspaceId, "customer", userId.trim());
-  const rows = await deps.db.select({ eventId: events.eventId }).from(events)
-    .innerJoin(sources, eq(sources.id, events.sourceId))
-    .where(and(
-      eq(events.workspaceId, workspaceId),
-      eq(sources.name, SHOPIFY_SHELL_SOURCE_NAME),
-      sql`(${events.customerRef} = ANY(${sql.param(refs)}::text[]) OR ${arrayOverlaps(events.personKeys, personKeysOf({ user_id: userId }))})`,
-    ));
-  return rows.flatMap((r) => (r.eventId.startsWith("purchase_") ? [r.eventId.slice("purchase_".length)] : []));
+  return runWithWorkspaceScope(workspaceId, async () => {
+    const refs = orderRefs(deps, workspaceId, "customer", userId.trim());
+    const rows = await deps.db.select({ eventId: events.eventId }).from(events)
+      .innerJoin(sources, eq(sources.id, events.sourceId))
+      .where(and(
+        eq(events.workspaceId, workspaceId),
+        eq(sources.name, SHOPIFY_SHELL_SOURCE_NAME),
+        sql`(${events.customerRef} = ANY(${sql.param(refs)}::text[]) OR ${arrayOverlaps(events.personKeys, personKeysOf({ user_id: userId }))})`,
+      ));
+    return rows.flatMap((r) => (r.eventId.startsWith("purchase_") ? [r.eventId.slice("purchase_".length)] : []));
+  });
 }
 
 /**
@@ -766,41 +854,45 @@ export async function linkedOrderIds(deps: Deps, workspaceId: string, userId: st
 export async function eraseAnonymousVisits(
   deps: Deps, workspaceId: string, subject: PersonSubject, orderIds: readonly string[], record?: RecordErasureScope,
 ): Promise<number> {
-  const keys = personKeysOf(subject);
-  const named = orderIds.map((id) => `purchase_${id}`);
-  const linked = [
-    ...(keys.length ? [arrayOverlaps(events.personKeys, keys)] : []),
-    ...(orderIds.length ? [sql`${events.eventId} = ANY(${sql.param(named)}::text[])`, sql`(${events.payload} -> 'properties' ->> 'order_id') = ANY(${sql.param([...orderIds])}::text[])`] : []),
-  ];
-  if (!linked.length) return 0;
-  const rows = await deps.db.select({ personKeys: events.personKeys }).from(events)
-    .where(and(eq(events.workspaceId, workspaceId), or(...linked)));
-  const browsers = [...new Set(rows.flatMap((r) => r.personKeys).filter((k) => k.startsWith("iid:")))];
-  return eraseBrowserVisits(deps, workspaceId, browsers, record);
+  return runWithWorkspaceScope(workspaceId, async () => {
+    const keys = personKeysOf(subject);
+    const named = orderIds.map((id) => `purchase_${id}`);
+    const linked = [
+      ...(keys.length ? [arrayOverlaps(events.personKeys, keys)] : []),
+      ...(orderIds.length ? [sql`${events.eventId} = ANY(${sql.param(named)}::text[])`, sql`(${events.payload} -> 'properties' ->> 'order_id') = ANY(${sql.param([...orderIds])}::text[])`] : []),
+    ];
+    if (!linked.length) return 0;
+    const rows = await deps.db.select({ personKeys: events.personKeys }).from(events)
+      .where(and(eq(events.workspaceId, workspaceId), or(...linked)));
+    const browsers = [...new Set(rows.flatMap((r) => r.personKeys).filter((k) => k.startsWith("iid:")))];
+    return eraseBrowserVisits(deps, workspaceId, browsers, record);
+  });
 }
 
 /** The anonymous events of these browsers (`iid:` keys), up to those that happened by `until`. */
 export async function eraseBrowserVisits(deps: Deps, workspaceId: string, browsers: readonly string[], record?: RecordErasureScope, until?: Date): Promise<number> {
   if (!browsers.length) return 0;
-  const match = and(
-    eq(events.workspaceId, workspaceId),
-    arrayOverlaps(events.personKeys, [...browsers]),
-    sql`NOT EXISTS (SELECT 1 FROM unnest(${events.personKeys}) AS k WHERE k NOT LIKE 'iid:%')`,
-    sql`NOT ${serverOrder}`,
-    until ? lte(events.occurredAt, until) : undefined,
-  );
-  const eventIds = (await deps.db.select({ eventId: events.eventId }).from(events).where(match)).map((r) => r.eventId);
-  if (eventIds.length) for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds, keepOtherPeople: true });
-  await inTransaction(deps, async (tx) => {
-    // The browsers are kept even with nothing to delete yet: the second pass looks for what they send late.
-    await record?.(tx, { personKeys: [...browsers], eventIds });
-    if (eventIds.length) {
-      await deleteLogRows(tx, workspaceId, eventIds, match!);
-      await tx.db.delete(events).where(match);
-    }
-    await eraseGraphRows(tx, workspaceId, { eventIds, browsers });
+  return runWithWorkspaceScope(workspaceId, async () => {
+    const match = and(
+      eq(events.workspaceId, workspaceId),
+      arrayOverlaps(events.personKeys, [...browsers]),
+      sql`NOT EXISTS (SELECT 1 FROM unnest(${events.personKeys}) AS k WHERE k NOT LIKE 'iid:%')`,
+      sql`NOT ${serverOrder}`,
+      until ? lte(events.occurredAt, until) : undefined,
+    );
+    const eventIds = (await deps.db.select({ eventId: events.eventId }).from(events).where(match)).map((r) => r.eventId);
+    if (eventIds.length) for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds, keepOtherPeople: true });
+    await inTransaction(deps, async (tx) => {
+      // The browsers are kept even with nothing to delete yet: the second pass looks for what they send late.
+      await record?.(tx, { personKeys: [...browsers], eventIds });
+      if (eventIds.length) {
+        await deleteLogRows(tx, workspaceId, eventIds, match!);
+        await tx.db.delete(events).where(match);
+      }
+      await eraseGraphRows(tx, workspaceId, { eventIds, browsers });
+    });
+    return eventIds.length;
   });
-  return eventIds.length;
 }
 
 /**
@@ -808,21 +900,89 @@ export async function eraseBrowserVisits(deps: Deps, workspaceId: string, browse
  * cascade; the rest are found by their `workspace_id` column, so a new table cannot be left behind.
  */
 export async function eraseWorkspace(deps: Deps, workspaceId: string): Promise<void> {
-  for (const sink of deps.erasureSinks ?? []) {
-    if (!sink.eraseWorkspace) throw new Error(`erasure sink ${sink.name} cannot erase a workspace`);
-    await sink.eraseWorkspace(workspaceId);
-  }
-  await inTransaction(deps, async (tx) => {
-    await tx.db.delete(workspaces).where(eq(workspaces.id, workspaceId));
-    const rest = await tx.db.execute<{ table_name: string }>(sql`
-      SELECT c.table_name FROM information_schema.columns c
-      JOIN information_schema.tables t USING (table_schema, table_name)
-      WHERE c.table_schema = current_schema() AND c.column_name = 'workspace_id' AND t.table_type = 'BASE TABLE'`);
-    for (const { table_name } of rest.rows) {
-      await tx.db.execute(sql`DELETE FROM ${sql.identifier(table_name)} WHERE workspace_id::text = ${workspaceId}`);
+  return runWithWorkspaceScope(workspaceId, async () => {
+    for (const sink of deps.erasureSinks ?? []) {
+      if (!sink.eraseWorkspace) throw new Error(`erasure sink ${sink.name} cannot erase a workspace`);
+      await sink.eraseWorkspace(workspaceId);
     }
+    await inTransaction(deps, async (tx) => {
+      await tx.db.delete(workspaces).where(eq(workspaces.id, workspaceId));
+      const rest = await tx.db.execute<{ table_name: string }>(sql`
+        SELECT c.table_name FROM information_schema.columns c
+        JOIN information_schema.tables t USING (table_schema, table_name)
+        WHERE c.table_schema = current_schema() AND c.column_name = 'workspace_id' AND t.table_type = 'BASE TABLE'`);
+      for (const { table_name } of rest.rows) {
+        await tx.db.execute(sql`DELETE FROM ${sql.identifier(table_name)} WHERE workspace_id::text = ${workspaceId}`);
+      }
+    });
+  });
+}
+
+export const MAX_CUSTOMER_DATA_EXPORT_EVENTS = 1_000;
+
+export type ExportedCustomerEvent = {
+  eventId: string;
+  eventName: string;
+  occurredAt: string;
+  receivedAt: string;
+  payload: unknown;
+};
+
+/**
+ * Returns all events in `workspaceId` linked to this customer by person keys (user_id/email/phone),
+ * keyed customer_ref hash, explicit `orderIds`, or server-side linked orders. Bounded to `limit` rows
+ * so a single export never exhausts memory; `truncated` is true when more rows exist.
+ */
+export async function exportCustomerData(
+  deps: Deps,
+  workspaceId: string,
+  subject: PersonSubject,
+  orderIds: readonly string[],
+  limit = MAX_CUSTOMER_DATA_EXPORT_EVENTS,
+): Promise<{ events: ExportedCustomerEvent[]; truncated: boolean }> {
+  return runWithWorkspaceScope(workspaceId, async () => {
+    const keys = personKeysOf(subject);
+    const linked = subject.user_id ? await linkedOrderIds(deps, workspaceId, subject.user_id) : [];
+    const allOrderIds = [...new Set([...orderIds, ...linked])];
+    const purchaseEventIds = allOrderIds.map((id) => `purchase_${id}`);
+    const customerRefs = subject.user_id ? orderRefs(deps, workspaceId, "customer", subject.user_id.trim()) : [];
+    const predicates: SQL[] = [];
+    if (keys.length) predicates.push(arrayOverlaps(events.personKeys, keys));
+    if (customerRefs.length) predicates.push(sql`${events.customerRef} = ANY(${sql.param(customerRefs)}::text[])`);
+    if (allOrderIds.length) {
+      predicates.push(sql`${events.eventId} = ANY(${sql.param(purchaseEventIds)}::text[])`);
+      predicates.push(sql`(${events.payload} -> 'properties' ->> 'order_id') = ANY(${sql.param(allOrderIds)}::text[])`);
+    }
+    if (!predicates.length) return { events: [], truncated: false };
+    const cap = Math.max(1, Math.min(limit, MAX_CUSTOMER_DATA_EXPORT_EVENTS));
+    const rows = await deps.db
+      .select({
+        eventId: events.eventId,
+        eventName: events.eventName,
+        occurredAt: events.occurredAt,
+        receivedAt: events.receivedAt,
+        payload: events.payload,
+      })
+      .from(events)
+      .where(and(eq(events.workspaceId, workspaceId), or(...predicates)))
+      .orderBy(asc(events.occurredAt), asc(events.eventId))
+      .limit(cap + 1);
+    const truncated = rows.length > cap;
+    const sliced = truncated ? rows.slice(0, cap) : rows;
+    return {
+      events: sliced.map((r) => ({
+        eventId: r.eventId,
+        eventName: r.eventName,
+        occurredAt: r.occurredAt instanceof Date ? r.occurredAt.toISOString() : String(r.occurredAt),
+        receivedAt: r.receivedAt instanceof Date ? r.receivedAt.toISOString() : String(r.receivedAt),
+        payload: r.payload,
+      })),
+      truncated,
+    };
   });
 }
 
 export const listErasures = (deps: Deps, workspaceId: string, limit = 100) =>
-  deps.db.select().from(erasureReceipts).where(eq(erasureReceipts.workspaceId, workspaceId)).orderBy(desc(erasureReceipts.requestedAt)).limit(Math.min(limit, 500));
+  runWithWorkspaceScope(workspaceId, () =>
+    deps.db.select().from(erasureReceipts).where(eq(erasureReceipts.workspaceId, workspaceId)).orderBy(desc(erasureReceipts.requestedAt)).limit(Math.min(limit, 500)),
+  );

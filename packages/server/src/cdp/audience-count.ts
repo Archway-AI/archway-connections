@@ -2,16 +2,13 @@
 import { assertAudienceIrBounds, AudienceCompileError, AudienceIRSchema, PostgresWarehouseDriver } from "@archwayai/connections-cdp";
 import type { AudienceIR, CompileAudienceOptions } from "@archwayai/connections-cdp";
 import type { Hono } from "hono";
+import type pg from "pg";
 import { z } from "zod";
+import { withScopedClient } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { errorFacts } from "../safe-error.ts";
 import { loadDataGraphSnapshot } from "./data-graph.ts";
-
-type PgClientLike = {
-  query: <T>(text: string, values?: readonly unknown[]) => Promise<{ rows: T[] }>;
-  release: () => void;
-};
 
 type CountOutcome =
   | { readonly kind: "counted"; readonly count: number }
@@ -48,27 +45,23 @@ export function mountAudienceCountRoute(
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
 
     const nowIso = nowOf(deps).toISOString();
-    const pool = (deps.db as unknown as { $client: { connect: () => Promise<PgClientLike> } }).$client;
-    const client = await pool.connect();
-    let inReadTx = false;
     try {
-      await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-      inReadTx = true;
-      await client.query("SET LOCAL statement_timeout = '10000'");
-      await client.query("SET LOCAL lock_timeout = '3000'");
-      const outcome = await countIn(client, w.id, body.data.ir, body.data.audience_id, {
-        context: body.data.context,
-        nowIso,
-      });
-      await client.query("COMMIT");
-      inReadTx = false;
+      // Workspace RLS scope, so the count reads this workspace's rows under FORCE ROW LEVEL SECURITY.
+      const outcome = await withScopedClient(
+        deps.db,
+        { kind: "workspace", workspaceId: w.id },
+        (client) => countIn(client, w.id, body.data.ir, body.data.audience_id, { context: body.data.context, nowIso }),
+        {
+          beginSql: "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+          setupSql: ["SET LOCAL statement_timeout = '10000'", "SET LOCAL lock_timeout = '3000'"],
+        },
+      );
       switch (outcome.kind) {
         case "audience_not_found": return c.json({ error: "audience_not_found" }, 404);
         case "invalid_audience_ir": return c.json({ error: "invalid_audience_ir" }, 400);
         case "counted": return c.json({ as_of: nowIso, count: outcome.count });
       }
     } catch (err) {
-      if (inReadTx) await client.query("ROLLBACK").catch(() => {});
       if (err instanceof AudienceCompileError) return c.json({ error: "count_refused", detail: err.message }, 400);
       const facts = errorFacts(err);
       const pgCode = facts.code ?? facts.cause_code;
@@ -76,14 +69,12 @@ export function mountAudienceCountRoute(
       if (pgCode === "57014") return c.json({ error: "count_refused", detail: "query_timeout" }, 400);
       if (pgCode === "22P02" || pgCode === "22007") return c.json({ error: "count_refused", detail: "invalid_query_value" }, 400);
       return c.json({ error: "internal_error" }, 500);
-    } finally {
-      client.release();
     }
   });
 }
 
 async function countIn(
-  client: PgClientLike,
+  client: pg.PoolClient,
   workspaceId: string,
   inline: AudienceIR | undefined,
   audienceId: string | undefined,

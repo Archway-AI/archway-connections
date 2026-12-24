@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { and, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
+import { runWithSystemScope } from "../db/client.ts";
 import { sources } from "../db/schema.ts";
 import type { Deps } from "../deps.ts";
 import { unseal } from "../secrets.ts";
@@ -74,9 +75,11 @@ function preserveIds(name: string, value: unknown, context?: { source?: string }
 export async function authenticateWebhook(
   deps: Deps, kind: WebhookProvider, sourceId: string, headers: Headers, raw: Uint8Array, now: Date,
 ) {
-  const [source] = await deps.db.select().from(sources).where(and(
-    eq(sources.id, sourceId), eq(sources.kind, kind), isNull(sources.disabledAt),
-  ));
+  const [source] = await runWithSystemScope(() =>
+    deps.db.select().from(sources).where(and(
+      eq(sources.id, sourceId), eq(sources.kind, kind), isNull(sources.disabledAt),
+    )),
+  );
   if (!source?.hmacSecretSealed?.startsWith("v2.")) return;
   let key: string;
   try {

@@ -1,5 +1,7 @@
 import { createHash, createHmac } from "node:crypto";
 import { createPinnedFetch, isBlockedHostname, readBoundedText, resolvePublicDns } from "@archwayai/connections-sdk";
+import { resolveShadowFence, sendShadowSinkSummary } from "../shadow-fence.ts";
+import type { ShadowFenceConfig } from "../shadow-fence.ts";
 
 export const destinationTypes = [
   "meta_custom_audience",
@@ -19,6 +21,8 @@ type Input = {
   action: "add" | "remove";
   members: CohortMember[];
   loopbackOrigin?: string;
+  shadowFence?: ShadowFenceConfig;
+  fetch?: typeof fetch;
 };
 
 function required(obj: Record<string, unknown>, key: string): string {
@@ -119,6 +123,26 @@ export async function sendCohortBatch(input: Input): Promise<void> {
     const batchKey = createHash("sha256").update(JSON.stringify([input.destination, action, members.map((m) => m.idempotency_key)])).digest(
       "hex",
     );
+    const fence = resolveShadowFence(input.shadowFence);
+    if (fence.dryRunAll) {
+      if (fence.shadowSinkUrl) {
+        await sendShadowSinkSummary({
+          baseUrl: fence.shadowSinkUrl,
+          destinationKind: input.destination,
+          payload: {
+            shadow_mode: true,
+            source: "cdp_cohort",
+            destination: input.destination,
+            action,
+            member_count: members.length,
+            batch_key: batchKey,
+            recorded_at: new Date().toISOString(),
+          },
+          fetchImpl: input.fetch,
+        });
+      }
+      return;
+    }
     const headers: Record<string, string> = { "content-type": "application/json", "idempotency-key": batchKey };
     if (credentials.token) headers.authorization = `Bearer ${credentials.token}`;
     const signal = AbortSignal.timeout(30_000);

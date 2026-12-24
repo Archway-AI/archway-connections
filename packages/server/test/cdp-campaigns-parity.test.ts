@@ -6,6 +6,7 @@ import type { AudienceIR } from "@archwayai/connections-cdp";
 import { eq } from "drizzle-orm";
 import { projectEventToCdpAndJourneys } from "../src/cdp/bridge.ts";
 import { materializeWorkspaceCdp } from "../src/cdp/materializer.ts";
+import { runWithWorkspaceScope } from "../src/db/client.ts";
 import { events } from "../src/db/schema.ts";
 import { inTransaction } from "../src/deps.ts";
 import { erasureHashOf } from "../src/lifecycle.ts";
@@ -333,7 +334,8 @@ describe("CDP parity with Campaigns (Live Postgres 18)", () => {
     for (const event of [unsubscribe, hardBounce, shopifyFirst]) {
       const [row] = await t.db.select().from(events).where(eq(events.eventId, event.event_id));
       assert.ok(row, event.event_id);
-      await inTransaction(t.deps, (tx) => projectEventToCdpAndJourneys(tx, row));
+      // The ingest path projects inside the workspace's RLS scope, so this replay does too.
+      await runWithWorkspaceScope(w.workspaceId, () => inTransaction(t.deps, (tx) => projectEventToCdpAndJourneys(tx, row)));
     }
     assert.equal(await ledger(), before);
     assert.equal(await endpointStatus("bounce@example.test"), "bounced");
@@ -569,7 +571,8 @@ describe("CDP parity with Campaigns (Live Postgres 18)", () => {
           "INSERT INTO cdp_channel_endpoints (workspace_id, endpoint_id, profile_id, channel, address_or_token, address_hash, status, last_seen_at) VALUES ($1, $2, $3, 'sms', '5551234567', $4, 'active', $5)",
           [w.workspaceId, randomUUID(), pid, legacyHash, now.toISOString()],
         );
-        await t.deps.db.insert(events).values({
+        // Fixture setup on the superuser pool: the runtime pool runs under FORCE RLS and refuses an unscoped insert.
+        await t.db.insert(events).values({
           workspaceId: w.workspaceId, sourceId: w.httpSourceId, eventId: "evt_legacy_erase_01", eventName: "page_view", type: "page",
           occurredAt: new Date("2026-12-10T10:00:00Z"), trust: 1, consentScope: "marketing", personKeys: [`ph:${legacyHash}`],
           payload: { event_id: "evt_legacy_erase_01", event_name: "page_view", type: "page", occurred_at: "2026-12-10T10:00:00.000Z", source: "web", identity: {}, traits: {}, context: { click_ids: {} }, consent: { scope: "marketing" }, properties: {} },

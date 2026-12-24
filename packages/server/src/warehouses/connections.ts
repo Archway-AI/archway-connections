@@ -2,6 +2,7 @@ import type { AudienceIR, ExternalWarehouseKind, WarehouseQuery } from "@archway
 import { MissingCredentials } from "@archwayai/connections-sdk";
 import { z } from "zod";
 import { loadDataGraph } from "../cdp/data-graph.ts";
+import { runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { seal, unseal } from "../secrets.ts";
@@ -68,7 +69,7 @@ export class WarehouseAudienceExecutor {
     if (this.#deps.cdpEnabled !== true) throw new WarehouseSafeError("CDP is disabled");
     // Bounds must be checked before parsing the recursive AudienceIR schema.
     const input = ir && typeof ir === "object" ? { ...ir, workspaceId: identity.workspaceId } : ir;
-    const { graph } = await loadDataGraph(this.#deps.db, identity.workspaceId);
+    const { graph } = await runWithWorkspaceScope(identity.workspaceId, () => loadDataGraph(this.#deps.db, identity.workspaceId));
     const driver = await openWarehouseConnection(this.#deps, identity, identity.workspaceId);
     const compiled = driver.compileAudience(input as AudienceIR, graph, { nowIso: nowOf(this.#deps).toISOString() });
     const rows = await driver.query(compiled, { maxRows });

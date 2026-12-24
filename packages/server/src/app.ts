@@ -18,12 +18,14 @@ import { destinationHealth, listEngineRejections, listEvents, listLog, traceOrde
 import { getWorkspaceGrowthOverview, GROWTH_ENVIRONMENTS, type GrowthEnvironment } from "./admin/growth-analytics.ts";
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
+import { runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
 import { destinations, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
 import { RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
 import { ingestRaw } from "./ingest.ts";
 import type { PreloadedTrackingPlan, SourceRow } from "./ingest.ts";
+import { AttributionPending, attributeRequest, attributeWebhook, engineRequestMessage, listOrderAttribution, readBatch, recordAttribution } from "./order-attribution.ts";
 import { proxyClientIp, rateLimitIp } from "./client-ip.ts";
 import { MemoryRateLimiter, SourceRateLimiter } from "./ratelimit.ts";
 import { erasePerson, listErasures, pruneOnce, retentionFromEnv } from "./lifecycle.ts";
@@ -32,6 +34,7 @@ import { decide } from "./router.ts";
 import type { DestinationRow } from "./router.ts";
 import { errorFacts } from "./safe-error.ts";
 import { newWriteKey, safeEqual, seal, sha256Hex, unseal } from "./secrets.ts";
+import { buildDryRunHttpRecord, isDestinationFenced, resolveShadowFence, sendShadowSinkSummary } from "./shadow-fence.ts";
 import { DEFAULT_REPLAY_WINDOW_MS, ENGINE_TOPICS, extractEngineIds, replayWindowProblem, verifyShopifyHmac } from "./sources/engine.ts";
 import { ingestEnginePayload, recordEngineRejection } from "./sources/engine-ingest.ts";
 import { mountShopifyShellBridge } from "./sources/shopify-shell-bridge.ts";
@@ -75,6 +78,11 @@ import {
   validateWorkspaceConfigV1,
   type ConfigAuditActor,
 } from "./config-as-code.ts";
+import {
+  importCanonicalItems,
+  MAX_CANONICAL_IMPORT_BODY_BYTES,
+  parseCanonicalImportRequestBody,
+} from "./canonical-import.ts";
 
 export const MAX_BODY_BYTES = 512 * 1024;
 export const MAX_ADMIN_BODY_BYTES = 1024 * 1024;
@@ -122,7 +130,9 @@ export function isAdminSurfacePath(rawPath: string): boolean {
     path.startsWith("/admin/v1/") ||
     path === "/metrics" ||
     path === "/v1/config" ||
-    (path.startsWith("/v1/config/") && path !== "/v1/config/schema.json")
+    (path.startsWith("/v1/config/") && path !== "/v1/config/schema.json") ||
+    path === "/v1/import" ||
+    path.startsWith("/v1/import/")
   );
 }
 
@@ -161,7 +171,7 @@ const decompress = promisify(gunzip);
 const ENGINE_RATE_LIMIT_PER_MIN = 600;
 const ENGINE_PREAUTH_RATE_LIMIT_PER_MIN = 1200;
 
-type Env = { Variables: { source: SourceRow; preloadedPlan?: PreloadedTrackingPlan; parsedBody?: unknown; hasParsedBody?: boolean } };
+type Env = { Variables: { source: SourceRow; preloadedPlan?: PreloadedTrackingPlan; parsedBody?: unknown; hasParsedBody?: boolean; /** The slot that the middleware took for a POST to a collection route, which answers 429 after the step (see `admit`). */ slot?: { ok: boolean; retryAfterSec: number } } };
 
 const tooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_BODY_BYTES }, 413);
 const adminTooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_ADMIN_BODY_BYTES }, 413);
@@ -264,11 +274,13 @@ function hasV1ApplySignals(c: Context, body: unknown): boolean {
 async function resolveWorkspaceById(deps: Deps, idLower: string) {
   const normalized = normalizeUuidLower(idLower);
   if (!normalized) return undefined;
-  const [ws] = await deps.db
-    .select()
-    .from(workspaces)
-    .where(eq(workspaces.id, normalized))
-    .limit(1);
+  const [ws] = await runWithSystemScope(() =>
+    deps.db
+      .select()
+      .from(workspaces)
+      .where(eq(workspaces.id, normalized))
+      .limit(1),
+  );
   return ws && ws.id.toLowerCase() === normalized ? ws : undefined;
 }
 
@@ -285,21 +297,25 @@ async function resolveWorkspaceByRef(
     }
     // Preserve 404 on ambiguous UUID/slug collision in static admin-key mode,
     // while never falling back to a slug-only row whose id !== normalizedRef.
-    const matches = await deps.db
-      .select()
-      .from(workspaces)
-      .where(or(eq(workspaces.id, normalizedRef), eq(workspaces.slug, normalizedRef)))
-      .limit(2);
+    const matches = await runWithSystemScope(() =>
+      deps.db
+        .select()
+        .from(workspaces)
+        .where(or(eq(workspaces.id, normalizedRef), eq(workspaces.slug, normalizedRef)))
+        .limit(2),
+    );
     return matches.length === 1 && matches[0]!.id.toLowerCase() === normalizedRef
       ? matches[0]
       : undefined;
   }
   if (!/^[a-z0-9][a-z0-9-]{1,62}$/.test(normalizedRef)) return undefined;
-  const matches = await deps.db
-    .select()
-    .from(workspaces)
-    .where(eq(workspaces.slug, normalizedRef))
-    .limit(2);
+  const matches = await runWithSystemScope(() =>
+    deps.db
+      .select()
+      .from(workspaces)
+      .where(eq(workspaces.slug, normalizedRef))
+      .limit(2),
+  );
   return matches.length === 1 ? matches[0] : undefined;
 }
 
@@ -764,6 +780,8 @@ export function createApp(deps: Deps) {
     if (err instanceof HTTPException) {
       return decorateSurfaceResponse(c.req.path, err.getResponse());
     }
+    // The step that records refusals and attribution facts failed and rolled back. Nothing of the request was stored, so the sender sends it again.
+    if (err instanceof AttributionPending) return decorateSurfaceResponse(c.req.path, c.json({ error: "retry" }, 503, { "retry-after": "1" }));
     const line = { level: "error", msg: "request failed", method: c.req.method, path: c.req.path.startsWith("/v1/projects/") ? "/v1/projects/:key/settings" : c.req.path, ...errorFacts(err) };
     if (deps.log) deps.log(line); else process.stderr.write(JSON.stringify(line) + "\n");
     return decorateSurfaceResponse(c.req.path, c.json({ error: "internal_error" }, 500));
@@ -967,21 +985,23 @@ export function createApp(deps: Deps) {
     if (!auth.ok) return auth.response;
     const target = await resolveV1WorkspaceHeaderOrQuery(c, auth.principal, true);
     if (!target.ok) return target.res;
-    return handleConfigV1Export(c, deps, target.workspaceId!);
+    return runWithWorkspaceScope(target.workspaceId!, () => handleConfigV1Export(c, deps, target.workspaceId!));
   });
   app.post("/v1/config/validate", bodyLimit({ maxSize: MAX_ADMIN_BODY_BYTES, onError: adminTooLarge }), async (c) => {
     const auth = await resolveAdminCaller(c);
     if (!auth.ok) return auth.response;
     const target = await resolveV1WorkspaceHeaderOrQuery(c, auth.principal, false);
     if (!target.ok) return target.res;
-    return handleConfigV1Validate(c, deps, target.workspaceId);
+    return target.workspaceId
+      ? runWithWorkspaceScope(target.workspaceId, () => handleConfigV1Validate(c, deps, target.workspaceId))
+      : handleConfigV1Validate(c, deps, target.workspaceId);
   });
   app.post("/v1/config/diff", bodyLimit({ maxSize: MAX_ADMIN_BODY_BYTES, onError: adminTooLarge }), async (c) => {
     const auth = await resolveAdminCaller(c);
     if (!auth.ok) return auth.response;
     const target = await resolveV1WorkspaceHeaderOrQuery(c, auth.principal, true);
     if (!target.ok) return target.res;
-    return handleConfigV1Diff(c, deps, target.workspaceId!);
+    return runWithWorkspaceScope(target.workspaceId!, () => handleConfigV1Diff(c, deps, target.workspaceId!));
   });
   app.post("/v1/config/apply", bodyLimit({ maxSize: MAX_ADMIN_BODY_BYTES, onError: adminTooLarge }), async (c) => {
     const auth = await resolveAdminCaller(c);
@@ -991,12 +1011,200 @@ export function createApp(deps: Deps) {
     }
     const target = await resolveV1WorkspaceHeaderOrQuery(c, auth.principal, true);
     if (!target.ok) return target.res;
-    return handleConfigV1Apply(c, deps, target.workspaceId!, undefined, auditActorOf(auth.principal));
+    return runWithWorkspaceScope(target.workspaceId!, () =>
+      handleConfigV1Apply(c, deps, target.workspaceId!, undefined, auditActorOf(auth.principal)),
+    );
   });
   // Keep non-GET /v1/config/schema.json and unmatched /v1/config/* routes from falling through into public write-key ingest auth.
   app.all("/v1/config/schema.json", (c) => c.json({ error: "not_found" }, 404));
   app.all("/v1/config", (c) => c.json({ error: "not_found" }, 404));
   app.all("/v1/config/*", (c) => c.json({ error: "not_found" }, 404));
+
+  const importSourceLimiter = new SourceRateLimiter();
+
+  const parseDryRunFlag = (c: Context): { readonly ok: true; readonly dryRun: boolean } | { readonly ok: false } => {
+    const raw = c.req.query("dryRun") ?? c.req.query("dry_run");
+    if (raw === undefined || raw === "") return { ok: true, dryRun: false };
+    const norm = raw.trim().toLowerCase();
+    if (norm === "1" || norm === "true") return { ok: true, dryRun: true };
+    if (norm === "0" || norm === "false") return { ok: true, dryRun: false };
+    return { ok: false };
+  };
+
+  const authenticateHttpWriteKeyForImport = async (
+    c: Context,
+    key: string,
+  ): Promise<{ readonly ok: true; readonly workspaceId: string } | { readonly ok: false; readonly response: Response }> => {
+    const [source] = await runWithSystemScope(() =>
+      deps.db
+        .select()
+        .from(sources)
+        .where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt)))
+        .limit(1),
+    );
+    if (!source || source.kind !== "http") {
+      return { ok: false, response: c.json({ error: "unauthorized" }, 401) };
+    }
+    // If the caller also provided a workspace header or query parameter, verify it matches the write key's tenant.
+    const explicitRefs: string[] = [];
+    for (const h of ["x-archway-workspace", "x-archway-workspace-id", "x-workspace-id"] as const) {
+      const v = c.req.header(h);
+      if (v !== undefined) {
+        if (!v.trim()) return { ok: false, response: c.json({ error: "forbidden" }, 403) };
+        explicitRefs.push(v.trim());
+      }
+    }
+    for (const q of [...(c.req.queries("workspace") ?? []), ...(c.req.queries("workspace_id") ?? [])]) {
+      if (!q.trim()) return { ok: false, response: c.json({ error: "forbidden" }, 403) };
+      explicitRefs.push(q.trim());
+    }
+    if (explicitRefs.length > 0) {
+      const targetWsIdLower = source.workspaceId.toLowerCase();
+      for (const ref of explicitRefs) {
+        if (UUID_RE.test(ref)) {
+          if (ref.toLowerCase() !== targetWsIdLower) {
+            return { ok: false, response: c.json({ error: "forbidden" }, 403) };
+          }
+        } else {
+          const resolved = await resolveWorkspaceByRef(deps, ref);
+          if (!resolved || resolved.id.toLowerCase() !== targetWsIdLower) {
+            return { ok: false, response: c.json({ error: "forbidden" }, 403) };
+          }
+        }
+      }
+    }
+    const gate = await runWithWorkspaceScope(source.workspaceId, () =>
+      importSourceLimiter.take(deps.db, source.id, source.rateLimitPerMinute, nowOf(deps)),
+    );
+    if (gate.disabled) return { ok: false, response: c.json({ error: "unauthorized" }, 401) };
+    if (!gate.ok) return { ok: false, response: c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) }) };
+    return { ok: true, workspaceId: source.workspaceId };
+  };
+
+  const importTooLarge = (c: Context) =>
+    c.json({ error: "payload_too_large", max_bytes: MAX_CANONICAL_IMPORT_BODY_BYTES }, 413);
+
+  app.post(
+    "/v1/import/canonical-ndjson",
+    bodyLimit({ maxSize: MAX_CANONICAL_IMPORT_BODY_BYTES, onError: importTooLarge }),
+    async (c) => {
+      const dual = rejectDualCredentials(c.req.raw.headers);
+      if (!dual.ok) return c.json({ error: dual.error }, dual.status);
+      const rawAuthHeader = c.req.header("authorization");
+      const rawWriteKeyHeader = c.req.header("x-write-key");
+      if (rawAuthHeader !== undefined && rawWriteKeyHeader !== undefined) {
+        return c.json({ error: "dual_credentials_rejected" }, 400);
+      }
+
+      let workspaceId: string | undefined;
+
+      if (rawWriteKeyHeader !== undefined || rawAuthHeader?.toLowerCase().startsWith("basic ")) {
+        const key = rawWriteKeyHeader !== undefined
+          ? rawWriteKeyHeader.trim()
+          : Buffer.from(rawAuthHeader!.slice(6), "base64").toString("utf8").split(":")[0]?.trim();
+        if (!key) return c.json({ error: "unauthorized" }, 401);
+        const keyAuth = await authenticateHttpWriteKeyForImport(c, key);
+        if (!keyAuth.ok) return keyAuth.response;
+        workspaceId = keyAuth.workspaceId;
+      } else {
+        const adminAuth = await resolveAdminCaller(c);
+        if (adminAuth.ok) {
+          if (adminAuth.principal.localRole === "read_only") {
+            return c.json({ error: "forbidden" }, 403);
+          }
+          const resolveImportAdminWorkspace = async (): Promise<
+            { readonly ok: true; readonly workspaceId: string } | { readonly ok: false; readonly res: Response }
+          > => {
+            if (adminAuth.principal.allowedTenantIds !== "all") {
+              const target = await resolveV1WorkspaceHeaderOrQuery(c, adminAuth.principal, true);
+              return target.ok ? { ok: true, workspaceId: target.workspaceId! } : target;
+            }
+            const extraRefs: string[] = [];
+            for (const h of ["x-archway-workspace", "x-archway-workspace-id", "x-workspace-id"] as const) {
+              const rawVal = c.req.header(h);
+              if (rawVal === undefined) continue;
+              if (!rawVal.trim()) {
+                return {
+                  ok: false,
+                  res: c.json({ error: { code: "WORKSPACE_CONFLICT", message: `${h} header must not be empty` } }, 400),
+                };
+              }
+              extraRefs.push(rawVal.trim());
+            }
+            for (const q of [...(c.req.queries("workspace") ?? []), ...(c.req.queries("workspace_id") ?? [])]) {
+              if (!q.trim()) {
+                return {
+                  ok: false,
+                  res: c.json({ error: { code: "WORKSPACE_CONFLICT", message: "workspace query parameter must not be empty" } }, 400),
+                };
+              }
+              extraRefs.push(q.trim());
+            }
+            if (extraRefs.length === 0) {
+              return {
+                ok: false,
+                res: c.json(
+                  { error: { code: "WORKSPACE_REQUIRED", message: "Provide target workspace via X-Archway-Workspace header or workspace query parameter" } },
+                  400,
+                ),
+              };
+            }
+            const normalizedRefs = extraRefs.map((r) => normalizeUuidLower(r) ?? r);
+            if (new Set(normalizedRefs).size > 1) {
+              return {
+                ok: false,
+                res: c.json(
+                  { error: { code: "WORKSPACE_CONFLICT", message: "Workspace headers and query parameters must match" } },
+                  400,
+                ),
+              };
+            }
+            const ws = await resolveWorkspaceByRef(deps, extraRefs[0]!);
+            if (!ws) return { ok: false, res: c.json({ error: "not_found" }, 404) };
+            return { ok: true, workspaceId: ws.id };
+          };
+          const target = await resolveImportAdminWorkspace();
+          if (!target.ok) return target.res;
+          workspaceId = target.workspaceId;
+        } else if (adminAuth.response.status === 401) {
+          const bearer = extractBearerToken(c.req.raw.headers);
+          if (!bearer) return adminAuth.response;
+          const keyAuth = await authenticateHttpWriteKeyForImport(c, bearer);
+          if (!keyAuth.ok) return keyAuth.response;
+          workspaceId = keyAuth.workspaceId;
+        } else {
+          return adminAuth.response;
+        }
+      }
+
+      const dryRunParsed = parseDryRunFlag(c);
+      if (!dryRunParsed.ok) {
+        return c.json({ error: "invalid_query", message: "dryRun must be 1, 0, true, or false" }, 400);
+      }
+
+      const rawBody = await c.req.text();
+      const parsedBody = parseCanonicalImportRequestBody(c.req.header("content-type"), rawBody);
+      if (!parsedBody.ok) {
+        return c.json(
+          {
+            error: parsedBody.error,
+            message: parsedBody.message,
+            ...(parsedBody.maxRecords !== undefined ? { max_records: parsedBody.maxRecords } : {}),
+          },
+          parsedBody.status,
+        );
+      }
+
+      const summary = await importCanonicalItems(deps, parsedBody.items, {
+        workspaceId,
+        dryRun: dryRunParsed.dryRun,
+      });
+      return c.json(summary, 200);
+    },
+  );
+  app.all("/v1/import/canonical-ndjson", (c) => c.json({ error: "method_not_allowed" }, 405));
+  app.all("/v1/import", (c) => c.json({ error: "not_found" }, 404));
+  app.all("/v1/import/*", (c) => c.json({ error: "not_found" }, 404));
 
   const { flushPendingLinkClicks } = mountPublicLinkRoutes(app, deps);
   app.get("/metrics", async (c) => {
@@ -1026,6 +1234,14 @@ export function createApp(deps: Deps) {
       return undefined;
     }
   };
+  /** The answer of the per-source allowance of the minute. An over-cap request is answered 429 and stores no event. */
+  const refused = (c: Context<Env>, gate: { ok: boolean; retryAfterSec: number }): Response | undefined =>
+    gate.ok ? undefined : c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
+  /** The answer that a collection route gives after its step: the result of the slot that the middleware took when it found the source. */
+  const admit = (c: Context<Env>): Response | undefined => {
+    if (!c.var.slot) throw new Error("the middleware took no slot for a collection route");
+    return refused(c, c.var.slot);
+  };
   pub.use("*", bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge }));
   const sourceLimiter = new SourceRateLimiter();
   pub.use("*", async (c, next) => {
@@ -1054,20 +1270,22 @@ export function createApp(deps: Deps) {
     let source: SourceRow | undefined;
     let preloadedPlan: PreloadedTrackingPlan | undefined;
     if (!deps.ingressGuard && c.req.method === "POST") {
-      const [authRow] = await deps.db
-        .select({
-          source: sources,
-          planId: trackingPlans.id,
-          planVersion: trackingPlans.version,
-          planMode: trackingPlans.enforcementMode,
-          planRules: trackingPlans.rulesJson,
-        })
-        .from(sources)
-        .leftJoin(
-          trackingPlans,
-          and(eq(trackingPlans.workspaceId, sources.workspaceId), sql`${trackingPlans.status} = 'active'`),
-        )
-        .where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt)));
+      const [authRow] = await runWithSystemScope(() =>
+        deps.db
+          .select({
+            source: sources,
+            planId: trackingPlans.id,
+            planVersion: trackingPlans.version,
+            planMode: trackingPlans.enforcementMode,
+            planRules: trackingPlans.rulesJson,
+          })
+          .from(sources)
+          .leftJoin(
+            trackingPlans,
+            and(eq(trackingPlans.workspaceId, sources.workspaceId), sql`${trackingPlans.status} = 'active'`),
+          )
+          .where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt))),
+      );
       source = authRow?.source;
       if (authRow) {
         preloadedPlan = {
@@ -1078,7 +1296,9 @@ export function createApp(deps: Deps) {
         };
       }
     } else {
-      const [row] = await deps.db.select().from(sources).where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt)));
+      const [row] = await runWithSystemScope(() =>
+        deps.db.select().from(sources).where(and(eq(sources.keyHash, sha256Hex(key)), isNull(sources.disabledAt))),
+      );
       source = row;
     }
     if (!source || (source.kind !== "http" && source.kind !== "pixel")) return c.json({ error: "unauthorized" }, 401);
@@ -1088,12 +1308,22 @@ export function createApp(deps: Deps) {
       // body with the key in it and no credentials, which needs no preflight.
       c.header("access-control-allow-origin", "*");
     }
-    const gate = await sourceLimiter.take(deps.db, source.id, source.rateLimitPerMinute, nowOf(deps));
-    if (gate.disabled) return c.json({ error: "unauthorized" }, 401);
-    if (!gate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
-    c.set("source", source);
-    if (preloadedPlan) c.set("preloadedPlan", preloadedPlan);
-    await next();
+    const resolvedSource = source;
+    return runWithWorkspaceScope(resolvedSource.workspaceId, async () => {
+      // The slot is taken here for every route, directly after the source is found, as on main: two requests that overlap take their slots in the order in which their sources were found.
+      const gate = await sourceLimiter.take(deps.db, resolvedSource.id, resolvedSource.rateLimitPerMinute, nowOf(deps));
+      if (gate.disabled) return c.json({ error: "unauthorized" }, 401);
+      c.set("source", resolvedSource);
+      if (preloadedPlan) c.set("preloadedPlan", preloadedPlan);
+      if (c.req.method === "POST" && collectionPathSet.has(c.req.path)) {
+        // A collection route keeps the result and answers after its step has recorded what the request states.
+        c.set("slot", gate);
+      } else {
+        const limited = refused(c, gate);
+        if (limited) return limited;
+      }
+      await next();
+    });
   });
   const trustProxy = deps.trustProxy === true;
   const enginePreAuthLimiter = new MemoryRateLimiter();
@@ -1144,20 +1374,34 @@ export function createApp(deps: Deps) {
     return { kept, dropped };
   };
 
+  // A collection route records what its messages state, then answers with the allowance of its source (the middleware took the slot when it found the source, as on main), then runs the code that it always ran:
+  // an over-cap request answers 429 and stores no event, and the body is validated last. The step reads the body as received with its own guarded reads and never changes the answer (it can only fail with 503 when its database work fails). The code after `admit` is main's.
+  const attribute = (c: Context<Env>, read: () => { events: unknown[]; consent?: unknown; sentAt?: string; timeBad?: boolean }, reqMeta: { ip?: string; userAgent?: string; origin?: string }) => {
+    let found: ReturnType<typeof read> = { events: [] };
+    try { found = read(); } catch { /* the step reads nothing of a body that cannot be read */ }
+    return attributeRequest(deps, c.var.source, found.events, { ...reqMeta, ...(found.sentAt !== undefined ? { sentAt: found.sentAt } : {}) }, found.consent, found.timeBad);
+  };
   const handleTrack = async (c: Context<Env>) => {
     const body = await readJson(c);
+    const reqMeta = meta(c);
+    await attribute(c, () => ({ events: !body || typeof body !== "object" ? [] : "event" in body && body.event !== null && typeof body.event === "object" ? [body.event] : [body] }), reqMeta);
+    const limited = admit(c);
+    if (limited) return limited;
     if (!body || typeof body !== "object") return c.json({ error: "invalid_json" }, 400);
     const messages = "event" in body && body.event !== null && typeof body.event === "object"
       ? applyBatchIntegrations([body.event], "integrations" in body ? body.integrations : undefined)
       : [body];
-    const reqMeta = meta(c);
     const { kept, dropped } = filterWithIngressGuard(c.var.source, messages, reqMeta);
     if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
     const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta, undefined, c.var.preloadedPlan));
     return c.json(s.body, s.status);
   };
   const handleBatch = async (c: Context<Env>) => {
-    const body = BatchBody.safeParse(await readJson(c));
+    const raw = await readJson(c);
+    await attribute(c, () => readBatch(raw), meta(c));
+    const limited = admit(c);
+    if (limited) return limited;
+    const body = BatchBody.safeParse(raw);
     if (!body.success) return c.json({ error: "invalid_batch", detail: `events must be an array of 1 to ${MAX_BATCH_EVENTS}` }, 400);
     if (c.var.source.name === SHOPIFY_PIXEL_SOURCE_NAME && body.data.events.length > SHOPIFY_PIXEL_MAX_BATCH_EVENTS) {
       return c.json({ error: "invalid_batch", detail: `events must be an array of 1 to ${SHOPIFY_PIXEL_MAX_BATCH_EVENTS}` }, 400);
@@ -1170,9 +1414,12 @@ export function createApp(deps: Deps) {
   };
   const handleTyped = (type: "identify" | "page" | "screen" | "group" | "alias" | "consent", eventName: string, prefix: string) => async (c: Context<Env>) => {
     const body = (await readJson(c)) as Record<string, unknown> | undefined;
+    const reqMeta = meta(c);
+    await attribute(c, () => ({ events: !body || typeof body !== "object" ? [] : [{ ...body, type, event_name: eventName, event_id: eventIdOf(body, prefix) }] }), reqMeta);
+    const limited = admit(c);
+    if (limited) return limited;
     if (!body || typeof body !== "object") return c.json({ error: "invalid_json" }, 400);
     const raw = { ...body, type, event_name: eventName, event_id: eventIdOf(body, prefix) };
-    const reqMeta = meta(c);
     const { kept, dropped } = filterWithIngressGuard(c.var.source, [raw], reqMeta);
     if (kept.length === 0) return c.json({ accepted: 0, rejected: 0, dropped: dropped.length, results: dropped }, 202);
     const s = summarize(await ingestRaw(deps, c.var.source, kept, reqMeta, undefined, c.var.preloadedPlan));
@@ -1196,6 +1443,7 @@ export function createApp(deps: Deps) {
   pub.post("/a", handleTyped("alias", "alias", "alias"));
   pub.post("/consent", handleTyped("consent", "consent_updated", "consent"));
   const collectionPaths = pub.routes.filter((r) => r.method === "POST").map((r) => "/v1" + r.path);
+  const collectionPathSet = new Set(collectionPaths);
   mountPubLinkRoutes(pub, deps);
   const webhookLimiter = new MemoryRateLimiter();
   app.post("/v1/sources/webhooks/:provider/:sourceId", async (c) => {
@@ -1210,17 +1458,25 @@ export function createApp(deps: Deps) {
     const verified = await authenticateWebhook(deps, provider, sourceId, c.req.raw.headers, raw, now);
     if (!verified) return unauthorized();
     const { source, payload, occurredAt } = verified;
-    const slot = await sourceLimiter.take(deps.db, source.id, source.rateLimitPerMinute, nowOf(deps));
-    if (slot.disabled) return unauthorized();
-    if (!slot.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(slot.retryAfterSec) });
-    const mapped = mapWebhook(provider, c.req.header("x-shopify-topic") ?? "", payload, occurredAt, source.id, source.defaultConsentScope);
-    if (!mapped) return c.json({ error: "invalid_webhook" }, 400);
-    if (mapped === "ignored") return c.json({ status: "ignored" }, 202);
-    const { kept, dropped } = filterWithIngressGuard(source, [mapped.event], meta(c));
-    if (dropped.length) return c.json(dropped[0]!, 202);
-    const [result] = await ingestRaw(deps, { ...source, defaultConsentScope: mapped.scope }, kept, {});
-    if (!result || result.status === "rejected") return c.json({ error: "invalid_event" }, 400);
-    return c.json(result.status === "duplicate" ? { ...result, status: "deduplicated" } : result, 202);
+    return runWithWorkspaceScope(source.workspaceId, async () => {
+      // The slot is taken here, directly after the authentication, as on main. What the webhook states is recorded before the answer: an over-cap webhook answers 429 and stores no event, and its statements stay.
+      const slot = await sourceLimiter.take(deps.db, source.id, source.rateLimitPerMinute, nowOf(deps));
+      if (slot.disabled) return unauthorized();
+      // The mapper runs here in a guard of its own, and runs again below as it always did, after the answer of the slot.
+      let read: ReturnType<typeof mapWebhook> | undefined;
+      try { read = mapWebhook(provider, c.req.header("x-shopify-topic") ?? "", payload, occurredAt, source.id, source.defaultConsentScope); } catch { /* the step reads nothing of a body that the mapper cannot read */ }
+      // The body is read as a post of the engine route is: the orders and checkouts that it names, every identity value, its own consent and the consent of its cart, besides the event that the mapper makes of it.
+      await attributeWebhook(deps, source, { provider, topic: c.req.header("x-shopify-topic") ?? "", payload, raw, mapped: read && read !== "ignored" ? { event: read.event, scope: read.scope } : undefined, now, occurredAt });
+      if (!slot.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(slot.retryAfterSec) });
+      const mapped = mapWebhook(provider, c.req.header("x-shopify-topic") ?? "", payload, occurredAt, source.id, source.defaultConsentScope);
+      if (!mapped) return c.json({ error: "invalid_webhook" }, 400);
+      if (mapped === "ignored") return c.json({ status: "ignored" }, 202);
+      const { kept, dropped } = filterWithIngressGuard(source, [mapped.event], meta(c));
+      if (dropped.length) return c.json(dropped[0]!, 202);
+      const [result] = await ingestRaw(deps, { ...source, defaultConsentScope: mapped.scope }, kept, {});
+      if (!result || result.status === "rejected") return c.json({ error: "invalid_event" }, 400);
+      return c.json(result.status === "duplicate" ? { ...result, status: "deduplicated" } : result, 202);
+    });
   });
 
   app.post("/v1/sources/engine", bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge }), async (c) => {
@@ -1233,21 +1489,31 @@ export function createApp(deps: Deps) {
     const topic = c.req.header("x-shopify-topic")?.toLowerCase() ?? "";
     const unauthorized = () => c.json({ error: "unauthorized" }, 401);
     if (!shop) return unauthorized();
-    const [row] = await deps.db.select({ source: sources }).from(sources).innerJoin(workspaces, eq(workspaces.id, sources.workspaceId))
-      .where(and(eq(workspaces.shopDomain, shop), eq(sources.kind, "engine"), isNull(sources.disabledAt), isNotNull(sources.hmacSecretSealed))).limit(1);
+    const [row] = await runWithSystemScope(() =>
+      deps.db.select({ source: sources }).from(sources).innerJoin(workspaces, eq(workspaces.id, sources.workspaceId))
+        .where(and(eq(workspaces.shopDomain, shop), eq(sources.kind, "engine"), isNull(sources.disabledAt), isNotNull(sources.hmacSecretSealed))).limit(1),
+    );
     if (!row?.source.hmacSecretSealed || !verifyShopifyHmac(raw, c.req.header("x-shopify-hmac-sha256"), unseal(row.source.hmacSecretSealed, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys }))) return unauthorized();
     const source = row.source;
-    const shopGate = engineShopLimiter.take(`engine:shop:${source.workspaceId}:${shop}`, ENGINE_RATE_LIMIT_PER_MIN, nowMs);
-    if (!shopGate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(shopGate.retryAfterSec) });
-    if (!(ENGINE_TOPICS as readonly string[]).includes(topic)) return c.json({ status: "ignored", topic });
     const now = nowOf(deps);
-    let payload: unknown;
-    try { payload = JSON.parse(raw); } catch { return c.json(await recordEngineRejection(deps, source, topic, now, "invalid_json", "invalid_json")); }
-    const stale = replayWindowProblem(payload, now, deps.engineReplayWindowMs ?? DEFAULT_REPLAY_WINDOW_MS);
-    if (stale) return c.json(await recordEngineRejection(deps, source, topic, now, "replay_window", stale, extractEngineIds(topic, payload)));
-    // Rejections answer 2xx on purpose: the engine retries every non-2xx for days, and a payload that does not map will not map next time either.
-    const outcome = await ingestEnginePayload(deps, source, topic, payload, now);
-    return outcome.accepted ? c.json(outcome.result, 202) : c.json(outcome.rejection);
+    return runWithWorkspaceScope(source.workspaceId, async () => {
+      // The slot of the shop is taken here, directly after the authentication, where main takes it: two posts that overlap at the limit take their slots in the order in which they were authenticated, and the step
+      // (which awaits the database) cannot change which of them is admitted. The result is kept and answered after the step.
+      const shopGate = engineShopLimiter.take(`engine:shop:${source.workspaceId}:${shop}`, ENGINE_RATE_LIMIT_PER_MIN, nowMs);
+      // The body is signed, so the step reads it here: what it states and names is recorded whatever the mapper makes of it (see engineRequestMessage). An over-limit post
+      // still answers 429, and its statements stay. Everything below the limit is the code that always ran.
+      const message = (ENGINE_TOPICS as readonly string[]).includes(topic) ? engineRequestMessage(deps, source, topic, raw, now) : undefined;
+      if (message) await recordAttribution(deps, source, [message]);
+      if (!shopGate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(shopGate.retryAfterSec) });
+      if (!(ENGINE_TOPICS as readonly string[]).includes(topic)) return c.json({ status: "ignored", topic });
+      let payload: unknown;
+      try { payload = JSON.parse(raw); } catch { return c.json(await recordEngineRejection(deps, source, topic, now, "invalid_json", "invalid_json")); }
+      const stale = replayWindowProblem(payload, now, deps.engineReplayWindowMs ?? DEFAULT_REPLAY_WINDOW_MS);
+      if (stale) return c.json(await recordEngineRejection(deps, source, topic, now, "replay_window", stale, extractEngineIds(topic, payload)));
+      // Rejections answer 2xx on purpose: the engine retries every non-2xx for days, and a payload that does not map will not map next time either.
+      const outcome = await ingestEnginePayload(deps, source, topic, payload, now);
+      return outcome.accepted ? c.json(outcome.result, 202) : c.json(outcome.rejection);
+    });
   });
 
   if (deps.cdpEnabled) {
@@ -1276,10 +1542,14 @@ export function createApp(deps: Deps) {
   app.get(settingsPath, async (c) => {
     c.header("cache-control", "no-store");
     const apiKey = c.req.param("writeKey");
-    const [source] = await deps.db.select({ id: sources.id, limit: sources.rateLimitPerMinute }).from(sources)
-      .where(and(eq(sources.kind, "pixel"), eq(sources.keyHash, sha256Hex(apiKey)), isNull(sources.disabledAt)));
+    const [source] = await runWithSystemScope(() =>
+      deps.db.select({ id: sources.id, workspaceId: sources.workspaceId, limit: sources.rateLimitPerMinute }).from(sources)
+        .where(and(eq(sources.kind, "pixel"), eq(sources.keyHash, sha256Hex(apiKey)), isNull(sources.disabledAt))),
+    );
     if (!source) return c.json({ error: "unauthorized" }, 401);
-    const gate = await sourceLimiter.take(deps.db, source.id, source.limit, nowOf(deps));
+    const gate = await runWithWorkspaceScope(source.workspaceId, () =>
+      sourceLimiter.take(deps.db, source.id, source.limit, nowOf(deps)),
+    );
     if (gate.disabled) return c.json({ error: "unauthorized" }, 401);
     if (!gate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
     return c.json({ integrations: { "Segment.io": { apiKey } }, metrics: { sampleRate: 0 } });
@@ -1434,11 +1704,22 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!principal) {
       return c.json({ error: "unauthorized" }, 401);
     }
+    const wsRef = c.req.param("ws");
     if (principal.allowedTenantIds === "all") {
+      if (wsRef) {
+        if (UUID_RE.test(wsRef)) {
+          await runWithWorkspaceScope(normalizeUuidLower(wsRef)!, () => next());
+          return;
+        }
+        const w = await workspaceOf(wsRef);
+        if (w) {
+          await runWithWorkspaceScope(w.id, () => next());
+          return;
+        }
+      }
       await next();
       return;
     }
-    const wsRef = c.req.param("ws");
     if (!wsRef) return c.json({ error: "forbidden" }, 403);
 
     if (UUID_RE.test(wsRef)) {
@@ -1465,7 +1746,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
         });
         if (conflict) return conflict;
       }
-      await next();
+      await runWithWorkspaceScope(wsLower, () => next());
       return;
     }
 
@@ -1479,7 +1760,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       slug: w.slug,
     });
     if (conflict) return conflict;
-    await next();
+    await runWithWorkspaceScope(w.id, () => next());
   };
 
   admin.use("/workspaces/:ws", guardWorkspaceRequest);
@@ -1521,7 +1802,9 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     }
     const b = z.object({ slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,62}$/), name: z.string().min(1), shop_domain: z.string().optional() }).safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
-    const [w] = await deps.db.insert(workspaces).values({ slug: b.data.slug, name: b.data.name, shopDomain: b.data.shop_domain?.toLowerCase() ?? null }).onConflictDoNothing().returning();
+    const [w] = await runWithSystemScope(() =>
+      deps.db.insert(workspaces).values({ slug: b.data.slug, name: b.data.name, shopDomain: b.data.shop_domain?.toLowerCase() ?? null }).onConflictDoNothing().returning(),
+    );
     return w ? c.json(w, 201) : c.json({ error: "conflict" }, 409);
   });
   admin.get("/workspaces", async (c) => {
@@ -1530,10 +1813,12 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (principal.allowedTenantIds !== "all") {
       if (principal.allowedTenantIds.length === 0) return c.json([]);
       return c.json(
-        await deps.db.select().from(workspaces).where(inArray(workspaces.id, [...principal.allowedTenantIds])),
+        await runWithSystemScope(() =>
+          deps.db.select().from(workspaces).where(inArray(workspaces.id, [...principal.allowedTenantIds])),
+        ),
       );
     }
-    return c.json(await deps.db.select().from(workspaces));
+    return c.json(await runWithSystemScope(() => deps.db.select().from(workspaces)));
   });
 
   admin.get("/workspaces/:ws/tracking-plans", async (c) => {
@@ -1794,8 +2079,15 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const config = adapter.configSchema.parse(d.config);
     const mapped = adapter.map(event, { config, testMode, now });
     if (mapped.kind === "skip") return c.json({ decision: { kind: "skipped", reason: mapped.reason } });
+    const fence = resolveShadowFence(deps.shadowFence);
+    const fenced = isDestinationFenced(d.type, fence);
     let credentials: Record<string, string>;
-    try { credentials = await deps.credentials.get({ workspaceId: w.id, destinationId: d.id, type: d.type, ref: d.credentialRef, keys: adapter.credentialKeys }); } catch (e) { return c.json({ decision, error: "missing_credentials", detail: (e as Error).message }, 424); }
+    try {
+      credentials = await deps.credentials.get({ workspaceId: w.id, destinationId: d.id, type: d.type, ref: d.credentialRef, keys: adapter.credentialKeys });
+    } catch (e) {
+      if (fenced) credentials = {};
+      else return c.json({ decision, error: "missing_credentials", detail: (e as Error).message }, 424);
+    }
     const scrub = makeScrubber([
       ...Object.values(credentials),
       event.traits.email,
@@ -1808,6 +2100,24 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       event.identity.user_id ?? undefined,
       event.context.ip ?? undefined,
     ]);
+    if (fenced) {
+      const summary: Record<string, unknown> = {
+        shadow_mode: true,
+        source: "test_send",
+        workspace_id: w.id,
+        destination_id: d.id,
+        destination_name: d.name,
+        destination_type: d.type,
+        test_mode: testMode,
+        batch_size: 1,
+        events: [{ event_id: event.event_id, vendor_event_name: mapped.vendorEventName, match_inputs: mapped.matchInputs }],
+        recorded_at: now.toISOString(),
+      };
+      const record = fence.shadowSinkUrl
+        ? (await sendShadowSinkSummary({ baseUrl: fence.shadowSinkUrl, destinationKind: d.type, payload: summary, fetchImpl: deps.fetch })).record
+        : buildDryRunHttpRecord(d.type, summary);
+      return c.json({ decision, test_mode: testMode, dry_run: true, vendor_event: mapped.vendorEventName, match_inputs: mapped.matchInputs, http: scrubDeep([record], scrub), outcomes: [{ ok: true }] });
+    }
     const sent = await adapter.send([{ eventId: event.event_id, item: mapped.item, matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName }], { config, credentials, testMode, fetch: deps.fetch, now });
     const outcomes = sent.outcomes.map((o) => (o.ok ? { ok: true } : { ok: false, class: adapter.classify(o.error), message: scrub(o.error.message), status: o.error.status ?? null }));
     return c.json({ decision, test_mode: testMode, dry_run: !!sent.dryRun, vendor_event: mapped.vendorEventName, match_inputs: mapped.matchInputs, http: scrubDeep(sent.http, scrub), outcomes });
@@ -2081,6 +2391,20 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
     return handleConfigV1Validate(c, deps, w.id);
+  });
+  // The attribution app's read of the cart facts of paid orders (order-attribution.ts). Nothing else reads them.
+  admin.get("/workspaces/:ws/order-attribution", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const q = c.req.query();
+    const limit = parseQueryInt(q.limit, { min: 1, max: 500 });
+    if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 500" }, 400);
+    const from = q.from === undefined ? undefined : new Date(q.from);
+    const to = q.to === undefined ? undefined : new Date(q.to);
+    if ((from && Number.isNaN(from.getTime())) || (to && Number.isNaN(to.getTime()))) return c.json({ error: "invalid_query", detail: "from and to must be ISO timestamps" }, 400);
+    const page = await listOrderAttribution(deps, w.id, { from, to, cursor: q.cursor, limit: limit.value });
+    if (!page) return c.json({ error: "invalid_query", detail: "cursor is not one this endpoint issued" }, 400);
+    return c.json(page);
   });
   admin.get("/workspaces/:ws/config", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
