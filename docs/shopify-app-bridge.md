@@ -40,6 +40,17 @@ for an earlier installation.
 A `200` is final, including `duplicate`, `ignored` and a recorded mapping rejection (see `engine-rejections`). Limits
 apply per shop, through the source's `rate_limit_per_minute`.
 
+## Order attribution
+
+A paid order also gets its attribution fact, by the same step as an order on the engine route (see `engine-source.md`).
+The fact is read from the cart attributes `__archway_consent`, `__archway_cid`, `__archway_touches` and
+`__archway_click_ids`. The touches and their ad ids need `analytics` consent. The click ids need `marketing` consent.
+
+The step runs after the order is stored. When it fails, the answer is `503 {"error":"retry"}` and the order stays. The
+app sends the order again, which answers `duplicate` and records the fact. An order that is paid long after it was placed
+has its fact too, because the bridge does not check the order's own date. A customer redaction deletes the facts of the
+customer's orders and refuses those orders for good. A shop redaction deletes every fact of the shop.
+
 ## Web pixel
 
 `provision` answers `pixel.publishableKey` and `pixel.lastEventAt`. The key is the same on every call and writes only to
@@ -64,7 +75,8 @@ The key takes only what the pixel sends: the Shopify customer events `page_viewe
 Email, first name and last name are stored only under `marketing` consent. Phone and postal address, country included,
 are never stored. This also holds for a purchase merged from an order and a checkout, and for its refunds. From the pixel
 source only the fields that Shopify's customer events convert to are kept, without a customer ID. For both sources, page
-addresses keep only campaign and click parameters. Email addresses and long keys in a page path, and email addresses in a
+addresses keep only campaign, ad and click parameters. Ad parameters (`ad_id`, `fbadid`, `tw_adid`, `adset_id`,
+`campaign_id`, `placement`, `utm_id`) need `analytics` consent and click parameters need `marketing`. Email addresses and long keys in a page path, and email addresses in a
 title, are replaced with `redacted`. Customer and order IDs stay under `analytics`, so erasure can find the person.
 
 An order without consent still holds its order number and ID (inside the event ID), amounts, currency and items. It also

@@ -367,6 +367,18 @@ describe("Shopify web pixel", () => {
       }
     });
 
+    it("keeps ad ids in a page address and a referrer at analytics and marketing, click ids at marketing only, and neither when refused", async () => {
+      const ads = "ad_id=1&fbadid=2&tw_adid=3&adset_id=4&campaign_id=5&placement=feed&utm_id=6";
+      const address = `https://shop.example.com/?utm_source=mail&${ads}&gclid=7&sid=8`;
+      for (const [scope, kept] of [["marketing", `&${ads}&gclid=7`], ["analytics", `&${ads}`], ["denied", ""]] as const) {
+        const s = await store(false);
+        await send(s.key, [visit(scope, { context: { document: { location: { href: address }, referrer: address } } })]);
+        const [row] = await events(s.shopId);
+        const expected = `https://shop.example.com/?utm_source=mail${kept}`;
+        assert.deepEqual([row!.payload.context.page_url, row!.payload.context.referrer], [expected, expected], scope);
+      }
+    });
+
     it("drops contact details from a search, a page address and unknown fields", async () => {
       const s = await store(false);
       await send(s.key, [

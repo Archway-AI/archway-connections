@@ -13,7 +13,7 @@ import { SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
 import { currentRlsScope, runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
-import { deliveries, destinations, erasureReceipts, events, sources, workspaces } from "./db/schema.ts";
+import { deliveries, destinations, erasureReceipts, events, orderAttribution, sources, workspaces } from "./db/schema.ts";
 import { pruneAttribution, refuseErasedEvents } from "./order-attribution.ts";
 import { DEFAULT_REPLAY_WINDOW_MS } from "./sources/engine.ts";
 import { errorFacts, errorLabel } from "./safe-error.ts";
@@ -854,6 +854,8 @@ export async function eraseOrders(deps: Deps, workspaceId: string, orderIds: rea
         ...orderIds.map((orderId) => ({ eventId: "", orderId })),
         ...matched,
       ]);
+      // The refusal hides a copy that arrives later. The fact itself names the order and holds the visitor, so it goes with the order.
+      await tx.db.delete(orderAttribution).where(and(eq(orderAttribution.workspaceId, workspaceId), inArray(orderAttribution.orderId, [...orderIds])));
       if (eventIds.length) {
         await record?.(tx, { personKeys: [], eventIds });
         await deleteLogRows(tx, workspaceId, eventIds, match!);

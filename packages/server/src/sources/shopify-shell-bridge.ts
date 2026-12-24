@@ -15,6 +15,7 @@ import { MemoryRateLimiter } from "../ratelimit.ts";
 import type { SourceRateLimiter } from "../ratelimit.ts";
 import { errorFacts } from "../safe-error.ts";
 import { newWriteKey, seal, unseal } from "../secrets.ts";
+import { attributeEnginePost } from "../order-attribution.ts";
 import { ingestEnginePayload } from "./engine-ingest.ts";
 import { exportCustomerData } from "../lifecycle.ts";
 import type { CustomerRedaction } from "./shopify-shell-erasure.ts";
@@ -254,7 +255,7 @@ async function storeOrder(deps: Deps, limiter: SourceRateLimiter, input: z.infer
     const slot = await limiter.take(deps.db, bound.source.id, bound.source.rateLimitPerMinute, nowOf(deps));
     if (!slot.disabled && !slot.ok) return { limited: slot.retryAfterSec };
     if (!parsedObject(input.body)) throw new Refusal(400, "invalid_order_body");
-    return retryDeadlock(() => inTransaction(deps, async (tx) => {
+    const answer = await retryDeadlock(() => inTransaction(deps, async (tx) => {
       // Parsed for each attempt: the fields removed below are needed again if the transaction runs a second time.
       const payload = parsedObject(input.body)!;
       // Shared locks: an uninstall or a redaction waits for this event, and an event after either one sees it.
@@ -278,6 +279,10 @@ async function storeOrder(deps: Deps, limiter: SourceRateLimiter, input: z.infer
       }
       return { body: outcome.accepted ? outcome.result : outcome.rejection };
     }));
+    // After the commit: the checks above have passed, and no lock of the order is held that an erasure could wait for. When this fails the answer is 503, the order stays, and the app sends it again.
+    // The bridge judges freshness by its own signature, so an order that was paid long after it was placed has its fact too.
+    if (input.topic === "orders/paid") await attributeEnginePost(deps, bound.source, input.topic, input.body, nowOf(deps), Infinity);
+    return answer;
   });
 }
 

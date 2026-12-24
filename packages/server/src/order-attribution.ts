@@ -19,6 +19,7 @@
 //   addition to the event that its mapper makes; for another provider it links the order or checkout of the mapper's event to every identity value of the body.
 //   A shopper's refusal travels, a closure stays. A refusal or an erasure of any key of a chain of links hides every order of the chain. A closure that the system writes for one order stays with that order.
 //   Prune leaves a closure. Prune removes rows and nothing else. Before it empties or removes a fact it writes a closure for that order, so an order that prune removed cannot come back.
+//   An erasure of named orders (eraseOrders) deletes their facts, after it has refused the orders for good.
 //   No changed answer. The step changes no answer of a route, except 503 when its own database work fails.
 //   Three rules for what the step reads. (1) A statement is read loosely and a fact strictly: a message that fails the full parse is still read, from fields that attribution reads and that cannot fail
 //   (the event id, the type, the times, the instance and user ids, the traits `email` and `phone`, the event's own consent, the order, checkout and previous ids), and a copy writes a fact only when the
@@ -57,7 +58,8 @@ import type { RequestMeta, SourceRow } from "./ingest.ts";
 import { erasureGuardsForKeys, erasureHashOf } from "./lifecycle.ts";
 import { errorFacts, isTransient } from "./safe-error.ts";
 import type { CartAttributes } from "./sources/cart-attributes.ts";
-import { DEFAULT_REPLAY_WINDOW_MS, engineBody, engineEventFrom, ENGINE_TOPICS, identityValuesOfReadings, replayWindowProblem, SIGNED_TOPICS } from "./sources/engine.ts";
+import { mapEnginePayload } from "./sources/engine-ingest.ts";
+import { DEFAULT_REPLAY_WINDOW_MS, engineBody, ENGINE_TOPICS, identityValuesOfReadings, replayWindowProblem, SIGNED_TOPICS } from "./sources/engine.ts";
 import type { IdentityValues, OldReading } from "./sources/engine.ts";
 
 const RANK: Record<ConsentScope, number> = { denied: 0, unknown: 1, analytics: 2, marketing: 3 };
@@ -675,7 +677,7 @@ const oldReadingOf = (deps: Deps): OldReading => (deps.attributionBreak === "sha
  * Only a copy that maps, parses and lies inside the replay window may write the fact of its order, and a stale body is not mapped. Whatever fails here (a body that is not JSON, a mapper that throws on a
  * hostile body) makes the copy write no fact; what the body states and names is still read. Undefined when the body states and names nothing. Never throws.
  */
-export function engineRequestMessage(deps: Deps, source: SourceRow, topic: string, raw: string, now: Date): Message | undefined {
+function engineRequestMessage(deps: Deps, source: SourceRow, topic: string, raw: string, now: Date, replayWindowMs: number): Message | undefined {
   let readings: unknown[];
   testReading.oneForm = deps.attributionBreak === "numbers";
   try { readings = bodyReadings(raw); } catch { return undefined; }
@@ -685,8 +687,8 @@ export function engineRequestMessage(deps: Deps, source: SourceRow, topic: strin
   const unguarded = deps.attributionBreak === "unguarded";
   // A copy may write the fact of its order only when the mapper of the engine makes a purchase of it: the decision is the mapper's own.
   const factOf = (): boolean => {
-    if (!unguarded && replayWindowProblem(payload, now, deps.engineReplayWindowMs ?? DEFAULT_REPLAY_WINDOW_MS) !== undefined) return false;
-    const mapped = engineEventFrom(topic, payload, now);
+    if (!unguarded && replayWindowProblem(payload, now, replayWindowMs) !== undefined) return false;
+    const mapped = mapEnginePayload(source, topic, payload, now);
     return !!mapped && !("rejected" in mapped) && (mapped.event as { event_name?: unknown }).event_name === "purchase" && parseEvent(mapped.event, defaultsFor(source, {}, deps)).ok;
   };
   const fact = ((): boolean => {
@@ -694,6 +696,15 @@ export function engineRequestMessage(deps: Deps, source: SourceRow, topic: strin
     try { return factOf(); } catch { return false; }
   })();
   try { return engineMessage(topic, readings, source, now, fact, raw, oldReadingOf(deps)); } catch { return undefined; }
+}
+
+/**
+ * Records what a signed post of a store's orders states, names and proves: the one step of the engine route and of the Shopify app bridge. `raw` is the body as the store signed it.
+ * A caller that judges freshness by another signed time than the body's own passes a `replayWindowMs` of Infinity. Never throws but for the database (AttributionPending).
+ */
+export async function attributeEnginePost(deps: Deps, source: SourceRow, topic: string, raw: string, now: Date, replayWindowMs = deps.engineReplayWindowMs ?? DEFAULT_REPLAY_WINDOW_MS): Promise<void> {
+  const message = (ENGINE_TOPICS as readonly string[]).includes(topic) ? engineRequestMessage(deps, source, topic, raw, now, replayWindowMs) : undefined;
+  if (message) await recordAttribution(deps, source, [message]);
 }
 
 /**

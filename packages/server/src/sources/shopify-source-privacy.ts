@@ -1,6 +1,6 @@
 // What the Shopify app's two sources may store. Contact details (email, first and last name) need marketing consent, and
 // phone and postal address are never stored, whatever a pixel or an order sends. Other sources are not touched.
-import { CLICK_ID_QUERY_PARAMS, SHOPIFY_EVENT_ALIASES, type ArchwayEvent, type ConsentScope } from "@archwayai/connections-spec";
+import { AD_ID_QUERY_PARAMS, CLICK_ID_QUERY_PARAMS, SHOPIFY_EVENT_ALIASES, type ArchwayEvent, type ConsentScope } from "@archwayai/connections-spec";
 import { SHOPIFY_PIXEL_SOURCE_NAME, SHOPIFY_SHELL_SOURCE_NAME } from "./shopify-source-names.ts";
 
 const CONTACT_TRAITS = ["email", "first_name", "last_name"] as const;
@@ -68,10 +68,10 @@ export function pixelRefusal(raw: unknown, event: ArchwayEvent): { path: string;
   return null;
 }
 
-/** Campaign and ad click parameters. Any other part of a page address may be an access key or contact details. */
+/** Campaign, ad and ad click parameters, which the consent gate then removes by their own rules. Any other part of a page address may be an access key or contact details. */
 function isAttribution(pair: string): boolean {
   const name = pair.split("=", 1)[0]!.toLowerCase();
-  return (name.startsWith("utm_") || CLICK_ID_QUERY_PARAMS.has(name)) && !/@|%40/.test(pair);
+  return (name.startsWith("utm_") || AD_ID_QUERY_PARAMS.has(name) || CLICK_ID_QUERY_PARAMS.has(name)) && !/@|%40/.test(pair);
 }
 
 const pick = <T extends object>(value: T, keys: readonly string[]): T =>

@@ -25,6 +25,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 - **Profiles (server):** events from the public Shopify app's stores no longer build CDP profiles, also with `CONNECTIONS_CDP_ENABLED=1`. See "Profiles" in `docs/shopify-app-bridge.md`.
 
+### Fixed
+- **Orders from the Shopify app had no attribution fact (server):** a paid order that arrives on `/v1/host/shopify/shell/order-event` now gets its row in `order_attribution`, by the step that the engine route uses. When that step fails the answer is `503` and the order stays, so the app's next try records the fact. A customer redaction deletes the facts of the customer's orders.
+- **Ad ids in the page address of the Shopify pixel (server):** `ad_id`, `fbadid`, `tw_adid`, `adset_id`, `campaign_id` and `placement` were removed from the addresses of a store's pixel at every consent. They now follow the rule of every other source: kept at `analytics` and `marketing`, removed below. `@archwayai/connections-spec` exports the list as `AD_ID_QUERY_PARAMS`.
+
 ## [0.2.0] - 2026-12-13 (`spec`, `sdk`, `destinations` `0.2.0`; `node`, `mcp` `0.1.0`)
 
 ### Added

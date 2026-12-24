@@ -3,8 +3,8 @@
 // that carry an ad id from `page_url` and `referrer`. The other UTM fields and every property of the sender stay.
 import type { ArchwayEvent } from "./event.ts";
 
-// Query parameters that carry an ad or campaign id (matched without case).
-const AD_ID_QUERY_PARAMS = new Set(["ad_id", "fbadid", "tw_adid", "adset_id", "campaign_id", "placement", "utm_id"]);
+/** Query parameters that carry an ad or campaign id (matched without case). They need `analytics`. */
+export const AD_ID_QUERY_PARAMS: ReadonlySet<string> = new Set(["ad_id", "fbadid", "tw_adid", "adset_id", "campaign_id", "placement", "utm_id"]);
 
 function paramName(part: string): string {
   const name = part.split("=", 1)[0]!;

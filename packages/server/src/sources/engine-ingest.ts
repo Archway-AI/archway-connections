@@ -9,6 +9,7 @@ import { engineRejections } from "../db/schema.ts";
 import { defaultsFor, storeEngineEvent } from "../ingest.ts";
 import type { IngestResult, SourceRow } from "../ingest.ts";
 import { engineEventFrom, extractEngineIds, sanitizeEngineId } from "./engine.ts";
+import type { EngineMapped } from "./engine.ts";
 
 export type EngineRejection = { status: "rejected"; code: string; error: string; issues?: { path: string; message: string }[] };
 
@@ -31,6 +32,12 @@ export async function recordEngineRejection(
   return { status: "rejected", code, error, ...(issues ? { issues } : {}) };
 }
 
+/** The event of a payload as its source stores it. A store's own order or refund is made to fit, not refused. */
+export function mapEnginePayload(source: Pick<SourceRow, "name">, topic: string, payload: unknown, now: Date): EngineMapped {
+  const mapped = engineEventFrom(topic, payload, now);
+  return mapped && "event" in mapped && source.name === SHOPIFY_SHELL_SOURCE_NAME ? { ...mapped, event: fitShopifyOrder(mapped.event) } : mapped;
+}
+
 /** A rejection is final: the same payload would not map next time either, so callers answer it with a 2xx. */
 export async function ingestEnginePayload(
   deps: Deps, source: SourceRow, topic: string, payload: unknown, now: Date,
@@ -38,12 +45,10 @@ export async function ingestEnginePayload(
   return runWithWorkspaceScope(source.workspaceId, async () => {
     const reject = async (...args: [code: string, error: string, ids?: { orderId?: string; refundId?: string }, issues?: { path: string; message: string }[]]) =>
       ({ accepted: false as const, rejection: await recordEngineRejection(deps, source, topic, now, ...args) });
-    const mapped = engineEventFrom(topic, payload, now);
+    const mapped = mapEnginePayload(source, topic, payload, now);
     if (!mapped) return reject("unmapped_payload", "payload does not map to an event", extractEngineIds(topic, payload));
     if ("rejected" in mapped) return reject(mapped.code, mapped.rejected, { orderId: mapped.orderId, refundId: mapped.refundId });
-    // A store's own order or refund is made to fit, not refused.
-    const event = source.name === SHOPIFY_SHELL_SOURCE_NAME ? fitShopifyOrder(mapped.event) : mapped.event;
-    const parsed = parseEvent(event, defaultsFor(source, {}, deps));
+    const parsed = parseEvent(mapped.event, defaultsFor(source, {}, deps));
     if (!parsed.ok) {
       const safePaths = [...new Set(parsed.issues.map((i) => i.path).filter((p) => p && /^[a-z0-9_]+(?:\.[a-z0-9_]+)*$/i.test(p)))].slice(0, 6);
       const safeMsg = safePaths.length > 0 ? `invalid event payload (${safePaths.join(", ")})` : "invalid event payload";

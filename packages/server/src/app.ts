@@ -26,7 +26,7 @@ import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
 import { ingestRaw } from "./ingest.ts";
 import type { PreloadedTrackingPlan, SourceRow } from "./ingest.ts";
-import { AttributionPending, attributeRequest, attributeWebhook, engineRequestMessage, listOrderAttribution, readBatch, recordAttribution } from "./order-attribution.ts";
+import { AttributionPending, attributeEnginePost, attributeRequest, attributeWebhook, listOrderAttribution, readBatch } from "./order-attribution.ts";
 import { proxyClientIp, rateLimitIp } from "./client-ip.ts";
 import { MemoryRateLimiter, SourceRateLimiter } from "./ratelimit.ts";
 import { erasePerson, listErasures, pruneOnce, retentionFromEnv } from "./lifecycle.ts";
@@ -1536,10 +1536,9 @@ export function createApp(deps: Deps) {
       // The slot of the shop is taken here, directly after the authentication, where main takes it: two posts that overlap at the limit take their slots in the order in which they were authenticated, and the step
       // (which awaits the database) cannot change which of them is admitted. The result is kept and answered after the step.
       const shopGate = engineShopLimiter.take(`engine:shop:${source.workspaceId}:${shop}`, ENGINE_RATE_LIMIT_PER_MIN, nowMs);
-      // The body is signed, so the step reads it here: what it states and names is recorded whatever the mapper makes of it (see engineRequestMessage). An over-limit post
+      // The body is signed, so the step reads it here: what it states and names is recorded whatever the mapper makes of it (see attributeEnginePost). An over-limit post
       // still answers 429, and its statements stay. Everything below the limit is the code that always ran.
-      const message = (ENGINE_TOPICS as readonly string[]).includes(topic) ? engineRequestMessage(deps, source, topic, raw, now) : undefined;
-      if (message) await recordAttribution(deps, source, [message]);
+      await attributeEnginePost(deps, source, topic, raw, now);
       if (!shopGate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(shopGate.retryAfterSec) });
       if (!(ENGINE_TOPICS as readonly string[]).includes(topic)) return c.json({ status: "ignored", topic });
       let payload: unknown;
