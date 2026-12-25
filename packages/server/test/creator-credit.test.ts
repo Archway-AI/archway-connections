@@ -604,6 +604,34 @@ describe("creator credit from discount codes", () => {
       assert.doesNotMatch(r.text, /zzorder|zzvisitor|zzrefund|purchase_|private\.buyer|@/);
     });
 
+    it("takes an attribution record that holds no consent for silence, not for a refusal", async () => {
+      const w = await shopWithAna();
+      await paid(w, "2251");
+      await paid(w, "2252", { consent: "denied" });
+      await t.db.execute(sql`UPDATE order_attribution SET scope = 'none' WHERE workspace_id = ${w.workspaceId}::uuid`);
+      const readable = await t.db.execute(sql`SELECT 1 FROM order_attribution_readable WHERE workspace_id = ${w.workspaceId}::uuid`);
+      assert.equal(readable.rows.length, 0, "the view shows neither");
+      const report = await creditOf(w);
+      assert.deepEqual([money(report), report.totals.refused_orders], [[1, 5000, 0, 5000], 1]);
+    });
+
+    it("keeps an order out after the retention job emptied its attribution record", async () => {
+      const w = await shopWithAna();
+      await paid(w, "2261", { consent: "analytics", cid: "v_credit_e1" });
+      await paid(w, "2262", { consent: "analytics", cid: "v_credit_e2" });
+      const r = await call("POST", "/v1/track", {
+        headers: { authorization: `Bearer ${w.writeKey}` },
+        body: { event_id: "withdraw_e1", event_name: "consent_updated", occurred_at: "2026-12-20T11:30:00.000Z", identity: { instance_id: "v_credit_e1" }, consent: { scope: "denied" } },
+      });
+      assert.equal(r.status, 202, r.text);
+      const before = new Date("2026-01-01T00:00:00.000Z");
+      await pruneAttribution(t.deps, { factsBefore: before, refusalsBefore: before, batch: 5000 });
+      const facts = await t.db.execute<{ order_id: string; scope: string }>(sql`SELECT order_id, scope FROM order_attribution WHERE workspace_id = ${w.workspaceId}::uuid ORDER BY order_id`);
+      assert.deepEqual(facts.rows.map((f) => [f.order_id, f.scope]), [["2261", "none"], ["2262", "analytics"]]);
+      const report = await creditOf(w);
+      assert.deepEqual([money(report), report.totals.refused_orders], [[1, 5000, 0, 5000], 1]);
+    });
+
     it("ends the credit with the retention of the attribution fact, also while a delivery still holds the event", async () => {
       const w = await shopWithAna();
       await paid(w, "2301", { consent: "analytics", cid: "v_credit_r1" });
