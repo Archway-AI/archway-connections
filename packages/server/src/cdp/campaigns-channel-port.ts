@@ -237,7 +237,7 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
           timeoutMs: this.timeoutMs,
         });
       }
-      return { sendId: `dry_run:${req.idempotencyKey}`, status: "sent" };
+      return { sendId: `dry_run:${req.idempotencyKey}`, status: "sent", dryRun: true };
     }
     if (!this.baseUrl || !this.adminKey) {
       return { sendId: `unconfigured:${req.idempotencyKey}`, status: "deferred" };

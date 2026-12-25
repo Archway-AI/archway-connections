@@ -281,7 +281,11 @@ export function connectorSecret(deps: Pick<Deps, "secretKey" | "previousSecretKe
  */
 export function canonicalConnectorEvent(source: Pick<SourceRow, "id" | "workspaceId" | "defaultConsentScope">, e: ConnectorMappedEvent): CanonicalConnectorEvent {
   const idempotencyKey = connectorEventIdempotencyKey({ workspaceId: source.workspaceId, sourceId: source.id, provider: e.provider, eventKey: e.eventKey });
-  const optedOut = e.consent?.email_marketing === "unsubscribed" || e.consent?.sms_marketing === "unsubscribed";
+  const optedOut =
+    e.consent?.email_marketing === "unsubscribed" ||
+    e.consent?.email_marketing === "suppressed" ||
+    e.consent?.sms_marketing === "unsubscribed" ||
+    e.consent?.sms_marketing === "suppressed";
   // A lead form grants marketing only through an explicit opt-in on the form itself.
   const unconsented = e.requiresOptIn === true && e.consent?.email_marketing !== "subscribed" && e.consent?.sms_marketing !== "subscribed";
   return {

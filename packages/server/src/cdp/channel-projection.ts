@@ -117,8 +117,8 @@ const LEAD_FORM_PROVIDERS: ReadonlySet<string> = new Set(["meta_lead_ads", "tikt
 /**
  * The marketing consent an event states. A complaint suppresses its channel; an unsubscribe or an SMS opt-out ends it.
  * A trusted Shopify customer record (source_trust >= 2) states email and SMS consent on change.
- * Trusted HubSpot, Recharge, Klaviyo, and Attentive connector events (source_trust >= 2) write opt-outs (`unsubscribed`)
- * only and NEVER write `subscribed`, so they cannot re-subscribe an opted-out or spam-suppressed profile and cannot bypass
+ * Trusted HubSpot, Recharge, Klaviyo, and Attentive connector events (source_trust >= 2) write opt-outs (`unsubscribed`, or
+ * `suppressed` for a Klaviyo or Attentive spam complaint) only and NEVER write `subscribed`, so they cannot re-subscribe an opted-out or spam-suppressed profile and cannot bypass
  * TCPA SMS opt-in requirements.
  * Trusted Meta and TikTok lead events state the explicit opt-in or opt-out answers on the form, `subscribed` included.
  */
@@ -134,8 +134,8 @@ export function consentStatementsOf(event: ArchwayEvent, trusted: boolean, sourc
   if (name === "consent_updated" && (provider === "klaviyo" || provider === "attentive")) {
     const ch = text(event.properties?.consent_channel)?.toLowerCase();
     const st = text(event.properties?.consent_status)?.toLowerCase();
-    if ((ch === "email" || ch === "sms") && st === "unsubscribed") {
-      return [{ channel: ch, status: "unsubscribed", source: provider, onChange: false }];
+    if ((ch === "email" || ch === "sms") && (st === "unsubscribed" || st === "suppressed")) {
+      return [{ channel: ch, status: st, source: provider, onChange: false }];
     }
     return [];
   }

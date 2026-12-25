@@ -71,7 +71,7 @@ An order is left out, and counted only in `refused_orders`, when:
 - an erasure tombstone matches a key of the order, or
 - copies of the order disagree about its visitor, checkout, cart, buyer or time. Attribution then closes the order for good, because it cannot tell which copy is true. So the same order posted again with, for example, another time or a new email address loses its credit. A retry of the same message changes nothing.
 
-For an order with an attribution record, `order_attribution_readable` decides, as it does for the link report. So the retention job, which empties the records that this view hides, does not change the credit.
+For an order whose attribution record holds a consent, `order_attribution_readable` decides, as it does for the link report. A record without a consent is no refusal by itself: then the refusals, closures and tombstones that the order reaches decide. So the retention job, which empties the records that this view hides, does not change the credit.
 
 Credit ends with the retention of events (`RETENTION_EVENTS_DAYS`), when the job removes the event and the attribution record. The event can live longer: a delivery holds it while it is unfinished, or when `RETENTION_DELIVERIES_DAYS` is longer. An order that has lost its attribution record that way is left out and counts in `refused_orders`, also when nobody refused anything, because nothing says any more whether the shopper did.
 
