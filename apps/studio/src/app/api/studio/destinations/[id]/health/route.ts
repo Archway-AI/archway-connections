@@ -22,5 +22,6 @@ export async function GET(
   }
   return proxyAuthorizedConnectionsGet(auth, request, `/destinations/${canonicalId}/health`, [
     "hours",
+    "since",
   ]);
 }

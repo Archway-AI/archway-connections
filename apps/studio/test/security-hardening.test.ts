@@ -11,9 +11,21 @@ import {
 } from "@archwayai/connections-server";
 import nextConfig from "../next.config.ts";
 import { POST as postOidcToken } from "../src/app/api/auth/oidc-token/route.ts";
+import { GET as getCatalog } from "../src/app/api/studio/catalog/route.ts";
+import { GET as getConnectors } from "../src/app/api/studio/connectors/route.ts";
+import { POST as postConfigDiff } from "../src/app/api/studio/config/diff/route.ts";
 import { GET as getDestinationHealth } from "../src/app/api/studio/destinations/[id]/health/route.ts";
+import { POST as postDestinationMoney } from "../src/app/api/studio/destinations/[id]/money/route.ts";
+import { POST as postDestinationReplay } from "../src/app/api/studio/destinations/[id]/replay/route.ts";
+import { PATCH as patchDestination } from "../src/app/api/studio/destinations/[id]/route.ts";
+import { POST as postDestinationTestSend } from "../src/app/api/studio/destinations/[id]/test-send/route.ts";
+import { POST as postDestination } from "../src/app/api/studio/destinations/route.ts";
 import { GET as getOrderTrace } from "../src/app/api/studio/orders/[orderId]/trace/route.ts";
 import { GET as getProfileById } from "../src/app/api/studio/profiles/[profileId]/route.ts";
+import { PUT as putTrackingPlan } from "../src/app/api/studio/schemas/plans/route.ts";
+import { POST as postSourceCredentials } from "../src/app/api/studio/sources/[id]/credentials/route.ts";
+import { PATCH as patchSource } from "../src/app/api/studio/sources/[id]/route.ts";
+import { POST as postSource } from "../src/app/api/studio/sources/route.ts";
 import { handleConsoleFrameGet } from "../src/lib/console-frame-server.ts";
 import {
   BodyTooLargeError,
@@ -30,9 +42,13 @@ import {
 } from "../src/lib/oidc-server.ts";
 import { validHttpUrl } from "../src/lib/oidc-session.ts";
 import {
+  authorizeStudioMutationRequest,
   authorizeStudioRequest,
   clearCachedStudioVerifier,
   fetchConnectionsBackendJson,
+  MAX_MUTATION_REQUEST_BYTES,
+  proxyConnectionsGlobalGet,
+  proxyConnectionsMutation,
   type AuthorizedStudioContext,
 } from "../src/lib/studio-backend.ts";
 
@@ -826,5 +842,365 @@ describe("[LOW #1 & #2] Defense-in-depth BFF hardening", () => {
       fetchImpl: mockFetch,
     });
     assert.equal(optInAllowed.ok, true);
+  });
+});
+
+describe("[STUDIO MUTATIONS] CSRF, operator write-role, bounded bodies, UUID auth-ordering & global catalog proxies", () => {
+  it("rejects cross-origin and missing-Origin mutation requests with 403 before touching backend", async () => {
+    const { verifier, signToken } = buildTestOidcFixture();
+    const opJwt = signToken({ store_id: STORE_A, org_role: "owner" });
+    const env = {
+      NODE_ENV: "production",
+      APP_ORIGIN: "https://studio.example.com",
+      CONNECTIONS_API_URL: "https://api.example.com",
+      CONNECTIONS_ADMIN_KEY: "admin-key",
+    };
+
+    let called = false;
+    const mockFetch: typeof fetch = async () => {
+      called = true;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    // Missing Origin header
+    const noOrigin = await proxyConnectionsMutation(
+      new Request("https://studio.example.com/api/studio/sources", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${opJwt}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ kind: "http", name: "Checkout" }),
+      }),
+      "POST",
+      "/sources",
+      { env, verifier, fetchImpl: mockFetch },
+    );
+    assert.equal(noOrigin.status, 403);
+    assert.equal(noOrigin.headers.get("cache-control"), "private, no-store");
+    assert.equal(called, false);
+
+    // Cross-site Origin
+    const crossOrigin = await proxyConnectionsMutation(
+      new Request("https://studio.example.com/api/studio/sources", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${opJwt}`,
+          Origin: "https://evil.example",
+          "Sec-Fetch-Site": "cross-site",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ kind: "http", name: "Checkout" }),
+      }),
+      "POST",
+      "/sources",
+      { env, verifier, fetchImpl: mockFetch },
+    );
+    assert.equal(crossOrigin.status, 403);
+    assert.equal(called, false);
+  });
+
+  it("rejects read_only (viewer) operator JWT on write mutations with 403, while allowing read-only config/diff", async () => {
+    const { verifier, signToken } = buildTestOidcFixture();
+    const viewerJwt = signToken({ store_id: STORE_A, org_role: "viewer" });
+    const env = {
+      NODE_ENV: "production",
+      APP_ORIGIN: "https://studio.example.com",
+      CONNECTIONS_API_URL: "https://api.example.com",
+      CONNECTIONS_ADMIN_KEY: "admin-key",
+    };
+
+    let called = false;
+    const mockFetch: typeof fetch = async () => {
+      called = true;
+      return new Response(JSON.stringify({ ok: true, changes: [] }), { status: 200 });
+    };
+
+    const deniedWrite = await authorizeStudioMutationRequest(
+      new Request("https://studio.example.com/api/studio/sources", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${viewerJwt}`,
+          Origin: "https://studio.example.com",
+          "Sec-Fetch-Site": "same-origin",
+        },
+      }),
+      { env, verifier, requireWriteRole: true },
+    );
+    assert.equal(deniedWrite.ok, false);
+    if (!deniedWrite.ok) {
+      assert.equal(deniedWrite.status, 403);
+      assert.equal(deniedWrite.error, "forbidden");
+    }
+
+    // Read-only POST (config/diff) permits viewer role after Origin + JWT verification
+    const allowedDiff = await proxyConnectionsMutation(
+      new Request("https://studio.example.com/api/studio/config/diff", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${viewerJwt}`,
+          Origin: "https://studio.example.com",
+          "Sec-Fetch-Site": "same-origin",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ config: { schema_version: "1" } }),
+      }),
+      "POST",
+      "/config/diff",
+      { env, verifier, requireWriteRole: false, fetchImpl: mockFetch },
+    );
+    assert.equal(allowedDiff.status, 200);
+    assert.equal(allowedDiff.headers.get("cache-control"), "private, no-store");
+    assert.equal(called, true);
+  });
+
+  it("enforces Origin + Auth BEFORE UUID validation on all dynamic mutation routes and rejects unauthenticated catalog/connector GETs", async () => {
+    await withEnv(
+      {
+        NODE_ENV: "development",
+        APP_ORIGIN: undefined,
+      },
+      async () => {
+        const sameOriginHeaders = {
+          Origin: "http://localhost:4450",
+          "Sec-Fetch-Site": "same-origin",
+          "Content-Type": "application/json",
+        };
+        const badParams = { params: Promise.resolve({ id: "not-a-uuid" }) };
+
+        const unauthChecks = await Promise.all([
+          getCatalog(new Request("http://localhost:4450/api/studio/catalog")),
+          getConnectors(new Request("http://localhost:4450/api/studio/connectors")),
+          postSource(
+            new Request("http://localhost:4450/api/studio/sources", {
+              method: "POST",
+              headers: sameOriginHeaders,
+              body: "{}",
+            }),
+          ),
+          patchSource(
+            new Request("http://localhost:4450/api/studio/sources/not-a-uuid", {
+              method: "PATCH",
+              headers: sameOriginHeaders,
+              body: "{}",
+            }),
+            badParams,
+          ),
+          postSourceCredentials(
+            new Request("http://localhost:4450/api/studio/sources/not-a-uuid/credentials", {
+              method: "POST",
+              headers: sameOriginHeaders,
+              body: "{}",
+            }),
+            badParams,
+          ),
+          postDestination(
+            new Request("http://localhost:4450/api/studio/destinations", {
+              method: "POST",
+              headers: sameOriginHeaders,
+              body: "{}",
+            }),
+          ),
+          patchDestination(
+            new Request("http://localhost:4450/api/studio/destinations/not-a-uuid", {
+              method: "PATCH",
+              headers: sameOriginHeaders,
+              body: "{}",
+            }),
+            badParams,
+          ),
+          postDestinationTestSend(
+            new Request("http://localhost:4450/api/studio/destinations/not-a-uuid/test-send", {
+              method: "POST",
+              headers: sameOriginHeaders,
+              body: "{}",
+            }),
+            badParams,
+          ),
+          postDestinationReplay(
+            new Request("http://localhost:4450/api/studio/destinations/not-a-uuid/replay", {
+              method: "POST",
+              headers: sameOriginHeaders,
+              body: "{}",
+            }),
+            badParams,
+          ),
+          postDestinationMoney(
+            new Request("http://localhost:4450/api/studio/destinations/not-a-uuid/money", {
+              method: "POST",
+              headers: sameOriginHeaders,
+              body: "{}",
+            }),
+            badParams,
+          ),
+          putTrackingPlan(
+            new Request("http://localhost:4450/api/studio/schemas/plans", {
+              method: "PUT",
+              headers: sameOriginHeaders,
+              body: "{}",
+            }),
+          ),
+          postConfigDiff(
+            new Request("http://localhost:4450/api/studio/config/diff", {
+              method: "POST",
+              headers: sameOriginHeaders,
+              body: "{}",
+            }),
+          ),
+        ]);
+
+        for (const res of unauthChecks) {
+          assert.equal(res.status, 401);
+          assert.equal(res.headers.get("cache-control"), "private, no-store");
+          assert.deepEqual(await res.json(), { error: "unauthorized" });
+        }
+      },
+    );
+  });
+
+  it("enforces bounded mutation request bodies (413), valid JSON object bodies (400), and forwards global & workspace routes cleanly", async () => {
+    const { verifier, signToken } = buildTestOidcFixture();
+    const opJwt = signToken({ store_id: STORE_A, org_role: "owner" });
+    const env = {
+      NODE_ENV: "production",
+      APP_ORIGIN: "https://studio.example.com",
+      CONNECTIONS_API_URL: "https://api.example.com",
+      CONNECTIONS_ADMIN_KEY: "admin-key",
+    };
+
+    const headers = {
+      Authorization: `Bearer ${opJwt}`,
+      Origin: "https://studio.example.com",
+      "Sec-Fetch-Site": "same-origin",
+      "Content-Type": "application/json",
+    };
+
+    // Oversized streamed body (> MAX_MUTATION_REQUEST_BYTES) -> 413
+    const oversizeStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode(
+            JSON.stringify({ pad: "x".repeat(MAX_MUTATION_REQUEST_BYTES + 256) }),
+          ),
+        );
+        controller.close();
+      },
+    });
+    const tooLarge = await proxyConnectionsMutation(
+      new Request("https://studio.example.com/api/studio/sources", {
+        method: "POST",
+        headers,
+        body: oversizeStream,
+        // @ts-expect-error duplex required by Node undici for streaming Request bodies
+        duplex: "half",
+      }),
+      "POST",
+      "/sources",
+      { env, verifier },
+    );
+    assert.equal(tooLarge.status, 413);
+    assert.deepEqual(await tooLarge.json(), { error: "payload_too_large" });
+
+    // Non-object JSON -> 400 invalid_body
+    const arrayBody = await proxyConnectionsMutation(
+      new Request("https://studio.example.com/api/studio/sources", {
+        method: "POST",
+        headers,
+        body: "[1, 2, 3]",
+      }),
+      "POST",
+      "/sources",
+      { env, verifier },
+    );
+    assert.equal(arrayBody.status, 400);
+    assert.deepEqual(await arrayBody.json(), { error: "invalid_body" });
+
+    // Global GET targets /admin/v1/destinations/catalog (not workspace-scoped) with private, no-store
+    let seenUrl = "";
+    const catalogRes = await proxyConnectionsGlobalGet(
+      new Request("https://studio.example.com/api/studio/catalog", {
+        headers: { Authorization: `Bearer ${opJwt}` },
+      }),
+      "/destinations/catalog",
+      [],
+      {
+        env,
+        verifier,
+        fetchImpl: async (input) => {
+          seenUrl = String(input);
+          return new Response(JSON.stringify({ destinations: [{ type: "meta_capi" }] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      },
+    );
+    assert.equal(seenUrl, "https://api.example.com/admin/v1/destinations/catalog");
+    assert.equal(catalogRes.status, 200);
+    assert.equal(catalogRes.headers.get("cache-control"), "private, no-store");
+    assert.equal(catalogRes.headers.get("vary"), "Authorization");
+    assert.deepEqual(await catalogRes.json(), { destinations: [{ type: "meta_capi" }] });
+
+    // Authenticated POST forwards to workspace-scoped route and preserves 201 + structured 400 issues
+    let seenMethod = "";
+    const createdRes = await proxyConnectionsMutation(
+      new Request("https://studio.example.com/api/studio/sources", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ kind: "http", name: "Storefront API" }),
+      }),
+      "POST",
+      "/sources",
+      {
+        env,
+        verifier,
+        fetchImpl: async (input, init) => {
+          seenUrl = String(input);
+          seenMethod = init?.method ?? "";
+          assert.equal(init?.redirect, "error");
+          return new Response(
+            JSON.stringify({ id: "src_1", kind: "http", name: "Storefront API", write_key: "wk_123" }),
+            { status: 201, headers: { "content-type": "application/json" } },
+          );
+        },
+      },
+    );
+    assert.equal(seenMethod, "POST");
+    assert.equal(seenUrl, `https://api.example.com/admin/v1/workspaces/${WS_A}/sources`);
+    assert.equal(createdRes.status, 201);
+    assert.equal(createdRes.headers.get("cache-control"), "private, no-store");
+    assert.deepEqual(await createdRes.json(), {
+      id: "src_1",
+      kind: "http",
+      name: "Storefront API",
+      write_key: "wk_123",
+    });
+
+    const validationErrRes = await proxyConnectionsMutation(
+      new Request("https://studio.example.com/api/studio/destinations", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ type: "meta_capi", name: "Meta" }),
+      }),
+      "POST",
+      "/destinations",
+      {
+        env,
+        verifier,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: "invalid config",
+              issues: [{ path: "pixel_id", message: "Required" }],
+            }),
+            { status: 400, headers: { "content-type": "application/json" } },
+          ),
+      },
+    );
+    assert.equal(validationErrRes.status, 400);
+    assert.deepEqual(await validationErrRes.json(), {
+      error: "invalid config",
+      issues: [{ path: "pixel_id", message: "Required" }],
+    });
   });
 });

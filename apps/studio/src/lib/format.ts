@@ -95,12 +95,36 @@ export function humanizeSourceKind(kind: string): string {
       return "Warehouse Sync";
     case "canonical_import":
       return "Canonical Import";
+    case "connector_stripe":
+      return "Connector · Stripe";
+    case "connector_hubspot":
+      return "Connector · HubSpot";
+    case "connector_recharge":
+      return "Connector · Recharge";
+    case "connector_klaviyo":
+      return "Connector · Klaviyo";
+    case "connector_attentive":
+      return "Connector · Attentive";
+    case "connector_gorgias":
+      return "Connector · Gorgias";
     case "stripe":
       return "Webhook · Stripe";
     case "shopify":
       return "Webhook · Shopify";
     case "klaviyo":
       return "Webhook · Klaviyo";
+    case "zendesk":
+      return "Webhook · Zendesk";
+    case "gorgias":
+      return "Webhook · Gorgias";
+    case "appsflyer":
+      return "Webhook · AppsFlyer";
+    case "adjust":
+      return "Webhook · Adjust";
+    case "branch":
+      return "Webhook · Branch";
+    case "airbridge":
+      return "Webhook · Airbridge";
     case "twilio":
       return "Webhook · Twilio";
     case "sendgrid":
@@ -158,10 +182,22 @@ export function humanizeDestinationType(type: string): string {
       return "GA4 Measurement Protocol";
     case "tiktok_events":
       return "TikTok Events API";
+    case "snapchat_ads":
     case "snap_capi":
-      return "Snapchat CAPI";
+      return "Snapchat Conversions API";
+    case "pinterest_ads":
     case "pinterest_capi":
-      return "Pinterest Conversions";
+      return "Pinterest Conversions API";
+    case "linkedin_ads":
+      return "LinkedIn Conversions API";
+    case "microsoft_ads":
+      return "Microsoft Ads";
+    case "amplitude":
+      return "Amplitude";
+    case "mixpanel":
+      return "Mixpanel";
+    case "customer_io":
+      return "Customer.io";
     case "klaviyo":
       return "Klaviyo";
     case "hubspot":
@@ -170,16 +206,23 @@ export function humanizeDestinationType(type: string): string {
       return "Salesforce";
     case "braze":
       return "Braze";
+    case "segment":
+      return "Segment Bridge";
     case "webhook":
       return "Webhook";
     case "clickhouse":
       return "ClickHouse";
+    case "bigquery_sink":
     case "bigquery":
       return "BigQuery";
+    case "snowflake_sink":
     case "snowflake":
       return "Snowflake";
+    case "databricks_sink":
     case "databricks":
       return "Databricks";
+    case "object_storage_sink":
+      return "Object Storage (S3 / GCS / R2)";
     case "s3":
       return "Amazon S3";
     case "gcs":
