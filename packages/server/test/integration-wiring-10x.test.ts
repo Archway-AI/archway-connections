@@ -533,7 +533,9 @@ describe("Connections 10x integrated app wiring", () => {
     const catalog = await t.call("GET", "/admin/v1/sources/connectors", { admin: true });
     assert.equal(catalog.status, 200, catalog.text);
     const providers = (catalog.json.connectors as { provider: string }[]).map((c) => c.provider).sort();
-    assert.deepEqual(providers, ["attentive", "gorgias", "hubspot", "klaviyo", "recharge", "stripe"]);
+    assert.deepEqual(providers, [
+      "attentive", "gorgias", "hubspot", "klaviyo", "loop_subscriptions", "meta_lead_ads", "okendo", "recharge", "skio", "smile_loyalty", "stripe", "tiktok_lead_ads", "yotpo",
+    ]);
 
     // Provision a connector_stripe source via admin API and deliver a signed live webhook into PG18.
     const signingSecret = "whsec_wave2b_live_e2e_secret_123456";

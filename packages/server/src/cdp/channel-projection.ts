@@ -112,6 +112,7 @@ const CONNECTOR_OPTOUT_PROVIDERS: Readonly<Record<string, { readonly onChange: b
   // rather than repeatedly overwriting a newer opt-in from Shopify or another channel.
   recharge: { onChange: true },
 };
+const LEAD_FORM_PROVIDERS: ReadonlySet<string> = new Set(["meta_lead_ads", "tiktok_lead_ads"]);
 
 /**
  * The marketing consent an event states. A complaint suppresses its channel; an unsubscribe or an SMS opt-out ends it.
@@ -119,6 +120,7 @@ const CONNECTOR_OPTOUT_PROVIDERS: Readonly<Record<string, { readonly onChange: b
  * Trusted HubSpot, Recharge, Klaviyo, and Attentive connector events (source_trust >= 2) write opt-outs (`unsubscribed`)
  * only and NEVER write `subscribed`, so they cannot re-subscribe an opted-out or spam-suppressed profile and cannot bypass
  * TCPA SMS opt-in requirements.
+ * Trusted Meta and TikTok lead events state the explicit opt-in or opt-out answers on the form, `subscribed` included.
  */
 export function consentStatementsOf(event: ArchwayEvent, trusted: boolean): ConsentStatement[] {
   const name = event.event_name;
@@ -136,6 +138,17 @@ export function consentStatementsOf(event: ArchwayEvent, trusted: boolean): Cons
       return [{ channel: ch, status: "unsubscribed", source: provider, onChange: false }];
     }
     return [];
+  }
+  // `lead_submitted` is stored under its canonical name `lead` (packages/spec names.ts).
+  if (name === "lead" && LEAD_FORM_PROVIDERS.has(provider)) {
+    // The lead connectors set these properties only from an explicit opt-in or opt-out answer on the form, so a lead
+    // form is the one connector source that may state `subscribed`. Written once per lead event.
+    const statements: ConsentStatement[] = [];
+    for (const [property, channel] of PROVIDER_CONSENT_PROPERTIES) {
+      const status = event.properties?.[property];
+      if (status === "subscribed" || status === "unsubscribed") statements.push({ channel, status, source: provider, onChange: false });
+    }
+    return statements;
   }
   if (name !== "identify") return [];
   if (provider === SHOPIFY_CONSENT_SOURCE) {

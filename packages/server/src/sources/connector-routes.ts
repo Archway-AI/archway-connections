@@ -5,7 +5,7 @@ import { rateLimitIp } from "../client-ip.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { MemoryRateLimiter } from "../ratelimit.ts";
-import { dbConnectorStore, planConnectorReplay, previewConnector, receiveConnectorWebhook } from "./connector-runtime.ts";
+import { answerConnectorHandshake, dbConnectorStore, planConnectorReplay, previewConnector, receiveConnectorWebhook } from "./connector-runtime.ts";
 import type { ConnectorStore } from "./connector-runtime.ts";
 import { connectorProviderOfKind } from "./providers.ts";
 
@@ -76,6 +76,19 @@ export function mountSourceConnectorWebhookRoute<E extends { Variables?: Record<
     if (outcome.status === 429) return c.json({ error: outcome.error }, 429, { "retry-after": String(outcome.retryAfterSec) });
     if (outcome.status !== 202) return c.json({ error: outcome.error }, outcome.status);
     return c.json(outcome.receipt, 202);
+  });
+
+  // Meta Lead Ads verifies the callback URL with a GET before it delivers: hub.mode, hub.verify_token and hub.challenge.
+  app.get("/v1/sources/connectors/:provider/:sourceId/webhook", async (c) => {
+    const now = nowOf(deps);
+    const gate = preauth.take(rateLimitIp(c, deps.trustProxy ?? false), PREAUTH_PER_MIN, now.getTime());
+    if (!gate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
+    const { provider, sourceId } = c.req.param();
+    const outcome = await answerConnectorHandshake(deps, store, {
+      provider, sourceId, mode: c.req.query("hub.mode"), verifyToken: c.req.query("hub.verify_token"), challenge: c.req.query("hub.challenge"),
+    });
+    if (outcome.status !== 200) return c.json({ error: outcome.error }, outcome.status);
+    return c.text(outcome.challenge, 200, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
   });
 }
 

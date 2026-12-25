@@ -29,6 +29,13 @@ export const CONFIG_SOURCE_KINDS = [
   "connector_klaviyo",
   "connector_attentive",
   "connector_gorgias",
+  "connector_skio",
+  "connector_loop_subscriptions",
+  "connector_okendo",
+  "connector_yotpo",
+  "connector_smile_loyalty",
+  "connector_meta_lead_ads",
+  "connector_tiktok_lead_ads",
 ] as const;
 
 export const CONFIG_RETL_DRIVERS = [
