@@ -161,11 +161,18 @@ export function snowflakeErasureSql(
   personKeyList: readonly string[],
   requestedAt: Date = new Date(),
   eventIdList: readonly string[] = [],
+  receivedBefore?: Date,
 ): WarehouseErasure<SnowflakeBindings> {
+  if (receivedBefore !== undefined && Number.isNaN(receivedBefore.getTime())) {
+    throw new Error("erasure receivedBefore must be a valid Date");
+  }
   const target = snowflakeTable(database, schema, table);
   const cleanEventIds = erasureEventIds(eventIdList);
   const hashes = erasureHashes(workspaceId, personKeyList, cleanEventIds.length > 0);
-  const hashClause = "ARRAYS_OVERLAP(person_key_hashes, PARSE_JSON(?)::ARRAY)";
+  const rawHashClause = "ARRAYS_OVERLAP(person_key_hashes, PARSE_JSON(?)::ARRAY)";
+  const hashClause = receivedBefore
+    ? `(${rawHashClause} AND received_at <= TO_TIMESTAMP_TZ(?) AND occurred_at <= TO_TIMESTAMP_TZ(?))`
+    : rawHashClause;
   const eventClause = "ARRAY_CONTAINS(event_id::VARIANT, PARSE_JSON(?)::ARRAY)";
   const predicate = hashes.length > 0 && cleanEventIds.length > 0
     ? `(${hashClause} OR ${eventClause})`
@@ -175,7 +182,14 @@ export function snowflakeErasureSql(
   const sql = `DELETE FROM ${target} WHERE workspace_id = ? AND ${predicate}`;
   const params: SnowflakeBindings = { 1: { type: "TEXT", value: workspaceId } };
   let idx = 2;
-  if (hashes.length > 0) params[idx++] = { type: "TEXT", value: JSON.stringify(hashes) };
+  if (hashes.length > 0) {
+    params[idx++] = { type: "TEXT", value: JSON.stringify(hashes) };
+    if (receivedBefore) {
+      const cutoffIso = receivedBefore.toISOString();
+      params[idx++] = { type: "TEXT", value: cutoffIso };
+      params[idx++] = { type: "TEXT", value: cutoffIso };
+    }
+  }
   if (cleanEventIds.length > 0) params[idx] = { type: "TEXT", value: JSON.stringify(cleanEventIds) };
   return {
     sql,
@@ -186,6 +200,7 @@ export function snowflakeErasureSql(
       target,
       personKeyHashes: hashes,
       ...(cleanEventIds.length > 0 ? { eventIdHashes: erasureEventIdHashes(workspaceId, cleanEventIds) } : {}),
+      ...(receivedBefore ? { receivedBefore } : {}),
       sql,
       requestedAt,
     }),

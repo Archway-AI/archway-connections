@@ -277,7 +277,7 @@ async function cdpErasureSchema(db: Deps["db"]) {
 }
 
 /** Everything the identity graph holds under these profiles. */
-async function deleteGraphProfiles(tx: Deps, workspaceId: string, profileIds: readonly string[], cohorts: boolean): Promise<void> {
+async function deleteGraphProfiles(tx: Deps, workspaceId: string, profileIds: readonly string[], cohorts: boolean, before?: Date): Promise<void> {
   const pidArr = sql`${sql.param([...profileIds])}::uuid[]`;
   if (cohorts) {
     await tx.db.execute(sql`SELECT cdp_revoke_members(${workspaceId}::uuid,${pidArr},${nowOf(tx).toISOString()}::timestamptz)`);
@@ -320,7 +320,8 @@ async function deleteGraphProfiles(tx: Deps, workspaceId: string, profileIds: re
   await tx.db.execute(
     sql`DELETE FROM deferred_link_intents
         WHERE workspace_id = ${workspaceId}::uuid
-          AND profile_id = ANY(${pidArr})`,
+          AND profile_id = ANY(${pidArr})
+          ${before ? sql`AND created_at <= ${before.toISOString()}::timestamptz` : sql``}`,
   );
   await tx.db.execute(sql`DELETE FROM cdp_profiles WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${pidArr})`);
 }
@@ -597,6 +598,11 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
             WHERE workspace_id = ${workspaceId}::uuid
               AND profile_id = ANY(${pgUuidArray(profileArr)})
               AND created_at > ${o.before.toISOString()}::timestamptz
+            UNION
+            SELECT DISTINCT profile_id FROM deferred_link_intents
+            WHERE workspace_id = ${workspaceId}::uuid
+              AND profile_id = ANY(${pgUuidArray(profileArr)})
+              AND created_at > ${o.before.toISOString()}::timestamptz
           `);
           const newerProfiles = new Set(postCutoff.rows.map((r) => canonicalUuid(String(r.profile_id))));
           expandableProfiles = profileArr.filter((pid) => !newerProfiles.has(pid));
@@ -829,13 +835,18 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         WHERE workspace_id = ${workspaceId}::uuid
           AND profile_id = ANY(${pgUuidArray(erasedProfiles)})
           AND created_at > ${o.before.toISOString()}::timestamptz
+        UNION
+        SELECT DISTINCT profile_id FROM deferred_link_intents
+        WHERE workspace_id = ${workspaceId}::uuid
+          AND profile_id = ANY(${pgUuidArray(erasedProfiles)})
+          AND created_at > ${o.before.toISOString()}::timestamptz
       `);
       const keepProfiles = new Set(postCutoff.rows.map((r) => canonicalUuid(String(r.profile_id))));
       profilesToDelete = erasedProfiles.filter((pid) => !keepProfiles.has(pid));
     }
     if (hasCdpTables && profilesToDelete.length > 0) {
       if (o.keepOtherPeople) await setOthersRowsAside(tx, workspaceId, profilesToDelete, hasProjectionHashes);
-      await deleteGraphProfiles(tx, workspaceId, profilesToDelete, cohorts);
+      await deleteGraphProfiles(tx, workspaceId, profilesToDelete, cohorts, o.before);
     }
 
     // A conflict is logged against the profile that already held an identifier, which can be another person's.

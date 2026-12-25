@@ -125,8 +125,11 @@ export async function eraseFromClickHouse(ch: ClickHouseTarget, o: { personKeys:
     const bound = ` AND received_at <= ${chString(chTime(o.receivedBefore))}`;
     keyClauses.splice(0, keyClauses.length, ...keyClauses.map((clause) => `(${clause})${bound}`));
   }
+  // Constrain order-number erasure strictly to authenticated server commerce rows (`trust >= 2` and `purchase`/`refund`)
+  // so a colliding trust-1 pixel `purchase_observed` row sharing `purchase_<order>` for another buyer is never deleted.
+  const orderCutoff = o.receivedBefore ? ` AND received_at <= ${chString(chTime(o.receivedBefore))}` : "";
   keyClauses.push(...batches([...new Set(o.orderIds ?? [])]).map((b) =>
-    `((startsWith(event_id, 'purchase_') OR startsWith(event_id, 'refund_')) AND splitByChar('_', event_id)[2] IN (${list(b)}))`));
+    `(trust >= 2 AND event_name IN ('purchase', 'refund') AND (startsWith(event_id, 'purchase_') OR startsWith(event_id, 'refund_')) AND splitByChar('_', event_id)[2] IN (${list(b)})${orderCutoff})`));
   const idClauses = batches([...(o.eventIds ?? [])]).map((b) => `event_id IN (${list(b)})${theirs}`);
   const found = new Set(o.eventIds);
   for (const clause of keyClauses) for (const [id] of await chRows(target, `SELECT DISTINCT event_id FROM events WHERE ${workspace} AND ${clause}`)) found.add(id!);

@@ -227,6 +227,8 @@ export type WarehouseErasureReceipt = {
   person_key_hashes: string[];
   /** Sorted, unique sha256 hashes of deleted event_ids when event_id deletion is included. */
   event_id_hashes?: string[];
+  /** Upper bound ISO timestamp applied to person-key matching when bounded to a redaction cutoff. */
+  received_before?: string;
   statement_sha256: string;
   requested_at: string;
   /** sha256 over every field above: recomputing it shows the receipt was not edited. */
@@ -237,9 +239,11 @@ export type WarehouseErasure<P> = { sql: string; params: P; receipt: WarehouseEr
 
 const receiptId = (r: Omit<WarehouseErasureReceipt, "receipt_id">): string =>
   sha256(JSON.stringify(
-    r.event_id_hashes !== undefined
-      ? [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at, r.event_id_hashes]
-      : [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at],
+    r.received_before !== undefined
+      ? [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at, r.event_id_hashes ?? null, r.received_before]
+      : r.event_id_hashes !== undefined
+        ? [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at, r.event_id_hashes]
+        : [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at],
   ));
 
 export function erasureReceipt(o: {
@@ -248,10 +252,15 @@ export function erasureReceipt(o: {
   target: string;
   personKeyHashes: readonly string[];
   eventIdHashes?: readonly string[];
+  receivedBefore?: Date;
   sql: string;
   requestedAt: Date;
 }): WarehouseErasureReceipt {
   const eventIdHashes = o.eventIdHashes && o.eventIdHashes.length > 0 ? [...new Set(o.eventIdHashes)].sort() : undefined;
+  if (o.receivedBefore !== undefined && Number.isNaN(o.receivedBefore.getTime())) {
+    throw new Error("erasure receivedBefore must be a valid Date");
+  }
+  const receivedBefore = o.receivedBefore ? isoMs(o.receivedBefore) : undefined;
   const body: Omit<WarehouseErasureReceipt, "receipt_id"> = {
     kind: "archway.warehouse_erasure.v1",
     sink: o.sink,
@@ -259,6 +268,7 @@ export function erasureReceipt(o: {
     target: o.target,
     person_key_hashes: [...new Set(o.personKeyHashes)].sort(),
     ...(eventIdHashes ? { event_id_hashes: eventIdHashes } : {}),
+    ...(receivedBefore ? { received_before: receivedBefore } : {}),
     statement_sha256: sha256(o.sql),
     requested_at: isoMs(o.requestedAt),
   };

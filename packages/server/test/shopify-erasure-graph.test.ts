@@ -1285,4 +1285,41 @@ it("identity graph (P1-C Pass-2 cutoff preservation): late contact recovery dele
     sinkCalls.some((c) => c.eventIds.includes("p1c_late_pre_cutoff")),
     `Pass 2 sink calls must include pre-cutoff late event ID: ${JSON.stringify(sinkCalls)}`,
   );
+
+  // Also verify deferred_link_intents cutoff protection: a profile holding ONLY a newer post-cutoff deferred-link
+  // intent (no newer cdp_events or commerce_orders) must NOT be deleted by Pass-2 cutoff-bounded erasure, while
+  // pre-cutoff deferred-link intents on the same profile ARE removed.
+  const wsId = String((await rows("select id from workspaces"))[0]!.id);
+  const dliEmail = "p1c-deferred-link@example.com";
+  const dliEmailHash = createHash("sha256").update(dliEmail).digest("hex");
+  const dliProfileId = randomUUID();
+  const shortLinkId = randomUUID();
+  await rows("insert into cdp_profiles (workspace_id, profile_id) values ($1::uuid, $2::uuid)", [wsId, dliProfileId]);
+  await rows(
+    "insert into cdp_identities (workspace_id, profile_id, id_type, id_value_norm, priority) values ($1::uuid, $2::uuid, 'email_hash', $3, 10)",
+    [wsId, dliProfileId, dliEmailHash],
+  );
+  await rows(
+    "insert into short_links (id, workspace_id, code, target_url) values ($1::uuid, $2::uuid, 'p1c-dli', 'https://example.com/offer')",
+    [shortLinkId, wsId],
+  );
+  await rows(
+    `insert into deferred_link_intents (workspace_id, link_id, token_hash, mechanism, profile_id, target_url, expires_at, created_at)
+     values
+       ($1::uuid, $2::uuid, 'tok-pre-cutoff', 'cdp_identity_stitch', $3::uuid, 'https://example.com/old', $4::timestamptz, $5::timestamptz),
+       ($1::uuid, $2::uuid, 'tok-post-cutoff', 'cdp_identity_stitch', $3::uuid, 'https://example.com/new', $4::timestamptz, $6::timestamptz)`,
+    [wsId, shortLinkId, dliProfileId, new Date(t0 + 86_400_000).toISOString(), new Date(t0 - 10_000).toISOString(), new Date(t0 + 120_000).toISOString()],
+  );
+  const { erasePerson } = await import("../src/lifecycle.ts");
+  await erasePerson(t.deps, wsId, { email: dliEmail }, "shopify:customers/redact", undefined, { keepOtherPeople: true, before: new Date(t0) });
+  assert.deepEqual(
+    (await rows("select token_hash from deferred_link_intents where workspace_id = $1::uuid order by token_hash", [wsId])).map((r) => r.token_hash),
+    ["tok-post-cutoff"],
+    "pre-cutoff deferred-link intent must be removed while post-cutoff intent survives",
+  );
+  assert.equal(
+    (await rows("select 1 from cdp_profiles where workspace_id = $1::uuid and profile_id = $2::uuid", [wsId, dliProfileId])).length,
+    1,
+    "profile holding a surviving post-cutoff deferred-link intent must not be wiped",
+  );
 });
