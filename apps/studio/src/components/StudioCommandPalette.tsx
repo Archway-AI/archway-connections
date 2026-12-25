@@ -95,7 +95,7 @@ const STUDIO_PAGES: readonly PaletteItem[] = [
     id: "page-audiences",
     group: "pages",
     title: "Audiences & Journeys",
-    subtitle: "Saved audiences, static lists, journeys, and cohort sync outbox",
+    subtitle: "Saved audiences, static lists, journeys, and cohort sync queue",
     href: "/audiences",
     icon: "page",
     keywords: ["segments", "lists", "journeys", "cohort", "outbox"],
@@ -314,8 +314,8 @@ export function StudioCommandPalette({
         >
           {actionItems.length > 0 ? (
             <div className="mb-2">
-              <div className="px-2.5 py-1 text-[0.6875rem] font-semibold tracking-wide text-ds-muted uppercase">
-                Quick Lookup
+              <div className="px-2.5 py-1 text-[0.6875rem] font-semibold text-ds-muted">
+                Quick lookup
               </div>
               <div className="flex flex-col gap-0.5">
                 {actionItems.map((item) => {
@@ -357,7 +357,7 @@ export function StudioCommandPalette({
 
           {pageItems.length > 0 ? (
             <div>
-              <div className="px-2.5 py-1 text-[0.6875rem] font-semibold tracking-wide text-ds-muted uppercase">
+              <div className="px-2.5 py-1 text-[0.6875rem] font-semibold text-ds-muted">
                 Pages
               </div>
               <div className="flex flex-col gap-0.5">

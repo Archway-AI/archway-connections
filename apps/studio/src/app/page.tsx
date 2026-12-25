@@ -111,9 +111,8 @@ export default function StudioOverviewPage() {
   if (!overview) {
     return (
       <EmptyState
-        eyebrow="Connections Studio"
-        title="Workspace snapshot unavailable"
-        description="We could not retrieve pipeline telemetry for this workspace yet."
+        title="Overview unavailable"
+        description="We could not load the overview for this workspace yet."
         primaryLabel="Retry"
         onPrimary={() => void refreshOverview()}
       />

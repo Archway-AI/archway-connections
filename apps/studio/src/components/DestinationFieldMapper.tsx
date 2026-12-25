@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { ArrowRight, ChevronDown, ChevronRight, Plus, Save, Sparkles, Trash2 } from "lucide-react";
+import { ArrowRight, ChevronDown, ChevronRight, Plus, Save, Trash2 } from "lucide-react";
 import {
   Badge,
   Button,
@@ -253,7 +253,6 @@ export function DestinationFieldMapper({
               onClick={suggestDefaults}
               className="gap-1.5"
             >
-              <Sparkles className="size-3.5" aria-hidden="true" />
               <span>Suggest mappings</span>
             </Button>
           </div>
@@ -277,7 +276,7 @@ export function DestinationFieldMapper({
               </div>
             ) : (
               <div className="space-y-2.5">
-                <div className="hidden grid-cols-[10rem_minmax(0,1fr)_auto_minmax(0,1fr)_auto] items-center gap-2 px-1 text-[0.6875rem] font-medium uppercase tracking-wide text-ds-muted lg:grid">
+                <div className="hidden grid-cols-[10rem_minmax(0,1fr)_auto_minmax(0,1fr)_auto] items-center gap-2 px-1 text-[0.6875rem] font-medium text-ds-muted lg:grid">
                   <span>Operation</span>
                   <span>Source value / path</span>
                   <span aria-hidden="true" />

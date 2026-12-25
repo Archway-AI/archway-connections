@@ -380,7 +380,7 @@ export default function SourcesPage() {
             <div className="overflow-x-auto rounded-ds-sm border border-ds-line">
               <table className="w-full min-w-[54rem] text-left text-xs">
                 <thead>
-                  <tr className="border-b border-ds-line bg-ds-subtle/60 text-[0.6875rem] font-medium tracking-wide text-ds-muted uppercase">
+                  <tr className="border-b border-ds-line bg-ds-subtle/60 text-[0.6875rem] font-medium text-ds-muted">
                     <th className="py-2.5 pl-4 pr-3">Name</th>
                     <th className="py-2.5 pr-3">Status</th>
                     <th className="py-2.5 pr-3">Connection type</th>

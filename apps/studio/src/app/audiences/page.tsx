@@ -85,10 +85,9 @@ export default function AudiencesPage() {
   if (data?.cdpDisabled) {
     return (
       <EmptyState
-        eyebrow="Composable CDP"
         icon={<PieChart className="size-5 text-ds-muted" aria-hidden="true" />}
-        title="Audiences & Journeys require Composable CDP"
-        description="CDP is currently disabled on this Connections backend. Enable CDP to author dynamic audiences, static lists, journeys, and cohort sync outboxes."
+        title="Audiences & Journeys require the customer data platform (CDP)"
+        description="CDP is currently disabled on this Connections backend. Enable CDP to author dynamic audiences, static lists, journeys, and cohort syncs."
       />
     );
   }
@@ -333,7 +332,7 @@ export default function AudiencesPage() {
 
         <Card>
           <CardHeader>
-            <CardTitle>Recent cohort sync outbox entries</CardTitle>
+            <CardTitle>Recent cohort sync queue entries</CardTitle>
             <CardDescription>
               Ordered add/remove deltas dispatched to external ad platforms and CRMs.
             </CardDescription>
@@ -341,7 +340,7 @@ export default function AudiencesPage() {
           <CardContent>
             {!outbox || outbox.rows.length === 0 ? (
               <EmptyState
-                title="Outbox is empty"
+                title="The queue is empty"
                 description="No pending or recent audience cohort sync deltas."
               />
             ) : (

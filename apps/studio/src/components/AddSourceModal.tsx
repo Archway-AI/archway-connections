@@ -114,7 +114,7 @@ export function buildIngestInstructions(kind: string, sourceId: string): IngestI
         "X-Shopify-Topic: orders/paid",
         "X-Shopify-Hmac-Sha256: <base64 HMAC-SHA256 of the raw body>",
       ].join("\n"),
-      note: "Point the commerce engine outbox here and sign each body with the engine HMAC secret.",
+      note: "Point a commerce engine webhook subscription here and sign each body with the engine HMAC secret.",
     };
   }
   const provider = connectorProviderOf(kind);
@@ -227,7 +227,7 @@ const CORE_ENTRIES: readonly CatalogEntry[] = [
     kind: "engine",
     label: "Shopify Engine",
     category: "core",
-    description: "Verified commerce webhooks from the commerce engine outbox, signed with HMAC.",
+    description: "Verified commerce webhooks from the commerce engine, signed with HMAC.",
     signatureScheme: "HMAC-SHA256",
     eventCount: null,
   },

@@ -252,7 +252,6 @@ function SourceWorkspace() {
   if (!source) {
     return (
       <EmptyState
-        eyebrow="Sources"
         title={sourcesError ? "Source unavailable" : "Source not found"}
         description={
           sourcesError ?? "This source does not exist in the selected workspace, or it was removed."
@@ -306,8 +305,8 @@ function SourceWorkspace() {
           ) : (
             <StatusPill status="active" label="Enabled" />
           )}
-          <Badge tone="neutral" className="uppercase">
-            ENV: {source.environment}
+          <Badge tone="neutral">
+            Environment: {source.environment}
           </Badge>
           <Badge tone="neutral">{humanizeSourceKind(source.kind)}</Badge>
           <ConsentPill scope={source.default_consent_scope} />
@@ -801,7 +800,7 @@ function OverviewTab({
             <div className="overflow-x-auto rounded-ds-sm border border-ds-line">
               <table className="w-full min-w-[44rem] text-left text-xs">
                 <thead>
-                  <tr className="border-b border-ds-line bg-ds-subtle/60 text-[0.6875rem] font-medium tracking-wide text-ds-muted uppercase">
+                  <tr className="border-b border-ds-line bg-ds-subtle/60 text-[0.6875rem] font-medium text-ds-muted">
                     <th className="py-2.5 pl-4 pr-3">Name</th>
                     <th className="py-2.5 pr-3">Delivery metrics (24h)</th>
                     <th className="py-2.5 pr-3">Status</th>
@@ -1582,7 +1581,7 @@ function SchemaTab({
           <div className="overflow-x-auto rounded-ds-sm border border-ds-line">
             <table className="w-full min-w-[46rem] text-left text-xs">
               <thead>
-                <tr className="border-b border-ds-line bg-ds-subtle/60 text-[0.6875rem] font-medium tracking-wide text-ds-muted uppercase">
+                <tr className="border-b border-ds-line bg-ds-subtle/60 text-[0.6875rem] font-medium text-ds-muted">
                   <th className="py-2.5 pl-4 pr-3">Event name / Field shape</th>
                   <th className="py-2.5 pr-3">Type / Plan</th>
                   <th className="py-2.5 pr-3 text-right">Last seen</th>

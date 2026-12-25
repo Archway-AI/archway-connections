@@ -49,6 +49,17 @@ import type {
 
 const PAGE_LIMIT = 25;
 
+const ENDPOINT_CHANNEL_LABELS: Readonly<Record<string, string>> = {
+  email: "Email",
+  sms: "SMS",
+  whatsapp: "WhatsApp",
+  push_apns: "Push (APNs)",
+  push_fcm: "Push (FCM)",
+  push_web: "Web push",
+  in_app_web: "In-app (web)",
+  in_app_mobile: "In-app (mobile)",
+};
+
 function profileDisplayName(profile: ProfileSummary): string {
   const first =
     typeof profile.attributes["first_name"] === "string"
@@ -196,10 +207,9 @@ function ProfilesInner() {
   if (cdpDisabled) {
     return (
       <EmptyState
-        eyebrow="Composable CDP"
         icon={<Users className="size-5 text-ds-muted" aria-hidden="true" />}
         title="CDP Profiles module is disabled"
-        description="This Connections workspace is running in event-routing mode without Composable CDP enabled. Enable CDP on the Connections server to inspect unified profiles, identity graphs, and IDR policies."
+        description="This Connections workspace is running in event-routing mode without the customer data platform (CDP) enabled. Enable CDP on the Connections server to inspect unified profiles, identity graphs, and IDR policies."
       />
     );
   }
@@ -547,8 +557,8 @@ function ProfilesInner() {
                               className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
                             >
                               <div className="min-w-0">
-                                <span className="font-medium uppercase text-ds-muted">
-                                  {ep.channel}
+                                <span className="font-medium text-ds-muted">
+                                  {ENDPOINT_CHANNEL_LABELS[ep.channel] ?? ep.channel}
                                 </span>
                                 <span className="aui-mono ml-2 text-ds-foreground">
                                   {ep.address_or_token}

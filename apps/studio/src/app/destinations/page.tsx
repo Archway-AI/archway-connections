@@ -491,7 +491,7 @@ function DestinationsInner() {
                 <div className="overflow-x-auto">
                   <table className="w-full min-w-[40rem] text-left text-xs">
                     <thead>
-                      <tr className="border-y border-ds-line bg-ds-subtle/50 text-[0.6875rem] font-medium tracking-wide text-ds-muted uppercase">
+                      <tr className="border-y border-ds-line bg-ds-subtle/50 text-[0.6875rem] font-medium text-ds-muted">
                         <th className="py-2.5 pl-4 pr-2.5">Name</th>
                         <th className="py-2.5 pr-2.5">Sources</th>
                         <th className="py-2.5 pr-2.5">Status</th>

@@ -120,9 +120,8 @@ export default function SuppressionsPage() {
   if (cdpDisabled) {
     return (
       <EmptyState
-        eyebrow="Composable CDP"
         icon={<Ban className="size-5 text-ds-muted" aria-hidden="true" />}
-        title="Suppressions require Composable CDP"
+        title="Suppressions require the customer data platform (CDP)"
         description="CDP is currently disabled on this Connections backend. Enable CDP to manage suppressed contacts."
       />
     );

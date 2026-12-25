@@ -70,9 +70,8 @@ export default function ObjectsPage() {
   if (cdpDisabled) {
     return (
       <EmptyState
-        eyebrow="Composable CDP"
         icon={<Boxes className="size-5 text-ds-muted" aria-hidden="true" />}
-        title="Custom objects require Composable CDP"
+        title="Custom objects require the customer data platform (CDP)"
         description="CDP is currently disabled on this Connections backend. Enable CDP to define custom object types and records."
       />
     );

@@ -46,7 +46,7 @@ type Dialog =
 function deleteFailureMessage(err: unknown): string {
   if (err instanceof StudioWriteError && err.status === 409 && err.code === "drain_required") {
     const detail = err.body && typeof err.body["detail"] === "string" ? ` ${err.body["detail"]}` : "";
-    return `This sync still has members downstream, so it cannot be deleted yet. Pause it and wait for the removals to drain from the outbox, then delete it.${detail}`;
+    return `This sync still has members downstream, so it cannot be deleted yet. Pause it and wait for the queued removals to be sent, then delete it.${detail}`;
   }
   return errorText(err);
 }

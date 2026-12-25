@@ -265,7 +265,7 @@ export default function SettingsPage() {
 
             <div className="flex items-center justify-between gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3.5">
               <div className="space-y-0.5">
-                <div className="font-medium text-ds-foreground">Composable CDP</div>
+                <div className="font-medium text-ds-foreground">Customer data platform (CDP)</div>
                 <p className="text-ds-muted">
                   {overview?.cdp_enabled
                     ? "Unified profiles, identity resolution, audiences, and journeys are active."
@@ -290,7 +290,7 @@ export default function SettingsPage() {
           <CardContent>
             {graphCdpDisabled ? (
               <p className="text-xs text-ds-muted">
-                Composable CDP is disabled on this workspace.
+                The customer data platform (CDP) is disabled on this workspace.
               </p>
             ) : dataGraph ? (
               <dl className="space-y-3 text-xs">
