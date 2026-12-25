@@ -207,7 +207,7 @@ export function DestinationFieldMapper({
         `/api/studio/destinations/${encodeURIComponent(destination.id)}`,
         {
           method: "PATCH",
-          body: { config: baseConfig },
+          body: { config: baseConfig, expected_updated_at: destination.updated_at },
         },
       );
       setNotice(`Saved ${formatTimestamp(next.updated_at)}.`);

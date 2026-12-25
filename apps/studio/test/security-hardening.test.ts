@@ -1237,5 +1237,35 @@ describe("[STUDIO MUTATIONS] CSRF, operator write-role, bounded bodies, UUID aut
       error: "missing_credentials",
       decision: { kind: "would_send", consent_category: "marketing" },
     });
+
+    // 409 destination_conflict preserves detail and current_updated_at for optimistic concurrency recovery
+    const conflictRes = await proxyConnectionsMutation(
+      new Request("https://studio.example.com/api/studio/destinations/dest-1", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ name: "Stale Edit", expected_updated_at: "2026-12-24T22:00:00.000Z" }),
+      }),
+      "PATCH",
+      "/destinations/dest-1",
+      {
+        env,
+        verifier,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: "destination_conflict",
+              detail: "This destination was updated elsewhere.",
+              current_updated_at: "2026-12-24T22:05:00.000Z",
+            }),
+            { status: 409, headers: { "content-type": "application/json" } },
+          ),
+      },
+    );
+    assert.equal(conflictRes.status, 409);
+    assert.deepEqual(await conflictRes.json(), {
+      error: "destination_conflict",
+      detail: "This destination was updated elsewhere.",
+      current_updated_at: "2026-12-24T22:05:00.000Z",
+    });
   });
 });

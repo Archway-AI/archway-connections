@@ -183,7 +183,10 @@ function usePatchDestination(
       try {
         const next = await mutateJson<DestinationRecord>(
           `/api/studio/destinations/${encodeURIComponent(destination.id)}`,
-          { method: "PATCH", body },
+          {
+            method: "PATCH",
+            body: { ...body, expected_updated_at: destination.updated_at },
+          },
         );
         setNotice(`Saved ${formatTimestamp(next.updated_at)}.`);
         onSaved(next);
@@ -193,7 +196,7 @@ function usePatchDestination(
         setSaving(false);
       }
     },
-    [destination.id, mutateJson, onSaved],
+    [destination.id, destination.updated_at, mutateJson, onSaved],
   );
   return { patch, saving, error, setError, notice };
 }

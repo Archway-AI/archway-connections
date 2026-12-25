@@ -711,6 +711,7 @@ export interface UpdateDestinationPayload {
   readonly test_mode?: boolean | undefined;
   readonly credential_ref?: string | null | undefined;
   readonly retry_window_hours?: number | undefined;
+  readonly expected_updated_at?: string | undefined;
 }
 
 export interface TestSendPayload {

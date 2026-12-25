@@ -566,6 +566,9 @@ function formatUpstreamErrorResponse(
     if (rec["decision"] && typeof rec["decision"] === "object" && !Array.isArray(rec["decision"])) {
       payload["decision"] = rec["decision"];
     }
+    if (typeof rec["current_updated_at"] === "string" && rec["current_updated_at"].trim().length > 0) {
+      payload["current_updated_at"] = rec["current_updated_at"].slice(0, 64);
+    }
   }
   return studioJsonResponse(payload, res.status);
 }
