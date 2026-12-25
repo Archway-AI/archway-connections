@@ -2276,3 +2276,327 @@ it("first-pass eraseOrders ClickHouse isolation (P1-2): never emits unguarded ev
     );
   }
 });
+
+it("Pass 2 preserves verified first-pass guest email ownership across BigQuery, Snowflake, and Databricks for an in-flight server purchase", async (ctx) => {
+  const { t, post, pixel, completed, paid, redact, rows } = await setup(ctx, false);
+  const wsId = String((await rows("select id from workspaces"))[0]!.id);
+  const guestEmail = "inflight-guest-p1a@example.com";
+  const guestEmailHash = createHash("sha256").update(guestEmail).digest("hex");
+  const guestWarehouseKeyHash = personKeyHash(wsId, `em:${guestEmailHash}`);
+
+  await rows(
+    `insert into destinations (workspace_id, type, name, enabled, config)
+     values
+       ($1::uuid, 'bigquery_sink', 'bq-p1a-wh', true, '{"projectId":"acme-analytics","datasetId":"archway","tableId":"events"}'::jsonb),
+       ($1::uuid, 'snowflake_sink', 'sf-p1a-wh', true, '{"account":"acme-xy12345","database":"ANALYTICS","schema":"ARCHWAY","table":"EVENTS","warehouse":"COMPUTE_WH"}'::jsonb),
+       ($1::uuid, 'databricks_sink', 'dbx-p1a-wh', true, '{"host":"https://dbc-12345678-9abc.cloud.databricks.com","warehouseId":"1234567890abcdef","catalog":"main","schema":"archway","table":"events"}'::jsonb)`,
+    [wsId],
+  );
+
+  const nowMs = Date.now();
+  const t0 = nowMs + 1_000;
+  const mapRow = (event: ArchwayEvent, receivedAtMs: number): WarehouseEventRow => {
+    const mapped = mapWarehouseRow(event, new Date(receivedAtMs));
+    assert.equal(mapped.kind, "item");
+    return mapped.item as WarehouseEventRow;
+  };
+
+  // Consented guest order 551 carrying a verified email on shared_p1a_browser (marketing consent so email is kept on the order).
+  await pixel({ event_id: "p1a_anon_pv", event_name: "page_viewed", clientId: "shared_p1a_browser", occurred_at: new Date(nowMs - 50_000).toISOString() });
+  await completed("551", {
+    clientId: "shared_p1a_browser",
+    occurred_at: new Date(nowMs - 40_000).toISOString(),
+    consent: { scope: "marketing", analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted", ad_personalization: "granted" },
+  });
+  await post("order-event", {
+    ...store,
+    installationGeneration: 1,
+    topic: "orders/paid",
+    body: JSON.stringify({
+      id: 551,
+      email: guestEmail,
+      currency: "USD",
+      total_price: "25.00",
+      processed_at: new Date(nowMs - 35_000).toISOString(),
+      checkout_token: "tok-551",
+      line_items: [],
+    }),
+  });
+  // Buyer B on the same shared browser.
+  await completed("772", { clientId: "shared_p1a_browser", occurred_at: new Date(nowMs - 20_000).toISOString() });
+  await paid("772", 7002, { email: "buyer-b-p1a@example.com", checkout_token: "tok-772" });
+
+  const storedSrv551 = (await rows("select payload from events where event_id = 'purchase_551' and trust = 2"))[0]!.payload as ArchwayEvent;
+  const storedSrv772 = (await rows("select payload from events where event_id = 'purchase_772' and trust = 2"))[0]!.payload as ArchwayEvent;
+  // Simulate worker holding the warehouse insert of purchase_551 in flight until AFTER Pass 1 (received_at = t0 + 2m > t0, occurred_at <= t0)!
+  const rowInflightSrv551 = mapRow(storedSrv551, t0 + 2 * 60_000);
+  assert.ok(rowInflightSrv551.person_key_hashes.includes(guestWarehouseKeyHash), "mapped server purchase_551 must include verified guest email hash");
+  const rowBuyerBSrv772 = mapRow(storedSrv772, nowMs - 10_000);
+  const rowReturningGuestPostCutoff = mapRow({
+    ...storedSrv551,
+    event_id: "purchase_999",
+    occurred_at: new Date(t0 + 2 * 60_000).toISOString(),
+    properties: { ...(storedSrv551.properties ?? {}), order_id: "999" },
+  }, t0 + 2 * 60_000 + 1_000);
+
+  // Order-only redaction (empty customer identity, orders_to_redact: ["551"]).
+  await redact(undefined, ["551"]);
+  const credentials = {
+    get: async (r: { type: string }): Promise<Record<string, string>> => ({
+      bigquery_sink: { access_token: "ya29.p1a_wh_bq_0123456789" },
+      snowflake_sink: { programmatic_access_token: "sf_p1a_wh_pat_0123456789" },
+      databricks_sink: { personal_access_token: "dapi_p1a_wh_0123456789" },
+    } as Record<string, Record<string, string>>)[r.type] ?? {},
+  };
+  type Calls = { bq: Record<string, unknown>[]; sf: Record<string, unknown>[]; dbx: Record<string, unknown>[] };
+  const captured: Record<"pass1" | "pass2", Calls> = {
+    pass1: { bq: [], sf: [], dbx: [] },
+    pass2: { bq: [], sf: [], dbx: [] },
+  };
+  let phase: "pass1" | "pass2" = "pass1";
+  const whFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    if (url.startsWith("https://bigquery.googleapis.com/")) {
+      captured[phase].bq.push(body);
+      return new Response(JSON.stringify({ jobComplete: true, jobReference: { jobId: `job_p1a_${phase}` }, numDmlAffectedRows: "1" }), { status: 200 });
+    }
+    if (url.startsWith("https://acme-xy12345.snowflakecomputing.com/")) {
+      captured[phase].sf.push(body);
+      return new Response(JSON.stringify({ statementHandle: `01b2-p1a-${phase}`, stats: { numRowsDeleted: 1 } }), { status: 200 });
+    }
+    if (url.startsWith("https://dbc-12345678-9abc.cloud.databricks.com")) {
+      captured[phase].dbx.push(body);
+      return new Response(JSON.stringify({ statement_id: `01ef-p1a-${phase}`, status: { state: "SUCCEEDED" }, result: { data_array: [["1"]] } }), { status: 200 });
+    }
+    throw new Error(`unexpected warehouse url ${url}`);
+  }) as typeof globalThis.fetch;
+
+  const deps = { ...t.deps, autoWarehouseErasure: true, credentials, fetch: whFetch };
+  phase = "pass1";
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(t0) }), { done: 1, failed: 0 });
+  phase = "pass2";
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(t0 + 45 * 60_000) }), { done: 1, failed: 0 });
+  assert.equal((await rows("select 1 from shopify_erasures")).length, 0);
+
+  // Verify BOTH Pass 1 and Pass 2 include 0 missing owner hashes and Pass 2 deletes the in-flight server purchase_551 across all 3 warehouses!
+  for (const phaseName of ["pass1", "pass2"] as const) {
+    const calls = captured[phaseName];
+    assert.equal(calls.bq.length, 1);
+    assert.equal(calls.sf.length, 1);
+    assert.equal(calls.dbx.length, 1);
+
+    const bq = calls.bq[0]!;
+    const bqParams = bq.queryParameters as Array<{ name: string; parameterValue: { value?: string; arrayValues?: Array<{ value: string }> } }>;
+    const bqPerson = new Set(bqParams.find((p) => p.name === "person_key_hashes")?.parameterValue.arrayValues?.map((v) => v.value) ?? []);
+    const bqBrowserIds = new Set(bqParams.find((p) => p.name === "insert_ids")?.parameterValue.arrayValues?.map((v) => v.value) ?? []);
+    const bqServerIds = new Set(bqParams.find((p) => p.name === "server_insert_ids")?.parameterValue.arrayValues?.map((v) => v.value) ?? []);
+    const bqAllowed = new Set(bqParams.find((p) => p.name === "allowed_person_key_hashes")?.parameterValue.arrayValues?.map((v) => v.value) ?? []);
+    const bqCutoff = bqParams.find((p) => p.name === "received_before")?.parameterValue.value ?? "";
+    assert.equal(bqCutoff, new Date(t0).toISOString());
+    assert.deepEqual(rowInflightSrv551.person_key_hashes.filter((h) => !bqAllowed.has(h)), [], `${phaseName} BigQuery must have 0 missing owner hashes`);
+    assert.match(String(bq.query), /insert_id IN UNNEST\(@insert_ids\) AND occurred_at <= @received_before AND trust < 2/);
+    assert.match(String(bq.query), /insert_id IN UNNEST\(@server_insert_ids\) AND occurred_at <= @received_before AND trust >= 2/);
+    const matchBq = (row: WarehouseEventRow) => {
+      const occOk = Date.parse(row.occurred_at) <= Date.parse(bqCutoff);
+      const recvOk = Date.parse(row.received_at) <= Date.parse(bqCutoff);
+      const ownOk = row.person_key_hashes.every((h) => bqAllowed.has(h));
+      return (row.person_key_hashes.some((h) => bqPerson.has(h)) && occOk && recvOk)
+        || (bqBrowserIds.has(row.insert_id) && occOk && row.trust < 2 && ownOk)
+        || (bqServerIds.has(row.insert_id) && occOk && row.trust >= 2 && ownOk);
+    };
+
+    const sf = calls.sf[0]!;
+    const sfB = sf.bindings as Record<string, { value: string }>;
+    // Positional order with person_key_hashes + browser + server:
+    // 1=ws, 2=person_hashes, 3=recv_cutoff, 4=occ_cutoff, 5=browser_ids, 6=occ_cutoff, 7=allowed, 8=server_ids, 9=occ_cutoff, 10=allowed
+    const sfPerson = new Set<string>(JSON.parse(sfB["2"]!.value) as string[]);
+    const sfCutoff = sfB["3"]!.value;
+    const sfBrowserIds = new Set<string>(JSON.parse(sfB["5"]!.value) as string[]);
+    const sfAllowed = new Set<string>(JSON.parse(sfB["7"]!.value) as string[]);
+    const sfServerIds = new Set<string>(JSON.parse(sfB["8"]!.value) as string[]);
+    const sfServerAllowed = new Set<string>(JSON.parse(sfB["10"]!.value) as string[]);
+    assert.equal(sfCutoff, new Date(t0).toISOString());
+    assert.deepEqual(rowInflightSrv551.person_key_hashes.filter((h) => !sfServerAllowed.has(h)), [], `${phaseName} Snowflake must have 0 missing owner hashes`);
+    assert.match(String(sf.statement), /occurred_at <= TO_TIMESTAMP_TZ\(\?\) AND trust < 2/);
+    assert.match(String(sf.statement), /occurred_at <= TO_TIMESTAMP_TZ\(\?\) AND trust >= 2/);
+    const matchSf = (row: WarehouseEventRow) => {
+      const occOk = Date.parse(row.occurred_at) <= Date.parse(sfCutoff);
+      const recvOk = Date.parse(row.received_at) <= Date.parse(sfCutoff);
+      return (row.person_key_hashes.some((h) => sfPerson.has(h)) && occOk && recvOk)
+        || (sfBrowserIds.has(row.insert_id) && occOk && row.trust < 2 && row.person_key_hashes.every((h) => sfAllowed.has(h)))
+        || (sfServerIds.has(row.insert_id) && occOk && row.trust >= 2 && row.person_key_hashes.every((h) => sfServerAllowed.has(h)));
+    };
+
+    const dbx = calls.dbx[0]!;
+    const dbxParams = dbx.parameters as Array<{ name: string; value: string }>;
+    const dbxVal = (n: string) => dbxParams.find((p) => p.name === n)?.value;
+    const dbxPerson = new Set<string>(JSON.parse(dbxVal("person_key_hashes")!) as string[]);
+    const dbxBrowserIds = new Set<string>(JSON.parse(dbxVal("insert_ids")!) as string[]);
+    const dbxServerIds = new Set<string>(JSON.parse(dbxVal("server_insert_ids")!) as string[]);
+    const dbxAllowed = new Set<string>(JSON.parse(dbxVal("allowed_person_key_hashes")!) as string[]);
+    const dbxCutoff = dbxVal("received_before")!;
+    assert.equal(dbxCutoff, new Date(t0).toISOString());
+    assert.deepEqual(rowInflightSrv551.person_key_hashes.filter((h) => !dbxAllowed.has(h)), [], `${phaseName} Databricks must have 0 missing owner hashes`);
+    assert.match(String(dbx.statement), /occurred_at <= CAST\(:received_before AS TIMESTAMP\) AND trust < 2/);
+    assert.match(String(dbx.statement), /occurred_at <= CAST\(:received_before AS TIMESTAMP\) AND trust >= 2/);
+    const matchDbx = (row: WarehouseEventRow) => {
+      const occOk = Date.parse(row.occurred_at) <= Date.parse(dbxCutoff);
+      const recvOk = Date.parse(row.received_at) <= Date.parse(dbxCutoff);
+      const ownOk = row.person_key_hashes.every((h) => dbxAllowed.has(h));
+      return (row.person_key_hashes.some((h) => dbxPerson.has(h)) && occOk && recvOk)
+        || (dbxBrowserIds.has(row.insert_id) && occOk && row.trust < 2 && ownOk)
+        || (dbxServerIds.has(row.insert_id) && occOk && row.trust >= 2 && ownOk);
+    };
+
+    for (const [whLabel, matchFn] of [["BigQuery", matchBq], ["Snowflake", matchSf], ["Databricks", matchDbx]] as const) {
+      assert.equal(matchFn(rowInflightSrv551), true, `${phaseName} ${whLabel} must delete in-flight identified purchase_551`);
+      assert.equal(matchFn(rowBuyerBSrv772), false, `${phaseName} ${whLabel} must preserve Buyer B's purchase_772`);
+      assert.equal(matchFn(rowReturningGuestPostCutoff), false, `${phaseName} ${whLabel} must preserve returning guest post-cutoff order`);
+    }
+  }
+});
+
+it("transient DB error during initial Pass-1 discovery keeps original cutoff pinned at t0 so an intervening shared-browser visit survives retry across Postgres and all 3 warehouses", async (ctx) => {
+  const { t, post, pixel, completed, redact, rows } = await setup(ctx, false);
+  const wsId = String((await rows("select id from workspaces"))[0]!.id);
+  await rows(
+    `insert into destinations (workspace_id, type, name, enabled, config)
+     values
+       ($1::uuid, 'bigquery_sink', 'bq-p1b-disc', true, '{"projectId":"acme-analytics","datasetId":"archway","tableId":"events"}'::jsonb),
+       ($1::uuid, 'snowflake_sink', 'sf-p1b-disc', true, '{"account":"acme-xy12345","database":"ANALYTICS","schema":"ARCHWAY","table":"EVENTS","warehouse":"COMPUTE_WH"}'::jsonb),
+       ($1::uuid, 'databricks_sink', 'dbx-p1b-disc', true, '{"host":"https://dbc-12345678-9abc.cloud.databricks.com","warehouseId":"1234567890abcdef","catalog":"main","schema":"archway","table":"events"}'::jsonb)`,
+    [wsId],
+  );
+
+  const nowMs = Date.now();
+  const mapRow = (event: ArchwayEvent, receivedAtMs: number): WarehouseEventRow => {
+    const mapped = mapWarehouseRow(event, new Date(receivedAtMs));
+    assert.equal(mapped.kind, "item");
+    return mapped.item as WarehouseEventRow;
+  };
+
+  await pixel({ event_id: "p1b_disc_pre_pv", event_name: "page_viewed", clientId: "shared_p1b_disc_browser", occurred_at: new Date(nowMs - 50_000).toISOString() });
+  await completed("551", { clientId: "shared_p1b_disc_browser", occurred_at: new Date(nowMs - 40_000).toISOString() });
+  await post("order-event", {
+    ...store,
+    installationGeneration: 1,
+    topic: "orders/paid",
+    body: JSON.stringify({ id: 551, currency: "USD", total_price: "25.00", processed_at: new Date(nowMs - 35_000).toISOString(), checkout_token: "tok-551", line_items: [] }),
+  });
+  const rowPrePv = mapRow((await rows("select payload from events where event_id = 'p1b_disc_pre_pv'"))[0]!.payload as ArchwayEvent, nowMs - 45_000);
+  const rowPrePix = mapRow((await rows("select payload from events where event_id = 'purchase_551' and trust = 1"))[0]!.payload as ArchwayEvent, nowMs - 35_000);
+  const rowPreSrv = mapRow((await rows("select payload from events where event_id = 'purchase_551' and trust = 2"))[0]!.payload as ArchwayEvent, nowMs - 30_000);
+
+  await redact(undefined, ["551"]);
+  const t0 = nowMs + 1_000;
+  const credentials = {
+    get: async (r: { type: string }): Promise<Record<string, string>> => ({
+      bigquery_sink: { access_token: "ya29.p1b_disc_bq_0123456789" },
+      snowflake_sink: { programmatic_access_token: "sf_p1b_disc_pat_0123456789" },
+      databricks_sink: { personal_access_token: "dapi_p1b_disc_0123456789" },
+    } as Record<string, Record<string, string>>)[r.type] ?? {},
+  };
+  const bqCalls: Record<string, unknown>[] = [];
+  const sfCalls: Record<string, unknown>[] = [];
+  const dbxCalls: Record<string, unknown>[] = [];
+  const whFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    if (url.startsWith("https://bigquery.googleapis.com/")) {
+      bqCalls.push(body);
+      return new Response(JSON.stringify({ jobComplete: true, jobReference: { jobId: "job_p1b_disc" }, numDmlAffectedRows: "3" }), { status: 200 });
+    }
+    if (url.startsWith("https://acme-xy12345.snowflakecomputing.com/")) {
+      sfCalls.push(body);
+      return new Response(JSON.stringify({ statementHandle: "01b2-p1b-disc", stats: { numRowsDeleted: 3 } }), { status: 200 });
+    }
+    if (url.startsWith("https://dbc-12345678-9abc.cloud.databricks.com")) {
+      dbxCalls.push(body);
+      return new Response(JSON.stringify({ statement_id: "01ef-p1b-disc", status: { state: "SUCCEEDED" }, result: { data_array: [["3"]] } }), { status: 200 });
+    }
+    throw new Error(`unexpected warehouse url ${url}`);
+  }) as typeof globalThis.fetch;
+
+  // Inject a transient DB error on the initial order-discovery SELECT (the 2nd db.select after shopifyShops lookup).
+  let selectCalls = 0;
+  let injectedDiscoveryFailure = false;
+  const failingDb = new Proxy(t.deps.db, {
+    get(target, prop, receiver) {
+      if (prop === "select") {
+        return (...args: unknown[]) => {
+          selectCalls++;
+          if (selectCalls === 2 && !injectedDiscoveryFailure) {
+            injectedDiscoveryFailure = true;
+            throw new Error("simulated transient DB error during initial order discovery");
+          }
+          return (target.select as (...a: unknown[]) => unknown)(...args);
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+
+  // Attempt 1 at t0: claim() atomically pins scope_sealed.before = t0 BEFORE discovery throws!
+  assert.deepEqual(
+    await runShopifyErasures({ ...t.deps, db: failingDb, autoWarehouseErasure: true, credentials, fetch: whFetch, now: () => new Date(t0) }),
+    { done: 0, failed: 1 },
+  );
+  assert.equal(injectedDiscoveryFailure, true, "simulated discovery failure must have fired");
+  const sealedAfterFail = await rows("select scope_sealed from shopify_erasures");
+  assert.equal(sealedAfterFail.length, 1);
+  assert.ok(sealedAfterFail[0]!.scope_sealed !== null, "scope_sealed must already be durably persisted before discovery runs");
+
+  // Fresh shared-browser visit arrives at t0 + 2m (AFTER original cutoff t0, BEFORE retry at t0 + 5m)!
+  await pixel({
+    event_id: "p1b_disc_post_pv",
+    event_name: "page_viewed",
+    clientId: "shared_p1b_disc_browser",
+    occurred_at: new Date(t0 + 2 * 60_000).toISOString(),
+  });
+  const rowPostPv = mapRow(
+    (await rows("select payload from events where event_id = 'p1b_disc_post_pv'"))[0]!.payload as ArchwayEvent,
+    t0 + 2 * 60_000 + 1_000,
+  );
+
+  // Retry at t0 + 5m and Pass 2 at t0 + 45m must BOTH keep cutoff pinned at t0 (NOT t0 + 5m)!
+  const deps = { ...t.deps, autoWarehouseErasure: true, credentials, fetch: whFetch };
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(t0 + 5 * 60_000) }), { done: 1, failed: 0 });
+  assert.equal((await rows("select 1 from events where event_id = 'p1b_disc_post_pv'")).length, 1, "intervening visit at t0 + 2m MUST survive Pass-1 retry in Postgres");
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(t0 + 45 * 60_000) }), { done: 1, failed: 0 });
+  assert.equal((await rows("select 1 from shopify_erasures")).length, 0);
+  assert.equal((await rows("select 1 from events where event_id = 'p1b_disc_post_pv'")).length, 1, "intervening visit at t0 + 2m MUST survive Pass 2 in Postgres");
+  assert.equal((await rows("select 1 from events where event_id = 'p1b_disc_pre_pv'")).length, 0);
+
+  // Every warehouse DELETE on Pass-1 retry AND Pass 2 pins cutoff = t0, deletes pre-cutoff rows, and preserves p1b_disc_post_pv!
+  assert.equal(bqCalls.length, 2);
+  assert.equal(sfCalls.length, 2);
+  assert.equal(dbxCalls.length, 2);
+  for (let i = 0; i < 2; i++) {
+    const bq = bqCalls[i]!;
+    const bqParams = bq.queryParameters as Array<{ name: string; parameterValue: { value?: string; arrayValues?: Array<{ value: string }> } }>;
+    const bqCutoff = bqParams.find((p) => p.name === "received_before")?.parameterValue.value ?? "";
+    const bqBrowserIds = new Set(bqParams.find((p) => p.name === "insert_ids")?.parameterValue.arrayValues?.map((v) => v.value) ?? []);
+    const bqServerIds = new Set(bqParams.find((p) => p.name === "server_insert_ids")?.parameterValue.arrayValues?.map((v) => v.value) ?? []);
+    assert.equal(bqCutoff, new Date(t0).toISOString(), `BigQuery pass ${i + 1} must keep original cutoff t0`);
+    assert.ok(bqBrowserIds.has(rowPrePv.insert_id) && bqBrowserIds.has(rowPrePix.insert_id) && bqServerIds.has(rowPreSrv.insert_id));
+    assert.ok(!bqBrowserIds.has(rowPostPv.insert_id), `BigQuery pass ${i + 1} must never target intervening post-cutoff visit`);
+
+    const sf = sfCalls[i]!;
+    const sfB = sf.bindings as Record<string, { value: string }>;
+    const sfBrowserIds = new Set<string>(JSON.parse(sfB["2"]!.value) as string[]);
+    const sfServerIds = new Set<string>(JSON.parse(sfB["5"]!.value) as string[]);
+    assert.equal(sfB["3"]!.value, new Date(t0).toISOString(), `Snowflake pass ${i + 1} must keep original cutoff t0`);
+    assert.ok(sfBrowserIds.has(rowPrePv.insert_id) && sfBrowserIds.has(rowPrePix.insert_id) && sfServerIds.has(rowPreSrv.insert_id));
+    assert.ok(!sfBrowserIds.has(rowPostPv.insert_id), `Snowflake pass ${i + 1} must never target intervening post-cutoff visit`);
+
+    const dbx = dbxCalls[i]!;
+    const dbxParams = dbx.parameters as Array<{ name: string; value: string }>;
+    const dbxVal = (n: string) => dbxParams.find((p) => p.name === n)?.value;
+    const dbxBrowserIds = new Set<string>(JSON.parse(dbxVal("insert_ids")!) as string[]);
+    const dbxServerIds = new Set<string>(JSON.parse(dbxVal("server_insert_ids")!) as string[]);
+    assert.equal(dbxVal("received_before"), new Date(t0).toISOString(), `Databricks pass ${i + 1} must keep original cutoff t0`);
+    assert.ok(dbxBrowserIds.has(rowPrePv.insert_id) && dbxBrowserIds.has(rowPrePix.insert_id) && dbxServerIds.has(rowPreSrv.insert_id));
+    assert.ok(!dbxBrowserIds.has(rowPostPv.insert_id), `Databricks pass ${i + 1} must never target intervening post-cutoff visit`);
+  }
+});
