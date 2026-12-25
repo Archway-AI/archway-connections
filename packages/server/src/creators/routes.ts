@@ -31,8 +31,8 @@ type CreatorRow = typeof creators.$inferSelect;
 type CodeRow = typeof creatorCodes.$inferSelect;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-/** A time with an offset. PostgreSQL has no year 0, so the year is 1 or later. */
-const Instant = z.iso.datetime({ offset: true }).transform((v) => new Date(v)).refine((d) => d.getUTCFullYear() >= 1, "not a time");
+/** A time with an offset. No order is older than the year 2000, and JavaScript misreads how PostgreSQL writes a time of the first century or with an old zone offset. */
+const Instant = z.iso.datetime({ offset: true }).transform((v) => new Date(v)).refine((d) => d.getUTCFullYear() >= 2000, "before the year 2000");
 const Name = z.string().trim().min(1).max(120).refine((n) => !firstUnstorable(n), "cannot be stored");
 const CreateCreator = z.strictObject({ key: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/), name: Name });
 const RenameCreator = z.strictObject({ name: Name });

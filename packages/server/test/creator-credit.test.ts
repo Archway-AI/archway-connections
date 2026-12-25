@@ -2,15 +2,16 @@
 //   1. The creators and codes routes: validation, one case rule, history without silent back-credit, one owner under concurrency, and tenant isolation.
 //   2. The report: which order credits whom, when an order is left out, and what money it adds.
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import { sql } from "drizzle-orm";
 import { createApp } from "../src/app.ts";
-import { creatorCreditReport } from "../src/creators/credit-report.ts";
+import { creatorCreditReport, creditQuery } from "../src/creators/credit-report.ts";
 import type { CreatorCreditReport } from "../src/creators/credit-report.ts";
 import { runWithWorkspaceScope } from "../src/db/client.ts";
 import { inTransaction } from "../src/deps.ts";
 import { erasePerson, pruneOnce } from "../src/lifecycle.ts";
+import { pruneAttribution } from "../src/order-attribution.ts";
 import { signShopifyBody } from "../src/sources/engine.ts";
 import { runShopifyErasures } from "../src/sources/shopify-shell-erasure.ts";
 import { signShopifyShellRequest } from "../src/sources/shopify-shell-bridge.ts";
@@ -124,7 +125,7 @@ describe("creator credit from discount codes", () => {
         const r = await assign(w, id, { code });
         assert.deepEqual([r.status, r.json.error], [400, "invalid_code"], JSON.stringify(code));
       }
-      for (const body of [{ code: "A", starts_at: "yesterday" }, { code: "A", starts_at: "2026-12-01T00:00:00" }, { code: "A", starts_at: "0000-01-01T00:00:00Z" }, { code: "A", ends_at: NOW }, { starts_at: NOW }, { code: 10 }]) {
+      for (const body of [{ code: "A", starts_at: "yesterday" }, { code: "A", starts_at: "2026-12-01T00:00:00" }, { code: "A", starts_at: "1999-12-31T23:59:59Z" }, { code: "A", starts_at: "0000-01-01T00:00:00Z" }, { code: "A", ends_at: NOW }, { starts_at: NOW }, { code: 10 }]) {
         const r = await assign(w, id, body);
         assert.deepEqual([r.status, r.json.error], [400, "invalid_body"], JSON.stringify(body));
       }
@@ -602,6 +603,59 @@ describe("creator credit from discount codes", () => {
       assert.doesNotMatch(r.text, /zzorder|zzvisitor|zzrefund|purchase_|private\.buyer|@/);
     });
 
+    it("keeps an order out after the retention removed its attribution fact, while a delivery still holds its event", async () => {
+      const w = await shopWithAna();
+      await paid(w, "2301", { consent: "analytics", cid: "v_credit_r1" });
+      const r = await call("POST", "/v1/track", {
+        headers: { authorization: `Bearer ${w.writeKey}` },
+        body: { event_id: "withdraw_r1", event_name: "consent_updated", occurred_at: "2026-12-20T11:30:00.000Z", identity: { instance_id: "v_credit_r1" }, consent: { scope: "denied" } },
+      });
+      assert.equal(r.status, 202, r.text);
+      const past = new Date("2027-12-20T12:00:00.000Z");
+      for (let i = 0; i < 2; i++) await pruneAttribution(t.deps, { factsBefore: past, refusalsBefore: past, batch: 5000 });
+      const facts = await t.db.execute(sql`SELECT 1 FROM order_attribution WHERE workspace_id = ${w.workspaceId}::uuid`);
+      assert.deepEqual([facts.rows.length, (await eventsOf(w)).length], [0, 1]);
+      const report = await creditOf(w);
+      assert.deepEqual([money(report), report.totals.refused_orders], [[0, 0, 0, 0], 1]);
+    });
+
+    it("judges an app bridge order by what its own hash reaches: visitor, date and erasure", async () => {
+      const { w, order } = await appStore({ shopId: "7741", shopDomain: "credit-reach.myshopify.com" });
+      const hash = (key: string) => createHash("sha256").update(`erasure:${key}`, "utf8").digest("hex");
+      for (const id of [8201, 8202, 8203, 8204]) await order(id);
+      // 8201 to 8203 reach a checkout, and through it a visitor. 8204 reaches nothing.
+      for (const id of [8201, 8202, 8203]) {
+        await t.db.execute(sql`INSERT INTO attribution_links (workspace_id, anchor_hash, key_hash, day) VALUES
+          (${w.workspaceId}::uuid, ${hash(`order:${id}`)}, ${hash(`checkout:${id}`)}, '2026-12-20'), (${w.workspaceId}::uuid, ${hash(`checkout:${id}`)}, ${hash(`iid:${id}`)}, '2026-12-20')`);
+      }
+      const refuse = (id: number, until: string) => t.db.execute(sql`INSERT INTO attribution_refusals (workspace_id, kind, subject_hash, scope, source, covers_until)
+        VALUES (${w.workspaceId}::uuid, 'visitor', ${hash(`iid:${id}`)}, 'analytics', 'test', ${until}::timestamptz)`);
+      await refuse(8201, "2026-12-20T11:00:00.000Z"); // the order's own time
+      await refuse(8202, "2026-12-20T10:59:59.999Z"); // before the order: the shopper consented again
+      await t.db.execute(sql`INSERT INTO privacy_erasure_tombstones (workspace_id, person_key_hash, request_id) VALUES (${w.workspaceId}::uuid, ${hash("iid:8203")}, gen_random_uuid())`);
+      const report = await creditOf(w);
+      assert.deepEqual([money(report), report.totals.refused_orders], [[2, 5000, 0, 5000], 2]);
+    });
+
+    it("adds up refunds: ids with underscores, cumulative figures, another currency, and no browser refund", async () => {
+      const w = await shopWithAna();
+      const engineRefund = (body: Body) => deliver(w, "/v1/sources/engine", w.engineSecret, "refunds/create", { processed_at: "2026-12-19T11:00:00.000Z", ...body });
+      for (const id of ["a_b_1", "cumul", "mixed", "plain"]) await paid(w, id);
+      await refund(w, "a_b_1", "r_1", 700);
+      await engineRefund({ order_id: "cumul", refundId: "c1", refundedMinor: "800", currency: "USD" });
+      await engineRefund({ order_id: "cumul", refundId: "c2", refundedMinor: "1500", currency: "USD" });
+      await refund(w, "mixed", "m1", 40);
+      await refund(w, "mixed", "m2", 3, "EUR");
+      await refund(w, "plain", "p1", 6);
+      const browser = await call("POST", "/v1/track", {
+        headers: { authorization: `Bearer ${w.writeKey}` },
+        body: { event_id: "refund_plain_p2", event_name: "refund", occurred_at: "2026-12-20T11:00:00.000Z", identity: { instance_id: "v_browser" }, consent: { scope: "marketing" }, properties: { order_id: "plain", refund_id: "p2", refund_minor: 90, value_minor: 90, currency: "USD" } },
+      });
+      assert.equal(browser.status, 202, browser.text);
+      // 700 + the largest cumulative figure 1500 + 40 + 6
+      assert.deepEqual(money(await creditOf(w)), [4, 20_000, 2246, 17_754]);
+    });
+
     it("reads the stored events a fixed number of times, however many orders it credits", async () => {
       const w = await shopWithAna();
       for (let i = 0; i < 30; i++) await paid(w, `bulk-${i}`);
@@ -615,6 +669,25 @@ describe("creator credit from discount codes", () => {
         // Once for the purchases and once for the refunds. A lookup for each order would read them 30 times or more.
         assert.ok(read > 0 && read <= 3 * stored, `${read} rows read, ${stored} stored`);
       }));
+    });
+
+    it("does not compare every order with every code", async () => {
+      const w = await shopWithAna();
+      for (let i = 0; i < 20; i++) await paid(w, `many-${i}`);
+      type Plan = { "Actual Rows": number; "Actual Loops": number; "Rows Removed by Filter"?: number; "Rows Removed by Join Filter"?: number; Plans?: Plan[] };
+      const handled = (p: Plan): number =>
+        (p["Actual Rows"] + (p["Rows Removed by Filter"] ?? 0) + (p["Rows Removed by Join Filter"] ?? 0)) * p["Actual Loops"] + (p.Plans ?? []).reduce((n, child) => n + handled(child), 0);
+      const work = () => runWithWorkspaceScope(w.workspaceId, () => inTransaction(t.deps, async (tx) => {
+        const plan = await tx.db.execute<{ "QUERY PLAN": { Plan: Plan }[] }>(sql`EXPLAIN (ANALYZE, FORMAT JSON) ${creditQuery(w.workspaceId, EARLY, NOW)}`);
+        return handled(plan.rows[0]!["QUERY PLAN"][0]!.Plan);
+      }));
+      const few = await work();
+      const ben = await creator(w, "ben");
+      await t.db.execute(sql`INSERT INTO creator_codes (workspace_id, creator_id, code, starts_at) SELECT ${w.workspaceId}::uuid, ${ben}::uuid, 'BEN' || g, ${EARLY}::timestamptz FROM generate_series(1, 500) g`);
+      const many = await work();
+      // Each code is read a few times to build the map. A join would add 20 orders x 500 codes = 10,000 rows.
+      assert.ok(many - few <= 5 * 500, `${few} rows handled with 1 code, ${many} with 501`);
+      assert.deepEqual(money(await creditOf(w), "ana"), [20, 100_000, 0, 100_000]);
     });
   });
 

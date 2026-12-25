@@ -482,10 +482,11 @@ describe("growth packs, governance routes and the links attribution loop on Post
       assert.equal(r.json.status, "accepted", r.text);
     };
     const before = (await report()).totals;
-    await send("/v1/sources/engine", "orders/paid", {
-      id: "9101", currency: "USD", totalMinor: "5000", processed_at: "2026-12-06T12:00:00Z",
+    const order = (id: string) => send("/v1/sources/engine", "orders/paid", {
+      id, currency: "USD", totalMinor: "5000", processed_at: "2026-12-06T12:00:00Z",
       note_attributes: [{ name: "__archway_consent", value: "marketing" }, { name: "__archway_cid", value: "v_loop_f" }, { name: "__archway_touches", value: JSON.stringify({ v: 1, items: [{ ts: "2026-12-06T11:00:00Z", dir: 0, lp: "/", us: "qr", um: "print", uc: "spring_drop", ux: "spring-qr" }] }) }],
     }, w.engineSecret);
+    await order("9101");
     const refund = { id: "re_9101", order_id: "9101", processed_at: "2026-12-06T12:05:00Z", transactions: [{ kind: "refund", status: "success", amount: "12.00", currency: "USD" }] };
     await send("/v1/sources/engine", "refunds/create", refund, w.engineSecret);
     await send(`/v1/sources/webhooks/shopify/${source.json.id}`, "refunds/create", refund, secret);
@@ -496,6 +497,15 @@ describe("growth packs, governance routes and the links attribution loop on Post
       [after.attributed_orders - before.attributed_orders, after.attributed_gross_revenue_minor - before.attributed_gross_revenue_minor, after.attributed_refunds_minor - before.attributed_refunds_minor, after.attributed_net_revenue_minor - before.attributed_net_revenue_minor],
       [1, 5000, 1200, 3800],
     );
+
+    // One source sends the running total of an order and the other the amount of each refund. Neither figure is lost: 500 + 300 is refunded.
+    await order("9102");
+    const hook = (id: string, amount: string) => send(`/v1/sources/webhooks/shopify/${source.json.id}`, "refunds/create",
+      { id, order_id: "9102", processed_at: "2026-12-06T12:06:00Z", transactions: [{ kind: "refund", status: "success", amount, currency: "USD" }] }, secret);
+    await send("/v1/sources/engine", "refunds/create", { order_id: "9102", refundId: "re_a", refundedMinor: "500", currency: "USD", processed_at: "2026-12-06T12:06:00Z" }, w.engineSecret);
+    await hook("re_a", "5.00");
+    await hook("re_b", "3.00");
+    assert.equal((await report()).totals.attributed_refunds_minor - after.attributed_refunds_minor, 800);
   });
 
   it("the route validates its query and must be mounted before the links module's `/links/:id`", async () => {
