@@ -414,6 +414,11 @@ export async function runCdpMigrations(db: Db): Promise<void> {
       await tx.execute(sql`CREATE TABLE IF NOT EXISTS cdp_schema_migrations (
         name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()
       )`);
+      await tx.execute(sql`DO $$ BEGIN
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'connections_runtime') THEN
+          REVOKE ALL ON TABLE public.cdp_schema_migrations FROM connections_runtime;
+        END IF;
+      END $$`);
       const migrations = [
         { migration: "0011_cdp_v1_1a_composable_core.sql", ddl: CDP_BASE_SQL },
         { migration: "0012_cdp_v1_1b_traits_and_cohort_outbox.sql" },

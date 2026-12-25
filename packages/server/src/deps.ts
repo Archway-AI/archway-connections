@@ -84,8 +84,8 @@ export type Deps = {
    */
   cdpRealtime?: { readonly emitCohortEvents: boolean };
   /**
-   * Build CDP profiles from the public Shopify app's stores too. Default false, and no environment variable sets it:
-   * customer redaction does not cover every case in the graph yet. See "Profiles" in docs/shopify-app-bridge.md.
+   * Build CDP profiles from the public Shopify app's stores too. Default false; enabled when `CONNECTIONS_CDP_ENABLED=1`
+   * and `CONNECTIONS_SHOPIFY_APP_PROFILES=1` (or set directly in dependencies). See "Profiles" in docs/shopify-app-bridge.md.
    */
   shopifyAppProfiles?: boolean;
   /** Deployment-owned hostname reserved for shared short links. */

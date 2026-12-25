@@ -487,9 +487,26 @@ describe("offbox-backup-and-restore-drill.sh", () => {
            (uuidv7(), $3, $4, 'offbox_evt_b1', 'purchase', 'track', now(), 1, 'marketing', true, '{}'::jsonb)`,
         [wsA, srcA, wsB, srcB],
       );
+      const profA = randomUUID();
+      const profB = randomUUID();
       await srcDb.pool.query(
         "INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES ($1, $2), ($3, $4)",
-        [wsA, randomUUID(), wsB, randomUUID()],
+        [wsA, profA, wsB, profB],
+      );
+      const creatorA = randomUUID();
+      const creatorB = randomUUID();
+      await srcDb.pool.query(
+        "INSERT INTO creators (id, workspace_id, key, name) VALUES ($1, $2, 'ana', 'Ana'), ($3, $4, 'ben', 'Ben')",
+        [creatorA, wsA, creatorB, wsB],
+      );
+      await srcDb.pool.query(
+        "INSERT INTO creator_codes (workspace_id, creator_id, code, starts_at) VALUES ($1, $2, 'ANA10', now()), ($3, $4, 'BEN10', now())",
+        [wsA, creatorA, wsB, creatorB],
+      );
+      await srcDb.pool.query(
+        `INSERT INTO cdp_frequency_sends (workspace_id, profile_id, channel, transactional, idempotency_key, sent_at)
+         VALUES ($1, $2, 'email', false, 'offbox-send-a', now()), ($3, $4, 'sms', false, 'offbox-send-b', now())`,
+        [wsA, profA, wsB, profB],
       );
 
       // Confirm unscoped non-superuser table owner sees 0 rows under FORCE RLS.
@@ -574,6 +591,10 @@ cp "$prev" "${remote}/\${last##*/}"
         assert.deepEqual(evtRows.rows.map((r) => r.event_id), ["offbox_evt_a1", "offbox_evt_b1"]);
         const profCount = await inspected.query<{ n: number }>("SELECT count(*)::int AS n FROM cdp_profiles");
         assert.equal(profCount.rows[0]?.n, 2);
+        const codeRows = await inspected.query<{ code: string }>("SELECT code FROM creator_codes ORDER BY code");
+        assert.deepEqual(codeRows.rows.map((r) => r.code), ["ANA10", "BEN10"]);
+        const freqSendRows = await inspected.query<{ idempotency_key: string }>("SELECT idempotency_key FROM cdp_frequency_sends ORDER BY idempotency_key");
+        assert.deepEqual(freqSendRows.rows.map((r) => r.idempotency_key), ["offbox-send-a", "offbox-send-b"]);
       } finally {
         await inspected.end();
       }

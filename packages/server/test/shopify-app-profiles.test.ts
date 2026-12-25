@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { it, type TestContext } from "node:test";
 import { createApp } from "../src/app.ts";
+import { depsFromEnv } from "../src/config.ts";
 import { signShopifyShellRequest } from "../src/sources/shopify-shell-bridge.ts";
 import { createTestApp, seedWorkspace } from "./helpers.ts";
 
@@ -73,4 +74,26 @@ it("builds them when the server's dependencies ask for it", async (ctx) => {
   assert.ok(filled.includes("cdp_profiles") && filled.includes("cdp_identities") && filled.includes("commerce_orders"), filled.join());
   assert.equal(events, 4);
   assert.equal(otherProfiles, 1);
+});
+
+it("wires CONNECTIONS_SHOPIFY_APP_PROFILES opt-in only when CONNECTIONS_CDP_ENABLED is on", async (ctx) => {
+  const t = await createTestApp({ cdpEnabled: true });
+  ctx.after(() => t.drop());
+  const baseEnv = {
+    DATABASE_URL: t.url,
+    CONNECTIONS_ADMIN_KEY: "test-admin-key-0123456789",
+    CONNECTIONS_SECRET_KEY: randomBytes(32).toString("base64"),
+    CONNECTIONS_MIGRATE: "0",
+  };
+  const off = await depsFromEnv({ ...baseEnv, CONNECTIONS_CDP_ENABLED: "1" });
+  ctx.after(() => off.close());
+  assert.equal(off.deps.shopifyAppProfiles, undefined);
+
+  const withoutCdp = await depsFromEnv({ ...baseEnv, CONNECTIONS_CDP_ENABLED: "0", CONNECTIONS_SHOPIFY_APP_PROFILES: "1" });
+  ctx.after(() => withoutCdp.close());
+  assert.equal(withoutCdp.deps.shopifyAppProfiles, undefined);
+
+  const on = await depsFromEnv({ ...baseEnv, CONNECTIONS_CDP_ENABLED: "1", CONNECTIONS_SHOPIFY_APP_PROFILES: "1" });
+  ctx.after(() => on.close());
+  assert.equal(on.deps.shopifyAppProfiles, true);
 });

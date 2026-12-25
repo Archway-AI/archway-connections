@@ -124,6 +124,7 @@ export function bigQueryEventsTableDdl(projectId: string, datasetId: string, tab
 
 export type BigQueryQueryParameter =
   | { name: string; parameterType: { type: "STRING" }; parameterValue: { value: string } }
+  | { name: string; parameterType: { type: "TIMESTAMP" }; parameterValue: { value: string } }
   | { name: string; parameterType: { type: "ARRAY"; arrayType: { type: "STRING" } }; parameterValue: { arrayValues: { value: string }[] } };
 
 /**
@@ -138,11 +139,18 @@ export function bigQueryErasureSql(
   personKeyList: readonly string[],
   requestedAt: Date = new Date(),
   eventIdList: readonly string[] = [],
+  receivedBefore?: Date,
 ): WarehouseErasure<BigQueryQueryParameter[]> {
+  if (receivedBefore !== undefined && Number.isNaN(receivedBefore.getTime())) {
+    throw new Error("erasure receivedBefore must be a valid Date");
+  }
   const target = bigQueryTable(projectId, datasetId, tableId);
   const cleanEventIds = erasureEventIds(eventIdList);
   const hashes = erasureHashes(workspaceId, personKeyList, cleanEventIds.length > 0);
-  const hashClause = "EXISTS (SELECT 1 FROM UNNEST(person_key_hashes) AS k WHERE k IN UNNEST(@person_key_hashes))";
+  const rawHashClause = "EXISTS (SELECT 1 FROM UNNEST(person_key_hashes) AS k WHERE k IN UNNEST(@person_key_hashes))";
+  const hashClause = receivedBefore
+    ? `(${rawHashClause} AND received_at <= @received_before AND occurred_at <= @received_before)`
+    : rawHashClause;
   const eventClause = "event_id IN UNNEST(@event_ids)";
   const predicate = hashes.length > 0 && cleanEventIds.length > 0
     ? `(${hashClause} OR ${eventClause})`
@@ -154,6 +162,9 @@ export function bigQueryErasureSql(
     { name: "workspace_id", parameterType: { type: "STRING" }, parameterValue: { value: workspaceId } },
     ...(hashes.length > 0
       ? [{ name: "person_key_hashes", parameterType: { type: "ARRAY" as const, arrayType: { type: "STRING" as const } }, parameterValue: { arrayValues: hashes.map((value) => ({ value })) } }]
+      : []),
+    ...(hashes.length > 0 && receivedBefore
+      ? [{ name: "received_before", parameterType: { type: "TIMESTAMP" as const }, parameterValue: { value: receivedBefore.toISOString() } }]
       : []),
     ...(cleanEventIds.length > 0
       ? [{ name: "event_ids", parameterType: { type: "ARRAY" as const, arrayType: { type: "STRING" as const } }, parameterValue: { arrayValues: cleanEventIds.map((value) => ({ value })) } }]
@@ -168,6 +179,7 @@ export function bigQueryErasureSql(
       target: `${projectId}.${datasetId}.${tableId}`,
       personKeyHashes: hashes,
       ...(cleanEventIds.length > 0 ? { eventIdHashes: erasureEventIdHashes(workspaceId, cleanEventIds) } : {}),
+      ...(receivedBefore ? { receivedBefore } : {}),
       sql,
       requestedAt,
     }),

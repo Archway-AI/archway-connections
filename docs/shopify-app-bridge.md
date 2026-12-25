@@ -103,19 +103,20 @@ orders, and from the customer hash that an order keeps when it has no customer I
 
 ### Profiles
 
-Events from the app's stores do not build CDP profiles, also when `CONNECTIONS_CDP_ENABLED=1`. They are stored and routed as
-usual. Audiences, journeys and scores that need a profile therefore do not see these stores' shoppers. Other workspaces are
-not affected. The rule covers the two sources that the bridge creates. A source that an admin adds to a store's workspace
-still builds profiles, as does the admin API, so do not use either for these stores. The pixel's opt-outs would not reach such
-a profile. They still stop sends to destinations. No setting turns profiles on for these stores: customer redaction does not
-cover every case in the graph yet.
+By default, events from the app's stores do not build CDP profiles, even when `CONNECTIONS_CDP_ENABLED=1`. They are stored
+and routed as usual, and other workspaces are not affected. Set `CONNECTIONS_SHOPIFY_APP_PROFILES=1` alongside
+`CONNECTIONS_CDP_ENABLED=1` (or `shopifyAppProfiles: true` in the server's dependencies) to opt in to building CDP profiles
+for the app's stores. The default rule covers the two sources that the bridge creates. A source that an admin adds to a
+store's workspace still builds profiles, as does the admin API, so do not use either for these stores when profiles are off:
+the pixel's opt-outs would not reach such a profile, though they still stop sends to destinations.
 
-With profiles built (`shopifyAppProfiles` in the server's dependencies, which the tests set), the same redaction clears the
-buyer's profiles, identities, graph events and graph orders. A
-browser belongs to one profile, so another buyer's order made on it with no identity can sit on the redacted buyer's
-profile. That row moves to a profile of its own before the buyer's profile is deleted. A profile left with no known
-identity, event or order is deleted. The graph's rows outlast stored events, which retention deletes. For an order older than
-that and stored with no identity, list it in the request: nothing else says it is the buyer's.
+With profiles enabled, the same redaction clears the buyer's profiles, identities, channel endpoints, graph events, and
+graph orders — including emails discovered from the buyer's orders, checkout-step events, or post-retention graph
+projections when a redaction request omits the email. A browser belongs to one profile, so another buyer's order made on it
+with no identity can sit on the redacted buyer's profile. That row (and its refunds) moves to a profile of its own before
+the buyer's profile is deleted, including after retention has pruned the raw `events` table. A profile left with no known
+identity, event, or order is deleted. The graph's rows outlast stored events, which retention deletes. For an order older
+than that and stored with no identity, list it in the request: nothing else says it is the buyer's.
 
 A server's order or refund is removed only by its order ID or by a key that names the buyer, not as part of a browser's
 visits. An order stored with no customer ID and no customer hash therefore stays unless the request lists it.
