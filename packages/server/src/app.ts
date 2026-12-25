@@ -100,6 +100,9 @@ import {
 
 export const MAX_BODY_BYTES = 512 * 1024;
 export const MAX_ADMIN_BODY_BYTES = 1024 * 1024;
+/** The CSV profile import and bulk suppression take up to 10,000 rows, which outgrows the general admin limit. */
+export const MAX_ADMIN_BULK_BODY_BYTES = 8 * 1024 * 1024;
+const ADMIN_BULK_BODY_PATH = /\/workspaces\/[^/]+\/cdp\/(?:profiles\/import-csv|suppressions\/bulk)$/;
 export const MAX_BATCH_EVENTS = 100;
 export const DEFAULT_READINESS_TIMEOUT_MS = 1_500;
 const READY_STATEMENT_TIMEOUT_MS = 1_000;
@@ -189,6 +192,7 @@ type Env = { Variables: { source: SourceRow; preloadedPlan?: PreloadedTrackingPl
 
 const tooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_BODY_BYTES }, 413);
 const adminTooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_ADMIN_BODY_BYTES }, 413);
+const adminBulkTooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_ADMIN_BULK_BODY_BYTES }, 413);
 
 function parseQueryInt(raw: string | undefined, opts: { min: number; max: number }): { ok: true; value: number | undefined } | { ok: false } {
   if (raw === undefined || raw === "") return { ok: true, value: undefined };
@@ -1716,7 +1720,9 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     return p ? auditActorOf(p) : undefined;
   };
 
-  admin.use("*", bodyLimit({ maxSize: MAX_ADMIN_BODY_BYTES, onError: adminTooLarge }));
+  const adminBodyLimit = bodyLimit({ maxSize: MAX_ADMIN_BODY_BYTES, onError: adminTooLarge });
+  const adminBulkBodyLimit = bodyLimit({ maxSize: MAX_ADMIN_BULK_BODY_BYTES, onError: adminBulkTooLarge });
+  admin.use("*", (c, next) => (ADMIN_BULK_BODY_PATH.test(c.req.path) ? adminBulkBodyLimit : adminBodyLimit)(c, next));
   admin.use("*", async (c, next) => {
     const auth = await helpers.resolveAdminCaller(c);
     if (!auth.ok) {
@@ -1939,6 +1945,12 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const connectorProvider = connectorProviderOfKind(kind);
     if (connectorProvider) {
       if (!supplied?.trim()) return c.json({ error: "hmac_secret_required" }, 400);
+      if (connectorProvider === "meta_lead_ads" && supplied.includes("::")) {
+        const sepAt = supplied.indexOf("::");
+        if (sepAt === 0 || sepAt + 2 >= supplied.length) {
+          return c.json({ error: "invalid_hmac_secret" }, 400);
+        }
+      }
       sealed = seal(supplied, deps.secretKey, { aad: connectorAad(w.id, id, connectorProvider) });
       keyHash = `connector:${connectorProvider}:${sha256Hex(`${w.id}:${id}:${supplied}`)}`;
     }

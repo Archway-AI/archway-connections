@@ -87,7 +87,20 @@ export type ResolvedObjectRecord = {
 /** Records linked to a profile, keyed by object type slug: the most recently updated first, at most this many per type. */
 export const RESOLVED_OBJECT_RECORDS_PER_TYPE = 25;
 
-export type ResolvedProfilePayload = {
+/** The profile's household (its most recent link when it has several). `members` lists at most this many, oldest link first; `member_count` counts all. */
+export const RESOLVED_HOUSEHOLD_MEMBERS = 25;
+
+export type ResolvedHousehold = {
+  household_id: string;
+  external_id: string;
+  member_count: number;
+  members: { profile_id: string; linked_at: string }[];
+};
+
+/** `household_id` and `household` are present only while the workspace's IDR policy enables the household graph; null when the profile has none. */
+export type ResolvedHouseholdFields = { household_id: string | null; household: ResolvedHousehold | null };
+
+export type ResolvedProfilePayload = Partial<ResolvedHouseholdFields> & {
   profile_id: string;
   matched_by: ResolvedMatchedBy;
   identities: ResolvedIdentity[];
@@ -127,6 +140,13 @@ type RawProfileBundle = {
     effective_at: string;
   }>;
   account: { account_id: string; external_id: string; linked_at: string } | null;
+  household_graph: boolean;
+  household: {
+    household_id: string;
+    external_id: string;
+    member_count: number;
+    members: Array<{ profile_id: string; linked_at: string }>;
+  } | null;
   recent_events: Array<{
     event_id: string;
     event_name: string;
@@ -610,6 +630,35 @@ SELECT
             ORDER BY am.linked_at DESC, a.account_id ASC
             LIMIT 1
           ) AS account,
+          coalesce((SELECT hp.enable_household_graph FROM cdp_idr_policies hp WHERE hp.workspace_id = p.workspace_id), false) AS household_graph,
+          (
+            SELECT jsonb_build_object(
+              'household_id', h.household_id,
+              'external_id', h.external_id,
+              'member_count', (
+                SELECT count(*)::int FROM cdp_household_memberships hc
+                WHERE hc.workspace_id = h.workspace_id AND hc.household_id = h.household_id
+              ),
+              'members', coalesce((
+                SELECT jsonb_agg(jsonb_build_object('profile_id', l.profile_id, 'linked_at', l.linked_at) ORDER BY l.linked_at, l.profile_id)
+                FROM (
+                  SELECT hl.profile_id, hl.linked_at FROM cdp_household_memberships hl
+                  WHERE hl.workspace_id = h.workspace_id AND hl.household_id = h.household_id
+                  ORDER BY hl.linked_at, hl.profile_id
+                  LIMIT ${RESOLVED_HOUSEHOLD_MEMBERS}
+                ) l
+              ), '[]'::jsonb)
+            )
+            FROM cdp_related.household h
+            JOIN cdp_household_memberships hm
+              ON hm.workspace_id = h.workspace_id
+             AND hm.household_id = h.household_id
+             AND hm.profile_id = h.profile_id
+            WHERE h.workspace_id = p.workspace_id
+              AND h.profile_id = p.profile_id
+            ORDER BY hm.linked_at DESC, h.household_id ASC
+            LIMIT 1
+          ) AS household,
           CASE WHEN $11::boolean
           THEN coalesce((
             SELECT jsonb_agg(r ORDER BY r.effective_at DESC, r.event_id DESC) FROM (
@@ -913,6 +962,20 @@ function filterResolvedObjects(graph: SchemaGraph, raw: RawProfileBundle["object
   return out;
 }
 
+function resolvedHouseholdFields(raw: RawProfileBundle["household"]): ResolvedHouseholdFields {
+  if (!raw) return { household_id: null, household: null };
+  const householdId = canonicalUuid(String(raw.household_id));
+  return {
+    household_id: householdId,
+    household: {
+      household_id: householdId,
+      external_id: String(raw.external_id),
+      member_count: Number(raw.member_count),
+      members: raw.members.map((m) => ({ profile_id: canonicalUuid(String(m.profile_id)), linked_at: toIsoString(m.linked_at) })),
+    },
+  };
+}
+
 export async function resolveWorkspaceProfile(
   deps: Deps,
   workspaceId: string,
@@ -1034,6 +1097,7 @@ export async function resolveWorkspaceProfile(
             linked_at: toIsoString(prof.account.linked_at),
           }
         : null,
+      ...(prof.household_graph ? resolvedHouseholdFields(prof.household) : {}),
       recent_events: filterResolvedEvents(graph, input.include_events, prof.recent_events),
       objects: includeObjects ? filterResolvedObjects(graph, prof.objects ?? {}) : {},
     },

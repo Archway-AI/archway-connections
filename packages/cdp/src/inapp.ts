@@ -94,7 +94,8 @@ export function signCustomerToken(
   return `${header}.${payload}.${sig}`;
 }
 
-function sameWorkspaceId(a: string, b: string): boolean {
+/** Equal ids, where two UUIDs compare without case. */
+function sameId(a: string, b: string): boolean {
   if (a === b) return true;
   return UUID_RE.test(a) && UUID_RE.test(b) && a.toLowerCase() === b.toLowerCase();
 }
@@ -177,7 +178,7 @@ export function verifyCustomerToken(
   }
   if (parsed.exp <= nowSec) return { ok: false, status: 401, error: "token_expired" };
 
-  if (options.expectedWorkspaceId && !sameWorkspaceId(parsed.workspaceId, options.expectedWorkspaceId)) {
+  if (options.expectedWorkspaceId && !sameId(parsed.workspaceId, options.expectedWorkspaceId)) {
     return { ok: false, status: 403, error: "workspace_mismatch" };
   }
   if (options.expectedAccountId !== undefined && parsed.accountId !== options.expectedAccountId) {
@@ -193,6 +194,140 @@ export function verifyCustomerToken(
       iat: parsed.iat,
       exp: parsed.exp,
     },
+  };
+}
+
+/** A click token lives as long as a message link stays clickable: up to 90 days. */
+export const MAX_CLICK_TOKEN_TTL_SEC = 90 * 86_400;
+/** The longest `_kx` value that is parsed at all. A real token is about 250 characters. */
+export const MAX_CLICK_TOKEN_LENGTH = 512;
+const CLICK_TOKEN_VERSION = "k1";
+
+export interface ClickTokenClaims {
+  readonly workspaceId: string;
+  readonly profileId: string;
+  /** The short link the token was minted for. A bound token is refused on any other link. */
+  readonly linkId?: string;
+  readonly campaignId?: string;
+  readonly iat: number;
+  readonly exp: number;
+}
+
+export type ClickTokenError =
+  | "invalid_signing_secret"
+  | "malformed"
+  | "oversized"
+  | "invalid_signature"
+  | "invalid_claims"
+  | "not_yet_valid"
+  | "expired"
+  | "workspace_mismatch"
+  | "link_mismatch";
+
+export type ClickTokenVerifyResult =
+  | { readonly ok: true; readonly claims: ClickTokenClaims }
+  | { readonly ok: false; readonly error: ClickTokenError };
+
+const isClaimId = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 128 && !CONTROL_CHAR_RE.test(v);
+const clickSignature = (secret: string, body: string): string => createHmac("sha256", secret).update(body).digest("base64url");
+
+/**
+ * Mints a signed Archway click token (the `_kx` query parameter of a message link): `k1.<payload>.<HMAC-SHA256>`, all base64url.
+ * The payload names the workspace and the profile the message went to, and optionally the link and campaign. It is signed, not encrypted.
+ */
+export function signClickToken(
+  params: {
+    readonly workspaceId: string;
+    readonly profileId: string;
+    readonly linkId?: string;
+    readonly campaignId?: string;
+    readonly ttlSec?: number;
+    readonly nowSec?: number;
+  },
+  secret: string,
+): string {
+  if (!secret || secret.length < 16) throw new Error("Click token signing secret must be at least 16 characters.");
+  if (!isClaimId(params.workspaceId)) throw new Error("Click token workspaceId must be 1-128 characters without control characters.");
+  if (!isClaimId(params.profileId)) throw new Error("Click token profileId must be 1-128 characters without control characters.");
+  if (params.linkId !== undefined && !isClaimId(params.linkId)) throw new Error("Click token linkId must be 1-128 characters without control characters.");
+  if (params.campaignId !== undefined && !isClaimId(params.campaignId)) throw new Error("Click token campaignId must be 1-128 characters without control characters.");
+  const ttlSec = params.ttlSec ?? 30 * 86_400;
+  if (!Number.isInteger(ttlSec) || ttlSec < 1 || ttlSec > MAX_CLICK_TOKEN_TTL_SEC) {
+    throw new Error(`Click token ttlSec must be an integer between 1 and ${MAX_CLICK_TOKEN_TTL_SEC}.`);
+  }
+  const iat = params.nowSec ?? Math.floor(Date.now() / 1000);
+  if (!Number.isSafeInteger(iat)) throw new Error("Click token nowSec must be an integer.");
+  const payload = b64url(JSON.stringify({
+    w: params.workspaceId,
+    p: params.profileId,
+    ...(params.linkId !== undefined ? { l: params.linkId } : {}),
+    ...(params.campaignId !== undefined ? { c: params.campaignId } : {}),
+    i: iat,
+    e: iat + ttlSec,
+  }));
+  const body = `${CLICK_TOKEN_VERSION}.${payload}`;
+  const token = `${body}.${clickSignature(secret, body)}`;
+  if (token.length > MAX_CLICK_TOKEN_LENGTH) throw new Error(`Click token exceeds ${MAX_CLICK_TOKEN_LENGTH} characters.`);
+  return token;
+}
+
+/**
+ * Verifies a click token against an ordered keyring (current key first) in constant time per key, then its claims: the TTL bound, the clock skew,
+ * expiry, the expected workspace, and the expected link when the token names one.
+ */
+export function verifyClickToken(
+  token: string | undefined | null,
+  secret: string | readonly string[],
+  options: { readonly expectedWorkspaceId?: string; readonly expectedLinkId?: string; readonly nowSec?: number } = {},
+): ClickTokenVerifyResult {
+  const keys = (typeof secret === "string" ? [secret] : secret).filter((s) => typeof s === "string" && s.length >= 16);
+  if (keys.length === 0) return { ok: false, error: "invalid_signing_secret" };
+  if (typeof token !== "string" || token.length === 0) return { ok: false, error: "malformed" };
+  if (token.length > MAX_CLICK_TOKEN_LENGTH) return { ok: false, error: "oversized" };
+  const parts = token.split(".");
+  if (parts.length !== 3) return { ok: false, error: "malformed" };
+  const [version, payload, providedSig] = parts as [string, string, string];
+  if (version !== CLICK_TOKEN_VERSION || !BASE64URL_RE.test(payload) || !BASE64URL_RE.test(providedSig)) {
+    return { ok: false, error: "malformed" };
+  }
+
+  const body = `${version}.${payload}`;
+  const provided = Buffer.from(providedSig, "utf8");
+  const matched = keys.some((key) => {
+    const expected = Buffer.from(clickSignature(key, body), "utf8");
+    return provided.length === expected.length && timingSafeEqual(provided, expected);
+  });
+  if (!matched) return { ok: false, error: "invalid_signature" };
+
+  let raw: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { ok: false, error: "invalid_claims" };
+    raw = parsed as Record<string, unknown>;
+  } catch {
+    return { ok: false, error: "invalid_claims" };
+  }
+  const { w, p, l, c, i, e } = raw;
+  if (
+    !isClaimId(w) || !isClaimId(p) || (l !== undefined && !isClaimId(l)) || (c !== undefined && !isClaimId(c)) ||
+    typeof i !== "number" || !Number.isSafeInteger(i) || typeof e !== "number" || !Number.isSafeInteger(e) ||
+    e <= i || e - i > MAX_CLICK_TOKEN_TTL_SEC
+  ) {
+    return { ok: false, error: "invalid_claims" };
+  }
+
+  const nowSec = options.nowSec ?? Math.floor(Date.now() / 1000);
+  if (i > nowSec + MAX_CLOCK_SKEW_SEC) return { ok: false, error: "not_yet_valid" };
+  if (e <= nowSec) return { ok: false, error: "expired" };
+  if (options.expectedWorkspaceId !== undefined && !sameId(w, options.expectedWorkspaceId)) {
+    return { ok: false, error: "workspace_mismatch" };
+  }
+  if (l !== undefined && options.expectedLinkId !== undefined && !sameId(l, options.expectedLinkId)) {
+    return { ok: false, error: "link_mismatch" };
+  }
+  return {
+    ok: true,
+    claims: { workspaceId: w, profileId: p, ...(l !== undefined ? { linkId: l } : {}), ...(c !== undefined ? { campaignId: c } : {}), iat: i, exp: e },
   };
 }
 

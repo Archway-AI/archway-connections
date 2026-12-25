@@ -17,6 +17,13 @@ export const CONNECTOR_SOURCE_KINDS = [
   "connector_klaviyo",
   "connector_attentive",
   "connector_gorgias",
+  "connector_skio",
+  "connector_loop_subscriptions",
+  "connector_okendo",
+  "connector_yotpo",
+  "connector_smile_loyalty",
+  "connector_meta_lead_ads",
+  "connector_tiktok_lead_ads",
 ] as const;
 export type ConnectorSourceKind = typeof CONNECTOR_SOURCE_KINDS[number];
 
@@ -28,6 +35,13 @@ export function connectorProviderOfKind(kind: string): SourceConnectorProvider |
     case "connector_klaviyo": return "klaviyo";
     case "connector_attentive": return "attentive";
     case "connector_gorgias": return "gorgias";
+    case "connector_skio": return "skio";
+    case "connector_loop_subscriptions": return "loop_subscriptions";
+    case "connector_okendo": return "okendo";
+    case "connector_yotpo": return "yotpo";
+    case "connector_smile_loyalty": return "smile_loyalty";
+    case "connector_meta_lead_ads": return "meta_lead_ads";
+    case "connector_tiktok_lead_ads": return "tiktok_lead_ads";
     default: return undefined;
   }
 }

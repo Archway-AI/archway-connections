@@ -42,6 +42,17 @@ export const clickHouseErasureSink = (env: Record<string, string | undefined>): 
   eraseWorkspace: (workspaceId) => eraseWorkspaceFromClickHouse(clickHouseFromEnv(env), workspaceId),
 });
 
+const flag = (value: string | undefined): boolean => value === "1" || value?.toLowerCase() === "true";
+
+/**
+ * Real-time audiences: on with CONNECTIONS_CDP_REALTIME, and only while the CDP is on. Cohort events follow
+ * CDP_EMIT_COHORT_EVENTS, the switch the batch materializer reads, so both paths emit or neither does.
+ */
+export function cdpRealtimeFromEnv(env: Record<string, string | undefined>, cdpEnabled: boolean): Deps["cdpRealtime"] {
+  if (!cdpEnabled || !flag(env.CONNECTIONS_CDP_REALTIME)) return undefined;
+  return { emitCohortEvents: flag(env.CDP_EMIT_COHORT_EVENTS) };
+}
+
 /** Reads configuration from the process environment. */
 export async function depsFromEnv(
   env: Record<string, string | undefined> = process.env,
@@ -118,6 +129,7 @@ export async function depsFromEnv(
   const autoWarehouseErasure = env.CONNECTIONS_AUTO_WAREHOUSE_ERASURE === "1" || env.CONNECTIONS_AUTO_WAREHOUSE_ERASURE?.toLowerCase() === "true";
   const reportKey = authMode.mode === "oidc" ? undefined : env.CONNECTIONS_REPORT_KEY?.trim() || undefined;
   const cdpEnabled = env.CONNECTIONS_CDP_ENABLED === "1" || env.CONNECTIONS_CDP_ENABLED?.toLowerCase() === "true";
+  const cdpRealtime = cdpRealtimeFromEnv(env, cdpEnabled);
   const trustProxy = env.TRUST_PROXY === "1" || env.TRUST_PROXY?.toLowerCase() === "true";
   const logSkippedDeliveries = !(env.CONNECTIONS_LOG_SKIPPED_DELIVERIES === "0" || env.CONNECTIONS_LOG_SKIPPED_DELIVERIES?.toLowerCase() === "false");
 
@@ -141,6 +153,7 @@ export async function depsFromEnv(
     ...(clickHouse !== undefined ? { clickHouse } : {}),
     ...(consoleOidc !== undefined ? { consoleOidc } : {}),
     ...(consoleOidcOptions !== undefined ? { consoleOidcOptions } : {}),
+    ...(cdpRealtime ? { cdpRealtime } : {}),
     cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier, cdpEnabled, trustProxy, collectorOrigins, ingressGuard, shadowFence, logSkippedDeliveries,
     ...(replayHours ? { engineReplayWindowMs: replayHours * 3600_000 } : {}),
     // With CLICKHOUSE_URL set, an erasure also deletes the person from ClickHouse.

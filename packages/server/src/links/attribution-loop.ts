@@ -21,12 +21,16 @@
 // Money. One verified purchase for each order (the highest trust, then the first received). Its amount and its refunds follow order-money-sql.ts, which the creator credit
 // report shares: one for each refund, however many sources sent it, and never more than the purchase. The report is in one currency: the one asked for, else the currency
 // of the most attributed orders (alphabetical on a tie). An order in another currency is counted in `other_currency_orders` and adds no money.
+import { createHmac } from "node:crypto";
+import { signClickToken, verifyClickToken } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import { runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
+import { canonicalUuid } from "../lifecycle.ts";
 import { purchaseMoney, refundCtes } from "../order-money-sql.ts";
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const MAX_REPORT_DAYS = 365;
 export const DEFAULT_REPORT_DAYS = 30;
 /** The links a report lists, by net revenue, then clicks, then code. Matching always uses every link of the workspace. */
@@ -191,6 +195,58 @@ export async function linkAttributionReport(deps: Deps, workspaceId: string, q: 
       unverified_orders: read.orders.filter((o) => !o.verified).reduce((s, o) => s + num(o.orders), 0),
     },
   };
+}
+
+// The click token (`_kx`). A message link carries a signed token naming the profile the message went to, so the click and the landing visit can be tied to
+// that profile without a login. The short link verifies it on click and forwards it to the web target (it is an ad click-id parameter, see `withIncomingClickIds`);
+// a deferred intent created by the click remembers the profile for the app that installs later; the landing page posts it with its `instance_id` to
+// `POST /v1/links/click-token/stitch`. The token is signed with a key derived from CONNECTIONS_SECRET_KEY for this purpose alone, so it is never a customer token.
+
+const CLICK_TOKEN_KEY_LABEL = "archway-click-token-v1";
+
+function deriveClickTokenKey(secretKey: string): string {
+  const raw = Buffer.from(secretKey, "base64");
+  if (raw.length !== 32) throw new Error("CONNECTIONS_SECRET_KEY must be 32 bytes, base64 encoded");
+  return createHmac("sha256", raw).update(CLICK_TOKEN_KEY_LABEL).digest("hex");
+}
+
+/** The current key first, then the keys of earlier secrets, so tokens in sent messages survive a key rotation. */
+function clickTokenKeyring(deps: Pick<Deps, "secretKey" | "previousSecretKeys">): string[] {
+  return [deps.secretKey, ...(deps.previousSecretKeys ?? [])].map(deriveClickTokenKey);
+}
+
+/** Mints the `_kx` value for a link in a message to `profileId`. Bind it to the short link when the message renders one, so it works on no other link. */
+export function mintClickToken(
+  deps: Pick<Deps, "secretKey" | "previousSecretKeys" | "now">,
+  claims: { workspaceId: string; profileId: string; linkId?: string; campaignId?: string; ttlSec?: number },
+): string {
+  return signClickToken({ ...claims, nowSec: Math.floor(nowOf(deps).getTime() / 1000) }, deriveClickTokenKey(deps.secretKey));
+}
+
+/** Adds `_kx` to a rendered message URL, replacing any earlier value. Other parameters and the fragment are kept as they are. */
+export function withClickToken(url: string, token: string): string {
+  const parsed = new URL(url);
+  parsed.searchParams.set("_kx", token);
+  return parsed.toString();
+}
+
+/** The profile a click token names, when it is valid for this workspace (and link). Any failure, a misconfigured key included, is no profile. */
+export function profileOfClickToken(
+  deps: Pick<Deps, "secretKey" | "previousSecretKeys" | "now">,
+  token: string | undefined,
+  expected: { workspaceId: string; linkId?: string },
+): string | null {
+  if (!token) return null;
+  try {
+    const verified = verifyClickToken(token, clickTokenKeyring(deps), {
+      expectedWorkspaceId: expected.workspaceId,
+      ...(expected.linkId ? { expectedLinkId: expected.linkId } : {}),
+      nowSec: Math.floor(nowOf(deps).getTime() / 1000),
+    });
+    return verified.ok && UUID_RE.test(verified.claims.profileId) ? canonicalUuid(verified.claims.profileId) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The currency of the most orders, alphabetical on a tie; null when there is none. The creator credit report picks its currency the same way. */

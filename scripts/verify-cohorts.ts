@@ -1,4 +1,4 @@
-// Verifies the seven cohort destinations in packages/server/src/cdp/cohort-adapters.ts. Prints one JSON line per destination and never prints a secret.
+// Verifies every cohort destination in packages/server/src/cdp/cohort-adapters.ts. Prints one JSON line per destination and never prints a secret.
 //   node scripts/verify-cohorts.ts                       dry run (default): validates each configured destination and a synthetic member. No network.
 //   node scripts/verify-cohorts.ts --loopback <origin>   sends the batch to a local http://127.0.0.1:<port>/ server instead of the vendor (contract checks).
 //   node scripts/verify-cohorts.ts --live                sends ONE remove of a synthetic member to each configured vendor. A remove cannot add anyone to an
@@ -22,6 +22,12 @@ export const COHORT_ENV: Record<CohortDestination, EnvSpec> = {
     config: { audience_id: "CONNECTIONS_COHORT_TIKTOK_AUDIENCE_ID", advertiser_id: "CONNECTIONS_COHORT_TIKTOK_ADVERTISER_ID" },
     credentials: { token: "CONNECTIONS_COHORT_TIKTOK_TOKEN" },
   },
+  pinterest_audience: {
+    config: { ad_account_id: "CONNECTIONS_COHORT_PINTEREST_AD_ACCOUNT_ID", customer_list_id: "CONNECTIONS_COHORT_PINTEREST_CUSTOMER_LIST_ID" },
+    credentials: { token: "CONNECTIONS_COHORT_PINTEREST_TOKEN" },
+  },
+  snapchat_audience: { config: { segment_id: "CONNECTIONS_COHORT_SNAPCHAT_SEGMENT_ID" }, credentials: { token: "CONNECTIONS_COHORT_SNAPCHAT_TOKEN" } },
+  linkedin_matched_audience: { config: { segment_id: "CONNECTIONS_COHORT_LINKEDIN_SEGMENT_ID" }, credentials: { token: "CONNECTIONS_COHORT_LINKEDIN_TOKEN" } },
   hubspot_list: { config: { list_id: "CONNECTIONS_COHORT_HUBSPOT_LIST_ID" }, credentials: { token: "CONNECTIONS_COHORT_HUBSPOT_TOKEN" } },
   salesforce_campaign: {
     config: { campaign_id: "CONNECTIONS_COHORT_SALESFORCE_CAMPAIGN_ID", instance_url: "CONNECTIONS_COHORT_SALESFORCE_INSTANCE_URL" },
