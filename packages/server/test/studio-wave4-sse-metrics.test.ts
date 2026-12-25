@@ -216,5 +216,47 @@ describe("Wave 4 real-time SSE event stream and 24h hourly metrics", () => {
 
     assert.ok(buf.includes("own_ws_marker_event"));
     assert.equal(buf.includes("cross_ws_leaked_event"), false, "Workspace B event must never leak into Workspace A stream");
+
+    // Verify per-workspace concurrent stream cap (8 allowed, 9th returns 429, releasing one allows a new stream).
+    const openControllers: AbortController[] = [];
+    const openReaders: ReadableStreamDefaultReader<Uint8Array>[] = [];
+    try {
+      for (let i = 0; i < 8; i += 1) {
+        const ctrl = new AbortController();
+        const streamRes = await t.app.request(
+          `/admin/v1/workspaces/${w.workspaceId}/events/stream?poll_ms=2000&max_seconds=30`,
+          { headers: { Authorization: `Bearer ${t.deps.adminKey}` }, signal: ctrl.signal },
+        );
+        assert.equal(streamRes.status, 200, `Expected stream #${i + 1} to open`);
+        openControllers.push(ctrl);
+        const r = streamRes.body!.getReader();
+        openReaders.push(r);
+        await r.read(); // consume initial ready frame
+      }
+
+      const ninth = await t.app.request(
+        `/admin/v1/workspaces/${w.workspaceId}/events/stream?poll_ms=2000&max_seconds=30`,
+        { headers: { Authorization: `Bearer ${t.deps.adminKey}` } },
+      );
+      assert.equal(ninth.status, 429);
+      const ninthBody = (await ninth.json()) as { error?: string };
+      assert.equal(ninthBody.error, "too_many_streams");
+
+      // Closing one stream frees a slot immediately.
+      openControllers[0]!.abort();
+      await openReaders[0]!.cancel().catch(() => {});
+
+      const tenthCtrl = new AbortController();
+      const tenth = await t.app.request(
+        `/admin/v1/workspaces/${w.workspaceId}/events/stream?poll_ms=2000&max_seconds=30`,
+        { headers: { Authorization: `Bearer ${t.deps.adminKey}` }, signal: tenthCtrl.signal },
+      );
+      assert.equal(tenth.status, 200);
+      openControllers.push(tenthCtrl);
+      openReaders.push(tenth.body!.getReader());
+    } finally {
+      for (const ctrl of openControllers) ctrl.abort();
+      await Promise.all(openReaders.map((r) => r.cancel().catch(() => {})));
+    }
   });
 });
