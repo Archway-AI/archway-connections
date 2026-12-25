@@ -613,7 +613,7 @@ function HubCard({
   const stats: ReadonlyArray<{ readonly label: string; readonly value: string }> = [
     { label: "Events 24h", value: formatCount(counts.events_24h) },
     { label: "Active plans", value: formatCount(counts.tracking_plans_active) },
-    { label: "Consent-blocked 24h", value: formatCount(counts.deliveries_blocked_consent_24h) },
+    { label: "Consent blocked", value: formatCount(counts.deliveries_blocked_consent_24h) },
     ...(cdpEnabled ? [{ label: "CDP profiles", value: formatCount(counts.cdp_profiles_total) }] : []),
   ];
   return (

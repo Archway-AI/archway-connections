@@ -854,9 +854,9 @@ function RoutingCard({
                   onValueChange={(v) => updateRow(row.id, { fieldType: v as VisualTriggerRow["fieldType"] })}
                   options={[
                     { value: "event_name", label: "Event Name" },
-                    { value: "property", label: "Event Property" },
+                    { value: "property", label: "Property" },
                     { value: "trait", label: "Trait" },
-                    { value: "consent_scope", label: "Consent Scope" },
+                    { value: "consent_scope", label: "Consent" },
                   ]}
                   className="w-36"
                 />
@@ -867,7 +867,7 @@ function RoutingCard({
                     onChange={(e) => updateRow(row.id, { fieldKey: e.target.value })}
                     placeholder="field_name"
                     aria-label="Property or trait key"
-                    className="aui-mono w-32"
+                    className="aui-mono w-28"
                   />
                 ) : null}
                 <SelectField
@@ -884,7 +884,7 @@ function RoutingCard({
                     { value: "gte", label: ">=" },
                     { value: "lte", label: "<=" },
                   ]}
-                  className="w-36"
+                  className="w-32"
                 />
                 {row.op !== "exists" && row.op !== "not_exists" ? (
                   <Input
@@ -893,7 +893,7 @@ function RoutingCard({
                     onChange={(e) => updateRow(row.id, { value: e.target.value })}
                     placeholder="value"
                     aria-label="Condition value"
-                    className="min-w-[8rem] flex-1"
+                    className="min-w-[9.5rem] flex-1"
                   />
                 ) : null}
                 <Button

@@ -364,11 +364,13 @@ function DestinationsInner() {
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-w-0 flex-col gap-5">
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
-        <TabsList>
-          <TabsTrigger value="connected">Connected destinations</TabsTrigger>
-          <TabsTrigger value="dlq">Delivery queue &amp; DLQ</TabsTrigger>
-          <TabsTrigger value="log">Delivery log</TabsTrigger>
-        </TabsList>
+        <div className="min-w-0 max-w-full overflow-x-auto">
+          <TabsList>
+            <TabsTrigger value="connected">Connected destinations</TabsTrigger>
+            <TabsTrigger value="dlq">Delivery queue &amp; DLQ</TabsTrigger>
+            <TabsTrigger value="log">Delivery log</TabsTrigger>
+          </TabsList>
+        </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button
             variant="secondary"
@@ -400,7 +402,7 @@ function DestinationsInner() {
       </div>
 
       {/* Sub-tab 1: Connected Destinations + 24h Match-Input Coverage */}
-      <TabsContent value="connected" className="m-0 space-y-5">
+      <TabsContent value="connected" className="m-0 min-w-0 space-y-5">
         {destsError ? (
           <div
             role="alert"
@@ -418,7 +420,7 @@ function DestinationsInner() {
             {...(canWrite ? { primaryLabel: "Add destination", onPrimary: () => setAddOpen(true) } : {})}
           />
         ) : (
-          <div className="grid min-w-0 gap-5 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,0.95fr)]">
+          <div className="grid min-w-0 grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,0.95fr)]">
             <Card className="min-w-0 overflow-hidden">
               <CardHeader>
                 <CardTitle>My destinations</CardTitle>
@@ -487,24 +489,20 @@ function DestinationsInner() {
                   </div>
                 </div>
                 <div className="overflow-x-auto">
-                  <table className="w-full min-w-[54rem] text-left text-xs">
+                  <table className="w-full min-w-[40rem] text-left text-xs">
                     <thead>
                       <tr className="border-y border-ds-line bg-ds-subtle/50 text-[0.6875rem] font-medium tracking-wide text-ds-muted uppercase">
-                        <th className="py-2.5 pl-5 pr-3">Name</th>
-                        <th className="py-2.5 pr-3">Connection type</th>
-                        <th className="py-2.5 pr-3">Sources</th>
-                        <th className="py-2.5 pr-3">Status</th>
-                        <th className="py-2.5 pr-3 text-right">24h Del / Fail</th>
-                        <th className="py-2.5 pr-3 text-right">Success</th>
-                        <th className="py-2.5 pr-5 text-right">
-                          <span className="sr-only">Actions</span>
-                        </th>
+                        <th className="py-2.5 pl-4 pr-2.5">Name</th>
+                        <th className="py-2.5 pr-2.5">Sources</th>
+                        <th className="py-2.5 pr-2.5">Status</th>
+                        <th className="py-2.5 pr-2.5 text-right">24h Del / Fail</th>
+                        <th className="py-2.5 pr-4 text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-ds-line-soft">
                       {visibleDestinations.length === 0 ? (
                         <tr>
-                          <td colSpan={7} className="px-5 py-6 text-center text-ds-muted">
+                          <td colSpan={5} className="px-5 py-6 text-center text-ds-muted">
                             No destinations match this filter.
                           </td>
                         </tr>
@@ -521,7 +519,7 @@ function DestinationsInner() {
                               isSelected ? "bg-ds-accent-soft" : "hover:bg-ds-subtle/60"
                             }`}
                           >
-                            <td className="py-3 pl-5 pr-3">
+                            <td className="py-3 pl-4 pr-2.5">
                               <Link
                                 href={`/destinations/${dest.id}`}
                                 onClick={(e) => e.stopPropagation()}
@@ -530,16 +528,13 @@ function DestinationsInner() {
                                 {dest.name}
                               </Link>
                               <div className="text-[0.6875rem] text-ds-muted">
-                                {humanizeDestinationType(dest.type)}
+                                {humanizeDestinationType(dest.type)} · {destinationConnectionLabel(dest.type)}
                               </div>
                             </td>
-                            <td className="py-3 pr-3 whitespace-nowrap text-ds-muted">
-                              {destinationConnectionLabel(dest.type)}
-                            </td>
-                            <td className="py-3 pr-3" title={sourcesTitle(dest.id)}>
+                            <td className="py-3 pr-2.5" title={sourcesTitle(dest.id)}>
                               <SourcesCell sourceIds={scopedIds} sourceNameById={sourceNameById} />
                             </td>
-                            <td className="py-3 pr-3">
+                            <td className="py-3 pr-2.5">
                               <div className="flex flex-wrap gap-1">
                                 <StatusPill
                                   status={dest.enabled ? "active" : "disabled"}
@@ -560,23 +555,25 @@ function DestinationsInner() {
                                 ) : null}
                               </div>
                             </td>
-                            <td className="aui-num py-3 pr-3 text-right whitespace-nowrap">
-                              <span className="font-medium text-ds-foreground">
-                                {formatCount(dest.delivered_24h)}
-                              </span>
-                              <span className="text-ds-dim"> / </span>
-                              <span
-                                className={
-                                  dest.failed_24h > 0 ? "font-medium text-ds-danger" : "text-ds-muted"
-                                }
-                              >
-                                {formatCount(dest.failed_24h)}
-                              </span>
+                            <td className="aui-num py-3 pr-2.5 text-right whitespace-nowrap">
+                              <div>
+                                <span className="font-medium text-ds-foreground">
+                                  {formatCount(dest.delivered_24h)}
+                                </span>
+                                <span className="text-ds-dim"> / </span>
+                                <span
+                                  className={
+                                    dest.failed_24h > 0 ? "font-medium text-ds-danger" : "text-ds-muted"
+                                  }
+                                >
+                                  {formatCount(dest.failed_24h)}
+                                </span>
+                              </div>
+                              <div className="text-[0.6875rem] text-ds-muted">
+                                {formatRate(dest.success_rate_24h)}
+                              </div>
                             </td>
-                            <td className="aui-num py-3 pr-3 text-right font-medium text-ds-foreground">
-                              {formatRate(dest.success_rate_24h)}
-                            </td>
-                            <td className="py-3 pr-5 text-right whitespace-nowrap">
+                            <td className="py-3 pr-4 text-right whitespace-nowrap">
                               <Link
                                 href={`/destinations/${dest.id}`}
                                 onClick={(e) => e.stopPropagation()}
@@ -732,7 +729,7 @@ function DestinationsInner() {
       </TabsContent>
 
       {/* Sub-tab 2: Delivery Queue & DLQ */}
-      <TabsContent value="dlq" className="m-0 space-y-4">
+      <TabsContent value="dlq" className="m-0 min-w-0 space-y-4">
         <Card>
           <CardHeader>
             <CardTitle>Delivery queue &amp; dead-letter queue</CardTitle>
@@ -837,7 +834,7 @@ function DestinationsInner() {
       </TabsContent>
 
       {/* Sub-tab 3: Delivery Log */}
-      <TabsContent value="log" className="m-0 space-y-4">
+      <TabsContent value="log" className="m-0 min-w-0 space-y-4">
         <Card>
           <CardHeader>
             <CardTitle>Delivery log</CardTitle>
