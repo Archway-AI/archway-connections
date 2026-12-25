@@ -23,6 +23,13 @@ function fullEnv(webhookUrl = "https://hooks.example.com/cohorts"): Record<strin
     CONNECTIONS_COHORT_TIKTOK_AUDIENCE_ID: "7100000000000000001",
     CONNECTIONS_COHORT_TIKTOK_ADVERTISER_ID: "7000000000000000001",
     CONNECTIONS_COHORT_TIKTOK_TOKEN: "tiktok_fake_token_123456",
+    CONNECTIONS_COHORT_PINTEREST_AD_ACCOUNT_ID: "549755885175",
+    CONNECTIONS_COHORT_PINTEREST_CUSTOMER_LIST_ID: "2542620905473",
+    CONNECTIONS_COHORT_PINTEREST_TOKEN: "pinterest_fake_token_123456",
+    CONNECTIONS_COHORT_SNAPCHAT_SEGMENT_ID: "5678901234",
+    CONNECTIONS_COHORT_SNAPCHAT_TOKEN: "snapchat_fake_token_123456",
+    CONNECTIONS_COHORT_LINKEDIN_SEGMENT_ID: "9001",
+    CONNECTIONS_COHORT_LINKEDIN_TOKEN: "linkedin_fake_token_123456",
     CONNECTIONS_COHORT_HUBSPOT_LIST_ID: "77",
     CONNECTIONS_COHORT_HUBSPOT_TOKEN: "hubspot_fake_token_123456",
     CONNECTIONS_COHORT_SALESFORCE_CAMPAIGN_ID: "701000000000001AAA",
@@ -51,7 +58,7 @@ async function withNoNetwork<T>(run: () => Promise<T>): Promise<{ value: T; call
 }
 
 describe("verify-cohorts env and modes", () => {
-  it("covers exactly the seven cohort destinations", () => {
+  it("covers exactly the registered cohort destinations", () => {
     assert.deepEqual(Object.keys(COHORT_ENV).sort(), [...destinationTypes].sort());
   });
 
@@ -104,10 +111,10 @@ describe("verify-cohorts makes zero network calls in skip and dry-run modes", ()
     assert.equal(lines.map((l) => JSON.parse(l)).find((r) => r.destination === "salesforce_campaign").status, "invalid configuration");
   });
 
-  it("runs as a script: no env means seven skipped lines and exit 0", () => {
+  it("runs as a script: no env means one skipped line per destination and exit 0", () => {
     const out = execFileSync(process.execPath, [SCRIPT], { env: { PATH: process.env.PATH ?? "" }, encoding: "utf8" });
     const lines = out.trim().split("\n");
-    assert.equal(lines.length, 7);
+    assert.equal(lines.length, destinationTypes.length);
     for (const l of lines) assert.equal(JSON.parse(l).status, "skipped: no credentials");
   });
 });
