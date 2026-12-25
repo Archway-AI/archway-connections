@@ -130,7 +130,8 @@ export async function eraseFromClickHouse(ch: ClickHouseTarget, o: { personKeys:
   const orderCutoff = o.receivedBefore ? ` AND received_at <= ${chString(chTime(o.receivedBefore))}` : "";
   keyClauses.push(...batches([...new Set(o.orderIds ?? [])]).map((b) =>
     `(trust >= 2 AND event_name IN ('purchase', 'refund') AND (startsWith(event_id, 'purchase_') OR startsWith(event_id, 'refund_')) AND splitByChar('_', event_id)[2] IN (${list(b)})${orderCutoff})`));
-  const idClauses = batches([...(o.eventIds ?? [])]).map((b) => `event_id IN (${list(b)})${theirs}`);
+  const idCutoff = o.receivedBefore ? ` AND occurred_at <= ${chString(chTime(o.receivedBefore))}` : "";
+  const idClauses = batches([...(o.eventIds ?? [])]).map((b) => `event_id IN (${list(b)})${theirs}${idCutoff}`);
   const found = new Set(o.eventIds);
   for (const clause of keyClauses) for (const [id] of await chRows(target, `SELECT DISTINCT event_id FROM events WHERE ${workspace} AND ${clause}`)) found.add(id!);
   const ids = [...found];

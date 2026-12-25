@@ -216,6 +216,30 @@ export function mapWarehouseRow(event: ArchwayEvent, now: Date): MapResult {
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Erasure receipts
 
+/** Optional provenance & shared-browser guards applied to explicit `insertIds` / `eventIds` warehouse DELETE clauses. */
+export type WarehouseErasureSqlOptions = {
+  /**
+   * Provenance-bound warehouse `insert_id` digests (`sha256(workspace_id:source:event_id:trust)`) for rows deleted in Postgres.
+   * Each digest pins `(workspace_id, source, event_id, trust)` so a browser event can never match an authenticated server purchase.
+   */
+  insertIds?: readonly string[];
+  /**
+   * When true, explicit `insertIds` / `eventIds` matches are constrained so they never delete rows belonging to another
+   * person (enforcing `person_key_hashes ⊆ allowedPersonKeys`, and `trust < 2` on bare `eventIds`).
+   */
+  keepOtherPeople?: boolean;
+  /**
+   * Full set of person keys (the subject's non-browser keys plus erased browser `iid:` keys) permitted on rows deleted by
+   * explicit `insertIds` / `eventIds` under `keepOtherPeople`.
+   */
+  allowedPersonKeys?: readonly string[];
+  /**
+   * Optional upper bound on `trust` for explicit `insertIds` / `eventIds` matches (e.g. `1` for browser/pixel sweeps,
+   * emitting `trust < 2` in SQL so authenticated server purchases/refunds can never match).
+   */
+  maxEventTrust?: number;
+};
+
 /** The proof an erasure statement was built for one person in one workspace. Holds hashes only, so it can be logged and kept. */
 export type WarehouseErasureReceipt = {
   kind: "archway.warehouse_erasure.v1";
@@ -225,9 +249,11 @@ export type WarehouseErasureReceipt = {
   target: string;
   /** Sorted, unique. */
   person_key_hashes: string[];
-  /** Sorted, unique sha256 hashes of deleted event_ids when event_id deletion is included. */
+  /** Sorted, unique sha256 hashes of deleted event_ids when bare event_id deletion is included. */
   event_id_hashes?: string[];
-  /** Upper bound ISO timestamp applied to person-key matching when bounded to a redaction cutoff. */
+  /** Sorted, unique warehouse insert_id digests (`sha256(ws:source:event_id:trust)`) when provenance-pinned deletion is included. */
+  insert_ids?: string[];
+  /** Upper bound ISO timestamp applied to person-key matching and explicit event occurrence time when bounded to a redaction cutoff. */
   received_before?: string;
   statement_sha256: string;
   requested_at: string;
@@ -239,11 +265,13 @@ export type WarehouseErasure<P> = { sql: string; params: P; receipt: WarehouseEr
 
 const receiptId = (r: Omit<WarehouseErasureReceipt, "receipt_id">): string =>
   sha256(JSON.stringify(
-    r.received_before !== undefined
-      ? [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at, r.event_id_hashes ?? null, r.received_before]
-      : r.event_id_hashes !== undefined
-        ? [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at, r.event_id_hashes]
-        : [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at],
+    r.insert_ids !== undefined
+      ? [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at, r.event_id_hashes ?? null, r.received_before ?? null, r.insert_ids]
+      : r.received_before !== undefined
+        ? [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at, r.event_id_hashes ?? null, r.received_before]
+        : r.event_id_hashes !== undefined
+          ? [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at, r.event_id_hashes]
+          : [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at],
   ));
 
 export function erasureReceipt(o: {
@@ -252,11 +280,13 @@ export function erasureReceipt(o: {
   target: string;
   personKeyHashes: readonly string[];
   eventIdHashes?: readonly string[];
+  insertIds?: readonly string[];
   receivedBefore?: Date;
   sql: string;
   requestedAt: Date;
 }): WarehouseErasureReceipt {
   const eventIdHashes = o.eventIdHashes && o.eventIdHashes.length > 0 ? [...new Set(o.eventIdHashes)].sort() : undefined;
+  const insertIds = o.insertIds && o.insertIds.length > 0 ? [...new Set(o.insertIds)].sort() : undefined;
   if (o.receivedBefore !== undefined && Number.isNaN(o.receivedBefore.getTime())) {
     throw new Error("erasure receivedBefore must be a valid Date");
   }
@@ -268,6 +298,7 @@ export function erasureReceipt(o: {
     target: o.target,
     person_key_hashes: [...new Set(o.personKeyHashes)].sort(),
     ...(eventIdHashes ? { event_id_hashes: eventIdHashes } : {}),
+    ...(insertIds ? { insert_ids: insertIds } : {}),
     ...(receivedBefore ? { received_before: receivedBefore } : {}),
     statement_sha256: sha256(o.sql),
     requested_at: isoMs(o.requestedAt),
@@ -283,6 +314,11 @@ export const verifyErasureReceipt = (r: WarehouseErasureReceipt): boolean => {
 /** Deduplicated, non-empty event ids sorted deterministically for bound DELETE parameters. */
 export function erasureEventIds(eventIdList: readonly string[] = []): string[] {
   return [...new Set(eventIdList.filter((id) => typeof id === "string" && id.length > 0))].sort();
+}
+
+/** Deduplicated, valid warehouse `insert_id` digests sorted deterministically for bound DELETE parameters. */
+export function erasureInsertIds(insertIdList: readonly string[] = []): string[] {
+  return [...new Set(insertIdList.filter((id) => typeof id === "string" && id.length > 0))].sort();
 }
 
 /** Workspace-scoped hashes of event ids for tamper-evident erasure receipts (no raw event ids in receipts). */
