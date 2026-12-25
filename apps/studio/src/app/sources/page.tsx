@@ -17,7 +17,6 @@ import {
 } from "@archwayai/ui/ui";
 import { AddSourceModal } from "../../components/AddSourceModal.tsx";
 import { destinationRoutesSource } from "../../components/PipelineTopologyMap.tsx";
-import { ConsentPill, StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import {
   formatCount,
@@ -27,7 +26,92 @@ import {
 } from "../../lib/format.ts";
 import type { DestinationRecord, SourceRecord, StudioSourceSummary } from "../../lib/types.ts";
 
-const MAX_DESTINATION_PILLS = 2;
+const MAX_DESTINATION_PILLS = 3;
+
+type ConnectionTypeTab = "all" | "event_streams" | "connectors" | "reverse_etl";
+
+function classifySourceConnectionType(kind: string): Exclude<ConnectionTypeTab, "all"> {
+  const lower = kind.toLowerCase();
+  if (lower === "reverse_etl" || lower === "canonical_import") return "reverse_etl";
+  if (lower.startsWith("connector_")) return "connectors";
+  return "event_streams";
+}
+
+function connectionTypeLabel(kind: string): string {
+  const bucket = classifySourceConnectionType(kind);
+  if (bucket === "reverse_etl") return "Reverse ETL";
+  if (bucket === "connectors") return "Cloud connector";
+  return "Event streams";
+}
+
+function sourceCategoryLabel(kind: string): string {
+  switch (kind.toLowerCase()) {
+    case "pixel":
+      return "Website";
+    case "engine":
+    case "shopify":
+      return "Commerce";
+    case "http":
+      return "Server";
+    case "reverse_etl":
+    case "canonical_import":
+      return "Warehouse";
+    case "connector_stripe":
+    case "stripe":
+    case "connector_recharge":
+      return "Billing";
+    case "connector_hubspot":
+      return "CRM";
+    case "connector_klaviyo":
+    case "klaviyo":
+    case "connector_attentive":
+      return "Messaging";
+    case "connector_gorgias":
+    case "gorgias":
+    case "zendesk":
+      return "Support";
+    case "appsflyer":
+    case "adjust":
+    case "branch":
+    case "airbridge":
+      return "Mobile";
+    default:
+      return "Webhook";
+  }
+}
+
+function SourceStatusDot({
+  disabled,
+  events24h,
+  hasTelemetry,
+}: {
+  readonly disabled: boolean;
+  readonly events24h: number;
+  readonly hasTelemetry: boolean;
+}) {
+  if (disabled) {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs text-ds-muted">
+        <span aria-hidden="true" className="size-2 rounded-full bg-ds-dim" />
+        <span>Disabled</span>
+      </span>
+    );
+  }
+  if (hasTelemetry && events24h === 0) {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs text-ds-danger">
+        <span aria-hidden="true" className="size-2 rounded-full bg-ds-danger" />
+        <span>No Recent Data</span>
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1.5 text-xs text-ds-foreground">
+      <span aria-hidden="true" className="size-2 rounded-full bg-ds-success" />
+      <span>Enabled</span>
+    </span>
+  );
+}
 
 export default function SourcesPage() {
   const { overview, fetchJson, refreshOverview, canWrite } = useStudio();
@@ -36,8 +120,8 @@ export default function SourcesPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [destinationsError, setDestinationsError] = useState<string | null>(null);
+  const [connectionTab, setConnectionTab] = useState<ConnectionTypeTab>("all");
   const [search, setSearch] = useState("");
-  const [kindFilter, setKindFilter] = useState("all");
   const [envFilter, setEnvFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
   const [addOpen, setAddOpen] = useState(false);
@@ -105,20 +189,28 @@ export default function SourcesPage() {
     return map;
   }, [destinations, enrichedSources]);
 
-  const kindOptions = useMemo(() => {
-    const kinds = [...new Set(enrichedSources.map((s) => s.kind))].sort();
-    return [
-      { value: "all", label: "All kinds" },
-      ...kinds.map((k) => ({ value: k, label: humanizeSourceKind(k) })),
-    ];
+  const tabCounts = useMemo(() => {
+    const counts: Record<ConnectionTypeTab, number> = {
+      all: enrichedSources.length,
+      event_streams: 0,
+      connectors: 0,
+      reverse_etl: 0,
+    };
+    for (const src of enrichedSources) {
+      counts[classifySourceConnectionType(src.kind)] += 1;
+    }
+    return counts;
   }, [enrichedSources]);
 
   const filtered = useMemo(() => {
     const needle = search.trim().toLowerCase();
     return enrichedSources.filter((src) => {
-      if (kindFilter !== "all" && src.kind !== kindFilter) return false;
+      if (connectionTab !== "all" && classifySourceConnectionType(src.kind) !== connectionTab) {
+        return false;
+      }
       if (envFilter !== "all" && src.environment !== envFilter) return false;
-      if (statusFilter === "active" && src.disabled) return false;
+      if (statusFilter === "enabled" && (src.disabled || src.events_24h === 0)) return false;
+      if (statusFilter === "no_recent_data" && (src.disabled || src.events_24h > 0)) return false;
       if (statusFilter === "disabled" && !src.disabled) return false;
       if (!needle) return true;
       const hay = [
@@ -126,6 +218,8 @@ export default function SourcesPage() {
         humanizeSourceName(src.name, src.kind),
         src.kind,
         humanizeSourceKind(src.kind),
+        connectionTypeLabel(src.kind),
+        sourceCategoryLabel(src.kind),
         src.key_prefix ?? "",
         src.environment,
       ]
@@ -133,17 +227,18 @@ export default function SourcesPage() {
         .toLowerCase();
       return hay.includes(needle);
     });
-  }, [enrichedSources, kindFilter, envFilter, statusFilter, search]);
+  }, [enrichedSources, connectionTab, envFilter, statusFilter, search]);
+
+  const hasTelemetry = overview !== null;
 
   return (
     <div className="flex min-w-0 flex-col gap-6">
       <Card>
         <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
-            <CardTitle>Connected sources</CardTitle>
+            <CardTitle>My sources</CardTitle>
             <CardDescription>
-              Ingest channels streaming commerce, storefront pixel, HTTP API, webhook, and warehouse
-              events into Connections.
+              Event streams, cloud connectors, and warehouse sources sending data into Connections.
             </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -173,51 +268,85 @@ export default function SourcesPage() {
             </Button>
           </div>
         </CardHeader>
+
         <CardContent className="space-y-4">
-          <div className="flex min-w-0 flex-wrap items-center gap-3">
-            <div className="relative min-w-0 flex-1 basis-56">
-              <Search
-                className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ds-muted"
-                aria-hidden="true"
+          {/* Segment-style connection-type filter tabs + search bar */}
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+            <div
+              role="tablist"
+              aria-label="Filter sources by connection type"
+              className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-ds-sm border border-ds-line bg-ds-subtle p-0.5"
+            >
+              {(
+                [
+                  { id: "all", label: "All" },
+                  { id: "event_streams", label: "Event streams" },
+                  { id: "connectors", label: "Connectors" },
+                  { id: "reverse_etl", label: "Reverse ETL" },
+                ] as const
+              ).map((tab) => {
+                const active = connectionTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setConnectionTab(tab.id)}
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
+                      active
+                        ? "bg-ds-card text-ds-foreground shadow-sm"
+                        : "text-ds-muted hover:text-ds-foreground"
+                    }`}
+                  >
+                    <span>{tab.label}</span>
+                    <span className="aui-num text-[0.6875rem] text-ds-dim">
+                      {formatCount(tabCounts[tab.id])}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
+              <div className="relative min-w-0 flex-1 basis-52 max-w-sm">
+                <Search
+                  className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ds-muted"
+                  aria-hidden="true"
+                />
+                <Input
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search for sources by name…"
+                  aria-label="Search sources"
+                  className="pl-8"
+                />
+              </div>
+              <SelectField
+                aria-label="Filter by status"
+                value={statusFilter}
+                onValueChange={setStatusFilter}
+                options={[
+                  { value: "all", label: "All statuses" },
+                  { value: "enabled", label: "Enabled (active)" },
+                  { value: "no_recent_data", label: "No recent data" },
+                  { value: "disabled", label: "Disabled" },
+                ]}
+                className="w-full sm:w-40"
               />
-              <Input
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Filter sources by name, kind, or key prefix…"
-                aria-label="Filter sources"
-                className="pl-8"
+              <SelectField
+                aria-label="Filter by environment"
+                value={envFilter}
+                onValueChange={setEnvFilter}
+                options={[
+                  { value: "all", label: "All environments" },
+                  { value: "production", label: "Production" },
+                  { value: "preview", label: "Preview" },
+                  { value: "test", label: "Test" },
+                ]}
+                className="w-full sm:w-40"
               />
             </div>
-            <SelectField
-              aria-label="Filter by status"
-              value={statusFilter}
-              onValueChange={setStatusFilter}
-              options={[
-                { value: "all", label: "All statuses" },
-                { value: "active", label: "Active" },
-                { value: "disabled", label: "Disabled" },
-              ]}
-              className="w-full sm:w-40"
-            />
-            <SelectField
-              aria-label="Filter by source kind"
-              value={kindFilter}
-              onValueChange={setKindFilter}
-              options={kindOptions}
-              className="w-full sm:w-44"
-            />
-            <SelectField
-              aria-label="Filter by environment"
-              value={envFilter}
-              onValueChange={setEnvFilter}
-              options={[
-                { value: "all", label: "All environments" },
-                { value: "production", label: "Production" },
-                { value: "preview", label: "Preview" },
-                { value: "test", label: "Test" },
-              ]}
-              className="w-full sm:w-44"
-            />
           </div>
 
           {error ? (
@@ -241,76 +370,77 @@ export default function SourcesPage() {
               description={
                 enrichedSources.length === 0
                   ? "Add a Shopify Engine, Web Pixel, HTTP API, connector, or webhook source to start receiving events."
-                  : "Adjust your search or filter criteria to inspect other sources."
+                  : "Adjust your connection type, search, or status filters to inspect other sources."
               }
               {...(enrichedSources.length === 0 && canWrite
                 ? { primaryLabel: "Add source", onPrimary: () => setAddOpen(true) }
                 : {})}
             />
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[56rem] text-left text-xs">
+            <div className="overflow-x-auto rounded-ds-sm border border-ds-line">
+              <table className="w-full min-w-[54rem] text-left text-xs">
                 <thead>
-                  <tr className="border-b border-ds-line text-ds-muted">
-                    <th className="py-2.5 pr-3 font-medium">Source</th>
-                    <th className="py-2.5 pr-3 font-medium">Kind</th>
-                    <th className="py-2.5 pr-3 font-medium">Environment</th>
-                    <th className="py-2.5 pr-3 font-medium">Default consent</th>
-                    <th className="py-2.5 pr-3 font-medium">Connected destinations</th>
-                    <th className="py-2.5 pr-3 text-right font-medium">Rate limit</th>
-                    <th className="py-2.5 pr-3 text-right font-medium">Events (24h / Total)</th>
-                    <th className="py-2.5 pr-3 text-right font-medium">Last seen</th>
-                    <th className="py-2.5 text-right font-medium">Actions</th>
+                  <tr className="border-b border-ds-line bg-ds-subtle/60 text-[0.6875rem] font-medium tracking-wide text-ds-muted uppercase">
+                    <th className="py-2.5 pl-4 pr-3">Name</th>
+                    <th className="py-2.5 pr-3">Status</th>
+                    <th className="py-2.5 pr-3">Connection type</th>
+                    <th className="py-2.5 pr-3">Category</th>
+                    <th className="py-2.5 pr-3">Destinations</th>
+                    <th className="py-2.5 pr-3 text-right">24h Events</th>
+                    <th className="py-2.5 pr-3 text-right">Last seen</th>
+                    <th className="py-2.5 pr-4 text-right">Actions</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-ds-line-soft">
+                <tbody className="divide-y divide-ds-line-soft bg-ds-card">
                   {filtered.map((src) => {
                     const displayName = humanizeSourceName(src.name, src.kind);
-                    const showRawName = displayName !== src.name;
                     const connected = connectedBySource.get(src.id);
                     return (
-                      <tr key={src.id} className="hover:bg-ds-subtle/60">
-                        <td className="py-3 pr-3">
-                          <div className="flex items-center gap-2">
+                      <tr key={src.id} className="transition-colors hover:bg-ds-subtle/50">
+                        <td className="py-3 pl-4 pr-3">
+                          <div className="flex min-w-0 items-center gap-2">
                             <Link
                               href={`/sources/${encodeURIComponent(src.id)}`}
-                              className="font-medium text-ds-foreground hover:text-ds-accent hover:underline"
+                              className="truncate font-medium text-ds-foreground hover:text-ds-accent hover:underline"
                             >
                               {displayName}
                             </Link>
-                            {src.disabled ? (
-                              <StatusPill status="disabled" label="Disabled" />
-                            ) : (
-                              <StatusPill status="active" label="Active" />
-                            )}
+                            <Badge tone="neutral" className="capitalize">
+                              {src.environment}
+                            </Badge>
                           </div>
                           <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[0.6875rem] text-ds-muted">
-                            {showRawName ? <span className="aui-mono">{src.name}</span> : null}
+                            <span>{humanizeSourceKind(src.kind)}</span>
                             {src.key_prefix ? (
                               <span className="aui-mono">key:{src.key_prefix}…</span>
                             ) : null}
                           </div>
                         </td>
-                        <td className="py-3 pr-3">
-                          <Badge tone="neutral">{humanizeSourceKind(src.kind)}</Badge>
+                        <td className="py-3 pr-3 whitespace-nowrap">
+                          <SourceStatusDot
+                            disabled={src.disabled}
+                            events24h={src.events_24h}
+                            hasTelemetry={hasTelemetry}
+                          />
                         </td>
-                        <td className="py-3 pr-3 capitalize text-ds-muted">{src.environment}</td>
-                        <td className="py-3 pr-3">
-                          <ConsentPill scope={src.default_consent_scope} />
+                        <td className="py-3 pr-3 whitespace-nowrap text-ds-muted">
+                          {connectionTypeLabel(src.kind)}
+                        </td>
+                        <td className="py-3 pr-3 whitespace-nowrap text-ds-muted">
+                          {sourceCategoryLabel(src.kind)}
                         </td>
                         <td className="py-3 pr-3">
                           {connected === undefined ? (
                             <span className="text-ds-muted">-</span>
+                          ) : connected.length === 0 ? (
+                            <span className="text-ds-dim">No destinations</span>
                           ) : (
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="aui-num font-medium text-ds-foreground">
-                                {formatCount(connected.length)}
-                              </span>
                               {connected.slice(0, MAX_DESTINATION_PILLS).map((dest) => (
                                 <Link
                                   key={dest.id}
                                   href={`/destinations/${encodeURIComponent(dest.id)}`}
-                                  className="max-w-[9rem] truncate rounded-full border border-ds-line bg-ds-subtle px-2 py-0.5 text-[0.6875rem] text-ds-foreground hover:border-ds-accent hover:text-ds-accent"
+                                  className="max-w-[8.5rem] truncate rounded-full border border-ds-line bg-ds-subtle px-2 py-0.5 text-[0.6875rem] text-ds-foreground hover:border-ds-accent hover:text-ds-accent"
                                 >
                                   {dest.name}
                                 </Link>
@@ -318,40 +448,33 @@ export default function SourcesPage() {
                               {connected.length > MAX_DESTINATION_PILLS ? (
                                 <Link
                                   href={`/sources/${encodeURIComponent(src.id)}`}
-                                  className="rounded-full border border-ds-line px-2 py-0.5 text-[0.6875rem] text-ds-muted hover:border-ds-accent hover:text-ds-accent"
+                                  className="aui-num rounded-full border border-ds-line bg-ds-subtle px-2 py-0.5 text-[0.6875rem] font-medium text-ds-muted hover:border-ds-accent hover:text-ds-accent"
                                 >
-                                  +<span className="aui-num">{connected.length - MAX_DESTINATION_PILLS}</span> more
+                                  +{connected.length - MAX_DESTINATION_PILLS}
                                 </Link>
                               ) : null}
                             </div>
                           )}
                         </td>
-                        <td className="aui-num py-3 pr-3 text-right text-ds-muted">
-                          {formatCount(src.rate_limit_per_minute)}/min
+                        <td className="aui-num py-3 pr-3 text-right font-medium text-ds-foreground">
+                          {hasTelemetry ? formatCount(src.events_24h) : "-"}
                         </td>
-                        <td className="aui-num py-3 pr-3 text-right">
-                          <span className="font-medium text-ds-foreground">
-                            {formatCount(src.events_24h)}
-                          </span>
-                          <span className="text-ds-dim"> / </span>
-                          <span className="text-ds-muted">{formatCount(src.events_total)}</span>
-                        </td>
-                        <td className="aui-num py-3 pr-3 text-right text-ds-muted">
+                        <td className="aui-num py-3 pr-3 text-right text-ds-muted whitespace-nowrap">
                           {formatRelativeTime(src.last_event_at)}
                         </td>
-                        <td className="py-3 text-right">
-                          <div className="flex items-center justify-end gap-3 whitespace-nowrap">
+                        <td className="py-3 pr-4 text-right whitespace-nowrap">
+                          <div className="flex items-center justify-end gap-3">
                             <Link
-                              href={`/sources/${encodeURIComponent(src.id)}`}
+                              href={`/sources/${encodeURIComponent(src.id)}?tab=debugger`}
                               className="font-medium text-ds-accent hover:underline"
                             >
-                              Manage
+                              Debugger
                             </Link>
                             <Link
-                              href={`/debugger?source=${encodeURIComponent(src.id)}`}
+                              href={`/sources/${encodeURIComponent(src.id)}?tab=settings`}
                               className="font-medium text-ds-muted hover:text-ds-accent hover:underline"
                             >
-                              Debugger
+                              Settings
                             </Link>
                           </div>
                         </td>

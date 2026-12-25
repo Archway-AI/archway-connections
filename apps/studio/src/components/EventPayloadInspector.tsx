@@ -5,9 +5,11 @@ import Link from "next/link";
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
+  FileCode2,
   FlaskConical,
   Receipt,
 } from "lucide-react";
@@ -33,19 +35,32 @@ import type {
   TrackingViolationRecord,
 } from "../lib/types.ts";
 
-export type EventKind = "track" | "identify" | "page" | "order";
+export type EventKind = "track" | "page" | "identify" | "screen" | "group" | "order";
 
 export const EVENT_KIND_LABEL: Readonly<Record<EventKind, string>> = {
   track: "Track",
-  identify: "Identify",
   page: "Page",
+  identify: "Identify",
+  screen: "Screen",
+  group: "Group",
   order: "Order",
+};
+
+export const EVENT_KIND_UPPER: Readonly<Record<EventKind, string>> = {
+  track: "TRACK",
+  page: "PAGE",
+  identify: "IDENTIFY",
+  screen: "SCREEN",
+  group: "GROUP",
+  order: "ORDER",
 };
 
 const EVENT_KIND_TONE: Readonly<Record<EventKind, BadgeTone>> = {
   track: "neutral",
-  identify: "accent",
   page: "neutral",
+  identify: "accent",
+  screen: "neutral",
+  group: "neutral",
   order: "ok",
 };
 
@@ -56,13 +71,82 @@ const ORDER_EVENT_NAMES: ReadonlySet<string> = new Set([
   "checkout_started",
 ]);
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
 export function inferEventKind(event: Pick<EventRecord, "event_name" | "payload">): EventKind {
   const name = event.event_name.toLowerCase();
   if (ORDER_EVENT_NAMES.has(name) || name.startsWith("order_")) return "order";
-  const type = event.payload["type"];
-  if (type === "identify") return "identify";
-  if (type === "page" || type === "screen") return "page";
+  const rawType = typeof event.payload["type"] === "string" ? event.payload["type"].toLowerCase() : "";
+  if (rawType === "identify" || name === "identify") return "identify";
+  if (rawType === "screen" || name === "screen" || name === "screen_viewed") return "screen";
+  if (rawType === "page" || name === "page" || name === "page_viewed") return "page";
+  if (rawType === "group" || name === "group") return "group";
   return "track";
+}
+
+export function formatDebuggerEventTitle(event: Pick<EventRecord, "event_name" | "payload">): string {
+  const kind = inferEventKind(event);
+  const props = isPlainObject(event.payload["properties"]) ? event.payload["properties"] : null;
+  const ctx = isPlainObject(event.payload["context"]) ? event.payload["context"] : null;
+  const identity = isPlainObject(event.payload["identity"]) ? event.payload["identity"] : null;
+
+  if (kind === "page") {
+    const ctxPage = ctx && isPlainObject(ctx["page"]) ? ctx["page"] : null;
+    const rawUrl = nonEmptyString(props?.["url"]) ?? nonEmptyString(ctx?.["page_url"]);
+    let urlPath: string | null = null;
+    if (rawUrl) {
+      try {
+        urlPath = new URL(rawUrl).pathname;
+      } catch {
+        urlPath = rawUrl;
+      }
+    }
+    return (
+      nonEmptyString(props?.["path"]) ??
+      nonEmptyString(ctxPage?.["path"]) ??
+      urlPath ??
+      event.event_name
+    );
+  }
+  if (kind === "identify") {
+    return (
+      nonEmptyString(identity?.["user_id"]) ??
+      nonEmptyString(event.payload["userId"]) ??
+      nonEmptyString(identity?.["instance_id"]) ??
+      nonEmptyString(event.payload["anonymousId"]) ??
+      event.event_name
+    );
+  }
+  if (kind === "screen") {
+    return (
+      nonEmptyString(props?.["screen_name"]) ??
+      nonEmptyString(props?.["name"]) ??
+      event.event_name
+    );
+  }
+  if (kind === "group") {
+    return (
+      nonEmptyString(props?.["group_id"]) ??
+      nonEmptyString(props?.["account_id"]) ??
+      event.event_name
+    );
+  }
+  return event.event_name;
+}
+
+export function formatDebuggerTimestamp(iso: string | null | undefined): string {
+  if (!iso) return "-";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "-";
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 export function extractOrderId(payload: Record<string, unknown>): string | null {
@@ -74,15 +158,61 @@ export function extractOrderId(payload: Record<string, unknown>): string | null 
   return null;
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function isEmptyValue(value: unknown): boolean {
   if (value === undefined || value === null) return true;
   if (Array.isArray(value)) return value.length === 0;
   if (isPlainObject(value)) return Object.keys(value).length === 0;
   return false;
+}
+
+function formatJsValue(value: unknown, indent = 2): string {
+  if (value === null) return "null";
+  if (value === undefined) return "undefined";
+  if (typeof value === "string") {
+    return `'${value.replaceAll("\\", "\\\\").replaceAll("'", "\\'").replaceAll("\n", "\\n")}'`;
+  }
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) {
+    if (value.length === 0) return "[]";
+    const pad = " ".repeat(indent);
+    const closePad = " ".repeat(Math.max(0, indent - 2));
+    return `[\n${value.map((v) => `${pad}${formatJsValue(v, indent + 2)}`).join(",\n")}\n${closePad}]`;
+  }
+  if (isPlainObject(value)) {
+    const entries = Object.entries(value);
+    if (entries.length === 0) return "{}";
+    const pad = " ".repeat(indent);
+    const closePad = " ".repeat(Math.max(0, indent - 2));
+    const lines = entries.map(([k, v]) => {
+      const safeKey = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k) ? k : `'${k.replaceAll("'", "\\'")}'`;
+      return `${pad}${safeKey}: ${formatJsValue(v, indent + 2)}`;
+    });
+    return `{\n${lines.join(",\n")}\n${closePad}}`;
+  }
+  return JSON.stringify(value);
+}
+
+export function buildPrettySdkCall(event: Pick<EventRecord, "event_name" | "payload">): string {
+  const kind = inferEventKind(event);
+  const title = formatDebuggerEventTitle(event);
+  const props = isPlainObject(event.payload["properties"]) ? event.payload["properties"] : {};
+  const traits = isPlainObject(event.payload["traits"]) ? event.payload["traits"] : {};
+
+  if (kind === "identify") {
+    const body = Object.keys(traits).length > 0 ? traits : props;
+    return `connections.identify(${formatJsValue(title)}, ${formatJsValue(body, 2)});`;
+  }
+  if (kind === "page") {
+    return `connections.page(${formatJsValue(title)}, ${formatJsValue(props, 2)});`;
+  }
+  if (kind === "screen") {
+    return `connections.screen(${formatJsValue(title)}, ${formatJsValue(props, 2)});`;
+  }
+  if (kind === "group") {
+    const body = Object.keys(traits).length > 0 ? traits : props;
+    return `connections.group(${formatJsValue(title)}, ${formatJsValue(body, 2)});`;
+  }
+  return `connections.track(${formatJsValue(event.event_name)}, ${formatJsValue(props, 2)});`;
 }
 
 const PRETTY_SECTIONS: ReadonlyArray<{
@@ -112,6 +242,7 @@ export interface EventPayloadInspectorProps {
   readonly destinationMap: ReadonlyMap<string, { readonly name: string; readonly type: string }>;
   readonly violations?: readonly TrackingViolationRecord[] | undefined;
   readonly onTraceOrder?: ((orderId: string) => void) | undefined;
+  readonly onViewInSchema?: ((eventName: string) => void) | undefined;
   readonly fetchEventLog?: ((eventId: string) => Promise<readonly DeliveryLogEntry[]>) | undefined;
 }
 
@@ -122,18 +253,20 @@ export function EventPayloadInspector({
   destinationMap,
   violations,
   onTraceOrder,
+  onViewInSchema,
   fetchEventLog,
 }: EventPayloadInspectorProps) {
-  const [view, setView] = useState<"pretty" | "raw">("pretty");
+  const [view, setView] = useState<"pretty" | "raw" | "violations">("pretty");
   const [copied, setCopied] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
   const [log, setLog] = useState<LogState>({ status: "idle" });
 
   const kind = inferEventKind(event);
+  const displayTitle = formatDebuggerEventTitle(event);
   const orderId = extractOrderId(event.payload);
   const matchingViolations = (violations ?? []).filter((v) => v.event_id === event.event_id);
-  const ruleCodes = [...new Set(matchingViolations.map((v) => v.rule_code))];
   const rawJson = JSON.stringify(event.payload, null, 2);
+  const sdkCall = buildPrettySdkCall(event);
 
   const otherFields = Object.fromEntries(
     Object.entries(event.payload).filter(
@@ -146,7 +279,7 @@ export function EventPayloadInspector({
   ].filter((s) => !isEmptyValue(s.value));
 
   const handleCopy = () => {
-    void navigator.clipboard?.writeText(rawJson);
+    void navigator.clipboard?.writeText(view === "pretty" ? sdkCall : rawJson);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1800);
   };
@@ -171,41 +304,98 @@ export function EventPayloadInspector({
     <Card className="min-w-0 overflow-hidden">
       <CardHeader className="border-b border-ds-line py-3">
         <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
-          <div className="min-w-0 space-y-1">
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <CardTitle className="truncate text-sm">{event.event_name}</CardTitle>
-              <Badge tone={EVENT_KIND_TONE[kind]}>{EVENT_KIND_LABEL[kind]}</Badge>
+          <div className="flex min-w-0 items-start gap-2.5">
+            {matchingViolations.length > 0 ? (
+              <AlertTriangle
+                className="mt-0.5 size-4 shrink-0 text-ds-danger"
+                aria-label="Tracking-plan violation"
+              />
+            ) : (
+              <CheckCircle2
+                className="mt-0.5 size-4 shrink-0 text-ds-accent"
+                aria-label="Allowed"
+              />
+            )}
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <CardTitle className="truncate text-sm">{displayTitle}</CardTitle>
+                <Badge tone={EVENT_KIND_TONE[kind]}>{EVENT_KIND_LABEL[kind]}</Badge>
+              </div>
+              <div className="flex min-w-0 flex-wrap items-center gap-2 text-[0.75rem]">
+                <span className={matchingViolations.length > 0 ? "font-medium text-ds-danger" : "text-ds-muted"}>
+                  {matchingViolations.length > 0
+                    ? `${formatCount(matchingViolations.length)} ${matchingViolations.length === 1 ? "violation" : "violations"}`
+                    : "Allowed"}
+                </span>
+                <span className="text-ds-dim" aria-hidden="true">·</span>
+                <span className="aui-mono truncate text-[0.6875rem] text-ds-muted">{event.event_id}</span>
+              </div>
             </div>
-            <p className="aui-mono truncate text-[0.75rem] text-ds-muted">{event.event_id}</p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <div
-              role="group"
-              aria-label="Payload view"
-              className="inline-flex rounded-ds-sm border border-ds-line bg-ds-subtle p-0.5"
-            >
-              {(["pretty", "raw"] as const).map((mode) => (
-                <button
-                  key={mode}
-                  type="button"
-                  aria-pressed={view === mode}
-                  onClick={() => setView(mode)}
-                  className={`cursor-pointer rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
-                    view === mode
-                      ? "bg-ds-card text-ds-foreground shadow-sm"
-                      : "text-ds-muted hover:text-ds-foreground"
-                  }`}
-                >
-                  {mode === "pretty" ? "Pretty" : "Raw"}
-                </button>
-              ))}
-            </div>
-            <CopyButton copied={copied} onCopy={handleCopy} />
+            {onViewInSchema ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => onViewInSchema(event.event_name)}
+                className="gap-1.5"
+              >
+                <FileCode2 className="size-3.5" aria-hidden="true" />
+                <span>View in Schema</span>
+              </Button>
+            ) : (
+              <Link
+                href={`/schemas?tab=catalog&event=${encodeURIComponent(event.event_name)}`}
+                className="inline-flex items-center gap-1.5 rounded-ds-sm border border-ds-line bg-ds-card px-2.5 py-1.5 text-xs font-medium text-ds-foreground hover:bg-ds-subtle"
+              >
+                <FileCode2 className="size-3.5" aria-hidden="true" />
+                <span>View in Schema</span>
+              </Link>
+            )}
+            <CopyButton copied={copied} onCopy={handleCopy} label={view === "pretty" ? "Copy call" : "Copy JSON"} />
           </div>
+        </div>
+
+        {/* Segment-style Pretty | Raw | Violations underline tabs */}
+        <div
+          role="tablist"
+          aria-label="Payload view"
+          className="mt-3 -mb-3 flex items-center gap-5 border-t border-ds-line-soft pt-2"
+        >
+          {(
+            [
+              { id: "pretty", label: "Pretty" },
+              { id: "raw", label: "Raw" },
+              { id: "violations", label: "Violations", count: matchingViolations.length },
+            ] as const
+          ).map((tab) => {
+            const active = view === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setView(tab.id)}
+                className={`inline-flex cursor-pointer items-center gap-1.5 border-b-2 pb-2 text-xs font-medium transition-colors ${
+                  active
+                    ? "border-ds-accent text-ds-accent"
+                    : "border-transparent text-ds-muted hover:text-ds-foreground"
+                }`}
+              >
+                <span>{tab.label}</span>
+                {"count" in tab && tab.count > 0 ? (
+                  <Badge tone="err" className="aui-num">
+                    {formatCount(tab.count)}
+                  </Badge>
+                ) : null}
+              </button>
+            );
+          })}
         </div>
       </CardHeader>
 
-      <CardContent className="max-h-[38rem] min-w-0 space-y-5 overflow-y-auto pt-4">
+      <CardContent className="max-h-[42rem] min-w-0 space-y-5 overflow-y-auto pt-4">
         <dl className="grid min-w-0 grid-cols-2 gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-xs sm:grid-cols-4">
           <div className="min-w-0">
             <dt className="text-[0.6875rem] text-ds-muted">Source</dt>
@@ -228,7 +418,7 @@ export function EventPayloadInspector({
           <div className="min-w-0">
             <dt className="text-[0.6875rem] text-ds-muted">Received</dt>
             <dd className="aui-num mt-0.5 font-medium text-ds-foreground">
-              {formatTimestamp(event.received_at)}
+              {formatDebuggerTimestamp(event.received_at)}
             </dd>
             <dd className="aui-num text-[0.6875rem] text-ds-muted">
               {formatRelativeTime(event.received_at)}
@@ -237,87 +427,110 @@ export function EventPayloadInspector({
           <div className="min-w-0">
             <dt className="text-[0.6875rem] text-ds-muted">Occurred</dt>
             <dd className="aui-num mt-0.5 font-medium text-ds-foreground">
-              {formatTimestamp(event.occurred_at)}
+              {formatDebuggerTimestamp(event.occurred_at)}
             </dd>
           </div>
         </dl>
 
-        {orderId || matchingViolations.length > 0 ? (
+        {orderId ? (
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            {orderId ? (
-              onTraceOrder ? (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  className="gap-1.5"
-                  onClick={() => onTraceOrder(orderId)}
-                >
-                  <Receipt className="size-3.5" aria-hidden="true" />
-                  <span>Trace order</span>
-                  <span className="aui-mono text-ds-muted">{orderId}</span>
-                </Button>
-              ) : (
-                <Link
-                  href={`/debugger?tab=trace&order=${encodeURIComponent(orderId)}`}
-                  className="inline-flex items-center gap-1.5 rounded-ds-sm border border-ds-line px-2.5 py-1 text-xs font-medium text-ds-foreground hover:bg-ds-subtle"
-                >
-                  <Receipt className="size-3.5" aria-hidden="true" />
-                  <span>Trace order</span>
-                  <span className="aui-mono text-ds-muted">{orderId}</span>
-                </Link>
-              )
-            ) : null}
-            {matchingViolations.length > 0 ? (
-              <Link
-                href="/schemas?tab=violations"
-                className="inline-flex min-w-0 flex-wrap items-center gap-1.5 rounded-ds-sm border border-ds-line bg-ds-danger-soft px-2.5 py-1 text-xs text-ds-danger hover:underline"
+            {onTraceOrder ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                className="gap-1.5"
+                onClick={() => onTraceOrder(orderId)}
               >
-                <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
-                <span className="font-medium">
-                  <span className="aui-num">{formatCount(matchingViolations.length)}</span>{" "}
-                  {matchingViolations.length === 1 ? "tracking-plan violation" : "tracking-plan violations"}
-                </span>
-                {ruleCodes.map((code) => (
-                  <span key={code} className="aui-mono text-[0.6875rem] text-ds-danger">
-                    {code}
-                  </span>
-                ))}
+                <Receipt className="size-3.5" aria-hidden="true" />
+                <span>Trace order</span>
+                <span className="aui-mono text-ds-muted">{orderId}</span>
+              </Button>
+            ) : (
+              <Link
+                href={`/debugger?tab=trace&order=${encodeURIComponent(orderId)}`}
+                className="inline-flex items-center gap-1.5 rounded-ds-sm border border-ds-line px-2.5 py-1 text-xs font-medium text-ds-foreground hover:bg-ds-subtle"
+              >
+                <Receipt className="size-3.5" aria-hidden="true" />
+                <span>Trace order</span>
+                <span className="aui-mono text-ds-muted">{orderId}</span>
               </Link>
-            ) : null}
+            )}
           </div>
         ) : null}
 
         {view === "pretty" ? (
           <div className="space-y-4">
-            {prettySections.length === 0 ? (
-              <p className="text-xs text-ds-muted">This event payload has no fields.</p>
-            ) : (
-              prettySections.map((section) => (
-                <section key={section.key} className="min-w-0 space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-xs font-semibold text-ds-foreground">{section.title}</h3>
-                    {"note" in section && section.note ? (
-                      <Badge tone="neutral">{section.note}</Badge>
-                    ) : null}
-                  </div>
-                  <KeyValueTable sectionKey={section.key} value={section.value} />
-                </section>
-              ))
-            )}
+            <section className="min-w-0 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-ds-foreground">Pretty event call</h3>
+                <span className="text-[0.6875rem] text-ds-muted">PII masked server-side</span>
+              </div>
+              <NumberedCodeBlock code={sdkCall} />
+            </section>
+
+            {prettySections.length > 0 ? (
+              <div className="space-y-4">
+                {prettySections.map((section) => (
+                  <section key={section.key} className="min-w-0 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold text-ds-foreground">{section.title}</h3>
+                      {"note" in section && section.note ? (
+                        <Badge tone="neutral">{section.note}</Badge>
+                      ) : null}
+                    </div>
+                    <KeyValueTable sectionKey={section.key} value={section.value} />
+                  </section>
+                ))}
+              </div>
+            ) : null}
           </div>
-        ) : (
+        ) : view === "raw" ? (
           <div className="min-w-0 space-y-2">
             <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold text-ds-foreground">Masked event payload</h3>
+              <h3 className="text-xs font-semibold text-ds-foreground">Raw JSON payload</h3>
               <span className="text-[0.6875rem] text-ds-muted">PII masked server-side</span>
             </div>
-            <pre className="aui-mono max-w-full overflow-x-auto rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-[0.75rem] leading-relaxed text-ds-foreground">
-              {rawJson}
-            </pre>
+            <NumberedCodeBlock code={rawJson} />
           </div>
+        ) : (
+          <section className="min-w-0 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-ds-foreground">Tracking plan violations</h3>
+              <Link href="/schemas?tab=violations" className="text-xs font-medium text-ds-accent hover:underline">
+                All violations
+              </Link>
+            </div>
+            {matchingViolations.length === 0 ? (
+              <div className="flex items-center gap-2 rounded-ds-sm border border-ds-line bg-ds-subtle px-3.5 py-3 text-xs text-ds-muted">
+                <CheckCircle2 className="size-4 shrink-0 text-ds-success" aria-hidden="true" />
+                <span>No tracking plan violations were recorded for this event.</span>
+              </div>
+            ) : (
+              <div className="divide-y divide-ds-line-soft rounded-ds-sm border border-ds-line">
+                {matchingViolations.map((v) => (
+                  <div key={String(v.id)} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-xs">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="aui-mono font-medium text-ds-danger">{v.rule_code}</span>
+                        <Badge tone={v.action_taken === "block" || v.action_taken === "drop" ? "err" : "warn"}>
+                          {v.action_taken}
+                        </Badge>
+                      </div>
+                      {v.sample_path ? (
+                        <div className="aui-mono text-[0.6875rem] text-ds-muted">path: {v.sample_path}</div>
+                      ) : null}
+                    </div>
+                    <span className="aui-num text-[0.6875rem] text-ds-muted">
+                      {formatTimestamp(v.occurred_at)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
         )}
 
-        <section className="min-w-0 space-y-2">
+        <section className="min-w-0 space-y-2 border-t border-ds-line pt-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-xs font-semibold text-ds-foreground">
               Destination deliveries (
@@ -394,7 +607,38 @@ export function EventPayloadInspector({
   );
 }
 
-function CopyButton({ copied, onCopy }: { readonly copied: boolean; readonly onCopy: () => void }) {
+function NumberedCodeBlock({ code }: { readonly code: string }) {
+  const lines = code.split("\n");
+  return (
+    <div className="max-w-full overflow-x-auto rounded-ds-sm border border-ds-line bg-ds-subtle">
+      <table className="aui-mono w-full border-collapse text-[0.75rem] leading-relaxed">
+        <tbody>
+          {lines.map((line, idx) => (
+            <tr key={idx}>
+              <td
+                aria-hidden="true"
+                className="w-9 select-none border-r border-ds-line-soft px-2.5 py-0.5 text-right align-top text-[0.6875rem] text-ds-dim"
+              >
+                {idx + 1}
+              </td>
+              <td className="whitespace-pre px-3 py-0.5 text-ds-foreground">{line || " "}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function CopyButton({
+  copied,
+  onCopy,
+  label = "Copy JSON",
+}: {
+  readonly copied: boolean;
+  readonly onCopy: () => void;
+  readonly label?: string | undefined;
+}) {
   return (
     <Button variant="secondary" size="sm" onClick={onCopy} className="gap-1.5">
       {copied ? (
@@ -402,7 +646,7 @@ function CopyButton({ copied, onCopy }: { readonly copied: boolean; readonly onC
       ) : (
         <Copy className="size-3.5" aria-hidden="true" />
       )}
-      <span>{copied ? "Copied" : "Copy JSON"}</span>
+      <span>{copied ? "Copied" : label}</span>
     </Button>
   );
 }

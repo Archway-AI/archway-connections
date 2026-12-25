@@ -1,9 +1,21 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { Fragment, Suspense, useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import Link from "next/link";
 import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
-import { ArrowUpRight, ChevronRight, KeyRound, Pause, Play, RefreshCw, Search, ShieldAlert } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowRight,
+  ArrowUpRight,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  KeyRound,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+} from "lucide-react";
 import {
   Badge,
   Button,
@@ -42,21 +54,32 @@ import {
   type SourceEnvironment,
 } from "../../../components/AddSourceModal.tsx";
 import {
+  EVENT_KIND_LABEL,
+  EVENT_KIND_UPPER,
+  EventPayloadInspector,
+  formatDebuggerEventTitle,
+  formatDebuggerTimestamp,
+  inferEventKind,
+  type EventKind,
+} from "../../../components/EventPayloadInspector.tsx";
+import {
   destinationRouting,
   routingIncludesSource as routingHas,
   type DestinationRouting,
 } from "../../../components/PipelineTopologyMap.tsx";
-import { ConsentPill, StatusPill, deliveryStatusTone } from "../../../components/StatusPill.tsx";
+import { ConsentPill, StatusPill } from "../../../components/StatusPill.tsx";
 import { useStudio } from "../../../components/StudioProvider.tsx";
 import {
   formatCount,
+  formatRate,
   formatRelativeTime,
-  formatTimestamp,
   humanizeDestinationType,
   humanizeSourceKind,
   humanizeSourceName,
 } from "../../../lib/format.ts";
 import type {
+  DeliveryLogEntry,
+  DeliveryLogResponse,
   DestinationRecord,
   EventRecord,
   RotateSourceCredentialsPayload,
@@ -64,6 +87,9 @@ import type {
   SchemasResponse,
   SourceConnectorsResponse,
   SourceRecord,
+  StudioDestinationSummary,
+  StudioSourceSummary,
+  TrackingViolationRecord,
   UpdateDestinationPayload,
   UpdateSourcePayload,
 } from "../../../lib/types.ts";
@@ -76,6 +102,16 @@ const TAB_LABELS: Readonly<Record<WorkspaceTab, string>> = {
   schema: "Schema",
   settings: "Settings",
 };
+
+const SOURCE_DEBUGGER_KINDS: readonly ("all" | EventKind)[] = [
+  "all",
+  "track",
+  "page",
+  "identify",
+  "screen",
+  "group",
+  "order",
+];
 
 function parseTab(raw: string | null): WorkspaceTab {
   return TABS.find((t) => t === raw) ?? "overview";
@@ -115,12 +151,16 @@ function SourceWorkspace() {
   const router = useRouter();
   const pathname = usePathname();
   const tab = parseTab(searchParams.get("tab"));
+  const initialSchemaEvent = searchParams.get("event") ?? "";
   const { overview, fetchJson, canWrite } = useStudio();
 
   const [sources, setSources] = useState<readonly SourceRecord[] | null>(null);
   const [sourcesError, setSourcesError] = useState<string | null>(null);
   const [destinations, setDestinations] = useState<readonly DestinationRecord[] | null>(null);
   const [destinationsError, setDestinationsError] = useState<string | null>(null);
+  const [recentEvents, setRecentEvents] = useState<readonly EventRecord[] | null>(null);
+  const [schemas, setSchemas] = useState<SchemasResponse | null>(null);
+  const [schemaFocusEvent, setSchemaFocusEvent] = useState<string>(initialSchemaEvent);
 
   const loadSources = useCallback(async () => {
     try {
@@ -142,30 +182,62 @@ function SourceWorkspace() {
     }
   }, [fetchJson]);
 
+  const loadSourceTelemetry = useCallback(async () => {
+    const [evRes, schemaRes] = await Promise.allSettled([
+      fetchJson<readonly EventRecord[]>(`/api/studio/events?source_id=${encodeURIComponent(id)}&limit=150`),
+      fetchJson<SchemasResponse>("/api/studio/schemas"),
+    ]);
+    if (evRes.status === "fulfilled") {
+      setRecentEvents(Array.isArray(evRes.value) ? evRes.value : []);
+    }
+    if (schemaRes.status === "fulfilled") {
+      setSchemas(schemaRes.value);
+    }
+  }, [fetchJson, id]);
+
   useEffect(() => {
     void loadSources();
     void loadDestinations();
-  }, [loadSources, loadDestinations]);
+    void loadSourceTelemetry();
+  }, [loadSources, loadDestinations, loadSourceTelemetry]);
 
   const source = useMemo(() => sources?.find((s) => s.id === id) ?? null, [sources, id]);
-  const summary = useMemo(
+  const summary: StudioSourceSummary | null = useMemo(
     () => overview?.sources_summary.find((s) => s.id === id) ?? null,
     [overview?.sources_summary, id],
+  );
+  const destSummaryById = useMemo(
+    () => new Map((overview?.destinations_summary ?? []).map((d) => [d.id, d] as const)),
+    [overview?.destinations_summary],
   );
   const connectedCount = useMemo(() => {
     if (!destinations) return null;
     return destinations.filter((d) => routingHas(destinationRouting(d), id)).length;
   }, [destinations, id]);
 
+  const sourceViolations = useMemo(
+    () => (schemas?.violations ?? []).filter((v) => v.source_id === id || !v.source_id),
+    [schemas, id],
+  );
+
   const replaceSource = useCallback((next: Pick<SourceRecord, "id"> & Partial<SourceRecord>) => {
     setSources((prev) => prev?.map((s) => (s.id === next.id ? { ...s, ...next } : s)) ?? prev);
   }, []);
 
-  const setTab = (next: string) => {
-    const params = new URLSearchParams(searchParams.toString());
-    params.set("tab", parseTab(next));
-    router.replace(`${pathname}?${params.toString()}`, { scroll: false });
-  };
+  const setTab = useCallback(
+    (next: string, eventName?: string) => {
+      const params = new URLSearchParams(searchParams.toString());
+      params.set("tab", parseTab(next));
+      if (eventName) {
+        params.set("event", eventName);
+        setSchemaFocusEvent(eventName);
+      } else {
+        params.delete("event");
+      }
+      router.replace(`${pathname}?${params.toString()}`, { scroll: false });
+    },
+    [pathname, router, searchParams],
+  );
 
   if (!sources && !sourcesError) return <WorkspaceSkeleton />;
 
@@ -189,41 +261,54 @@ function SourceWorkspace() {
 
   return (
     <div className="flex min-w-0 flex-col gap-5">
-      <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1.5 text-xs text-ds-muted">
+      {/* Segment-style breadcrumb with inline Source Switcher */}
+      <nav aria-label="Breadcrumb" className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-ds-muted">
         <Link href="/sources" className="hover:text-ds-accent hover:underline">
           Sources
         </Link>
         <ChevronRight className="size-3.5 shrink-0 text-ds-dim" aria-hidden="true" />
-        <span className="truncate font-medium text-ds-foreground">{displayName}</span>
+        {sources && sources.length > 1 ? (
+          <SelectField
+            aria-label="Switch source"
+            value={source.id}
+            onValueChange={(nextId) => {
+              if (nextId !== source.id) {
+                router.push(`/sources/${encodeURIComponent(nextId)}?tab=${tab}`);
+              }
+            }}
+            options={sources.map((s) => ({
+              value: s.id,
+              label: humanizeSourceName(s.name, s.kind),
+            }))}
+            className="w-60"
+          />
+        ) : (
+          <span className="truncate font-medium text-ds-foreground">{displayName}</span>
+        )}
       </nav>
 
+      {/* Source Title + Status + Environment */}
       <div className="flex min-w-0 flex-col gap-2">
-        <h1 className="truncate text-xl font-semibold tracking-tight text-ds-foreground">{displayName}</h1>
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+          <h1 className="truncate text-xl font-semibold tracking-tight text-ds-foreground">{displayName}</h1>
           {source.disabled ? (
             <StatusPill status="disabled" label="Disabled" />
+          ) : summary && summary.events_24h === 0 ? (
+            <StatusPill status="warning" label="No Recent Data" />
           ) : (
-            <StatusPill status="active" label="Active" />
+            <StatusPill status="active" label="Enabled" />
           )}
-          <Badge tone="neutral">{humanizeSourceKind(source.kind)}</Badge>
-          <Badge tone="neutral">
-            <span className="capitalize">{source.environment}</span>
+          <Badge tone="neutral" className="uppercase">
+            ENV: {source.environment}
           </Badge>
+          <Badge tone="neutral">{humanizeSourceKind(source.kind)}</Badge>
           <ConsentPill scope={source.default_consent_scope} />
           {system ? <Badge tone="agent">System source</Badge> : null}
-          <span className="aui-mono truncate text-[0.6875rem] text-ds-muted">{source.id}</span>
         </div>
       </div>
 
-      <section aria-label="Source metrics" className="grid min-w-0 grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-        <StatTile label="Events 24h" value={summary ? formatCount(summary.events_24h) : "-"} />
-        <StatTile label="Total Events" value={summary ? formatCount(summary.events_total) : "-"} />
-        <StatTile label="Connected Destinations" value={formatCount(connectedCount)} />
-        <StatTile label="Rate Limit" value={`${formatCount(source.rate_limit_per_minute)}/min`} />
-        <StatTile label="Last Event" value={formatRelativeTime(summary?.last_event_at ?? null)} />
-      </section>
-
-      <Tabs value={tab} onValueChange={setTab} className="flex min-w-0 flex-col gap-4">
+      {/* 4-Tab Segment Workspace Navigation */}
+      <Tabs value={tab} onValueChange={(next) => setTab(next)} className="flex min-w-0 flex-col gap-5">
         <div className="min-w-0 overflow-x-auto">
           <TabsList>
             {TABS.map((t) => (
@@ -233,50 +318,61 @@ function SourceWorkspace() {
             ))}
           </TabsList>
         </div>
+
         <TabsContent value="overview" className="m-0">
           <OverviewTab
             source={source}
+            summary={summary}
             sources={sources ?? []}
             destinations={destinations}
+            destSummaryById={destSummaryById}
             destinationsError={destinationsError}
+            recentEvents={recentEvents}
+            violationsCount={sourceViolations.length}
+            connectedCount={connectedCount}
             canWrite={canWrite}
             reloadDestinations={loadDestinations}
           />
         </TabsContent>
+
         <TabsContent value="debugger" className="m-0">
-          <DebuggerTab sourceId={source.id} destinations={destinations ?? []} />
+          <DebuggerTab
+            source={source}
+            destinations={destinations ?? []}
+            violations={sourceViolations}
+            onViewInSchema={(eventName) => setTab("schema", eventName)}
+          />
         </TabsContent>
+
         <TabsContent value="schema" className="m-0">
-          <SchemaTab sourceId={source.id} />
+          <SchemaTab
+            sourceId={source.id}
+            connectedDestinationsCount={connectedCount}
+            initialEventFilter={schemaFocusEvent}
+          />
         </TabsContent>
+
         <TabsContent value="settings" className="m-0">
-          <SettingsTab source={source} canWrite={canWrite} onSourceChanged={replaceSource} />
+          <SettingsTab
+            source={source}
+            schemas={schemas}
+            canWrite={canWrite}
+            onSourceChanged={replaceSource}
+            onOpenSchema={() => setTab("schema")}
+          />
         </TabsContent>
       </Tabs>
     </div>
   );
 }
 
-function StatTile({ label, value }: { readonly label: string; readonly value: string }) {
-  return (
-    <div className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card px-3.5 py-3">
-      <div className="truncate text-[0.6875rem] font-medium text-ds-muted">{label}</div>
-      <div className="aui-num mt-1 truncate text-lg font-semibold text-ds-foreground">{value}</div>
-    </div>
-  );
-}
-
-/* ── Overview tab ── */
+/* ── Overview tab (Segment-style ingest funnel, event-type breakdown, collapsible setup, connected destinations) ── */
 
 type TogglePlan =
   | { readonly kind: "noop" }
   | { readonly kind: "blocked"; readonly reason: string }
   | { readonly kind: "patch"; readonly sourceIds: readonly string[] };
 
-/**
- * The server rejects an empty `source_ids` list (min 1), and an absent list means "all sources".
- * So unwiring from an all-sources destination pins it to every other source, and the last explicit source cannot be removed.
- */
 function planRoutingToggle(
   routing: DestinationRouting,
   sourceId: string,
@@ -308,7 +404,6 @@ function planRoutingToggle(
   return { kind: "patch", sourceIds: remaining };
 }
 
-/** The PATCH schema is strict and replaces predicates, so resend only the user-editable predicates plus the new source list. */
 function routingPatch(dest: DestinationRecord, sourceIds: readonly string[]): UpdateDestinationPayload {
   const filter = dest.event_filter ?? {};
   const include = filter["include"];
@@ -326,23 +421,79 @@ function routingPatch(dest: DestinationRecord, sourceIds: readonly string[]): Up
 
 function OverviewTab({
   source,
+  summary,
   sources,
   destinations,
+  destSummaryById,
   destinationsError,
+  recentEvents,
+  violationsCount,
+  connectedCount,
   canWrite,
   reloadDestinations,
 }: {
   readonly source: SourceRecord;
+  readonly summary: StudioSourceSummary | null;
   readonly sources: readonly SourceRecord[];
   readonly destinations: readonly DestinationRecord[] | null;
+  readonly destSummaryById: ReadonlyMap<string, StudioDestinationSummary>;
   readonly destinationsError: string | null;
+  readonly recentEvents: readonly EventRecord[] | null;
+  readonly violationsCount: number;
+  readonly connectedCount: number | null;
   readonly canWrite: boolean;
   readonly reloadDestinations: () => Promise<void>;
 }) {
   const { mutateJson } = useStudio();
+  const [setupOpen, setSetupOpen] = useState(false);
+  const [breakdownMode, setBreakdownMode] = useState<"type" | "name">("type");
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
   const [rowErrors, setRowErrors] = useState<Readonly<Record<string, string>>>({});
   const workspaceSourceIds = useMemo(() => sources.map((s) => s.id), [sources]);
+
+  const mode = sourceCredentialMode(source);
+  const instructions = mode === "system" ? null : buildIngestInstructions(source.kind, source.id);
+
+  const eventTypeBreakdown = useMemo(() => {
+    const counts = new Map<EventKind, number>();
+    const list = recentEvents ?? [];
+    for (const ev of list) {
+      const k = inferEventKind(ev);
+      counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([kind, count]) => ({
+        label: EVENT_KIND_LABEL[kind],
+        count,
+        share: list.length > 0 ? count / list.length : null,
+      }));
+  }, [recentEvents]);
+
+  const eventNameBreakdown = useMemo(() => {
+    const counts = new Map<string, number>();
+    const list = recentEvents ?? [];
+    for (const ev of list) {
+      counts.set(ev.event_name, (counts.get(ev.event_name) ?? 0) + 1);
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 8)
+      .map(([name, count]) => ({
+        label: name,
+        count,
+        share: list.length > 0 ? count / list.length : null,
+      }));
+  }, [recentEvents]);
+
+  const activeRows = breakdownMode === "type" ? eventTypeBreakdown : eventNameBreakdown;
+
+  const connectedDestinations = useMemo(
+    () => (destinations ?? []).filter((d) => routingHas(destinationRouting(d), source.id)),
+    [destinations, source.id],
+  );
+  const enabledConnected = connectedDestinations.filter((d) => d.enabled).length;
+  const disabledConnected = connectedDestinations.length - enabledConnected;
 
   const toggle = async (dest: DestinationRecord, connect: boolean) => {
     const plan = planRoutingToggle(destinationRouting(dest), source.id, workspaceSourceIds, connect);
@@ -371,19 +522,189 @@ function OverviewTab({
   };
 
   return (
-    <div className="grid min-w-0 gap-5 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-      <Card className="min-w-0">
-        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-2">
-          <div className="min-w-0">
-            <CardTitle>Connected destinations</CardTitle>
-            <CardDescription>Choose which destinations receive events from this source.</CardDescription>
+    <div className="flex min-w-0 flex-col gap-5">
+      {/* Collapsible quick-install snippet */}
+      {instructions ? (
+        <div className="rounded-ds-md border border-ds-line bg-ds-card">
+          <button
+            type="button"
+            aria-expanded={setupOpen}
+            onClick={() => setSetupOpen((v) => !v)}
+            className="flex w-full cursor-pointer items-center justify-between gap-2 px-4 py-2.5 text-left text-xs font-medium text-ds-foreground hover:bg-ds-subtle/60"
+          >
+            <span className="flex items-center gap-1.5">
+              {setupOpen ? (
+                <ChevronDown className="size-3.5 text-ds-muted" aria-hidden="true" />
+              ) : (
+                <ChevronRight className="size-3.5 text-ds-muted" aria-hidden="true" />
+              )}
+              <span>Add Connections to {humanizeSourceName(source.name, source.kind)}</span>
+            </span>
+            <span className="aui-mono hidden text-[0.6875rem] text-ds-muted sm:inline">
+              {instructions.endpoint}
+            </span>
+          </button>
+          {setupOpen ? (
+            <div className="space-y-3 border-t border-ds-line p-4">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <CopyRow label="Source ID" value={source.id} />
+                <CopyRow label="Endpoint" value={instructions.endpoint} />
+              </div>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[0.6875rem] font-medium text-ds-muted">Ingest snippet</span>
+                  <CopyButton value={instructions.snippet} label="Copy snippet" />
+                </div>
+                <pre className="aui-mono overflow-x-auto rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-[0.75rem] leading-relaxed text-ds-foreground">
+                  {instructions.snippet}
+                </pre>
+                <p className="text-[0.6875rem] text-ds-muted">{instructions.note}</p>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Segment-style Ingest Funnel Flow Strip */}
+      <section aria-label="Source ingest flow" className="grid min-w-0 items-center gap-3 md:grid-cols-[1fr_auto_1fr_auto_1fr]">
+        <div className="min-w-0 rounded-ds-md border border-ds-accent bg-ds-card p-4">
+          <div className="text-xs font-medium text-ds-muted">Successfully received (24h)</div>
+          <div className="aui-num mt-1 text-2xl font-semibold tracking-tight text-ds-foreground">
+            {summary ? formatCount(summary.events_24h) : "-"}
           </div>
-          <Link href="/destinations?add=1" className="text-xs font-medium text-ds-accent hover:underline">
-            Add destination
-          </Link>
+          <div className="aui-num mt-1 text-[0.6875rem] text-ds-muted">
+            {summary ? `${formatCount(summary.events_total)} total · last ${formatRelativeTime(summary.last_event_at)}` : "-"}
+          </div>
+        </div>
+
+        <div className="hidden justify-center text-ds-dim md:flex" aria-hidden="true">
+          <ArrowRight className="size-4" />
+        </div>
+
+        <div className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-4">
+          <div className="text-xs font-medium text-ds-muted">Contract violations</div>
+          <div className={`aui-num mt-1 text-2xl font-semibold tracking-tight ${violationsCount > 0 ? "text-ds-danger" : "text-ds-foreground"}`}>
+            {formatCount(violationsCount)}
+          </div>
+          <div className="aui-num mt-1 text-[0.6875rem] text-ds-muted">
+            Rate limit: {formatCount(source.rate_limit_per_minute)}/min
+          </div>
+        </div>
+
+        <div className="hidden justify-center text-ds-dim md:flex" aria-hidden="true">
+          <ArrowRight className="size-4" />
+        </div>
+
+        <div className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-4">
+          <div className="text-xs font-medium text-ds-muted">Eligible routes</div>
+          <div className="aui-num mt-1 text-2xl font-semibold tracking-tight text-ds-foreground">
+            {formatCount(connectedCount)}
+          </div>
+          <div className="aui-num mt-1 text-[0.6875rem] text-ds-muted">
+            {formatCount(enabledConnected)} enabled · {formatCount(disabledConnected)} disabled
+          </div>
+        </div>
+      </section>
+
+      {/* Event Breakdown Card (Event type | Event name) */}
+      <Card className="min-w-0">
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+          <div>
+            <CardTitle>Events received from {humanizeSourceName(source.name, source.kind)}</CardTitle>
+            <CardDescription>
+              Distribution across the latest <span className="aui-num">{formatCount(recentEvents?.length ?? 0)}</span> events from this source.
+            </CardDescription>
+          </div>
+          <div role="tablist" aria-label="Breakdown dimension" className="inline-flex rounded-ds-sm border border-ds-line bg-ds-subtle p-0.5">
+            {(
+              [
+                { id: "type", label: "Event type" },
+                { id: "name", label: "Event name" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                role="tab"
+                aria-selected={breakdownMode === opt.id}
+                onClick={() => setBreakdownMode(opt.id)}
+                className={`cursor-pointer rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
+                  breakdownMode === opt.id
+                    ? "bg-ds-card text-ds-foreground shadow-sm"
+                    : "text-ds-muted hover:text-ds-foreground"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </CardHeader>
+        <CardContent>
+          {recentEvents === null ? (
+            <p className="text-xs text-ds-muted">Loading recent event distribution…</p>
+          ) : activeRows.length === 0 ? (
+            <p className="text-xs text-ds-muted">No recent events recorded for this source yet.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[28rem] text-left text-xs">
+                <thead>
+                  <tr className="border-b border-ds-line text-ds-muted">
+                    <th className="py-2 pr-3 font-medium">
+                      {breakdownMode === "type" ? "Event type" : "Event name"}
+                    </th>
+                    <th className="py-2 pr-3 font-medium">Share of recent events</th>
+                    <th className="py-2 text-right font-medium">Event count</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-ds-line-soft">
+                  {activeRows.map((row) => (
+                    <tr key={row.label}>
+                      <td className="py-2.5 pr-3 font-medium text-ds-foreground">{row.label}</td>
+                      <td className="py-2.5 pr-3">
+                        <div className="flex items-center gap-3">
+                          <div className="h-1.5 w-32 overflow-hidden rounded-full bg-ds-subtle">
+                            <div
+                              className="h-full rounded-full bg-ds-accent"
+                              style={{ width: `${row.share !== null ? Math.max(4, Math.round(row.share * 100)) : 0}%` }}
+                            />
+                          </div>
+                          <span className="aui-num text-[0.6875rem] text-ds-muted">
+                            {formatRate(row.share)} of events
+                          </span>
+                        </div>
+                      </td>
+                      <td className="aui-num py-2.5 text-right font-medium text-ds-foreground">
+                        {formatCount(row.count)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Bottom Destinations Table with 24h Delivery Metrics + Connect/Disconnect Switch */}
+      <Card className="min-w-0">
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <CardTitle>Destinations</CardTitle>
+            <CardDescription className="aui-num">
+              {formatCount(enabledConnected)} Enabled, {formatCount(disabledConnected)} Disabled connected to this source
+            </CardDescription>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {!canWrite ? <span className="text-xs text-ds-muted">{READ_ONLY_HINT}</span> : null}
+            <Link
+              href="/destinations?add=1"
+              className="inline-flex items-center gap-1 rounded-ds-sm border border-ds-line bg-ds-card px-2.5 py-1.5 text-xs font-medium text-ds-accent hover:bg-ds-subtle"
+            >
+              <span>Add Destination</span>
+            </Link>
+          </div>
         </CardHeader>
         <CardContent className="space-y-3">
-          {!canWrite ? <p className="text-xs text-ds-muted">{READ_ONLY_HINT}</p> : null}
           {destinationsError ? (
             <p role="alert" className="text-xs text-ds-danger">
               {destinationsError}
@@ -391,116 +712,114 @@ function OverviewTab({
           ) : null}
           {destinations === null && !destinationsError ? (
             <p className="text-xs text-ds-muted">Loading destinations…</p>
-          ) : null}
-          {destinations && destinations.length === 0 ? (
+          ) : destinations && destinations.length === 0 ? (
             <p className="text-xs text-ds-muted">No destinations in this workspace yet.</p>
-          ) : null}
-          {destinations && destinations.length > 0 ? (
-            <ul className="divide-y divide-ds-line-soft rounded-ds-sm border border-ds-line">
-              {destinations.map((dest) => {
-                const routing = destinationRouting(dest);
-                const connected = routingHas(routing, source.id);
-                const busy = pending.has(dest.id);
-                const rowError = rowErrors[dest.id];
-                return (
-                  <li key={dest.id} className="flex min-w-0 flex-col gap-1.5 px-3 py-2.5">
-                    <div className="flex min-w-0 items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                          <Link
-                            href={`/destinations/${encodeURIComponent(dest.id)}`}
-                            className="truncate text-xs font-medium text-ds-foreground hover:text-ds-accent hover:underline"
-                          >
-                            {dest.name}
-                          </Link>
-                          {routing.kind === "all" ? <Badge tone="accent">All sources</Badge> : null}
-                          {!dest.enabled ? <Badge tone="neutral">Disabled</Badge> : null}
-                          {dest.paused_reason ? <Badge tone="warn">Paused</Badge> : null}
-                          {dest.needs_reauth ? <Badge tone="err">Needs reauth</Badge> : null}
-                          {dest.test_mode ? <Badge tone="neutral">Test mode</Badge> : null}
-                        </div>
-                        <div className="truncate text-[0.6875rem] text-ds-muted">
-                          {humanizeDestinationType(dest.type)}
-                          {routing.kind === "sources" ? (
-                            <>
-                              {" · "}
-                              <span className="aui-num">{formatCount(routing.ids.length)}</span>{" "}
-                              {routing.ids.length === 1 ? "source" : "sources"}
-                            </>
-                          ) : null}
-                        </div>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-2">
-                        <span className="text-[0.6875rem] text-ds-muted">
-                          {busy ? "Saving…" : connected ? "Connected" : "Off"}
-                        </span>
-                        <Switch
-                          checked={connected}
-                          disabled={!canWrite || busy}
-                          aria-label={`${connected ? "Disconnect" : "Connect"} ${dest.name}`}
-                          title={canWrite ? undefined : READ_ONLY_HINT}
-                          onCheckedChange={(next) => void toggle(dest, next)}
-                        />
-                      </div>
-                    </div>
-                    {rowError ? (
-                      <p role="alert" className="text-[0.6875rem] text-ds-danger">
-                        {rowError}
-                      </p>
-                    ) : null}
-                  </li>
-                );
-              })}
-            </ul>
+          ) : destinations ? (
+            <div className="overflow-x-auto rounded-ds-sm border border-ds-line">
+              <table className="w-full min-w-[44rem] text-left text-xs">
+                <thead>
+                  <tr className="border-b border-ds-line bg-ds-subtle/60 text-[0.6875rem] font-medium tracking-wide text-ds-muted uppercase">
+                    <th className="py-2.5 pl-4 pr-3">Name</th>
+                    <th className="py-2.5 pr-3">Delivery metrics (24h)</th>
+                    <th className="py-2.5 pr-3">Status</th>
+                    <th className="py-2.5 pr-4 text-right">Route this source</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-ds-line-soft bg-ds-card">
+                  {destinations.map((dest) => {
+                    const routing = destinationRouting(dest);
+                    const connected = routingHas(routing, source.id);
+                    const destSum = destSummaryById.get(dest.id);
+                    const busy = pending.has(dest.id);
+                    const rowError = rowErrors[dest.id];
+                    return (
+                      <Fragment key={dest.id}>
+                        <tr className="hover:bg-ds-subtle/40">
+                          <td className="py-3 pl-4 pr-3">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Link
+                                href={`/destinations/${encodeURIComponent(dest.id)}`}
+                                className="font-medium text-ds-accent hover:underline"
+                              >
+                                {dest.name}
+                              </Link>
+                              {routing.kind === "all" ? <Badge tone="neutral">All sources</Badge> : null}
+                              {dest.test_mode ? <Badge tone="warn">Test mode</Badge> : null}
+                            </div>
+                            <div className="text-[0.6875rem] text-ds-muted">
+                              {humanizeDestinationType(dest.type)}
+                            </div>
+                          </td>
+                          <td className="py-3 pr-3">
+                            {!dest.enabled ? (
+                              <span className="text-ds-muted">Destination is disabled</span>
+                            ) : destSum ? (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <Badge tone="ok" className="aui-num">
+                                  {formatCount(destSum.delivered_24h)} delivered
+                                </Badge>
+                                <Badge tone={destSum.failed_24h > 0 ? "err" : "neutral"} className="aui-num">
+                                  {formatCount(destSum.failed_24h)} failed
+                                </Badge>
+                              </div>
+                            ) : (
+                              <span className="text-ds-muted">-</span>
+                            )}
+                          </td>
+                          <td className="py-3 pr-3 whitespace-nowrap">
+                            <StatusPill
+                              status={
+                                dest.needs_reauth
+                                  ? "reauth"
+                                  : dest.paused_reason
+                                    ? "paused"
+                                    : dest.enabled
+                                      ? "active"
+                                      : "disabled"
+                              }
+                              label={
+                                dest.needs_reauth
+                                  ? "Needs reauth"
+                                  : dest.paused_reason
+                                    ? "Paused"
+                                    : dest.enabled
+                                      ? "Enabled"
+                                      : "Disabled"
+                              }
+                            />
+                          </td>
+                          <td className="py-3 pr-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center justify-end gap-2">
+                              <span className="text-[0.6875rem] text-ds-muted">
+                                {busy ? "Saving…" : connected ? "Connected" : "Off"}
+                              </span>
+                              <Switch
+                                checked={connected}
+                                disabled={!canWrite || busy}
+                                aria-label={`${connected ? "Disconnect" : "Connect"} ${dest.name}`}
+                                title={canWrite ? undefined : READ_ONLY_HINT}
+                                onCheckedChange={(next) => void toggle(dest, next)}
+                              />
+                            </div>
+                          </td>
+                        </tr>
+                        {rowError ? (
+                          <tr>
+                            <td colSpan={4} className="bg-ds-danger-soft px-4 py-1.5 text-[0.6875rem] text-ds-danger">
+                              {rowError}
+                            </td>
+                          </tr>
+                        ) : null}
+                      </Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           ) : null}
         </CardContent>
       </Card>
-
-      <SetupCard source={source} />
     </div>
-  );
-}
-
-function SetupCard({ source }: { readonly source: SourceRecord }) {
-  const mode = sourceCredentialMode(source);
-  const instructions = mode === "system" ? null : buildIngestInstructions(source.kind, source.id);
-  return (
-    <Card className="min-w-0">
-      <CardHeader>
-        <CardTitle>Setup &amp; ingest</CardTitle>
-        <CardDescription>Endpoint and identifiers for sending events to this source.</CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        <CopyRow label="Source ID" value={source.id} />
-        {mode === "write_key" ? (
-          <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-[0.6875rem] font-medium text-ds-muted">Key prefix</span>
-            <span className="aui-mono text-xs text-ds-foreground">
-              {source.key_prefix ? `${source.key_prefix}…` : "-"}
-            </span>
-          </div>
-        ) : null}
-        {instructions ? (
-          <>
-            <CopyRow label="Endpoint" value={instructions.endpoint} />
-            <div className="flex min-w-0 flex-col gap-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[0.6875rem] font-medium text-ds-muted">Snippet</span>
-                <CopyButton value={instructions.snippet} label="Copy snippet" />
-              </div>
-              <pre className="aui-mono overflow-x-auto rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-[0.75rem] leading-relaxed text-ds-foreground">
-                {instructions.snippet}
-              </pre>
-              <p className="text-[0.6875rem] text-ds-muted">{instructions.note}</p>
-            </div>
-          </>
-        ) : (
-          <p className="text-xs text-ds-muted">
-            Archway manages this system source. It needs no ingest setup.
-          </p>
-        )}
-      </CardContent>
-    </Card>
   );
 }
 
@@ -518,39 +837,52 @@ function CopyRow({ label, value }: { readonly label: string; readonly value: str
   );
 }
 
-/* ── Debugger tab ── */
+/* ── Debugger tab (Real-time by default, Live|Pause, Track/Page/Identify/Screen/Order, Pretty/Raw/Violations) ── */
 
-const LIVE_POLL_MS = 5000;
+const LIVE_POLL_MS = 4000;
 
 function DebuggerTab({
-  sourceId,
+  source,
   destinations,
+  violations,
+  onViewInSchema,
 }: {
-  readonly sourceId: string;
+  readonly source: SourceRecord;
   readonly destinations: readonly DestinationRecord[];
+  readonly violations: readonly TrackingViolationRecord[];
+  readonly onViewInSchema: (eventName: string) => void;
 }) {
   const { fetchJson } = useStudio();
   const [events, setEvents] = useState<readonly EventRecord[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [live, setLive] = useState(false);
+  const [live, setLive] = useState(true);
+  const [kindFilter, setKindFilter] = useState<"all" | EventKind>("all");
   const [search, setSearch] = useState("");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const data = await fetchJson<readonly EventRecord[]>(
-        `/api/studio/events?source_id=${encodeURIComponent(sourceId)}&limit=75`,
-      );
-      setEvents(Array.isArray(data) ? data : []);
-      setError(null);
-    } catch (err) {
-      setError(errorMessage(err, "Failed to load events."));
-    } finally {
-      setLoading(false);
-    }
-  }, [fetchJson, sourceId]);
+  const load = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      try {
+        const data = await fetchJson<readonly EventRecord[]>(
+          `/api/studio/events?source_id=${encodeURIComponent(source.id)}&limit=150`,
+        );
+        const list = Array.isArray(data) ? data : [];
+        setEvents(list);
+        setSelectedKey((prev) => {
+          if (prev && list.some((e) => String(e.id) === prev)) return prev;
+          return list[0] ? String(list[0].id) : null;
+        });
+        setError(null);
+      } catch (err) {
+        setError(errorMessage(err, "Failed to load events."));
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [fetchJson, source.id],
+  );
 
   useEffect(() => {
     void load();
@@ -558,32 +890,112 @@ function DebuggerTab({
 
   useEffect(() => {
     if (!live) return;
-    const timer = window.setInterval(() => void load(), LIVE_POLL_MS);
+    const timer = window.setInterval(() => void load(true), LIVE_POLL_MS);
     return () => window.clearInterval(timer);
   }, [live, load]);
 
-  const destinationNames = useMemo(
-    () => new Map(destinations.map((d) => [d.id, d.name] as const)),
+  const destinationMap = useMemo(
+    () =>
+      new Map(
+        destinations.map((d) => [d.id, { name: d.name, type: d.type }] as const),
+      ),
     [destinations],
   );
 
+  const violationsByEventId = useMemo(() => {
+    const map = new Map<string, TrackingViolationRecord[]>();
+    for (const v of violations) {
+      const arr = map.get(v.event_id);
+      if (arr) arr.push(v);
+      else map.set(v.event_id, [v]);
+    }
+    return map;
+  }, [violations]);
+
+  const fetchEventLog = useCallback(
+    async (eventId: string): Promise<readonly DeliveryLogEntry[]> => {
+      const res = await fetchJson<DeliveryLogResponse>(
+        `/api/studio/log?event_id=${encodeURIComponent(eventId)}&limit=30`,
+      );
+      return res.entries ?? [];
+    },
+    [fetchJson],
+  );
+
+  const kindCounts = useMemo(() => {
+    const counts: Record<"all" | EventKind, number> = {
+      all: 0,
+      track: 0,
+      page: 0,
+      identify: 0,
+      screen: 0,
+      group: 0,
+      order: 0,
+    };
+    for (const ev of events ?? []) {
+      counts.all += 1;
+      counts[inferEventKind(ev)] += 1;
+    }
+    return counts;
+  }, [events]);
+
   const filtered = useMemo(() => {
     const needle = search.trim().toLowerCase();
-    const list = events ?? [];
-    if (!needle) return list;
-    return list.filter((ev) =>
-      `${ev.event_name} ${ev.event_id} ${JSON.stringify(ev.payload)}`.toLowerCase().includes(needle),
-    );
-  }, [events, search]);
+    return (events ?? []).filter((ev) => {
+      if (kindFilter !== "all" && inferEventKind(ev) !== kindFilter) return false;
+      if (!needle) return true;
+      return `${ev.event_name} ${formatDebuggerEventTitle(ev)} ${ev.event_id} ${JSON.stringify(ev.payload)}`
+        .toLowerCase()
+        .includes(needle);
+    });
+  }, [events, kindFilter, search]);
 
   const selected = useMemo(
-    () => (events ?? []).find((ev) => String(ev.id) === selectedKey) ?? null,
-    [events, selectedKey],
+    () => filtered.find((ev) => String(ev.id) === selectedKey) ?? filtered[0] ?? null,
+    [filtered, selectedKey],
   );
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
+      {/* Toolbar: Live | Pause + Search + Event Type chips + Full Debugger link */}
+      <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+        <div
+          role="group"
+          aria-label="Live stream toggle"
+          className="inline-flex rounded-ds-sm border border-ds-line bg-ds-subtle p-0.5"
+        >
+          <button
+            type="button"
+            aria-pressed={live}
+            onClick={() => setLive(true)}
+            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
+              live
+                ? "bg-ds-card text-ds-foreground shadow-sm"
+                : "text-ds-muted hover:text-ds-foreground"
+            }`}
+          >
+            <span className="relative flex size-2" aria-hidden="true">
+              {live ? (
+                <span className="absolute inline-flex size-full animate-ping rounded-full bg-ds-success opacity-60" />
+              ) : null}
+              <span className={`relative inline-flex size-2 rounded-full ${live ? "bg-ds-success" : "bg-ds-dim"}`} />
+            </span>
+            <span>Live</span>
+          </button>
+          <button
+            type="button"
+            aria-pressed={!live}
+            onClick={() => setLive(false)}
+            className={`cursor-pointer rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
+              !live
+                ? "bg-ds-card text-ds-foreground shadow-sm"
+                : "text-ds-muted hover:text-ds-foreground"
+            }`}
+          >
+            Pause
+          </button>
+        </div>
+
         <div className="relative min-w-0 flex-1 basis-56">
           <Search
             className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ds-muted"
@@ -592,196 +1004,269 @@ function DebuggerTab({
           <Input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search event names, IDs, or masked payload text…"
-            aria-label="Search events"
+            placeholder="Type to search events, paths, users, or payload…"
+            aria-label="Search source events"
             className="pl-8"
           />
         </div>
-        <Button
-          size="sm"
-          variant={live ? "primary" : "secondary"}
-          aria-pressed={live}
-          onClick={() => setLive((v) => !v)}
-          className="gap-1.5"
-        >
-          {live ? <Pause className="size-3.5" aria-hidden="true" /> : <Play className="size-3.5" aria-hidden="true" />}
-          <span>{live ? "Pause live" : "Go live"}</span>
-        </Button>
+
         <Button size="sm" variant="secondary" onClick={() => void load()} disabled={loading} className="gap-1.5">
           <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
           <span>Refresh</span>
         </Button>
+
         <Link
-          href={`/debugger?source=${encodeURIComponent(sourceId)}`}
+          href={`/debugger?source=${encodeURIComponent(source.id)}`}
           className="inline-flex items-center gap-1 text-xs font-medium text-ds-accent hover:underline"
         >
-          <span>Open full Debugger</span>
+          <span>Full Debugger</span>
           <ArrowUpRight className="size-3.5" aria-hidden="true" />
         </Link>
       </div>
-      {live ? (
-        <p className="text-[0.6875rem] text-ds-muted">
-          Live: refreshing every <span className="aui-num">5</span>s.
-        </p>
-      ) : null}
+
+      {/* Event Type Chips: All | Track | Page | Identify | Screen | Group | Order */}
+      <div role="group" aria-label="Filter by event type" className="flex min-w-0 flex-wrap items-center gap-1.5">
+        {SOURCE_DEBUGGER_KINDS.map((k) => {
+          const active = kindFilter === k;
+          return (
+            <button
+              key={k}
+              type="button"
+              aria-pressed={active}
+              onClick={() => setKindFilter(k)}
+              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
+                active
+                  ? "border-ds-accent bg-ds-accent-soft text-ds-accent"
+                  : "border-ds-line bg-ds-card text-ds-muted hover:text-ds-foreground"
+              }`}
+            >
+              <span>{k === "all" ? "All" : EVENT_KIND_LABEL[k]}</span>
+              <span className="aui-num text-[0.6875rem]">{formatCount(kindCounts[k])}</span>
+            </button>
+          );
+        })}
+      </div>
+
       {error ? (
         <p role="alert" className="text-xs text-ds-danger">
           {error}
         </p>
       ) : null}
 
-      <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
-        <Card className="min-w-0">
-          <CardHeader>
-            <CardTitle>Recent events</CardTitle>
-            <CardDescription>
-              <span className="aui-num">{formatCount(filtered.length)}</span> of the latest{" "}
-              <span className="aui-num">75</span> events from this source.
-            </CardDescription>
+      <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)]">
+        {/* Left Pane: Dense Segment-style Event Stream */}
+        <Card className="min-w-0 overflow-hidden">
+          <CardHeader className="border-b border-ds-line py-3">
+            <div className="flex items-center justify-between gap-2">
+              <CardTitle className="text-sm">Real-time event stream</CardTitle>
+              <span className="aui-num text-xs text-ds-muted">
+                {formatCount(filtered.length)} events
+              </span>
+            </div>
           </CardHeader>
-          <CardContent>
-            {events === null ? (
-              <p className="text-xs text-ds-muted">Loading events…</p>
-            ) : filtered.length === 0 ? (
-              <p className="text-xs text-ds-muted">
-                {events.length === 0 ? "No events received from this source yet." : "No events match your search."}
-              </p>
-            ) : (
-              <ul className="max-h-[32rem] divide-y divide-ds-line-soft overflow-y-auto rounded-ds-sm border border-ds-line">
-                {filtered.map((ev) => {
-                  const key = String(ev.id);
-                  const active = key === selectedKey;
-                  return (
-                    <li key={key}>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedKey(active ? null : key)}
-                        aria-pressed={active}
-                        className={`flex w-full min-w-0 items-center justify-between gap-3 px-3 py-2 text-left text-xs ${
-                          active ? "bg-ds-accent-soft" : "hover:bg-ds-subtle"
-                        }`}
-                      >
-                        <span className="min-w-0">
-                          <span className="block truncate font-medium text-ds-foreground">{ev.event_name}</span>
-                          <span className="aui-mono block truncate text-[0.6875rem] text-ds-muted">{ev.event_id}</span>
-                        </span>
-                        <span className="flex shrink-0 flex-col items-end gap-0.5">
-                          <span className="aui-num text-[0.6875rem] text-ds-muted">
-                            {formatRelativeTime(ev.received_at)}
-                          </span>
-                          <span className="text-[0.6875rem] text-ds-muted">
-                            <span className="aui-num">{ev.deliveries.length}</span>{" "}
-                            {ev.deliveries.length === 1 ? "delivery" : "deliveries"}
-                          </span>
-                        </span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </CardContent>
-        </Card>
-
-        <Card className="min-w-0">
-          {selected ? (
-            <>
-              <CardHeader>
-                <CardTitle className="truncate">{selected.event_name}</CardTitle>
-                <CardDescription>
-                  <span className="aui-num">{formatTimestamp(selected.occurred_at)}</span> occurred ·{" "}
-                  <span className="aui-num">{formatTimestamp(selected.received_at)}</span> received
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                <div className="flex min-w-0 flex-wrap items-center gap-2">
-                  <ConsentPill scope={selected.consent_scope} />
-                  <span className="aui-mono truncate text-[0.6875rem] text-ds-muted">{selected.event_id}</span>
-                </div>
-                <div className="space-y-1.5">
-                  <h3 className="text-xs font-semibold text-ds-foreground">Deliveries</h3>
-                  {selected.deliveries.length === 0 ? (
-                    <p className="text-xs text-ds-muted">No destinations matched this event.</p>
-                  ) : (
-                    <div className="flex min-w-0 flex-wrap gap-1.5">
-                      {selected.deliveries.map((del, idx) => (
-                        <Badge
-                          key={`${del.destination_id}-${idx}`}
-                          tone={deliveryStatusTone(del.status)}
-                          title={del.last_error ?? undefined}
-                        >
-                          {destinationNames.get(del.destination_id) ?? del.destination_id}:{" "}
-                          {del.status.replaceAll("_", " ")}
-                        </Badge>
-                      ))}
-                    </div>
-                  )}
-                </div>
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-xs font-semibold text-ds-foreground">Masked payload</h3>
-                    <CopyButton value={JSON.stringify(selected.payload, null, 2)} label="Copy JSON" />
-                  </div>
-                  <pre className="aui-mono max-h-[26rem] overflow-auto rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-[0.75rem] leading-relaxed text-ds-foreground">
-                    {JSON.stringify(selected.payload, null, 2)}
-                  </pre>
-                  <p className="text-[0.6875rem] text-ds-muted">PII masked server-side.</p>
-                </div>
-              </CardContent>
-            </>
-          ) : (
-            <CardContent className="py-12 text-center text-xs text-ds-muted">
-              Select an event to inspect its masked payload and deliveries.
+          {events === null ? (
+            <CardContent className="py-8 text-xs text-ds-muted">Loading live events…</CardContent>
+          ) : filtered.length === 0 ? (
+            <CardContent className="py-10 text-center text-xs text-ds-muted">
+              {events.length === 0
+                ? "Waiting for events to flow through this source…"
+                : "No events match your search or type filter."}
             </CardContent>
+          ) : (
+            <ul className="max-h-[42rem] divide-y divide-ds-line-soft overflow-y-auto">
+              {filtered.map((ev) => {
+                const key = String(ev.id);
+                const active = selected !== null && String(selected.id) === key;
+                const kind = inferEventKind(ev);
+                const vCount = violationsByEventId.get(ev.event_id)?.length ?? 0;
+                const failed = ev.deliveries.some(
+                  (d) => d.status === "dead" || d.status === "dropped" || d.status === "failed",
+                );
+                return (
+                  <li key={key}>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedKey(key)}
+                      aria-pressed={active}
+                      className={`flex w-full min-w-0 cursor-pointer items-center justify-between gap-2.5 px-3.5 py-2.5 text-left text-xs transition-colors ${
+                        active ? "bg-ds-accent-soft" : "hover:bg-ds-subtle"
+                      }`}
+                    >
+                      <span className="flex min-w-0 flex-1 items-center gap-2">
+                        {vCount > 0 || failed ? (
+                          <AlertTriangle
+                            className="size-3.5 shrink-0 text-ds-danger"
+                            aria-label={vCount > 0 ? "Violation" : "Delivery failed"}
+                          />
+                        ) : (
+                          <CheckCircle2
+                            className="size-3.5 shrink-0 text-ds-accent"
+                            aria-label="Allowed"
+                          />
+                        )}
+                        <span className="w-16 shrink-0 text-[0.6875rem] font-semibold tracking-wide text-ds-muted">
+                          {EVENT_KIND_UPPER[kind]}
+                        </span>
+                        <span className="truncate font-medium text-ds-foreground">
+                          {formatDebuggerEventTitle(ev)}
+                        </span>
+                      </span>
+                      <span className="aui-num shrink-0 text-[0.6875rem] text-ds-muted">
+                        {formatDebuggerTimestamp(ev.received_at)}
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
           )}
         </Card>
+
+        {/* Right Pane: Shared Segment-grade Pretty | Raw | Violations Inspector */}
+        {selected ? (
+          <EventPayloadInspector
+            key={String(selected.id)}
+            event={selected}
+            sourceName={humanizeSourceName(source.name, source.kind)}
+            sourceKind={source.kind}
+            destinationMap={destinationMap}
+            violations={violationsByEventId.get(selected.event_id)}
+            onViewInSchema={onViewInSchema}
+            fetchEventLog={fetchEventLog}
+          />
+        ) : (
+          <Card className="min-w-0">
+            <CardContent className="py-16 text-center text-xs text-ds-muted">
+              Select an event on the left to inspect its Pretty call, Raw JSON, violations, and destination deliveries.
+            </CardContent>
+          </Card>
+        )}
       </div>
     </div>
   );
 }
 
-/* ── Schema tab ── */
+/* ── Schema tab (Segment-style Track/Identify/Page/Screen/Group sub-tabs + expandable field-shape tree table + CSV) ── */
 
-interface ObservedEvent {
+interface ObservedPropertyShape {
   readonly name: string;
+  readonly types: readonly string[];
   readonly count: number;
-  readonly lastSeen: string;
-  readonly sampleProperties: readonly string[];
 }
 
-const MAX_SAMPLE_PROPERTIES = 6;
+interface ObservedEventShape {
+  readonly name: string;
+  readonly kind: EventKind;
+  readonly count: number;
+  readonly lastSeen: string;
+  readonly deliveredDestinations: number;
+  readonly properties: readonly ObservedPropertyShape[];
+}
 
-function observeEvents(events: readonly EventRecord[]): readonly ObservedEvent[] {
-  const byName = new Map<string, { count: number; lastSeen: string; props: Set<string> }>();
+function jsTypeOf(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  if (typeof value === "number") return Number.isInteger(value) ? "integer" : "number";
+  return typeof value;
+}
+
+function observeEventShapes(events: readonly EventRecord[]): readonly ObservedEventShape[] {
+  const byName = new Map<
+    string,
+    {
+      kind: EventKind;
+      count: number;
+      lastSeen: string;
+      destIds: Set<string>;
+      props: Map<string, { count: number; types: Set<string> }>;
+    }
+  >();
+
   for (const ev of events) {
-    const entry = byName.get(ev.event_name) ?? { count: 0, lastSeen: ev.received_at, props: new Set<string>() };
+    const kind = inferEventKind(ev);
+    const entry = byName.get(ev.event_name) ?? {
+      kind,
+      count: 0,
+      lastSeen: ev.received_at,
+      destIds: new Set<string>(),
+      props: new Map(),
+    };
     entry.count += 1;
     if (Date.parse(ev.received_at) > Date.parse(entry.lastSeen)) entry.lastSeen = ev.received_at;
-    const props = ev.payload["properties"];
-    if (props && typeof props === "object" && !Array.isArray(props)) {
-      for (const key of Object.keys(props)) {
-        if (entry.props.size >= MAX_SAMPLE_PROPERTIES) break;
-        entry.props.add(key);
+    for (const del of ev.deliveries) {
+      entry.destIds.add(del.destination_id);
+    }
+    const bag =
+      kind === "identify" &&
+      ev.payload["traits"] &&
+      typeof ev.payload["traits"] === "object" &&
+      !Array.isArray(ev.payload["traits"])
+        ? (ev.payload["traits"] as Record<string, unknown>)
+        : ev.payload["properties"] &&
+            typeof ev.payload["properties"] === "object" &&
+            !Array.isArray(ev.payload["properties"])
+          ? (ev.payload["properties"] as Record<string, unknown>)
+          : null;
+    if (bag) {
+      for (const [key, val] of Object.entries(bag)) {
+        const prop = entry.props.get(key) ?? { count: 0, types: new Set<string>() };
+        prop.count += 1;
+        prop.types.add(jsTypeOf(val));
+        entry.props.set(key, prop);
       }
     }
     byName.set(ev.event_name, entry);
   }
+
   return [...byName.entries()]
-    .map(([name, e]) => ({ name, count: e.count, lastSeen: e.lastSeen, sampleProperties: [...e.props] }))
+    .map(([name, e]) => ({
+      name,
+      kind: e.kind,
+      count: e.count,
+      lastSeen: e.lastSeen,
+      deliveredDestinations: e.destIds.size,
+      properties: [...e.props.entries()]
+        .map(([propName, p]) => ({
+          name: propName,
+          types: [...p.types].sort(),
+          count: p.count,
+        }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    }))
     .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
 }
 
-function SchemaTab({ sourceId }: { readonly sourceId: string }) {
+function SchemaTab({
+  sourceId,
+  connectedDestinationsCount,
+  initialEventFilter,
+}: {
+  readonly sourceId: string;
+  readonly connectedDestinationsCount: number | null;
+  readonly initialEventFilter: string;
+}) {
   const { fetchJson } = useStudio();
   const [events, setEvents] = useState<readonly EventRecord[] | null>(null);
   const [schemas, setSchemas] = useState<SchemasResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [schemasError, setSchemasError] = useState<string | null>(null);
+  const [kindTab, setKindTab] = useState<"all" | "track" | "identify" | "page" | "screen" | "group">("all");
+  const [search, setSearch] = useState(initialEventFilter);
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(
+    () => (initialEventFilter ? new Set([initialEventFilter]) : new Set()),
+  );
+
+  useEffect(() => {
+    if (initialEventFilter) {
+      setSearch(initialEventFilter);
+      setExpanded(new Set([initialEventFilter]));
+    }
+  }, [initialEventFilter]);
 
   useEffect(() => {
     const controller = new AbortController();
     fetchJson<readonly EventRecord[]>(
-      `/api/studio/events?source_id=${encodeURIComponent(sourceId)}&limit=100`,
+      `/api/studio/events?source_id=${encodeURIComponent(sourceId)}&limit=200`,
       controller.signal,
     )
       .then((data) => setEvents(Array.isArray(data) ? data : []))
@@ -796,7 +1281,7 @@ function SchemaTab({ sourceId }: { readonly sourceId: string }) {
     return () => controller.abort();
   }, [fetchJson, sourceId]);
 
-  const observed = useMemo(() => observeEvents(events ?? []), [events]);
+  const observed = useMemo(() => observeEventShapes(events ?? []), [events]);
   const activePlans = useMemo(
     () => (schemas?.tracking_plans ?? []).filter((plan) => plan.status === "active"),
     [schemas],
@@ -809,39 +1294,156 @@ function SchemaTab({ sourceId }: { readonly sourceId: string }) {
   const violationsByName = useMemo(() => {
     const map = new Map<string, number>();
     for (const v of schemas?.violations ?? []) {
-      if (v.source_id !== sourceId) continue;
+      if (v.source_id && v.source_id !== sourceId) continue;
       map.set(v.event_name, (map.get(v.event_name) ?? 0) + 1);
     }
     return map;
   }, [schemas, sourceId]);
 
+  const filtered = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    return observed.filter((row) => {
+      if (kindTab !== "all") {
+        if (kindTab === "track" && row.kind !== "track" && row.kind !== "order") return false;
+        if (kindTab !== "track" && row.kind !== kindTab) return false;
+      }
+      if (!needle) return true;
+      return (
+        row.name.toLowerCase().includes(needle) ||
+        row.properties.some((p) => p.name.toLowerCase().includes(needle))
+      );
+    });
+  }, [observed, kindTab, search]);
+
+  const toggleExpand = (name: string) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
+
+  const downloadCsv = () => {
+    const csvCell = (val: string | number) => `"${String(val).replaceAll('"', '""')}"`;
+    const rows = [
+      ["event_name", "type", "property_name", "observed_types", "allowed_count", "blocked_count", "last_seen"].join(","),
+    ];
+    for (const ev of filtered) {
+      const blocked = violationsByName.get(ev.name) ?? 0;
+      rows.push([csvCell(ev.name), csvCell(ev.kind), csvCell(""), csvCell(""), ev.count, blocked, csvCell(ev.lastSeen)].join(","));
+      for (const prop of ev.properties) {
+        rows.push(
+          [csvCell(ev.name), csvCell(ev.kind), csvCell(prop.name), csvCell(prop.types.join("|")), prop.count, 0, csvCell(ev.lastSeen)].join(","),
+        );
+      }
+    }
+    const blob = new Blob([rows.join("\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `source-schema-${sourceId.slice(0, 8)}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
   const coverageKnown = schemas !== null && activePlans.length > 0;
-  const coveredCount = observed.filter((o) => plannedNames.has(o.name)).length;
+  const totalAllowed = filtered.reduce((sum, r) => sum + r.count, 0);
+  const totalBlocked = filtered.reduce((sum, r) => sum + (violationsByName.get(r.name) ?? 0), 0);
 
   return (
     <Card className="min-w-0">
-      <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-2">
+      <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <CardTitle>Observed schema</CardTitle>
+          <CardTitle>Source Schema</CardTitle>
           <CardDescription>
-            Event names seen in the latest <span className="aui-num">100</span> events from this source,
-            checked against active tracking plans.
+            Observed events and property shapes from the latest <span className="aui-num">200</span> events.
+            Click any event row to inspect its field schema.
           </CardDescription>
         </div>
-        <Link href="/schemas" className="text-xs font-medium text-ds-accent hover:underline">
-          Manage tracking plans
-        </Link>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={filtered.length === 0}
+            onClick={downloadCsv}
+            className="gap-1.5"
+          >
+            <Download className="size-3.5" aria-hidden="true" />
+            <span>Download CSV</span>
+          </Button>
+          <Link
+            href="/schemas"
+            className="inline-flex items-center gap-1 rounded-ds-sm border border-ds-line bg-ds-card px-2.5 py-1.5 text-xs font-medium text-ds-accent hover:bg-ds-subtle"
+          >
+            <span>Manage Tracking Plans</span>
+          </Link>
+        </div>
       </CardHeader>
+
       <CardContent className="space-y-4">
-        <div className="grid min-w-0 grid-cols-2 gap-3 sm:grid-cols-4">
-          <StatTile label="Event names" value={events ? formatCount(observed.length) : "-"} />
-          <StatTile label="Active plans" value={schemas ? formatCount(activePlans.length) : "-"} />
-          <StatTile label="Covered" value={coverageKnown && events ? formatCount(coveredCount) : "-"} />
-          <StatTile
-            label="Recent violations"
-            value={schemas ? formatCount([...violationsByName.values()].reduce((a, b) => a + b, 0)) : "-"}
+        {/* Sub-tabs: All | Track | Identify | Page | Screen | Group + summary totals */}
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 border-b border-ds-line pb-3">
+          <div role="tablist" aria-label="Schema event category" className="inline-flex flex-wrap gap-1 rounded-ds-sm border border-ds-line bg-ds-subtle p-0.5">
+            {(
+              [
+                { id: "all", label: "All" },
+                { id: "track", label: "Track" },
+                { id: "identify", label: "Identify" },
+                { id: "page", label: "Page" },
+                { id: "screen", label: "Screen" },
+                { id: "group", label: "Group" },
+              ] as const
+            ).map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={kindTab === t.id}
+                onClick={() => setKindTab(t.id)}
+                className={`cursor-pointer rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
+                  kindTab === t.id
+                    ? "bg-ds-card text-ds-foreground shadow-sm"
+                    : "text-ds-muted hover:text-ds-foreground"
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-4 text-xs">
+            <div>
+              <span className="text-ds-muted">Allowed </span>
+              <span className="aui-num font-semibold text-ds-foreground">{formatCount(totalAllowed)}</span>
+            </div>
+            <div>
+              <span className="text-ds-muted">Blocked </span>
+              <span className={`aui-num font-semibold ${totalBlocked > 0 ? "text-ds-danger" : "text-ds-foreground"}`}>
+                {formatCount(totalBlocked)}
+              </span>
+            </div>
+            <div>
+              <span className="text-ds-muted">Distinct events </span>
+              <span className="aui-num font-semibold text-ds-foreground">{formatCount(filtered.length)}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="relative max-w-md">
+          <Search
+            className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ds-muted"
+            aria-hidden="true"
+          />
+          <Input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder={`Search ${formatCount(observed.length)} event or property names…`}
+            aria-label="Search schema events"
+            className="pl-8"
           />
         </div>
+
         {error ? (
           <p role="alert" className="text-xs text-ds-danger">
             {error}
@@ -852,80 +1454,134 @@ function SchemaTab({ sourceId }: { readonly sourceId: string }) {
             Tracking plans unavailable: {schemasError}
           </p>
         ) : null}
-        {schemas && activePlans.length === 0 ? (
-          <p className="text-xs text-ds-muted">No active tracking plan. Coverage shows as -.</p>
-        ) : null}
-        {events === null && !error ? <p className="text-xs text-ds-muted">Loading events…</p> : null}
-        {events && observed.length === 0 ? (
-          <p className="text-xs text-ds-muted">No events received from this source yet.</p>
-        ) : null}
-        {observed.length > 0 ? (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[40rem] text-left text-xs">
+
+        {events === null && !error ? (
+          <p className="text-xs text-ds-muted">Loading schema…</p>
+        ) : filtered.length === 0 ? (
+          <p className="text-xs text-ds-muted">
+            {observed.length === 0
+              ? "No events received from this source yet."
+              : "No observed events match the active filter."}
+          </p>
+        ) : (
+          <div className="overflow-x-auto rounded-ds-sm border border-ds-line">
+            <table className="w-full min-w-[46rem] text-left text-xs">
               <thead>
-                <tr className="border-b border-ds-line text-ds-muted">
-                  <th className="py-2 pr-3 font-medium">Event name</th>
-                  <th className="py-2 pr-3 font-medium">Plan</th>
-                  <th className="py-2 pr-3 text-right font-medium">Observed</th>
-                  <th className="py-2 pr-3 font-medium">Sample properties</th>
-                  <th className="py-2 pr-3 text-right font-medium">Violations</th>
-                  <th className="py-2 text-right font-medium">Last seen</th>
+                <tr className="border-b border-ds-line bg-ds-subtle/60 text-[0.6875rem] font-medium tracking-wide text-ds-muted uppercase">
+                  <th className="py-2.5 pl-4 pr-3">Event name / Field shape</th>
+                  <th className="py-2.5 pr-3">Type / Plan</th>
+                  <th className="py-2.5 pr-3 text-right">Last seen</th>
+                  <th className="py-2.5 pr-3 text-right">Allowed</th>
+                  <th className="py-2.5 pr-3 text-right">Blocked</th>
+                  <th className="py-2.5 pr-4 text-right">Integrations</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-ds-line-soft">
-                {observed.map((row) => (
-                  <tr key={row.name}>
-                    <td className="py-2.5 pr-3 font-medium text-ds-foreground">{row.name}</td>
-                    <td className="py-2.5 pr-3">
-                      {coverageKnown ? (
-                        plannedNames.has(row.name) ? (
-                          <Badge tone="ok">Covered</Badge>
-                        ) : (
-                          <Badge tone="warn">Unlisted</Badge>
-                        )
-                      ) : (
-                        <span className="text-ds-muted">-</span>
-                      )}
-                    </td>
-                    <td className="aui-num py-2.5 pr-3 text-right text-ds-foreground">{formatCount(row.count)}</td>
-                    <td className="py-2.5 pr-3">
-                      {row.sampleProperties.length === 0 ? (
-                        <span className="text-ds-muted">-</span>
-                      ) : (
-                        <span className="flex flex-wrap gap-1">
-                          {row.sampleProperties.map((prop) => (
-                            <span
-                              key={prop}
-                              className="aui-mono rounded-ds-sm border border-ds-line bg-ds-subtle px-1.5 py-0.5 text-[0.6875rem] text-ds-muted"
-                            >
-                              {prop}
+              <tbody className="divide-y divide-ds-line-soft bg-ds-card">
+                {filtered.map((row) => {
+                  const isOpen = expanded.has(row.name);
+                  const blocked = violationsByName.get(row.name) ?? 0;
+                  return (
+                    <Fragment key={row.name}>
+                      <tr className="hover:bg-ds-subtle/50">
+                        <td className="py-2.5 pl-3 pr-3">
+                          <button
+                            type="button"
+                            aria-expanded={isOpen}
+                            onClick={() => toggleExpand(row.name)}
+                            className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-ds-foreground hover:text-ds-accent"
+                          >
+                            {isOpen ? (
+                              <ChevronDown className="size-3.5 text-ds-muted" aria-hidden="true" />
+                            ) : (
+                              <ChevronRight className="size-3.5 text-ds-muted" aria-hidden="true" />
+                            )}
+                            <span>{row.name}</span>
+                            <span className="aui-num text-[0.6875rem] font-normal text-ds-muted">
+                              ({formatCount(row.properties.length)} {row.properties.length === 1 ? "field" : "fields"})
                             </span>
-                          ))}
-                        </span>
-                      )}
-                    </td>
-                    <td className="aui-num py-2.5 pr-3 text-right">
-                      {schemas ? (
-                        <span className={violationsByName.get(row.name) ? "text-ds-danger" : "text-ds-muted"}>
-                          {formatCount(violationsByName.get(row.name) ?? 0)}
-                        </span>
-                      ) : (
-                        <span className="text-ds-muted">-</span>
-                      )}
-                    </td>
-                    <td className="aui-num py-2.5 text-right text-ds-muted">{formatRelativeTime(row.lastSeen)}</td>
-                  </tr>
-                ))}
+                          </button>
+                        </td>
+                        <td className="py-2.5 pr-3">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge tone="neutral">{EVENT_KIND_LABEL[row.kind]}</Badge>
+                            {coverageKnown ? (
+                              plannedNames.has(row.name) ? (
+                                <Badge tone="ok">Covered</Badge>
+                              ) : (
+                                <Badge tone="warn">Unlisted</Badge>
+                              )
+                            ) : null}
+                          </div>
+                        </td>
+                        <td className="aui-num py-2.5 pr-3 text-right text-ds-muted whitespace-nowrap">
+                          {formatRelativeTime(row.lastSeen)}
+                        </td>
+                        <td className="aui-num py-2.5 pr-3 text-right font-medium text-ds-foreground">
+                          {formatCount(row.count)}
+                        </td>
+                        <td className="aui-num py-2.5 pr-3 text-right">
+                          <span className={blocked > 0 ? "font-medium text-ds-danger" : "text-ds-muted"}>
+                            {formatCount(blocked)}
+                          </span>
+                        </td>
+                        <td className="aui-num py-2.5 pr-4 text-right text-ds-muted whitespace-nowrap">
+                          {connectedDestinationsCount !== null && connectedDestinationsCount > 0
+                            ? `${formatCount(row.deliveredDestinations)} out of ${formatCount(connectedDestinationsCount)}`
+                            : formatCount(row.deliveredDestinations)}
+                        </td>
+                      </tr>
+                      {isOpen
+                        ? row.properties.length === 0
+                          ? (
+                            <tr className="bg-ds-subtle/30">
+                              <td colSpan={6} className="py-2 pl-10 pr-4 text-[0.75rem] text-ds-muted">
+                                No properties or traits observed on recent instances of this event.
+                              </td>
+                            </tr>
+                          )
+                          : row.properties.map((prop) => (
+                            <tr key={`${row.name}:${prop.name}`} className="bg-ds-subtle/30">
+                              <td className="aui-mono py-2 pl-10 pr-3 text-[0.75rem] text-ds-foreground">
+                                {prop.name}
+                              </td>
+                              <td className="py-2 pr-3">
+                                <div className="flex flex-wrap gap-1">
+                                  {prop.types.map((tp) => (
+                                    <span
+                                      key={tp}
+                                      className="aui-mono rounded border border-ds-line bg-ds-card px-1.5 py-0.5 text-[0.6875rem] text-ds-muted"
+                                    >
+                                      {tp}
+                                    </span>
+                                  ))}
+                                </div>
+                              </td>
+                              <td className="aui-num py-2 pr-3 text-right text-ds-dim">-</td>
+                              <td className="aui-num py-2 pr-3 text-right text-ds-muted">
+                                {formatCount(prop.count)}
+                              </td>
+                              <td className="aui-num py-2 pr-3 text-right text-ds-dim">0</td>
+                              <td className="aui-num py-2 pr-4 text-right text-ds-dim">
+                                {row.count > 0 ? formatRate(prop.count / row.count) : "-"}
+                              </td>
+                            </tr>
+                          ))
+                        : null}
+                    </Fragment>
+                  );
+                })}
               </tbody>
             </table>
           </div>
-        ) : null}
+        )}
       </CardContent>
     </Card>
   );
 }
 
-/* ── Settings tab ── */
+/* ── Settings tab (Segment-style two-column left sub-nav: Basic, API Keys, Schema Configuration, Rate Limits) ── */
+
+type SettingsSection = "basic" | "api_keys" | "schema_config" | "rate_limits";
 
 interface SettingsForm {
   readonly active: boolean;
@@ -937,22 +1593,27 @@ interface SettingsForm {
 function formFromSource(source: SourceRecord): SettingsForm {
   return {
     active: !source.disabled,
-    environment: (SOURCE_ENVIRONMENT_OPTIONS.find((o) => o.value === source.environment)?.value ?? "production"),
-    consent: (SOURCE_CONSENT_OPTIONS.find((o) => o.value === source.default_consent_scope)?.value ?? "unknown"),
+    environment: SOURCE_ENVIRONMENT_OPTIONS.find((o) => o.value === source.environment)?.value ?? "production",
+    consent: SOURCE_CONSENT_OPTIONS.find((o) => o.value === source.default_consent_scope)?.value ?? "unknown",
     rateLimit: String(source.rate_limit_per_minute),
   };
 }
 
 function SettingsTab({
   source,
+  schemas,
   canWrite,
   onSourceChanged,
+  onOpenSchema,
 }: {
   readonly source: SourceRecord;
+  readonly schemas: SchemasResponse | null;
   readonly canWrite: boolean;
   readonly onSourceChanged: (next: Pick<SourceRecord, "id"> & Partial<SourceRecord>) => void;
+  readonly onOpenSchema: () => void;
 }) {
   const { mutateJson, refreshOverview } = useStudio();
+  const [section, setSection] = useState<SettingsSection>("api_keys");
   const system = isSystemSource(source);
   const editable = canWrite && !system;
   const [form, setForm] = useState<SettingsForm>(() => formFromSource(source));
@@ -974,7 +1635,6 @@ function SettingsTab({
     };
   }, [form, source]);
 
-  // Only an edited value is checked, so a larger limit set through config-as-code never blocks other edits.
   const rateValid = (() => {
     if (form.rateLimit === String(source.rate_limit_per_minute)) return true;
     const rate = Number(form.rateLimit);
@@ -1002,111 +1662,208 @@ function SettingsTab({
     }
   };
 
+  const navItems: ReadonlyArray<{ readonly id: SettingsSection; readonly label: string }> = [
+    { id: "basic", label: "Basic" },
+    { id: "api_keys", label: "API Keys" },
+    { id: "schema_config", label: "Schema Configuration" },
+    { id: "rate_limits", label: "Rate Limits & Consent" },
+  ];
+
   return (
-    <div className="grid min-w-0 gap-5 lg:grid-cols-2">
-      <Card className="min-w-0">
-        <CardHeader>
-          <CardTitle>Source settings</CardTitle>
-          <CardDescription>Status, environment, consent default, and ingest rate limit.</CardDescription>
-        </CardHeader>
-        <CardContent>
-          {system ? (
-            <div className="mb-4 flex items-start gap-2 rounded-ds-sm border border-ds-line bg-ds-subtle px-3 py-2 text-xs text-ds-muted">
-              <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-              <span>Archway manages this system source. Its settings are read-only here.</span>
-            </div>
-          ) : !canWrite ? (
-            <p className="mb-4 text-xs text-ds-muted">{READ_ONLY_HINT}</p>
-          ) : null}
-          <form onSubmit={(e) => void save(e)} className="flex min-w-0 flex-col gap-4">
-            <div className="flex items-center justify-between gap-3 rounded-ds-sm border border-ds-line px-3 py-2.5">
-              <div className="min-w-0">
-                <Label htmlFor="source-active">Active</Label>
-                <p className="text-[0.6875rem] text-ds-muted">
-                  Disabled sources reject new events.
-                </p>
+    <div className="grid min-w-0 gap-6 md:grid-cols-[12.5rem_minmax(0,1fr)]">
+      {/* Segment-style Settings left sub-nav */}
+      <nav aria-label="Source settings sections" className="flex flex-row gap-1 overflow-x-auto md:flex-col">
+        {navItems.map((item) => {
+          const active = section === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setSection(item.id)}
+              className={`shrink-0 cursor-pointer rounded-ds-sm px-3 py-2 text-left text-xs font-medium transition-colors ${
+                active
+                  ? "bg-ds-accent-soft text-ds-accent"
+                  : "text-ds-muted hover:bg-ds-subtle hover:text-ds-foreground"
+              }`}
+            >
+              {item.label}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Right Settings Content Pane */}
+      <div className="min-w-0">
+        {section === "api_keys" ? (
+          <ApiKeysCard source={source} canWrite={canWrite} onSourceChanged={onSourceChanged} />
+        ) : section === "schema_config" ? (
+          <Card className="min-w-0">
+            <CardHeader>
+              <CardTitle>Schema Configuration</CardTitle>
+              <CardDescription>
+                Active tracking plans governing events ingested through this source.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3.5 text-xs">
+                <div className="space-y-0.5">
+                  <div className="font-medium text-ds-foreground">Active tracking plans</div>
+                  <div className="aui-num text-ds-muted">
+                    {schemas
+                      ? `${formatCount(schemas.tracking_plans.filter((p) => p.status === "active").length)} active of ${formatCount(schemas.tracking_plans.length)} workspace plans`
+                      : "Loading tracking plan status…"}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button size="sm" variant="secondary" onClick={onOpenSchema}>
+                    View Source Schema
+                  </Button>
+                  <Link
+                    href="/schemas"
+                    className="inline-flex items-center rounded-ds-sm border border-ds-line bg-ds-card px-2.5 py-1.5 text-xs font-medium text-ds-accent hover:bg-ds-subtle"
+                  >
+                    Edit Tracking Plans
+                  </Link>
+                </div>
               </div>
-              <Switch
-                id="source-active"
-                checked={form.active}
-                disabled={!editable}
-                onCheckedChange={(checked) => setForm({ ...form, active: checked })}
-              />
-            </div>
-            <div className="grid min-w-0 gap-3 sm:grid-cols-2">
-              <div className="flex min-w-0 flex-col gap-1.5">
-                <Label htmlFor="source-env">Environment</Label>
-                <SelectField
-                  id="source-env"
-                  aria-label="Environment"
-                  value={form.environment}
-                  disabled={!editable}
-                  onValueChange={(v) => setForm({ ...form, environment: v as SourceEnvironment })}
-                  options={SOURCE_ENVIRONMENT_OPTIONS}
-                />
-              </div>
-              <div className="flex min-w-0 flex-col gap-1.5">
-                <Label htmlFor="source-consent">Default consent scope</Label>
-                <SelectField
-                  id="source-consent"
-                  aria-label="Default consent scope"
-                  value={form.consent}
-                  disabled={!editable}
-                  onValueChange={(v) => setForm({ ...form, consent: v as SourceConsentScope })}
-                  options={SOURCE_CONSENT_OPTIONS}
-                />
-              </div>
-              <div className="flex min-w-0 flex-col gap-1.5">
-                <Label htmlFor="source-rate">Rate limit per minute</Label>
-                <Input
-                  id="source-rate"
-                  className="aui-num"
-                  type="number"
-                  inputMode="numeric"
-                  min={1}
-                  max={MAX_RATE_LIMIT_PER_MINUTE}
-                  step={1}
-                  value={form.rateLimit}
-                  disabled={!editable}
-                  onChange={(e) => setForm({ ...form, rateLimit: e.target.value })}
-                />
-                {!rateValid ? (
-                  <p className="text-[0.6875rem] text-ds-danger">
-                    Enter a whole number from <span className="aui-num">1</span> to{" "}
-                    <span className="aui-num">{formatCount(MAX_RATE_LIMIT_PER_MINUTE)}</span>.
+            </CardContent>
+          </Card>
+        ) : (
+          <Card className="min-w-0">
+            <CardHeader>
+              <CardTitle>{section === "basic" ? "Basic Settings" : "Rate Limits & Consent"}</CardTitle>
+              <CardDescription>
+                {section === "basic"
+                  ? "Identify, label, and control whether this source accepts new events."
+                  : "Configure default consent enforcement and per-minute ingestion rate limits."}
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              {system ? (
+                <div className="mb-4 flex items-start gap-2 rounded-ds-sm border border-ds-line bg-ds-subtle px-3 py-2 text-xs text-ds-muted">
+                  <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                  <span>Archway manages this system source. Its settings are read-only here.</span>
+                </div>
+              ) : !canWrite ? (
+                <p className="mb-4 text-xs text-ds-muted">{READ_ONLY_HINT}</p>
+              ) : null}
+
+              <form onSubmit={(e) => void save(e)} className="flex min-w-0 max-w-xl flex-col gap-4">
+                {section === "basic" ? (
+                  <>
+                    <div className="flex min-w-0 flex-col gap-1.5">
+                      <Label htmlFor="source-display-name">Name</Label>
+                      <Input
+                        id="source-display-name"
+                        value={humanizeSourceName(source.name, source.kind)}
+                        disabled
+                      />
+                      <p className="text-[0.6875rem] text-ds-muted">
+                        Source names are set at creation or via config-as-code.
+                      </p>
+                    </div>
+
+                    <div className="flex min-w-0 flex-col gap-1.5">
+                      <Label htmlFor="source-env">Environment</Label>
+                      <SelectField
+                        id="source-env"
+                        aria-label="Environment"
+                        value={form.environment}
+                        disabled={!editable}
+                        onValueChange={(v) => setForm({ ...form, environment: v as SourceEnvironment })}
+                        options={SOURCE_ENVIRONMENT_OPTIONS}
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 rounded-ds-sm border border-ds-line px-3.5 py-3">
+                      <div className="min-w-0">
+                        <Label htmlFor="source-active">Enable source</Label>
+                        <p className="text-[0.6875rem] text-ds-muted">
+                          Enabling this source allows it to send data into Connections and any connected enabled destinations.
+                        </p>
+                      </div>
+                      <Switch
+                        id="source-active"
+                        checked={form.active}
+                        disabled={!editable}
+                        onCheckedChange={(checked) => setForm({ ...form, active: checked })}
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="flex min-w-0 flex-col gap-1.5">
+                      <Label htmlFor="source-consent">Default consent scope</Label>
+                      <SelectField
+                        id="source-consent"
+                        aria-label="Default consent scope"
+                        value={form.consent}
+                        disabled={!editable}
+                        onValueChange={(v) => setForm({ ...form, consent: v as SourceConsentScope })}
+                        options={SOURCE_CONSENT_OPTIONS}
+                      />
+                      <p className="text-[0.6875rem] text-ds-muted">
+                        Applied when an incoming event does not explicitly declare a consent scope.
+                      </p>
+                    </div>
+
+                    <div className="flex min-w-0 flex-col gap-1.5">
+                      <Label htmlFor="source-rate">Rate limit per minute</Label>
+                      <Input
+                        id="source-rate"
+                        className="aui-num"
+                        type="number"
+                        inputMode="numeric"
+                        min={1}
+                        max={MAX_RATE_LIMIT_PER_MINUTE}
+                        step={1}
+                        value={form.rateLimit}
+                        disabled={!editable}
+                        onChange={(e) => setForm({ ...form, rateLimit: e.target.value })}
+                      />
+                      {!rateValid ? (
+                        <p className="text-[0.6875rem] text-ds-danger">
+                          Enter a whole number from <span className="aui-num">1</span> to{" "}
+                          <span className="aui-num">{formatCount(MAX_RATE_LIMIT_PER_MINUTE)}</span>.
+                        </p>
+                      ) : null}
+                    </div>
+                  </>
+                )}
+
+                {feedback ? (
+                  <p
+                    role={feedback.tone === "err" ? "alert" : "status"}
+                    className={`text-xs ${feedback.tone === "ok" ? "text-ds-success" : "text-ds-danger"}`}
+                  >
+                    {feedback.text}
                   </p>
                 ) : null}
-              </div>
-            </div>
-            {feedback ? (
-              <p role={feedback.tone === "err" ? "alert" : "status"} className={`text-xs ${feedback.tone === "ok" ? "text-ds-success" : "text-ds-danger"}`}>
-                {feedback.text}
-              </p>
-            ) : null}
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                disabled={!dirty || saving}
-                onClick={() => setForm(formFromSource(source))}
-              >
-                Reset
-              </Button>
-              <Button type="submit" size="sm" disabled={!editable || !dirty || !rateValid || saving}>
-                {saving ? "Saving…" : "Save changes"}
-              </Button>
-            </div>
-          </form>
-        </CardContent>
-      </Card>
 
-      <CredentialsCard source={source} canWrite={canWrite} onSourceChanged={onSourceChanged} />
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <Button type="submit" size="sm" disabled={!editable || !dirty || !rateValid || saving}>
+                    {saving ? "Saving…" : "Save Changes"}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={!dirty || saving}
+                    onClick={() => setForm(formFromSource(source))}
+                  >
+                    Reset
+                  </Button>
+                </div>
+              </form>
+            </CardContent>
+          </Card>
+        )}
+      </div>
     </div>
   );
 }
 
-function CredentialsCard({
+function ApiKeysCard({
   source,
   canWrite,
   onSourceChanged,
@@ -1118,6 +1875,7 @@ function CredentialsCard({
   const { fetchJson } = useStudio();
   const mode = sourceCredentialMode(source);
   const provider = connectorProviderOf(source.kind);
+  const instructions = mode === "system" ? null : buildIngestInstructions(source.kind, source.id);
   const [connectorScheme, setConnectorScheme] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
 
@@ -1133,17 +1891,6 @@ function CredentialsCard({
     return () => controller.abort();
   }, [fetchJson, provider]);
 
-  if (mode === "system") {
-    return (
-      <Card className="min-w-0">
-        <CardHeader>
-          <CardTitle>Credentials</CardTitle>
-          <CardDescription>System sources have no rotatable credentials.</CardDescription>
-        </CardHeader>
-      </Card>
-    );
-  }
-
   const scheme =
     mode === "write_key"
       ? null
@@ -1156,43 +1903,66 @@ function CredentialsCard({
   return (
     <Card className="min-w-0">
       <CardHeader>
-        <CardTitle>Credentials &amp; key rotation</CardTitle>
+        <CardTitle>API Keys</CardTitle>
         <CardDescription>
-          {mode === "write_key"
-            ? "Rotating issues a new write key. The old key stops working right away."
-            : mode === "engine"
-              ? "Rotating replaces the engine HMAC secret. Update the engine outbox at the same time."
-              : "Rotating replaces the signing secret. Update the provider webhook at the same time."}
+          Use Source ID and your Write Key or signing secret to authenticate incoming events.
         </CardDescription>
       </CardHeader>
-      <CardContent className="space-y-4">
-        {mode === "write_key" ? (
-          <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-[0.6875rem] font-medium text-ds-muted">Current key prefix</span>
-            <span className="aui-mono text-xs text-ds-foreground">
-              {source.key_prefix ? `${source.key_prefix}…` : "-"}
-            </span>
-          </div>
-        ) : (
-          <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-[0.6875rem] font-medium text-ds-muted">Signing scheme</span>
-            <span className="aui-mono break-all text-xs text-ds-foreground">{scheme}</span>
-          </div>
-        )}
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          {!canWrite ? <span className="text-xs text-ds-muted">{READ_ONLY_HINT}</span> : null}
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={!canWrite}
-            onClick={() => setOpen(true)}
-            className="gap-1.5"
-          >
-            <KeyRound className="size-3.5" aria-hidden="true" />
-            <span>Rotate credentials</span>
-          </Button>
+      <CardContent className="max-w-xl space-y-5">
+        <div className="space-y-1">
+          <CopyRow label="Source ID" value={source.id} />
+          <p className="text-[0.6875rem] text-ds-muted">
+            For webhooks, connectors, and warehouse integrations, differentiate sources by Source ID.
+          </p>
         </div>
+
+        {mode === "system" ? (
+          <p className="text-xs text-ds-muted">System sources have no rotatable API keys.</p>
+        ) : (
+          <>
+            {mode === "write_key" ? (
+              <div className="space-y-1.5">
+                <span className="text-[0.6875rem] font-medium text-ds-muted">Write Key</span>
+                <div className="flex min-w-0 items-center gap-2">
+                  <code className="aui-mono min-w-0 flex-1 rounded-ds-sm border border-ds-line bg-ds-subtle px-2.5 py-1.5 text-[0.75rem] text-ds-foreground">
+                    {source.key_prefix ? `${source.key_prefix}••••••••••••••••` : "Not issued"}
+                  </code>
+                </div>
+                <p className="text-[0.6875rem] text-ds-muted">
+                  Use this write key to send data to this source from SDKs, pixels, or the HTTP API. Full keys are hashed at rest and shown once when generated.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                <span className="text-[0.6875rem] font-medium text-ds-muted">Signing Secret Scheme</span>
+                <code className="aui-mono block break-all rounded-ds-sm border border-ds-line bg-ds-subtle px-2.5 py-1.5 text-[0.75rem] text-ds-foreground">
+                  {scheme}
+                </code>
+                <p className="text-[0.6875rem] text-ds-muted">
+                  Signing secrets are stored sealed with workspace AAD and never displayed in plaintext after saving.
+                </p>
+              </div>
+            )}
+
+            {instructions ? <CopyRow label="Ingest Endpoint" value={instructions.endpoint} /> : null}
+
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={!canWrite}
+                onClick={() => setOpen(true)}
+                className="gap-1.5"
+              >
+                <KeyRound className="size-3.5" aria-hidden="true" />
+                <span>{mode === "write_key" ? "Generate New Key" : "Rotate Signing Secret"}</span>
+              </Button>
+              {!canWrite ? <span className="text-xs text-ds-muted">{READ_ONLY_HINT}</span> : null}
+            </div>
+          </>
+        )}
       </CardContent>
+
       <RotateDialog
         open={open}
         onOpenChange={setOpen}
@@ -1285,10 +2055,10 @@ function RotateDialog({
         ) : (
           <form onSubmit={(e) => void rotate(e)} className="flex min-w-0 flex-col gap-4">
             <DialogHeader>
-              <DialogTitle>Rotate credentials?</DialogTitle>
+              <DialogTitle>{mode === "write_key" ? "Generate new Write Key?" : "Rotate signing secret?"}</DialogTitle>
               <DialogDescription>
                 {mode === "write_key"
-                  ? "Connections generates a new write key. Senders using the old key start failing right away."
+                  ? "Connections generates a new write key. Senders using the old key stop authenticating immediately."
                   : mode === "engine"
                     ? "Enter a new HMAC secret, or leave it blank to generate one. The old secret stops verifying right away."
                     : "Enter the new signing secret from the provider. The old secret stops verifying right away."}
@@ -1324,7 +2094,7 @@ function RotateDialog({
                 Cancel
               </Button>
               <Button type="submit" variant="danger" size="sm" disabled={busy || invalid || !canWrite}>
-                {busy ? "Rotating…" : "Rotate credentials"}
+                {busy ? "Generating…" : mode === "write_key" ? "Generate New Key" : "Rotate secret"}
               </Button>
             </div>
           </form>

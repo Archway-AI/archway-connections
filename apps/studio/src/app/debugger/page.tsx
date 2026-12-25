@@ -5,8 +5,7 @@ import { useSearchParams } from "next/navigation";
 import {
   Activity,
   AlertTriangle,
-  Pause,
-  Play,
+  CheckCircle2,
   Receipt,
   RefreshCw,
   Search,
@@ -30,7 +29,10 @@ import {
 } from "@archwayai/ui/ui";
 import {
   EVENT_KIND_LABEL,
+  EVENT_KIND_UPPER,
   EventPayloadInspector,
+  formatDebuggerEventTitle,
+  formatDebuggerTimestamp,
   inferEventKind,
   type EventKind,
 } from "../../components/EventPayloadInspector.tsx";
@@ -58,8 +60,10 @@ const STREAM_INTERVAL_MS = 5000;
 const EVENT_KIND_FILTERS: readonly ("all" | EventKind)[] = [
   "all",
   "track",
-  "identify",
   "page",
+  "identify",
+  "screen",
+  "group",
   "order",
 ];
 
@@ -135,7 +139,7 @@ function DebuggerInner() {
   const [textFilter, setTextFilter] = useState<string>("");
   const [kindFilter, setKindFilter] = useState<"all" | EventKind>("all");
   const [deliveryFilter, setDeliveryFilter] = useState<DeliveryFilterKey>("all");
-  const [streaming, setStreaming] = useState<boolean>(false);
+  const [streaming, setStreaming] = useState<boolean>(true);
   const [lastLoadedAt, setLastLoadedAt] = useState<string | null>(null);
 
   const [events, setEvents] = useState<readonly EventRecord[]>([]);
@@ -286,8 +290,10 @@ function DebuggerInner() {
     const counts: Record<"all" | EventKind, number> = {
       all: 0,
       track: 0,
-      identify: 0,
       page: 0,
+      identify: 0,
+      screen: 0,
+      group: 0,
       order: 0,
     };
     for (const ev of textMatchedEvents) {
@@ -352,50 +358,62 @@ function DebuggerInner() {
         </TabsList>
         {activeTab === "stream" ? (
           <div className="flex min-w-0 flex-wrap items-center gap-3">
-            <span className="flex items-center gap-2 text-xs text-ds-muted" aria-live="polite">
-              {streaming ? (
-                <>
-                  <span className="relative flex size-2" aria-hidden="true">
+            <div
+              role="group"
+              aria-label="Stream live status"
+              className="inline-flex rounded-ds-sm border border-ds-line bg-ds-subtle p-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={streaming}
+                onClick={() => setStreaming(true)}
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
+                  streaming
+                    ? "bg-ds-card text-ds-foreground shadow-sm"
+                    : "text-ds-muted hover:text-ds-foreground"
+                }`}
+              >
+                <span className="relative flex size-2" aria-hidden="true">
+                  {streaming ? (
                     <span className="absolute inline-flex size-full animate-ping rounded-full bg-ds-success opacity-60" />
-                    <span className="relative inline-flex size-2 rounded-full bg-ds-success" />
-                  </span>
-                  <span>Live · every 5s</span>
-                </>
-              ) : (
-                <span>
-                  Paused · updated{" "}
-                  <span className="aui-num">{formatTimestamp(lastLoadedAt)}</span>
+                  ) : null}
+                  <span
+                    className={`relative inline-flex size-2 rounded-full ${
+                      streaming ? "bg-ds-success" : "bg-ds-dim"
+                    }`}
+                  />
                 </span>
-              )}
+                <span>Live</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={!streaming}
+                onClick={() => setStreaming(false)}
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
+                  !streaming
+                    ? "bg-ds-card text-ds-foreground shadow-sm"
+                    : "text-ds-muted hover:text-ds-foreground"
+                }`}
+              >
+                <span>Pause</span>
+              </button>
+            </div>
+            <span className="aui-num text-[0.6875rem] text-ds-muted" aria-live="polite">
+              {streaming ? "Every 5s" : `Updated ${formatTimestamp(lastLoadedAt)}`}
             </span>
             <Button
-              variant={streaming ? "secondary" : "primary"}
+              variant="secondary"
               size="sm"
-              onClick={() => setStreaming((s) => !s)}
+              disabled={eventsLoading}
+              onClick={() => void loadEvents()}
               className="gap-1.5"
             >
-              {streaming ? (
-                <Pause className="size-3.5" aria-hidden="true" />
-              ) : (
-                <Play className="size-3.5" aria-hidden="true" />
-              )}
-              <span>{streaming ? "Pause stream" : "Play stream"}</span>
+              <RefreshCw
+                className={`size-3.5 ${eventsLoading ? "animate-spin" : ""}`}
+                aria-hidden="true"
+              />
+              <span>Refresh</span>
             </Button>
-            {!streaming ? (
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={eventsLoading}
-                onClick={() => void loadEvents()}
-                className="gap-1.5"
-              >
-                <RefreshCw
-                  className={`size-3.5 ${eventsLoading ? "animate-spin" : ""}`}
-                  aria-hidden="true"
-                />
-                <span>Refresh</span>
-              </Button>
-            ) : null}
           </div>
         ) : null}
       </div>
@@ -510,22 +528,27 @@ function DebuggerInner() {
                       }`}
                     >
                       <div className="flex min-w-0 items-center justify-between gap-2">
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          {violationCount > 0 ? (
+                        <span className="flex min-w-0 items-center gap-2">
+                          {violationCount > 0 || failedCount > 0 ? (
                             <AlertTriangle
                               className="size-3.5 shrink-0 text-ds-danger"
-                              aria-label="Tracking-plan violation"
+                              aria-label={violationCount > 0 ? "Tracking-plan violation" : "Delivery failed"}
                             />
-                          ) : null}
-                          <span className="truncate text-xs font-semibold text-ds-foreground">
-                            {ev.event_name}
+                          ) : (
+                            <CheckCircle2
+                              className="size-3.5 shrink-0 text-ds-accent"
+                              aria-label="Allowed"
+                            />
+                          )}
+                          <span className="w-16 shrink-0 text-[0.6875rem] font-semibold tracking-wide text-ds-muted">
+                            {EVENT_KIND_UPPER[kind]}
                           </span>
-                          <span className="shrink-0 text-[0.6875rem] text-ds-dim">
-                            {EVENT_KIND_LABEL[kind]}
+                          <span className="truncate text-xs font-semibold text-ds-foreground">
+                            {formatDebuggerEventTitle(ev)}
                           </span>
                         </span>
                         <span className="aui-num shrink-0 text-[0.6875rem] text-ds-muted">
-                          {formatTimestamp(ev.received_at)}
+                          {formatDebuggerTimestamp(ev.received_at)}
                         </span>
                       </div>
                       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
