@@ -1681,7 +1681,10 @@ const DestinationInput = z.object({
 });
 
 const FilterPatch = EventFilter.extend({ source_ids: SourceIds.nullish() });
-const DestinationPatch = DestinationInput.partial().extend({ event_filter: FilterPatch.optional() });
+const DestinationPatch = DestinationInput.partial().extend({
+  event_filter: FilterPatch.optional(),
+  expected_updated_at: z.string().datetime({ offset: true }).optional(),
+});
 
 const SAMPLE_PURCHASE = (now: Date) => ({
   event_id: `test_${randomUUID()}`, event_name: "purchase", occurred_at: now.toISOString(), source: "server", environment: "test",
@@ -2117,19 +2120,34 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const config = b.data.config ?? d.config;
     const v = validateConfig(d.type, config, b.data.config !== undefined);
     if (!v.ok) return c.json(v, 400);
-    const u = await changeDestinations(deps, w.id, async (tx, current) => {
-      const before = current.find(row => row.id === d.id)!;
+    const expectedUpdatedMs = b.data.expected_updated_at !== undefined ? Date.parse(b.data.expected_updated_at) : null;
+    const outcome = await changeDestinations(deps, w.id, async (tx, current) => {
+      const before = current.find(row => row.id === d.id);
+      if (!before) return { kind: "not_found" as const };
+      const beforeUpdatedMs = new Date(before.updatedAt).getTime();
+      if (expectedUpdatedMs !== null && beforeUpdatedMs !== expectedUpdatedMs) {
+        return { kind: "conflict" as const, currentUpdatedAt: new Date(before.updatedAt).toISOString() };
+      }
+      const nextUpdatedAt = new Date(Math.max(nowOf(deps).getTime(), beforeUpdatedMs + 1));
       const filter = destinationFilter(before.type, b.data.enabled ?? before.enabled, nowOf(tx), b.data.event_filter ?? before.eventFilter, before.eventFilter);
       const [u] = await tx.db.update(destinations).set({
         ...(b.data.name !== undefined ? { name: b.data.name } : {}), ...(b.data.enabled !== undefined ? { enabled: b.data.enabled } : {}), ...(b.data.config !== undefined ? { config: preserveMoney(before, v.data) } : {}),
         eventFilter: filter, ...(b.data.consent_category !== undefined ? { consentCategory: b.data.consent_category } : {}),
         ...(b.data.test_mode !== undefined ? { testMode: b.data.test_mode } : {}), ...(b.data.credential_ref !== undefined ? { credentialRef: b.data.credential_ref } : {}),
-        ...(b.data.retry_window_hours !== undefined ? { retryWindowHours: b.data.retry_window_hours } : {}), ...(b.data.credential_ref !== undefined ? { needsReauthAt: null } : {}), updatedAt: nowOf(deps),
+        ...(b.data.retry_window_hours !== undefined ? { retryWindowHours: b.data.retry_window_hours } : {}), ...(b.data.credential_ref !== undefined ? { needsReauthAt: null } : {}), updatedAt: nextUpdatedAt,
       }).where(eq(destinations.id, d.id)).returning();
       await checkPatch(tx, before, u!);
-      return u!;
+      return { kind: "updated" as const, row: u! };
     });
-    return c.json(view(u));
+    if (outcome.kind === "not_found") return c.json({ error: "not_found" }, 404);
+    if (outcome.kind === "conflict") {
+      return c.json({
+        error: "destination_conflict",
+        detail: "This destination was updated elsewhere. Reload the latest configuration before saving again.",
+        current_updated_at: outcome.currentUpdatedAt,
+      }, 409);
+    }
+    return c.json(view(outcome.row));
   });
 
   admin.get("/workspaces/:ws/destination-money", async c => {

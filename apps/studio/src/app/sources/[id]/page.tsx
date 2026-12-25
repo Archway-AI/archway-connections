@@ -424,6 +424,7 @@ function routingPatch(dest: DestinationRecord, sourceIds: readonly string[]): Up
       ...(when !== undefined && when !== null ? { when } : {}),
       source_ids: sourceIds,
     },
+    expected_updated_at: dest.updated_at,
   };
 }
 

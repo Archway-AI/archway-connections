@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync, sign as signCrypto } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import { formatEventStreamCursor, parseEventStreamCursor } from "../src/admin/inspect.ts";
+import { createApp } from "../src/app.ts";
+import { createConsoleOidcVerifier, createStaticOrgScopeAuthorizer, validateConsoleOidcConfig } from "../src/console-oidc.ts";
 import { runWorkerOnce } from "../src/worker.ts";
 import { createTestApp, evt, fakeAdapter, purchaseEvt, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
@@ -349,5 +352,190 @@ describe("Wave 4 real-time SSE event stream and 24h hourly metrics", () => {
 
     assert.ok(buf2.includes("post_reconnect_ev"));
     assert.equal(buf2.includes("burst_ev_"), false, "Reconnect with Last-Event-ID must never replay earlier burst events");
+  });
+
+  it("enforces optimistic concurrency on PATCH /destinations/:id via expected_updated_at while preserving backwards compatibility", async () => {
+    const createRes = await t.call("POST", `/admin/v1/workspaces/${w.workspaceId}/destinations`, {
+      admin: true,
+      body: {
+        type: "test_sink",
+        name: "OCC Guarded Sink",
+        enabled: true,
+        config: {},
+        consent_category: "analytics",
+      },
+    });
+    assert.equal(createRes.status, 201);
+    const created = createRes.json as { id: string; updated_at: string; name: string };
+    const t0 = created.updated_at;
+
+    // Writer 1 succeeds with matching expected_updated_at and advances updated_at monotonically.
+    const patch1 = await t.call("PATCH", `/admin/v1/workspaces/${w.workspaceId}/destinations/${created.id}`, {
+      admin: true,
+      body: { name: "OCC Writer 1", expected_updated_at: t0 },
+    });
+    assert.equal(patch1.status, 200);
+    const after1 = patch1.json as { name: string; updated_at: string };
+    assert.equal(after1.name, "OCC Writer 1");
+    assert.ok(Date.parse(after1.updated_at) > Date.parse(t0), "updated_at must advance strictly on PATCH");
+
+    // Writer 2 with stale t0 is rejected with 409 destination_conflict and does not overwrite Writer 1.
+    const stalePatch = await t.call("PATCH", `/admin/v1/workspaces/${w.workspaceId}/destinations/${created.id}`, {
+      admin: true,
+      body: { name: "OCC Stale Overwrite", expected_updated_at: t0 },
+    });
+    assert.equal(stalePatch.status, 409);
+    const conflictBody = stalePatch.json as { error: string; current_updated_at: string };
+    assert.equal(conflictBody.error, "destination_conflict");
+    assert.equal(conflictBody.current_updated_at, after1.updated_at);
+
+    // Retrying with the latest updated_at succeeds.
+    const retryPatch = await t.call("PATCH", `/admin/v1/workspaces/${w.workspaceId}/destinations/${created.id}`, {
+      admin: true,
+      body: { name: "OCC Writer 2 Reloaded", expected_updated_at: after1.updated_at },
+    });
+    assert.equal(retryPatch.status, 200);
+    assert.equal((retryPatch.json as { name: string }).name, "OCC Writer 2 Reloaded");
+
+    // Omitting expected_updated_at remains backwards-compatible for non-Studio API callers.
+    const legacyPatch = await t.call("PATCH", `/admin/v1/workspaces/${w.workspaceId}/destinations/${created.id}`, {
+      admin: true,
+      body: { name: "OCC Legacy Caller" },
+    });
+    assert.equal(legacyPatch.status, 200);
+    assert.equal((legacyPatch.json as { name: string }).name, "OCC Legacy Caller");
+  });
+
+  it("enforces real RS256 Console OIDC auth, RBAC, and RLS across PG18 metrics, SSE, and destination OCC mutations", async () => {
+    const other = await seedWorkspace(t, { slug: "wave4-oidc-other-ws", scope: "analytics" });
+    const storeId = "11111111-1111-4111-8111-111111111111";
+    const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const pubJwk = publicKey.export({ format: "jwk" }) as Record<string, unknown>;
+    const kid = "pg18-oidc-kid";
+    const issuer = "https://console.example.com";
+    const audience = "https://studio.example.com";
+
+    const parsed = validateConsoleOidcConfig(
+      {
+        CONSOLE_OIDC_ISSUER: issuer,
+        CONSOLE_OIDC_AUDIENCE: audience,
+        CONSOLE_OIDC_CLIENT_ID: "connections-studio",
+        CONSOLE_STORE_BINDINGS_JSON: JSON.stringify([{ orgId: "org_fieldwork", storeId, tenantId: w.workspaceId }]),
+        CONSOLE_ORG_GRANTS_JSON: JSON.stringify({ org_fieldwork: [w.workspaceId] }),
+      },
+      { storeScope: "optional" },
+    );
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) throw new Error("Failed to build PG18 OIDC config");
+
+    const verifier = createConsoleOidcVerifier(parsed.config, {
+      jwks: { keys: [{ ...pubJwk, kid, use: "sig", alg: "RS256" }] },
+      authorizeOrgScope: createStaticOrgScopeAuthorizer(parsed.config.orgGrants!),
+    });
+
+    const oidcApp = createApp({
+      ...t.deps,
+      adminKey: undefined,
+      reportKey: undefined,
+      consoleOidcVerifier: verifier,
+    });
+
+    const signJwt = (claims: Record<string, unknown>) => {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const enc = (obj: unknown) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+      const header = enc({ alg: "RS256", typ: "at+jwt", kid });
+      const payload = enc({
+        iss: issuer,
+        aud: audience,
+        sub: "usr_pg18_oidc",
+        client_id: "connections-studio",
+        actor_kind: "person",
+        org_id: "org_fieldwork",
+        org_role: "owner",
+        store_id: storeId,
+        iat: nowSec - 10,
+        exp: nowSec + 300,
+        ...claims,
+      });
+      const sig = signCrypto("RSA-SHA256", Buffer.from(`${header}.${payload}`), privateKey).toString("base64url");
+      return `${header}.${payload}.${sig}`;
+    };
+
+    const operatorJwt = signJwt({ org_role: "owner" });
+    const viewerJwt = signJwt({ org_role: "member" });
+    const forgedJwt = `${operatorJwt.slice(0, -4)}AAAA`;
+
+    // 1. Operator reads real PG18 24h source metrics (200)
+    const mRes = await oidcApp.request(
+      `/admin/v1/workspaces/${w.workspaceId}/sources/${w.httpSourceId}/metrics?hours=24`,
+      { headers: { Authorization: `Bearer ${operatorJwt}` } },
+    );
+    assert.equal(mRes.status, 200);
+    const mBody = (await mRes.json()) as { source_id: string; hourly_24h: unknown[] };
+    assert.equal(mBody.source_id, w.httpSourceId);
+    assert.equal(mBody.hourly_24h.length, 24);
+
+    // 2. Operator streams real PG18 masked SSE events (200)
+    const ac = new AbortController();
+    const sseRes = await oidcApp.request(
+      `/admin/v1/workspaces/${w.workspaceId}/events/stream?source_id=${w.httpSourceId}&poll_ms=250&max_seconds=5`,
+      { headers: { Authorization: `Bearer ${operatorJwt}` }, signal: ac.signal },
+    );
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let sseBuf = "";
+    while (!sseBuf.includes("event: ready")) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      sseBuf += decoder.decode(chunk.value, { stream: true });
+    }
+    const ingestRes = await t.call("POST", "/v1/track", {
+      key: w.writeKey,
+      body: evt({ event_name: "pg18_oidc_sse_live", traits: { email: "oidc.secret@example.com" }, consent: { scope: "analytics" } }),
+    });
+    assert.equal(ingestRes.status, 202);
+    while (!sseBuf.includes("pg18_oidc_sse_live")) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      sseBuf += decoder.decode(chunk.value, { stream: true });
+    }
+    ac.abort();
+    await reader.cancel().catch(() => {});
+    assert.equal(sseBuf.includes("oidc.secret@example.com"), false);
+    assert.ok(sseBuf.includes("o***@example.com"));
+
+    // 3. Viewer can read metrics (200) but cannot PATCH destination (403)
+    const viewerRead = await oidcApp.request(
+      `/admin/v1/workspaces/${w.workspaceId}/sources/${w.httpSourceId}/metrics?hours=24`,
+      { headers: { Authorization: `Bearer ${viewerJwt}` } },
+    );
+    assert.equal(viewerRead.status, 200);
+    const viewerWrite = await oidcApp.request(
+      `/admin/v1/workspaces/${w.workspaceId}/destinations/${destId}`,
+      {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${viewerJwt}`, "content-type": "application/json" },
+        body: JSON.stringify({ name: "Viewer Blocked" }),
+      },
+    );
+    assert.equal(viewerWrite.status, 403);
+
+    // 4. Cross-workspace access rejected with 403 on metrics and SSE, forged token rejected with 401
+    const crossMetrics = await oidcApp.request(
+      `/admin/v1/workspaces/${other.workspaceId}/sources/${other.httpSourceId}/metrics`,
+      { headers: { Authorization: `Bearer ${operatorJwt}` } },
+    );
+    assert.equal(crossMetrics.status, 403);
+    const crossSse = await oidcApp.request(
+      `/admin/v1/workspaces/${other.workspaceId}/events/stream`,
+      { headers: { Authorization: `Bearer ${operatorJwt}` } },
+    );
+    assert.equal(crossSse.status, 403);
+    const forgedRes = await oidcApp.request(
+      `/admin/v1/workspaces/${w.workspaceId}/sources/${w.httpSourceId}/metrics`,
+      { headers: { Authorization: `Bearer ${forgedJwt}` } },
+    );
+    assert.equal(forgedRes.status, 401);
   });
 });
