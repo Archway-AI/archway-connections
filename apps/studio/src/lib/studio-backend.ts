@@ -9,7 +9,11 @@ import {
   type EnvRecord,
   type OperatorPrincipal,
 } from "@archwayai/connections-server";
-import { BodyTooLargeError, readBoundedText } from "./oidc-server.ts";
+import {
+  BodyTooLargeError,
+  readBoundedText,
+  validateSameOriginPostRequest,
+} from "./oidc-server.ts";
 import type { StudioSessionContext } from "./types.ts";
 
 export const STUDIO_NO_STORE_HEADERS = {
@@ -19,6 +23,13 @@ export const STUDIO_NO_STORE_HEADERS = {
 } as const;
 
 export const MAX_BACKEND_RESPONSE_BYTES = 5 * 1024 * 1024;
+export const MAX_MUTATION_REQUEST_BYTES = 256 * 1024;
+
+export type StudioHttpMethod = "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+
+export function isOperatorWriteRole(localRole: string | null | undefined): boolean {
+  return localRole === "operator";
+}
 
 const WORKSPACE_HEADER_NAMES = [
   "x-archway-workspace",
@@ -314,7 +325,15 @@ export async function authorizeStudioRequest(
   };
 }
 
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
 export function studioJsonResponse(body: unknown, status = 200): Response {
+  if (NULL_BODY_STATUSES.has(status)) {
+    return new Response(null, {
+      status,
+      headers: STUDIO_NO_STORE_HEADERS,
+    });
+  }
   return new Response(JSON.stringify(body), {
     status,
     headers: {
@@ -377,26 +396,49 @@ export type BackendJsonResult<T = unknown> =
   | { readonly ok: true; readonly status: number; readonly data: T }
   | { readonly ok: false; readonly status: number; readonly error: string; readonly body?: unknown };
 
-export async function fetchConnectionsBackendJson<T = unknown>(
+export interface BackendRequestOptions {
+  readonly method?: StudioHttpMethod | undefined;
+  readonly workspaceScoped?: boolean | undefined;
+  readonly query?: Readonly<Record<string, string | null | undefined>> | undefined;
+  readonly body?: unknown;
+  readonly env?: EnvRecord | undefined;
+  readonly fetchImpl?: typeof fetch | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly maxResponseBytes?: number | undefined;
+}
+
+function extractUpstreamErrorCode(body: unknown): string {
+  if (!body || typeof body !== "object") return "backend_request_failed";
+  const rec = body as Record<string, unknown>;
+  if (typeof rec["error"] === "string" && rec["error"].trim().length > 0) {
+    return rec["error"];
+  }
+  if (rec["error"] && typeof rec["error"] === "object") {
+    const nested = rec["error"] as Record<string, unknown>;
+    if (typeof nested["code"] === "string" && nested["code"].trim().length > 0) {
+      return nested["code"];
+    }
+  }
+  return "backend_request_failed";
+}
+
+export async function fetchConnectionsBackendRequest<T = unknown>(
   auth: AuthorizedStudioContext,
   relativePath: string,
-  options: {
-    readonly query?: Readonly<Record<string, string | null | undefined>> | undefined;
-    readonly env?: EnvRecord | undefined;
-    readonly fetchImpl?: typeof fetch | undefined;
-    readonly timeoutMs?: number | undefined;
-    readonly maxResponseBytes?: number | undefined;
-  } = {},
+  options: BackendRequestOptions = {},
 ): Promise<BackendJsonResult<T>> {
   const target = resolveBackendTarget(options.env ?? process.env, auth);
   if (!target.ok) {
     return target;
   }
 
+  const method: StudioHttpMethod = options.method ?? "GET";
+  const workspaceScoped = options.workspaceScoped !== false;
   const normalizedRel = relativePath.startsWith("/") ? relativePath : `/${relativePath}`;
-  const url = new URL(
-    `${target.baseUrl}/admin/v1/workspaces/${encodeURIComponent(auth.workspaceId)}${normalizedRel}`,
-  );
+  const pathPrefix = workspaceScoped
+    ? `/admin/v1/workspaces/${encodeURIComponent(auth.workspaceId)}`
+    : "/admin/v1";
+  const url = new URL(`${target.baseUrl}${pathPrefix}${normalizedRel}`);
   if (options.query) {
     for (const [key, val] of Object.entries(options.query)) {
       if (typeof val === "string" && val.trim().length > 0) {
@@ -405,20 +447,30 @@ export async function fetchConnectionsBackendJson<T = unknown>(
     }
   }
 
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    Authorization: target.authorization,
+  };
+  if (workspaceScoped) {
+    headers["X-Workspace-Id"] = auth.workspaceId;
+  }
+  let serializedBody: string | undefined;
+  if (options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    serializedBody = JSON.stringify(options.body);
+  }
+
   const maxBytes = options.maxResponseBytes ?? MAX_BACKEND_RESPONSE_BYTES;
   const fetcher = options.fetchImpl ?? fetch;
   let upstream: Response;
   try {
     upstream = await fetcher(url.toString(), {
-      method: "GET",
+      method,
       cache: "no-store",
       redirect: "error",
       signal: AbortSignal.timeout(options.timeoutMs ?? 12_000),
-      headers: {
-        Accept: "application/json",
-        Authorization: target.authorization,
-        "X-Workspace-Id": auth.workspaceId,
-      },
+      headers,
+      ...(serializedBody !== undefined ? { body: serializedBody } : {}),
     });
   } catch {
     return { ok: false, status: 502, error: "connections_backend_unreachable" };
@@ -455,17 +507,67 @@ export async function fetchConnectionsBackendJson<T = unknown>(
   }
 
   if (!upstream.ok) {
-    const errorCode =
-      body &&
-      typeof body === "object" &&
-      "error" in body &&
-      typeof (body as { error?: unknown }).error === "string"
-        ? (body as { error: string }).error
-        : "backend_request_failed";
-    return { ok: false, status: upstream.status, error: errorCode, body };
+    return {
+      ok: false,
+      status: upstream.status,
+      error: extractUpstreamErrorCode(body),
+      body,
+    };
   }
 
   return { ok: true, status: upstream.status, data: body as T };
+}
+
+export async function fetchConnectionsBackendJson<T = unknown>(
+  auth: AuthorizedStudioContext,
+  relativePath: string,
+  options: {
+    readonly query?: Readonly<Record<string, string | null | undefined>> | undefined;
+    readonly env?: EnvRecord | undefined;
+    readonly fetchImpl?: typeof fetch | undefined;
+    readonly timeoutMs?: number | undefined;
+    readonly maxResponseBytes?: number | undefined;
+  } = {},
+): Promise<BackendJsonResult<T>> {
+  return fetchConnectionsBackendRequest<T>(auth, relativePath, {
+    ...options,
+    method: "GET",
+    workspaceScoped: true,
+  });
+}
+
+function formatUpstreamErrorResponse(
+  res: Extract<BackendJsonResult<unknown>, { readonly ok: false }>,
+): Response {
+  const payload: Record<string, unknown> = { error: res.error };
+  if (res.body && typeof res.body === "object" && !Array.isArray(res.body)) {
+    const rec = res.body as Record<string, unknown>;
+    if (typeof rec["detail"] === "string" && rec["detail"].trim().length > 0) {
+      payload["detail"] = rec["detail"].slice(0, 400);
+    } else if (
+      rec["error"] &&
+      typeof rec["error"] === "object" &&
+      typeof (rec["error"] as Record<string, unknown>)["message"] === "string"
+    ) {
+      payload["detail"] = String((rec["error"] as Record<string, unknown>)["message"]).slice(
+        0,
+        400,
+      );
+    }
+    if (Array.isArray(rec["issues"])) {
+      payload["issues"] = rec["issues"].slice(0, 50);
+    }
+    if (Array.isArray(rec["warnings"])) {
+      payload["warnings"] = rec["warnings"].slice(0, 50);
+    }
+    if (rec["validation"] && typeof rec["validation"] === "object" && !Array.isArray(rec["validation"])) {
+      payload["validation"] = rec["validation"];
+    }
+    if (rec["decision"] && typeof rec["decision"] === "object" && !Array.isArray(rec["decision"])) {
+      payload["decision"] = rec["decision"];
+    }
+  }
+  return studioJsonResponse(payload, res.status);
 }
 
 export async function proxyAuthorizedConnectionsGet(
@@ -473,6 +575,11 @@ export async function proxyAuthorizedConnectionsGet(
   request: Request,
   relativePath: string,
   allowedQueryKeys: readonly string[] = [],
+  options: {
+    readonly workspaceScoped?: boolean | undefined;
+    readonly env?: EnvRecord | undefined;
+    readonly fetchImpl?: typeof fetch | undefined;
+  } = {},
 ): Promise<Response> {
   const incomingUrl = new URL(request.url);
   const query: Record<string, string | null> = {};
@@ -482,9 +589,15 @@ export async function proxyAuthorizedConnectionsGet(
       query[key] = val.trim();
     }
   }
-  const res = await fetchConnectionsBackendJson(auth, relativePath, { query });
+  const res = await fetchConnectionsBackendRequest(auth, relativePath, {
+    method: "GET",
+    workspaceScoped: options.workspaceScoped ?? true,
+    query,
+    env: options.env,
+    fetchImpl: options.fetchImpl,
+  });
   if (!res.ok) {
-    return studioErrorResponse(res.error, res.status);
+    return formatUpstreamErrorResponse(res);
   }
   return studioJsonResponse(res.data, 200);
 }
@@ -499,4 +612,182 @@ export async function proxyConnectionsGet(
     return studioErrorResponse(auth.error, auth.status);
   }
   return proxyAuthorizedConnectionsGet(auth, request, relativePath, allowedQueryKeys);
+}
+
+export async function proxyConnectionsGlobalGet(
+  request: Request,
+  relativePath: string,
+  allowedQueryKeys: readonly string[] = [],
+  options: {
+    readonly env?: EnvRecord | undefined;
+    readonly verifier?: ConsoleOidcVerifier | undefined;
+    readonly fetchImpl?: typeof fetch | undefined;
+  } = {},
+): Promise<Response> {
+  const auth = await authorizeStudioRequest(request, {
+    env: options.env,
+    verifier: options.verifier,
+  });
+  if (!auth.ok) {
+    return studioErrorResponse(auth.error, auth.status);
+  }
+  return proxyAuthorizedConnectionsGet(auth, request, relativePath, allowedQueryKeys, {
+    workspaceScoped: false,
+    env: options.env,
+    fetchImpl: options.fetchImpl,
+  });
+}
+
+export type StudioMutationAuthResult =
+  | AuthorizedStudioContext
+  | { readonly ok: false; readonly status: 401 | 403 | 503; readonly error: string; readonly detail?: string | undefined };
+
+export async function authorizeStudioMutationRequest(
+  request: Request,
+  options: {
+    readonly env?: EnvRecord | undefined;
+    readonly verifier?: ConsoleOidcVerifier | undefined;
+    readonly requireWriteRole?: boolean | undefined;
+  } = {},
+): Promise<StudioMutationAuthResult> {
+  const env = options.env ?? process.env;
+  const originCheck = validateSameOriginPostRequest(request, env);
+  if (!originCheck.ok) {
+    return { ok: false, status: 403, error: "forbidden", detail: originCheck.reason };
+  }
+
+  const auth = await authorizeStudioRequest(request, {
+    env,
+    verifier: options.verifier,
+  });
+  if (!auth.ok) {
+    return auth;
+  }
+
+  if (options.requireWriteRole !== false && !isOperatorWriteRole(auth.principal.localRole)) {
+    return {
+      ok: false,
+      status: 403,
+      error: "forbidden",
+      detail: "Operator write role is required for this action.",
+    };
+  }
+
+  return auth;
+}
+
+export async function readStudioMutationJsonBody(
+  request: Request,
+  options: {
+    readonly maxBytes?: number | undefined;
+    readonly allowEmpty?: boolean | undefined;
+  } = {},
+): Promise<
+  | { readonly ok: true; readonly body: Record<string, unknown> }
+  | { readonly ok: false; readonly status: 400 | 413; readonly error: string }
+> {
+  const maxBytes = options.maxBytes ?? MAX_MUTATION_REQUEST_BYTES;
+  const contentLength = request.headers.get("content-length");
+  if (
+    contentLength !== null &&
+    (!/^\d+$/.test(contentLength.trim()) || Number(contentLength.trim()) > maxBytes)
+  ) {
+    return { ok: false, status: 413, error: "payload_too_large" };
+  }
+
+  let rawText: string;
+  try {
+    rawText = await readBoundedText(request.body, maxBytes);
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) {
+      return { ok: false, status: 413, error: "payload_too_large" };
+    }
+    return { ok: false, status: 400, error: "invalid_json" };
+  }
+
+  if (rawText.trim().length === 0) {
+    if (options.allowEmpty) {
+      return { ok: true, body: {} };
+    }
+    return { ok: false, status: 400, error: "invalid_json" };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { ok: false, status: 400, error: "invalid_json" };
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, status: 400, error: "invalid_body" };
+  }
+
+  return { ok: true, body: parsed as Record<string, unknown> };
+}
+
+export async function proxyAuthorizedConnectionsMutation(
+  auth: AuthorizedStudioContext,
+  request: Request,
+  method: Exclude<StudioHttpMethod, "GET">,
+  relativePath: string,
+  options: {
+    readonly allowEmptyBody?: boolean | undefined;
+    readonly maxRequestBytes?: number | undefined;
+    readonly env?: EnvRecord | undefined;
+    readonly fetchImpl?: typeof fetch | undefined;
+    readonly timeoutMs?: number | undefined;
+  } = {},
+): Promise<Response> {
+  const parsed = await readStudioMutationJsonBody(request, {
+    maxBytes: options.maxRequestBytes,
+    allowEmpty: options.allowEmptyBody,
+  });
+  if (!parsed.ok) {
+    return studioErrorResponse(parsed.error, parsed.status);
+  }
+
+  const res = await fetchConnectionsBackendRequest(auth, relativePath, {
+    method,
+    workspaceScoped: true,
+    body: parsed.body,
+    env: options.env,
+    fetchImpl: options.fetchImpl,
+    timeoutMs: options.timeoutMs,
+  });
+  if (!res.ok) {
+    return formatUpstreamErrorResponse(res);
+  }
+  return studioJsonResponse(res.data, res.status);
+}
+
+export async function proxyConnectionsMutation(
+  request: Request,
+  method: Exclude<StudioHttpMethod, "GET">,
+  relativePath: string,
+  options: {
+    readonly requireWriteRole?: boolean | undefined;
+    readonly allowEmptyBody?: boolean | undefined;
+    readonly maxRequestBytes?: number | undefined;
+    readonly env?: EnvRecord | undefined;
+    readonly verifier?: ConsoleOidcVerifier | undefined;
+    readonly fetchImpl?: typeof fetch | undefined;
+    readonly timeoutMs?: number | undefined;
+  } = {},
+): Promise<Response> {
+  const auth = await authorizeStudioMutationRequest(request, {
+    env: options.env,
+    verifier: options.verifier,
+    requireWriteRole: options.requireWriteRole,
+  });
+  if (!auth.ok) {
+    return studioErrorResponse(auth.error, auth.status, auth.detail);
+  }
+  return proxyAuthorizedConnectionsMutation(auth, request, method, relativePath, {
+    allowEmptyBody: options.allowEmptyBody,
+    maxRequestBytes: options.maxRequestBytes,
+    env: options.env,
+    fetchImpl: options.fetchImpl,
+    timeoutMs: options.timeoutMs,
+  });
 }

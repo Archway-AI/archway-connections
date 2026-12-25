@@ -1,23 +1,37 @@
 import { getActiveOidcSession } from "./oidc-session.ts";
 
+export type StudioMutationMethod = "POST" | "PATCH" | "PUT" | "DELETE";
+
 export class StudioApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly issues: readonly unknown[] | undefined;
+  readonly payload: Readonly<Record<string, unknown>> | null;
 
-  constructor(status: number, code: string, message?: string) {
+  constructor(
+    status: number,
+    code: string,
+    message?: string,
+    issues?: readonly unknown[],
+    payload: Readonly<Record<string, unknown>> | null = null,
+  ) {
     super(message || code);
     this.name = "StudioApiError";
     this.status = status;
     this.code = code;
+    this.issues = issues;
+    this.payload = payload;
   }
 }
 
-export async function studioFetch<T>(
+async function requestStudioJson<T>(
   path: string,
   options: {
+    readonly method: "GET" | StudioMutationMethod;
+    readonly body?: unknown;
     readonly workspaceId?: string | null | undefined;
     readonly signal?: AbortSignal | undefined;
-  } = {},
+  },
 ): Promise<T> {
   const session = getActiveOidcSession();
   if (!session) {
@@ -31,12 +45,18 @@ export async function studioFetch<T>(
   if (options.workspaceId) {
     headers["X-Workspace-Id"] = options.workspaceId;
   }
+  let serializedBody: string | undefined;
+  if (options.method !== "GET" && options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    serializedBody = JSON.stringify(options.body);
+  }
 
   const response = await fetch(path, {
-    method: "GET",
+    method: options.method,
     cache: "no-store",
     credentials: "same-origin",
     headers,
+    ...(serializedBody !== undefined ? { body: serializedBody } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   });
 
@@ -52,8 +72,35 @@ export async function studioFetch<T>(
         : payload && typeof payload["message"] === "string"
           ? payload["message"]
           : code;
-    throw new StudioApiError(response.status, code, message);
+    const issues = payload && Array.isArray(payload["issues"]) ? payload["issues"] : undefined;
+    throw new StudioApiError(response.status, code, message, issues, payload);
   }
 
   return payload as T;
+}
+
+export async function studioFetch<T>(
+  path: string,
+  options: {
+    readonly workspaceId?: string | null | undefined;
+    readonly signal?: AbortSignal | undefined;
+  } = {},
+): Promise<T> {
+  return requestStudioJson<T>(path, {
+    method: "GET",
+    workspaceId: options.workspaceId,
+    signal: options.signal,
+  });
+}
+
+export async function studioMutate<T>(
+  path: string,
+  options: {
+    readonly method: StudioMutationMethod;
+    readonly body?: unknown;
+    readonly workspaceId?: string | null | undefined;
+    readonly signal?: AbortSignal | undefined;
+  },
+): Promise<T> {
+  return requestStudioJson<T>(path, options);
 }

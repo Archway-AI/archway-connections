@@ -27,7 +27,12 @@ import {
   type OidcSession,
 } from "../lib/oidc-session.ts";
 import { buildConsoleSignInUrl } from "../lib/oidc-sso.ts";
-import { StudioApiError, studioFetch } from "../lib/studio-client.ts";
+import {
+  StudioApiError,
+  studioFetch,
+  studioMutate,
+  type StudioMutationMethod,
+} from "../lib/studio-client.ts";
 import type { StudioOverviewResponse } from "../lib/types.ts";
 
 export type StudioAuthStatus =
@@ -50,10 +55,19 @@ export interface StudioContextValue {
   readonly overview: StudioOverviewResponse | null;
   readonly overviewLoading: boolean;
   readonly overviewError: string | null;
+  readonly canWrite: boolean;
   readonly refreshOverview: () => Promise<void>;
   readonly signInWithConsole: (storeId?: string) => Promise<void>;
   readonly signOutConsole: () => void;
   readonly fetchJson: <T>(path: string, signal?: AbortSignal) => Promise<T>;
+  readonly mutateJson: <T>(
+    path: string,
+    options: {
+      readonly method: StudioMutationMethod;
+      readonly body?: unknown;
+      readonly signal?: AbortSignal | undefined;
+    },
+  ) => Promise<T>;
 }
 
 const StudioContext = createContext<StudioContextValue | null>(null);
@@ -218,6 +232,17 @@ export function StudioProvider({
     setAuthStatus("sign_in_required");
   }, [resolvedOidcConfig, signInWithConsole]);
 
+  const handleUnauthorizedError = useCallback((err: unknown) => {
+    if (err instanceof StudioApiError && err.status === 401) {
+      clearOidcSession();
+      setConsoleSession(null);
+      setOverview(null);
+      setAuthReason("auth_error");
+      setAuthError("Your Archway Console session expired. Sign in again to continue.");
+      setAuthStatus("sign_in_required");
+    }
+  }, []);
+
   const fetchJson = useCallback(
     async <T,>(path: string, signal?: AbortSignal): Promise<T> => {
       try {
@@ -226,19 +251,38 @@ export function StudioProvider({
           signal,
         });
       } catch (err) {
-        if (err instanceof StudioApiError && err.status === 401) {
-          clearOidcSession();
-          setConsoleSession(null);
-          setOverview(null);
-          setAuthReason("auth_error");
-          setAuthError("Your Archway Console session expired. Sign in again to continue.");
-          setAuthStatus("sign_in_required");
-        }
+        handleUnauthorizedError(err);
         throw err;
       }
     },
-    [activeWorkspaceId],
+    [activeWorkspaceId, handleUnauthorizedError],
   );
+
+  const mutateJson = useCallback(
+    async <T,>(
+      path: string,
+      options: {
+        readonly method: StudioMutationMethod;
+        readonly body?: unknown;
+        readonly signal?: AbortSignal | undefined;
+      },
+    ): Promise<T> => {
+      try {
+        return await studioMutate<T>(path, {
+          method: options.method,
+          body: options.body,
+          workspaceId: activeWorkspaceId,
+          signal: options.signal,
+        });
+      } catch (err) {
+        handleUnauthorizedError(err);
+        throw err;
+      }
+    },
+    [activeWorkspaceId, handleUnauthorizedError],
+  );
+
+  const canWrite = overview?.session_context?.local_role === "operator";
 
   const refreshOverview = useCallback(async () => {
     if (authStatus !== "authenticated") return;
@@ -278,10 +322,12 @@ export function StudioProvider({
       overview,
       overviewLoading,
       overviewError,
+      canWrite,
       refreshOverview,
       signInWithConsole: (storeId?: string) => signInWithConsole(storeId),
       signOutConsole,
       fetchJson,
+      mutateJson,
     }),
     [
       authStatus,
@@ -294,10 +340,12 @@ export function StudioProvider({
       overview,
       overviewLoading,
       overviewError,
+      canWrite,
       refreshOverview,
       signInWithConsole,
       signOutConsole,
       fetchJson,
+      mutateJson,
     ],
   );
 
