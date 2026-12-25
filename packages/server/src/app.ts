@@ -2504,7 +2504,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
   });
   const MAX_SSE_STREAMS_PER_WORKSPACE = 8;
   const SSE_OVERLAP_LOOKBACK_MS = 2_000;
-  const MAX_SSE_SEEN_IDS = 2_000;
+  const MAX_SSE_SEEN_IDS = 5_000;
   const activeSseStreamsByWorkspace = new Map<string, number>();
 
   admin.get("/workspaces/:ws/events/stream", async (c) => {
@@ -2615,6 +2615,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
         }
 
         const minCursor = cursor!;
+        let resumePageCursor: { receivedAt: Date; id: string } | null = null;
         const compareCursor = (a: { receivedAt: Date; id: string }, b: { receivedAt: Date; id: string }): number => {
           const diff = a.receivedAt.getTime() - b.receivedAt.getTime();
           if (diff !== 0) return diff;
@@ -2631,11 +2632,16 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
               receivedAt: new Date(Math.max(0, currentCursor.receivedAt.getTime() - SSE_OVERLAP_LOOKBACK_MS)),
               id: "00000000-0000-0000-0000-000000000000",
             };
-            // Never seek earlier than the caller's initial cursor (e.g. Last-Event-ID) on reconnect.
-            let pageCursor = compareCursor(rawLookback, minCursor) < 0 ? minCursor : rawLookback;
+            // Never seek earlier than the caller's initial cursor (e.g. Last-Event-ID) on reconnect,
+            // and if the previous tick saturated all pages, continue directly from that page cursor.
+            let pageCursor =
+              resumePageCursor ??
+              (compareCursor(rawLookback, minCursor) < 0 ? minCursor : rawLookback);
+            resumePageCursor = null;
             let emitted = 0;
             const MAX_PAGES_PER_TICK = 25;
             const PAGE_SIZE = 100;
+            let saturated = false;
 
             for (let page = 0; page < MAX_PAGES_PER_TICK; page += 1) {
               if (closed || signal.aborted) {
@@ -2661,6 +2667,10 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
               const lastEv = batch.at(-1)!;
               pageCursor = { receivedAt: new Date(lastEv.received_at), id: lastEv.id };
               if (batch.length < PAGE_SIZE) break;
+              if (page === MAX_PAGES_PER_TICK - 1) saturated = true;
+            }
+            if (saturated) {
+              resumePageCursor = pageCursor;
             }
 
             if (emitted === 0 && Date.now() - lastHeartbeatMs >= 15_000) {
