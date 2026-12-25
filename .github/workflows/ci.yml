@@ -13,6 +13,46 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  changes:
+    name: Detect changed SDK paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      server_sdks: ${{ steps.filter.outputs.server_sdks }}
+      mobile_sdks: ${{ steps.filter.outputs.mobile_sdks }}
+      ios_sdk: ${{ steps.filter.outputs.ios_sdk }}
+    steps:
+      - name: Classify changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$PR_NUMBER" ]; then
+            echo "server_sdks=true" >> "$GITHUB_OUTPUT"
+            echo "mobile_sdks=true" >> "$GITHUB_OUTPUT"
+            echo "ios_sdk=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! files="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename')"; then
+            echo "Warning: failed to fetch PR file list; failing open for SDK jobs" >&2
+            echo "server_sdks=true" >> "$GITHUB_OUTPUT"
+            echo "mobile_sdks=true" >> "$GITHUB_OUTPUT"
+            echo "ios_sdk=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          match_any() {
+            printf '%s\n' "$files" | grep -Eq "$1" && echo "true" || echo "false"
+          }
+          echo "server_sdks=$(match_any '^(crates/archway-connections-sdk/|sdks/(python|go)/|packages/spec/|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
+          echo "mobile_sdks=$(match_any '^(sdks/(react-native|android)/|packages/spec/|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
+          echo "ios_sdk=$(match_any '^(sdks/ios/|packages/spec/|\.github/workflows/ci\.yml$)')" >> "$GITHUB_OUTPUT"
+
   static:
     name: Static (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
@@ -38,14 +78,14 @@ jobs:
 
   # The suite runs one test file at a time, so it is split by file across jobs. Node gives every file to exactly one shard.
   test:
-    name: Test (Node ${{ matrix.node }}, ${{ matrix.shard }} of 3)
+    name: Test (Node ${{ matrix.node }}, ${{ matrix.shard }} of 6)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         node: [24, 26]
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6]
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:18
@@ -92,7 +132,7 @@ jobs:
       - run: pnpm build
       - run: pnpm test
         env:
-          NODE_OPTIONS: --test-shard=${{ matrix.shard }}/3
+          NODE_OPTIONS: --test-shard=${{ matrix.shard }}/6
 
   studio:
     name: Studio (Node 24)
@@ -134,24 +174,47 @@ jobs:
 
   server-sdks:
     name: Verify (Server SDKs - Rust, Python, Go)
+    needs: changes
+    if: ${{ needs.changes.outputs.server_sdks == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            crates/archway-connections-sdk/target
+          key: ${{ runner.os }}-cargo-sdk-${{ hashFiles('crates/archway-connections-sdk/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-sdk-
       - name: Verify Rust SDK
         working-directory: crates/archway-connections-sdk
         run: cargo test --locked && cargo clippy --locked --all-targets -- -D warnings
       - name: Verify Python SDK
         working-directory: sdks/python
         run: python3 -m unittest discover -s tests -v
+      - name: Cache Go build and module cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ runner.os }}-go-sdk-${{ hashFiles('sdks/go/go.mod', 'sdks/go/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-go-sdk-
       - name: Verify Go SDK
         working-directory: sdks/go
         run: go vet ./... && go test -race -v ./...
 
   mobile-sdks:
     name: Verify (Mobile SDKs - React Native, Android)
+    needs: changes
+    if: ${{ needs.changes.outputs.mobile_sdks == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -180,6 +243,8 @@ jobs:
 
   ios-sdk:
     name: Verify (Mobile SDK - iOS Swift)
+    needs: changes
+    if: ${{ needs.changes.outputs.ios_sdk == 'true' }}
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
