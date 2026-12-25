@@ -87,6 +87,13 @@ case "$PG_DSN" in
     exit 1
     ;;
 esac
+pct_stripped="$(LC_ALL=C printf '%s' "$PG_DSN" | LC_ALL=C sed 's/%[0-9A-Fa-f][0-9A-Fa-f]//g')"
+case "$pct_stripped" in
+  *%*)
+    echo "backup: DATABASE_URL contains malformed percent-encoding" >&2
+    exit 1
+    ;;
+esac
 
 # Reject keyword/value connection strings (e.g. "host=... password=...") so credentials never reach pg_dump's argv.
 case "$PG_DSN" in
@@ -131,16 +138,63 @@ case "$suffix" in
           ;;
       esac
       raw_key="${pair%%=*}"
+      raw_val="${pair#*=}"
       dec_key="$(uri_decode "$raw_key" | tr '[:upper:]' '[:lower:]')"
+      dec_val="$(uri_decode "$raw_val")"
+      if [ -z "$dec_val" ]; then
+        echo "backup: empty DATABASE_URL query parameter value" >&2
+        exit 1
+      fi
       case "$dec_key" in
-        sslmode|sslrootcert|sslcert|sslnegotiation|sslcompression|sslminprotocolversion|sslmaxprotocolversion|sslsni|channel_binding|connect_timeout|application_name|target_session_attrs|keepalives|keepalives_idle|keepalives_interval|keepalives_count|tcp_user_timeout)
-          clean_query="${clean_query:+${clean_query}&}${pair}"
+        sslmode)
+          case "$dec_val" in
+            disable|allow|prefer|require|verify-ca|verify-full) ;;
+            *) echo "backup: invalid DATABASE_URL sslmode parameter value" >&2; exit 1 ;;
+          esac
+          ;;
+        sslnegotiation)
+          case "$dec_val" in
+            postgres|direct) ;;
+            *) echo "backup: invalid DATABASE_URL sslnegotiation parameter value" >&2; exit 1 ;;
+          esac
+          ;;
+        sslcompression|sslsni|keepalives)
+          case "$dec_val" in
+            0|1) ;;
+            *) echo "backup: invalid DATABASE_URL boolean parameter value" >&2; exit 1 ;;
+          esac
+          ;;
+        sslminprotocolversion|sslmaxprotocolversion)
+          case "$dec_val" in
+            TLSv1|TLSv1.1|TLSv1.2|TLSv1.3) ;;
+            *) echo "backup: invalid DATABASE_URL TLS protocol parameter value" >&2; exit 1 ;;
+          esac
+          ;;
+        channel_binding)
+          case "$dec_val" in
+            disable|prefer|require) ;;
+            *) echo "backup: invalid DATABASE_URL channel_binding parameter value" >&2; exit 1 ;;
+          esac
+          ;;
+        target_session_attrs)
+          case "$dec_val" in
+            any|read-write|read-only|primary|standby|prefer-standby) ;;
+            *) echo "backup: invalid DATABASE_URL target_session_attrs parameter value" >&2; exit 1 ;;
+          esac
+          ;;
+        connect_timeout|keepalives_idle|keepalives_interval|keepalives_count|tcp_user_timeout)
+          case "$dec_val" in
+            *[!0-9]*) echo "backup: invalid DATABASE_URL numeric parameter value" >&2; exit 1 ;;
+          esac
+          ;;
+        sslrootcert|sslcert|application_name)
           ;;
         *)
           echo "backup: unsupported or credential-bearing DATABASE_URL query parameter" >&2
           exit 1
           ;;
       esac
+      clean_query="${clean_query:+${clean_query}&}${dec_key}=${raw_val}"
     done
     ;;
   *)
