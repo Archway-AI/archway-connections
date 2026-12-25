@@ -2600,3 +2600,223 @@ it("transient DB error during initial Pass-1 discovery keeps original cutoff pin
     assert.ok(!dbxBrowserIds.has(rowPostPv.insert_id), `Databricks pass ${i + 1} must never target intervening post-cutoff visit`);
   }
 });
+
+it("Pass 2 replays additional same-owner purchases discovered in erasePerson (two in-flight guest purchases across two browsers) on BigQuery, Snowflake, Databricks, and ClickHouse", async (ctx) => {
+  const { t, post, pixel, completed, paid, redact, rows } = await setup(ctx, false);
+  const wsId = String((await rows("select id from workspaces"))[0]!.id);
+  const guestEmail = "two-orders-guest@example.com";
+  const marketing = { scope: "marketing", analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted", ad_personalization: "granted" };
+
+  await rows(
+    `insert into destinations (workspace_id, type, name, enabled, config)
+     values
+       ($1::uuid, 'bigquery_sink', 'bq-2ord', true, '{"projectId":"acme-analytics","datasetId":"archway","tableId":"events"}'::jsonb),
+       ($1::uuid, 'snowflake_sink', 'sf-2ord', true, '{"account":"acme-xy12345","database":"ANALYTICS","schema":"ARCHWAY","table":"EVENTS","warehouse":"COMPUTE_WH"}'::jsonb),
+       ($1::uuid, 'databricks_sink', 'dbx-2ord', true, '{"host":"https://dbc-12345678-9abc.cloud.databricks.com","warehouseId":"1234567890abcdef","catalog":"main","schema":"archway","table":"events"}'::jsonb)`,
+    [wsId],
+  );
+
+  const nowMs = Date.now();
+  const t0 = nowMs + 1_000;
+  const mapRow = (event: ArchwayEvent, receivedAtMs: number): WarehouseEventRow => {
+    const mapped = mapWarehouseRow(event, new Date(receivedAtMs));
+    assert.equal(mapped.kind, "item");
+    return mapped.item as WarehouseEventRow;
+  };
+
+  // Order 551 (listed in orders_to_redact) on browser_two_1 carrying verified guest email.
+  await pixel({ event_id: "two_pv_551", event_name: "page_viewed", clientId: "browser_two_1", occurred_at: new Date(nowMs - 60_000).toISOString() });
+  await completed("551", { clientId: "browser_two_1", occurred_at: new Date(nowMs - 50_000).toISOString(), consent: marketing });
+  await post("order-event", {
+    ...store,
+    installationGeneration: 1,
+    topic: "orders/paid",
+    body: JSON.stringify({
+      id: 551,
+      email: guestEmail,
+      currency: "USD",
+      total_price: "25.00",
+      processed_at: new Date(nowMs - 45_000).toISOString(),
+      checkout_token: "tok-551",
+      line_items: [],
+    }),
+  });
+
+  // Order 552 (NOT listed in orders_to_redact!) on a SECOND browser (browser_two_2) carrying the SAME verified guest email!
+  await completed("552", { clientId: "browser_two_2", occurred_at: new Date(nowMs - 35_000).toISOString(), consent: marketing });
+  await post("order-event", {
+    ...store,
+    installationGeneration: 1,
+    topic: "orders/paid",
+    body: JSON.stringify({
+      id: 552,
+      email: guestEmail,
+      currency: "USD",
+      total_price: "40.00",
+      processed_at: new Date(nowMs - 30_000).toISOString(),
+      checkout_token: "tok-552",
+      line_items: [],
+    }),
+  });
+
+  // Buyer B control on browser_two_1.
+  await completed("772", { clientId: "browser_two_1", occurred_at: new Date(nowMs - 20_000).toISOString() });
+  await paid("772", 7002, { email: "buyer-b-two-orders@example.com", checkout_token: "tok-772" });
+
+  const storedSrv551 = (await rows("select payload from events where event_id = 'purchase_551' and trust = 2"))[0]!.payload as ArchwayEvent;
+  const storedSrv552 = (await rows("select payload from events where event_id = 'purchase_552' and trust = 2"))[0]!.payload as ArchwayEvent;
+  const storedSrv772 = (await rows("select payload from events where event_id = 'purchase_772' and trust = 2"))[0]!.payload as ArchwayEvent;
+
+  // Simulate worker holding BOTH warehouse inserts in flight until AFTER Pass 1 (received_at = t0 + 2m > t0, occurred_at <= t0)!
+  const rowInflight551 = mapRow(storedSrv551, t0 + 2 * 60_000);
+  const rowInflight552 = mapRow(storedSrv552, t0 + 2 * 60_000);
+  const rowBuyerB772 = mapRow(storedSrv772, nowMs - 10_000);
+  const rowReturningGuest999 = mapRow({
+    ...storedSrv552,
+    event_id: "purchase_999",
+    occurred_at: new Date(t0 + 2 * 60_000).toISOString(),
+    properties: { ...(storedSrv552.properties ?? {}), order_id: "999" },
+  }, t0 + 2 * 60_000 + 1_000);
+
+  // Order-only redaction listing ONLY order 551 (empty customer identity, orders_to_redact: ["551"]).
+  await redact(undefined, ["551"]);
+  const credentials = {
+    get: async (r: { type: string }): Promise<Record<string, string>> => ({
+      bigquery_sink: { access_token: "ya29.2ord_bq_0123456789" },
+      snowflake_sink: { programmatic_access_token: "sf_2ord_pat_0123456789" },
+      databricks_sink: { personal_access_token: "dapi_2ord_0123456789" },
+    } as Record<string, Record<string, string>>)[r.type] ?? {},
+  };
+  type Calls = { bq: Record<string, unknown>[]; sf: Record<string, unknown>[]; dbx: Record<string, unknown>[]; chOrders: string[][] };
+  const captured: Record<"pass1" | "pass2", Calls> = {
+    pass1: { bq: [], sf: [], dbx: [], chOrders: [] },
+    pass2: { bq: [], sf: [], dbx: [], chOrders: [] },
+  };
+  let phase: "pass1" | "pass2" = "pass1";
+  const whFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    if (url.startsWith("https://bigquery.googleapis.com/")) {
+      captured[phase].bq.push(body);
+      return new Response(JSON.stringify({ jobComplete: true, jobReference: { jobId: `job_2ord_${phase}` }, numDmlAffectedRows: "2" }), { status: 200 });
+    }
+    if (url.startsWith("https://acme-xy12345.snowflakecomputing.com/")) {
+      captured[phase].sf.push(body);
+      return new Response(JSON.stringify({ statementHandle: `01b2-2ord-${phase}`, stats: { numRowsDeleted: 2 } }), { status: 200 });
+    }
+    if (url.startsWith("https://dbc-12345678-9abc.cloud.databricks.com")) {
+      captured[phase].dbx.push(body);
+      return new Response(JSON.stringify({ statement_id: `01ef-2ord-${phase}`, status: { state: "SUCCEEDED" }, result: { data_array: [["2"]] } }), { status: 200 });
+    }
+    throw new Error(`unexpected warehouse url ${url}`);
+  }) as typeof globalThis.fetch;
+
+  const deps = {
+    ...t.deps,
+    autoWarehouseErasure: true,
+    credentials,
+    fetch: whFetch,
+    erasureSinks: [{
+      name: "clickhouse-capture",
+      erase: async (input: { orderIds?: readonly string[] }) => {
+        if (input.orderIds?.length) captured[phase].chOrders.push([...input.orderIds]);
+      },
+    }],
+  };
+
+  phase = "pass1";
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(t0) }), { done: 1, failed: 0 });
+  assert.equal((await rows("select 1 from events where event_id in ('purchase_551', 'purchase_552') and trust = 2")).length, 0);
+
+  phase = "pass2";
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(t0 + 45 * 60_000) }), { done: 1, failed: 0 });
+  assert.equal((await rows("select 1 from shopify_erasures")).length, 0);
+  assert.equal((await rows("select 1 from privacy_erasure_pending_sinks where workspace_id = $1::uuid", [wsId])).length, 0);
+
+  // ClickHouse Pass 2 must receive BOTH order 551 AND order 552!
+  assert.ok(
+    captured.pass2.chOrders.some((ids) => ids.includes("551") && ids.includes("552")),
+    `Pass 2 ClickHouse sink must receive both 551 and 552 in orderIds: ${JSON.stringify(captured.pass2.chOrders)}`,
+  );
+
+  // BOTH Pass 1 AND Pass 2 independently delete BOTH in-flight purchases (551 AND 552) across BigQuery, Snowflake, and Databricks
+  // while preserving Buyer B's order 772 and the post-cutoff returning guest order 999!
+  for (const phaseName of ["pass1", "pass2"] as const) {
+    const calls = captured[phaseName];
+    assert.equal(calls.bq.length, 1);
+    assert.equal(calls.sf.length, 1);
+    assert.equal(calls.dbx.length, 1);
+
+    const bq = calls.bq[0]!;
+    const bqParams = bq.queryParameters as Array<{ name: string; parameterValue: { value?: string; arrayValues?: Array<{ value: string }> } }>;
+    const bqPerson = new Set(bqParams.find((p) => p.name === "person_key_hashes")?.parameterValue.arrayValues?.map((v) => v.value) ?? []);
+    const bqBrowserIds = new Set(bqParams.find((p) => p.name === "insert_ids")?.parameterValue.arrayValues?.map((v) => v.value) ?? []);
+    const bqServerIds = new Set(bqParams.find((p) => p.name === "server_insert_ids")?.parameterValue.arrayValues?.map((v) => v.value) ?? []);
+    const bqAllowed = new Set(bqParams.find((p) => p.name === "allowed_person_key_hashes")?.parameterValue.arrayValues?.map((v) => v.value) ?? []);
+    const bqCutoff = bqParams.find((p) => p.name === "received_before")?.parameterValue.value ?? "";
+    assert.equal(bqCutoff, new Date(t0).toISOString());
+    assert.ok(bqServerIds.has(rowInflight551.insert_id) && bqServerIds.has(rowInflight552.insert_id), `${phaseName} BigQuery must target both 551 and 552`);
+    assert.deepEqual(rowInflight552.person_key_hashes.filter((h) => !bqAllowed.has(h)), [], `${phaseName} BigQuery must have 0 missing owner hashes for 552`);
+    assert.match(String(bq.query), /insert_id IN UNNEST\(@insert_ids\) AND occurred_at <= @received_before AND trust < 2/);
+    assert.match(String(bq.query), /insert_id IN UNNEST\(@server_insert_ids\) AND occurred_at <= @received_before AND trust >= 2/);
+    const matchBq = (row: WarehouseEventRow) => {
+      const occOk = Date.parse(row.occurred_at) <= Date.parse(bqCutoff);
+      const recvOk = Date.parse(row.received_at) <= Date.parse(bqCutoff);
+      const ownOk = row.person_key_hashes.every((h) => bqAllowed.has(h));
+      return (row.person_key_hashes.some((h) => bqPerson.has(h)) && occOk && recvOk)
+        || (bqBrowserIds.has(row.insert_id) && occOk && row.trust < 2 && ownOk)
+        || (bqServerIds.has(row.insert_id) && occOk && row.trust >= 2 && ownOk);
+    };
+
+    const sf = calls.sf[0]!;
+    const sfB = sf.bindings as Record<string, { value: string }>;
+    const sfPerson = new Set<string>(JSON.parse(sfB["2"]!.value) as string[]);
+    const sfCutoff = sfB["3"]!.value;
+    const sfBrowserIds = new Set<string>(JSON.parse(sfB["5"]!.value) as string[]);
+    const sfAllowed = new Set<string>(JSON.parse(sfB["7"]!.value) as string[]);
+    const sfServerIds = new Set<string>(JSON.parse(sfB["8"]!.value) as string[]);
+    const sfServerAllowed = new Set<string>(JSON.parse(sfB["10"]!.value) as string[]);
+    assert.equal(sfCutoff, new Date(t0).toISOString());
+    assert.ok(sfServerIds.has(rowInflight551.insert_id) && sfServerIds.has(rowInflight552.insert_id), `${phaseName} Snowflake must target both 551 and 552`);
+    assert.deepEqual(rowInflight552.person_key_hashes.filter((h) => !sfServerAllowed.has(h)), [], `${phaseName} Snowflake must have 0 missing owner hashes for 552`);
+    assert.match(String(sf.statement), /occurred_at <= TO_TIMESTAMP_TZ\(\?\) AND trust < 2/);
+    assert.match(String(sf.statement), /occurred_at <= TO_TIMESTAMP_TZ\(\?\) AND trust >= 2/);
+    const matchSf = (row: WarehouseEventRow) => {
+      const occOk = Date.parse(row.occurred_at) <= Date.parse(sfCutoff);
+      const recvOk = Date.parse(row.received_at) <= Date.parse(sfCutoff);
+      return (row.person_key_hashes.some((h) => sfPerson.has(h)) && occOk && recvOk)
+        || (sfBrowserIds.has(row.insert_id) && occOk && row.trust < 2 && row.person_key_hashes.every((h) => sfAllowed.has(h)))
+        || (sfServerIds.has(row.insert_id) && occOk && row.trust >= 2 && row.person_key_hashes.every((h) => sfServerAllowed.has(h)));
+    };
+
+    const dbx = calls.dbx[0]!;
+    const dbxParams = dbx.parameters as Array<{ name: string; value: string }>;
+    const dbxVal = (n: string) => dbxParams.find((p) => p.name === n)?.value;
+    const dbxPerson = new Set<string>(JSON.parse(dbxVal("person_key_hashes")!) as string[]);
+    const dbxBrowserIds = new Set<string>(JSON.parse(dbxVal("insert_ids")!) as string[]);
+    const dbxServerIds = new Set<string>(JSON.parse(dbxVal("server_insert_ids")!) as string[]);
+    const dbxAllowed = new Set<string>(JSON.parse(dbxVal("allowed_person_key_hashes")!) as string[]);
+    const dbxCutoff = dbxVal("received_before")!;
+    assert.equal(dbxCutoff, new Date(t0).toISOString());
+    assert.ok(dbxServerIds.has(rowInflight551.insert_id) && dbxServerIds.has(rowInflight552.insert_id), `${phaseName} Databricks must target both 551 and 552`);
+    assert.deepEqual(rowInflight552.person_key_hashes.filter((h) => !dbxAllowed.has(h)), [], `${phaseName} Databricks must have 0 missing owner hashes for 552`);
+    assert.match(String(dbx.statement), /occurred_at <= CAST\(:received_before AS TIMESTAMP\) AND trust < 2/);
+    assert.match(String(dbx.statement), /occurred_at <= CAST\(:received_before AS TIMESTAMP\) AND trust >= 2/);
+    const matchDbx = (row: WarehouseEventRow) => {
+      const occOk = Date.parse(row.occurred_at) <= Date.parse(dbxCutoff);
+      const recvOk = Date.parse(row.received_at) <= Date.parse(dbxCutoff);
+      const ownOk = row.person_key_hashes.every((h) => dbxAllowed.has(h));
+      return (row.person_key_hashes.some((h) => dbxPerson.has(h)) && occOk && recvOk)
+        || (dbxBrowserIds.has(row.insert_id) && occOk && row.trust < 2 && ownOk)
+        || (dbxServerIds.has(row.insert_id) && occOk && row.trust >= 2 && ownOk);
+    };
+
+    for (const [whLabel, matchFn] of [["BigQuery", matchBq], ["Snowflake", matchSf], ["Databricks", matchDbx]] as const) {
+      assert.equal(matchFn(rowInflight551), true, `${phaseName} ${whLabel} must delete in-flight purchase_551`);
+      assert.equal(matchFn(rowInflight552), true, `${phaseName} ${whLabel} must delete in-flight purchase_552`);
+      assert.equal(matchFn(rowBuyerB772), false, `${phaseName} ${whLabel} must preserve Buyer B's purchase_772`);
+      assert.equal(matchFn(rowReturningGuest999), false, `${phaseName} ${whLabel} must preserve returning guest post-cutoff order 999`);
+    }
+  }
+  assert.equal((await rows("select 1 from events where event_id = 'purchase_772' and trust = 2")).length, 1);
+});

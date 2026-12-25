@@ -443,7 +443,7 @@ function warehouseTargetForRow(workspaceId: string, row: { eventId: string; trus
 }
 
 /** What an erasure is deleting, handed out inside the deleting transaction so it can be kept with it. */
-export type ErasureScope = { personKeys: string[]; eventIds: string[]; eventTargets?: WarehouseEventTarget[]; orderIds?: string[]; checkoutIds?: string[]; checkoutRefs?: string[]; latePersonKeys?: string[]; lateEventIds?: string[]; lateEventTargets?: WarehouseEventTarget[] };
+export type ErasureScope = { personKeys: string[]; eventIds: string[]; eventTargets?: WarehouseEventTarget[]; warehouseAllowedKeys?: string[]; orderIds?: string[]; checkoutIds?: string[]; checkoutRefs?: string[]; latePersonKeys?: string[]; lateEventIds?: string[]; lateEventTargets?: WarehouseEventTarget[] };
 export type RecordErasureScope = (tx: Deps, scope: ErasureScope) => Promise<void>;
 
 export async function erasePerson(deps: Deps, workspaceId: string, subject: PersonSubject, reference?: string, record?: RecordErasureScope,
@@ -454,6 +454,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
    * stored on an order or checkout event when a redaction request omitted the email).
    * `extraBrowserKeys` carries erased browser `iid:` keys allowed on explicit late-event warehouse matches under `keepOtherPeople`
    * without adding them to person tombstones or broad person-key matching.
+   * `extraAllowedPersonKeys` carries additional verified owner keys observed on deleted server rows (permitted only in
+   * `allowed_person_key_hashes` for explicit `insert_id` warehouse matches, never for broad matching or tombstones).
    * `extraEventTargets` carries provenance-bound warehouse targets (`eventId`, `insertId`, `trust`) already deleted from Postgres
    * by a preceding sweep step so automatic warehouse erasures pin exact rows without ever touching another buyer's server purchase.
    * `extraEventIds` carries fallback bare pre-cutoff event IDs (e.g. legacy sealed scopes without `extraEventTargets`).
@@ -465,6 +467,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     keepOtherPeople?: boolean;
     extraKeys?: readonly string[];
     extraBrowserKeys?: readonly string[];
+    extraAllowedPersonKeys?: readonly string[];
     extraEventIds?: readonly string[];
     extraEventTargets?: readonly WarehouseEventTarget[];
     pendingSinkKey?: string;
@@ -474,6 +477,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
   // A phone also erases what earlier releases stored under the bare 10-digit hash (identity, endpoint, events, withdrawals), and tombstones both.
   const keys = [...new Set([...personKeysOf(subject), ...legacyPhonePersonKeys(subject.phone), ...(o.extraKeys ?? [])])];
   const extraBrowserKeys = [...new Set((o.extraBrowserKeys ?? []).filter((k) => typeof k === "string" && k.startsWith("iid:")))];
+  const extraAllowedPersonKeys = [...new Set((o.extraAllowedPersonKeys ?? []).filter((k) => typeof k === "string" && k.length > 0))];
   const extraEventTargets = (o.extraEventTargets ?? []).filter((t) => typeof t?.eventId === "string" && t.eventId.length > 0);
   const extraEventIds = [...new Set((o.extraEventIds ?? []).filter((id) => typeof id === "string" && id.length > 0))];
   if (keys.length === 0 && extraEventIds.length === 0 && extraEventTargets.length === 0) {
@@ -703,9 +707,14 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     ])];
     const pendingKeySet = new Set<string>(expandedKeys);
     const pendingBrowserKeySet = new Set<string>(extraBrowserKeys);
+    const pendingAllowedKeySet = new Set<string>(extraAllowedPersonKeys);
     const pendingEventIdSet = new Set<string>(extraEventIds);
     const pendingTargetMap = new Map<string, WarehouseEventTarget>();
-    const addTarget = (t: WarehouseEventTarget) => {
+    const newlyRecordedTargetMap = new Map<string, WarehouseEventTarget>();
+    const newlyRecordedEventIdSet = new Set<string>();
+    const seedTargetKeys = new Set<string>(extraEventTargets.map((t) => `${t.eventId}\0${t.insertId ?? ""}`));
+    const seedEventIds = new Set<string>(extraEventIds);
+    const addTarget = (t: WarehouseEventTarget, recordNew = false) => {
       if (!t.eventId) return;
       // Server-authenticated `purchase_*` / `refund_*` rows whose warehouse provenance is pinned via `insertId` are
       // already erased in ClickHouse through `eraseOrders`'s trust-gated `orderIds` predicate, so never re-add them
@@ -715,20 +724,29 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         typeof t.trust === "number" &&
         t.trust >= 2 &&
         (t.eventId.startsWith("purchase_") || t.eventId.startsWith("refund_"));
-      if (!isServerCommerceInsert) pendingEventIdSet.add(t.eventId);
+      if (!isServerCommerceInsert) {
+        pendingEventIdSet.add(t.eventId);
+        if (recordNew && !seedEventIds.has(t.eventId)) newlyRecordedEventIdSet.add(t.eventId);
+      }
       const k = `${t.eventId}\0${t.insertId ?? ""}`;
+      const normalized: WarehouseEventTarget = {
+        eventId: t.eventId,
+        ...(t.insertId ? { insertId: t.insertId } : {}),
+        ...(typeof t.trust === "number" ? { trust: t.trust } : {}),
+      };
       const prev = pendingTargetMap.get(k);
       if (!prev) {
-        pendingTargetMap.set(k, {
-          eventId: t.eventId,
-          ...(t.insertId ? { insertId: t.insertId } : {}),
-          ...(typeof t.trust === "number" ? { trust: t.trust } : {}),
-        });
+        pendingTargetMap.set(k, normalized);
       } else if (typeof t.trust === "number" && (prev.trust === undefined || t.trust > prev.trust)) {
         prev.trust = t.trust;
       }
+      if (recordNew && !seedTargetKeys.has(k)) {
+        const prevNew = newlyRecordedTargetMap.get(k);
+        if (!prevNew) newlyRecordedTargetMap.set(k, { ...normalized });
+        else if (typeof t.trust === "number" && (prevNew.trust === undefined || t.trust > prevNew.trust)) prevNew.trust = t.trust;
+      }
     };
-    for (const t of extraEventTargets) addTarget(t);
+    for (const t of extraEventTargets) addTarget(t, false);
     const pendingWarehouseSet = new Set<string>();
     const loadedPendingHashes = new Set<string>();
     if (lookupHashes.length > 0) {
@@ -745,11 +763,17 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         seenCiphertexts.add(ciphertext);
         const decoded = JSON.parse(
           unseal(ciphertext, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys }),
-        ) as { keys?: string[]; browserKeys?: string[]; eventIds?: string[]; eventTargets?: WarehouseEventTarget[]; pendingWarehouses?: string[] };
+        ) as { keys?: string[]; browserKeys?: string[]; allowedKeys?: string[]; eventIds?: string[]; eventTargets?: WarehouseEventTarget[]; pendingWarehouses?: string[] };
         for (const k of decoded.keys ?? []) pendingKeySet.add(k);
         for (const bk of decoded.browserKeys ?? []) if (typeof bk === "string" && bk.startsWith("iid:")) pendingBrowserKeySet.add(bk);
-        for (const eid of decoded.eventIds ?? []) if (typeof eid === "string" && eid.length > 0) pendingEventIdSet.add(eid);
-        for (const t of decoded.eventTargets ?? []) if (t && typeof t.eventId === "string" && t.eventId.length > 0) addTarget(t);
+        for (const ak of decoded.allowedKeys ?? []) if (typeof ak === "string" && ak.length > 0) pendingAllowedKeySet.add(ak);
+        for (const eid of decoded.eventIds ?? []) {
+          if (typeof eid === "string" && eid.length > 0) {
+            pendingEventIdSet.add(eid);
+            if (!seedEventIds.has(eid)) newlyRecordedEventIdSet.add(eid);
+          }
+        }
+        for (const t of decoded.eventTargets ?? []) if (t && typeof t.eventId === "string" && t.eventId.length > 0) addTarget(t, true);
         for (const wh of decoded.pendingWarehouses ?? []) pendingWarehouseSet.add(wh);
       }
     }
@@ -789,6 +813,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       trust: Number(r.trust),
       source: r.source === null || r.source === undefined ? null : String(r.source),
       personKeys: Array.isArray(r.person_keys) ? r.person_keys.map(String) : [],
+      orderId: r.order_id,
     }));
     const ids = found.map((r) => r.id);
     // The orders and checkouts of the deleted events are refused for good for ad credit, so a copy of such an order that arrives later cannot return them (order-attribution.ts).
@@ -796,10 +821,16 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     const trimmedIidSet = new Set(trimmedIids);
     const trimmedUidSet = new Set(trimmedUids);
     const scopedExpandedKeys = new Set<string>(allExpandedKeys);
+    const discoveredServerOrderIds = new Set<string>();
     for (const r of found) {
-      addTarget(warehouseTargetForRow(workspaceId, r));
+      addTarget(warehouseTargetForRow(workspaceId, r), true);
+      if (r.trust >= 2) {
+        const oid = extractRowOrderId(r.eventId, r.orderId);
+        if (oid) discoveredServerOrderIds.add(oid);
+      }
       for (const pk of r.personKeys) {
         if (pk.startsWith("iid:")) pendingBrowserKeySet.add(pk);
+        else if (r.trust >= 2) pendingAllowedKeySet.add(pk);
         if (pk.startsWith("iid:") && trimmedIidSet.has(pk.slice(4).trim())) scopedExpandedKeys.add(pk);
         else if (pk.startsWith("uid:") && trimmedUidSet.has(pk.slice(4).trim())) scopedExpandedKeys.add(pk);
       }
@@ -807,6 +838,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     const finalExpandedKeys = [...scopedExpandedKeys];
     for (const k of finalExpandedKeys) if (k.startsWith("iid:")) pendingBrowserKeySet.add(k);
     const finalBrowserKeys = [...pendingBrowserKeySet].sort();
+    const finalAllowedExtraKeys = [...pendingAllowedKeySet].sort();
     let eventsDeleted = 0;
     let cancelledCount = 0;
     let sending = 0;
@@ -844,6 +876,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       const purgedOrderIds: string[] = [];
       for (const row of purged.rows) {
         pendingEventIdSet.add(row.event_id);
+        if (!seedEventIds.has(row.event_id)) newlyRecordedEventIdSet.add(row.event_id);
         if (row.event_id.startsWith("purchase_")) purgedOrderIds.push(row.event_id.slice("purchase_".length));
       }
       if (purgedOrderIds.length > 0) {
@@ -854,7 +887,10 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
             AND NOT EXISTS (SELECT 1 FROM events e WHERE e.workspace_id = cdp_events.workspace_id AND e.event_id = cdp_events.event_id)
             ${beforeCdpEvent}
           RETURNING event_id`);
-        for (const row of purgedRefunds.rows) pendingEventIdSet.add(row.event_id);
+        for (const row of purgedRefunds.rows) {
+          pendingEventIdSet.add(row.event_id);
+          if (!seedEventIds.has(row.event_id)) newlyRecordedEventIdSet.add(row.event_id);
+        }
         await tx.db.execute(sql`DELETE FROM commerce_orders
           WHERE workspace_id = ${workspaceId}::uuid
             AND order_id = ANY(${pgTextArray(purgedOrderIds)})
@@ -1003,6 +1039,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         JSON.stringify({
           keys: finalExpandedKeys,
           ...(finalBrowserKeys.length > 0 ? { browserKeys: finalBrowserKeys } : {}),
+          ...(finalAllowedExtraKeys.length > 0 ? { allowedKeys: finalAllowedExtraKeys } : {}),
           eventIds: finalEventIds,
           ...(finalEventTargets.length > 0 ? { eventTargets: finalEventTargets } : {}),
           ...(allPendingWarehouses.length > 0 ? { pendingWarehouses: allPendingWarehouses } : {}),
@@ -1017,7 +1054,17 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       );
     }
 
-      await record?.(tx, { personKeys: finalExpandedKeys, eventIds: finalEventIds });
+      // Persist newly discovered provenance-bound warehouse targets, verified browser ownership keys, server order IDs,
+      // and verified server-row owner keys atomically inside this erasure transaction so Pass 2 replays every event
+      // discovered via verified person ownership (without redundantly re-merging already-sealed caller targets).
+      const newlyRecordedTargets = [...newlyRecordedTargetMap.values()];
+      await record?.(tx, {
+        personKeys: [...new Set([...finalExpandedKeys, ...finalBrowserKeys])],
+        eventIds: [...newlyRecordedEventIdSet],
+        ...(newlyRecordedTargets.length > 0 ? { eventTargets: newlyRecordedTargets } : {}),
+        ...(discoveredServerOrderIds.size > 0 ? { orderIds: [...discoveredServerOrderIds] } : {}),
+        ...(finalAllowedExtraKeys.length > 0 ? { warehouseAllowedKeys: finalAllowedExtraKeys } : {}),
+      });
       return {
         events: eventsDeleted,
         eventIds: finalEventIds,
@@ -1027,6 +1074,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         warehouseMaxEventTrust,
         expandedKeys: finalExpandedKeys,
         browserKeys: finalBrowserKeys,
+        allowedExtraKeys: finalAllowedExtraKeys,
         tombstoneHashes,
         pendingSinkHashes,
         sealedPayload,
@@ -1058,7 +1106,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     return status !== undefined ? `${label} HTTP ${status}`.slice(0, 120) : label.slice(0, 120);
   };
   const sinks: ErasureResult["sinks"] = {};
-  const allowedWarehouseKeys = [...new Set([...done.expandedKeys, ...done.browserKeys])];
+  const allowedWarehouseKeys = [...new Set([...done.expandedKeys, ...done.browserKeys, ...done.allowedExtraKeys])];
   for (const sink of deps.erasureSinks ?? []) {
     try {
       await sink.erase({
