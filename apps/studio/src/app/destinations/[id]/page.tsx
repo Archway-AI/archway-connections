@@ -3,7 +3,7 @@
 import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { ChevronRight, Eye, RefreshCw, RotateCcw, Save, ShieldAlert } from "lucide-react";
+import { ArrowRight, ChevronRight, Eye, Plus, RefreshCw, RotateCcw, Save, ShieldAlert, Trash2 } from "lucide-react";
 import {
   Badge,
   Button,
@@ -13,6 +13,7 @@ import {
   CardHeader,
   CardTitle,
   EmptyState,
+  Input,
   KpiCard,
   Label,
   SelectField,
@@ -55,6 +56,7 @@ import {
   formatRelativeTime,
   formatTimestamp,
   humanizeDestinationType,
+  humanizeSourceName,
 } from "../../../lib/format.ts";
 import type {
   DeliveryLogEntry,
@@ -77,16 +79,16 @@ import type {
 /* ── Tabs ── */
 
 const TABS = [
-  { id: "settings", label: "Settings" },
+  { id: "delivery", label: "Delivery Overview" },
   { id: "mappings", label: "Mappings & Filters" },
   { id: "tester", label: "Event Tester" },
-  { id: "delivery", label: "Event Delivery" },
+  { id: "settings", label: "Settings" },
 ] as const;
 
 type TabId = (typeof TABS)[number]["id"];
 
 function parseTab(value: string | null): TabId {
-  return TABS.find((t) => t.id === value)?.id ?? "settings";
+  return TABS.find((t) => t.id === value)?.id ?? "delivery";
 }
 
 /* ── Small shared pieces ── */
@@ -697,6 +699,71 @@ function SourcesCard({
   );
 }
 
+interface VisualTriggerRow {
+  readonly id: string;
+  readonly fieldType: "event_name" | "property" | "trait" | "consent_scope";
+  readonly fieldKey: string;
+  readonly op: "eq" | "neq" | "exists" | "not_exists" | "contains" | "gte" | "lte";
+  readonly value: string;
+}
+
+function buildAstFromTriggerRows(
+  combinator: "and" | "or",
+  rows: readonly VisualTriggerRow[],
+): Record<string, unknown> | null {
+  const nodes: Record<string, unknown>[] = [];
+  for (const row of rows) {
+    const key = row.fieldKey.trim();
+    const path =
+      row.fieldType === "event_name"
+        ? "event_name"
+        : row.fieldType === "consent_scope"
+          ? "consent.scope"
+          : row.fieldType === "property"
+            ? key
+              ? `properties.${key}`
+              : ""
+            : key
+              ? `traits.${key}`
+              : "";
+    if (!path) continue;
+    if (row.op === "exists") {
+      nodes.push({ op: "exists", path, value: true });
+      continue;
+    }
+    if (row.op === "not_exists") {
+      nodes.push({ op: "exists", path, value: false });
+      continue;
+    }
+    const rawVal = row.value.trim();
+    if (!rawVal) continue;
+    if (row.op === "gte" || row.op === "lte") {
+      const num = Number(rawVal);
+      if (!Number.isFinite(num)) continue;
+      nodes.push({ op: row.op, path, value: num });
+      continue;
+    }
+    if (row.op === "contains") {
+      nodes.push({ op: "contains", path, value: rawVal });
+      continue;
+    }
+    const parsedScalar =
+      rawVal === "true"
+        ? true
+        : rawVal === "false"
+          ? false
+          : rawVal === "null"
+            ? null
+            : /^-?\d+(?:\.\d+)?$/.test(rawVal)
+              ? Number(rawVal)
+              : rawVal;
+    nodes.push({ op: row.op, path, value: parsedScalar });
+  }
+  if (nodes.length === 0) return null;
+  if (nodes.length === 1) return nodes[0]!;
+  return { op: combinator, children: nodes };
+}
+
 function RoutingCard({
   destination,
   canWrite,
@@ -710,11 +777,27 @@ function RoutingCard({
   const [includeText, setIncludeText] = useState(() => initial.include.join("\n"));
   const [excludeText, setExcludeText] = useState(() => initial.exclude.join("\n"));
   const [whenInput, setWhenInput] = useState(() => whenText(initial.when));
+  const [combinator, setCombinator] = useState<"and" | "or">("and");
+  const [triggerRows, setTriggerRows] = useState<readonly VisualTriggerRow[]>([
+    { id: "r1", fieldType: "event_name", fieldKey: "", op: "eq", value: "checkout_started" },
+    { id: "r2", fieldType: "property", fieldKey: "email", op: "exists", value: "" },
+  ]);
   const { patch, saving, error, notice } = usePatchDestination(destination, onSaved);
 
   const include = parseNameList(includeText);
   const exclude = parseNameList(excludeText);
   const when = parseWhen(whenInput);
+
+  const updateRow = (id: string, next: Partial<VisualTriggerRow>) => {
+    setTriggerRows((prev) => prev.map((r) => (r.id === id ? { ...r, ...next } : r)));
+  };
+
+  const applyVisualTrigger = () => {
+    const ast = buildAstFromTriggerRows(combinator, triggerRows);
+    if (ast) {
+      setWhenInput(JSON.stringify(ast, null, 2));
+    }
+  };
 
   const save = () => {
     if (!when.ok) return;
@@ -726,12 +809,131 @@ function RoutingCard({
   return (
     <Card className="min-w-0">
       <CardHeader>
-        <CardTitle>Event routing filters</CardTitle>
+        <CardTitle>Event trigger &amp; routing filters</CardTitle>
         <CardDescription>
-          Narrow which events this destination receives. Separate names with commas or new lines.
+          Define visual trigger conditions or name allow/deny lists controlling which events route to this destination.
         </CardDescription>
       </CardHeader>
-      <CardContent className="min-w-0 space-y-4">
+      <CardContent className="min-w-0 space-y-5">
+        {/* Segment-style Visual Event Trigger Builder compiling straight to Connections FilterNode AST */}
+        <div className="space-y-3 rounded-ds-sm border border-ds-line bg-ds-subtle/60 p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-medium text-ds-foreground">Match when</span>
+              <SelectField
+                aria-label="Condition combinator"
+                value={combinator}
+                disabled={!canWrite || saving}
+                onValueChange={(v) => setCombinator(v as "and" | "or")}
+                options={[
+                  { value: "and", label: "all" },
+                  { value: "or", label: "any" },
+                ]}
+                className="w-20"
+              />
+              <span className="text-ds-muted">of the following conditions are true:</span>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              disabled={!canWrite || saving}
+              onClick={applyVisualTrigger}
+            >
+              Generate filter AST
+            </Button>
+          </div>
+
+          <div className="space-y-2">
+            {triggerRows.map((row) => (
+              <div key={row.id} className="flex min-w-0 flex-wrap items-center gap-2">
+                <SelectField
+                  aria-label="Field type"
+                  value={row.fieldType}
+                  disabled={!canWrite || saving}
+                  onValueChange={(v) => updateRow(row.id, { fieldType: v as VisualTriggerRow["fieldType"] })}
+                  options={[
+                    { value: "event_name", label: "Event Name" },
+                    { value: "property", label: "Event Property" },
+                    { value: "trait", label: "Trait" },
+                    { value: "consent_scope", label: "Consent Scope" },
+                  ]}
+                  className="w-36"
+                />
+                {row.fieldType === "property" || row.fieldType === "trait" ? (
+                  <Input
+                    value={row.fieldKey}
+                    disabled={!canWrite || saving}
+                    onChange={(e) => updateRow(row.id, { fieldKey: e.target.value })}
+                    placeholder="field_name"
+                    aria-label="Property or trait key"
+                    className="aui-mono w-32"
+                  />
+                ) : null}
+                <SelectField
+                  aria-label="Operator"
+                  value={row.op}
+                  disabled={!canWrite || saving}
+                  onValueChange={(v) => updateRow(row.id, { op: v as VisualTriggerRow["op"] })}
+                  options={[
+                    { value: "eq", label: "is" },
+                    { value: "neq", label: "is not" },
+                    { value: "exists", label: "exists" },
+                    { value: "not_exists", label: "does not exist" },
+                    { value: "contains", label: "contains" },
+                    { value: "gte", label: ">=" },
+                    { value: "lte", label: "<=" },
+                  ]}
+                  className="w-36"
+                />
+                {row.op !== "exists" && row.op !== "not_exists" ? (
+                  <Input
+                    value={row.value}
+                    disabled={!canWrite || saving}
+                    onChange={(e) => updateRow(row.id, { value: e.target.value })}
+                    placeholder="value"
+                    aria-label="Condition value"
+                    className="min-w-[8rem] flex-1"
+                  />
+                ) : null}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={!canWrite || saving || triggerRows.length <= 1}
+                  aria-label="Remove condition"
+                  onClick={() => setTriggerRows((prev) => prev.filter((r) => r.id !== row.id))}
+                >
+                  <Trash2 className="size-3.5 text-ds-muted" aria-hidden="true" />
+                </Button>
+              </div>
+            ))}
+          </div>
+
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={!canWrite || saving || triggerRows.length >= 8}
+            onClick={() =>
+              setTriggerRows((prev) => [
+                ...prev,
+                {
+                  id: `r_${Date.now()}_${prev.length}`,
+                  fieldType: "property",
+                  fieldKey: "",
+                  op: "eq",
+                  value: "",
+                },
+              ])
+            }
+            className="gap-1.5 text-ds-accent"
+          >
+            <Plus className="size-3.5" aria-hidden="true" />
+            <span>Add Condition</span>
+          </Button>
+        </div>
+
         <div className="grid min-w-0 gap-4 sm:grid-cols-2">
           <div className="min-w-0 space-y-1.5">
             <Label htmlFor="filter-include">Include event names</Label>
@@ -764,7 +966,7 @@ function RoutingCard({
           </div>
         </div>
         <div className="min-w-0 space-y-1.5">
-          <Label htmlFor="filter-when">When (optional)</Label>
+          <Label htmlFor="filter-when">When (filter expression or JSON AST)</Label>
           <textarea
             id="filter-when"
             rows={5}
@@ -777,7 +979,7 @@ function RoutingCard({
           />
           {when.ok ? (
             <p className="text-[0.6875rem] text-ds-muted">
-              A filter expression, or a JSON filter AST. The server validates it on save.
+              A filter expression, or a JSON filter AST generated above. The server validates it on save.
             </p>
           ) : (
             <p className="text-[0.6875rem] text-ds-danger">{when.message}</p>
@@ -950,6 +1152,76 @@ function DeliveryTab({
       </div>
 
       <ErrorAlert error={healthError} />
+
+      {/* Segment-style Delivery Overview Funnel Strip */}
+      <section aria-label="Delivery funnel" className="grid min-w-0 items-stretch gap-2.5 md:grid-cols-[1fr_auto_1fr_auto_1fr_auto_1fr]">
+        <div className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3.5">
+          <div className="text-[0.6875rem] font-medium text-ds-muted">Received / Eligible (24h)</div>
+          <div className="aui-num mt-1 text-xl font-semibold text-ds-foreground">
+            {health
+              ? formatCount(
+                  count("delivered") +
+                    count("maybe_delivered") +
+                    count("dead") +
+                    count("dropped") +
+                    count("blocked_consent") +
+                    count("skipped") +
+                    health.queue.pending +
+                    health.queue.in_flight,
+                )
+              : "-"}
+          </div>
+          <div className="aui-num mt-0.5 text-[0.6875rem] text-ds-muted">
+            {health ? `${formatCount(count("skipped"))} skipped` : "-"}
+          </div>
+        </div>
+
+        <div className="hidden items-center justify-center text-ds-dim md:flex" aria-hidden="true">
+          <ArrowRight className="size-4" />
+        </div>
+
+        <div className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3.5">
+          <div className="text-[0.6875rem] font-medium text-ds-muted">Filtered / Consent blocked</div>
+          <div className="aui-num mt-1 text-xl font-semibold text-ds-foreground">
+            {health ? formatCount(count("blocked_consent") + count("skipped")) : "-"}
+          </div>
+          <div className="aui-num mt-0.5 text-[0.6875rem] text-ds-muted">
+            {health ? `${formatCount(count("blocked_consent"))} consent-blocked` : "-"}
+          </div>
+        </div>
+
+        <div className="hidden items-center justify-center text-ds-dim md:flex" aria-hidden="true">
+          <ArrowRight className="size-4" />
+        </div>
+
+        <div className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3.5">
+          <div className="text-[0.6875rem] font-medium text-ds-muted">Pending / Failed</div>
+          <div className="aui-num mt-1 text-xl font-semibold text-ds-foreground">
+            {health
+              ? formatCount(health.queue.pending + health.queue.in_flight + count("dead") + count("dropped"))
+              : "-"}
+          </div>
+          <div className="aui-num mt-0.5 text-[0.6875rem] text-ds-muted">
+            {health
+              ? `${formatCount(health.queue.pending + health.queue.in_flight)} queued · ${formatCount(count("dead") + count("dropped"))} failed`
+              : "-"}
+          </div>
+        </div>
+
+        <div className="hidden items-center justify-center text-ds-dim md:flex" aria-hidden="true">
+          <ArrowRight className="size-4" />
+        </div>
+
+        <div className="min-w-0 rounded-ds-md border border-ds-accent bg-ds-card p-3.5">
+          <div className="text-[0.6875rem] font-medium text-ds-accent">Successful delivery</div>
+          <div className="aui-num mt-1 text-xl font-semibold text-ds-foreground">
+            {health ? formatCount(count("delivered")) : "-"}
+          </div>
+          <div className="aui-num mt-0.5 text-[0.6875rem] text-ds-muted">
+            {health ? `${formatRate(health.success_rate)} success rate` : "-"}
+          </div>
+        </div>
+      </section>
 
       <div className="grid min-w-0 grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
         <KpiCard className="min-w-0" label="Success rate" value={health ? kpi(formatRate(health.success_rate)) : null} />
@@ -1309,24 +1581,35 @@ function DestinationWorkspace() {
   const destination = state.destination;
   const summary = overview?.destinations_summary.find((d) => d.id === destination.id) ?? null;
   const breaker = summary?.breaker_state ?? null;
+  const sourceNameMap = new Map(sources.map((s) => [s.id, humanizeSourceName(s.name, s.kind)] as const));
+  const rawSourceIds = destination.event_filter["source_ids"];
+  const receivingFromLabel =
+    Array.isArray(rawSourceIds) && rawSourceIds.length > 0
+      ? rawSourceIds
+          .slice(0, 2)
+          .map((sid) => sourceNameMap.get(String(sid)) ?? String(sid).slice(0, 8))
+          .join(", ") + (rawSourceIds.length > 2 ? ` +${rawSourceIds.length - 2}` : "")
+      : "all workspace sources";
   // Remount the settings forms after each save so their drafts start from the saved record.
   const formKey = destination.updated_at;
 
   return (
     <div className="flex min-w-0 flex-col gap-5">
       <div className="min-w-0 space-y-2">
-        <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1 text-xs text-ds-muted">
+        <nav aria-label="Breadcrumb" className="flex min-w-0 flex-wrap items-center gap-1 text-xs text-ds-muted">
           <Link href="/destinations" className="hover:text-ds-foreground hover:underline">
             Destinations
           </Link>
           <ChevronRight className="size-3 shrink-0" aria-hidden="true" />
-          <span className="truncate text-ds-foreground">{destination.name}</span>
+          <span className="text-ds-muted">{catalogItem?.label ?? humanizeDestinationType(destination.type)}</span>
+          <ChevronRight className="size-3 shrink-0" aria-hidden="true" />
+          <span className="truncate font-medium text-ds-foreground">{destination.name}</span>
         </nav>
         <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <h1 className="truncate text-xl font-semibold text-ds-foreground">{destination.name}</h1>
             <p className="text-xs text-ds-muted">
-              {catalogItem?.label ?? humanizeDestinationType(destination.type)} ·{" "}
+              receiving from <span className="font-medium text-ds-foreground">{receivingFromLabel}</span> ·{" "}
               <span className="aui-mono">{destination.id}</span>
             </p>
           </div>

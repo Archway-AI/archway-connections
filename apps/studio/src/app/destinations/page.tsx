@@ -49,19 +49,68 @@ const STATUS_FILTERS = [
   { value: "reauth", label: "Needs reauth", test: (d: StudioDestinationSummary) => d.needs_reauth },
 ] as const;
 
-/** `null` means the destination takes events from every workspace source. */
-function sourceCountOf(dest: DestinationRecord): number | null {
-  const ids = dest.event_filter["source_ids"];
-  return Array.isArray(ids) && ids.length > 0 ? ids.length : null;
+type DestinationConnectionTab = "all" | "event_streams" | "storage" | "bridge";
+
+const STORAGE_DESTINATION_TYPES = new Set([
+  "bigquery_sink",
+  "bigquery",
+  "snowflake_sink",
+  "snowflake",
+  "databricks_sink",
+  "databricks",
+  "object_storage_sink",
+  "clickhouse",
+  "s3",
+  "gcs",
+]);
+
+function classifyDestinationConnection(type: string): Exclude<DestinationConnectionTab, "all"> {
+  const lower = type.toLowerCase();
+  if (lower === "segment") return "bridge";
+  if (STORAGE_DESTINATION_TYPES.has(lower) || lower.endsWith("_sink")) return "storage";
+  return "event_streams";
 }
 
-function SourcesCell({ count }: { readonly count: number | null | undefined }) {
-  if (count === undefined) return <span className="text-ds-dim">-</span>;
-  if (count === null) return <span className="text-ds-muted">All sources</span>;
+function destinationConnectionLabel(type: string): string {
+  const bucket = classifyDestinationConnection(type);
+  if (bucket === "storage") return "Storage";
+  if (bucket === "bridge") return "Bridge";
+  return "Event streams";
+}
+
+function sourceIdsOfRecord(dest: DestinationRecord | undefined): readonly string[] | null {
+  if (!dest) return null;
+  const ids = dest.event_filter["source_ids"];
+  return Array.isArray(ids) && ids.length > 0 ? ids.map(String) : null;
+}
+
+function SourcesCell({
+  sourceIds,
+  sourceNameById,
+}: {
+  readonly sourceIds: readonly string[] | null | undefined;
+  readonly sourceNameById: ReadonlyMap<string, string>;
+}) {
+  if (sourceIds === undefined) return <span className="text-ds-dim">-</span>;
+  if (sourceIds === null) return <span className="text-ds-muted">All sources</span>;
   return (
-    <span className="text-ds-foreground">
-      <span className="aui-num">{formatCount(count)}</span> {count === 1 ? "source" : "sources"}
-    </span>
+    <div className="flex flex-wrap items-center gap-1">
+      {sourceIds.slice(0, 2).map((sid) => (
+        <Link
+          key={sid}
+          href={`/sources/${encodeURIComponent(sid)}`}
+          onClick={(e) => e.stopPropagation()}
+          className="max-w-[7.5rem] truncate rounded-full border border-ds-line bg-ds-subtle px-2 py-0.5 text-[0.6875rem] text-ds-foreground hover:border-ds-accent hover:text-ds-accent"
+        >
+          {sourceNameById.get(sid) ?? sid.slice(0, 8)}
+        </Link>
+      ))}
+      {sourceIds.length > 2 ? (
+        <span className="aui-num rounded-full border border-ds-line bg-ds-subtle px-1.5 py-0.5 text-[0.6875rem] text-ds-muted">
+          +{sourceIds.length - 2}
+        </span>
+      ) : null}
+    </div>
   );
 }
 
@@ -72,6 +121,7 @@ function DestinationsInner() {
 
   const { overview, fetchJson, refreshOverview } = useStudio();
   const [activeTab, setActiveTab] = useState("connected");
+  const [connectionTab, setConnectionTab] = useState<DestinationConnectionTab>("all");
   const [addOpen, setAddOpen] = useState(() => searchParams.get("add") === "1");
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("all");
@@ -283,18 +333,33 @@ function DestinationsInner() {
 
   const selectedDest = enrichedDestinations.find((d) => d.id === selectedDestId) ?? null;
 
+  const connectionCounts = useMemo(() => {
+    const counts: Record<DestinationConnectionTab, number> = {
+      all: enrichedDestinations.length,
+      event_streams: 0,
+      storage: 0,
+      bridge: 0,
+    };
+    for (const d of enrichedDestinations) {
+      counts[classifyDestinationConnection(d.type)] += 1;
+    }
+    return counts;
+  }, [enrichedDestinations]);
+
   const visibleDestinations = useMemo(() => {
     const q = search.trim().toLowerCase();
     const status = STATUS_FILTERS.find((f) => f.value === statusFilter) ?? STATUS_FILTERS[0];
     return enrichedDestinations.filter(
       (d) =>
+        (connectionTab === "all" || classifyDestinationConnection(d.type) === connectionTab) &&
         status.test(d) &&
         (!q ||
           d.name.toLowerCase().includes(q) ||
           d.type.toLowerCase().includes(q) ||
-          humanizeDestinationType(d.type).toLowerCase().includes(q)),
+          humanizeDestinationType(d.type).toLowerCase().includes(q) ||
+          destinationConnectionLabel(d.type).toLowerCase().includes(q)),
     );
-  }, [enrichedDestinations, search, statusFilter]);
+  }, [enrichedDestinations, connectionTab, search, statusFilter]);
 
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-w-0 flex-col gap-5">
@@ -351,46 +416,82 @@ function DestinationsInner() {
           <div className="grid min-w-0 gap-5 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,0.95fr)]">
             <Card className="min-w-0 overflow-hidden">
               <CardHeader>
-                <CardTitle>Connected destinations</CardTitle>
+                <CardTitle>My destinations</CardTitle>
                 <CardDescription>
-                  Select a row to inspect 24h health. Open a destination to configure it.
+                  Select a row to inspect 24h health, or open a destination for Delivery Overview, Mappings, and Event Tester.
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3 p-0">
-                <div className="flex min-w-0 flex-wrap items-center gap-2 px-5">
-                  <div className="relative min-w-[12rem] flex-1">
-                    <Search
-                      className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-ds-dim"
-                      aria-hidden="true"
-                    />
-                    <Input
-                      value={search}
-                      onChange={(e) => setSearch(e.target.value)}
-                      placeholder="Search by name or type"
-                      aria-label="Search destinations"
-                      className="pl-8"
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-5">
+                  <div
+                    role="tablist"
+                    aria-label="Filter destinations by connection type"
+                    className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-ds-sm border border-ds-line bg-ds-subtle p-0.5"
+                  >
+                    {(
+                      [
+                        { id: "all", label: "All" },
+                        { id: "event_streams", label: "Event streams" },
+                        { id: "storage", label: "Storage" },
+                        { id: "bridge", label: "Bridge" },
+                      ] as const
+                    ).map((t) => {
+                      const active = connectionTab === t.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => setConnectionTab(t.id)}
+                          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
+                            active
+                              ? "bg-ds-card text-ds-foreground shadow-sm"
+                              : "text-ds-muted hover:text-ds-foreground"
+                          }`}
+                        >
+                          <span>{t.label}</span>
+                          <span className="aui-num text-[0.6875rem] text-ds-dim">
+                            {formatCount(connectionCounts[t.id])}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
+                    <div className="relative min-w-[11rem] flex-1 max-w-xs">
+                      <Search
+                        className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-ds-dim"
+                        aria-hidden="true"
+                      />
+                      <Input
+                        value={search}
+                        onChange={(e) => setSearch(e.target.value)}
+                        placeholder="Search for destinations by name…"
+                        aria-label="Search destinations"
+                        className="pl-8"
+                      />
+                    </div>
+                    <SelectField
+                      aria-label="Filter destinations by status"
+                      value={statusFilter}
+                      onValueChange={setStatusFilter}
+                      options={STATUS_FILTERS.map(({ value, label }) => ({ value, label }))}
+                      className="w-40"
                     />
                   </div>
-                  <SelectField
-                    aria-label="Filter destinations by status"
-                    value={statusFilter}
-                    onValueChange={setStatusFilter}
-                    options={STATUS_FILTERS.map(({ value, label }) => ({ value, label }))}
-                    className="w-44"
-                  />
                 </div>
                 <div className="overflow-x-auto">
-                  <table className="w-full min-w-[50rem] text-left text-xs">
+                  <table className="w-full min-w-[54rem] text-left text-xs">
                     <thead>
-                      <tr className="border-y border-ds-line bg-ds-subtle/50 text-ds-muted">
-                        <th className="py-2.5 pl-5 pr-3 font-medium">Destination</th>
-                        <th className="py-2.5 pr-3 font-medium">Status</th>
-                        <th className="py-2.5 pr-3 font-medium">Sources</th>
-                        <th className="py-2.5 pr-3 font-medium">Breaker</th>
-                        <th className="py-2.5 pr-3 text-right font-medium">24h Del / Fail</th>
-                        <th className="py-2.5 pr-3 text-right font-medium">Pending / Blk</th>
-                        <th className="py-2.5 pr-3 text-right font-medium">Success</th>
-                        <th className="py-2.5 pr-5 text-right font-medium">
+                      <tr className="border-y border-ds-line bg-ds-subtle/50 text-[0.6875rem] font-medium tracking-wide text-ds-muted uppercase">
+                        <th className="py-2.5 pl-5 pr-3">Name</th>
+                        <th className="py-2.5 pr-3">Connection type</th>
+                        <th className="py-2.5 pr-3">Sources</th>
+                        <th className="py-2.5 pr-3">Status</th>
+                        <th className="py-2.5 pr-3 text-right">24h Del / Fail</th>
+                        <th className="py-2.5 pr-3 text-right">Success</th>
+                        <th className="py-2.5 pr-5 text-right">
                           <span className="sr-only">Actions</span>
                         </th>
                       </tr>
@@ -398,14 +499,15 @@ function DestinationsInner() {
                     <tbody className="divide-y divide-ds-line-soft">
                       {visibleDestinations.length === 0 ? (
                         <tr>
-                          <td colSpan={8} className="px-5 py-6 text-center text-ds-muted">
-                            No destinations match this search and status filter.
+                          <td colSpan={7} className="px-5 py-6 text-center text-ds-muted">
+                            No destinations match this filter.
                           </td>
                         </tr>
                       ) : null}
                       {visibleDestinations.map((dest) => {
                         const isSelected = dest.id === selectedDestId;
                         const record = destRecordById.get(dest.id);
+                        const scopedIds = record ? sourceIdsOfRecord(record) : undefined;
                         return (
                           <tr
                             key={dest.id}
@@ -426,6 +528,12 @@ function DestinationsInner() {
                                 {humanizeDestinationType(dest.type)}
                               </div>
                             </td>
+                            <td className="py-3 pr-3 whitespace-nowrap text-ds-muted">
+                              {destinationConnectionLabel(dest.type)}
+                            </td>
+                            <td className="py-3 pr-3" title={sourcesTitle(dest.id)}>
+                              <SourcesCell sourceIds={scopedIds} sourceNameById={sourceNameById} />
+                            </td>
                             <td className="py-3 pr-3">
                               <div className="flex flex-wrap gap-1">
                                 <StatusPill
@@ -439,18 +547,15 @@ function DestinationsInner() {
                                   <StatusPill status="reauth" label="Needs reauth" />
                                 ) : null}
                                 {dest.test_mode ? <Badge tone="warn">Test mode</Badge> : null}
+                                {dest.breaker_state !== "closed" ? (
+                                  <StatusPill status={dest.breaker_state} />
+                                ) : null}
                                 {overview?.dry_run_mode ? (
-                                  <Badge tone="warn">Shadow dry-run</Badge>
+                                  <Badge tone="warn">Shadow</Badge>
                                 ) : null}
                               </div>
                             </td>
-                            <td className="py-3 pr-3" title={sourcesTitle(dest.id)}>
-                              <SourcesCell count={record ? sourceCountOf(record) : undefined} />
-                            </td>
-                            <td className="py-3 pr-3">
-                              <StatusPill status={dest.breaker_state} />
-                            </td>
-                            <td className="aui-num py-3 pr-3 text-right">
+                            <td className="aui-num py-3 pr-3 text-right whitespace-nowrap">
                               <span className="font-medium text-ds-foreground">
                                 {formatCount(dest.delivered_24h)}
                               </span>
@@ -463,20 +568,17 @@ function DestinationsInner() {
                                 {formatCount(dest.failed_24h)}
                               </span>
                             </td>
-                            <td className="aui-num py-3 pr-3 text-right text-ds-muted">
-                              {formatCount(dest.pending)} / {formatCount(dest.blocked_consent_24h)}
-                            </td>
                             <td className="aui-num py-3 pr-3 text-right font-medium text-ds-foreground">
                               {formatRate(dest.success_rate_24h)}
                             </td>
-                            <td className="py-3 pr-5 text-right">
+                            <td className="py-3 pr-5 text-right whitespace-nowrap">
                               <Link
                                 href={`/destinations/${dest.id}`}
                                 onClick={(e) => e.stopPropagation()}
                                 className="inline-flex items-center gap-1 font-medium text-ds-accent hover:underline"
                               >
                                 <Settings2 className="size-3.5" aria-hidden="true" />
-                                Configure
+                                Open
                               </Link>
                             </td>
                           </tr>
