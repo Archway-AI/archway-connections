@@ -25,7 +25,7 @@ const WS = { id: "0190a000-0000-7000-8000-0000000000c1", slug: "acme-shop", name
 const CONFIG_SHA = "c".repeat(64);
 const ADMIN_PREFIX = `/admin/v1/workspaces/${WS.slug}`;
 
-type Status = "delivered" | "dead" | "dropped" | "pending" | "in_flight";
+type Status = "delivered" | "dead" | "dropped" | "pending" | "in_flight" | "maybe_delivered";
 type Delivery = { destinationId: string; status: Status; createdAt: number };
 type Dest = { id: string; name: string; type: string; enabled: boolean; relayTargets?: string[] };
 type Call = { method: string; path: string; body?: Record<string, unknown>; status: number; response?: Record<string, unknown> };
@@ -115,7 +115,9 @@ async function readBody(req: IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-const OPEN: readonly Status[] = ["pending", "in_flight"];
+const OPEN: readonly Status[] = ["pending", "in_flight", "maybe_delivered"];
+/** Emergency rollback drops only unsent rows. A maybe_delivered row may have reached the vendor, so it stays. */
+const DROPPABLE_ON_ROLLBACK: readonly Status[] = ["pending", "in_flight"];
 
 /** POST /destinations/:relay/segment-handoff, as segmentHandoff answers it: preview returns a revision over the current state; apply needs it. */
 function handoff(world: World, relayId: string, raw: unknown): { status: number; body: Record<string, unknown> } {
@@ -133,13 +135,15 @@ function handoff(world: World, relayId: string, raw: unknown): { status: number;
   const unsettled = world.deliveries.filter((d) => (d.destinationId === relay.id || d.destinationId === direct.id) && OPEN.includes(d.status)).length;
   if (applied && unsettled && !(input.data.to === "segment" && input.data.allow_unsettled_rollback === true)) return { status: 409, body: { error: "unsettled_deliveries" } };
   let droppedOnRollback = 0;
+  let maybeDeliveredPreserved = 0;
   if (applied) {
     if (!toDirect && input.data.allow_unsettled_rollback === true && unsettled > 0) {
       for (const d of world.deliveries) {
-        if (d.destinationId === direct.id && OPEN.includes(d.status)) {
+        if (d.destinationId !== direct.id) continue;
+        if (DROPPABLE_ON_ROLLBACK.includes(d.status)) {
           d.status = "dropped";
           droppedOnRollback += 1;
-        }
+        } else if (d.status === "maybe_delivered") maybeDeliveredPreserved += 1;
       }
     }
     relay.relayTargets = toDirect ? targets.filter((t) => t !== input.data.target) : [...targets, input.data.target];
@@ -153,6 +157,7 @@ function handoff(world: World, relayId: string, raw: unknown): { status: number;
       applied,
       unsettled,
       ...(droppedOnRollback > 0 ? { dropped_on_rollback: droppedOnRollback } : {}),
+      ...(maybeDeliveredPreserved > 0 ? { maybe_delivered_preserved: maybeDeliveredPreserved } : {}),
       segment: world.totals(relay.id),
       direct: world.totals(direct.id),
     },
@@ -422,5 +427,32 @@ describe("cutover script over live HTTP with real bash and curl", () => {
     const strictRollbackApply = handoff(world, ID.relay, { direct_id: ID.ga4, target: "Google Analytics 4", to: "segment", revision: strictRollbackPreview.body.revision });
     assert.equal(strictRollbackApply.status, 409);
     assert.equal(strictRollbackApply.body.error, "unsettled_deliveries");
+  });
+
+  it("emergency rollback drops pending rows, keeps maybe_delivered rows, and a later forward cutover refuses until they settle", async () => {
+    const res = await cutover({ postSwitch: { [ID.ga4]: [...Array<Status>(10).fill("delivered"), ...Array<Status>(38).fill("pending"), ...Array<Status>(2).fill("maybe_delivered")] } });
+    assert.notEqual(res.status, 0);
+    assert.match(res.output, /rolling back 1 target/);
+    const back = res.calls.at(-1)!;
+    assert.equal(back.status, 200);
+    assert.equal(back.body!.allow_unsettled_rollback, true);
+    assert.equal(back.response!.applied, true);
+    assert.equal(back.response!.dropped_on_rollback, 38);
+    assert.equal(back.response!.maybe_delivered_preserved, 2);
+    assert.deepEqual(world.totals(ID.ga4), { delivered: 10, dropped: 38, maybe_delivered: 2 });
+    assert.equal(world.dests.get(ID.ga4)!.enabled, false);
+
+    const forwardPreview = handoff(world, ID.relay, { direct_id: ID.ga4, target: "Google Analytics 4", to: "direct" });
+    assert.equal(forwardPreview.status, 200);
+    assert.equal(forwardPreview.body.unsettled, 2);
+    const forwardApply = handoff(world, ID.relay, { direct_id: ID.ga4, target: "Google Analytics 4", to: "direct", revision: forwardPreview.body.revision });
+    assert.equal(forwardApply.status, 409);
+    assert.equal(forwardApply.body.error, "unsettled_deliveries");
+
+    for (const d of world.deliveries) if (d.status === "maybe_delivered") d.status = "delivered";
+    const settledPreview = handoff(world, ID.relay, { direct_id: ID.ga4, target: "Google Analytics 4", to: "direct" });
+    const settledApply = handoff(world, ID.relay, { direct_id: ID.ga4, target: "Google Analytics 4", to: "direct", revision: settledPreview.body.revision });
+    assert.equal(settledApply.status, 200);
+    assert.equal(settledApply.body.applied, true);
   });
 });

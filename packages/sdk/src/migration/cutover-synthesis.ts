@@ -161,7 +161,7 @@ function switchSteps(t: Switchable): StepDraft[] {
 
 function rollbackSteps(t: Switchable, incumbent: string): StepDraft[] {
   if (t.mode === "segment_handoff") {
-    return [{ action: "rollback_handoff", decision_card: true, api: handoffApi(t), body: { ...handoffBody(t, "segment"), revision: "{revision from a rollback preview}", allow_unsettled_rollback: true }, detail: `Preview, then apply, the handoff of "${t.segment_target}" back to relay "${t.relay_destination}". Drops any pending direct deliveries as handoff_rollback so future cutovers are not blocked.` }];
+    return [{ action: "rollback_handoff", decision_card: true, api: handoffApi(t), body: { ...handoffBody(t, "segment"), revision: "{revision from a rollback preview}", allow_unsettled_rollback: true }, detail: `Preview, then apply, the handoff of "${t.segment_target}" back to relay "${t.relay_destination}". Drops unsent pending direct deliveries as handoff_rollback; any maybe_delivered rows stay until settled via POST ${ADMIN}/destinations/${idOf(t.archway_destination)}/settle-ambiguous.` }];
   }
   return [{ action: "disable_direct", decision_card: true, api: `PATCH ${ADMIN}/destinations/${idOf(t.archway_destination)}`, body: { enabled: false }, detail: `Disable "${t.archway_destination}" and turn "${t.incumbent_destination}" back on in ${incumbent}.` }];
 }

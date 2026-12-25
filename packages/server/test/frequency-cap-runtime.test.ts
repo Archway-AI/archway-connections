@@ -1,11 +1,15 @@
 // Frequency cap storage, Admin API and journey worker deferral without PostgreSQL: a fake pg client under the real Drizzle
 // session holds the few tables these paths touch. Every SQL text the code sends is recorded, so tests can also prove what was NOT queried.
+// The last block runs the paths that live in other modules (profile merge, manual review approval) against PostgreSQL 18.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { describe, it } from "node:test";
+import { connect } from "node:net";
+import { after, before, describe, it } from "node:test";
 import type { ChannelActionPort, FrequencyCapPolicyInput, JourneyGraph } from "@archwayai/connections-cdp";
+import { sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Hono } from "hono";
+import { HttpCampaignsChannelActionPort } from "../src/cdp/campaigns-channel-port.ts";
 import {
   evaluateProfileFrequencyCap,
   mapJourneyChannelToCapChannel,
@@ -16,6 +20,8 @@ import { runJourneyWorkerCycle } from "../src/cdp/journey-worker.ts";
 import type { Db } from "../src/db/client.ts";
 import * as schema from "../src/db/schema.ts";
 import type { Deps } from "../src/deps.ts";
+import { createTestApp, seedWorkspace } from "./helpers.ts";
+import type { TestApp } from "./helpers.ts";
 
 const WS = "11111111-1111-4111-8111-111111111111";
 const OTHER_WS = "22222222-2222-4222-8222-222222222222";
@@ -483,6 +489,48 @@ describe("journey worker send_message under frequency caps", () => {
     assert.equal(t.w.sends.length, 0, "failed send releases its reserved cap slot");
   });
 
+  it("releases a dry-run send's slot, so the first live send after shadow cutover is not capped", async () => {
+    const cap = policy({ rules: [{ id: "email_day", scope: "email", maxSends: 1, windowSec: 86_400 }] });
+    const shadowPort = new HttpCampaignsChannelActionPort({ db: {} as never, shadowFence: { dryRunAll: true, keepClickHouse: true } });
+    const t = setup({ at: "2026-06-01T12:00:00.000Z", policy: cap, send: (req) => shadowPort.send(req) });
+    const shadow = await t.cycle();
+    assert.deepEqual([shadow.completed, shadow.deferred, shadow.messagesSent], [1, 0, 1]);
+    assert.ok(t.w.sql.some((s) => s.includes("pg_advisory_xact_lock")), "a dry run still reserves under the advisory lock");
+    assert.deepEqual(t.w.steps.find((s) => s.outcome === "sent"), {
+      node_id: "n_send", outcome: "sent", detail: { send_id: `dry_run:${t.key}`, channel: "email", dry_run: true },
+    });
+    assert.equal(t.w.sends.length, 0, "a dry-run send leaves no ledger row");
+
+    // Cutover: the next run goes out for real under the same one-per-day cap.
+    t.w.addRun();
+    const live = await runJourneyWorkerCycle(t.w.deps, {
+      workerId: "freqcap-test",
+      channelPort: { send: async () => ({ sendId: "snd_live", status: "sent" }), retract: async () => {} },
+    });
+    assert.deepEqual([live.completed, live.deferred, live.messagesSent], [1, 0, 1]);
+    assert.equal(t.w.sends.length, 1, "the live send records its own row");
+  });
+
+  it("treats a dry_run: send id without the flag as a dry run, but keeps a slot when dryRun is explicitly false", async () => {
+    const t = setup({
+      at: "2026-06-01T12:00:00.000Z",
+      policy: policy({ rules: [{ id: "email_day", scope: "email", maxSends: 1, windowSec: 86_400 }] }),
+      send: async (req) => ({ sendId: `dry_run:${req.idempotencyKey}`, status: "sent" }),
+    });
+    const summary = await t.cycle();
+    assert.deepEqual([summary.completed, summary.messagesSent], [1, 1]);
+    assert.equal(t.w.sends.length, 0);
+
+    const live = setup({
+      at: "2026-06-01T12:00:00.000Z",
+      policy: policy({ rules: [{ id: "email_day", scope: "email", maxSends: 1, windowSec: 86_400 }] }),
+      send: async () => ({ sendId: "dry_run:esp_real_msg_1", status: "sent", dryRun: false }),
+    });
+    const liveSummary = await live.cycle();
+    assert.deepEqual([liveSummary.completed, liveSummary.messagesSent], [1, 1]);
+    assert.equal(live.w.sends.length, 1, "explicit dryRun: false keeps its frequency cap slot");
+  });
+
   it("does not count its own prior ledger row or delete a previously sent row on retry failure", async () => {
     const runId = randomUUID();
     const idempotencyKey = `journey:${JOURNEY}:run:${runId}:node:n_send`;
@@ -504,5 +552,175 @@ describe("journey worker send_message under frequency caps", () => {
     assert.equal(summary.deferred, 1);
     assert.equal(w.sends.length, 1, "retry failure must NOT delete Attempt 1's already-sent ledger row");
     assert.equal(w.sends[0]!.idempotency_key, idempotencyKey);
+  });
+});
+
+// CI sets TEST_DATABASE_ADMIN_URL and always runs this block. Without it, the block runs only if the local default server answers.
+const pgSkip: string | false = process.env.TEST_DATABASE_ADMIN_URL
+  ? false
+  : await new Promise((resolve) => {
+    const socket = connect(54418, "127.0.0.1");
+    socket.once("connect", () => (socket.end(), resolve(false)));
+    socket.once("error", () => resolve("no PostgreSQL at 127.0.0.1:54418 and TEST_DATABASE_ADMIN_URL is unset"));
+  });
+
+describe("frequency caps on PostgreSQL 18", { skip: pgSkip }, () => {
+  let t: TestApp;
+  const clock = new Date("2026-06-01T12:00:00.000Z");
+  const emailOnePerDay = { id: "email_day", scope: "email", maxSends: 1, windowSec: 86_400 };
+
+  before(async () => {
+    t = await createTestApp({ cdpEnabled: true, now: () => clock });
+  });
+  after(async () => {
+    await t.drop();
+  });
+
+  async function cappedWorkspace(slug: string, rule: Record<string, unknown>) {
+    const w = await seedWorkspace(t, { slug, scope: "analytics" });
+    const put = await t.call("PUT", `/admin/v1/workspaces/${slug}/cdp/frequency-caps`, { admin: true, body: { rules: [rule] } });
+    assert.equal(put.status, 200, put.text);
+    return w;
+  }
+
+  async function createProfile(slug: string, customerId: string) {
+    const res = await t.call("POST", `/admin/v1/workspaces/${slug}/cdp/profiles`, { admin: true, body: { customer_id: customerId } });
+    assert.equal(res.status, 201, res.text);
+    return String(res.json.profile_id).toLowerCase();
+  }
+
+  /** An active one-send journey that no event triggers, so only `enroll` starts it. */
+  async function sendJourney(slug: string, channel: "email" | "in_app_feed", nodeStatus: "live" | "manual") {
+    const journeyId = randomUUID();
+    const graph: JourneyGraph = {
+      journeyId,
+      versionId: randomUUID(),
+      versionNum: 1,
+      entryNodeId: "entry",
+      exitRules: [],
+      nodes: [
+        { id: "entry", type: "entry", triggerKind: "event", eventName: "freqcap_never_fired", next: "send" },
+        { id: "send", type: "send_message", channel, templateVersionId: randomUUID(), next: null },
+      ],
+    };
+    const res = await t.call("POST", `/admin/v1/workspaces/${slug}/cdp/journeys`, {
+      admin: true,
+      body: { journey_id: journeyId, name: `freqcap ${channel} ${nodeStatus} ${journeyId.slice(0, 8)}`, status: "active", graph, node_statuses: { send: nodeStatus } },
+    });
+    assert.equal(res.status, 201, res.text);
+    return journeyId;
+  }
+
+  async function enroll(slug: string, journeyId: string, profileId: string) {
+    const res = await t.call("POST", `/admin/v1/workspaces/${slug}/cdp/journeys/${journeyId}/enroll`, { admin: true, body: { profile_id: profileId } });
+    assert.equal(res.status, 201, res.text);
+    return String(res.json.run_id);
+  }
+
+  async function ledger(workspaceId: string) {
+    const res = await t.db.execute<{ profile_id: string; channel: string; idempotency_key: string }>(
+      sql`SELECT profile_id::text, channel, idempotency_key FROM cdp_frequency_sends WHERE workspace_id = ${workspaceId}::uuid ORDER BY sent_at, idempotency_key`,
+    );
+    return res.rows;
+  }
+
+  function livePort() {
+    const calls: string[] = [];
+    const port: ChannelActionPort = {
+      send: async (req) => (calls.push(req.idempotencyKey), { sendId: `snd_${calls.length}`, status: "sent" }),
+      retract: async () => {},
+    };
+    return { calls, port };
+  }
+
+  const cycle = (channelPort: ChannelActionPort) => runJourneyWorkerCycle(t.deps, { workerId: "freqcap-pg", channelPort });
+
+  it("leaves no ledger row for a CONNECTIONS_DRY_RUN_ALL send, so the first live send after cutover goes out and then caps", async () => {
+    const w = await cappedWorkspace("fc-dry-run", emailOnePerDay);
+    const profileId = await createProfile(w.slug, "fc_dry_1");
+
+    await enroll(w.slug, await sendJourney(w.slug, "email", "live"), profileId);
+    const shadowPort = new HttpCampaignsChannelActionPort({ db: t.deps.db, now: () => clock, shadowFence: { dryRunAll: true, keepClickHouse: true } });
+    const shadow = await cycle(shadowPort);
+    assert.deepEqual([shadow.completed, shadow.deferred, shadow.messagesSent], [1, 0, 1]);
+    assert.deepEqual(await ledger(w.workspaceId), [], "the shadow send released its reserved slot");
+
+    const live = livePort();
+    const liveRunId = await enroll(w.slug, await sendJourney(w.slug, "email", "live"), profileId);
+    const first = await cycle(live.port);
+    assert.deepEqual([first.completed, first.deferred, first.messagesSent, live.calls.length], [1, 0, 1, 1]);
+    assert.deepEqual((await ledger(w.workspaceId)).map((r) => [r.profile_id, r.channel, r.idempotency_key.includes(liveRunId)]), [[profileId, "email", true]]);
+
+    await enroll(w.slug, await sendJourney(w.slug, "email", "live"), profileId);
+    const second = await cycle(live.port);
+    assert.deepEqual([second.deferred, second.messagesSent, live.calls.length], [1, 0, 1], "the live row still enforces the cap");
+  });
+
+  it("moves the anonymous profile's sends to the known profile on identify, so the merged profile is capped at once", async () => {
+    const w = await cappedWorkspace("fc-merge", emailOnePerDay);
+    const track = await t.call("POST", "/v1/track", {
+      key: w.writeKey,
+      body: { event_id: "fc_anon_1", event_name: "product_viewed", occurred_at: clock.toISOString(), identity: { instance_id: "cid_fc_anon_1" }, consent: { scope: "analytics" } },
+    });
+    assert.equal(track.status, 202, track.text);
+    const listed = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles`, { admin: true });
+    assert.equal(listed.json.count, 1, listed.text);
+    const anonId = String(listed.json.profiles[0].profile_id).toLowerCase();
+
+    const live = livePort();
+    await enroll(w.slug, await sendJourney(w.slug, "email", "live"), anonId);
+    assert.equal((await cycle(live.port)).messagesSent, 1);
+    assert.deepEqual((await ledger(w.workspaceId)).map((r) => r.profile_id), [anonId]);
+
+    const knownId = await createProfile(w.slug, "fc_known_1");
+    const identify = await t.call("POST", "/v1/identify", {
+      key: w.writeKey,
+      body: { event_id: "fc_ident_1", occurred_at: clock.toISOString(), identity: { instance_id: "cid_fc_anon_1", user_id: "fc_known_1" }, consent: { scope: "analytics" } },
+    });
+    assert.equal(identify.status, 202, identify.text);
+    const p360 = await t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/profiles/${knownId}`, { admin: true });
+    assert.deepEqual(p360.json.merges.map((m: { from_profile_id: string; reason: string }) => [m.from_profile_id.toLowerCase(), m.reason]), [[anonId, "anon_to_known"]]);
+    assert.deepEqual((await ledger(w.workspaceId)).map((r) => r.profile_id), [knownId], "the send moved with the merge instead of cascading away");
+
+    await enroll(w.slug, await sendJourney(w.slug, "email", "live"), knownId);
+    const merged = await cycle(live.port);
+    assert.deepEqual([merged.deferred, merged.messagesSent, live.calls.length], [1, 0, 1]);
+  });
+
+  it("records a manually reviewed in-app send on approval, under the freqcap advisory lock, and caps the next in-app send", async () => {
+    const w = await cappedWorkspace("fc-review", { id: "inapp_hour", scope: "in_app", maxSends: 1, windowSec: 3_600 });
+    const profileId = await createProfile(w.slug, "fc_review_1");
+    const journeyId = await sendJourney(w.slug, "in_app_feed", "manual");
+    const runId = await enroll(w.slug, journeyId, profileId);
+    const live = livePort();
+    assert.equal((await cycle(live.port)).waiting, 1);
+    assert.equal(live.calls.length, 0, "a manual in-app message is queued, not sent through the port");
+    assert.deepEqual(await ledger(w.workspaceId), [], "awaiting review burns no cap quota");
+
+    // Hold the per-profile freqcap lock in another session: approval must wait for it before it records.
+    const holder = await t.pool.connect();
+    let approving: ReturnType<typeof t.call> | undefined;
+    try {
+      await holder.query("BEGIN");
+      await holder.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`freqcap:${w.workspaceId.toLowerCase()}:${profileId}`]);
+      approving = t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/journeys/${journeyId}/runs/${runId}/resume`, { admin: true, body: { action: "approve" } });
+      const early = await Promise.race([approving.then(() => "settled"), new Promise((resolve) => setTimeout(resolve, 300, "blocked"))]);
+      assert.equal(early, "blocked", "approval waits on the freqcap advisory lock");
+      assert.deepEqual(await ledger(w.workspaceId), []);
+    } finally {
+      await holder.query("COMMIT");
+      holder.release();
+    }
+    assert.ok(approving);
+    const approved = await approving;
+    assert.equal(approved.status, 200, approved.text);
+    assert.deepEqual([approved.json.status, approved.json.released_in_app_count], ["completed", 1]);
+    assert.deepEqual((await ledger(w.workspaceId)).map((r) => [r.profile_id, r.channel, r.idempotency_key]), [
+      [profileId, "in_app", `journey:${journeyId}:run:${runId}:node:send`],
+    ]);
+
+    await enroll(w.slug, await sendJourney(w.slug, "in_app_feed", "live"), profileId);
+    const next = await cycle(live.port);
+    assert.deepEqual([next.deferred, next.messagesSent, live.calls.length], [1, 0, 0], "the approved send caps the next in-app send");
   });
 });
