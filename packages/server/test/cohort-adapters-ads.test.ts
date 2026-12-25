@@ -38,7 +38,7 @@ describe("pinterest_audience", () => {
   for (const action of ["add", "remove"] as const) {
     it(`sends PATCH with comma-separated email hashes (${action})`, async () => {
       const s = stub(() => ({ body: { id: "cl-2" } }));
-      await sendCohortBatch({ ...base, destination: "pinterest_audience", config, action, members: [m1, m2], fetch: s.impl });
+      await sendCohortBatch({ ...base, destination: "pinterest_audience", config, action, members: [m1, m2], transport: s.impl });
       assert.equal(s.calls.length, 1);
       const c = s.calls[0]!;
       assert.equal(c.url, "https://api.pinterest.com/v5/ad_accounts/ac1/customer_lists/cl-2");
@@ -54,11 +54,11 @@ describe("pinterest_audience", () => {
     assert.equal(validCohortMember("pinterest_audience", m3), false);
     const s = stub(() => ({ status: 500, body: { message: `leaked ${secret}` } }));
     await assert.rejects(
-      sendCohortBatch({ ...base, destination: "pinterest_audience", config, action: "add", members: [m1], fetch: s.impl }),
+      sendCohortBatch({ ...base, destination: "pinterest_audience", config, action: "add", members: [m1], transport: s.impl }),
       (e: Error) => e.message === "Cohort batch delivery failed" && !e.message.includes(secret),
     );
     await assert.rejects(
-      sendCohortBatch({ ...base, destination: "pinterest_audience", config, action: "add", members: [m3], fetch: s.impl }),
+      sendCohortBatch({ ...base, destination: "pinterest_audience", config, action: "add", members: [m3], transport: s.impl }),
       { message: "Cohort batch delivery failed" },
     );
     assert.equal(s.calls.length, 1);
@@ -66,9 +66,9 @@ describe("pinterest_audience", () => {
   it("enforces the batch cap and body-level errors", async () => {
     const s = stub(() => ({ body: { error: "x" } }));
     const many = Array.from({ length: 1001 }, (_, i) => ({ ...m2, idempotency_key: `k${i}` }));
-    await assert.rejects(sendCohortBatch({ ...base, destination: "pinterest_audience", config, action: "add", members: many, fetch: s.impl }));
+    await assert.rejects(sendCohortBatch({ ...base, destination: "pinterest_audience", config, action: "add", members: many, transport: s.impl }));
     assert.equal(s.calls.length, 0);
-    await assert.rejects(sendCohortBatch({ ...base, destination: "pinterest_audience", config, action: "add", members: [m2], fetch: s.impl }));
+    await assert.rejects(sendCohortBatch({ ...base, destination: "pinterest_audience", config, action: "add", members: [m2], transport: s.impl }));
   });
 });
 
@@ -78,7 +78,7 @@ describe("snapchat_audience", () => {
   for (const action of ["add", "remove"] as const) {
     it(`sends ${action === "add" ? "POST" : "DELETE"} with one schema block per identifier type`, async () => {
       const s = stub(() => ({ body: ok }));
-      await sendCohortBatch({ ...base, destination: "snapchat_audience", config, action, members: [m1, m2, m3], fetch: s.impl });
+      await sendCohortBatch({ ...base, destination: "snapchat_audience", config, action, members: [m1, m2, m3], transport: s.impl });
       const c = s.calls[0]!;
       assert.equal(c.url, "https://adsapi.snapchat.com/v1/segments/seg-abc/users");
       assert.equal(c.method, action === "add" ? "POST" : "DELETE");
@@ -93,7 +93,7 @@ describe("snapchat_audience", () => {
   }
   it("omits the phone block when no member has a phone", async () => {
     const s = stub(() => ({ body: { request_status: "SUCCESS", users: [{ sub_request_status: "SUCCESS" }] } }));
-    await sendCohortBatch({ ...base, destination: "snapchat_audience", config, action: "add", members: [m2], fetch: s.impl });
+    await sendCohortBatch({ ...base, destination: "snapchat_audience", config, action: "add", members: [m2], transport: s.impl });
     assert.deepEqual((s.calls[0]!.body as { users: unknown[] }).users.length, 1);
   });
   it("fails on request_status or sub_request_status failures", async () => {
@@ -105,7 +105,7 @@ describe("snapchat_audience", () => {
     ]) {
       const s = stub(() => ({ body }));
       await assert.rejects(
-        sendCohortBatch({ ...base, destination: "snapchat_audience", config, action: "add", members: [m1], fetch: s.impl }),
+        sendCohortBatch({ ...base, destination: "snapchat_audience", config, action: "add", members: [m1], transport: s.impl }),
         { message: "Cohort batch delivery failed" },
       );
     }
@@ -114,7 +114,7 @@ describe("snapchat_audience", () => {
     for (const status of [401, 429, 503]) {
       const s = stub(() => ({ status, body: { debug: secret } }));
       await assert.rejects(
-        sendCohortBatch({ ...base, destination: "snapchat_audience", config, action: "add", members: [m1], fetch: s.impl }),
+        sendCohortBatch({ ...base, destination: "snapchat_audience", config, action: "add", members: [m1], transport: s.impl }),
         (e: Error) => e.message === "Cohort batch delivery failed" && !JSON.stringify(e).includes(secret),
       );
     }
@@ -126,7 +126,7 @@ describe("linkedin_matched_audience", () => {
   for (const action of ["add", "remove"] as const) {
     it(`sends BATCH_CREATE with SHA256_EMAIL elements (${action})`, async () => {
       const s = stub(() => ({ body: { elements: [{ status: 200 }, { status: 201 }] } }));
-      await sendCohortBatch({ ...base, destination: "linkedin_matched_audience", config, action, members: [m1, m2], fetch: s.impl });
+      await sendCohortBatch({ ...base, destination: "linkedin_matched_audience", config, action, members: [m1, m2], transport: s.impl });
       const c = s.calls[0]!;
       assert.equal(c.url, "https://api.linkedin.com/rest/dmpSegments/9001/users");
       assert.equal(c.method, "POST");
@@ -151,7 +151,7 @@ describe("linkedin_matched_audience", () => {
       config: { ...config, linkedin_version: "202511" },
       action: "add",
       members: [m1],
-      fetch: s.impl,
+      transport: s.impl,
     });
     assert.equal(s.calls[0]!.headers["linkedin-version"], "202511");
   });
@@ -164,7 +164,7 @@ describe("linkedin_matched_audience", () => {
     ]) {
       const s = stub(() => ({ body }));
       await assert.rejects(
-        sendCohortBatch({ ...base, destination: "linkedin_matched_audience", config, action: "add", members: [m1, m2], fetch: s.impl }),
+        sendCohortBatch({ ...base, destination: "linkedin_matched_audience", config, action: "add", members: [m1, m2], transport: s.impl }),
         { message: "Cohort batch delivery failed" },
       );
     }

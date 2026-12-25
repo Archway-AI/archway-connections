@@ -28,7 +28,10 @@ type Input = {
   members: CohortMember[];
   loopbackOrigin?: string;
   shadowFence?: ShadowFenceConfig;
+  /** Sends the shadow-sink summary only. Platform requests never use it. */
   fetch?: typeof fetch;
+  /** Tests only: replaces the DNS-pinned transport for platform requests. */
+  transport?: typeof fetch;
 };
 
 function required(obj: Record<string, unknown>, key: string): string {
@@ -173,9 +176,10 @@ export async function sendCohortBatch(input: Input): Promise<void> {
       expectedCount = members.length,
     ): Promise<Record<string, unknown>> => {
       let url = new URL(target);
-      let transport: typeof fetch = input.fetch ?? fetch;
-      if (input.fetch && !input.loopbackOrigin) {
-        // Test seam: a caller-supplied transport receives the real platform URL and skips DNS pinning.
+      let transport: typeof fetch = fetch;
+      if (input.transport) {
+        // Tests only: receives the real platform URL and skips DNS pinning. Production callers never set it.
+        transport = input.transport;
       } else if (input.loopbackOrigin) {
         const loop = new URL(input.loopbackOrigin);
         loop.pathname = url.pathname;
