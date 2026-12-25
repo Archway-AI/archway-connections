@@ -1769,6 +1769,265 @@ it("order-only redaction without person tombstones durably persists and drains p
   assert.ok(personKeyHash(wsId, "iid:shared_guest_browser").length === 64);
 });
 
+it("order-only redaction with zero late arrivals erases already-delivered first-pass anonymous page view and checkout across BigQuery, Snowflake, and Databricks while preserving Buyer B rows", async (ctx) => {
+  const { t, post, pixel, completed, paid, redact, rows } = await setup(ctx, false);
+  const wsId = String((await rows("select id from workspaces"))[0]!.id);
+  await rows(
+    `insert into destinations (workspace_id, type, name, enabled, config)
+     values
+       ($1::uuid, 'bigquery_sink', 'bq-oo-p1', true, '{"projectId":"acme-analytics","datasetId":"archway","tableId":"events"}'::jsonb),
+       ($1::uuid, 'snowflake_sink', 'sf-oo-p1', true, '{"account":"acme-xy12345","database":"ANALYTICS","schema":"ARCHWAY","table":"EVENTS","warehouse":"COMPUTE_WH"}'::jsonb),
+       ($1::uuid, 'databricks_sink', 'dbx-oo-p1', true, '{"host":"https://dbc-12345678-9abc.cloud.databricks.com","warehouseId":"1234567890abcdef","catalog":"main","schema":"archway","table":"events"}'::jsonb)`,
+    [wsId],
+  );
+
+  // 1. Consented anonymous page view + checkout for order 551 on shared_browser, plus Buyer B's consented order 772 on the SAME browser!
+  await pixel({ event_id: "anon_pv_551", event_name: "page_viewed", clientId: "shared_browser", occurred_at: ago(50_000) });
+  await completed("551", { clientId: "shared_browser", occurred_at: ago(40_000) });
+  await post("order-event", {
+    ...store,
+    installationGeneration: 1,
+    topic: "orders/paid",
+    body: JSON.stringify({ id: 551, currency: "USD", total_price: "25.00", processed_at: ago(35_000), checkout_token: "tok-551", line_items: [] }),
+  });
+  await completed("772", { clientId: "shared_browser", occurred_at: ago(32_000) });
+  await paid("772", 7002, { checkout_token: "tok-772", email: "buyer-b-oo@example.com", processed_at: ago(30_000) });
+
+  const storedPv = (await rows("select payload from events where event_id = 'anon_pv_551'"))[0]!.payload as ArchwayEvent;
+  const storedPix551 = (await rows("select payload from events where event_id = 'purchase_551' and trust = 1"))[0]!.payload as ArchwayEvent;
+  const storedSrv772 = (await rows("select payload from events where event_id = 'purchase_772' and trust = 2"))[0]!.payload as ArchwayEvent;
+  const mapRow = (event: ArchwayEvent, atMs: number): WarehouseEventRow => {
+    const m = mapWarehouseRow(event, new Date(atMs));
+    assert.equal(m.kind, "item");
+    return m.item as WarehouseEventRow;
+  };
+  const nowMs = Date.now();
+  const rowAnonPv = mapRow(storedPv, nowMs - 45_000);
+  const rowPix551 = mapRow(storedPix551, nowMs - 38_000);
+  const rowBuyerBSrv772 = mapRow(storedSrv772, nowMs - 28_000);
+  const rowBuyerBGuestSrv772 = mapRow({
+    ...storedSrv772,
+    identity: { instance_id: "shared_browser", session_id: null, user_id: null },
+    traits: {},
+  }, nowMs - 28_000);
+  const rowBuyerBIdentifiedPixel = mapRow({
+    ...storedPv,
+    event_id: "buyer_b_identified_pv",
+    traits: { email: "buyer-b-oo@example.com" },
+  }, nowMs - 25_000);
+
+  // 2. Order-only redaction (empty customer identity, orders_to_redact: [551]), with ZERO late arrivals!
+  await redact(undefined, ["551"]);
+  const t0 = nowMs + 1_000;
+  const credentials = {
+    get: async (r: { type: string }): Promise<Record<string, string>> => ({
+      bigquery_sink: { access_token: "ya29.oop1_bq_0123456789" },
+      snowflake_sink: { programmatic_access_token: "sf_oop1_pat_0123456789" },
+      databricks_sink: { personal_access_token: "dapi_oop1_0123456789" },
+    } as Record<string, Record<string, string>>)[r.type] ?? {},
+  };
+  const bqCalls: Record<string, unknown>[] = [];
+  const sfCalls: Record<string, unknown>[] = [];
+  const dbxCalls: Record<string, unknown>[] = [];
+  let failBqOnceOnPass1 = true;
+  const whFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    if (url.startsWith("https://bigquery.googleapis.com/")) {
+      bqCalls.push(body);
+      if (failBqOnceOnPass1) {
+        failBqOnceOnPass1 = false;
+        return new Response(JSON.stringify({ error: { code: 400, message: "would affect rows in the streaming buffer" } }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ jobComplete: true, jobReference: { jobId: `job_oop1_${bqCalls.length}` }, numDmlAffectedRows: "2" }), { status: 200 });
+    }
+    if (url.startsWith("https://acme-xy12345.snowflakecomputing.com/")) {
+      sfCalls.push(body);
+      return new Response(JSON.stringify({ statementHandle: `01b2-oop1-${sfCalls.length}`, stats: { numRowsDeleted: 2 } }), { status: 200 });
+    }
+    if (url.startsWith("https://dbc-12345678-9abc.cloud.databricks.com")) {
+      dbxCalls.push(body);
+      return new Response(JSON.stringify({ statement_id: `01ef-oop1-${dbxCalls.length}`, status: { state: "SUCCEEDED" }, result: { data_array: [["2"]] } }), { status: 200 });
+    }
+    throw new Error(`unexpected warehouse url ${url}`);
+  }) as typeof globalThis.fetch;
+
+  const deps = { ...t.deps, autoWarehouseErasure: true, credentials, fetch: whFetch };
+  // Pass 1 attempt 1 hits BigQuery 400 -> must leave 1 durable pending row and 0 fake tombstones!
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(t0) }), { done: 0, failed: 1 });
+  assert.equal((await rows("select 1 from privacy_erasure_tombstones where workspace_id = $1::uuid", [wsId])).length, 0);
+  assert.equal((await rows("select 1 from privacy_erasure_pending_sinks where workspace_id = $1::uuid", [wsId])).length, 1);
+
+  // Pass 1 retry succeeds across all 3 warehouses and drains pending row!
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(t0 + 5 * 60_000) }), { done: 1, failed: 0 });
+  assert.equal((await rows("select 1 from privacy_erasure_pending_sinks where workspace_id = $1::uuid", [wsId])).length, 0);
+
+  // Zero late arrivals! Pass 2 completes and removes the erasure job cleanly.
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(t0 + 45 * 60_000) }), { done: 1, failed: 0 });
+  assert.equal((await rows("select 1 from shopify_erasures")).length, 0);
+  assert.equal((await rows("select 1 from privacy_erasure_pending_sinks where workspace_id = $1::uuid", [wsId])).length, 0);
+
+  assert.ok(bqCalls.length >= 2 && sfCalls.length >= 1 && dbxCalls.length >= 1, "all 3 warehouses must receive first-pass DELETEs even with zero late arrivals");
+
+  // Evaluate captured BigQuery, Snowflake, and Databricks DELETE predicates against mapped warehouse rows!
+  const evalBq = (body: Record<string, unknown>, row: WarehouseEventRow) => {
+    const params = body.queryParameters as Array<{ name: string; parameterValue: { value?: string; arrayValues?: Array<{ value: string }> } }>;
+    const insertIds = new Set(params.find((p) => p.name === "insert_ids")?.parameterValue.arrayValues?.map((v) => v.value) ?? []);
+    const allowed = new Set(params.find((p) => p.name === "allowed_person_key_hashes")?.parameterValue.arrayValues?.map((v) => v.value) ?? []);
+    const cutoff = params.find((p) => p.name === "received_before")?.parameterValue.value;
+    const trustGuard = String(body.query).includes("trust < 2");
+    return (
+      row.workspace_id === wsId &&
+      insertIds.has(row.insert_id) &&
+      row.person_key_hashes.every((h) => allowed.has(h)) &&
+      (!trustGuard || row.trust < 2) &&
+      (!cutoff || Date.parse(row.occurred_at) <= Date.parse(cutoff))
+    );
+  };
+  const evalSf = (body: Record<string, unknown>, row: WarehouseEventRow) => {
+    const b = body.bindings as Record<string, { value: string }>;
+    const sqlText = String(body.statement);
+    const hasCutoff = sqlText.includes("occurred_at <= TO_TIMESTAMP_TZ(?)");
+    const insertIds = new Set<string>(JSON.parse(b["2"]!.value) as string[]);
+    const cutoff = hasCutoff ? b["3"]!.value : undefined;
+    const allowed = new Set<string>(JSON.parse((hasCutoff ? b["4"] : b["3"])!.value) as string[]);
+    const trustGuard = sqlText.includes("trust < 2");
+    return (
+      row.workspace_id === wsId &&
+      insertIds.has(row.insert_id) &&
+      row.person_key_hashes.every((h) => allowed.has(h)) &&
+      (!trustGuard || row.trust < 2) &&
+      (!cutoff || Date.parse(row.occurred_at) <= Date.parse(cutoff))
+    );
+  };
+  const evalDbx = (body: Record<string, unknown>, row: WarehouseEventRow) => {
+    const params = body.parameters as Array<{ name: string; value: string }>;
+    const val = (n: string) => params.find((p) => p.name === n)?.value;
+    const insertIds = new Set<string>(val("insert_ids") ? (JSON.parse(val("insert_ids")!) as string[]) : []);
+    const allowed = new Set<string>(val("allowed_person_key_hashes") ? (JSON.parse(val("allowed_person_key_hashes")!) as string[]) : []);
+    const cutoff = val("received_before");
+    const trustGuard = String(body.statement).includes("trust < 2");
+    return (
+      row.workspace_id === wsId &&
+      insertIds.has(row.insert_id) &&
+      row.person_key_hashes.every((h) => allowed.has(h)) &&
+      (!trustGuard || row.trust < 2) &&
+      (!cutoff || Date.parse(row.occurred_at) <= Date.parse(cutoff))
+    );
+  };
+
+  // Every warehouse MUST delete the anonymous page view and pixel checkout while preserving ALL Buyer B rows!
+  for (const [label, okDelete, okKeep] of [
+    ["BigQuery", bqCalls.some((c) => evalBq(c, rowAnonPv)) && bqCalls.some((c) => evalBq(c, rowPix551)), bqCalls.every((c) => !evalBq(c, rowBuyerBSrv772) && !evalBq(c, rowBuyerBGuestSrv772) && !evalBq(c, rowBuyerBIdentifiedPixel))],
+    ["Snowflake", sfCalls.some((c) => evalSf(c, rowAnonPv)) && sfCalls.some((c) => evalSf(c, rowPix551)), sfCalls.every((c) => !evalSf(c, rowBuyerBSrv772) && !evalSf(c, rowBuyerBGuestSrv772) && !evalSf(c, rowBuyerBIdentifiedPixel))],
+    ["Databricks", dbxCalls.some((c) => evalDbx(c, rowAnonPv)) && dbxCalls.some((c) => evalDbx(c, rowPix551)), dbxCalls.every((c) => !evalDbx(c, rowBuyerBSrv772) && !evalDbx(c, rowBuyerBGuestSrv772) && !evalDbx(c, rowBuyerBIdentifiedPixel))],
+  ] as const) {
+    assert.equal(okDelete, true, `${label} must delete already-delivered anonymous page view and checkout for order-only redaction`);
+    assert.equal(okKeep, true, `${label} must preserve all Buyer B rows on the shared browser`);
+  }
+  assert.equal((await rows("select 1 from events where event_id = 'purchase_772' and trust = 2")).length, 1, "Postgres must preserve Buyer B's order 772");
+});
+
+it("order-only retry acquiring a verified checkout email merges prior targets and reconciles both scope-keyed and person-keyed privacy_erasure_pending_sinks rows", async (ctx) => {
+  const { t, post, pixel, completed, redact, rows } = await setup(ctx, false);
+  const wsId = String((await rows("select id from workspaces"))[0]!.id);
+  const discoveredEmail = "late-discovered-p2@example.com";
+  const discoveredEmailHash = createHash("sha256").update(discoveredEmail).digest("hex");
+
+  await rows(
+    `insert into destinations (workspace_id, type, name, enabled, config)
+     values
+       ($1::uuid, 'bigquery_sink', 'bq-p2', true, '{"projectId":"acme-analytics","datasetId":"archway","tableId":"events"}'::jsonb),
+       ($1::uuid, 'snowflake_sink', 'sf-p2', true, '{"account":"acme-xy12345","database":"ANALYTICS","schema":"ARCHWAY","table":"EVENTS","warehouse":"COMPUTE_WH"}'::jsonb),
+       ($1::uuid, 'databricks_sink', 'dbx-p2', true, '{"host":"https://dbc-12345678-9abc.cloud.databricks.com","warehouseId":"1234567890abcdef","catalog":"main","schema":"archway","table":"events"}'::jsonb)`,
+    [wsId],
+  );
+
+  // 1. Order-only redaction with anonymous page view + guest order 551.
+  await pixel({ event_id: "p2_anon_pv", event_name: "page_viewed", clientId: "shared_p2_browser", occurred_at: ago(50_000) });
+  await completed("551", { clientId: "shared_p2_browser", occurred_at: ago(40_000) });
+  await post("order-event", {
+    ...store,
+    installationGeneration: 1,
+    topic: "orders/paid",
+    body: JSON.stringify({ id: 551, currency: "USD", total_price: "25.00", processed_at: ago(35_000), checkout_token: "tok-551", line_items: [] }),
+  });
+  const storedPv = (await rows("select payload, trust from events where event_id = 'p2_anon_pv'"))[0]!;
+  const pvInsertId = warehouseInsertId({
+    workspace_id: wsId,
+    source: String((storedPv.payload as Record<string, unknown>).source),
+    event_id: "p2_anon_pv",
+    trust: Number(storedPv.trust),
+  });
+
+  await redact(undefined, ["551"]);
+  const t0 = Date.now() + 1_000;
+  const credentials = {
+    get: async (r: { type: string }): Promise<Record<string, string>> => ({
+      bigquery_sink: { access_token: "ya29.p2_bq_0123456789" },
+      snowflake_sink: { programmatic_access_token: "sf_p2_pat_0123456789" },
+      databricks_sink: { personal_access_token: "dapi_p2_0123456789" },
+    } as Record<string, Record<string, string>>)[r.type] ?? {},
+  };
+  let failBqOnce = true;
+  const bqRetryBodies: Record<string, unknown>[] = [];
+  const whFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    if (url.startsWith("https://bigquery.googleapis.com/")) {
+      if (failBqOnce) {
+        failBqOnce = false;
+        return new Response(JSON.stringify({ error: { code: 400, message: "would affect rows in the streaming buffer" } }), { status: 400 });
+      }
+      bqRetryBodies.push(body);
+      return new Response(JSON.stringify({ jobComplete: true, jobReference: { jobId: "job_p2" }, numDmlAffectedRows: "2" }), { status: 200 });
+    }
+    if (url.startsWith("https://acme-xy12345.snowflakecomputing.com/")) {
+      return new Response(JSON.stringify({ statementHandle: "01b2-p2", stats: { numRowsDeleted: 2 } }), { status: 200 });
+    }
+    if (url.startsWith("https://dbc-12345678-9abc.cloud.databricks.com")) {
+      return new Response(JSON.stringify({ statement_id: "01ef-p2", status: { state: "SUCCEEDED" }, result: { data_array: [["2"]] } }), { status: 200 });
+    }
+    throw new Error(`unexpected warehouse url ${url}`);
+  }) as typeof globalThis.fetch;
+
+  const deps = { ...t.deps, autoWarehouseErasure: true, credentials, fetch: whFetch };
+  // Attempt 1 (order-only): hits BigQuery 400 and persists scope-keyed pending row with 0 person tombstones.
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(t0) }), { done: 0, failed: 1 });
+  assert.equal((await rows("select 1 from privacy_erasure_tombstones where workspace_id = $1::uuid", [wsId])).length, 0);
+  const scopePendingBefore = await rows("select key_hash from privacy_erasure_pending_sinks where workspace_id = $1::uuid", [wsId]);
+  assert.equal(scopePendingBefore.length, 1, "Attempt 1 must persist the scope-keyed pending row");
+
+  // Before retry, a verified checkout contact event on tok-551 arrives carrying the shopper's email!
+  await pixel({
+    event_id: "p2_late_checkout_email",
+    event_name: "checkout_contact_info_submitted",
+    clientId: "shared_p2_browser",
+    occurred_at: new Date(t0 - 10_000).toISOString(),
+    data: { checkout: { token: "tok-551", email: discoveredEmail } },
+  });
+
+  // Attempt 2 (retry): discovers the email, merges prior pvInsertId + new email key, completes all 3 warehouses,
+  // writes the person tombstone, AND reconciles BOTH the scope-keyed AND person-keyed pending rows -> 0 rows left!
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(t0 + 5 * 60_000) }), { done: 1, failed: 0 });
+  assert.equal(
+    (await rows("select 1 from privacy_erasure_tombstones where workspace_id = $1::uuid and person_key_hash = $2", [wsId, erasureHashOf(`em:${discoveredEmailHash}`)])).length,
+    1,
+    "retry must tombstone the newly discovered checkout email",
+  );
+  assert.equal(
+    (await rows("select 1 from privacy_erasure_pending_sinks where workspace_id = $1::uuid", [wsId])).length,
+    0,
+    "retry must delete BOTH the person-keyed row AND the original scope-keyed pending row (zero stranded rows)",
+  );
+  assert.ok(bqRetryBodies.length >= 1);
+  const retryParams = bqRetryBodies[0]!.queryParameters as Array<{ name: string; parameterValue: { arrayValues?: Array<{ value: string }> } }>;
+  const retryInsertIds = retryParams.find((p) => p.name === "insert_ids")?.parameterValue.arrayValues?.map((v) => v.value) ?? [];
+  const retryPersonHashes = retryParams.find((p) => p.name === "person_key_hashes")?.parameterValue.arrayValues?.map((v) => v.value) ?? [];
+  assert.ok(retryInsertIds.includes(pvInsertId), "retry must retain merged prior anonymous page view insert_id");
+  assert.ok(retryPersonHashes.includes(personKeyHash(wsId, `em:${discoveredEmailHash}`)), "retry must include newly discovered email hash");
+});
+
 it("first-pass eraseOrders ClickHouse isolation (P1-2): never emits unguarded event_id DELETE that deletes another buyer's colliding trust-1 pixel purchase_observed row", async (ctx) => {
   const { t, pixel, paid, redact, rows } = await setup(ctx, true);
   const buyerBEmail = "p1-2-other-buyer@example.com";

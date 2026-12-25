@@ -41,7 +41,7 @@ function log(deps: Deps, line: Record<string, unknown>): void {
 }
 
 /** `orderIds` are the orders the buyer's hash named, which the request may not list. */
-type SweepScope = ErasureScope & { before: string; orderIds?: string[]; checkoutIds?: string[]; checkoutRefs?: string[]; latePersonKeys?: string[]; lateEventIds?: string[]; lateEventTargets?: WarehouseEventTarget[] };
+type SweepScope = ErasureScope & { before: string; eventTargets?: WarehouseEventTarget[]; orderIds?: string[]; checkoutIds?: string[]; checkoutRefs?: string[]; latePersonKeys?: string[]; lateEventIds?: string[]; lateEventTargets?: WarehouseEventTarget[] };
 
 const mergeTargets = (...lists: (readonly WarehouseEventTarget[] | undefined)[]): WarehouseEventTarget[] => {
   const byKey = new Map<string, WarehouseEventTarget>();
@@ -74,7 +74,7 @@ const reloadScope = async (deps: Deps, jobId: string): Promise<SweepScope | unde
 };
 
 /** Adds to the job's sealed scope in the transaction that deletes, so a crash cannot lose what was linked to the buyer. */
-const keepScope = (jobId: string) => async (tx: Deps, scope: ErasureScope & { orderIds?: string[]; checkoutIds?: string[]; checkoutRefs?: string[]; latePersonKeys?: string[]; lateEventIds?: string[]; lateEventTargets?: WarehouseEventTarget[] }) => {
+const keepScope = (jobId: string) => async (tx: Deps, scope: ErasureScope & { eventTargets?: WarehouseEventTarget[]; orderIds?: string[]; checkoutIds?: string[]; checkoutRefs?: string[]; latePersonKeys?: string[]; lateEventIds?: string[]; lateEventTargets?: WarehouseEventTarget[] }) => {
   const [row] = await tx.db.select({ sealed: shopifyErasures.scopeSealed }).from(shopifyErasures)
     .where(eq(shopifyErasures.id, jobId)).for("update");
   if (!row) return;
@@ -82,6 +82,7 @@ const keepScope = (jobId: string) => async (tx: Deps, scope: ErasureScope & { or
   const merged: SweepScope = {
     personKeys: [...new Set([...(kept?.personKeys ?? []), ...scope.personKeys])],
     eventIds: [...new Set([...(kept?.eventIds ?? []), ...scope.eventIds])],
+    eventTargets: mergeTargets(kept?.eventTargets, scope.eventTargets),
     orderIds: [...new Set([...(kept?.orderIds ?? []), ...(scope.orderIds ?? [])])],
     checkoutIds: [...new Set([...(kept?.checkoutIds ?? []), ...(scope.checkoutIds ?? [])])],
     checkoutRefs: [...new Set([...(kept?.checkoutRefs ?? []), ...(scope.checkoutRefs ?? [])])],
@@ -157,7 +158,19 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
     }
     const sealedBrowsers = [...new Set(personKeys.filter((k) => k.startsWith("iid:")))];
     const pendingLateKeys = [...new Set([...(initialScope?.latePersonKeys ?? []), ...(afterSweep?.latePersonKeys ?? []), ...(afterBrowsers?.latePersonKeys ?? []), ...lateKeysFromRun])];
-    const pendingLateTargets = mergeTargets(initialScope?.lateEventTargets, afterSweep?.lateEventTargets, afterBrowsers?.lateEventTargets, lateTargetsFromRun);
+    // When automatic warehouse erasure is enabled, also re-sweep first-pass browser targets (`trust < 2`) on Pass 2
+    // bounded by `before: receivedBefore` so an in-flight worker delivery landing between Pass 1 and Pass 2 is erased too.
+    const pass1WarehouseBrowserTargets = deps.autoWarehouseErasure
+      ? mergeTargets(initialScope?.eventTargets, afterSweep?.eventTargets, afterBrowsers?.eventTargets)
+        .filter((t) => typeof t.trust === "number" && t.trust < 2 && Boolean(t.insertId))
+      : [];
+    const pendingLateTargets = mergeTargets(
+      initialScope?.lateEventTargets,
+      afterSweep?.lateEventTargets,
+      afterBrowsers?.lateEventTargets,
+      lateTargetsFromRun,
+      pass1WarehouseBrowserTargets,
+    );
     const targetedEventIdSet = new Set(pendingLateTargets.map((t) => t.eventId));
     const pendingBareLateEventIds = [...new Set([...(initialScope?.lateEventIds ?? []), ...(afterSweep?.lateEventIds ?? []), ...(afterBrowsers?.lateEventIds ?? []), ...lateEventIdsFromRun])]
       .filter((id) => !targetedEventIdSet.has(id));
@@ -231,13 +244,27 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
   if (discoveredDuringOrders.browsers.length > 0) {
     await eraseBrowserVisits(deps, job.workspaceId, discoveredDuringOrders.browsers, record);
   }
+  // Reload durable scope_sealed so first-pass provenance targets and browsers deleted by `eraseAnonymousVisits`,
+  // `eraseOrders`, and `eraseBrowserVisits` are ALWAYS processed through `erasePerson` -> `privacy_erasure_pending_sinks`
+  // -> automatic warehouse erasure, even for order-only redactions with empty customer identity and zero late arrivals.
+  const pass1Scope = await reloadScope(deps, job.id);
   const finalExtraKeys = [...new Set([...extraKeys, ...discoveredDuringOrders.personKeys])];
-  const pass1Browsers = [...new Set([...initialBrowsers, ...discoveredDuringOrders.browsers])];
-  if (Object.values(subject).some(Boolean) || finalExtraKeys.length > 0) {
+  const pass1Browsers = [...new Set([
+    ...initialBrowsers,
+    ...discoveredDuringOrders.browsers,
+    ...(pass1Scope?.personKeys ?? []).filter((k) => k.startsWith("iid:")),
+  ])];
+  const pass1Targets = mergeTargets(priorScope?.eventTargets, pass1Scope?.eventTargets);
+  const pass1TargetedIds = new Set(pass1Targets.map((t) => t.eventId));
+  const pass1BareEventIds = [...new Set([...(priorScope?.eventIds ?? []), ...(pass1Scope?.eventIds ?? [])])]
+    .filter((id) => !pass1TargetedIds.has(id));
+  if (Object.values(subject).some(Boolean) || finalExtraKeys.length > 0 || pass1Targets.length > 0 || pass1BareEventIds.length > 0) {
     const erased = await erasePerson(deps, job.workspaceId, subject, "shopify:customers/redact", record, {
       keepOtherPeople: true,
       extraKeys: finalExtraKeys,
       extraBrowserKeys: pass1Browsers,
+      extraEventIds: pass1BareEventIds,
+      extraEventTargets: pass1Targets,
       pendingSinkKey: `shopify_erasure:${job.id}`,
     });
     if (erased.status !== "completed") throw new Error("shopify_customer_erasure_incomplete");
