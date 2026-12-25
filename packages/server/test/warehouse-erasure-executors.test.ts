@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
+import { createServer } from "node:http";
+import type { IncomingHttpHeaders } from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, it } from "node:test";
 import {
   bigQueryErasureSql, bigQuerySinkAdapter, databricksErasureSql, databricksSinkAdapter, snowflakeErasureSql, snowflakeSinkAdapter, verifyDatabricksErasureReceipt, verifyErasureReceipt,
@@ -504,5 +507,238 @@ describe("workspace warehouse erasure runner", () => {
     assert.ok(verifyErasureReceipt(result["snowflake_sink:d_sf"]!.receipt!.receipt as WarehouseErasureReceipt));
     assert.ok(verifyDatabricksErasureReceipt(result["databricks_sink:d_dbx"]!.receipt!.receipt as DatabricksErasureReceipt));
     assert.equal((result["bigquery_sink:d_bq"]!.receipt!.receipt as WarehouseErasureReceipt).event_id_hashes?.length, 2);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+type TwinRequest = { method: string; path: string; headers: IncomingHttpHeaders; body: string; json: Record<string, unknown> | undefined };
+type TwinReply = { status: number; body: unknown };
+
+/**
+ * A real HTTP server on 127.0.0.1, and a fetch that sends each request to it over TCP with the global fetch. Only the scheme and authority
+ * change: path, query, method, headers and body go as the executor wrote them. `upstreams` keeps the host each request was meant for.
+ */
+async function digitalTwin(route: (req: TwinRequest) => TwinReply) {
+  const requests: TwinRequest[] = [];
+  const upstreams: string[] = [];
+  const server = createServer((req, res) => {
+    const parts: Buffer[] = [];
+    req.on("data", (part: Buffer) => parts.push(part));
+    req.on("end", () => {
+      const body = Buffer.concat(parts).toString("utf8");
+      let parsed: Record<string, unknown> | undefined;
+      try { parsed = JSON.parse(body) as Record<string, unknown>; } catch { parsed = undefined; }
+      const r: TwinRequest = { method: req.method ?? "", path: req.url ?? "", headers: req.headers, body, json: parsed };
+      requests.push(r);
+      const reply = route(r);
+      res.writeHead(reply.status, { "content-type": "application/json" }).end(JSON.stringify(reply.body));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const original = new URL(input instanceof Request ? input.url : String(input));
+    upstreams.push(original.host);
+    const target = `http://127.0.0.1:${port}${original.pathname}${original.search}`;
+    return input instanceof Request ? globalThis.fetch(new Request(target, input), init) : globalThis.fetch(target, init);
+  }) as typeof globalThis.fetch;
+  const close = () => new Promise<void>((resolve, reject) => {
+    server.closeAllConnections();
+    server.close((e) => (e ? reject(e) : resolve()));
+  });
+  return { fetch, requests, upstreams, close };
+}
+
+const notFound: TwinReply = { status: 404, body: { error: "no_route" } };
+const loopEventIds = (n: number) => Array.from({ length: n }, (_, i) => `evt_loop_${String(i).padStart(5, "0")}`);
+type AnyReceipt = WarehouseErasureReceipt | DatabricksErasureReceipt;
+
+/** The receipt of a chunked erasure: the whole erasure's receipt, then each statement's, all verified and holding hashes only. */
+function assertChunked(r: WarehouseErasureExecutionReceipt | undefined, want: { receipt: AnyReceipt; chunkReceipts: AnyReceipt[]; verify: (r: AnyReceipt) => boolean; secrets: string[] }) {
+  assert.ok(r, "a receipt");
+  assert.ok(want.verify(r.receipt), "the whole erasure's receipt verifies");
+  assert.deepEqual(r.receipt, want.receipt);
+  assert.equal(r.chunkCount, want.chunkReceipts.length);
+  assert.deepEqual(r.chunkReceipts, want.chunkReceipts);
+  for (const c of r.chunkReceipts!) {
+    assert.ok(want.verify(c), "each chunk's receipt verifies");
+    assert.equal(c.requested_at, r.receipt.requested_at, "one requested_at per erasure");
+  }
+  assert.deepEqual(r.chunkReceipts!.map((c) => c.person_key_hashes.length), [r.receipt.person_key_hashes.length, 0], "person keys go in the first statement only");
+  assertNoSecrets(JSON.stringify(r), want.secrets);
+}
+
+describe("loopback HTTP digital-twin E2E", () => {
+  it("BigQuery: 1,250 event ids run as two jobs.query DELETEs, each polled over real HTTP, under one verified receipt", async () => {
+    const TOKEN = "ya29.bq_loopback_token_0123456789";
+    const rows: Record<string, string> = { job_loop_1: "7", job_loop_2: "3" };
+    let posts = 0;
+    const twin = await digitalTwin((r) => {
+      if (r.method === "POST" && r.path === "/bigquery/v2/projects/acme-analytics/queries") {
+        return { status: 200, body: { jobComplete: false, jobReference: { projectId: "acme-analytics", jobId: `job_loop_${++posts}`, location: "US" } } };
+      }
+      const poll = /^\/bigquery\/v2\/projects\/acme-analytics\/queries\/(job_loop_\d)\?location=US&timeoutMs=10000&maxResults=0$/.exec(r.path);
+      if (r.method === "GET" && poll) return { status: 200, body: { jobComplete: true, jobReference: { jobId: poll[1] }, numDmlAffectedRows: rows[poll[1]!] } };
+      return notFound;
+    });
+    try {
+      const ids = loopEventIds(1250);
+      let receipt: WarehouseErasureExecutionReceipt | undefined;
+      await erase(createBigQueryErasureSink({ destinationId: "dest_bq", workspaceId: WS, config: BQ_CONFIG, credentials: { access_token: TOKEN }, fetch: twin.fetch, ...timing().runtime, onReceipt: (r) => { receipt = r; } }), { eventIds: ids });
+
+      const queries = "/bigquery/v2/projects/acme-analytics/queries";
+      assert.deepEqual(twin.requests.map((r) => `${r.method} ${r.path}`), [
+        `POST ${queries}`, `GET ${queries}/job_loop_1?location=US&timeoutMs=10000&maxResults=0`,
+        `POST ${queries}`, `GET ${queries}/job_loop_2?location=US&timeoutMs=10000&maxResults=0`,
+      ]);
+      assert.deepEqual(twin.upstreams, Array(4).fill("bigquery.googleapis.com"));
+      for (const r of twin.requests) assert.equal(r.headers.authorization, `Bearer ${TOKEN}`);
+      const first = bigQueryErasureSql("acme-analytics", "archway", "events", WS, KEYS, NOW, ids.slice(0, 1000));
+      const second = bigQueryErasureSql("acme-analytics", "archway", "events", WS, [], NOW, ids.slice(1000));
+      const [post1, , post2] = twin.requests;
+      assert.deepEqual(post1!.json, { query: first.sql, useLegacySql: false, parameterMode: "NAMED", queryParameters: first.params, timeoutMs: 10_000 });
+      assert.deepEqual(post2!.json, { query: second.sql, useLegacySql: false, parameterMode: "NAMED", queryParameters: second.params, timeoutMs: 10_000 });
+      type Param = { name: string; parameterValue: { arrayValues?: unknown[] } };
+      const params = (r: TwinRequest) => r.json!.queryParameters as Param[];
+      assert.deepEqual(params(post1!).map((p) => p.name), ["workspace_id", "person_key_hashes", "event_ids"]);
+      assert.deepEqual(params(post2!).map((p) => p.name), ["workspace_id", "event_ids"]);
+      assert.equal(params(post1!).find((p) => p.name === "event_ids")!.parameterValue.arrayValues!.length, 1000);
+      assert.equal(params(post2!).find((p) => p.name === "event_ids")!.parameterValue.arrayValues!.length, 250);
+
+      assertChunked(receipt, {
+        receipt: bigQueryErasureSql("acme-analytics", "archway", "events", WS, KEYS, NOW, ids).receipt,
+        chunkReceipts: [first.receipt, second.receipt],
+        verify: (r) => verifyErasureReceipt(r as WarehouseErasureReceipt),
+        secrets: [TOKEN, ...KEYS, ids[0]!, ids[1249]!],
+      });
+      assert.equal(receipt!.receipt.event_id_hashes!.length, 1250);
+      assert.deepEqual(receipt!.chunkReceipts!.map((c) => c.event_id_hashes!.length), [1000, 250]);
+      assert.deepEqual(receipt!.jobIds, ["job_loop_1", "job_loop_2"]);
+      assert.equal(receipt!.jobId, "job_loop_1");
+      assert.equal(receipt!.statementIds, undefined);
+      assert.equal(receipt!.rowsDeleted, 10);
+    } finally {
+      await twin.close();
+    }
+  });
+
+  it("BigQuery: exactly 1,000 event ids run as one statement whose receipt has no chunk fields", async () => {
+    const twin = await digitalTwin((r) => (r.method === "POST" ? { status: 200, body: { jobComplete: true, jobReference: { jobId: "job_single" }, numDmlAffectedRows: "4" } } : notFound));
+    try {
+      const ids = loopEventIds(1000);
+      let receipt: WarehouseErasureExecutionReceipt | undefined;
+      await erase(createBigQueryErasureSink({ destinationId: "dest_bq", config: BQ_CONFIG, credentials: { access_token: "ya29.bq_loopback_single_0123456789" }, fetch: twin.fetch, ...timing().runtime, onReceipt: (r) => { receipt = r; } }), { eventIds: ids });
+      assert.equal(twin.requests.length, 1);
+      assert.deepEqual(Object.keys(receipt!).sort(), ["destinationId", "executedAt", "jobId", "receipt", "rowsDeleted", "sink"]);
+      assert.deepEqual(receipt!.receipt, bigQueryErasureSql("acme-analytics", "archway", "events", WS, KEYS, NOW, ids).receipt);
+    } finally {
+      await twin.close();
+    }
+  });
+
+  it("Snowflake: 1,050 event ids run as two SQL API statements, 202 then 200 over real HTTP, under one verified receipt", async () => {
+    const PAT = "sf_pat_loopback_0123456789abcdef";
+    const handle = (n: number) => `01b2c3d4-0000-2222-0000-00000000000${n}`;
+    const rows: Record<string, number> = { [handle(1)]: 6, [handle(2)]: 1 };
+    let posts = 0;
+    const twin = await digitalTwin((r) => {
+      if (r.method === "POST" && r.path === "/api/v2/statements") return { status: 202, body: { code: "333334", message: "Asynchronous execution in progress.", statementHandle: handle(++posts) } };
+      const poll = /^\/api\/v2\/statements\/([0-9a-f-]+)$/.exec(r.path);
+      if (r.method === "GET" && poll && rows[poll[1]!] !== undefined) return { status: 200, body: { code: "090001", statementHandle: poll[1], stats: { numRowsDeleted: rows[poll[1]!] } } };
+      return notFound;
+    });
+    try {
+      const ids = loopEventIds(1050);
+      let receipt: WarehouseErasureExecutionReceipt | undefined;
+      await erase(createSnowflakeErasureSink({ destinationId: "dest_sf", workspaceId: WS, config: SF_CONFIG, credentials: { programmatic_access_token: PAT }, fetch: twin.fetch, ...timing().runtime, onReceipt: (r) => { receipt = r; } }), { eventIds: ids });
+
+      assert.deepEqual(twin.requests.map((r) => `${r.method} ${r.path}`), [
+        "POST /api/v2/statements", `GET /api/v2/statements/${handle(1)}`, "POST /api/v2/statements", `GET /api/v2/statements/${handle(2)}`,
+      ]);
+      assert.deepEqual(twin.upstreams, Array(4).fill("acme-xy12345.snowflakecomputing.com"));
+      for (const r of twin.requests) {
+        assert.equal(r.headers.authorization, `Bearer ${PAT}`);
+        assert.equal(r.headers["x-snowflake-authorization-token-type"], "PROGRAMMATIC_ACCESS_TOKEN");
+      }
+      const first = snowflakeErasureSql("ANALYTICS", "ARCHWAY", "EVENTS", WS, KEYS, NOW, ids.slice(0, 1000));
+      const second = snowflakeErasureSql("ANALYTICS", "ARCHWAY", "EVENTS", WS, [], NOW, ids.slice(1000));
+      const statement = (e: typeof first) => ({
+        statement: e.sql, bindings: e.params, database: "ANALYTICS", schema: "ARCHWAY", warehouse: "LOAD_WH", role: "ARCHWAY_ERASER", timeout: 60, parameters: { MULTI_STATEMENT_COUNT: "1" },
+      });
+      const [post1, , post2] = twin.requests;
+      assert.deepEqual(post1!.json, statement(first));
+      assert.deepEqual(post2!.json, statement(second));
+      const bindings = (r: TwinRequest) => r.json!.bindings as Record<string, { type: string; value: string }>;
+      assert.deepEqual(Object.keys(bindings(post1!)), ["1", "2", "3"]);
+      assert.deepEqual(Object.keys(bindings(post2!)), ["1", "2"]);
+      assert.equal(bindings(post1!)["1"]!.value, WS);
+      assert.equal((JSON.parse(bindings(post1!)["3"]!.value) as string[]).length, 1000);
+      assert.equal((JSON.parse(bindings(post2!)["2"]!.value) as string[]).length, 50);
+
+      assertChunked(receipt, {
+        receipt: snowflakeErasureSql("ANALYTICS", "ARCHWAY", "EVENTS", WS, KEYS, NOW, ids).receipt,
+        chunkReceipts: [first.receipt, second.receipt],
+        verify: (r) => verifyErasureReceipt(r as WarehouseErasureReceipt),
+        secrets: [PAT, ...KEYS, ids[0]!, ids[1049]!],
+      });
+      assert.equal(receipt!.receipt.event_id_hashes!.length, 1050);
+      assert.deepEqual(receipt!.statementIds, [handle(1), handle(2)]);
+      assert.equal(receipt!.statementId, handle(1));
+      assert.equal(receipt!.jobIds, undefined);
+      assert.equal(receipt!.rowsDeleted, 7);
+    } finally {
+      await twin.close();
+    }
+  });
+
+  it("Databricks: 1,100 event ids run as two statements, PENDING then SUCCEEDED over real HTTP, under one verified receipt", async () => {
+    const PAT = "dapi_loopback_0123456789abcdef";
+    const rows: Record<string, string> = { "01ef-loop-0001": "8", "01ef-loop-0002": "2" };
+    let posts = 0;
+    const twin = await digitalTwin((r) => {
+      if (r.method === "POST" && r.path === "/api/2.0/sql/statements") return { status: 200, body: { statement_id: `01ef-loop-000${++posts}`, status: { state: "PENDING" } } };
+      const poll = /^\/api\/2\.0\/sql\/statements\/(01ef-loop-\d{4})$/.exec(r.path);
+      if (r.method === "GET" && poll) return { status: 200, body: { statement_id: poll[1], status: { state: "SUCCEEDED" }, result: { data_array: [[rows[poll[1]!]]] } } };
+      return notFound;
+    });
+    try {
+      const ids = loopEventIds(1100);
+      let receipt: WarehouseErasureExecutionReceipt | undefined;
+      await erase(createDatabricksErasureSink({ destinationId: "dest_dbx", workspaceId: WS, config: DBX_CONFIG, credentials: { personal_access_token: PAT }, fetch: twin.fetch, ...timing().runtime, onReceipt: (r) => { receipt = r; } }), { eventIds: ids });
+
+      assert.deepEqual(twin.requests.map((r) => `${r.method} ${r.path}`), [
+        "POST /api/2.0/sql/statements", "GET /api/2.0/sql/statements/01ef-loop-0001", "POST /api/2.0/sql/statements", "GET /api/2.0/sql/statements/01ef-loop-0002",
+      ]);
+      assert.deepEqual(twin.upstreams, Array(4).fill(new URL(DBX_HOST).host));
+      for (const r of twin.requests) assert.equal(r.headers.authorization, `Bearer ${PAT}`);
+      const table = { catalog: "main", schema: "archway", table: "events" };
+      const first = databricksErasureSql(table, WS, KEYS, NOW, ids.slice(0, 1000));
+      const second = databricksErasureSql(table, WS, [], NOW, ids.slice(1000));
+      const statement = (e: typeof first) => ({
+        statement: e.sql, warehouse_id: "1234567890abcdef", catalog: "main", schema: "archway", parameters: e.parameters, wait_timeout: "30s", on_wait_timeout: "CONTINUE",
+      });
+      const [post1, , post2] = twin.requests;
+      assert.deepEqual(post1!.json, statement(first));
+      assert.deepEqual(post2!.json, statement(second));
+      const parameters = (r: TwinRequest) => r.json!.parameters as { name: string; value: string }[];
+      assert.deepEqual(parameters(post1!).map((p) => p.name), ["workspace_id", "person_key_hashes", "event_ids"]);
+      assert.deepEqual(parameters(post2!).map((p) => p.name), ["workspace_id", "event_ids"]);
+      assert.equal((JSON.parse(parameters(post1!).find((p) => p.name === "event_ids")!.value) as string[]).length, 1000);
+      assert.equal((JSON.parse(parameters(post2!).find((p) => p.name === "event_ids")!.value) as string[]).length, 100);
+
+      assertChunked(receipt, {
+        receipt: databricksErasureSql(table, WS, KEYS, NOW, ids).receipt,
+        chunkReceipts: [first.receipt, second.receipt],
+        verify: (r) => verifyDatabricksErasureReceipt(r as DatabricksErasureReceipt),
+        secrets: [PAT, ...KEYS, ids[0]!, ids[1099]!],
+      });
+      assert.equal(receipt!.receipt.event_id_hashes!.length, 1100);
+      assert.deepEqual(receipt!.statementIds, ["01ef-loop-0001", "01ef-loop-0002"]);
+      assert.equal(receipt!.statementId, "01ef-loop-0001");
+      assert.equal(receipt!.rowsDeleted, 10);
+    } finally {
+      await twin.close();
+    }
   });
 });

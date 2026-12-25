@@ -84,6 +84,25 @@ The options are:
 
 `receipt` holds hashes only, so it can be logged and kept. `rowsDeleted` is set when the warehouse reports it: BigQuery `numDmlAffectedRows`, Snowflake `stats.numRowsDeleted`, or the Databricks result row.
 
+### More than 1,000 event ids
+
+One statement binds at most 1,000 event ids. A longer list runs as one statement per 1,000, one after another. The person keys go in the first statement only. An erasure of 1,000 event ids or fewer runs one statement, and its receipt has exactly the fields above.
+
+With more than one statement, the receipt changes like this:
+
+```ts
+{ sink, destinationId, receipt, chunkCount, chunkReceipts, jobIds? | statementIds?, jobId? | statementId?, rowsDeleted?, executedAt }
+```
+
+- `receipt` covers every person key and every event id. `receipt.event_id_hashes.length` equals the number of event ids. It is built and verified before the first statement runs. Its `statement_sha256` is the hash of the DELETE for the whole list, which is never sent as one statement.
+- `chunkCount` is the number of statements that ran.
+- `chunkReceipts` holds each statement's verified receipt, in the order they ran. Each `statement_sha256` matches the statement that was sent.
+- `jobIds` (BigQuery) or `statementIds` (Snowflake, Databricks) holds every id, in the order the statements ran. These lists are the full record. `jobId` and `statementId` keep the first statement's id.
+- `rowsDeleted` is the sum over the statements that reported a count.
+- Every receipt from one erasure shares one `requested_at`.
+
+If a later statement fails, the erasure throws and `onReceipt` is not called. The statements that already ran stay done. Running the erasure again is safe.
+
 ```ts
 createWorkspaceWarehouseErasureRunner({ credentials, ...runtime })
   ({ workspaceId, destinations, personKeys, eventIds?, keepOtherPeople? }) => Promise<Record<string, { ok, error?, receipt? }>>
@@ -107,4 +126,4 @@ Set `CONNECTIONS_AUTO_WAREHOUSE_ERASURE=1` (mapped to `deps.autoWarehouseErasure
 - **Receipt persistence.** `lifecycle.ts` records per-sink `ok`/`error` status in `erasure_receipts.sinks`; individual `WarehouseErasureExecutionReceipt` payloads are delivered to `onReceipt` when calling an executor directly and are not yet stored as separate database columns by `lifecycle.ts`.
 - **Workspace erasure.** There is no `eraseWorkspace`, because no sink helper deletes a whole workspace. A workspace erasure stays blocked on these sinks.
 - **Object storage.** `object_storage_sink` objects (NDJSON or Parquet) are not rewritten; `lifecycle.ts` continues to report `object_storage_rewrite_pending`.
-- **Live warehouses.** The vendor APIs are tested against scripted responses, not live warehouses.
+- **Live warehouses.** The vendor APIs are tested against scripted responses and against local HTTP servers on `127.0.0.1` that copy each API's routes and answers (`loopback HTTP digital-twin E2E` in `packages/server/test/warehouse-erasure-executors.test.ts`). They are not tested against live warehouses.
