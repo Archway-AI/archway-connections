@@ -225,6 +225,9 @@ function StudioWorkspaceFrame({
       { id: "profiles", label: "Profiles", href: "/profiles", icon: "people" },
       { id: "schemas", label: "Schemas", href: "/schemas", icon: "check" },
       { id: "audiences", label: "Audiences", href: "/audiences", icon: "pie" },
+      { id: "objects", label: "Objects", href: "/objects", icon: "box" },
+      { id: "suppressions", label: "Suppressions", href: "/suppressions", icon: "warning" },
+      { id: "metrics", label: "Metrics", href: "/metrics", icon: "trend" },
       { id: "syncs", label: "Warehouse syncs", href: "/syncs", icon: "refresh" },
     ];
   }, [overview]);

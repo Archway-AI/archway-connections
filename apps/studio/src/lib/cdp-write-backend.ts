@@ -1,0 +1,729 @@
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  normalizeUuidLower,
+  type ConsoleOidcVerifier,
+  type EnvRecord,
+  type OperatorPrincipal,
+} from "@archwayai/connections-server";
+import {
+  buildMetricsCatalog,
+  MAX_AUDIT_REASON_CHARS,
+  STUDIO_AUDIT_REASON_HEADER,
+  STUDIO_CSRF_HEADER,
+  STUDIO_IDEMPOTENCY_HEADER,
+  type CohortSyncsResponse,
+  type MetricSampleEvent,
+  type ObjectTypesResponse,
+  type StudioCsrfResponse,
+} from "./cdp-types.ts";
+import { BodyTooLargeError, readBoundedText, validateSameOriginPostRequest } from "./oidc-server.ts";
+import {
+  authorizeStudioRequest,
+  fetchConnectionsBackendJson,
+  MAX_BACKEND_RESPONSE_BYTES,
+  STUDIO_NO_STORE_HEADERS,
+  studioErrorResponse,
+  studioJsonResponse,
+  type AuthorizedStudioContext,
+} from "./studio-backend.ts";
+
+// ---- Route registry -------------------------------------------------------------------------------------------------
+
+type HttpMethod = "POST" | "PATCH" | "DELETE";
+type BodyKind = "none" | "json" | "csv" | "json_or_csv";
+type ParamName = "syncId" | "profileId" | "slug";
+
+const OBJECT_SLUG_RE = /^[a-z][a-z0-9_]{0,62}$/;
+
+const PARAM_VALIDATORS: Record<ParamName, (raw: string) => string | null> = {
+  syncId: normalizeUuidLower,
+  profileId: normalizeUuidLower,
+  slug: (raw) => (OBJECT_SLUG_RE.test(raw) ? raw : null),
+};
+
+const KIB = 1024;
+const MIB = 1024 * KIB;
+
+export interface CdpWriteSpec {
+  readonly method: HttpMethod;
+  readonly params: readonly ParamName[];
+  readonly backendPath: (params: Readonly<Record<string, string>>) => string;
+  readonly body: BodyKind;
+  readonly maxBodyBytes: number;
+  readonly requireReason: boolean;
+  readonly forwardReason: boolean;
+  readonly query: readonly string[];
+}
+
+function spec(
+  method: HttpMethod,
+  backendPath: CdpWriteSpec["backendPath"],
+  overrides: Partial<Omit<CdpWriteSpec, "method" | "backendPath">> = {},
+): CdpWriteSpec {
+  return {
+    method,
+    backendPath,
+    params: [],
+    body: "json",
+    maxBodyBytes: 256 * KIB,
+    requireReason: false,
+    forwardReason: false,
+    query: [],
+    ...overrides,
+  };
+}
+
+export const CDP_WRITE_ROUTES = {
+  syncCreate: spec("POST", () => "/cdp/audience-syncs"),
+  syncUpdate: spec("PATCH", (p) => `/cdp/audience-syncs/${p["syncId"]}`, { params: ["syncId"] }),
+  syncDelete: spec("DELETE", (p) => `/cdp/audience-syncs/${p["syncId"]}`, {
+    params: ["syncId"],
+    body: "none",
+    requireReason: true,
+  }),
+  syncRun: spec("POST", (p) => `/cdp/audience-syncs/${p["syncId"]}/run`, {
+    params: ["syncId"],
+    body: "none",
+  }),
+  objectTypeUpsert: spec("POST", () => "/cdp/objects/types"),
+  objectRecordsUpsert: spec("POST", (p) => `/cdp/objects/${p["slug"]}/records`, {
+    params: ["slug"],
+    maxBodyBytes: 2 * MIB,
+  }),
+  profilePatch: spec("PATCH", (p) => `/cdp/profiles/${p["profileId"]}`, {
+    params: ["profileId"],
+    requireReason: true,
+  }),
+  profileMerge: spec("POST", () => "/cdp/profiles/merge", { requireReason: true }),
+  profileSplit: spec("POST", (p) => `/cdp/profiles/${p["profileId"]}/split`, {
+    params: ["profileId"],
+    requireReason: true,
+    forwardReason: true,
+  }),
+  profileImport: spec("POST", () => "/cdp/profiles/import-csv", {
+    body: "csv",
+    maxBodyBytes: 8 * MIB,
+    query: ["source", "default_email_consent", "default_sms_consent"],
+  }),
+  suppressionsBulk: spec("POST", () => "/cdp/suppressions/bulk", {
+    body: "json_or_csv",
+    maxBodyBytes: 8 * MIB,
+    requireReason: true,
+    forwardReason: true,
+    query: ["channel", "source"],
+  }),
+  suppressionsRemove: spec("DELETE", () => "/cdp/suppressions", {
+    requireReason: true,
+    forwardReason: true,
+  }),
+  metricSegment: spec("POST", () => "/cdp/audiences"),
+} as const satisfies Record<string, CdpWriteSpec>;
+
+export type CdpWriteAction = keyof typeof CDP_WRITE_ROUTES;
+
+// ---- Roles, CSRF, audit ---------------------------------------------------------------------------------------------
+
+export function canWriteStudio(
+  principal: Pick<OperatorPrincipal, "actorKind" | "orgRole" | "localRole">,
+): boolean {
+  return (
+    principal.localRole === "operator" &&
+    principal.actorKind === "person" &&
+    (principal.orgRole === "owner" || principal.orgRole === "admin")
+  );
+}
+
+let processCsrfSecret: string | null = null;
+
+function resolveCsrfSecret(env: EnvRecord): string | null {
+  const configured = env["STUDIO_CSRF_SECRET"]?.trim() ?? "";
+  if (configured.length >= 32) return configured;
+  if (env["NODE_ENV"] === "production") return null;
+  processCsrfSecret ??= randomBytes(32).toString("hex");
+  return processCsrfSecret;
+}
+
+/** Null when no secret is configured in production. */
+export function studioCsrfToken(bearerToken: string, env: EnvRecord = process.env): string | null {
+  const secret = resolveCsrfSecret(env);
+  if (!secret) return null;
+  const tokenDigest = createHash("sha256").update(bearerToken).digest("hex");
+  return createHmac("sha256", secret).update(`studio-csrf/v1\n${tokenDigest}`).digest("base64url");
+}
+
+function csrfMatches(presented: string | null, expected: string): boolean {
+  if (!presented) return false;
+  const a = Buffer.from(presented);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export interface StudioAuditRecord {
+  readonly at: string;
+  readonly action: string;
+  readonly actor: string;
+  readonly org_id: string;
+  readonly workspace_id: string;
+  readonly method: string;
+  readonly backend_path: string | null;
+  readonly status: number;
+  readonly reason: string | null;
+}
+
+export type StudioAuditSink = (record: StudioAuditRecord) => void;
+
+const defaultAuditSink: StudioAuditSink = (record) => {
+  process.stdout.write(`[studio-audit] ${JSON.stringify(record)}\n`);
+};
+
+export interface CdpHandlerOptions {
+  readonly env?: EnvRecord | undefined;
+  readonly verifier?: ConsoleOidcVerifier | undefined;
+  readonly fetchImpl?: typeof fetch | undefined;
+  readonly auditSink?: StudioAuditSink | undefined;
+}
+
+// ---- Backend target -------------------------------------------------------------------------------------------------
+
+const WRITE_TIMEOUT_MS = 30_000;
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$/;
+
+type BackendTarget =
+  | { readonly ok: true; readonly baseUrl: string; readonly authorization: string }
+  | { readonly ok: false; readonly error: string };
+
+function resolveBackendTarget(env: EnvRecord, token: string): BackendTarget {
+  const unconfigured = { ok: false, error: "connections_api_unconfigured" } as const;
+  const rawBase = env["CONNECTIONS_API_URL"]?.trim() ?? "";
+  if (!rawBase) return unconfigured;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawBase);
+  } catch {
+    return unconfigured;
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return unconfigured;
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return unconfigured;
+  if (parsed.protocol === "http:" && env["NODE_ENV"] === "production") {
+    const isLoopback =
+      parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]";
+    if (!isLoopback && env["CONNECTIONS_API_ALLOW_INSECURE_HTTP"]?.trim() !== "true") {
+      return unconfigured;
+    }
+  }
+  const baseUrl = rawBase.replace(/\/+$/, "");
+  if (env["CONNECTIONS_BACKEND_AUTH_MODE"]?.trim().toLowerCase() === "oidc") {
+    return { ok: true, baseUrl, authorization: `Bearer ${token}` };
+  }
+  const adminKey = env["CONNECTIONS_ADMIN_KEY"]?.trim();
+  if (adminKey) return { ok: true, baseUrl, authorization: `Bearer ${adminKey}` };
+  return { ok: false, error: "connections_backend_auth_unconfigured" };
+}
+
+function backendUrl(
+  target: { readonly baseUrl: string },
+  workspaceId: string,
+  path: string,
+  query: ReadonlyMap<string, string>,
+): string {
+  const url = new URL(`${target.baseUrl}/admin/v1/workspaces/${encodeURIComponent(workspaceId)}${path}`);
+  for (const [key, value] of query) url.searchParams.set(key, value);
+  return url.toString();
+}
+
+// ---- Request parsing ------------------------------------------------------------------------------------------------
+
+function parseMediaType(header: string | null): { type: string; charset: string | null } | null {
+  if (!header) return null;
+  const [rawType, ...rawParams] = header.split(";");
+  const type = rawType?.trim().toLowerCase() ?? "";
+  if (!type) return null;
+  let charset: string | null = null;
+  for (const param of rawParams) {
+    const [name, value] = param.split("=");
+    if (name?.trim().toLowerCase() === "charset") {
+      charset = (value ?? "").trim().replace(/^"|"$/g, "").toLowerCase();
+    }
+  }
+  return { type, charset };
+}
+
+type ParsedBodyKind = "json" | "csv" | "none";
+
+function resolveBodyKind(
+  kind: BodyKind,
+  contentType: string | null,
+): { readonly ok: true; readonly kind: ParsedBodyKind } | { readonly ok: false } {
+  if (kind === "none") return { ok: true, kind: "none" };
+  const media = parseMediaType(contentType);
+  if (!media) return { ok: false };
+  const isJson = media.type === "application/json";
+  const isCsv = media.type === "text/csv" && (media.charset === null || media.charset === "utf-8");
+  if (isJson && (kind === "json" || kind === "json_or_csv")) return { ok: true, kind: "json" };
+  if (isCsv && (kind === "csv" || kind === "json_or_csv")) return { ok: true, kind: "csv" };
+  return { ok: false };
+}
+
+function decodeAuditReason(
+  header: string | null,
+): { readonly ok: true; readonly reason: string } | { readonly ok: false; readonly error: string } {
+  if (header === null) return { ok: false, error: "audit_reason_required" };
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(header);
+  } catch {
+    return { ok: false, error: "audit_reason_invalid" };
+  }
+  if ([...decoded].some((ch) => ch.charCodeAt(0) < 0x20 || ch.charCodeAt(0) === 0x7f)) {
+    return { ok: false, error: "audit_reason_invalid" };
+  }
+  const reason = decoded.trim();
+  const length = [...reason].length;
+  if (length < 1 || length > MAX_AUDIT_REASON_CHARS) return { ok: false, error: "audit_reason_required" };
+  return { ok: true, reason };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// ---- Upstream response ----------------------------------------------------------------------------------------------
+
+async function relayBackendResponse(upstream: Response): Promise<Response> {
+  const declared = upstream.headers.get("content-length");
+  if (declared !== null && (!/^\d+$/.test(declared.trim()) || Number(declared.trim()) > MAX_BACKEND_RESPONSE_BYTES)) {
+    void upstream.body?.cancel().catch(() => {});
+    return studioErrorResponse("connections_backend_response_too_large", 502);
+  }
+  let text: string;
+  try {
+    text = await readBoundedText(upstream.body, MAX_BACKEND_RESPONSE_BYTES);
+  } catch (err) {
+    return studioErrorResponse(
+      err instanceof BodyTooLargeError
+        ? "connections_backend_response_too_large"
+        : "connections_backend_invalid_response",
+      502,
+    );
+  }
+  let parsed: unknown = null;
+  if (text.trim().length > 0) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = undefined;
+    }
+  }
+
+  if (upstream.ok) {
+    if (text.trim().length === 0) return studioJsonResponse({}, upstream.status === 204 ? 200 : upstream.status);
+    if (!isPlainObject(parsed)) return studioErrorResponse("connections_backend_invalid_response", 502);
+    return studioJsonResponse(parsed, upstream.status);
+  }
+  if (upstream.status < 500 && isPlainObject(parsed)) return studioJsonResponse(parsed, upstream.status);
+  const code =
+    isPlainObject(parsed) && typeof parsed["error"] === "string" ? parsed["error"] : "backend_request_failed";
+  return studioErrorResponse(code, upstream.status);
+}
+
+// ---- Guarded write handler ------------------------------------------------------------------------------------------
+
+export interface CdpRouteContext {
+  readonly params?: Promise<Readonly<Record<string, string | undefined>>> | undefined;
+}
+
+export async function handleCdpWrite(
+  action: CdpWriteAction,
+  request: Request,
+  routeContext: CdpRouteContext = {},
+  options: CdpHandlerOptions = {},
+): Promise<Response> {
+  const route: CdpWriteSpec = CDP_WRITE_ROUTES[action];
+  const env = options.env ?? process.env;
+  const sink = options.auditSink ?? defaultAuditSink;
+
+  const origin = validateSameOriginPostRequest(request, env);
+  if (!origin.ok) return studioErrorResponse("cross_origin_rejected", 403);
+
+  const auth = await authorizeStudioRequest(request, { env, verifier: options.verifier });
+  if (!auth.ok) return studioErrorResponse(auth.error, auth.status);
+
+  let reason: string | null = null;
+  let backendPath: string | null = null;
+  const finish = (response: Response): Response => {
+    sink({
+      at: new Date().toISOString(),
+      action,
+      actor: auth.principal.actor,
+      org_id: auth.principal.orgId,
+      workspace_id: auth.workspaceId,
+      method: route.method,
+      backend_path: backendPath,
+      status: response.status,
+      reason,
+    });
+    return response;
+  };
+
+  if (!canWriteStudio(auth.principal)) return finish(studioErrorResponse("insufficient_role", 403));
+
+  const expectedCsrf = studioCsrfToken(auth.token, env);
+  if (expectedCsrf === null) return finish(studioErrorResponse("csrf_unconfigured", 503));
+  if (!csrfMatches(request.headers.get(STUDIO_CSRF_HEADER), expectedCsrf)) {
+    return finish(studioErrorResponse("csrf_invalid", 403));
+  }
+
+  if (route.requireReason) {
+    const decoded = decodeAuditReason(request.headers.get(STUDIO_AUDIT_REASON_HEADER));
+    if (!decoded.ok) return finish(studioErrorResponse(decoded.error, 400));
+    reason = decoded.reason;
+  }
+
+  const rawParams = (await routeContext.params) ?? {};
+  const params: Record<string, string> = {};
+  for (const name of route.params) {
+    const value = rawParams[name];
+    const valid = typeof value === "string" ? PARAM_VALIDATORS[name](value) : null;
+    if (valid === null) return finish(studioErrorResponse("invalid_path", 400));
+    params[name] = valid;
+  }
+  backendPath = route.backendPath(params);
+
+  const bodyKind = resolveBodyKind(route.body, request.headers.get("content-type"));
+  if (!bodyKind.ok) return finish(studioErrorResponse("unsupported_media_type", 415));
+
+  let payload: string | undefined;
+  const query = new Map<string, string>();
+  if (bodyKind.kind !== "none") {
+    const declared = request.headers.get("content-length");
+    if (declared !== null && /^\d+$/.test(declared.trim()) && Number(declared.trim()) > route.maxBodyBytes) {
+      return finish(studioErrorResponse("body_too_large", 413));
+    }
+    let text: string;
+    try {
+      text = await readBoundedText(request.body, route.maxBodyBytes);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) return finish(studioErrorResponse("body_too_large", 413));
+      return finish(studioErrorResponse("invalid_body", 400));
+    }
+    if (text.trim().length === 0) return finish(studioErrorResponse("invalid_body", 400));
+
+    if (bodyKind.kind === "json") {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        return finish(studioErrorResponse("invalid_body", 400));
+      }
+      if (!isPlainObject(parsed)) return finish(studioErrorResponse("invalid_body", 400));
+      payload = route.forwardReason && reason !== null ? JSON.stringify({ ...parsed, reason }) : text;
+    } else {
+      payload = text;
+      if (route.forwardReason && reason !== null) query.set("reason", reason);
+    }
+  } else if (route.method !== "DELETE") {
+    payload = "{}";
+  }
+
+  const incoming = new URL(request.url).searchParams;
+  for (const key of route.query) {
+    const value = incoming.get(key)?.trim();
+    if (value) query.set(key, value);
+  }
+
+  const target = resolveBackendTarget(env, auth.token);
+  if (!target.ok) return finish(studioErrorResponse(target.error, 503));
+
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    Authorization: target.authorization,
+    "X-Workspace-Id": auth.workspaceId,
+  };
+  if (payload !== undefined) {
+    headers["Content-Type"] = bodyKind.kind === "csv" ? "text/csv; charset=utf-8" : "application/json";
+  }
+  const idempotencyKey = request.headers.get(STUDIO_IDEMPOTENCY_HEADER)?.trim();
+  if (idempotencyKey && IDEMPOTENCY_KEY_RE.test(idempotencyKey)) {
+    headers["Idempotency-Key"] = idempotencyKey;
+  }
+
+  let upstream: Response;
+  try {
+    upstream = await (options.fetchImpl ?? fetch)(backendUrl(target, auth.workspaceId, backendPath, query), {
+      method: route.method,
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
+      headers,
+      ...(payload !== undefined ? { body: payload } : {}),
+    });
+  } catch {
+    return finish(studioErrorResponse("connections_backend_unreachable", 502));
+  }
+  return finish(await relayBackendResponse(upstream));
+}
+
+// ---- Operator-only CSV export ---------------------------------------------------------------------------------------
+
+export interface CdpCsvExportOptions extends CdpHandlerOptions {
+  readonly filename?: string | undefined;
+}
+
+export function sanitizeCsvFilename(raw: string): string {
+  const base = raw.replace(/\.csv$/i, "").replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "").slice(0, 80);
+  return `${base || "export"}.csv`;
+}
+
+export async function handleCdpCsvExport(
+  request: Request,
+  pathOrResolver: string | ((request: Request) => { path: string; filename: string } | null),
+  query: Readonly<Record<string, string | null | undefined>>,
+  options: CdpCsvExportOptions = {},
+): Promise<Response> {
+  const env = options.env ?? process.env;
+  const sink = options.auditSink ?? defaultAuditSink;
+
+  if (request.headers.get("sec-fetch-site")?.trim().toLowerCase() === "cross-site") {
+    return studioErrorResponse("cross_origin_rejected", 403);
+  }
+  const auth = await authorizeStudioRequest(request, { env, verifier: options.verifier });
+  if (!auth.ok) return studioErrorResponse(auth.error, auth.status);
+
+  const resolved =
+    typeof pathOrResolver === "string"
+      ? { path: pathOrResolver, filename: options.filename ?? pathOrResolver.split("/").pop() ?? "" }
+      : pathOrResolver(request);
+  const backendPath = resolved?.path ?? null;
+  const finish = (response: Response): Response => {
+    sink({
+      at: new Date().toISOString(),
+      action: "csvExport",
+      actor: auth.principal.actor,
+      org_id: auth.principal.orgId,
+      workspace_id: auth.workspaceId,
+      method: "GET",
+      backend_path: backendPath,
+      status: response.status,
+      reason: null,
+    });
+    return response;
+  };
+
+  if (!canWriteStudio(auth.principal)) return finish(studioErrorResponse("insufficient_role", 403));
+  if (!resolved) return finish(studioErrorResponse("invalid_query", 400));
+
+  const target = resolveBackendTarget(env, auth.token);
+  if (!target.ok) return finish(studioErrorResponse(target.error, 503));
+
+  const forwarded = new Map<string, string>();
+  for (const [key, value] of Object.entries(query)) {
+    const trimmed = value?.trim();
+    if (trimmed) forwarded.set(key, trimmed);
+  }
+
+  let upstream: Response;
+  try {
+    upstream = await (options.fetchImpl ?? fetch)(backendUrl(target, auth.workspaceId, resolved.path, forwarded), {
+      method: "GET",
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
+      headers: {
+        Accept: "text/csv",
+        Authorization: target.authorization,
+        "X-Workspace-Id": auth.workspaceId,
+      },
+    });
+  } catch {
+    return finish(studioErrorResponse("connections_backend_unreachable", 502));
+  }
+
+  if (!upstream.ok) return finish(await relayBackendResponse(upstream));
+  if (parseMediaType(upstream.headers.get("content-type"))?.type !== "text/csv") {
+    void upstream.body?.cancel().catch(() => {});
+    return finish(studioErrorResponse("connections_backend_invalid_response", 502));
+  }
+
+  return finish(
+    new Response(upstream.body, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/csv; charset=utf-8",
+        "Content-Disposition": `attachment; filename="${sanitizeCsvFilename(resolved.filename)}"`,
+        ...STUDIO_NO_STORE_HEADERS,
+      },
+    }),
+  );
+}
+
+export function resolveProfileExportTarget(request: Request): { path: string; filename: string } | null {
+  const params = new URL(request.url).searchParams;
+  const audienceId = params.get("audience_id");
+  const listId = params.get("list_id");
+  if ((audienceId === null) === (listId === null)) return null;
+  const id = normalizeUuidLower((audienceId ?? listId) as string);
+  if (!id) return null;
+  return audienceId !== null
+    ? { path: `/cdp/audiences/${id}/export.csv`, filename: `audience-${id}.csv` }
+    : { path: `/cdp/lists/${id}/export.csv`, filename: `list-${id}.csv` };
+}
+
+// ---- Plain read handlers --------------------------------------------------------------------------------------------
+
+type ReadOptions = Pick<CdpHandlerOptions, "env" | "verifier" | "fetchImpl">;
+
+async function authorizeRead(
+  request: Request,
+  options: ReadOptions,
+): Promise<{ readonly auth: AuthorizedStudioContext } | { readonly denied: Response }> {
+  const auth = await authorizeStudioRequest(request, { env: options.env, verifier: options.verifier });
+  return auth.ok ? { auth } : { denied: studioErrorResponse(auth.error, auth.status) };
+}
+
+function queryFrom(request: Request, keys: readonly string[]): Record<string, string> {
+  const incoming = new URL(request.url).searchParams;
+  const query: Record<string, string> = {};
+  for (const key of keys) {
+    const value = incoming.get(key)?.trim();
+    if (value) query[key] = value;
+  }
+  return query;
+}
+
+function backendOptions(options: ReadOptions, query?: Record<string, string>) {
+  return { env: options.env, fetchImpl: options.fetchImpl, ...(query ? { query } : {}) };
+}
+
+export async function handleCsrfGet(request: Request, options: ReadOptions = {}): Promise<Response> {
+  const env = options.env ?? process.env;
+  const gate = await authorizeRead(request, options);
+  if ("denied" in gate) return gate.denied;
+  const { auth } = gate;
+  const csrfToken = studioCsrfToken(auth.token, env);
+  if (csrfToken === null) return studioErrorResponse("csrf_unconfigured", 503);
+  const body: StudioCsrfResponse = {
+    csrfToken,
+    canWrite: canWriteStudio(auth.principal),
+    role: {
+      org_role: auth.principal.orgRole,
+      local_role: auth.principal.localRole,
+      actor_kind: auth.principal.actorKind,
+    },
+  };
+  return studioJsonResponse(body, 200);
+}
+
+export async function handleSyncsGet(request: Request, options: ReadOptions = {}): Promise<Response> {
+  const gate = await authorizeRead(request, options);
+  if ("denied" in gate) return gate.denied;
+  const { auth } = gate;
+  const [syncsRes, outboxRes, audiencesRes] = await Promise.all([
+    fetchConnectionsBackendJson<unknown>(auth, "/cdp/audience-syncs", backendOptions(options)),
+    fetchConnectionsBackendJson<CohortSyncsResponse["outbox"]>(auth, "/cdp/cohort-outbox", backendOptions(options)),
+    fetchConnectionsBackendJson<{ readonly audiences?: readonly { audience_id: string; name: string }[] }>(
+      auth,
+      "/cdp/audiences",
+      backendOptions(options),
+    ),
+  ]);
+  const results = [syncsRes, outboxRes, audiencesRes];
+  if (results.every((res) => !res.ok && res.status === 404)) {
+    const disabled: CohortSyncsResponse = { cdpDisabled: true, syncs: [], outbox: null, audiences: [] };
+    return studioJsonResponse(disabled, 200);
+  }
+  for (const res of results) {
+    if (!res.ok && res.status !== 404) return studioErrorResponse(res.error, res.status);
+  }
+  const rawSyncs = syncsRes.ok ? syncsRes.data : [];
+  const syncs = Array.isArray(rawSyncs)
+    ? rawSyncs
+    : isPlainObject(rawSyncs) && Array.isArray(rawSyncs["syncs"])
+      ? rawSyncs["syncs"]
+      : [];
+  const body: CohortSyncsResponse = {
+    cdpDisabled: false,
+    syncs,
+    outbox: outboxRes.ok ? outboxRes.data : null,
+    audiences: audiencesRes.ok
+      ? (audiencesRes.data.audiences ?? []).map(({ audience_id, name }) => ({ audience_id, name }))
+      : [],
+  };
+  return studioJsonResponse(body, 200);
+}
+
+export async function handleObjectTypesGet(request: Request, options: ReadOptions = {}): Promise<Response> {
+  const gate = await authorizeRead(request, options);
+  if ("denied" in gate) return gate.denied;
+  const res = await fetchConnectionsBackendJson<unknown>(gate.auth, "/cdp/objects/types", backendOptions(options));
+  if (!res.ok) {
+    if (res.status === 404) {
+      const disabled: ObjectTypesResponse = { cdpDisabled: true, types: [] };
+      return studioJsonResponse(disabled, 200);
+    }
+    return studioErrorResponse(res.error, res.status);
+  }
+  const data = res.data;
+  const types = Array.isArray(data) ? data : isPlainObject(data) && Array.isArray(data["types"]) ? data["types"] : [];
+  const body: ObjectTypesResponse = { cdpDisabled: false, types };
+  return studioJsonResponse(body, 200);
+}
+
+export async function handleObjectRecordsGet(
+  request: Request,
+  routeContext: CdpRouteContext,
+  options: ReadOptions = {},
+): Promise<Response> {
+  const gate = await authorizeRead(request, options);
+  if ("denied" in gate) return gate.denied;
+  const slug = (await routeContext.params)?.["slug"];
+  if (typeof slug !== "string" || !OBJECT_SLUG_RE.test(slug)) return studioErrorResponse("invalid_path", 400);
+  const res = await fetchConnectionsBackendJson<unknown>(
+    gate.auth,
+    `/cdp/objects/${slug}/records`,
+    backendOptions(options, queryFrom(request, ["limit", "cursor", "profile_id"])),
+  );
+  return res.ok ? studioJsonResponse(res.data, 200) : studioErrorResponse(res.error, res.status);
+}
+
+export async function handleSuppressionsGet(request: Request, options: ReadOptions = {}): Promise<Response> {
+  const gate = await authorizeRead(request, options);
+  if ("denied" in gate) return gate.denied;
+  const res = await fetchConnectionsBackendJson<unknown>(
+    gate.auth,
+    "/cdp/suppressions",
+    backendOptions(options, queryFrom(request, ["channel", "reason", "source", "since", "until", "limit", "cursor"])),
+  );
+  if (!res.ok) {
+    if (res.status === 404) {
+      return studioJsonResponse({ cdpDisabled: true, suppressions: [], next_cursor: null }, 200);
+    }
+    return studioErrorResponse(res.error, res.status);
+  }
+  return studioJsonResponse(res.data, 200);
+}
+
+export async function handleMetricsGet(request: Request, options: ReadOptions = {}): Promise<Response> {
+  const gate = await authorizeRead(request, options);
+  if ("denied" in gate) return gate.denied;
+  const [overviewRes, eventsRes] = await Promise.all([
+    fetchConnectionsBackendJson<{ readonly top_event_names?: readonly { event_name: string; count: number }[] }>(
+      gate.auth,
+      "/studio/overview",
+      backendOptions(options),
+    ),
+    fetchConnectionsBackendJson<unknown>(gate.auth, "/events", backendOptions(options, { limit: "200" })),
+  ]);
+  if (!eventsRes.ok) return studioErrorResponse(eventsRes.error, eventsRes.status);
+  const rawEvents = Array.isArray(eventsRes.data)
+    ? eventsRes.data
+    : isPlainObject(eventsRes.data) && Array.isArray(eventsRes.data["events"])
+      ? eventsRes.data["events"]
+      : [];
+  const topEventNames = overviewRes.ok ? (overviewRes.data.top_event_names ?? []) : [];
+  const catalog = buildMetricsCatalog({
+    events: rawEvents as readonly MetricSampleEvent[],
+    topEventNames,
+    now: new Date(),
+  });
+  return studioJsonResponse(catalog, 200);
+}

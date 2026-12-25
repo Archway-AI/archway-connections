@@ -24,13 +24,16 @@ export class StudioApiError extends Error {
   /** The server's own error string (`stale_preview`, `unsettled_deliveries`, `compile_refused`, ...), when it sent one. */
   readonly serverError: string | null;
   readonly detail: string | null;
-  constructor(code: StudioErrorCode, status: number, serverError: string | null, detail: string | null) {
+  /** The parsed error body, for errors that carry data (`changes` on `fields_incompatible`). Null when the body was not JSON. */
+  readonly body: unknown;
+  constructor(code: StudioErrorCode, status: number, serverError: string | null, detail: string | null, body: unknown = null) {
     super(detail ?? serverError ?? code);
     this.name = "StudioApiError";
     this.code = code;
     this.status = status;
     this.serverError = serverError;
     this.detail = detail;
+    this.body = body;
   }
 }
 
@@ -210,6 +213,56 @@ export interface CohortOutbox {
   readonly counts: { readonly pending: number; readonly leased: number; readonly delivered: number; readonly dead_letter: number; readonly [status: string]: number };
   readonly rows: readonly JsonRecord[];
 }
+export interface AudienceSyncCreate {
+  readonly audience_id: string; readonly name: string; readonly destination_type: string;
+  readonly config: Readonly<Record<string, string>>; readonly credentials: Readonly<Record<string, string>>;
+  readonly enabled?: boolean; readonly schedule_minutes?: number;
+}
+/** Everything a sync lets you change. `enabled: false` is the only pause and `true` the only resume. */
+export interface AudienceSyncPatch {
+  readonly enabled?: boolean; readonly name?: string; readonly schedule_minutes?: number; readonly credentials?: Readonly<Record<string, string>>;
+}
+
+export type ObjectFieldType = "string" | "number" | "integer" | "boolean" | "date" | "datetime";
+export const OBJECT_FIELD_TYPES: readonly ObjectFieldType[] = ["string", "number", "integer", "boolean", "date", "datetime"];
+export interface ObjectFieldDef { readonly type: ObjectFieldType; readonly required: boolean }
+export interface ObjectType {
+  readonly object_type_id: string; readonly slug: string; readonly name: string;
+  readonly fields: Readonly<Record<string, ObjectFieldDef>>; readonly created_at: string; readonly updated_at: string;
+}
+export interface ObjectRecord {
+  readonly object_type: string; readonly record_id: string; readonly profile_id: string | null; readonly attributes: JsonRecord;
+  readonly created_at: string; readonly updated_at: string;
+}
+export interface ObjectRecordInput { readonly record_id: string; readonly profile_id?: string; readonly attributes?: JsonRecord }
+export interface ObjectUpsertResult { readonly created: number; readonly updated: number; readonly unchanged: number }
+
+export type CsvConsent = "subscribed" | "unsubscribed" | "not_subscribed";
+export type CsvImportQuery = { readonly source?: string; readonly default_email_consent?: CsvConsent; readonly default_sms_consent?: CsvConsent };
+export interface CsvRowMessage { readonly row: number; readonly message: string }
+export interface CsvImportResult { readonly imported: number; readonly updated: number; readonly skipped: number; readonly errors: readonly CsvRowMessage[]; readonly warnings: readonly CsvRowMessage[] }
+
+export type SuppressionChannel = "email" | "sms" | "push";
+export type SuppressionFilters = {
+  readonly channel?: SuppressionChannel | "all"; readonly reason?: string; readonly source?: string;
+  readonly since?: string; readonly until?: string; readonly limit?: number; readonly cursor?: string;
+};
+export interface Suppression {
+  readonly profile_id: string; readonly channel: string; readonly reason: string; readonly source: string | null;
+  readonly since: string; readonly email: string | null; readonly phone: string | null;
+}
+export interface SuppressionPage { readonly suppressions: readonly Suppression[]; readonly next_cursor: string | null }
+export interface BulkSuppressInput {
+  readonly entries: readonly { readonly email?: string; readonly phone?: string }[];
+  readonly channel: SuppressionChannel | "all"; readonly reason: string; readonly source?: string;
+}
+export interface BulkSuppressResult { readonly suppressed: number; readonly skipped: number; readonly errors: readonly JsonRecord[]; readonly erased: number; readonly created_profiles: number }
+export type UnsuppressInput =
+  | { readonly email: string; readonly channel: SuppressionChannel | "all"; readonly reason: string }
+  | { readonly phone: string; readonly channel: SuppressionChannel | "all"; readonly reason: string }
+  | { readonly profile_id: string; readonly channel: SuppressionChannel | "all"; readonly reason: string };
+export interface UnsuppressResult { readonly profile_id: string; readonly channel: string; readonly unsuppressed: boolean; readonly channels: readonly string[]; readonly profile_suppressed: boolean }
+
 export interface RetlSync {
   readonly id: string; readonly name: string; readonly enabled: boolean; readonly driver: string; readonly event_name: string;
   readonly sync_mode: string; readonly schedule_minutes: number | null; readonly last_run_at: string | null;
@@ -399,7 +452,8 @@ export class StudioApiClient {
     return `/workspaces/${encodeURIComponent(this.workspace)}`;
   }
 
-  async #call<T>(method: Method, path: string, body?: unknown, query?: Query): Promise<T> {
+  /** One transport for JSON and text bodies. Returns the response text of a 2xx; every failure becomes a StudioApiError. */
+  async #send(method: Method, path: string, wire: { readonly body?: string; readonly contentType?: string; readonly accept: string }, query?: Query): Promise<string> {
     if (!this.#token) throw new StudioApiError("unauthorized", 0, null, "disconnected");
     const params = new URLSearchParams();
     for (const [key, value] of Object.entries(query ?? {})) if (value !== undefined && value !== "") params.set(key, String(value));
@@ -410,27 +464,52 @@ export class StudioApiClient {
       response = await this.#fetch(url, {
         credentials: "omit", cache: "no-store", redirect: "error", ...this.#init,
         method, signal: this.#signal,
-        headers: { Authorization: `Bearer ${this.#token}`, Accept: "application/json", ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
-        body: body === undefined ? undefined : JSON.stringify(body),
+        headers: { Authorization: `Bearer ${this.#token}`, Accept: wire.accept, ...(wire.contentType ? { "Content-Type": wire.contentType } : {}) },
+        body: wire.body,
       });
     } catch (err) {
       if (this.#signal?.aborted) throw err;
       throw new StudioApiError("network", 0, null, "request failed");
     }
     const text = await response.text();
-    let parsed: unknown = null;
-    if (text) {
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        if (response.ok) throw new StudioApiError("invalid_response", response.status, null, "response was not JSON");
-      }
-    }
     if (!response.ok) {
+      let parsed: unknown;
+      try {
+        parsed = text ? JSON.parse(text) : null;
+      } catch {
+        parsed = null;
+      }
       const { serverError, detail } = errorFields(parsed);
-      throw new StudioApiError(codeFor(response.status, serverError), response.status, serverError, detail);
+      throw new StudioApiError(codeFor(response.status, serverError), response.status, serverError, detail, parsed);
     }
-    return parsed as T;
+    return text;
+  }
+
+  async #call<T>(method: Method, path: string, body?: unknown, query?: Query): Promise<T> {
+    const text = await this.#send(method, path, {
+      accept: "application/json",
+      ...(body === undefined ? {} : { body: JSON.stringify(body), contentType: "application/json" }),
+    }, query);
+    if (!text) return null as T;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new StudioApiError("invalid_response", 200, null, "response was not JSON");
+    }
+  }
+
+  /** A text/csv request body (when `csv` is given) and/or a text response. Errors are still JSON and map the same way. */
+  #text(method: Method, path: string, csv?: string, query?: Query): Promise<string> {
+    return this.#send(method, path, { accept: "text/csv, application/json;q=0.5", ...(csv === undefined ? {} : { body: csv, contentType: "text/csv" }) }, query);
+  }
+
+  async #csvCall<T>(path: string, csv: string, query?: Query): Promise<T> {
+    const text = await this.#send("POST", path, { accept: "application/json", body: csv, contentType: "text/csv" }, query);
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new StudioApiError("invalid_response", 200, null, "response was not JSON");
+    }
   }
 
   /** CDP routes are not mounted when the server runs with CONNECTIONS_CDP_ENABLED=0, so a collection read answers 404. */
@@ -537,6 +616,47 @@ export class StudioApiClient {
   }
   listAudienceSyncs() { return this.#cdpCollection<readonly AudienceSync[]>("/cdp/audience-syncs"); }
   cohortOutbox() { return this.#cdpCollection<CohortOutbox>("/cdp/cohort-outbox"); }
+  createAudienceSync(input: AudienceSyncCreate) { return this.#call<AudienceSync>("POST", `${this.#ws}/cdp/audience-syncs`, input); }
+  updateAudienceSync(syncId: string, patch: AudienceSyncPatch) { return this.#call<AudienceSync>("PATCH", `${this.#ws}/cdp/audience-syncs/${this.#id(syncId)}`, patch); }
+  /** 409 `drain_required` while members are still synced downstream: pause first and let the outbox drain. */
+  deleteAudienceSync(syncId: string) { return this.#call<{ readonly deleted: boolean }>("DELETE", `${this.#ws}/cdp/audience-syncs/${this.#id(syncId)}`); }
+  runAudienceSync(syncId: string) { return this.#call<JsonRecord>("POST", `${this.#ws}/cdp/audience-syncs/${this.#id(syncId)}/run`, {}); }
+
+  // Custom objects
+  listObjectTypes() { return this.#cdpCollection<{ readonly types: readonly ObjectType[] }>("/cdp/objects/types"); }
+  /** 201 creates, 200 updates. 409 `fields_incompatible` (with `changes` on `err.body`) once the type has records. */
+  putObjectType(input: { readonly slug: string; readonly name: string; readonly fields: Readonly<Record<string, ObjectFieldDef>> }) {
+    return this.#call<ObjectType>("POST", `${this.#ws}/cdp/objects/types`, input);
+  }
+  listObjectRecords(slug: string, query: { readonly limit?: number; readonly cursor?: string; readonly profile_id?: string } = {}) {
+    return this.#call<{ readonly records: readonly ObjectRecord[]; readonly next_cursor: string | null }>("GET", `${this.#ws}/cdp/objects/${this.#id(slug)}/records`, undefined, query);
+  }
+  upsertObjectRecord(slug: string, record: ObjectRecordInput) {
+    return this.#call<ObjectUpsertResult>("POST", `${this.#ws}/cdp/objects/${this.#id(slug)}/records`, record);
+  }
+  upsertObjectRecords(slug: string, records: readonly ObjectRecordInput[]) {
+    return this.#call<ObjectUpsertResult>("POST", `${this.#ws}/cdp/objects/${this.#id(slug)}/records`, { records });
+  }
+
+  // CSV import and export
+  importProfilesCsv(csv: string, query: CsvImportQuery = {}) { return this.#csvCall<CsvImportResult>(`${this.#ws}/cdp/profiles/import-csv`, csv, query); }
+  exportAudienceCsv(audienceId: string) { return this.#text("GET", `${this.#ws}/cdp/audiences/${this.#id(audienceId)}/export.csv`); }
+  exportListCsv(listId: string) { return this.#text("GET", `${this.#ws}/cdp/lists/${this.#id(listId)}/export.csv`); }
+
+  // Suppressions
+  listSuppressions(filters: SuppressionFilters = {}) { return this.#cdpCollection<SuppressionPage>("/cdp/suppressions", filters); }
+  exportSuppressionsCsv(filters: Omit<SuppressionFilters, "limit" | "cursor"> = {}) { return this.#text("GET", `${this.#ws}/cdp/suppressions/export.csv`, undefined, filters); }
+  bulkSuppress(input: BulkSuppressInput) { return this.#call<BulkSuppressResult>("POST", `${this.#ws}/cdp/suppressions/bulk`, input); }
+  bulkSuppressCsv(csv: string, query: { readonly channel: SuppressionChannel | "all"; readonly reason: string; readonly source?: string }) {
+    return this.#csvCall<BulkSuppressResult>(`${this.#ws}/cdp/suppressions/bulk`, csv, query);
+  }
+  unsuppress(input: UnsuppressInput) { return this.#call<UnsuppressResult>("DELETE", `${this.#ws}/cdp/suppressions`, input); }
+
+  // Metrics: the server has no volume endpoint, so the Studio reads the overview's top events and the newest events.
+  async studioOverviewTopEvents(): Promise<readonly { readonly event_name: string; readonly count: number }[]> {
+    const overview = await this.#call<{ readonly top_event_names?: readonly { readonly event_name: string; readonly count: number }[] } | null>("GET", `${this.#ws}/studio/overview`);
+    return overview?.top_event_names ?? [];
+  }
 
   // Decisions, experiments, frequency caps
   decideProfile(input: ProfileDecisionInput) { return this.#call<ProfileDecisionResponse>("POST", `${this.#ws}/cdp/profiles/decision`, input); }
