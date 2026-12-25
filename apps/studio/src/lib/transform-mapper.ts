@@ -140,7 +140,7 @@ function parseSetTypedValue(
     if (trimmed === "false") return { ok: true, value: false };
     return { ok: false, error: 'Boolean constant must be "true" or "false".' };
   }
-  if (!/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+  if (!/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(trimmed)) {
     return { ok: false, error: "Number constant must be a finite decimal number." };
   }
   const num = Number(trimmed);

@@ -2614,32 +2614,55 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
           enqueueText(`id: ${evCursor}\nevent: event\ndata: ${JSON.stringify(ev)}\n\n`);
         }
 
+        const minCursor = cursor!;
+        const compareCursor = (a: { receivedAt: Date; id: string }, b: { receivedAt: Date; id: string }): number => {
+          const diff = a.receivedAt.getTime() - b.receivedAt.getTime();
+          if (diff !== 0) return diff;
+          return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+        };
+
         const tick = async () => {
           if (closed || signal.aborted) {
             closeClean();
             return;
           }
           try {
-            const lookbackCursor = {
+            const rawLookback = {
               receivedAt: new Date(Math.max(0, currentCursor.receivedAt.getTime() - SSE_OVERLAP_LOOKBACK_MS)),
               id: "00000000-0000-0000-0000-000000000000",
             };
-            const batch = await listEventsSince(deps, w.id, { ...filter, after: lookbackCursor, limit: 100 });
+            // Never seek earlier than the caller's initial cursor (e.g. Last-Event-ID) on reconnect.
+            let pageCursor = compareCursor(rawLookback, minCursor) < 0 ? minCursor : rawLookback;
             let emitted = 0;
-            for (const ev of batch) {
-              if (seenIds.has(ev.id)) continue;
-              rememberId(ev.id);
-              const evReceivedAt = new Date(ev.received_at);
-              if (
-                evReceivedAt.getTime() > currentCursor.receivedAt.getTime() ||
-                (evReceivedAt.getTime() === currentCursor.receivedAt.getTime() && ev.id > currentCursor.id)
-              ) {
-                currentCursor = { receivedAt: evReceivedAt, id: ev.id };
+            const MAX_PAGES_PER_TICK = 25;
+            const PAGE_SIZE = 100;
+
+            for (let page = 0; page < MAX_PAGES_PER_TICK; page += 1) {
+              if (closed || signal.aborted) {
+                closeClean();
+                return;
               }
-              const evCursor = formatEventStreamCursor(ev.received_at, ev.id);
-              enqueueText(`id: ${evCursor}\nevent: event\ndata: ${JSON.stringify(ev)}\n\n`);
-              emitted += 1;
+              const batch = await listEventsSince(deps, w.id, { ...filter, after: pageCursor, limit: PAGE_SIZE });
+              if (batch.length === 0) break;
+
+              for (const ev of batch) {
+                const evReceivedAt = new Date(ev.received_at);
+                const evPos = { receivedAt: evReceivedAt, id: ev.id };
+                if (compareCursor(evPos, currentCursor) > 0) {
+                  currentCursor = evPos;
+                }
+                if (seenIds.has(ev.id)) continue;
+                rememberId(ev.id);
+                const evCursor = formatEventStreamCursor(ev.received_at, ev.id);
+                enqueueText(`id: ${evCursor}\nevent: event\ndata: ${JSON.stringify(ev)}\n\n`);
+                emitted += 1;
+              }
+
+              const lastEv = batch.at(-1)!;
+              pageCursor = { receivedAt: new Date(lastEv.received_at), id: lastEv.id };
+              if (batch.length < PAGE_SIZE) break;
             }
+
             if (emitted === 0 && Date.now() - lastHeartbeatMs >= 15_000) {
               lastHeartbeatMs = Date.now();
               enqueueText(": ping\n\n");

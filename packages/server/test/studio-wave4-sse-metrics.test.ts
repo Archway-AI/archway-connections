@@ -259,4 +259,91 @@ describe("Wave 4 real-time SSE event stream and 24h hourly metrics", () => {
       await Promise.all(openReaders.map((r) => r.cancel().catch(() => {})));
     }
   });
+
+  it("drains >100-event bursts without stalling and never replays events older than Last-Event-ID on reconnect", async () => {
+    const burstWs = await seedWorkspace(t, { slug: "wave4-sse-burst-ws", scope: "analytics" });
+
+    // Start SSE stream before burst
+    const ac = new AbortController();
+    const res = await t.app.request(
+      `/admin/v1/workspaces/${burstWs.workspaceId}/events/stream?poll_ms=250&max_seconds=10`,
+      { headers: { Authorization: `Bearer ${t.deps.adminKey}` }, signal: ac.signal },
+    );
+    assert.equal(res.status, 200);
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    while (!buf.includes("event: ready")) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buf += decoder.decode(chunk.value, { stream: true });
+    }
+
+    // Ingest 125 events inside one 2-second burst (>100 page size!) via /v1/batch
+    const batch1 = Array.from({ length: 65 }, (_, idx) =>
+      evt({ event_id: `burst_ev_${String(idx).padStart(3, "0")}`, event_name: `burst_item_${idx}`, consent: { scope: "analytics" } }),
+    );
+    const batch2 = Array.from({ length: 60 }, (_, idx) =>
+      evt({ event_id: `burst_ev_${String(idx + 65).padStart(3, "0")}`, event_name: `burst_item_${idx + 65}`, consent: { scope: "analytics" } }),
+    );
+    const b1 = await t.call("POST", "/v1/batch", { key: burstWs.writeKey, body: { events: batch1 } });
+    assert.equal(b1.status, 202);
+    const b2 = await t.call("POST", "/v1/batch", { key: burstWs.writeKey, body: { events: batch2 } });
+    assert.equal(b2.status, 202);
+
+    // Stream must drain all 125 events without stalling at 100
+    while (!buf.includes("burst_ev_124")) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buf += decoder.decode(chunk.value, { stream: true });
+    }
+    ac.abort();
+    await reader.cancel().catch(() => {});
+
+    const receivedIds = [...buf.matchAll(/"event_id":"(burst_ev_\d{3})"/g)].map((m) => m[1]!);
+    assert.equal(receivedIds.length, 125, "Expected all 125 burst events delivered with zero duplicates");
+    assert.equal(new Set(receivedIds).size, 125);
+
+    // Capture Last-Event-ID of the 125th event and reconnect with Last-Event-ID
+    const idLines = [...buf.matchAll(/^id: (.+)$/gm)].map((m) => m[1]!);
+    const lastCursor = idLines.at(-1);
+    assert.ok(lastCursor, "Expected Last-Event-ID cursor from burst stream");
+
+    const reconnectAc = new AbortController();
+    const reconnectRes = await t.app.request(
+      `/admin/v1/workspaces/${burstWs.workspaceId}/events/stream?poll_ms=250&max_seconds=5`,
+      {
+        headers: {
+          Authorization: `Bearer ${t.deps.adminKey}`,
+          "Last-Event-ID": lastCursor,
+        },
+        signal: reconnectAc.signal,
+      },
+    );
+    assert.equal(reconnectRes.status, 200);
+    const r2 = reconnectRes.body!.getReader();
+    let buf2 = "";
+    while (!buf2.includes("event: ready")) {
+      const chunk = await r2.read();
+      if (chunk.done) break;
+      buf2 += decoder.decode(chunk.value, { stream: true });
+    }
+
+    const postRes = await t.call("POST", "/v1/track", {
+      key: burstWs.writeKey,
+      body: evt({ event_id: "post_reconnect_ev", event_name: "post_reconnect", consent: { scope: "analytics" } }),
+    });
+    assert.equal(postRes.status, 202);
+
+    while (!buf2.includes("post_reconnect_ev")) {
+      const chunk = await r2.read();
+      if (chunk.done) break;
+      buf2 += decoder.decode(chunk.value, { stream: true });
+    }
+    reconnectAc.abort();
+    await r2.cancel().catch(() => {});
+
+    assert.ok(buf2.includes("post_reconnect_ev"));
+    assert.equal(buf2.includes("burst_ev_"), false, "Reconnect with Last-Event-ID must never replay earlier burst events");
+  });
 });
