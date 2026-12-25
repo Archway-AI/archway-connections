@@ -1,5 +1,11 @@
 FROM node:24-bookworm-slim
 
+LABEL org.opencontainers.image.title="Archway Connections API" \
+      org.opencontainers.image.description="Archway Connections event router, CDP, and server API" \
+      org.opencontainers.image.source="https://github.com/Archway-AI/archway-connections" \
+      org.opencontainers.image.vendor="Archway AI" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
 ENV NODE_ENV=production
 WORKDIR /app
 
@@ -28,4 +34,6 @@ RUN chown -R node:node /app
 USER node
 
 EXPOSE 8787
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 8787) + '/healthz', { signal: AbortSignal.timeout(4000) }).then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
 CMD ["node", "packages/server/src/main.ts"]

@@ -72,8 +72,8 @@ importers:
         specifier: 0.1.1
         version: 0.1.1
       '@archwayai/ui':
-        specifier: 0.13.2
-        version: 0.13.2(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(lucide-react@0.511.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+        specifier: 0.14.0
+        version: 0.14.0(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(lucide-react@0.511.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@fontsource-variable/geist-mono':
         specifier: 5.3.1
         version: 5.3.1
@@ -243,8 +243,8 @@ packages:
     resolution: {integrity: sha512-yrY/cBrk76cdUeuRdVUt2xDtq6kdl2O3SWZ+7oEU/TggD41CenlUV4QCADIEPYgBhVCIDwN5k8ujvPZfc6UvcA==}
     engines: {node: '>=24.11.0'}
 
-  '@archwayai/ui@0.13.2':
-    resolution: {integrity: sha512-IsmJqZ7lYFpA8MNCD35ELEe29mSULNioqFJAiDEg1T25N/7yItpmeJ6E+D3uFcHCD3Hu1kItKUEGrl029EsHlg==}
+  '@archwayai/ui@0.14.0':
+    resolution: {integrity: sha512-3BU/OIMNQOsWPryvLjFhH4uM8kTvDW3Jcwcobr1M6naA1dGfSk7zwJLMBsgkQQEaLk4p8LPsEQl4PRohU+8uKg==}
     engines: {node: '>=22.6.0', pnpm: '>=10.0.0'}
     peerDependencies:
       lucide-react: '>=0.445 <2'
@@ -2763,7 +2763,7 @@ snapshots:
 
   '@archwayai/console-kit@0.1.1': {}
 
-  '@archwayai/ui@0.13.2(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(lucide-react@0.511.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
+  '@archwayai/ui@0.14.0(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(lucide-react@0.511.0(react@19.3.0))(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
     dependencies:
       clsx: 2.1.1
       radix-ui: 1.9.1(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
