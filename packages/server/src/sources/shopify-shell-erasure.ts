@@ -23,9 +23,19 @@ type Claimed = { id: string; shopId: string; workspaceId: string; kind: "shop" |
 async function claim(deps: Deps): Promise<Claimed | undefined> {
   const now = nowOf(deps);
   const at = now.toISOString();
+  // Durably pin the initial Pass-1 cutoff atomically at claim time so even a transient DB error during initial order
+  // discovery (before any scope update) can never lose the original boundary or advance the cutoff on retry.
+  const initialScopeSealed = seal(JSON.stringify({ personKeys: [], eventIds: [], before: at }), deps.secretKey);
   const result = await runWithSystemScope(() =>
     deps.db.execute<Claimed>(sql`
-      UPDATE shopify_erasures SET leased_until = ${new Date(now.getTime() + LEASE_MS).toISOString()}::timestamptz, attempts = attempts + 1
+      UPDATE shopify_erasures
+      SET leased_until = ${new Date(now.getTime() + LEASE_MS).toISOString()}::timestamptz,
+          attempts = attempts + 1,
+          scope_sealed = CASE
+            WHEN kind = 'customer' AND first_pass_at IS NULL AND scope_sealed IS NULL
+            THEN ${initialScopeSealed}
+            ELSE scope_sealed
+          END
       WHERE id = (SELECT id FROM shopify_erasures
                   WHERE run_after <= ${at}::timestamptz AND (leased_until IS NULL OR leased_until < ${at}::timestamptz)
                   ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
@@ -157,6 +167,7 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
       swept = [...new Set([...swept, ...(afterBrowsers.orderIds ?? [])])];
     }
     const sealedBrowsers = [...new Set(personKeys.filter((k) => k.startsWith("iid:")))];
+    const sealedOwnerKeys = [...new Set(personKeys.filter((k) => !k.startsWith("iid:")))];
     const pendingLateKeys = [...new Set([...(initialScope?.latePersonKeys ?? []), ...(afterSweep?.latePersonKeys ?? []), ...(afterBrowsers?.latePersonKeys ?? []), ...lateKeysFromRun])];
     // When automatic warehouse erasure is enabled, also re-sweep first-pass provenance targets on Pass 2 bounded by
     // `before: receivedBefore` (separately guarded with `trust < 2` for browser targets and `trust >= 2` for server
@@ -176,9 +187,12 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
     const pendingBareLateEventIds = [...new Set([...(initialScope?.lateEventIds ?? []), ...(afterSweep?.lateEventIds ?? []), ...(afterBrowsers?.lateEventIds ?? []), ...lateEventIdsFromRun])]
       .filter((id) => !targetedEventIdSet.has(id));
     if (receivedBefore && (pendingLateKeys.length > 0 || pendingLateTargets.length > 0 || pendingBareLateEventIds.length > 0)) {
+      // Preserve verified first-pass owner keys (`em:`, `ph:`, `uid:`) alongside late-discovered keys so replaying
+      // sealed warehouse targets for an in-flight identified purchase includes all owner hashes in `allowed_person_key_hashes`.
+      const pass2ExtraKeys = [...new Set([...pendingLateKeys, ...sealedOwnerKeys])];
       const lateErased = await erasePerson(deps, job.workspaceId, subject, "shopify:customers/redact", record, {
         keepOtherPeople: true,
-        extraKeys: pendingLateKeys,
+        extraKeys: pass2ExtraKeys,
         extraBrowserKeys: sealedBrowsers,
         extraEventIds: pendingBareLateEventIds,
         extraEventTargets: pendingLateTargets,
@@ -199,11 +213,14 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
     return;
   }
   const priorScope = openScope(deps, job.scopeSealed);
-  // Establish and seal the original Pass-1 cutoff immediately so Pass-1 retries reuse the exact initial cutoff and
-  // NEVER discover or delete post-cutoff visits/orders in Postgres or warehouses.
+  // Establish and durably pin the original Pass-1 cutoff BEFORE any fallible discovery query so retries ALWAYS reuse
+  // the exact initial cutoff and NEVER discover or delete post-cutoff visits/orders in Postgres or warehouses.
   const pass1CutoffIso = priorScope?.before ?? nowOf(deps).toISOString();
   const pass1Cutoff = new Date(pass1CutoffIso);
   const pass1Record = keepScope(job.id, pass1CutoffIso);
+  if (!priorScope?.before) {
+    await inTransaction(deps, (tx) => pass1Record(tx, { personKeys: [], eventIds: [] }));
+  }
   // The request's orders, any orders saved by an earlier interrupted attempt, and the others stored for this customer.
   const linked = subject.user_id ? await linkedOrderIds(deps, job.workspaceId, subject.user_id, pass1Cutoff) : [];
   const initialNamed = [...new Set([...orderIds, ...(priorScope?.orderIds ?? []), ...linked])];
@@ -226,7 +243,7 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
   const verifiedCheckouts = [...new Set([...priorCheckouts, ...discovered.checkoutIds])];
   const verifiedCheckoutRefs = [...new Set([...priorCheckoutRefs, ...discovered.checkoutRefs])];
   const discoveredOrderIds = [...new Set([...linked, ...discovered.orderIds])];
-  if (!priorScope?.before || discoveredOrderIds.length > 0 || extraKeys.length > 0 || verifiedCheckouts.length > 0 || verifiedCheckoutRefs.length > 0) {
+  if (discoveredOrderIds.length > 0 || extraKeys.length > 0 || verifiedCheckouts.length > 0 || verifiedCheckoutRefs.length > 0) {
     await inTransaction(deps, (tx) => pass1Record(tx, {
       personKeys: extraKeys,
       eventIds: [],
