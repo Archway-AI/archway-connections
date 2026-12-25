@@ -7,7 +7,10 @@ import { isCdpDisabled, StudioApiClient, StudioApiError } from "./api-client.ts"
 import type { MoneyMapping } from "./api-client.ts";
 
 // A loopback stand-in for the Connections Admin API. It records every request and answers the way the real routes do.
-interface Seen { readonly method: string; readonly path: string; readonly query: string; readonly auth: string | undefined; readonly body: unknown }
+interface Seen {
+  readonly method: string; readonly path: string; readonly query: string; readonly auth: string | undefined; readonly body: unknown;
+  readonly contentType: string | undefined; readonly accept: string | undefined;
+}
 
 const TOKEN = "test-admin-key";
 const seen: Seen[] = [];
@@ -31,6 +34,11 @@ function route(method: string, path: string, body: unknown): [number, unknown] {
     }
     return [200, { destination_id: "d1", type: "meta", name: "Ads", enabled: true, before: money, after: b.money, revision: revision(b.money), unsettled: 0, applied: false, sample }];
   }
+  if (path === `${ws}/studio/overview`) return [200, { top_event_names: [{ event_name: "purchase", count: 7 }] }];
+  if (method === "DELETE" && path === `${ws}/cdp/audience-syncs/s-busy`) return [409, { error: "drain_required", detail: "members are still synced" }];
+  if (method === "POST" && path === `${ws}/cdp/objects/types` && (body as { slug: string }).slug === "locked") {
+    return [409, { error: "fields_incompatible", changes: [{ field: "sku", change: "removed" }] }];
+  }
   if (path === `${ws}/explode`) return [500, "<html>oops</html>"];
   if (path === `${ws}/cdp/audiences/00000000-0000-4000-8000-000000000000/explain`) return [404, { error: "audience_not_found" }];
   return [200, { ok: true, method, path }];
@@ -45,10 +53,14 @@ before(async () => {
     req.on("data", (c: Buffer) => { raw += c.toString(); });
     req.on("end", () => {
       const url = new URL(req.url ?? "/", "http://loopback");
-      const body = raw ? JSON.parse(raw) as unknown : undefined;
-      seen.push({ method: req.method ?? "", path: url.pathname, query: url.search, auth: req.headers.authorization, body });
+      const body = raw ? (String(req.headers["content-type"]).startsWith("text/csv") ? raw : JSON.parse(raw) as unknown) : undefined;
+      seen.push({ method: req.method ?? "", path: url.pathname, query: url.search, auth: req.headers.authorization, body, contentType: req.headers["content-type"], accept: req.headers.accept });
       if (url.pathname === "/admin/v1/workspaces/acme/not-json") {
         res.writeHead(200, { "content-type": "text/plain" }).end("hello");
+        return;
+      }
+      if (url.pathname.endsWith("/export.csv") && req.headers.authorization === `Bearer ${TOKEN}`) {
+        res.writeHead(200, { "content-type": "text/csv" }).end("email,country\r\nada@example.com,US\r\n");
         return;
       }
       const [status, payload] = req.headers.authorization === `Bearer ${TOKEN}` ? route(req.method ?? "", url.pathname, body) : [401, { error: "unauthorized" }];
@@ -146,6 +158,84 @@ describe("StudioApiClient against a loopback Admin API", () => {
       assert.equal(req.auth, `Bearer ${TOKEN}`);
       assert.deepEqual(req.body, body, target);
     }
+  });
+
+  it("calls the real route for every marketer write surface", async () => {
+    const api = client();
+    const W = "/admin/v1/workspaces/acme";
+    const calls: [() => Promise<unknown>, string, string, unknown?][] = [
+      [() => api.createAudienceSync({ audience_id: "a1", name: "VIP", destination_type: "klaviyo_list", config: { list_id: "L1" }, credentials: { token: "t" }, enabled: true, schedule_minutes: 60 }), "POST", `${W}/cdp/audience-syncs`,
+        { audience_id: "a1", name: "VIP", destination_type: "klaviyo_list", config: { list_id: "L1" }, credentials: { token: "t" }, enabled: true, schedule_minutes: 60 }],
+      [() => api.updateAudienceSync("s/1", { enabled: false }), "PATCH", `${W}/cdp/audience-syncs/s%2F1`, { enabled: false }],
+      [() => api.deleteAudienceSync("s1"), "DELETE", `${W}/cdp/audience-syncs/s1`],
+      [() => api.runAudienceSync("s1"), "POST", `${W}/cdp/audience-syncs/s1/run`, {}],
+      [() => api.listObjectTypes(), "GET", `${W}/cdp/objects/types`],
+      [() => api.putObjectType({ slug: "subscription", name: "Subscription", fields: { plan: { type: "string", required: true } } }), "POST", `${W}/cdp/objects/types`,
+        { slug: "subscription", name: "Subscription", fields: { plan: { type: "string", required: true } } }],
+      [() => api.listObjectRecords("subscription", { limit: 50, cursor: "c1", profile_id: "p1" }), "GET", `${W}/cdp/objects/subscription/records?limit=50&cursor=c1&profile_id=p1`],
+      [() => api.upsertObjectRecord("subscription", { record_id: "r1", attributes: { plan: "pro" } }), "POST", `${W}/cdp/objects/subscription/records`, { record_id: "r1", attributes: { plan: "pro" } }],
+      [() => api.upsertObjectRecords("subscription", [{ record_id: "r1" }, { record_id: "r2", profile_id: "p1" }]), "POST", `${W}/cdp/objects/subscription/records`, { records: [{ record_id: "r1" }, { record_id: "r2", profile_id: "p1" }] }],
+      [() => api.listSuppressions({ channel: "email", reason: "bounce", since: "2026-01-01T00:00:00Z", limit: 25, cursor: "c" }), "GET", `${W}/cdp/suppressions?channel=email&reason=bounce&since=2026-01-01T00%3A00%3A00Z&limit=25&cursor=c`],
+      [() => api.bulkSuppress({ entries: [{ email: "a@example.com" }, { phone: "+15555550100" }], channel: "all", reason: "complaint" }), "POST", `${W}/cdp/suppressions/bulk`,
+        { entries: [{ email: "a@example.com" }, { phone: "+15555550100" }], channel: "all", reason: "complaint" }],
+      [() => api.unsuppress({ profile_id: "p1", channel: "sms", reason: "re-consented" }), "DELETE", `${W}/cdp/suppressions`, { profile_id: "p1", channel: "sms", reason: "re-consented" }],
+    ];
+    for (const [call, method, target, body] of calls) {
+      seen.length = 0;
+      await call();
+      const [req] = seen;
+      assert.ok(req, target);
+      assert.equal(`${req.method} ${req.path}${req.query}`, `${method} ${target}`);
+      assert.equal(req.auth, `Bearer ${TOKEN}`);
+      assert.equal(req.accept, "application/json");
+      assert.equal(req.contentType, body === undefined ? undefined : "application/json");
+      assert.deepEqual(req.body, body, target);
+    }
+  });
+
+  it("sends CSV bodies as text/csv and returns CSV exports as text", async () => {
+    const api = client();
+    const W = "/admin/v1/workspaces/acme";
+    const csv = "email,country\nada@example.com,US\n";
+    await api.importProfilesCsv(csv, { source: "spring", default_email_consent: "subscribed", default_sms_consent: "not_subscribed" });
+    assert.equal(`${seen[0]!.method} ${seen[0]!.path}${seen[0]!.query}`, `POST ${W}/cdp/profiles/import-csv?source=spring&default_email_consent=subscribed&default_sms_consent=not_subscribed`);
+    assert.equal(seen[0]!.contentType, "text/csv");
+    assert.equal(seen[0]!.body, csv);
+    assert.equal(seen[0]!.auth, `Bearer ${TOKEN}`);
+
+    seen.length = 0;
+    await api.bulkSuppressCsv("email,phone,channel,reason\na@example.com,,email,bounce\n", { channel: "email", reason: "bounce", source: "ops" });
+    assert.equal(`${seen[0]!.method} ${seen[0]!.path}${seen[0]!.query}`, `POST ${W}/cdp/suppressions/bulk?channel=email&reason=bounce&source=ops`);
+    assert.equal(seen[0]!.contentType, "text/csv");
+
+    for (const [call, path, query] of [
+      [() => api.exportAudienceCsv("a/1"), `${W}/cdp/audiences/a%2F1/export.csv`, ""],
+      [() => api.exportListCsv("l1"), `${W}/cdp/lists/l1/export.csv`, ""],
+      [() => api.exportSuppressionsCsv({ channel: "sms", reason: "stop" }), `${W}/cdp/suppressions/export.csv`, "?channel=sms&reason=stop"],
+    ] as const) {
+      seen.length = 0;
+      const text = await call();
+      assert.equal(typeof text, "string");
+      assert.equal(text, "email,country\r\nada@example.com,US\r\n");
+      assert.equal(`${seen[0]!.method} ${seen[0]!.path}${seen[0]!.query}`, `GET ${path}${query}`);
+      assert.match(seen[0]!.accept ?? "", /^text\/csv/);
+      assert.equal(seen[0]!.contentType, undefined);
+    }
+  });
+
+  it("reads the top event names from the overview, and keeps error bodies for fields_incompatible and drain_required", async () => {
+    const api = client();
+    assert.deepEqual(await api.studioOverviewTopEvents(), [{ event_name: "purchase", count: 7 }]);
+    assert.equal(seen[0]!.path, "/admin/v1/workspaces/acme/studio/overview");
+    await assert.rejects(api.deleteAudienceSync("s-busy"), (err: unknown) => err instanceof StudioApiError && err.code === "conflict" && err.serverError === "drain_required");
+    await assert.rejects(api.putObjectType({ slug: "locked", name: "Locked", fields: {} }), (err: unknown) =>
+      err instanceof StudioApiError && err.serverError === "fields_incompatible" && JSON.stringify((err.body as { changes: unknown }).changes) === JSON.stringify([{ field: "sku", change: "removed" }]));
+  });
+
+  it("reports cdp_disabled for the new collection reads", async () => {
+    cdpEnabled = false;
+    const api = client();
+    for (const call of [() => api.listObjectTypes(), () => api.listSuppressions()]) await assert.rejects(call(), (err: unknown) => isCdpDisabled(err));
   });
 
   it("never asks the server for a live test send", async () => {
