@@ -162,11 +162,12 @@ function SaveRow({
 function usePatchDestination(
   destination: DestinationRecord,
   onSaved: (next: DestinationRecord) => void,
+  initialNotice: string | null = null,
 ) {
   const { mutateJson } = useStudio();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<StudioErrorView | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(initialNotice);
   const patch = useCallback(
     async (body: UpdateDestinationPayload) => {
       if (Object.keys(body).length === 0) {
@@ -230,15 +231,17 @@ function GeneralCard({
   catalogItem,
   canWrite,
   onSaved,
+  initialNotice,
 }: {
   readonly destination: DestinationRecord;
   readonly catalogItem: DestinationCatalogItem | null;
   readonly canWrite: boolean;
   readonly onSaved: (next: DestinationRecord) => void;
+  readonly initialNotice: string | null;
 }) {
   const [draft, setDraft] = useState(() => generalDraftOf(destination));
   const [errors, setErrors] = useState<Readonly<Record<string, string>>>({});
-  const { patch, saving, error, notice } = usePatchDestination(destination, onSaved);
+  const { patch, saving, error, notice } = usePatchDestination(destination, onSaved, initialNotice);
 
   const save = () => {
     const checked = validateGeneral(draft);
@@ -273,11 +276,13 @@ function ConfigCard({
   catalogItem,
   canWrite,
   onSaved,
+  initialNotice,
 }: {
   readonly destination: DestinationRecord;
   readonly catalogItem: DestinationCatalogItem | null;
   readonly canWrite: boolean;
   readonly onSaved: (next: DestinationRecord) => void;
+  readonly initialNotice: string | null;
 }) {
   const fields = useMemo(
     () => parseConfigFields(catalogItem?.config_schema ?? {}),
@@ -289,7 +294,7 @@ function ConfigCard({
   const [rawMode, setRawMode] = useState(fields.length === 0);
   const [rawText, setRawText] = useState(() => JSON.stringify(current, null, 2));
   const [rawError, setRawError] = useState<string | null>(null);
-  const { patch, saving, error, notice } = usePatchDestination(destination, onSaved);
+  const { patch, saving, error, notice } = usePatchDestination(destination, onSaved, initialNotice);
 
   const rendered = new Set(fields.map((f) => f.key));
   const preservedKeys = Object.keys(current).filter((k) => !rendered.has(k));
@@ -665,14 +670,16 @@ function SourcesCard({
   sources,
   canWrite,
   onSaved,
+  initialNotice,
 }: {
   readonly destination: DestinationRecord;
   readonly sources: readonly SourceRecord[];
   readonly canWrite: boolean;
   readonly onSaved: (next: DestinationRecord) => void;
+  readonly initialNotice: string | null;
 }) {
   const [scope, setScope] = useState<SourceScope>(() => sourceScopeOf(destination.event_filter));
-  const { patch, saving, error, setError, notice } = usePatchDestination(destination, onSaved);
+  const { patch, saving, error, setError, notice } = usePatchDestination(destination, onSaved, initialNotice);
 
   const save = () => {
     const sourceIds = sourceIdsOf(scope);
@@ -710,10 +717,12 @@ function RoutingCard({
   destination,
   canWrite,
   onSaved,
+  initialNotice,
 }: {
   readonly destination: DestinationRecord;
   readonly canWrite: boolean;
   readonly onSaved: (next: DestinationRecord) => void;
+  readonly initialNotice: string | null;
 }) {
   const initial = useMemo(() => filterModelOf(destination.event_filter), [destination.event_filter]);
   const hydrated = useMemo(() => hydrateVisualTriggerFromAst(initial.when), [initial.when]);
@@ -726,7 +735,7 @@ function RoutingCard({
   const [triggerRows, setTriggerRows] = useState<readonly VisualTriggerRow[]>(() =>
     hydrated.kind === "hydrated" ? hydrated.rows : DEFAULT_VISUAL_TRIGGER_ROWS,
   );
-  const { patch, saving, error, notice } = usePatchDestination(destination, onSaved);
+  const { patch, saving, error, notice } = usePatchDestination(destination, onSaved, initialNotice);
 
   const include = parseNameList(includeText);
   const exclude = parseNameList(excludeText);
@@ -1429,6 +1438,10 @@ function DestinationWorkspace() {
   const [catalog, setCatalog] = useState<readonly DestinationCatalogItem[] | null>(null);
   const [sources, setSources] = useState<readonly SourceRecord[]>([]);
   const [moneyItem, setMoneyItem] = useState<MoneyDestinationItem | null>(null);
+  const [savedNotice, setSavedNotice] = useState<{
+    readonly card: "general" | "config" | "sources" | "routing";
+    readonly text: string;
+  } | null>(null);
 
   const loadMoney = useCallback(async () => {
     try {
@@ -1471,8 +1484,9 @@ function DestinationWorkspace() {
     [catalog, destinationType],
   );
 
-  const onSaved = useCallback(
-    (next: DestinationRecord) => {
+  const onSavedCard = useCallback(
+    (card: "general" | "config" | "sources" | "routing") => (next: DestinationRecord) => {
+      setSavedNotice({ card, text: `Saved ${formatTimestamp(next.updated_at)}.` });
       setState({ kind: "ready", destination: next });
       void loadMoney();
       void refreshOverview();
@@ -1489,7 +1503,7 @@ function DestinationWorkspace() {
     const params = new URLSearchParams(searchParams.toString());
     params.set("tab", parseTab(next));
     if (next !== "tester") params.delete("event");
-    router.replace(`/destinations/${id}?${params.toString()}`, { scroll: false });
+    router.replace(`/destinations/${encodeURIComponent(id)}?${params.toString()}`, { scroll: false });
   };
 
   if (state.kind === "loading") {
@@ -1590,14 +1604,16 @@ function DestinationWorkspace() {
               destination={destination}
               catalogItem={catalogItem}
               canWrite={canWrite}
-              onSaved={onSaved}
+              onSaved={onSavedCard("general")}
+              initialNotice={savedNotice?.card === "general" ? savedNotice.text : null}
             />
             <ConfigCard
               key={`config-${formKey}-${catalogItem ? "typed" : "raw"}`}
               destination={destination}
               catalogItem={catalogItem}
               canWrite={canWrite}
-              onSaved={onSaved}
+              onSaved={onSavedCard("config")}
+              initialNotice={savedNotice?.card === "config" ? savedNotice.text : null}
             />
           </div>
           {moneyItem ? (
@@ -1617,13 +1633,15 @@ function DestinationWorkspace() {
               destination={destination}
               sources={sources}
               canWrite={canWrite}
-              onSaved={onSaved}
+              onSaved={onSavedCard("sources")}
+              initialNotice={savedNotice?.card === "sources" ? savedNotice.text : null}
             />
             <RoutingCard
               key={`routing-${formKey}`}
               destination={destination}
               canWrite={canWrite}
-              onSaved={onSaved}
+              onSaved={onSavedCard("routing")}
+              initialNotice={savedNotice?.card === "routing" ? savedNotice.text : null}
             />
           </div>
           {catalogItem && catalogItem.actions.length > 0 ? <ActionsCard item={catalogItem} /> : null}
