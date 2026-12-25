@@ -8,11 +8,10 @@
 //   one copy   of the verified copies of an order that hold a code, one is used: the highest trust, then the first received, then the id. Its codes, its time and its money count.
 //              The window takes the order by the time of that copy, whichever copies the other sources sent and when.
 //   code       the codes are read in stored order (`discount_codes`, else `coupon`). The first that a creator owned at the order's time (starts_at <= t < ends_at) takes the whole order.
-//   refused    the code is part of the sale, not of browsing, so an order with no stated consent is credited. It is left out when a refusal of analytics consent (kind order, checkout
-//              or visitor, covering the order's time) or an erasure tombstone matches a key of the order: what its hash reaches (`attribution_reach`, migration 0023) and what its
-//              attribution fact holds, as `order_attribution_readable` reads them. A closure of one order and a refusal of marketing consent do not count. A fact that prune emptied
-//              leaves its order out: it was hidden, and nothing says why any more. So an order that was hidden only because a later copy differed is left out after a prune too.
-//              A left-out order is only counted, in `refused_orders`. The check runs only for orders that a code would credit.
+//   refused    the code is part of the sale, not of browsing, so an order with no stated consent is credited. It is left out when its attribution fact is hidden: the shopper refused or
+//              withdrew analytics consent or was erased, or copies of the order disagree, which closes it for good (order-attribution.ts). `order_attribution_readable` decides that, so
+//              a prune changes nothing. An order without a fact is left out when a refusal of analytics consent or an erasure tombstone matches a key that its hash reaches. A
+//              refusal of marketing consent does not count. A left-out order is only counted, in `refused_orders`. The check runs only for orders that a code would credit.
 // The answer is computed at read time, so a later refusal or erasure changes the next report. Money: order-money-sql.ts, which the link attribution report shares. The report is in one
 // currency: the one asked for, else that of the most credited orders. An order in another currency is counted in `other_currency_orders` and adds no money.
 // The report holds no order id, event id, visitor id or person key: creator names and keys, codes, counts and sums.
@@ -58,46 +57,34 @@ export async function creatorCreditReport(deps: Deps, workspaceId: string, q: { 
   const [fromIso, toIso] = [from.toISOString(), to.toISOString()];
 
   const inWindow = (at: ReturnType<typeof sql>) => sql`${at} >= ${fromIso}::timestamptz AND ${at} < ${toIso}::timestamptz`;
-  const verified = sql`e.workspace_id = ${ws}::uuid AND e.event_name = 'purchase' AND e.trust >= 2`;
-  // One copy of a purchase. `codes` is the list that it holds, in stored order, or NULL.
-  const copy = sql`e.id, e.trust, e.received_at, e.occurred_at, e.payload -> 'properties' AS properties,
-    COALESCE(NULLIF(e.payload -> 'properties' ->> 'order_id', ''), CASE WHEN starts_with(e.event_id, 'purchase_') THEN NULLIF(substr(e.event_id, 10), '') END) AS order_id,
-    CASE WHEN jsonb_typeof(e.payload -> 'properties' -> 'discount_codes') = 'array' AND e.payload -> 'properties' -> 'discount_codes' <> '[]'::jsonb THEN e.payload -> 'properties' -> 'discount_codes'
-         WHEN jsonb_typeof(e.payload -> 'properties' -> 'coupon') = 'string' AND e.payload -> 'properties' ->> 'coupon' <> '' THEN jsonb_build_array(e.payload -> 'properties' -> 'coupon') END AS codes`;
-
   const read = await runWithWorkspaceScope(ws, () =>
     deps.db.transaction(async (tx) => {
       await tx.execute(sql`SET LOCAL jit = off`);
       const people = await tx.select().from(creators).where(eq(creators.workspaceId, ws));
       const codes = await tx.select().from(creatorCodes).where(eq(creatorCodes.workspaceId, ws)).orderBy(asc(creatorCodes.startsAt), asc(creatorCodes.createdAt), asc(creatorCodes.id));
-      // `copies` holds every code-holding copy of each order that has one in the window, also a copy outside the window: each lookup of `names` uses an index of events.
+      // `coded` reads the verified purchases of the workspace once, whatever their date, so the copy that counts is known before the window is applied. No step looks an order up in
+      // events. Row security lets an index serve only a plain comparison of columns, not one with an expression (`payload ->> 'order_id'`, `'purchase_' || order_id`), so each lookup
+      // would read every event of the workspace. `fact_id` is a column of `credited` for the same reason: it is looked up in order_attribution.
       const orders = await tx.execute<Aggregate>(sql`
-        WITH owners AS (
+        WITH owners AS MATERIALIZED (
           SELECT c.id AS code_id, ${codeKey(sql`c.code`)} AS code, c.starts_at, c.ends_at FROM creator_codes c WHERE c.workspace_id = ${ws}::uuid
         ),
-        windowed AS MATERIALIZED (
-          SELECT ${copy} FROM events e WHERE ${verified} AND ${inWindow(sql`e.occurred_at`)}
-        ),
-        names AS (
-          SELECT DISTINCT order_id FROM windowed WHERE order_id IS NOT NULL AND codes IS NOT NULL
-        ),
-        copies AS (
-          SELECT * FROM windowed WHERE codes IS NOT NULL
-          UNION ALL
-          SELECT m.* FROM names n
-          CROSS JOIN LATERAL (
-            SELECT ${copy} FROM events e WHERE ${verified} AND e.event_id = 'purchase_' || n.order_id
-            UNION ALL
-            SELECT ${copy} FROM events e WHERE ${verified} AND e.payload -> 'properties' ->> 'order_id' = n.order_id AND octet_length((e.payload -> 'properties' ->> 'order_id')) <= 1024
-          ) m
-          WHERE m.order_id = n.order_id AND m.codes IS NOT NULL
+        coded AS (
+          SELECT * FROM (
+            SELECT e.id, e.trust, e.received_at, e.occurred_at, ${purchaseMoney(sql`e.payload -> 'properties'`)},
+              COALESCE(NULLIF(e.payload -> 'properties' ->> 'order_id', ''), CASE WHEN starts_with(e.event_id, 'purchase_') THEN NULLIF(substr(e.event_id, 10), '') END) AS order_id,
+              CASE WHEN jsonb_typeof(e.payload -> 'properties' -> 'discount_codes') = 'array' AND e.payload -> 'properties' -> 'discount_codes' <> '[]'::jsonb THEN e.payload -> 'properties' -> 'discount_codes'
+                   WHEN jsonb_typeof(e.payload -> 'properties' -> 'coupon') = 'string' AND e.payload -> 'properties' ->> 'coupon' <> '' THEN jsonb_build_array(e.payload -> 'properties' -> 'coupon') END AS codes
+            FROM events e WHERE e.workspace_id = ${ws}::uuid AND e.event_name = 'purchase' AND e.trust >= 2
+          ) p WHERE codes IS NOT NULL
         ),
         chosen AS (
-          SELECT DISTINCT ON (order_id, CASE WHEN order_id IS NULL THEN id END) * FROM copies
+          SELECT DISTINCT ON (order_id, CASE WHEN order_id IS NULL THEN id END) * FROM coded
           ORDER BY order_id, CASE WHEN order_id IS NULL THEN id END, trust DESC, received_at, id
         ),
         credited AS (
-          SELECT DISTINCT ON (c.id) c.id, c.order_id, c.occurred_at, c.properties, o.code_id
+          SELECT DISTINCT ON (c.id) c.id, c.order_id, c.occurred_at, c.gross, c.currency, o.code_id,
+            btrim(c.order_id, E' \\t\\n\\r\\f\\x0B') AS fact_id -- the id as attribution reads it (trimmed)
           FROM chosen c
           CROSS JOIN LATERAL jsonb_array_elements(c.codes) WITH ORDINALITY AS t(code, n)
           JOIN owners o ON jsonb_typeof(t.code) = 'string' AND o.code = ${codeKey(sql`t.code #>> '{}'`)}
@@ -106,34 +93,28 @@ export async function creatorCreditReport(deps: Deps, workspaceId: string, q: { 
           ORDER BY c.id, t.n
         ),
         judged AS (
-          SELECT c.*, c.order_id IS NOT NULL AND (
-            -- A fact with no hash is one that prune emptied because the view hid it. Nothing says why any more, so the order stays out.
-            (a.order_id IS NOT NULL AND a.order_hash IS NULL)
-            OR EXISTS (
-              SELECT 1
-              -- The keys of the order: what its hash reaches, and what its stored attribution fact holds (the cart's visitor is on the fact only, with no link to it).
-              FROM (SELECT ARRAY(SELECT h.hash FROM attribution_reach(${ws}::uuid, ARRAY[encode(sha256(convert_to('erasure:order:' || k.id, 'UTF8')), 'hex'), a.checkout_hash]) h)
-                      || COALESCE(a.person_hashes, '{}') || ARRAY[a.visitor_hash] AS hashes OFFSET 0) r
+          SELECT c.*, c.order_id IS NOT NULL AND CASE
+            -- An order with an attribution fact: the view decides, as for every other reader of the facts, and it hides a fact that prune emptied too.
+            WHEN EXISTS (SELECT 1 FROM order_attribution a WHERE a.workspace_id = ${ws}::uuid AND a.order_id = c.fact_id)
+              THEN NOT EXISTS (SELECT 1 FROM order_attribution_readable r WHERE r.workspace_id = ${ws}::uuid AND r.order_id = c.fact_id)
+            -- An order without one (the Shopify app bridge writes none): what its own hash reaches, by the rules of the view.
+            ELSE EXISTS (
+              SELECT 1 FROM (SELECT ARRAY(SELECT h.hash FROM attribution_reach(${ws}::uuid, ARRAY[encode(sha256(convert_to('erasure:order:' || c.fact_id, 'UTF8')), 'hex')]) h) AS hashes OFFSET 0) r
               WHERE EXISTS (SELECT 1 FROM attribution_refusals f WHERE f.workspace_id = ${ws}::uuid AND f.kind = ANY (ARRAY['order', 'checkout', 'visitor']) AND f.scope = 'analytics'
                               AND f.subject_hash = ANY (r.hashes) AND c.occurred_at <= f.covers_until)
-                 OR EXISTS (SELECT 1 FROM privacy_erasure_tombstones s WHERE s.workspace_id = ${ws}::uuid AND s.person_key_hash = ANY (r.hashes))
-            )
-          ) AS refused
+                 OR EXISTS (SELECT 1 FROM privacy_erasure_tombstones s WHERE s.workspace_id = ${ws}::uuid AND s.person_key_hash = ANY (r.hashes)))
+            END AS refused
           FROM credited c
-          -- The id as attribution reads it (trimmed).
-          CROSS JOIN LATERAL (SELECT btrim(c.order_id, E' \\t\\n\\r\\f\\x0B') AS id) k
-          LEFT JOIN order_attribution a ON a.workspace_id = ${ws}::uuid AND a.order_id = k.id
         ),
         purchases AS (
-          SELECT order_id, ${purchaseMoney(sql`properties`)} FROM judged WHERE order_id IS NOT NULL AND NOT refused
+          SELECT order_id, code_id, gross, currency FROM judged WHERE order_id IS NOT NULL AND NOT refused
         ),
-        ${refundCtes(ws, sql`purchases`)}
-        SELECT CASE WHEN j.order_id IS NULL THEN 'unidentified' WHEN j.refused THEN 'refused' ELSE 'credited' END AS outcome,
-               j.code_id::text AS code_id, p.currency, count(*) AS orders, COALESCE(sum(p.gross), 0) AS gross, COALESCE(sum(f.amount), 0) AS refunds
-        FROM judged j
-        LEFT JOIN purchases p ON p.order_id = j.order_id
-        LEFT JOIN refunds f ON f.order_id = j.order_id
-        GROUP BY 1, 2, 3`);
+        ${refundCtes(ws, sql`purchases`, sql`code_id`)}
+        SELECT 'credited' AS outcome, code_id::text AS code_id, currency, count(*) AS orders, sum(gross) AS gross, sum(amount) AS refunds
+        FROM refunds GROUP BY code_id, currency
+        UNION ALL
+        SELECT CASE WHEN order_id IS NULL THEN 'unidentified' ELSE 'refused' END, code_id::text, NULL, count(*), 0, 0
+        FROM judged WHERE order_id IS NULL OR refused GROUP BY 1, 2`);
       return { people, codes, orders: orders.rows };
     }, { isolationLevel: "repeatable read", accessMode: "read only" }),
   );

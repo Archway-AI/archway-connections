@@ -14,25 +14,39 @@ export const purchaseMoney = (properties: SQL): SQL => sql`
   upper(${properties} ->> 'currency') AS currency`;
 
 /**
- * The common table expressions `refund_events` and `refunds (order_id, amount)`. `purchases` names an earlier one with the columns `order_id`, `gross` and `currency` and one row for
- * each order. `refunds` then holds one row for each of its orders, with the amount 0 (or the purchase's own, when that is below 0) for an order without a refund.
+ * The common table expression `refunds`: one row for each order of `purchases`, with its columns and `amount`, what was refunded (0 without a refund, or the purchase's own amount when
+ * that is below 0). `purchases` names an earlier one with one row for each order and the columns `order_id`, `gross`, `currency` and `credit`, the id that the report credits.
+ * The refunds of the workspace are read once, each with the order that it names, and grouped with the purchases by order. They are not joined: the planner cannot estimate the row
+ * security filter, expects one row from each side, and would compare every order with every refund.
  */
-export const refundCtes = (workspaceId: string, purchases: SQL): SQL => sql`
-  refund_events AS (
-    SELECT DISTINCT ON (p.order_id, COALESCE(e.payload -> 'properties' ->> 'refund_id', e.event_id)) p.order_id,
+export const refundCtes = (workspaceId: string, purchases: SQL, credit: SQL): SQL => sql`
+  refund_copies AS (
+    SELECT COALESCE(e.payload -> 'properties' ->> 'order_id',
+                    CASE WHEN starts_with(e.event_id, 'refund_') AND right(e.event_id, length(r.refund_id) + 1) = '_' || r.refund_id AND length(e.event_id) >= length(r.refund_id) + 8
+                         THEN substr(e.event_id, 8, length(e.event_id) - length(r.refund_id) - 8) END) AS order_id,
+           COALESCE(r.refund_id, e.event_id) AS refund, upper(e.payload -> 'properties' ->> 'currency') AS currency,
            CASE WHEN jsonb_typeof(e.payload -> 'properties' -> 'refund_minor') = 'number' THEN (e.payload -> 'properties' ->> 'refund_minor')::numeric
                 WHEN e.payload -> 'properties' -> 'cumulative_refund_minor' IS NULL AND jsonb_typeof(e.payload -> 'properties' -> 'value_minor') = 'number' THEN (e.payload -> 'properties' ->> 'value_minor')::numeric
                 ELSE 0 END AS single,
-           CASE WHEN jsonb_typeof(e.payload -> 'properties' -> 'cumulative_refund_minor') = 'number' THEN (e.payload -> 'properties' ->> 'cumulative_refund_minor')::numeric ELSE 0 END AS cumulative
-    FROM ${purchases} p
-    JOIN events e ON e.workspace_id = ${workspaceId}::uuid AND e.event_name = 'refund' AND e.trust >= 2
-      AND (e.payload -> 'properties' ->> 'order_id' = p.order_id
-           OR (e.payload -> 'properties' ->> 'order_id' IS NULL AND e.event_id = 'refund_' || p.order_id || '_' || (e.payload -> 'properties' ->> 'refund_id')))
-      AND (e.payload -> 'properties' ->> 'currency' IS NULL OR upper(e.payload -> 'properties' ->> 'currency') IS NOT DISTINCT FROM p.currency)
-    ORDER BY p.order_id, COALESCE(e.payload -> 'properties' ->> 'refund_id', e.event_id), e.trust DESC, e.received_at, e.id
+           CASE WHEN jsonb_typeof(e.payload -> 'properties' -> 'cumulative_refund_minor') = 'number' THEN (e.payload -> 'properties' ->> 'cumulative_refund_minor')::numeric ELSE 0 END AS cumulative,
+           e.trust, e.received_at, e.id
+    FROM events e CROSS JOIN LATERAL (SELECT e.payload -> 'properties' ->> 'refund_id' AS refund_id) r
+    WHERE e.workspace_id = ${workspaceId}::uuid AND e.event_name = 'refund' AND e.trust >= 2
+  ),
+  order_lines AS ( -- each purchase (refund IS NULL) and every refund
+    SELECT order_id, NULL AS refund, currency, 0::numeric AS single, 0::numeric AS cumulative, NULL::smallint AS trust, NULL::timestamptz AS received_at, NULL::uuid AS id, gross, ${credit} FROM ${purchases}
+    UNION ALL
+    SELECT order_id, refund, currency, single, cumulative, trust, received_at, id, NULL, NULL FROM refund_copies
+  ),
+  refund_events AS (
+    SELECT DISTINCT ON (order_id, refund) * FROM (
+      SELECT *, bool_or(refund IS NULL) OVER o AS purchased, max(currency) FILTER (WHERE refund IS NULL) OVER o AS order_currency FROM order_lines WINDOW o AS (PARTITION BY order_id)
+    ) l
+    WHERE purchased AND (refund IS NULL OR currency IS NULL OR currency IS NOT DISTINCT FROM order_currency)
+    ORDER BY order_id, refund, trust DESC, received_at, id
   ),
   refunds AS (
-    SELECT p.order_id, LEAST(COALESCE(f.amount, 0), p.gross) AS amount
-    FROM ${purchases} p
-    LEFT JOIN (SELECT order_id, GREATEST(sum(single), max(cumulative)) AS amount FROM refund_events GROUP BY order_id) f ON f.order_id = p.order_id
+    SELECT order_id, max(order_currency) AS currency, max(gross) AS gross, (array_agg(${credit}) FILTER (WHERE refund IS NULL))[1] AS ${credit},
+           LEAST(GREATEST(sum(single), max(cumulative)), max(gross)) AS amount
+    FROM refund_events GROUP BY order_id
   )`;

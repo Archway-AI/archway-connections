@@ -142,7 +142,7 @@ export async function linkAttributionReport(deps: Deps, workspaceId: string, q: 
           AND (e.payload -> 'properties' ->> 'order_id' = c.order_id OR e.event_id = 'purchase_' || c.order_id)
         ORDER BY c.order_id, e.trust DESC, e.received_at, e.id
       ),
-      ${refundCtes(ws, sql`purchases`)}
+      ${refundCtes(ws, sql`purchases`, sql`link_id`)}
       SELECT c.link_id::text AS link_id, p.currency, p.order_id IS NOT NULL AS verified, count(*) AS orders,
              COALESCE(sum(p.gross), 0) AS gross, COALESCE(sum(f.amount), 0) AS refunds
       FROM credited c

@@ -6,7 +6,10 @@ import { randomBytes } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import { sql } from "drizzle-orm";
 import { createApp } from "../src/app.ts";
+import { creatorCreditReport } from "../src/creators/credit-report.ts";
 import type { CreatorCreditReport } from "../src/creators/credit-report.ts";
+import { runWithWorkspaceScope } from "../src/db/client.ts";
+import { inTransaction } from "../src/deps.ts";
 import { erasePerson, pruneOnce } from "../src/lifecycle.ts";
 import { signShopifyBody } from "../src/sources/engine.ts";
 import { runShopifyErasures } from "../src/sources/shopify-shell-erasure.ts";
@@ -373,6 +376,26 @@ describe("creator credit from discount codes", () => {
       assert.deepEqual([money(pruned), pruned.totals.refused_orders], [[0, 0, 0, 0], 1]);
     });
 
+    it("leaves out an order whose copies disagree, before a prune as after it", async () => {
+      const w = await shopWithAna();
+      await paid(w, "2201", { consent: "analytics", cid: "v_credit_d1" });
+      assert.deepEqual(money(await creditOf(w)), [1, 5000, 0, 5000]);
+      const raw = JSON.stringify({
+        id: "2201", currency: "USD", totalMinor: "5000", processed_at: "2026-12-19T10:00:00.000Z", ...codesOf(["ANA10"]),
+        note_attributes: [{ name: "__archway_consent", value: "analytics" }, { name: "__archway_cid", value: "v_credit_d2" }],
+      });
+      const again = await call("POST", "/v1/sources/engine", {
+        raw,
+        headers: { "x-shopify-topic": "orders/paid", "x-shopify-shop-domain": `${w.slug}.example.com`, "x-shopify-hmac-sha256": signShopifyBody(raw, w.engineSecret), "x-shopify-webhook-id": `wh_${randomBytes(8).toString("hex")}` },
+      });
+      assert.equal(again.json.status, "duplicate", again.text);
+      const before = await creditOf(w);
+      assert.deepEqual([money(before), before.totals.refused_orders], [[0, 0, 0, 0], 1]);
+      await pruneOnce(t.deps);
+      const after = await creditOf(w);
+      assert.deepEqual([money(after), after.totals.refused_orders], [[0, 0, 0, 0], 1]);
+    });
+
     it("leaves out an erased shopper's order that is still stored, and counts nothing for one that the erasure deleted", async () => {
       const w = await shopWithAna();
       await paid(w, "2201", { email: "kept.shopper@example.com" });
@@ -577,6 +600,21 @@ describe("creator credit from discount codes", () => {
       const r = await call("GET", `${admin(w)}/creator-credit`);
       assert.equal(r.status, 200, r.text);
       assert.doesNotMatch(r.text, /zzorder|zzvisitor|zzrefund|purchase_|private\.buyer|@/);
+    });
+
+    it("reads the stored events a fixed number of times, however many orders it credits", async () => {
+      const w = await shopWithAna();
+      for (let i = 0; i < 30; i++) await paid(w, `bulk-${i}`);
+      for (let i = 0; i < 10; i++) await refund(w, `bulk-${i}`, `r-${i}`, 100);
+      await runWithWorkspaceScope(w.workspaceId, () => inTransaction(t.deps, async (tx) => {
+        const rowsRead = async () => Number((await tx.db.execute<{ n: string }>(sql`SELECT seq_tup_read + idx_tup_fetch AS n FROM pg_stat_xact_user_tables WHERE relname = 'events'`)).rows[0]!.n);
+        const before = await rowsRead();
+        assert.deepEqual(money(await creatorCreditReport(tx, w.workspaceId)), [30, 150_000, 1000, 149_000]);
+        const read = (await rowsRead()) - before;
+        const stored = Number((await t.db.execute<{ n: string }>(sql`SELECT count(*) AS n FROM events`)).rows[0]!.n);
+        // Once for the purchases and once for the refunds. A lookup for each order would read them 30 times or more.
+        assert.ok(read > 0 && read <= 3 * stored, `${read} rows read, ${stored} stored`);
+      }));
     });
   });
 

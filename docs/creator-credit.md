@@ -69,9 +69,9 @@ An order is left out, and counted only in `refused_orders`, when:
 
 - a refusal of analytics consent covers it: the order's own, its checkout's or its visitor's, or
 - an erasure tombstone matches a key of the order, or
-- the retention job has already emptied the order's attribution record because a refusal, an erasure or a disagreement between two copies had hidden it.
+- copies of the order disagree about its visitor, checkout, cart, buyer or time. Attribution then closes the order for good, because it cannot tell which copy is true.
 
-The keys of an order are what `attribution_reach` reaches from the order, and what its `order_attribution` record holds. A refusal of marketing consent does not leave an order out.
+For an order with an attribution record, `order_attribution_readable` decides, as it does for the link report. So the retention job, which empties the records that this view hides, does not change the credit. The Shopify app bridge writes no attribution record. For its orders the report checks every key that `attribution_reach` reaches from the order. A refusal of marketing consent does not leave an order out.
 
 ### Money
 
