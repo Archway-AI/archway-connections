@@ -19,8 +19,12 @@
 DO $$
 DECLARE
   rec record;
-  owner_role text := current_user;
+  invoker_role text := current_user;
+  db_owner text;
+  priv_role text;
 BEGIN
+  SELECT pg_get_userbyid(datdba) INTO db_owner FROM pg_database WHERE datname = current_database();
+
   -- 1. Create or harden the least-privilege NOBYPASSRLS runtime role.
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'connections_runtime') THEN
     CREATE ROLE connections_runtime
@@ -101,14 +105,26 @@ BEGIN
     REVOKE ALL ON FUNCTION public.archway_force_workspace_rls() FROM connections_runtime;
   END IF;
 
-  -- 8. Default privileges for future tables/sequences created by the migration owner role.
-  EXECUTE format(
-    'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO connections_runtime',
-    owner_role
-  );
-  EXECUTE format(
-    'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO connections_runtime',
-    owner_role
-  );
+  -- 8. Default privileges for future tables/sequences created by the migration owner role
+  --    (resolved via pg_database.datdba so running this script as `postgres` still grants
+  --    default privileges for future tables created by the database owner role, e.g. `connections`).
+  FOREACH priv_role IN ARRAY ARRAY[db_owner, invoker_role] LOOP
+    CONTINUE WHEN priv_role IS NULL;
+    EXECUTE format(
+      'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO connections_runtime',
+      priv_role
+    );
+    EXECUTE format(
+      'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO connections_runtime',
+      priv_role
+    );
+    IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'cdp_related') THEN
+      EXECUTE format(
+        'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA cdp_related GRANT SELECT ON TABLES TO connections_runtime',
+        priv_role
+      );
+    END IF;
+    EXIT WHEN db_owner = invoker_role;
+  END LOOP;
 END;
 $$;

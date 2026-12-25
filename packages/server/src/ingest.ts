@@ -12,7 +12,7 @@ import { errorFacts, isTransient } from "./safe-error.ts";
 import { WithdrawalSnapshot, normalizedWithdrawalKey, recordWithdrawal, recordWithdrawalsBatch, withdrawalFor } from "./consent-withdrawal.ts";
 import type { WithdrawalEntry, WithdrawalRow } from "./consent-withdrawal.ts";
 import { revokeCohorts } from "./cdp/cohort-sync.ts";
-import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, profileLockKey } from "./lifecycle.ts";
+import { acquireCorrelationLocks, acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, profileLockKey } from "./lifecycle.ts";
 import type { BatchCdpProjection } from "./cdp/bridge.ts";
 import { aliasPreviousPersonKeys, prepareBatchCdpProjection, projectEventsToCdpAndJourneys, projectEventToCdpAndJourneys, recordCdpConsentWithdrawal, resolveBatchCdpProfileIds } from "./cdp/bridge.ts";
 import { SHOPIFY_PIXEL_SOURCE_NAME, SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
@@ -175,20 +175,47 @@ function correlationKeysFor(event: ArchwayEvent): string[] {
   return [...keys].sort();
 }
 
-async function acquireCorrelationLocks(tx: Deps, workspaceId: string, keys: readonly string[]): Promise<void> {
-  if (keys.length === 0) return;
-  const first: number[] = [];
-  const second: number[] = [];
-  for (const key of [...new Set(keys)].sort()) {
-    const digest = createHash("sha256").update(`${workspaceId}|${key}`, "utf8").digest();
-    first.push(digest.readInt32BE(0));
-    second.push(digest.readInt32BE(4));
+function splitProfileLocks(workspaceId: string, lockKeys: readonly string[]): { nonProfileLocks: string[]; profileIds: string[] } {
+  const profilePrefix = `${workspaceId.toLowerCase()}:profile:`;
+  const nonProfileLocks: string[] = [];
+  const profileIds: string[] = [];
+  for (const key of lockKeys) {
+    if (key.startsWith(profilePrefix)) profileIds.push(key.slice(profilePrefix.length));
+    else nonProfileLocks.push(key);
   }
-  await tx.db.execute(sql`
-    SELECT pg_advisory_xact_lock(key_a, key_b)
-    FROM unnest(${sql.param(first)}::int[], ${sql.param(second)}::int[]) WITH ORDINALITY AS locks(key_a, key_b, ord)
-    ORDER BY ord`
-  );
+  return { nonProfileLocks, profileIds };
+}
+
+function identityPairsForPostLock(keys: readonly string[]): { idTypes: string[]; idValues: string[]; directProfileIds: string[] } {
+  const idTypes: string[] = [];
+  const idValues: string[] = [];
+  const directProfileIds: string[] = [];
+  const seen = new Set<string>();
+  const addPair = (t: string, v: string) => {
+    const k = `${t}\0${v}`;
+    if (!seen.has(k)) {
+      seen.add(k);
+      idTypes.push(t);
+      idValues.push(v);
+    }
+  };
+  for (const key of keys) {
+    if (key.startsWith("em:")) addPair("email_hash", key.slice(3));
+    else if (key.startsWith("ph:")) addPair("phone_hash", key.slice(3));
+    else if (key.startsWith("iid:")) addPair("instance_id", key.slice(4));
+    else if (key.startsWith("uid:")) {
+      const val = key.slice(4);
+      addPair("customer_id", val);
+      addPair("external_id", val);
+      if (UUID_RE.test(val)) {
+        const lower = canonicalUuid(val);
+        addPair("customer_id", lower);
+        addPair("external_id", lower);
+        if (!directProfileIds.includes(lower)) directProfileIds.push(lower);
+      }
+    }
+  }
+  return { idTypes, idValues, directProfileIds };
 }
 
 export const storeAndRoute = (deps: Deps, source: SourceRow, parsed: ArchwayEvent, stated = false, raw?: unknown): Promise<IngestResult> =>
@@ -214,13 +241,44 @@ const storeEngineEventIn = (deps: Deps, source: SourceRow, parsed: ArchwayEvent,
       const result = plan ? (await enforceTrackingPlan(tx, source, plan, [item], nowOf(tx)))[0]! : item;
       const { event } = result;
       const order = source.name === SHOPIFY_SHELL_SOURCE_NAME && (event.event_name === "purchase" || event.event_name === "refund");
-      const storable = async (e: ArchwayEvent) => (order ? withoutErasedIdentity(tx, source.workspaceId, e) : e);
+      const txScope = withProfileScope(tx, source);
+      const storeLocked = async (candidate: ArchwayEvent) => {
+        const preItem = prepareEvent(txScope, source, candidate, ownConsent);
+        const rawOrderLocks = order
+          ? erasureGuardsForKeys(source.workspaceId, personKeysOf({ user_id: candidate.identity.user_id, instance_id: candidate.identity.instance_id, email: candidate.traits?.email })).lockKeys
+          : [];
+        const allGuardLocks = [...new Set([...preItem.guards.lockKeys, ...rawOrderLocks])];
+        const isWithdrawal = preItem.values.consentStated && preItem.values.consentScope !== "marketing";
+        const { nonProfileLocks, profileIds: preProfileIds } = splitProfileLocks(source.workspaceId, allGuardLocks);
+        // Level 3a: acquire all key:* / group:* locks in ONE sorted pass before checking tombstones or reading cdp_identities.
+        await acquireErasureLocks(tx.db, txScope.cdpEnabled ? nonProfileLocks : allGuardLocks, {
+          shared: !txScope.cdpEnabled && !isWithdrawal && !order,
+        });
+        const clean = order ? await withoutErasedIdentity(tx, source.workspaceId, candidate, { prelocked: true }) : candidate;
+        const cleanItem = clean === candidate ? preItem : prepareEvent(txScope, source, clean, ownConsent);
+        let lockedProfileIds = new Set<string>();
+        if (txScope.cdpEnabled) {
+          // Level 3b: resolve & acquire ALL profile:* locks in ONE sorted pass strictly before INSERT INTO events.
+          const { profileIds: cleanProfileIds } = splitProfileLocks(source.workspaceId, cleanItem.guards.lockKeys);
+          const mapped = await resolveBatchCdpProfileIds(txScope, source.workspaceId, cleanItem.guardKeys);
+          const allProfileIds = [...new Set([...preProfileIds, ...cleanProfileIds, ...mapped])];
+          if (allProfileIds.length > 0) {
+            await acquireErasureLocks(tx.db, allProfileIds.map((pid) => profileLockKey(source.workspaceId, pid)));
+          }
+          lockedProfileIds = new Set(allProfileIds);
+        }
+        return storeAndRouteIn(tx, source, clean, ownConsent, undefined, undefined, {
+          prelocked: true,
+          lockedProfileIds,
+          blocked: result.blocked,
+        });
+      };
       if (result.blocked && (!ownConsent || effectiveScope(event.consent) === "marketing")) {
-        return storeAndRouteIn(tx, source, await storable(event), ownConsent, undefined, undefined, { blocked: result.blocked });
+        return storeLocked(event);
       }
-      await acquireCorrelationLocks(tx, source.workspaceId, correlationKeysFor(event));
+      await acquireCorrelationLocks(tx.db, source.workspaceId, correlationKeysFor(event));
       const inherited = await inheritFromBrowser(tx, source, event, ownConsent);
-      return storeAndRouteIn(tx, source, await storable(inherited), ownConsent, undefined, undefined, { blocked: result.blocked });
+      return storeLocked(inherited);
     }),
   );
 
@@ -229,11 +287,18 @@ const storeEngineEventIn = (deps: Deps, source: SourceRow, parsed: ArchwayEvent,
  * blocked are dropped instead. The erased buyer's own order keeps only what the money needs: no identity, no consent and
  * nothing that links it to a browser. Looked at before the consent gate, which would keep a hash of a removed customer ID.
  */
-async function withoutErasedIdentity(tx: Deps, workspaceId: string, event: ArchwayEvent): Promise<ArchwayEvent> {
+async function withoutErasedIdentity(
+  tx: Deps,
+  workspaceId: string,
+  event: ArchwayEvent,
+  opts: { prelocked?: boolean } = {},
+): Promise<ArchwayEvent> {
   const { user_id, instance_id } = event.identity;
   const { email, ...traits } = event.traits ?? {};
   // Locked first, so an erasure cannot block one of these between this look and the store.
-  await acquireErasureLocks(tx.db, erasureGuardsForKeys(workspaceId, personKeysOf({ user_id, instance_id, email })).lockKeys);
+  if (!opts.prelocked) {
+    await acquireErasureLocks(tx.db, erasureGuardsForKeys(workspaceId, personKeysOf({ user_id, instance_id, email })).lockKeys);
+  }
   const erased = (subject: PersonSubject) => hasAnyErasureTombstone(tx.db, workspaceId, erasureGuardsForKeys(workspaceId, personKeysOf(subject)).tombstoneHashes);
   const userGone = await erased({ user_id });
   const emailGone = await erased({ email });
@@ -264,14 +329,26 @@ export async function storeAndRouteIn(
   stated: boolean,
   dests?: DestinationRow[],
   raw?: unknown,
-  opts: { prelocked?: boolean; blocked?: BlockedContract } = {},
+  opts: { prelocked?: boolean; lockedProfileIds?: ReadonlySet<string>; blocked?: BlockedContract } = {},
 ): Promise<IngestResult> {
   const run = async (): Promise<IngestResult> => {
     const tx = withProfileScope(deps, source);
     const item = prepareEvent(tx, source, parsed, stated, raw);
+    const lockedProfileIds = new Set<string>(opts.lockedProfileIds ?? []);
     if (!opts.prelocked) {
       const isWithdrawal = item.values.consentStated && item.values.consentScope !== "marketing";
-      await acquireErasureLocks(tx.db, item.guards.lockKeys, { shared: !tx.cdpEnabled && !isWithdrawal });
+      if (tx.cdpEnabled) {
+        const { nonProfileLocks, profileIds: guardProfileIds } = splitProfileLocks(source.workspaceId, item.guards.lockKeys);
+        await acquireErasureLocks(tx.db, nonProfileLocks, { shared: false });
+        const mapped = await resolveBatchCdpProfileIds(tx, source.workspaceId, item.guardKeys);
+        const allProfileIds = [...new Set([...guardProfileIds, ...mapped])].filter((pid) => !lockedProfileIds.has(pid));
+        if (allProfileIds.length > 0) {
+          await acquireErasureLocks(tx.db, allProfileIds.map((pid) => profileLockKey(source.workspaceId, pid)));
+          for (const pid of allProfileIds) lockedProfileIds.add(pid);
+        }
+      } else {
+        await acquireErasureLocks(tx.db, item.guards.lockKeys, { shared: !isWithdrawal });
+      }
     }
     if (await hasAnyErasureTombstone(tx.db, source.workspaceId, item.guards.tombstoneHashes)) return erasedEvent(opts.blocked?.event_id ?? item.values.eventId);
     if (opts.blocked) {
@@ -280,7 +357,8 @@ export async function storeAndRouteIn(
     }
     const [row] = await insertEvents(tx, [item]);
     if (!row) return { event_id: item.values.eventId, status: "duplicate" };
-    return finishEvent(tx, source, item, row, dests);
+    const batch = tx.cdpEnabled ? prepareBatchCdpProjection(tx, source.workspaceId, lockedProfileIds) : undefined;
+    return finishEvent(tx, source, item, row, dests, undefined, batch);
   };
   return currentRlsScope() ? run() : runWithWorkspaceScope(source.workspaceId, run);
 }
@@ -515,12 +593,13 @@ async function acquireIngestLocks(
   await tx.db.execute(sql`WITH ${sql.join(ctes, sql`, `)} SELECT (SELECT count(*) FROM ${sql.raw(prev!)}) AS done`);
 }
 
-/** Post-lock MVCC-fresh read bundle: tombstones, consent withdrawals, destinations, active engine flag, and matching server purchases in ONE SQL round-trip. */
+/** Post-lock MVCC-fresh read bundle: tombstones, consent withdrawals, destinations, active engine flag, matching server purchases, and (when CDP is on) mapped profile IDs in ONE SQL round-trip. */
 async function loadPostLockReadBundle(
   tx: Deps,
   workspaceId: string,
   items: readonly (PreparedEvent & { blocked?: BlockedContract })[],
   knownDests?: DestinationRow[],
+  resolveCdpProfiles = false,
 ): Promise<{
   tombstones: Set<string>;
   withdrawals: WithdrawalSnapshot;
@@ -529,6 +608,7 @@ async function loadPostLockReadBundle(
   serverEventIds: Set<string>;
   serverOrderIds: Set<string>;
   serverCheckoutIds: Set<string>;
+  resolvedProfileIds: string[];
 }> {
   const tombstoneHashSet = new Set<string>();
   for (const item of items) {
@@ -612,20 +692,82 @@ async function loadPostLockReadBundle(
     serverMatchClauses.push(sql`(e.payload -> 'properties' ->> 'checkout_id') = ANY(${sql.param([...longCheckoutIds])}::text[])`);
   }
 
-  const serverPurchasesExpr = serverMatchClauses.length > 0
-    ? sql`COALESCE((
-        SELECT jsonb_agg(jsonb_build_object(
-          'event_id', e.event_id,
-          'order_id', e.payload -> 'properties' ->> 'order_id',
-          'checkout_id', e.payload -> 'properties' ->> 'checkout_id'
-        ))
+  const hasServerPurchaseCte = serverMatchClauses.length > 0;
+  const serverPurchasesCte = hasServerPurchaseCte
+    ? sql`WITH matched_server_purchases AS (
+        SELECT
+          e.event_id,
+          e.payload -> 'properties' ->> 'order_id' AS order_id,
+          e.payload -> 'properties' ->> 'checkout_id' AS checkout_id,
+          e.person_keys
         FROM events e
         WHERE e.workspace_id = ${workspaceId}::uuid
           AND e.event_name = 'purchase'
           AND e.trust >= 2
           AND (${sql.join(serverMatchClauses, sql` OR `)})
+      ) `
+    : sql``;
+
+  const serverPurchasesExpr = hasServerPurchaseCte
+    ? sql`COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+          'event_id', sp.event_id,
+          'order_id', sp.order_id,
+          'checkout_id', sp.checkout_id
+        ))
+        FROM matched_server_purchases sp
       ), '[]'::jsonb)`
     : sql`'[]'::jsonb`;
+
+  let resolvedProfilesExpr = sql`ARRAY[]::uuid[]`;
+  if (resolveCdpProfiles) {
+    const allGuardKeys = [...new Set(items.flatMap((item) => item.guardKeys))];
+    const lookup = identityPairsForPostLock(allGuardKeys);
+    const profUnions: ReturnType<typeof sql>[] = [];
+    if (lookup.idTypes.length > 0) {
+      profUnions.push(sql`
+        SELECT i.profile_id
+        FROM cdp_identities i
+        JOIN unnest(${sql.param(lookup.idTypes)}::text[], ${sql.param(lookup.idValues)}::text[]) AS q(id_type, id_value_norm)
+          ON i.id_type = q.id_type
+         AND (
+           i.id_value_norm = q.id_value_norm
+           OR (
+             i.id_type IN ('customer_id', 'external_id')
+             AND i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+             AND lower(i.id_value_norm) = lower(q.id_value_norm)
+           )
+         )
+        WHERE i.workspace_id = ${workspaceId}::uuid
+      `);
+    }
+    if (lookup.directProfileIds.length > 0) {
+      profUnions.push(sql`
+        SELECT p.profile_id
+        FROM cdp_profiles p
+        WHERE p.workspace_id = ${workspaceId}::uuid
+          AND p.profile_id = ANY(${sql.param(lookup.directProfileIds)}::uuid[])
+      `);
+    }
+    if (hasServerPurchaseCte) {
+      profUnions.push(sql`
+        SELECT i.profile_id
+        FROM matched_server_purchases sp
+        CROSS JOIN LATERAL unnest(sp.person_keys) AS spk(pk)
+        JOIN cdp_identities i
+          ON i.workspace_id = ${workspaceId}::uuid
+         AND (
+           (spk.pk LIKE 'em:%' AND i.id_type = 'email_hash' AND i.id_value_norm = substring(spk.pk from 4))
+           OR (spk.pk LIKE 'ph:%' AND i.id_type = 'phone_hash' AND i.id_value_norm = substring(spk.pk from 4))
+           OR (spk.pk LIKE 'iid:%' AND i.id_type = 'instance_id' AND i.id_value_norm = substring(spk.pk from 5))
+           OR (spk.pk LIKE 'uid:%' AND i.id_type IN ('customer_id', 'external_id') AND i.id_value_norm = substring(spk.pk from 5))
+         )
+      `);
+    }
+    if (profUnions.length > 0) {
+      resolvedProfilesExpr = sql`COALESCE((SELECT array_agg(DISTINCT profile_id) FROM (${sql.join(profUnions, sql` UNION `)}) rp), ARRAY[]::uuid[])`;
+    }
+  }
 
   const res = await tx.db.execute<{
     tombstones: string[] | null;
@@ -633,13 +775,15 @@ async function loadPostLockReadBundle(
     dests: RawDestinationJson[] | null;
     has_active_engine: boolean;
     server_purchases: MatchedServerPurchaseJson[] | null;
+    resolved_profiles: string[] | null;
   }>(sql`
-    SELECT
+    ${serverPurchasesCte}SELECT
       ${tombstonesExpr} AS tombstones,
       ${withdrawalsExpr} AS withdrawals,
       ${destsExpr} AS dests,
       ${engineExpr} AS has_active_engine,
-      ${serverPurchasesExpr} AS server_purchases
+      ${serverPurchasesExpr} AS server_purchases,
+      ${resolvedProfilesExpr} AS resolved_profiles
   `);
   const row = res.rows[0]!;
   const withdrawals = new WithdrawalSnapshot();
@@ -660,6 +804,7 @@ async function loadPostLockReadBundle(
     serverEventIds,
     serverOrderIds,
     serverCheckoutIds,
+    resolvedProfileIds: (row.resolved_profiles ?? []).map((id) => canonicalUuid(String(id))),
   };
 }
 
@@ -671,36 +816,48 @@ async function storePreparedBatch(
 ): Promise<IngestResult[]> {
   const hasWithdrawal = items.some(({ values }) => values.consentStated && values.consentScope !== "marketing");
   const lockWorkspace = items.some(({ values }) => MONEY_EVENT_NAMES.includes(values.eventName));
+  const cdpTwoPhase = !opts.prelocked && !opts.skipCdpProjection && tx.cdpEnabled;
   let lockedProfileIds = new Set<string>();
-  let erasureLockKeys: string[] = [];
+  let guardProfileIds: string[] = [];
+  let stage1Locks: string[] = [];
   if (!opts.prelocked) {
-    if (opts.skipCdpProjection || !tx.cdpEnabled) {
-      erasureLockKeys = items.flatMap((item) => item.guards.lockKeys);
+    const rawLocks = items.flatMap((item) => item.guards.lockKeys);
+    if (cdpTwoPhase) {
+      const split = splitProfileLocks(source.workspaceId, rawLocks);
+      stage1Locks = split.nonProfileLocks;
+      guardProfileIds = split.profileIds;
     } else {
-      const allGuardKeys = [...new Set(items.flatMap((item) => item.guardKeys))];
-      const mappedProfileIds = await resolveBatchCdpProfileIds(tx, source.workspaceId, allGuardKeys);
-      erasureLockKeys = [
-        ...items.flatMap((item) => item.guards.lockKeys),
-        ...mappedProfileIds.map((id) => profileLockKey(source.workspaceId, id)),
-      ];
-      const profilePrefix = `${source.workspaceId.toLowerCase()}:profile:`;
-      lockedProfileIds = new Set(
-        erasureLockKeys.filter((key) => key.startsWith(profilePrefix)).map((key) => key.slice(profilePrefix.length)),
-      );
+      stage1Locks = rawLocks;
     }
   }
+  // Level 1 (source) -> Level 2 (correlation) -> Level 3a (group:* + key:*) [-> Level 4 workspace if non-CDP].
   await acquireIngestLocks(tx, {
     sourceId: opts.lockSource ? source.id : undefined,
     workspaceId: source.workspaceId,
-    lockWorkspace,
+    lockWorkspace: cdpTwoPhase ? false : lockWorkspace,
     correlationKeys: opts.correlationKeys ?? [],
-    erasureLockKeys,
+    erasureLockKeys: stage1Locks,
     sharedErasureLocks: !tx.cdpEnabled && !hasWithdrawal,
   });
 
+  const { tombstones, withdrawals, dests, hasActiveEngine, serverEventIds, serverOrderIds, serverCheckoutIds, resolvedProfileIds } =
+    await loadPostLockReadBundle(tx, source.workspaceId, items, opts.dests, cdpTwoPhase);
+
+  if (cdpTwoPhase) {
+    // Level 3b (ALL profile:* in ONE sorted pass) -> Level 4 (workspace FOR KEY SHARE), strictly before INSERT INTO events.
+    const allProfileIds = [...new Set([...guardProfileIds, ...resolvedProfileIds])];
+    if (allProfileIds.length > 0 || lockWorkspace) {
+      await acquireIngestLocks(tx, {
+        workspaceId: source.workspaceId,
+        lockWorkspace,
+        correlationKeys: [],
+        erasureLockKeys: allProfileIds.map((id) => profileLockKey(source.workspaceId, id)),
+        sharedErasureLocks: false,
+      });
+    }
+    lockedProfileIds = new Set(allProfileIds);
+  }
   const batch = prepareBatchCdpProjection(tx, source.workspaceId, lockedProfileIds);
-  const { tombstones, withdrawals, dests, hasActiveEngine, serverEventIds, serverOrderIds, serverCheckoutIds } =
-    await loadPostLockReadBundle(tx, source.workspaceId, items, opts.dests);
 
   const out: IngestResult[] = new Array<IngestResult>(items.length);
   const nowMs = nowOf(tx).getTime();
