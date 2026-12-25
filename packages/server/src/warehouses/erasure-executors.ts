@@ -15,7 +15,7 @@ import {
   bigQueryErasureSql, bigQuerySinkAdapter, bigQuerySinkConfig, databricksErasureSql, databricksHostProblem, databricksSinkAdapter, databricksSinkConfig, databricksStatementsUrl,
   resolveDatabricksFetch, snowflakeAuth, snowflakeErasureSql, snowflakeSinkAdapter, snowflakeSinkConfig, snowflakeStatementsUrl, verifyDatabricksErasureReceipt, verifyErasureReceipt,
 } from "@archwayai/connections-destinations";
-import type { BigQuerySinkConfig, DatabricksErasureReceipt, DatabricksSinkConfig, SnowflakeSinkConfig, WarehouseErasureReceipt } from "@archwayai/connections-destinations";
+import type { BigQuerySinkConfig, DatabricksErasureReceipt, DatabricksSinkConfig, SnowflakeSinkConfig, WarehouseErasureReceipt, WarehouseErasureSqlOptions } from "@archwayai/connections-destinations";
 import { makeScrubber, request } from "@archwayai/connections-sdk";
 import type { CredentialSource, DnsLookupFn } from "@archwayai/connections-sdk";
 import type { z } from "zod";
@@ -131,9 +131,9 @@ type Run = {
 };
 
 type Executed = Pick<WarehouseErasureExecutionReceipt, "receipt" | "statementId" | "jobId" | "rowsDeleted">;
-type Execute<C> = (config: C, workspaceId: string, personKeys: string[], eventIds: string[], run: Run, receivedBefore?: Date) => Promise<Executed>;
+type Execute<C> = (config: C, workspaceId: string, personKeys: string[], eventIds: string[], run: Run, receivedBefore?: Date, sqlOptions?: WarehouseErasureSqlOptions) => Promise<Executed>;
 /** The verified receipt of the sink's DELETE for these keys and event ids, built without running it. */
-type BuildReceipt<C> = (config: C, workspaceId: string, personKeys: string[], eventIds: string[], requestedAt: Date, receivedBefore?: Date) => ErasureReceipt;
+type BuildReceipt<C> = (config: C, workspaceId: string, personKeys: string[], eventIds: string[], requestedAt: Date, receivedBefore?: Date, sqlOptions?: WarehouseErasureSqlOptions) => ErasureReceipt;
 type Sink<C> = { receipt: BuildReceipt<C>; execute: Execute<C> };
 
 const MAX_EVENT_IDS_PER_STATEMENT = 1_000;
@@ -177,21 +177,48 @@ function executorSink<C extends z.ZodType>(sink: WarehouseErasureSinkType, schem
       try {
         if (opts.workspaceId !== undefined && input.workspaceId !== opts.workspaceId) throw fail("workspace_mismatch", `${sink}:${opts.destinationId} belongs to another workspace`);
         // A shared browser's instance id alone must not take another person's rows: lifecycle.ts drops `iid:` keys the same way,
-        // and passes the exact `eventIds` of subject-only rows deleted in Postgres so those rows are deleted from warehouses too.
+        // and passes provenance-pinned `insertIds` (or guarded `eventIds`) plus `allowedPersonKeys` so subject/browser rows
+        // deleted in Postgres are deleted from warehouses without ever matching another buyer's rows.
         const keys = input.personKeys.filter((k) => typeof k === "string" && k.length > 0 && !(input.keepOtherPeople && k.startsWith("iid:")));
         const eventIds = [...new Set((input.eventIds ?? []).filter((id) => typeof id === "string" && id.length > 0))].sort();
-        if (keys.length === 0 && eventIds.length === 0) throw fail("no_person_keys", "the warehouse DELETE matches by person key or event id, and neither was given");
+        const insertIds = [...new Set((input.insertIds ?? []).filter((id) => typeof id === "string" && id.length > 0))].sort();
+        if (keys.length === 0 && eventIds.length === 0 && insertIds.length === 0) throw fail("no_person_keys", "the warehouse DELETE matches by person key, insert id, or event id, and none was given");
+        const allowedPersonKeys = input.keepOtherPeople
+          ? [...new Set((input.allowedPersonKeys ?? input.personKeys).filter((k) => typeof k === "string" && k.length > 0))].sort()
+          : undefined;
+        const baseSqlOptions = (chunkInsertIds: readonly string[]): WarehouseErasureSqlOptions | undefined => {
+          if (!input.keepOtherPeople && chunkInsertIds.length === 0 && input.maxEventTrust === undefined) return undefined;
+          return {
+            ...(chunkInsertIds.length > 0 ? { insertIds: chunkInsertIds } : {}),
+            ...(input.keepOtherPeople ? { keepOtherPeople: true, allowedPersonKeys } : {}),
+            ...(input.maxEventTrust !== undefined ? { maxEventTrust: input.maxEventTrust } : {}),
+          };
+        };
         const runCtx: Run = {
           fetch: opts.fetch ?? globalThis.fetch, now, sleep: opts.sleep ?? ((ms) => sleepMs(ms)),
           pollIntervalMs: opts.pollIntervalMs ?? 1_000, maxPolls: opts.maxPolls ?? 10, timeoutMs: opts.timeoutMs ?? 60_000, lookup: opts.lookup,
           credentials: opts.credentials, secret: (v) => { if (v) secrets.push(v); }, requestedAt: now(),
         };
-        const chunks: string[][] = [];
-        for (let offset = 0; offset < Math.max(eventIds.length, 1); offset += MAX_EVENT_IDS_PER_STATEMENT) chunks.push(eventIds.slice(offset, offset + MAX_EVENT_IDS_PER_STATEMENT));
+        const chunks: { eventIds: string[]; insertIds: string[] }[] = [];
+        for (let offset = 0; offset < insertIds.length; offset += MAX_EVENT_IDS_PER_STATEMENT) {
+          chunks.push({ insertIds: insertIds.slice(offset, offset + MAX_EVENT_IDS_PER_STATEMENT), eventIds: [] });
+        }
+        for (let offset = 0; offset < eventIds.length; offset += MAX_EVENT_IDS_PER_STATEMENT) {
+          const slice = eventIds.slice(offset, offset + MAX_EVENT_IDS_PER_STATEMENT);
+          const first = chunks[0];
+          if (offset === 0 && first && first.eventIds.length === 0 && first.insertIds.length + slice.length <= MAX_EVENT_IDS_PER_STATEMENT) {
+            first.eventIds = slice;
+          } else {
+            chunks.push({ insertIds: [], eventIds: slice });
+          }
+        }
+        if (chunks.length === 0) chunks.push({ insertIds: [], eventIds: [] });
         // Built before any DELETE runs, so a receipt that does not verify stops the erasure before it starts.
-        const whole = chunks.length > 1 ? def.receipt(config, input.workspaceId, keys, eventIds, runCtx.requestedAt, input.receivedBefore) : undefined;
+        const whole = chunks.length > 1 ? def.receipt(config, input.workspaceId, keys, eventIds, runCtx.requestedAt, input.receivedBefore, baseSqlOptions(insertIds)) : undefined;
         const runs: Executed[] = [];
-        for (const [i, chunk] of chunks.entries()) runs.push(await def.execute(config, input.workspaceId, i === 0 ? keys : [], chunk, runCtx, i === 0 ? input.receivedBefore : undefined));
+        for (const [i, chunk] of chunks.entries()) {
+          runs.push(await def.execute(config, input.workspaceId, i === 0 ? keys : [], chunk.eventIds, runCtx, input.receivedBefore, baseSqlOptions(chunk.insertIds)));
+        }
         const done = whole ? chunked(whole, runs) : runs[0]!;
         await opts.onReceipt?.({ sink, destinationId: opts.destinationId, ...done, executedAt: now().toISOString() });
       } catch (e) {
@@ -309,10 +336,10 @@ function checkBigQuery(r: Answer): Record<string, unknown> {
 
 /** The DELETE from `bigQueryErasureSql` through jobs.query, polled with getQueryResults until the job completes. */
 export function createBigQueryErasureSink(opts: BigQueryErasureSinkOptions): ErasureSink {
-  const wholeReceipt: BuildReceipt<BigQuerySinkConfig> = (c, workspaceId, personKeys, eventIds, requestedAt, receivedBefore) =>
-    checkedReceipt(bigQueryErasureSql(c.projectId, c.datasetId, c.tableId, workspaceId, personKeys, requestedAt, eventIds, receivedBefore).receipt, "bigquery_sink", workspaceId, verifyErasureReceipt);
-  return executorSink("bigquery_sink", bigQuerySinkConfig, opts, { receipt: wholeReceipt, execute: async (c: BigQuerySinkConfig, workspaceId, personKeys, eventIds, run, receivedBefore) => {
-    const erasure = bigQueryErasureSql(c.projectId, c.datasetId, c.tableId, workspaceId, personKeys, run.requestedAt, eventIds, receivedBefore);
+  const wholeReceipt: BuildReceipt<BigQuerySinkConfig> = (c, workspaceId, personKeys, eventIds, requestedAt, receivedBefore, sqlOptions) =>
+    checkedReceipt(bigQueryErasureSql(c.projectId, c.datasetId, c.tableId, workspaceId, personKeys, requestedAt, eventIds, receivedBefore, sqlOptions).receipt, "bigquery_sink", workspaceId, verifyErasureReceipt);
+  return executorSink("bigquery_sink", bigQuerySinkConfig, opts, { receipt: wholeReceipt, execute: async (c: BigQuerySinkConfig, workspaceId, personKeys, eventIds, run, receivedBefore, sqlOptions) => {
+    const erasure = bigQueryErasureSql(c.projectId, c.datasetId, c.tableId, workspaceId, personKeys, run.requestedAt, eventIds, receivedBefore, sqlOptions);
     const receipt = checkedReceipt(erasure.receipt, "bigquery_sink", workspaceId, verifyErasureReceipt);
     const token = await googleToken(run);
     const headers = { authorization: `Bearer ${token}`, accept: "application/json" };
@@ -357,10 +384,10 @@ function parseSnowflake(r: Answer): SnowflakeAnswer {
 
 /** The DELETE from `snowflakeErasureSql` through the SQL API; a 202 is polled by statement handle until it answers 200. */
 export function createSnowflakeErasureSink(opts: SnowflakeErasureSinkOptions): ErasureSink {
-  const wholeReceipt: BuildReceipt<SnowflakeSinkConfig> = (c, workspaceId, personKeys, eventIds, requestedAt, receivedBefore) =>
-    checkedReceipt(snowflakeErasureSql(c.database, c.schema, c.table, workspaceId, personKeys, requestedAt, eventIds, receivedBefore).receipt, "snowflake_sink", workspaceId, verifyErasureReceipt);
-  return executorSink("snowflake_sink", snowflakeSinkConfig, opts, { receipt: wholeReceipt, execute: async (c: SnowflakeSinkConfig, workspaceId, personKeys, eventIds, run, receivedBefore) => {
-    const erasure = snowflakeErasureSql(c.database, c.schema, c.table, workspaceId, personKeys, run.requestedAt, eventIds, receivedBefore);
+  const wholeReceipt: BuildReceipt<SnowflakeSinkConfig> = (c, workspaceId, personKeys, eventIds, requestedAt, receivedBefore, sqlOptions) =>
+    checkedReceipt(snowflakeErasureSql(c.database, c.schema, c.table, workspaceId, personKeys, requestedAt, eventIds, receivedBefore, sqlOptions).receipt, "snowflake_sink", workspaceId, verifyErasureReceipt);
+  return executorSink("snowflake_sink", snowflakeSinkConfig, opts, { receipt: wholeReceipt, execute: async (c: SnowflakeSinkConfig, workspaceId, personKeys, eventIds, run, receivedBefore, sqlOptions) => {
+    const erasure = snowflakeErasureSql(c.database, c.schema, c.table, workspaceId, personKeys, run.requestedAt, eventIds, receivedBefore, sqlOptions);
     const receipt = checkedReceipt(erasure.receipt, "snowflake_sink", workspaceId, verifyErasureReceipt);
     const url = snowflakeStatementsUrl(c.account);
     const auth = snowflakeAuth(c.account, run.credentials, run.now());
@@ -428,10 +455,10 @@ function parseStatement(r: Answer): Statement {
 
 /** The DELETE from `databricksErasureSql` through the Statement Execution API, polled while PENDING or RUNNING. Only SUCCEEDED resolves. */
 export function createDatabricksErasureSink(opts: DatabricksErasureSinkOptions): ErasureSink {
-  const wholeReceipt: BuildReceipt<DatabricksSinkConfig> = (c, workspaceId, personKeys, eventIds, requestedAt, receivedBefore) =>
-    checkedReceipt(databricksErasureSql(c, workspaceId, personKeys, requestedAt, eventIds, receivedBefore).receipt, "databricks_sink", workspaceId, verifyDatabricksErasureReceipt);
-  return executorSink("databricks_sink", databricksSinkConfig, opts, { receipt: wholeReceipt, execute: async (c: DatabricksSinkConfig, workspaceId, personKeys, eventIds, run, receivedBefore) => {
-    const erasure = databricksErasureSql(c, workspaceId, personKeys, run.requestedAt, eventIds, receivedBefore);
+  const wholeReceipt: BuildReceipt<DatabricksSinkConfig> = (c, workspaceId, personKeys, eventIds, requestedAt, receivedBefore, sqlOptions) =>
+    checkedReceipt(databricksErasureSql(c, workspaceId, personKeys, requestedAt, eventIds, receivedBefore, sqlOptions).receipt, "databricks_sink", workspaceId, verifyDatabricksErasureReceipt);
+  return executorSink("databricks_sink", databricksSinkConfig, opts, { receipt: wholeReceipt, execute: async (c: DatabricksSinkConfig, workspaceId, personKeys, eventIds, run, receivedBefore, sqlOptions) => {
+    const erasure = databricksErasureSql(c, workspaceId, personKeys, run.requestedAt, eventIds, receivedBefore, sqlOptions);
     const receipt = checkedReceipt(erasure.receipt, "databricks_sink", workspaceId, verifyDatabricksErasureReceipt);
     const problem = databricksHostProblem(c.host);
     if (problem) throw fail("url_not_allowed", problem);
@@ -482,7 +509,7 @@ export function createDatabricksErasureSink(opts: DatabricksErasureSinkOptions):
 export type WarehouseErasureDestination = { id: string; type: string; config: unknown; credentialRef?: string | null };
 export type WarehouseErasureOutcome = { ok: boolean; error?: string; receipt?: WarehouseErasureExecutionReceipt };
 export type WorkspaceWarehouseErasureRunnerDeps = WarehouseErasureRuntime & { credentials: CredentialSource };
-export type WorkspaceWarehouseErasureInput = { workspaceId: string; destinations: readonly WarehouseErasureDestination[]; personKeys: string[]; eventIds?: string[]; receivedBefore?: Date; keepOtherPeople?: boolean };
+export type WorkspaceWarehouseErasureInput = { workspaceId: string; destinations: readonly WarehouseErasureDestination[]; personKeys: string[]; eventIds?: string[]; insertIds?: string[]; allowedPersonKeys?: string[]; maxEventTrust?: number; receivedBefore?: Date; keepOtherPeople?: boolean };
 
 type Executor = { credentialKeys: readonly string[]; create: (opts: ExecutorOptions<z.ZodType>) => ErasureSink };
 
@@ -519,7 +546,16 @@ export function createWorkspaceWarehouseErasureRunner(deps: WorkspaceWarehouseEr
       let receipt: WarehouseErasureExecutionReceipt | undefined;
       try {
         const sink = executor.create({ ...runtime, destinationId: d.id, workspaceId: input.workspaceId, config: d.config, credentials, onReceipt: (r) => { receipt = r; } });
-        await sink.erase({ workspaceId: input.workspaceId, personKeys: input.personKeys, eventIds: input.eventIds ?? [], ...(input.receivedBefore ? { receivedBefore: input.receivedBefore } : {}), ...(input.keepOtherPeople ? { keepOtherPeople: true } : {}) });
+        await sink.erase({
+          workspaceId: input.workspaceId,
+          personKeys: input.personKeys,
+          eventIds: input.eventIds ?? [],
+          ...(input.insertIds?.length ? { insertIds: input.insertIds } : {}),
+          ...(input.allowedPersonKeys ? { allowedPersonKeys: input.allowedPersonKeys } : {}),
+          ...(input.maxEventTrust !== undefined ? { maxEventTrust: input.maxEventTrust } : {}),
+          ...(input.receivedBefore ? { receivedBefore: input.receivedBefore } : {}),
+          ...(input.keepOtherPeople ? { keepOtherPeople: true } : {}),
+        });
         out[key] = receipt ? { ok: true, receipt } : { ok: false, error: "erasure_failed" };
       } catch (e) {
         out[key] = { ok: false, error: outcomeError(e) };

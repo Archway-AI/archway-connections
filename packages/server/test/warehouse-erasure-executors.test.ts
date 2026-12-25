@@ -589,22 +589,99 @@ describe("workspace warehouse erasure runner", () => {
     assert.equal(verifyDatabricksErasureReceipt({ ...dbxReceipt, received_before: "2099-01-01T00:00:00.000Z" }), false);
   });
 
-  it("ClickHouse orderIds erasure constrains DELETE to authenticated server commerce rows (trust >= 2, purchase/refund) and receivedBefore cutoff", async () => {
+  it("ClickHouse orderIds and eventIds erasure constrains DELETE to authenticated server commerce rows and occurred_at/received_at cutoffs", async () => {
     const queries: string[] = [];
     const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
       const q = String(init?.body ?? "");
       queries.push(q);
+      if (q.startsWith("SELECT count()")) return new Response("0\n", { status: 200 });
       return new Response("", { status: 200 });
     }) as typeof globalThis.fetch;
     const cutoff = new Date("2026-12-25T10:05:00.000Z");
     await eraseFromClickHouse(
       { url: "http://127.0.0.1:8123", database: "connections", fetch },
-      { workspaceId: WS, personKeys: ["em:buyer_a_hash"], orderIds: ["551"], receivedBefore: cutoff, keepOtherPeople: true, purge: false },
+      { workspaceId: WS, personKeys: ["em:buyer_a_hash"], eventIds: ["purchase_772"], orderIds: ["551"], receivedBefore: cutoff, keepOtherPeople: true, purge: false },
     );
     const orderDelete = queries.find((q) => q.startsWith("DELETE FROM events") && q.includes("splitByChar('_', event_id)[2] IN ('551')"));
     assert.ok(orderDelete, `expected orderIds DELETE query in ${JSON.stringify(queries)}`);
     assert.match(orderDelete, /trust >= 2 AND event_name IN \('purchase', 'refund'\)/);
     assert.match(orderDelete, /received_at <= '2026-12-25 10:05:00\.000'/);
+    const idDelete = queries.find((q) => q.startsWith("DELETE FROM events") && q.includes("event_id IN ('purchase_772')"));
+    assert.ok(idDelete, `expected eventIds DELETE query in ${JSON.stringify(queries)}`);
+    assert.match(idDelete, /occurred_at <= '2026-12-25 10:05:00\.000'/);
+    assert.match(idDelete, /NOT \(trust >= 2 AND \(startsWith\(event_id, 'purchase_'\) OR startsWith\(event_id, 'refund_'\)\)\)/);
+  });
+
+  it("propagates provenance insertIds, receivedBefore, trust < 2, and allowedPersonKeys across every statement chunk and verifies receipts", async () => {
+    const credentials = {
+      get: async (r: CredentialRequest): Promise<Record<string, string>> => ({
+        bigquery_sink: { access_token: "ya29.chunk_bq_0123456789" },
+        snowflake_sink: { programmatic_access_token: "sf_chunk_pat_0123456789" },
+        databricks_sink: { personal_access_token: "dapi_chunk_0123456789" },
+      } as Record<string, Record<string, string>>)[r.type] ?? {},
+    };
+    const cutoff = new Date("2026-12-25T10:05:00.000Z");
+    const bqBodies: Record<string, unknown>[] = [];
+    const sfBodies: Record<string, unknown>[] = [];
+    const dbxBodies: Record<string, unknown>[] = [];
+    const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (url.startsWith("https://bigquery.googleapis.com/")) {
+        bqBodies.push(parsed);
+        return new Response(JSON.stringify({ jobComplete: true, jobReference: { jobId: `job_ch_${bqBodies.length}` }, numDmlAffectedRows: "1" }), { status: 200 });
+      }
+      if (url.startsWith("https://acme-xy12345.snowflakecomputing.com/")) {
+        sfBodies.push(parsed);
+        return new Response(JSON.stringify({ statementHandle: `01b2-ch-${sfBodies.length}`, stats: { numRowsDeleted: 1 } }), { status: 200 });
+      }
+      if (url.startsWith(DBX_HOST)) {
+        dbxBodies.push(parsed);
+        return new Response(JSON.stringify({ statement_id: `01ef-ch-${dbxBodies.length}`, status: { state: "SUCCEEDED" }, result: { data_array: [["1"]] } }), { status: 200 });
+      }
+      throw new Error(`unexpected ${url}`);
+    }) as typeof globalThis.fetch;
+
+    const manyInsertIds = Array.from({ length: 1_050 }, (_, i) => `${String(i).padStart(64, "0")}`);
+    const result = await createWorkspaceWarehouseErasureRunner({ credentials, fetch, now: () => NOW })({
+      workspaceId: WS,
+      personKeys: ["em:5f2b0c3a"],
+      allowedPersonKeys: ["em:5f2b0c3a", "iid:shared_browser"],
+      insertIds: manyInsertIds,
+      maxEventTrust: 1,
+      receivedBefore: cutoff,
+      keepOtherPeople: true,
+      destinations: [
+        { id: "d_bq", type: "bigquery_sink", config: BQ_CONFIG },
+        { id: "d_sf", type: "snowflake_sink", config: SF_CONFIG },
+        { id: "d_dbx", type: "databricks_sink", config: DBX_CONFIG },
+      ],
+    });
+    assert.equal(result["bigquery_sink:d_bq"]!.ok, true);
+    assert.equal(result["snowflake_sink:d_sf"]!.ok, true);
+    assert.equal(result["databricks_sink:d_dbx"]!.ok, true);
+    assert.equal(bqBodies.length, 2);
+    assert.equal(sfBodies.length, 2);
+    assert.equal(dbxBodies.length, 2);
+    // Chunk 2 MUST STILL enforce occurred_at <= cutoff, trust < 2, and allowed_person_key_hashes subset!
+    for (const q of bqBodies.map((b) => String(b.query))) {
+      assert.match(q, /insert_id IN UNNEST\(@insert_ids\) AND occurred_at <= @received_before AND trust < 2 AND NOT EXISTS \(SELECT 1 FROM UNNEST\(person_key_hashes\) AS k WHERE k NOT IN UNNEST\(@allowed_person_key_hashes\)\)/);
+    }
+    for (const q of sfBodies.map((b) => String(b.statement))) {
+      assert.match(q, /ARRAY_CONTAINS\(insert_id::VARIANT, PARSE_JSON\(\?\)::ARRAY\) AND occurred_at <= TO_TIMESTAMP_TZ\(\?\) AND trust < 2 AND ARRAY_SIZE\(ARRAY_EXCEPT\(ARRAY_DISTINCT\(COALESCE\(person_key_hashes, ARRAY_CONSTRUCT\(\)\)\), PARSE_JSON\(\?\)::ARRAY\)\) = 0/);
+    }
+    for (const q of dbxBodies.map((b) => String(b.statement))) {
+      assert.match(q, /array_contains\(from_json\(:insert_ids, 'ARRAY<STRING>'\), insert_id\) AND occurred_at <= CAST\(:received_before AS TIMESTAMP\) AND trust < 2 AND size\(array_except\(coalesce\(person_key_hashes, array\(\)\), from_json\(:allowed_person_key_hashes, 'ARRAY<STRING>'\)\)\) = 0/);
+    }
+    const bqReceipt = result["bigquery_sink:d_bq"]!.receipt!.receipt as WarehouseErasureReceipt;
+    const sfReceipt = result["snowflake_sink:d_sf"]!.receipt!.receipt as WarehouseErasureReceipt;
+    const dbxReceipt = result["databricks_sink:d_dbx"]!.receipt!.receipt as DatabricksErasureReceipt;
+    assert.equal(bqReceipt.insert_ids?.length, 1_050);
+    assert.equal(verifyErasureReceipt(bqReceipt), true);
+    assert.equal(verifyErasureReceipt({ ...bqReceipt, insert_ids: ["0".repeat(64)] }), false);
+    assert.equal(verifyErasureReceipt(sfReceipt), true);
+    assert.equal(verifyDatabricksErasureReceipt(dbxReceipt), true);
+    assert.equal(verifyDatabricksErasureReceipt({ ...dbxReceipt, insert_ids: ["0".repeat(64)] }), false);
   });
 });
 

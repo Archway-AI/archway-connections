@@ -5,10 +5,10 @@ import { objectStorageSinkAdapter } from "./object-storage-sink.ts";
 import { snowflakeSinkAdapter } from "./snowflake-sink.ts";
 
 export {
-  batchToken as warehouseBatchToken, classifyWarehouseError, cleanUrl, erasureHashes, erasureReceipt, insertId, mapWarehouseRow, personKeyHash,
+  batchToken as warehouseBatchToken, classifyWarehouseError, cleanUrl, erasureHashes, erasureInsertIds, erasureReceipt, insertId, mapWarehouseRow, personKeyHash,
   rowVersion as warehouseRowVersion, scopedHash, stripPii, verifyErasureReceipt, WAREHOUSE_COLUMNS, WAREHOUSE_SCHEMA_VERSION,
 } from "./common.ts";
-export type { ColumnKind, WarehouseErasure, WarehouseErasureReceipt, WarehouseEventRow, WarehouseSinkType } from "./common.ts";
+export type { ColumnKind, WarehouseErasure, WarehouseErasureReceipt, WarehouseErasureSqlOptions, WarehouseEventRow, WarehouseSinkType } from "./common.ts";
 export { bigQueryErasureSql, bigQueryEventsTableDdl, bigQueryInsertAllUrl, bigQuerySinkAdapter, bigQuerySinkConfig } from "./bigquery-sink.ts";
 export type { BigQueryQueryParameter, BigQuerySinkConfig } from "./bigquery-sink.ts";
 export { snowflakeAuth, snowflakeErasureSql, snowflakeEventsTableDdl, snowflakeMergeSql, snowflakeSinkAdapter, snowflakeSinkConfig, snowflakeStatementsUrl } from "./snowflake-sink.ts";

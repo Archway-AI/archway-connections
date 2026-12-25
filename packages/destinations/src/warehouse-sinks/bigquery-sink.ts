@@ -11,9 +11,9 @@ import { failAll, httpError, okAll, request } from "@archwayai/connections-sdk";
 import type { DeliveryError, DestinationAdapter, ItemOutcome, MappedItem, SendContext, SendResult } from "@archwayai/connections-sdk";
 import { z } from "zod";
 import {
-  batchToken, classifyWarehouseError, dryRun, erasureEventIdHashes, erasureEventIds, erasureHashes, erasureReceipt, forgetGoogleToken, googleAccessToken, mapWarehouseRow, parseJsonObject, sinkScrubber, WAREHOUSE_COLUMNS,
+  batchToken, classifyWarehouseError, dryRun, erasureEventIdHashes, erasureEventIds, erasureHashes, erasureInsertIds, erasureReceipt, forgetGoogleToken, googleAccessToken, mapWarehouseRow, parseJsonObject, sinkScrubber, WAREHOUSE_COLUMNS,
 } from "./common.ts";
-import type { ColumnKind, WarehouseErasure, WarehouseEventRow } from "./common.ts";
+import type { ColumnKind, WarehouseErasure, WarehouseErasureSqlOptions, WarehouseEventRow } from "./common.ts";
 
 export const BIGQUERY_PROJECT_ID = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 export const BIGQUERY_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,1023}$/;
@@ -140,34 +140,69 @@ export function bigQueryErasureSql(
   requestedAt: Date = new Date(),
   eventIdList: readonly string[] = [],
   receivedBefore?: Date,
+  options?: WarehouseErasureSqlOptions,
 ): WarehouseErasure<BigQueryQueryParameter[]> {
   if (receivedBefore !== undefined && Number.isNaN(receivedBefore.getTime())) {
     throw new Error("erasure receivedBefore must be a valid Date");
   }
   const target = bigQueryTable(projectId, datasetId, tableId);
   const cleanEventIds = erasureEventIds(eventIdList);
-  const hashes = erasureHashes(workspaceId, personKeyList, cleanEventIds.length > 0);
+  const cleanInsertIds = erasureInsertIds(options?.insertIds);
+  const hasExplicit = cleanEventIds.length > 0 || cleanInsertIds.length > 0;
+  const hashes = erasureHashes(workspaceId, personKeyList, hasExplicit);
+  const keepOtherPeople = Boolean(options?.keepOtherPeople);
+  const browserOnly = options?.maxEventTrust !== undefined && options.maxEventTrust < 2;
+  const allowedHashes = keepOtherPeople && hasExplicit
+    ? erasureHashes(workspaceId, options?.allowedPersonKeys ?? personKeyList, true)
+    : [];
+  const ownershipClause = keepOtherPeople
+    ? allowedHashes.length > 0
+      ? "NOT EXISTS (SELECT 1 FROM UNNEST(person_key_hashes) AS k WHERE k NOT IN UNNEST(@allowed_person_key_hashes))"
+      : "ARRAY_LENGTH(person_key_hashes) = 0"
+    : undefined;
+  const wrapGuards = (base: string, guards: readonly (string | undefined)[]): string => {
+    const parts = [base, ...guards.filter((g): g is string => Boolean(g))];
+    return parts.length > 1 ? `(${parts.join(" AND ")})` : base;
+  };
   const rawHashClause = "EXISTS (SELECT 1 FROM UNNEST(person_key_hashes) AS k WHERE k IN UNNEST(@person_key_hashes))";
-  const hashClause = receivedBefore
-    ? `(${rawHashClause} AND received_at <= @received_before AND occurred_at <= @received_before)`
-    : rawHashClause;
-  const eventClause = "event_id IN UNNEST(@event_ids)";
-  const predicate = hashes.length > 0 && cleanEventIds.length > 0
-    ? `(${hashClause} OR ${eventClause})`
-    : hashes.length > 0
-      ? hashClause
-      : eventClause;
+  const hashClause = hashes.length > 0
+    ? (receivedBefore
+      ? `(${rawHashClause} AND received_at <= @received_before AND occurred_at <= @received_before)`
+      : rawHashClause)
+    : undefined;
+  const insertClause = cleanInsertIds.length > 0
+    ? wrapGuards("insert_id IN UNNEST(@insert_ids)", [
+      receivedBefore ? "occurred_at <= @received_before" : undefined,
+      browserOnly ? "trust < 2" : undefined,
+      ownershipClause,
+    ])
+    : undefined;
+  const eventClause = cleanEventIds.length > 0
+    ? wrapGuards("event_id IN UNNEST(@event_ids)", [
+      receivedBefore ? "occurred_at <= @received_before" : undefined,
+      keepOtherPeople || browserOnly ? "trust < 2" : undefined,
+      ownershipClause,
+    ])
+    : undefined;
+  const clauses = [hashClause, insertClause, eventClause].filter((c): c is string => Boolean(c));
+  const predicate = clauses.length > 1 ? `(${clauses.join(" OR ")})` : clauses[0]!;
   const sql = `DELETE FROM ${target} WHERE workspace_id = @workspace_id AND ${predicate}`;
   const params: BigQueryQueryParameter[] = [
     { name: "workspace_id", parameterType: { type: "STRING" }, parameterValue: { value: workspaceId } },
     ...(hashes.length > 0
       ? [{ name: "person_key_hashes", parameterType: { type: "ARRAY" as const, arrayType: { type: "STRING" as const } }, parameterValue: { arrayValues: hashes.map((value) => ({ value })) } }]
       : []),
-    ...(hashes.length > 0 && receivedBefore
+    ...(receivedBefore && clauses.length > 0
       ? [{ name: "received_before", parameterType: { type: "TIMESTAMP" as const }, parameterValue: { value: receivedBefore.toISOString() } }]
+      : []),
+    ...(cleanInsertIds.length > 0
+      ? [{ name: "insert_ids", parameterType: { type: "ARRAY" as const, arrayType: { type: "STRING" as const } }, parameterValue: { arrayValues: cleanInsertIds.map((value) => ({ value })) } }]
       : []),
     ...(cleanEventIds.length > 0
       ? [{ name: "event_ids", parameterType: { type: "ARRAY" as const, arrayType: { type: "STRING" as const } }, parameterValue: { arrayValues: cleanEventIds.map((value) => ({ value })) } }]
+      : []),
+    ...(keepOtherPeople && hasExplicit && allowedHashes.length > 0
+      ? [{ name: "allowed_person_key_hashes", parameterType: { type: "ARRAY" as const, arrayType: { type: "STRING" as const } }, parameterValue: { arrayValues: allowedHashes.map((value) => ({ value })) } }]
       : []),
   ];
   return {
@@ -179,6 +214,7 @@ export function bigQueryErasureSql(
       target: `${projectId}.${datasetId}.${tableId}`,
       personKeyHashes: hashes,
       ...(cleanEventIds.length > 0 ? { eventIdHashes: erasureEventIdHashes(workspaceId, cleanEventIds) } : {}),
+      ...(cleanInsertIds.length > 0 ? { insertIds: cleanInsertIds } : {}),
       ...(receivedBefore ? { receivedBefore } : {}),
       sql,
       requestedAt,
