@@ -1,6 +1,7 @@
 "use client";
 
 import { Suspense, useCallback, useEffect, useState, type FormEvent } from "react";
+import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import {
   ChevronLeft,
@@ -8,6 +9,7 @@ import {
   GitMerge,
   RefreshCw,
   Search,
+  Upload,
   ShieldCheck,
   Users,
   X,
@@ -35,6 +37,9 @@ import {
   formatRelativeTime,
   formatTimestamp,
 } from "../../lib/format.ts";
+import { useStudioWriteAccess } from "../../lib/cdp-write-client.ts";
+import { ReadOnlyBanner, WriteButton } from "../audiences/write-ui.tsx";
+import { ImportCsvDialog } from "./ImportCsvDialog.tsx";
 import type {
   IdrResponse,
   ProfileDetailResponse,
@@ -94,7 +99,9 @@ function ProfilesInner() {
   const searchParams = useSearchParams();
   const initialSearch = searchParams.get("search") ?? "";
 
-  const { fetchJson } = useStudio();
+  const { fetchJson, activeWorkspaceId } = useStudio();
+  const access = useStudioWriteAccess();
+  const [importOpen, setImportOpen] = useState(false);
   const [activeTab, setActiveTab] = useState("directory");
   const [searchInput, setSearchInput] = useState(initialSearch);
   const [appliedSearch, setAppliedSearch] = useState(initialSearch);
@@ -206,19 +213,39 @@ function ProfilesInner() {
           <TabsTrigger value="directory">Directory</TabsTrigger>
           <TabsTrigger value="idr">Identity Policy &amp; Conflicts</TabsTrigger>
         </TabsList>
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={() => {
-            if (activeTab === "directory") void loadProfiles();
-            else void loadIdr();
-          }}
-          className="gap-1.5"
-        >
-          <RefreshCw className="size-3.5" aria-hidden="true" />
-          <span>Refresh</span>
-        </Button>
+        <div className="flex gap-2">
+          <WriteButton
+            canWrite={access.canWrite}
+            variant="secondary"
+            size="sm"
+            className="gap-1.5"
+            onClick={() => setImportOpen(true)}
+          >
+            <Upload className="size-3.5" aria-hidden="true" />
+            <span>Import CSV</span>
+          </WriteButton>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              if (activeTab === "directory") void loadProfiles();
+              else void loadIdr();
+            }}
+            className="gap-1.5"
+          >
+            <RefreshCw className="size-3.5" aria-hidden="true" />
+            <span>Refresh</span>
+          </Button>
+        </div>
       </div>
+      <ReadOnlyBanner canWrite={access.canWrite} loading={access.loading} />
+      {importOpen ? (
+        <ImportCsvDialog
+          workspaceId={activeWorkspaceId}
+          onClose={() => setImportOpen(false)}
+          onImported={() => void loadProfiles()}
+        />
+      ) : null}
 
       <TabsContent value="directory" className="m-0 space-y-5">
         <div
@@ -326,7 +353,13 @@ function ProfilesInner() {
                             >
                               <td className="min-w-0 py-2.5 pr-3">
                                 <div className="truncate font-medium text-ds-foreground">
-                                  {profileDisplayName(prof)}
+                                  <Link
+                                    href={`/profiles/${encodeURIComponent(prof.profile_id)}`}
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="hover:underline"
+                                  >
+                                    {profileDisplayName(prof)}
+                                  </Link>
                                 </div>
                                 <div className="aui-mono truncate text-[0.6875rem] text-ds-muted">
                                   {prof.profile_id}

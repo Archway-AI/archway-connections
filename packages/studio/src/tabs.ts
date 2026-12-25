@@ -1,4 +1,4 @@
-// The five operator surfaces. Shared by the server renderer and the page shell.
+// The operator surfaces. Shared by the server renderer and the page shell.
 
 export const STUDIO_TAB_LABELS = {
   inspector: "Events & orders",
@@ -6,6 +6,9 @@ export const STUDIO_TAB_LABELS = {
   governance: "Governance",
   audiences: "Audiences",
   journeys: "Journeys",
+  objects: "Custom objects",
+  suppressions: "Suppressions",
+  metrics: "Metrics",
 } as const;
 
 export type StudioTab = keyof typeof STUDIO_TAB_LABELS;

@@ -9,9 +9,13 @@ import {
   decisionRequest, describeFrequencyCaps, formatDecisionSummary, liftQueryFromForm, signedMinor, STARTER_FREQUENCY_CAPS, summarizeHoldoutLift, validateFrequencyCapDraft,
 } from "./model/experiments-and-caps.ts";
 import {
-  addChild, CONDITION_KINDS, emptyAudience, formatValueText, fromAudienceIr, newCondition, newGroup, parseValueText, removeNode, toAudienceIr,
+  addChild, CONDITION_KINDS, emptyAudience, formatValueText, fromAudienceIr, newCondition, newGroup, parseValueText, POSTGRES_ONLY_FILTER_OPS, postgresOnlyReasons,
+  removeNode, toAudienceIr,
 } from "./model/audience-builder.ts";
-import type { AudienceIR, BuilderNode, FilterOp } from "./model/audience-builder.ts";
+import type { AudienceCondition, AudienceIR, BuilderNode, FilterOp } from "./model/audience-builder.ts";
+import { COHORT_ADAPTER_TYPES, COHORT_ADAPTERS, cohortConfigBody, cohortCredentialsBody, validateCohortSyncDraft } from "./model/cohort-adapters.ts";
+import { previewProfileCsv } from "./model/csv-preview.ts";
+import { buildMetricsCatalog, formatMetricCount, metricSegmentIr } from "./model/metrics-catalog.ts";
 import { clockTimeline, edgePath, layoutJourney, SAMPLE_JOURNEY, SAMPLE_PROFILES, statusChangeWarning, TILE_TYPES } from "./model/journey-layout.ts";
 import type { GraphShape } from "./model/journey-layout.ts";
 import { filterEvents, healthCard, mergeEvents, reconcile, replayRange } from "./model/operations.ts";
@@ -19,6 +23,7 @@ import { PAIRED_HOLD_REASON, summarizeTrace } from "./model/order-trace.ts";
 import { checkPlanText, STARTER_PLAN, validateTrackingPlan } from "./model/tracking-plan.ts";
 
 const WS = "ws_test";
+const LIST_ID = "6f1c2a8e-3b4d-4e5f-8a9b-0c1d2e3f4a5b";
 
 const RICH_IR: AudienceIR = {
   version: "audience-ir/1",
@@ -57,7 +62,8 @@ describe("AudienceIR visual builder", () => {
     let tree: BuilderNode = newGroup("and");
     for (const kind of CONDITION_KINDS) {
       const c = newCondition(kind);
-      tree = addChild(tree, tree.id, kind === "audience_ref" ? { ...c, audienceId: "name:vip" } as BuilderNode : c);
+      const filled = c.kind === "audience_ref" ? { ...c, audienceId: "name:vip" } : c.kind === "list_ref" ? { ...c, listId: LIST_ID } : c;
+      tree = addChild(tree, tree.id, filled);
     }
     const out = toAudienceIr(tree, { workspaceId: WS });
     assert.ok(out.ok, JSON.stringify(!out.ok && out.issues));
@@ -106,6 +112,201 @@ describe("AudienceIR visual builder", () => {
       assert.deepEqual(parseValueText(formatValueText(value, op), op), value, `format ${text}`);
     }
     assert.ok(emptyAudience().kind === "group");
+  });
+});
+
+const N2_IR: AudienceIR = {
+  version: "audience-ir/1",
+  workspaceId: WS,
+  parentModel: "customers",
+  root: {
+    kind: "group", op: "and", children: [
+      { kind: "object", slug: "subscription", exists: true, where: [{ key: "status", op: "eq", value: "active" }, { key: "items[].sku", op: "starts_with", value: "42" }] },
+      { kind: "object", slug: "warranty", exists: false },
+      { kind: "list_ref", listId: LIST_ID, member: true },
+      { kind: "list_ref", listId: "7a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d", member: false },
+      { kind: "event", eventName: "purchase", quantifier: { op: ">=", value: 250.5 }, window: { kind: "last_days", days: 90 }, aggregate: "sum", aggregateField: "value_minor" },
+      { kind: "event", eventName: "purchase", quantifier: { op: "<", value: -3 }, window: { kind: "all_time" }, aggregate: "min", aggregateField: "discount" },
+      { kind: "event", eventName: "view", quantifier: { op: ">", value: 10 }, window: { kind: "last_days", days: 7 }, aggregate: "avg", aggregateField: "dwell_ms" },
+      { kind: "event", eventName: "view", quantifier: { op: "<=", value: 99 }, window: { kind: "last_days", days: 7 }, aggregate: "max", aggregateField: "dwell_ms", propertyFilters: [{ key: "tags", op: "array_contains", value: "sale" }] },
+      { kind: "property", property: "email", op: "ends_with", value: "@example.com" },
+      { kind: "property", property: "name", op: "not_contains", value: " test " },
+      { kind: "property", property: "last_order_at", op: "in_last_hours", value: 48 },
+      { kind: "trait", trait: "first_seen_at", op: "more_than_days_ago", value: 0 },
+      { kind: "property", property: "birthday", op: "birthday_in_next_days", value: 14 },
+      { kind: "trait", trait: "interests", op: "array_contains", value: 7 },
+    ],
+  },
+};
+
+describe("AudienceIR builder: custom objects, static lists, aggregates and Postgres-only operators", () => {
+  it("round-trips object, list_ref, every aggregate and all seven Postgres-only operators, and the server schema accepts it", () => {
+    const { root, parentModel } = fromAudienceIr(N2_IR);
+    const rebuilt = toAudienceIr(root, { workspaceId: WS, parentModel });
+    assert.ok(rebuilt.ok, JSON.stringify(!rebuilt.ok && rebuilt.issues));
+    assert.deepEqual(rebuilt.ir, N2_IR);
+    assert.deepEqual(AudienceIRSchema.parse(rebuilt.ir), N2_IR);
+    const ops = new Set<string>();
+    const walk = (c: AudienceCondition): void => {
+      if (c.kind === "group") c.children.forEach(walk);
+      if (c.kind === "property" || c.kind === "trait") ops.add(c.op);
+      if (c.kind === "event") for (const f of c.propertyFilters ?? []) ops.add(f.op);
+      if (c.kind === "object") for (const f of c.where ?? []) ops.add(f.op);
+    };
+    walk(N2_IR.root);
+    for (const op of POSTGRES_ONLY_FILTER_OPS) assert.ok(ops.has(op), `fixture covers ${op}`);
+  });
+
+  it("keeps text-operator values as strings, so 42 is the text \"42\"", () => {
+    const cases: [string, FilterOp, unknown][] = [
+      ["42", "starts_with", "42"], ["\" padded \"", "ends_with", " padded "], ["true", "not_contains", "true"],
+      ["\"\\\"quoted\\\"\"", "starts_with", "\"quoted\""], ["48", "in_last_hours", 48], ["sale", "array_contains", "sale"], ["3", "array_contains", 3],
+    ];
+    for (const [text, op, value] of cases) {
+      assert.deepEqual(parseValueText(text, op), value, text);
+      assert.deepEqual(parseValueText(formatValueText(value, op), op), value, `format ${text}`);
+    }
+  });
+
+  it("refuses what the server refuses for each Postgres-only operator", () => {
+    const bad: [FilterOp, string][] = [
+      ["starts_with", ""], ["ends_with", "x".repeat(1025)], ["in_last_hours", "0"], ["in_last_hours", "87601"], ["in_last_hours", "1.5"],
+      ["more_than_days_ago", "-1"], ["more_than_days_ago", "36501"], ["birthday_in_next_days", "367"], ["birthday_in_next_days", "soon"],
+      ["array_contains", "null"],
+    ];
+    for (const [op, valueText] of bad) {
+      const node: BuilderNode = { ...newCondition("property"), op, valueText } as BuilderNode;
+      const out = toAudienceIr(newGroup("and", [node]), { workspaceId: WS });
+      assert.equal(out.ok, false, `${op} ${valueText.slice(0, 12)}`);
+      const raw = { ...N2_IR, root: { kind: "group", op: "and", children: [{ kind: "property", property: "email", op, value: parseValueText(valueText, op) }] } };
+      if (valueText !== "") assert.equal(AudienceIRSchema.safeParse(raw).success, false, `server refuses ${op} ${valueText.slice(0, 12)}`);
+    }
+  });
+
+  it("validates aggregates the way the server does", () => {
+    const event = newCondition("event");
+    assert.ok(event.kind === "event");
+    const withAgg = (changes: Partial<Extract<BuilderNode, { kind: "event" }>>) => toAudienceIr(newGroup("and", [{ ...event, ...changes }]), { workspaceId: WS });
+    assert.equal(withAgg({ aggregate: "sum", aggregateField: "" }).ok, false, "sum needs a field");
+    assert.equal(withAgg({ aggregate: "avg", aggregateField: "Value" }).ok, false, "field is lower_snake_case");
+    assert.equal(withAgg({ aggregate: "max", aggregateField: "value_minor", quantifierValue: 2e15 }).ok, false, "threshold bound");
+    assert.equal(withAgg({ aggregate: "count", quantifierValue: 1.5 }).ok, false, "a count is whole");
+    const sum = withAgg({ aggregate: "sum", aggregateField: "value_minor", quantifierValue: 12.75 });
+    assert.ok(sum.ok);
+    assert.equal(AudienceIRSchema.safeParse(sum.ir).success, true);
+    const count = withAgg({ aggregate: "count", aggregateField: "ignored" });
+    assert.ok(count.ok);
+    const emitted = count.ir.root.kind === "group" ? count.ir.root.children[0] : undefined;
+    assert.ok(emitted && emitted.kind === "event" && emitted.aggregate === undefined && emitted.aggregateField === undefined, "count emits neither key");
+  });
+
+  it("requires a list UUID and an object slug, checks object filter paths, and counts both as subqueries", () => {
+    const list = newCondition("list_ref");
+    assert.equal(toAudienceIr(newGroup("and", [list]), { workspaceId: WS }).ok, false);
+    const obj = newCondition("object");
+    assert.ok(obj.kind === "object");
+    assert.equal(toAudienceIr(newGroup("and", [{ ...obj, slug: "9bad" }]), { workspaceId: WS }).ok, false);
+    assert.equal(toAudienceIr(newGroup("and", [{ ...obj, filters: [{ key: "Items.SKU", op: "eq", valueText: "a" }] }]), { workspaceId: WS }).ok, false);
+    assert.equal(toAudienceIr(newGroup("and", [{ ...obj, filters: [{ key: "items[].sku", op: "eq", valueText: "a" }] }]), { workspaceId: WS }).ok, true);
+    const many = newGroup("or", Array.from({ length: 11 }, () => ({ ...newCondition("list_ref"), listId: LIST_ID }) as BuilderNode));
+    const out = toAudienceIr(many, { workspaceId: WS });
+    assert.ok(!out.ok && out.issues.some((i) => /At most 10/.test(i.message)));
+  });
+
+  it("names every condition that needs the PostgreSQL driver", () => {
+    const { root } = fromAudienceIr(N2_IR);
+    const reasons = postgresOnlyReasons(root).map((r) => r.reason);
+    assert.ok(reasons.includes("Custom object condition"));
+    assert.ok(reasons.includes("Static list membership"));
+    for (const agg of ["sum", "avg", "min", "max"]) assert.ok(reasons.includes(`Event ${agg}`), agg);
+    for (const op of ["ends_with", "not_contains", "in_last_hours", "more_than_days_ago", "birthday_in_next_days", "array_contains"]) assert.ok(reasons.includes(`Operator ${op}`), op);
+    assert.deepEqual(postgresOnlyReasons(fromAudienceIr(RICH_IR).root), []);
+  });
+});
+
+describe("cohort sync adapters", () => {
+  it("covers the ten live adapters and validates a draft per adapter", () => {
+    assert.equal(COHORT_ADAPTER_TYPES.length, 10);
+    const audience = "0b0b6a4e-2d55-4c34-9a37-0f4f5d1c0a11";
+    for (const type of COHORT_ADAPTER_TYPES) {
+      const spec = COHORT_ADAPTERS[type];
+      const empty = validateCohortSyncDraft({ audience_id: audience, name: "VIP", destination_type: type, config: {}, credentials: {}, schedule_minutes: 60 });
+      assert.ok(empty.some((i) => i.field.startsWith("credentials.")), `${type} needs credentials`);
+      assert.ok(spec.config.filter((f) => f.required).every((f) => empty.some((i) => i.field === `config.${f.key}`)), `${type} needs config`);
+      assert.deepEqual(validateCohortSyncDraft({ audience_id: audience, name: "VIP", destination_type: type, config: {}, credentials: {}, schedule_minutes: 60 }, "edit"), [], `${type} edit keeps stored credentials`);
+    }
+    const google = { audience_id: audience, name: "G", destination_type: "google_customer_match", config: {}, schedule_minutes: 60 };
+    assert.deepEqual(validateCohortSyncDraft({ ...google, credentials: { token: "t" } }, "edit").map((i) => i.field), ["credentials.developer_token"], "PATCH replaces all credentials");
+    assert.deepEqual(validateCohortSyncDraft({ ...google, credentials: { token: "t", developer_token: "d" } }, "edit"), []);
+    const sf = { audience_id: audience, name: "SF", destination_type: "salesforce_campaign", credentials: { token: "t" }, schedule_minutes: 60 };
+    assert.deepEqual(validateCohortSyncDraft({ ...sf, config: { campaign_id: "701000000000001AAA", instance_url: "https://acme.my.salesforce.com", external_id_field: "customer_id" } }), []);
+    assert.deepEqual(
+      validateCohortSyncDraft({ ...sf, config: { campaign_id: "short", instance_url: "https://evil.example.com" } }).map((i) => i.field),
+      ["config.campaign_id", "config.instance_url", "config.external_id_field"],
+    );
+    for (const crm of ["hubspot_list", "salesforce_campaign", "klaviyo_list"] as const) {
+      assert.equal(COHORT_ADAPTERS[crm].identifiers, "external_id");
+      assert.ok(COHORT_ADAPTERS[crm].config.some((f) => f.key === "external_id_field" && f.required), `${crm} sends config.external_id_field, which the server needs`);
+    }
+    assert.deepEqual(cohortConfigBody("meta_custom_audience", { audience_id: " 123 ", stray: "x" }), { audience_id: "123" });
+    assert.deepEqual(cohortCredentialsBody("google_customer_match", { token: " a ", developer_token: "", other: "x" }), { token: " a " });
+    assert.ok(validateCohortSyncDraft({ ...sf, destination_type: "myspace", config: {} }).some((i) => i.field === "destination_type"));
+    assert.ok(validateCohortSyncDraft({ ...sf, config: {}, schedule_minutes: 0 }).some((i) => i.field === "schedule_minutes"));
+  });
+});
+
+describe("profile CSV import preview", () => {
+  it("plans the header like the server and reports rows, widths and fatal problems", () => {
+    const ok = previewProfileCsv("email,phone,email_consent,Favorite Color\r\na@x.com,,subscribed,\"blue, green\"\nb@x.com,+15555550100,,red,extra\n");
+    assert.equal(ok.fatal, null);
+    assert.deepEqual(ok.columns.map((c) => c.role), ["identifier", "identifier", "consent", "trait"]);
+    assert.equal(ok.rowCount, 2);
+    assert.deepEqual(ok.sample[0], ["a@x.com", "", "subscribed", "blue, green"]);
+    assert.deepEqual(ok.widthMismatches, [2]);
+    assert.match(previewProfileCsv("name,city\nAda,London\n").fatal ?? "", /at least one of email/);
+    assert.match(previewProfileCsv("email,Email\na,b\n").fatal ?? "", /more than once/);
+    assert.match(previewProfileCsv("email,__proto__\na,b\n").fatal ?? "", /not a valid trait/);
+    assert.match(previewProfileCsv("email\n").fatal ?? "", /no rows/);
+    assert.match(previewProfileCsv("email\n\"unterminated\n").fatal ?? "", /never closed/);
+    assert.equal(previewProfileCsv("﻿email\na@x.com\n").columns[0]?.name, "email");
+  });
+});
+
+describe("metrics catalog", () => {
+  const now = new Date("2026-12-25T12:00:00Z");
+  const at = (hoursAgo: number) => new Date(now.getTime() - hoursAgo * 3_600_000).toISOString();
+
+  it("counts each window, marks exactness, and samples property keys and types without values", () => {
+    const events = [
+      { event_name: "purchase", received_at: at(1), payload: { properties: { value_minor: 1200, currency: "USD", email: "a@x.com" } } },
+      { event_name: "purchase", received_at: at(30), payload: { properties: { value_minor: "9", tags: ["a"] } } },
+      { event_name: "page_view", received_at: at(24 * 10), payload: {} },
+    ];
+    const complete = buildMetricsCatalog({ events, topEventNames: [], now });
+    const purchase = complete.metrics.find((m) => m.event_name === "purchase");
+    assert.ok(purchase);
+    assert.deepEqual(purchase.volume, { "24h": { count: 1, exact: true }, "7d": { count: 2, exact: true }, "30d": { count: 2, exact: true } });
+    assert.deepEqual(purchase.properties.find((p) => p.key === "value_minor"), { key: "value_minor", types: ["number", "string"], seen: 2 });
+    assert.ok(!JSON.stringify(complete).includes("a@x.com"), "no property values leave the sample");
+    assert.equal(complete.metrics[0]?.event_name, "purchase");
+
+    const truncated = buildMetricsCatalog({ events, topEventNames: [{ event_name: "signup", count: 512 }, { event_name: "purchase", count: 40 }], now, limit: 3 });
+    const p2 = truncated.metrics.find((m) => m.event_name === "purchase");
+    assert.deepEqual(p2?.volume["24h"], { count: 1, exact: true }, "the sample reaches back 10 days, so 24h is exact");
+    assert.deepEqual(p2?.volume["30d"], { count: 40, exact: true }, "the overview gives the exact 30-day count");
+    const pv = truncated.metrics.find((m) => m.event_name === "page_view");
+    assert.deepEqual(pv?.volume["30d"], { count: 1, exact: false }, "a window the sample does not reach is a lower bound");
+    assert.equal(formatMetricCount({ count: 1200, exact: false }), "≥ 1,200");
+    assert.equal(truncated.metrics[0]?.event_name, "signup");
+  });
+
+  it("builds a segment from a metric that the server accepts", () => {
+    const out = metricSegmentIr({ workspaceId: WS, eventName: "purchase", minCount: 2, days: 30 });
+    assert.ok(out.ok);
+    assert.equal(AudienceIRSchema.safeParse(out.ir).success, true);
+    const sum = metricSegmentIr({ workspaceId: WS, eventName: "purchase", minCount: 5000, days: 90, aggregate: "sum", aggregateField: "value_minor" });
+    assert.ok(sum.ok && AudienceIRSchema.safeParse(sum.ir).success);
+    assert.equal(metricSegmentIr({ workspaceId: WS, eventName: "Order Completed", minCount: 1, days: 30 }).ok, false);
   });
 });
 
