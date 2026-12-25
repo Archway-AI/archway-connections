@@ -14,7 +14,7 @@ import type { WithdrawalEntry, WithdrawalRow } from "./consent-withdrawal.ts";
 import { revokeCohorts } from "./cdp/cohort-sync.ts";
 import { acquireCorrelationLocks, acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, profileLockKey } from "./lifecycle.ts";
 import type { BatchCdpProjection } from "./cdp/bridge.ts";
-import { aliasPreviousPersonKeys, prepareBatchCdpProjection, projectEventsToCdpAndJourneys, projectEventToCdpAndJourneys, recordCdpConsentWithdrawal, resolveBatchCdpProfileIds } from "./cdp/bridge.ts";
+import { aliasPreviousPersonKeys, prepareBatchCdpProjection, projectEventsToCdpAndJourneys, projectEventToCdpAndJourneys, recordCdpConsentWithdrawal, resolveBatchCdpProfileIds, shopifyCustomerPersonKeys } from "./cdp/bridge.ts";
 import { SHOPIFY_PIXEL_SOURCE_NAME, SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
 import { orderRef, orderRefs, SHOPIFY_ORDER_PIXEL_MAX_GAP_MS } from "./sources/shopify-order-refs.ts";
 import { isShopifyAppSource, pixelRefusal, restrictShopifyAppEvent } from "./sources/shopify-source-privacy.ts";
@@ -166,12 +166,19 @@ const strProp = (props: Record<string, unknown> | undefined, key: string): strin
   return typeof v === "string" && v.trim() ? v.trim() : undefined;
 };
 
-function correlationKeysFor(event: ArchwayEvent): string[] {
+function correlationKeysFor(event: ArchwayEvent, deps?: Pick<Deps, "secretKey" | "previousSecretKeys">, workspaceId?: string): string[] {
   const keys = new Set<string>();
   const orderId = strProp(event.properties, "order_id") ?? (event.event_id.startsWith("purchase_") ? event.event_id.slice("purchase_".length) : undefined);
   const checkoutId = strProp(event.properties, "checkout_id");
   if (orderId) keys.add(`order:${orderId}`);
-  if (checkoutId) keys.add(`checkout:${checkoutId}`);
+  if (checkoutId) {
+    keys.add(`checkout:${checkoutId}`);
+    if (deps && workspaceId) {
+      for (const ref of orderRefs(deps, workspaceId, "checkout", checkoutId)) {
+        keys.add(`checkout_ref:${ref}`);
+      }
+    }
+  }
   return [...keys].sort();
 }
 
@@ -284,7 +291,7 @@ const storeEngineEventIn = (deps: Deps, source: SourceRow, parsed: ArchwayEvent,
       if (result.blocked && (!ownConsent || effectiveScope(event.consent) === "marketing")) {
         return storeLocked(event);
       }
-      await acquireCorrelationLocks(tx.db, source.workspaceId, correlationKeysFor(event));
+      await acquireCorrelationLocks(tx.db, source.workspaceId, correlationKeysFor(event, tx, source.workspaceId));
       const inherited = await inheritFromBrowser(tx, source, event, ownConsent);
       return storeLocked(inherited);
     }),
@@ -713,7 +720,9 @@ async function loadPostLockReadBundle(
           e.payload -> 'properties' ->> 'order_id' AS order_id,
           COALESCE(NULLIF(e.payload -> 'properties' ->> 'order_id', ''), CASE WHEN e.event_id LIKE 'purchase!_%' ESCAPE '!' THEN substr(e.event_id, 10) END) AS effective_order_id,
           e.payload -> 'properties' ->> 'checkout_id' AS checkout_id,
-          e.person_keys
+          e.person_keys,
+          e.payload -> 'traits' ->> 'phone' AS phone,
+          e.payload -> 'identity' ->> 'user_id' AS user_id
         FROM events e
         WHERE e.workspace_id = ${workspaceId}::uuid
           AND e.event_name = 'purchase'
@@ -721,7 +730,10 @@ async function loadPostLockReadBundle(
           AND (${sql.join(serverMatchClauses, sql` OR `)})
       ),
       matched_server_refunds AS (
-        SELECT r.person_keys
+        SELECT
+          r.person_keys,
+          r.payload -> 'traits' ->> 'phone' AS phone,
+          r.payload -> 'identity' ->> 'user_id' AS user_id
         FROM events r
         WHERE r.workspace_id = ${workspaceId}::uuid
           AND r.event_name = 'refund'
@@ -764,6 +776,17 @@ async function loadPostLockReadBundle(
   const enrichmentPersonKeysExpr = hasServerPurchaseCte && resolveCdpProfiles
     ? sql`COALESCE((SELECT array_agg(pk) FROM enrichment_keys), ARRAY[]::text[])`
     : sql`ARRAY[]::text[]`;
+
+  const enrichmentAliasesExpr = hasServerPurchaseCte && resolveCdpProfiles
+    ? sql`COALESCE((
+        SELECT jsonb_agg(jsonb_build_object('phone', ea.phone, 'user_id', ea.user_id))
+        FROM (
+          SELECT phone, user_id FROM matched_server_purchases WHERE phone IS NOT NULL OR user_id IS NOT NULL
+          UNION ALL
+          SELECT phone, user_id FROM matched_server_refunds WHERE phone IS NOT NULL OR user_id IS NOT NULL
+        ) ea
+      ), '[]'::jsonb)`
+    : sql`'[]'::jsonb`;
 
   let resolvedProfilesExpr = sql`ARRAY[]::uuid[]`;
   if (resolveCdpProfiles) {
@@ -837,6 +860,7 @@ async function loadPostLockReadBundle(
     server_purchases: MatchedServerPurchaseJson[] | null;
     resolved_profiles: string[] | null;
     enrichment_person_keys: string[] | null;
+    enrichment_aliases: Array<{ phone: string | null; user_id: string | null }> | null;
   }>(sql`
     ${serverPurchasesCte}SELECT
       ${tombstonesExpr} AS tombstones,
@@ -845,7 +869,8 @@ async function loadPostLockReadBundle(
       ${engineExpr} AS has_active_engine,
       ${serverPurchasesExpr} AS server_purchases,
       ${resolvedProfilesExpr} AS resolved_profiles,
-      ${enrichmentPersonKeysExpr} AS enrichment_person_keys
+      ${enrichmentPersonKeysExpr} AS enrichment_person_keys,
+      ${enrichmentAliasesExpr} AS enrichment_aliases
   `);
   const row = res.rows[0]!;
   const withdrawals = new WithdrawalSnapshot();
@@ -858,6 +883,28 @@ async function loadPostLockReadBundle(
     if (sp.order_id) serverOrderIds.add(sp.order_id);
     if (sp.checkout_id) serverCheckoutIds.add(sp.checkout_id);
   }
+  // Expand matched server purchase/refund phone traits and Shopify customer IDs using the EXACT same
+  // legacyPhonePersonKeys + shopifyCustomerPersonKeys helpers that `cdp/bridge.ts` uses during projection,
+  // so every profile reachable via legacy phone or Shopify aliases is pre-locked strictly before DML.
+  const baseEnrichmentKeys = (row.enrichment_person_keys ?? []).map(String);
+  const derivedAliasKeys = new Set<string>();
+  for (const alias of row.enrichment_aliases ?? []) {
+    if (alias.phone) {
+      for (const pk of legacyPhonePersonKeys(alias.phone)) derivedAliasKeys.add(pk);
+    }
+    if (alias.user_id) {
+      for (const pk of shopifyCustomerPersonKeys({ identity: { user_id: alias.user_id, instance_id: null, session_id: null } })) {
+        derivedAliasKeys.add(pk);
+      }
+    }
+  }
+  const enrichmentPersonKeys = [...new Set([...baseEnrichmentKeys, ...derivedAliasKeys])];
+  const resolvedProfileIdSet = new Set<string>((row.resolved_profiles ?? []).map((id) => canonicalUuid(String(id))));
+  if (resolveCdpProfiles && derivedAliasKeys.size > 0) {
+    for (const pid of await resolveBatchCdpProfileIds(tx, workspaceId, [...derivedAliasKeys])) {
+      resolvedProfileIdSet.add(canonicalUuid(pid));
+    }
+  }
   return {
     tombstones: new Set(row.tombstones ?? []),
     withdrawals,
@@ -866,8 +913,8 @@ async function loadPostLockReadBundle(
     serverEventIds,
     serverOrderIds,
     serverCheckoutIds,
-    resolvedProfileIds: (row.resolved_profiles ?? []).map((id) => canonicalUuid(String(id))),
-    enrichmentPersonKeys: (row.enrichment_person_keys ?? []).map(String),
+    resolvedProfileIds: [...resolvedProfileIdSet],
+    enrichmentPersonKeys,
   };
 }
 
@@ -1600,7 +1647,7 @@ async function storeIngressBatch(
   } else {
     items = incoming;
   }
-  const correlationKeys = items.flatMap(({ event, blocked }) => blocked ? [] : correlationKeysFor(event));
+  const correlationKeys = items.flatMap(({ event, blocked }) => blocked ? [] : correlationKeysFor(event, tx, source.workspaceId));
   const prepared = items.map(({ event, stated, raw, blocked }) => ({ ...prepareEvent(tx, source, event, stated, raw), blocked }));
   return storePreparedBatch(tx, source, prepared, {
     lockSource: lockSource && !sourceLocked,

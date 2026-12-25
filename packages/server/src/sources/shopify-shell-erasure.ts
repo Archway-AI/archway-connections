@@ -5,7 +5,7 @@ import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { shopifyErasures, shopifyOrderBodies, shopifyShops } from "../db/schema.ts";
-import { discoverBuyerPersonKeysForOrders, eraseAnonymousVisits, eraseBrowserVisits, eraseOrders, erasePerson, eraseWorkspace, linkedOrderIds, type EraseOrdersDiscovered, type ErasureScope } from "../lifecycle.ts";
+import { discoverBuyerPersonKeysForOrders, eraseAnonymousVisits, eraseBrowserVisits, eraseOrders, erasePerson, eraseWorkspace, linkedOrderIds, sweepLateCheckoutEvents, type EraseOrdersDiscovered, type ErasureScope } from "../lifecycle.ts";
 import { ERASURE_SWEEP_DELAY_MS } from "../worker.ts";
 import type { PersonSubject } from "@archwayai/connections-spec";
 import { errorFacts } from "../safe-error.ts";
@@ -41,13 +41,13 @@ function log(deps: Deps, line: Record<string, unknown>): void {
 }
 
 /** `orderIds` are the orders the buyer's hash named, which the request may not list. */
-type SweepScope = ErasureScope & { before: string; orderIds?: string[]; checkoutIds?: string[] };
+type SweepScope = ErasureScope & { before: string; orderIds?: string[]; checkoutIds?: string[]; checkoutRefs?: string[] };
 
 const openScope = (deps: Deps, sealed: string | null): SweepScope | undefined =>
   sealed ? (JSON.parse(unseal(sealed, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys })) as SweepScope) : undefined;
 
 /** Adds to the job's sealed scope in the transaction that deletes, so a crash cannot lose what was linked to the buyer. */
-const keepScope = (jobId: string) => async (tx: Deps, scope: ErasureScope & { orderIds?: string[]; checkoutIds?: string[] }) => {
+const keepScope = (jobId: string) => async (tx: Deps, scope: ErasureScope & { orderIds?: string[]; checkoutIds?: string[]; checkoutRefs?: string[] }) => {
   const [row] = await tx.db.select({ sealed: shopifyErasures.scopeSealed }).from(shopifyErasures)
     .where(eq(shopifyErasures.id, jobId)).for("update");
   if (!row) return;
@@ -57,6 +57,7 @@ const keepScope = (jobId: string) => async (tx: Deps, scope: ErasureScope & { or
     eventIds: [...new Set([...(kept?.eventIds ?? []), ...scope.eventIds])],
     orderIds: [...new Set([...(kept?.orderIds ?? []), ...(scope.orderIds ?? [])])],
     checkoutIds: [...new Set([...(kept?.checkoutIds ?? []), ...(scope.checkoutIds ?? [])])],
+    checkoutRefs: [...new Set([...(kept?.checkoutRefs ?? []), ...(scope.checkoutRefs ?? [])])],
     // The first attempt's: what arrives between a failed attempt and its retry is not part of the sweep.
     before: kept?.before ?? nowOf(tx).toISOString(),
   };
@@ -77,12 +78,36 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
   if (job.swept) {
     // Asked about everything the first pass deleted: Postgres may by now hold newer data of this buyer.
     const scope = openScope(deps, job.scopeSealed);
-    const { personKeys = [], eventIds = [] } = scope ?? {};
+    let personKeys = scope?.personKeys ?? [];
+    let eventIds = scope?.eventIds ?? [];
     const receivedBefore = scope && new Date(scope.before);
-    // What the buyer's browsers sent late, from before the redaction. Anonymous events only, as in the first pass.
-    if (receivedBefore) await eraseBrowserVisits(deps, job.workspaceId, personKeys.filter((k) => k.startsWith("iid:")), undefined, receivedBefore);
     // Only the buyer's own orders. The recorded event IDs also hold visits of a shared browser, another buyer's among them.
     const swept = [...new Set([...orderIds, ...(scope?.orderIds ?? [])])];
+    // Recover any late pre-redaction browser/contact events bound to sealed checkout IDs or keyed checkout_refs.
+    if (receivedBefore && ((scope?.checkoutIds?.length ?? 0) > 0 || (scope?.checkoutRefs?.length ?? 0) > 0)) {
+      const late = await sweepLateCheckoutEvents(
+        deps,
+        job.workspaceId,
+        subject,
+        swept,
+        scope?.checkoutIds ?? [],
+        scope?.checkoutRefs ?? [],
+        receivedBefore,
+      );
+      if (late.eventIds.length > 0) eventIds = [...new Set([...eventIds, ...late.eventIds])];
+      if (late.browsers.length > 0 || late.personKeys.length > 0) {
+        personKeys = [...new Set([...personKeys, ...late.browsers, ...late.personKeys])];
+      }
+      if (late.personKeys.length > 0) {
+        const lateErased = await erasePerson(deps, job.workspaceId, subject, "shopify:customers/redact", undefined, {
+          keepOtherPeople: true,
+          extraKeys: late.personKeys,
+        });
+        if (lateErased.status !== "completed") throw new Error("shopify_customer_erasure_incomplete");
+      }
+    }
+    // What the buyer's browsers sent late, from before the redaction. Anonymous events only, as in the first pass.
+    if (receivedBefore) await eraseBrowserVisits(deps, job.workspaceId, personKeys.filter((k) => k.startsWith("iid:")), undefined, receivedBefore);
     for (const sink of deps.erasureSinks ?? []) {
       await sink.erase({ workspaceId: job.workspaceId, personKeys, eventIds, orderIds: swept, ...(receivedBefore ? { receivedBefore } : {}), keepOtherPeople: true });
     }
@@ -93,11 +118,12 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
   // The request's orders, any orders saved by an earlier interrupted attempt, and the others stored for this customer.
   const linked = subject.user_id ? await linkedOrderIds(deps, job.workspaceId, subject.user_id) : [];
   const named = [...new Set([...orderIds, ...(priorScope?.orderIds ?? []), ...linked])];
-  // Discover verified non-browser buyer keys (emails/phones/uids) and checkout IDs from the buyer's server orders,
-  // checkout-bound events, and post-retention CDP erasure_hashes BEFORE `eraseOrders` deletes rows, and persist them
-  // in the sealed scope so a crash mid-redaction never loses them on retry.
+  // Discover verified non-browser buyer keys (emails/phones/uids), checkout IDs, and keyed checkout_refs from the buyer's
+  // server orders, checkout-bound events, and post-retention CDP erasure_hashes BEFORE `eraseOrders` deletes rows, and
+  // persist them in the sealed scope so a crash or late arrival never loses them on retry or sweep.
   const priorCheckouts = priorScope?.checkoutIds ?? [];
-  const discovered = await discoverBuyerPersonKeysForOrders(deps, job.workspaceId, subject, named, priorCheckouts);
+  const priorCheckoutRefs = priorScope?.checkoutRefs ?? [];
+  const discovered = await discoverBuyerPersonKeysForOrders(deps, job.workspaceId, subject, named, priorCheckouts, priorCheckoutRefs);
   const shopifyAliasKeys = subject.user_id && !subject.user_id.startsWith("shopify:") ? [`uid:shopify:${subject.user_id}`] : [];
   const initialBrowsers = (priorScope?.personKeys ?? []).filter((k) => k.startsWith("iid:"));
   const extraKeys = [
@@ -108,17 +134,25 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
     ]),
   ];
   const verifiedCheckouts = [...new Set([...priorCheckouts, ...discovered.checkoutIds])];
-  if (record && (linked.length > 0 || extraKeys.length > 0 || verifiedCheckouts.length > 0)) {
-    await inTransaction(deps, (tx) => record(tx, { personKeys: extraKeys, eventIds: [], orderIds: linked, checkoutIds: verifiedCheckouts }));
+  const verifiedCheckoutRefs = [...new Set([...priorCheckoutRefs, ...discovered.checkoutRefs])];
+  if (record && (linked.length > 0 || extraKeys.length > 0 || verifiedCheckouts.length > 0 || verifiedCheckoutRefs.length > 0)) {
+    await inTransaction(deps, (tx) => record(tx, {
+      personKeys: extraKeys,
+      eventIds: [],
+      orderIds: linked,
+      checkoutIds: verifiedCheckouts,
+      checkoutRefs: verifiedCheckoutRefs,
+    }));
   }
   // Visits first, while the events that link this buyer's browsers to them still exist.
   await eraseAnonymousVisits(deps, job.workspaceId, subject, named, record, [...extraKeys, ...initialBrowsers], verifiedCheckouts);
   // Orders next: derive verified buyer keys from the final locked rows inside the deletion transaction, persist them to
   // `scope_sealed` BEFORE deleting events, and propagate any newly arrived checkout-contact keys/browsers into `erasePerson`.
-  let discoveredDuringOrders: EraseOrdersDiscovered = { personKeys: [], browsers: [], checkoutIds: [] };
+  let discoveredDuringOrders: EraseOrdersDiscovered = { personKeys: [], browsers: [], checkoutIds: [], checkoutRefs: [] };
   await eraseOrders(deps, job.workspaceId, named, record, {
     subject,
     checkoutIds: verifiedCheckouts,
+    checkoutRefs: verifiedCheckoutRefs,
     onDiscovered: (found) => { discoveredDuringOrders = found; },
   });
   // Sweep any browser newly discovered inside `eraseOrders` (e.g. a concurrent checkout-contact event arriving after initial discovery).

@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { it, type TestContext } from "node:test";
 import type pg from "pg";
+import { legacyPhonePersonKeys } from "@archwayai/connections-spec";
 import { createApp } from "../src/app.ts";
 import { logConflict } from "../src/cdp/idr.ts";
 import { eraseBrowserVisits, eraseOrders, erasureHashOf, profileLockKey } from "../src/lifecycle.ts";
+import { orderRef } from "../src/sources/shopify-order-refs.ts";
 import { runShopifyErasures } from "../src/sources/shopify-shell-erasure.ts";
 import { signShopifyShellRequest } from "../src/sources/shopify-shell-bridge.ts";
 import { drain } from "../src/worker.ts";
@@ -845,4 +847,214 @@ it("identity graph (N2 anonymous pixel checkout vs unverified spoof): erases pix
     ["innocent_view_0001", "other_view_0001"],
   );
   assert.equal((await rows("select 1 from cdp_channel_endpoints where address_or_token = $1", [innocentEmail])).length, 1);
+});
+
+it("identity graph (N1 keyed checkout_ref race + sweep recovery): serializes browser contact arrival on checkout_ref lock and recovers late contacts on Pass 2", async (ctx) => {
+  const { t, pixel, paid, redact, rows } = await setup(ctx, true);
+  // 1. Store unconsented server order 551 holding ONLY keyed `checkout_ref = orderRef(tok-551)` (no plaintext checkout_id, no browser yet).
+  await paid("551", 7001, { checkout_token: "tok-keyed-551" });
+  const wsId = String((await rows("select id from workspaces"))[0]!.id);
+  const storedRefRow = (await rows("select checkout_ref from events where workspace_id = $1 and event_id = 'purchase_551'", [wsId]))[0]!;
+  const checkoutRefHash = String(storedRefRow.checkout_ref);
+  assert.equal(checkoutRefHash, orderRef(t.deps.secretKey, wsId, "checkout", "tok-keyed-551"));
+
+  // 2. Prove Level 2 correlation serialization: hold `checkout_ref:<ref>` advisory lock (exact 2-int lock acquired by
+  //    acquireCorrelationLocks in eraseOrders before browser-row selection), send browser contact event carrying
+  //    plaintext `tok-keyed-551`, and verify ingest blocks on that exact advisory lock!
+  const refLockDigest = createHash("sha256").update(`${wsId}|checkout_ref:${checkoutRefHash}`, "utf8").digest();
+  const holder = await t.pool.connect();
+  const raceEmail = "keyed-race-contact@example.com";
+  let contactPromise: Promise<unknown> | undefined;
+  try {
+    await holder.query("BEGIN");
+    await holder.query("SELECT pg_advisory_xact_lock($1::int4, $2::int4)", [refLockDigest.readInt32BE(0), refLockDigest.readInt32BE(4)]);
+    contactPromise = pixel({
+      event_id: "keyed_race_contact_551",
+      event_name: "checkout_contact_info_submitted",
+      clientId: "browser_keyed_race",
+      occurred_at: ago(25_000),
+      data: { checkout: { token: "tok-keyed-551", email: raceEmail } },
+    });
+    let blocked = false;
+    for (let i = 0; i < 80; i++) {
+      const waiting = await rows("select 1 from pg_locks where locktype = 'advisory' and not granted and pid <> pg_backend_pid()");
+      if (waiting.length > 0) {
+        blocked = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(blocked, "browser contact event must block on shared checkout_ref correlation lock");
+    await holder.query("COMMIT");
+  } finally {
+    await holder.query("ROLLBACK").catch(() => {});
+    holder.release();
+  }
+  await contactPromise;
+  await drain(t.deps);
+
+  // 3. Redact Buyer 1 (omitting email) -> Pass 1 deletes purchase_551, keyed_race_contact_551, and raceEmail, AND seals checkoutRefs.
+  await redact(7001, ["551"]);
+  assert.deepEqual(await runShopifyErasures(t.deps), { done: 1, failed: 0 });
+  assert.deepEqual(await rows("select address_or_token from cdp_channel_endpoints where address_or_token = $1", [raceEmail]), []);
+
+  // 4. Even if another pre-redaction browser contact event with the same checkout token arrives AFTER Pass 1 committed
+  //    (when purchase_551 is already gone!), Pass 2 recovers it from sealed `checkoutRefs`, deletes it, and erases its email!
+  const lateSweepEmail = "late-sweep-keyed-contact@example.com";
+  await pixel({ event_id: "late_sweep_view_551", event_name: "page_viewed", clientId: "browser_late_sweep", occurred_at: ago(40_000) });
+  await pixel({
+    event_id: "late_sweep_contact_551",
+    event_name: "checkout_contact_info_submitted",
+    clientId: "browser_late_sweep",
+    occurred_at: ago(35_000),
+    data: { checkout: { token: "tok-keyed-551", email: lateSweepEmail } },
+  });
+  await drain(t.deps);
+  assert.equal((await rows("select 1 from cdp_channel_endpoints where address_or_token = $1", [lateSweepEmail])).length, 1);
+
+  const sweepDeps = { ...t.deps, now: () => new Date(Date.now() + 45 * 60_000) };
+  assert.deepEqual(await runShopifyErasures(sweepDeps), { done: 1, failed: 0 });
+  assert.deepEqual(await rows("select event_id from events where event_id in ('late_sweep_view_551', 'late_sweep_contact_551')"), []);
+  assert.deepEqual(await rows("select address_or_token from cdp_channel_endpoints where address_or_token = $1", [lateSweepEmail]), []);
+  const lateEmailHash = createHash("sha256").update(lateSweepEmail).digest("hex");
+  assert.equal(
+    (await rows("select 1 from privacy_erasure_tombstones where person_key_hash = $1", [erasureHashOf(`em:${lateEmailHash}`)])).length,
+    1,
+    "Pass 2 sweep must tombstone newly discovered keyed-checkout contact email",
+  );
+});
+
+it("identity graph (N2 contradictory order_id on verified checkout + trust-1 cdp_events spoof): never erases or tombstones unrelated buyer emails", async (ctx) => {
+  const { t, pixel, completed, paid, redact, rows } = await setup(ctx, true);
+  const wsId = String((await rows("select id from workspaces"))[0]!.id);
+  const buyerAEmail = "buyer-a-n2@example.com";
+  const buyerBEmail = "buyer-b-contradictory-order@example.com";
+  const buyerCEmail = "buyer-c-trust1-cdp@example.com";
+  const buyerBHash = createHash("sha256").update(buyerBEmail).digest("hex");
+  const buyerCHash = createHash("sha256").update(buyerCEmail).digest("hex");
+
+  // Buyer A legitimate order 551 with verified checkout tok-551.
+  await completed("551", { clientId: "browser_a_n2" });
+  await paid("551", 7001, { email: buyerAEmail });
+
+  // Buyer B legitimate order 772 + separate profile.
+  await completed("772", { clientId: "browser_b_n2" });
+  await paid("772", 7002, { email: buyerBEmail });
+
+  // Fixture 1: Late browser contact carrying Buyer A's verified checkout token `tok-551` BUT a contradictory order_id `772` and Buyer B's email!
+  await pixel({
+    event_id: "contradictory_order_contact",
+    event_name: "checkout_contact_info_submitted",
+    clientId: "browser_b_n2",
+    occurred_at: ago(15_000),
+    data: { checkout: { token: "tok-551", email: buyerBEmail, order: { id: "772" } } },
+  });
+
+  // Fixture 2: Buyer C has a legitimate profile AND an untrusted trust-1 `page_view` row in `cdp_events` that reused `purchase_559` with Buyer C's email hash.
+  await pixel({
+    event_id: "contact_buyer_c",
+    event_name: "checkout_contact_info_submitted",
+    clientId: "browser_c_n2",
+    occurred_at: ago(50_000),
+    data: { checkout: { token: "tok-buyer-c", email: buyerCEmail } },
+  });
+  await drain(t.deps);
+  const buyerCProfileId = String(
+    (await rows("select profile_id from cdp_identities where id_type = 'email_hash' and id_value_norm = $1", [buyerCHash]))[0]!.profile_id,
+  );
+  await rows(
+    `insert into cdp_events (workspace_id, event_id, profile_id, event_name, effective_at, properties, erasure_hashes, source_trust)
+     values ($1::uuid, 'purchase_559', $2::uuid, 'page_view', now(), '{}'::jsonb, $3::text[], 1)`,
+    [wsId, buyerCProfileId, [erasureHashOf(`em:${buyerCHash}`)]],
+  );
+
+  // Redact Buyer A (7001, orders 551 and 559) omitting email.
+  await redact(7001, ["551", "559"]);
+  assert.deepEqual(await runShopifyErasures(t.deps), { done: 1, failed: 0 });
+
+  // Buyer A is erased.
+  assert.deepEqual(await rows("select address_or_token from cdp_channel_endpoints where address_or_token = $1", [buyerAEmail]), []);
+
+  // Buyer B (contradictory order_id on verified checkout token) and Buyer C (trust-1 page_view in cdp_events) MUST stay intact and untombstoned!
+  assert.equal((await rows("select 1 from cdp_channel_endpoints where address_or_token = $1", [buyerBEmail])).length, 1);
+  assert.equal((await rows("select 1 from cdp_identities where id_value_norm = $1", [buyerBHash])).length, 1);
+  assert.equal((await rows("select 1 from commerce_orders where order_id = '772'")).length, 1);
+  assert.deepEqual(
+    await rows("select 1 from privacy_erasure_tombstones where person_key_hash = $1", [erasureHashOf(`em:${buyerBHash}`)]),
+    [],
+    "contradictory order_id must not tombstone Buyer B",
+  );
+  assert.equal((await rows("select 1 from cdp_channel_endpoints where address_or_token = $1", [buyerCEmail])).length, 1);
+  assert.equal((await rows("select 1 from cdp_identities where id_value_norm = $1", [buyerCHash])).length, 1);
+  assert.deepEqual(
+    await rows("select 1 from privacy_erasure_tombstones where person_key_hash = $1", [erasureHashOf(`em:${buyerCHash}`)]),
+    [],
+    "trust-1 page_view cdp_events row must not tombstone Buyer C",
+  );
+});
+
+it("identity graph (N3 legacy phone alias prelock closure): late purchase enrichment prelocks refund profiles reachable only via legacy bare 10-digit phone hash before DML", async (ctx) => {
+  const { t, completed, paid, post, rows } = await setup(ctx, true);
+  const wsId = String((await rows("select id from workspaces"))[0]!.id);
+  const canonicalPhone = "+1-415-555-0199";
+  const legacyKeys = legacyPhonePersonKeys(canonicalPhone);
+  assert.ok(legacyKeys.length >= 1, "US phone must yield a legacy bare 10-digit phone key");
+  const legacyPhoneHash = legacyKeys[0]!.slice("ph:".length);
+
+  // 1. Seed a legacy existing profile reachable ONLY through the bare 10-digit phone hash (not the canonical E.164 hash!).
+  const legacyProfileId = randomUUID();
+  await rows("insert into cdp_profiles (workspace_id, profile_id) values ($1::uuid, $2::uuid)", [wsId, legacyProfileId]);
+  await rows(
+    `insert into cdp_identities (workspace_id, profile_id, id_type, id_value_norm, priority)
+     values ($1::uuid, $2::uuid, 'phone_hash', $3, 10)`,
+    [wsId, legacyProfileId, legacyPhoneHash],
+  );
+
+  // 2. Seed unconsented server purchase_551 + server refund_551_9551 whose payload.traits.phone holds canonicalPhone
+  //    (with ONLY canonical E.164 hash in events.person_keys — no legacy hash stored on events.person_keys!).
+  await paid("551", 7001, { email: "buyer-purchase-phone@example.com" });
+  await post("order-event", {
+    ...store,
+    installationGeneration: 1,
+    topic: "order_transactions/create",
+    body: JSON.stringify({ id: 9551, order_id: 551, kind: "refund", status: "success", amount: "5.00", currency: "USD", processed_at: ago(30_000) }),
+  });
+  const canonicalPhoneHash = createHash("sha256").update("14155550199").digest("hex");
+  await rows(
+    `update events
+     set person_keys = array_append(person_keys, $1),
+         payload = jsonb_set(payload, '{traits,phone}', to_jsonb($2::text), true)
+     where workspace_id = $3 and event_id = 'refund_551_9551'`,
+    [`ph:${canonicalPhoneHash}`, canonicalPhone, wsId],
+  );
+
+  // 3. Hold the legacy profile's advisory lock, trigger late browser checkout_completed, wait for enrichment to block on
+  //    the legacy profile advisory lock BEFORE DML, then take FOR UPDATE on refund_551_9551 (triggers 40P01 immediately if
+  //    enrichment took row locks before prelocking the legacy-phone profile!).
+  const pLock = profileLockKey(wsId, legacyProfileId);
+  const holder = await t.pool.connect();
+  let enrichPromise: Promise<unknown> | undefined;
+  try {
+    await holder.query("BEGIN");
+    await holder.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [pLock]);
+    enrichPromise = completed("551", { clientId: "browser_legacy_phone_enrich" });
+    let blocked = false;
+    for (let i = 0; i < 120; i++) {
+      const waiting = await rows("select 1 from pg_locks where locktype = 'advisory' and not granted and pid <> pg_backend_pid()");
+      if (waiting.length > 0) {
+        blocked = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(blocked, "late purchase enrichment must prelock legacy-phone refund profile before DML");
+    await holder.query("SELECT id FROM events WHERE workspace_id = $1 AND event_id = 'refund_551_9551' FOR UPDATE", [wsId]);
+    await holder.query("COMMIT");
+  } finally {
+    await holder.query("ROLLBACK").catch(() => {});
+    holder.release();
+  }
+  await enrichPromise;
+  assert.equal((await rows("select 1 from commerce_orders where order_id = '551'")).length, 1);
+  assert.equal((await rows("select 1 from cdp_events where event_id = 'refund_551_9551'")).length, 1);
 });
