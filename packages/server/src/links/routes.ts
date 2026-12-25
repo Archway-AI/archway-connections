@@ -114,13 +114,14 @@ function detectCoarsePlatform(explicit: string | undefined, userAgent: string | 
   return "web";
 }
 
+/** Adds the UTM values that the target does not set. The query is edited as text, because re-serialising it would break a signed destination. */
 function appendUtmParams(baseUrl: string, utm: Record<string, string>): string {
   const parsed = new URL(baseUrl);
+  const missing = new URLSearchParams();
   for (const [k, v] of Object.entries(utm)) {
-    if (!parsed.searchParams.has(k) && typeof v === "string" && v.trim()) {
-      parsed.searchParams.set(k, v.trim());
-    }
+    if (!parsed.searchParams.has(k) && typeof v === "string" && v.trim()) missing.set(k, v.trim());
   }
+  if (missing.size > 0) parsed.search = `?${[parsed.search.slice(1), missing.toString()].filter(Boolean).join("&")}`;
   return parsed.toString();
 }
 
