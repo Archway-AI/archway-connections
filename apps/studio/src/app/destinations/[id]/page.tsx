@@ -51,6 +51,13 @@ import { DestinationReplayDrawer } from "../../../components/DestinationReplayDr
 import { ConsentPill, StatusPill } from "../../../components/StatusPill.tsx";
 import { useStudio } from "../../../components/StudioProvider.tsx";
 import {
+  DEFAULT_VISUAL_TRIGGER_ROWS,
+  buildAstFromTriggerRows,
+  computeDeliveryFunnel,
+  hydrateVisualTriggerFromAst,
+  type VisualTriggerRow,
+} from "../../../lib/studio-ui-helpers.ts";
+import {
   formatCount,
   formatRate,
   formatRelativeTime,
@@ -699,71 +706,6 @@ function SourcesCard({
   );
 }
 
-interface VisualTriggerRow {
-  readonly id: string;
-  readonly fieldType: "event_name" | "property" | "trait" | "consent_scope";
-  readonly fieldKey: string;
-  readonly op: "eq" | "neq" | "exists" | "not_exists" | "contains" | "gte" | "lte";
-  readonly value: string;
-}
-
-function buildAstFromTriggerRows(
-  combinator: "and" | "or",
-  rows: readonly VisualTriggerRow[],
-): Record<string, unknown> | null {
-  const nodes: Record<string, unknown>[] = [];
-  for (const row of rows) {
-    const key = row.fieldKey.trim();
-    const path =
-      row.fieldType === "event_name"
-        ? "event_name"
-        : row.fieldType === "consent_scope"
-          ? "consent.scope"
-          : row.fieldType === "property"
-            ? key
-              ? `properties.${key}`
-              : ""
-            : key
-              ? `traits.${key}`
-              : "";
-    if (!path) continue;
-    if (row.op === "exists") {
-      nodes.push({ op: "exists", path, value: true });
-      continue;
-    }
-    if (row.op === "not_exists") {
-      nodes.push({ op: "exists", path, value: false });
-      continue;
-    }
-    const rawVal = row.value.trim();
-    if (!rawVal) continue;
-    if (row.op === "gte" || row.op === "lte") {
-      const num = Number(rawVal);
-      if (!Number.isFinite(num)) continue;
-      nodes.push({ op: row.op, path, value: num });
-      continue;
-    }
-    if (row.op === "contains") {
-      nodes.push({ op: "contains", path, value: rawVal });
-      continue;
-    }
-    const parsedScalar =
-      rawVal === "true"
-        ? true
-        : rawVal === "false"
-          ? false
-          : rawVal === "null"
-            ? null
-            : /^-?\d+(?:\.\d+)?$/.test(rawVal)
-              ? Number(rawVal)
-              : rawVal;
-    nodes.push({ op: row.op, path, value: parsedScalar });
-  }
-  if (nodes.length === 0) return null;
-  if (nodes.length === 1) return nodes[0]!;
-  return { op: combinator, children: nodes };
-}
-
 function RoutingCard({
   destination,
   canWrite,
@@ -774,14 +716,16 @@ function RoutingCard({
   readonly onSaved: (next: DestinationRecord) => void;
 }) {
   const initial = useMemo(() => filterModelOf(destination.event_filter), [destination.event_filter]);
+  const hydrated = useMemo(() => hydrateVisualTriggerFromAst(initial.when), [initial.when]);
   const [includeText, setIncludeText] = useState(() => initial.include.join("\n"));
   const [excludeText, setExcludeText] = useState(() => initial.exclude.join("\n"));
   const [whenInput, setWhenInput] = useState(() => whenText(initial.when));
-  const [combinator, setCombinator] = useState<"and" | "or">("and");
-  const [triggerRows, setTriggerRows] = useState<readonly VisualTriggerRow[]>([
-    { id: "r1", fieldType: "event_name", fieldKey: "", op: "eq", value: "checkout_started" },
-    { id: "r2", fieldType: "property", fieldKey: "email", op: "exists", value: "" },
-  ]);
+  const [combinator, setCombinator] = useState<"and" | "or">(() =>
+    hydrated.kind === "hydrated" ? hydrated.combinator : "and",
+  );
+  const [triggerRows, setTriggerRows] = useState<readonly VisualTriggerRow[]>(() =>
+    hydrated.kind === "hydrated" ? hydrated.rows : DEFAULT_VISUAL_TRIGGER_ROWS,
+  );
   const { patch, saving, error, notice } = usePatchDestination(destination, onSaved);
 
   const include = parseNameList(includeText);
@@ -843,6 +787,9 @@ function RoutingCard({
               Generate filter AST
             </Button>
           </div>
+          {hydrated.kind === "complex" ? (
+            <p className="text-[0.6875rem] text-ds-warning">{hydrated.reason}</p>
+          ) : null}
 
           <div className="space-y-2">
             {triggerRows.map((row) => (
@@ -1126,6 +1073,7 @@ function DeliveryTab({
 
   const counts = health?.counts ?? {};
   const count = (key: string) => counts[key] ?? 0;
+  const funnel = health ? computeDeliveryFunnel(health) : null;
   const presentInputs = health ? Object.entries(health.match_inputs.present).sort(([, a], [, b]) => b - a) : [];
 
   return (
@@ -1158,21 +1106,10 @@ function DeliveryTab({
         <div className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3.5">
           <div className="text-[0.6875rem] font-medium text-ds-muted">Received / Eligible (24h)</div>
           <div className="aui-num mt-1 text-xl font-semibold text-ds-foreground">
-            {health
-              ? formatCount(
-                  count("delivered") +
-                    count("maybe_delivered") +
-                    count("dead") +
-                    count("dropped") +
-                    count("blocked_consent") +
-                    count("skipped") +
-                    health.queue.pending +
-                    health.queue.in_flight,
-                )
-              : "-"}
+            {funnel ? formatCount(funnel.totalEligible) : "-"}
           </div>
           <div className="aui-num mt-0.5 text-[0.6875rem] text-ds-muted">
-            {health ? `${formatCount(count("skipped"))} skipped` : "-"}
+            {funnel ? `${formatCount(funnel.skipped)} skipped` : "-"}
           </div>
         </div>
 
@@ -1183,10 +1120,10 @@ function DeliveryTab({
         <div className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3.5">
           <div className="text-[0.6875rem] font-medium text-ds-muted">Filtered / Consent blocked</div>
           <div className="aui-num mt-1 text-xl font-semibold text-ds-foreground">
-            {health ? formatCount(count("blocked_consent") + count("skipped")) : "-"}
+            {funnel ? formatCount(funnel.filtered) : "-"}
           </div>
           <div className="aui-num mt-0.5 text-[0.6875rem] text-ds-muted">
-            {health ? `${formatCount(count("blocked_consent"))} consent-blocked` : "-"}
+            {funnel ? `${formatCount(funnel.blockedConsent)} consent-blocked` : "-"}
           </div>
         </div>
 
@@ -1197,13 +1134,11 @@ function DeliveryTab({
         <div className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3.5">
           <div className="text-[0.6875rem] font-medium text-ds-muted">Pending / Failed</div>
           <div className="aui-num mt-1 text-xl font-semibold text-ds-foreground">
-            {health
-              ? formatCount(health.queue.pending + health.queue.in_flight + count("dead") + count("dropped"))
-              : "-"}
+            {funnel ? formatCount(funnel.pendingOrFailed) : "-"}
           </div>
           <div className="aui-num mt-0.5 text-[0.6875rem] text-ds-muted">
-            {health
-              ? `${formatCount(health.queue.pending + health.queue.in_flight)} queued · ${formatCount(count("dead") + count("dropped"))} failed`
+            {funnel
+              ? `${formatCount(funnel.queued)} queued · ${formatCount(funnel.failed)} failed${funnel.maybeDelivered > 0 ? ` · ${formatCount(funnel.maybeDelivered)} ambiguous` : ""}`
               : "-"}
           </div>
         </div>
@@ -1215,7 +1150,7 @@ function DeliveryTab({
         <div className="min-w-0 rounded-ds-md border border-ds-accent bg-ds-card p-3.5">
           <div className="text-[0.6875rem] font-medium text-ds-accent">Successful delivery</div>
           <div className="aui-num mt-1 text-xl font-semibold text-ds-foreground">
-            {health ? formatCount(count("delivered")) : "-"}
+            {funnel ? formatCount(funnel.delivered) : "-"}
           </div>
           <div className="aui-num mt-0.5 text-[0.6875rem] text-ds-muted">
             {health ? `${formatRate(health.success_rate)} success rate` : "-"}

@@ -521,7 +521,7 @@ function DestinationsInner() {
                           >
                             <td className="py-3 pl-4 pr-2.5">
                               <Link
-                                href={`/destinations/${dest.id}`}
+                                href={`/destinations/${encodeURIComponent(dest.id)}`}
                                 onClick={(e) => e.stopPropagation()}
                                 className="font-medium text-ds-foreground hover:text-ds-accent hover:underline"
                               >
@@ -575,7 +575,7 @@ function DestinationsInner() {
                             </td>
                             <td className="py-3 pr-4 text-right whitespace-nowrap">
                               <Link
-                                href={`/destinations/${dest.id}`}
+                                href={`/destinations/${encodeURIComponent(dest.id)}`}
                                 onClick={(e) => e.stopPropagation()}
                                 className="inline-flex items-center gap-1 font-medium text-ds-accent hover:underline"
                               >
@@ -606,12 +606,12 @@ function DestinationsInner() {
               <CardContent className="space-y-5">
                 {selectedDest ? (
                   <div className="flex flex-wrap gap-2">
-                    <Link href={`/destinations/${selectedDest.id}`} className={LINK_BUTTON.primary}>
+                    <Link href={`/destinations/${encodeURIComponent(selectedDest.id)}`} className={LINK_BUTTON.primary}>
                       <Settings2 className="size-3.5" aria-hidden="true" />
                       Configure
                     </Link>
                     <Link
-                      href={`/destinations/${selectedDest.id}?tab=tester`}
+                      href={`/destinations/${encodeURIComponent(selectedDest.id)}?tab=tester`}
                       className={LINK_BUTTON.secondary}
                     >
                       <FlaskConical className="size-3.5" aria-hidden="true" />

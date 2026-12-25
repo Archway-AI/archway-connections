@@ -325,7 +325,15 @@ export async function authorizeStudioRequest(
   };
 }
 
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
 export function studioJsonResponse(body: unknown, status = 200): Response {
+  if (NULL_BODY_STATUSES.has(status)) {
+    return new Response(null, {
+      status,
+      headers: STUDIO_NO_STORE_HEADERS,
+    });
+  }
   return new Response(JSON.stringify(body), {
     status,
     headers: {

@@ -60,7 +60,11 @@ export const MAX_RATE_LIMIT_PER_MINUTE = 100_000;
 const DEFAULT_RATE_LIMIT_PER_MINUTE = 6000;
 
 export function isSystemSource(source: { readonly kind: string; readonly name: string }): boolean {
-  return source.kind === "reverse_etl" || source.name.startsWith("__archway_");
+  return (
+    source.kind === "reverse_etl" ||
+    source.kind === "canonical_import" ||
+    source.name.startsWith("__archway_")
+  );
 }
 
 export function connectorProviderOf(kind: string): string | null {

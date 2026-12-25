@@ -69,6 +69,7 @@ import {
 } from "../../../components/PipelineTopologyMap.tsx";
 import { ConsentPill, StatusPill } from "../../../components/StatusPill.tsx";
 import { useStudio } from "../../../components/StudioProvider.tsx";
+import { formatCsvCell } from "../../../lib/studio-ui-helpers.ts";
 import {
   formatCount,
   formatRate,
@@ -1325,20 +1326,15 @@ function SchemaTab({
   };
 
   const downloadCsv = () => {
-    const csvCell = (val: string | number) => {
-      const raw = String(val);
-      const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
-      return `"${safe.replaceAll('"', '""')}"`;
-    };
     const rows = [
       ["event_name", "type", "property_name", "observed_types", "allowed_count", "blocked_count", "last_seen"].join(","),
     ];
     for (const ev of filtered) {
       const blocked = violationsByName.get(ev.name) ?? 0;
-      rows.push([csvCell(ev.name), csvCell(ev.kind), csvCell(""), csvCell(""), ev.count, blocked, csvCell(ev.lastSeen)].join(","));
+      rows.push([formatCsvCell(ev.name), formatCsvCell(ev.kind), formatCsvCell(""), formatCsvCell(""), ev.count, blocked, formatCsvCell(ev.lastSeen)].join(","));
       for (const prop of ev.properties) {
         rows.push(
-          [csvCell(ev.name), csvCell(ev.kind), csvCell(prop.name), csvCell(prop.types.join("|")), prop.count, 0, csvCell(ev.lastSeen)].join(","),
+          [formatCsvCell(ev.name), formatCsvCell(ev.kind), formatCsvCell(prop.name), formatCsvCell(prop.types.join("|")), prop.count, 0, formatCsvCell(ev.lastSeen)].join(","),
         );
       }
     }

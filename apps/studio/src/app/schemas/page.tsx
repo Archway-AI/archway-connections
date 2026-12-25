@@ -40,6 +40,7 @@ import {
 } from "@archwayai/ui/ui";
 import { StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
+import { parseTrackingPlanRateLimit } from "../../lib/studio-ui-helpers.ts";
 import { StudioApiError } from "../../lib/studio-client.ts";
 import {
   formatCount,
@@ -326,14 +327,11 @@ function draftToPayload(draft: PlanDraft): DraftResult {
       };
     }
     if (Object.hasOwn(events, evName)) return { ok: false, error: `Event "${evName}" is listed twice.` };
-    let maxPerMinute: number | undefined;
-    if (ev.maxPerMinute.trim()) {
-      const n = Number(ev.maxPerMinute.trim());
-      if (!Number.isSafeInteger(n) || n < 1) {
-        return { ok: false, error: `Event "${evName}": max per minute must be a whole number of 1 or more.` };
-      }
-      maxPerMinute = n;
+    const parsedRate = parseTrackingPlanRateLimit(ev.maxPerMinute);
+    if (!parsedRate.ok) {
+      return { ok: false, error: `Event "${evName}": ${parsedRate.error}.` };
     }
+    const maxPerMinute = parsedRate.value;
     if (ev.properties.length > MAX_PROPERTY_RULES) {
       return { ok: false, error: `Event "${evName}": at most ${MAX_PROPERTY_RULES} property rules.` };
     }

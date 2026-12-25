@@ -19,6 +19,7 @@ import {
 } from "@archwayai/ui/ui";
 import { ConsentPill } from "./StatusPill.tsx";
 import { useStudio } from "./StudioProvider.tsx";
+import { sanitizeConfigRecord } from "../lib/studio-ui-helpers.ts";
 import { humanizeSourceName } from "../lib/format.ts";
 import { StudioApiError } from "../lib/studio-client.ts";
 import type {
@@ -142,7 +143,6 @@ export type ConfigDraft = Readonly<Record<string, string | boolean>>;
 
 /** `money` is never edited here: the server requires the two-step money preview for it. */
 const MANAGED_CONFIG_KEYS = new Set(["money"]);
-const FORBIDDEN_CONFIG_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 function schemaType(prop: Readonly<Record<string, unknown>>): string | null {
   const t = prop["type"];
@@ -226,8 +226,8 @@ export function buildConfigFromDraft(
 ): ConfigBuildResult {
   const rendered = new Set(fields.map((f) => f.key));
   const config: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(preserved)) {
-    if (!rendered.has(key) && !MANAGED_CONFIG_KEYS.has(key) && !FORBIDDEN_CONFIG_KEYS.has(key)) {
+  for (const [key, value] of Object.entries(sanitizeConfigRecord(preserved, MANAGED_CONFIG_KEYS))) {
+    if (!rendered.has(key)) {
       config[key] = value;
     }
   }
@@ -274,12 +274,7 @@ export function parseRawConfig(
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return { ok: false, message: "Config must be a JSON object." };
   }
-  const config: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-    if (!MANAGED_CONFIG_KEYS.has(key) && !FORBIDDEN_CONFIG_KEYS.has(key)) {
-      config[key] = value;
-    }
-  }
+  const config = sanitizeConfigRecord(parsed as Record<string, unknown>, MANAGED_CONFIG_KEYS);
   return { ok: true, config };
 }
 
