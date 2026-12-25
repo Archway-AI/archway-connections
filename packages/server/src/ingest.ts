@@ -218,14 +218,22 @@ function identityPairsForPostLock(keys: readonly string[]): { idTypes: string[];
   return { idTypes, idValues, directProfileIds };
 }
 
+class IngestLockScopeChangedError extends Error {
+  readonly extraPersonKeys: string[];
+  readonly extraProfileIds: string[];
+  constructor(extraPersonKeys: string[], extraProfileIds: string[]) {
+    super("ingest lock scope changed before DML");
+    this.extraPersonKeys = extraPersonKeys;
+    this.extraProfileIds = extraProfileIds;
+  }
+}
+
 export const storeAndRoute = (deps: Deps, source: SourceRow, parsed: ArchwayEvent, stated = false, raw?: unknown): Promise<IngestResult> =>
-  runWithWorkspaceScope(source.workspaceId, () =>
-    inTransaction(deps, async (tx) => {
-      const plan = await activeTrackingPlan(tx, source.workspaceId);
-      const [result] = await storeIngressBatch(tx, source, [{ event: parsed, stated, raw }], plan, nowOf(tx));
-      return result!;
-    }),
-  );
+  runWithWorkspaceScope(source.workspaceId, async () => {
+    const plan = await activeTrackingPlan(deps, source.workspaceId);
+    const [result] = await runIngressBatchTx(deps, source, [{ event: parsed, stated, raw }], plan, nowOf(deps));
+    return result!;
+  });
 
 export const storeEngineEvent = async (deps: Deps, source: SourceRow, parsed: ArchwayEvent, ownConsent: boolean): Promise<IngestResult> => {
   const result = await storeEngineEventIn(deps, source, parsed, ownConsent);
@@ -460,6 +468,8 @@ type BatchIngestOptions = {
   readonly skipCdpProjection?: boolean;
   readonly lockSource?: boolean;
   readonly correlationKeys?: readonly string[];
+  readonly extraPersonKeys?: readonly string[];
+  readonly extraProfileIds?: readonly string[];
 };
 
 type RawDestinationJson = {
@@ -593,13 +603,14 @@ async function acquireIngestLocks(
   await tx.db.execute(sql`WITH ${sql.join(ctes, sql`, `)} SELECT (SELECT count(*) FROM ${sql.raw(prev!)}) AS done`);
 }
 
-/** Post-lock MVCC-fresh read bundle: tombstones, consent withdrawals, destinations, active engine flag, matching server purchases, and (when CDP is on) mapped profile IDs in ONE SQL round-trip. */
+/** Post-lock MVCC-fresh read bundle: tombstones, consent withdrawals, destinations, active engine flag, matching server purchases/refunds, and (when CDP is on) mapped profile IDs in ONE SQL round-trip. */
 async function loadPostLockReadBundle(
   tx: Deps,
   workspaceId: string,
   items: readonly (PreparedEvent & { blocked?: BlockedContract })[],
   knownDests?: DestinationRow[],
   resolveCdpProfiles = false,
+  extraPersonKeys: readonly string[] = [],
 ): Promise<{
   tombstones: Set<string>;
   withdrawals: WithdrawalSnapshot;
@@ -609,6 +620,7 @@ async function loadPostLockReadBundle(
   serverOrderIds: Set<string>;
   serverCheckoutIds: Set<string>;
   resolvedProfileIds: string[];
+  enrichmentPersonKeys: string[];
 }> {
   const tombstoneHashSet = new Set<string>();
   for (const item of items) {
@@ -697,7 +709,9 @@ async function loadPostLockReadBundle(
     ? sql`WITH matched_server_purchases AS (
         SELECT
           e.event_id,
+          e.occurred_at,
           e.payload -> 'properties' ->> 'order_id' AS order_id,
+          COALESCE(NULLIF(e.payload -> 'properties' ->> 'order_id', ''), CASE WHEN e.event_id LIKE 'purchase!_%' ESCAPE '!' THEN substr(e.event_id, 10) END) AS effective_order_id,
           e.payload -> 'properties' ->> 'checkout_id' AS checkout_id,
           e.person_keys
         FROM events e
@@ -705,6 +719,34 @@ async function loadPostLockReadBundle(
           AND e.event_name = 'purchase'
           AND e.trust >= 2
           AND (${sql.join(serverMatchClauses, sql` OR `)})
+      ),
+      matched_server_refunds AS (
+        SELECT r.person_keys
+        FROM events r
+        WHERE r.workspace_id = ${workspaceId}::uuid
+          AND r.event_name = 'refund'
+          AND r.trust >= 2
+          AND EXISTS (
+            SELECT 1 FROM matched_server_purchases sp
+            WHERE r.occurred_at >= sp.occurred_at
+              AND sp.effective_order_id IS NOT NULL
+              AND (
+                (octet_length(r.payload -> 'properties' ->> 'order_id') <= 1024 AND (r.payload -> 'properties' ->> 'order_id') = sp.effective_order_id)
+                OR (
+                  (r.payload -> 'properties' ->> 'order_id') IS NULL
+                  AND (r.payload -> 'properties' ->> 'refund_id') IS NOT NULL
+                  AND r.event_id = 'refund_' || sp.effective_order_id || '_' || (r.payload -> 'properties' ->> 'refund_id')
+                )
+              )
+          )
+      ),
+      enrichment_keys AS (
+        SELECT DISTINCT spk.pk
+        FROM (
+          SELECT unnest(sp.person_keys) AS pk FROM matched_server_purchases sp
+          UNION
+          SELECT unnest(sr.person_keys) AS pk FROM matched_server_refunds sr
+        ) spk
       ) `
     : sql``;
 
@@ -719,9 +761,13 @@ async function loadPostLockReadBundle(
       ), '[]'::jsonb)`
     : sql`'[]'::jsonb`;
 
+  const enrichmentPersonKeysExpr = hasServerPurchaseCte && resolveCdpProfiles
+    ? sql`COALESCE((SELECT array_agg(pk) FROM enrichment_keys), ARRAY[]::text[])`
+    : sql`ARRAY[]::text[]`;
+
   let resolvedProfilesExpr = sql`ARRAY[]::uuid[]`;
   if (resolveCdpProfiles) {
-    const allGuardKeys = [...new Set(items.flatMap((item) => item.guardKeys))];
+    const allGuardKeys = [...new Set([...items.flatMap((item) => item.guardKeys), ...extraPersonKeys])];
     const lookup = identityPairsForPostLock(allGuardKeys);
     const profUnions: ReturnType<typeof sql>[] = [];
     if (lookup.idTypes.length > 0) {
@@ -752,16 +798,30 @@ async function loadPostLockReadBundle(
     if (hasServerPurchaseCte) {
       profUnions.push(sql`
         SELECT i.profile_id
-        FROM matched_server_purchases sp
-        CROSS JOIN LATERAL unnest(sp.person_keys) AS spk(pk)
+        FROM enrichment_keys ek
         JOIN cdp_identities i
           ON i.workspace_id = ${workspaceId}::uuid
          AND (
-           (spk.pk LIKE 'em:%' AND i.id_type = 'email_hash' AND i.id_value_norm = substring(spk.pk from 4))
-           OR (spk.pk LIKE 'ph:%' AND i.id_type = 'phone_hash' AND i.id_value_norm = substring(spk.pk from 4))
-           OR (spk.pk LIKE 'iid:%' AND i.id_type = 'instance_id' AND i.id_value_norm = substring(spk.pk from 5))
-           OR (spk.pk LIKE 'uid:%' AND i.id_type IN ('customer_id', 'external_id') AND i.id_value_norm = substring(spk.pk from 5))
+           (ek.pk LIKE 'em:%' AND i.id_type = 'email_hash' AND i.id_value_norm = substring(ek.pk from 4))
+           OR (ek.pk LIKE 'ph:%' AND i.id_type = 'phone_hash' AND i.id_value_norm = substring(ek.pk from 4))
+           OR (ek.pk LIKE 'iid:%' AND i.id_type = 'instance_id' AND i.id_value_norm = substring(ek.pk from 5))
+           OR (ek.pk LIKE 'uid:%' AND i.id_type IN ('customer_id', 'external_id') AND (
+             i.id_value_norm = substring(ek.pk from 5)
+             OR (
+               i.id_value_norm ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+               AND lower(i.id_value_norm) = lower(substring(ek.pk from 5))
+             )
+           ))
          )
+      `);
+      profUnions.push(sql`
+        SELECT p.profile_id
+        FROM enrichment_keys ek
+        JOIN cdp_profiles p
+          ON p.workspace_id = ${workspaceId}::uuid
+         AND ek.pk LIKE 'uid:%'
+         AND substring(ek.pk from 5) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+         AND p.profile_id = lower(substring(ek.pk from 5))::uuid
       `);
     }
     if (profUnions.length > 0) {
@@ -776,6 +836,7 @@ async function loadPostLockReadBundle(
     has_active_engine: boolean;
     server_purchases: MatchedServerPurchaseJson[] | null;
     resolved_profiles: string[] | null;
+    enrichment_person_keys: string[] | null;
   }>(sql`
     ${serverPurchasesCte}SELECT
       ${tombstonesExpr} AS tombstones,
@@ -783,7 +844,8 @@ async function loadPostLockReadBundle(
       ${destsExpr} AS dests,
       ${engineExpr} AS has_active_engine,
       ${serverPurchasesExpr} AS server_purchases,
-      ${resolvedProfilesExpr} AS resolved_profiles
+      ${resolvedProfilesExpr} AS resolved_profiles,
+      ${enrichmentPersonKeysExpr} AS enrichment_person_keys
   `);
   const row = res.rows[0]!;
   const withdrawals = new WithdrawalSnapshot();
@@ -805,6 +867,7 @@ async function loadPostLockReadBundle(
     serverOrderIds,
     serverCheckoutIds,
     resolvedProfileIds: (row.resolved_profiles ?? []).map((id) => canonicalUuid(String(id))),
+    enrichmentPersonKeys: (row.enrichment_person_keys ?? []).map(String),
   };
 }
 
@@ -817,11 +880,14 @@ async function storePreparedBatch(
   const hasWithdrawal = items.some(({ values }) => values.consentStated && values.consentScope !== "marketing");
   const lockWorkspace = items.some(({ values }) => MONEY_EVENT_NAMES.includes(values.eventName));
   const cdpTwoPhase = !opts.prelocked && !opts.skipCdpProjection && tx.cdpEnabled;
+  const extraPersonKeys = opts.extraPersonKeys ?? [];
+  const extraProfileIds = opts.extraProfileIds ?? [];
   let lockedProfileIds = new Set<string>();
   let guardProfileIds: string[] = [];
   let stage1Locks: string[] = [];
   if (!opts.prelocked) {
-    const rawLocks = items.flatMap((item) => item.guards.lockKeys);
+    const extraKeyLocks = extraPersonKeys.length > 0 ? erasureGuardsForKeys(source.workspaceId, extraPersonKeys).lockKeys : [];
+    const rawLocks = [...items.flatMap((item) => item.guards.lockKeys), ...extraKeyLocks];
     if (cdpTwoPhase) {
       const split = splitProfileLocks(source.workspaceId, rawLocks);
       stage1Locks = split.nonProfileLocks;
@@ -830,6 +896,7 @@ async function storePreparedBatch(
       stage1Locks = rawLocks;
     }
   }
+  const stage1LockSet = new Set(stage1Locks);
   // Level 1 (source) -> Level 2 (correlation) -> Level 3a (group:* + key:*) [-> Level 4 workspace if non-CDP].
   await acquireIngestLocks(tx, {
     sourceId: opts.lockSource ? source.id : undefined,
@@ -840,12 +907,22 @@ async function storePreparedBatch(
     sharedErasureLocks: !tx.cdpEnabled && !hasWithdrawal,
   });
 
-  const { tombstones, withdrawals, dests, hasActiveEngine, serverEventIds, serverOrderIds, serverCheckoutIds, resolvedProfileIds } =
-    await loadPostLockReadBundle(tx, source.workspaceId, items, opts.dests, cdpTwoPhase);
+  const { tombstones, withdrawals, dests, hasActiveEngine, serverEventIds, serverOrderIds, serverCheckoutIds, resolvedProfileIds, enrichmentPersonKeys } =
+    await loadPostLockReadBundle(tx, source.workspaceId, items, opts.dests, cdpTwoPhase, extraPersonKeys);
 
   if (cdpTwoPhase) {
+    // If late browser-purchase enrichment matched an existing server purchase or refund carrying person keys not yet
+    // locked at Level 3a, abort before taking Level 3b or row locks and retry from Level 1 with the full sorted key set.
+    const missingEnrichmentKeys = enrichmentPersonKeys.filter((pk) => {
+      const { nonProfileLocks } = splitProfileLocks(source.workspaceId, erasureGuardsForKeys(source.workspaceId, [pk]).lockKeys);
+      return nonProfileLocks.some((lk) => !stage1LockSet.has(lk));
+    });
+    if (missingEnrichmentKeys.length > 0) {
+      throw new IngestLockScopeChangedError(missingEnrichmentKeys, resolvedProfileIds);
+    }
+
     // Level 3b (ALL profile:* in ONE sorted pass) -> Level 4 (workspace FOR KEY SHARE), strictly before INSERT INTO events.
-    const allProfileIds = [...new Set([...guardProfileIds, ...resolvedProfileIds])];
+    const allProfileIds = [...new Set([...guardProfileIds, ...extraProfileIds, ...resolvedProfileIds])];
     if (allProfileIds.length > 0 || lockWorkspace) {
       await acquireIngestLocks(tx, {
         workspaceId: source.workspaceId,
@@ -856,6 +933,17 @@ async function storePreparedBatch(
       });
     }
     lockedProfileIds = new Set(allProfileIds);
+
+    // Revalidate existing profile closure after acquiring Level 3b locks when late enrichment is active so no newly
+    // resolved existing purchase/refund profile can ever be locked after `events` row locks.
+    if (serverEventIds.size > 0 || serverOrderIds.size > 0 || serverCheckoutIds.size > 0) {
+      const allKeys = [...new Set([...items.flatMap((item) => item.guardKeys), ...extraPersonKeys, ...enrichmentPersonKeys])];
+      const rechecked = await resolveBatchCdpProfileIds(tx, source.workspaceId, allKeys);
+      const newlyAppeared = rechecked.filter((pid) => !lockedProfileIds.has(pid));
+      if (newlyAppeared.length > 0) {
+        throw new IngestLockScopeChangedError(enrichmentPersonKeys, [...allProfileIds, ...newlyAppeared]);
+      }
+    }
   }
   const batch = prepareBatchCdpProjection(tx, source.workspaceId, lockedProfileIds);
 
@@ -1455,6 +1543,7 @@ async function enrichServerPurchaseFromLateBrowser(
         ),
       ),
     ))
+    .orderBy(events.id)
     .for("update");
   for (const refundRow of refundRows) {
     const r = storedEvent(refundRow.payload);
@@ -1490,7 +1579,12 @@ async function enrichServerPurchaseFromLateBrowser(
 type ParsedIngress = { event: ArchwayEvent; stated: boolean; raw: unknown };
 
 async function storeIngressBatch(
-  deps: Deps, source: SourceRow, incoming: readonly ParsedIngress[], plan: TrackingPlan | undefined, receivedAt: Date,
+  deps: Deps,
+  source: SourceRow,
+  incoming: readonly ParsedIngress[],
+  plan: TrackingPlan | undefined,
+  receivedAt: Date,
+  seedLocks: { extraPersonKeys?: readonly string[]; extraProfileIds?: readonly string[] } = {},
 ): Promise<IngestResult[]> {
   const tx = withProfileScope(deps, source);
   const lockSource = source.kind === "pixel" || source.kind === "http";
@@ -1511,7 +1605,38 @@ async function storeIngressBatch(
   return storePreparedBatch(tx, source, prepared, {
     lockSource: lockSource && !sourceLocked,
     correlationKeys,
+    extraPersonKeys: seedLocks.extraPersonKeys,
+    extraProfileIds: seedLocks.extraProfileIds,
   });
+}
+
+async function runIngressBatchTx(
+  deps: Deps,
+  source: SourceRow,
+  incoming: readonly ParsedIngress[],
+  plan: TrackingPlan | undefined,
+  receivedAt: Date,
+): Promise<IngestResult[]> {
+  const extraPersonKeys = new Set<string>();
+  const extraProfileIds = new Set<string>();
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      return await inTransaction(deps, (tx) =>
+        storeIngressBatch(tx, source, incoming, plan, receivedAt, {
+          extraPersonKeys: [...extraPersonKeys],
+          extraProfileIds: [...extraProfileIds],
+        }),
+      );
+    } catch (err) {
+      if (err instanceof IngestLockScopeChangedError && attempt < 4) {
+        for (const k of err.extraPersonKeys) extraPersonKeys.add(k);
+        for (const p of err.extraProfileIds) extraProfileIds.add(p);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error("ingest lock scope did not stabilize");
 }
 
 /** The consent a batch states, as events are parsed with it. `invalid` when it cannot be read or stored. */
@@ -1564,7 +1689,7 @@ export async function ingestRaw(
   const receivedAt = nowOf(deps);
   let stored: IngestResult[] | undefined;
   try {
-    stored = await inTransaction(deps, (tx) => storeIngressBatch(tx, source, todo, plan, receivedAt));
+    stored = await runIngressBatchTx(deps, source, todo, plan, receivedAt);
   } catch (e) {
     if (isTransient(e) || todo.length === 1) throw e;
     deps.log?.({ level: "warn", msg: "batch could not be stored as one; storing its events one by one", events: todo.length, ...errorFacts(e) });
@@ -1578,7 +1703,7 @@ export async function ingestRaw(
   let firstError: unknown;
   for (const item of todo) {
     try {
-      const [saved] = await inTransaction(deps, (tx) => storeIngressBatch(tx, source, [item], plan, receivedAt));
+      const [saved] = await runIngressBatchTx(deps, source, [item], plan, receivedAt);
       results[item.at] = saved!;
     } catch (e) {
       if (isTransient(e)) throw e;

@@ -326,7 +326,8 @@ async function deleteGraphProfiles(tx: Deps, workspaceId: string, profileIds: re
 /**
  * One profile holds a browser's ID, so another buyer's order made on that browser with no identity sits on it. Move any
  * surviving graph events and orders of another buyer to a profile of their own before the redacted buyer's profile is
- * deleted — including after retention has pruned the raw `events` table.
+ * deleted — including after retention has pruned the raw `events` table, and including legacy order/refund projections
+ * with null or empty `erasure_hashes` whose exclusive ownership by the redacted buyer cannot be proven.
  */
 async function setOthersRowsAside(
   tx: Deps,
@@ -335,16 +336,18 @@ async function setOthersRowsAside(
   hasProjectionHashes: boolean,
 ): Promise<void> {
   const profiles = sql`${sql.param([...profileIds])}::uuid[]`;
-  // Every cdp_events row of the redacted buyer was already removed by `eraseOrders` / the preceding `DELETE FROM cdp_events`.
-  // Any remaining row with non-null `erasure_hashes` belongs to another buyer (e.g. another buyer's order or refund on a shared
-  // browser even after retention pruned `events`). Legacy rows without `erasure_hashes` fall back to checking `events`.
+  const isGraphOrderEvent = sql`(c.event_id LIKE 'purchase!_%' ESCAPE '!' OR c.event_id LIKE 'refund!_%' ESCAPE '!' OR c.event_name IN ('purchase', 'refund'))`;
+  // Every cdp_events row known to belong to the redacted buyer was already removed by `eraseOrders` or the preceding
+  // `DELETE FROM cdp_events`. Any remaining row that either (a) still has a surviving `events` row, (b) carries non-empty
+  // `erasure_hashes` (so it belongs to another buyer after retention), or (c) is a legacy order/refund projection with null
+  // or empty `erasure_hashes` (unresolved ownership after retention) is preserved on its own profile rather than deleted.
   const eventKept = hasProjectionHashes
-    ? sql`(cardinality(c.erasure_hashes) > 0 OR EXISTS (SELECT 1 FROM events e WHERE e.workspace_id = c.workspace_id AND e.event_id = c.event_id))`
-    : sql`EXISTS (SELECT 1 FROM events e WHERE e.workspace_id = c.workspace_id AND e.event_id = c.event_id)`;
-  const orderKept = hasProjectionHashes
-    ? sql`(EXISTS (SELECT 1 FROM events e WHERE e.workspace_id = c.workspace_id AND e.event_id = 'purchase_' || c.order_id)
-        OR EXISTS (SELECT 1 FROM cdp_events ce WHERE ce.workspace_id = c.workspace_id AND ce.event_id = 'purchase_' || c.order_id AND cardinality(ce.erasure_hashes) > 0))`
-    : sql`EXISTS (SELECT 1 FROM events e WHERE e.workspace_id = c.workspace_id AND e.event_id = 'purchase_' || c.order_id)`;
+    ? sql`(cardinality(c.erasure_hashes) > 0
+        OR (${isGraphOrderEvent} AND COALESCE(cardinality(c.erasure_hashes), 0) = 0)
+        OR EXISTS (SELECT 1 FROM events e WHERE e.workspace_id = c.workspace_id AND e.event_id = c.event_id))`
+    : sql`(${isGraphOrderEvent} OR EXISTS (SELECT 1 FROM events e WHERE e.workspace_id = c.workspace_id AND e.event_id = c.event_id))`;
+  const orderKept = sql`(EXISTS (SELECT 1 FROM events e WHERE e.workspace_id = c.workspace_id AND e.event_id = 'purchase_' || c.order_id)
+        OR EXISTS (SELECT 1 FROM cdp_events ce WHERE ce.workspace_id = c.workspace_id AND ce.event_id = 'purchase_' || c.order_id))`;
   const own = sql`c.workspace_id = ${workspaceId}::uuid AND c.profile_id = ANY(${profiles})`;
   const found = await tx.db.execute(sql`SELECT 1 WHERE EXISTS (SELECT 1 FROM cdp_events c WHERE ${own} AND ${eventKept})
     OR EXISTS (SELECT 1 FROM commerce_orders c WHERE ${own} AND ${orderKept})`);
@@ -423,7 +426,7 @@ class ErasureLineageChangedError extends Error {
 }
 
 /** What an erasure is deleting, handed out inside the deleting transaction so it can be kept with it. */
-export type ErasureScope = { personKeys: string[]; eventIds: string[] };
+export type ErasureScope = { personKeys: string[]; eventIds: string[]; checkoutIds?: string[] };
 export type RecordErasureScope = (tx: Deps, scope: ErasureScope) => Promise<void>;
 
 export async function erasePerson(deps: Deps, workspaceId: string, subject: PersonSubject, reference?: string, record?: RecordErasureScope,
@@ -462,18 +465,23 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
           }
         }
         // Discover co-occurring email/phone keys on events directly identified by this person's non-browser keys
-        // (never hopping across shared `iid:` keys), so an email stored on a separate profile is also discovered and locked.
+        // (never hopping across shared `iid:` keys). Under `keepOtherPeople`, restrict expansion to authenticated
+        // server events (trust >= 2) or rows without a conflicting user_id so untrusted browser events cannot
+        // promote another buyer's identifiers into this person's erasure closure.
         const ownDirectKeys = [...currentKeys].filter((k) => !k.startsWith("iid:"));
+        const expectedUids = expectedUidKeysForSubject(subject);
         if (ownDirectKeys.length > 0) {
-          const eventKeyRows = await tx.db.execute<{ person_keys: string[] }>(
-            sql`SELECT person_keys FROM events
+          const eventKeyRows = await tx.db.execute<{ person_keys: string[]; trust: number }>(
+            sql`SELECT person_keys, trust FROM events
                 WHERE workspace_id = ${workspaceId}::uuid
                   AND person_keys && ${pgTextArray(ownDirectKeys)}`,
           );
           for (const row of eventKeyRows.rows) {
             if (!Array.isArray(row.person_keys)) continue;
-            for (const pk of row.person_keys) {
-              if (pk.startsWith("em:") || pk.startsWith("ph:")) currentKeys.add(String(pk));
+            const pks = row.person_keys.map(String);
+            if (o.keepOtherPeople && Number(row.trust) < 2 && hasConflictingUid(pks, expectedUids)) continue;
+            for (const pk of pks) {
+              if (pk.startsWith("em:") || pk.startsWith("ph:")) currentKeys.add(pk);
             }
           }
         }
@@ -938,281 +946,514 @@ async function deleteLogRows(deps: Deps, workspaceId: string, eventIds: string[]
       SELECT ${events.id} FROM ${events} WHERE ${events.workspaceId} = ${workspaceId}::uuid AND ${events.eventId} = ANY(${ids}) AND (${erasing}) IS NOT TRUE))`);
 }
 
+const SHOPIFY_WEBHOOK_UID_RE = /^shopify:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:(.+)$/i;
+
+function normalizeUidForms(uidKey: string): string[] {
+  const raw = uidKey.startsWith("uid:") ? uidKey.slice(4).trim() : uidKey.trim();
+  if (!raw) return [];
+  const forms = new Set<string>([`uid:${raw}`]);
+  if (UUID_RE.test(raw)) forms.add(`uid:${canonicalUuid(raw)}`);
+  const whMatch = raw.match(SHOPIFY_WEBHOOK_UID_RE);
+  if (whMatch?.[1]) {
+    forms.add(`uid:${whMatch[1]}`);
+    forms.add(`uid:shopify:${whMatch[1]}`);
+  } else if (raw.startsWith("shopify:")) {
+    const bare = raw.slice("shopify:".length);
+    if (bare) forms.add(`uid:${bare}`);
+  } else {
+    forms.add(`uid:shopify:${raw}`);
+  }
+  return [...forms];
+}
+
+function expectedUidKeysForSubject(subject?: PersonSubject): Set<string> {
+  const out = new Set<string>();
+  const raw = subject?.user_id?.trim();
+  if (!raw) return out;
+  for (const f of normalizeUidForms(`uid:${raw}`)) out.add(f);
+  return out;
+}
+
+function hasConflictingUid(personKeys: readonly string[], expectedUids: ReadonlySet<string>): boolean {
+  if (expectedUids.size === 0) return false;
+  for (const pk of personKeys) {
+    if (!pk.startsWith("uid:")) continue;
+    const forms = normalizeUidForms(pk);
+    if (!forms.some((f) => expectedUids.has(f))) return true;
+  }
+  return false;
+}
+
+async function resolveCheckoutRefsToIds(
+  deps: Deps,
+  workspaceId: string,
+  checkoutRefs: ReadonlySet<string>,
+  alreadyKnown: ReadonlySet<string>,
+): Promise<string[]> {
+  if (checkoutRefs.size === 0) return [];
+  const candidateRows = await deps.db
+    .select({
+      checkoutId: sql<string | null>`${events.payload} -> 'properties' ->> 'checkout_id'`,
+    })
+    .from(events)
+    .where(and(
+      eq(events.workspaceId, workspaceId),
+      sql`(${events.payload} -> 'properties' ->> 'checkout_id') IS NOT NULL`,
+    ));
+  const resolved: string[] = [];
+  for (const row of candidateRows) {
+    const cid = row.checkoutId?.trim();
+    if (!cid || alreadyKnown.has(cid)) continue;
+    if (orderRefs(deps, workspaceId, "checkout", cid).some((ref) => checkoutRefs.has(ref))) {
+      resolved.push(cid);
+    }
+  }
+  return [...new Set(resolved)];
+}
+
+async function discoverPostRetentionKeysFromCdp(
+  db: Deps["db"],
+  workspaceId: string,
+  orderIds: readonly string[],
+  ownNonBrowserKeys: readonly string[],
+  expectedUids: ReadonlySet<string>,
+): Promise<string[]> {
+  const ownKeyHashes = ownNonBrowserKeys.map(hashKey);
+  if (orderIds.length === 0 && ownKeyHashes.length === 0) return [];
+  const { present, projection_hashes } = await cdpErasureSchema(db);
+  if (!present || !projection_hashes) return [];
+  const purchaseEventIds = orderIds.map((id) => `purchase_${id}`);
+  const cdpMatchClauses: SQL[] = [];
+  if (orderIds.length > 0) {
+    cdpMatchClauses.push(
+      sql`event_id = ANY(${sql.param(purchaseEventIds)}::text[])`,
+      sql`(event_id LIKE 'refund!_%' ESCAPE '!' AND split_part(event_id, '_', 2) = ANY(${sql.param([...orderIds])}::text[]))`,
+    );
+  }
+  if (ownKeyHashes.length > 0) {
+    cdpMatchClauses.push(sql`erasure_hashes && ${sql.param(ownKeyHashes)}::text[]`);
+  }
+  const cdpOrderRows = await db.execute<{ erasure_hashes: string[] | null }>(sql`
+    SELECT erasure_hashes FROM cdp_events
+    WHERE workspace_id = ${workspaceId}::uuid
+      AND erasure_hashes IS NOT NULL
+      AND (${sql.join(cdpMatchClauses, sql` OR `)})
+  `);
+  const orderHashes = [...new Set(cdpOrderRows.rows.flatMap((r) => (Array.isArray(r.erasure_hashes) ? r.erasure_hashes : [])))];
+  if (orderHashes.length === 0) return [];
+  const discovered = new Set<string>();
+  const idMatches = await db.execute<{ id_type: string; id_value_norm: string }>(sql`
+    SELECT id_type, id_value_norm
+    FROM cdp_identities
+    WHERE workspace_id = ${workspaceId}::uuid
+      AND id_type IN ('email_hash', 'phone_hash', 'customer_id', 'external_id')
+      AND encode(sha256(convert_to(
+        'erasure:' || CASE id_type
+          WHEN 'email_hash' THEN 'em:'
+          WHEN 'phone_hash' THEN 'ph:'
+          ELSE 'uid:'
+        END || id_value_norm,
+        'UTF8'
+      )), 'hex') = ANY(${sql.param(orderHashes)}::text[])
+  `);
+  for (const row of idMatches.rows) {
+    const pk = personKeyFromCdpIdentityRow(String(row.id_type), String(row.id_value_norm));
+    if (!pk || pk.startsWith("iid:")) continue;
+    if (pk.startsWith("uid:") && hasConflictingUid([pk], expectedUids)) continue;
+    discovered.add(pk);
+  }
+  const epMatches = await db.execute<{ channel: string; address_hash: string }>(sql`
+    SELECT channel, address_hash
+    FROM cdp_channel_endpoints
+    WHERE workspace_id = ${workspaceId}::uuid
+      AND channel IN ('email', 'sms')
+      AND encode(sha256(convert_to(
+        'erasure:' || CASE channel WHEN 'email' THEN 'em:' ELSE 'ph:' END || address_hash,
+        'UTF8'
+      )), 'hex') = ANY(${sql.param(orderHashes)}::text[])
+  `);
+  for (const row of epMatches.rows) {
+    discovered.add(row.channel === "email" ? `em:${row.address_hash}` : `ph:${row.address_hash}`);
+  }
+  return [...discovered];
+}
+
 /**
- * Discovers non-browser person keys (`em:`, `ph:`, `uid:`) and checkout IDs belonging to a buyer from their
- * named orders, customer hash, checkout-step events, and (even after retention has pruned `events`) from
- * `cdp_events.erasure_hashes` matched against `cdp_identities` and `cdp_channel_endpoints`.
- * Called before `eraseOrders` deletes events/graph rows so a redaction request that omits the buyer's email
- * never leaves their email behind in the graph.
+ * Discovers verified non-browser person keys (`em:`, `ph:`, `uid:`) and checkout IDs belonging to a buyer from:
+ *   1. Authenticated server/order events (`trust >= 2`) matching the buyer's subject, keyed `customer_ref`, or `orderIds`;
+ *   2. Browser/pixel checkout events (`trust < 2`) strictly bound to a server-proven `checkout_id` or keyed `checkout_ref`,
+ *      quarantining any event carrying a conflicting buyer `user_id` so untrusted browser events can never expand one
+ *      buyer's erasure onto another buyer;
+ *   3. Post-retention `cdp_events.erasure_hashes` of the buyer's server-projected orders/refunds.
  */
 export async function discoverBuyerPersonKeysForOrders(
   deps: Deps,
   workspaceId: string,
   subject: PersonSubject,
   orderIds: readonly string[],
+  seedCheckoutIds: readonly string[] = [],
 ): Promise<{ personKeys: string[]; checkoutIds: string[] }> {
   return runWithWorkspaceScope(workspaceId, async () => {
     const discoveredKeys = new Set<string>();
-    const discoveredCheckouts = new Set<string>();
+    const verifiedCheckouts = new Set<string>(seedCheckoutIds);
     const unenrichedCheckoutRefs = new Set<string>();
+    const expectedUids = expectedUidKeysForSubject(subject);
+    const effectiveUids = new Set<string>(expectedUids);
     const ownKeys = [...personKeysOf(subject), ...legacyPhonePersonKeys(subject.phone)].filter((k) => !k.startsWith("iid:"));
     const customerRefs = subject.user_id ? orderRefs(deps, workspaceId, "customer", subject.user_id.trim()) : [];
     const purchaseEventIds = orderIds.map((id) => `purchase_${id}`);
 
-    const eventConds: SQL[] = [];
-    if (ownKeys.length > 0) eventConds.push(arrayOverlaps(events.personKeys, ownKeys));
-    if (customerRefs.length > 0) eventConds.push(sql`${events.customerRef} = ANY(${sql.param(customerRefs)}::text[])`);
+    // Phase A: ONLY authenticated server events (`trust >= 2`) can establish order-to-checkout bindings or promote keys by order ID.
+    const serverConds: SQL[] = [];
+    if (ownKeys.length > 0) serverConds.push(arrayOverlaps(events.personKeys, ownKeys));
+    if (customerRefs.length > 0) serverConds.push(sql`${events.customerRef} = ANY(${sql.param(customerRefs)}::text[])`);
     if (orderIds.length > 0) {
-      eventConds.push(
+      serverConds.push(
         sql`(octet_length(${events.payload} -> 'properties' ->> 'order_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'order_id' = ANY(${sql.param([...orderIds])}::text[]))`,
         sql`${events.eventId} = ANY(${sql.param(purchaseEventIds)}::text[])`,
         sql`(${events.eventId} LIKE 'refund!_%' ESCAPE '!' AND split_part(${events.eventId}, '_', 2) = ANY(${sql.param([...orderIds])}::text[]))`,
       );
     }
 
-    if (eventConds.length > 0) {
-      const rows = await deps.db
+    if (serverConds.length > 0) {
+      const serverRows = await deps.db
         .select({
           personKeys: events.personKeys,
           checkoutId: sql<string | null>`${events.payload} -> 'properties' ->> 'checkout_id'`,
           checkoutRef: events.checkoutRef,
         })
         .from(events)
-        .where(and(eq(events.workspaceId, workspaceId), or(...eventConds)));
-      for (const row of rows) {
+        .where(and(eq(events.workspaceId, workspaceId), sql`${events.trust} >= 2`, or(...serverConds)));
+      for (const row of serverRows) {
+        if (hasConflictingUid(row.personKeys, expectedUids)) continue;
         for (const pk of row.personKeys) {
           if (!pk.startsWith("iid:")) discoveredKeys.add(pk);
+          if (pk.startsWith("uid:")) {
+            for (const f of normalizeUidForms(pk)) effectiveUids.add(f);
+          }
         }
         if (typeof row.checkoutId === "string" && row.checkoutId.trim()) {
-          discoveredCheckouts.add(row.checkoutId.trim());
+          verifiedCheckouts.add(row.checkoutId.trim());
         }
         if (row.checkoutRef) unenrichedCheckoutRefs.add(row.checkoutRef);
       }
     }
 
-    // If an un-enriched order still carries a keyed checkout_ref, find any stored checkout-step events matching that hash.
-    if (unenrichedCheckoutRefs.size > 0) {
-      const candidateRows = await deps.db
-        .select({
-          checkoutId: sql<string | null>`${events.payload} -> 'properties' ->> 'checkout_id'`,
-        })
-        .from(events)
-        .where(and(
-          eq(events.workspaceId, workspaceId),
-          sql`(${events.payload} -> 'properties' ->> 'checkout_id') IS NOT NULL`,
-        ));
-      for (const row of candidateRows) {
-        const cid = row.checkoutId?.trim();
-        if (!cid || discoveredCheckouts.has(cid)) continue;
-        if (orderRefs(deps, workspaceId, "checkout", cid).some((ref) => unenrichedCheckoutRefs.has(ref))) {
-          discoveredCheckouts.add(cid);
-        }
-      }
+    // Phase B: Resolve keyed HMAC `checkout_ref` values (proven by signed server orders) to matching checkout_ids.
+    for (const cid of await resolveCheckoutRefsToIds(deps, workspaceId, unenrichedCheckoutRefs, verifiedCheckouts)) {
+      verifiedCheckouts.add(cid);
     }
 
-    // Checkout-step events (e.g. checkout_contact_info_submitted) carry checkout.email and checkout.token without order_id or user_id.
-    if (discoveredCheckouts.size > 0) {
+    // Phase C: Only browser/pixel events strictly bound to a verified server checkout_id (and without a conflicting user_id)
+    // may contribute checkout-step contact details (e.g. checkout_contact_info_submitted) to this buyer's scope.
+    if (verifiedCheckouts.size > 0) {
       const checkoutRows = await deps.db
         .select({ personKeys: events.personKeys })
         .from(events)
         .where(and(
           eq(events.workspaceId, workspaceId),
-          sql`(octet_length(${events.payload} -> 'properties' ->> 'checkout_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'checkout_id' = ANY(${sql.param([...discoveredCheckouts])}::text[]))`,
+          sql`(octet_length(${events.payload} -> 'properties' ->> 'checkout_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'checkout_id' = ANY(${sql.param([...verifiedCheckouts])}::text[]))`,
         ));
       for (const row of checkoutRows) {
+        if (hasConflictingUid(row.personKeys, effectiveUids)) continue;
         for (const pk of row.personKeys) {
           if (!pk.startsWith("iid:")) discoveredKeys.add(pk);
         }
       }
     }
 
-    // After retention deletes `events`, recover non-browser keys from `cdp_events.erasure_hashes` of the buyer's named orders
-    // or any projected event already stamped with one of this buyer's non-browser keys (never via shared `iid:` keys).
-    const ownKeyHashes = ownKeys.map(hashKey);
-    if (orderIds.length > 0 || ownKeyHashes.length > 0) {
-      const { present, projection_hashes } = await cdpErasureSchema(deps.db);
-      if (present && projection_hashes) {
-        const cdpMatchClauses: SQL[] = [];
-        if (orderIds.length > 0) {
-          cdpMatchClauses.push(
-            sql`event_id = ANY(${sql.param(purchaseEventIds)}::text[])`,
-            sql`(event_id LIKE 'refund!_%' ESCAPE '!' AND split_part(event_id, '_', 2) = ANY(${sql.param([...orderIds])}::text[]))`,
-          );
-        }
-        if (ownKeyHashes.length > 0) {
-          cdpMatchClauses.push(sql`erasure_hashes && ${sql.param(ownKeyHashes)}::text[]`);
-        }
-        const cdpOrderRows = await deps.db.execute<{ erasure_hashes: string[] | null }>(sql`
-          SELECT erasure_hashes FROM cdp_events
-          WHERE workspace_id = ${workspaceId}::uuid
-            AND erasure_hashes IS NOT NULL
-            AND (${sql.join(cdpMatchClauses, sql` OR `)})
-        `);
-        const orderHashes = [...new Set(cdpOrderRows.rows.flatMap((r) => (Array.isArray(r.erasure_hashes) ? r.erasure_hashes : [])))];
-        if (orderHashes.length > 0) {
-          const idMatches = await deps.db.execute<{ id_type: string; id_value_norm: string }>(sql`
-            SELECT id_type, id_value_norm
-            FROM cdp_identities
-            WHERE workspace_id = ${workspaceId}::uuid
-              AND id_type IN ('email_hash', 'phone_hash', 'customer_id', 'external_id')
-              AND encode(sha256(convert_to(
-                'erasure:' || CASE id_type
-                  WHEN 'email_hash' THEN 'em:'
-                  WHEN 'phone_hash' THEN 'ph:'
-                  ELSE 'uid:'
-                END || id_value_norm,
-                'UTF8'
-              )), 'hex') = ANY(${sql.param(orderHashes)}::text[])
-          `);
-          for (const row of idMatches.rows) {
-            const pk = personKeyFromCdpIdentityRow(String(row.id_type), String(row.id_value_norm));
-            if (pk && !pk.startsWith("iid:")) discoveredKeys.add(pk);
-          }
-          const epMatches = await deps.db.execute<{ channel: string; address_hash: string }>(sql`
-            SELECT channel, address_hash
-            FROM cdp_channel_endpoints
-            WHERE workspace_id = ${workspaceId}::uuid
-              AND channel IN ('email', 'sms')
-              AND encode(sha256(convert_to(
-                'erasure:' || CASE channel WHEN 'email' THEN 'em:' ELSE 'ph:' END || address_hash,
-                'UTF8'
-              )), 'hex') = ANY(${sql.param(orderHashes)}::text[])
-          `);
-          for (const row of epMatches.rows) {
-            discoveredKeys.add(row.channel === "email" ? `em:${row.address_hash}` : `ph:${row.address_hash}`);
-          }
-        }
-      }
+    // Phase D: Post-retention recovery from server-projected `cdp_events.erasure_hashes`.
+    for (const pk of await discoverPostRetentionKeysFromCdp(deps.db, workspaceId, orderIds, ownKeys, effectiveUids)) {
+      discoveredKeys.add(pk);
     }
 
-    return { personKeys: [...discoveredKeys], checkoutIds: [...discoveredCheckouts] };
+    return { personKeys: [...discoveredKeys], checkoutIds: [...verifiedCheckouts] };
   });
 }
 
+export type EraseOrdersDiscovered = {
+  personKeys: string[];
+  browsers: string[];
+  checkoutIds: string[];
+};
+
+export type EraseOrdersOptions = {
+  subject?: PersonSubject;
+  checkoutIds?: readonly string[];
+  onDiscovered?: (discovered: EraseOrdersDiscovered) => void;
+};
+
 /**
- * Removes the events of named orders (and any linked checkout-step events), for buyers no person key can find: below analytics
- * consent an order is stored without traits, a user id or an order id, and only its event id (`purchase_<order>`,
+ * Removes the events of named orders (and any verified checkout-bound events), for buyers no person key can find: below
+ * analytics consent an order is stored without traits, a user id or an order id, and only its event id (`purchase_<order>`,
  * `refund_<order>_<refund>`) names the order. Acquires correlation, person-key, and profile advisory locks strictly before
- * modifying `events` so concurrent incoming events can never deadlock.
+ * modifying `events`, derives verified buyer keys from the FINAL locked rows inside the deleting transaction, and persists
+ * them into the sealed erasure scope BEFORE deleting events so concurrent arrivals and mid-redaction crashes cannot drop them.
  */
 export async function eraseOrders(
   deps: Deps,
   workspaceId: string,
   orderIds: readonly string[],
   record?: RecordErasureScope,
-  checkoutIds: readonly string[] = [],
+  checkoutIdsOrOpts: readonly string[] | EraseOrdersOptions = [],
 ): Promise<number> {
-  if (orderIds.length === 0 && checkoutIds.length === 0) return 0;
+  const opts: EraseOrdersOptions = Array.isArray(checkoutIdsOrOpts)
+    ? { checkoutIds: checkoutIdsOrOpts }
+    : (checkoutIdsOrOpts as EraseOrdersOptions);
+  const initialCheckoutIds = opts.checkoutIds ?? [];
+  const subject = opts.subject;
+  if (orderIds.length === 0 && initialCheckoutIds.length === 0) return 0;
   return runWithWorkspaceScope(workspaceId, async () => {
-    const buildMatch = (cids: readonly string[]) => {
-      const clauses: SQL[] = [];
-      if (orderIds.length > 0) {
-        const named = sql`${sql.param([...orderIds])}::text[]`;
-        clauses.push(
-          sql`(octet_length(${events.payload} -> 'properties' ->> 'order_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'order_id' = ANY(${named}))`,
-          sql`${events.eventId} = ANY(${sql.param(orderIds.map((id) => `purchase_${id}`))}::text[])`,
-          sql`(${events.eventId} LIKE 'refund!_%' ESCAPE '!' AND split_part(${events.eventId}, '_', 2) = ANY(${named}))`,
-        );
-      }
-      if (cids.length > 0) {
-        clauses.push(
-          sql`(octet_length(${events.payload} -> 'properties' ->> 'checkout_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'checkout_id' = ANY(${sql.param([...cids])}::text[]))`,
-        );
-      }
-      return and(eq(events.workspaceId, workspaceId), or(...clauses));
+    const expectedUids = expectedUidKeysForSubject(subject);
+    const ownNonBrowserKeys = subject
+      ? [...personKeysOf(subject), ...legacyPhonePersonKeys(subject.phone)].filter((k) => !k.startsWith("iid:"))
+      : [];
+    const ownNonBrowserKeySet = new Set<string>([...ownNonBrowserKeys, ...expectedUids]);
+    const purchaseEventIds = orderIds.map((id) => `purchase_${id}`);
+
+    const orderClauses = (): SQL[] => {
+      if (orderIds.length === 0) return [];
+      const named = sql`${sql.param([...orderIds])}::text[]`;
+      return [
+        sql`(octet_length(${events.payload} -> 'properties' ->> 'order_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'order_id' = ANY(${named}))`,
+        sql`${events.eventId} = ANY(${sql.param(purchaseEventIds)}::text[])`,
+        sql`(${events.eventId} LIKE 'refund!_%' ESCAPE '!' AND split_part(${events.eventId}, '_', 2) = ANY(${named}))`,
+      ];
     };
 
-    const initialMatch = buildMatch(checkoutIds);
-    const preMatched = await deps.db.select({ eventId: events.eventId }).from(events).where(initialMatch);
-    const preEventIds = preMatched.map((r) => r.eventId);
+    const extractRowOrderId = (eventId: string, orderIdProp: unknown): string | undefined => {
+      if (typeof orderIdProp === "string" && orderIdProp.trim()) return orderIdProp.trim();
+      if (eventId.startsWith("purchase_")) return eventId.slice("purchase_".length);
+      if (eventId.startsWith("refund_")) return eventId.split("_")[1] || undefined;
+      return undefined;
+    };
+
+    const discoverVerifiedIn = async (txDeps: Deps, extraCheckouts: Iterable<string>, seedKeys: ReadonlySet<string>, seedProfiles: ReadonlySet<string>, hasCdpTables: boolean) => {
+      const verifiedCheckouts = new Set<string>(extraCheckouts);
+      const effectiveUids = new Set<string>(expectedUids);
+      const serverOrdersWithCheckoutProof = new Set<string>();
+      const unenrichedCheckoutRefs = new Set<string>();
+      const verifiedBuyerKeys = new Set<string>();
+      const verifiedBrowsers = new Set<string>();
+      const lockKeysSet = new Set<string>(seedKeys);
+      const matchedById = new Map<string, { id: string; eventId: string; personKeys: string[]; orderId: unknown; checkoutId: unknown }>();
+
+      // 1. Authoritative server rows (`trust >= 2`) for the named orders.
+      const oClauses = orderClauses();
+      if (oClauses.length > 0) {
+        const serverRows = await txDeps.db.select({
+          id: events.id,
+          eventId: events.eventId,
+          personKeys: events.personKeys,
+          checkoutRef: events.checkoutRef,
+          orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
+          checkoutId: sql<unknown>`${events.payload} -> 'properties' -> 'checkout_id'`,
+        }).from(events).where(and(eq(events.workspaceId, workspaceId), sql`${events.trust} >= 2`, or(...oClauses)));
+
+        for (const row of serverRows) {
+          if (hasConflictingUid(row.personKeys, expectedUids)) continue;
+          matchedById.set(row.id, row);
+          const cid = typeof row.checkoutId === "string" && row.checkoutId.trim() ? row.checkoutId.trim() : undefined;
+          const oid = extractRowOrderId(row.eventId, row.orderId);
+          if (cid) {
+            verifiedCheckouts.add(cid);
+            if (oid) serverOrdersWithCheckoutProof.add(oid);
+          }
+          if (row.checkoutRef) {
+            unenrichedCheckoutRefs.add(row.checkoutRef);
+            if (oid) serverOrdersWithCheckoutProof.add(oid);
+          }
+          for (const pk of row.personKeys) {
+            lockKeysSet.add(pk);
+            if (pk.startsWith("iid:")) verifiedBrowsers.add(pk);
+            else {
+              verifiedBuyerKeys.add(pk);
+              if (pk.startsWith("uid:")) {
+                for (const f of normalizeUidForms(pk)) effectiveUids.add(f);
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Resolve server-proven keyed HMAC `checkout_ref` values into verified checkout_ids.
+      for (const cid of await resolveCheckoutRefsToIds(txDeps, workspaceId, unenrichedCheckoutRefs, verifiedCheckouts)) {
+        verifiedCheckouts.add(cid);
+      }
+
+      // 3. Browser/pixel rows (`trust < 2`):
+      //    - Rows bound to a server-proven `checkout_id` (and carrying no conflicting `uid:`) are verified: deleted AND
+      //      their non-browser keys (e.g. concurrent checkout_contact_info_submitted email!) are promoted into verifiedBuyerKeys.
+      //    - Rows matching `order_id` WITHOUT a server-proven checkout are quarantined when the order already has a server
+      //      checkout proof or carries a conflicting `uid:`, and NEVER promote untrusted non-browser keys!
+      const browserClauses: SQL[] = [...oClauses];
+      if (verifiedCheckouts.size > 0) {
+        browserClauses.push(
+          sql`(octet_length(${events.payload} -> 'properties' ->> 'checkout_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'checkout_id' = ANY(${sql.param([...verifiedCheckouts])}::text[]))`,
+        );
+      }
+      if (browserClauses.length > 0) {
+        const browserRows = await txDeps.db.select({
+          id: events.id,
+          eventId: events.eventId,
+          personKeys: events.personKeys,
+          orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
+          checkoutId: sql<unknown>`${events.payload} -> 'properties' -> 'checkout_id'`,
+        }).from(events).where(and(eq(events.workspaceId, workspaceId), sql`${events.trust} < 2`, or(...browserClauses)));
+
+        for (const row of browserRows) {
+          if (hasConflictingUid(row.personKeys, effectiveUids)) continue;
+          const cid = typeof row.checkoutId === "string" && row.checkoutId.trim() ? row.checkoutId.trim() : undefined;
+          const checkoutProven = cid !== undefined && verifiedCheckouts.has(cid);
+          const oid = extractRowOrderId(row.eventId, row.orderId);
+          // Quarantine conflicting browser events whose checkout_id contradicts the server order's proven checkout.
+          if (!checkoutProven && oid && serverOrdersWithCheckoutProof.has(oid)) continue;
+          // Also quarantine an untrusted order_id-only browser event carrying another checkout_id when any verified checkout exists for this redaction.
+          if (!checkoutProven && cid && verifiedCheckouts.size > 0) continue;
+          // Quarantine an untrusted order_id-only browser event carrying any unverified non-browser key (e.g. another buyer's email/phone).
+          if (
+            !checkoutProven &&
+            subject !== undefined &&
+            row.personKeys.some((pk) => !pk.startsWith("iid:") && !verifiedBuyerKeys.has(pk) && !ownNonBrowserKeySet.has(pk))
+          ) {
+            continue;
+          }
+
+          matchedById.set(row.id, row);
+          for (const pk of row.personKeys) {
+            lockKeysSet.add(pk);
+            if (checkoutProven) {
+              if (pk.startsWith("iid:")) verifiedBrowsers.add(pk);
+              else verifiedBuyerKeys.add(pk);
+            } else if (pk.startsWith("iid:")) {
+              // Uncontested anonymous (or buyer-verified) pixel checkout with no contradicting server checkout proof:
+              // safe to sweep this browser's anonymous page views (never promotes untrusted non-browser keys).
+              verifiedBrowsers.add(pk);
+            }
+          }
+        }
+      }
+
+      // 4. Post-retention CDP erasure_hashes recovery inside the locked discovery pass.
+      for (const pk of await discoverPostRetentionKeysFromCdp(txDeps.db, workspaceId, orderIds, ownNonBrowserKeys, effectiveUids)) {
+        verifiedBuyerKeys.add(pk);
+        lockKeysSet.add(pk);
+      }
+
+      const matched = [...matchedById.values()];
+      const deleteIds = matched.map((r) => r.id).sort();
+      const allEventIds = [...new Set([...matched.map((r) => r.eventId), ...purchaseEventIds])];
+      const foundProfiles = new Set<string>(seedProfiles);
+      if (hasCdpTables) {
+        const texts = (list: readonly string[]) => sql`${sql.param([...list])}::text[]`;
+        const graphEvents = sql`workspace_id = ${workspaceId}::uuid
+          AND (event_id = ANY(${texts(allEventIds)}) OR (event_id LIKE 'refund!_%' ESCAPE '!' AND split_part(event_id, '_', 2) = ANY(${texts(orderIds)})))`;
+        const graphOrders = sql`workspace_id = ${workspaceId}::uuid AND order_id = ANY(${texts(orderIds)})`;
+        const lookup = cdpIdentityLookupPairs(subject ?? {}, [...lockKeysSet]);
+        for (const pid of lookup.directProfileIds) foundProfiles.add(canonicalUuid(pid));
+        const byIdentities = lookup.idTypes.length > 0
+          ? sql`UNION SELECT i.profile_id FROM cdp_identities i
+                JOIN unnest(${texts(lookup.idTypes)}, ${texts(lookup.idValues)}) AS q(id_type, id_value_norm)
+                  ON i.id_type = q.id_type AND i.id_value_norm = q.id_value_norm
+                WHERE i.workspace_id = ${workspaceId}::uuid`
+          : sql``;
+        const profRes = await txDeps.db.execute<{ profile_id: string }>(sql`
+          SELECT profile_id FROM cdp_events WHERE ${graphEvents}
+          UNION SELECT profile_id FROM commerce_orders WHERE ${graphOrders}
+          ${byIdentities}
+        `);
+        for (const r of profRes.rows) foundProfiles.add(canonicalUuid(String(r.profile_id)));
+      }
+      return {
+        matched,
+        deleteIds,
+        allEventIds,
+        foundKeys: lockKeysSet,
+        foundProfiles,
+        verifiedCheckouts,
+        verifiedBuyerKeys,
+        verifiedBrowsers,
+      };
+    };
+
+    const { present: hasCdpPre } = await cdpErasureSchema(deps.db);
+    const preDiscovered = await discoverVerifiedIn(deps, initialCheckoutIds, new Set(), new Set(), hasCdpPre);
+    const preEventIds = preDiscovered.matched.map((r) => r.eventId);
     for (const sink of deps.erasureSinks ?? []) {
-      await sink.erase({ workspaceId, personKeys: [], eventIds: preEventIds, orderIds: [...orderIds] });
+      await sink.erase({
+        workspaceId,
+        personKeys: [...preDiscovered.verifiedBuyerKeys],
+        eventIds: preEventIds,
+        orderIds: [...orderIds],
+      });
     }
 
     const seedProfiles = new Set<string>();
     const seedKeys = new Set<string>();
-    const seedCheckouts = new Set<string>(checkoutIds);
+    const seedCheckouts = new Set<string>([...initialCheckoutIds, ...preDiscovered.verifiedCheckouts]);
 
     const runOrderTx = () =>
       inTransaction(deps, async (tx) => {
         const { present: hasCdpTables } = await cdpErasureSchema(tx.db);
-        const discover = async (extraCheckouts: Iterable<string>) => {
-          const allCheckouts = new Set<string>(extraCheckouts);
-          const match = buildMatch([...allCheckouts]);
-          const matched = await tx.db.select({
-            eventId: events.eventId,
-            personKeys: events.personKeys,
-            orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
-            checkoutId: sql<unknown>`${events.payload} -> 'properties' -> 'checkout_id'`,
-          }).from(events).where(match);
-          const foundKeys = new Set<string>(seedKeys);
-          for (const row of matched) {
-            for (const pk of row.personKeys) foundKeys.add(pk);
-            if (typeof row.checkoutId === "string" && row.checkoutId.trim()) allCheckouts.add(row.checkoutId.trim());
-          }
-          const foundProfiles = new Set<string>(seedProfiles);
-          const allEventIds = [...new Set([...matched.map((r) => r.eventId), ...orderIds.map((id) => `purchase_${id}`)])];
-          if (hasCdpTables) {
-            const texts = (list: readonly string[]) => sql`${sql.param([...list])}::text[]`;
-            const graphEvents = sql`workspace_id = ${workspaceId}::uuid
-              AND (event_id = ANY(${texts(allEventIds)}) OR (event_id LIKE 'refund!_%' ESCAPE '!' AND split_part(event_id, '_', 2) = ANY(${texts(orderIds)})))`;
-            const graphOrders = sql`workspace_id = ${workspaceId}::uuid AND order_id = ANY(${texts(orderIds)})`;
-            const lookup = cdpIdentityLookupPairs({}, [...foundKeys]);
-            for (const pid of lookup.directProfileIds) foundProfiles.add(canonicalUuid(pid));
-            const byIdentities = lookup.idTypes.length > 0
-              ? sql`UNION SELECT i.profile_id FROM cdp_identities i
-                    JOIN unnest(${texts(lookup.idTypes)}, ${texts(lookup.idValues)}) AS q(id_type, id_value_norm)
-                      ON i.id_type = q.id_type AND i.id_value_norm = q.id_value_norm
-                    WHERE i.workspace_id = ${workspaceId}::uuid`
-              : sql``;
-            const profRes = await tx.db.execute<{ profile_id: string }>(sql`
-              SELECT profile_id FROM cdp_events WHERE ${graphEvents}
-              UNION SELECT profile_id FROM commerce_orders WHERE ${graphOrders}
-              ${byIdentities}
-            `);
-            for (const r of profRes.rows) foundProfiles.add(canonicalUuid(String(r.profile_id)));
-          }
-          return { match, matched, allEventIds, foundKeys, foundProfiles, allCheckouts };
-        };
-
-        const beforeLock = await discover(seedCheckouts);
+        const beforeLock = await discoverVerifiedIn(tx, seedCheckouts, seedKeys, seedProfiles, hasCdpTables);
         // Strict global lock hierarchy: Level 2 (correlation locks) -> Level 3 (sorted key:* + profile:* locks) -> Level 5 (DML).
         const corrKeys = [
           ...orderIds.map((id) => `order:${id}`),
-          ...[...beforeLock.allCheckouts].map((cid) => `checkout:${cid}`),
+          ...[...beforeLock.verifiedCheckouts].map((cid) => `checkout:${cid}`),
         ];
         await acquireCorrelationLocks(tx.db, workspaceId, corrKeys);
         const keyLocks = erasureGuardsForKeys(workspaceId, [...beforeLock.foundKeys]).lockKeys;
         const profileLocks = [...beforeLock.foundProfiles].map((pid) => profileLockKey(workspaceId, pid));
         await acquireErasureLocks(tx.db, [...keyLocks, ...profileLocks]);
 
-        // Revalidate after waiting on locks: if a concurrent event arrived with new keys/checkouts/profiles, roll back and retry cleanly.
-        const afterLock = await discover(beforeLock.allCheckouts);
+        // Revalidate after waiting on locks: if a concurrent event arrived with new keys/checkouts/profiles/rows, roll back and retry cleanly.
+        const afterLock = await discoverVerifiedIn(tx, beforeLock.verifiedCheckouts, seedKeys, seedProfiles, hasCdpTables);
         const newProfiles = [...afterLock.foundProfiles].filter((p) => !beforeLock.foundProfiles.has(p));
         const newKeys = [...afterLock.foundKeys].filter((k) => !beforeLock.foundKeys.has(k));
-        const newCheckouts = [...afterLock.allCheckouts].filter((c) => !beforeLock.allCheckouts.has(c));
-        if (newProfiles.length > 0 || newKeys.length > 0 || newCheckouts.length > 0) {
-          throw new ErasureLineageChangedError([...afterLock.foundProfiles], [...afterLock.foundKeys], [...afterLock.allCheckouts]);
+        const newCheckouts = [...afterLock.verifiedCheckouts].filter((c) => !beforeLock.verifiedCheckouts.has(c));
+        const beforeIdSet = new Set(beforeLock.deleteIds);
+        const hasNewRows = afterLock.deleteIds.some((id) => !beforeIdSet.has(id));
+        if (newProfiles.length > 0 || newKeys.length > 0 || newCheckouts.length > 0 || hasNewRows) {
+          throw new ErasureLineageChangedError([...afterLock.foundProfiles], [...afterLock.foundKeys], [...afterLock.verifiedCheckouts]);
         }
 
         const eventIds = afterLock.matched.map((r) => r.eventId);
+        const discoveredPayload: EraseOrdersDiscovered = {
+          personKeys: [...afterLock.verifiedBuyerKeys],
+          browsers: [...afterLock.verifiedBrowsers],
+          checkoutIds: [...afterLock.verifiedCheckouts],
+        };
         await refuseErasedEvents(tx, workspaceId, [
           ...orderIds.map((orderId) => ({ eventId: "", orderId })),
           ...afterLock.matched,
         ]);
-        if (eventIds.length) {
-          await record?.(tx, { personKeys: [], eventIds });
-          await deleteLogRows(tx, workspaceId, eventIds, afterLock.match!);
-          await tx.db.delete(events).where(afterLock.match);
+        // Persist EVERY verified buyer key, browser, checkout ID, and event ID atomically BEFORE deleting rows so neither
+        // concurrent arrivals nor a crash between `eraseOrders` and `erasePerson` can ever lose discovery evidence.
+        if (eventIds.length > 0 || discoveredPayload.personKeys.length > 0 || discoveredPayload.checkoutIds.length > 0) {
+          await record?.(tx, {
+            personKeys: [...discoveredPayload.personKeys, ...discoveredPayload.browsers],
+            eventIds,
+            checkoutIds: discoveredPayload.checkoutIds,
+          });
+        }
+        if (afterLock.deleteIds.length > 0) {
+          const idMatch = and(eq(events.workspaceId, workspaceId), sql`${events.id} = ANY(${sql.param(afterLock.deleteIds)}::uuid[])`);
+          await tx.db.select({ id: events.id }).from(events).where(idMatch).orderBy(events.id).for("update");
+          await deleteLogRows(tx, workspaceId, eventIds, idMatch!);
+          await tx.db.delete(events).where(idMatch);
         }
         await eraseGraphRows(tx, workspaceId, { eventIds: afterLock.allEventIds, orderIds }, { prelocked: true });
-        return eventIds.length;
+        return { deleted: afterLock.deleteIds.length, eventIds, discovered: discoveredPayload };
       });
 
-    let deleted = 0;
+    let result: { deleted: number; eventIds: string[]; discovered: EraseOrdersDiscovered } = {
+      deleted: 0,
+      eventIds: [],
+      discovered: { personKeys: [], browsers: [], checkoutIds: [] },
+    };
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
-        deleted = await runOrderTx();
+        result = await runOrderTx();
         break;
       } catch (err) {
         if (err instanceof ErasureLineageChangedError && attempt < 4) {
@@ -1224,8 +1465,19 @@ export async function eraseOrders(
         throw err;
       }
     }
+    // If concurrent events arrived after pre-sink notification, notify sinks with the newly discovered keys and event IDs too.
+    const preEventSet = new Set(preEventIds);
+    const preKeySet = new Set(preDiscovered.verifiedBuyerKeys);
+    const lateEventIds = result.eventIds.filter((id) => !preEventSet.has(id));
+    const extraSinkKeys = result.discovered.personKeys.filter((k) => !preKeySet.has(k));
+    if ((extraSinkKeys.length > 0 || lateEventIds.length > 0) && (deps.erasureSinks?.length ?? 0) > 0) {
+      for (const sink of deps.erasureSinks ?? []) {
+        await sink.erase({ workspaceId, personKeys: extraSinkKeys, eventIds: lateEventIds, orderIds: [...orderIds], keepOtherPeople: true });
+      }
+    }
+    opts.onDiscovered?.(result.discovered);
     invalidateProfileDecisionCache(workspaceId);
-    return deleted;
+    return result.deleted;
   });
 }
 
@@ -1249,8 +1501,9 @@ export async function linkedOrderIds(deps: Deps, workspaceId: string, userId: st
 
 /**
  * Removes the anonymous visits of the browsers a buyer used. A visit before checkout carries only the browser's instance id,
- * which no email, phone or customer id finds. The browsers are read from the buyer's identified events, so call this before
- * those are erased. Events that name anyone stay: a shared browser's other buyers keep theirs.
+ * which no email, phone or customer id finds. Only authenticated server events (`trust >= 2`), verified buyer non-browser
+ * keys, and server-proven `checkoutIds` (without conflicting user IDs) may contribute browser IDs so an untrusted browser
+ * event naming another buyer's order cannot wipe an unrelated browser.
  */
 export async function eraseAnonymousVisits(
   deps: Deps,
@@ -1262,18 +1515,98 @@ export async function eraseAnonymousVisits(
   checkoutIds: readonly string[] = [],
 ): Promise<number> {
   return runWithWorkspaceScope(workspaceId, async () => {
-    const keys = [...new Set([...personKeysOf(subject), ...extraKeys])];
+    const expectedUids = expectedUidKeysForSubject(subject);
+    const nonBrowserKeys = [...new Set([...personKeysOf(subject), ...legacyPhonePersonKeys(subject.phone), ...extraKeys])].filter((k) => !k.startsWith("iid:"));
+    const verifiedNonBrowserSet = new Set<string>([...nonBrowserKeys, ...expectedUids]);
+    const seedBrowsers = [...new Set([...personKeysOf(subject), ...extraKeys])].filter((k) => k.startsWith("iid:"));
+    const verifiedCheckoutSet = new Set<string>(checkoutIds);
     const named = orderIds.map((id) => `purchase_${id}`);
-    const linked = [
-      ...(keys.length ? [arrayOverlaps(events.personKeys, keys)] : []),
-      ...(orderIds.length ? [sql`${events.eventId} = ANY(${sql.param(named)}::text[])`, sql`(${events.payload} -> 'properties' ->> 'order_id') = ANY(${sql.param([...orderIds])}::text[])`] : []),
-      ...(checkoutIds.length ? [sql`(octet_length(${events.payload} -> 'properties' ->> 'checkout_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'checkout_id' = ANY(${sql.param([...checkoutIds])}::text[]))`] : []),
-    ];
-    if (!linked.length) return 0;
-    const rows = await deps.db.select({ personKeys: events.personKeys }).from(events)
-      .where(and(eq(events.workspaceId, workspaceId), or(...linked)));
-    const browsers = [...new Set(rows.flatMap((r) => r.personKeys).filter((k) => k.startsWith("iid:")))];
-    return eraseBrowserVisits(deps, workspaceId, browsers, record);
+    const browsers = new Set<string>(seedBrowsers);
+    const serverOrdersWithCheckoutProof = new Set<string>();
+
+    const extractOrderId = (eventId: string, orderIdProp: unknown): string | undefined => {
+      if (typeof orderIdProp === "string" && orderIdProp.trim()) return orderIdProp.trim();
+      if (eventId.startsWith("purchase_")) return eventId.slice("purchase_".length);
+      if (eventId.startsWith("refund_")) return eventId.split("_")[1] || undefined;
+      return undefined;
+    };
+
+    // 1. Collect browsers from verified non-browser keys, verified checkout IDs, and authenticated server orders (`trust >= 2`).
+    const verifiedLinked: SQL[] = [];
+    if (nonBrowserKeys.length > 0) verifiedLinked.push(arrayOverlaps(events.personKeys, nonBrowserKeys));
+    if (orderIds.length > 0) {
+      verifiedLinked.push(and(
+        sql`${events.trust} >= 2`,
+        or(
+          sql`${events.eventId} = ANY(${sql.param(named)}::text[])`,
+          sql`(octet_length(${events.payload} -> 'properties' ->> 'order_id') <= 1024 AND (${events.payload} -> 'properties' ->> 'order_id') = ANY(${sql.param([...orderIds])}::text[]))`,
+        ),
+      )!);
+    }
+    if (checkoutIds.length > 0) {
+      verifiedLinked.push(sql`(octet_length(${events.payload} -> 'properties' ->> 'checkout_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'checkout_id' = ANY(${sql.param([...checkoutIds])}::text[]))`);
+    }
+    if (verifiedLinked.length > 0) {
+      const rows = await deps.db.select({
+        eventId: events.eventId,
+        trust: events.trust,
+        personKeys: events.personKeys,
+        checkoutRef: events.checkoutRef,
+        orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
+        checkoutId: sql<unknown>`${events.payload} -> 'properties' -> 'checkout_id'`,
+      }).from(events).where(and(eq(events.workspaceId, workspaceId), or(...verifiedLinked)));
+      for (const r of rows) {
+        if (hasConflictingUid(r.personKeys, expectedUids)) continue;
+        if (r.trust >= 2) {
+          const cid = typeof r.checkoutId === "string" && r.checkoutId.trim() ? r.checkoutId.trim() : undefined;
+          const oid = extractOrderId(r.eventId, r.orderId);
+          if (cid) {
+            verifiedCheckoutSet.add(cid);
+            if (oid) serverOrdersWithCheckoutProof.add(oid);
+          }
+          if (r.checkoutRef && oid) serverOrdersWithCheckoutProof.add(oid);
+          for (const k of r.personKeys) {
+            if (!k.startsWith("iid:")) verifiedNonBrowserSet.add(k);
+          }
+        }
+        for (const k of r.personKeys) {
+          if (k.startsWith("iid:")) browsers.add(k);
+        }
+      }
+    }
+
+    // 2. For pixel-only / uncontested browser checkouts (`trust < 2`) matching `orderIds` with NO contradicting server
+    //    checkout proof and NO unverified non-browser buyer identifiers (e.g. an anonymous `iid:`-only `checkout_completed`),
+    //    include the browser so its anonymous page views are also erased without allowing untrusted cross-buyer sweeps.
+    if (orderIds.length > 0) {
+      const browserOrderRows = await deps.db.select({
+        eventId: events.eventId,
+        personKeys: events.personKeys,
+        orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
+        checkoutId: sql<unknown>`${events.payload} -> 'properties' -> 'checkout_id'`,
+      }).from(events).where(and(
+        eq(events.workspaceId, workspaceId),
+        sql`${events.trust} < 2`,
+        or(
+          sql`${events.eventId} = ANY(${sql.param(named)}::text[])`,
+          sql`(octet_length(${events.payload} -> 'properties' ->> 'order_id') <= 1024 AND (${events.payload} -> 'properties' ->> 'order_id') = ANY(${sql.param([...orderIds])}::text[]))`,
+        ),
+      ));
+      for (const r of browserOrderRows) {
+        if (hasConflictingUid(r.personKeys, expectedUids)) continue;
+        const cid = typeof r.checkoutId === "string" && r.checkoutId.trim() ? r.checkoutId.trim() : undefined;
+        const checkoutProven = cid !== undefined && verifiedCheckoutSet.has(cid);
+        const oid = extractOrderId(r.eventId, r.orderId);
+        if (!checkoutProven && oid && serverOrdersWithCheckoutProof.has(oid)) continue;
+        if (!checkoutProven && cid && verifiedCheckoutSet.size > 0) continue;
+        if (!checkoutProven && r.personKeys.some((pk) => !pk.startsWith("iid:") && !verifiedNonBrowserSet.has(pk))) continue;
+        for (const k of r.personKeys) {
+          if (k.startsWith("iid:")) browsers.add(k);
+        }
+      }
+    }
+
+    return eraseBrowserVisits(deps, workspaceId, [...browsers], record);
   });
 }
 
