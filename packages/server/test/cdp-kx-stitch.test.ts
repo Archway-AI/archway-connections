@@ -56,7 +56,7 @@ describe("Archway click token (_kx) subscriber stitching (real Postgres 18)", ()
     const click = await t.app.request(`http://localhost/l/${code}?platform=android&_kx=${encodeURIComponent(kx)}`);
     assert.equal(click.status, 302);
     const referrer = new URL(click.headers.get("location")!).searchParams.get("referrer");
-    assert.ok(referrer?.startsWith("archway_dl="));
+    assert.ok(typeof referrer === "string" && referrer.startsWith("archway_dl="));
     return referrer;
   };
   const resolveInstall = (deferredToken: string, instance: string, consent: string) =>
