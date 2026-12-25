@@ -24,7 +24,7 @@
 //     A bigger one is retried safely: suppressing again counts as skipped.
 import { erasurePersonKeyForIdentity, extractNormalizedIdentities } from "@archwayai/connections-cdp";
 import type { NormalizedIdentityKey } from "@archwayai/connections-cdp";
-import { canonicalPhoneDigits } from "@archwayai/connections-spec";
+import { canonicalPhoneDigits, legacyPhonePersonKeys } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import type { Context, Hono } from "hono";
@@ -168,18 +168,47 @@ type Entry = { row: number; channel: SuppressionChannel; reason: string; email?:
 type Resolved = Entry & { ids: NormalizedIdentityKey[] };
 type ChunkResult = { suppressed: number; skipped: number; erased: number; created: number; errors: Array<{ row: number; message: string }> };
 
-/** Appends ledger rows that take effect after every existing marketing row of the same profile and channel. */
+/**
+ * Appends ledger rows taking effect immediately at `nowIso` (never pushed into the future by same-ms or future-dated
+ * rows). For `suppressed`, also appends a trailing row after any future-dated marketing row so a scheduled opt-in
+ * cannot re-enable the profile later.
+ */
 async function appendLedger(
   tx: Deps, workspaceId: string, status: "suppressed" | "not_subscribed", source: string, nowIso: string,
   rows: ReadonlyArray<{ profileId: string; channel: LedgerChannel; evidence: Record<string, unknown> }>,
 ): Promise<void> {
   if (!rows.length) return;
+  const pids = rows.map(r => r.profileId);
+  const channels = rows.map(r => r.channel);
+  const evidences = rows.map(r => JSON.stringify(r.evidence));
+  if (status === "suppressed") {
+    // Immediate suppression at nowIso (suppressed ranks 0 in RANK_STATUS, beating all other statuses at equal effective_at).
+    await tx.db.execute(sql`
+      INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, endpoint_id, channel, purpose, status, source, evidence, effective_at)
+      SELECT gen_random_uuid(), ${workspaceId}::uuid, t.profile_id, NULL, t.channel, 'marketing', 'suppressed', ${source}, t.evidence::jsonb, ${nowIso}::timestamptz
+      FROM unnest(${sql.param(pids)}::uuid[], ${sql.param(channels)}::text[], ${sql.param(evidences)}::text[])
+        AS t(profile_id, channel, evidence)`);
+    // If an endpoint-scoped row sits at the exact same timestamp, or any future-dated row exists, shadow it too so a
+    // future opt-in cannot resurface later.
+    await tx.db.execute(sql`
+      INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, endpoint_id, channel, purpose, status, source, evidence, effective_at)
+      SELECT gen_random_uuid(), ${workspaceId}::uuid, t.profile_id, NULL, t.channel, 'marketing', 'suppressed', ${source}, t.evidence::jsonb, f.max_eff + interval '1 microsecond'
+      FROM unnest(${sql.param(pids)}::uuid[], ${sql.param(channels)}::text[], ${sql.param(evidences)}::text[])
+        AS t(profile_id, channel, evidence)
+      JOIN LATERAL (
+        SELECT max(l.effective_at) AS max_eff FROM cdp_consent_ledger l
+        WHERE l.workspace_id = ${workspaceId}::uuid AND l.profile_id = t.profile_id AND l.channel = t.channel AND l.purpose = 'marketing'
+          AND l.effective_at > ${nowIso}::timestamptz AND l.status <> 'suppressed'
+      ) f ON f.max_eff IS NOT NULL`);
+    return;
+  }
   await tx.db.execute(sql`
     INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, endpoint_id, channel, purpose, status, source, evidence, effective_at)
     SELECT gen_random_uuid(), ${workspaceId}::uuid, t.profile_id, NULL, t.channel, 'marketing', ${status}, ${source}, t.evidence::jsonb,
       greatest(${nowIso}::timestamptz, coalesce((SELECT max(l.effective_at) FROM cdp_consent_ledger l
-        WHERE l.workspace_id = ${workspaceId}::uuid AND l.profile_id = t.profile_id AND l.channel = t.channel AND l.purpose = 'marketing') + interval '1 microsecond', ${nowIso}::timestamptz))
-    FROM unnest(${sql.param(rows.map(r => r.profileId))}::uuid[], ${sql.param(rows.map(r => r.channel))}::text[], ${sql.param(rows.map(r => JSON.stringify(r.evidence)))}::text[])
+        WHERE l.workspace_id = ${workspaceId}::uuid AND l.profile_id = t.profile_id AND l.channel = t.channel AND l.purpose = 'marketing'
+          AND l.effective_at <= ${nowIso}::timestamptz) + interval '1 microsecond', ${nowIso}::timestamptz))
+    FROM unnest(${sql.param(pids)}::uuid[], ${sql.param(channels)}::text[], ${sql.param(evidences)}::text[])
       AS t(profile_id, channel, evidence)`);
 }
 
@@ -210,7 +239,7 @@ async function suppressChunk(deps: Deps, workspaceId: string, entries: readonly 
   const result: ChunkResult = { suppressed: 0, skipped: 0, erased: 0, created: 0, errors: [] };
   const allProfiles = new Set<string>();
   await inTransaction(deps, async tx => {
-    const guards = entries.map(e => erasureGuardsForKeys(workspaceId, e.ids.map(erasurePersonKeyForIdentity)));
+    const guards = entries.map(e => erasureGuardsForKeys(workspaceId, [...e.ids.map(erasurePersonKeyForIdentity), ...legacyPhonePersonKeys(e.phone)]));
     const allIds = entries.flatMap(e => e.ids);
     // Lock the identifier keys and the profiles that own them in one ordered call, then read the owners again.
     const speculative = await ownersOf(tx, workspaceId, allIds);
@@ -475,7 +504,7 @@ export function mountSuppressionRoutes(
     const actor = actorOf(getAuditActor?.(c));
     const nowIso = nowOf(deps).toISOString();
     const out = await inTransaction(deps, async tx => {
-      const guards = erasureGuardsForKeys(w.id, ids.map(erasurePersonKeyForIdentity));
+      const guards = erasureGuardsForKeys(w.id, [...ids.map(erasurePersonKeyForIdentity), ...legacyPhonePersonKeys(body.data.phone)]);
       const lookup = async (): Promise<string | undefined> => {
         if (body.data.profile_id) {
           const p = canonicalUuid(body.data.profile_id);
@@ -502,7 +531,12 @@ export function mountSuppressionRoutes(
       const profile = (await tx.db.execute<{ suppressed_at: string | null }>(sql`
         SELECT suppressed_at FROM cdp_profiles WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid`)).rows[0];
       const liftAll = channel === "all" && profile?.suppressed_at != null;
-      const lifted = scope.filter(ch => states.get(`${profileId}:${ch}`) === "suppressed" || endpoints.includes(ch) || liftAll);
+      // Never downgrade an explicit `unsubscribed` opt-out to `not_subscribed`: only lift actual suppressions or non-opted-out channels under global hold.
+      const lifted = scope.filter(ch => {
+        const cur = states.get(`${profileId}:${ch}`);
+        if (cur === "unsubscribed") return false;
+        return cur === "suppressed" || endpoints.includes(ch) || liftAll;
+      });
       // The audit rows are `not_subscribed`: lifting a suppression does not grant consent to message the person.
       await appendLedger(tx, w.id, "not_subscribed", "admin_api", nowIso,
         lifted.map(ch => ({ profileId, channel: ch, evidence: { action: "unsuppress", reason, actor, channel_scope: channel, prior_status: "suppressed" } })));
@@ -512,7 +546,7 @@ export function mountSuppressionRoutes(
         await tx.db.execute(sql`UPDATE cdp_profiles SET suppressed_at = NULL, updated_at = ${nowIso}::timestamptz
           WHERE workspace_id = ${w.id}::uuid AND profile_id = ${profileId}::uuid`);
       }
-      return { status: 200, body: { profile_id: profileId, channel, unsuppressed: lifted.length > 0, channels: lifted, profile_suppressed: !liftAll && profile?.suppressed_at != null } } as const;
+      return { status: 200, body: { profile_id: profileId, channel, unsuppressed: lifted.length > 0 || liftAll, channels: lifted, profile_suppressed: !liftAll && profile?.suppressed_at != null } } as const;
     });
     if (out.status === 200 && out.body.unsuppressed) invalidateProfileDecisionCache(w.id, { settle: false });
     return c.json(out.body, out.status);

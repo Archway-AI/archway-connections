@@ -65,7 +65,6 @@ async function mutateHouseholdMember(deps: Deps, workspaceId: string, externalId
   return runWithWorkspaceScope(workspaceId, () => inTransaction(deps, async tx => {
     const policy = await loadPolicy(tx, workspaceId);
     if (!policy.enable_household_graph) return { status: 409, body: { error: "household_graph_disabled" } };
-    if (identityDenylist(policy).has(externalId.toLowerCase())) return { status: 400, body: { error: "household_id_denylisted" } };
     await acquireErasureLocks(tx.db, [profileLockKey(workspaceId, profileId), `${workspaceId.toLowerCase()}:group:household:${externalId}`]);
     if (op === "remove") {
       const removed = await tx.db.execute(sql`DELETE FROM cdp_household_memberships m USING cdp_households h
@@ -74,6 +73,7 @@ async function mutateHouseholdMember(deps: Deps, workspaceId: string, externalId
       if (!removed.rowCount) return { status: 404, body: { error: "member_not_found" } };
       return { status: 200, body: (await householdView(tx, workspaceId, externalId))! };
     }
+    if (identityDenylist(policy).has(externalId.toLowerCase())) return { status: 400, body: { error: "household_id_denylisted" } };
     if (await isProfileTombstoned(tx.db, workspaceId, profileId)) return { status: 410, body: { error: "profile_erased" } };
     const profile = await tx.db.execute(sql`SELECT 1 FROM cdp_profiles WHERE workspace_id=${workspaceId}::uuid AND profile_id=${profileId}::uuid`);
     if (!profile.rowCount) return { status: 404, body: { error: "profile_not_found" } };

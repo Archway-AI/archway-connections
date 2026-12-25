@@ -1944,6 +1944,12 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const connectorProvider = connectorProviderOfKind(kind);
     if (connectorProvider) {
       if (!supplied?.trim()) return c.json({ error: "hmac_secret_required" }, 400);
+      if (connectorProvider === "meta_lead_ads" && supplied.includes("::")) {
+        const sepAt = supplied.indexOf("::");
+        if (sepAt === 0 || sepAt + 2 >= supplied.length) {
+          return c.json({ error: "invalid_hmac_secret" }, 400);
+        }
+      }
       sealed = seal(supplied, deps.secretKey, { aad: connectorAad(w.id, id, connectorProvider) });
       keyHash = `connector:${connectorProvider}:${sha256Hex(`${w.id}:${id}:${supplied}`)}`;
     }

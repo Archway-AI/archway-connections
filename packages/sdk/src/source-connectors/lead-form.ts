@@ -14,9 +14,14 @@ export type LeadForm = {
 
 const key = (name: string) => name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
 
-/** A checkbox or question that asks for permission to market. A plain `email` or `phone_number` question is not one. */
-const CONSENT_FIELD = /(consent|opt_?in|subscribe|newsletter|marketing|permission|agree|updates?|promotions?|offers?)/;
-const SMS_FIELD = /(sms|text_message|texts?|whatsapp|phone|mobile)/;
+/** A checkbox or question that asks for marketing permission. Plain email/phone, terms/privacy, call-back, and negated fields are excluded. */
+const CONSENT_FIELD = /(?:^|_)(?:marketing|newsletter|opt_?in|promotions?|offers?|email_consent|sms_consent|text_consent|marketing_consent|marketing_permission|marketing_updates|sms_updates|email_updates|subscribe|subscribed)(?:_|$)/;
+const NEGATED_FIELD = /(?:^|_)(?:unsub\w*|opt_?out|do_not_\w*|no_marketing|exclude\w*)(?:_|$)/;
+const NON_MARKETING_FIELD = /(?:^|_)(?:terms|tos|privacy|policy|conditions|cookie|gdpr|age|over_18|over_21|call|callback|call_back)(?:_|$)/;
+const EXPLICIT_MARKETING_TOKEN = /(?:^|_)(?:marketing|newsletter|promotions?|offers?|sms|text_messages?|texts?)(?:_|$)/;
+const SMS_FIELD = /(?:^|_)(?:sms|text_messages?|texts?|whatsapp)(?:_|$)/;
+const isMarketingConsentField = (k: string): boolean =>
+  CONSENT_FIELD.test(k) && !NEGATED_FIELD.test(k) && (!NON_MARKETING_FIELD.test(k) || EXPLICIT_MARKETING_TOKEN.test(k));
 const YES = new Set(["yes", "y", "true", "1", "on", "checked", "agree", "agreed", "accept", "accepted", "i_agree", "opt_in", "opted_in", "subscribed", "consent", "consented"]);
 const NO = new Set(["no", "n", "false", "0", "off", "unchecked", "disagree", "decline", "declined", "opt_out", "opted_out", "unsubscribed"]);
 
@@ -28,7 +33,7 @@ const stateOf = (values: readonly string[]): ConsentState => {
 const IDENTITY_FIELDS = new Set(["email", "work_email", "email_address", "phone", "phone_number", "mobile", "mobile_number", "work_phone_number", "full_name", "name", "first_name", "last_name"]);
 
 /** Whether a form's field name is one `readLeadForm` reads. Used to pick the useful name when a vendor sends several (a type and a label). */
-export const isKnownLeadField = (name: string): boolean => IDENTITY_FIELDS.has(key(name)) || CONSENT_FIELD.test(key(name));
+export const isKnownLeadField = (name: string): boolean => IDENTITY_FIELDS.has(key(name)) || isMarketingConsentField(key(name));
 
 export function readLeadForm(answers: readonly LeadAnswer[]): LeadForm {
   const found: { email?: string; phone?: string; full?: string; first?: string; last?: string } = {};
@@ -39,7 +44,7 @@ export function readLeadForm(answers: readonly LeadAnswer[]): LeadForm {
     const first = text(values[0], 320);
     if (!k || !first) continue;
     answered++;
-    if (CONSENT_FIELD.test(k)) {
+    if (isMarketingConsentField(k)) {
       // Text mentions a channel only for SMS. Any other opt-in is read as email: SMS needs its own explicit field.
       states[SMS_FIELD.test(k) ? "sms_marketing" : "email_marketing"].push(stateOf(values));
     } else if (k === "email" || k === "work_email" || k === "email_address") found.email ??= email(first);

@@ -29,7 +29,11 @@ export const META_LEAD_ADS_SOURCE_CONNECTOR: SourceConnectorSpec = {
 
 export function splitMetaSecret(secret: string): { appSecret: string; verifyToken: string } {
   const at = secret.indexOf(META_SECRET_SEPARATOR);
-  return at < 0 ? { appSecret: secret, verifyToken: secret } : { appSecret: secret.slice(0, at), verifyToken: secret.slice(at + META_SECRET_SEPARATOR.length) };
+  if (at < 0) return { appSecret: secret, verifyToken: secret };
+  const appSecret = secret.slice(0, at);
+  const verifyToken = secret.slice(at + META_SECRET_SEPARATOR.length);
+  if (!appSecret || !verifyToken) return { appSecret: "", verifyToken: "" };
+  return { appSecret, verifyToken };
 }
 
 const scalar = z.union([z.string().max(256), z.number()]);
@@ -57,11 +61,13 @@ const firstEntryTime = (body: unknown): string | undefined => {
 /** `X-Hub-Signature-256` is `sha256=` and the hex HMAC-SHA256 of the exact raw body under the app secret. A body that is not a Meta page payload is `invalid_payload`. */
 export function verifyMetaLeadAdsConnectorSignature(input: ConnectorVerifyInput): ConnectorVerifyResult {
   if (!input.secret) return { ok: false, reason: "missing_secret" };
+  const { appSecret } = splitMetaSecret(input.secret);
+  if (!appSecret) return { ok: false, reason: "missing_secret" };
   const supplied = header(input.headers, META_SIGNATURE_HEADER)?.trim();
   if (!supplied) return { ok: false, reason: "missing_signature" };
   if (!supplied.startsWith(SIGNATURE_PREFIX) || !isSignatureShaped("hex", supplied.slice(SIGNATURE_PREFIX.length))) return { ok: false, reason: "malformed_signature" };
   const raw = bytes(input.rawBody);
-  const expected = hmacDigest(splitMetaSecret(input.secret).appSecret, [raw], "hex");
+  const expected = hmacDigest(appSecret, [raw], "hex");
   if (!sameSignature("hex", expected, supplied.slice(SIGNATURE_PREFIX.length))) return { ok: false, reason: "signature_mismatch" };
   const body = parseJson(raw);
   if (!object(body) || !Body.safeParse(body).success) return { ok: false, reason: "invalid_payload" };
@@ -77,8 +83,10 @@ const CHALLENGE = /^[A-Za-z0-9_-]{1,256}$/;
 /** The subscription handshake: `hub.mode` is `subscribe`, `hub.verify_token` matches the configured token in constant time, and the challenge is echoed. */
 export function verifyMetaLeadAdsHandshake(input: MetaHandshakeInput): MetaHandshakeResult {
   if (!input.secret) return { ok: false, reason: "missing_secret" };
+  const { verifyToken } = splitMetaSecret(input.secret);
+  if (!verifyToken) return { ok: false, reason: "missing_secret" };
   if (input.mode !== "subscribe") return { ok: false, reason: "bad_mode" };
-  if (!sameSecret(splitMetaSecret(input.secret).verifyToken, input.verifyToken ?? "")) return { ok: false, reason: "bad_token" };
+  if (!input.verifyToken || !sameSecret(verifyToken, input.verifyToken)) return { ok: false, reason: "bad_token" };
   if (!input.challenge || !CHALLENGE.test(input.challenge)) return { ok: false, reason: "bad_challenge" };
   return { ok: true, challenge: input.challenge };
 }

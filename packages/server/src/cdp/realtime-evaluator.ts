@@ -19,6 +19,7 @@ import { acquireErasureLocks, canonicalUuid, erasureHashOf, findErasureTombstone
 import { errorFacts } from "../safe-error.ts";
 import { resolveBatchCdpProfileIds } from "./bridge.ts";
 import { loadDataGraphSnapshot, materializerLockKey } from "./data-graph.ts";
+import { invalidateProfileDecisionCache } from "./decision-api.ts";
 import { enrollAudienceTransitions } from "./journey-enroll.ts";
 import type { AudienceTransitions } from "./journey-enroll.ts";
 import {
@@ -38,6 +39,7 @@ export const MAX_REALTIME_AUDIENCES = 50;
 // Bounds on the time the write's caller can wait. A timeout fails this pass only; the batch reconciles.
 const LOCK_TIMEOUT = "2s";
 const STATEMENT_TIMEOUT = "5s";
+const REALTIME_BUDGET_MS = 3_000;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const driver = new PostgresWarehouseDriver();
@@ -50,7 +52,8 @@ export type RealtimeSkipReason =
   | "not_root_db"
   | "materializer_busy"
   | "audiences_rebuilding"
-  | "no_eligible_audiences";
+  | "no_eligible_audiences"
+  | "budget_exceeded";
 
 export type RealtimeOutcome =
   | { readonly kind: "skipped"; readonly reason: RealtimeSkipReason }
@@ -147,6 +150,7 @@ export async function evaluateRealtimeForProfiles(deps: Deps, workspaceId: strin
   const nowIso = nowOf(deps).toISOString();
   const emitCohortEvents = deps.cdpRealtime?.emitCohortEvents === true;
 
+  let traitsUpdated = 0;
   const outcome = await withScopedClient(deps.db, { kind: "workspace", workspaceId }, async (client): Promise<RealtimeOutcome> => {
     const txDb = drizzle(client) as unknown as Db;
     // Profile locks first, in the sorted order every writer uses, so an erasure or a merge cannot interleave.
@@ -187,9 +191,63 @@ export async function evaluateRealtimeForProfiles(deps: Deps, workspaceId: strin
     }
     if (audiences.length === 0) return skipped("no_eligible_audiences");
 
+    // Recompute the derived traits_cache fields for the live profiles before evaluating trait-based audiences so
+    // email_subscribed, orders_count, ltv_minor, orders_30d, and ltv_90d_minor match materializer.ts immediately.
+    const nowDate = new Date(nowIso);
+    const d30Iso = new Date(nowDate.getTime() - 30 * 86_400_000).toISOString();
+    const d90Iso = new Date(nowDate.getTime() - 90 * 86_400_000).toISOString();
+    const traitsRes = await client.query<{ updated_count: number }>(
+      `WITH order_agg AS (
+         SELECT profile_id,
+                count(*)::int AS orders_count,
+                coalesce(sum(total_minor), 0)::bigint AS ltv_minor,
+                coalesce(sum(total_minor) FILTER (WHERE created_at >= $5::timestamptz AND created_at <= $2::timestamptz), 0)::bigint AS ltv_90d_minor,
+                count(*) FILTER (WHERE created_at >= $4::timestamptz AND created_at <= $2::timestamptz)::int AS orders_30d
+         FROM commerce_orders
+         WHERE workspace_id = $1::uuid
+           AND profile_id = ANY($3::uuid[])
+           AND status = 'paid'
+           AND created_at <= $2::timestamptz
+         GROUP BY profile_id
+       ),
+       ${cohortConsentCtes("$3")},
+       reconciled AS (
+         SELECT p2.profile_id,
+                coalesce(p2.traits_cache, '{}'::jsonb) || jsonb_build_object(
+                  'orders_count', coalesce(o.orders_count, 0),
+                  'ltv_minor', coalesce(o.ltv_minor, 0),
+                  'ltv_90d_minor', coalesce(o.ltv_90d_minor, 0),
+                  'orders_30d', coalesce(o.orders_30d, 0),
+                  'email_subscribed', ${COHORT_EMAIL_SUBSCRIBED_SQL}
+                ) AS next_traits_cache
+         FROM cdp_profiles p2
+         LEFT JOIN order_agg o ON o.profile_id = p2.profile_id
+         LEFT JOIN email_consent c ON c.profile_id = p2.profile_id
+         LEFT JOIN analytics_consent ac ON ac.profile_id = p2.profile_id
+         LEFT JOIN profile_withdrawals pw ON pw.profile_id = p2.profile_id
+         WHERE p2.workspace_id = $1::uuid
+           AND p2.profile_id = ANY($3::uuid[])
+       ),
+       updated AS (
+         UPDATE cdp_profiles p
+         SET traits_cache = r.next_traits_cache,
+             updated_at = $2::timestamptz
+         FROM reconciled r
+         WHERE p.workspace_id = $1::uuid
+           AND p.profile_id = r.profile_id
+           AND p.traits_cache IS DISTINCT FROM r.next_traits_cache
+         RETURNING p.profile_id
+       )
+       SELECT count(*)::int AS updated_count FROM updated`,
+      [workspaceId, nowIso, live, d30Iso, d90Iso],
+    );
+    traitsUpdated = traitsRes.rows[0]?.updated_count ?? 0;
+
+    const deadlineMs = Date.now() + REALTIME_BUDGET_MS;
     const evaluated = { profileIds: [] as string[], audienceIds: [] as string[], isNow: [] as boolean[] };
     for (const profileId of live) {
       for (const audience of audiences) {
+        if (Date.now() > deadlineMs) return skipped("budget_exceeded");
         const point = compileForProfile(audience.ir, graph, workspaceId, nowIso, profileId);
         const res = await client.query<{ matched: boolean }>(`SELECT EXISTS (${point.sql}) AS matched`, [...point.params]);
         evaluated.profileIds.push(profileId);
@@ -249,11 +307,16 @@ export async function evaluateRealtimeForProfiles(deps: Deps, workspaceId: strin
     };
   }, { setupSql: [`SET LOCAL lock_timeout = '${LOCK_TIMEOUT}'`, `SET LOCAL statement_timeout = '${STATEMENT_TIMEOUT}'`] });
 
-  if (outcome.kind === "evaluated" && outcome.cohortEventsQueued > 0) {
-    // The events are committed in the outbox; a failed delivery leaves them there for the next flush.
-    await flushCohortOutbox(deps, workspaceId).catch((err: unknown) => {
-      deps.log?.({ level: "warn", msg: "cdp realtime cohort flush failed", workspace_id: workspaceId, ...errorFacts(err) });
-    });
+  if (outcome.kind === "evaluated") {
+    if (outcome.entries + outcome.exits > 0 || traitsUpdated > 0) {
+      invalidateProfileDecisionCache(workspaceId, { settle: false });
+    }
+    if (outcome.cohortEventsQueued > 0) {
+      // The events are committed in the outbox; a failed delivery leaves them there for the next flush.
+      await flushCohortOutbox(deps, workspaceId).catch((err: unknown) => {
+        deps.log?.({ level: "warn", msg: "cdp realtime cohort flush failed", workspace_id: workspaceId, ...errorFacts(err) });
+      });
+    }
   }
   return outcome;
 }

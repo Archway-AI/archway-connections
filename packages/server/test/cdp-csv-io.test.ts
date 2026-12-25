@@ -229,7 +229,7 @@ describe("CDP CSV import and export", () => {
       listId = list.json.list_id;
       // 1,203 profiles cross two page boundaries of 500. The first has hostile values that must come out neutralized.
       await q(`INSERT INTO cdp_profiles(workspace_id,profile_id,attributes,audiences_cache,suppressed_at)
-        SELECT $1, uuidv7(), jsonb_build_object('n', g, 'note', CASE WHEN g = 1 THEN '=cmd|x' ELSE 'plain' END),
+        SELECT $1, uuidv7(), jsonb_build_object('n', g, 'country', 'US', 'ssn_last4', '1234', 'note', CASE WHEN g = 1 THEN '=cmd|x' ELSE 'plain' END),
           CASE WHEN g % 2 = 0 THEN jsonb_build_object($2::text, true) ELSE jsonb_build_object($2::text, false) END,
           CASE WHEN g = 2 THEN now() END
         FROM generate_series(1, 1203) g`, [w.workspaceId, audienceId]);
@@ -262,7 +262,8 @@ describe("CDP CSV import and export", () => {
       assert.ok(row.includes(",'=evil@example.com,"), row);
       assert.ok(row.includes(",+14155550133,") === false && row.includes(",'+14155550133,"), row);
       assert.ok(row.includes(",'-ext 9,true,"), row);
-      assert.ok(row.includes('"{""n"":2,""note"":""plain""}"'), row);
+      assert.ok(row.includes('"{""country"":""US""}"'), row);
+      assert.ok(!row.includes("ssn_last4") && !row.includes("1234") && !row.includes("plain"), "privacy firewall strips blocked and unregistered columns");
     });
 
     it("streams list members, neutralizes attribute-free columns and pages through the whole list", async () => {

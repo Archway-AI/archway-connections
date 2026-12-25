@@ -363,7 +363,7 @@ async function finishEvent(
   const pairedShop = isBrowserPurchase(row) ? (preloadedPairedShop ?? await hasActiveEngineSource(tx, row.workspaceId)) : undefined;
   const routed = await routeEvent(tx, row, dests, { withdrawn, pairedShop });
   if (!skipCdpProjection) {
-    await projectEventToCdpAndJourneys(tx, row, { revocationKeys: item.revocationKeys, withdrawn, batch, pairedShop, poison: item.poison, userIdKind: source.userIdKind });
+    await projectEventToCdpAndJourneys(tx, row, { revocationKeys: item.revocationKeys, withdrawn, batch, pairedShop, poison: item.poison, userIdKind: source.userIdKind, sourceKind: source.kind });
   }
   if (isBrowserPurchase(row) && !skipLateEnrichment) await enrichServerPurchaseFromLateBrowser(tx, source, row, row.consentStated, dests, batch);
   return { event_id: row.eventId, status: "accepted", consent_scope: row.consentScope, routed };
@@ -983,7 +983,7 @@ async function storePreparedBatch(
       }
     }
     if (needCdp && acceptedForCdp.length > 0) {
-      await projectEventsToCdpAndJourneys(tx, source.workspaceId, acceptedForCdp, batch, source.userIdKind);
+      await projectEventsToCdpAndJourneys(tx, source.workspaceId, acceptedForCdp, batch, source.userIdKind, source.kind);
     }
     pending.length = 0;
     pendingByKey.clear();

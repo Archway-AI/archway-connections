@@ -309,11 +309,14 @@ export async function sendCohortBatch(input: Input): Promise<void> {
         break;
       }
       case "pinterest_audience": {
-        await request(
+        const result = await request(
           `https://api.pinterest.com/v5/ad_accounts/${id(config, "ad_account_id")}/customer_lists/${id(config, "customer_list_id")}`,
           "PATCH",
           { records: members.map((m) => m.email_hash).join(","), operation_type: action === "add" ? "ADD" : "REMOVE" },
         );
+        if (result.status === "FAILED" || (Array.isArray(result.exceptions) && result.exceptions.length > 0)) {
+          throw new Error();
+        }
         break;
       }
       case "snapchat_audience": {
@@ -344,7 +347,7 @@ export async function sendCohortBatch(input: Input): Promise<void> {
             })),
           },
           {
-            "linkedin-version": typeof config.linkedin_version === "string" ? config.linkedin_version : defaultLinkedInVersion,
+            "linkedin-version": config.linkedin_version !== undefined ? String(config.linkedin_version) : defaultLinkedInVersion,
             "x-restli-protocol-version": "2.0.0",
             "x-restli-method": "BATCH_CREATE",
           },

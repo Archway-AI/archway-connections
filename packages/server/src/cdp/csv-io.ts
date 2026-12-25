@@ -248,13 +248,11 @@ export async function* parseCsv(source: CsvSource, limits: Partial<CsvLimits> = 
 // ---------------------------------------------------------------------------------------------------------------------
 
 /**
- * Keeps a spreadsheet from running a cell as a formula: a cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage
- * return gets a leading apostrophe.
+ * Keeps a spreadsheet from running a cell as a formula: any cell starting with `=`, `+`, `-`, `@`, tab, CR, LF,
+ * or leading whitespace followed by a formula trigger gets a leading apostrophe.
  */
 export function neutralizeFormula(text: string): string {
-  const first = text.charCodeAt(0);
-  // = + - @ \t \r
-  return first === 61 || first === 43 || first === 45 || first === 64 || first === 9 || first === 13 ? `'${text}` : text;
+  return /^[\t\r\n]|^[\s\uFEFF]*[=+\-@]/.test(text) ? `'${text}` : text;
 }
 
 function cellText(value: unknown): string {
@@ -502,36 +500,43 @@ async function importOne(deps: Deps, workspaceId: string, rowNo: number, built: 
   }
   const consent: ProfileUpsert["consent"] = input.consent ?? [];
   if (owners.length === 0) {
-    const out = await upsertProfile(deps, workspaceId, input, { realtime: false });
+    const out = await upsertProfile(deps, workspaceId, input, { realtime: false, protectOptOut: true });
     if (out.status === 201) {
+      for (const skipped of out.skipped_consent ?? []) {
+        result.warnings.push({ row: rowNo, message: `${skipped.channel} consent was not changed because the person is ${skipped.reason}.` });
+      }
       result.imported++;
       touched.push(out.profile_id);
     } else refused(result, rowNo, out.error);
     return;
   }
   const profileId = owners[0]!.profile_id;
-  const [profile, identities, current] = await Promise.all([
+  const [profile, identities, current, suppressedEndpoints] = await Promise.all([
     deps.db.execute<{ attributes: Record<string, unknown>; suppressed_at: string | null }>(sql`
       SELECT attributes, suppressed_at FROM cdp_profiles WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${profileId}::uuid`),
     deps.db.execute<{ id_type: string; id_value_norm: string }>(sql`
       SELECT id_type, id_value_norm FROM cdp_identities WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${profileId}::uuid`),
     currentConsent(deps, workspaceId, profileId, nowIso),
+    deps.db.execute<{ channel: string }>(sql`
+      SELECT DISTINCT channel FROM cdp_channel_endpoints
+      WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${profileId}::uuid AND status = 'suppressed'`),
   ]);
   const attributes = profile.rows[0]?.attributes ?? {};
   const held = new Set(identities.rows.map(r => `${r.id_type}:${r.id_value_norm}`));
+  const epSuppressed = new Set(suppressedEndpoints.rows.map(r => r.channel));
   let changed = ids.some(i => !held.has(`${i.idType}:${i.idValueNorm}`));
   for (const [key, value] of Object.entries(built.traits)) {
     if (attributes[key] !== value) changed = true;
   }
-  // An import never reverses an unsubscribe or a suppression: re-importing an old list must not message people who opted out.
+  // An import never reverses an unsubscribe or a suppression (also re-checked inside upsertProfile's lock).
   const applied: typeof consent = [];
   for (const entry of consent) {
     const now = current.get(entry.channel);
     if (now === entry.status) continue;
-    const blocked = now === "suppressed" || (now === "unsubscribed" && entry.status !== "unsubscribed")
-      || (entry.status === "subscribed" && profile.rows[0]?.suppressed_at != null);
+    const isSuppressed = now === "suppressed" || epSuppressed.has(entry.channel) || (entry.status === "subscribed" && profile.rows[0]?.suppressed_at != null);
+    const blocked = isSuppressed || (now === "unsubscribed" && entry.status !== "unsubscribed");
     if (blocked) {
-      result.warnings.push({ row: rowNo, message: `${entry.channel} consent was not changed because the person is ${now === "suppressed" || profile.rows[0]?.suppressed_at ? "suppressed" : "unsubscribed"}.` });
+      result.warnings.push({ row: rowNo, message: `${entry.channel} consent was not changed because the person is ${isSuppressed ? "suppressed" : "unsubscribed"}.` });
       continue;
     }
     applied.push(entry);
@@ -540,8 +545,15 @@ async function importOne(deps: Deps, workspaceId: string, rowNo: number, built: 
     result.skipped++;
     return;
   }
-  const out = await upsertProfile(deps, workspaceId, { ...input, profile_id: profileId, consent: applied }, { realtime: false });
+  const out = await upsertProfile(deps, workspaceId, { ...input, profile_id: profileId, consent: applied }, { realtime: false, protectOptOut: true });
   if (out.status === 201) {
+    for (const skipped of out.skipped_consent ?? []) {
+      result.warnings.push({ row: rowNo, message: `${skipped.channel} consent was not changed because the person is ${skipped.reason}.` });
+    }
+    if (!changed && applied.length > 0 && (out.skipped_consent?.length ?? 0) === applied.length) {
+      result.skipped++;
+      return;
+    }
     result.updated++;
     touched.push(out.profile_id);
   } else refused(result, rowNo, out.error);
@@ -593,12 +605,12 @@ const exportSelect = sql`p.profile_id, p.attributes, p.suppressed_at, p.created_
  * Pages are separate reads, so the export is not a point-in-time snapshot.
  */
 async function* exportRows(deps: Deps, workspaceId: string, page: (after: string | undefined) => PromiseLike<{ rows: unknown[] }>): AsyncGenerator<unknown[]> {
-  const { graph, isDefault } = await runWithWorkspaceScope(workspaceId, () => loadDataGraph(deps.db, workspaceId));
+  const { graph } = await runWithWorkspaceScope(workspaceId, () => loadDataGraph(deps.db, workspaceId));
   let after: string | undefined;
   for (;;) {
     const { rows } = await runWithWorkspaceScope(workspaceId, () => page(after)) as { rows: ExportRow[] };
     for (const r of rows) {
-      const attributes = isDefault ? r.attributes : filterRowByPrivacy(graph, graph.parentModel, r.attributes, "internal_personalization").row;
+      const attributes = filterRowByPrivacy(graph, graph.parentModel, r.attributes ?? {}, "internal_personalization").row;
       yield [r.profile_id, r.email, r.phone, r.external_id, r.suppressed_at ? "true" : "false", new Date(r.created_at).toISOString(), attributes];
     }
     if (rows.length < EXPORT_PAGE) return;
@@ -670,8 +682,17 @@ export function mountCsvIoRoutes(
     const id = c.req.param("audienceId");
     if (!w || !UUID_RE.test(id)) return c.json({ error: "not_found" }, 404);
     const audienceId = id.toLowerCase();
-    const found = await deps.db.execute(sql`SELECT 1 FROM cdp_audiences WHERE workspace_id = ${w.id}::uuid AND audience_id = ${audienceId}::uuid`);
+    const [found, readiness] = await Promise.all([
+      deps.db.execute<{ graph_usable: boolean }>(sql`SELECT graph_usable FROM cdp_audiences WHERE workspace_id = ${w.id}::uuid AND audience_id = ${audienceId}::uuid`),
+      deps.db.execute<{ audiences_ready: boolean }>(sql`SELECT audiences_ready FROM cdp_data_graphs WHERE workspace_id = ${w.id}::uuid LIMIT 1`),
+    ]);
     if (!found.rowCount) return c.json({ error: "not_found" }, 404);
+    if (readiness.rows[0] && readiness.rows[0].audiences_ready === false) {
+      return c.json({ error: "audiences_rebuilding" }, 409);
+    }
+    if (found.rows[0]!.graph_usable === false) {
+      return c.json({ error: "audience_graph_unusable" }, 409);
+    }
     const rows = exportRows(deps, w.id, after => deps.db.execute(sql`
       SELECT ${exportSelect} FROM cdp_profiles p
       WHERE p.workspace_id = ${w.id}::uuid AND p.audiences_cache ->> ${audienceId}::text = 'true'

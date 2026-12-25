@@ -769,8 +769,10 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
         ...(cleanUser ? [`uid:${cleanUser}`] : []),
         ...(intentProfileId && cleanInstance ? instanceBindPersonKeys(intentProfileId, cleanInstance) : []),
       ];
+      const prelockedProfileIds = new Set<string>();
       if (preCandidateKeys.length > 0) {
         const mappedProfiles = await resolveBatchCdpProfileIds(tx, workspaceId, preCandidateKeys);
+        for (const pid of mappedProfiles) prelockedProfileIds.add(pid);
         await acquireErasureLocks(tx.db, [
           ...erasureGuardsForKeys(workspaceId, preCandidateKeys).lockKeys,
           ...mappedProfiles.map((pid) => profileLockKey(workspaceId, pid)),
@@ -800,7 +802,13 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
 
       if (cleanInstance && intentProfileId && row.profile_id && canonicalUuid(String(row.profile_id)) === intentProfileId) {
         await bindInstanceToProfile(tx, {
-          workspaceId, profileId: intentProfileId, instanceId: cleanInstance, scope, eventId: `lnk_kx_${row.id}`, nowIso: now.toISOString(),
+          workspaceId,
+          profileId: intentProfileId,
+          instanceId: cleanInstance,
+          scope,
+          eventId: `lnk_kx_${row.id}`,
+          nowIso: now.toISOString(),
+          prelockedProfileIds,
         });
       }
 
