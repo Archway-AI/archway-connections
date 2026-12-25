@@ -7,6 +7,7 @@ import { legacyPhonePersonKeys } from "@archwayai/connections-spec";
 import { createApp } from "../src/app.ts";
 import { logConflict } from "../src/cdp/idr.ts";
 import { eraseBrowserVisits, eraseOrders, erasureHashOf, profileLockKey } from "../src/lifecycle.ts";
+import { eraseFromClickHouse } from "../src/sinks/clickhouse-log.ts";
 import { orderRef } from "../src/sources/shopify-order-refs.ts";
 import { runShopifyErasures } from "../src/sources/shopify-shell-erasure.ts";
 import { signShopifyShellRequest } from "../src/sources/shopify-shell-bridge.ts";
@@ -1322,4 +1323,161 @@ it("identity graph (P1-C Pass-2 cutoff preservation): late contact recovery dele
     1,
     "profile holding a surviving post-cutoff deferred-link intent must not be wiped",
   );
+});
+
+it("automatic warehouse erasure (P1-1): Pass 2 forwards sealed pre-cutoff lateEventIds to BigQuery, Snowflake, and Databricks while keeping cutoff on person-key matching and retrying cleanly", async (ctx) => {
+  const { t, pixel, paid, redact, rows } = await setup(ctx, true);
+  const wsId = String((await rows("select id from workspaces"))[0]!.id);
+  const sharedEmail = "p1-1-warehouse-late@example.com";
+
+  // Seed all three warehouse destinations in this workspace.
+  await rows(
+    `insert into destinations (workspace_id, type, name, enabled, config)
+     values
+       ($1::uuid, 'bigquery_sink', 'bq-wh', true, '{"projectId":"acme-analytics","datasetId":"archway","tableId":"events"}'::jsonb),
+       ($1::uuid, 'snowflake_sink', 'sf-wh', true, '{"account":"acme-xy12345","database":"ANALYTICS","schema":"ARCHWAY","table":"EVENTS","warehouse":"COMPUTE_WH"}'::jsonb),
+       ($1::uuid, 'databricks_sink', 'dbx-wh', true, '{"host":"https://dbc-12345678-9abc.cloud.databricks.com","warehouseId":"1234567890abcdef","catalog":"main","schema":"archway","table":"events"}'::jsonb)`,
+    [wsId],
+  );
+
+  // 1. Pass 1 at t0: redact unconsented order 551 (keyed checkout_ref, omitting email).
+  await paid("551", 7001, { checkout_token: "tok-wh-551" });
+  await redact(7001, ["551"]);
+  const t0 = Date.now() + 1_000;
+  const credentials = {
+    get: async (r: { type: string }): Promise<Record<string, string>> => ({
+      bigquery_sink: { access_token: "ya29.wh_p11_bq_0123456789" },
+      snowflake_sink: { programmatic_access_token: "sf_wh_p11_pat_0123456789" },
+      databricks_sink: { personal_access_token: "dapi_wh_p11_0123456789" },
+    } as Record<string, Record<string, string>>)[r.type] ?? {},
+  };
+  const captured: { bq: Record<string, unknown>[]; sf: Record<string, unknown>[]; dbx: Record<string, unknown>[] } = { bq: [], sf: [], dbx: [] };
+  let failBqOnceOnPass2 = true;
+  let inPass2 = false;
+  const whFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    if (url.startsWith("https://bigquery.googleapis.com/")) {
+      if (inPass2) captured.bq.push(body);
+      if (inPass2 && failBqOnceOnPass2) {
+        failBqOnceOnPass2 = false;
+        return new Response(JSON.stringify({ error: { code: 400, message: "would affect rows in the streaming buffer" } }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ jobComplete: true, jobReference: { jobId: "job_p11" }, numDmlAffectedRows: "1" }), { status: 200 });
+    }
+    if (url.startsWith("https://acme-xy12345.snowflakecomputing.com/")) {
+      if (inPass2) captured.sf.push(body);
+      return new Response(JSON.stringify({ statementHandle: "01b2-p11", stats: { numRowsDeleted: 1 } }), { status: 200 });
+    }
+    if (url.startsWith("https://dbc-12345678-9abc.cloud.databricks.com")) {
+      if (inPass2) captured.dbx.push(body);
+      return new Response(JSON.stringify({ statement_id: "01ef-p11", status: { state: "SUCCEEDED" }, result: { data_array: [["1"]] } }), { status: 200 });
+    }
+    throw new Error(`unexpected warehouse url ${url}`);
+  }) as typeof globalThis.fetch;
+
+  const baseWhDeps = { ...t.deps, autoWarehouseErasure: true, credentials, fetch: whFetch };
+  assert.deepEqual(await runShopifyErasures({ ...baseWhDeps, now: () => new Date(t0) }), { done: 1, failed: 0 });
+
+  // 2. Late pre-cutoff contact (occurred -30s, warehouse received_at +180s) AND newer post-cutoff contact (occurred +120s, received_at +180s).
+  await pixel({
+    event_id: "p1c_late_pre_cutoff",
+    event_name: "checkout_contact_info_submitted",
+    clientId: "browser_wh_old",
+    occurred_at: new Date(t0 - 30_000).toISOString(),
+    data: { checkout: { token: "tok-wh-551", email: sharedEmail } },
+  });
+  await pixel({
+    event_id: "p1c_newer_post_cutoff",
+    event_name: "checkout_contact_info_submitted",
+    clientId: "browser_wh_new",
+    occurred_at: new Date(t0 + 120_000).toISOString(),
+    data: { checkout: { token: "tok-wh-999", email: sharedEmail } },
+  });
+  await drain(t.deps);
+
+  // 3. Pass 2 first attempt fails on BigQuery streaming buffer -> retry resumes with sealed lateEventIds and completes!
+  inPass2 = true;
+  const pass2At = t0 + 45 * 60_000;
+  assert.deepEqual(await runShopifyErasures({ ...baseWhDeps, now: () => new Date(pass2At) }), { done: 0, failed: 1 });
+  assert.deepEqual(await runShopifyErasures({ ...baseWhDeps, now: () => new Date(pass2At + 5 * 60_000) }), { done: 1, failed: 0 });
+
+  const lastBq = captured.bq.at(-1)!;
+  const lastSf = captured.sf.at(-1)!;
+  const lastDbx = captured.dbx.at(-1)!;
+  // All 3 warehouse DELETE statements include BOTH the cutoff predicate AND explicit late pre-cutoff event_id (excluding newer event_id)!
+  assert.match(String(lastBq.query), /received_at <= @received_before AND occurred_at <= @received_before/);
+  assert.match(String(lastBq.query), /event_id IN UNNEST\(@event_ids\)/);
+  const bqEventIds = (lastBq.queryParameters as Array<{ name: string; parameterValue: { arrayValues?: Array<{ value: string }> } }>)
+    .find((p) => p.name === "event_ids")?.parameterValue.arrayValues?.map((v) => v.value) ?? [];
+  assert.ok(bqEventIds.includes("p1c_late_pre_cutoff"), `BigQuery must explicitly delete p1c_late_pre_cutoff: ${JSON.stringify(bqEventIds)}`);
+  assert.ok(!bqEventIds.includes("p1c_newer_post_cutoff"), "BigQuery must never include newer post-cutoff event_id");
+
+  assert.match(String(lastSf.statement), /received_at <= TO_TIMESTAMP_TZ\(\?\) AND occurred_at <= TO_TIMESTAMP_TZ\(\?\)/);
+  assert.match(String(lastSf.statement), /ARRAY_CONTAINS\(event_id::VARIANT, PARSE_JSON\(\?\)::ARRAY\)/);
+  const sfEventIds = JSON.parse(String((lastSf.bindings as Record<string, { value: string }>)["5"]?.value ?? "[]")) as string[];
+  assert.ok(sfEventIds.includes("p1c_late_pre_cutoff"), `Snowflake must explicitly delete p1c_late_pre_cutoff: ${JSON.stringify(sfEventIds)}`);
+  assert.ok(!sfEventIds.includes("p1c_newer_post_cutoff"), "Snowflake must never include newer post-cutoff event_id");
+
+  assert.match(String(lastDbx.statement), /received_at <= CAST\(:received_before AS TIMESTAMP\) AND occurred_at <= CAST\(:received_before AS TIMESTAMP\)/);
+  assert.match(String(lastDbx.statement), /array_contains\(from_json\(:event_ids, 'ARRAY<STRING>'\), event_id\)/);
+  const dbxEventIds = JSON.parse(
+    String((lastDbx.parameters as Array<{ name: string; value: string }>).find((p) => p.name === "event_ids")?.value ?? "[]"),
+  ) as string[];
+  assert.ok(dbxEventIds.includes("p1c_late_pre_cutoff"), `Databricks must explicitly delete p1c_late_pre_cutoff: ${JSON.stringify(dbxEventIds)}`);
+  assert.ok(!dbxEventIds.includes("p1c_newer_post_cutoff"), "Databricks must never include newer post-cutoff event_id");
+});
+
+it("first-pass eraseOrders ClickHouse isolation (P1-2): never emits unguarded event_id DELETE that deletes another buyer's colliding trust-1 pixel purchase_observed row", async (ctx) => {
+  const { t, pixel, paid, redact, rows } = await setup(ctx, true);
+  const buyerBEmail = "p1-2-other-buyer@example.com";
+
+  // 1. Another buyer's trust-1 pixel `purchase_observed` row sharing `event_id = 'purchase_551'` while carrying Buyer B's email + order 772 + tok-772.
+  await pixel({
+    event_id: "purchase_551",
+    event_name: "checkout_completed",
+    clientId: "browser_p12_other",
+    occurred_at: ago(20_000),
+    data: { checkout: { token: "tok-772", email: buyerBEmail, currencyCode: "USD", totalPrice: { amount: 40, currencyCode: "USD" }, order: { id: "772" } } },
+  });
+  // 2. Buyer A's authenticated server order 551 with checkout tok-551.
+  await paid("551", 7001, { checkout_token: "tok-551" });
+  await drain(t.deps);
+
+  // Capture EVERY ClickHouse query generated across Pass 1 and Pass 2 of runShopifyErasures using the real eraseFromClickHouse implementation!
+  const chDeletes: string[] = [];
+  const chFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    const q = String(init?.body ?? "");
+    if (q.startsWith("DELETE FROM events")) chDeletes.push(q);
+    return new Response("", { status: 200 });
+  }) as typeof globalThis.fetch;
+  const sinkDeps = {
+    ...t.deps,
+    erasureSinks: [{
+      name: "clickhouse",
+      erase: async (input: Parameters<typeof eraseFromClickHouse>[1]) => {
+        await eraseFromClickHouse({ url: "http://127.0.0.1:8123", database: "connections", fetch: chFetch }, { ...input, purge: false });
+      },
+    }],
+  };
+
+  await redact(7001, ["551"]);
+  assert.deepEqual(await runShopifyErasures(sinkDeps), { done: 1, failed: 0 });
+  assert.deepEqual(await runShopifyErasures({ ...sinkDeps, now: () => new Date(Date.now() + 45 * 60_000) }), { done: 1, failed: 0 });
+
+  // Postgres preserves Buyer B's colliding trust-1 pixel row.
+  assert.equal((await rows("select 1 from events where event_id = 'purchase_551' and trust = 1")).length, 1);
+
+  // ClickHouse MUST have emitted the trust-gated server order DELETE for order 551...
+  assert.ok(
+    chDeletes.some((q) => q.includes("trust >= 2 AND event_name IN ('purchase', 'refund')") && q.includes("splitByChar('_', event_id)[2] IN ('551')")),
+    `expected trust-gated orderIds DELETE in ${JSON.stringify(chDeletes)}`,
+  );
+  // ...and MUST NEVER have emitted an unguarded `event_id IN ('purchase_551')` DELETE that matches Buyer B's trust-1 pixel row!
+  for (const q of chDeletes) {
+    assert.ok(
+      !q.includes("event_id IN ('purchase_551')"),
+      `first/second pass must never emit bare event_id IN ('purchase_551') when only server order 551 matched: ${q}`,
+    );
+  }
 });
