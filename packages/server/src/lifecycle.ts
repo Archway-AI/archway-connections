@@ -370,6 +370,31 @@ async function unstoredIds(tx: Deps, workspaceId: string, eventIds: readonly str
 }
 
 /**
+ * Exact order-ID matching for refund rows without truncating underscore-containing order IDs:
+ * when `properties.order_id` is populated, compare it directly; otherwise fall back to `refund_<oid>_<refund_id>`
+ * (stripping the explicit `properties.refund_id` suffix if present, else the final `_`-delimited refund token).
+ */
+function pgRefundOrderMatch(
+  eventIdExpr: SQL,
+  orderIdPropExpr: SQL,
+  refundIdPropExpr: SQL,
+  orderIdsArrayExpr: SQL,
+): SQL {
+  return sql`(
+    (COALESCE((${orderIdPropExpr}), '') <> '' AND octet_length((${orderIdPropExpr})) <= 1024 AND (${orderIdPropExpr}) = ANY(${orderIdsArrayExpr}))
+    OR (COALESCE((${orderIdPropExpr}), '') = '' AND ${eventIdExpr} LIKE 'refund!_%' ESCAPE '!' AND (
+      (COALESCE((${refundIdPropExpr}), '') <> '' AND octet_length((${refundIdPropExpr})) <= 1024
+        AND right(${eventIdExpr}, length((${refundIdPropExpr})) + 1) = '_' || (${refundIdPropExpr})
+        AND length(${eventIdExpr}) > 8 + length((${refundIdPropExpr}))
+        AND substring(${eventIdExpr} FROM 8 FOR GREATEST(length(${eventIdExpr}) - 8 - length((${refundIdPropExpr})), 0)) = ANY(${orderIdsArrayExpr}))
+      OR (COALESCE((${refundIdPropExpr}), '') = ''
+        AND ${eventIdExpr} LIKE 'refund!_%!_%' ESCAPE '!'
+        AND regexp_replace(substring(${eventIdExpr} FROM 8), '_[^_]+$', '') = ANY(${orderIdsArrayExpr}))
+    ))
+  )`;
+}
+
+/**
  * The identity graph's copy of deleted events and orders, and any profile they or these browsers leave with no known identity
  * and nothing recorded. An order stored with no identity is under such a profile, which no customer ID or email finds.
  */
@@ -385,8 +410,9 @@ async function eraseGraphRows(
   const orderIds = rows.orderIds ?? [];
   const browsers = (rows.browsers ?? []).map((key) => key.slice("iid:".length));
   // A row whose event is still stored is another person's: one order's ID is on the browser's event and the store's order.
+  const refundMatch = pgRefundOrderMatch(sql`event_id`, sql`properties ->> 'order_id'`, sql`properties ->> 'refund_id'`, texts(orderIds));
   const graphEvents = sql`workspace_id = ${workspaceId}::uuid
-    AND (event_id = ANY(${texts(rows.eventIds)}) OR (event_id LIKE 'refund!_%' ESCAPE '!' AND split_part(event_id, '_', 2) = ANY(${texts(orderIds)})))
+    AND (event_id = ANY(${texts(rows.eventIds)}) OR (event_id LIKE 'refund!_%' ESCAPE '!' AND ${refundMatch}))
     AND NOT EXISTS (SELECT 1 FROM events e WHERE e.workspace_id = cdp_events.workspace_id AND e.event_id = cdp_events.event_id)`;
   const graphOrders = sql`workspace_id = ${workspaceId}::uuid AND order_id = ANY(${texts(orderIds)})`;
   const found = await tx.db.execute<{ profile_id: string }>(sql`
@@ -885,10 +911,11 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         if (row.event_id.startsWith("purchase_")) purgedOrderIds.push(row.event_id.slice("purchase_".length));
       }
       if (purgedOrderIds.length > 0) {
+        const purgedRefundMatch = pgRefundOrderMatch(sql`event_id`, sql`properties ->> 'order_id'`, sql`properties ->> 'refund_id'`, pgTextArray(purgedOrderIds));
         const purgedRefunds = await tx.db.execute<{ event_id: string }>(sql`DELETE FROM cdp_events
           WHERE workspace_id = ${workspaceId}::uuid
             AND event_id LIKE 'refund!_%' ESCAPE '!'
-            AND split_part(event_id, '_', 2) = ANY(${pgTextArray(purgedOrderIds)})
+            AND ${purgedRefundMatch}
             AND NOT EXISTS (SELECT 1 FROM events e WHERE e.workspace_id = cdp_events.workspace_id AND e.event_id = cdp_events.event_id)
             ${beforeCdpEvent}
           RETURNING event_id`);
@@ -1274,7 +1301,11 @@ function extractRowOrderId(eventId: string, orderIdProp: unknown): string | unde
   if (typeof orderIdProp === "string" && orderIdProp.trim()) return orderIdProp.trim();
   if (typeof orderIdProp === "number" && Number.isFinite(orderIdProp)) return String(orderIdProp);
   if (eventId.startsWith("purchase_")) return eventId.slice("purchase_".length) || undefined;
-  if (eventId.startsWith("refund_")) return eventId.split("_")[1] || undefined;
+  if (eventId.startsWith("refund_")) {
+    const body = eventId.slice("refund_".length);
+    const lastUnderscore = body.lastIndexOf("_");
+    return lastUnderscore > 0 ? body.slice(0, lastUnderscore) : undefined;
+  }
   return undefined;
 }
 
@@ -1298,9 +1329,10 @@ async function discoverPostRetentionKeysFromCdp(
   const purchaseEventIds = orderIds.map((id) => `purchase_${id}`);
   const cdpMatchClauses: SQL[] = [];
   if (orderIds.length > 0) {
+    const cdpRefundMatch = pgRefundOrderMatch(sql`event_id`, sql`properties ->> 'order_id'`, sql`properties ->> 'refund_id'`, sql`${sql.param([...orderIds])}::text[]`);
     cdpMatchClauses.push(
       sql`(event_id = ANY(${sql.param(purchaseEventIds)}::text[]) AND event_name = 'purchase')`,
-      sql`(event_id LIKE 'refund!_%' ESCAPE '!' AND split_part(event_id, '_', 2) = ANY(${sql.param([...orderIds])}::text[]) AND event_name = 'refund')`,
+      sql`(event_id LIKE 'refund!_%' ESCAPE '!' AND ${cdpRefundMatch} AND event_name = 'refund')`,
     );
   }
   if (ownKeyHashes.length > 0) {
@@ -1395,10 +1427,11 @@ export async function discoverBuyerPersonKeysForOrders(
       serverConds.push(until ? and(custClause, lte(events.occurredAt, until))! : custClause);
     }
     if (orderIds.length > 0) {
+      const orderIdsArr = sql`${sql.param([...orderIds])}::text[]`;
       serverConds.push(
-        sql`(octet_length(${events.payload} -> 'properties' ->> 'order_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'order_id' = ANY(${sql.param([...orderIds])}::text[]))`,
+        sql`(octet_length(${events.payload} -> 'properties' ->> 'order_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'order_id' = ANY(${orderIdsArr}))`,
         sql`${events.eventId} = ANY(${sql.param(purchaseEventIds)}::text[])`,
-        sql`(${events.eventId} LIKE 'refund!_%' ESCAPE '!' AND split_part(${events.eventId}, '_', 2) = ANY(${sql.param([...orderIds])}::text[]))`,
+        sql`(${events.eventId} LIKE 'refund!_%' ESCAPE '!' AND ${pgRefundOrderMatch(sql`${events.eventId}`, sql`${events.payload} -> 'properties' ->> 'order_id'`, sql`${events.payload} -> 'properties' ->> 'refund_id'`, orderIdsArr)})`,
       );
     }
 
@@ -1525,7 +1558,7 @@ export async function eraseOrders(
       return [
         sql`(octet_length(${events.payload} -> 'properties' ->> 'order_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'order_id' = ANY(${named}))`,
         sql`${events.eventId} = ANY(${sql.param(purchaseEventIds)}::text[])`,
-        sql`(${events.eventId} LIKE 'refund!_%' ESCAPE '!' AND split_part(${events.eventId}, '_', 2) = ANY(${named}))`,
+        sql`(${events.eventId} LIKE 'refund!_%' ESCAPE '!' AND ${pgRefundOrderMatch(sql`${events.eventId}`, sql`${events.payload} -> 'properties' ->> 'order_id'`, sql`${events.payload} -> 'properties' ->> 'refund_id'`, named)})`,
       ];
     };
 
@@ -1668,8 +1701,9 @@ export async function eraseOrders(
       const foundProfiles = new Set<string>(seedProfiles);
       if (hasCdpTables) {
         const texts = (list: readonly string[]) => sql`${sql.param([...list])}::text[]`;
+        const cdpRefundMatch = pgRefundOrderMatch(sql`event_id`, sql`properties ->> 'order_id'`, sql`properties ->> 'refund_id'`, texts(orderIds));
         const graphEvents = sql`workspace_id = ${workspaceId}::uuid
-          AND (event_id = ANY(${texts(allEventIds)}) OR (event_id LIKE 'refund!_%' ESCAPE '!' AND split_part(event_id, '_', 2) = ANY(${texts(orderIds)})))`;
+          AND (event_id = ANY(${texts(allEventIds)}) OR (event_id LIKE 'refund!_%' ESCAPE '!' AND ${cdpRefundMatch}))`;
         const graphOrders = sql`workspace_id = ${workspaceId}::uuid AND order_id = ANY(${texts(orderIds)})`;
         const lookup = cdpIdentityLookupPairs(subject ?? {}, [...lockKeysSet]);
         for (const pid of lookup.directProfileIds) foundProfiles.add(canonicalUuid(pid));
@@ -1705,7 +1739,7 @@ export async function eraseOrders(
     // them as bare `eventIds` unless a verified `trust < 2` browser row was also matched for that `eventId` — preventing
     // any colliding trust-1 pixel `purchase_observed` row belonging to another buyer from being deleted.
     const sinkEventIdsOf = (
-      rows: readonly { eventId: string; trust: number }[],
+      rows: readonly { eventId: string; trust: number; orderId?: unknown }[],
       coveredOrders: ReadonlySet<string>,
     ): string[] => {
       const browserMatchedIds = new Set(rows.filter((r) => r.trust < 2).map((r) => r.eventId));
@@ -1715,11 +1749,9 @@ export async function eraseOrders(
           out.add(r.eventId);
           continue;
         }
-        const serverOid = r.eventId.startsWith("purchase_")
-          ? r.eventId.slice("purchase_".length)
-          : r.eventId.startsWith("refund_")
-            ? r.eventId.split("_")[1]
-            : undefined;
+        const serverOid = r.eventId.startsWith("purchase_") || r.eventId.startsWith("refund_")
+          ? extractRowOrderId(r.eventId, r.orderId)
+          : undefined;
         if (!serverOid || !coveredOrders.has(serverOid)) out.add(r.eventId);
       }
       return [...out];
