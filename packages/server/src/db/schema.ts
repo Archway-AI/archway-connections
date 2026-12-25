@@ -4,7 +4,7 @@
 //   delivery_log what happened on each attempt (no secrets, no raw personal data)
 import type { FilterNode } from "@archwayai/connections-sdk";
 import { sql } from "drizzle-orm";
-import { bigint, boolean, date, doublePrecision, index, integer, jsonb, pgTable, primaryKey, smallint, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { bigint, boolean, date, doublePrecision, foreignKey, index, integer, jsonb, pgTable, primaryKey, smallint, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { CONNECTOR_SOURCE_KINDS, WEBHOOK_PROVIDERS } from "../sources/providers.ts";
 
 const id = () => uuid("id").primaryKey().default(sql`uuidv7()`);
@@ -465,6 +465,32 @@ export const shortLinks = pgTable("short_links", {
   createdAt: ts("created_at").notNull().defaultNow(),
   updatedAt: ts("updated_at").notNull().defaultNow(),
 }, (t) => [index("short_links_workspace_created_ix").on(t.workspaceId, t.createdAt.desc())]);
+
+/** Who a discount code credits (creators/routes.ts). `key` is the caller's own handle for the creator. */
+export const creators = pgTable("creators", {
+  id: id(),
+  workspaceId: workspaceFk(),
+  key: text("key").notNull(),
+  name: text("name").notNull(),
+  createdAt: ts("created_at").notNull().defaultNow(),
+  updatedAt: ts("updated_at").notNull().defaultNow(),
+}, (t) => [unique("creators_workspace_key_ux").on(t.workspaceId, t.key), unique("creators_workspace_id_ux").on(t.workspaceId, t.id)]);
+
+/** One assignment of a discount code to a creator, for [startsAt, endsAt). History: a row is never edited, except to set its end. */
+export const creatorCodes = pgTable("creator_codes", {
+  id: id(),
+  workspaceId: workspaceFk(),
+  creatorId: uuid("creator_id").notNull(),
+  /** As entered, trimmed. Codes are compared with `lower(btrim(code))`. */
+  code: text("code").notNull(),
+  startsAt: ts("starts_at").notNull(),
+  endsAt: ts("ends_at"),
+  createdAt: ts("created_at").notNull().defaultNow(),
+}, (t) => [
+  foreignKey({ name: "creator_codes_creator_fk", columns: [t.workspaceId, t.creatorId], foreignColumns: [creators.workspaceId, creators.id] }),
+  uniqueIndex("creator_codes_open_code_ux").on(t.workspaceId, sql`lower(${t.code})`).where(sql`ends_at IS NULL`),
+  index("creator_codes_creator_ix").on(t.workspaceId, t.creatorId),
+]);
 
 /** Single-use deterministic deferred deep-link intents (zero covert fingerprinting; stores SHA-256 token hash only). */
 export const deferredLinkIntents = pgTable("deferred_link_intents", {
