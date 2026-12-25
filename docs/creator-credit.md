@@ -67,11 +67,13 @@ A discount code is part of the sale, not of browsing. So an order with no stated
 
 An order is left out, and counted only in `refused_orders`, when:
 
-- a refusal of analytics consent covers it: the order's own, its checkout's or its visitor's, or
+- a refusal of analytics consent covers it: the order's own, its checkout's or its visitor's. A cart whose `__archway_consent` is anything but `analytics` or `marketing`, also an empty or unknown value, is a refusal of the order. A cart without that attribute says nothing, or
 - an erasure tombstone matches a key of the order, or
-- copies of the order disagree about its visitor, checkout, cart, buyer or time. Attribution then closes the order for good, because it cannot tell which copy is true.
+- copies of the order disagree about its visitor, checkout, cart, buyer or time. Attribution then closes the order for good, because it cannot tell which copy is true. So the same order posted again with, for example, another time or a new email address loses its credit. A retry of the same message changes nothing.
 
-For an order with an attribution record, `order_attribution_readable` decides, as it does for the link report. So the retention job, which empties the records that this view hides, does not change the credit. When that job has removed the whole record after the retention of events, the order stays out too, even if an unfinished delivery still holds its event.
+For an order with an attribution record, `order_attribution_readable` decides, as it does for the link report. So the retention job, which empties the records that this view hides, does not change the credit.
+
+Credit ends with the retention of events (`RETENTION_EVENTS_DAYS`). The job then removes the attribution record, and usually the event with it. The event can live longer: a delivery holds it while it is unfinished, or when `RETENTION_DELIVERIES_DAYS` is longer. Such an order is left out and counts in `refused_orders`, also when nobody refused anything, because nothing says any more whether the shopper did.
 
 The Shopify app bridge writes no attribution record. For its orders the report checks every key that `attribution_reach` reaches from the order. A refusal of marketing consent does not leave an order out.
 

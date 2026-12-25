@@ -257,7 +257,7 @@ describe("creator credit from discount codes", () => {
     assert.deepEqual([r.status, r.json.status], [202, "accepted"], r.text);
   };
   const codesOf = (codes: readonly string[]) => ({ discount_applications: codes.map((code) => ({ type: "discount_code", code })) });
-  type Order = { codes?: string[]; at?: string; minor?: number; currency?: string; consent?: "denied" | "analytics" | "marketing"; cid?: string; touches?: Body[]; email?: string; bodyConsent?: "marketing" };
+  type Order = { codes?: string[]; at?: string; minor?: number; currency?: string; consent?: "denied" | "unknown" | "analytics" | "marketing"; cid?: string; touches?: Body[]; email?: string; bodyConsent?: "marketing" };
   /** A paid order from the engine source. Without `consent` the order states none, and the consent gate removes its order id. */
   const paid = (w: Workspace, id: string, o: Order = {}) => {
     const attributes = o.consent
@@ -344,13 +344,14 @@ describe("creator credit from discount codes", () => {
       assert.equal(report.totals.refused_orders, 0);
     });
 
-    it("leaves out an order whose cart says denied, and counts it", async () => {
+    it("leaves out an order whose cart says denied, or anything but a consent, and counts it", async () => {
       const w = await shopWithAna();
       await paid(w, "2001", { consent: "denied" });
       await paid(w, "2002", { consent: "analytics" });
+      await paid(w, "2003", { consent: "unknown" });
       const report = await creditOf(w);
       assert.deepEqual(money(report), [1, 5000, 0, 5000], "a cart that allows analytics and refuses marketing is credited");
-      assert.equal(report.totals.refused_orders, 1);
+      assert.equal(report.totals.refused_orders, 2);
     });
 
     it("leaves an order out after the shopper withdraws analytics consent, and not after a marketing refusal", async () => {
@@ -603,9 +604,10 @@ describe("creator credit from discount codes", () => {
       assert.doesNotMatch(r.text, /zzorder|zzvisitor|zzrefund|purchase_|private\.buyer|@/);
     });
 
-    it("keeps an order out after the retention removed its attribution fact, while a delivery still holds its event", async () => {
+    it("ends the credit with the retention of the attribution fact, also while a delivery still holds the event", async () => {
       const w = await shopWithAna();
       await paid(w, "2301", { consent: "analytics", cid: "v_credit_r1" });
+      await paid(w, "2302");
       const r = await call("POST", "/v1/track", {
         headers: { authorization: `Bearer ${w.writeKey}` },
         body: { event_id: "withdraw_r1", event_name: "consent_updated", occurred_at: "2026-12-20T11:30:00.000Z", identity: { instance_id: "v_credit_r1" }, consent: { scope: "denied" } },
@@ -614,9 +616,10 @@ describe("creator credit from discount codes", () => {
       const past = new Date("2027-12-20T12:00:00.000Z");
       for (let i = 0; i < 2; i++) await pruneAttribution(t.deps, { factsBefore: past, refusalsBefore: past, batch: 5000 });
       const facts = await t.db.execute(sql`SELECT 1 FROM order_attribution WHERE workspace_id = ${w.workspaceId}::uuid`);
-      assert.deepEqual([facts.rows.length, (await eventsOf(w)).length], [0, 1]);
+      assert.deepEqual([facts.rows.length, (await eventsOf(w)).length], [0, 2]);
+      // Nothing tells the shopper who withdrew (2301) from the one who said nothing (2302) any more, so neither counts.
       const report = await creditOf(w);
-      assert.deepEqual([money(report), report.totals.refused_orders], [[0, 0, 0, 0], 1]);
+      assert.deepEqual([money(report), report.totals.refused_orders], [[0, 0, 0, 0], 2]);
     });
 
     it("judges an app bridge order by what its own hash reaches: visitor, date and erasure", async () => {
