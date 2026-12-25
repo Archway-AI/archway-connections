@@ -27,6 +27,12 @@ RUN pnpm --filter @archwayai/connections-studio-app build
 
 FROM node:24-bookworm-slim AS runner
 
+LABEL org.opencontainers.image.title="Archway Connections Studio" \
+      org.opencontainers.image.description="Archway Connections Tier 1 Operator Studio" \
+      org.opencontainers.image.source="https://github.com/Archway-AI/archway-connections" \
+      org.opencontainers.image.vendor="Archway AI" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV PORT=4450
@@ -41,4 +47,6 @@ RUN chown -R node:node /app
 USER node
 
 EXPOSE 4450
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 4450) + '/healthz', { signal: AbortSignal.timeout(4000) }).then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
 CMD ["node", "apps/studio/server.js"]
