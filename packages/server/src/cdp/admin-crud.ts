@@ -1098,6 +1098,20 @@ export function mountAdminCdpCrudRoutes(
         throw new OwnershipConflictError("journey_active_requires_governance");
       }
     };
+    const upsertJourneyNodeStatuses = async (tx: Deps) => {
+      if (nodeStatuses.length === 0) return;
+      // Deduplicate by nodeId (last entry wins, matching sequential upsert semantics) to avoid PG 21000 conflict errors.
+      const deduped = new Map<string, string>();
+      for (const [nodeId, st] of nodeStatuses) deduped.set(nodeId, st);
+      const nodeIds = [...deduped.keys()];
+      const statuses = [...deduped.values()];
+      await tx.db.execute(
+        sql`INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
+            SELECT ${w.id}::uuid, ${journeyId}::uuid, u.node_id, u.status, ${nowIso}::timestamptz
+            FROM unnest(${sql.param(nodeIds)}::text[], ${sql.param(statuses)}::text[]) AS u(node_id, status)
+            ON CONFLICT (workspace_id, journey_id, node_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
+      );
+    };
     const runCreate = async () => {
       let versionId: string | null = null;
       try {
@@ -1150,13 +1164,7 @@ export function mountAdminCdpCrudRoutes(
                 }
               }
             }
-            for (const [nodeId, st] of nodeStatuses) {
-              await tx.db.execute(
-                sql`INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
-                    VALUES (${w.id}::uuid, ${journeyId}::uuid, ${nodeId}, ${st}, ${nowIso}::timestamptz)
-                    ON CONFLICT (workspace_id, journey_id, node_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
-              );
-            }
+            await upsertJourneyNodeStatuses(tx);
           });
         } else {
           await inTransaction(deps, async (tx) => {
@@ -1166,13 +1174,7 @@ export function mountAdminCdpCrudRoutes(
                   VALUES (${w.id}::uuid, ${journeyId}::uuid, ${body.data.name.trim()}, ${body.data.status}, ${nowIso}::timestamptz, ${nowIso}::timestamptz)
                   ON CONFLICT (workspace_id, journey_id) DO UPDATE SET name = EXCLUDED.name, status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
             );
-            for (const [nodeId, st] of nodeStatuses) {
-              await tx.db.execute(
-                sql`INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
-                    VALUES (${w.id}::uuid, ${journeyId}::uuid, ${nodeId}, ${st}, ${nowIso}::timestamptz)
-                    ON CONFLICT (workspace_id, journey_id, node_id) DO UPDATE SET status = EXCLUDED.status, updated_at = EXCLUDED.updated_at`,
-              );
-            }
+            await upsertJourneyNodeStatuses(tx);
           });
         }
       } catch (err) {
