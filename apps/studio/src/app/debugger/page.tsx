@@ -39,6 +39,11 @@ import {
 import { ConsentPill, StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import {
+  prependStreamEvents,
+  subscribeStudioEventStream,
+  type StreamTransportMode,
+} from "../../lib/studio-sse.ts";
+import {
   formatCount,
   formatCurrencyMinor,
   formatTimestamp,
@@ -132,7 +137,7 @@ function DebuggerInner() {
   const initialEvent = searchParams.get("event") ?? "";
   const initialOrder = searchParams.get("order") ?? "";
 
-  const { overview, fetchJson } = useStudio();
+  const { activeWorkspaceId, overview, fetchJson, refreshOverview } = useStudio();
   const [activeTab, setActiveTab] = useState<string>(initialTab);
   const [sourceFilter, setSourceFilter] = useState<string>(initialSource);
   const [eventNameFilter, setEventNameFilter] = useState<string>(initialEvent);
@@ -140,6 +145,7 @@ function DebuggerInner() {
   const [kindFilter, setKindFilter] = useState<"all" | EventKind>("all");
   const [deliveryFilter, setDeliveryFilter] = useState<DeliveryFilterKey>("all");
   const [streaming, setStreaming] = useState<boolean>(true);
+  const [streamMode, setStreamMode] = useState<StreamTransportMode>("connecting");
   const [lastLoadedAt, setLastLoadedAt] = useState<string | null>(null);
 
   const [events, setEvents] = useState<readonly EventRecord[]>([]);
@@ -202,12 +208,40 @@ function DebuggerInner() {
   }, [loadEvents]);
 
   useEffect(() => {
-    if (!streaming || activeTab !== "stream") return;
+    if (!streaming || activeTab !== "stream") {
+      setStreamMode("paused");
+      return;
+    }
+    const controller = new AbortController();
+    setStreamMode("connecting");
+    const params = new URLSearchParams({ poll_ms: "500" });
+    if (sourceFilter && sourceFilter !== "all") params.set("source_id", sourceFilter);
+    if (eventNameFilter.trim()) params.set("event_name", eventNameFilter.trim());
+
+    subscribeStudioEventStream({
+      path: `/api/studio/events/stream?${params.toString()}`,
+      workspaceId: activeWorkspaceId,
+      signal: controller.signal,
+      onModeChange: setStreamMode,
+      onUnauthorized: () => {
+        void refreshOverview();
+      },
+      onEvent: (incoming) => {
+        setEvents((prev) => prependStreamEvents(prev, [incoming], 200));
+        setLastLoadedAt(new Date().toISOString());
+        setSelectedEventId((prev) => prev ?? String(incoming.id));
+      },
+    });
+    return () => controller.abort();
+  }, [streaming, activeTab, sourceFilter, eventNameFilter, activeWorkspaceId, refreshOverview]);
+
+  useEffect(() => {
+    if (!streaming || activeTab !== "stream" || streamMode !== "polling") return;
     const timer = window.setInterval(() => {
       void loadEvents(true);
     }, STREAM_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [streaming, activeTab, loadEvents]);
+  }, [streaming, activeTab, streamMode, loadEvents]);
 
   // Violations only decorate the stream, so a failed load stays silent.
   useEffect(() => {
@@ -399,7 +433,13 @@ function DebuggerInner() {
               </button>
             </div>
             <span className="aui-num text-[0.6875rem] text-ds-muted" aria-live="polite">
-              {streaming ? "Every 5s" : `Updated ${formatTimestamp(lastLoadedAt)}`}
+              {streaming
+                ? streamMode === "sse"
+                  ? "Live · SSE"
+                  : streamMode === "polling"
+                    ? "Live · Polling (5s)"
+                    : "Connecting…"
+                : `Updated ${formatTimestamp(lastLoadedAt)}`}
             </span>
             <Button
               variant="secondary"

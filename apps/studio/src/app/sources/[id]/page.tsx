@@ -67,8 +67,14 @@ import {
   routingIncludesSource as routingHas,
   type DestinationRouting,
 } from "../../../components/PipelineTopologyMap.tsx";
+import { MiniSparkline, SparklineChart, type SparklinePoint } from "../../../components/SparklineChart.tsx";
 import { ConsentPill, StatusPill } from "../../../components/StatusPill.tsx";
 import { useStudio } from "../../../components/StudioProvider.tsx";
+import {
+  prependStreamEvents,
+  subscribeStudioEventStream,
+  type StreamTransportMode,
+} from "../../../lib/studio-sse.ts";
 import { formatCsvCell } from "../../../lib/studio-ui-helpers.ts";
 import {
   formatCount,
@@ -87,6 +93,7 @@ import type {
   RotateSourceCredentialsResponse,
   SchemasResponse,
   SourceConnectorsResponse,
+  SourceMetricsResponse,
   SourceRecord,
   StudioDestinationSummary,
   StudioSourceSummary,
@@ -445,12 +452,53 @@ function OverviewTab({
   readonly canWrite: boolean;
   readonly reloadDestinations: () => Promise<void>;
 }) {
-  const { mutateJson } = useStudio();
+  const { fetchJson, mutateJson } = useStudio();
   const [setupOpen, setSetupOpen] = useState(false);
   const [breakdownMode, setBreakdownMode] = useState<"type" | "name">("type");
+  const [metrics, setMetrics] = useState<SourceMetricsResponse | null>(null);
+  const [metricsUnavailable, setMetricsUnavailable] = useState(false);
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
   const [rowErrors, setRowErrors] = useState<Readonly<Record<string, string>>>({});
   const workspaceSourceIds = useMemo(() => sources.map((s) => s.id), [sources]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setMetricsUnavailable(false);
+    fetchJson<SourceMetricsResponse>(
+      `/api/studio/sources/${encodeURIComponent(source.id)}/metrics?hours=24`,
+      controller.signal,
+    )
+      .then(setMetrics)
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setMetrics(null);
+          setMetricsUnavailable(true);
+        }
+      });
+    return () => controller.abort();
+  }, [fetchJson, source.id]);
+
+  const hourlyPoints: readonly SparklinePoint[] | null = useMemo(
+    () =>
+      metrics
+        ? metrics.hourly_24h.map((bucket) => ({
+            label: bucket.hour,
+            value: bucket.received,
+          }))
+        : null,
+    [metrics],
+  );
+
+  const hourlyByKind = useMemo(() => {
+    if (!metrics) return new Map<string, readonly number[]>();
+    return new Map<string, readonly number[]>([
+      [EVENT_KIND_LABEL.track, metrics.hourly_24h.map((b) => b.track)],
+      [EVENT_KIND_LABEL.page, metrics.hourly_24h.map((b) => b.page)],
+      [EVENT_KIND_LABEL.identify, metrics.hourly_24h.map((b) => b.identify)],
+      [EVENT_KIND_LABEL.screen, metrics.hourly_24h.map((b) => b.screen)],
+      [EVENT_KIND_LABEL.order, metrics.hourly_24h.map((b) => b.order)],
+    ]);
+  }, [metrics]);
 
   const mode = sourceCredentialMode(source);
   const instructions = mode === "system" ? null : buildIngestInstructions(source.kind, source.id);
@@ -569,9 +617,20 @@ function OverviewTab({
       {/* Segment-style Ingest Funnel Flow Strip */}
       <section aria-label="Source ingest flow" className="grid min-w-0 items-center gap-3 md:grid-cols-[1fr_auto_1fr_auto_1fr]">
         <div className="min-w-0 rounded-ds-md border border-ds-accent bg-ds-card p-4">
-          <div className="text-xs font-medium text-ds-muted">Successfully received (24h)</div>
-          <div className="aui-num mt-1 text-2xl font-semibold tracking-tight text-ds-foreground">
-            {summary ? formatCount(summary.events_24h) : "-"}
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="text-xs font-medium text-ds-muted">Successfully received (24h)</div>
+              <div className="aui-num mt-1 text-2xl font-semibold tracking-tight text-ds-foreground">
+                {summary ? formatCount(summary.events_24h) : metrics ? formatCount(metrics.total_24h) : "-"}
+              </div>
+            </div>
+            {metrics ? (
+              <MiniSparkline
+                values={metrics.hourly_24h.map((b) => b.received)}
+                label="24-hour received events"
+                className="mt-1 h-6 w-20"
+              />
+            ) : null}
           </div>
           <div className="aui-num mt-1 text-[0.6875rem] text-ds-muted">
             {summary ? `${formatCount(summary.events_total)} total · last ${formatRelativeTime(summary.last_event_at)}` : "-"}
@@ -640,7 +699,16 @@ function OverviewTab({
             ))}
           </div>
         </CardHeader>
-        <CardContent>
+        <CardContent className="space-y-5">
+          {!metricsUnavailable ? (
+            <div className="rounded-ds-sm border border-ds-line bg-ds-subtle/30 p-3.5">
+              <SparklineChart
+                data={hourlyPoints}
+                primaryLabel="Received events"
+                emptyText="No hourly ingest recorded for this source in the last 24 hours."
+              />
+            </div>
+          ) : null}
           {recentEvents === null ? (
             <p className="text-xs text-ds-muted">Loading recent event distribution…</p>
           ) : activeRows.length === 0 ? (
@@ -653,32 +721,45 @@ function OverviewTab({
                     <th className="py-2 pr-3 font-medium">
                       {breakdownMode === "type" ? "Event type" : "Event name"}
                     </th>
-                    <th className="py-2 pr-3 font-medium">Share of recent events</th>
+                    <th className="py-2 pr-3 font-medium">
+                      {breakdownMode === "type" ? "24h trend & share" : "Share of recent events"}
+                    </th>
                     <th className="py-2 text-right font-medium">Event count</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-ds-line-soft">
-                  {activeRows.map((row) => (
-                    <tr key={row.label}>
-                      <td className="py-2.5 pr-3 font-medium text-ds-foreground">{row.label}</td>
-                      <td className="py-2.5 pr-3">
-                        <div className="flex items-center gap-3">
-                          <div className="h-1.5 w-32 overflow-hidden rounded-full bg-ds-subtle">
-                            <div
-                              className="h-full rounded-full bg-ds-accent"
-                              style={{ width: `${row.share !== null ? Math.max(4, Math.round(row.share * 100)) : 0}%` }}
-                            />
+                  {activeRows.map((row) => {
+                    const trendSeries = breakdownMode === "type" ? hourlyByKind.get(row.label) : undefined;
+                    return (
+                      <tr key={row.label}>
+                        <td className="py-2.5 pr-3 font-medium text-ds-foreground">{row.label}</td>
+                        <td className="py-2.5 pr-3">
+                          <div className="flex items-center gap-3">
+                            {trendSeries ? (
+                              <MiniSparkline
+                                values={trendSeries}
+                                label={`${row.label} 24-hour trend`}
+                                className="h-4 w-20"
+                              />
+                            ) : (
+                              <div className="h-1.5 w-32 overflow-hidden rounded-full bg-ds-subtle">
+                                <div
+                                  className="h-full rounded-full bg-ds-accent"
+                                  style={{ width: `${row.share !== null ? Math.max(4, Math.round(row.share * 100)) : 0}%` }}
+                                />
+                              </div>
+                            )}
+                            <span className="aui-num text-[0.6875rem] text-ds-muted">
+                              {formatRate(row.share)} of events
+                            </span>
                           </div>
-                          <span className="aui-num text-[0.6875rem] text-ds-muted">
-                            {formatRate(row.share)} of events
-                          </span>
-                        </div>
-                      </td>
-                      <td className="aui-num py-2.5 text-right font-medium text-ds-foreground">
-                        {formatCount(row.count)}
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                        <td className="aui-num py-2.5 text-right font-medium text-ds-foreground">
+                          {formatCount(row.count)}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -853,11 +934,12 @@ function DebuggerTab({
   readonly violations: readonly TrackingViolationRecord[];
   readonly onViewInSchema: (eventName: string) => void;
 }) {
-  const { fetchJson } = useStudio();
+  const { activeWorkspaceId, fetchJson, refreshOverview } = useStudio();
   const [events, setEvents] = useState<readonly EventRecord[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [live, setLive] = useState(true);
+  const [streamMode, setStreamMode] = useState<StreamTransportMode>("connecting");
   const [kindFilter, setKindFilter] = useState<"all" | EventKind>("all");
   const [search, setSearch] = useState("");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
@@ -889,11 +971,35 @@ function DebuggerTab({
     void load();
   }, [load]);
 
+  // Real-time Server-Sent Events stream with Bearer auth + automatic fallback to polling
   useEffect(() => {
-    if (!live) return;
+    if (!live) {
+      setStreamMode("paused");
+      return;
+    }
+    const controller = new AbortController();
+    setStreamMode("connecting");
+    subscribeStudioEventStream({
+      path: `/api/studio/events/stream?source_id=${encodeURIComponent(source.id)}&poll_ms=500`,
+      workspaceId: activeWorkspaceId,
+      signal: controller.signal,
+      onModeChange: setStreamMode,
+      onUnauthorized: () => {
+        void refreshOverview();
+      },
+      onEvent: (incoming) => {
+        setEvents((prev) => prependStreamEvents(prev ?? [], [incoming], 150));
+        setSelectedKey((prev) => prev ?? String(incoming.id));
+      },
+    });
+    return () => controller.abort();
+  }, [live, source.id, activeWorkspaceId, refreshOverview]);
+
+  useEffect(() => {
+    if (!live || streamMode !== "polling") return;
     const timer = window.setInterval(() => void load(true), LIVE_POLL_MS);
     return () => window.clearInterval(timer);
-  }, [live, load]);
+  }, [live, streamMode, load]);
 
   const destinationMap = useMemo(
     () =>
@@ -981,7 +1087,15 @@ function DebuggerTab({
               ) : null}
               <span className={`relative inline-flex size-2 rounded-full ${live ? "bg-ds-success" : "bg-ds-dim"}`} />
             </span>
-            <span>Live</span>
+            <span>
+              {live
+                ? streamMode === "sse"
+                  ? "Live · SSE"
+                  : streamMode === "polling"
+                    ? "Live · Polling"
+                    : "Live"
+                : "Live"}
+            </span>
           </button>
           <button
             type="button"

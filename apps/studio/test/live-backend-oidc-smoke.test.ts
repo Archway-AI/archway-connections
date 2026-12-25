@@ -1,0 +1,270 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync, sign as signCrypto } from "node:crypto";
+import { createServer as createHttpServer, type Server } from "node:http";
+import { after, before, describe, it } from "node:test";
+import {
+  createConsoleOidcVerifier,
+  createStaticOrgScopeAuthorizer,
+  startConnectionsServer,
+  validateConsoleOidcConfig,
+  type Db,
+  type StartedConnectionsServer,
+} from "@archwayai/connections-server";
+import { GET as getCatalog } from "../src/app/api/studio/catalog/route.ts";
+import { GET as getConnectors } from "../src/app/api/studio/connectors/route.ts";
+import { GET as getEventsStream } from "../src/app/api/studio/events/stream/route.ts";
+import { GET as getSourceMetrics } from "../src/app/api/studio/sources/[id]/metrics/route.ts";
+import { POST as postSource } from "../src/app/api/studio/sources/route.ts";
+import { clearCachedStudioVerifier } from "../src/lib/studio-backend.ts";
+
+const STORE_A = "11111111-1111-4111-8111-111111111111";
+const WS_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const WS_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const SRC_A = "33333333-3333-4333-8333-333333333333";
+
+/**
+ * End-to-end live-backend OIDC smoke test:
+ * Boots the real hardened `@archwayai/connections-server` (`startConnectionsServer` + `createApp`)
+ * on loopback HTTP configured ONLY with Console OIDC (no static `adminKey`), then invokes
+ * `apps/studio` BFF route handlers in `CONNECTIONS_BACKEND_AUTH_MODE=oidc` with real RS256 JWTs.
+ */
+describe("Live-backend Console OIDC smoke test (Studio BFF -> real @archwayai/connections-server)", () => {
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const pubJwk = publicKey.export({ format: "jwk" }) as Record<string, unknown>;
+  const kid = "live-oidc-smoke-kid";
+
+  let connectionsServer: StartedConnectionsServer | null = null;
+  let jwksServer: Server | null = null;
+  let apiBaseUrl = "";
+  let jwksUrl = "";
+  const prevEnv = new Map<string, string | undefined>();
+
+  function signJwt(claims: Record<string, unknown>): string {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const enc = (obj: unknown) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+    const header = enc({ alg: "RS256", typ: "at+jwt", kid });
+    const payload = enc({
+      iss: "http://127.0.0.1:18999",
+      aud: "http://localhost:4450",
+      sub: "usr_live_smoke",
+      client_id: "connections-studio",
+      actor_kind: "person",
+      org_id: "org_fieldwork",
+      org_role: "owner",
+      store_id: STORE_A,
+      iat: nowSec - 10,
+      exp: nowSec + 600,
+      ...claims,
+    });
+    const sig = signCrypto("RSA-SHA256", Buffer.from(`${header}.${payload}`), privateKey).toString(
+      "base64url",
+    );
+    return `${header}.${payload}.${sig}`;
+  }
+
+  before(async () => {
+    // 1. Minimal loopback JWKS server so Studio's real verifier fetches the live RS256 public key.
+    const jwksDoc = JSON.stringify({ keys: [{ ...pubJwk, kid, use: "sig", alg: "RS256" }] });
+    jwksServer = createHttpServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(jwksDoc);
+    });
+    await new Promise<void>((resolve, reject) => {
+      jwksServer!.once("error", reject);
+      jwksServer!.listen(0, "127.0.0.1", () => resolve());
+    });
+    const jwksAddr = jwksServer.address();
+    assert.ok(jwksAddr && typeof jwksAddr === "object");
+    jwksUrl = `http://127.0.0.1:${jwksAddr.port}/jwks.json`;
+
+    const issuer = `http://127.0.0.1:${jwksAddr.port}`;
+    const bindingsJson = JSON.stringify([
+      { orgId: "org_fieldwork", storeId: STORE_A, tenantId: WS_A },
+    ]);
+    const grantsJson = JSON.stringify({ org_fieldwork: [WS_A, WS_B] });
+
+    const oidcParsed = validateConsoleOidcConfig(
+      {
+        CONSOLE_OIDC_ISSUER: issuer,
+        CONSOLE_OIDC_AUDIENCE: "http://localhost:4450",
+        CONSOLE_OIDC_CLIENT_ID: "connections-studio",
+        CONSOLE_OIDC_JWKS_URL: jwksUrl,
+        CONSOLE_STORE_BINDINGS_JSON: bindingsJson,
+        CONSOLE_ORG_GRANTS_JSON: grantsJson,
+        CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP: "true",
+      },
+      { allowLoopbackHttp: true, storeScope: "optional" },
+    );
+    assert.equal(oidcParsed.ok, true);
+    if (!oidcParsed.ok) throw new Error("Invalid OIDC config for live smoke test");
+
+    const serverVerifier = createConsoleOidcVerifier(oidcParsed.config, {
+      jwks: { keys: [{ ...pubJwk, kid, use: "sig", alg: "RS256" }] },
+      authorizeOrgScope: createStaticOrgScopeAuthorizer(oidcParsed.config.orgGrants!),
+    });
+
+    const hourly24h = Array.from({ length: 24 }, (_, idx) => ({
+      hour: new Date(Date.UTC(2026, 11, 24, idx, 0, 0)).toISOString().replace(".000Z", "Z"),
+      received: idx + 1,
+      track: idx,
+      page: 1,
+      identify: 0,
+      screen: 0,
+      order: 0,
+    }));
+
+    const stubDb = {
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            limit: async () => [{ id: WS_A, slug: "fieldwork-goods", name: "Fieldwork Goods" }],
+          }),
+        }),
+      }),
+      execute: async () => ({
+        rows: [{ source_id: SRC_A, total_24h: 300, hourly_24h: hourly24h }],
+      }),
+    } as unknown as Db;
+
+    // 2. Real hardened @archwayai/connections-server (OIDC-only, zero static adminKey).
+    connectionsServer = await startConnectionsServer({
+      host: "127.0.0.1",
+      port: 0,
+      deps: {
+        db: stubDb,
+        adapters: {},
+        credentials: { get: async () => null },
+        fetch: globalThis.fetch,
+        secretKey: Buffer.alloc(32, 7).toString("base64"),
+        consoleOidcVerifier: serverVerifier,
+      },
+    });
+    apiBaseUrl = `http://127.0.0.1:${connectionsServer.port}`;
+
+    // 3. Configure Studio BFF strictly in OIDC pass-through mode (NO CONNECTIONS_ADMIN_KEY).
+    const overrides: Record<string, string | undefined> = {
+      NODE_ENV: "test",
+      APP_ORIGIN: "http://localhost:4450",
+      CONNECTIONS_API_URL: apiBaseUrl,
+      CONNECTIONS_BACKEND_AUTH_MODE: "oidc",
+      CONNECTIONS_ADMIN_KEY: undefined,
+      CONSOLE_OIDC_ISSUER: issuer,
+      CONSOLE_OIDC_AUDIENCE: "http://localhost:4450",
+      CONSOLE_OIDC_CLIENT_ID: "connections-studio",
+      CONSOLE_OIDC_JWKS_URL: jwksUrl,
+      CONSOLE_STORE_BINDINGS_JSON: bindingsJson,
+      CONSOLE_ORG_GRANTS_JSON: grantsJson,
+      CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP: "true",
+    };
+    for (const [k, v] of Object.entries(overrides)) {
+      prevEnv.set(k, process.env[k]);
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    clearCachedStudioVerifier();
+  });
+
+  after(async () => {
+    clearCachedStudioVerifier();
+    for (const [k, v] of prevEnv.entries()) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await connectionsServer?.close();
+    if (jwksServer) {
+      await new Promise<void>((resolve) => jwksServer!.close(() => resolve()));
+    }
+  });
+
+  it("authenticates Studio BFF routes end-to-end against live Connections server via RS256 Console OIDC JWTs", async () => {
+    const issuer = process.env["CONSOLE_OIDC_ISSUER"]!;
+    const operatorJwt = signJwt({ iss: issuer, org_role: "owner", store_id: STORE_A });
+    const viewerJwt = signJwt({ iss: issuer, org_role: "member", store_id: STORE_A });
+
+    // 1. Live global catalog route (Studio BFF -> real Connections server OIDC auth -> 200)
+    const catalogRes = await getCatalog(
+      new Request("http://localhost:4450/api/studio/catalog", {
+        headers: { Authorization: `Bearer ${operatorJwt}` },
+      }),
+    );
+    assert.equal(catalogRes.status, 200);
+    assert.equal(catalogRes.headers.get("cache-control"), "private, no-store");
+    const catalogJson = (await catalogRes.json()) as { destinations?: unknown[] };
+    assert.ok(Array.isArray(catalogJson.destinations));
+
+    // 2. Live global connectors route
+    const connectorsRes = await getConnectors(
+      new Request("http://localhost:4450/api/studio/connectors", {
+        headers: { Authorization: `Bearer ${operatorJwt}` },
+      }),
+    );
+    assert.equal(connectorsRes.status, 200);
+    const connectorsJson = (await connectorsRes.json()) as { connectors?: unknown[] };
+    assert.ok(Array.isArray(connectorsJson.connectors) && connectorsJson.connectors.length > 0);
+
+    // 3. Live workspace-scoped source metrics route
+    const metricsRes = await getSourceMetrics(
+      new Request(`http://localhost:4450/api/studio/sources/${SRC_A}/metrics?hours=24`, {
+        headers: { Authorization: `Bearer ${operatorJwt}` },
+      }),
+      { params: Promise.resolve({ id: SRC_A }) },
+    );
+    assert.equal(metricsRes.status, 200);
+    assert.equal(metricsRes.headers.get("cache-control"), "private, no-store");
+    const metricsJson = (await metricsRes.json()) as {
+      source_id: string;
+      hourly_24h: unknown[];
+    };
+    assert.equal(metricsJson.source_id, SRC_A);
+    assert.equal(metricsJson.hourly_24h.length, 24);
+
+    // 4. Live workspace-scoped SSE route validates cursor via real server after OIDC auth
+    const badStreamRes = await getEventsStream(
+      new Request("http://localhost:4450/api/studio/events/stream?after=malformed", {
+        headers: { Authorization: `Bearer ${operatorJwt}` },
+      }),
+    );
+    assert.equal(badStreamRes.status, 400);
+
+    // 5. Read-only viewer JWT is rejected with 403 at Studio BFF AND at live Connections server
+    const bffViewerWrite = await postSource(
+      new Request("http://localhost:4450/api/studio/sources", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${viewerJwt}`,
+          Origin: "http://localhost:4450",
+          "Sec-Fetch-Site": "same-origin",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ kind: "http", name: "Viewer Denied" }),
+      }),
+    );
+    assert.equal(bffViewerWrite.status, 403);
+
+    const directViewerWrite = await fetch(`${apiBaseUrl}/admin/v1/workspaces/${WS_A}/sources`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${viewerJwt}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ kind: "http", name: "Viewer Denied Direct" }),
+    });
+    assert.equal(directViewerWrite.status, 403);
+
+    // 6. Cross-workspace access (WS_B with store-scoped WS_A JWT) rejected with 403 at both hops
+    const bffCrossWs = await getSourceMetrics(
+      new Request(
+        `http://localhost:4450/api/studio/sources/${SRC_A}/metrics?workspace=${WS_B}`,
+        { headers: { Authorization: `Bearer ${operatorJwt}` } },
+      ),
+      { params: Promise.resolve({ id: SRC_A }) },
+    );
+    assert.equal(bffCrossWs.status, 403);
+
+    const directCrossWs = await fetch(
+      `${apiBaseUrl}/admin/v1/workspaces/${WS_B}/sources/${SRC_A}/metrics`,
+      { headers: { Authorization: `Bearer ${operatorJwt}` } },
+    );
+    assert.equal(directCrossWs.status, 403);
+  });
+});

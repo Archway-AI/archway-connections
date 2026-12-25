@@ -614,6 +614,97 @@ export async function proxyConnectionsGet(
   return proxyAuthorizedConnectionsGet(auth, request, relativePath, allowedQueryKeys);
 }
 
+const MAX_SSE_ERROR_BODY_BYTES = 64 * 1024;
+const SAFE_LAST_EVENT_ID_RE = /^[A-Za-z0-9.:|+_T-]{1,128}$/;
+
+export async function proxyConnectionsSse(
+  request: Request,
+  relativePath: string,
+  allowedQueryKeys: readonly string[] = [],
+  options: {
+    readonly env?: EnvRecord | undefined;
+    readonly verifier?: ConsoleOidcVerifier | undefined;
+    readonly fetchImpl?: typeof fetch | undefined;
+  } = {},
+): Promise<Response> {
+  const env = options.env ?? process.env;
+  const auth = await authorizeStudioRequest(request, {
+    env,
+    verifier: options.verifier,
+  });
+  if (!auth.ok) {
+    return studioErrorResponse(auth.error, auth.status);
+  }
+
+  const target = resolveBackendTarget(env, auth);
+  if (!target.ok) {
+    return studioErrorResponse(target.error, target.status);
+  }
+
+  const incomingUrl = new URL(request.url);
+  const normalizedRel = relativePath.startsWith("/") ? relativePath : `/${relativePath}`;
+  const upstreamUrl = new URL(
+    `${target.baseUrl}/admin/v1/workspaces/${encodeURIComponent(auth.workspaceId)}${normalizedRel}`,
+  );
+  for (const key of allowedQueryKeys) {
+    const val = incomingUrl.searchParams.get(key);
+    if (val !== null && val.trim().length > 0) {
+      upstreamUrl.searchParams.set(key, val.trim());
+    }
+  }
+
+  const headers: Record<string, string> = {
+    Accept: "text/event-stream",
+    Authorization: target.authorization,
+    "X-Workspace-Id": auth.workspaceId,
+  };
+  const lastEventId = request.headers.get("last-event-id")?.trim();
+  if (lastEventId && SAFE_LAST_EVENT_ID_RE.test(lastEventId)) {
+    headers["Last-Event-ID"] = lastEventId;
+  }
+
+  const fetcher = options.fetchImpl ?? fetch;
+  let upstream: Response;
+  try {
+    upstream = await fetcher(upstreamUrl.toString(), {
+      method: "GET",
+      cache: "no-store",
+      redirect: "error",
+      signal: request.signal,
+      headers,
+    });
+  } catch {
+    return studioErrorResponse("connections_backend_unreachable", 502);
+  }
+
+  if (!upstream.ok) {
+    let body: unknown = null;
+    try {
+      const text = await readBoundedText(upstream.body, MAX_SSE_ERROR_BODY_BYTES);
+      if (text.trim().length > 0) {
+        body = JSON.parse(text);
+      }
+    } catch {
+      body = null;
+    }
+    return formatUpstreamErrorResponse({
+      ok: false,
+      status: upstream.status,
+      error: extractUpstreamErrorCode(body),
+      body,
+    });
+  }
+
+  return new Response(upstream.body, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      ...STUDIO_NO_STORE_HEADERS,
+      "X-Accel-Buffering": "no",
+    },
+  });
+}
+
 export async function proxyConnectionsGlobalGet(
   request: Request,
   relativePath: string,

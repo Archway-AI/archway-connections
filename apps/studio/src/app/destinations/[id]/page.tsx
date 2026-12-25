@@ -47,7 +47,9 @@ import {
   type StudioErrorView,
 } from "../../../components/AddDestinationModal.tsx";
 import { DestinationEventTester } from "../../../components/DestinationEventTester.tsx";
+import { DestinationFieldMapper } from "../../../components/DestinationFieldMapper.tsx";
 import { DestinationReplayDrawer } from "../../../components/DestinationReplayDrawer.tsx";
+import { MiniSparkline, SparklineChart, type SparklinePoint } from "../../../components/SparklineChart.tsx";
 import { ConsentPill, StatusPill } from "../../../components/StatusPill.tsx";
 import { useStudio } from "../../../components/StudioProvider.tsx";
 import {
@@ -1084,6 +1086,18 @@ function DeliveryTab({
   const count = (key: string) => counts[key] ?? 0;
   const funnel = health ? computeDeliveryFunnel(health) : null;
   const presentInputs = health ? Object.entries(health.match_inputs.present).sort(([, a], [, b]) => b - a) : [];
+  const hourly24h = health?.hourly_24h ?? null;
+  const deliverySparklinePoints: readonly SparklinePoint[] | null = useMemo(
+    () =>
+      hourly24h
+        ? hourly24h.map((bucket) => ({
+            label: bucket.hour,
+            value: bucket.delivered,
+            secondaryValue: bucket.failed,
+          }))
+        : null,
+    [hourly24h],
+  );
 
   return (
     <div className="min-w-0 space-y-5">
@@ -1141,9 +1155,21 @@ function DeliveryTab({
         </div>
 
         <div className="min-w-0 rounded-ds-md border border-ds-line bg-ds-card p-3.5">
-          <div className="text-[0.6875rem] font-medium text-ds-muted">Pending / Failed</div>
-          <div className="aui-num mt-1 text-xl font-semibold text-ds-foreground">
-            {funnel ? formatCount(funnel.pendingOrFailed) : "-"}
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="text-[0.6875rem] font-medium text-ds-muted">Pending / Failed</div>
+              <div className="aui-num mt-1 text-xl font-semibold text-ds-foreground">
+                {funnel ? formatCount(funnel.pendingOrFailed) : "-"}
+              </div>
+            </div>
+            {hourly24h ? (
+              <MiniSparkline
+                values={hourly24h.map((b) => b.failed)}
+                tone={funnel && funnel.failed > 0 ? "danger" : "muted"}
+                label="24-hour failed deliveries"
+                className="mt-1 h-5 w-16"
+              />
+            ) : null}
           </div>
           <div className="aui-num mt-0.5 text-[0.6875rem] text-ds-muted">
             {funnel
@@ -1157,15 +1183,46 @@ function DeliveryTab({
         </div>
 
         <div className="min-w-0 rounded-ds-md border border-ds-accent bg-ds-card p-3.5">
-          <div className="text-[0.6875rem] font-medium text-ds-accent">Successful delivery</div>
-          <div className="aui-num mt-1 text-xl font-semibold text-ds-foreground">
-            {funnel ? formatCount(funnel.delivered) : "-"}
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="text-[0.6875rem] font-medium text-ds-accent">Successful delivery</div>
+              <div className="aui-num mt-1 text-xl font-semibold text-ds-foreground">
+                {funnel ? formatCount(funnel.delivered) : "-"}
+              </div>
+            </div>
+            {hourly24h ? (
+              <MiniSparkline
+                values={hourly24h.map((b) => b.delivered)}
+                tone="accent"
+                label="24-hour successful deliveries"
+                className="mt-1 h-5 w-16"
+              />
+            ) : null}
           </div>
           <div className="aui-num mt-0.5 text-[0.6875rem] text-ds-muted">
             {health ? `${formatRate(health.success_rate)} success rate` : "-"}
           </div>
         </div>
       </section>
+
+      {deliverySparklinePoints ? (
+        <Card className="min-w-0">
+          <CardHeader>
+            <CardTitle>Successful delivery (24h)</CardTitle>
+            <CardDescription>
+              Hourly delivery and failure throughput to {destination.name}.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <SparklineChart
+              data={deliverySparklinePoints}
+              primaryLabel="Delivered"
+              secondaryLabel="Failed"
+              emptyText="No hourly delivery attempts recorded in the last 24 hours."
+            />
+          </CardContent>
+        </Card>
+      ) : null}
 
       <div className="grid min-w-0 grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
         <KpiCard className="min-w-0" label="Success rate" value={health ? kpi(formatRate(health.success_rate)) : null} />
@@ -1439,7 +1496,7 @@ function DestinationWorkspace() {
   const [sources, setSources] = useState<readonly SourceRecord[]>([]);
   const [moneyItem, setMoneyItem] = useState<MoneyDestinationItem | null>(null);
   const [savedNotice, setSavedNotice] = useState<{
-    readonly card: "general" | "config" | "sources" | "routing";
+    readonly card: "general" | "config" | "sources" | "routing" | "field_mapper";
     readonly text: string;
   } | null>(null);
 
@@ -1485,7 +1542,7 @@ function DestinationWorkspace() {
   );
 
   const onSavedCard = useCallback(
-    (card: "general" | "config" | "sources" | "routing") => (next: DestinationRecord) => {
+    (card: "general" | "config" | "sources" | "routing" | "field_mapper") => (next: DestinationRecord) => {
       setSavedNotice({ card, text: `Saved ${formatTimestamp(next.updated_at)}.` });
       setState({ kind: "ready", destination: next });
       void loadMoney();
@@ -1644,6 +1701,13 @@ function DestinationWorkspace() {
               initialNotice={savedNotice?.card === "routing" ? savedNotice.text : null}
             />
           </div>
+          <DestinationFieldMapper
+            key={`field-mapper-${formKey}`}
+            destination={destination}
+            canWrite={canWrite}
+            onSaved={onSavedCard("field_mapper")}
+            initialNotice={savedNotice?.card === "field_mapper" ? savedNotice.text : null}
+          />
           {catalogItem && catalogItem.actions.length > 0 ? <ActionsCard item={catalogItem} /> : null}
         </TabsContent>
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { studioJsonResponse } from "../src/lib/studio-backend.ts";
+import { parseSseBuffer, prependStreamEvents } from "../src/lib/studio-sse.ts";
 import {
   buildAstFromTriggerRows,
   computeDeliveryFunnel,
@@ -11,6 +12,15 @@ import {
   sanitizeConfigRecord,
   type VisualTriggerRow,
 } from "../src/lib/studio-ui-helpers.ts";
+import {
+  SAMPLE_PREVIEW_EVENT,
+  TRANSFORM_SPEC_VERSION,
+  compileFieldMappingsToTransform,
+  hydrateFieldMappingsFromConfig,
+  previewFieldMappings,
+  type FieldMappingRow,
+} from "../src/lib/transform-mapper.ts";
+import type { EventRecord } from "../src/lib/types.ts";
 
 describe("Visual Event Trigger Builder AST compiler & hydrator", () => {
   it("compiles single and multi-condition triggers with typed scalar coercion and prototype-key blocking", () => {
@@ -153,5 +163,154 @@ describe("studioJsonResponse null-body HTTP statuses", () => {
     const okRes = studioJsonResponse({ ok: true }, 200);
     assert.equal(okRes.status, 200);
     assert.equal(okRes.headers.get("content-type"), "application/json; charset=utf-8");
+  });
+});
+
+describe("Wave 4 SSE frame parser and live stream deduplication", () => {
+  it("parses chunked SSE frames, ignores : ping comments, and preserves trailing remainder", () => {
+    const chunk1 = [
+      ": ping",
+      "",
+      "event: ready",
+      'data: {"cursor":"2026-12-24T22:00:00.000Z|11111111-1111-4111-8111-111111111111"}',
+      "",
+      "id: 2026-12-24T22:00:01.000Z|22222222-2222-4222-8222-222222222222",
+      "event: event",
+      'data: {"id":"22222222-2222-4222-8222-222222222222",',
+    ].join("\n");
+
+    const first = parseSseBuffer(chunk1);
+    assert.equal(first.frames.length, 1);
+    assert.equal(first.frames[0]?.event, "ready");
+    assert.ok(first.remainder.includes("event: event"));
+
+    const chunk2 = `${first.remainder}\ndata: "event_name":"purchase"}\n\n`;
+    const second = parseSseBuffer(chunk2);
+    assert.equal(second.frames.length, 1);
+    assert.equal(second.frames[0]?.event, "event");
+    assert.equal(
+      second.frames[0]?.id,
+      "2026-12-24T22:00:01.000Z|22222222-2222-4222-8222-222222222222",
+    );
+    assert.deepEqual(JSON.parse(second.frames[0]!.data), {
+      id: "22222222-2222-4222-8222-222222222222",
+      event_name: "purchase",
+    });
+    assert.equal(second.remainder, "");
+  });
+
+  it("prepends live events cleanly without duplicating existing row IDs", () => {
+    const makeEv = (id: string, name: string): EventRecord => ({
+      id,
+      event_id: `evt_${id}`,
+      event_name: name,
+      source_id: "src_1",
+      occurred_at: "2026-12-24T22:00:00Z",
+      received_at: "2026-12-24T22:00:00Z",
+      consent_scope: "marketing",
+      payload: {},
+      deliveries: [],
+    });
+
+    const existing = [makeEv("2", "page_viewed"), makeEv("1", "identify")];
+    const merged = prependStreamEvents(existing, [makeEv("3", "purchase"), makeEv("2", "page_viewed")], 3);
+    assert.deepEqual(
+      merged.map((e) => e.id),
+      ["3", "2", "1"],
+    );
+  });
+});
+
+describe("Wave 4 archway.transform/1 visual field mapper", () => {
+  it("compiles, round-trips, and previews visual field mappings cleanly", () => {
+    const rows: readonly FieldMappingRow[] = [
+      { id: "r1", op: "copy", source: "properties.currency", target: "properties.currency_code" },
+      {
+        id: "r2",
+        op: "coerce",
+        source: "properties.currency_code",
+        target: "properties.currency_code",
+        coerceTo: "uppercase",
+      },
+      {
+        id: "r3",
+        op: "hash_sha256",
+        source: "traits.email",
+        target: "properties.email_sha256",
+        normalize: "trim_lower",
+      },
+      {
+        id: "r4",
+        op: "template",
+        source: "Order {{properties.order_id}} ({{properties.currency_code}})",
+        target: "properties.summary",
+      },
+      { id: "r5", op: "set", source: "42", target: "properties.schema_ver", overwrite: true },
+      { id: "r6", op: "rename_event", source: "event_name", target: "order_completed" },
+      { id: "r7", op: "delete", source: "properties.coupon", target: "properties.coupon" },
+    ];
+
+    const compiled = compileFieldMappingsToTransform(rows, "Commerce reshape");
+    assert.equal(compiled.ok, true);
+    if (!compiled.ok || !compiled.transform) throw new Error("Expected valid compiled transform");
+    assert.equal(compiled.transform["version"], TRANSFORM_SPEC_VERSION);
+    assert.equal(compiled.transform["name"], "Commerce reshape");
+
+    const hydrated = hydrateFieldMappingsFromConfig({ transform: compiled.transform });
+    assert.equal(hydrated.kind, "hydrated");
+    if (hydrated.kind === "hydrated") {
+      assert.equal(hydrated.name, "Commerce reshape");
+      assert.equal(hydrated.rows.length, rows.length);
+      const recompiled = compileFieldMappingsToTransform(hydrated.rows, hydrated.name);
+      assert.deepEqual(recompiled, compiled);
+    }
+
+    const previews = previewFieldMappings(rows, SAMPLE_PREVIEW_EVENT);
+    assert.equal(previews["r1"], "usd");
+    assert.equal(previews["r2"], "USD");
+    assert.equal(previews["r3"], "sha256(buyer@example.com)");
+    assert.equal(previews["r4"], "Order FW-20491 (USD)");
+    assert.equal(previews["r5"], "42");
+    assert.equal(previews["r6"], "order_completed");
+    assert.equal(previews["r7"], "Removed");
+  });
+
+  it("blocks raw PII copy, prototype-polluting keys, invalid event names, and preserves complex WASM specs", () => {
+    const bad = compileFieldMappingsToTransform([
+      { id: "pii", op: "copy", source: "traits.email", target: "properties.leaked_email" },
+      { id: "proto", op: "copy", source: "properties.ok", target: "properties.__proto__.x" },
+      { id: "evt", op: "rename_event", source: "event_name", target: "Not Snake Case!" },
+      { id: "tmpl", op: "template", source: "Hi {{traits.email}}", target: "properties.note" },
+    ]);
+    assert.equal(bad.ok, false);
+    if (!bad.ok) {
+      assert.ok(bad.errors["pii"]);
+      assert.ok(bad.errors["proto"]);
+      assert.ok(bad.errors["evt"]);
+      assert.ok(bad.errors["tmpl"]);
+    }
+
+    const wasmHydrated = hydrateFieldMappingsFromConfig({
+      transform: {
+        version: TRANSFORM_SPEC_VERSION,
+        ops: [{ op: "wasm", module_sha256: "a".repeat(64), timeout_ms: 25 }],
+      },
+    });
+    assert.equal(wasmHydrated.kind, "complex");
+
+    const conditionalHydrated = hydrateFieldMappingsFromConfig({
+      transform: {
+        version: TRANSFORM_SPEC_VERSION,
+        ops: [
+          {
+            op: "set",
+            target: "properties.vip",
+            value: true,
+            when: { op: "gte", path: "properties.value_minor", value: 10000 },
+          },
+        ],
+      },
+    });
+    assert.equal(conditionalHydrated.kind, "complex");
   });
 });

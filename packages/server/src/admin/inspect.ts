@@ -26,6 +26,31 @@ export function maskEvent(payload: Record<string, unknown>): Record<string, unkn
   return p;
 }
 
+const STREAM_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export interface EventStreamCursor {
+  readonly receivedAt: Date;
+  readonly id: string;
+}
+
+export function formatEventStreamCursor(receivedAt: Date | string, id: string): string {
+  const iso = receivedAt instanceof Date ? receivedAt.toISOString() : new Date(receivedAt).toISOString();
+  return `${iso}|${id.toLowerCase()}`;
+}
+
+export function parseEventStreamCursor(raw: string | undefined | null): EventStreamCursor | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  const sep = trimmed.indexOf("|");
+  if (sep <= 0 || sep !== trimmed.lastIndexOf("|")) return null;
+  const isoPart = trimmed.slice(0, sep);
+  const idPart = trimmed.slice(sep + 1).toLowerCase();
+  if (!STREAM_UUID_RE.test(idPart)) return null;
+  const ms = Date.parse(isoPart);
+  if (!Number.isFinite(ms)) return null;
+  return { receivedAt: new Date(ms), id: idPart };
+}
+
 export async function listEvents(deps: Deps, workspaceId: string, q: { sourceId?: string; destinationId?: string; eventName?: string; limit?: number }) {
   return runWithWorkspaceScope(workspaceId, async () => {
     const limit = Math.min(Math.max(q.limit ?? 50, 1), 200);
@@ -37,6 +62,152 @@ export async function listEvents(deps: Deps, workspaceId: string, q: { sourceId?
       id: r.id, event_id: r.eventId, event_name: r.eventName, source_id: r.sourceId, occurred_at: r.occurredAt, received_at: r.receivedAt, consent_scope: r.consentScope, payload: maskEvent(r.payload),
       deliveries: ds.filter((d) => d.eventRowId === r.id && (!q.destinationId || d.destinationId === q.destinationId)).map((d) => ({ destination_id: d.destinationId, status: d.status, attempts: d.attempts, last_error: d.lastError })),
     }));
+  });
+}
+
+/** Returns masked events received strictly after `(afterReceivedAt, afterId)` in ascending arrival order for SSE streaming. */
+export async function listEventsSince(
+  deps: Deps,
+  workspaceId: string,
+  q: {
+    after: EventStreamCursor;
+    sourceId?: string;
+    destinationId?: string;
+    eventName?: string;
+    limit?: number;
+  },
+) {
+  return runWithWorkspaceScope(workspaceId, async () => {
+    const limit = Math.min(Math.max(q.limit ?? 50, 1), 100);
+    const afterIso = q.after.receivedAt.toISOString();
+    const where = and(
+      eq(events.workspaceId, workspaceId),
+      sql`(${events.receivedAt}, ${events.id}) > (${afterIso}::timestamptz, ${q.after.id}::uuid)`,
+      q.sourceId ? eq(events.sourceId, q.sourceId) : undefined,
+      q.eventName ? eq(events.eventName, q.eventName) : undefined,
+      q.destinationId ? sql`exists (select 1 from deliveries d where d.event_row_id = ${events.id} and d.destination_id = ${q.destinationId})` : undefined,
+    );
+    const rows = await deps.db.select().from(events).where(where).orderBy(asc(events.receivedAt), asc(events.id)).limit(limit);
+    const ds = rows.length ? await deps.db.select().from(deliveries).where(inArray(deliveries.eventRowId, rows.map((r) => r.id))) : [];
+    return rows.map((r) => ({
+      id: r.id,
+      event_id: r.eventId,
+      event_name: r.eventName,
+      source_id: r.sourceId,
+      occurred_at: r.occurredAt,
+      received_at: r.receivedAt,
+      consent_scope: r.consentScope,
+      payload: maskEvent(r.payload),
+      deliveries: ds
+        .filter((d) => d.eventRowId === r.id && (!q.destinationId || d.destinationId === q.destinationId))
+        .map((d) => ({ destination_id: d.destinationId, status: d.status, attempts: d.attempts, last_error: d.lastError })),
+    }));
+  });
+}
+
+export interface SourceHourlyBucket {
+  readonly hour: string;
+  readonly received: number;
+  readonly track: number;
+  readonly page: number;
+  readonly identify: number;
+  readonly screen: number;
+  readonly order: number;
+}
+
+/** 24-hour hourly event ingest series for a single workspace source, used for Source Overview sparklines. */
+export async function sourceMetrics(deps: Deps, workspaceId: string, sourceId: string, hours = 24) {
+  return runWithWorkspaceScope(workspaceId, async () => {
+    const safeHours = Math.min(Math.max(Math.trunc(hours), 1), 168);
+    const now = nowOf(deps);
+    const nowIso = now.toISOString();
+    const res = await deps.db.execute<{
+      source_id: string;
+      total_24h: number;
+      hourly_24h: SourceHourlyBucket[] | null;
+    }>(sql`
+      with src as (
+        select id
+        from sources
+        where id = ${sourceId}::uuid and workspace_id = ${workspaceId}::uuid
+        limit 1
+      ),
+      bounds as (
+        select date_trunc('hour', ${nowIso}::timestamptz) as end_hour
+      ),
+      buckets as (
+        select generate_series(
+          (select end_hour from bounds) - ((${safeHours - 1})::text || ' hours')::interval,
+          (select end_hour from bounds),
+          interval '1 hour'
+        ) as bucket_hour
+      ),
+      ev_agg as (
+        select
+          date_trunc('hour', e.received_at) as bucket_hour,
+          count(*)::int as received,
+          count(*) filter (where e.event_name in ('purchase', 'purchase_observed', 'refund', 'checkout_started') or e.event_name like 'order_%')::int as ord,
+          count(*) filter (
+            where not (e.event_name in ('purchase', 'purchase_observed', 'refund', 'checkout_started') or e.event_name like 'order_%')
+              and (e.type = 'identify' or e.event_name = 'identify')
+          )::int as ident,
+          count(*) filter (
+            where not (e.event_name in ('purchase', 'purchase_observed', 'refund', 'checkout_started') or e.event_name like 'order_%')
+              and not (e.type = 'identify' or e.event_name = 'identify')
+              and (e.type = 'page' or e.event_name in ('page', 'page_viewed'))
+          )::int as pg,
+          count(*) filter (
+            where not (e.event_name in ('purchase', 'purchase_observed', 'refund', 'checkout_started') or e.event_name like 'order_%')
+              and not (e.type = 'identify' or e.event_name = 'identify')
+              and not (e.type = 'page' or e.event_name in ('page', 'page_viewed'))
+              and (e.type = 'screen' or e.event_name in ('screen', 'screen_viewed'))
+          )::int as scr
+        from events e
+        join src on src.id = e.source_id
+        where e.workspace_id = ${workspaceId}::uuid
+          and e.received_at >= (select end_hour from bounds) - ((${safeHours - 1})::text || ' hours')::interval
+        group by bucket_hour
+      ),
+      series as (
+        select
+          b.bucket_hour,
+          coalesce(a.received, 0)::int as received,
+          greatest(coalesce(a.received, 0) - coalesce(a.ord, 0) - coalesce(a.ident, 0) - coalesce(a.pg, 0) - coalesce(a.scr, 0), 0)::int as track,
+          coalesce(a.pg, 0)::int as page,
+          coalesce(a.ident, 0)::int as identify,
+          coalesce(a.scr, 0)::int as screen,
+          coalesce(a.ord, 0)::int as ord
+        from buckets b
+        left join ev_agg a on a.bucket_hour = b.bucket_hour
+        order by b.bucket_hour asc
+      )
+      select
+        src.id::text as source_id,
+        coalesce((select sum(received)::int from series), 0)::int as total_24h,
+        coalesce((
+          select jsonb_agg(
+            jsonb_build_object(
+              'hour', to_char(bucket_hour at time zone 'UTC', 'YYYY-MM-DD"T"HH24:00:00Z'),
+              'received', received,
+              'track', track,
+              'page', page,
+              'identify', identify,
+              'screen', screen,
+              'order', ord
+            ) order by bucket_hour asc
+          )
+          from series
+        ), '[]'::jsonb) as hourly_24h
+      from src
+    `);
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      source_id: row.source_id,
+      window_hours: safeHours,
+      total_24h: Number(row.total_24h ?? 0),
+      hourly_24h: Array.isArray(row.hourly_24h) ? row.hourly_24h : [],
+    };
   });
 }
 
@@ -54,7 +225,9 @@ export async function listLog(deps: Deps, workspaceId: string, q: { destinationI
 /** Counts deliveries created in the last `hours`. A later `since` (a cutover switch time) narrows the window; it never widens it. */
 export async function destinationHealth(deps: Deps, workspaceId: string, destinationId: string, hours: number, since?: Date) {
   return runWithWorkspaceScope(workspaceId, async () => {
-    const hoursCutoff = new Date(nowOf(deps).getTime() - hours * 3_600_000);
+    const now = nowOf(deps);
+    const nowIso = now.toISOString();
+    const hoursCutoff = new Date(now.getTime() - hours * 3_600_000);
     const effectiveSince = since && since.getTime() > hoursCutoff.getTime() ? since : hoursCutoff;
     const sinceIso = effectiveSince.toISOString();
     const res = await deps.db.execute<{
@@ -67,6 +240,7 @@ export async function destinationHealth(deps: Deps, workspaceId: string, destina
       match_inputs_present: Record<string, number> | null;
       last_error: { at: string; outcome: string; message: string | null; http_status: number | null } | null;
       last_success_at: string | Date | null;
+      hourly_24h: Array<{ hour: string; delivered: number; failed: number; blocked_consent: number; skipped: number }> | null;
     }>(sql`
       with dest as (
         select id, type, enabled, test_mode, needs_reauth_at, paused_reason
@@ -75,7 +249,7 @@ export async function destinationHealth(deps: Deps, workspaceId: string, destina
         limit 1
       ),
       window_rows as (
-        select d.status, d.match_inputs
+        select d.status, d.match_inputs, d.created_at
         from deliveries d
         join dest on dest.id = d.destination_id
         where d.created_at >= ${sinceIso}::timestamptz
@@ -89,6 +263,27 @@ export async function destinationHealth(deps: Deps, workspaceId: string, destina
         where w.status in ('delivered', 'pending', 'in_flight')
         group by name
         order by name
+      ),
+      bounds as (
+        select date_trunc('hour', ${nowIso}::timestamptz) as end_hour
+      ),
+      hour_buckets as (
+        select generate_series(
+          (select end_hour from bounds) - interval '23 hours',
+          (select end_hour from bounds),
+          interval '1 hour'
+        ) as bucket_hour
+      ),
+      hourly_agg as (
+        select
+          date_trunc('hour', w.created_at) as bucket_hour,
+          count(*) filter (where w.status = 'delivered')::int as delivered,
+          count(*) filter (where w.status in ('dead', 'dropped'))::int as failed,
+          count(*) filter (where w.status = 'blocked_consent')::int as blocked_consent,
+          count(*) filter (where w.status = 'skipped')::int as skipped
+        from window_rows w
+        where w.created_at >= (select end_hour from bounds) - interval '23 hours'
+        group by bucket_hour
       )
       select
         dest.type, dest.enabled, dest.test_mode, dest.needs_reauth_at, dest.paused_reason,
@@ -101,7 +296,20 @@ export async function destinationHealth(deps: Deps, workspaceId: string, destina
         (select d.delivered_at
          from deliveries d
          where d.destination_id = dest.id and d.status = 'delivered'
-         order by d.delivered_at desc limit 1) as last_success_at
+         order by d.delivered_at desc limit 1) as last_success_at,
+        coalesce((
+          select jsonb_agg(
+            jsonb_build_object(
+              'hour', to_char(b.bucket_hour at time zone 'UTC', 'YYYY-MM-DD"T"HH24:00:00Z'),
+              'delivered', coalesce(h.delivered, 0),
+              'failed', coalesce(h.failed, 0),
+              'blocked_consent', coalesce(h.blocked_consent, 0),
+              'skipped', coalesce(h.skipped, 0)
+            ) order by b.bucket_hour asc
+          )
+          from hour_buckets b
+          left join hourly_agg h on h.bucket_hour = b.bucket_hour
+        ), '[]'::jsonb) as hourly_24h
       from dest`);
     const row = res.rows[0];
     if (!row) return null;
@@ -129,6 +337,7 @@ export async function destinationHealth(deps: Deps, workspaceId: string, destina
       last_success_at: row.last_success_at ? new Date(row.last_success_at) : null,
       /** Per identity input (for Meta: em, ph, fn, ln, ct, st, zp, country, external_id, client_ip_address, client_user_agent, fbc, fbp): how many sendable events carried it. */
       match_inputs: { events: withInputs, present: Object.fromEntries(presentEntries) },
+      hourly_24h: Array.isArray(row.hourly_24h) ? row.hourly_24h : [],
     };
   });
 }

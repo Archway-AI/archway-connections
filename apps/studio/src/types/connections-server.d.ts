@@ -174,3 +174,29 @@ export declare function createConsoleOidcVerifier(
   config: ConsoleOidcConfig,
   options?: ConsoleOidcVerifierOptions,
 ): ConsoleOidcVerifier;
+
+export type Db = Record<string, unknown>;
+
+export interface StartConnectionsServerOptions {
+  readonly host?: string | undefined;
+  readonly port?: number | undefined;
+  readonly env?: EnvRecord | undefined;
+  readonly deps?: {
+    readonly db: Db;
+    readonly adapters: Record<string, unknown>;
+    readonly credentials: { readonly get: (ref: string) => Promise<Record<string, string> | null> };
+    readonly fetch: typeof fetch;
+    readonly secretKey: string;
+    readonly consoleOidcVerifier?: ConsoleOidcVerifier | undefined;
+  } | undefined;
+}
+
+export interface StartedConnectionsServer {
+  readonly host: string;
+  readonly port: number;
+  readonly close: () => Promise<void>;
+}
+
+export declare function startConnectionsServer(
+  options?: StartConnectionsServerOptions,
+): Promise<StartedConnectionsServer>;

@@ -15,7 +15,7 @@ import { z } from "zod";
 import { MoneyRequest, destinationMoney, listMoneyDestinations, preserveMoney, supportsMoney } from "./admin/destination-money.ts";
 import { moneyPage } from "./admin/money-page.ts";
 import { changeDestinations, checkPatch, destinationFilter, Handoff, segmentHandoff } from "./admin/segment-bridge.ts";
-import { destinationHealth, listEngineRejections, listEvents, listLog, traceOrder } from "./admin/inspect.ts";
+import { destinationHealth, formatEventStreamCursor, listEngineRejections, listEvents, listEventsSince, listLog, parseEventStreamCursor, sourceMetrics, traceOrder } from "./admin/inspect.ts";
 import { getStudioOverview, listDeliveries, parseDeliveryStatusFilter } from "./admin/studio-overview.ts";
 import { getWorkspaceGrowthOverview, GROWTH_ENVIRONMENTS, type GrowthEnvironment } from "./admin/growth-analytics.ts";
 import type { Deps } from "./deps.ts";
@@ -2501,6 +2501,145 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const limit = parseQueryInt(q.limit, { min: 1, max: 200 });
     if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 200" }, 400);
     return c.json(await listEvents(deps, w.id, { sourceId: q.source_id, destinationId: q.destination_id, eventName: q.event_name, limit: limit.value }));
+  });
+  admin.get("/workspaces/:ws/events/stream", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const q = c.req.query();
+    if (q.source_id && !UUID_RE.test(q.source_id)) return c.json({ error: "invalid_query", detail: "source_id must be a UUID" }, 400);
+    if (q.destination_id && !UUID_RE.test(q.destination_id)) return c.json({ error: "invalid_query", detail: "destination_id must be a UUID" }, 400);
+    const pollMsRes = parseQueryInt(q.poll_ms, { min: 250, max: 5_000 });
+    if (!pollMsRes.ok) return c.json({ error: "invalid_query", detail: "poll_ms must be an integer between 250 and 5000" }, 400);
+    const maxSecRes = parseQueryInt(q.max_seconds, { min: 1, max: 300 });
+    if (!maxSecRes.ok) return c.json({ error: "invalid_query", detail: "max_seconds must be an integer between 1 and 300" }, 400);
+    const replayRes = parseQueryInt(q.replay, { min: 0, max: 50 });
+    if (!replayRes.ok) return c.json({ error: "invalid_query", detail: "replay must be an integer between 0 and 50" }, 400);
+
+    const rawCursor = q.after ?? c.req.header("last-event-id");
+    let cursor = rawCursor ? parseEventStreamCursor(rawCursor) : null;
+    if (rawCursor && !cursor) {
+      return c.json({ error: "invalid_query", detail: "after / Last-Event-ID must be <ISO-timestamp>|<uuid>" }, 400);
+    }
+
+    const filter = {
+      sourceId: q.source_id,
+      destinationId: q.destination_id,
+      eventName: q.event_name,
+    };
+    const replayCount = replayRes.value ?? 0;
+    const pollMs = pollMsRes.value ?? 1_000;
+    const maxDurationMs = (maxSecRes.value ?? 240) * 1_000;
+
+    // Seed initial cursor from latest matching event when caller did not provide one.
+    const initialEvents = !cursor
+      ? (await listEvents(deps, w.id, { ...filter, limit: Math.max(replayCount, 1) })).reverse()
+      : [];
+    if (!cursor) {
+      const latest = initialEvents.at(-1);
+      cursor = latest
+        ? { receivedAt: new Date(latest.received_at), id: latest.id }
+        : { receivedAt: nowOf(deps), id: "00000000-0000-0000-0000-000000000000" };
+    }
+    const replayEvents = !rawCursor && replayCount > 0 ? initialEvents.slice(-replayCount) : [];
+
+    const encoder = new TextEncoder();
+    const signal = c.req.raw.signal;
+    let cleanup = () => {};
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let closed = false;
+        let currentCursor = cursor!;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        let lastHeartbeatMs = Date.now();
+        const deadlineMs = Date.now() + maxDurationMs;
+
+        const closeClean = () => {
+          if (closed) return;
+          closed = true;
+          signal.removeEventListener("abort", closeClean);
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          try { controller.close(); } catch { /* stream already closed */ }
+        };
+        cleanup = closeClean;
+
+        const enqueueText = (text: string) => {
+          if (closed) return;
+          try { controller.enqueue(encoder.encode(text)); } catch { closeClean(); }
+        };
+
+        signal.addEventListener("abort", closeClean, { once: true });
+        if (signal.aborted) {
+          closeClean();
+          return;
+        }
+
+        enqueueText(`event: ready\ndata: ${JSON.stringify({ cursor: formatEventStreamCursor(currentCursor.receivedAt, currentCursor.id) })}\n\n`);
+        for (const ev of replayEvents) {
+          const evCursor = formatEventStreamCursor(ev.received_at, ev.id);
+          enqueueText(`id: ${evCursor}\nevent: event\ndata: ${JSON.stringify(ev)}\n\n`);
+        }
+
+        const tick = async () => {
+          if (closed || signal.aborted) {
+            closeClean();
+            return;
+          }
+          try {
+            const batch = await listEventsSince(deps, w.id, { ...filter, after: currentCursor, limit: 50 });
+            for (const ev of batch) {
+              const evCursor = formatEventStreamCursor(ev.received_at, ev.id);
+              currentCursor = { receivedAt: new Date(ev.received_at), id: ev.id };
+              enqueueText(`id: ${evCursor}\nevent: event\ndata: ${JSON.stringify(ev)}\n\n`);
+            }
+            if (batch.length === 0 && Date.now() - lastHeartbeatMs >= 15_000) {
+              lastHeartbeatMs = Date.now();
+              enqueueText(": ping\n\n");
+            }
+          } catch {
+            closeClean();
+            return;
+          }
+          if (closed || signal.aborted) {
+            closeClean();
+            return;
+          }
+          if (Date.now() >= deadlineMs) {
+            enqueueText(`event: end\ndata: ${JSON.stringify({ cursor: formatEventStreamCursor(currentCursor.receivedAt, currentCursor.id) })}\n\n`);
+            closeClean();
+            return;
+          }
+          timer = setTimeout(() => { void tick(); }, pollMs);
+        };
+
+        timer = setTimeout(() => { void tick(); }, pollMs);
+      },
+      cancel() {
+        cleanup();
+      },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "private, no-store",
+        "X-Accel-Buffering": "no",
+      },
+    });
+  });
+  admin.get("/workspaces/:ws/sources/:id/metrics", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const id = c.req.param("id");
+    if (!w || !UUID_RE.test(id)) return c.json({ error: "not_found" }, 404);
+    const parsedHours = parseQueryInt(c.req.query("hours"), { min: 1, max: 168 });
+    if (!parsedHours.ok) return c.json({ error: "invalid_query", detail: "hours must be an integer between 1 and 168" }, 400);
+    const metrics = await sourceMetrics(deps, w.id, id, parsedHours.value ?? 24);
+    if (!metrics) return c.json({ error: "not_found" }, 404);
+    c.header("cache-control", "private, no-store");
+    return c.json(metrics);
   });
   admin.get("/workspaces/:ws/deliveries", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
