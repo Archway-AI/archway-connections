@@ -683,6 +683,93 @@ describe("workspace warehouse erasure runner", () => {
     assert.equal(verifyDatabricksErasureReceipt(dbxReceipt), true);
     assert.equal(verifyDatabricksErasureReceipt({ ...dbxReceipt, insert_ids: ["0".repeat(64)] }), false);
   });
+
+  it("separates browser insertIds (trust < 2) and serverInsertIds (trust >= 2) with independent occurred_at and ownership guards across all three warehouses and multi-chunk statements", async () => {
+    const credentials = {
+      get: async (r: CredentialRequest): Promise<Record<string, string>> => ({
+        bigquery_sink: { access_token: "ya29.split_bq_0123456789" },
+        snowflake_sink: { programmatic_access_token: "sf_split_pat_0123456789" },
+        databricks_sink: { personal_access_token: "dapi_split_0123456789" },
+      } as Record<string, Record<string, string>>)[r.type] ?? {},
+    };
+    const cutoff = new Date("2026-12-25T10:05:00.000Z");
+    const browserIds = Array.from({ length: 1_001 }, (_, i) => `b${String(i).padStart(63, "0")}`);
+    const serverIds = [`s${"1".repeat(63)}`, `s${"2".repeat(63)}`];
+    const bqBodies: Record<string, unknown>[] = [];
+    const sfBodies: Record<string, unknown>[] = [];
+    const dbxBodies: Record<string, unknown>[] = [];
+    const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (url.startsWith("https://bigquery.googleapis.com/")) {
+        bqBodies.push(parsed);
+        return new Response(JSON.stringify({ jobComplete: true, jobReference: { jobId: `job_sp_${bqBodies.length}` }, numDmlAffectedRows: "1" }), { status: 200 });
+      }
+      if (url.startsWith("https://acme-xy12345.snowflakecomputing.com/")) {
+        sfBodies.push(parsed);
+        return new Response(JSON.stringify({ statementHandle: `01b2-sp-${sfBodies.length}`, stats: { numRowsDeleted: 1 } }), { status: 200 });
+      }
+      if (url.startsWith(DBX_HOST)) {
+        dbxBodies.push(parsed);
+        return new Response(JSON.stringify({ statement_id: `01ef-sp-${dbxBodies.length}`, status: { state: "SUCCEEDED" }, result: { data_array: [["1"]] } }), { status: 200 });
+      }
+      throw new Error(`unexpected ${url}`);
+    }) as typeof globalThis.fetch;
+
+    const result = await createWorkspaceWarehouseErasureRunner({ credentials, fetch, now: () => NOW })({
+      workspaceId: WS,
+      personKeys: [],
+      allowedPersonKeys: ["iid:shared_browser"],
+      insertIds: browserIds,
+      serverInsertIds: serverIds,
+      maxEventTrust: 1,
+      receivedBefore: cutoff,
+      keepOtherPeople: true,
+      destinations: [
+        { id: "d_bq", type: "bigquery_sink", config: BQ_CONFIG },
+        { id: "d_sf", type: "snowflake_sink", config: SF_CONFIG },
+        { id: "d_dbx", type: "databricks_sink", config: DBX_CONFIG },
+      ],
+    });
+    assert.equal(result["bigquery_sink:d_bq"]!.ok, true);
+    assert.equal(result["snowflake_sink:d_sf"]!.ok, true);
+    assert.equal(result["databricks_sink:d_dbx"]!.ok, true);
+    // 1,001 browser IDs + 2 server IDs => chunk 1 (1,000 browser), chunk 2 (1 browser + 2 server).
+    assert.equal(bqBodies.length, 2);
+    assert.equal(sfBodies.length, 2);
+    assert.equal(dbxBodies.length, 2);
+
+    // BigQuery: browser clause keeps explicit trust < 2; server clause keeps explicit trust >= 2; both enforce cutoff + ownership!
+    for (const q of bqBodies.map((b) => String(b.query))) {
+      assert.match(q, /insert_id IN UNNEST\(@insert_ids\) AND occurred_at <= @received_before AND trust < 2 AND NOT EXISTS \(SELECT 1 FROM UNNEST\(person_key_hashes\) AS k WHERE k NOT IN UNNEST\(@allowed_person_key_hashes\)\)/);
+    }
+    assert.match(String(bqBodies[1]!.query), /insert_id IN UNNEST\(@server_insert_ids\) AND occurred_at <= @received_before AND trust >= 2 AND NOT EXISTS \(SELECT 1 FROM UNNEST\(person_key_hashes\) AS k WHERE k NOT IN UNNEST\(@allowed_person_key_hashes\)\)/);
+
+    // Snowflake: verify exact placeholder count matches bindings and both trust < 2 and trust >= 2 clauses are guarded!
+    for (const b of sfBodies) {
+      const stmt = String(b.statement);
+      const qCount = (stmt.match(/\?/g) ?? []).length;
+      assert.equal(Object.keys(b.bindings as Record<string, unknown>).length, qCount);
+      assert.match(stmt, /ARRAY_CONTAINS\(insert_id::VARIANT, PARSE_JSON\(\?\)::ARRAY\) AND occurred_at <= TO_TIMESTAMP_TZ\(\?\) AND trust < 2 AND ARRAY_SIZE\(ARRAY_EXCEPT\(ARRAY_DISTINCT\(COALESCE\(person_key_hashes, ARRAY_CONSTRUCT\(\)\)\), PARSE_JSON\(\?\)::ARRAY\)\) = 0/);
+    }
+    assert.match(String(sfBodies[1]!.statement), /ARRAY_CONTAINS\(insert_id::VARIANT, PARSE_JSON\(\?\)::ARRAY\) AND occurred_at <= TO_TIMESTAMP_TZ\(\?\) AND trust >= 2 AND ARRAY_SIZE\(ARRAY_EXCEPT\(ARRAY_DISTINCT\(COALESCE\(person_key_hashes, ARRAY_CONSTRUCT\(\)\)\), PARSE_JSON\(\?\)::ARRAY\)\) = 0/);
+
+    // Databricks: both browser (trust < 2) and server (trust >= 2) clauses independently guarded!
+    for (const q of dbxBodies.map((b) => String(b.statement))) {
+      assert.match(q, /array_contains\(from_json\(:insert_ids, 'ARRAY<STRING>'\), insert_id\) AND occurred_at <= CAST\(:received_before AS TIMESTAMP\) AND trust < 2 AND size\(array_except\(coalesce\(person_key_hashes, array\(\)\), from_json\(:allowed_person_key_hashes, 'ARRAY<STRING>'\)\)\) = 0/);
+    }
+    assert.match(String(dbxBodies[1]!.statement), /array_contains\(from_json\(:server_insert_ids, 'ARRAY<STRING>'\), insert_id\) AND occurred_at <= CAST\(:received_before AS TIMESTAMP\) AND trust >= 2 AND size\(array_except\(coalesce\(person_key_hashes, array\(\)\), from_json\(:allowed_person_key_hashes, 'ARRAY<STRING>'\)\)\) = 0/);
+
+    const bqReceipt = result["bigquery_sink:d_bq"]!.receipt!.receipt as WarehouseErasureReceipt;
+    const sfReceipt = result["snowflake_sink:d_sf"]!.receipt!.receipt as WarehouseErasureReceipt;
+    const dbxReceipt = result["databricks_sink:d_dbx"]!.receipt!.receipt as DatabricksErasureReceipt;
+    assert.equal(bqReceipt.insert_ids?.length, 1_003);
+    assert.equal(sfReceipt.insert_ids?.length, 1_003);
+    assert.equal(dbxReceipt.insert_ids?.length, 1_003);
+    assert.equal(verifyErasureReceipt(bqReceipt), true);
+    assert.equal(verifyErasureReceipt(sfReceipt), true);
+    assert.equal(verifyDatabricksErasureReceipt(dbxReceipt), true);
+  });
 });
 
 // ---------------------------------------------------------------------------------------------------------------------------------

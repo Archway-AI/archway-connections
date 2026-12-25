@@ -951,14 +951,16 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     const tombstoneHashes = [...new Set([...blocked.tombstoneHashes, ...profilesToDelete.map((pid) => hashKey(`profile:${pid}`))])].sort();
     const finalEventIds = [...pendingEventIdSet].sort();
     const finalEventTargets = [...pendingTargetMap.values()];
-    const warehouseInsertIds = [...new Set(finalEventTargets.flatMap((t) => (t.insertId ? [t.insertId] : [])))].sort();
+    const warehouseServerInsertIds = [...new Set(
+      finalEventTargets.flatMap((t) => (t.insertId && typeof t.trust === "number" && t.trust >= 2 ? [t.insertId] : [])),
+    )].sort();
+    const serverInsertIdSet = new Set(warehouseServerInsertIds);
+    const warehouseBrowserInsertIds = [...new Set(
+      finalEventTargets.flatMap((t) => (t.insertId && !serverInsertIdSet.has(t.insertId) ? [t.insertId] : [])),
+    )].sort();
     const coveredByInsertId = new Set(finalEventTargets.filter((t) => Boolean(t.insertId)).map((t) => t.eventId));
     const warehouseFallbackEventIds = finalEventIds.filter((id) => !coveredByInsertId.has(id));
-    const targetsWithInsertId = finalEventTargets.filter((t) => Boolean(t.insertId));
-    const warehouseMaxEventTrust =
-      targetsWithInsertId.length > 0 && targetsWithInsertId.every((t) => typeof t.trust === "number" && t.trust < 2)
-        ? 1
-        : undefined;
+    const warehouseMaxEventTrust = warehouseBrowserInsertIds.length > 0 ? 1 : undefined;
     const currentWarehouseDests = await tx.db
       .select({ id: destinations.id, type: destinations.type })
       .from(destinations)
@@ -974,8 +976,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     const fallbackPendingHash =
       pendingScopeHash ??
       directEventSetHash ??
-      (finalEventIds.length > 0 || warehouseInsertIds.length > 0
-        ? hashKey(`pending_event_set:${workspaceId}:${createHash("sha256").update([...warehouseInsertIds, ...finalEventIds].sort().join("\n"), "utf8").digest("hex")}`)
+      (finalEventIds.length > 0 || warehouseBrowserInsertIds.length > 0 || warehouseServerInsertIds.length > 0
+        ? hashKey(`pending_event_set:${workspaceId}:${createHash("sha256").update([...warehouseBrowserInsertIds, ...warehouseServerInsertIds, ...finalEventIds].sort().join("\n"), "utf8").digest("hex")}`)
         : undefined);
     // Include any prior scope-keyed or merged pending hashes alongside person tombstone hashes so when an order-only
     // erasure acquires person identities before retry, the original scope-keyed pending row is updated with the same
@@ -1019,7 +1021,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       return {
         events: eventsDeleted,
         eventIds: finalEventIds,
-        warehouseInsertIds,
+        warehouseBrowserInsertIds,
+        warehouseServerInsertIds,
         warehouseFallbackEventIds,
         warehouseMaxEventTrust,
         expandedKeys: finalExpandedKeys,
@@ -1062,7 +1065,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         workspaceId,
         personKeys: done.expandedKeys,
         eventIds: done.eventIds,
-        ...(done.warehouseInsertIds.length > 0 ? { insertIds: done.warehouseInsertIds } : {}),
+        ...(done.warehouseBrowserInsertIds.length > 0 ? { insertIds: done.warehouseBrowserInsertIds } : {}),
+        ...(done.warehouseServerInsertIds.length > 0 ? { serverInsertIds: done.warehouseServerInsertIds } : {}),
         ...(o.keepOtherPeople ? { allowedPersonKeys: allowedWarehouseKeys } : {}),
         ...(done.warehouseMaxEventTrust !== undefined ? { maxEventTrust: done.warehouseMaxEventTrust } : {}),
         ...(o.before ? { receivedBefore: o.before } : {}),
@@ -1092,7 +1096,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         destinations: destRows,
         personKeys: done.expandedKeys,
         eventIds: done.warehouseFallbackEventIds,
-        ...(done.warehouseInsertIds.length > 0 ? { insertIds: done.warehouseInsertIds } : {}),
+        ...(done.warehouseBrowserInsertIds.length > 0 ? { insertIds: done.warehouseBrowserInsertIds } : {}),
+        ...(done.warehouseServerInsertIds.length > 0 ? { serverInsertIds: done.warehouseServerInsertIds } : {}),
         ...(o.keepOtherPeople ? { allowedPersonKeys: allowedWarehouseKeys } : {}),
         ...(done.warehouseMaxEventTrust !== undefined ? { maxEventTrust: done.warehouseMaxEventTrust } : {}),
         ...(o.before ? { receivedBefore: o.before } : {}),
@@ -1309,6 +1314,7 @@ export async function discoverBuyerPersonKeysForOrders(
   orderIds: readonly string[],
   seedCheckoutIds: readonly string[] = [],
   seedCheckoutRefs: readonly string[] = [],
+  until?: Date,
 ): Promise<{ personKeys: string[]; orderIds: string[]; checkoutIds: string[]; checkoutRefs: string[] }> {
   return runWithWorkspaceScope(workspaceId, async () => {
     const discoveredKeys = new Set<string>();
@@ -1322,9 +1328,15 @@ export async function discoverBuyerPersonKeysForOrders(
     const purchaseEventIds = orderIds.map((id) => `purchase_${id}`);
 
     // Phase A: ONLY authenticated server events (`trust >= 2`) can establish order-to-checkout bindings or promote keys by order ID.
+    // When `until` is set, subject/customerRef discovery is bounded by `occurred_at <= until` so Pass-1 retries never sweep newer orders.
     const serverConds: SQL[] = [];
-    if (ownKeys.length > 0) serverConds.push(arrayOverlaps(events.personKeys, ownKeys));
-    if (customerRefs.length > 0) serverConds.push(sql`${events.customerRef} = ANY(${sql.param(customerRefs)}::text[])`);
+    if (ownKeys.length > 0) {
+      serverConds.push(until ? and(arrayOverlaps(events.personKeys, ownKeys), lte(events.occurredAt, until))! : arrayOverlaps(events.personKeys, ownKeys));
+    }
+    if (customerRefs.length > 0) {
+      const custClause = sql`${events.customerRef} = ANY(${sql.param(customerRefs)}::text[])`;
+      serverConds.push(until ? and(custClause, lte(events.occurredAt, until))! : custClause);
+    }
     if (orderIds.length > 0) {
       serverConds.push(
         sql`(octet_length(${events.payload} -> 'properties' ->> 'order_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'order_id' = ANY(${sql.param([...orderIds])}::text[]))`,
@@ -1367,7 +1379,7 @@ export async function discoverBuyerPersonKeysForOrders(
     }
 
     // Phase C: Only browser/pixel events strictly bound to a verified server checkout_id (without a conflicting user_id
-    // OR contradictory order_id) may contribute checkout-step contact details to this buyer's scope.
+    // OR contradictory order_id, and bounded by `until` when set) may contribute checkout-step contact details to this buyer's scope.
     if (verifiedCheckouts.size > 0) {
       const checkoutRows = await deps.db
         .select({
@@ -1378,6 +1390,7 @@ export async function discoverBuyerPersonKeysForOrders(
         .from(events)
         .where(and(
           eq(events.workspaceId, workspaceId),
+          until ? lte(events.occurredAt, until) : undefined,
           sql`(octet_length(${events.payload} -> 'properties' ->> 'checkout_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'checkout_id' = ANY(${sql.param([...verifiedCheckouts])}::text[]))`,
         ));
       for (const row of checkoutRows) {
@@ -1415,6 +1428,7 @@ export type EraseOrdersOptions = {
   subject?: PersonSubject;
   checkoutIds?: readonly string[];
   checkoutRefs?: readonly string[];
+  until?: Date;
   onDiscovered?: (discovered: EraseOrdersDiscovered) => void;
 };
 
@@ -1544,7 +1558,12 @@ export async function eraseOrders(
           personKeys: events.personKeys,
           orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
           checkoutId: sql<unknown>`${events.payload} -> 'properties' -> 'checkout_id'`,
-        }).from(events).where(and(eq(events.workspaceId, workspaceId), sql`${events.trust} < 2`, or(...browserClauses)));
+        }).from(events).where(and(
+          eq(events.workspaceId, workspaceId),
+          sql`${events.trust} < 2`,
+          opts.until ? lte(events.occurredAt, opts.until) : undefined,
+          or(...browserClauses),
+        ));
 
         for (const row of browserRows) {
           if (hasConflictingUid(row.personKeys, effectiveUids)) continue;
@@ -1659,6 +1678,7 @@ export async function eraseOrders(
         personKeys: [...preDiscovered.verifiedBuyerKeys],
         eventIds: preSinkEventIds,
         orderIds: preOrderIds,
+        ...(opts.until ? { receivedBefore: opts.until } : {}),
         keepOtherPeople: true,
       });
     }
@@ -1774,7 +1794,14 @@ export async function eraseOrders(
     const extraSinkKeys = result.discovered.personKeys.filter((k) => !preKeySet.has(k));
     if ((extraSinkKeys.length > 0 || lateEventIds.length > 0) && (deps.erasureSinks?.length ?? 0) > 0) {
       for (const sink of deps.erasureSinks ?? []) {
-        await sink.erase({ workspaceId, personKeys: extraSinkKeys, eventIds: lateEventIds, orderIds: result.discovered.orderIds, keepOtherPeople: true });
+        await sink.erase({
+          workspaceId,
+          personKeys: extraSinkKeys,
+          eventIds: lateEventIds,
+          orderIds: result.discovered.orderIds,
+          ...(opts.until ? { receivedBefore: opts.until } : {}),
+          keepOtherPeople: true,
+        });
       }
     }
     opts.onDiscovered?.(result.discovered);
@@ -1787,7 +1814,7 @@ export async function eraseOrders(
  * The order numbers a Shopify app store holds for this customer: found by the ID on the order, or by the keyed hash an order
  * stored without it keeps. A redaction request need not list them. Only the store's own server orders count.
  */
-export async function linkedOrderIds(deps: Deps, workspaceId: string, userId: string): Promise<string[]> {
+export async function linkedOrderIds(deps: Deps, workspaceId: string, userId: string, until?: Date): Promise<string[]> {
   return runWithWorkspaceScope(workspaceId, async () => {
     const refs = orderRefs(deps, workspaceId, "customer", userId.trim());
     const rows = await deps.db.select({ eventId: events.eventId }).from(events)
@@ -1795,6 +1822,7 @@ export async function linkedOrderIds(deps: Deps, workspaceId: string, userId: st
       .where(and(
         eq(events.workspaceId, workspaceId),
         eq(sources.name, SHOPIFY_SHELL_SOURCE_NAME),
+        until ? lte(events.occurredAt, until) : undefined,
         sql`(${events.customerRef} = ANY(${sql.param(refs)}::text[]) OR ${arrayOverlaps(events.personKeys, personKeysOf({ user_id: userId }))})`,
       ));
     return rows.flatMap((r) => (r.eventId.startsWith("purchase_") ? [r.eventId.slice("purchase_".length)] : []));
@@ -1815,6 +1843,7 @@ export async function eraseAnonymousVisits(
   record?: RecordErasureScope,
   extraKeys: readonly string[] = [],
   checkoutIds: readonly string[] = [],
+  until?: Date,
 ): Promise<number> {
   return runWithWorkspaceScope(workspaceId, async () => {
     const expectedUids = expectedUidKeysForSubject(subject);
@@ -1850,7 +1879,11 @@ export async function eraseAnonymousVisits(
         checkoutRef: events.checkoutRef,
         orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
         checkoutId: sql<unknown>`${events.payload} -> 'properties' -> 'checkout_id'`,
-      }).from(events).where(and(eq(events.workspaceId, workspaceId), or(...verifiedLinked)));
+      }).from(events).where(and(
+        eq(events.workspaceId, workspaceId),
+        until ? lte(events.occurredAt, until) : undefined,
+        or(...verifiedLinked),
+      ));
       // Process authenticated server rows (`trust >= 2`) before untrusted browser rows so `allowedOrderIds`,
       // `verifiedCheckoutSet`, and `verifiedNonBrowserSet` are populated before checking browser rows.
       for (const r of rows) {
@@ -1894,6 +1927,7 @@ export async function eraseAnonymousVisits(
       }).from(events).where(and(
         eq(events.workspaceId, workspaceId),
         sql`${events.trust} < 2`,
+        until ? lte(events.occurredAt, until) : undefined,
         or(
           sql`${events.eventId} = ANY(${sql.param(named)}::text[])`,
           sql`(octet_length(${events.payload} -> 'properties' ->> 'order_id') <= 1024 AND (${events.payload} -> 'properties' ->> 'order_id') = ANY(${sql.param([...orderIds])}::text[]))`,
@@ -1914,7 +1948,7 @@ export async function eraseAnonymousVisits(
       }
     }
 
-    return eraseBrowserVisits(deps, workspaceId, [...browsers], record);
+    return eraseBrowserVisits(deps, workspaceId, [...browsers], record, until);
   });
 }
 
@@ -2106,7 +2140,14 @@ export async function sweepLateCheckoutEvents(
 }
 
 /** The anonymous events of these browsers (`iid:` keys), up to those that happened by `until`. */
-export async function eraseBrowserVisits(deps: Deps, workspaceId: string, browsers: readonly string[], record?: RecordErasureScope, until?: Date): Promise<number> {
+export async function eraseBrowserVisits(
+  deps: Deps,
+  workspaceId: string,
+  browsers: readonly string[],
+  record?: RecordErasureScope,
+  until?: Date,
+  opts?: { recordAsLate?: boolean },
+): Promise<number> {
   if (!browsers.length) return 0;
   return runWithWorkspaceScope(workspaceId, async () => {
     const match = and(
@@ -2159,13 +2200,13 @@ export async function eraseBrowserVisits(deps: Deps, workspaceId: string, browse
           throw new ErasureLineageChangedError([...afterLock.foundProfiles], []);
         }
 
-        // The browsers and provenance targets are always sealed (even on Pass 1 with no `until`) so order-only
+        // The browsers and provenance targets are always sealed (on Pass 1 and Pass 2) so order-only
         // redactions without person keys or late arrivals still erase first-pass warehouse copies durably.
         await record?.(tx, {
           personKeys: [...browsers],
           eventIds: afterLock.eventIds,
           eventTargets: afterLock.targets,
-          ...(until ? { lateEventIds: afterLock.eventIds, lateEventTargets: afterLock.targets } : {}),
+          ...(opts?.recordAsLate ? { lateEventIds: afterLock.eventIds, lateEventTargets: afterLock.targets } : {}),
         });
         if (afterLock.eventIds.length) {
           await deleteLogRows(tx, workspaceId, afterLock.eventIds, match!);

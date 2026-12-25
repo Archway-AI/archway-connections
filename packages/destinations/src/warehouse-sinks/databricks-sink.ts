@@ -216,7 +216,10 @@ export function databricksErasureSql(
   }
   const cleanEventIds = erasureEventIds(eventIdList);
   const cleanInsertIds = erasureInsertIds(options?.insertIds);
-  const hasExplicit = cleanEventIds.length > 0 || cleanInsertIds.length > 0;
+  const cleanInsertIdSet = new Set(cleanInsertIds);
+  const cleanServerInsertIds = erasureInsertIds(options?.serverInsertIds).filter((id) => !cleanInsertIdSet.has(id));
+  const allReceiptInsertIds = [...new Set([...cleanInsertIds, ...cleanServerInsertIds])].sort();
+  const hasExplicit = cleanEventIds.length > 0 || cleanInsertIds.length > 0 || cleanServerInsertIds.length > 0;
   const hashes = erasureHashes(workspaceId, personKeyList, hasExplicit);
   const keepOtherPeople = Boolean(options?.keepOtherPeople);
   const browserOnly = options?.maxEventTrust !== undefined && options.maxEventTrust < 2;
@@ -245,6 +248,13 @@ export function databricksErasureSql(
       ownershipClause,
     ])
     : undefined;
+  const serverInsertClause = cleanServerInsertIds.length > 0
+    ? wrapGuards("array_contains(from_json(:server_insert_ids, 'ARRAY<STRING>'), insert_id)", [
+      receivedBefore ? "occurred_at <= CAST(:received_before AS TIMESTAMP)" : undefined,
+      "trust >= 2",
+      ownershipClause,
+    ])
+    : undefined;
   const eventClause = cleanEventIds.length > 0
     ? wrapGuards("array_contains(from_json(:event_ids, 'ARRAY<STRING>'), event_id)", [
       receivedBefore ? "occurred_at <= CAST(:received_before AS TIMESTAMP)" : undefined,
@@ -252,7 +262,7 @@ export function databricksErasureSql(
       ownershipClause,
     ])
     : undefined;
-  const clauses = [hashClause, insertClause, eventClause].filter((c): c is string => Boolean(c));
+  const clauses = [hashClause, insertClause, serverInsertClause, eventClause].filter((c): c is string => Boolean(c));
   const predicate = clauses.length > 1 ? `(${clauses.join(" OR ")})` : clauses[0]!;
   const sql = `DELETE FROM ${quoted(config)} WHERE workspace_id = :workspace_id AND ${predicate}`;
   const parameters: DatabricksParameter[] = [
@@ -260,6 +270,7 @@ export function databricksErasureSql(
     ...(hashes.length > 0 ? [{ name: "person_key_hashes", value: JSON.stringify(hashes), type: "STRING" as const }] : []),
     ...(receivedBefore && clauses.length > 0 ? [{ name: "received_before", value: receivedBefore.toISOString(), type: "STRING" as const }] : []),
     ...(cleanInsertIds.length > 0 ? [{ name: "insert_ids", value: JSON.stringify(cleanInsertIds), type: "STRING" as const }] : []),
+    ...(cleanServerInsertIds.length > 0 ? [{ name: "server_insert_ids", value: JSON.stringify(cleanServerInsertIds), type: "STRING" as const }] : []),
     ...(cleanEventIds.length > 0 ? [{ name: "event_ids", value: JSON.stringify(cleanEventIds), type: "STRING" as const }] : []),
     ...(keepOtherPeople && hasExplicit && allowedHashes.length > 0
       ? [{ name: "allowed_person_key_hashes", value: JSON.stringify(allowedHashes), type: "STRING" as const }]
@@ -274,7 +285,7 @@ export function databricksErasureSql(
       target,
       personKeyHashes: hashes,
       ...(cleanEventIds.length > 0 ? { eventIdHashes: erasureEventIdHashes(workspaceId, cleanEventIds) } : {}),
-      ...(cleanInsertIds.length > 0 ? { insertIds: cleanInsertIds } : {}),
+      ...(allReceiptInsertIds.length > 0 ? { insertIds: allReceiptInsertIds } : {}),
       ...(receivedBefore ? { receivedBefore } : {}),
       sql,
       requestedAt,

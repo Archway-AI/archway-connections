@@ -182,14 +182,17 @@ function executorSink<C extends z.ZodType>(sink: WarehouseErasureSinkType, schem
         const keys = input.personKeys.filter((k) => typeof k === "string" && k.length > 0 && !(input.keepOtherPeople && k.startsWith("iid:")));
         const eventIds = [...new Set((input.eventIds ?? []).filter((id) => typeof id === "string" && id.length > 0))].sort();
         const insertIds = [...new Set((input.insertIds ?? []).filter((id) => typeof id === "string" && id.length > 0))].sort();
-        if (keys.length === 0 && eventIds.length === 0 && insertIds.length === 0) throw fail("no_person_keys", "the warehouse DELETE matches by person key, insert id, or event id, and none was given");
+        const insertIdSet = new Set(insertIds);
+        const serverInsertIds = [...new Set((input.serverInsertIds ?? []).filter((id) => typeof id === "string" && id.length > 0 && !insertIdSet.has(id)))].sort();
+        if (keys.length === 0 && eventIds.length === 0 && insertIds.length === 0 && serverInsertIds.length === 0) throw fail("no_person_keys", "the warehouse DELETE matches by person key, insert id, or event id, and none was given");
         const allowedPersonKeys = input.keepOtherPeople
           ? [...new Set((input.allowedPersonKeys ?? input.personKeys).filter((k) => typeof k === "string" && k.length > 0))].sort()
           : undefined;
-        const baseSqlOptions = (chunkInsertIds: readonly string[]): WarehouseErasureSqlOptions | undefined => {
-          if (!input.keepOtherPeople && chunkInsertIds.length === 0 && input.maxEventTrust === undefined) return undefined;
+        const baseSqlOptions = (chunkInsertIds: readonly string[], chunkServerInsertIds: readonly string[]): WarehouseErasureSqlOptions | undefined => {
+          if (!input.keepOtherPeople && chunkInsertIds.length === 0 && chunkServerInsertIds.length === 0 && input.maxEventTrust === undefined) return undefined;
           return {
             ...(chunkInsertIds.length > 0 ? { insertIds: chunkInsertIds } : {}),
+            ...(chunkServerInsertIds.length > 0 ? { serverInsertIds: chunkServerInsertIds } : {}),
             ...(input.keepOtherPeople ? { keepOtherPeople: true, allowedPersonKeys } : {}),
             ...(input.maxEventTrust !== undefined ? { maxEventTrust: input.maxEventTrust } : {}),
           };
@@ -199,25 +202,33 @@ function executorSink<C extends z.ZodType>(sink: WarehouseErasureSinkType, schem
           pollIntervalMs: opts.pollIntervalMs ?? 1_000, maxPolls: opts.maxPolls ?? 10, timeoutMs: opts.timeoutMs ?? 60_000, lookup: opts.lookup,
           credentials: opts.credentials, secret: (v) => { if (v) secrets.push(v); }, requestedAt: now(),
         };
-        const chunks: { eventIds: string[]; insertIds: string[] }[] = [];
-        for (let offset = 0; offset < insertIds.length; offset += MAX_EVENT_IDS_PER_STATEMENT) {
-          chunks.push({ insertIds: insertIds.slice(offset, offset + MAX_EVENT_IDS_PER_STATEMENT), eventIds: [] });
-        }
-        for (let offset = 0; offset < eventIds.length; offset += MAX_EVENT_IDS_PER_STATEMENT) {
-          const slice = eventIds.slice(offset, offset + MAX_EVENT_IDS_PER_STATEMENT);
-          const first = chunks[0];
-          if (offset === 0 && first && first.eventIds.length === 0 && first.insertIds.length + slice.length <= MAX_EVENT_IDS_PER_STATEMENT) {
-            first.eventIds = slice;
-          } else {
-            chunks.push({ insertIds: [], eventIds: slice });
+        type Chunk = { insertIds: string[]; serverInsertIds: string[]; eventIds: string[] };
+        const chunks: Chunk[] = [];
+        const pushSlices = (field: keyof Chunk, list: readonly string[]) => {
+          for (let offset = 0; offset < list.length; offset += MAX_EVENT_IDS_PER_STATEMENT) {
+            const slice = list.slice(offset, offset + MAX_EVENT_IDS_PER_STATEMENT);
+            const last = chunks[chunks.length - 1];
+            if (
+              offset === 0 &&
+              last &&
+              last[field].length === 0 &&
+              last.insertIds.length + last.serverInsertIds.length + last.eventIds.length + slice.length <= MAX_EVENT_IDS_PER_STATEMENT
+            ) {
+              last[field] = slice;
+            } else {
+              chunks.push({ insertIds: [], serverInsertIds: [], eventIds: [], [field]: slice });
+            }
           }
-        }
-        if (chunks.length === 0) chunks.push({ insertIds: [], eventIds: [] });
+        };
+        pushSlices("insertIds", insertIds);
+        pushSlices("serverInsertIds", serverInsertIds);
+        pushSlices("eventIds", eventIds);
+        if (chunks.length === 0) chunks.push({ insertIds: [], serverInsertIds: [], eventIds: [] });
         // Built before any DELETE runs, so a receipt that does not verify stops the erasure before it starts.
-        const whole = chunks.length > 1 ? def.receipt(config, input.workspaceId, keys, eventIds, runCtx.requestedAt, input.receivedBefore, baseSqlOptions(insertIds)) : undefined;
+        const whole = chunks.length > 1 ? def.receipt(config, input.workspaceId, keys, eventIds, runCtx.requestedAt, input.receivedBefore, baseSqlOptions(insertIds, serverInsertIds)) : undefined;
         const runs: Executed[] = [];
         for (const [i, chunk] of chunks.entries()) {
-          runs.push(await def.execute(config, input.workspaceId, i === 0 ? keys : [], chunk.eventIds, runCtx, input.receivedBefore, baseSqlOptions(chunk.insertIds)));
+          runs.push(await def.execute(config, input.workspaceId, i === 0 ? keys : [], chunk.eventIds, runCtx, input.receivedBefore, baseSqlOptions(chunk.insertIds, chunk.serverInsertIds)));
         }
         const done = whole ? chunked(whole, runs) : runs[0]!;
         await opts.onReceipt?.({ sink, destinationId: opts.destinationId, ...done, executedAt: now().toISOString() });
@@ -509,7 +520,7 @@ export function createDatabricksErasureSink(opts: DatabricksErasureSinkOptions):
 export type WarehouseErasureDestination = { id: string; type: string; config: unknown; credentialRef?: string | null };
 export type WarehouseErasureOutcome = { ok: boolean; error?: string; receipt?: WarehouseErasureExecutionReceipt };
 export type WorkspaceWarehouseErasureRunnerDeps = WarehouseErasureRuntime & { credentials: CredentialSource };
-export type WorkspaceWarehouseErasureInput = { workspaceId: string; destinations: readonly WarehouseErasureDestination[]; personKeys: string[]; eventIds?: string[]; insertIds?: string[]; allowedPersonKeys?: string[]; maxEventTrust?: number; receivedBefore?: Date; keepOtherPeople?: boolean };
+export type WorkspaceWarehouseErasureInput = { workspaceId: string; destinations: readonly WarehouseErasureDestination[]; personKeys: string[]; eventIds?: string[]; insertIds?: string[]; serverInsertIds?: string[]; allowedPersonKeys?: string[]; maxEventTrust?: number; receivedBefore?: Date; keepOtherPeople?: boolean };
 
 type Executor = { credentialKeys: readonly string[]; create: (opts: ExecutorOptions<z.ZodType>) => ErasureSink };
 
@@ -551,6 +562,7 @@ export function createWorkspaceWarehouseErasureRunner(deps: WorkspaceWarehouseEr
           personKeys: input.personKeys,
           eventIds: input.eventIds ?? [],
           ...(input.insertIds?.length ? { insertIds: input.insertIds } : {}),
+          ...(input.serverInsertIds?.length ? { serverInsertIds: input.serverInsertIds } : {}),
           ...(input.allowedPersonKeys ? { allowedPersonKeys: input.allowedPersonKeys } : {}),
           ...(input.maxEventTrust !== undefined ? { maxEventTrust: input.maxEventTrust } : {}),
           ...(input.receivedBefore ? { receivedBefore: input.receivedBefore } : {}),

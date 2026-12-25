@@ -216,7 +216,7 @@ export function mapWarehouseRow(event: ArchwayEvent, now: Date): MapResult {
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Erasure receipts
 
-/** Optional provenance & shared-browser guards applied to explicit `insertIds` / `eventIds` warehouse DELETE clauses. */
+/** Optional provenance & shared-browser guards applied to explicit `insertIds` / `serverInsertIds` / `eventIds` warehouse DELETE clauses. */
 export type WarehouseErasureSqlOptions = {
   /**
    * Provenance-bound warehouse `insert_id` digests (`sha256(workspace_id:source:event_id:trust)`) for rows deleted in Postgres.
@@ -224,13 +224,19 @@ export type WarehouseErasureSqlOptions = {
    */
   insertIds?: readonly string[];
   /**
-   * When true, explicit `insertIds` / `eventIds` matches are constrained so they never delete rows belonging to another
-   * person (enforcing `person_key_hashes ⊆ allowedPersonKeys`, and `trust < 2` on bare `eventIds`).
+   * Provenance-bound warehouse `insert_id` digests (`sha256(workspace_id:source:event_id:trust)`) for authenticated server
+   * rows (`trust >= 2`) deleted in Postgres, guarded independently with `trust >= 2` so mixing server and browser targets
+   * never weakens the explicit `trust < 2` guard on browser `insertIds`.
+   */
+  serverInsertIds?: readonly string[];
+  /**
+   * When true, explicit `insertIds` / `serverInsertIds` / `eventIds` matches are constrained so they never delete rows belonging to another
+   * person (enforcing `person_key_hashes ⊆ allowedPersonKeys`, `trust < 2` on browser/bare IDs, and `trust >= 2` on server IDs).
    */
   keepOtherPeople?: boolean;
   /**
    * Full set of person keys (the subject's non-browser keys plus erased browser `iid:` keys) permitted on rows deleted by
-   * explicit `insertIds` / `eventIds` under `keepOtherPeople`.
+   * explicit `insertIds` / `serverInsertIds` / `eventIds` under `keepOtherPeople`.
    */
   allowedPersonKeys?: readonly string[];
   /**
