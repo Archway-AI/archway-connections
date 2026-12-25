@@ -148,7 +148,10 @@ export function bigQueryErasureSql(
   const target = bigQueryTable(projectId, datasetId, tableId);
   const cleanEventIds = erasureEventIds(eventIdList);
   const cleanInsertIds = erasureInsertIds(options?.insertIds);
-  const hasExplicit = cleanEventIds.length > 0 || cleanInsertIds.length > 0;
+  const cleanInsertIdSet = new Set(cleanInsertIds);
+  const cleanServerInsertIds = erasureInsertIds(options?.serverInsertIds).filter((id) => !cleanInsertIdSet.has(id));
+  const allReceiptInsertIds = [...new Set([...cleanInsertIds, ...cleanServerInsertIds])].sort();
+  const hasExplicit = cleanEventIds.length > 0 || cleanInsertIds.length > 0 || cleanServerInsertIds.length > 0;
   const hashes = erasureHashes(workspaceId, personKeyList, hasExplicit);
   const keepOtherPeople = Boolean(options?.keepOtherPeople);
   const browserOnly = options?.maxEventTrust !== undefined && options.maxEventTrust < 2;
@@ -177,6 +180,13 @@ export function bigQueryErasureSql(
       ownershipClause,
     ])
     : undefined;
+  const serverInsertClause = cleanServerInsertIds.length > 0
+    ? wrapGuards("insert_id IN UNNEST(@server_insert_ids)", [
+      receivedBefore ? "occurred_at <= @received_before" : undefined,
+      "trust >= 2",
+      ownershipClause,
+    ])
+    : undefined;
   const eventClause = cleanEventIds.length > 0
     ? wrapGuards("event_id IN UNNEST(@event_ids)", [
       receivedBefore ? "occurred_at <= @received_before" : undefined,
@@ -184,7 +194,7 @@ export function bigQueryErasureSql(
       ownershipClause,
     ])
     : undefined;
-  const clauses = [hashClause, insertClause, eventClause].filter((c): c is string => Boolean(c));
+  const clauses = [hashClause, insertClause, serverInsertClause, eventClause].filter((c): c is string => Boolean(c));
   const predicate = clauses.length > 1 ? `(${clauses.join(" OR ")})` : clauses[0]!;
   const sql = `DELETE FROM ${target} WHERE workspace_id = @workspace_id AND ${predicate}`;
   const params: BigQueryQueryParameter[] = [
@@ -197,6 +207,9 @@ export function bigQueryErasureSql(
       : []),
     ...(cleanInsertIds.length > 0
       ? [{ name: "insert_ids", parameterType: { type: "ARRAY" as const, arrayType: { type: "STRING" as const } }, parameterValue: { arrayValues: cleanInsertIds.map((value) => ({ value })) } }]
+      : []),
+    ...(cleanServerInsertIds.length > 0
+      ? [{ name: "server_insert_ids", parameterType: { type: "ARRAY" as const, arrayType: { type: "STRING" as const } }, parameterValue: { arrayValues: cleanServerInsertIds.map((value) => ({ value })) } }]
       : []),
     ...(cleanEventIds.length > 0
       ? [{ name: "event_ids", parameterType: { type: "ARRAY" as const, arrayType: { type: "STRING" as const } }, parameterValue: { arrayValues: cleanEventIds.map((value) => ({ value })) } }]
@@ -214,7 +227,7 @@ export function bigQueryErasureSql(
       target: `${projectId}.${datasetId}.${tableId}`,
       personKeyHashes: hashes,
       ...(cleanEventIds.length > 0 ? { eventIdHashes: erasureEventIdHashes(workspaceId, cleanEventIds) } : {}),
-      ...(cleanInsertIds.length > 0 ? { insertIds: cleanInsertIds } : {}),
+      ...(allReceiptInsertIds.length > 0 ? { insertIds: allReceiptInsertIds } : {}),
       ...(receivedBefore ? { receivedBefore } : {}),
       sql,
       requestedAt,

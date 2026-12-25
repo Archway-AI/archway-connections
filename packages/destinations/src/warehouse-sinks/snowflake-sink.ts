@@ -170,7 +170,10 @@ export function snowflakeErasureSql(
   const target = snowflakeTable(database, schema, table);
   const cleanEventIds = erasureEventIds(eventIdList);
   const cleanInsertIds = erasureInsertIds(options?.insertIds);
-  const hasExplicit = cleanEventIds.length > 0 || cleanInsertIds.length > 0;
+  const cleanInsertIdSet = new Set(cleanInsertIds);
+  const cleanServerInsertIds = erasureInsertIds(options?.serverInsertIds).filter((id) => !cleanInsertIdSet.has(id));
+  const allReceiptInsertIds = [...new Set([...cleanInsertIds, ...cleanServerInsertIds])].sort();
+  const hasExplicit = cleanEventIds.length > 0 || cleanInsertIds.length > 0 || cleanServerInsertIds.length > 0;
   const hashes = erasureHashes(workspaceId, personKeyList, hasExplicit);
   const keepOtherPeople = Boolean(options?.keepOtherPeople);
   const browserOnly = options?.maxEventTrust !== undefined && options.maxEventTrust < 2;
@@ -215,6 +218,17 @@ export function snowflakeErasureSql(
       ownershipClause,
     ]);
   }
+  let serverInsertClause: string | undefined;
+  if (cleanServerInsertIds.length > 0) {
+    bind(JSON.stringify(cleanServerInsertIds));
+    if (cutoffIso) bind(cutoffIso);
+    if (keepOtherPeople && allowedJson) bind(allowedJson);
+    serverInsertClause = wrapGuards("ARRAY_CONTAINS(insert_id::VARIANT, PARSE_JSON(?)::ARRAY)", [
+      cutoffIso ? "occurred_at <= TO_TIMESTAMP_TZ(?)" : undefined,
+      "trust >= 2",
+      ownershipClause,
+    ]);
+  }
   let eventClause: string | undefined;
   if (cleanEventIds.length > 0) {
     bind(JSON.stringify(cleanEventIds));
@@ -226,7 +240,7 @@ export function snowflakeErasureSql(
       ownershipClause,
     ]);
   }
-  const clauses = [hashClause, insertClause, eventClause].filter((c): c is string => Boolean(c));
+  const clauses = [hashClause, insertClause, serverInsertClause, eventClause].filter((c): c is string => Boolean(c));
   const predicate = clauses.length > 1 ? `(${clauses.join(" OR ")})` : clauses[0]!;
   const sql = `DELETE FROM ${target} WHERE workspace_id = ? AND ${predicate}`;
   return {
@@ -238,7 +252,7 @@ export function snowflakeErasureSql(
       target,
       personKeyHashes: hashes,
       ...(cleanEventIds.length > 0 ? { eventIdHashes: erasureEventIdHashes(workspaceId, cleanEventIds) } : {}),
-      ...(cleanInsertIds.length > 0 ? { insertIds: cleanInsertIds } : {}),
+      ...(allReceiptInsertIds.length > 0 ? { insertIds: allReceiptInsertIds } : {}),
       ...(receivedBefore ? { receivedBefore } : {}),
       sql,
       requestedAt,
