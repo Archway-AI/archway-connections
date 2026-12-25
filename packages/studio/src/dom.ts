@@ -82,6 +82,28 @@ export function button(label: string, onClick: () => void, attrs: Attrs = {}): H
   return el("button", { type: "button", ...attrs, on: { click: onClick } }, label);
 }
 
+/** A ghost button for inside a clickable table row: its click does not also select the row. */
+export function actionButton(label: string, onClick: () => void, ariaLabel?: string, attrs: Attrs = {}): HTMLButtonElement {
+  return el("button", { type: "button", class: "ghost", ...(ariaLabel ? { "aria-label": ariaLabel } : {}), ...attrs, on: { click: (ev: Event) => { ev.stopPropagation(); onClick(); } } }, label);
+}
+
+/** Saves text as a file through a temporary object URL, revoked right after the click. */
+export function downloadText(filename: string, text: string, mime = "text/csv"): void {
+  const url = URL.createObjectURL(new Blob([text], { type: `${mime};charset=utf-8` }));
+  const link = el("a", { download: filename });
+  link.href = url;
+  link.hidden = true;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+/** A file name safe on every platform. */
+export function safeFileName(name: string, fallback: string): string {
+  return name.trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || fallback;
+}
+
 /** A table whose cells are text or nodes. Rows may be clickable. */
 export function table(headers: readonly string[], rows: readonly { readonly cells: readonly Child[]; readonly onSelect?: () => void; readonly selected?: boolean }[]): HTMLElement {
   return el("div", { class: "scroll" },
@@ -93,6 +115,7 @@ export function table(headers: readonly string[], rows: readonly { readonly cell
           const pick = r.onSelect;
           tr.addEventListener("click", pick);
           tr.addEventListener("keydown", (ev) => {
+            if (ev.target !== tr) return;
             if ((ev as KeyboardEvent).key === "Enter" || (ev as KeyboardEvent).key === " ") {
               ev.preventDefault();
               pick();

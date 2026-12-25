@@ -10,6 +10,9 @@ import { destinationsView } from "./views/destinations.ts";
 import { governanceView } from "./views/governance.ts";
 import { inspectorView } from "./views/inspector.ts";
 import { journeysView } from "./views/journeys.ts";
+import { metricsView } from "./views/metrics.ts";
+import { objectsView } from "./views/objects.ts";
+import { suppressionsView } from "./views/suppressions.ts";
 import { isStudioTab, STUDIO_TAB_LABELS, STUDIO_TABS } from "./tabs.ts";
 import type { StudioTab } from "./tabs.ts";
 
@@ -31,6 +34,9 @@ const VIEWS: Readonly<Record<StudioTab, (ctx: ViewContext) => HTMLElement>> = {
   governance: governanceView,
   audiences: audiencesView,
   journeys: journeysView,
+  objects: objectsView,
+  suppressions: suppressionsView,
+  metrics: metricsView,
 };
 
 export function readConfig(doc: Document): StudioClientConfig {
@@ -116,7 +122,7 @@ export function boot(): void {
     for (const b of Array.from(nav.children)) b.setAttribute("aria-selected", String(b.getAttribute("data-tab") === next));
     status("");
     const current = session;
-    const ctx: ViewContext = { api: current.api, status, fail, onDispose: (fn) => current.disposers.push(fn) };
+    const ctx: ViewContext = { api: current.api, status, fail, onDispose: (fn) => current.disposers.push(fn), open: (target) => show(target) };
     replace(viewBox, VIEWS[next](ctx));
   };
   for (const name of STUDIO_TABS) {
@@ -180,8 +186,8 @@ export function boot(): void {
     return el("div", { class: "split" }, form,
       el("aside", { class: "card soft stack" },
         el("h2", undefined, "Connections Studio"),
-        el("p", undefined, "Inspect live events and orders, run destination dry runs and replays, set purchase and refund amounts, govern tracking plans and consent, build audiences, and simulate journeys."),
-        el("p", { class: "muted" }, "An admin key gives full access to this workspace. A Console session maps owner and admin to operator, and member and viewer to read-only.")));
+        el("p", undefined, "Inspect live events and orders, run destination dry runs and replays, set purchase and refund amounts, govern tracking plans and consent, build and export audiences, import profiles from CSV, run cohort syncs, manage custom objects and suppressions, explore event metrics, and simulate journeys."),
+        el("p", { class: "muted" }, "An admin key gives full access to this workspace. A Console session maps owner and admin to operator, and member and viewer to read-only. Read-only roles can look but the server refuses their changes.")));
   }
 
   const signOut = button("Disconnect", () => disconnect("Disconnected. The credential was cleared."), { class: "ghost" });
