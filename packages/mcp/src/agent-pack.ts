@@ -111,6 +111,7 @@ export const KNOWN_CONNECTIONS_MCP_TOOLS: ReadonlySet<string> = new Set([
   "connections_reconciliation_report",
   "connections_google_ads_diagnostics",
   "connections_links_attribution_report",
+  "connections_creator_credit_report",
   "connections_dry_run_transform",
   "cdp_journey_lift",
   "cdp_evaluate_predictive_triggers",

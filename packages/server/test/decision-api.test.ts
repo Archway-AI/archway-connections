@@ -62,7 +62,10 @@ describe("migration 0028_cdp_identities_lower_uuid_idx", () => {
     assert.equal(e28.when, 1798344000000);
     assert.ok(e28.when > e27.when);
     assert.ok(e29.when > e28.when);
-    assert.equal(JOURNAL.entries.at(-1)?.tag, e29.tag);
+    const e30 = JOURNAL.entries.find((e) => e.tag === "0030_creator_codes");
+    assert.ok(e30);
+    assert.ok(e30.when > e29.when);
+    assert.equal(JOURNAL.entries.at(-1)?.tag, e30.tag);
   });
 
   it("creates the indexes on a fresh CDP database and on upgrade from main's 0027_cdp_campaigns_parity, keeping every RLS table FORCE RLS", async (ctx) => {

@@ -54,6 +54,7 @@ import { mountLiftRoutes } from "./cdp/lift-routes.ts";
 import { mountPublicProfileDecisionRoute } from "./cdp/decision-routes.ts";
 import { mountAdminLinkRoutes, mountPubLinkRoutes, mountPublicLinkRoutes } from "./links/routes.ts";
 import { mountLinkAttributionRoutes } from "./links/attribution-loop-routes.ts";
+import { mountCreatorRoutes } from "./creators/routes.ts";
 import { mountReconciliationRoutes } from "./admin/reconciliation-routes.ts";
 import { mountComplianceRoutes } from "./compliance/routes.ts";
 import { governAdminMutation, mountGovernanceRoutes, resolveGovernanceBridge, setRequestGovernanceActor, setRequestGovernanceBridge } from "./governance/routes.ts";
@@ -2696,6 +2697,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
 
   mountLinkAttributionRoutes(admin, deps, workspaceOf);
   mountAdminLinkRoutes(admin, deps, workspaceOf);
+  mountCreatorRoutes(admin, deps, workspaceOf);
   mountReconciliationRoutes(admin, deps, workspaceOf);
   mountComplianceRoutes(admin, deps, workspaceOf);
   mountGovernanceRoutes(admin, deps, workspaceOf, helpers.governanceBridge, getGovernanceActor);

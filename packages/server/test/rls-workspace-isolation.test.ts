@@ -101,7 +101,7 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
     const core = await queryCoreTables();
     assert.ok(core.rows.length >= 30, `expected at least 30 core tables, got ${core.rows.length}`);
     const coreTableNames = new Set(core.rows.map((r) => r.tablename));
-    for (const coreTable of ["order_attribution", "attribution_refusals", "attribution_links", "compliance_erasure_certificates", "compliance_erasure_fanout"]) {
+    for (const coreTable of ["order_attribution", "attribution_refusals", "attribution_links", "compliance_erasure_certificates", "compliance_erasure_fanout", "creators", "creator_codes"]) {
       assert.ok(coreTableNames.has(coreTable), `expected ${coreTable} in core tables`);
     }
     for (const row of core.rows) {
@@ -445,6 +445,16 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
         [wsA, wsB],
       );
       await t.pool.query(
+        `INSERT INTO creators (id, workspace_id, key, name)
+         VALUES ('0190a0b0-0000-7000-8000-00000000c0a1', $1, 'maker', 'Maker A'), ('0190a0b0-0000-7000-8000-00000000c0b1', $2, 'maker', 'Maker B')`,
+        [wsA, wsB],
+      );
+      await t.pool.query(
+        `INSERT INTO creator_codes (workspace_id, creator_id, code, starts_at)
+         VALUES ($1, '0190a0b0-0000-7000-8000-00000000c0a1', 'CODE-A', now()), ($2, '0190a0b0-0000-7000-8000-00000000c0b1', 'CODE-B', now())`,
+        [wsA, wsB],
+      );
+      await t.pool.query(
         "INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES ($1, $2), ($3, $4)",
         [wsA, profA, wsB, profB],
       );
@@ -519,6 +529,8 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
           "attribution_links",
           "compliance_erasure_certificates",
           "compliance_erasure_fanout",
+          "creators",
+          "creator_codes",
           "cdp_profiles",
           "cdp_consent_ledger",
           "cdp_split_grants",
@@ -569,6 +581,14 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
       await assert.rejects(
         runtimeConn.db.execute(sql`INSERT INTO compliance_erasure_certificates (id, workspace_id, erasure_receipt_id, seq, prev_chain_hash, certificate_hash, signature_hmac, certificate_json)
           VALUES (${randomUUID()}, ${wsA}, ${receiptA}, 99, ${"0".repeat(64)}, ${"1".repeat(64)}, ${"2".repeat(64)}, '{}'::jsonb)`),
+        isRlsViolation,
+      );
+      await assert.rejects(
+        runtimeConn.db.execute(sql`INSERT INTO creators (workspace_id, key, name) VALUES (${wsA}, 'unscoped', 'Unscoped')`),
+        isRlsViolation,
+      );
+      await assert.rejects(
+        runtimeConn.db.execute(sql`INSERT INTO creator_codes (workspace_id, creator_id, code, starts_at) VALUES (${wsA}, '0190a0b0-0000-7000-8000-00000000c0a1', 'UNSCOPED', now())`),
         isRlsViolation,
       );
     });
@@ -661,6 +681,11 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
 
         const attrLinkRows = await tx.execute<{ anchor_hash: string }>(sql`SELECT anchor_hash FROM attribution_links`);
         assert.deepEqual(attrLinkRows.rows.map((r) => r.anchor_hash), ["oh-a"]);
+
+        const creatorRows = await tx.execute<{ name: string }>(sql`SELECT name FROM creators`);
+        assert.deepEqual(creatorRows.rows.map((r) => r.name), ["Maker A"]);
+        const creatorCodeRows = await tx.execute<{ code: string }>(sql`SELECT code FROM creator_codes`);
+        assert.deepEqual(creatorCodeRows.rows.map((r) => r.code), ["CODE-A"]);
 
         const cdpSplitRows = await tx.execute<{ consent_id: string }>(sql`SELECT consent_id FROM cdp_split_grants`);
         assert.deepEqual(cdpSplitRows.rows.map((r) => r.consent_id), [consentA]);

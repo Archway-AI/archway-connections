@@ -470,6 +470,54 @@ describe("growth packs, governance routes and the links attribution loop on Post
     assert.equal(afterErasure.totals.attributed_net_revenue_minor, 0);
   });
 
+  it("a refund that arrives from the engine and from the shopify webhook source counts once", async () => {
+    clock = at("12:10");
+    const secret = "webhook-signing-secret-0123456789abcdef";
+    const source = await t.call("POST", `/admin/v1/workspaces/${w.slug}/sources`, { admin: true, body: { kind: "shopify", name: "shop-webhooks", hmac_secret: secret, default_consent_scope: "analytics" } });
+    assert.equal(source.status, 201, source.text);
+    const send = async (path: string, topic: string, body: Record<string, unknown>, key: string) => {
+      const raw = JSON.stringify(body);
+      const r = await t.call("POST", path, { raw, headers: { "x-shopify-topic": topic, "x-shopify-shop-domain": `${w.slug}.example.com`, "x-shopify-hmac-sha256": signShopifyBody(raw, key), "x-shopify-webhook-id": `wh_${Math.random().toString(36).slice(2)}` } });
+      assert.equal(r.status, 202, r.text);
+      assert.equal(r.json.status, "accepted", r.text);
+    };
+    const before = (await report()).totals;
+    const order = (id: string) => send("/v1/sources/engine", "orders/paid", {
+      id, currency: "USD", totalMinor: "5000", processed_at: "2026-12-06T12:00:00Z",
+      note_attributes: [{ name: "__archway_consent", value: "marketing" }, { name: "__archway_cid", value: "v_loop_f" }, { name: "__archway_touches", value: JSON.stringify({ v: 1, items: [{ ts: "2026-12-06T11:00:00Z", dir: 0, lp: "/", us: "qr", um: "print", uc: "spring_drop", ux: "spring-qr" }] }) }],
+    }, w.engineSecret);
+    await order("9101");
+    const refund = { id: "re_9101", order_id: "9101", processed_at: "2026-12-06T12:05:00Z", transactions: [{ kind: "refund", status: "success", amount: "12.00", currency: "USD" }] };
+    await send("/v1/sources/engine", "refunds/create", refund, w.engineSecret);
+    await send(`/v1/sources/webhooks/shopify/${source.json.id}`, "refunds/create", refund, secret);
+    const copies = await t.db.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM events WHERE workspace_id = ${w.workspaceId}::uuid AND event_name = 'refund' AND payload -> 'properties' ->> 'refund_id' = 're_9101'`);
+    assert.equal(copies.rows[0]!.n, 2, "each source stored its own copy of the one refund");
+    const after = (await report()).totals;
+    assert.deepEqual(
+      [after.attributed_orders - before.attributed_orders, after.attributed_gross_revenue_minor - before.attributed_gross_revenue_minor, after.attributed_refunds_minor - before.attributed_refunds_minor, after.attributed_net_revenue_minor - before.attributed_net_revenue_minor],
+      [1, 5000, 1200, 3800],
+    );
+
+    // A server can send the same refund under the engine's event id and leave out its refund_id. The id is then read from the event id.
+    const direct = await t.call("POST", "/v1/track", { key: w.writeKey, body: {
+      event_id: "refund_9101_re_9101", event_name: "refund", source: "server", occurred_at: "2026-12-06T12:05:00Z", identity: { instance_id: "v_loop_f" }, consent: { scope: "marketing" },
+      properties: { order_id: "9101", refund_minor: 1200, value_minor: 1200, currency: "USD" },
+    } });
+    assert.equal(direct.json.accepted, 1, direct.text);
+    const trusted = await t.db.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM events WHERE workspace_id = ${w.workspaceId}::uuid AND event_id = 'refund_9101_re_9101' AND trust >= 2`);
+    assert.equal(trusted.rows[0]!.n, 2);
+    assert.equal((await report()).totals.attributed_refunds_minor, after.attributed_refunds_minor);
+
+    // One source sends the running total of an order and the other the amount of each refund. Neither figure is lost: 500 + 300 is refunded.
+    await order("9102");
+    const hook = (id: string, amount: string) => send(`/v1/sources/webhooks/shopify/${source.json.id}`, "refunds/create",
+      { id, order_id: "9102", processed_at: "2026-12-06T12:06:00Z", transactions: [{ kind: "refund", status: "success", amount, currency: "USD" }] }, secret);
+    await send("/v1/sources/engine", "refunds/create", { order_id: "9102", refundId: "re_a", refundedMinor: "500", currency: "USD", processed_at: "2026-12-06T12:06:00Z" }, w.engineSecret);
+    await hook("re_a", "5.00");
+    await hook("re_b", "3.00");
+    assert.equal((await report()).totals.attributed_refunds_minor - after.attributed_refunds_minor, 800);
+  });
+
   it("the route validates its query and must be mounted before the links module's `/links/:id`", async () => {
     for (const q of ["days=0", "days=366", "days=abc", "currency=US", "currency=EURO"]) assert.equal((await get(`/workspaces/${w.slug}/links/attribution?${q}`)).status, 400, q);
     assert.equal((await get("/workspaces/nope/links/attribution")).status, 404);

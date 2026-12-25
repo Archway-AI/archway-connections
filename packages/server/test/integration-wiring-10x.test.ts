@@ -131,7 +131,7 @@ describe("Connections 10x integrated app wiring", () => {
     assert.equal(plan.json.plan.dialect, "postgres");
   });
 
-  it("exposes SDK post-consent transforms, 109 MCP tools, and verified committed agent-pack", async () => {
+  it("exposes SDK post-consent transforms, 110 MCP tools, and verified committed agent-pack", async () => {
     const parsed = parseEvent({
       event_id: "evt_wire_1",
       event_name: "page_view",
@@ -157,7 +157,7 @@ describe("Connections 10x integrated app wiring", () => {
     assert.equal("email" in transformed.result.event.properties, false, "post-transform consent re-gate must strip email under unknown consent");
 
     const tools = createConnectionsTools();
-    assert.equal(tools.size, 109);
+    assert.equal(tools.size, 110);
     assert.equal(tools.get("connections_import_segment_plan")?.annotations.readOnlyHint, true);
     assert.equal(tools.get("connections_shadow_parity_report")?.annotations.readOnlyHint, true);
     assert.equal(tools.get("connections_dual_run_parity_diff")?.annotations.readOnlyHint, true);
