@@ -1,5 +1,5 @@
 import { createHash, createHmac } from "node:crypto";
-import { bytes, fresh, header, id, isoFromMillis, isoFromSeconds, isoFromText, object, parseJson, props, sameText, text, traits } from "./internal.ts";
+import { bytes, fresh, header, id, looseTime, object, parseJson, props, sameText, text, traits } from "./internal.ts";
 import type { Obj } from "./internal.ts";
 import type { ConnectorMapInput, ConnectorMapResult, ConnectorMappedEvent, ConnectorPropertyValue, ConnectorVerifyInput, ConnectorVerifyResult, SourceConnectorSpec } from "./types.ts";
 import { CONNECTOR_TOLERANCE_SEC } from "./types.ts";
@@ -53,13 +53,6 @@ export const ATTENTIVE_SOURCE_CONNECTOR: SourceConnectorSpec = {
   signature: { scheme: "attentive_hmac_sha256", headers: ["x-attentive-hmac-sha256"], encoding: "hex", timestamp: "payload", toleranceSec: CONNECTOR_TOLERANCE_SEC },
   events: ROUTES.map((r) => ({ topic: r.topic, eventName: r.eventName, type: "track" as const, description: r.description })),
   consent: ["email_marketing", "sms_marketing"],
-};
-
-/** Digits at or above 1e11 are milliseconds (1973 as ms, year 5138 as seconds). Below that they are seconds. Text is ISO 8601. */
-const looseTime = (v: unknown): string | undefined => {
-  const n = typeof v === "string" && /^\d{1,15}$/.test(v.trim()) ? Number(v.trim()) : v;
-  if (typeof n === "number") return n >= 1e11 ? isoFromMillis(n) : isoFromSeconds(n);
-  return isoFromText(v);
 };
 
 /**

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { PieChart, RefreshCw } from "lucide-react";
+import { Download, PieChart, RefreshCw } from "lucide-react";
 import {
   Badge,
   Button,
@@ -21,9 +21,15 @@ import { StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import { formatCount, formatRelativeTime, formatTimestamp } from "../../lib/format.ts";
 import type { AudiencesResponse } from "../../lib/types.ts";
+import { downloadStudioCsv, errorText, useStudioWriteAccess } from "../../lib/cdp-write-client.ts";
+import { CohortSyncsPanel } from "./CohortSyncsPanel.tsx";
+import { ErrorAlert, WriteButton } from "./write-ui.tsx";
 
 export default function AudiencesPage() {
-  const { fetchJson } = useStudio();
+  const { fetchJson, activeWorkspaceId } = useStudio();
+  const access = useStudioWriteAccess();
+  const [exportingId, setExportingId] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState("audiences");
   const [data, setData] = useState<AudiencesResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -45,6 +51,36 @@ export default function AudiencesPage() {
   useEffect(() => {
     void loadAudiences();
   }, [loadAudiences]);
+
+  const exportCsv = async (kind: "audience_id" | "list_id", id: string) => {
+    setExportingId(id);
+    setExportError(null);
+    try {
+      await downloadStudioCsv(
+        `/api/studio/profiles/export?${kind}=${encodeURIComponent(id)}`,
+        activeWorkspaceId,
+      );
+    } catch (err) {
+      setExportError(errorText(err, "Export failed."));
+    } finally {
+      setExportingId(null);
+    }
+  };
+
+  const exportButton = (kind: "audience_id" | "list_id", id: string, name: string) => (
+    <WriteButton
+      canWrite={access.canWrite}
+      variant="ghost"
+      size="sm"
+      className="gap-1"
+      disabled={exportingId === id}
+      aria-label={`Export ${name} as CSV`}
+      onClick={() => void exportCsv(kind, id)}
+    >
+      <Download className="size-3.5" aria-hidden="true" />
+      <span>{exportingId === id ? "Exporting…" : "Export CSV"}</span>
+    </WriteButton>
+  );
 
   if (data?.cdpDisabled) {
     return (
@@ -72,7 +108,7 @@ export default function AudiencesPage() {
           <TabsTrigger value="journeys">
             Journeys ({formatCount(data?.journeys.length ?? 0)})
           </TabsTrigger>
-          <TabsTrigger value="outbox">Cohort sync outbox</TabsTrigger>
+          <TabsTrigger value="outbox">Cohort syncs</TabsTrigger>
         </TabsList>
         <Button
           variant="secondary"
@@ -85,6 +121,8 @@ export default function AudiencesPage() {
           <span>Refresh</span>
         </Button>
       </div>
+
+      <ErrorAlert message={exportError} />
 
       {error ? (
         <div
@@ -111,14 +149,15 @@ export default function AudiencesPage() {
               />
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[38rem] text-left text-xs">
+                <table className="w-full min-w-[42rem] text-left text-xs">
                   <thead>
                     <tr className="border-b border-ds-line text-ds-muted">
                       <th className="py-2 pr-3 font-medium">Audience</th>
                       <th className="py-2 pr-3 font-medium">Portability tier</th>
                       <th className="py-2 pr-3 font-medium">Graph status</th>
                       <th className="py-2 pr-3 text-right font-medium">Holdout</th>
-                      <th className="py-2 text-right font-medium">Updated</th>
+                      <th className="py-2 pr-3 text-right font-medium">Updated</th>
+                      <th className="py-2 text-right font-medium">Export</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-ds-line-soft">
@@ -141,8 +180,11 @@ export default function AudiencesPage() {
                         <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">
                           {aud.holdout_pct > 0 ? `${aud.holdout_pct}%` : "-"}
                         </td>
-                        <td className="aui-num py-2.5 text-right text-ds-muted">
+                        <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">
                           {formatRelativeTime(aud.updated_at)}
+                        </td>
+                        <td className="py-2.5 text-right">
+                          {exportButton("audience_id", aud.audience_id, aud.name)}
                         </td>
                       </tr>
                     ))}
@@ -170,12 +212,13 @@ export default function AudiencesPage() {
               />
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[34rem] text-left text-xs">
+                <table className="w-full min-w-[38rem] text-left text-xs">
                   <thead>
                     <tr className="border-b border-ds-line text-ds-muted">
                       <th className="py-2 pr-3 font-medium">List name</th>
                       <th className="py-2 pr-3 font-medium">Description</th>
-                      <th className="py-2 text-right font-medium">Updated</th>
+                      <th className="py-2 pr-3 text-right font-medium">Updated</th>
+                      <th className="py-2 text-right font-medium">Export</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-ds-line-soft">
@@ -188,8 +231,11 @@ export default function AudiencesPage() {
                           </div>
                         </td>
                         <td className="py-2.5 pr-3 text-ds-muted">{list.description || "-"}</td>
-                        <td className="aui-num py-2.5 text-right text-ds-muted">
+                        <td className="aui-num py-2.5 pr-3 text-right text-ds-muted">
                           {formatRelativeTime(list.updated_at)}
+                        </td>
+                        <td className="py-2.5 text-right">
+                          {exportButton("list_id", list.list_id, list.name)}
                         </td>
                       </tr>
                     ))}
@@ -259,6 +305,8 @@ export default function AudiencesPage() {
       </TabsContent>
 
       <TabsContent value="outbox" className="m-0 space-y-5">
+        <CohortSyncsPanel onChanged={() => void loadAudiences()} />
+
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <KpiCard
             label="Pending"

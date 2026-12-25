@@ -105,6 +105,8 @@ Code: `packages/server/src/links/attribution-loop.ts`, `packages/server/src/link
 
 `GET /workspaces/:ws/links/attribution?days=30&currency=USD` returns a `LinkAttributionReport`.
 
+A second report, [creator credit from discount codes](creator-credit.md), credits an order by the code that the shopper typed. It does not look at links, and this report does not look at codes. One order can be in both, so never add the two.
+
 ### The loop
 
 1. A shopper clicks a short link or scans its QR code. A native app may instead resolve a deferred deep link. The click is recorded as a `link_clicked` event, and the resolve is recorded on the deferred intent.
@@ -147,7 +149,7 @@ These rules are deterministic.
 ### Money
 
 - Each order counts one verified purchase: the copy with the highest trust, then the first received.
-- Refunds count once for each refund event id. The refunded amount is the larger of two figures: the sum of the individual refund amounts, or the largest cumulative snapshot. It is never more than the purchase.
+- Each refund counts once. A refund is known by its `refund_id`, else by the id inside its event id `refund_<order>_<refund>`, else by its event id. So a refund that two sources sent, such as the engine source and the webhook source, counts once. The refunded amount is the larger of two figures: the sum of the individual refund amounts, or the largest cumulative snapshot. It is never more than the purchase.
 - A report has one currency. It is the currency you ask for. If you ask for none, it is the currency with the most attributed orders. Orders in any other currency count in `other_currency_orders` and add no money.
 
 ### Mounting

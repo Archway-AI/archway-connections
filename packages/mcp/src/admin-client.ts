@@ -517,6 +517,10 @@ export class ConnectionsAdminClient {
     return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/links/attribution`, undefined, query);
   }
 
+  getCreatorCreditReport(workspace: string, query: { days?: number; currency?: string } = {}): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/creator-credit`, undefined, query);
+  }
+
   getGovernanceAttention(workspace: string): Promise<unknown> {
     return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/governance/attention`);
   }

@@ -4,7 +4,10 @@
 // Cursor replay (cursor-replay.ts) orders and deduplicates the mapped events by `cursor` and `eventKey`.
 import { z } from "zod";
 
-export const SOURCE_CONNECTOR_PROVIDERS = ["stripe", "hubspot", "recharge", "klaviyo", "attentive", "gorgias"] as const;
+export const SOURCE_CONNECTOR_PROVIDERS = [
+  "stripe", "hubspot", "recharge", "klaviyo", "attentive", "gorgias",
+  "skio", "loop_subscriptions", "okendo", "yotpo", "smile_loyalty", "meta_lead_ads", "tiktok_lead_ads",
+] as const;
 export const SourceConnectorProviderSchema = z.enum(SOURCE_CONNECTOR_PROVIDERS);
 export type SourceConnectorProvider = z.infer<typeof SourceConnectorProviderSchema>;
 
@@ -21,8 +24,17 @@ export const SourceConnectorSpecSchema = z.strictObject({
   label: z.string().min(1).max(64),
   version: z.literal(1),
   signature: z.strictObject({
-    /** `stripe_v1`: hex HMAC of `t.body`. `hubspot_v3`: base64 HMAC of method+uri+body+timestamp. `recharge_sha256`: hex SHA-256 of secret+body. `klaviyo_hmac_sha256`: hex HMAC of body+timestamp header. `attentive_hmac_sha256` and `gorgias_hmac_sha256`: hex HMAC of the body. */
-    scheme: z.enum(["stripe_v1", "hubspot_v3", "recharge_sha256", "klaviyo_hmac_sha256", "attentive_hmac_sha256", "gorgias_hmac_sha256"]),
+    /**
+     * `stripe_v1`: hex HMAC of `t.body`. `hubspot_v3`: base64 HMAC of method+uri+body+timestamp. `recharge_sha256`: hex SHA-256 of secret+body.
+     * `klaviyo_hmac_sha256`: hex HMAC of body+timestamp header. `attentive_hmac_sha256` and `gorgias_hmac_sha256`: hex HMAC of the body.
+     * `skio_hmac_sha256`, `okendo_hmac_sha256`, `smile_hmac_sha256`: hex HMAC of the body. `loop_hmac_sha256`, `yotpo_hmac_sha256`: base64 HMAC of the body.
+     * `meta_hub_sha256`: `sha256=` + hex HMAC of the body (no signed time; replays are absorbed by idempotent event ids).
+     * `tiktok_hmac_sha256`: `t=<unix>,s=<hex>` where s is the HMAC of `t.body`.
+     */
+    scheme: z.enum([
+      "stripe_v1", "hubspot_v3", "recharge_sha256", "klaviyo_hmac_sha256", "attentive_hmac_sha256", "gorgias_hmac_sha256",
+      "skio_hmac_sha256", "loop_hmac_sha256", "okendo_hmac_sha256", "yotpo_hmac_sha256", "smile_hmac_sha256", "meta_hub_sha256", "tiktok_hmac_sha256",
+    ]),
     /** Lowercase header names the provider sends the signature (and its signed time) in. */
     headers: z.array(z.string().regex(/^[a-z0-9-]+$/)).min(1).max(4),
     encoding: z.enum(["hex", "base64"]),
@@ -91,7 +103,8 @@ export type ConnectorVerifyFailure = typeof CONNECTOR_VERIFY_FAILURES[number];
 
 export type ConnectorVerifyResult = { ok: true; signedAt: string } | { ok: false; reason: ConnectorVerifyFailure };
 
-export type ConsentState = "subscribed" | "unsubscribed" | "unknown";
+/** `suppressed` is a spam complaint: the channel is closed, as with `unsubscribed`, for a stronger reason. */
+export type ConsentState = "subscribed" | "unsubscribed" | "suppressed" | "unknown";
 
 /** Properties hold ids, statuses and integer minor-unit money. Never an email, phone or name: those go in `traits`. */
 export type ConnectorPropertyValue = string | number | boolean | null;
@@ -110,6 +123,8 @@ export type ConnectorMappedEvent = {
   traits: { email?: string; phone?: string; first_name?: string; last_name?: string };
   properties: Record<string, ConnectorPropertyValue>;
   consent?: { email_marketing?: ConsentState; sms_marketing?: ConsentState };
+  /** Lead capture: the source's marketing default applies to this event only when a channel in `consent` is `subscribed`. */
+  requiresOptIn?: boolean;
 };
 
 export type ConnectorIgnored = { index: number; reason: string };

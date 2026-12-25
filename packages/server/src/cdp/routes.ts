@@ -47,6 +47,8 @@ import { mountWarehouseRoutes } from "../warehouses/routes.ts";
 import { mountTraitRoutes } from "./computed-traits.ts";
 import { mountCohortRoutes } from "./cohort-sync.ts";
 import { mountIdrRoutes } from "./idr-routes.ts";
+import { mountCsvIoRoutes } from "./csv-io.ts";
+import { mountSuppressionRoutes } from "./suppressions-api.ts";
 import { mountAdminCdpAssetRoutes } from "./assets.ts";
 import { mountAdminCdpCrudRoutes } from "./admin-crud.ts";
 import { mountAudienceCountRoute } from "./audience-count.ts";
@@ -1204,6 +1206,8 @@ export function mountAdminCdpRoutes(
   mountAdminCdpAssetRoutes(admin, deps, workspaceOf, getAuditActor);
   mountAdminCdpCrudRoutes(admin, deps, workspaceOf, getAuditActor);
   mountIdrRoutes(admin, deps, workspaceOf);
+  mountCsvIoRoutes(admin, deps, workspaceOf);
+  mountSuppressionRoutes(admin, deps, workspaceOf, getAuditActor);
   mountCatalogRoutes(admin, deps, workspaceOf);
   mountCustomObjectRoutes(admin, deps, workspaceOf);
   mountCohortRoutes(admin, deps, workspaceOf);

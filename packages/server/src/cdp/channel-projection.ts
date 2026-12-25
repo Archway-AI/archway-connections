@@ -112,15 +112,17 @@ const CONNECTOR_OPTOUT_PROVIDERS: Readonly<Record<string, { readonly onChange: b
   // rather than repeatedly overwriting a newer opt-in from Shopify or another channel.
   recharge: { onChange: true },
 };
+const LEAD_FORM_PROVIDERS: ReadonlySet<string> = new Set(["meta_lead_ads", "tiktok_lead_ads"]);
 
 /**
  * The marketing consent an event states. A complaint suppresses its channel; an unsubscribe or an SMS opt-out ends it.
  * A trusted Shopify customer record (source_trust >= 2) states email and SMS consent on change.
- * Trusted HubSpot, Recharge, Klaviyo, and Attentive connector events (source_trust >= 2) write opt-outs (`unsubscribed`)
- * only and NEVER write `subscribed`, so they cannot re-subscribe an opted-out or spam-suppressed profile and cannot bypass
+ * Trusted HubSpot, Recharge, Klaviyo, and Attentive connector events (source_trust >= 2) write opt-outs (`unsubscribed`, or
+ * `suppressed` for a Klaviyo or Attentive spam complaint) only and NEVER write `subscribed`, so they cannot re-subscribe an opted-out or spam-suppressed profile and cannot bypass
  * TCPA SMS opt-in requirements.
+ * Trusted Meta and TikTok lead events state the explicit opt-in or opt-out answers on the form, `subscribed` included.
  */
-export function consentStatementsOf(event: ArchwayEvent, trusted: boolean): ConsentStatement[] {
+export function consentStatementsOf(event: ArchwayEvent, trusted: boolean, sourceKind?: string): ConsentStatement[] {
   const name = event.event_name;
   if (name === "message_complained" || name === "message_unsubscribed" || name === "sms_opt_out") {
     const channel = feedbackChannel(event);
@@ -132,10 +134,24 @@ export function consentStatementsOf(event: ArchwayEvent, trusted: boolean): Cons
   if (name === "consent_updated" && (provider === "klaviyo" || provider === "attentive")) {
     const ch = text(event.properties?.consent_channel)?.toLowerCase();
     const st = text(event.properties?.consent_status)?.toLowerCase();
-    if ((ch === "email" || ch === "sms") && st === "unsubscribed") {
-      return [{ channel: ch, status: "unsubscribed", source: provider, onChange: false }];
+    if ((ch === "email" || ch === "sms") && (st === "unsubscribed" || st === "suppressed")) {
+      return [{ channel: ch, status: st, source: provider, onChange: false }];
     }
     return [];
+  }
+  // `lead_submitted` is stored under its canonical name `lead` (packages/spec names.ts).
+  if (name === "lead" && LEAD_FORM_PROVIDERS.has(provider)) {
+    // Lead-ad consent is trusted only from the matching verified webhook connector, never an HTTP write-key call.
+    if (sourceKind !== undefined && sourceKind !== `connector_${provider}`) return [];
+    // Email may grant `subscribed` or `unsubscribed`; SMS may only record `unsubscribed` from lead forms because
+    // automated SMS marketing opt-ins require verified TCPA proof (sender_id + disclosure_copy_hash + opt_in_method).
+    const statements: ConsentStatement[] = [];
+    for (const [property, channel] of PROVIDER_CONSENT_PROPERTIES) {
+      const status = event.properties?.[property];
+      if (status === "unsubscribed") statements.push({ channel, status, source: provider, onChange: false });
+      else if (status === "subscribed" && channel === "email") statements.push({ channel, status, source: provider, onChange: false });
+    }
+    return statements;
   }
   if (name !== "identify") return [];
   if (provider === SHOPIFY_CONSENT_SOURCE) {
@@ -167,7 +183,7 @@ export const needsOrderedChannelProjection = (event: ArchwayEvent): boolean =>
  * A change that can end consent rechecks the profile's cohort memberships once it is in effect.
  */
 export async function projectChannelEffects(tx: Deps, input: {
-  workspaceId: string; profileId: string; event: ArchwayEvent; eventId: string; trusted: boolean; effectiveAt: string; now: string;
+  workspaceId: string; profileId: string; event: ArchwayEvent; eventId: string; trusted: boolean; sourceKind?: string; effectiveAt: string; now: string;
 }): Promise<void> {
   const { workspaceId, profileId, event, eventId, effectiveAt, now } = input;
   await projectPushEndpoint(tx, workspaceId, profileId, event, now);
@@ -187,7 +203,7 @@ export async function projectChannelEffects(tx: Deps, input: {
         AND channel = ANY(${sql.param(bounce.channels)}::text[]) AND ${target}`);
     recheck = (bounced.rowCount ?? 0) > 0;
   }
-  for (const statement of consentStatementsOf(event, input.trusted)) {
+  for (const statement of consentStatementsOf(event, input.trusted, input.sourceKind)) {
     const evidence = JSON.stringify({ event_id: eventId, event_name: event.event_name });
     const sameSource = sql`l.workspace_id = ${workspaceId}::uuid AND l.profile_id = ${profileId}::uuid
       AND l.channel = ${statement.channel} AND l.purpose = 'marketing' AND l.source = ${statement.source}`;
@@ -195,11 +211,24 @@ export async function projectChannelEffects(tx: Deps, input: {
       ? sql`OR (SELECT l.status FROM cdp_consent_ledger l WHERE ${sameSource} AND l.effective_at <= ${effectiveAt}::timestamptz
           ORDER BY l.effective_at DESC LIMIT 1) IS NOT DISTINCT FROM ${statement.status}`
       : sql``;
+    // A lead-ad opt-in must never re-subscribe a profile or channel that was already suppressed or unsubscribed.
+    const guardPriorOptOut = statement.status === "subscribed" && LEAD_FORM_PROVIDERS.has(statement.source)
+      ? sql`AND NOT EXISTS (SELECT 1 FROM cdp_profiles p WHERE p.workspace_id = ${workspaceId}::uuid AND p.profile_id = ${profileId}::uuid AND p.suppressed_at IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM cdp_channel_endpoints e WHERE e.workspace_id = ${workspaceId}::uuid AND e.profile_id = ${profileId}::uuid AND e.channel = ${statement.channel} AND e.status = 'suppressed')
+            AND COALESCE((SELECT l.status FROM cdp_consent_ledger l
+                WHERE l.workspace_id = ${workspaceId}::uuid AND l.profile_id = ${profileId}::uuid
+                  AND l.channel = ${statement.channel} AND l.purpose = 'marketing' AND l.effective_at <= ${effectiveAt}::timestamptz
+                  AND NOT EXISTS (SELECT 1 FROM cdp_split_grants g WHERE g.consent_id = l.consent_id)
+                ORDER BY l.effective_at DESC, (l.endpoint_id IS NOT NULL) DESC,
+                  CASE l.status WHEN 'suppressed' THEN 0 WHEN 'unsubscribed' THEN 1 WHEN 'not_subscribed' THEN 2 WHEN 'pending_double_opt_in' THEN 3 ELSE 4 END
+                LIMIT 1), 'not_subscribed') NOT IN ('suppressed', 'unsubscribed')`
+      : sql``;
     const written = await tx.db.execute(sql`INSERT INTO cdp_consent_ledger
         (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
       SELECT ${randomUUID()}::uuid, ${workspaceId}::uuid, ${profileId}::uuid, ${statement.channel}, 'marketing', ${statement.status},
         ${statement.source}, ${evidence}::jsonb, ${effectiveAt}::timestamptz
-      WHERE NOT (EXISTS (SELECT 1 FROM cdp_consent_ledger l WHERE ${sameSource} AND l.evidence->>'event_id' = ${eventId}) ${unchanged})`);
+      WHERE NOT (EXISTS (SELECT 1 FROM cdp_consent_ledger l WHERE ${sameSource} AND l.evidence->>'event_id' = ${eventId}) ${unchanged})
+        ${guardPriorOptOut}`);
     if ((written.rowCount ?? 0) > 0) consentChanged = true;
     if (statement.status !== "subscribed" && (written.rowCount ?? 0) > 0 && Date.parse(effectiveAt) <= Date.parse(now)) recheck = true;
   }

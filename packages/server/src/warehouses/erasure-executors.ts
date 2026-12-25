@@ -24,18 +24,32 @@ import { loadRsaKey, signJwt } from "./common.ts";
 
 export type WarehouseErasureSinkType = "bigquery_sink" | "snowflake_sink" | "databricks_sink";
 
+type ErasureReceipt = WarehouseErasureReceipt | DatabricksErasureReceipt;
+
+/**
+ * One finished erasure. More than 1,000 event ids run as one statement per 1,000 (the person keys go in the first), and only then are the
+ * chunk fields set: `receipt` covers every person key and event id, and `chunkReceipts` holds the receipt of each statement that ran.
+ */
 export type WarehouseErasureExecutionReceipt = {
   sink: WarehouseErasureSinkType;
   destinationId: string;
-  /** The verified receipt of the statement that ran: hashes only. */
-  receipt: WarehouseErasureReceipt | DatabricksErasureReceipt;
-  /** Snowflake statement handle or Databricks statement id. */
+  /** The verified receipt: of the statement that ran, or of the whole erasure when it ran in chunks. Hashes only. */
+  receipt: ErasureReceipt;
+  /** Snowflake statement handle or Databricks statement id; the first chunk's when it ran in chunks. */
   statementId?: string;
-  /** BigQuery job id. */
+  /** BigQuery job id; the first chunk's when it ran in chunks. */
   jobId?: string;
-  /** When the warehouse reported it. */
+  /** When the warehouse reported it; the sum over the chunks that reported one. */
   rowsDeleted?: number;
   executedAt: string;
+  /** Statements run, when more than one. */
+  chunkCount?: number;
+  /** The verified receipt of each statement, in the order they ran. */
+  chunkReceipts?: ErasureReceipt[];
+  /** BigQuery: every job id, in the order the statements ran. */
+  jobIds?: string[];
+  /** Snowflake and Databricks: every statement id, in the order the statements ran. */
+  statementIds?: string[];
 };
 
 export type WarehouseErasureErrorCode =
@@ -112,10 +126,15 @@ type Run = {
   credentials: Record<string, string>;
   /** Registers a token made from the credentials, so it is scrubbed too. */
   secret: (value: string | undefined) => void;
+  /** Taken once per erasure, so every chunk's receipt and the whole erasure's receipt carry the same requested_at. */
+  requestedAt: Date;
 };
 
 type Executed = Pick<WarehouseErasureExecutionReceipt, "receipt" | "statementId" | "jobId" | "rowsDeleted">;
 type Execute<C> = (config: C, workspaceId: string, personKeys: string[], eventIds: string[], run: Run) => Promise<Executed>;
+/** The verified receipt of the sink's DELETE for these keys and event ids, built without running it. */
+type BuildReceipt<C> = (config: C, workspaceId: string, personKeys: string[], eventIds: string[], requestedAt: Date) => ErasureReceipt;
+type Sink<C> = { receipt: BuildReceipt<C>; execute: Execute<C> };
 
 const MAX_EVENT_IDS_PER_STATEMENT = 1_000;
 
@@ -130,7 +149,22 @@ function credentialSecrets(credentials: Record<string, string>): string[] {
   return out;
 }
 
-function executorSink<C extends z.ZodType>(sink: WarehouseErasureSinkType, schema: C, opts: ExecutorOptions<C>, execute: Execute<z.output<C>>): ErasureSink {
+/** Every chunk's ids, receipts, and summed row count under the receipt of the whole erasure. */
+function chunked(receipt: ErasureReceipt, runs: readonly Executed[]): Omit<WarehouseErasureExecutionReceipt, "sink" | "destinationId" | "executedAt"> {
+  const jobIds = runs.flatMap((r) => (r.jobId ? [r.jobId] : []));
+  const statementIds = runs.flatMap((r) => (r.statementId ? [r.statementId] : []));
+  const counts = runs.flatMap((r) => (r.rowsDeleted !== undefined ? [r.rowsDeleted] : []));
+  return {
+    receipt,
+    ...(statementIds.length > 0 ? { statementId: statementIds[0], statementIds } : {}),
+    ...(jobIds.length > 0 ? { jobId: jobIds[0], jobIds } : {}),
+    ...(counts.length > 0 ? { rowsDeleted: counts.reduce((a, b) => a + b, 0) } : {}),
+    chunkCount: runs.length,
+    chunkReceipts: runs.map((r) => r.receipt),
+  };
+}
+
+function executorSink<C extends z.ZodType>(sink: WarehouseErasureSinkType, schema: C, opts: ExecutorOptions<C>, def: Sink<z.output<C>>): ErasureSink {
   const parsed = schema.safeParse(opts.config);
   if (!parsed.success) throw fail("config_invalid", `${sink} config is invalid`);
   const config = parsed.data;
@@ -150,23 +184,15 @@ function executorSink<C extends z.ZodType>(sink: WarehouseErasureSinkType, schem
         const runCtx: Run = {
           fetch: opts.fetch ?? globalThis.fetch, now, sleep: opts.sleep ?? ((ms) => sleepMs(ms)),
           pollIntervalMs: opts.pollIntervalMs ?? 1_000, maxPolls: opts.maxPolls ?? 10, timeoutMs: opts.timeoutMs ?? 60_000, lookup: opts.lookup,
-          credentials: opts.credentials, secret: (v) => { if (v) secrets.push(v); },
+          credentials: opts.credentials, secret: (v) => { if (v) secrets.push(v); }, requestedAt: now(),
         };
-        const firstEventIds = eventIds.slice(0, MAX_EVENT_IDS_PER_STATEMENT);
-        const firstDone = await execute(config, input.workspaceId, keys, firstEventIds, runCtx);
-        let totalRowsDeleted = firstDone.rowsDeleted;
-        let lastDone = firstDone;
-        for (let offset = MAX_EVENT_IDS_PER_STATEMENT; offset < eventIds.length; offset += MAX_EVENT_IDS_PER_STATEMENT) {
-          const chunk = eventIds.slice(offset, offset + MAX_EVENT_IDS_PER_STATEMENT);
-          const nextDone = await execute(config, input.workspaceId, [], chunk, runCtx);
-          if (nextDone.rowsDeleted !== undefined) totalRowsDeleted = (totalRowsDeleted ?? 0) + nextDone.rowsDeleted;
-          lastDone = nextDone;
-        }
-        const done: Executed = {
-          ...lastDone,
-          receipt: firstDone.receipt,
-          ...(totalRowsDeleted !== undefined ? { rowsDeleted: totalRowsDeleted } : {}),
-        };
+        const chunks: string[][] = [];
+        for (let offset = 0; offset < Math.max(eventIds.length, 1); offset += MAX_EVENT_IDS_PER_STATEMENT) chunks.push(eventIds.slice(offset, offset + MAX_EVENT_IDS_PER_STATEMENT));
+        // Built before any DELETE runs, so a receipt that does not verify stops the erasure before it starts.
+        const whole = chunks.length > 1 ? def.receipt(config, input.workspaceId, keys, eventIds, runCtx.requestedAt) : undefined;
+        const runs: Executed[] = [];
+        for (const [i, chunk] of chunks.entries()) runs.push(await def.execute(config, input.workspaceId, i === 0 ? keys : [], chunk, runCtx));
+        const done = whole ? chunked(whole, runs) : runs[0]!;
         await opts.onReceipt?.({ sink, destinationId: opts.destinationId, ...done, executedAt: now().toISOString() });
       } catch (e) {
         if (e instanceof WarehouseErasureError) throw new WarehouseErasureError(e.code, scrub(e.message), { retryable: e.retryable, status: e.status });
@@ -283,8 +309,10 @@ function checkBigQuery(r: Answer): Record<string, unknown> {
 
 /** The DELETE from `bigQueryErasureSql` through jobs.query, polled with getQueryResults until the job completes. */
 export function createBigQueryErasureSink(opts: BigQueryErasureSinkOptions): ErasureSink {
-  return executorSink("bigquery_sink", bigQuerySinkConfig, opts, async (c: BigQuerySinkConfig, workspaceId, personKeys, eventIds, run) => {
-    const erasure = bigQueryErasureSql(c.projectId, c.datasetId, c.tableId, workspaceId, personKeys, run.now(), eventIds);
+  const wholeReceipt: BuildReceipt<BigQuerySinkConfig> = (c, workspaceId, personKeys, eventIds, requestedAt) =>
+    checkedReceipt(bigQueryErasureSql(c.projectId, c.datasetId, c.tableId, workspaceId, personKeys, requestedAt, eventIds).receipt, "bigquery_sink", workspaceId, verifyErasureReceipt);
+  return executorSink("bigquery_sink", bigQuerySinkConfig, opts, { receipt: wholeReceipt, execute: async (c: BigQuerySinkConfig, workspaceId, personKeys, eventIds, run) => {
+    const erasure = bigQueryErasureSql(c.projectId, c.datasetId, c.tableId, workspaceId, personKeys, run.requestedAt, eventIds);
     const receipt = checkedReceipt(erasure.receipt, "bigquery_sink", workspaceId, verifyErasureReceipt);
     const token = await googleToken(run);
     const headers = { authorization: `Bearer ${token}`, accept: "application/json" };
@@ -303,7 +331,7 @@ export function createBigQueryErasureSink(opts: BigQueryErasureSinkOptions): Era
       return checkBigQuery(await call(run, "BigQuery", { method: "GET", url: `${queries}/${jobId}?${query}`, headers }));
     }, () => fail("statement_pending", `BigQuery job still running after ${run.maxPolls} polls; the DELETE is safe to run again`, true));
     return { receipt, ...(jobId ? { jobId } : {}), ...(countOf(done.numDmlAffectedRows) !== undefined ? { rowsDeleted: countOf(done.numDmlAffectedRows) } : {}) };
-  });
+  } });
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -329,8 +357,10 @@ function parseSnowflake(r: Answer): SnowflakeAnswer {
 
 /** The DELETE from `snowflakeErasureSql` through the SQL API; a 202 is polled by statement handle until it answers 200. */
 export function createSnowflakeErasureSink(opts: SnowflakeErasureSinkOptions): ErasureSink {
-  return executorSink("snowflake_sink", snowflakeSinkConfig, opts, async (c: SnowflakeSinkConfig, workspaceId, personKeys, eventIds, run) => {
-    const erasure = snowflakeErasureSql(c.database, c.schema, c.table, workspaceId, personKeys, run.now(), eventIds);
+  const wholeReceipt: BuildReceipt<SnowflakeSinkConfig> = (c, workspaceId, personKeys, eventIds, requestedAt) =>
+    checkedReceipt(snowflakeErasureSql(c.database, c.schema, c.table, workspaceId, personKeys, requestedAt, eventIds).receipt, "snowflake_sink", workspaceId, verifyErasureReceipt);
+  return executorSink("snowflake_sink", snowflakeSinkConfig, opts, { receipt: wholeReceipt, execute: async (c: SnowflakeSinkConfig, workspaceId, personKeys, eventIds, run) => {
+    const erasure = snowflakeErasureSql(c.database, c.schema, c.table, workspaceId, personKeys, run.requestedAt, eventIds);
     const receipt = checkedReceipt(erasure.receipt, "snowflake_sink", workspaceId, verifyErasureReceipt);
     const url = snowflakeStatementsUrl(c.account);
     const auth = snowflakeAuth(c.account, run.credentials, run.now());
@@ -353,7 +383,7 @@ export function createSnowflakeErasureSink(opts: SnowflakeErasureSinkOptions): E
     const data = Array.isArray(done.body.data) && Array.isArray(done.body.data[0]) ? (done.body.data[0] as unknown[])[0] : undefined;
     const rowsDeleted = countOf(stats?.numRowsDeleted) ?? countOf(data);
     return { receipt, ...(done.handle ? { statementId: done.handle } : {}), ...(rowsDeleted !== undefined ? { rowsDeleted } : {}) };
-  });
+  } });
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -398,8 +428,10 @@ function parseStatement(r: Answer): Statement {
 
 /** The DELETE from `databricksErasureSql` through the Statement Execution API, polled while PENDING or RUNNING. Only SUCCEEDED resolves. */
 export function createDatabricksErasureSink(opts: DatabricksErasureSinkOptions): ErasureSink {
-  return executorSink("databricks_sink", databricksSinkConfig, opts, async (c: DatabricksSinkConfig, workspaceId, personKeys, eventIds, run) => {
-    const erasure = databricksErasureSql(c, workspaceId, personKeys, run.now(), eventIds);
+  const wholeReceipt: BuildReceipt<DatabricksSinkConfig> = (c, workspaceId, personKeys, eventIds, requestedAt) =>
+    checkedReceipt(databricksErasureSql(c, workspaceId, personKeys, requestedAt, eventIds).receipt, "databricks_sink", workspaceId, verifyDatabricksErasureReceipt);
+  return executorSink("databricks_sink", databricksSinkConfig, opts, { receipt: wholeReceipt, execute: async (c: DatabricksSinkConfig, workspaceId, personKeys, eventIds, run) => {
+    const erasure = databricksErasureSql(c, workspaceId, personKeys, run.requestedAt, eventIds);
     const receipt = checkedReceipt(erasure.receipt, "databricks_sink", workspaceId, verifyDatabricksErasureReceipt);
     const problem = databricksHostProblem(c.host);
     if (problem) throw fail("url_not_allowed", problem);
@@ -440,7 +472,7 @@ export function createDatabricksErasureSink(opts: DatabricksErasureSinkOptions):
     } finally {
       fetchFn.close?.();
     }
-  });
+  } });
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------

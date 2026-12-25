@@ -18,13 +18,34 @@ type Ctx = {
 type Built = { eventKey: string; properties: Record<string, ConnectorPropertyValue>; consent?: ConnectorMappedEvent["consent"] };
 type Route = { topic: string; eventName: string; description: string; build: (c: Ctx) => Built | string };
 
-/** Opt-out only. A Klaviyo delivery never makes anyone `subscribed`, whatever its body says. */
-const optOut = (channel: "email" | "sms"): Route["build"] => (c) => {
+/** Opt-out only. A Klaviyo delivery never makes anyone `subscribed`, whatever its body says. A spam complaint suppresses the channel. */
+const optOut = (channel: "email" | "sms", status: "unsubscribed" | "suppressed" = "unsubscribed"): Route["build"] => (c) => {
   if (!c.unique) return "invalid: opt-out needs an event id or a profile id";
   return {
     eventKey: `consent:${channel}:${c.unique}`,
-    properties: props({ provider: "klaviyo", consent_channel: channel, consent_status: "unsubscribed", profile_id: c.profileId, source_event_id: c.eventId }),
-    consent: channel === "email" ? { email_marketing: "unsubscribed" } : { sms_marketing: "unsubscribed" },
+    properties: props({ provider: "klaviyo", consent_channel: channel, consent_status: status, profile_id: c.profileId, source_event_id: c.eventId }),
+    consent: channel === "email" ? { email_marketing: status } : { sms_marketing: status },
+  };
+};
+
+/**
+ * A bounce is about the address, not consent: it states no opt-out. Only an explicit soft bounce stays soft.
+ * A hard or unclassified bounce is `hard`, which retires the email endpoint on projection.
+ */
+const bounce: Route["build"] = (c) => {
+  if (!c.unique) return "invalid: bounce needs an event id or a profile id";
+  const extra = object(c.a.properties);
+  // Prefer explicit bounce_type fields over generic `type` (which can be a JSON:API resource type or unrelated field).
+  const explicitBounceType = [c.a.bounce_type, extra?.bounce_type, extra?.["Bounce Type"]]
+    .map((v) => text(v, 64))
+    .find((v): v is string => v !== undefined);
+  const fallbackType = [c.a.type, extra?.type]
+    .map((v) => text(v, 64))
+    .find((v): v is string => v !== undefined && /^(?:soft|hard)(?:[_ -]?bounce)?$/i.test(v));
+  const soft = /^soft(?:[_ -]?bounce)?$/i.test(explicitBounceType ?? fallbackType ?? "");
+  return {
+    eventKey: `message_bounced:email:${c.unique}`,
+    properties: props({ provider: "klaviyo", channel: "email", bounce_type: soft ? "soft" : "hard", profile_id: c.profileId, source_event_id: c.eventId }),
   };
 };
 
@@ -42,8 +63,8 @@ const message = (eventName: string, channel: "email" | "sms"): Route["build"] =>
 const ROUTES: readonly Route[] = [
   { topic: "email.unsubscribed", eventName: "consent_updated", description: "An email unsubscribe. Emits email_marketing unsubscribed only.", build: optOut("email") },
   { topic: "Unsubscribed", eventName: "consent_updated", description: "The Unsubscribed metric, read as an email unsubscribe.", build: optOut("email") },
-  { topic: "Marked Email as Spam", eventName: "consent_updated", description: "A spam complaint, read as an email unsubscribe.", build: optOut("email") },
-  { topic: "Bounced Email", eventName: "consent_updated", description: "A bounce, read as an email unsubscribe.", build: optOut("email") },
+  { topic: "Marked Email as Spam", eventName: "consent_updated", description: "A spam complaint. Emits email_marketing suppressed only.", build: optOut("email", "suppressed") },
+  { topic: "Bounced Email", eventName: "message_bounced", description: "An email bounce, bounce_type soft only when Klaviyo says soft, else hard. States no consent.", build: bounce },
   { topic: "sms.unsubscribed", eventName: "consent_updated", description: "An SMS unsubscribe. Emits sms_marketing unsubscribed only.", build: optOut("sms") },
   { topic: "Unsubscribed from SMS", eventName: "consent_updated", description: "The SMS unsubscribe metric.", build: optOut("sms") },
   { topic: "email.opened", eventName: "message_opened", description: "An email open, with campaign_id, flow_id and message_id when present.", build: message("message_opened", "email") },

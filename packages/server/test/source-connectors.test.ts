@@ -6,9 +6,13 @@ import { DECLARATIVE_SOURCE_CONNECTORS, mapConnectorWebhook } from "@archwayai/c
 import type { ConnectorMappedEvent } from "@archwayai/connections-sdk";
 import { STUDIO_CONNECTOR_SAMPLES } from "@archwayai/connections-studio";
 import { EventEnvelope } from "@archwayai/connections-spec";
+import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { getTableColumns } from "drizzle-orm";
+import type { SQL } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { Hono } from "hono";
+import { consentStatementsOf, needsOrderedChannelProjection, projectChannelEffects } from "../src/cdp/channel-projection.ts";
 import * as schema from "../src/db/schema.ts";
 import type { Deps } from "../src/deps.ts";
 import type { SourceRow } from "../src/ingest.ts";
@@ -27,7 +31,9 @@ const WS = "11111111-1111-4111-8111-111111111111";
 const OTHER_WS = "22222222-2222-4222-8222-222222222222";
 const EMAIL = "grace.hopper@example.com";
 const PHONE = "+14155550199";
+/** Providers whose sample payloads live in the Studio package. The commerce and lead connectors are covered by source-connectors-commerce-lead.test.ts. */
 const providers = ["stripe", "hubspot", "recharge", "klaviyo", "attentive", "gorgias"] as const;
+const catalog = [...providers, "skio", "loop_subscriptions", "okendo", "yotpo", "smile_loyalty", "meta_lead_ads", "tiktok_lead_ads"];
 
 function sourceRow(provider: typeof providers[number], over: Partial<SourceRow> = {}): SourceRow {
   const id = over.id ?? randomUUID();
@@ -88,12 +94,12 @@ function assertScrubbed(t: ReturnType<typeof setup>, rows: SourceRow[]) {
 }
 
 describe("connector catalog and admin auth", () => {
-  it("lists all six connector specs without secrets, only to an admin", async () => {
+  it("lists all thirteen connector specs without secrets, only to an admin", async () => {
     const t = setup();
     assert.equal((await t.request("/admin/v1/sources/connectors")).status, 401);
     const res = await t.request("/admin/v1/sources/connectors", { headers: { authorization: `Bearer ${ADMIN}` } });
     assert.equal(res.status, 200);
-    assert.deepEqual(res.json.connectors.map((c: { provider: string }) => c.provider), providers);
+    assert.deepEqual(res.json.connectors.map((c: { provider: string }) => c.provider), catalog);
     assert.equal((await t.request(`/admin/v1/workspaces/${WS}/sources/connectors/stripe/preview`, { method: "POST", body: "{}" })).status, 401);
     assertScrubbed(t, []);
   });
@@ -318,6 +324,62 @@ describe("canonical events", () => {
   });
 });
 
+describe("Klaviyo spam and bounce projection", () => {
+  const source = sourceRow("klaviyo");
+  /** One Klaviyo entry through the real connector map and canonical envelope, as ingest projects it. */
+  const project = (topic: string, extra: Record<string, unknown> = {}) => {
+    const mapped = mapConnectorWebhook("klaviyo", { payload: { topic, id: `evt_${randomUUID()}`, occurred_at: NOW.toISOString(), profile: { id: "p1", email: EMAIL }, ...extra } });
+    assert.ok(mapped.ok && mapped.events.length === 1, JSON.stringify(mapped));
+    return EventEnvelope.parse(canonicalConnectorEvent(source, mapped.events[0]!).event);
+  };
+  /** The statements projectChannelEffects sends, with their bound values. Every write reports one row changed. */
+  const effects = async (event: ArchwayEvent) => {
+    const dialect = new PgDialect();
+    const sent: { sql: string; params: unknown[] }[] = [];
+    const tx = { db: { execute: async (q: SQL) => { sent.push(dialect.sqlToQuery(q)); return { rows: [], rowCount: 1 }; } } } as unknown as Deps;
+    await projectChannelEffects(tx, { workspaceId: WS, profileId: randomUUID(), event, eventId: randomUUID(), trusted: true, effectiveAt: NOW.toISOString(), now: NOW.toISOString() });
+    return {
+      endpointBounce: sent.some((s) => /UPDATE cdp_channel_endpoints SET status = 'bounced'/.test(s.sql)),
+      ledger: sent.filter((s) => s.sql.includes("INSERT INTO cdp_consent_ledger")).map((s) => s.params.filter((p) => p === "subscribed" || p === "unsubscribed" || p === "suppressed")),
+    };
+  };
+
+  it("projects Marked Email as Spam as suppressed in the consent ledger, narrows marketing scope, and never writes subscribed", async () => {
+    const mapped = mapConnectorWebhook("klaviyo", {
+      payload: { topic: "Marked Email as Spam", id: `evt_${randomUUID()}`, occurred_at: NOW.toISOString(), profile: { id: "p1", email: EMAIL }, consent_status: "subscribed", properties: { consent: "subscribed" } },
+    });
+    assert.ok(mapped.ok && mapped.events.length === 1);
+    const canonical = canonicalConnectorEvent(sourceRow("klaviyo", { defaultConsentScope: "marketing" }), mapped.events[0]!);
+    assert.equal(canonical.scope, "analytics", "spam suppression narrows a marketing-default connector source to analytics");
+    const e = EventEnvelope.parse(canonical.event);
+    assert.equal(e.event_name, "consent_updated");
+    assert.equal(e.properties?.consent_status, "suppressed");
+    assert.deepEqual(consentStatementsOf(e, true), [{ channel: "email", status: "suppressed", source: "klaviyo", onChange: false }]);
+    assert.equal(needsOrderedChannelProjection(e), true);
+    assert.deepEqual(await effects(e), { endpointBounce: false, ledger: [["suppressed"]] });
+  });
+
+  it("a hard or unclassified Bounced Email bounces the email endpoint and writes no consent", async () => {
+    for (const extra of [{}, { bounce_type: "hard" }, { properties: { type: "Hard Bounce" } }]) {
+      const e = project("Bounced Email", extra);
+      assert.deepEqual([e.event_name, e.properties?.bounce_type, e.properties?.channel], ["message_bounced", "hard", "email"], JSON.stringify(extra));
+      assert.deepEqual(consentStatementsOf(e, true), []);
+      assert.equal(needsOrderedChannelProjection(e), true);
+      assert.deepEqual(await effects(e), { endpointBounce: true, ledger: [] });
+    }
+  });
+
+  it("a soft Bounced Email neither bounces the endpoint nor opts the profile out", async () => {
+    for (const extra of [{ bounce_type: "soft" }, { type: "SOFT_BOUNCE" }, { properties: { bounce_type: "soft-bounce" } }]) {
+      const e = project("Bounced Email", extra);
+      assert.deepEqual([e.event_name, e.properties?.bounce_type], ["message_bounced", "soft"], JSON.stringify(extra));
+      assert.deepEqual(consentStatementsOf(e, true), []);
+      assert.equal(needsOrderedChannelProjection(e), false);
+      assert.deepEqual(await effects(e), { endpointBounce: false, ledger: [] });
+    }
+  });
+});
+
 // Post-commit Stripe reconciliation against a fake pg client under the real Drizzle session. It holds `events` rows only and records
 // every statement, so the tests can read the lock order and the stored rows. Unknown statements return no rows.
 type EventRow = typeof schema.events.$inferSelect;
@@ -537,7 +599,7 @@ describe("Stripe post-commit reconciliation", () => {
   });
 
   it("maps every Studio connector sample payload through its real SDK mapper", () => {
-    for (const spec of DECLARATIVE_SOURCE_CONNECTORS) {
+    for (const spec of DECLARATIVE_SOURCE_CONNECTORS.filter((s) => (providers as readonly string[]).includes(s.provider))) {
       const sample = STUDIO_CONNECTOR_SAMPLES[spec.provider];
       assert.ok(sample, `missing STUDIO_CONNECTOR_SAMPLES entry for ${spec.provider}`);
       const mapped = mapConnectorWebhook(spec.provider, {

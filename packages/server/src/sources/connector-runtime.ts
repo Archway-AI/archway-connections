@@ -5,7 +5,7 @@ import type { ConsentScope } from "@archwayai/connections-spec";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import {
   connectorEventIdempotencyKey, createInitialCursor, getSourceConnectorSpec, isSourceConnectorProvider, mapConnectorWebhook, planCursorReplay,
-  verifyConnectorWebhook, verifyCursorCheckpoint,
+  verifyConnectorWebhook, verifyCursorCheckpoint, verifyMetaLeadAdsHandshake,
 } from "@archwayai/connections-sdk";
 import type {
   ConnectorMapInput, ConnectorMappedEvent, ConnectorVerifyFailure, CursorCheckpoint, ReplayWindow, SourceConnectorProvider,
@@ -281,11 +281,17 @@ export function connectorSecret(deps: Pick<Deps, "secretKey" | "previousSecretKe
  */
 export function canonicalConnectorEvent(source: Pick<SourceRow, "id" | "workspaceId" | "defaultConsentScope">, e: ConnectorMappedEvent): CanonicalConnectorEvent {
   const idempotencyKey = connectorEventIdempotencyKey({ workspaceId: source.workspaceId, sourceId: source.id, provider: e.provider, eventKey: e.eventKey });
-  const optedOut = e.consent?.email_marketing === "unsubscribed" || e.consent?.sms_marketing === "unsubscribed";
+  const optedOut =
+    e.consent?.email_marketing === "unsubscribed" ||
+    e.consent?.email_marketing === "suppressed" ||
+    e.consent?.sms_marketing === "unsubscribed" ||
+    e.consent?.sms_marketing === "suppressed";
+  // A lead form grants marketing only through an explicit opt-in on the form itself.
+  const unconsented = e.requiresOptIn === true && e.consent?.email_marketing !== "subscribed" && e.consent?.sms_marketing !== "subscribed";
   return {
     idempotencyKey,
-    // A channel opt-out can narrow this event's scope. It never grants consent the source does not have.
-    scope: optedOut && source.defaultConsentScope === "marketing" ? "analytics" : source.defaultConsentScope,
+    // A channel opt-out or a missing lead opt-in can narrow this event's scope. Neither grants consent the source does not have.
+    scope: (optedOut || unconsented) && source.defaultConsentScope === "marketing" ? "analytics" : source.defaultConsentScope,
     event: {
       event_id: idempotencyKey, event_name: e.eventName, type: e.type, source: "server", build: `connector-${e.provider}`,
       occurred_at: e.occurredAt,
@@ -374,6 +380,28 @@ export async function receiveConnectorWebhook(deps: Deps, store: ConnectorStore,
       events: canonical.map((c, i) => ({ idempotency_key: c.idempotencyKey, event_name: String(c.event.event_name), status: statuses[i] ?? "rejected" })),
     },
   };
+}
+
+export type HandshakeRequest = { provider: string; sourceId: string; mode?: string; verifyToken?: string; challenge?: string };
+export type HandshakeOutcome = { status: 200; challenge: string } | { status: 401 | 404; error: string };
+
+/**
+ * The subscription handshake some providers run with a GET before they deliver (Meta Lead Ads). Only a provider that has one answers.
+ * A bad source id, a missing secret, a wrong token and a wrong mode are all the same 401, so the answer does not tell a caller which sources exist.
+ */
+export async function answerConnectorHandshake(deps: Deps, store: ConnectorStore, req: HandshakeRequest): Promise<HandshakeOutcome> {
+  if (req.provider !== "meta_lead_ads") return { status: 404, error: "unknown_provider" };
+  const provider: SourceConnectorProvider = req.provider;
+  if (!UUID_RE.test(req.sourceId)) return { status: 401, error: "unauthorized" };
+  const source = await store.findSource(req.sourceId);
+  const secret = source && connectorProviderOfKind(source.kind) === provider ? connectorSecret(deps, source, provider) : undefined;
+  if (!source || !secret) return { status: 401, error: "unauthorized" };
+  const result = verifyMetaLeadAdsHandshake({ secret, mode: req.mode, verifyToken: req.verifyToken, challenge: req.challenge });
+  if (!result.ok) {
+    deps.log?.({ msg: "connector_handshake_rejected", provider, source_id: source.id, reason: result.reason });
+    return { status: 401, error: "unauthorized" };
+  }
+  return { status: 200, challenge: result.challenge };
 }
 
 /** What a reviewer may see of a mapped event: names, ids, money, consent and which traits exist. Never a trait value. */

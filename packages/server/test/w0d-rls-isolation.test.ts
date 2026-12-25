@@ -432,7 +432,7 @@ describe("W0-D tables under Step 2 FORCE ROW LEVEL SECURITY (PostgreSQL 18)", ()
           workspaceId: "w1", journeyId: "j1", journeyRunId: "r1", nodeId: `n_${channel}`, profileId: "p1", channel,
           templateVersionId: "tv", idempotencyKey: `k_${channel}`, contextVars: { subject: "secret subject", title: "secret title", body: "secret body" },
         });
-        assert.deepEqual(res, { sendId: `dry_run:k_${channel}`, status: "sent" });
+        assert.deepEqual(res, { sendId: `dry_run:k_${channel}`, status: "sent", dryRun: true });
       }
       const coupon = await port.allocateCoupon({ workspaceId: "w1", journeyId: "j1", journeyRunId: "r1", nodeId: "c", profileId: "p1", poolId: "pool", idempotencyKey: "k_c" });
       assert.deepEqual(coupon, { status: "allocated", code: "dry_run:k_c" });

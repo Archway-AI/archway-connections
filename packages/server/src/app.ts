@@ -14,7 +14,7 @@ import { cors } from "hono/cors";
 import { z } from "zod";
 import { MoneyRequest, destinationMoney, listMoneyDestinations, preserveMoney, supportsMoney } from "./admin/destination-money.ts";
 import { moneyPage } from "./admin/money-page.ts";
-import { changeDestinations, checkPatch, destinationFilter, Handoff, segmentHandoff } from "./admin/segment-bridge.ts";
+import { changeDestinations, checkPatch, destinationFilter, Handoff, segmentHandoff, SettleAmbiguousRequest, settleAmbiguousDeliveries } from "./admin/segment-bridge.ts";
 import { destinationHealth, formatEventStreamCursor, listEngineRejections, listEvents, listEventsSince, listLog, parseEventStreamCursor, sourceMetrics, traceOrder } from "./admin/inspect.ts";
 import { getStudioOverview, listDeliveries, parseDeliveryStatusFilter } from "./admin/studio-overview.ts";
 import { getWorkspaceGrowthOverview, GROWTH_ENVIRONMENTS, type GrowthEnvironment } from "./admin/growth-analytics.ts";
@@ -54,6 +54,7 @@ import { mountLiftRoutes } from "./cdp/lift-routes.ts";
 import { mountPublicProfileDecisionRoute } from "./cdp/decision-routes.ts";
 import { mountAdminLinkRoutes, mountPubLinkRoutes, mountPublicLinkRoutes } from "./links/routes.ts";
 import { mountLinkAttributionRoutes } from "./links/attribution-loop-routes.ts";
+import { mountCreatorRoutes } from "./creators/routes.ts";
 import { mountReconciliationRoutes } from "./admin/reconciliation-routes.ts";
 import { mountComplianceRoutes } from "./compliance/routes.ts";
 import { governAdminMutation, mountGovernanceRoutes, resolveGovernanceBridge, setRequestGovernanceActor, setRequestGovernanceBridge } from "./governance/routes.ts";
@@ -99,6 +100,9 @@ import {
 
 export const MAX_BODY_BYTES = 512 * 1024;
 export const MAX_ADMIN_BODY_BYTES = 1024 * 1024;
+/** The CSV profile import and bulk suppression take up to 10,000 rows, which outgrows the general admin limit. */
+export const MAX_ADMIN_BULK_BODY_BYTES = 8 * 1024 * 1024;
+const ADMIN_BULK_BODY_PATH = /\/workspaces\/[^/]+\/cdp\/(?:profiles\/import-csv|suppressions\/bulk)$/;
 export const MAX_BATCH_EVENTS = 100;
 export const DEFAULT_READINESS_TIMEOUT_MS = 1_500;
 const READY_STATEMENT_TIMEOUT_MS = 1_000;
@@ -188,6 +192,7 @@ type Env = { Variables: { source: SourceRow; preloadedPlan?: PreloadedTrackingPl
 
 const tooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_BODY_BYTES }, 413);
 const adminTooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_ADMIN_BODY_BYTES }, 413);
+const adminBulkTooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_ADMIN_BULK_BODY_BYTES }, 413);
 
 function parseQueryInt(raw: string | undefined, opts: { min: number; max: number }): { ok: true; value: number | undefined } | { ok: false } {
   if (raw === undefined || raw === "") return { ok: true, value: undefined };
@@ -1715,7 +1720,9 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     return p ? auditActorOf(p) : undefined;
   };
 
-  admin.use("*", bodyLimit({ maxSize: MAX_ADMIN_BODY_BYTES, onError: adminTooLarge }));
+  const adminBodyLimit = bodyLimit({ maxSize: MAX_ADMIN_BODY_BYTES, onError: adminTooLarge });
+  const adminBulkBodyLimit = bodyLimit({ maxSize: MAX_ADMIN_BULK_BODY_BYTES, onError: adminBulkTooLarge });
+  admin.use("*", (c, next) => (ADMIN_BULK_BODY_PATH.test(c.req.path) ? adminBulkBodyLimit : adminBodyLimit)(c, next));
   admin.use("*", async (c, next) => {
     const auth = await helpers.resolveAdminCaller(c);
     if (!auth.ok) {
@@ -1938,6 +1945,12 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const connectorProvider = connectorProviderOfKind(kind);
     if (connectorProvider) {
       if (!supplied?.trim()) return c.json({ error: "hmac_secret_required" }, 400);
+      if (connectorProvider === "meta_lead_ads" && supplied.includes("::")) {
+        const sepAt = supplied.indexOf("::");
+        if (sepAt === 0 || sepAt + 2 >= supplied.length) {
+          return c.json({ error: "invalid_hmac_secret" }, 400);
+        }
+      }
       sealed = seal(supplied, deps.secretKey, { aad: connectorAad(w.id, id, connectorProvider) });
       keyHash = `connector:${connectorProvider}:${sha256Hex(`${w.id}:${id}:${supplied}`)}`;
     }
@@ -2164,6 +2177,15 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       );
     }
     return runHandoff();
+  });
+
+  admin.post("/workspaces/:ws/destinations/:id/settle-ambiguous", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const destId = c.req.param("id");
+    if (!w || !UUID_RE.test(destId)) return c.json({ error: "not_found" }, 404);
+    const input = SettleAmbiguousRequest.safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return c.json({ error: "invalid_body", issues: input.error.issues }, 400);
+    return c.json(await settleAmbiguousDeliveries(deps, w.id, destId, input.data));
   });
 
   admin.get("/workspaces/:ws/destinations/:id/health", async (c) => {
@@ -2902,6 +2924,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
 
   mountLinkAttributionRoutes(admin, deps, workspaceOf);
   mountAdminLinkRoutes(admin, deps, workspaceOf);
+  mountCreatorRoutes(admin, deps, workspaceOf);
   mountReconciliationRoutes(admin, deps, workspaceOf);
   mountComplianceRoutes(admin, deps, workspaceOf);
   mountGovernanceRoutes(admin, deps, workspaceOf, helpers.governanceBridge, getGovernanceActor);
