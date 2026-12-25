@@ -980,7 +980,7 @@ function DebuggerTab({
     const controller = new AbortController();
     setStreamMode("connecting");
     subscribeStudioEventStream({
-      path: `/api/studio/events/stream?source_id=${encodeURIComponent(source.id)}&poll_ms=500`,
+      path: `/api/studio/events/stream?source_id=${encodeURIComponent(source.id)}&poll_ms=1000`,
       workspaceId: activeWorkspaceId,
       signal: controller.signal,
       onModeChange: setStreamMode,

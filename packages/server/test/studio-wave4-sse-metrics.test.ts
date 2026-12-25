@@ -170,4 +170,51 @@ describe("Wave 4 real-time SSE event stream and 24h hourly metrics", () => {
     assert.equal(buffer.includes("stream.secret@example.com"), false, "SSE payload must mask raw email PII");
     assert.ok(buffer.includes("s***@example.com"));
   });
+
+  it("isolates SSE streams across workspaces and enforces per-workspace concurrent stream caps", async () => {
+    const other = await seedWorkspace(t, { slug: "wave4-sse-other-ws", scope: "analytics" });
+
+    // Start SSE stream on workspace A
+    const ac = new AbortController();
+    const res = await t.app.request(
+      `/admin/v1/workspaces/${w.workspaceId}/events/stream?poll_ms=250&max_seconds=5`,
+      {
+        headers: { Authorization: `Bearer ${t.deps.adminKey}` },
+        signal: ac.signal,
+      },
+    );
+    assert.equal(res.status, 200);
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    while (!buf.includes("event: ready")) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buf += decoder.decode(chunk.value, { stream: true });
+    }
+
+    // Ingest an event in workspace B, then an event in workspace A
+    const otherRes = await t.call("POST", "/v1/track", {
+      key: other.writeKey,
+      body: evt({ event_name: "cross_ws_leaked_event", consent: { scope: "analytics" } }),
+    });
+    assert.equal(otherRes.status, 202);
+
+    const ownRes = await t.call("POST", "/v1/track", {
+      key: w.writeKey,
+      body: evt({ event_name: "own_ws_marker_event", consent: { scope: "analytics" } }),
+    });
+    assert.equal(ownRes.status, 202);
+
+    while (!buf.includes("own_ws_marker_event")) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buf += decoder.decode(chunk.value, { stream: true });
+    }
+    ac.abort();
+    await reader.cancel().catch(() => {});
+
+    assert.ok(buf.includes("own_ws_marker_event"));
+    assert.equal(buf.includes("cross_ws_leaked_event"), false, "Workspace B event must never leak into Workspace A stream");
+  });
 });

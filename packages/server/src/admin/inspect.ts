@@ -133,7 +133,7 @@ export async function sourceMetrics(deps: Deps, workspaceId: string, sourceId: s
         limit 1
       ),
       bounds as (
-        select date_trunc('hour', ${nowIso}::timestamptz) as end_hour
+        select (date_trunc('hour', ${nowIso}::timestamptz at time zone 'UTC') at time zone 'UTC') as end_hour
       ),
       buckets as (
         select generate_series(
@@ -144,7 +144,7 @@ export async function sourceMetrics(deps: Deps, workspaceId: string, sourceId: s
       ),
       ev_agg as (
         select
-          date_trunc('hour', e.received_at) as bucket_hour,
+          (date_trunc('hour', e.received_at at time zone 'UTC') at time zone 'UTC') as bucket_hour,
           count(*)::int as received,
           count(*) filter (where e.event_name in ('purchase', 'purchase_observed', 'refund', 'checkout_started') or e.event_name like 'order_%')::int as ord,
           count(*) filter (
@@ -265,7 +265,7 @@ export async function destinationHealth(deps: Deps, workspaceId: string, destina
         order by name
       ),
       bounds as (
-        select date_trunc('hour', ${nowIso}::timestamptz) as end_hour
+        select (date_trunc('hour', ${nowIso}::timestamptz at time zone 'UTC') at time zone 'UTC') as end_hour
       ),
       hour_buckets as (
         select generate_series(
@@ -276,7 +276,7 @@ export async function destinationHealth(deps: Deps, workspaceId: string, destina
       ),
       hourly_agg as (
         select
-          date_trunc('hour', w.created_at) as bucket_hour,
+          (date_trunc('hour', w.created_at at time zone 'UTC') at time zone 'UTC') as bucket_hour,
           count(*) filter (where w.status = 'delivered')::int as delivered,
           count(*) filter (where w.status in ('dead', 'dropped'))::int as failed,
           count(*) filter (where w.status = 'blocked_consent')::int as blocked_consent,

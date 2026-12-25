@@ -32,12 +32,15 @@ export type CoerceTarget =
   | "trim";
 
 export type HashNormalizeMode = "trim_lower" | "digits" | "none";
+export type SetValueType = "string" | "number" | "boolean" | "null";
 
 export interface FieldMappingRow {
   readonly id: string;
   readonly op: FieldMappingOpKind;
   readonly source: string;
   readonly target: string;
+  readonly valueType?: SetValueType | undefined;
+  readonly maxLength?: number | undefined;
   readonly normalize?: HashNormalizeMode | undefined;
   readonly coerceTo?: CoerceTarget | undefined;
   readonly overwrite?: boolean | undefined;
@@ -125,16 +128,33 @@ function validateTemplate(template: string): string | null {
   return null;
 }
 
-function parseSetScalar(raw: string): string | number | boolean | null {
+function parseSetTypedValue(
+  raw: string,
+  valueType: SetValueType = "string",
+): { readonly ok: true; readonly value: string | number | boolean | null } | { readonly ok: false; readonly error: string } {
+  if (valueType === "string") return { ok: true, value: raw };
+  if (valueType === "null") return { ok: true, value: null };
   const trimmed = raw.trim();
-  if (trimmed === "true") return true;
-  if (trimmed === "false") return false;
-  if (trimmed === "null") return null;
-  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
-    const num = Number(trimmed);
-    if (Number.isFinite(num)) return num;
+  if (valueType === "boolean") {
+    if (trimmed === "true") return { ok: true, value: true };
+    if (trimmed === "false") return { ok: true, value: false };
+    return { ok: false, error: 'Boolean constant must be "true" or "false".' };
   }
-  return raw;
+  if (!/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+    return { ok: false, error: "Number constant must be a finite decimal number." };
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) {
+    return { ok: false, error: "Number constant must be a finite decimal number." };
+  }
+  return { ok: true, value: num };
+}
+
+function detectSetValueType(value: unknown): SetValueType {
+  if (value === null) return "null";
+  if (typeof value === "boolean") return "boolean";
+  if (typeof value === "number") return "number";
+  return "string";
 }
 
 function formatSetScalar(value: unknown): string {
@@ -199,6 +219,7 @@ export function hydrateFieldMappingsFromConfig(
         op: "set",
         source: formatSetScalar(opObj["value"]),
         target: opObj["target"],
+        valueType: detectSetValueType(opObj["value"]),
         overwrite: typeof opObj["overwrite"] === "boolean" ? opObj["overwrite"] : true,
       });
     } else if (op === "hash_sha256" && typeof opObj["from"] === "string" && typeof opObj["target"] === "string") {
@@ -208,7 +229,17 @@ export function hydrateFieldMappingsFromConfig(
           : "trim_lower";
       rows.push({ id, op: "hash_sha256", source: opObj["from"], target: opObj["target"], normalize: norm });
     } else if (op === "template" && typeof opObj["template"] === "string" && typeof opObj["target"] === "string") {
-      rows.push({ id, op: "template", source: opObj["template"], target: opObj["target"] });
+      const maxLength =
+        typeof opObj["maxLength"] === "number" && Number.isInteger(opObj["maxLength"])
+          ? opObj["maxLength"]
+          : undefined;
+      rows.push({
+        id,
+        op: "template",
+        source: opObj["template"],
+        target: opObj["target"],
+        ...(maxLength !== undefined ? { maxLength } : {}),
+      });
     } else if (
       op === "coerce" &&
       typeof opObj["target"] === "string" &&
@@ -280,15 +311,20 @@ export function compileFieldMappingsToTransform(
       }
       ops.push({ op: "rename", from: src, target: tgt });
     } else if (row.op === "set") {
-      if (!src && !tgt) continue;
+      if (!src && !tgt && row.valueType !== "null") continue;
       if (!isWritablePropertyPath(tgt)) {
         errors[row.id] = "Destination target must start with properties.<key>.";
+        continue;
+      }
+      const parsedVal = parseSetTypedValue(row.source, row.valueType ?? "string");
+      if (!parsedVal.ok) {
+        errors[row.id] = parsedVal.error;
         continue;
       }
       const op: Record<string, unknown> = {
         op: "set",
         target: tgt,
-        value: parseSetScalar(row.source),
+        value: parsedVal.value,
       };
       if (row.overwrite === false) {
         op["overwrite"] = false;
@@ -321,7 +357,11 @@ export function compileFieldMappingsToTransform(
         errors[row.id] = "Destination target must start with properties.<key>.";
         continue;
       }
-      ops.push({ op: "template", target: tgt, template: row.source });
+      const op: Record<string, unknown> = { op: "template", target: tgt, template: row.source };
+      if (row.maxLength !== undefined && Number.isInteger(row.maxLength) && row.maxLength >= 1 && row.maxLength <= 1024) {
+        op["maxLength"] = row.maxLength;
+      }
+      ops.push(op);
     } else if (row.op === "coerce") {
       if (!tgt) continue;
       if (!isWritablePropertyPath(tgt)) {
@@ -446,7 +486,12 @@ export function previewFieldMappings(
       }
       previews[row.id] = val === undefined ? "No sample value" : formatPreviewScalar(val);
     } else if (row.op === "set") {
-      const scalar = parseSetScalar(row.source);
+      const parsedVal = parseSetTypedValue(row.source, row.valueType ?? "string");
+      if (!parsedVal.ok) {
+        previews[row.id] = parsedVal.error;
+        continue;
+      }
+      const scalar = parsedVal.value;
       if (isWritablePropertyPath(tgt)) {
         const existing = readPathValue(working, tgt);
         if (row.overwrite !== false || existing === undefined) {

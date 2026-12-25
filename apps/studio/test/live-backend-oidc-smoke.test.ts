@@ -218,7 +218,7 @@ describe("Live-backend Console OIDC smoke test (Studio BFF -> real @archwayai/co
     assert.equal(metricsJson.source_id, SRC_A);
     assert.equal(metricsJson.hourly_24h.length, 24);
 
-    // 4. Live workspace-scoped SSE route validates cursor via real server after OIDC auth
+    // 4. Live workspace-scoped SSE route: rejects bad cursor (400) AND streams event: ready on happy path (200)
     const badStreamRes = await getEventsStream(
       new Request("http://localhost:4450/api/studio/events/stream?after=malformed", {
         headers: { Authorization: `Bearer ${operatorJwt}` },
@@ -226,7 +226,50 @@ describe("Live-backend Console OIDC smoke test (Studio BFF -> real @archwayai/co
     );
     assert.equal(badStreamRes.status, 400);
 
-    // 5. Read-only viewer JWT is rejected with 403 at Studio BFF AND at live Connections server
+    const sseAc = new AbortController();
+    const okStreamRes = await getEventsStream(
+      new Request(
+        `http://localhost:4450/api/studio/events/stream?after=${encodeURIComponent(
+          "2026-12-24T22:00:00.000Z|00000000-0000-4000-8000-000000000000",
+        )}&max_seconds=2&poll_ms=500`,
+        {
+          headers: { Authorization: `Bearer ${operatorJwt}` },
+          signal: sseAc.signal,
+        },
+      ),
+    );
+    assert.equal(okStreamRes.status, 200);
+    assert.match(okStreamRes.headers.get("content-type") ?? "", /text\/event-stream/);
+    assert.equal(okStreamRes.headers.get("cache-control"), "private, no-store");
+    assert.ok(okStreamRes.body);
+    const reader = okStreamRes.body.getReader();
+    const firstChunk = await reader.read();
+    sseAc.abort();
+    await reader.cancel().catch(() => {});
+    const sseText = new TextDecoder().decode(firstChunk.value ?? new Uint8Array());
+    assert.ok(sseText.includes("event: ready"), `Expected ready SSE frame, got: ${sseText}`);
+
+    // 5. Forged-signature, expired, and wrong-issuer tokens are rejected with 401 at both hops
+    const nowSec = Math.floor(Date.now() / 1000);
+    const forgedJwt = `${operatorJwt.slice(0, -4)}AAAA`;
+    const expiredJwt = signJwt({ iss: issuer, iat: nowSec - 600, exp: nowSec - 120 });
+    const wrongIssuerJwt = signJwt({ iss: "https://rogue-issuer.example.com" });
+
+    for (const badToken of [forgedJwt, expiredJwt, wrongIssuerJwt]) {
+      const bffRes = await getCatalog(
+        new Request("http://localhost:4450/api/studio/catalog", {
+          headers: { Authorization: `Bearer ${badToken}` },
+        }),
+      );
+      assert.equal(bffRes.status, 401);
+
+      const directRes = await fetch(`${apiBaseUrl}/admin/v1/destinations/catalog`, {
+        headers: { Authorization: `Bearer ${badToken}` },
+      });
+      assert.equal(directRes.status, 401);
+    }
+
+    // 6. Read-only viewer JWT is rejected with 403 at Studio BFF AND at live Connections server
     const bffViewerWrite = await postSource(
       new Request("http://localhost:4450/api/studio/sources", {
         method: "POST",

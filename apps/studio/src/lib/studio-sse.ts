@@ -108,15 +108,15 @@ export function subscribeStudioEventStream(options: StudioEventStreamOptions): v
         resolve();
         return;
       }
-      const timer = globalThis.setTimeout(resolve, ms);
-      signal.addEventListener(
-        "abort",
-        () => {
-          globalThis.clearTimeout(timer);
-          resolve();
-        },
-        { once: true },
-      );
+      const onAbort = () => {
+        globalThis.clearTimeout(timer);
+        resolve();
+      };
+      const timer = globalThis.setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      signal.addEventListener("abort", onAbort, { once: true });
     });
 
   void (async () => {

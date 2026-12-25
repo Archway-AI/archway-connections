@@ -244,8 +244,11 @@ describe("Wave 4 archway.transform/1 visual field mapper", () => {
         op: "template",
         source: "Order {{properties.order_id}} ({{properties.currency_code}})",
         target: "properties.summary",
+        maxLength: 512,
       },
-      { id: "r5", op: "set", source: "42", target: "properties.schema_ver", overwrite: true },
+      { id: "r5", op: "set", source: "42", target: "properties.schema_ver", valueType: "number", overwrite: true },
+      { id: "r5s", op: "set", source: "02134", target: "properties.zip_code", valueType: "string", overwrite: true },
+      { id: "r5b", op: "set", source: "true", target: "properties.flag_text", valueType: "string", overwrite: true },
       { id: "r6", op: "rename_event", source: "event_name", target: "order_completed" },
       { id: "r7", op: "delete", source: "properties.coupon", target: "properties.coupon" },
     ];
@@ -255,12 +258,19 @@ describe("Wave 4 archway.transform/1 visual field mapper", () => {
     if (!compiled.ok || !compiled.transform) throw new Error("Expected valid compiled transform");
     assert.equal(compiled.transform["version"], TRANSFORM_SPEC_VERSION);
     assert.equal(compiled.transform["name"], "Commerce reshape");
+    const ops = compiled.transform["ops"] as Array<Record<string, unknown>>;
+    assert.equal(ops[3]?.["maxLength"], 512);
+    assert.equal(ops[4]?.["value"], 42);
+    assert.strictEqual(ops[5]?.["value"], "02134");
+    assert.strictEqual(ops[6]?.["value"], "true");
 
     const hydrated = hydrateFieldMappingsFromConfig({ transform: compiled.transform });
     assert.equal(hydrated.kind, "hydrated");
     if (hydrated.kind === "hydrated") {
       assert.equal(hydrated.name, "Commerce reshape");
       assert.equal(hydrated.rows.length, rows.length);
+      assert.equal(hydrated.rows[3]?.maxLength, 512);
+      assert.equal(hydrated.rows[5]?.valueType, "string");
       const recompiled = compileFieldMappingsToTransform(hydrated.rows, hydrated.name);
       assert.deepEqual(recompiled, compiled);
     }
@@ -271,6 +281,8 @@ describe("Wave 4 archway.transform/1 visual field mapper", () => {
     assert.equal(previews["r3"], "sha256(buyer@example.com)");
     assert.equal(previews["r4"], "Order FW-20491 (USD)");
     assert.equal(previews["r5"], "42");
+    assert.equal(previews["r5s"], "02134");
+    assert.equal(previews["r5b"], "true");
     assert.equal(previews["r6"], "order_completed");
     assert.equal(previews["r7"], "Removed");
   });

@@ -27,6 +27,7 @@ import {
   type FieldMappingOpKind,
   type FieldMappingRow,
   type HashNormalizeMode,
+  type SetValueType,
 } from "../lib/transform-mapper.ts";
 import type { DestinationRecord } from "../lib/types.ts";
 
@@ -57,12 +58,20 @@ const COERCE_OPTIONS: ReadonlyArray<{ readonly value: CoerceTarget; readonly lab
   { value: "trim", label: "trim" },
 ];
 
+const SET_TYPE_OPTIONS: ReadonlyArray<{ readonly value: SetValueType; readonly label: string }> = [
+  { value: "string", label: "string" },
+  { value: "number", label: "number" },
+  { value: "boolean", label: "boolean" },
+  { value: "null", label: "null" },
+];
+
 function createEmptyRow(index: number): FieldMappingRow {
   return {
     id: `fm_new_${Date.now()}_${index}`,
     op: "copy",
     source: "",
     target: "",
+    valueType: "string",
     normalize: "trim_lower",
     coerceTo: "string",
     overwrite: true,
@@ -95,6 +104,7 @@ const SUGGESTED_COMMERCE_ROWS: readonly FieldMappingRow[] = [
     op: "set",
     source: "archway-connections",
     target: "properties.pipeline_source",
+    valueType: "string",
     overwrite: true,
   },
 ];
@@ -304,14 +314,31 @@ export function DestinationFieldMapper({
                         />
 
                         {needsSource ? (
-                          <Input
-                            value={row.source}
-                            disabled={!canWrite || saving}
-                            onChange={(e) => updateRow(row.id, { source: e.target.value })}
-                            placeholder={sourcePlaceholder(row.op)}
-                            aria-label="Source path or constant"
-                            className="aui-mono text-xs"
-                          />
+                          <div className="flex min-w-0 items-center gap-2">
+                            {row.op === "set" ? (
+                              <SelectField
+                                aria-label="Constant value type"
+                                value={row.valueType ?? "string"}
+                                disabled={!canWrite || saving}
+                                onValueChange={(v) =>
+                                  updateRow(row.id, {
+                                    valueType: v as SetValueType,
+                                    ...(v === "null" ? { source: "null" } : {}),
+                                  })
+                                }
+                                options={SET_TYPE_OPTIONS}
+                                className="w-24 shrink-0"
+                              />
+                            ) : null}
+                            <Input
+                              value={row.valueType === "null" && row.op === "set" ? "null" : row.source}
+                              disabled={!canWrite || saving || (row.op === "set" && row.valueType === "null")}
+                              onChange={(e) => updateRow(row.id, { source: e.target.value })}
+                              placeholder={sourcePlaceholder(row.op)}
+                              aria-label="Source path or constant"
+                              className="aui-mono min-w-0 flex-1 text-xs"
+                            />
+                          </div>
                         ) : row.op === "coerce" ? (
                           <SelectField
                             aria-label="Coerce target type"

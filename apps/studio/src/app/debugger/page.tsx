@@ -141,7 +141,15 @@ function DebuggerInner() {
   const [activeTab, setActiveTab] = useState<string>(initialTab);
   const [sourceFilter, setSourceFilter] = useState<string>(initialSource);
   const [eventNameFilter, setEventNameFilter] = useState<string>(initialEvent);
+  const [debouncedEventNameFilter, setDebouncedEventNameFilter] = useState<string>(initialEvent);
   const [textFilter, setTextFilter] = useState<string>("");
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedEventNameFilter(eventNameFilter.trim());
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [eventNameFilter]);
   const [kindFilter, setKindFilter] = useState<"all" | EventKind>("all");
   const [deliveryFilter, setDeliveryFilter] = useState<DeliveryFilterKey>("all");
   const [streaming, setStreaming] = useState<boolean>(true);
@@ -214,9 +222,9 @@ function DebuggerInner() {
     }
     const controller = new AbortController();
     setStreamMode("connecting");
-    const params = new URLSearchParams({ poll_ms: "500" });
+    const params = new URLSearchParams({ poll_ms: "1000" });
     if (sourceFilter && sourceFilter !== "all") params.set("source_id", sourceFilter);
-    if (eventNameFilter.trim()) params.set("event_name", eventNameFilter.trim());
+    if (debouncedEventNameFilter) params.set("event_name", debouncedEventNameFilter);
 
     subscribeStudioEventStream({
       path: `/api/studio/events/stream?${params.toString()}`,
@@ -233,7 +241,7 @@ function DebuggerInner() {
       },
     });
     return () => controller.abort();
-  }, [streaming, activeTab, sourceFilter, eventNameFilter, activeWorkspaceId, refreshOverview]);
+  }, [streaming, activeTab, sourceFilter, debouncedEventNameFilter, activeWorkspaceId, refreshOverview]);
 
   useEffect(() => {
     if (!streaming || activeTab !== "stream" || streamMode !== "polling") return;

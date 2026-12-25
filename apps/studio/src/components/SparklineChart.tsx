@@ -28,15 +28,20 @@ function formatTooltipHour(iso: string): string {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return iso;
   try {
-    return new Intl.DateTimeFormat("en-US", {
+    return `${new Intl.DateTimeFormat("en-US", {
       month: "short",
       day: "numeric",
       hour: "numeric",
       minute: "2-digit",
-    }).format(new Date(ms));
+      timeZone: "UTC",
+    }).format(new Date(ms))} UTC`;
   } catch {
     return iso;
   }
+}
+
+function safeMetric(v: number | undefined): number {
+  return typeof v === "number" && Number.isFinite(v) ? Math.max(0, v) : 0;
 }
 
 function niceAxisMax(rawMax: number): number {
@@ -66,15 +71,16 @@ export function MiniSparkline({
 }) {
   const points = useMemo(() => {
     if (values.length === 0) return "";
-    const max = Math.max(...values, 1);
+    const cleaned = values.map((v) => safeMetric(v));
+    const max = Math.max(...cleaned, 1);
     const w = 96;
     const h = 20;
     const padY = 2;
-    const step = values.length > 1 ? w / (values.length - 1) : 0;
-    return values
+    const step = cleaned.length > 1 ? w / (cleaned.length - 1) : 0;
+    return cleaned
       .map((v, i) => {
-        const x = values.length === 1 ? w / 2 : i * step;
-        const y = h - padY - (Math.max(0, v) / max) * (h - padY * 2);
+        const x = cleaned.length === 1 ? w / 2 : i * step;
+        const y = h - padY - (v / max) * (h - padY * 2);
         return `${x.toFixed(1)},${y.toFixed(1)}`;
       })
       .join(" ");
@@ -145,24 +151,27 @@ export function SparklineChart({
     let totalPrimary = 0;
     let totalSecondary = 0;
     for (const pt of data) {
-      totalPrimary += pt.value;
-      if (pt.value > rawMax) rawMax = pt.value;
+      const pv = safeMetric(pt.value);
+      totalPrimary += pv;
+      if (pv > rawMax) rawMax = pv;
       if (pt.secondaryValue !== undefined) {
-        totalSecondary += pt.secondaryValue;
-        if (pt.secondaryValue > rawMax) rawMax = pt.secondaryValue;
+        const sv = safeMetric(pt.secondaryValue);
+        totalSecondary += sv;
+        if (sv > rawMax) rawMax = sv;
       }
     }
     const axisMax = niceAxisMax(rawMax);
     const step = data.length > 1 ? PLOT_W / (data.length - 1) : 0;
 
     const coords = data.map((pt, i) => {
+      const pv = safeMetric(pt.value);
       const x = PAD_LEFT + (data.length === 1 ? PLOT_W / 2 : i * step);
-      const y = PAD_TOP + PLOT_H - (Math.max(0, pt.value) / axisMax) * PLOT_H;
+      const y = PAD_TOP + PLOT_H - (pv / axisMax) * PLOT_H;
       const y2 =
         pt.secondaryValue !== undefined
-          ? PAD_TOP + PLOT_H - (Math.max(0, pt.secondaryValue) / axisMax) * PLOT_H
+          ? PAD_TOP + PLOT_H - (safeMetric(pt.secondaryValue) / axisMax) * PLOT_H
           : null;
-      return { x, y, y2, pt, i };
+      return { x, y, y2, pt: { ...pt, value: pv, secondaryValue: pt.secondaryValue !== undefined ? safeMetric(pt.secondaryValue) : undefined }, i };
     });
 
     const primaryPolyline = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
@@ -208,7 +217,7 @@ export function SparklineChart({
     );
   }
 
-  if (!computed) {
+  if (!computed || (computed.totalPrimary === 0 && computed.totalSecondary === 0)) {
     return <p className="py-6 text-xs text-ds-muted">{emptyText}</p>;
   }
 
@@ -376,7 +385,7 @@ export function SparklineChart({
             );
           })}
 
-          {/* Invisible hover hit targets per hour bucket */}
+          {/* Hover and keyboard-focus hit targets per hour bucket */}
           {computed.coords.map((coord) => {
             const bandW = computed.step > 0 ? computed.step : PLOT_W;
             return (
@@ -387,7 +396,12 @@ export function SparklineChart({
                 width={bandW}
                 height={PLOT_H}
                 fill="transparent"
+                tabIndex={0}
+                role="button"
+                aria-label={`${formatTooltipHour(coord.pt.label)}: ${formatCount(coord.pt.value)} ${primaryLabel.toLowerCase()}`}
                 onMouseEnter={() => setActiveIdx(coord.i)}
+                onFocus={() => setActiveIdx(coord.i)}
+                onBlur={() => setActiveIdx((prev) => (prev === coord.i ? null : prev))}
               />
             );
           })}

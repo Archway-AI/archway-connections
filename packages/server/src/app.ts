@@ -2502,9 +2502,18 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 200" }, 400);
     return c.json(await listEvents(deps, w.id, { sourceId: q.source_id, destinationId: q.destination_id, eventName: q.event_name, limit: limit.value }));
   });
+  const MAX_SSE_STREAMS_PER_WORKSPACE = 8;
+  const SSE_OVERLAP_LOOKBACK_MS = 2_000;
+  const MAX_SSE_SEEN_IDS = 2_000;
+  const activeSseStreamsByWorkspace = new Map<string, number>();
+
   admin.get("/workspaces/:ws/events/stream", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
+    const activeCount = activeSseStreamsByWorkspace.get(w.id) ?? 0;
+    if (activeCount >= MAX_SSE_STREAMS_PER_WORKSPACE) {
+      return c.json({ error: "too_many_streams", detail: `at most ${MAX_SSE_STREAMS_PER_WORKSPACE} concurrent event streams per workspace` }, 429);
+    }
     const q = c.req.query();
     if (q.source_id && !UUID_RE.test(q.source_id)) return c.json({ error: "invalid_query", detail: "source_id must be a UUID" }, 400);
     if (q.destination_id && !UUID_RE.test(q.destination_id)) return c.json({ error: "invalid_query", detail: "destination_id must be a UUID" }, 400);
@@ -2542,6 +2551,13 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     }
     const replayEvents = !rawCursor && replayCount > 0 ? initialEvents.slice(-replayCount) : [];
 
+    // Re-check stream cap right before incrementing in case another stream opened during the initial query.
+    const currentStreams = activeSseStreamsByWorkspace.get(w.id) ?? 0;
+    if (currentStreams >= MAX_SSE_STREAMS_PER_WORKSPACE) {
+      return c.json({ error: "too_many_streams", detail: `at most ${MAX_SSE_STREAMS_PER_WORKSPACE} concurrent event streams per workspace` }, 429);
+    }
+    activeSseStreamsByWorkspace.set(w.id, currentStreams + 1);
+
     const encoder = new TextEncoder();
     const signal = c.req.raw.signal;
     let cleanup = () => {};
@@ -2553,10 +2569,26 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
         let lastHeartbeatMs = Date.now();
         const deadlineMs = Date.now() + maxDurationMs;
 
+        // Bounded ring of already-emitted event IDs so a 2s lookback window catches late-committing
+        // concurrent ingest transactions without emitting duplicate frames.
+        const seenIds = new Set<string>();
+        const rememberId = (id: string) => {
+          seenIds.add(id);
+          if (seenIds.size > MAX_SSE_SEEN_IDS) {
+            const oldest = seenIds.values().next().value;
+            if (oldest !== undefined) seenIds.delete(oldest);
+          }
+        };
+        for (const ev of initialEvents) rememberId(ev.id);
+        if (rawCursor && cursor) rememberId(cursor.id);
+
         const closeClean = () => {
           if (closed) return;
           closed = true;
           signal.removeEventListener("abort", closeClean);
+          const remaining = (activeSseStreamsByWorkspace.get(w.id) ?? 1) - 1;
+          if (remaining <= 0) activeSseStreamsByWorkspace.delete(w.id);
+          else activeSseStreamsByWorkspace.set(w.id, remaining);
           if (timer) {
             clearTimeout(timer);
             timer = null;
@@ -2588,13 +2620,27 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
             return;
           }
           try {
-            const batch = await listEventsSince(deps, w.id, { ...filter, after: currentCursor, limit: 50 });
+            const lookbackCursor = {
+              receivedAt: new Date(Math.max(0, currentCursor.receivedAt.getTime() - SSE_OVERLAP_LOOKBACK_MS)),
+              id: "00000000-0000-0000-0000-000000000000",
+            };
+            const batch = await listEventsSince(deps, w.id, { ...filter, after: lookbackCursor, limit: 100 });
+            let emitted = 0;
             for (const ev of batch) {
+              if (seenIds.has(ev.id)) continue;
+              rememberId(ev.id);
+              const evReceivedAt = new Date(ev.received_at);
+              if (
+                evReceivedAt.getTime() > currentCursor.receivedAt.getTime() ||
+                (evReceivedAt.getTime() === currentCursor.receivedAt.getTime() && ev.id > currentCursor.id)
+              ) {
+                currentCursor = { receivedAt: evReceivedAt, id: ev.id };
+              }
               const evCursor = formatEventStreamCursor(ev.received_at, ev.id);
-              currentCursor = { receivedAt: new Date(ev.received_at), id: ev.id };
               enqueueText(`id: ${evCursor}\nevent: event\ndata: ${JSON.stringify(ev)}\n\n`);
+              emitted += 1;
             }
-            if (batch.length === 0 && Date.now() - lastHeartbeatMs >= 15_000) {
+            if (emitted === 0 && Date.now() - lastHeartbeatMs >= 15_000) {
               lastHeartbeatMs = Date.now();
               enqueueText(": ping\n\n");
             }
