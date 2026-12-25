@@ -7,8 +7,10 @@ import { z } from "zod";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
+import { withdrawalFor } from "../consent-withdrawal.ts";
 import { invalidateProfileDecisionCache } from "./decision-api.ts";
 import { poisonIdentityFromRaw, refuseUnsafeLink } from "./idr.ts";
+import { triggerRealtimeAudiences } from "./realtime-evaluator.ts";
 import { requireTcpaEvidence, TcpaEvidenceSchema } from "./tcpa.ts";
 
 const sha256Hex = (v: string): string => createHash("sha256").update(v, "utf8").digest("hex");
@@ -41,7 +43,7 @@ export const ProfileUpsertSchema = z.object({
 export type ProfileUpsert = z.infer<typeof ProfileUpsertSchema>;
 
 export type ProfileUpsertResult =
-  | { readonly status: 201; readonly profile_id: string }
+  | { readonly status: 201; readonly profile_id: string; readonly skipped_consent?: ReadonlyArray<{ readonly channel: string; readonly reason: string }> }
   | {
     readonly status: 409;
     readonly error: "identity_owned_by_another_profile" | "endpoint_owned_by_another_profile" | "identity_policy_conflict" | "profile_erased";
@@ -57,9 +59,16 @@ class OwnershipConflict extends Error {
 
 /**
  * Creates or extends one profile with its identities, email and SMS endpoints, attributes and consent rows, in one
- * transaction. It refuses an erased profile or identifier, and an identity or endpoint another profile owns.
+ * transaction. It refuses an erased profile or identifier, and an identity or endpoint another profile owns. After it
+ * commits, the profile's real-time audiences are evaluated, unless `realtime` is false because the caller does that once
+ * for a whole batch.
  */
-export async function upsertProfile(deps: Deps, workspaceId: string, input: ProfileUpsert): Promise<ProfileUpsertResult> {
+export async function upsertProfile(
+  deps: Deps,
+  workspaceId: string,
+  input: ProfileUpsert,
+  options: { readonly realtime?: boolean; readonly protectOptOut?: boolean } = {},
+): Promise<ProfileUpsertResult> {
   const profileId = canonicalUuid(input.profile_id ?? randomUUID());
   const nowIso = nowOf(deps).toISOString();
   const safeAttrs: Record<string, unknown> = {};
@@ -131,19 +140,75 @@ export async function upsertProfile(deps: Deps, workspaceId: string, input: Prof
         );
         if (!epRes.rows[0]) throw new OwnershipConflict("endpoint_owned_by_another_profile");
       }
-      for (const entry of input.consent ?? []) {
+      const skippedConsent: Array<{ channel: string; reason: string }> = [];
+      let consentToWrite = input.consent ?? [];
+      if (options.protectOptOut && consentToWrite.length > 0) {
+        const [profRow, epSuppressed, ledgerRows, allIdRows] = await Promise.all([
+          tx.db.execute<{ suppressed_at: string | null }>(
+            sql`SELECT suppressed_at FROM cdp_profiles WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${profileId}::uuid LIMIT 1`,
+          ),
+          tx.db.execute<{ channel: string }>(
+            sql`SELECT DISTINCT channel FROM cdp_channel_endpoints
+                WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${profileId}::uuid AND status = 'suppressed'`,
+          ),
+          tx.db.execute<{ channel: string; status: string }>(
+            sql`SELECT DISTINCT ON (l.channel) l.channel, l.status FROM cdp_consent_ledger l
+                WHERE l.workspace_id = ${workspaceId}::uuid AND l.profile_id = ${profileId}::uuid AND l.purpose = 'marketing'
+                  AND l.effective_at <= ${nowIso}::timestamptz
+                  AND NOT EXISTS (SELECT 1 FROM cdp_split_grants g WHERE g.consent_id = l.consent_id)
+                ORDER BY l.channel, l.effective_at DESC, (l.endpoint_id IS NOT NULL) DESC,
+                  CASE l.status WHEN 'suppressed' THEN 0 WHEN 'unsubscribed' THEN 1 WHEN 'not_subscribed' THEN 2 WHEN 'pending_double_opt_in' THEN 3 ELSE 4 END`,
+          ),
+          tx.db.execute<{ id_type: string; id_value_norm: string }>(
+            sql`SELECT id_type, id_value_norm FROM cdp_identities WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${profileId}::uuid`,
+          ),
+        ]);
+        const profileSuppressed = profRow.rows[0]?.suppressed_at != null;
+        const suppressedChannels = new Set(epSuppressed.rows.map((r) => (r.channel.startsWith("push_") ? "push" : r.channel)));
+        const currentByChannel = new Map(ledgerRows.rows.map((r) => [r.channel, r.status]));
+        const withdrawalKeys = new Set<string>([...subjectKeys, `uid:${profileId}`]);
+        for (const r of allIdRows.rows) {
+          if (r.id_type === "email_hash") withdrawalKeys.add(`em:${r.id_value_norm}`);
+          else if (r.id_type === "phone_hash") withdrawalKeys.add(`ph:${r.id_value_norm}`);
+          else if (r.id_type === "instance_id") withdrawalKeys.add(`iid:${r.id_value_norm}`);
+          else withdrawalKeys.add(`uid:${r.id_value_norm}`);
+        }
+        const withdrawn = await withdrawalFor(tx, workspaceId, [...withdrawalKeys], new Date(nowIso));
+        const marketingWithdrawn = withdrawn != null && withdrawn !== "marketing";
+        const filtered: typeof consentToWrite = [];
+        for (const entry of consentToWrite) {
+          if (entry.purpose === "marketing") {
+            const cur = currentByChannel.get(entry.channel);
+            const epBlocked = suppressedChannels.has(entry.channel);
+            if (cur === "suppressed" || epBlocked || (entry.status === "subscribed" && profileSuppressed)) {
+              skippedConsent.push({ channel: entry.channel, reason: "suppressed" });
+              continue;
+            }
+            if ((cur === "unsubscribed" && entry.status !== "unsubscribed") || (entry.status === "subscribed" && marketingWithdrawn)) {
+              skippedConsent.push({ channel: entry.channel, reason: "unsubscribed" });
+              continue;
+            }
+          }
+          filtered.push(entry);
+        }
+        consentToWrite = filtered;
+      }
+      for (const entry of consentToWrite) {
         await tx.db.execute(
           sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
               VALUES (${randomUUID()}::uuid, ${workspaceId}::uuid, ${profileId}::uuid, ${entry.channel}, ${entry.purpose}, ${entry.status}, ${entry.source}, ${JSON.stringify(entry.tcpa_evidence ? { tcpa: entry.tcpa_evidence } : {})}::jsonb, ${entry.effective_at ?? nowIso}::timestamptz)`,
         );
       }
-      if (input.consent?.some(entry => entry.purpose === "marketing" && entry.status !== "subscribed"
+      if (consentToWrite.some(entry => entry.purpose === "marketing" && entry.status !== "subscribed"
         && Date.parse(entry.effective_at ?? nowIso) <= Date.parse(nowIso))) {
         await tx.db.execute(sql`SELECT cdp_recheck_member(${workspaceId},${profileId},${nowIso}::timestamptz)`);
       }
-      return { status: 201, profile_id: profileId };
+      return { status: 201, profile_id: profileId, ...(skippedConsent.length > 0 ? { skipped_consent: skippedConsent } : {}) };
     });
-    if (res.status === 201) invalidateProfileDecisionCache(workspaceId, { settle: false });
+    if (res.status === 201) {
+      invalidateProfileDecisionCache(workspaceId, { settle: false });
+      if (options.realtime !== false) await triggerRealtimeAudiences(deps, workspaceId, [profileId], "profile_upsert");
+    }
     return res;
   } catch (err) {
     if (err instanceof OwnershipConflict) return { status: 409, error: err.code };

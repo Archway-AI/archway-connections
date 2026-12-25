@@ -35,7 +35,7 @@ import type {
   ParsedCanonicalTimestamp,
 } from "@archwayai/connections-spec";
 import { and, eq, sql } from "drizzle-orm";
-import { withWorkspaceScope } from "./db/client.ts";
+import { runWithWorkspaceScope, withWorkspaceScope } from "./db/client.ts";
 import type { Db } from "./db/client.ts";
 import { sources } from "./db/schema.ts";
 import type { Deps } from "./deps.ts";
@@ -261,7 +261,16 @@ function customerIdentitiesOf(record: CanonicalCustomerRecord): NormalizedIdenti
   return out;
 }
 
-function customerLookupPairs(sourceSystem: string, externalId: string | null, email: string | null, phone: string | null): {
+/**
+ * The user ids `mapWebhook` (sources/webhook-events.ts) gives this Shopify customer: `shopify:<webhook source id>:<customer id>`, one per Shopify
+ * webhook source of the workspace. A customer that webhooks created before the projection also linked `shopify:<customer id>` is found under them.
+ */
+function shopifyWebhookUserIds(sourceSystem: string, externalId: string | null, webhookSourceIds: readonly string[]): string[] {
+  const clean = sourceSystem === "shopify" ? sanitizeIdentityId(externalId) : undefined;
+  return clean ? webhookSourceIds.map((sourceId) => `shopify:${sourceId}:${clean}`) : [];
+}
+
+function customerLookupPairs(sourceSystem: string, externalId: string | null, email: string | null, phone: string | null, webhookSourceIds: readonly string[]): {
   readonly idTypes: IdentityType[];
   readonly idValues: string[];
   readonly directProfileIds: string[];
@@ -291,6 +300,7 @@ function customerLookupPairs(sourceSystem: string, externalId: string | null, em
         directProfileIds.push(canonicalUuid(clean));
       }
     }
+    for (const webhookUserId of shopifyWebhookUserIds(sourceSystem, externalId, webhookSourceIds)) add("customer_id", webhookUserId);
   }
 
   const emailNorm = email?.trim().toLowerCase();
@@ -315,7 +325,8 @@ function identityKeyStrings(lookup: { readonly idTypes: readonly IdentityType[];
   return keys;
 }
 
-function personKeysForCustomer(record: CanonicalCustomerRecord): string[] {
+// The webhook user ids of a Shopify customer are person keys too, so an erasure that tombstoned the webhook-created profile also stops its import.
+function personKeysForCustomer(record: CanonicalCustomerRecord, webhookSourceIds: readonly string[]): string[] {
   const base = personKeysOf({
     email: record.email ?? undefined,
     phone: record.phone ?? undefined,
@@ -324,10 +335,11 @@ function personKeysForCustomer(record: CanonicalCustomerRecord): string[] {
   const out = new Set<string>(base);
   out.add(`uid:${record.source_system}:${record.external_id}`);
   if (UUID_RE.test(record.external_id)) out.add(`uid:${canonicalUuid(record.external_id)}`);
+  for (const id of shopifyWebhookUserIds(record.source_system, record.external_id, webhookSourceIds)) out.add(`uid:${id}`);
   return [...out];
 }
 
-function personKeysForOrder(record: CanonicalOrderRecord): string[] {
+function personKeysForOrder(record: CanonicalOrderRecord, webhookSourceIds: readonly string[]): string[] {
   const base = personKeysOf({
     email: record.email ?? undefined,
     user_id: record.customer_external_id ?? undefined,
@@ -336,18 +348,28 @@ function personKeysForOrder(record: CanonicalOrderRecord): string[] {
   if (record.customer_external_id) {
     out.add(`uid:${record.source_system}:${record.customer_external_id}`);
     if (UUID_RE.test(record.customer_external_id)) out.add(`uid:${canonicalUuid(record.customer_external_id)}`);
+    for (const id of shopifyWebhookUserIds(record.source_system, record.customer_external_id, webhookSourceIds)) out.add(`uid:${id}`);
   }
   return [...out];
 }
 
-function personKeysForEvent(record: CanonicalEventRecord): string[] {
+function personKeysForEvent(record: CanonicalEventRecord, webhookSourceIds: readonly string[]): string[] {
   const out = new Set<string>();
   if (record.person_external_id) {
     for (const k of personKeysOf({ user_id: record.person_external_id })) out.add(k);
     out.add(`uid:${record.source_system}:${record.person_external_id}`);
     if (UUID_RE.test(record.person_external_id)) out.add(`uid:${canonicalUuid(record.person_external_id)}`);
+    for (const id of shopifyWebhookUserIds(record.source_system, record.person_external_id, webhookSourceIds)) out.add(`uid:${id}`);
   }
   return [...out];
+}
+
+/** The workspace's Shopify webhook sources, whose ids are part of the user ids `mapWebhook` gives Shopify customers. */
+async function shopifyWebhookSourceIds(deps: Deps, workspaceId: string): Promise<string[]> {
+  if (!deps.cdpEnabled) return [];
+  const rows = await runWithWorkspaceScope(workspaceId, () =>
+    deps.db.select({ id: sources.id }).from(sources).where(and(eq(sources.workspaceId, workspaceId), eq(sources.kind, "shopify"))));
+  return rows.map((row) => canonicalUuid(row.id)).sort();
 }
 
 async function ensureBackfillSource(txDb: Db, workspaceId: string, dryRun: boolean): Promise<string | null> {
@@ -2301,6 +2323,7 @@ export async function importCanonicalItems(
     }
   };
 
+  const webhookSourceIds = await shopifyWebhookSourceIds(deps, options.workspaceId);
   for (const item of items) {
     if (!item.ok) {
       pushError(item.index, item.line, item.message);
@@ -2314,8 +2337,8 @@ export async function importCanonicalItems(
     const record = validated.record;
     const messageId = canonicalMessageId(record);
     if (record.entity_type === "customer") {
-      const pKeys = personKeysForCustomer(record);
-      const lookup = customerLookupPairs(record.source_system, record.external_id, record.email, record.phone);
+      const pKeys = personKeysForCustomer(record, webhookSourceIds);
+      const lookup = customerLookupPairs(record.source_system, record.external_id, record.email, record.phone, webhookSourceIds);
       prepared.push({
         record,
         messageId,
@@ -2325,9 +2348,9 @@ export async function importCanonicalItems(
         lookupKeys: identityKeyStrings(lookup),
       });
     } else if (record.entity_type === "event") {
-      const pKeys = personKeysForEvent(record);
+      const pKeys = personKeysForEvent(record, webhookSourceIds);
       const lookup = record.person_external_id
-        ? customerLookupPairs(record.source_system, record.person_external_id, null, null)
+        ? customerLookupPairs(record.source_system, record.person_external_id, null, null, webhookSourceIds)
         : null;
       prepared.push({
         record,
@@ -2338,10 +2361,10 @@ export async function importCanonicalItems(
         lookupKeys: lookup ? identityKeyStrings(lookup) : [],
       });
     } else {
-      const pKeys = personKeysForOrder(record);
+      const pKeys = personKeysForOrder(record, webhookSourceIds);
       const lookup =
         record.customer_external_id || record.email
-          ? customerLookupPairs(record.source_system, record.customer_external_id, record.email, null)
+          ? customerLookupPairs(record.source_system, record.customer_external_id, record.email, null, webhookSourceIds)
           : null;
       prepared.push({
         record,

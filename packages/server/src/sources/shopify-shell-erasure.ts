@@ -100,6 +100,19 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
   if (Object.values(subject).some(Boolean)) {
     const erased = await erasePerson(deps, job.workspaceId, subject, "shopify:customers/redact", record, { keepOtherPeople: true });
     if (erased.status !== "completed") throw new Error("shopify_customer_erasure_incomplete");
+    // Webhook-only Shopify profiles hold `external_id = shopify:<id>` without bare `customer_id = <id>`, so erase
+    // and tombstone the canonical `shopify:<id>` alias as well.
+    if (subject.user_id && !subject.user_id.startsWith("shopify:")) {
+      const aliasErased = await erasePerson(
+        deps,
+        job.workspaceId,
+        { user_id: `shopify:${subject.user_id}` },
+        "shopify:customers/redact",
+        record,
+        { keepOtherPeople: true },
+      );
+      if (aliasErased.status !== "completed") throw new Error("shopify_customer_erasure_incomplete");
+    }
   }
 }
 

@@ -131,7 +131,7 @@ describe("Connections 10x integrated app wiring", () => {
     assert.equal(plan.json.plan.dialect, "postgres");
   });
 
-  it("exposes SDK post-consent transforms, 109 MCP tools, and verified committed agent-pack", async () => {
+  it("exposes SDK post-consent transforms, 110 MCP tools, and verified committed agent-pack", async () => {
     const parsed = parseEvent({
       event_id: "evt_wire_1",
       event_name: "page_view",
@@ -157,7 +157,7 @@ describe("Connections 10x integrated app wiring", () => {
     assert.equal("email" in transformed.result.event.properties, false, "post-transform consent re-gate must strip email under unknown consent");
 
     const tools = createConnectionsTools();
-    assert.equal(tools.size, 109);
+    assert.equal(tools.size, 110);
     assert.equal(tools.get("connections_import_segment_plan")?.annotations.readOnlyHint, true);
     assert.equal(tools.get("connections_shadow_parity_report")?.annotations.readOnlyHint, true);
     assert.equal(tools.get("connections_dual_run_parity_diff")?.annotations.readOnlyHint, true);
@@ -533,7 +533,9 @@ describe("Connections 10x integrated app wiring", () => {
     const catalog = await t.call("GET", "/admin/v1/sources/connectors", { admin: true });
     assert.equal(catalog.status, 200, catalog.text);
     const providers = (catalog.json.connectors as { provider: string }[]).map((c) => c.provider).sort();
-    assert.deepEqual(providers, ["attentive", "gorgias", "hubspot", "klaviyo", "recharge", "stripe"]);
+    assert.deepEqual(providers, [
+      "attentive", "gorgias", "hubspot", "klaviyo", "loop_subscriptions", "meta_lead_ads", "okendo", "recharge", "skio", "smile_loyalty", "stripe", "tiktok_lead_ads", "yotpo",
+    ]);
 
     // Provision a connector_stripe source via admin API and deliver a signed live webhook into PG18.
     const signingSecret = "whsec_wave2b_live_e2e_secret_123456";

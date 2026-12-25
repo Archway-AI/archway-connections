@@ -300,6 +300,15 @@ export function createTenxTools(): Map<string, ToolDefinition<unknown>> {
       },
     },
     {
+      name: "connections_creator_credit_report",
+      description: "Read the creator credit report: orders and verified net revenue per creator and discount code over the last `days` (1-365, default 30). A creator gets the order when the shopper typed their code, with or without a link click. One order can be in this report and in the link attribution report, so never add the two. Currency defaults to that of most credited orders.",
+      inputSchema: z.strictObject({ workspace: WorkspaceRef, days: z.int().min(1).max(365).optional(), currency: Currency.optional() }),
+      annotations: READ_API,
+      async execute(input: { workspace: string; days?: number; currency?: string }, ctx: ToolContext) {
+        return requireClient(ctx).getCreatorCreditReport(input.workspace, defined({ days: input.days, currency: input.currency }));
+      },
+    },
+    {
       name: "connections_dry_run_transform",
       description: "Offline. Validate an archway.transform/1 pipeline and run it once on a sample event under a consent scope, including the post-transform consent re-gate. Returns pass, drop, error or invalid with changed property paths, the keys the re-gate removed and a step trace. Never returns a property value.",
       inputSchema: TransformDryRunInput,

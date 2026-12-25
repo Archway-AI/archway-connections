@@ -44,7 +44,7 @@ const stripeEvent = (type: string, object: Record<string, unknown>, id = "evt_" 
 
 describe("declarative specs", () => {
   it("every spec parses, and lookups refuse non-providers", () => {
-    assert.deepEqual(DECLARATIVE_SOURCE_CONNECTORS.map((s) => s.provider), ["stripe", "hubspot", "recharge", "klaviyo", "attentive", "gorgias"]);
+    assert.deepEqual(DECLARATIVE_SOURCE_CONNECTORS.map((s) => s.provider), ["stripe", "hubspot", "recharge", "klaviyo", "attentive", "gorgias", "skio", "loop_subscriptions", "okendo", "yotpo", "smile_loyalty", "meta_lead_ads", "tiktok_lead_ads"]);
     for (const spec of DECLARATIVE_SOURCE_CONNECTORS) {
       SourceConnectorSpecSchema.parse(spec);
       assert.ok(spec.signature.toleranceSec <= 300);
