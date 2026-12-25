@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { it, type TestContext } from "node:test";
+import type pg from "pg";
 import { createApp } from "../src/app.ts";
 import { logConflict } from "../src/cdp/idr.ts";
 import { eraseBrowserVisits, eraseOrders, erasureHashOf, profileLockKey } from "../src/lifecycle.ts";
@@ -490,4 +491,309 @@ it("identity graph (post-retention single buyer): redacting by customer ID alone
   assert.deepEqual(await rows("select order_id from commerce_orders"), []);
   assert.deepEqual(await rows("select event_id from cdp_events"), []);
   assert.deepEqual(await rows("select profile_id from cdp_profiles"), []);
+});
+
+it("identity graph (N1 insertion race): checkout-contact email arriving after initial discovery is captured inside eraseOrders and erased", async (ctx) => {
+  const { t, pixel, completed, paid, redact, rows } = await setup(ctx, true);
+  const lateEmail = "late-race-contact@example.com";
+  const lateEmailHash = createHash("sha256").update(lateEmail).digest("hex");
+  const sinkCalls: Array<{ personKeys: string[]; eventIds: string[] }> = [];
+  const sinkDeps = {
+    ...t.deps,
+    erasureSinks: [{
+      name: "mock-sink",
+      erase: async (input: { personKeys: string[]; eventIds: string[] }) => {
+        sinkCalls.push({ personKeys: [...input.personKeys], eventIds: [...input.eventIds] });
+      },
+    }],
+  };
+
+  await completed("551", { clientId: "browser_1" });
+  await paid("551", 7001);
+  await drain(t.deps);
+  await redact(7001, ["551"]);
+
+  // Intercept the initial `keepScope` UPDATE on `shopify_erasures` (right after initial discovery, BEFORE eraseOrders runs)
+  // and commit a brand-new checkout-contact event with an omitted email on a separate browser/profile before resuming!
+  const reached = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let intercepted = false;
+  const appPool = t.deps.db.$client;
+  const origConnect = appPool.connect.bind(appPool) as (...args: unknown[]) => Promise<pg.PoolClient>;
+  const origPoolQuery = appPool.query.bind(appPool) as (...args: unknown[]) => unknown;
+  const wrapQuery = (orig: (...args: unknown[]) => unknown) => (...args: unknown[]) => {
+    const text = typeof args[0] === "string" ? args[0] : (args[0] as { text?: string } | undefined)?.text ?? "";
+    if (!intercepted && text.includes('update "shopify_erasures" set "scope_sealed"')) {
+      intercepted = true;
+      const res = orig(...args);
+      reached.resolve();
+      return Promise.resolve(res).then((v) => resume.promise.then(() => v));
+    }
+    return orig(...args);
+  };
+  (appPool as unknown as { connect: (...args: unknown[]) => Promise<pg.PoolClient> }).connect = async (...args: unknown[]) => {
+    const client = await origConnect(...args);
+    const cq = client.query.bind(client) as (...a: unknown[]) => unknown;
+    (client as unknown as { query: (...a: unknown[]) => unknown }).query = wrapQuery(cq);
+    return client;
+  };
+  (appPool as unknown as { query: (...args: unknown[]) => unknown }).query = wrapQuery(origPoolQuery);
+
+  let runPromise: Promise<{ done: number; failed: number }> | undefined;
+  try {
+    runPromise = runShopifyErasures(sinkDeps);
+    await reached.promise;
+    // Restore pool hooks immediately so the racing pixel event executes normally without interception.
+    (appPool as unknown as { connect: unknown }).connect = origConnect;
+    (appPool as unknown as { query: unknown }).query = origPoolQuery;
+
+    await pixel({
+      event_id: "late_contact_551",
+      event_name: "checkout_contact_info_submitted",
+      clientId: "browser_late_race",
+      occurred_at: ago(5_000),
+      data: { checkout: { token: "tok-551", email: lateEmail } },
+    });
+    await pixel({
+      event_id: "late_anon_view_551",
+      event_name: "page_viewed",
+      clientId: "browser_late_race",
+      occurred_at: ago(6_000),
+    });
+    assert.equal((await rows("select 1 from cdp_channel_endpoints where address_or_token = $1", [lateEmail])).length, 1);
+    resume.resolve();
+    assert.deepEqual(await runPromise, { done: 1, failed: 0 });
+  } finally {
+    (appPool as unknown as { connect: unknown }).connect = origConnect;
+    (appPool as unknown as { query: unknown }).query = origPoolQuery;
+    resume.resolve();
+  }
+
+  assert.deepEqual(await rows("select event_id from events where event_id in ('late_contact_551', 'late_anon_view_551', 'purchase_551')"), []);
+  assert.deepEqual(await rows("select address_or_token from cdp_channel_endpoints where address_or_token = $1", [lateEmail]), []);
+  assert.deepEqual(await rows("select id_value_norm from cdp_identities where id_value_norm = $1", [lateEmailHash]), []);
+  assert.deepEqual(await rows("select profile_id from cdp_profiles"), []);
+  assert.ok(
+    sinkCalls.some((c) => c.personKeys.includes(`em:${lateEmailHash}`)),
+    `downstream sink must receive late-discovered email key, saw: ${JSON.stringify(sinkCalls)}`,
+  );
+});
+
+it("identity graph (N1 crash recovery): interrupting after eraseOrders commits still erases newly discovered email profile on retry from scope_sealed", async (ctx) => {
+  const { t, pixel, completed, paid, redact, rows } = await setup(ctx, true);
+  const crashEmail = "crash-recovery-contact@example.com";
+  const crashEmailHash = createHash("sha256").update(crashEmail).digest("hex");
+
+  await completed("551", { clientId: "browser_crash_1" });
+  await paid("551", 7001);
+  await pixel({
+    event_id: "crash_contact_551",
+    event_name: "checkout_contact_info_submitted",
+    clientId: "browser_crash_2",
+    occurred_at: ago(10_000),
+    data: { checkout: { token: "tok-551", email: crashEmail } },
+  });
+  await drain(t.deps);
+  assert.equal((await rows("select 1 from cdp_channel_endpoints where address_or_token = $1", [crashEmail])).length, 1);
+
+  await redact(7001, ["551"]);
+  // Inject a crash inside `erasePerson` (right after `eraseOrders` has committed and deleted `crash_contact_551` from `events`!).
+  await rows("create or replace function fail_person_tombstone() returns trigger language plpgsql as $$ begin raise exception 'simulated crash before erasePerson commits'; end $$");
+  await rows("create trigger fail_person_tombstone before insert on privacy_erasure_tombstones for each row execute function fail_person_tombstone()");
+  try {
+    const failedRun = await runShopifyErasures(t.deps);
+    assert.deepEqual(failedRun, { done: 0, failed: 1 });
+  } finally {
+    await rows("drop trigger fail_person_tombstone on privacy_erasure_tombstones");
+  }
+
+  // `crash_contact_551` was already deleted from `events` by `eraseOrders`, while `crashEmail` still sits in the CDP graph!
+  assert.deepEqual(await rows("select event_id from events where event_id = 'crash_contact_551'"), []);
+  assert.equal((await rows("select 1 from cdp_channel_endpoints where address_or_token = $1", [crashEmail])).length, 1);
+
+  // Resume the job from `scope_sealed` alone (simulating process restart after crash): must still erase `crashEmail` completely!
+  await rows("update shopify_erasures set run_after = now() - interval '1 second', leased_until = null");
+  assert.deepEqual(await runShopifyErasures(t.deps), { done: 1, failed: 0 });
+  assert.deepEqual(await rows("select address_or_token from cdp_channel_endpoints where address_or_token = $1", [crashEmail]), []);
+  assert.deepEqual(await rows("select id_value_norm from cdp_identities where id_value_norm = $1", [crashEmailHash]), []);
+  assert.deepEqual(await rows("select profile_id from cdp_profiles"), []);
+});
+
+it("identity graph (N2 ownership conflict): untrusted browser event linking buyer A's order ID to buyer B's checkout/email never erases or tombstones buyer B", async (ctx) => {
+  const { t, pixel, completed, paid, redact, rows } = await setup(ctx, true);
+  const buyerAEmail = "buyer-a-legit@example.com";
+  const buyerBEmail = "buyer-b-innocent@example.com";
+  const buyerBHash = createHash("sha256").update(buyerBEmail).digest("hex");
+
+  // Buyer A legitimate order 551 with verified checkout tok-551.
+  await completed("551", { clientId: "browser_a" });
+  await paid("551", 7001, { email: buyerAEmail });
+
+  // Buyer B legitimate visit, checkout tok-772, and order 772.
+  await pixel({ event_id: "view_buyer_b", event_name: "page_viewed", clientId: "browser_b", occurred_at: ago(90_000) });
+  await pixel({
+    event_id: "contact_buyer_b",
+    event_name: "checkout_contact_info_submitted",
+    clientId: "browser_b",
+    occurred_at: ago(70_000),
+    data: { checkout: { token: "tok-772", email: buyerBEmail } },
+  });
+  await completed("772", { clientId: "browser_b" });
+  await paid("772", 7002, { email: buyerBEmail });
+
+  // Untrusted browser event on browser_b falsely pairs Buyer A's order ID 551 with Buyer B's checkout token tok-772 and email!
+  await pixel({
+    event_id: "spoofed_order_551_on_b",
+    event_name: "checkout_started",
+    clientId: "browser_b",
+    occurred_at: ago(20_000),
+    data: { checkout: { token: "tok-772", email: buyerBEmail, order: { id: "551" } } },
+  });
+  await drain(t.deps);
+
+  // Redact Buyer A (7001, order 551) without email.
+  await redact(7001, ["551"]);
+  assert.deepEqual(await runShopifyErasures(t.deps), { done: 1, failed: 0 });
+
+  // Buyer A is completely erased.
+  assert.deepEqual(await rows("select address_or_token from cdp_channel_endpoints where address_or_token = $1", [buyerAEmail]), []);
+  assert.deepEqual(await rows("select order_id from commerce_orders where order_id = '551'"), []);
+
+  // Buyer B's unrelated history, profile, email endpoint, order 772, and anonymous visit on browser_b must ALL stay intact and un-tombstoned!
+  assert.equal((await rows("select 1 from cdp_channel_endpoints where address_or_token = $1", [buyerBEmail])).length, 1);
+  assert.equal((await rows("select 1 from cdp_identities where id_value_norm = $1", [buyerBHash])).length, 1);
+  assert.equal((await rows("select 1 from commerce_orders where order_id = '772'")).length, 1);
+  assert.equal((await rows("select 1 from events where event_id = 'view_buyer_b'")).length, 1);
+  assert.deepEqual(
+    await rows("select 1 from privacy_erasure_tombstones where person_key_hash = $1", [erasureHashOf(`em:${buyerBHash}`)]),
+    [],
+    "buyer B email must NOT be tombstoned",
+  );
+});
+
+it("identity graph (N3 refund lock ordering): late purchase enrichment locks separately resolved refund profiles before row DML (no 40P01 deadlock with erasure)", async (ctx) => {
+  const { t, pixel, completed, paid, post, rows } = await setup(ctx, true);
+  const refundOwnerEmail = "separate-refund-profile@example.com";
+  const refundOwnerHash = createHash("sha256").update(refundOwnerEmail).digest("hex");
+
+  // 1. Seed a separate existing profile P_refund owning refundOwnerEmail.
+  await pixel({
+    event_id: "seed_refund_owner",
+    event_name: "checkout_contact_info_submitted",
+    clientId: "browser_refund_owner",
+    occurred_at: ago(180_000),
+    data: { checkout: { token: "tok-other", email: refundOwnerEmail } },
+  });
+  await drain(t.deps);
+  const wsId = String((await rows("select id from workspaces"))[0]!.id);
+  const refundProfileId = String(
+    (await rows("select profile_id from cdp_identities where id_type = 'email_hash' and id_value_norm = $1", [refundOwnerHash]))[0]!.profile_id,
+  );
+
+  // 2. Seed an unconsented server purchase_551 (order-first -> person_keys = [], checkout_ref = H(tok-551))
+  //    AND an existing server refund_551_9551 for order 551 whose person_keys names refundOwnerEmail (P_refund)!
+  await paid("551", 7001, { email: "buyer-purchase@example.com" });
+  await post("order-event", {
+    ...store,
+    installationGeneration: 1,
+    topic: "order_transactions/create",
+    body: JSON.stringify({ id: 9551, order_id: 551, kind: "refund", status: "success", amount: "5.00", currency: "USD", processed_at: ago(30_000) }),
+  });
+  // Attach refundOwnerEmail's key directly onto the stored refund row (simulating a refund carrying a key absent from purchase_551 and the browser event).
+  await rows(
+    "update events set person_keys = array_append(person_keys, $1) where workspace_id = $2 and event_id = 'refund_551_9551'",
+    [`em:${refundOwnerHash}`, wsId],
+  );
+
+  const pLock = profileLockKey(wsId, refundProfileId);
+  const waitForAdvisoryWaiter = async () => {
+    for (let i = 0; i < 120; i++) {
+      const waiting = await rows(
+        "select 1 from pg_locks where locktype = 'advisory' and not granted and pid <> pg_backend_pid()",
+      );
+      if (waiting.length > 0) return;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    throw new Error("timed out waiting for late purchase enrichment to block on refund profile advisory lock before DML");
+  };
+
+  // 3. Hold P_refund advisory lock (exact lock held by concurrent erasePerson), trigger late browser checkout_completed
+  //    (which enriches purchase_551 and refund_551_9551), wait for enrichment to block on P_refund, THEN lock refund_551_9551 FOR UPDATE.
+  //    If enrichment locked refund_551_9551 before taking P_refund, PostgreSQL immediately aborts with 40P01 deadlock!
+  const holder = await t.pool.connect();
+  let enrichPromise: Promise<unknown> | undefined;
+  try {
+    await holder.query("BEGIN");
+    await holder.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [pLock]);
+    enrichPromise = completed("551", { clientId: "browser_late_enrich" });
+    await waitForAdvisoryWaiter();
+    await holder.query("SELECT id FROM events WHERE workspace_id = $1 AND event_id = 'refund_551_9551' FOR UPDATE", [wsId]);
+    await holder.query("COMMIT");
+  } finally {
+    await holder.query("ROLLBACK").catch(() => {});
+    holder.release();
+  }
+  await enrichPromise;
+  assert.equal((await rows("select 1 from commerce_orders where order_id = '551'")).length, 1);
+  assert.equal((await rows("select 1 from cdp_events where event_id = 'refund_551_9551'")).length, 1);
+});
+
+it("identity graph (N5 post-retention legacy hashes): preserves shared-browser other-buyer orders and refunds with NULL or empty erasure_hashes after raw events expire", async (ctx) => {
+  const { t, pixel, completed, paid, post, redact, rows } = await setup(ctx, true);
+  await pixel({ event_id: "view_legacy_shared", event_name: "page_viewed" });
+  // Buyer 1 (browser-first -> P1 owns shared_browser + 7001).
+  await completed("551");
+  await paid("551", 7001);
+  // Buyer 2 (order-first on shared_browser -> lands on P1; will be given NULL erasure_hashes).
+  await paid("772", 7002);
+  await completed("772");
+  await post("order-event", {
+    ...store,
+    installationGeneration: 1,
+    topic: "order_transactions/create",
+    body: JSON.stringify({ id: 9772, order_id: 772, kind: "refund", status: "success", amount: "5.00", currency: "USD", processed_at: ago(2_000) }),
+  });
+  // Buyer 3 (order-first on shared_browser -> lands on P1; will be given empty '{}' erasure_hashes).
+  await paid("773", 7003);
+  await completed("773");
+  await post("order-event", {
+    ...store,
+    installationGeneration: 1,
+    topic: "order_transactions/create",
+    body: JSON.stringify({ id: 9773, order_id: 773, kind: "refund", status: "success", amount: "7.00", currency: "USD", processed_at: ago(1_000) }),
+  });
+  await drain(t.deps);
+
+  // Simulate historical/legacy graph projections with NULL and empty erasure_hashes, then expire all raw events via retention.
+  await rows("update cdp_events set erasure_hashes = null where event_id in ('purchase_772', 'refund_772_9772')");
+  await rows("update cdp_events set erasure_hashes = '{}'::text[] where event_id in ('purchase_773', 'refund_773_9773')");
+  await rows("delete from events");
+
+  // Redact Buyer 1 (7001, order 551).
+  await redact(7001, ["551"]);
+  assert.deepEqual(await runShopifyErasures(t.deps), { done: 1, failed: 0 });
+
+  // Buyer 1's own events, order 551, and identifiers are gone.
+  const email1Hash = createHash("sha256").update(emailOf(7001)).digest("hex");
+  assert.deepEqual(await rows("select event_id from cdp_events where event_id in ('view_legacy_shared', 'purchase_551')"), []);
+  assert.deepEqual(await rows("select order_id from commerce_orders where order_id = '551'"), []);
+  assert.deepEqual(await rows("select id_value_norm from cdp_identities where id_value_norm in ('7001', $1)", [email1Hash]), []);
+
+  // Both Buyer 2 (NULL erasure_hashes) and Buyer 3 (empty '{}' erasure_hashes) survive intact on valid profiles!
+  assert.deepEqual(
+    (await rows("select order_id from commerce_orders order by order_id")).map((r) => r.order_id),
+    ["772", "773"],
+  );
+  assert.deepEqual(
+    (await rows("select event_id from cdp_events order by event_id")).map((r) => r.event_id),
+    ["purchase_772", "purchase_773", "refund_772_9772", "refund_773_9773"],
+  );
+  assert.deepEqual(
+    await rows("select 1 from commerce_orders o where not exists (select 1 from cdp_profiles p where p.profile_id = o.profile_id)"),
+    [],
+  );
+  assert.deepEqual(
+    await rows("select 1 from cdp_events e where not exists (select 1 from cdp_profiles p where p.profile_id = e.profile_id)"),
+    [],
+  );
 });

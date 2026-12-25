@@ -36,17 +36,40 @@ let root: string;
 before(() => { root = mkdtempSync(join(tmpdir(), "backup-script-")); });
 after(() => { rmSync(root, { recursive: true, force: true }); });
 
-/** One run in its own folder. `stubs/pg_dump` writes the file it is asked for; `stubs/curl` records its argv and whatever it reads on stdin (curl's `--config -`). */
-function run(name: string, env: Record<string, string>) {
+/** One run in its own folder. `stubs/pg_dump` writes the file it is asked for and records PGPASSFILE/PGPASSWORD/PGOPTIONS; `stubs/pg_restore` validates `--list`; `stubs/curl` records its argv and stdin. */
+function run(
+  name: string,
+  env: Record<string, string>,
+  opts: { failPgDump?: boolean; failPgRestore?: boolean } = {},
+) {
   const dir = join(root, name);
   const stubs = join(dir, "stubs");
   mkdirSync(stubs, { recursive: true });
   writeFileSync(
     join(stubs, "pg_dump"),
-    `#!/bin/sh\nprintf '%s\\n' "$@" > "${dir}/pg_dump.argv"\nprintf '%s' "\${PGPASSWORD-}" > "${dir}/pg_dump.pgpassword"\nprintf '%s' "\${PGOPTIONS-}" > "${dir}/pg_dump.pgoptions"\nfor a in "$@"; do case "$a" in --file=*) : > "\${a#--file=}";; esac; done\n`,
+    `#!/bin/sh
+printf '%s\\n' "$@" > "${dir}/pg_dump.argv"
+printf '%s' "\${PGPASSWORD-}" > "${dir}/pg_dump.pgpassword"
+printf '%s' "\${PGOPTIONS-}" > "${dir}/pg_dump.pgoptions"
+printf '%s' "\${PGPASSFILE-}" > "${dir}/pg_dump.pgpassfile_path"
+if [ -n "\${PGPASSFILE-}" ] && [ -f "$PGPASSFILE" ]; then
+  cat "$PGPASSFILE" > "${dir}/pg_dump.pgpassfile_content"
+  ls -ld "$PGPASSFILE" > "${dir}/pg_dump.pgpassfile_ls"
+fi
+for a in "$@"; do case "$a" in --file=*) printf 'PGDMP-stub' > "\${a#--file=}";; esac; done
+${opts.failPgDump ? "echo 'simulated pg_dump crash' >&2\nexit 2\n" : ""}
+`,
+  );
+  writeFileSync(
+    join(stubs, "pg_restore"),
+    `#!/bin/sh
+printf '%s\\n' "$@" > "${dir}/pg_restore.argv"
+${opts.failPgRestore ? "echo 'simulated corrupt archive' >&2\nexit 1\n" : "exit 0\n"}
+`,
   );
   writeFileSync(join(stubs, "curl"), `#!/bin/sh\nprintf '%s\\n' "$@" > "${dir}/curl.argv"\ncat > "${dir}/curl.stdin"\n`);
   chmodSync(join(stubs, "pg_dump"), 0o755);
+  chmodSync(join(stubs, "pg_restore"), 0o755);
   chmodSync(join(stubs, "curl"), 0o755);
   const backups = join(dir, "pg");
   const clickhouse = join(dir, "ch");
@@ -64,7 +87,11 @@ function run(name: string, env: Record<string, string>) {
     argv: read("curl.argv"),
     stdin: read("curl.stdin"),
     pgArgv: read("pg_dump.argv"),
+    pgRestoreArgv: read("pg_restore.argv"),
     pgPassword: read("pg_dump.pgpassword"),
+    pgPassfilePath: read("pg_dump.pgpassfile_path"),
+    pgPassfileContent: read("pg_dump.pgpassfile_content"),
+    pgPassfileLs: read("pg_dump.pgpassfile_ls"),
     pgOptions: read("pg_dump.pgoptions"),
   };
 }
@@ -114,13 +141,16 @@ describe("backup.sh", () => {
     assert.ok(!/backup \S+ done/.test(r.stdout), "must not print the success line");
   });
 
-  it("extracts and percent-decodes Postgres URI passwords without corrupting passwordless or query-@ DSNs", () => {
+  it("extracts and percent-decodes Postgres URI passwords into a private 0600 PGPASSFILE without leaking PGPASSWORD or argv, and cleans up", () => {
     const encoded = run("pg-encoded", {
       DATABASE_URL: "postgresql://connections:p%40ss%3Aw%2Ford%251@127.0.0.1:5432/connections?sslmode=require",
       CLICKHOUSE_URL: "",
     });
     assert.equal(encoded.status, 0, encoded.stderr);
-    assert.equal(encoded.pgPassword, "p@ss:w/ord%1");
+    assert.equal(encoded.pgPassword, "", "PGPASSWORD must remain unset when using PGPASSFILE");
+    assert.equal(encoded.pgPassfileContent, "*:*:*:connections:p@ss\\:w/ord%1\n");
+    assert.match(encoded.pgPassfileLs, /^-rw-------/, `PGPASSFILE must be 0600, saw: ${encoded.pgPassfileLs}`);
+    assert.ok(encoded.pgPassfilePath && !existsSync(encoded.pgPassfilePath), "temp PGPASSFILE must be removed on exit");
     assert.ok(!encoded.pgArgv.includes("p%40ss"), `encoded password leaked into pg_dump argv: ${encoded.pgArgv}`);
     assert.ok(encoded.pgArgv.includes("postgresql://connections@127.0.0.1:5432/connections?sslmode=require"), encoded.pgArgv);
 
@@ -130,6 +160,7 @@ describe("backup.sh", () => {
     });
     assert.equal(noPassWithQueryAt.status, 0, noPassWithQueryAt.stderr);
     assert.equal(noPassWithQueryAt.pgPassword, "");
+    assert.equal(noPassWithQueryAt.pgPassfilePath, "");
     assert.ok(noPassWithQueryAt.pgArgv.includes("postgresql://connections@127.0.0.1:5432/connections?application_name=ops@prod"), noPassWithQueryAt.pgArgv);
 
     const noUserWithQueryAt = run("pg-nouser-at", {
@@ -138,6 +169,7 @@ describe("backup.sh", () => {
     });
     assert.equal(noUserWithQueryAt.status, 0, noUserWithQueryAt.stderr);
     assert.equal(noUserWithQueryAt.pgPassword, "");
+    assert.equal(noUserWithQueryAt.pgPassfilePath, "");
     assert.ok(noUserWithQueryAt.pgArgv.includes("postgresql://127.0.0.1:5432/connections?application_name=ops@prod"), noUserWithQueryAt.pgArgv);
 
     const passNoSlashQueryAt = run("pg-noslash-at", {
@@ -145,8 +177,50 @@ describe("backup.sh", () => {
       CLICKHOUSE_URL: "",
     });
     assert.equal(passNoSlashQueryAt.status, 0, passNoSlashQueryAt.stderr);
-    assert.equal(passNoSlashQueryAt.pgPassword, "p@ss");
+    assert.equal(passNoSlashQueryAt.pgPassword, "");
+    assert.equal(passNoSlashQueryAt.pgPassfileContent, "*:*:*:connections:p@ss\n");
+    assert.ok(!existsSync(passNoSlashQueryAt.pgPassfilePath));
     assert.ok(passNoSlashQueryAt.pgArgv.includes("postgresql://connections@127.0.0.1:5432?application_name=ops@prod"), passNoSlashQueryAt.pgArgv);
+  });
+
+  it("rejects keyword/value DSNs and credential-bearing or scope-overriding DATABASE_URL query parameters (N6)", () => {
+    const cases: Array<[string, string]> = [
+      ["kv-dsn", "host=127.0.0.1 port=5432 dbname=connections user=connections password=SECRET"],
+      ["query-password", "postgresql://connections@127.0.0.1:5432/connections?password=SECRET"],
+      ["query-encoded-password", "postgresql://connections@127.0.0.1:5432/connections?%70assword=SECRET"],
+      ["query-oauth-secret", "postgresql://connections@127.0.0.1:5432/connections?oauth_client_secret=SECRET"],
+      ["query-sslpassword", "postgresql://connections@127.0.0.1:5432/connections?sslpassword=SECRET"],
+      ["query-options-override", "postgresql://connections@127.0.0.1:5432/connections?options=-c%20archway.system_scope=0"],
+    ];
+    for (const [label, dsn] of cases) {
+      const r = run(`reject-${label}`, { DATABASE_URL: dsn, CLICKHOUSE_URL: "" });
+      assert.notEqual(r.status, 0, `${label} must be rejected`);
+      assert.equal(r.pgArgv, "", `${label} must fail before invoking pg_dump`);
+      assert.ok(!r.stderr.includes("SECRET"), `${label} must never echo secret values on stderr`);
+    }
+  });
+
+  it("publishes dumps atomically after pg_restore --list validation and removes temp files without pruning on failure (N9)", () => {
+    const ok = run("atomic-ok", { CLICKHOUSE_URL: "" });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.match(ok.pgRestoreArgv, /^--list\n/);
+    assert.equal(readdirSync(ok.backups).filter((f) => f.includes(".tmp.")).length, 0, "no temp file left after atomic rename");
+    assert.equal(readdirSync(ok.backups).filter((f) => /^postgres-.*\.dump$/.test(f)).length, 1);
+
+    // Pre-seed an old (>14d) dump in both failure folders to verify pruning never runs when backup or validation fails.
+    const dumpFailDir = join(root, "atomic-dump-fail", "pg");
+    mkdirSync(dumpFailDir, { recursive: true });
+    old(join(dumpFailDir, "postgres-20200101T000000Z.dump"), 30);
+    const failedDump = run("atomic-dump-fail", { CLICKHOUSE_URL: "" }, { failPgDump: true });
+    assert.notEqual(failedDump.status, 0);
+    assert.deepEqual(readdirSync(failedDump.backups), ["postgres-20200101T000000Z.dump"], "failed pg_dump must leave no partial dump or temp file and must not prune");
+
+    const restoreFailDir = join(root, "atomic-restore-fail", "pg");
+    mkdirSync(restoreFailDir, { recursive: true });
+    old(join(restoreFailDir, "postgres-20200101T000000Z.dump"), 30);
+    const failedList = run("atomic-restore-fail", { CLICKHOUSE_URL: "" }, { failPgRestore: true });
+    assert.notEqual(failedList.status, 0);
+    assert.deepEqual(readdirSync(failedList.backups), ["postgres-20200101T000000Z.dump"], "failed pg_restore --list must leave no unverified dump or temp file and must not prune");
   });
 
   it("passes --enable-row-security and -c archway.system_scope=1 via PGOPTIONS while preserving pre-existing PGOPTIONS", () => {
