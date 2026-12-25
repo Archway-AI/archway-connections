@@ -709,6 +709,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     const pendingBrowserKeySet = new Set<string>(extraBrowserKeys);
     const pendingAllowedKeySet = new Set<string>(extraAllowedPersonKeys);
     const pendingEventIdSet = new Set<string>(extraEventIds);
+    const pendingOrderIdSet = new Set<string>();
     const pendingTargetMap = new Map<string, WarehouseEventTarget>();
     const newlyRecordedTargetMap = new Map<string, WarehouseEventTarget>();
     const newlyRecordedEventIdSet = new Set<string>();
@@ -763,7 +764,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         seenCiphertexts.add(ciphertext);
         const decoded = JSON.parse(
           unseal(ciphertext, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys }),
-        ) as { keys?: string[]; browserKeys?: string[]; allowedKeys?: string[]; eventIds?: string[]; eventTargets?: WarehouseEventTarget[]; pendingWarehouses?: string[] };
+        ) as { keys?: string[]; browserKeys?: string[]; allowedKeys?: string[]; eventIds?: string[]; orderIds?: string[]; eventTargets?: WarehouseEventTarget[]; pendingWarehouses?: string[] };
         for (const k of decoded.keys ?? []) pendingKeySet.add(k);
         for (const bk of decoded.browserKeys ?? []) if (typeof bk === "string" && bk.startsWith("iid:")) pendingBrowserKeySet.add(bk);
         for (const ak of decoded.allowedKeys ?? []) if (typeof ak === "string" && ak.length > 0) pendingAllowedKeySet.add(ak);
@@ -773,6 +774,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
             if (!seedEventIds.has(eid)) newlyRecordedEventIdSet.add(eid);
           }
         }
+        for (const oid of decoded.orderIds ?? []) if (typeof oid === "string" && oid.length > 0) pendingOrderIdSet.add(oid);
         for (const t of decoded.eventTargets ?? []) if (t && typeof t.eventId === "string" && t.eventId.length > 0) addTarget(t, true);
         for (const wh of decoded.pendingWarehouses ?? []) pendingWarehouseSet.add(wh);
       }
@@ -826,7 +828,10 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       addTarget(warehouseTargetForRow(workspaceId, r), true);
       if (r.trust >= 2) {
         const oid = extractRowOrderId(r.eventId, r.orderId);
-        if (oid) discoveredServerOrderIds.add(oid);
+        if (oid) {
+          discoveredServerOrderIds.add(oid);
+          pendingOrderIdSet.add(oid);
+        }
       }
       for (const pk of r.personKeys) {
         if (pk.startsWith("iid:")) pendingBrowserKeySet.add(pk);
@@ -986,6 +991,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     const blocked = o.keepOtherPeople ? erasureGuardsForKeys(workspaceId, finalExpandedKeys.filter((k) => !k.startsWith("iid:"))) : allGuards;
     const tombstoneHashes = [...new Set([...blocked.tombstoneHashes, ...profilesToDelete.map((pid) => hashKey(`profile:${pid}`))])].sort();
     const finalEventIds = [...pendingEventIdSet].sort();
+    const finalOrderIds = [...pendingOrderIdSet].sort();
     const finalEventTargets = [...pendingTargetMap.values()];
     const warehouseServerInsertIds = [...new Set(
       finalEventTargets.flatMap((t) => (t.insertId && typeof t.trust === "number" && t.trust >= 2 ? [t.insertId] : [])),
@@ -1041,6 +1047,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
           ...(finalBrowserKeys.length > 0 ? { browserKeys: finalBrowserKeys } : {}),
           ...(finalAllowedExtraKeys.length > 0 ? { allowedKeys: finalAllowedExtraKeys } : {}),
           eventIds: finalEventIds,
+          ...(finalOrderIds.length > 0 ? { orderIds: finalOrderIds } : {}),
           ...(finalEventTargets.length > 0 ? { eventTargets: finalEventTargets } : {}),
           ...(allPendingWarehouses.length > 0 ? { pendingWarehouses: allPendingWarehouses } : {}),
         }),
@@ -1068,6 +1075,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       return {
         events: eventsDeleted,
         eventIds: finalEventIds,
+        orderIds: finalOrderIds,
         warehouseBrowserInsertIds,
         warehouseServerInsertIds,
         warehouseFallbackEventIds,
@@ -1113,6 +1121,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         workspaceId,
         personKeys: done.expandedKeys,
         eventIds: done.eventIds,
+        ...(done.orderIds.length > 0 ? { orderIds: done.orderIds } : {}),
         ...(done.warehouseBrowserInsertIds.length > 0 ? { insertIds: done.warehouseBrowserInsertIds } : {}),
         ...(done.warehouseServerInsertIds.length > 0 ? { serverInsertIds: done.warehouseServerInsertIds } : {}),
         ...(o.keepOtherPeople ? { allowedPersonKeys: allowedWarehouseKeys } : {}),

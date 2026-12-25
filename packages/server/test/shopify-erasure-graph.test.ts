@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { it, type TestContext } from "node:test";
 import type pg from "pg";
-import { insertId as warehouseInsertId, mapWarehouseRow, personKeyHash, type WarehouseEventRow } from "@archwayai/connections-destinations";
+import { insertId as warehouseInsertId, mapClickHouse, mapWarehouseRow, personKeyHash, type EventsRow, type WarehouseEventRow } from "@archwayai/connections-destinations";
 import { legacyPhonePersonKeys, type ArchwayEvent } from "@archwayai/connections-spec";
 import { createApp } from "../src/app.ts";
 import { logConflict } from "../src/cdp/idr.ts";
@@ -2819,4 +2819,362 @@ it("Pass 2 replays additional same-owner purchases discovered in erasePerson (tw
     }
   }
   assert.equal((await rows("select 1 from events where event_id = 'purchase_772' and trust = 2")).length, 1);
+});
+
+it("ClickHouse Pass 1 and Pass 2 DELETE statements erase delayed in-flight server purchases with independent checkout event IDs while preserving colliding Buyer B pixels and post-cutoff returning orders", async (ctx) => {
+  const { t, post, pixel, completed, paid, redact, rows } = await setup(ctx, false);
+  const wsId = String((await rows("select id from workspaces"))[0]!.id);
+  const guestEmail = "ch-inflight-guest@example.com";
+  const buyerBEmail = "ch-buyer-b@example.com";
+  const marketing = { scope: "marketing", analytics_storage: "granted", ad_storage: "granted", ad_user_data: "granted", ad_personalization: "granted" };
+
+  await rows(
+    `insert into destinations (workspace_id, type, name, enabled, config)
+     values
+       ($1::uuid, 'bigquery_sink', 'bq-ch2', true, '{"projectId":"acme-analytics","datasetId":"archway","tableId":"events"}'::jsonb),
+       ($1::uuid, 'snowflake_sink', 'sf-ch2', true, '{"account":"acme-xy12345","database":"ANALYTICS","schema":"ARCHWAY","table":"EVENTS","warehouse":"COMPUTE_WH"}'::jsonb),
+       ($1::uuid, 'databricks_sink', 'dbx-ch2', true, '{"host":"https://dbc-12345678-9abc.cloud.databricks.com","warehouseId":"1234567890abcdef","catalog":"main","schema":"archway","table":"events"}'::jsonb)`,
+    [wsId],
+  );
+
+  const nowMs = Date.now();
+  const t0 = nowMs + 1_000;
+
+  // Order 551 (listed in orders_to_redact) on browser_ch_1 carrying verified guest email.
+  await pixel({ event_id: "ch_pv_551", event_name: "page_viewed", clientId: "browser_ch_1", occurred_at: new Date(nowMs - 60_000).toISOString() });
+  await completed("551", { clientId: "browser_ch_1", occurred_at: new Date(nowMs - 50_000).toISOString(), consent: marketing });
+  await post("order-event", {
+    ...store,
+    installationGeneration: 1,
+    topic: "orders/paid",
+    body: JSON.stringify({
+      id: 551,
+      email: guestEmail,
+      currency: "USD",
+      total_price: "25.00",
+      processed_at: new Date(nowMs - 45_000).toISOString(),
+      checkout_token: "tok-551",
+      line_items: [],
+    }),
+  });
+
+  // Order 552 (NOT listed in orders_to_redact) on a SECOND browser using an INDEPENDENT checkout event ID (`checkout_started_552`,
+  // NOT `purchase_552`) carrying the matching checkout token so the server purchase retains marketing consent and verified guest email!
+  await pixel({
+    event_id: "checkout_started_552",
+    event_name: "checkout_started",
+    clientId: "browser_ch_2",
+    occurred_at: new Date(nowMs - 35_000).toISOString(),
+    consent: marketing,
+    data: { checkout: { token: "tok-ch-552", currencyCode: "USD", totalPrice: { amount: 40, currencyCode: "USD" } } },
+  });
+  await post("order-event", {
+    ...store,
+    installationGeneration: 1,
+    topic: "orders/paid",
+    body: JSON.stringify({
+      id: 552,
+      email: guestEmail,
+      currency: "USD",
+      total_price: "40.00",
+      processed_at: new Date(nowMs - 30_000).toISOString(),
+      checkout_token: "tok-ch-552",
+      line_items: [],
+    }),
+  });
+
+  // Buyer B colliding trust-1 pixel `purchase_observed` sharing `event_id = 'purchase_552'` on another browser!
+  await pixel({
+    event_id: "purchase_552",
+    event_name: "checkout_completed",
+    clientId: "browser_ch_other",
+    occurred_at: new Date(nowMs - 25_000).toISOString(),
+    data: { checkout: { token: "tok-772", email: buyerBEmail, currencyCode: "USD", totalPrice: { amount: 90, currencyCode: "USD" }, order: { id: "772" } } },
+  });
+  // Buyer B authenticated server order 772 on browser_ch_1.
+  await completed("772", { clientId: "browser_ch_1", occurred_at: new Date(nowMs - 20_000).toISOString() });
+  await paid("772", 7002, { email: buyerBEmail, checkout_token: "tok-772" });
+
+  const storedSrv551 = (await rows("select payload from events where event_id = 'purchase_551' and trust = 2"))[0]!.payload as ArchwayEvent;
+  const storedSrv552 = (await rows("select payload from events where event_id = 'purchase_552' and trust = 2"))[0]!.payload as ArchwayEvent;
+  const storedCheckout552 = (await rows("select payload from events where event_id = 'checkout_started_552' and trust = 1"))[0]!.payload as ArchwayEvent;
+  const storedBuyerBCollidingPixel552 = (await rows("select payload from events where event_id = 'purchase_552' and trust = 1"))[0]!.payload as ArchwayEvent;
+  const storedBuyerB772 = (await rows("select payload from events where event_id = 'purchase_772' and trust = 2"))[0]!.payload as ArchwayEvent;
+
+  // Map ClickHouse rows using the real `mapClickHouse` mapper with worker delivery time = cutoff + 1 second (simulating held in-flight deliveries)!
+  const mapCh = (event: ArchwayEvent, workerNowMs: number): EventsRow => {
+    const res = mapClickHouse(event, {
+      config: { database: "connections", table: "events" },
+      testMode: false,
+      now: new Date(workerNowMs),
+    });
+    assert.equal(res.kind, "item");
+    return res.item as EventsRow;
+  };
+  const chSrv551 = mapCh(storedSrv551, t0 + 1_000);
+  const chSrv552 = mapCh(storedSrv552, t0 + 1_000);
+  const chCheckout552 = mapCh(storedCheckout552, t0 + 1_000);
+  const chBuyerBColliding552 = mapCh(storedBuyerBCollidingPixel552, nowMs - 20_000);
+  const chBuyerB772 = mapCh(storedBuyerB772, nowMs - 10_000);
+  const chReturning999 = mapCh({
+    ...storedSrv552,
+    event_id: "purchase_999",
+    occurred_at: new Date(t0 + 2 * 60_000).toISOString(),
+    properties: { ...(storedSrv552.properties ?? {}), order_id: "999" },
+  }, t0 + 2 * 60_000 + 1_000);
+
+  const mapWh = (event: ArchwayEvent, receivedAtMs: number): WarehouseEventRow => {
+    const mapped = mapWarehouseRow(event, new Date(receivedAtMs));
+    assert.equal(mapped.kind, "item");
+    return mapped.item as WarehouseEventRow;
+  };
+  const whSrv551 = mapWh(storedSrv551, t0 + 1_000);
+  const whSrv552 = mapWh(storedSrv552, t0 + 1_000);
+  const whBuyerB772 = mapWh(storedBuyerB772, nowMs - 10_000);
+  const whReturning999 = mapWh({
+    ...storedSrv552,
+    event_id: "purchase_999",
+    occurred_at: new Date(t0 + 2 * 60_000).toISOString(),
+    properties: { ...(storedSrv552.properties ?? {}), order_id: "999" },
+  }, t0 + 2 * 60_000 + 1_000);
+
+  // Strict ClickHouse `DELETE FROM events WHERE ...` SQL evaluator matching `eraseFromClickHouse` semantics directly against `EventsRow`.
+  const evalChDelete = (sqlText: string, row: EventsRow): boolean => {
+    const prefix = "DELETE FROM events WHERE ";
+    assert.ok(sqlText.startsWith(prefix), `unexpected ClickHouse statement: ${sqlText}`);
+    const expr = sqlText.slice(prefix.length).trim();
+    let pos = 0;
+    const skipWs = () => { while (pos < expr.length && /\s/.test(expr[pos]!)) pos++; };
+    const peek = (s: string) => expr.startsWith(s, pos);
+    const consume = (s: string) => {
+      skipWs();
+      if (!expr.startsWith(s, pos)) throw new Error(`expected ${s} at ${pos} in ${expr}`);
+      pos += s.length;
+    };
+    const parseString = (): string => {
+      skipWs();
+      if (expr[pos] !== "'") throw new Error(`expected string literal at ${pos} in ${expr}`);
+      pos++;
+      let out = "";
+      while (pos < expr.length) {
+        const ch = expr[pos++]!;
+        if (ch === "\\") { out += expr[pos++] ?? ""; continue; }
+        if (ch === "'") return out;
+        out += ch;
+      }
+      throw new Error(`unterminated string literal in ${expr}`);
+    };
+    const parseStringList = (open: "(" | "[", close: ")" | "]"): string[] => {
+      consume(open);
+      const vals: string[] = [];
+      skipWs();
+      while (pos < expr.length && expr[pos] !== close) {
+        vals.push(parseString());
+        skipWs();
+        if (expr[pos] === ",") { pos++; skipWs(); }
+      }
+      consume(close);
+      return vals;
+    };
+    const rowEventId = String(row.event_id);
+    const rowEventName = String(row.event_name);
+    const rowTrust = Number(row.trust);
+    const rowKeys = (row.person_keys as string[]) ?? [];
+    const rowOccurred = String(row.occurred_at);
+    const rowReceived = String(row.received_at);
+    const parseOr = (): boolean => {
+      let acc = parseAnd();
+      while (true) {
+        skipWs();
+        if (/^OR\b/.test(expr.slice(pos))) { pos += 2; acc = parseAnd() || acc; }
+        else break;
+      }
+      return acc;
+    };
+    const parseAnd = (): boolean => {
+      let acc = parseNot();
+      while (true) {
+        skipWs();
+        if (/^AND\b/.test(expr.slice(pos))) { pos += 3; acc = parseNot() && acc; }
+        else break;
+      }
+      return acc;
+    };
+    const parseNot = (): boolean => {
+      skipWs();
+      if (/^NOT\b/.test(expr.slice(pos))) { pos += 3; return !parseNot(); }
+      return parseAtom();
+    };
+    const parseAtom = (): boolean => {
+      skipWs();
+      if (peek("(")) { consume("("); const v = parseOr(); consume(")"); return v; }
+      if (peek("workspace_id = ")) { consume("workspace_id = "); return String(row.workspace_id) === parseString(); }
+      if (peek("trust >= ")) {
+        consume("trust >= ");
+        skipWs();
+        const m = /^\d+/.exec(expr.slice(pos));
+        if (!m) throw new Error(`expected int at ${pos} in ${expr}`);
+        pos += m[0].length;
+        return rowTrust >= Number(m[0]);
+      }
+      if (peek("event_name IN ")) { consume("event_name IN "); return parseStringList("(", ")").includes(rowEventName); }
+      if (peek("event_id IN ")) { consume("event_id IN "); return parseStringList("(", ")").includes(rowEventId); }
+      if (peek("startsWith(event_id, ")) { consume("startsWith(event_id, "); const p = parseString(); consume(")"); return rowEventId.startsWith(p); }
+      if (peek("splitByChar('_', event_id)[2] IN ")) {
+        consume("splitByChar('_', event_id)[2] IN ");
+        const part = rowEventId.split("_")[1] ?? "";
+        return parseStringList("(", ")").includes(part);
+      }
+      if (peek("hasAny(person_keys, ")) {
+        consume("hasAny(person_keys, ");
+        const targets = new Set(parseStringList("[", "]"));
+        consume(")");
+        return rowKeys.some((k) => targets.has(k));
+      }
+      if (peek("arrayExists(pk -> NOT startsWith(pk, 'iid:'), person_keys)")) {
+        consume("arrayExists(pk -> NOT startsWith(pk, 'iid:'), person_keys)");
+        return rowKeys.some((k) => !k.startsWith("iid:"));
+      }
+      if (peek("arrayExists(pk -> startsWith(pk, 'uid:') AND trimBoth(substring(pk, 5)) IN ")) {
+        consume("arrayExists(pk -> startsWith(pk, 'uid:') AND trimBoth(substring(pk, 5)) IN ");
+        const targets = new Set(parseStringList("[", "]"));
+        consume(", person_keys)");
+        return rowKeys.some((k) => k.startsWith("uid:") && targets.has(k.slice(4).trim()));
+      }
+      if (peek("arrayExists(pk -> startsWith(pk, 'uid:') AND lower(trimBoth(substring(pk, 5))) IN ")) {
+        consume("arrayExists(pk -> startsWith(pk, 'uid:') AND lower(trimBoth(substring(pk, 5))) IN ");
+        const targets = new Set(parseStringList("[", "]"));
+        consume(", person_keys)");
+        return rowKeys.some((k) => k.startsWith("uid:") && targets.has(k.slice(4).trim().toLowerCase()));
+      }
+      if (peek("arrayExists(pk -> startsWith(pk, 'iid:') AND trimBoth(substring(pk, 5)) IN ")) {
+        consume("arrayExists(pk -> startsWith(pk, 'iid:') AND trimBoth(substring(pk, 5)) IN ");
+        const targets = new Set(parseStringList("[", "]"));
+        consume(", person_keys)");
+        return rowKeys.some((k) => k.startsWith("iid:") && targets.has(k.slice(4).trim()));
+      }
+      if (peek("occurred_at <= ")) { consume("occurred_at <= "); return rowOccurred <= parseString(); }
+      if (peek("received_at <= ")) { consume("received_at <= "); return rowReceived <= parseString(); }
+      throw new Error(`unrecognized ClickHouse predicate at ${pos}: ${expr.slice(pos)}`);
+    };
+    const result = parseOr();
+    skipWs();
+    assert.equal(pos, expr.length, `unparsed trailing SQL: ${expr.slice(pos)}`);
+    return result;
+  };
+
+  // Order-only redaction listing ONLY order 551 (empty customer identity, orders_to_redact: ["551"]).
+  await redact(undefined, ["551"]);
+  const credentials = {
+    get: async (r: { type: string }): Promise<Record<string, string>> => ({
+      bigquery_sink: { access_token: "ya29.ch2_bq_0123456789" },
+      snowflake_sink: { programmatic_access_token: "sf_ch2_pat_0123456789" },
+      databricks_sink: { personal_access_token: "dapi_ch2_0123456789" },
+    } as Record<string, Record<string, string>>)[r.type] ?? {},
+  };
+  type PhaseCapture = { chDeletes: string[]; chOrderInputs: string[][]; bq: Record<string, unknown>[]; sf: Record<string, unknown>[]; dbx: Record<string, unknown>[] };
+  const captured: Record<"pass1" | "pass2", PhaseCapture> = {
+    pass1: { chDeletes: [], chOrderInputs: [], bq: [], sf: [], dbx: [] },
+    pass2: { chDeletes: [], chOrderInputs: [], bq: [], sf: [], dbx: [] },
+  };
+  let phase: "pass1" | "pass2" = "pass1";
+  const chFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    const q = String(init?.body ?? "");
+    if (q.startsWith("DELETE FROM events")) captured[phase].chDeletes.push(q);
+    if (q.startsWith("SELECT count()")) return new Response("0\n", { status: 200 });
+    return new Response("", { status: 200 });
+  }) as typeof globalThis.fetch;
+  const whFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    if (url.startsWith("https://bigquery.googleapis.com/")) {
+      captured[phase].bq.push(body);
+      return new Response(JSON.stringify({ jobComplete: true, jobReference: { jobId: `job_ch2_${phase}` }, numDmlAffectedRows: "2" }), { status: 200 });
+    }
+    if (url.startsWith("https://acme-xy12345.snowflakecomputing.com/")) {
+      captured[phase].sf.push(body);
+      return new Response(JSON.stringify({ statementHandle: `01b2-ch2-${phase}`, stats: { numRowsDeleted: 2 } }), { status: 200 });
+    }
+    if (url.startsWith("https://dbc-12345678-9abc.cloud.databricks.com")) {
+      captured[phase].dbx.push(body);
+      return new Response(JSON.stringify({ statement_id: `01ef-ch2-${phase}`, status: { state: "SUCCEEDED" }, result: { data_array: [["2"]] } }), { status: 200 });
+    }
+    throw new Error(`unexpected warehouse url ${url}`);
+  }) as typeof globalThis.fetch;
+
+  const deps = {
+    ...t.deps,
+    autoWarehouseErasure: true,
+    credentials,
+    fetch: whFetch,
+    erasureSinks: [{
+      name: "clickhouse",
+      erase: async (input: Parameters<typeof eraseFromClickHouse>[1]) => {
+        if (input.orderIds?.length) captured[phase].chOrderInputs.push([...input.orderIds]);
+        await eraseFromClickHouse({ url: "http://127.0.0.1:8123", database: "connections", fetch: chFetch }, { ...input, purge: false });
+      },
+    }],
+  };
+
+  phase = "pass1";
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(t0) }), { done: 1, failed: 0 });
+  phase = "pass2";
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(t0 + 45 * 60_000) }), { done: 1, failed: 0 });
+  assert.equal((await rows("select 1 from shopify_erasures")).length, 0);
+  assert.equal((await rows("select 1 from privacy_erasure_pending_sinks where workspace_id = $1::uuid", [wsId])).length, 0);
+
+  // Postgres deleted purchase_551, purchase_552, and checkout_started_552 while keeping Buyer B's colliding trust-1 pixel and order 772.
+  assert.equal((await rows("select 1 from events where event_id in ('purchase_551', 'purchase_552') and trust = 2")).length, 0);
+  assert.equal((await rows("select 1 from events where event_id = 'checkout_started_552'")).length, 0);
+  assert.equal((await rows("select 1 from events where event_id = 'purchase_552' and trust = 1")).length, 1);
+  assert.equal((await rows("select 1 from events where event_id = 'purchase_772' and trust = 2")).length, 1);
+
+  // Pass 1 MUST already forward both 551 (via eraseOrders) AND 552 (via erasePerson) in ClickHouse orderIds!
+  const pass1Orders = new Set(captured.pass1.chOrderInputs.flat());
+  assert.ok(pass1Orders.has("551") && pass1Orders.has("552"), `Pass 1 must forward both 551 and 552 to ClickHouse: ${JSON.stringify(captured.pass1.chOrderInputs)}`);
+  // Pass 2 MUST forward both 551 AND 552 in ClickHouse orderIds!
+  assert.ok(captured.pass2.chOrderInputs.some((ids) => ids.includes("551") && ids.includes("552")));
+
+  // Evaluate EVERY generated Pass 1 AND Pass 2 ClickHouse DELETE statement directly against the real mapped ClickHouse rows!
+  for (const phaseName of ["pass1", "pass2"] as const) {
+    const chDeletes = captured[phaseName].chDeletes;
+    assert.ok(chDeletes.length > 0, `expected ClickHouse DELETE statements in ${phaseName}`);
+    const chDeleted = (row: EventsRow) => chDeletes.some((stmt) => evalChDelete(stmt, row));
+    assert.equal(chDeleted(chSrv551), true, `${phaseName} ClickHouse must delete delayed in-flight purchase_551 (received_at = cutoff + 1s)`);
+    assert.equal(chDeleted(chSrv552), true, `${phaseName} ClickHouse must delete delayed in-flight purchase_552 (received_at = cutoff + 1s)`);
+    assert.equal(chDeleted(chBuyerBColliding552), false, `${phaseName} ClickHouse must preserve Buyer B's colliding trust-1 pixel purchase_observed sharing event_id=purchase_552`);
+    assert.equal(chDeleted(chBuyerB772), false, `${phaseName} ClickHouse must preserve Buyer B's order 772`);
+    assert.equal(chDeleted(chReturning999), false, `${phaseName} ClickHouse must preserve returning guest post-cutoff order 999`);
+
+    // Warehouse replay parity: BigQuery, Snowflake, and Databricks also delete both delayed purchases while preserving Buyer B and order 999!
+    const bq = captured[phaseName].bq[0]!;
+    const bqParams = bq.queryParameters as Array<{ name: string; parameterValue: { value?: string; arrayValues?: Array<{ value: string }> } }>;
+    const bqServerIds = new Set(bqParams.find((p) => p.name === "server_insert_ids")?.parameterValue.arrayValues?.map((v) => v.value) ?? []);
+    const bqAllowed = new Set(bqParams.find((p) => p.name === "allowed_person_key_hashes")?.parameterValue.arrayValues?.map((v) => v.value) ?? []);
+    assert.ok(bqServerIds.has(whSrv551.insert_id) && bqServerIds.has(whSrv552.insert_id));
+    assert.deepEqual(whSrv552.person_key_hashes.filter((h) => !bqAllowed.has(h)), []);
+    assert.ok(!bqServerIds.has(whBuyerB772.insert_id) && !bqServerIds.has(whReturning999.insert_id));
+
+    const sf = captured[phaseName].sf[0]!;
+    const sfB = sf.bindings as Record<string, { value: string }>;
+    const sfServerIds = new Set<string>(JSON.parse(sfB["8"]!.value) as string[]);
+    const sfServerAllowed = new Set<string>(JSON.parse(sfB["10"]!.value) as string[]);
+    assert.ok(sfServerIds.has(whSrv551.insert_id) && sfServerIds.has(whSrv552.insert_id));
+    assert.deepEqual(whSrv552.person_key_hashes.filter((h) => !sfServerAllowed.has(h)), []);
+    assert.ok(!sfServerIds.has(whBuyerB772.insert_id) && !sfServerIds.has(whReturning999.insert_id));
+
+    const dbx = captured[phaseName].dbx[0]!;
+    const dbxParams = dbx.parameters as Array<{ name: string; value: string }>;
+    const dbxServerIds = new Set<string>(JSON.parse(dbxParams.find((p) => p.name === "server_insert_ids")!.value) as string[]);
+    const dbxAllowed = new Set<string>(JSON.parse(dbxParams.find((p) => p.name === "allowed_person_key_hashes")!.value) as string[]);
+    assert.ok(dbxServerIds.has(whSrv551.insert_id) && dbxServerIds.has(whSrv552.insert_id));
+    assert.deepEqual(whSrv552.person_key_hashes.filter((h) => !dbxAllowed.has(h)), []);
+    assert.ok(!dbxServerIds.has(whBuyerB772.insert_id) && !dbxServerIds.has(whReturning999.insert_id));
+  }
+  // Pass 2 ClickHouse must also delete the delayed anonymous independent checkout_started_552 event on browser_ch_2!
+  assert.equal(
+    captured.pass2.chDeletes.some((stmt) => evalChDelete(stmt, chCheckout552)),
+    true,
+    "Pass 2 ClickHouse must delete delayed independent checkout_started_552 on browser_ch_2",
+  );
 });

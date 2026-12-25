@@ -91,7 +91,7 @@ export async function eraseWorkspaceFromClickHouse(ch: ClickHouseTarget, workspa
  * (the log has no person key, only event ids, so they are found through the events). `eventIds` adds events the caller knows by id (for example from Postgres,
  * where the person's events may carry no key). Complete when it returns: the rows are gone from queries and, with `purge` (the default), from the disk.
  */
-export async function eraseFromClickHouse(ch: ClickHouseTarget, o: { personKeys: readonly string[]; workspaceId: string; eventIds?: readonly string[]; /** Every purchase and refund of these orders, whether or not Postgres still holds it. */ orderIds?: readonly string[]; /** Limits what the person keys match, not the event or order ids. */ receivedBefore?: Date; purge?: boolean;
+export async function eraseFromClickHouse(ch: ClickHouseTarget, o: { personKeys: readonly string[]; workspaceId: string; eventIds?: readonly string[]; /** Every purchase and refund of these orders, whether or not Postgres still holds it. */ orderIds?: readonly string[]; /** Limits broad person-key matching to received_at and occurred_at <= cutoff, and explicit event/order id matching to occurred_at <= cutoff. */ receivedBefore?: Date; purge?: boolean;
   /**
    * Rows that name someone else stay, unless they also hold one of the other person keys: an `iid:` key or an event id takes only rows with no key but `iid:`, and never a server's order or refund.
    * Order ids still take every row of the order. Several rows can share one event id (two sources name an order `purchase_<order>`), so this is decided row by row.
@@ -122,12 +122,15 @@ export async function eraseFromClickHouse(ch: ClickHouseTarget, o: { personKeys:
   const theirs = o.keepOtherPeople ? ` AND (${[namesNobody, ...personClauses].join(" OR ")})` : "";
   const keyClauses = [...personClauses, ...browserClauses.map((clause) => (o.keepOtherPeople ? `(${clause}) AND ${namesNobody}` : clause))];
   if (o.receivedBefore) {
-    const bound = ` AND received_at <= ${chString(chTime(o.receivedBefore))}`;
+    const cutoff = chString(chTime(o.receivedBefore));
+    const bound = ` AND received_at <= ${cutoff} AND occurred_at <= ${cutoff}`;
     keyClauses.splice(0, keyClauses.length, ...keyClauses.map((clause) => `(${clause})${bound}`));
   }
   // Constrain order-number erasure strictly to authenticated server commerce rows (`trust >= 2` and `purchase`/`refund`)
   // so a colliding trust-1 pixel `purchase_observed` row sharing `purchase_<order>` for another buyer is never deleted.
-  const orderCutoff = o.receivedBefore ? ` AND received_at <= ${chString(chTime(o.receivedBefore))}` : "";
+  // Bound by `occurred_at <= receivedBefore` (not `received_at`) because ClickHouse worker delivery stamps `received_at`
+  // at worker mapping time, which can legitimately land after the redaction cutoff for an in-flight pre-cutoff order.
+  const orderCutoff = o.receivedBefore ? ` AND occurred_at <= ${chString(chTime(o.receivedBefore))}` : "";
   keyClauses.push(...batches([...new Set(o.orderIds ?? [])]).map((b) =>
     `(trust >= 2 AND event_name IN ('purchase', 'refund') AND (startsWith(event_id, 'purchase_') OR startsWith(event_id, 'refund_')) AND splitByChar('_', event_id)[2] IN (${list(b)})${orderCutoff})`));
   const idCutoff = o.receivedBefore ? ` AND occurred_at <= ${chString(chTime(o.receivedBefore))}` : "";
