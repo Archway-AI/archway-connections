@@ -87,11 +87,11 @@ export function creditQuery(ws: string, fromIso: string, toIso: string): SQL {
     ),
     judged AS (
       SELECT c.*, c.order_id IS NOT NULL AND CASE
-        -- An order with an attribution fact: the view decides, as for every other reader of the facts, and it hides a fact that prune emptied too.
-        WHEN EXISTS (SELECT 1 FROM order_attribution a WHERE a.workspace_id = ${ws}::uuid AND a.order_id = c.fact_id)
+        -- An order whose attribution fact holds a consent: the view decides, as for every other reader of the facts.
+        WHEN EXISTS (SELECT 1 FROM order_attribution a WHERE a.workspace_id = ${ws}::uuid AND a.order_id = c.fact_id AND a.scope <> 'none')
           THEN NOT EXISTS (SELECT 1 FROM order_attribution_readable r WHERE r.workspace_id = ${ws}::uuid AND r.order_id = c.fact_id)
-        -- An order without one (the Shopify app bridge writes none): what its own hash reaches, by the rules of the view. A closure means that prune removed the fact after
-        -- the retention, with all that it knew of the shopper, while a delivery still holds the event. Such an order has no credit any more.
+        -- An order without a fact, or whose fact holds no consent. That alone is no refusal: what its own hash reaches decides, by the rules of the view. A closure means that copies
+        -- disagree, or that prune emptied or removed the fact, with all that it knew of the shopper. Such an order has no credit any more.
         ELSE EXISTS (
           SELECT 1 FROM (SELECT o.hash AS own, ARRAY(SELECT h.hash FROM attribution_reach(${ws}::uuid, ARRAY[o.hash]) h) AS hashes
                          FROM (SELECT encode(sha256(convert_to('erasure:order:' || c.fact_id, 'UTF8')), 'hex') AS hash OFFSET 0) o OFFSET 0) r
