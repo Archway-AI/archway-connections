@@ -20,10 +20,12 @@ import { POST as postDestinationReplay } from "../src/app/api/studio/destination
 import { PATCH as patchDestination } from "../src/app/api/studio/destinations/[id]/route.ts";
 import { POST as postDestinationTestSend } from "../src/app/api/studio/destinations/[id]/test-send/route.ts";
 import { POST as postDestination } from "../src/app/api/studio/destinations/route.ts";
+import { GET as getEventsStream } from "../src/app/api/studio/events/stream/route.ts";
 import { GET as getOrderTrace } from "../src/app/api/studio/orders/[orderId]/trace/route.ts";
 import { GET as getProfileById } from "../src/app/api/studio/profiles/[profileId]/route.ts";
 import { PUT as putTrackingPlan } from "../src/app/api/studio/schemas/plans/route.ts";
 import { POST as postSourceCredentials } from "../src/app/api/studio/sources/[id]/credentials/route.ts";
+import { GET as getSourceMetrics } from "../src/app/api/studio/sources/[id]/metrics/route.ts";
 import { PATCH as patchSource } from "../src/app/api/studio/sources/[id]/route.ts";
 import { POST as postSource } from "../src/app/api/studio/sources/route.ts";
 import { handleConsoleFrameGet } from "../src/lib/console-frame-server.ts";
@@ -1046,6 +1048,11 @@ describe("[STUDIO MUTATIONS] CSRF, operator write-role, bounded bodies, UUID aut
               headers: sameOriginHeaders,
               body: "{}",
             }),
+          ),
+          getEventsStream(new Request("http://localhost:4450/api/studio/events/stream")),
+          getSourceMetrics(
+            new Request("http://localhost:4450/api/studio/sources/not-a-uuid/metrics"),
+            badParams,
           ),
         ]);
 

@@ -203,6 +203,31 @@ export interface DestinationRecord {
   readonly updated_at: string;
 }
 
+export interface SourceHourlyBucket {
+  readonly hour: string;
+  readonly received: number;
+  readonly track: number;
+  readonly page: number;
+  readonly identify: number;
+  readonly screen: number;
+  readonly order: number;
+}
+
+export interface SourceMetricsResponse {
+  readonly source_id: string;
+  readonly window_hours: number;
+  readonly total_24h: number;
+  readonly hourly_24h: readonly SourceHourlyBucket[];
+}
+
+export interface DestinationHourlyBucket {
+  readonly hour: string;
+  readonly delivered: number;
+  readonly failed: number;
+  readonly blocked_consent: number;
+  readonly skipped: number;
+}
+
 export interface DestinationHealthResponse {
   readonly destination_id: string;
   readonly type: string;
@@ -229,6 +254,7 @@ export interface DestinationHealthResponse {
     readonly events: number;
     readonly present: Readonly<Record<string, number>>;
   };
+  readonly hourly_24h?: readonly DestinationHourlyBucket[] | undefined;
 }
 
 export interface StudioDeliveryItem {
