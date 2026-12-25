@@ -1208,6 +1208,7 @@ export async function eraseOrders(
     const ownNonBrowserKeys = subject
       ? [...personKeysOf(subject), ...legacyPhonePersonKeys(subject.phone)].filter((k) => !k.startsWith("iid:"))
       : [];
+    const ownNonBrowserKeySet = new Set<string>([...ownNonBrowserKeys, ...expectedUids]);
     const purchaseEventIds = orderIds.map((id) => `purchase_${id}`);
 
     const orderClauses = (): SQL[] => {
@@ -1309,6 +1310,14 @@ export async function eraseOrders(
           if (!checkoutProven && oid && serverOrdersWithCheckoutProof.has(oid)) continue;
           // Also quarantine an untrusted order_id-only browser event carrying another checkout_id when any verified checkout exists for this redaction.
           if (!checkoutProven && cid && verifiedCheckouts.size > 0) continue;
+          // Quarantine an untrusted order_id-only browser event carrying any unverified non-browser key (e.g. another buyer's email/phone).
+          if (
+            !checkoutProven &&
+            subject !== undefined &&
+            row.personKeys.some((pk) => !pk.startsWith("iid:") && !verifiedBuyerKeys.has(pk) && !ownNonBrowserKeySet.has(pk))
+          ) {
+            continue;
+          }
 
           matchedById.set(row.id, row);
           for (const pk of row.personKeys) {
@@ -1316,6 +1325,10 @@ export async function eraseOrders(
             if (checkoutProven) {
               if (pk.startsWith("iid:")) verifiedBrowsers.add(pk);
               else verifiedBuyerKeys.add(pk);
+            } else if (pk.startsWith("iid:")) {
+              // Uncontested anonymous (or buyer-verified) pixel checkout with no contradicting server checkout proof:
+              // safe to sweep this browser's anonymous page views (never promotes untrusted non-browser keys).
+              verifiedBrowsers.add(pk);
             }
           }
         }
@@ -1503,14 +1516,26 @@ export async function eraseAnonymousVisits(
 ): Promise<number> {
   return runWithWorkspaceScope(workspaceId, async () => {
     const expectedUids = expectedUidKeysForSubject(subject);
-    const nonBrowserKeys = [...new Set([...personKeysOf(subject), ...extraKeys])].filter((k) => !k.startsWith("iid:"));
+    const nonBrowserKeys = [...new Set([...personKeysOf(subject), ...legacyPhonePersonKeys(subject.phone), ...extraKeys])].filter((k) => !k.startsWith("iid:"));
+    const verifiedNonBrowserSet = new Set<string>([...nonBrowserKeys, ...expectedUids]);
     const seedBrowsers = [...new Set([...personKeysOf(subject), ...extraKeys])].filter((k) => k.startsWith("iid:"));
+    const verifiedCheckoutSet = new Set<string>(checkoutIds);
     const named = orderIds.map((id) => `purchase_${id}`);
-    const linked: SQL[] = [];
-    if (nonBrowserKeys.length > 0) linked.push(arrayOverlaps(events.personKeys, nonBrowserKeys));
+    const browsers = new Set<string>(seedBrowsers);
+    const serverOrdersWithCheckoutProof = new Set<string>();
+
+    const extractOrderId = (eventId: string, orderIdProp: unknown): string | undefined => {
+      if (typeof orderIdProp === "string" && orderIdProp.trim()) return orderIdProp.trim();
+      if (eventId.startsWith("purchase_")) return eventId.slice("purchase_".length);
+      if (eventId.startsWith("refund_")) return eventId.split("_")[1] || undefined;
+      return undefined;
+    };
+
+    // 1. Collect browsers from verified non-browser keys, verified checkout IDs, and authenticated server orders (`trust >= 2`).
+    const verifiedLinked: SQL[] = [];
+    if (nonBrowserKeys.length > 0) verifiedLinked.push(arrayOverlaps(events.personKeys, nonBrowserKeys));
     if (orderIds.length > 0) {
-      // Only authenticated server order rows (`trust >= 2`) may link browsers by order ID alone.
-      linked.push(and(
+      verifiedLinked.push(and(
         sql`${events.trust} >= 2`,
         or(
           sql`${events.eventId} = ANY(${sql.param(named)}::text[])`,
@@ -1519,19 +1544,68 @@ export async function eraseAnonymousVisits(
       )!);
     }
     if (checkoutIds.length > 0) {
-      linked.push(sql`(octet_length(${events.payload} -> 'properties' ->> 'checkout_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'checkout_id' = ANY(${sql.param([...checkoutIds])}::text[]))`);
+      verifiedLinked.push(sql`(octet_length(${events.payload} -> 'properties' ->> 'checkout_id') <= 1024 AND ${events.payload} -> 'properties' ->> 'checkout_id' = ANY(${sql.param([...checkoutIds])}::text[]))`);
     }
-    const browsers = new Set<string>(seedBrowsers);
-    if (linked.length > 0) {
-      const rows = await deps.db.select({ personKeys: events.personKeys }).from(events)
-        .where(and(eq(events.workspaceId, workspaceId), or(...linked)));
+    if (verifiedLinked.length > 0) {
+      const rows = await deps.db.select({
+        eventId: events.eventId,
+        trust: events.trust,
+        personKeys: events.personKeys,
+        checkoutRef: events.checkoutRef,
+        orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
+        checkoutId: sql<unknown>`${events.payload} -> 'properties' -> 'checkout_id'`,
+      }).from(events).where(and(eq(events.workspaceId, workspaceId), or(...verifiedLinked)));
       for (const r of rows) {
         if (hasConflictingUid(r.personKeys, expectedUids)) continue;
+        if (r.trust >= 2) {
+          const cid = typeof r.checkoutId === "string" && r.checkoutId.trim() ? r.checkoutId.trim() : undefined;
+          const oid = extractOrderId(r.eventId, r.orderId);
+          if (cid) {
+            verifiedCheckoutSet.add(cid);
+            if (oid) serverOrdersWithCheckoutProof.add(oid);
+          }
+          if (r.checkoutRef && oid) serverOrdersWithCheckoutProof.add(oid);
+          for (const k of r.personKeys) {
+            if (!k.startsWith("iid:")) verifiedNonBrowserSet.add(k);
+          }
+        }
         for (const k of r.personKeys) {
           if (k.startsWith("iid:")) browsers.add(k);
         }
       }
     }
+
+    // 2. For pixel-only / uncontested browser checkouts (`trust < 2`) matching `orderIds` with NO contradicting server
+    //    checkout proof and NO unverified non-browser buyer identifiers (e.g. an anonymous `iid:`-only `checkout_completed`),
+    //    include the browser so its anonymous page views are also erased without allowing untrusted cross-buyer sweeps.
+    if (orderIds.length > 0) {
+      const browserOrderRows = await deps.db.select({
+        eventId: events.eventId,
+        personKeys: events.personKeys,
+        orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
+        checkoutId: sql<unknown>`${events.payload} -> 'properties' -> 'checkout_id'`,
+      }).from(events).where(and(
+        eq(events.workspaceId, workspaceId),
+        sql`${events.trust} < 2`,
+        or(
+          sql`${events.eventId} = ANY(${sql.param(named)}::text[])`,
+          sql`(octet_length(${events.payload} -> 'properties' ->> 'order_id') <= 1024 AND (${events.payload} -> 'properties' ->> 'order_id') = ANY(${sql.param([...orderIds])}::text[]))`,
+        ),
+      ));
+      for (const r of browserOrderRows) {
+        if (hasConflictingUid(r.personKeys, expectedUids)) continue;
+        const cid = typeof r.checkoutId === "string" && r.checkoutId.trim() ? r.checkoutId.trim() : undefined;
+        const checkoutProven = cid !== undefined && verifiedCheckoutSet.has(cid);
+        const oid = extractOrderId(r.eventId, r.orderId);
+        if (!checkoutProven && oid && serverOrdersWithCheckoutProof.has(oid)) continue;
+        if (!checkoutProven && cid && verifiedCheckoutSet.size > 0) continue;
+        if (!checkoutProven && r.personKeys.some((pk) => !pk.startsWith("iid:") && !verifiedNonBrowserSet.has(pk))) continue;
+        for (const k of r.personKeys) {
+          if (k.startsWith("iid:")) browsers.add(k);
+        }
+      }
+    }
+
     return eraseBrowserVisits(deps, workspaceId, [...browsers], record);
   });
 }

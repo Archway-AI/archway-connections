@@ -797,3 +797,52 @@ it("identity graph (N5 post-retention legacy hashes): preserves shared-browser o
     [],
   );
 });
+
+it("identity graph (N2 anonymous pixel checkout vs unverified spoof): erases pixel-only anonymous visits while blocking unverified cross-buyer email spoofs", async (ctx) => {
+  const { t, pixel, redact, rows } = await setup(ctx, true);
+  // 1. Legitimate pixel-only anonymous checkout (no server orders/paid webhook, no checkout token, iid-only).
+  await pixel({ event_id: "anonymous_view_0001", event_name: "page_viewed", clientId: "buyer_browser" });
+  await pixel({ event_id: "other_view_0001", event_name: "page_viewed", clientId: "other_browser" });
+  await pixel({
+    event_id: "purchase_555",
+    event_name: "checkout_completed",
+    clientId: "buyer_browser",
+    data: { checkout: { currencyCode: "USD", totalPrice: { amount: 25, currencyCode: "USD" }, order: { id: "555" } } },
+  });
+
+  // 2. Even with NO server order for 555, an untrusted browser event carrying another buyer's email on order 555 must be quarantined.
+  const innocentEmail = "innocent-no-server-order@example.com";
+  await pixel({ event_id: "innocent_view_0001", event_name: "page_viewed", clientId: "innocent_browser" });
+  await pixel({
+    event_id: "spoof_no_server_555",
+    event_name: "checkout_started",
+    clientId: "innocent_browser",
+    data: { checkout: { email: innocentEmail, order: { id: "555" } } },
+  });
+  await drain(t.deps);
+
+  const sinkErasedEventIds: string[] = [];
+  const sinkDeps = {
+    ...t.deps,
+    erasureSinks: [{
+      name: "mock-ch",
+      erase: async (input: { eventIds: string[] }) => {
+        sinkErasedEventIds.push(...input.eventIds);
+      },
+    }],
+  };
+
+  await redact(8001, ["555"]);
+  assert.deepEqual(await runShopifyErasures(sinkDeps), { done: 1, failed: 0 });
+
+  // Buyer's anonymous page view and pixel purchase are gone from PG and sent to sinks.
+  assert.deepEqual(await rows("select event_id from events where event_id in ('anonymous_view_0001', 'purchase_555')"), []);
+  assert.ok(sinkErasedEventIds.includes("anonymous_view_0001"), `sink must erase anonymous_view_0001: ${JSON.stringify(sinkErasedEventIds)}`);
+
+  // Unrelated browser AND innocent buyer's browser + email identity remain 100% intact.
+  assert.deepEqual(
+    (await rows("select event_id from events where event_id in ('other_view_0001', 'innocent_view_0001') order by event_id")).map((r) => r.event_id),
+    ["innocent_view_0001", "other_view_0001"],
+  );
+  assert.equal((await rows("select 1 from cdp_channel_endpoints where address_or_token = $1", [innocentEmail])).length, 1);
+});

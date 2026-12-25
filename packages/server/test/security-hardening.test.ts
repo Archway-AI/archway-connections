@@ -423,16 +423,32 @@ describe("Server adversarial security hardening (real Postgres 18)", () => {
     assert.equal(createdDest.status, 201);
     assert.equal(createdDest.json.config.unexpected_extra, undefined);
 
-    // backup.sh keeps Postgres password off pg_dump argv and skips ClickHouse cleanly when CLICKHOUSE_URL is unset
+    // backup.sh keeps Postgres password off pg_dump argv and PGPASSWORD (uses private 0600 PGPASSFILE), verifies via pg_restore, and skips ClickHouse cleanly when CLICKHOUSE_URL is unset
     const tmp = mkdtempSync(join(tmpdir(), "backup-sec-"));
     try {
       const stubs = join(tmp, "stubs");
       mkdirSync(stubs, { recursive: true });
       writeFileSync(
         join(stubs, "pg_dump"),
-        `#!/bin/sh\nprintf '%s\\n' "$@" > "${tmp}/pg.argv"\nprintf '%s' "\${PGPASSWORD:-}" > "${tmp}/pg.pass"\nfor a in "$@"; do case "$a" in --file=*) : > "\${a#--file=}";; esac; done\n`,
+        `#!/bin/sh
+printf '%s\\n' "$@" > "${tmp}/pg.argv"
+printf '%s' "\${PGPASSWORD:-}" > "${tmp}/pg.pass"
+printf '%s' "\${PGPASSFILE:-}" > "${tmp}/pg.passfile_path"
+if [ -n "\${PGPASSFILE:-}" ] && [ -f "$PGPASSFILE" ]; then
+  cp "$PGPASSFILE" "${tmp}/pg.passfile_copy"
+fi
+for a in "$@"; do case "$a" in --file=*) printf 'PGDMP' > "\${a#--file=}";; esac; done
+`,
       );
       chmodSync(join(stubs, "pg_dump"), 0o755);
+      writeFileSync(
+        join(stubs, "pg_restore"),
+        `#!/bin/sh
+printf '%s\\n' "$@" > "${tmp}/pg_restore.argv"
+exit 0
+`,
+      );
+      chmodSync(join(stubs, "pg_restore"), 0o755);
       const script = new URL("../../../deploy/single-host/backup.sh", import.meta.url).pathname;
       const run = spawnSync("/bin/sh", [script], {
         encoding: "utf8",
@@ -445,8 +461,13 @@ describe("Server adversarial security hardening (real Postgres 18)", () => {
       assert.equal(run.status, 0, run.stderr);
       const pgArgv = readFileSync(join(tmp, "pg.argv"), "utf8");
       const pgPass = readFileSync(join(tmp, "pg.pass"), "utf8");
+      const pgPassfilePath = readFileSync(join(tmp, "pg.passfile_path"), "utf8");
+      const pgPassfileCopy = readFileSync(join(tmp, "pg.passfile_copy"), "utf8").trim();
       assert.ok(!pgArgv.includes("SECRET"), `Postgres password leaked on pg_dump argv: ${pgArgv}`);
-      assert.equal(pgPass, "p@ss:word%SECRET");
+      assert.equal(pgPass, "", "PGPASSWORD must not be exported when using private PGPASSFILE");
+      assert.ok(pgPassfilePath.length > 0, "PGPASSFILE must be set");
+      assert.equal(pgPassfileCopy, "*:*:*:conn:p@ss\\:word%SECRET");
+      assert.ok(!readFileSync(join(tmp, "pg_restore.argv"), "utf8").includes("SECRET"));
 
       // Invalid CLICKHOUSE_DATABASE rejected cleanly
       const badDb = spawnSync("/bin/sh", [script], {
