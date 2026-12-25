@@ -91,7 +91,8 @@ export type ConnectorVerifyFailure = typeof CONNECTOR_VERIFY_FAILURES[number];
 
 export type ConnectorVerifyResult = { ok: true; signedAt: string } | { ok: false; reason: ConnectorVerifyFailure };
 
-export type ConsentState = "subscribed" | "unsubscribed" | "unknown";
+/** `suppressed` is a spam complaint: the channel is closed, as with `unsubscribed`, for a stronger reason. */
+export type ConsentState = "subscribed" | "unsubscribed" | "suppressed" | "unknown";
 
 /** Properties hold ids, statuses and integer minor-unit money. Never an email, phone or name: those go in `traits`. */
 export type ConnectorPropertyValue = string | number | boolean | null;

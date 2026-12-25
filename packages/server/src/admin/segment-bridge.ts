@@ -105,6 +105,8 @@ async function lockSource(tx: Deps, d: DestinationRow) {
 }
 
 const open = ["pending", "in_flight", "maybe_delivered"] as const;
+/** A `maybe_delivered` row may already have reached the vendor, so rollback keeps it for an operator to settle. */
+const droppableOnRollback = ["pending", "in_flight"] as const;
 export function checkRouteChange(before: Route, after: Route) {
   if (!before.eventFilter.segment_since && !before.eventFilter.handoff) return { requiresDrain: false };
   if (singleSource(before) !== singleSource(after)) conflict("fixed_collection_source");
@@ -174,6 +176,7 @@ export function segmentHandoff(deps: Deps, workspaceId: string, id: string, inpu
     if (applied && unsettled && !(input.to === "segment" && input.allow_unsettled_rollback === true)) conflict("unsettled_deliveries");
     const comparison = await compare(tx, relay, direct, input.target);
     let droppedOnRollback = 0;
+    let maybeDeliveredPreserved = 0;
     if (applied) {
       const next = toDirect ? direct : relay;
       if (next.needsReauthAt || next.pausedReason) conflict("destination_paused");
@@ -189,12 +192,13 @@ export function segmentHandoff(deps: Deps, workspaceId: string, id: string, inpu
       const handoff = { at: updatedAt.toISOString(), relay: relay.id, target: input.target, owner: input.to };
       if (!toDirect && input.allow_unsettled_rollback === true && unsettled > 0) {
         // Emergency rollback disables `direct` so the worker would return `gone` and strand pending direct deliveries
-        // forever, blocking every future cutover with 409 unsettled_deliveries. Settle direct's open queue cleanly.
+        // forever. Drop direct's unsent queue. Its maybe_delivered rows stay, so a later cutover refuses until they are settled.
         const dropped = await tx.db.update(deliveries)
           .set({ status: "dropped", leaseToken: null, lockedUntil: null, lastError: "handoff_rollback", lastErrorClass: "drop", updatedAt })
-          .where(and(eq(deliveries.workspaceId, workspaceId), eq(deliveries.destinationId, direct.id), inArray(deliveries.status, [...open])))
+          .where(and(eq(deliveries.workspaceId, workspaceId), eq(deliveries.destinationId, direct.id), inArray(deliveries.status, [...droppableOnRollback])))
           .returning({ id: deliveries.id });
         droppedOnRollback = dropped.length;
+        maybeDeliveredPreserved = counts.filter(r => r.id === direct.id && r.status === "maybe_delivered").reduce((n, r) => n + r.n, 0);
       }
       await tx.db.update(destinations).set({
         enabled: targets.length > 0, config: targets.length ? { ...config, targets } : config, updatedAt,
@@ -209,6 +213,7 @@ export function segmentHandoff(deps: Deps, workspaceId: string, id: string, inpu
       applied,
       unsettled,
       ...(droppedOnRollback > 0 ? { dropped_on_rollback: droppedOnRollback } : {}),
+      ...(maybeDeliveredPreserved > 0 ? { maybe_delivered_preserved: maybeDeliveredPreserved } : {}),
       segment: totals(relay.id),
       direct: totals(direct.id),
       comparison,

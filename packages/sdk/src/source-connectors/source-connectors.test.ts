@@ -582,7 +582,7 @@ describe("klaviyo mapping", () => {
     ({ topic, id: `evt_${topic}`, occurred_at: iso(-30), profile: { id: "p1", email: EMAIL, phone_number: PHONE }, ...extra });
 
   it("maps every opt-out topic to consent_updated, unsubscribed only", () => {
-    const email = ["email.unsubscribed", "Unsubscribed", "Marked Email as Spam", "Bounced Email"];
+    const email = ["email.unsubscribed", "Unsubscribed"];
     const sms = ["sms.unsubscribed", "Unsubscribed from SMS"];
     for (const t of email) {
       const e = only(map(entry(t)));
@@ -595,6 +595,28 @@ describe("klaviyo mapping", () => {
       assert.deepEqual([e.eventName, e.consent, e.properties.consent_channel], ["consent_updated", { sms_marketing: "unsubscribed" }, "sms"], t);
     }
     assert.equal(only(map(entry("SMS.UNSUBSCRIBED"))).eventName, "consent_updated");
+  });
+  it("maps a spam complaint to consent_updated with email_marketing suppressed", () => {
+    const e = only(map(entry("Marked Email as Spam")));
+    assert.deepEqual([e.eventName, e.type, e.consent], ["consent_updated", "track", { email_marketing: "suppressed" }]);
+    assert.deepEqual(e.properties, { provider: "klaviyo", consent_channel: "email", consent_status: "suppressed", profile_id: "p1", source_event_id: "evt_Marked Email as Spam" });
+    assert.deepEqual([e.userId, e.traits], ["p1", { email: EMAIL, phone: PHONE }]);
+  });
+  it("maps a bounce to message_bounced with no consent: soft only when Klaviyo says soft, else hard", () => {
+    const bounced = (extra: Record<string, unknown>) => only(map(entry("Bounced Email", extra)));
+    for (const extra of [{ bounce_type: "soft" }, { bounce_type: "Soft Bounce" }, { type: "SOFT_BOUNCE" }, { properties: { bounce_type: "soft-bounce" } }, { properties: { type: "softbounce" } }]) {
+      const e = bounced(extra);
+      assert.deepEqual([e.eventName, e.type, e.consent], ["message_bounced", "track", undefined], JSON.stringify(extra));
+      assert.deepEqual(e.properties, { provider: "klaviyo", channel: "email", bounce_type: "soft", profile_id: "p1", source_event_id: "evt_Bounced Email" });
+    }
+    for (const extra of [{}, { bounce_type: "hard" }, { type: "event" }, { properties: { bounce_type: "Hard Bounce" } }, { bounce_type: "softer" }]) {
+      const e = bounced(extra);
+      assert.deepEqual([e.eventName, e.consent, e.properties.bounce_type, e.properties.channel], ["message_bounced", undefined, "hard", "email"], JSON.stringify(extra));
+    }
+    const route = (topic: string) => getSourceConnectorSpec("klaviyo")!.events.find((r) => r.topic === topic);
+    assert.equal(route("Bounced Email")?.eventName, "message_bounced");
+    assert.equal(route("Marked Email as Spam")?.eventName, "consent_updated");
+    assert.match(route("Marked Email as Spam")!.description, /suppressed/);
   });
   it("maps opens and clicks with their campaign, flow and message ids", () => {
     const campaign = { campaign_id: "c1", flow_id: 9, properties: { message_id: "m1" } };

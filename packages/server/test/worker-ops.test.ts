@@ -121,6 +121,55 @@ describe("per-destination concurrency", () => {
     assert.ok(peak === 2, "and the cap is used");
     for (const id of [...t.vendor.received.keys()]) assert.equal(t.vendor.received.get(id), 1);
   });
+
+  it("holds max_concurrency and delivers each row once across concurrent SKIP LOCKED workers after ANALYZE deliveries", async () => {
+    await only("slow");
+    await t.db.update(destinations).set({ maxConcurrency: 2 }).where(eq(destinations.id, w.dests.slow!));
+    const ids = Array.from({ length: 10 }, (_, i) => `conca_${String(i).padStart(5, "0")}`);
+    for (const id of ids) await post(id);
+    await t.db.execute(sql`analyze deliveries`);
+    let live = 0;
+    let peak = 0;
+    const trackedFetch = (async (...a: Parameters<typeof fetch>) => { live++; peak = Math.max(peak, live); await sleep(40); try { return await t.vendor.fetch(...a); } finally { live--; } }) as typeof fetch;
+    const dep = { ...t.deps, fetch: trackedFetch };
+    for (let round = 0; round < 6; round++) await Promise.all([runWorkerOnce(dep), runWorkerOnce(dep), runWorkerOnce(dep)]);
+    assert.ok(peak <= 2, `peak in flight ${peak}`);
+    for (const id of ids) assert.equal(t.vendor.received.get(id), 1, `${id} delivered strictly once`);
+    const rows = await rowsOf("slow");
+    assert.equal(rows.length, 10);
+    assert.ok(rows.every((r) => r.status === "delivered"));
+  });
+});
+
+describe("destination type with no adapter", () => {
+  it("claims and drops every due row with a reason after ANALYZE deliveries", async () => {
+    await only("good");
+    for (let i = 0; i < 5; i++) await post(`noad_${String(i).padStart(5, "0")}`);
+    await only();
+    const [gone] = await t.db.insert(destinations)
+      .values({ workspaceId: w.workspaceId, type: "removed_vendor", name: "removed-vendor", config: {}, enabled: true }).returning();
+    assert.ok(gone);
+    try {
+      const stored = await t.db.select().from(events).where(eq(events.workspaceId, w.workspaceId));
+      assert.equal(stored.length, 5);
+      await t.db.insert(deliveries).values(stored.map((e) => ({
+        workspaceId: w.workspaceId, eventRowId: e.id, eventId: e.eventId, destinationId: gone.id, trust: e.trust, status: "pending" as const, nextAttemptAt: new Date(Date.now() - 1000),
+      })));
+      await t.db.execute(sql`analyze deliveries`);
+      const r = await runWorkerOnce(t.deps);
+      assert.equal(r.claimed, 5);
+      assert.equal(r.dropped, 5);
+      const rows = await t.db.select().from(deliveries).where(eq(deliveries.destinationId, gone.id));
+      assert.equal(rows.length, 5);
+      for (const row of rows) {
+        assert.equal(row.status, "dropped");
+        assert.equal(row.lastError, "no adapter for destination type removed_vendor");
+      }
+      assert.equal(t.vendor.requests.length, 0);
+    } finally {
+      await t.db.update(destinations).set({ enabled: false }).where(eq(destinations.id, gone.id));
+    }
+  });
 });
 
 describe("429", () => {
@@ -264,6 +313,21 @@ describe("per-person order", () => {
     assert.equal(bad, 0);
     assert.equal((await rowsOf("ordered")).filter((r) => r.status === "delivered").length, 12);
     for (const p of ["c", "d"]) assert.deepEqual(receivedOrder().filter((id) => id.startsWith(`ord_${p}`)), Array.from({ length: 6 }, (_, i) => `ord_${p}_${String(i).padStart(3, "0")}`));
+  });
+
+  it("keeps one row per person in flight and each person's order after ANALYZE deliveries", async () => {
+    await only("ordered");
+    await sendFor("x", 4);
+    await sendFor("y", 4);
+    await t.db.execute(sql`analyze deliveries`);
+    const pass1 = await runWorkerOnce(t.deps, { limit: 1 });
+    assert.equal(pass1.claimed, 1);
+    assert.ok(["ord_x_000", "ord_y_000"].includes(receivedOrder()[0]!), `first send ${receivedOrder()[0]}`);
+    const pass2 = await runWorkerOnce(t.deps);
+    assert.equal(pass2.claimed, 2, "one head per person, never two rows of one person");
+    for (let i = 0; i < 8; i++) await runWorkerOnce(t.deps);
+    assert.equal((await rowsOf("ordered")).filter((r) => r.status === "delivered").length, 8);
+    for (const p of ["x", "y"]) assert.deepEqual(receivedOrder().filter((id) => id.startsWith(`ord_${p}`)), ["000", "001", "002", "003"].map((n) => `ord_${p}_${n}`));
   });
 });
 

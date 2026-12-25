@@ -1376,5 +1376,52 @@ describe("Connections 10x integrated app wiring", () => {
     const fwdAgainApp = await t.call("POST", handoffPath, { admin: true, body: { target: "Klaviyo", direct_id: directRes.json.id, to: "direct", revision: fwdAgainPrev.json.revision } });
     assert.equal(fwdAgainApp.status, 200, fwdAgainApp.text);
     assert.equal(fwdAgainApp.json.applied, true);
+
+    // 8. Emergency rollback drops direct's pending rows but keeps a maybe_delivered row, which may already have reached the vendor.
+    //    That row stays unsettled, so the next forward cutover refuses with 409 until an operator settles it.
+    const routedIds: string[] = [];
+    for (const n of [1, 2]) {
+      const ev = await t.call("POST", "/v1/t", {
+        key: rbWs.writeKey,
+        body: { event: "Product Viewed", messageId: `w3_rb_md_${n}_${randomUUID()}`, userId: "rb_user", timestamp: new Date(Date.now() + 1_000).toISOString(), consent: { scope: "marketing" } },
+      });
+      assert.equal(ev.status, 202, ev.text);
+      assert.equal(ev.json.results[0].routed[directRes.json.id], "pending", ev.text);
+    }
+    const directRows = (destinationId: string) => runWithWorkspaceScope(rbWs.workspaceId, () => t.deps.db.execute<{ id: string; status: string }>(
+      sql`SELECT id::text, status FROM deliveries WHERE workspace_id = ${rbWs.workspaceId}::uuid AND destination_id = ${destinationId}::uuid ORDER BY id`,
+    ));
+    for (const r of (await directRows(directRes.json.id)).rows) if (r.status === "pending") routedIds.push(r.id);
+    assert.equal(routedIds.length, 2);
+    const ambiguousId = routedIds[0]!;
+    await runWithWorkspaceScope(rbWs.workspaceId, () => t.deps.db.execute(
+      sql`UPDATE deliveries SET status = 'maybe_delivered', last_error_class = 'ambiguous' WHERE id = ${ambiguousId}::uuid`,
+    ));
+    const mdPrev = await t.call("POST", handoffPath, { admin: true, body: { target: "Klaviyo", direct_id: directRes.json.id, to: "segment" } });
+    assert.equal(mdPrev.status, 200, mdPrev.text);
+    assert.equal(mdPrev.json.unsettled, 2);
+    const mdEmerg = await t.call("POST", handoffPath, {
+      admin: true,
+      body: { target: "Klaviyo", direct_id: directRes.json.id, to: "segment", revision: mdPrev.json.revision, allow_unsettled_rollback: true },
+    });
+    assert.equal(mdEmerg.status, 200, mdEmerg.text);
+    assert.equal(mdEmerg.json.applied, true);
+    assert.equal(mdEmerg.json.dropped_on_rollback, 1);
+    assert.equal(mdEmerg.json.maybe_delivered_preserved, 1);
+    const afterRollback = new Map((await directRows(directRes.json.id)).rows.map(r => [r.id, r.status]));
+    assert.equal(afterRollback.get(ambiguousId), "maybe_delivered", "rollback keeps the ambiguous delivery record");
+    assert.equal(afterRollback.get(routedIds[1]!), "dropped");
+    const mdFwdPrev = await t.call("POST", handoffPath, { admin: true, body: { target: "Klaviyo", direct_id: directRes.json.id, to: "direct" } });
+    assert.equal(mdFwdPrev.status, 200, mdFwdPrev.text);
+    assert.equal(mdFwdPrev.json.unsettled, 1);
+    const mdFwdApp = await t.call("POST", handoffPath, { admin: true, body: { target: "Klaviyo", direct_id: directRes.json.id, to: "direct", revision: mdFwdPrev.json.revision } });
+    assert.equal(mdFwdApp.status, 409, mdFwdApp.text);
+    assert.equal(mdFwdApp.json.error, "unsettled_deliveries");
+    // Once an operator settles the ambiguous row, the forward cutover goes through.
+    await runWithWorkspaceScope(rbWs.workspaceId, () => t.deps.db.execute(sql`UPDATE deliveries SET status = 'delivered' WHERE id = ${ambiguousId}::uuid`));
+    const settledPrev = await t.call("POST", handoffPath, { admin: true, body: { target: "Klaviyo", direct_id: directRes.json.id, to: "direct" } });
+    assert.equal(settledPrev.json.unsettled, 0, settledPrev.text);
+    const settledApp = await t.call("POST", handoffPath, { admin: true, body: { target: "Klaviyo", direct_id: directRes.json.id, to: "direct", revision: settledPrev.json.revision } });
+    assert.equal(settledApp.status, 200, settledApp.text);
   });
 });
