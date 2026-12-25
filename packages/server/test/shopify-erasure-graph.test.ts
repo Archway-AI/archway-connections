@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { it, type TestContext } from "node:test";
 import type pg from "pg";
-import { legacyPhonePersonKeys } from "@archwayai/connections-spec";
+import { insertId as warehouseInsertId, mapWarehouseRow, personKeyHash, type WarehouseEventRow } from "@archwayai/connections-destinations";
+import { legacyPhonePersonKeys, type ArchwayEvent } from "@archwayai/connections-spec";
 import { createApp } from "../src/app.ts";
 import { logConflict } from "../src/cdp/idr.ts";
 import { eraseBrowserVisits, eraseOrders, erasureHashOf, profileLockKey } from "../src/lifecycle.ts";
@@ -1325,7 +1326,7 @@ it("identity graph (P1-C Pass-2 cutoff preservation): late contact recovery dele
   );
 });
 
-it("automatic warehouse erasure (P1-1): Pass 2 forwards sealed pre-cutoff lateEventIds to BigQuery, Snowflake, and Databricks while keeping cutoff on person-key matching and retrying cleanly", async (ctx) => {
+it("automatic warehouse erasure (P1-1): Pass 2 forwards provenance-pinned pre-cutoff late insert_ids to BigQuery, Snowflake, and Databricks while keeping cutoff on person-key matching and retrying cleanly", async (ctx) => {
   const { t, pixel, paid, redact, rows } = await setup(ctx, true);
   const wsId = String((await rows("select id from workspaces"))[0]!.id);
   const sharedEmail = "p1-1-warehouse-late@example.com";
@@ -1394,9 +1395,23 @@ it("automatic warehouse erasure (P1-1): Pass 2 forwards sealed pre-cutoff lateEv
     occurred_at: new Date(t0 + 120_000).toISOString(),
     data: { checkout: { token: "tok-wh-999", email: sharedEmail } },
   });
+  const storedPre = (await rows("select payload, trust from events where event_id = 'p1c_late_pre_cutoff'"))[0]!;
+  const storedNewer = (await rows("select payload, trust from events where event_id = 'p1c_newer_post_cutoff'"))[0]!;
+  const latePreInsertId = warehouseInsertId({
+    workspace_id: wsId,
+    source: String((storedPre.payload as Record<string, unknown>).source),
+    event_id: "p1c_late_pre_cutoff",
+    trust: Number(storedPre.trust),
+  });
+  const newerInsertId = warehouseInsertId({
+    workspace_id: wsId,
+    source: String((storedNewer.payload as Record<string, unknown>).source),
+    event_id: "p1c_newer_post_cutoff",
+    trust: Number(storedNewer.trust),
+  });
   await drain(t.deps);
 
-  // 3. Pass 2 first attempt fails on BigQuery streaming buffer -> retry resumes with sealed lateEventIds and completes!
+  // 3. Pass 2 first attempt fails on BigQuery streaming buffer -> retry resumes with sealed lateEventTargets and completes!
   inPass2 = true;
   const pass2At = t0 + 45 * 60_000;
   assert.deepEqual(await runShopifyErasures({ ...baseWhDeps, now: () => new Date(pass2At) }), { done: 0, failed: 1 });
@@ -1405,27 +1420,353 @@ it("automatic warehouse erasure (P1-1): Pass 2 forwards sealed pre-cutoff lateEv
   const lastBq = captured.bq.at(-1)!;
   const lastSf = captured.sf.at(-1)!;
   const lastDbx = captured.dbx.at(-1)!;
-  // All 3 warehouse DELETE statements include BOTH the cutoff predicate AND explicit late pre-cutoff event_id (excluding newer event_id)!
+  // All 3 warehouse DELETE statements include cutoff on person-key matching AND provenance-pinned insert_id + occurred_at <= cutoff + trust < 2 + ownership subset!
   assert.match(String(lastBq.query), /received_at <= @received_before AND occurred_at <= @received_before/);
-  assert.match(String(lastBq.query), /event_id IN UNNEST\(@event_ids\)/);
-  const bqEventIds = (lastBq.queryParameters as Array<{ name: string; parameterValue: { arrayValues?: Array<{ value: string }> } }>)
-    .find((p) => p.name === "event_ids")?.parameterValue.arrayValues?.map((v) => v.value) ?? [];
-  assert.ok(bqEventIds.includes("p1c_late_pre_cutoff"), `BigQuery must explicitly delete p1c_late_pre_cutoff: ${JSON.stringify(bqEventIds)}`);
-  assert.ok(!bqEventIds.includes("p1c_newer_post_cutoff"), "BigQuery must never include newer post-cutoff event_id");
+  assert.match(String(lastBq.query), /insert_id IN UNNEST\(@insert_ids\) AND occurred_at <= @received_before AND trust < 2 AND NOT EXISTS \(SELECT 1 FROM UNNEST\(person_key_hashes\) AS k WHERE k NOT IN UNNEST\(@allowed_person_key_hashes\)\)/);
+  const bqInsertIds = (lastBq.queryParameters as Array<{ name: string; parameterValue: { arrayValues?: Array<{ value: string }> } }>)
+    .find((p) => p.name === "insert_ids")?.parameterValue.arrayValues?.map((v) => v.value) ?? [];
+  assert.ok(bqInsertIds.includes(latePreInsertId), `BigQuery must explicitly delete p1c_late_pre_cutoff insert_id: ${JSON.stringify(bqInsertIds)}`);
+  assert.ok(!bqInsertIds.includes(newerInsertId), "BigQuery must never include newer post-cutoff insert_id");
 
   assert.match(String(lastSf.statement), /received_at <= TO_TIMESTAMP_TZ\(\?\) AND occurred_at <= TO_TIMESTAMP_TZ\(\?\)/);
-  assert.match(String(lastSf.statement), /ARRAY_CONTAINS\(event_id::VARIANT, PARSE_JSON\(\?\)::ARRAY\)/);
-  const sfEventIds = JSON.parse(String((lastSf.bindings as Record<string, { value: string }>)["5"]?.value ?? "[]")) as string[];
-  assert.ok(sfEventIds.includes("p1c_late_pre_cutoff"), `Snowflake must explicitly delete p1c_late_pre_cutoff: ${JSON.stringify(sfEventIds)}`);
-  assert.ok(!sfEventIds.includes("p1c_newer_post_cutoff"), "Snowflake must never include newer post-cutoff event_id");
+  assert.match(String(lastSf.statement), /ARRAY_CONTAINS\(insert_id::VARIANT, PARSE_JSON\(\?\)::ARRAY\) AND occurred_at <= TO_TIMESTAMP_TZ\(\?\) AND trust < 2 AND ARRAY_SIZE\(ARRAY_EXCEPT\(ARRAY_DISTINCT\(COALESCE\(person_key_hashes, ARRAY_CONSTRUCT\(\)\)\), PARSE_JSON\(\?\)::ARRAY\)\) = 0/);
+  const sfInsertIds = JSON.parse(String((lastSf.bindings as Record<string, { value: string }>)["5"]?.value ?? "[]")) as string[];
+  assert.ok(sfInsertIds.includes(latePreInsertId), `Snowflake must explicitly delete p1c_late_pre_cutoff insert_id: ${JSON.stringify(sfInsertIds)}`);
+  assert.ok(!sfInsertIds.includes(newerInsertId), "Snowflake must never include newer post-cutoff insert_id");
 
   assert.match(String(lastDbx.statement), /received_at <= CAST\(:received_before AS TIMESTAMP\) AND occurred_at <= CAST\(:received_before AS TIMESTAMP\)/);
-  assert.match(String(lastDbx.statement), /array_contains\(from_json\(:event_ids, 'ARRAY<STRING>'\), event_id\)/);
-  const dbxEventIds = JSON.parse(
-    String((lastDbx.parameters as Array<{ name: string; value: string }>).find((p) => p.name === "event_ids")?.value ?? "[]"),
+  assert.match(String(lastDbx.statement), /array_contains\(from_json\(:insert_ids, 'ARRAY<STRING>'\), insert_id\) AND occurred_at <= CAST\(:received_before AS TIMESTAMP\) AND trust < 2 AND size\(array_except\(coalesce\(person_key_hashes, array\(\)\), from_json\(:allowed_person_key_hashes, 'ARRAY<STRING>'\)\)\) = 0/);
+  const dbxInsertIds = JSON.parse(
+    String((lastDbx.parameters as Array<{ name: string; value: string }>).find((p) => p.name === "insert_ids")?.value ?? "[]"),
   ) as string[];
-  assert.ok(dbxEventIds.includes("p1c_late_pre_cutoff"), `Databricks must explicitly delete p1c_late_pre_cutoff: ${JSON.stringify(dbxEventIds)}`);
-  assert.ok(!dbxEventIds.includes("p1c_newer_post_cutoff"), "Databricks must never include newer post-cutoff event_id");
+  assert.ok(dbxInsertIds.includes(latePreInsertId), `Databricks must explicitly delete p1c_late_pre_cutoff insert_id: ${JSON.stringify(dbxInsertIds)}`);
+  assert.ok(!dbxInsertIds.includes(newerInsertId), "Databricks must never include newer post-cutoff insert_id");
+});
+
+it("shared-browser late browser event warehouse & ClickHouse isolation: deletes pre-cutoff anonymous pixel row while preserving Buyer B's authenticated post-cutoff and pre-cutoff purchases across all 3 warehouses and ClickHouse", async (ctx) => {
+  const { t, completed, paid, redact, rows } = await setup(ctx, true);
+  const wsId = String((await rows("select id from workspaces"))[0]!.id);
+  const buyerBEmail = "buyer-b-shared@example.com";
+
+  await rows(
+    `insert into destinations (workspace_id, type, name, enabled, config)
+     values
+       ($1::uuid, 'bigquery_sink', 'bq-col', true, '{"projectId":"acme-analytics","datasetId":"archway","tableId":"events"}'::jsonb),
+       ($1::uuid, 'snowflake_sink', 'sf-col', true, '{"account":"acme-xy12345","database":"ANALYTICS","schema":"ARCHWAY","table":"EVENTS","warehouse":"COMPUTE_WH"}'::jsonb),
+       ($1::uuid, 'databricks_sink', 'dbx-col', true, '{"host":"https://dbc-12345678-9abc.cloud.databricks.com","warehouseId":"1234567890abcdef","catalog":"main","schema":"archway","table":"events"}'::jsonb)`,
+    [wsId],
+  );
+
+  // Buyer A buys order 551 on shared_browser; Pass 1 redacts Buyer A at t0.
+  await completed("551", { clientId: "shared_browser", occurred_at: ago(40_000) });
+  await paid("551", 7001, { checkout_token: "tok-551" });
+  await drain(t.deps);
+  await redact(7001, ["551"]);
+
+  const t0 = Date.now() + 1_000;
+  const credentials = {
+    get: async (r: { type: string }): Promise<Record<string, string>> => ({
+      bigquery_sink: { access_token: "ya29.col_bq_0123456789" },
+      snowflake_sink: { programmatic_access_token: "sf_col_pat_0123456789" },
+      databricks_sink: { personal_access_token: "dapi_col_0123456789" },
+    } as Record<string, Record<string, string>>)[r.type] ?? {},
+  };
+  const whCaptured: { bq: Record<string, unknown>[]; sf: Record<string, unknown>[]; dbx: Record<string, unknown>[] } = { bq: [], sf: [], dbx: [] };
+  const chDeletes: string[] = [];
+  let inPass2 = false;
+  let failBqOnce = true;
+  const whFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    if (url.startsWith("https://bigquery.googleapis.com/")) {
+      if (inPass2) whCaptured.bq.push(body);
+      if (inPass2 && failBqOnce) {
+        failBqOnce = false;
+        return new Response(JSON.stringify({ error: { code: 400, message: "would affect rows in the streaming buffer" } }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ jobComplete: true, jobReference: { jobId: "job_col" }, numDmlAffectedRows: "1" }), { status: 200 });
+    }
+    if (url.startsWith("https://acme-xy12345.snowflakecomputing.com/")) {
+      if (inPass2) whCaptured.sf.push(body);
+      return new Response(JSON.stringify({ statementHandle: "01b2-col", stats: { numRowsDeleted: 1 } }), { status: 200 });
+    }
+    if (url.startsWith("https://dbc-12345678-9abc.cloud.databricks.com")) {
+      if (inPass2) whCaptured.dbx.push(body);
+      return new Response(JSON.stringify({ statement_id: "01ef-col", status: { state: "SUCCEEDED" }, result: { data_array: [["1"]] } }), { status: 200 });
+    }
+    throw new Error(`unexpected warehouse url ${url}`);
+  }) as typeof globalThis.fetch;
+  const chFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    const q = String(init?.body ?? "");
+    if (q.startsWith("SELECT count()")) return new Response("0\n", { status: 200 });
+    if (inPass2 && q.startsWith("DELETE FROM events")) chDeletes.push(q);
+    return new Response("", { status: 200 });
+  }) as typeof globalThis.fetch;
+
+  const deps = {
+    ...t.deps,
+    autoWarehouseErasure: true,
+    credentials,
+    fetch: whFetch,
+    erasureSinks: [{
+      name: "clickhouse",
+      erase: async (input: Parameters<typeof eraseFromClickHouse>[1]) => {
+        await eraseFromClickHouse({ url: "http://127.0.0.1:8123", database: "connections", fetch: chFetch }, { ...input, purge: false });
+      },
+    }],
+  };
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(t0) }), { done: 1, failed: 0 });
+
+  // After Pass 1: Buyer B's anonymous purchase_observed (event_id = purchase_772, trust = 1, occurred_at = cutoff - 5s)
+  // arrives on shared_browser, AND Buyer B's authenticated server purchase (event_id = purchase_772, trust = 2,
+  // occurred_at = cutoff + 20s) also arrives.
+  await completed("772", { clientId: "shared_browser", occurred_at: new Date(t0 - 5_000).toISOString() });
+  await paid("772", 7002, {
+    checkout_token: "tok-772",
+    email: buyerBEmail,
+    processed_at: new Date(t0 + 20_000).toISOString(),
+  });
+  const storedPixel772 = (await rows("select payload from events where event_id = 'purchase_772' and trust = 1"))[0]!.payload as ArchwayEvent;
+  const storedServer772 = (await rows("select payload from events where event_id = 'purchase_772' and trust = 2"))[0]!.payload as ArchwayEvent;
+
+  // Map real warehouse rows using mapWarehouseRow for EVERY collision variant!
+  const mapRow = (event: ArchwayEvent, receivedAtMs: number): WarehouseEventRow => {
+    const mapped = mapWarehouseRow(event, new Date(receivedAtMs));
+    assert.equal(mapped.kind, "item");
+    return mapped.item as WarehouseEventRow;
+  };
+  const rowLateAnonB = mapRow(storedPixel772, t0 + 180_000);
+  const rowAuthPostCutoffB = mapRow(storedServer772, t0 + 30_000);
+  const rowAuthPreCutoffB = mapRow({ ...storedServer772, occurred_at: new Date(t0 - 4_000).toISOString() }, t0 + 30_000);
+  // Extreme guest server purchase colliding pre-cutoff with ONLY shared_browser (no email/uid):
+  const rowAuthGuestPreCutoffB = mapRow({
+    ...storedServer772,
+    occurred_at: new Date(t0 - 4_000).toISOString(),
+    identity: { instance_id: "shared_browser", session_id: null, user_id: null },
+    traits: {},
+  }, t0 + 30_000);
+  // Identified trust-1 pixel row belonging to Buyer B sharing event_id = purchase_772 pre-cutoff:
+  const rowIdentifiedBrowserB = mapRow({
+    ...storedPixel772,
+    occurred_at: new Date(t0 - 4_000).toISOString(),
+    traits: { email: buyerBEmail },
+  }, t0 + 30_000);
+  // Buyer A's post-cutoff returning-customer event:
+  const rowPostCutoffReturningA = mapRow({
+    ...storedPixel772,
+    event_id: "returning_a_post_cutoff",
+    event_name: "page_view",
+    occurred_at: new Date(t0 + 120_000).toISOString(),
+    identity: { instance_id: "new_browser_a", session_id: null, user_id: "7001" },
+    traits: { email: emailOf(7001) },
+  }, t0 + 180_000);
+
+  // Execute Pass 2 with BigQuery HTTP 400 retry!
+  inPass2 = true;
+  const pass2At = t0 + 45 * 60_000;
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(pass2At) }), { done: 0, failed: 1 });
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(pass2At + 5 * 60_000) }), { done: 1, failed: 0 });
+  assert.ok(whCaptured.bq.length >= 2, "BigQuery must run initial attempt and retry");
+  assert.ok(whCaptured.sf.length >= 1 && whCaptured.dbx.length >= 1);
+
+  // Exact predicate evaluator for all captured BigQuery, Snowflake, and Databricks DELETE statements!
+  type ExtractedDelete = {
+    sql: string;
+    workspaceId: string;
+    personKeyHashes: Set<string>;
+    insertIds: Set<string>;
+    eventIds: Set<string>;
+    allowedHashes: Set<string>;
+    cutoffMs?: number;
+    hasTrustGuard: boolean;
+    hasOccurredOnExplicit: boolean;
+    hasOwnershipGuard: boolean;
+  };
+  const extractBq = (body: Record<string, unknown>): ExtractedDelete => {
+    const sqlText = String(body.query);
+    const params = body.queryParameters as Array<{ name: string; parameterValue: { value?: string; arrayValues?: Array<{ value: string }> } }>;
+    const arr = (n: string) => new Set(params.find((p) => p.name === n)?.parameterValue.arrayValues?.map((v) => v.value) ?? []);
+    const val = (n: string) => params.find((p) => p.name === n)?.parameterValue.value;
+    return {
+      sql: sqlText,
+      workspaceId: val("workspace_id")!,
+      personKeyHashes: arr("person_key_hashes"),
+      insertIds: arr("insert_ids"),
+      eventIds: arr("event_ids"),
+      allowedHashes: arr("allowed_person_key_hashes"),
+      cutoffMs: val("received_before") ? Date.parse(val("received_before")!) : undefined,
+      hasTrustGuard: sqlText.includes("trust < 2"),
+      hasOccurredOnExplicit: /insert_id IN UNNEST\(@insert_ids\) AND occurred_at <= @received_before/.test(sqlText),
+      hasOwnershipGuard: sqlText.includes("WHERE k NOT IN UNNEST(@allowed_person_key_hashes)"),
+    };
+  };
+  const extractSf = (body: Record<string, unknown>): ExtractedDelete => {
+    const sqlText = String(body.statement);
+    const b = body.bindings as Record<string, { value: string }>;
+    const parseArr = (idx: string) => new Set<string>(JSON.parse(b[idx]!.value) as string[]);
+    // Positional order: 1=ws, 2=person_key_hashes, 3=recv_before, 4=occ_before, 5=insert_ids, 6=occ_before, 7=allowed_hashes
+    return {
+      sql: sqlText,
+      workspaceId: b["1"]!.value,
+      personKeyHashes: parseArr("2"),
+      insertIds: parseArr("5"),
+      eventIds: new Set<string>(),
+      allowedHashes: parseArr("7"),
+      cutoffMs: Date.parse(b["3"]!.value),
+      hasTrustGuard: sqlText.includes("trust < 2"),
+      hasOccurredOnExplicit: /ARRAY_CONTAINS\(insert_id::VARIANT, PARSE_JSON\(\?\)::ARRAY\) AND occurred_at <= TO_TIMESTAMP_TZ\(\?\)/.test(sqlText),
+      hasOwnershipGuard: sqlText.includes("ARRAY_SIZE(ARRAY_EXCEPT(ARRAY_DISTINCT(COALESCE(person_key_hashes, ARRAY_CONSTRUCT())), PARSE_JSON(?)::ARRAY)) = 0"),
+    };
+  };
+  const extractDbx = (body: Record<string, unknown>): ExtractedDelete => {
+    const sqlText = String(body.statement);
+    const params = body.parameters as Array<{ name: string; value: string }>;
+    const val = (n: string) => params.find((p) => p.name === n)?.value;
+    const arr = (n: string) => new Set<string>(val(n) ? (JSON.parse(val(n)!) as string[]) : []);
+    return {
+      sql: sqlText,
+      workspaceId: val("workspace_id")!,
+      personKeyHashes: arr("person_key_hashes"),
+      insertIds: arr("insert_ids"),
+      eventIds: arr("event_ids"),
+      allowedHashes: arr("allowed_person_key_hashes"),
+      cutoffMs: val("received_before") ? Date.parse(val("received_before")!) : undefined,
+      hasTrustGuard: sqlText.includes("trust < 2"),
+      hasOccurredOnExplicit: /array_contains\(from_json\(:insert_ids, 'ARRAY<STRING>'\), insert_id\) AND occurred_at <= CAST\(:received_before AS TIMESTAMP\)/.test(sqlText),
+      hasOwnershipGuard: sqlText.includes("size(array_except(coalesce(person_key_hashes, array()), from_json(:allowed_person_key_hashes, 'ARRAY<STRING>'))) = 0"),
+    };
+  };
+  const matchesDelete = (d: ExtractedDelete, row: WarehouseEventRow): boolean => {
+    if (row.workspace_id !== d.workspaceId) return false;
+    const occMs = Date.parse(row.occurred_at);
+    const recvMs = Date.parse(row.received_at);
+    const hashMatch =
+      row.person_key_hashes.some((h) => d.personKeyHashes.has(h)) &&
+      (d.cutoffMs === undefined || (recvMs <= d.cutoffMs && occMs <= d.cutoffMs));
+    const ownershipOk = !d.hasOwnershipGuard || row.person_key_hashes.every((h) => d.allowedHashes.has(h));
+    const trustOk = !d.hasTrustGuard || row.trust < 2;
+    const occOk = d.cutoffMs === undefined || occMs <= d.cutoffMs;
+    const insertMatch = d.insertIds.has(row.insert_id) && occOk && trustOk && ownershipOk;
+    const eventMatch = d.eventIds.has(row.event_id) && occOk && trustOk && ownershipOk;
+    return hashMatch || insertMatch || eventMatch;
+  };
+
+  for (const [label, list] of [
+    ["BigQuery", whCaptured.bq.map(extractBq)],
+    ["Snowflake", whCaptured.sf.map(extractSf)],
+    ["Databricks", whCaptured.dbx.map(extractDbx)],
+  ] as const) {
+    for (const d of list) {
+      assert.equal(d.hasTrustGuard, true, `${label} must enforce trust < 2: ${d.sql}`);
+      assert.equal(d.hasOccurredOnExplicit, true, `${label} must enforce occurred_at <= cutoff on explicit insert_id: ${d.sql}`);
+      assert.equal(d.hasOwnershipGuard, true, `${label} must enforce allowed_person_key_hashes subset: ${d.sql}`);
+      assert.equal(d.eventIds.size, 0, `${label} must not emit bare event_ids when provenance insert_ids are present: ${d.sql}`);
+      assert.equal(matchesDelete(d, rowLateAnonB), true, `${label} must delete Buyer B's pre-cutoff late anonymous purchase_observed on shared_browser`);
+      assert.equal(matchesDelete(d, rowAuthPostCutoffB), false, `${label} must preserve Buyer B's authenticated post-cutoff purchase_772`);
+      assert.equal(matchesDelete(d, rowAuthPreCutoffB), false, `${label} must preserve Buyer B's authenticated pre-cutoff purchase_772`);
+      assert.equal(matchesDelete(d, rowAuthGuestPreCutoffB), false, `${label} must preserve Buyer B's guest pre-cutoff server purchase_772`);
+      assert.equal(matchesDelete(d, rowIdentifiedBrowserB), false, `${label} must preserve Buyer B's identified trust-1 pixel purchase_772`);
+      assert.equal(matchesDelete(d, rowPostCutoffReturningA), false, `${label} must preserve Buyer A's post-cutoff returning-customer event`);
+    }
+  }
+
+  // ClickHouse: every generated Pass-2 DELETE for event_id IN (...purchase_772...) must guard BOTH `namesNobody` (excluding trust >= 2 purchase_772 and Buyer B's email) AND `occurred_at <= cutoff`!
+  const chPurchase772Deletes = chDeletes.filter((q) => q.includes("purchase_772"));
+  assert.ok(chPurchase772Deletes.length > 0, `expected ClickHouse Pass-2 DELETE for anonymous purchase_772 in ${JSON.stringify(chDeletes)}`);
+  for (const q of chPurchase772Deletes) {
+    assert.match(q, /NOT \(trust >= 2 AND \(startsWith\(event_id, 'purchase_'\) OR startsWith\(event_id, 'refund_'\)\)\)/);
+    assert.match(q, /NOT arrayExists\(pk -> NOT startsWith\(pk, 'iid:'\), person_keys\)/);
+    assert.match(q, /occurred_at <= '/);
+  }
+  // Postgres also preserves Buyer B's authenticated server purchase_772!
+  assert.equal((await rows("select 1 from events where event_id = 'purchase_772' and trust = 2")).length, 1);
+  assert.equal((await rows("select 1 from events where event_id = 'purchase_772' and trust = 1")).length, 0);
+});
+
+it("order-only redaction without person tombstones durably persists and drains privacy_erasure_pending_sinks across BigQuery retry", async (ctx) => {
+  const { t, post, pixel, completed, redact, rows } = await setup(ctx, false);
+  const wsId = String((await rows("select id from workspaces"))[0]!.id);
+  await rows(
+    `insert into destinations (workspace_id, type, name, enabled, config)
+     values
+       ($1::uuid, 'bigquery_sink', 'bq-oo', true, '{"projectId":"acme-analytics","datasetId":"archway","tableId":"events"}'::jsonb),
+       ($1::uuid, 'snowflake_sink', 'sf-oo', true, '{"account":"acme-xy12345","database":"ANALYTICS","schema":"ARCHWAY","table":"EVENTS","warehouse":"COMPUTE_WH"}'::jsonb),
+       ($1::uuid, 'databricks_sink', 'dbx-oo', true, '{"host":"https://dbc-12345678-9abc.cloud.databricks.com","warehouseId":"1234567890abcdef","catalog":"main","schema":"archway","table":"events"}'::jsonb)`,
+    [wsId],
+  );
+
+  // Guest order 551 with ZERO email/phone/customer_id — only browser checkout + server order carrying no buyer PII.
+  await completed("551", { clientId: "shared_guest_browser", occurred_at: ago(40_000) });
+  await post("order-event", {
+    ...store,
+    installationGeneration: 1,
+    topic: "orders/paid",
+    body: JSON.stringify({ id: 551, currency: "USD", total_price: "25.00", processed_at: ago(35_000), checkout_token: "tok-551", line_items: [] }),
+  });
+  await drain(t.deps);
+
+  // Order-only redaction (empty customer, orders_to_redact: [551]) -> zero person tombstones!
+  await redact(undefined, ["551"]);
+  const t0 = Date.now() + 1_000;
+  const credentials = {
+    get: async (r: { type: string }): Promise<Record<string, string>> => ({
+      bigquery_sink: { access_token: "ya29.oo_bq_0123456789" },
+      snowflake_sink: { programmatic_access_token: "sf_oo_pat_0123456789" },
+      databricks_sink: { personal_access_token: "dapi_oo_0123456789" },
+    } as Record<string, Record<string, string>>)[r.type] ?? {},
+  };
+  let failBqOnce = true;
+  let inPass2 = false;
+  const whCalls: string[] = [];
+  const whFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    if (url.startsWith("https://bigquery.googleapis.com/")) {
+      if (inPass2) whCalls.push(String(body.query));
+      if (inPass2 && failBqOnce) {
+        failBqOnce = false;
+        return new Response(JSON.stringify({ error: { code: 400, message: "would affect rows in the streaming buffer" } }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ jobComplete: true, jobReference: { jobId: "job_oo" }, numDmlAffectedRows: "1" }), { status: 200 });
+    }
+    if (url.startsWith("https://acme-xy12345.snowflakecomputing.com/")) {
+      if (inPass2) whCalls.push(String(body.statement));
+      return new Response(JSON.stringify({ statementHandle: "01b2-oo", stats: { numRowsDeleted: 1 } }), { status: 200 });
+    }
+    if (url.startsWith("https://dbc-12345678-9abc.cloud.databricks.com")) {
+      if (inPass2) whCalls.push(String(body.statement));
+      return new Response(JSON.stringify({ statement_id: "01ef-oo", status: { state: "SUCCEEDED" }, result: { data_array: [["1"]] } }), { status: 200 });
+    }
+    throw new Error(`unexpected warehouse url ${url}`);
+  }) as typeof globalThis.fetch;
+
+  const deps = { ...t.deps, autoWarehouseErasure: true, credentials, fetch: whFetch };
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(t0) }), { done: 1, failed: 0 });
+
+  // Late pre-cutoff anonymous visit on shared_guest_browser arrives after Pass 1.
+  await pixel({
+    event_id: "late_guest_anon_visit",
+    event_name: "page_viewed",
+    clientId: "shared_guest_browser",
+    occurred_at: new Date(t0 - 5_000).toISOString(),
+  });
+  await drain(t.deps);
+
+  // Pass 2 attempt 1 fails on BigQuery streaming buffer: must create durable encrypted privacy_erasure_pending_sinks row WITHOUT creating fake person tombstones!
+  inPass2 = true;
+  const pass2At = t0 + 45 * 60_000;
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(pass2At) }), { done: 0, failed: 1 });
+  assert.equal((await rows("select 1 from privacy_erasure_tombstones where workspace_id = $1::uuid", [wsId])).length, 0, "order-only redaction must not write fake person tombstones");
+  const pendingRows = await rows("select key_hash, encrypted_payload from privacy_erasure_pending_sinks where workspace_id = $1::uuid", [wsId]);
+  assert.equal(pendingRows.length, 1, "order-only redaction with warehouse work must durably persist a privacy_erasure_pending_sinks row");
+  assert.ok(!String(pendingRows[0]!.key_hash).includes("late_guest_anon_visit") && !String(pendingRows[0]!.key_hash).includes("shared_guest_browser"), "pending key_hash must be a digest with zero PII");
+  assert.ok(!String(pendingRows[0]!.encrypted_payload).includes("late_guest_anon_visit"), "pending payload must be encrypted");
+
+  // Retry succeeds across all 3 warehouses and drains privacy_erasure_pending_sinks cleanly!
+  assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(pass2At + 5 * 60_000) }), { done: 1, failed: 0 });
+  assert.equal((await rows("select 1 from privacy_erasure_pending_sinks where workspace_id = $1::uuid", [wsId])).length, 0, "pending row must drain once all warehouses succeed");
+  assert.ok(whCalls.some((q) => q.includes("insert_id IN UNNEST(@insert_ids)") && q.includes("trust < 2") && q.includes("occurred_at <= @received_before")));
+  assert.ok(personKeyHash(wsId, "iid:shared_guest_browser").length === 64);
 });
 
 it("first-pass eraseOrders ClickHouse isolation (P1-2): never emits unguarded event_id DELETE that deletes another buyer's colliding trust-1 pixel purchase_observed row", async (ctx) => {

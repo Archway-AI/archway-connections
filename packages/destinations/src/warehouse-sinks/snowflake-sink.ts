@@ -12,9 +12,9 @@ import { failAll, httpError, okAll, request } from "@archwayai/connections-sdk";
 import type { DeliveryError, DestinationAdapter, MappedItem, SendContext, SendResult } from "@archwayai/connections-sdk";
 import { z } from "zod";
 import {
-  batchToken, classifyWarehouseError, dryRun, erasureEventIdHashes, erasureEventIds, erasureHashes, erasureReceipt, loadRsaPrivateKey, mapWarehouseRow, parseJsonObject, signJwtRs256, sinkScrubber, WAREHOUSE_COLUMNS,
+  batchToken, classifyWarehouseError, dryRun, erasureEventIdHashes, erasureEventIds, erasureHashes, erasureInsertIds, erasureReceipt, loadRsaPrivateKey, mapWarehouseRow, parseJsonObject, signJwtRs256, sinkScrubber, WAREHOUSE_COLUMNS,
 } from "./common.ts";
-import type { ColumnKind, WarehouseErasure, WarehouseEventRow } from "./common.ts";
+import type { ColumnKind, WarehouseErasure, WarehouseErasureSqlOptions, WarehouseEventRow } from "./common.ts";
 
 /** An account stem: the part before `.snowflakecomputing.com`. Lower case, so the host is exactly what the admin typed. */
 export const SNOWFLAKE_ACCOUNT = /^[a-z0-9][a-z0-9_-]{1,63}(?:\.[a-z0-9-]+)*$/;
@@ -162,35 +162,73 @@ export function snowflakeErasureSql(
   requestedAt: Date = new Date(),
   eventIdList: readonly string[] = [],
   receivedBefore?: Date,
+  options?: WarehouseErasureSqlOptions,
 ): WarehouseErasure<SnowflakeBindings> {
   if (receivedBefore !== undefined && Number.isNaN(receivedBefore.getTime())) {
     throw new Error("erasure receivedBefore must be a valid Date");
   }
   const target = snowflakeTable(database, schema, table);
   const cleanEventIds = erasureEventIds(eventIdList);
-  const hashes = erasureHashes(workspaceId, personKeyList, cleanEventIds.length > 0);
-  const rawHashClause = "ARRAYS_OVERLAP(person_key_hashes, PARSE_JSON(?)::ARRAY)";
-  const hashClause = receivedBefore
-    ? `(${rawHashClause} AND received_at <= TO_TIMESTAMP_TZ(?) AND occurred_at <= TO_TIMESTAMP_TZ(?))`
-    : rawHashClause;
-  const eventClause = "ARRAY_CONTAINS(event_id::VARIANT, PARSE_JSON(?)::ARRAY)";
-  const predicate = hashes.length > 0 && cleanEventIds.length > 0
-    ? `(${hashClause} OR ${eventClause})`
-    : hashes.length > 0
-      ? hashClause
-      : eventClause;
-  const sql = `DELETE FROM ${target} WHERE workspace_id = ? AND ${predicate}`;
+  const cleanInsertIds = erasureInsertIds(options?.insertIds);
+  const hasExplicit = cleanEventIds.length > 0 || cleanInsertIds.length > 0;
+  const hashes = erasureHashes(workspaceId, personKeyList, hasExplicit);
+  const keepOtherPeople = Boolean(options?.keepOtherPeople);
+  const browserOnly = options?.maxEventTrust !== undefined && options.maxEventTrust < 2;
+  const allowedHashes = keepOtherPeople && hasExplicit
+    ? erasureHashes(workspaceId, options?.allowedPersonKeys ?? personKeyList, true)
+    : [];
+  const ownershipClause = keepOtherPeople
+    ? allowedHashes.length > 0
+      ? "ARRAY_SIZE(ARRAY_EXCEPT(ARRAY_DISTINCT(COALESCE(person_key_hashes, ARRAY_CONSTRUCT())), PARSE_JSON(?)::ARRAY)) = 0"
+      : "ARRAY_SIZE(COALESCE(person_key_hashes, ARRAY_CONSTRUCT())) = 0"
+    : undefined;
+  const cutoffIso = receivedBefore?.toISOString();
+  const allowedJson = allowedHashes.length > 0 ? JSON.stringify(allowedHashes) : undefined;
   const params: SnowflakeBindings = { 1: { type: "TEXT", value: workspaceId } };
   let idx = 2;
+  const bind = (value: string) => { params[idx++] = { type: "TEXT", value }; };
+  const wrapGuards = (base: string, guards: readonly (string | undefined)[]): string => {
+    const parts = [base, ...guards.filter((g): g is string => Boolean(g))];
+    return parts.length > 1 ? `(${parts.join(" AND ")})` : base;
+  };
+
+  let hashClause: string | undefined;
   if (hashes.length > 0) {
-    params[idx++] = { type: "TEXT", value: JSON.stringify(hashes) };
-    if (receivedBefore) {
-      const cutoffIso = receivedBefore.toISOString();
-      params[idx++] = { type: "TEXT", value: cutoffIso };
-      params[idx++] = { type: "TEXT", value: cutoffIso };
+    const rawHashClause = "ARRAYS_OVERLAP(person_key_hashes, PARSE_JSON(?)::ARRAY)";
+    bind(JSON.stringify(hashes));
+    if (cutoffIso) {
+      hashClause = `(${rawHashClause} AND received_at <= TO_TIMESTAMP_TZ(?) AND occurred_at <= TO_TIMESTAMP_TZ(?))`;
+      bind(cutoffIso);
+      bind(cutoffIso);
+    } else {
+      hashClause = rawHashClause;
     }
   }
-  if (cleanEventIds.length > 0) params[idx] = { type: "TEXT", value: JSON.stringify(cleanEventIds) };
+  let insertClause: string | undefined;
+  if (cleanInsertIds.length > 0) {
+    bind(JSON.stringify(cleanInsertIds));
+    if (cutoffIso) bind(cutoffIso);
+    if (keepOtherPeople && allowedJson) bind(allowedJson);
+    insertClause = wrapGuards("ARRAY_CONTAINS(insert_id::VARIANT, PARSE_JSON(?)::ARRAY)", [
+      cutoffIso ? "occurred_at <= TO_TIMESTAMP_TZ(?)" : undefined,
+      browserOnly ? "trust < 2" : undefined,
+      ownershipClause,
+    ]);
+  }
+  let eventClause: string | undefined;
+  if (cleanEventIds.length > 0) {
+    bind(JSON.stringify(cleanEventIds));
+    if (cutoffIso) bind(cutoffIso);
+    if (keepOtherPeople && allowedJson) bind(allowedJson);
+    eventClause = wrapGuards("ARRAY_CONTAINS(event_id::VARIANT, PARSE_JSON(?)::ARRAY)", [
+      cutoffIso ? "occurred_at <= TO_TIMESTAMP_TZ(?)" : undefined,
+      keepOtherPeople || browserOnly ? "trust < 2" : undefined,
+      ownershipClause,
+    ]);
+  }
+  const clauses = [hashClause, insertClause, eventClause].filter((c): c is string => Boolean(c));
+  const predicate = clauses.length > 1 ? `(${clauses.join(" OR ")})` : clauses[0]!;
+  const sql = `DELETE FROM ${target} WHERE workspace_id = ? AND ${predicate}`;
   return {
     sql,
     params,
@@ -200,6 +238,7 @@ export function snowflakeErasureSql(
       target,
       personKeyHashes: hashes,
       ...(cleanEventIds.length > 0 ? { eventIdHashes: erasureEventIdHashes(workspaceId, cleanEventIds) } : {}),
+      ...(cleanInsertIds.length > 0 ? { insertIds: cleanInsertIds } : {}),
       ...(receivedBefore ? { receivedBefore } : {}),
       sql,
       requestedAt,

@@ -15,8 +15,8 @@ import { setTimeout as sleepMs } from "node:timers/promises";
 import { createPinnedFetch, failAll, httpError, isBlockedHostname, okAll, request, resolvePublicDns } from "@archwayai/connections-sdk";
 import type { DeliveryError, DestinationAdapter, DnsLookupFn, ErrorClass, HttpRecord, HttpResult, MappedItem, SendContext, SendResult } from "@archwayai/connections-sdk";
 import { z } from "zod";
-import { batchToken, classifyWarehouseError, dryRun, erasureEventIdHashes, erasureEventIds, erasureHashes, mapWarehouseRow, parseJsonObject, sinkScrubber, WAREHOUSE_SCHEMA_VERSION } from "./common.ts";
-import type { ColumnKind, WarehouseErasureReceipt, WarehouseEventRow } from "./common.ts";
+import { batchToken, classifyWarehouseError, dryRun, erasureEventIdHashes, erasureEventIds, erasureHashes, erasureInsertIds, mapWarehouseRow, parseJsonObject, sinkScrubber, WAREHOUSE_SCHEMA_VERSION } from "./common.ts";
+import type { ColumnKind, WarehouseErasureReceipt, WarehouseErasureSqlOptions, WarehouseEventRow } from "./common.ts";
 import { openTableColumns } from "./parquet-writer.ts";
 import type { OpenTableColumn } from "./parquet-writer.ts";
 
@@ -156,11 +156,13 @@ export type DatabricksErasureReceipt = Omit<WarehouseErasureReceipt, "sink"> & {
 
 const receiptDigest = (r: Omit<DatabricksErasureReceipt, "receipt_id">): string =>
   sha256(JSON.stringify(
-    r.received_before !== undefined
-      ? [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at, r.event_id_hashes ?? null, r.received_before]
-      : r.event_id_hashes !== undefined
-        ? [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at, r.event_id_hashes]
-        : [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at],
+    r.insert_ids !== undefined
+      ? [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at, r.event_id_hashes ?? null, r.received_before ?? null, r.insert_ids]
+      : r.received_before !== undefined
+        ? [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at, r.event_id_hashes ?? null, r.received_before]
+        : r.event_id_hashes !== undefined
+          ? [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at, r.event_id_hashes]
+          : [r.kind, r.sink, r.workspace_id, r.target, r.person_key_hashes, r.statement_sha256, r.requested_at],
   ));
 
 export function databricksErasureReceipt(o: {
@@ -168,11 +170,13 @@ export function databricksErasureReceipt(o: {
   target: string;
   personKeyHashes: readonly string[];
   eventIdHashes?: readonly string[];
+  insertIds?: readonly string[];
   receivedBefore?: Date;
   sql: string;
   requestedAt: Date;
 }): DatabricksErasureReceipt {
   const eventIdHashes = o.eventIdHashes && o.eventIdHashes.length > 0 ? [...new Set(o.eventIdHashes)].sort() : undefined;
+  const insertIds = o.insertIds && o.insertIds.length > 0 ? [...new Set(o.insertIds)].sort() : undefined;
   if (o.receivedBefore !== undefined && Number.isNaN(o.receivedBefore.getTime())) {
     throw new Error("erasure receivedBefore must be a valid Date");
   }
@@ -184,6 +188,7 @@ export function databricksErasureReceipt(o: {
     target: o.target,
     person_key_hashes: [...new Set(o.personKeyHashes)].sort(),
     ...(eventIdHashes ? { event_id_hashes: eventIdHashes } : {}),
+    ...(insertIds ? { insert_ids: insertIds } : {}),
     ...(receivedBefore ? { received_before: receivedBefore } : {}),
     statement_sha256: sha256(o.sql),
     requested_at: o.requestedAt.toISOString(),
@@ -204,28 +209,61 @@ export function databricksErasureSql(
   requestedAt: Date = new Date(),
   eventIdList: readonly string[] = [],
   receivedBefore?: Date,
+  options?: WarehouseErasureSqlOptions,
 ): DatabricksStatement & { receipt: DatabricksErasureReceipt } {
   if (receivedBefore !== undefined && Number.isNaN(receivedBefore.getTime())) {
     throw new Error("erasure receivedBefore must be a valid Date");
   }
   const cleanEventIds = erasureEventIds(eventIdList);
-  const hashes = erasureHashes(workspaceId, personKeyList, cleanEventIds.length > 0);
+  const cleanInsertIds = erasureInsertIds(options?.insertIds);
+  const hasExplicit = cleanEventIds.length > 0 || cleanInsertIds.length > 0;
+  const hashes = erasureHashes(workspaceId, personKeyList, hasExplicit);
+  const keepOtherPeople = Boolean(options?.keepOtherPeople);
+  const browserOnly = options?.maxEventTrust !== undefined && options.maxEventTrust < 2;
+  const allowedHashes = keepOtherPeople && hasExplicit
+    ? erasureHashes(workspaceId, options?.allowedPersonKeys ?? personKeyList, true)
+    : [];
+  const ownershipClause = keepOtherPeople
+    ? allowedHashes.length > 0
+      ? "size(array_except(coalesce(person_key_hashes, array()), from_json(:allowed_person_key_hashes, 'ARRAY<STRING>'))) = 0"
+      : "size(coalesce(person_key_hashes, array())) = 0"
+    : undefined;
+  const wrapGuards = (base: string, guards: readonly (string | undefined)[]): string => {
+    const parts = [base, ...guards.filter((g): g is string => Boolean(g))];
+    return parts.length > 1 ? `(${parts.join(" AND ")})` : base;
+  };
   const rawHashClause = "arrays_overlap(person_key_hashes, from_json(:person_key_hashes, 'ARRAY<STRING>'))";
-  const hashClause = receivedBefore
-    ? `(${rawHashClause} AND received_at <= CAST(:received_before AS TIMESTAMP) AND occurred_at <= CAST(:received_before AS TIMESTAMP))`
-    : rawHashClause;
-  const eventClause = "array_contains(from_json(:event_ids, 'ARRAY<STRING>'), event_id)";
-  const predicate = hashes.length > 0 && cleanEventIds.length > 0
-    ? `(${hashClause} OR ${eventClause})`
-    : hashes.length > 0
-      ? hashClause
-      : eventClause;
+  const hashClause = hashes.length > 0
+    ? (receivedBefore
+      ? `(${rawHashClause} AND received_at <= CAST(:received_before AS TIMESTAMP) AND occurred_at <= CAST(:received_before AS TIMESTAMP))`
+      : rawHashClause)
+    : undefined;
+  const insertClause = cleanInsertIds.length > 0
+    ? wrapGuards("array_contains(from_json(:insert_ids, 'ARRAY<STRING>'), insert_id)", [
+      receivedBefore ? "occurred_at <= CAST(:received_before AS TIMESTAMP)" : undefined,
+      browserOnly ? "trust < 2" : undefined,
+      ownershipClause,
+    ])
+    : undefined;
+  const eventClause = cleanEventIds.length > 0
+    ? wrapGuards("array_contains(from_json(:event_ids, 'ARRAY<STRING>'), event_id)", [
+      receivedBefore ? "occurred_at <= CAST(:received_before AS TIMESTAMP)" : undefined,
+      keepOtherPeople || browserOnly ? "trust < 2" : undefined,
+      ownershipClause,
+    ])
+    : undefined;
+  const clauses = [hashClause, insertClause, eventClause].filter((c): c is string => Boolean(c));
+  const predicate = clauses.length > 1 ? `(${clauses.join(" OR ")})` : clauses[0]!;
   const sql = `DELETE FROM ${quoted(config)} WHERE workspace_id = :workspace_id AND ${predicate}`;
   const parameters: DatabricksParameter[] = [
     { name: "workspace_id", value: workspaceId, type: "STRING" },
     ...(hashes.length > 0 ? [{ name: "person_key_hashes", value: JSON.stringify(hashes), type: "STRING" as const }] : []),
-    ...(hashes.length > 0 && receivedBefore ? [{ name: "received_before", value: receivedBefore.toISOString(), type: "STRING" as const }] : []),
+    ...(receivedBefore && clauses.length > 0 ? [{ name: "received_before", value: receivedBefore.toISOString(), type: "STRING" as const }] : []),
+    ...(cleanInsertIds.length > 0 ? [{ name: "insert_ids", value: JSON.stringify(cleanInsertIds), type: "STRING" as const }] : []),
     ...(cleanEventIds.length > 0 ? [{ name: "event_ids", value: JSON.stringify(cleanEventIds), type: "STRING" as const }] : []),
+    ...(keepOtherPeople && hasExplicit && allowedHashes.length > 0
+      ? [{ name: "allowed_person_key_hashes", value: JSON.stringify(allowedHashes), type: "STRING" as const }]
+      : []),
   ];
   const target = `${config.catalog}.${config.schema}.${config.table}`;
   return {
@@ -236,6 +274,7 @@ export function databricksErasureSql(
       target,
       personKeyHashes: hashes,
       ...(cleanEventIds.length > 0 ? { eventIdHashes: erasureEventIdHashes(workspaceId, cleanEventIds) } : {}),
+      ...(cleanInsertIds.length > 0 ? { insertIds: cleanInsertIds } : {}),
       ...(receivedBefore ? { receivedBefore } : {}),
       sql,
       requestedAt,
