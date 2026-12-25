@@ -58,7 +58,14 @@ function consentRows(state: Readonly<Record<string, unknown>>): readonly { chann
 
 export default function ProfileDetailPage() {
   const params = useParams<{ id: string }>();
-  const profileId = typeof params.id === "string" ? decodeURIComponent(params.id) : "";
+  let profileId = "";
+  if (typeof params.id === "string") {
+    try {
+      profileId = decodeURIComponent(params.id);
+    } catch {
+      profileId = params.id;
+    }
+  }
   const router = useRouter();
   const { fetchJson, activeWorkspaceId } = useStudio();
   const access = useStudioWriteAccess();

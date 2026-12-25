@@ -28,6 +28,7 @@ export function parseCsvRecords(text: string): string[][] | null {
   let row: string[] = [];
   let cell = "";
   let quoted = false;
+  let justClosedQuote = false;
   let i = text.charCodeAt(0) === 0xfeff ? 1 : 0;
   for (; i < text.length; i += 1) {
     const ch = text[i]!;
@@ -36,9 +37,30 @@ export function parseCsvRecords(text: string): string[][] | null {
         if (text[i + 1] === '"') {
           cell += '"';
           i += 1;
-        } else quoted = false;
+        } else {
+          quoted = false;
+          justClosedQuote = true;
+        }
       } else cell += ch;
       continue;
+    }
+    if (justClosedQuote) {
+      if (ch === ",") {
+        row.push(cell);
+        cell = "";
+        justClosedQuote = false;
+        continue;
+      }
+      if (ch === "\n" || ch === "\r") {
+        if (ch === "\r" && text[i + 1] === "\n") i += 1;
+        row.push(cell);
+        rows.push(row);
+        row = [];
+        cell = "";
+        justClosedQuote = false;
+        continue;
+      }
+      return null;
     }
     if (ch === '"' && cell === "") quoted = true;
     else if (ch === ",") {

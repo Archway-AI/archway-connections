@@ -282,3 +282,33 @@ export interface MetricSegmentResponse {
   readonly name: string;
   readonly portability_tier: string;
 }
+
+export function bodyRowIssues(
+  body: Readonly<Record<string, unknown>> | null,
+): readonly { readonly row: number; readonly message: string }[] {
+  const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+  const out: { row: number; message: string }[] = [];
+  const rawErrors = body?.["errors"];
+  if (Array.isArray(rawErrors)) {
+    for (const item of rawErrors as unknown[]) {
+      if (isObj(item) && typeof item["message"] === "string") {
+        out.push({ row: typeof item["row"] === "number" ? item["row"] : 0, message: item["message"] });
+      }
+    }
+  }
+  const rawRecords = body?.["records"];
+  if (Array.isArray(rawRecords)) {
+    for (const item of rawRecords as unknown[]) {
+      if (!isObj(item)) continue;
+      const idx = typeof item["index"] === "number" ? item["index"] + 1 : 0;
+      const recId = typeof item["record_id"] === "string" && item["record_id"] ? `${item["record_id"]}: ` : "";
+      const issues = Array.isArray(item["issues"])
+        ? (item["issues"] as unknown[]).filter((x): x is string => typeof x === "string").join("; ")
+        : typeof item["message"] === "string"
+          ? item["message"]
+          : "";
+      if (issues) out.push({ row: idx, message: `${recId}${issues}` });
+    }
+  }
+  return out;
+}

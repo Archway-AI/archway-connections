@@ -449,6 +449,8 @@ function importSection(ctx: ViewContext): HTMLElement {
   let emailConsent: CsvConsent | "" = "";
   let smsConsent: CsvConsent | "" = "";
   const source = input({ placeholder: "csv_import", autocomplete: "off", spellcheck: "false", class: "mono" });
+  const tcpaSender = input({ placeholder: "+18005550100", maxlength: 64, autocomplete: "off", spellcheck: "false", class: "mono" });
+  const tcpaHash = input({ placeholder: "64-hex SHA-256", maxlength: 64, autocomplete: "off", spellcheck: "false", class: "mono" });
   const fileInput = el("input", { type: "file", accept: ".csv,text/csv", "aria-label": "Profile CSV file" });
   const paste = el("textarea", { class: "mono", placeholder: "email,first_name,email_consent\nada@example.com,Ada,subscribed", spellcheck: "false", "aria-label": "Profile CSV text" });
   const previewBox = el("div", { class: "stack" });
@@ -493,6 +495,8 @@ function importSection(ctx: ViewContext): HTMLElement {
         ...(source.value.trim() ? { source: source.value.trim() } : {}),
         ...(emailConsent ? { default_email_consent: emailConsent } : {}),
         ...(smsConsent ? { default_sms_consent: smsConsent } : {}),
+        ...(tcpaSender.value.trim() ? { tcpa_sender_id: tcpaSender.value.trim() } : {}),
+        ...(tcpaHash.value.trim() ? { tcpa_disclosure_hash: tcpaHash.value.trim() } : {}),
       });
       showResult(r);
       ctx.status(`Imported ${r.imported}, updated ${r.updated}, skipped ${r.skipped}.`, r.errors.length ? "warn" : "ok");
@@ -517,6 +521,8 @@ function importSection(ctx: ViewContext): HTMLElement {
     el("div", { class: "row" },
       field("Default email consent", select<CsvConsent | "">(CONSENT_DEFAULTS, emailConsent, (v) => { emailConsent = v; })),
       field("Default SMS consent", select<CsvConsent | "">(CONSENT_DEFAULTS, smsConsent, (v) => { smsConsent = v; })),
+      field("TCPA sender ID (for SMS opt-in)", tcpaSender),
+      field("TCPA disclosure SHA-256", tcpaHash),
       upload),
     previewBox, resultBox);
 }

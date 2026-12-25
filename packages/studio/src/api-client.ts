@@ -238,7 +238,13 @@ export interface ObjectRecordInput { readonly record_id: string; readonly profil
 export interface ObjectUpsertResult { readonly created: number; readonly updated: number; readonly unchanged: number }
 
 export type CsvConsent = "subscribed" | "unsubscribed" | "not_subscribed";
-export type CsvImportQuery = { readonly source?: string; readonly default_email_consent?: CsvConsent; readonly default_sms_consent?: CsvConsent };
+export type CsvImportQuery = {
+  readonly source?: string;
+  readonly default_email_consent?: CsvConsent;
+  readonly default_sms_consent?: CsvConsent;
+  readonly tcpa_sender_id?: string;
+  readonly tcpa_disclosure_hash?: string;
+};
 export interface CsvRowMessage { readonly row: number; readonly message: string }
 export interface CsvImportResult { readonly imported: number; readonly updated: number; readonly skipped: number; readonly errors: readonly CsvRowMessage[]; readonly warnings: readonly CsvRowMessage[] }
 
@@ -248,7 +254,7 @@ export type SuppressionFilters = {
   readonly since?: string; readonly until?: string; readonly limit?: number; readonly cursor?: string;
 };
 export interface Suppression {
-  readonly profile_id: string; readonly channel: string; readonly reason: string; readonly source: string | null;
+  readonly profile_id: string; readonly channel: string; readonly reason: string | null; readonly source: string;
   readonly since: string; readonly email: string | null; readonly phone: string | null;
 }
 export interface SuppressionPage { readonly suppressions: readonly Suppression[]; readonly next_cursor: string | null }
@@ -523,6 +529,9 @@ export class StudioApiClient {
   }
 
   #id(value: string): string {
+    if (!value || value === "." || value === "..") {
+      throw new StudioApiError("invalid_request", 0, "invalid_path", "Identifier must not be empty or a dot segment");
+    }
     return encodeURIComponent(value);
   }
 

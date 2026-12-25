@@ -88,7 +88,7 @@ export const CDP_WRITE_ROUTES = {
   objectTypeUpsert: spec("POST", () => "/cdp/objects/types"),
   objectRecordsUpsert: spec("POST", (p) => `/cdp/objects/${p["slug"]}/records`, {
     params: ["slug"],
-    maxBodyBytes: 2 * MIB,
+    maxBodyBytes: 1 * MIB,
   }),
   profilePatch: spec("PATCH", (p) => `/cdp/profiles/${p["profileId"]}`, {
     params: ["profileId"],
@@ -103,7 +103,7 @@ export const CDP_WRITE_ROUTES = {
   profileImport: spec("POST", () => "/cdp/profiles/import-csv", {
     body: "csv",
     maxBodyBytes: 8 * MIB,
-    query: ["source", "default_email_consent", "default_sms_consent"],
+    query: ["source", "default_email_consent", "default_sms_consent", "tcpa_sender_id", "tcpa_disclosure_hash"],
   }),
   suppressionsBulk: spec("POST", () => "/cdp/suppressions/bulk", {
     body: "json_or_csv",
@@ -446,6 +446,10 @@ export async function handleCdpWrite(
   if (idempotencyKey && IDEMPOTENCY_KEY_RE.test(idempotencyKey)) {
     headers["Idempotency-Key"] = idempotencyKey;
   }
+  const warrant = request.headers.get("x-archway-warrant")?.trim();
+  if (warrant && warrant.length <= 4096 && !/[\r\n]/.test(warrant)) {
+    headers["x-archway-warrant"] = warrant;
+  }
 
   let upstream: Response;
   try {
@@ -483,7 +487,8 @@ export async function handleCdpCsvExport(
   const env = options.env ?? process.env;
   const sink = options.auditSink ?? defaultAuditSink;
 
-  if (request.headers.get("sec-fetch-site")?.trim().toLowerCase() === "cross-site") {
+  const fetchSite = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {
     return studioErrorResponse("cross_origin_rejected", 403);
   }
   const auth = await authorizeStudioRequest(request, { env, verifier: options.verifier });
@@ -685,6 +690,18 @@ export async function handleObjectRecordsGet(
   return res.ok ? studioJsonResponse(res.data, 200) : studioErrorResponse(res.error, res.status);
 }
 
+function maskContactEmail(email: string): string {
+  const at = email.indexOf("@");
+  if (at <= 1) return "***";
+  return `${email.slice(0, 1)}***${email.slice(at)}`;
+}
+
+function maskContactPhone(phone: string): string {
+  const digits = phone.replace(/\D/g, "");
+  if (digits.length < 4) return "***";
+  return `***${digits.slice(-4)}`;
+}
+
 export async function handleSuppressionsGet(request: Request, options: ReadOptions = {}): Promise<Response> {
   const gate = await authorizeRead(request, options);
   if ("denied" in gate) return gate.denied;
@@ -698,6 +715,17 @@ export async function handleSuppressionsGet(request: Request, options: ReadOptio
       return studioJsonResponse({ cdpDisabled: true, suppressions: [], next_cursor: null }, 200);
     }
     return studioErrorResponse(res.error, res.status);
+  }
+  if (!canWriteStudio(gate.auth.principal) && isPlainObject(res.data) && Array.isArray(res.data["suppressions"])) {
+    const masked = (res.data["suppressions"] as unknown[]).map((row) => {
+      if (!isPlainObject(row)) return row;
+      return {
+        ...row,
+        email: typeof row["email"] === "string" ? maskContactEmail(row["email"]) : row["email"],
+        phone: typeof row["phone"] === "string" ? maskContactPhone(row["phone"]) : row["phone"],
+      };
+    });
+    return studioJsonResponse({ ...res.data, suppressions: masked }, 200);
   }
   return studioJsonResponse(res.data, 200);
 }

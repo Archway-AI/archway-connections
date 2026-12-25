@@ -76,9 +76,15 @@ export function ImportCsvDialog({
   const [source, setSource] = useState("csv_import");
   const [emailConsent, setEmailConsent] = useState<ConsentDefault>("");
   const [smsConsent, setSmsConsent] = useState<ConsentDefault>("");
+  const [tcpaSenderId, setTcpaSenderId] = useState("");
+  const [tcpaDisclosureHash, setTcpaDisclosureHash] = useState("");
   const [readError, setReadError] = useState<string | null>(null);
   const [result, setResult] = useState<ProfileImportResponse | null>(null);
   const [failedRows, setFailedRows] = useState<readonly { row: number; message: string }[]>([]);
+
+  const needsTcpaProof =
+    smsConsent === "subscribed" ||
+    Boolean(preview?.columns.some((c) => c.name.toLowerCase() === "sms_consent"));
 
   const onFile = async (file: File | null) => {
     setResult(null);
@@ -88,6 +94,13 @@ export function ImportCsvDialog({
       setText(null);
       setPreview(null);
       setFileName("");
+      return;
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      setText(null);
+      setPreview(null);
+      setFileName("");
+      setReadError("CSV file exceeds the 8 MiB limit.");
       return;
     }
     try {
@@ -116,6 +129,8 @@ export function ImportCsvDialog({
             source: source.trim() || undefined,
             default_email_consent: emailConsent || undefined,
             default_sms_consent: smsConsent || undefined,
+            tcpa_sender_id: tcpaSenderId.trim() || undefined,
+            tcpa_disclosure_hash: tcpaDisclosureHash.trim() || undefined,
           },
         });
       } catch (err) {
@@ -212,6 +227,16 @@ export function ImportCsvDialog({
             </NativeSelect>
           </Field>
         </div>
+        {needsTcpaProof ? (
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="TCPA sender ID" htmlFor="import-tcpa-sender" hint="Required when importing SMS subscribed rows.">
+              <Input id="import-tcpa-sender" value={tcpaSenderId} maxLength={64} placeholder="+18005550100" onChange={(e) => setTcpaSenderId(e.target.value)} />
+            </Field>
+            <Field label="TCPA disclosure SHA-256" htmlFor="import-tcpa-hash" hint="64-character hex SHA-256 of the opt-in disclosure.">
+              <Input id="import-tcpa-hash" value={tcpaDisclosureHash} maxLength={64} placeholder="64-hex SHA-256" onChange={(e) => setTcpaDisclosureHash(e.target.value)} />
+            </Field>
+          </div>
+        ) : null}
         <p className="text-[0.6875rem] text-ds-muted">
           Defaults apply to rows without an email_consent or sms_consent column value. Only mark rows subscribed when you hold that consent.
         </p>

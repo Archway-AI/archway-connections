@@ -59,6 +59,10 @@ export function BulkSuppressDialog({
     const key = newIdempotencyKey("suppressions");
     let options: Parameters<typeof cdpWrite>[1];
     if (file) {
+      if (file.size > 8 * 1024 * 1024) {
+        setFormError("The CSV file exceeds the 8 MiB limit.");
+        return;
+      }
       const text = await file.text();
       if (!text.trim()) {
         setFormError("The CSV file is empty.");

@@ -300,14 +300,4 @@ export function isPlainRecord(value: unknown): value is Record<string, unknown> 
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function bodyRowIssues(body: Readonly<Record<string, unknown>> | null): readonly { readonly row: number; readonly message: string }[] {
-  const raw = body?.["errors"];
-  if (!Array.isArray(raw)) return [];
-  const out: { row: number; message: string }[] = [];
-  for (const item of raw as unknown[]) {
-    if (isPlainRecord(item) && typeof item["message"] === "string") {
-      out.push({ row: typeof item["row"] === "number" ? item["row"] : 0, message: item["message"] });
-    }
-  }
-  return out;
-}
+export { bodyRowIssues } from "../../lib/cdp-types";

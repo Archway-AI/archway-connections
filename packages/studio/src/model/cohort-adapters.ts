@@ -132,7 +132,7 @@ export interface CohortSyncIssue {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const MAX_CREDENTIAL_CHARS = 16_384;
+const MAX_CREDENTIAL_CHARS = 2_048;
 
 /**
  * Checks a create or edit form. In `mode: "edit"` all-empty credentials mean "keep the stored ones", because the server never returns them.
@@ -171,6 +171,7 @@ export function validateCohortSyncDraft(draft: CohortSyncDraft, mode: "create" |
       continue;
     }
     if (value.length > MAX_CREDENTIAL_CHARS) issues.push({ field: `credentials.${f.key}`, message: `${f.label} is at most ${MAX_CREDENTIAL_CHARS} characters.` });
+    if (/[\r\n]/.test(value)) issues.push({ field: `credentials.${f.key}`, message: `${f.label} must not contain line breaks.` });
   }
   return issues;
 }

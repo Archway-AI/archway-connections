@@ -58,7 +58,19 @@ function endpointAddress(detail: ProfileDetailResponse, channel: string): string
 
 function channelSuppressed(detail: ProfileDetailResponse, channel: SuppressionChannel): boolean | null {
   if (channel === "all") return detail.suppressed;
-  const eps = detail.endpoints.filter((e) => e.channel.toLowerCase() === channel);
+  const ledgerKey = `${channel}:marketing`;
+  const ledgerVal = detail.consent_state?.[ledgerKey];
+  const ledgerSuppressed =
+    typeof ledgerVal === "string"
+      ? ledgerVal.toLowerCase() === "suppressed"
+      : typeof ledgerVal === "object" && ledgerVal !== null && typeof (ledgerVal as Record<string, unknown>)["status"] === "string"
+        ? String((ledgerVal as Record<string, unknown>)["status"]).toLowerCase() === "suppressed"
+        : false;
+  const eps = detail.endpoints.filter((e) => {
+    const ch = e.channel.toLowerCase();
+    return channel === "push" ? ch === "push" || ch.startsWith("push_") : ch === channel;
+  });
+  if (ledgerSuppressed) return true;
   if (eps.length === 0) return null;
   return eps.some((e) => e.status.toLowerCase().includes("suppress"));
 }
@@ -506,9 +518,36 @@ function SplitDialog({
     }
   };
 
+  const splitProfileId =
+    done && typeof done["split_profile_id"] === "string"
+      ? done["split_profile_id"]
+      : done && typeof done["new_profile_id"] === "string"
+        ? done["new_profile_id"]
+        : null;
+
   return (
     <Modal open onClose={onClose} title="Split identity" description="Move one identity off this profile into a new profile.">
-      {candidates.length === 0 ? (
+      {done ? (
+        <div className="space-y-3">
+          <p role="status" className="rounded-ds-sm border border-ds-ok/40 bg-ds-ok-soft px-3 py-2 text-xs text-ds-foreground">
+            Identity split off.{" "}
+            {splitProfileId ? (
+              <>
+                New profile{" "}
+                <a className="underline aui-mono" href={`/profiles/${encodeURIComponent(splitProfileId)}`}>
+                  {splitProfileId}
+                </a>
+                .
+              </>
+            ) : null}
+          </p>
+          <div className="flex justify-end">
+            <Button type="button" variant="secondary" size="sm" onClick={onClose}>
+              Close
+            </Button>
+          </div>
+        </div>
+      ) : candidates.length === 0 ? (
         <p className="text-xs text-ds-muted">
           This profile has no identity that can be split off. Splittable types: {SPLIT_ID_TYPES.join(", ")}.
         </p>
@@ -531,17 +570,11 @@ function SplitDialog({
           </Field>
           <ReasonField id="split-reason" value={reason} onChange={setReason} disabled={action.pending} />
           <ErrorAlert message={formError ?? action.error} />
-          {done ? (
-            <p role="status" className="rounded-ds-sm border border-ds-ok/40 bg-ds-ok-soft px-3 py-2 text-xs text-ds-foreground">
-              Identity split off.{" "}
-              {typeof done["new_profile_id"] === "string" ? `New profile ${done["new_profile_id"]}.` : ""}
-            </p>
-          ) : null}
           <div className="flex justify-end gap-2">
             <Button type="button" variant="secondary" size="sm" onClick={onClose} disabled={action.pending}>
-              {done ? "Close" : "Cancel"}
+              Cancel
             </Button>
-            <Button type="submit" variant="danger" size="sm" disabled={action.pending || done !== null}>
+            <Button type="submit" variant="danger" size="sm" disabled={action.pending}>
               {action.pending ? "Splitting…" : "Split identity"}
             </Button>
           </div>

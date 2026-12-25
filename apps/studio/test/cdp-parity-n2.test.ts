@@ -39,12 +39,14 @@ import {
   handleCsrfGet,
   handleMetricsGet,
   handleObjectRecordsGet,
+  handleSuppressionsGet,
   handleSyncsGet,
   resolveProfileExportTarget,
   studioCsrfToken,
   type CdpWriteAction,
   type StudioAuditRecord,
 } from "../src/lib/cdp-write-backend.ts";
+import { bodyRowIssues } from "../src/lib/cdp-types.ts";
 
 const STORE_A = "11111111-1111-4111-8111-111111111111";
 const WS_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -809,5 +811,89 @@ describe("route files are wired to the guard", () => {
     assert.equal(target(`?audience_id=${SYNC_ID}&list_id=${SYNC_ID}`), null);
     assert.equal(target("?audience_id=nope"), null);
     assert.equal(target("?audience_id=../../x"), null);
+  });
+
+  it("masks suppression contact PII for viewer/member reads and preserves unmasked PII for operator reads", async () => {
+    const raw = {
+      suppressions: [
+        { profile_id: PROFILE_ID, channel: "email", reason: "opt_out", source: "api", since: "2026-12-25T00:00:00Z", email: "alice@example.com", phone: "+12125550199" },
+      ],
+      next_cursor: null,
+    };
+    const stubFetch: typeof fetch = async () =>
+      new Response(JSON.stringify(raw), { status: 200, headers: { "content-type": "application/json" } });
+
+    const viewerToken = signToken({ org_role: "viewer" });
+    const viewerRes = await handleSuppressionsGet(
+      new Request(`${ORIGIN}/api/studio/suppressions`, { headers: { authorization: `Bearer ${viewerToken}`, "x-studio-workspace-id": WS_A } }),
+      { env: ENV, verifier, fetchImpl: stubFetch },
+    );
+    assert.equal(viewerRes.status, 200);
+    const viewerBody = (await viewerRes.json()) as { suppressions: Array<{ email: string; phone: string }> };
+    assert.equal(viewerBody.suppressions[0]?.email, "a***@example.com");
+    assert.equal(viewerBody.suppressions[0]?.phone, "***0199");
+
+    const opToken = signToken({ org_role: "owner" });
+    const opRes = await handleSuppressionsGet(
+      new Request(`${ORIGIN}/api/studio/suppressions`, { headers: { authorization: `Bearer ${opToken}`, "x-studio-workspace-id": WS_A } }),
+      { env: ENV, verifier, fetchImpl: stubFetch },
+    );
+    assert.equal(opRes.status, 200);
+    const opBody = (await opRes.json()) as { suppressions: Array<{ email: string; phone: string }> };
+    assert.equal(opBody.suppressions[0]?.email, "alice@example.com");
+    assert.equal(opBody.suppressions[0]?.phone, "+12125550199");
+  });
+
+  it("forwards TCPA proof query params on CSV import and x-archway-warrant header on governed writes", async () => {
+    const seen: { url: string; warrant: string | null }[] = [];
+    const stubFetch: typeof fetch = async (input, init) => {
+      const headers = new Headers(init?.headers);
+      seen.push({ url: String(input), warrant: headers.get("x-archway-warrant") });
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const token = signToken({ org_role: "owner" });
+    const csrf = studioCsrfToken(token, ENV)!;
+    const hash = "a".repeat(64);
+    const importRes = await handleCdpWrite(
+      "profileImport",
+      new Request(
+        `${ORIGIN}/api/studio/profiles/import-csv?default_sms_consent=subscribed&tcpa_sender_id=%2B18005550100&tcpa_disclosure_hash=${hash}`,
+        {
+          method: "POST",
+          headers: {
+            origin: ORIGIN,
+            authorization: `Bearer ${token}`,
+            "x-studio-workspace-id": WS_A,
+            "x-studio-csrf": csrf,
+            "content-type": "text/csv",
+            "x-archway-warrant": "warrant-token-123",
+          },
+          body: "phone,sms_consent\n+12125550100,subscribed\n",
+        },
+      ),
+      undefined,
+      { env: ENV, verifier, fetchImpl: stubFetch, auditSink: () => {} },
+    );
+    assert.equal(importRes.status, 200);
+    assert.equal(seen.length, 1);
+    const forwardedUrl = new URL(seen[0]!.url);
+    assert.equal(forwardedUrl.searchParams.get("tcpa_sender_id"), "+18005550100");
+    assert.equal(forwardedUrl.searchParams.get("tcpa_disclosure_hash"), hash);
+    assert.equal(seen[0]!.warrant, "warrant-token-123");
+  });
+
+  it("rejects Sec-Fetch-Site: same-site on CSV exports and parses invalid_records issues", async () => {
+    const res = await handleCdpCsvExport(
+      new Request(`${ORIGIN}/api/studio/suppressions/export`, { headers: { "sec-fetch-site": "same-site" } }),
+      "/cdp/suppressions/export.csv",
+      {},
+      { env: ENV, verifier, auditSink: () => {} },
+    );
+    assert.equal(res.status, 403);
+    assert.equal(CDP_WRITE_ROUTES.objectRecordsUpsert.maxBodyBytes, 1024 * 1024);
+    assert.deepEqual(
+      bodyRowIssues({ error: "invalid_records", records: [{ index: 0, record_id: "ord_1", issues: ["missing total", "bad date"] }] }),
+      [{ row: 1, message: "ord_1: missing total; bad date" }],
+    );
   });
 });

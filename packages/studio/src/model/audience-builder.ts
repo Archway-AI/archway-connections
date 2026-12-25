@@ -256,7 +256,7 @@ export function toAudienceIr(root: BuilderNode, opts: { readonly workspaceId: st
     }
     if ((op === "in" || op === "not_in") && (!Array.isArray(value) || value.length === 0)) issue(nodeId, "List at least one value.");
     if (Array.isArray(value) && value.length > MAX_IN_VALUES) issue(nodeId, `Lists hold at most ${MAX_IN_VALUES} values.`);
-    if (TEXT_OPS.has(op) && (typeof value !== "string" || value.length > MAX_FILTER_TEXT)) issue(nodeId, `${op} needs text of 1 to ${MAX_FILTER_TEXT} characters.`);
+    if (TEXT_OPS.has(op) && (typeof value !== "string" || value.length < 1 || value.length > MAX_FILTER_TEXT)) issue(nodeId, `${op} needs text of 1 to ${MAX_FILTER_TEXT} characters.`);
     const range = WHOLE_NUMBER_OPS[op];
     if (range && !(typeof value === "number" && Number.isInteger(value) && value >= range[0] && value <= range[1])) {
       issue(nodeId, `${op} needs a whole number of ${range[2]} from ${range[0]} to ${range[1]}.`);
@@ -365,10 +365,11 @@ export function fromAudienceIr(input: unknown): { readonly root: BuilderNode; re
   if (ir.version !== "audience-ir/1" || !ir.root) throw new TypeError("Not an audience-ir/1 document.");
   const rows = (filters: readonly PropertyFilter[] | undefined): FilterRow[] =>
     (filters ?? []).map((f) => ({ key: f.key, op: f.op, valueText: formatValueText(f.value, f.op) }));
-  const visit = (c: AudienceCondition): BuilderNode => {
+  const visit = (c: AudienceCondition, depth = 0): BuilderNode => {
+    if (depth > MAX_DEPTH + 4) throw new TypeError("AudienceIR exceeds maximum nesting depth.");
     const id = nextId();
     switch (c.kind) {
-      case "group": return { id, kind: "group", op: c.op, negated: c.negated === true, children: c.children.map(visit) };
+      case "group": return { id, kind: "group", op: c.op, negated: c.negated === true, children: c.children.map((child) => visit(child, depth + 1)) };
       case "property": return { id, kind: "property", property: c.property, op: c.op, valueText: formatValueText(c.value, c.op) };
       case "trait": return { id, kind: "trait", trait: c.trait, op: c.op, valueText: formatValueText(c.value, c.op) };
       case "event":
@@ -378,7 +379,7 @@ export function fromAudienceIr(input: unknown): { readonly root: BuilderNode; re
         };
       case "completed_sequence":
         return { id, kind: "completed_sequence", steps: c.steps.map((s) => ({ eventName: s.eventName, negated: s.negated === true })), conversionWindowSec: c.conversionWindowSec, window: c.window };
-      case "relation": return { id, kind: "relation", relation: c.relation, quantifierOp: c.quantifier.op, count: c.quantifier.count, where: c.where ? visit(c.where) : null };
+      case "relation": return { id, kind: "relation", relation: c.relation, quantifierOp: c.quantifier.op, count: c.quantifier.count, where: c.where ? visit(c.where, depth + 1) : null };
       case "audience_ref": return { id, kind: "audience_ref", audienceId: c.audienceId, member: c.member };
       case "list_ref": return { id, kind: "list_ref", listId: c.listId, member: c.member };
       case "object": return { id, kind: "object", slug: c.slug, exists: c.exists, filters: rows(c.where) };

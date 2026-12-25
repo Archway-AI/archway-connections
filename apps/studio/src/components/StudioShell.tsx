@@ -90,6 +90,9 @@ function resolveActiveNavId(pathname: string): string {
   if (pathname.startsWith("/profiles")) return "profiles";
   if (pathname.startsWith("/schemas")) return "schemas";
   if (pathname.startsWith("/audiences")) return "audiences";
+  if (pathname.startsWith("/objects")) return "objects";
+  if (pathname.startsWith("/suppressions")) return "suppressions";
+  if (pathname.startsWith("/metrics")) return "metrics";
   if (pathname.startsWith("/syncs")) return "syncs";
   if (pathname.startsWith("/settings")) return "settings";
   return "overview";
@@ -109,6 +112,12 @@ function resolveSectionTitle(activeId: string): string {
       return "Schemas & Governance";
     case "audiences":
       return "Audiences & Journeys";
+    case "objects":
+      return "Custom objects";
+    case "suppressions":
+      return "Suppressions";
+    case "metrics":
+      return "Metrics";
     case "syncs":
       return "Warehouse syncs";
     case "settings":

@@ -95,13 +95,16 @@ export function objectsView(ctx: ViewContext): HTMLElement {
       if (!OBJECT_TYPE_SLUG.test(slug)) problems.push("Slug is lower_snake_case, starts with a letter, at most 63 characters.");
       if (!existing && types.some((t) => t.slug === slug)) problems.push(`A type with slug ${slug} already exists. Saving would replace its name and fields. Edit that type instead.`);
       if (!name || name.length > 128) problems.push("Name is 1 to 128 characters.");
+      const FORBIDDEN_FIELD_NAMES = new Set(["__proto__", "constructor", "prototype"]);
       const names = draft.fields.map((f) => f.name.trim());
-      if (names.some((n) => !FIELD_NAME.test(n))) problems.push("Every field name is lower_snake_case.");
+      if (names.some((n) => !FIELD_NAME.test(n) || FORBIDDEN_FIELD_NAMES.has(n))) problems.push("Every field name must be a valid non-reserved lower_snake_case identifier.");
       if (new Set(names).size !== names.length) problems.push("Field names must be unique.");
       if (problems.length) return replace(problemBox, el("ul", { class: "status error", role: "alert" }, problems.map((p) => el("li", undefined, p))));
       replace(problemBox);
-      const fields: Record<string, ObjectFieldDef> = {};
-      draft.fields.forEach((f, i) => { fields[names[i]!] = { type: f.type, required: f.required }; });
+      const fields = Object.create(null) as Record<string, ObjectFieldDef>;
+      draft.fields.forEach((f, i) => {
+        Object.defineProperty(fields, names[i]!, { value: { type: f.type, required: f.required }, enumerable: true, configurable: true, writable: true });
+      });
       try {
         const saved = await ctx.api.putObjectType({ slug, name, fields });
         ctx.status(`Saved ${saved.name}.`, "ok");
@@ -227,6 +230,16 @@ export function objectsView(ctx: ViewContext): HTMLElement {
         cursors = [undefined];
         await loadRecords();
       } catch (err) {
+        if (err instanceof StudioApiError && err.serverError === "invalid_records" && isRecord(err.body) && Array.isArray(err.body["records"])) {
+          const items = (err.body["records"] as unknown[]).map((r) => {
+            if (!isRecord(r)) return "Invalid record";
+            const idx = typeof r["index"] === "number" ? `Item ${r["index"] + 1}: ` : "";
+            const recId = typeof r["record_id"] === "string" && r["record_id"] ? `${r["record_id"]} - ` : "";
+            const issues = Array.isArray(r["issues"]) ? (r["issues"] as unknown[]).filter((x): x is string => typeof x === "string").join("; ") : "invalid";
+            return `${idx}${recId}${issues}`;
+          });
+          return replace(outcome, el("ul", { class: "status error", role: "alert" }, items.map((line) => el("li", undefined, line))));
+        }
         ctx.fail(err, "save records");
       }
     };

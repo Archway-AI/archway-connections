@@ -88,17 +88,18 @@ export function ObjectTypeDialog({
       problems.push(`A type with slug "${slug}" already exists. Saving would replace its name and fields. Edit that type instead.`);
     }
     if (name.trim().length < 1) problems.push("Name is required.");
-    const fields: Record<string, ObjectFieldSpec> = {};
+    const FORBIDDEN_FIELD_NAMES = new Set(["__proto__", "constructor", "prototype"]);
+    const fields = Object.create(null) as Record<string, ObjectFieldSpec>;
     for (const row of rows) {
-      if (!OBJECT_FIELD_NAME_RE.test(row.name)) {
-        problems.push(`Field name "${row.name}" must be lowercase letters, digits and underscores, starting with a letter or underscore.`);
+      if (!OBJECT_FIELD_NAME_RE.test(row.name) || FORBIDDEN_FIELD_NAMES.has(row.name)) {
+        problems.push(`Field name "${row.name}" must be a valid lower_snake_case identifier and not a reserved name.`);
         continue;
       }
       if (Object.hasOwn(fields, row.name)) {
         problems.push(`Field name "${row.name}" appears more than once.`);
         continue;
       }
-      fields[row.name] = { type: row.type, required: row.required };
+      Object.defineProperty(fields, row.name, { value: { type: row.type, required: row.required }, enumerable: true, configurable: true, writable: true });
     }
     if (rows.length === 0) problems.push("Add at least one field.");
     setErrors(problems);
