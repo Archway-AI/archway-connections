@@ -5,9 +5,11 @@
 //   DELETE /workspaces/:ws/creators/:id                        only a creator that never had a code
 //   POST   /workspaces/:ws/creators/:id/codes                  { code, starts_at? }
 //   POST   /workspaces/:ws/creators/:id/codes/:codeId/end      { ends_at? }
+//   GET    /workspaces/:ws/creator-credit?days=30&currency=USD the creator credit report (credit-report.ts), with the query rules of the link attribution report
 // An assignment of a code is history. Moving a code ends one row and starts another, and no route removes a row or changes anything of it but its end.
 // No silent back-credit: a start is now unless the caller states an earlier one. It is never in the future, and never before the end of another assignment of the same code,
-// so the assignments of one code never overlap. An end is now unless stated, never in the future and never before its start.
+// so the assignments of one code never overlap. A voided assignment (ended at its start) covers no time, so it overlaps nothing and a mistake can be corrected.
+// An end is now unless stated, never in the future and never before its start.
 // A code is registered only when ingest can store it (`storableCode`), and two codes are compared by `codeKey`. An assignment is checked and written in one transaction under an
 // advisory lock for the workspace and the code, so two requests at once give it one owner. The unique index on the open row is the backstop.
 import { firstUnstorable } from "@archwayai/connections-spec";
@@ -19,8 +21,10 @@ import { codeKey, creatorCodes, creators } from "../db/schema.ts";
 import type { workspaces } from "../db/schema.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
+import { reportQueryOf } from "../links/attribution-loop-routes.ts";
 import { errorFacts } from "../safe-error.ts";
 import { hasContactDetail, storableCode } from "../sources/discount-codes.ts";
+import { creatorCreditReport } from "./credit-report.ts";
 
 type WorkspaceRow = typeof workspaces.$inferSelect;
 type CreatorRow = typeof creators.$inferSelect;
@@ -58,6 +62,14 @@ const lockCode = (tx: Deps, workspaceId: string, code: string) =>
   tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`connections:creator-code:${workspaceId}:`}::text || ${codeKey(code)}, 0))`);
 
 export function mountCreatorRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: string) => Promise<WorkspaceRow | undefined>): void {
+  admin.get("/workspaces/:ws/creator-credit", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const q = reportQueryOf(c);
+    if (q instanceof Response) return q;
+    return c.json(await creatorCreditReport(deps, w.id, q), 200, { "cache-control": "no-store" });
+  });
+
   admin.get("/workspaces/:ws/creators", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
@@ -121,7 +133,7 @@ export function mountCreatorRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: s
         const [open] = await tx.db.select({ id: creators.id, key: creators.key }).from(creatorCodes)
           .innerJoin(creators, eq(creators.id, creatorCodes.creatorId)).where(and(sameCode, isNull(creatorCodes.endsAt))).limit(1);
         if (open) return c.json({ error: "code_in_use", creator: open }, 409);
-        const [later] = await tx.db.select({ id: creatorCodes.id }).from(creatorCodes).where(and(sameCode, gt(creatorCodes.endsAt, startsAt))).limit(1);
+        const [later] = await tx.db.select({ id: creatorCodes.id }).from(creatorCodes).where(and(sameCode, gt(creatorCodes.endsAt, startsAt), gt(creatorCodes.endsAt, creatorCodes.startsAt))).limit(1);
         if (later) return c.json({ error: "overlaps_earlier_assignment" }, 409);
         const [row] = await tx.db.insert(creatorCodes).values({ workspaceId: w.id, creatorId: creator.id, code, startsAt, createdAt: now }).returning();
         return c.json(codeView(row!), 201);

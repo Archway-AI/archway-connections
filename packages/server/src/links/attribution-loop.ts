@@ -193,8 +193,8 @@ export async function linkAttributionReport(deps: Deps, workspaceId: string, q: 
   };
 }
 
-/** The currency of the most verified attributed orders, alphabetical on a tie; null when there is none. */
-function pickCurrency(orders: readonly Aggregate[]): string | null {
+/** The currency of the most orders, alphabetical on a tie; null when there is none. The creator credit report picks its currency the same way. */
+export function pickCurrency(orders: readonly { currency: string | null; orders: string | number }[]): string | null {
   const counts = new Map<string, number>();
   for (const o of orders) if (o.currency) counts.set(o.currency, (counts.get(o.currency) ?? 0) + num(o.orders));
   return [...counts.entries()].sort(([a, x], [b, y]) => y - x || (a < b ? -1 : 1))[0]?.[0] ?? null;
