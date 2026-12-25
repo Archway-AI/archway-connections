@@ -7,11 +7,17 @@ export const destinationTypes = [
   "meta_custom_audience",
   "google_customer_match",
   "tiktok_custom_audience",
+  "pinterest_audience",
+  "snapchat_audience",
+  "linkedin_matched_audience",
   "hubspot_list",
   "salesforce_campaign",
   "klaviyo_list",
   "signed_webhook",
 ] as const;
+const defaultLinkedInVersion = "202601";
+/** Destinations whose spec accepts hashed email and no hashed phone. */
+export const emailOnlyDestinations: ReadonlySet<string> = new Set(["pinterest_audience", "linkedin_matched_audience"]);
 export type CohortDestination = typeof destinationTypes[number];
 export type CohortMember = { email_hash?: string; phone_hash?: string; external_id?: string; idempotency_key: string };
 type Input = {
@@ -71,6 +77,17 @@ export function validateCohortDestination(
         id(config, "audience_id");
         id(config, "advertiser_id");
         break;
+      case "pinterest_audience":
+        id(config, "ad_account_id");
+        id(config, "customer_list_id");
+        break;
+      case "snapchat_audience":
+        id(config, "segment_id");
+        break;
+      case "linkedin_matched_audience":
+        id(config, "segment_id");
+        if (config.linkedin_version !== undefined && !/^20\d{2}(?:0[1-9]|1[0-2])$/.test(String(config.linkedin_version))) throw new Error();
+        break;
       case "hubspot_list":
         id(config, "list_id");
         break;
@@ -111,6 +128,8 @@ export function validCohortMember(destination: CohortDestination, member: Cohort
     return false;
   }
   if (!crm && !member.email_hash && !member.phone_hash) return false;
+  // These platforms match on email only, so a phone-only member has no usable identifier.
+  if (emailOnlyDestinations.has(destination) && !member.email_hash) return false;
   return true;
 }
 
@@ -154,8 +173,10 @@ export async function sendCohortBatch(input: Input): Promise<void> {
       expectedCount = members.length,
     ): Promise<Record<string, unknown>> => {
       let url = new URL(target);
-      let transport: typeof fetch = fetch;
-      if (input.loopbackOrigin) {
+      let transport: typeof fetch = input.fetch ?? fetch;
+      if (input.fetch && !input.loopbackOrigin) {
+        // Test seam: a caller-supplied transport receives the real platform URL and skips DNS pinning.
+      } else if (input.loopbackOrigin) {
         const loop = new URL(input.loopbackOrigin);
         loop.pathname = url.pathname;
         loop.search = url.search;
@@ -281,6 +302,54 @@ export async function sendCohortBatch(input: Input): Promise<void> {
           });
           if (result.code !== 0) throw new Error();
         }
+        break;
+      }
+      case "pinterest_audience": {
+        await request(
+          `https://api.pinterest.com/v5/ad_accounts/${id(config, "ad_account_id")}/customer_lists/${id(config, "customer_list_id")}`,
+          "PATCH",
+          { records: members.map((m) => m.email_hash).join(","), operation_type: action === "add" ? "ADD" : "REMOVE" },
+        );
+        break;
+      }
+      case "snapchat_audience": {
+        const users = ([["email_hash", "EMAIL_SHA256"], ["phone_hash", "PHONE_SHA256"]] as const).flatMap(([field, schema]) => {
+          const data = members.flatMap((m) => m[field] ? [[m[field]]] : []);
+          return data.length ? [{ schema: [schema], data }] : [];
+        });
+        const result = await request(
+          `https://adsapi.snapchat.com/v1/segments/${id(config, "segment_id")}/users`,
+          action === "add" ? "POST" : "DELETE",
+          { users },
+        );
+        const results = result.users;
+        if (
+          result.request_status !== "SUCCESS" || !Array.isArray(results) || results.length !== users.length
+          || results.some((u: { sub_request_status?: unknown }) => u?.sub_request_status !== "SUCCESS")
+        ) throw new Error();
+        break;
+      }
+      case "linkedin_matched_audience": {
+        const result = await request(
+          `https://api.linkedin.com/rest/dmpSegments/${id(config, "segment_id")}/users`,
+          "POST",
+          {
+            elements: members.map((m) => ({
+              action: action === "add" ? "ADD" : "REMOVE",
+              userIds: [{ idType: "SHA256_EMAIL", idValue: m.email_hash }],
+            })),
+          },
+          {
+            "linkedin-version": typeof config.linkedin_version === "string" ? config.linkedin_version : defaultLinkedInVersion,
+            "x-restli-protocol-version": "2.0.0",
+            "x-restli-method": "BATCH_CREATE",
+          },
+        );
+        const elements = result.elements;
+        if (
+          !Array.isArray(elements) || elements.length !== members.length
+          || elements.some((e: { status?: unknown }) => typeof e?.status !== "number" || e.status < 200 || e.status > 299)
+        ) throw new Error();
         break;
       }
       case "hubspot_list": {

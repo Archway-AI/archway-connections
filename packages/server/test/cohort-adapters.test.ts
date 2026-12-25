@@ -35,6 +35,12 @@ const server = createServer(async (req, res) => {
         ? { results: [{ offlineUserDataJob: { status: "SUCCESS" } }] }
         : req.url?.includes("graph.facebook.com")
         ? { num_received: 1 }
+        : req.url?.startsWith("/v1/segments/")
+        ? { request_status: "SUCCESS", users: [{ sub_request_status: "SUCCESS" }, { sub_request_status: "SUCCESS" }] }
+        : req.url?.startsWith("/rest/dmpSegments/")
+        ? { elements: [{ status: 200 }] }
+        : req.url?.startsWith("/v5/ad_accounts/")
+        ? { id: "456", status: "PROCESSING" }
         : req.url?.includes("/users")
         ? { num_received: 1 }
         : req.url === tiktokUpload
@@ -62,6 +68,9 @@ const configs = {
   meta_custom_audience: { audience_id: "123" },
   google_customer_match: { customer_id: "123", user_list_id: "456" },
   tiktok_custom_audience: { advertiser_id: "123", audience_id: "456" },
+  pinterest_audience: { ad_account_id: "123", customer_list_id: "456" },
+  snapchat_audience: { segment_id: "seg-1" },
+  linkedin_matched_audience: { segment_id: "789" },
   hubspot_list: { list_id: "123" },
   salesforce_campaign: { instance_url: "https://example.my.salesforce.com", campaign_id: "701000000000001" },
   klaviyo_list: { list_id: "123" },
