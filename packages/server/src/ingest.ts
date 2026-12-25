@@ -26,6 +26,7 @@ import { activeTrackingPlan, parseActiveTrackingPlanRow } from "./contracts/plan
 import type { StoredTrackingPlanRow } from "./contracts/plans.ts";
 import { groupLockKeys, poisonIdentityFromRaw } from "./cdp/idr.ts";
 import type { PoisonIdentity } from "./cdp/idr.ts";
+import { triggerRealtimeAfterIngest } from "./cdp/realtime-evaluator.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TIMELY_BROWSER_BEFORE_MS = 24 * 3600_000;
@@ -199,7 +200,13 @@ export const storeAndRoute = (deps: Deps, source: SourceRow, parsed: ArchwayEven
     }),
   );
 
-export const storeEngineEvent = (deps: Deps, source: SourceRow, parsed: ArchwayEvent, ownConsent: boolean): Promise<IngestResult> =>
+export const storeEngineEvent = async (deps: Deps, source: SourceRow, parsed: ArchwayEvent, ownConsent: boolean): Promise<IngestResult> => {
+  const result = await storeEngineEventIn(deps, source, parsed, ownConsent);
+  await triggerRealtimeAfterIngest(withProfileScope(deps, source), source, [result]);
+  return result;
+};
+
+const storeEngineEventIn = (deps: Deps, source: SourceRow, parsed: ArchwayEvent, ownConsent: boolean): Promise<IngestResult> =>
   runWithWorkspaceScope(source.workspaceId, () =>
     inTransaction(deps, async (tx) => {
       const plan = await activeTrackingPlan(tx, source.workspaceId);
@@ -1398,13 +1405,17 @@ export async function ingestRaw(
     ? (preloadedPlan.raw ? parseActiveTrackingPlanRow(preloadedPlan.raw) : undefined)
     : await activeTrackingPlan(deps, source.workspaceId);
   const receivedAt = nowOf(deps);
+  let stored: IngestResult[] | undefined;
   try {
-    const stored = await inTransaction(deps, (tx) => storeIngressBatch(tx, source, todo, plan, receivedAt));
-    for (const [i, { at }] of todo.entries()) results[at] = stored[i]!;
-    return results;
+    stored = await inTransaction(deps, (tx) => storeIngressBatch(tx, source, todo, plan, receivedAt));
   } catch (e) {
     if (isTransient(e) || todo.length === 1) throw e;
     deps.log?.({ level: "warn", msg: "batch could not be stored as one; storing its events one by one", events: todo.length, ...errorFacts(e) });
+  }
+  if (stored) {
+    for (const [i, { at }] of todo.entries()) results[at] = stored[i]!;
+    await triggerRealtimeAfterIngest(withProfileScope(deps, source), source, results);
+    return results;
   }
   const failed: number[] = [];
   let firstError: unknown;
@@ -1420,6 +1431,7 @@ export async function ingestRaw(
   }
   if (failed.length === todo.length) throw firstError;
   for (const at of failed) results[at] = { event_id: todo.find((x) => x.at === at)!.event.event_id, status: "rejected", issues: [{ path: "", message: "the event could not be stored" }] };
+  await triggerRealtimeAfterIngest(withProfileScope(deps, source), source, results);
   return results;
   });
 }

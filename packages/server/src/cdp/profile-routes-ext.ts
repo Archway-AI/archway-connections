@@ -10,6 +10,7 @@ import { acquireErasureLocks, canonicalUuid, erasureHashOf, isProfileTombstoned,
 import { invalidateProfileDecisionCache } from "./decision-api.ts";
 import { loadDataGraph } from "./data-graph.ts";
 import { ProfileUpsertSchema, upsertProfile } from "./profile-upsert.ts";
+import { triggerRealtimeAudiences } from "./realtime-evaluator.ts";
 import { TcpaEvidenceSchema } from "./tcpa.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -55,14 +56,19 @@ export function mountProfileRoutesExt(
     const body = ProfileBatchSchema.safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_batch", issues: body.error.issues }, 400);
     const results: Array<Record<string, unknown>> = [];
+    const upserted: string[] = [];
     for (const [index, item] of body.data.profiles.entries()) {
       const parsed = ProfileUpsertSchema.safeParse(item);
       if (!parsed.success) {
         results.push({ index, status: 400, error: "invalid_body", issues: parsed.error.issues });
         continue;
       }
-      results.push({ index, ...(await upsertProfile(deps, w.id, parsed.data)) });
+      const result = await upsertProfile(deps, w.id, parsed.data, { realtime: false });
+      if (result.status === 201) upserted.push(result.profile_id);
+      results.push({ index, ...result });
     }
+    // One evaluation for the batch. A batch larger than the real-time bound is a bulk load, left to the materializer.
+    await triggerRealtimeAudiences(deps, w.id, upserted, "profile_upsert");
     return c.json({ results });
   });
 
@@ -163,7 +169,10 @@ export function mountProfileRoutesExt(
       return confirmation(inserted!, 201);
     });
     if ("error" in out) return c.json({ error: out.error }, out.status);
-    if (out.status === 201) invalidateProfileDecisionCache(w.id, { settle: false });
+    if (out.status === 201) {
+      invalidateProfileDecisionCache(w.id, { settle: false });
+      await triggerRealtimeAudiences(deps, w.id, [profileId], "consent_confirm");
+    }
     return c.json({
       consent_id: out.consentId, profile_id: profileId, channel, purpose, status: "subscribed", confirms: out.confirms, effective_at: out.effectiveAt,
     }, out.status);

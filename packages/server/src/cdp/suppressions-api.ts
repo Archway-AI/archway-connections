@@ -241,7 +241,7 @@ async function suppressChunk(deps: Deps, workspaceId: string, entries: readonly 
           ...(unknown.some(i => i.idType === "email_hash") && entry.email ? { email: entry.email } : {}),
           ...(unknown.some(i => i.idType === "phone_hash") && entry.phone ? { phone: entry.phone } : {}),
           attributes: {},
-        });
+        }, { realtime: false });
         if (made.status === 409) {
           if (made.error === "profile_erased") {
             result.erased++;

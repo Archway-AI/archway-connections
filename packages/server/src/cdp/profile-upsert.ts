@@ -9,6 +9,7 @@ import { inTransaction, nowOf } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
 import { invalidateProfileDecisionCache } from "./decision-api.ts";
 import { poisonIdentityFromRaw, refuseUnsafeLink } from "./idr.ts";
+import { triggerRealtimeAudiences } from "./realtime-evaluator.ts";
 import { requireTcpaEvidence, TcpaEvidenceSchema } from "./tcpa.ts";
 
 const sha256Hex = (v: string): string => createHash("sha256").update(v, "utf8").digest("hex");
@@ -57,9 +58,16 @@ class OwnershipConflict extends Error {
 
 /**
  * Creates or extends one profile with its identities, email and SMS endpoints, attributes and consent rows, in one
- * transaction. It refuses an erased profile or identifier, and an identity or endpoint another profile owns.
+ * transaction. It refuses an erased profile or identifier, and an identity or endpoint another profile owns. After it
+ * commits, the profile's real-time audiences are evaluated, unless `realtime` is false because the caller does that once
+ * for a whole batch.
  */
-export async function upsertProfile(deps: Deps, workspaceId: string, input: ProfileUpsert): Promise<ProfileUpsertResult> {
+export async function upsertProfile(
+  deps: Deps,
+  workspaceId: string,
+  input: ProfileUpsert,
+  options: { readonly realtime?: boolean } = {},
+): Promise<ProfileUpsertResult> {
   const profileId = canonicalUuid(input.profile_id ?? randomUUID());
   const nowIso = nowOf(deps).toISOString();
   const safeAttrs: Record<string, unknown> = {};
@@ -143,7 +151,10 @@ export async function upsertProfile(deps: Deps, workspaceId: string, input: Prof
       }
       return { status: 201, profile_id: profileId };
     });
-    if (res.status === 201) invalidateProfileDecisionCache(workspaceId, { settle: false });
+    if (res.status === 201) {
+      invalidateProfileDecisionCache(workspaceId, { settle: false });
+      if (options.realtime !== false) await triggerRealtimeAudiences(deps, workspaceId, [profileId], "profile_upsert");
+    }
     return res;
   } catch (err) {
     if (err instanceof OwnershipConflict) return { status: 409, error: err.code };

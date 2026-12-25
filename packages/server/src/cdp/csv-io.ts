@@ -25,6 +25,7 @@ import { nowOf } from "../deps.ts";
 import { loadDataGraph } from "./data-graph.ts";
 import { ProfileUpsertSchema, upsertProfile } from "./profile-upsert.ts";
 import type { ProfileUpsert } from "./profile-upsert.ts";
+import { triggerRealtimeAudiences } from "./realtime-evaluator.ts";
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Parser
@@ -461,6 +462,7 @@ export async function importProfileRows(
   deps: Deps, workspaceId: string, plan: Plan, rows: AsyncIterable<string[]>, options: ImportOptions,
 ): Promise<ImportResult> {
   const result: ImportResult = { imported: 0, updated: 0, skipped: 0, errors: [], warnings: [] };
+  const touched: string[] = [];
   let rowNo = 0;
   let unexpected = 0;
   for await (const cells of rows) {
@@ -471,17 +473,19 @@ export async function importProfileRows(
       continue;
     }
     try {
-      await importOne(deps, workspaceId, rowNo, built, options, result);
+      await importOne(deps, workspaceId, rowNo, built, result, touched);
     } catch {
       // One failed row must not discard the rows already written. Give up only when the database keeps failing.
       result.errors.push({ row: rowNo, message: "The row could not be written." });
       if (++unexpected > 20) throw new Error("csv import aborted after repeated write failures");
     }
   }
+  // One real-time evaluation for the whole file. A file past the real-time bound is a bulk load, left to the materializer.
+  await triggerRealtimeAudiences(deps, workspaceId, touched, "profile_upsert");
   return result;
 }
 
-async function importOne(deps: Deps, workspaceId: string, rowNo: number, built: ImportRow, options: ImportOptions, result: ImportResult): Promise<void> {
+async function importOne(deps: Deps, workspaceId: string, rowNo: number, built: ImportRow, result: ImportResult, touched: string[]): Promise<void> {
   const nowIso = nowOf(deps).toISOString();
   const { input } = built;
   const ids = extractNormalizedIdentities({
@@ -498,9 +502,11 @@ async function importOne(deps: Deps, workspaceId: string, rowNo: number, built: 
   }
   const consent: ProfileUpsert["consent"] = input.consent ?? [];
   if (owners.length === 0) {
-    const out = await upsertProfile(deps, workspaceId, input);
-    if (out.status === 201) result.imported++;
-    else refused(result, rowNo, out.error);
+    const out = await upsertProfile(deps, workspaceId, input, { realtime: false });
+    if (out.status === 201) {
+      result.imported++;
+      touched.push(out.profile_id);
+    } else refused(result, rowNo, out.error);
     return;
   }
   const profileId = owners[0]!.profile_id;
@@ -534,9 +540,11 @@ async function importOne(deps: Deps, workspaceId: string, rowNo: number, built: 
     result.skipped++;
     return;
   }
-  const out = await upsertProfile(deps, workspaceId, { ...input, profile_id: profileId, consent: applied });
-  if (out.status === 201) result.updated++;
-  else refused(result, rowNo, out.error);
+  const out = await upsertProfile(deps, workspaceId, { ...input, profile_id: profileId, consent: applied }, { realtime: false });
+  if (out.status === 201) {
+    result.updated++;
+    touched.push(out.profile_id);
+  } else refused(result, rowNo, out.error);
 }
 
 function refused(result: ImportResult, row: number, error: string): void {
