@@ -9,7 +9,7 @@ import { currentRlsScope, rlsScopeSql, runWithSystemScope, runWithWorkspaceScope
 import { inTransaction, nowOf } from "../deps.ts";
 import type { Deps } from "../deps.ts";
 import { seal, sha256Hex, unseal } from "../secrets.ts";
-import { destinationTypes, sendCohortBatch, validateCohortDestination, validCohortMember } from "./cohort-adapters.ts";
+import { destinationTypes, emailOnlyDestinations, sendCohortBatch, validateCohortDestination, validCohortMember } from "./cohort-adapters.ts";
 import type { CohortDestination, CohortMember } from "./cohort-adapters.ts";
 import { planWorkspaceAudiences } from "./audience-plan.ts";
 import type { SavedAudienceRow } from "./audience-plan.ts";
@@ -75,7 +75,7 @@ function columns(graph: SchemaGraph, type: CohortDestination, config: Record<str
     const permitted = typeof field === "string" && meta && ["string", "uuid"].includes(meta.valueType) && allowed(field);
     return [false, false, permitted ? field : null] as const;
   }
-  return [allowed("email_hash"), allowed("phone_hash"), null] as const;
+  return [allowed("email_hash"), !emailOnlyDestinations.has(type) && allowed("phone_hash"), null] as const;
 }
 
 function permittedAudiences(rows: SavedAudienceRow[], graph: SchemaGraph, ws: string, now: string) {

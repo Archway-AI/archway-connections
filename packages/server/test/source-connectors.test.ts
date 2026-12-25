@@ -27,7 +27,9 @@ const WS = "11111111-1111-4111-8111-111111111111";
 const OTHER_WS = "22222222-2222-4222-8222-222222222222";
 const EMAIL = "grace.hopper@example.com";
 const PHONE = "+14155550199";
+/** Providers whose sample payloads live in the Studio package. The commerce and lead connectors are covered by source-connectors-commerce-lead.test.ts. */
 const providers = ["stripe", "hubspot", "recharge", "klaviyo", "attentive", "gorgias"] as const;
+const catalog = [...providers, "skio", "loop_subscriptions", "okendo", "yotpo", "smile_loyalty", "meta_lead_ads", "tiktok_lead_ads"];
 
 function sourceRow(provider: typeof providers[number], over: Partial<SourceRow> = {}): SourceRow {
   const id = over.id ?? randomUUID();
@@ -88,12 +90,12 @@ function assertScrubbed(t: ReturnType<typeof setup>, rows: SourceRow[]) {
 }
 
 describe("connector catalog and admin auth", () => {
-  it("lists all six connector specs without secrets, only to an admin", async () => {
+  it("lists all thirteen connector specs without secrets, only to an admin", async () => {
     const t = setup();
     assert.equal((await t.request("/admin/v1/sources/connectors")).status, 401);
     const res = await t.request("/admin/v1/sources/connectors", { headers: { authorization: `Bearer ${ADMIN}` } });
     assert.equal(res.status, 200);
-    assert.deepEqual(res.json.connectors.map((c: { provider: string }) => c.provider), providers);
+    assert.deepEqual(res.json.connectors.map((c: { provider: string }) => c.provider), catalog);
     assert.equal((await t.request(`/admin/v1/workspaces/${WS}/sources/connectors/stripe/preview`, { method: "POST", body: "{}" })).status, 401);
     assertScrubbed(t, []);
   });
@@ -537,7 +539,7 @@ describe("Stripe post-commit reconciliation", () => {
   });
 
   it("maps every Studio connector sample payload through its real SDK mapper", () => {
-    for (const spec of DECLARATIVE_SOURCE_CONNECTORS) {
+    for (const spec of DECLARATIVE_SOURCE_CONNECTORS.filter((s) => (providers as readonly string[]).includes(s.provider))) {
       const sample = STUDIO_CONNECTOR_SAMPLES[spec.provider];
       assert.ok(sample, `missing STUDIO_CONNECTOR_SAMPLES entry for ${spec.provider}`);
       const mapped = mapConnectorWebhook(spec.provider, {

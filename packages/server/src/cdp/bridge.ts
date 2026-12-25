@@ -9,7 +9,7 @@ import {
   JourneyGraphSchema,
 } from "@archwayai/connections-cdp";
 import type { IdentityPolicy, IdentityType, JourneyGraph, NormalizedIdentityKey, ProfilePatchOp } from "@archwayai/connections-cdp";
-import { canonicalPhoneDigits, isPoisonIdentityId, legacyPhonePersonKeys, reconcileEffectiveAt } from "@archwayai/connections-spec";
+import { canonicalPhoneDigits, isPoisonIdentityId, legacyPhonePersonKeys, reconcileEffectiveAt, sanitizeIdentityId } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import { needsOrderedChannelProjection, projectChannelEffects, pushEndpointOf } from "./channel-projection.ts";
@@ -21,7 +21,7 @@ import { enrollJourneyRuns } from "./journey-enroll.ts";
 import { withdrawalFor } from "../consent-withdrawal.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
-import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, erasureHashOf, findErasureTombstones, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
+import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, erasureHashOf, findErasureTombstones, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
 import { hasActiveEngineSource, storedEvent } from "../router.ts";
 import type { EventRow } from "../router.ts";
 
@@ -202,13 +202,32 @@ async function mergeAnonProfileIntoKnown(
   return true;
 }
 
-export function aliasPreviousPersonKeys(event: ArchwayEvent): string[] {
+function previousIdPersonKeys(event: ArchwayEvent): string[] {
   if (event.type !== "alias") return [];
   const rawPrev = typeof event.properties?.previous_id === "string" ? event.properties.previous_id.trim() : "";
   if (!rawPrev || isPoisonIdentityId(rawPrev)) return [];
   const keys = new Set<string>([`iid:${rawPrev}`, `uid:${rawPrev}`]);
   if (UUID_RE.test(rawPrev)) keys.add(`uid:${canonicalUuid(rawPrev)}`);
   return [...keys];
+}
+
+// `mapWebhook` (sources/webhook-events.ts) names a Shopify customer `shopify:<webhook source id>:<customer id>`; canonical import names the same customer
+// `shopify:<customer id>` (an external_id, beside the bare customer_id). The webhook name implies the canonical one, so the projection links both and a
+// customer seen first by either path, then by the other, stays one profile.
+const SHOPIFY_WEBHOOK_USER_ID_RE = /^shopify:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:(.+)$/i;
+
+/** `uid:shopify:<customer id>` and bare `uid:<customer id>` for a Shopify webhook customer, else nothing. */
+export function shopifyCustomerPersonKeys(event: Pick<ArchwayEvent, "identity">): string[] {
+  const customerId = sanitizeIdentityId(event.identity?.user_id?.trim().match(SHOPIFY_WEBHOOK_USER_ID_RE)?.[1]);
+  return customerId ? [`uid:shopify:${customerId}`, `uid:${customerId}`] : [];
+}
+
+/**
+ * Person keys an event implies beyond its own identity: the previous id of an alias, and the canonical id of a Shopify webhook customer.
+ * Ingest locks and checks the erasure tombstones of these keys with the event's own, so an erased customer cannot come back through the other name.
+ */
+export function aliasPreviousPersonKeys(event: ArchwayEvent): string[] {
+  return [...previousIdPersonKeys(event), ...shopifyCustomerPersonKeys(event)];
 }
 
 function identityPairsFromPersonKeys(keys: readonly string[]): { idTypes: string[]; idValues: string[]; directProfileIds: string[] } {
@@ -323,6 +342,7 @@ export function prepareBatchCdpProjection(tx: Deps, workspaceId: string, lockedP
 
 type ProjectionOptions = {
   readonly userIdKind?: "profile";
+  readonly sourceKind?: string;
   readonly poison?: PoisonIdentity;
   readonly revocationKeys?: readonly string[];
   readonly withdrawn?: ConsentScope | null;
@@ -437,7 +457,7 @@ function prepareStaticBulkEntry(
   if (scope !== "marketing" && scope !== "analytics") return { kind: "skip" };
 
   const event = storedEvent(row.payload);
-  if (needsOrderedChannelProjection(event)) return { kind: "ordered" };
+  if (needsOrderedChannelProjection(event) || shopifyCustomerPersonKeys(event).length > 0) return { kind: "ordered" };
   const normalizedIds = extractNormalizedIdentities({
     customerId: event.identity?.user_id ?? null,
     email: event.traits?.email ?? null,
@@ -898,12 +918,12 @@ async function projectSafeBatchSlice(
 }
 
 export async function projectEventsToCdpAndJourneys(
-  tx: Deps, workspaceId: string, events: readonly BatchProjection[], batch: BatchCdpProjection, userIdKind?: "profile",
+  tx: Deps, workspaceId: string, events: readonly BatchProjection[], batch: BatchCdpProjection, userIdKind?: "profile", sourceKind?: string,
 ): Promise<void> {
   if (!tx.cdpEnabled || events.length === 0) return;
   if (userIdKind) {
     for (const { row, withdrawn, poison, pairedShop, revocationKeys } of events) {
-      await projectEventToCdpAndJourneys(tx, row, { withdrawn, batch, poison, pairedShop, revocationKeys, userIdKind });
+      await projectEventToCdpAndJourneys(tx, row, { withdrawn, batch, poison, pairedShop, revocationKeys, userIdKind, sourceKind });
     }
     return;
   }
@@ -924,6 +944,7 @@ export async function projectEventsToCdpAndJourneys(
           poison: fallback.poison,
           pairedShop: fallback.pairedShop,
           revocationKeys: fallback.revocationKeys,
+          sourceKind,
         });
         offset += 1;
       }
@@ -949,6 +970,7 @@ export async function projectEventsToCdpAndJourneys(
       poison: item.poison,
       pairedShop: item.pairedShop,
       revocationKeys: item.revocationKeys,
+      sourceKind,
     });
   }
   if (bulkRun.length > 0) {
@@ -1040,6 +1062,106 @@ export async function stitchAppInstanceToProfile(
   return { stitched: true };
 }
 
+/** Why a verified profile did not get the device: the request's consent does not allow linking, or the profile or the device was erased, or the IDR policy refused the link. */
+export type InstanceBindOutcome =
+  | { readonly stitched: true; readonly mergedFromProfileId?: string }
+  | { readonly stitched: false; readonly reason: "consent_required" | "erased" | "refused" };
+
+/** The person keys whose erasure locks `bindInstanceToProfile` takes. A caller that locks first passes these too, so the bind takes no new lock. */
+export function instanceBindPersonKeys(profileId: string, instanceId: string): string[] {
+  return [`uid:${canonicalUuid(profileId)}`, `iid:${instanceId.trim()}`];
+}
+
+/**
+ * Binds an anonymous device (`instance_id`) to a profile that a signed token proved: a click token on landing, or the profile a deferred link was clicked for.
+ * Only a request with analytics or marketing consent binds, as the deferred-link stitch requires. It takes the erasure locks of both keys and of the device's
+ * current owner in one call, refuses an erased profile or device, and leaves the IDR policy (denylist, caps, split protection) to `stitchAppInstanceToProfile`.
+ * An anonymous profile that owns the device merges into the verified one.
+ */
+export async function bindInstanceToProfile(
+  tx: Deps,
+  input: {
+    workspaceId: string;
+    profileId: string;
+    instanceId: string;
+    scope: ConsentScope;
+    eventId: string;
+    nowIso: string;
+    prelockedProfileIds?: ReadonlySet<string>;
+  },
+): Promise<InstanceBindOutcome> {
+  const { workspaceId, profileId, instanceId, scope, eventId, nowIso } = input;
+  const cleanId = instanceId.trim();
+  if (scope !== "analytics" && scope !== "marketing") return { stitched: false, reason: "consent_required" };
+  if (!tx.cdpEnabled || !cleanId || isPoisonIdentityId(cleanId) || !UUID_RE.test(profileId)) return { stitched: false, reason: "refused" };
+  const targetPid = canonicalUuid(profileId);
+  const keys = instanceBindPersonKeys(targetPid, cleanId);
+  const guards = erasureGuardsForKeys(workspaceId, keys);
+  const locked = new Set<string>(input.prelockedProfileIds ?? []);
+  const lockNewOwners = async () => {
+    const owners = await resolveBatchCdpProfileIds(tx, workspaceId, [keys[1]!]);
+    const needed = owners.filter((pid) => !locked.has(pid));
+    if (needed.length > 0 || locked.size === 0) {
+      const lockKeys = [
+        ...(input.prelockedProfileIds ? [] : guards.lockKeys),
+        ...(locked.has(targetPid) ? [] : [profileLockKey(workspaceId, targetPid)]),
+        ...needed.map((pid) => profileLockKey(workspaceId, pid)),
+      ];
+      if (lockKeys.length > 0) await acquireErasureLocks(tx.db, lockKeys);
+      locked.add(targetPid);
+      for (const pid of needed) locked.add(pid);
+    }
+    return owners;
+  };
+  let owners = await lockNewOwners();
+  // Re-read after taking locks so a concurrent owner created before the lock is also locked before merge.
+  const rechecked = await resolveBatchCdpProfileIds(tx, workspaceId, [keys[1]!]);
+  if (rechecked.some((pid) => !locked.has(pid))) owners = await lockNewOwners();
+
+  if (await hasAnyErasureTombstone(tx.db, workspaceId, guards.tombstoneHashes)) return { stitched: false, reason: "erased" };
+
+  // Check profile suppression, analytics opt-out, and consent withdrawals before linking the device.
+  const profRes = await tx.db.execute<{ suppressed_at: Date | string | null }>(
+    sql`SELECT suppressed_at FROM cdp_profiles WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ${targetPid}::uuid LIMIT 1`,
+  );
+  if (profRes.rows.length === 0) return { stitched: false, reason: "refused" };
+  if (profRes.rows[0]!.suppressed_at !== null) return { stitched: false, reason: "consent_required" };
+
+  const analyticsOptOut = await tx.db.execute<{ status: string }>(
+    sql`SELECT l.status FROM cdp_consent_ledger l
+        WHERE l.workspace_id = ${workspaceId}::uuid AND l.profile_id = ${targetPid}::uuid
+          AND l.purpose = 'analytics' AND l.effective_at <= ${nowIso}::timestamptz
+          AND NOT EXISTS (SELECT 1 FROM cdp_split_grants g WHERE g.consent_id = l.consent_id)
+        ORDER BY l.effective_at DESC, (l.endpoint_id IS NOT NULL) DESC,
+          CASE l.status WHEN 'suppressed' THEN 0 WHEN 'unsubscribed' THEN 1 WHEN 'not_subscribed' THEN 2 WHEN 'pending_double_opt_in' THEN 3 ELSE 4 END
+        LIMIT 1`,
+  );
+  if (analyticsOptOut.rows[0]?.status === "unsubscribed" || analyticsOptOut.rows[0]?.status === "suppressed") {
+    return { stitched: false, reason: "consent_required" };
+  }
+
+  const idRows = await tx.db.execute<{ id_type: string; id_value_norm: string }>(
+    sql`SELECT id_type, id_value_norm FROM cdp_identities
+        WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${sql.param([...new Set([targetPid, ...owners])])}::uuid[])`,
+  );
+  const consentKeys = new Set<string>(keys);
+  for (const r of idRows.rows) {
+    if (r.id_type === "email_hash") consentKeys.add(`em:${r.id_value_norm}`);
+    else if (r.id_type === "phone_hash") consentKeys.add(`ph:${r.id_value_norm}`);
+    else if (r.id_type === "instance_id") consentKeys.add(`iid:${r.id_value_norm}`);
+    else consentKeys.add(`uid:${r.id_value_norm}`);
+  }
+  const withdrawn = await withdrawalFor(tx, workspaceId, [...consentKeys], new Date(nowIso));
+  const effective = withdrawn ? minScope(scope, withdrawn) : scope;
+  if (effective !== "analytics" && effective !== "marketing") {
+    return { stitched: false, reason: "consent_required" };
+  }
+
+  const result = await stitchAppInstanceToProfile(tx, workspaceId, targetPid, cleanId, eventId, nowIso);
+  if (!result.stitched) return { stitched: false, reason: "refused" };
+  return result.mergedFromProfileId ? { stitched: true, mergedFromProfileId: result.mergedFromProfileId } : { stitched: true };
+}
+
 export async function projectEventToCdpAndJourneys(
   tx: Deps,
   row: EventRow,
@@ -1083,7 +1205,8 @@ export async function projectEventToCdpAndJourneys(
   const uid = stored.identity?.user_id ?? "";
   if (profileRef && (row.type !== "track" || group || !UUID_RE.test(uid))) return EMPTY_RESULT;
   const event = group || profileRef ? { ...stored, traits: {} } : stored;
-  const aliasPrevKeys = row.type === "alias" ? aliasPreviousPersonKeys(event) : [];
+  const aliasPrevKeys = previousIdPersonKeys(event);
+  const shopifyKeys = profileRef ? [] : shopifyCustomerPersonKeys(event);
   const deniedPrevious = aliasPrevKeys.find(key => config.blocked.has(key.slice(4).toLowerCase()));
   if (deniedPrevious) {
     await logConflict(tx, row.workspaceId, { reason: "denylisted_identifier", idType: "instance_id", idValueNorm: deniedPrevious.slice(4) }, row.eventId);
@@ -1094,7 +1217,7 @@ export async function projectEventToCdpAndJourneys(
   const legacyPhoneHashes = new Set(legacyPhoneKeys.map((key) => key.slice(3)));
   const currentLookup = profileRef
     ? { idTypes: [], idValues: [], directProfileIds: [canonicalUuid(uid)] }
-    : identityPairsFromPersonKeys([...row.personKeys, ...legacyPhoneKeys]);
+    : identityPairsFromPersonKeys([...row.personKeys, ...legacyPhoneKeys, ...shopifyKeys]);
   const prevLookup = aliasPrevKeys.length > 0 ? identityPairsFromPersonKeys(aliasPrevKeys) : { idTypes: [], idValues: [], directProfileIds: [] };
   if (
     currentLookup.idTypes.length === 0 &&
@@ -1190,12 +1313,31 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
   const nowIso = nowOf(tx).toISOString();
   const effectiveAtIso = projectionEffectiveAt(row, event);
 
-  const normalizedIds = profileRef ? [] : extractNormalizedIdentities({
+  const shopifyBareCustomerId = shopifyKeys[1]?.slice(4);
+  const rawNormalizedIds = profileRef ? [] : extractNormalizedIdentities({
     customerId: event.identity?.user_id ?? null,
     email: event.traits?.email ?? null,
     phone: event.traits?.phone ?? null,
     instanceId: event.identity?.instance_id ?? null,
+    externalId: shopifyKeys[0]?.slice(4) ?? null,
   });
+  let normalizedIds = rawNormalizedIds;
+  // Under strict_auth (customer_id cap = 1), a canonical-imported Shopify profile already holds the bare numeric
+  // `customer_id = <id>` while a Shopify webhook carries `shopify:<sourceId>:<id>`. Both name the same customer, so
+  // keep the existing bare customer_id and link via `external_id = shopify:<id>` instead of failing strict_auth.
+  if (config.policy.strict_auth && shopifyBareCustomerId && matchedProfiles.length > 0) {
+    const existingBare = await tx.db.execute<{ hit: number }>(
+      sql`SELECT 1 AS hit FROM cdp_identities
+          WHERE workspace_id = ${row.workspaceId}::uuid
+            AND profile_id = ${matchedProfiles[0]!}::uuid
+            AND id_type = 'customer_id'
+            AND id_value_norm = ${shopifyBareCustomerId}
+          LIMIT 1`,
+    );
+    if (existingBare.rows.length > 0) {
+      normalizedIds = rawNormalizedIds.filter((id) => !(id.idType === "customer_id" && SHOPIFY_WEBHOOK_USER_ID_RE.test(id.idValueNorm)));
+    }
+  }
 
   const incomingHasKnownId = normalizedIds.some((id) => id.priority < 40);
   const activeProfiles: string[] = [];
@@ -1312,7 +1454,7 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
   }
   await projectChannelEffects(tx, {
     workspaceId: row.workspaceId, profileId: primaryProfile, event, eventId: row.eventId,
-    trusted: row.trust >= 2, effectiveAt: effectiveAtIso, now: nowIso,
+    trusted: row.trust >= 2, sourceKind: options?.sourceKind, effectiveAt: effectiveAtIso, now: nowIso,
   });
 
   if (row.eventName === "consent_updated" && row.consentStated) {
