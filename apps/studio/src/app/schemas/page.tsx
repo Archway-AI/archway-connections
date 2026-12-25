@@ -319,7 +319,7 @@ function draftToPayload(draft: PlanDraft): DraftResult {
   for (const ev of draft.events) {
     const evName = ev.name.trim();
     if (!evName) return { ok: false, error: "Every event rule needs an event name." };
-    if (evName.length > 128 || !EVENT_NAME_RE.test(evName)) {
+    if (evName.length > 128 || !EVENT_NAME_RE.test(evName) || Object.hasOwn(Object.prototype, evName)) {
       return {
         ok: false,
         error: `Event "${evName}": use a canonical name (lowercase letters, digits and _, starting with a letter).`,
@@ -341,7 +341,7 @@ function draftToPayload(draft: PlanDraft): DraftResult {
     for (const prop of ev.properties) {
       const propName = prop.name.trim();
       const where = `Event "${evName}", property "${propName}"`;
-      if (!PROPERTY_NAME_RE.test(propName)) {
+      if (!PROPERTY_NAME_RE.test(propName) || Object.hasOwn(Object.prototype, propName)) {
         return {
           ok: false,
           error: `Event "${evName}": property name "${propName}" must start with a letter or _ and use letters, digits or _ (max 64).`,

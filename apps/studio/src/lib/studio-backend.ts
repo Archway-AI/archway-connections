@@ -555,6 +555,9 @@ function formatUpstreamErrorResponse(
     if (rec["validation"] && typeof rec["validation"] === "object" && !Array.isArray(rec["validation"])) {
       payload["validation"] = rec["validation"];
     }
+    if (rec["decision"] && typeof rec["decision"] === "object" && !Array.isArray(rec["decision"])) {
+      payload["decision"] = rec["decision"];
+    }
   }
   return studioJsonResponse(payload, res.status);
 }

@@ -1202,5 +1202,33 @@ describe("[STUDIO MUTATIONS] CSRF, operator write-role, bounded bodies, UUID aut
       error: "invalid config",
       issues: [{ path: "pixel_id", message: "Required" }],
     });
+
+    // 424 missing_credentials preserves routing decision for Event Tester display
+    const missingCredsRes = await proxyConnectionsMutation(
+      new Request("https://studio.example.com/api/studio/destinations/dest-1/test-send", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ event: { event_name: "purchase" }, live: true }),
+      }),
+      "POST",
+      "/destinations/dest-1/test-send",
+      {
+        env,
+        verifier,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              error: "missing_credentials",
+              decision: { kind: "would_send", consent_category: "marketing" },
+            }),
+            { status: 424, headers: { "content-type": "application/json" } },
+          ),
+      },
+    );
+    assert.equal(missingCredsRes.status, 424);
+    assert.deepEqual(await missingCredsRes.json(), {
+      error: "missing_credentials",
+      decision: { kind: "would_send", consent_category: "marketing" },
+    });
   });
 });

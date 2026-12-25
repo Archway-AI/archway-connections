@@ -352,6 +352,10 @@ export function AddSourceModal({ open, onOpenChange, onCreated }: AddSourceModal
     setSubmitting(false);
   }, []);
 
+  useEffect(() => {
+    if (!open) reset();
+  }, [open, reset]);
+
   const handleOpenChange = (next: boolean) => {
     if (!next) reset();
     onOpenChange(next);
@@ -419,7 +423,8 @@ export function AddSourceModal({ open, onOpenChange, onCreated }: AddSourceModal
       });
       setForm(EMPTY_FORM);
       setState({ step: "receipt", entry: configureEntry, created });
-      onCreated?.(created);
+      const { write_key: _wk, hmac_secret: _hs, ...publicCreated } = created;
+      onCreated?.(publicCreated);
       void refreshOverview();
     } catch (err) {
       setSubmitError(errorMessage(err, "Could not create the source."));

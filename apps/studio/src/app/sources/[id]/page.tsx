@@ -1325,7 +1325,11 @@ function SchemaTab({
   };
 
   const downloadCsv = () => {
-    const csvCell = (val: string | number) => `"${String(val).replaceAll('"', '""')}"`;
+    const csvCell = (val: string | number) => {
+      const raw = String(val);
+      const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+      return `"${safe.replaceAll('"', '""')}"`;
+    };
     const rows = [
       ["event_name", "type", "property_name", "observed_types", "allowed_count", "blocked_count", "last_seen"].join(","),
     ];
@@ -1990,6 +1994,15 @@ function RotateDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<RotateSourceCredentialsResponse | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setSecret("");
+      setError(null);
+      setResult(null);
+      setBusy(false);
+    }
+  }, [open]);
 
   const handleOpenChange = (next: boolean) => {
     if (!next) {

@@ -20,7 +20,7 @@ import {
   TabsList,
   TabsTrigger,
 } from "@archwayai/ui/ui";
-import { AddDestinationModal, LINK_BUTTON } from "../../components/AddDestinationModal.tsx";
+import { AddDestinationModal, LINK_BUTTON, READ_ONLY_HINT } from "../../components/AddDestinationModal.tsx";
 import { StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import {
@@ -119,7 +119,7 @@ function DestinationsInner() {
   const searchParams = useSearchParams();
   const initialSelected = searchParams.get("selected");
 
-  const { overview, fetchJson, refreshOverview } = useStudio();
+  const { overview, fetchJson, refreshOverview, canWrite } = useStudio();
   const [activeTab, setActiveTab] = useState("connected");
   const [connectionTab, setConnectionTab] = useState<DestinationConnectionTab>("all");
   const [addOpen, setAddOpen] = useState(() => searchParams.get("add") === "1");
@@ -386,7 +386,13 @@ function DestinationsInner() {
             <RefreshCw className="size-3.5" aria-hidden="true" />
             <span>Refresh</span>
           </Button>
-          <Button size="sm" onClick={() => setAddOpen(true)} className="gap-1.5">
+          <Button
+            size="sm"
+            disabled={!canWrite}
+            title={canWrite ? undefined : READ_ONLY_HINT}
+            onClick={() => setAddOpen(true)}
+            className="gap-1.5"
+          >
             <Plus className="size-3.5" aria-hidden="true" />
             <span>Add destination</span>
           </Button>
@@ -409,8 +415,7 @@ function DestinationsInner() {
             icon={<Route className="size-5 text-ds-muted" aria-hidden="true" />}
             title="No destinations configured"
             description="Connect Meta CAPI, Google Ads, GA4, Klaviyo, or webhook destinations to start routing events."
-            primaryLabel="Add destination"
-            onPrimary={() => setAddOpen(true)}
+            {...(canWrite ? { primaryLabel: "Add destination", onPrimary: () => setAddOpen(true) } : {})}
           />
         ) : (
           <div className="grid min-w-0 gap-5 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,0.95fr)]">
