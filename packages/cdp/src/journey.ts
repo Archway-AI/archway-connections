@@ -288,7 +288,7 @@ export interface ChannelActionPort {
     readonly templateVersionId: string;
     readonly idempotencyKey: string;
     readonly contextVars: Readonly<Record<string, unknown>>;
-  }): Promise<{ readonly sendId: string; readonly status: "queued" | "sent" | "delivered" | "suppressed" | "deferred" | "held_for_review" | "skipped" }>;
+  }): Promise<{ readonly sendId: string; readonly status: "queued" | "sent" | "delivered" | "suppressed" | "deferred" | "held_for_review" | "skipped"; readonly dryRun?: boolean }>;
   retract(sendId: string, reason: string, workspaceId?: string): Promise<void>;
   /** Takes one code from a coupon pool. The same idempotency key returns the same code. A port without it cannot assign coupons. */
   allocateCoupon?(req: {
