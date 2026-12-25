@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   Activity,
@@ -10,10 +10,7 @@ import {
   ChevronUp,
   Circle,
   Database,
-  GitBranch,
-  Inbox,
   RefreshCw,
-  Send,
   ShieldCheck,
 } from "lucide-react";
 import {
@@ -27,6 +24,8 @@ import {
   EmptyState,
   KpiCard,
 } from "@archwayai/ui/ui";
+import { AddSourceModal } from "../components/AddSourceModal.tsx";
+import { PipelineTopologyMap } from "../components/PipelineTopologyMap.tsx";
 import { ConsentPill, StatusPill } from "../components/StatusPill.tsx";
 import { useStudio } from "../components/StudioProvider.tsx";
 import {
@@ -39,10 +38,36 @@ import {
   humanizeSourceKind,
   humanizeSourceName,
 } from "../lib/format.ts";
+import type { DestinationRecord } from "../lib/types.ts";
 
 export default function StudioOverviewPage() {
-  const { overview, overviewLoading, refreshOverview } = useStudio();
+  const { overview, overviewLoading, refreshOverview, canWrite, fetchJson } = useStudio();
   const [setupExpanded, setSetupExpanded] = useState(false);
+  const [addSourceOpen, setAddSourceOpen] = useState(false);
+  const [destinations, setDestinations] = useState<readonly DestinationRecord[]>([]);
+  const [destinationsError, setDestinationsError] = useState<string | null>(null);
+
+  const loadDestinations = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        const data = await fetchJson<readonly DestinationRecord[]>("/api/studio/destinations", signal);
+        setDestinations(Array.isArray(data) ? data : []);
+        setDestinationsError(null);
+      } catch (err) {
+        if (signal?.aborted) return;
+        setDestinationsError(err instanceof Error ? err.message : "Failed to load destinations.");
+      }
+    },
+    [fetchJson],
+  );
+
+  // Routing filters live on destination records, so re-fetch whenever the overview snapshot changes.
+  useEffect(() => {
+    if (!overview) return;
+    const controller = new AbortController();
+    void loadDestinations(controller.signal);
+    return () => controller.abort();
+  }, [overview, loadDestinations]);
 
   const lifecycle = useMemo(
     () => deriveDay0Lifecycle(overview?.counts ?? null),
@@ -318,100 +343,30 @@ export default function StudioOverviewPage() {
         <CardHeader>
           <CardTitle>Pipeline flow</CardTitle>
           <CardDescription>
-            Live signal flow from storefront and commerce sources through identity unification to
-            connected destinations.
+            How each source routes through consent and identity unification to its connected
+            destinations.
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <div className="grid items-stretch gap-4 md:grid-cols-[1fr_auto_1fr_auto_1fr]">
-            <Link
-              href="/sources"
-              className="group flex flex-col justify-between gap-3 rounded-ds-md border border-ds-line bg-ds-subtle p-4 transition-colors hover:border-ds-accent"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-semibold text-ds-foreground">
-                  <Inbox className="size-4 text-ds-accent" aria-hidden="true" />
-                  <span>Sources</span>
-                </div>
-                <ArrowRight
-                  className="size-3.5 text-ds-dim transition-transform group-hover:translate-x-0.5 group-hover:text-ds-accent"
-                  aria-hidden="true"
-                />
-              </div>
-              <div>
-                <p className="aui-num text-2xl font-semibold tracking-tight text-ds-foreground">
-                  {formatCount(c.sources_active)}
-                </p>
-                <p className="aui-num mt-0.5 text-xs text-ds-muted">
-                  active of {formatCount(c.sources_total)} · {formatCount(c.events_24h)} events /
-                  24h
-                </p>
-              </div>
-            </Link>
-
-            <div className="hidden items-center justify-center text-ds-dim md:flex" aria-hidden="true">
-              <ArrowRight className="size-5" />
-            </div>
-
-            <Link
-              href="/debugger"
-              className="group flex flex-col justify-between gap-3 rounded-ds-md border border-ds-line bg-ds-subtle p-4 transition-colors hover:border-ds-accent"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-semibold text-ds-foreground">
-                  <GitBranch className="size-4 text-ds-accent" aria-hidden="true" />
-                  <span>Pipeline &amp; Unify</span>
-                </div>
-                <ArrowRight
-                  className="size-3.5 text-ds-dim transition-transform group-hover:translate-x-0.5 group-hover:text-ds-accent"
-                  aria-hidden="true"
-                />
-              </div>
-              <div>
-                <p className="aui-num text-2xl font-semibold tracking-tight text-ds-foreground">
-                  {formatCount(c.events_total)}
-                </p>
-                <p className="aui-num mt-0.5 text-xs text-ds-muted">
-                  {overview.cdp_enabled
-                    ? `${formatCount(c.cdp_profiles_total)} profiles · `
-                    : ""}
-                  {formatCount(c.tracking_violations_24h)} violations ·{" "}
-                  {formatCount(c.engine_rejections_24h)} rejections (24h)
-                </p>
-              </div>
-            </Link>
-
-            <div className="hidden items-center justify-center text-ds-dim md:flex" aria-hidden="true">
-              <ArrowRight className="size-5" />
-            </div>
-
-            <Link
-              href="/destinations"
-              className="group flex flex-col justify-between gap-3 rounded-ds-md border border-ds-line bg-ds-subtle p-4 transition-colors hover:border-ds-accent"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-semibold text-ds-foreground">
-                  <Send className="size-4 text-ds-accent" aria-hidden="true" />
-                  <span>Destinations</span>
-                </div>
-                <ArrowRight
-                  className="size-3.5 text-ds-dim transition-transform group-hover:translate-x-0.5 group-hover:text-ds-accent"
-                  aria-hidden="true"
-                />
-              </div>
-              <div>
-                <p className="aui-num text-2xl font-semibold tracking-tight text-ds-foreground">
-                  {formatCount(c.destinations_enabled)}
-                </p>
-                <p className="aui-num mt-0.5 text-xs text-ds-muted">
-                  {formatCount(c.deliveries_delivered_24h)} delivered ·{" "}
-                  {formatCount(c.deliveries_failed_24h)} failed (24h)
-                </p>
-              </div>
-            </Link>
-          </div>
+          {destinationsError ? (
+            <p role="alert" className="mb-3 text-xs text-ds-warning">
+              Destination routing filters unavailable: {destinationsError}
+            </p>
+          ) : null}
+          <PipelineTopologyMap
+            sources={overview.sources_summary}
+            destinations={destinations}
+            destinationSummaries={overview.destinations_summary}
+            counts={c}
+            cdpEnabled={overview.cdp_enabled}
+            dryRunMode={overview.dry_run_mode}
+            canWrite={canWrite}
+            onAddSource={() => setAddSourceOpen(true)}
+            onAddDestinationHref="/destinations?add=1"
+          />
         </CardContent>
       </Card>
+      <AddSourceModal open={addSourceOpen} onOpenChange={setAddSourceOpen} />
 
       {/* 14-Day Volume + Top Event Names + Consent Breakdown */}
       <div className="grid gap-6 lg:grid-cols-3">
@@ -588,7 +543,7 @@ export default function StudioOverviewPage() {
                       <tr key={src.id} className="hover:bg-ds-subtle/60">
                         <td className="py-2.5 pr-3">
                           <Link
-                            href={`/debugger?source=${encodeURIComponent(src.id)}`}
+                            href={`/sources/${encodeURIComponent(src.id)}`}
                             className="font-medium text-ds-foreground hover:text-ds-accent hover:underline"
                           >
                             {humanizeSourceName(src.name, src.kind)}
@@ -647,7 +602,7 @@ export default function StudioOverviewPage() {
                       <tr key={dest.id} className="hover:bg-ds-subtle/60">
                         <td className="py-2.5 pr-3">
                           <Link
-                            href={`/destinations?selected=${encodeURIComponent(dest.id)}`}
+                            href={`/destinations/${encodeURIComponent(dest.id)}`}
                             className="font-medium text-ds-foreground hover:text-ds-accent hover:underline"
                           >
                             {dest.name}

@@ -4,8 +4,8 @@ import { Suspense, useCallback, useEffect, useMemo, useState, type FormEvent } f
 import { useSearchParams } from "next/navigation";
 import {
   Activity,
-  Check,
-  Copy,
+  AlertTriangle,
+  CheckCircle2,
   Receipt,
   RefreshCw,
   Search,
@@ -21,26 +21,109 @@ import {
   CardTitle,
   EmptyState,
   Input,
-  Label,
   SelectField,
-  Switch,
   Tabs,
   TabsContent,
   TabsList,
   TabsTrigger,
 } from "@archwayai/ui/ui";
+import {
+  EVENT_KIND_LABEL,
+  EVENT_KIND_UPPER,
+  EventPayloadInspector,
+  formatDebuggerEventTitle,
+  formatDebuggerTimestamp,
+  inferEventKind,
+  type EventKind,
+} from "../../components/EventPayloadInspector.tsx";
 import { ConsentPill, StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import {
   formatCount,
   formatCurrencyMinor,
-  formatRelativeTime,
   formatTimestamp,
   humanizeDestinationType,
   humanizeSourceKind,
   humanizeSourceName,
 } from "../../lib/format.ts";
-import type { EventRecord, OrderTraceResponse } from "../../lib/types.ts";
+import type {
+  DeliveryLogEntry,
+  DeliveryLogResponse,
+  EventRecord,
+  OrderTraceResponse,
+  SchemasResponse,
+  TrackingViolationRecord,
+} from "../../lib/types.ts";
+
+const STREAM_INTERVAL_MS = 5000;
+
+const EVENT_KIND_FILTERS: readonly ("all" | EventKind)[] = [
+  "all",
+  "track",
+  "page",
+  "identify",
+  "screen",
+  "group",
+  "order",
+];
+
+type DeliveryFilterKey = "all" | "delivered" | "failed" | "blocked_consent" | "no_routes";
+
+const DELIVERY_FILTERS: ReadonlyArray<{
+  readonly key: DeliveryFilterKey;
+  readonly label: string;
+  readonly matches: (ev: EventRecord) => boolean;
+}> = [
+  { key: "all", label: "All", matches: () => true },
+  {
+    key: "delivered",
+    label: "Delivered",
+    matches: (ev) =>
+      ev.deliveries.some((d) => d.status === "delivered" || d.status === "maybe_delivered"),
+  },
+  {
+    key: "failed",
+    label: "Failed",
+    matches: (ev) =>
+      ev.deliveries.some(
+        (d) => d.status === "dead" || d.status === "dropped" || d.status === "failed",
+      ),
+  },
+  {
+    key: "blocked_consent",
+    label: "Blocked consent",
+    matches: (ev) => ev.deliveries.some((d) => d.status === "blocked_consent"),
+  },
+  { key: "no_routes", label: "No routes", matches: (ev) => ev.deliveries.length === 0 },
+];
+
+function FilterChip({
+  active,
+  label,
+  count,
+  onClick,
+}: {
+  readonly active: boolean;
+  readonly label: string;
+  readonly count: number;
+  readonly onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      onClick={onClick}
+      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
+        active
+          ? "border-ds-accent bg-ds-accent-soft text-ds-accent"
+          : "border-ds-line bg-ds-card text-ds-muted hover:text-ds-foreground"
+      }`}
+    >
+      <span>{label}</span>
+      <span className="aui-num text-[0.6875rem]">{formatCount(count)}</span>
+    </button>
+  );
+}
 
 function DebuggerInner() {
   const searchParams = useSearchParams();
@@ -54,13 +137,16 @@ function DebuggerInner() {
   const [sourceFilter, setSourceFilter] = useState<string>(initialSource);
   const [eventNameFilter, setEventNameFilter] = useState<string>(initialEvent);
   const [textFilter, setTextFilter] = useState<string>("");
-  const [livePoll, setLivePoll] = useState<boolean>(false);
+  const [kindFilter, setKindFilter] = useState<"all" | EventKind>("all");
+  const [deliveryFilter, setDeliveryFilter] = useState<DeliveryFilterKey>("all");
+  const [streaming, setStreaming] = useState<boolean>(true);
+  const [lastLoadedAt, setLastLoadedAt] = useState<string | null>(null);
 
   const [events, setEvents] = useState<readonly EventRecord[]>([]);
   const [eventsLoading, setEventsLoading] = useState<boolean>(true);
   const [eventsError, setEventsError] = useState<string | null>(null);
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
-  const [copiedJson, setCopiedJson] = useState<boolean>(false);
+  const [violations, setViolations] = useState<readonly TrackingViolationRecord[]>([]);
 
   // Order Trace state
   const [orderInput, setOrderInput] = useState<string>(initialOrder);
@@ -89,7 +175,7 @@ function DebuggerInner() {
       if (!silent) setEventsLoading(true);
       setEventsError(null);
       try {
-        const params = new URLSearchParams({ limit: "75" });
+        const params = new URLSearchParams({ limit: "200" });
         if (sourceFilter && sourceFilter !== "all") params.set("source_id", sourceFilter);
         if (eventNameFilter.trim()) params.set("event_name", eventNameFilter.trim());
         const data = await fetchJson<readonly EventRecord[]>(
@@ -97,6 +183,7 @@ function DebuggerInner() {
         );
         const list = Array.isArray(data) ? data : [];
         setEvents(list);
+        setLastLoadedAt(new Date().toISOString());
         setSelectedEventId((prev) => {
           if (prev && list.some((e) => String(e.id) === prev)) return prev;
           return list[0] ? String(list[0].id) : null;
@@ -115,12 +202,46 @@ function DebuggerInner() {
   }, [loadEvents]);
 
   useEffect(() => {
-    if (!livePoll || activeTab !== "stream") return;
+    if (!streaming || activeTab !== "stream") return;
     const timer = window.setInterval(() => {
       void loadEvents(true);
-    }, 5000);
+    }, STREAM_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [livePoll, activeTab, loadEvents]);
+  }, [streaming, activeTab, loadEvents]);
+
+  // Violations only decorate the stream, so a failed load stays silent.
+  useEffect(() => {
+    let active = true;
+    fetchJson<SchemasResponse>("/api/studio/schemas").then(
+      (res) => {
+        if (active) setViolations(res.violations ?? []);
+      },
+      () => {},
+    );
+    return () => {
+      active = false;
+    };
+  }, [fetchJson]);
+
+  const violationsByEventId = useMemo(() => {
+    const map = new Map<string, TrackingViolationRecord[]>();
+    for (const v of violations) {
+      const list = map.get(v.event_id);
+      if (list) list.push(v);
+      else map.set(v.event_id, [v]);
+    }
+    return map;
+  }, [violations]);
+
+  const fetchEventLog = useCallback(
+    async (eventId: string): Promise<readonly DeliveryLogEntry[]> => {
+      const res = await fetchJson<DeliveryLogResponse>(
+        `/api/studio/log?event_id=${encodeURIComponent(eventId)}&limit=30`,
+      );
+      return res.entries ?? [];
+    },
+    [fetchJson],
+  );
 
   const runOrderTrace = useCallback(
     async (rawOrderId: string) => {
@@ -150,7 +271,7 @@ function DebuggerInner() {
     }
   }, [initialOrder, runOrderTrace]);
 
-  const filteredEvents = useMemo(() => {
+  const textMatchedEvents = useMemo(() => {
     const needle = textFilter.trim().toLowerCase();
     if (!needle) return events;
     return events.filter((ev) => {
@@ -161,6 +282,40 @@ function DebuggerInner() {
         .includes(needle);
     });
   }, [events, textFilter, sourceMap]);
+
+  const activeDeliveryFilter =
+    DELIVERY_FILTERS.find((f) => f.key === deliveryFilter) ?? DELIVERY_FILTERS[0]!;
+
+  const kindCounts = useMemo(() => {
+    const counts: Record<"all" | EventKind, number> = {
+      all: 0,
+      track: 0,
+      page: 0,
+      identify: 0,
+      screen: 0,
+      group: 0,
+      order: 0,
+    };
+    for (const ev of textMatchedEvents) {
+      if (!activeDeliveryFilter.matches(ev)) continue;
+      counts.all += 1;
+      counts[inferEventKind(ev)] += 1;
+    }
+    return counts;
+  }, [textMatchedEvents, activeDeliveryFilter]);
+
+  const kindMatchedEvents = useMemo(
+    () =>
+      kindFilter === "all"
+        ? textMatchedEvents
+        : textMatchedEvents.filter((ev) => inferEventKind(ev) === kindFilter),
+    [textMatchedEvents, kindFilter],
+  );
+
+  const filteredEvents = useMemo(
+    () => kindMatchedEvents.filter(activeDeliveryFilter.matches),
+    [kindMatchedEvents, activeDeliveryFilter],
+  );
 
   const selectedEvent = useMemo(
     () =>
@@ -179,12 +334,15 @@ function DebuggerInner() {
     [overview?.sources_summary],
   );
 
-  const handleCopyPayload = () => {
-    if (!selectedEvent) return;
-    void navigator.clipboard?.writeText(JSON.stringify(selectedEvent.payload, null, 2));
-    setCopiedJson(true);
-    window.setTimeout(() => setCopiedJson(false), 1800);
-  };
+  const handleTraceOrder = useCallback(
+    (orderId: string) => {
+      setOrderInput(orderId);
+      setActiveTab("trace");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      void runOrderTrace(orderId);
+    },
+    [runOrderTrace],
+  );
 
   const handleOrderSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -199,17 +357,50 @@ function DebuggerInner() {
           <TabsTrigger value="trace">Order Trace</TabsTrigger>
         </TabsList>
         {activeTab === "stream" ? (
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="flex items-center gap-2">
-              <Switch
-                id="debugger-live-poll"
-                checked={livePoll}
-                onCheckedChange={setLivePoll}
-              />
-              <Label htmlFor="debugger-live-poll" className="cursor-pointer text-xs text-ds-muted">
-                Live poll (5s)
-              </Label>
+          <div className="flex min-w-0 flex-wrap items-center gap-3">
+            <div
+              role="group"
+              aria-label="Stream live status"
+              className="inline-flex rounded-ds-sm border border-ds-line bg-ds-subtle p-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={streaming}
+                onClick={() => setStreaming(true)}
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
+                  streaming
+                    ? "bg-ds-card text-ds-foreground shadow-sm"
+                    : "text-ds-muted hover:text-ds-foreground"
+                }`}
+              >
+                <span className="relative flex size-2" aria-hidden="true">
+                  {streaming ? (
+                    <span className="absolute inline-flex size-full animate-ping rounded-full bg-ds-success opacity-60" />
+                  ) : null}
+                  <span
+                    className={`relative inline-flex size-2 rounded-full ${
+                      streaming ? "bg-ds-success" : "bg-ds-dim"
+                    }`}
+                  />
+                </span>
+                <span>Live</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={!streaming}
+                onClick={() => setStreaming(false)}
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
+                  !streaming
+                    ? "bg-ds-card text-ds-foreground shadow-sm"
+                    : "text-ds-muted hover:text-ds-foreground"
+                }`}
+              >
+                <span>Pause</span>
+              </button>
             </div>
+            <span className="aui-num text-[0.6875rem] text-ds-muted" aria-live="polite">
+              {streaming ? "Every 5s" : `Updated ${formatTimestamp(lastLoadedAt)}`}
+            </span>
             <Button
               variant="secondary"
               size="sm"
@@ -227,8 +418,8 @@ function DebuggerInner() {
         ) : null}
       </div>
 
-      <TabsContent value="stream" className="m-0 space-y-4">
-        <div className="flex flex-wrap items-center gap-3">
+      <TabsContent value="stream" className="m-0 min-w-0 space-y-4">
+        <div className="flex min-w-0 flex-wrap items-center gap-3">
           <SelectField
             aria-label="Filter by source"
             value={sourceFilter}
@@ -243,7 +434,7 @@ function DebuggerInner() {
             aria-label="Filter by exact event name"
             className="w-56"
           />
-          <div className="relative min-w-[14rem] flex-1">
+          <div className="relative min-w-0 flex-1 basis-56">
             <Search
               className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ds-muted"
               aria-hidden="true"
@@ -255,6 +446,33 @@ function DebuggerInner() {
               aria-label="Search loaded events"
               className="pl-8"
             />
+          </div>
+        </div>
+
+        <div className="flex min-w-0 flex-col gap-2 lg:flex-row lg:flex-wrap lg:items-center lg:gap-5">
+          <div role="group" aria-label="Filter by event type" className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className="mr-1 text-[0.6875rem] font-medium text-ds-muted">Type</span>
+            {EVENT_KIND_FILTERS.map((k) => (
+              <FilterChip
+                key={k}
+                active={kindFilter === k}
+                label={k === "all" ? "All" : EVENT_KIND_LABEL[k]}
+                count={kindCounts[k]}
+                onClick={() => setKindFilter(k)}
+              />
+            ))}
+          </div>
+          <div role="group" aria-label="Filter by delivery status" className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className="mr-1 text-[0.6875rem] font-medium text-ds-muted">Delivery</span>
+            {DELIVERY_FILTERS.map((f) => (
+              <FilterChip
+                key={f.key}
+                active={deliveryFilter === f.key}
+                label={f.label}
+                count={kindMatchedEvents.filter(f.matches).length}
+                onClick={() => setDeliveryFilter(f.key)}
+              />
+            ))}
           </div>
         </div>
 
@@ -271,7 +489,7 @@ function DebuggerInner() {
           <EmptyState
             icon={<Activity className="size-5 text-ds-muted" aria-hidden="true" />}
             title="No events match these filters"
-            description="Adjust the source or event name filter, or enable Live poll to watch new events arrive."
+            description="Adjust the source, event name, type, or delivery filters, or press Play stream to watch new events arrive."
           />
         ) : (
           <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]">
@@ -293,8 +511,13 @@ function DebuggerInner() {
                     (d) => d.status === "delivered" || d.status === "maybe_delivered",
                   ).length;
                   const failedCount = ev.deliveries.filter(
-                    (d) => d.status === "dead" || d.status === "dropped",
+                    (d) => d.status === "dead" || d.status === "dropped" || d.status === "failed",
                   ).length;
+                  const blockedCount = ev.deliveries.filter(
+                    (d) => d.status === "blocked_consent",
+                  ).length;
+                  const violationCount = violationsByEventId.get(ev.event_id)?.length ?? 0;
+                  const kind = inferEventKind(ev);
                   return (
                     <button
                       key={String(ev.id)}
@@ -304,25 +527,56 @@ function DebuggerInner() {
                         active ? "bg-ds-accent-soft" : "hover:bg-ds-subtle"
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="truncate text-xs font-semibold text-ds-foreground">
-                          {ev.event_name}
+                      <div className="flex min-w-0 items-center justify-between gap-2">
+                        <span className="flex min-w-0 items-center gap-2">
+                          {violationCount > 0 || failedCount > 0 ? (
+                            <AlertTriangle
+                              className="size-3.5 shrink-0 text-ds-danger"
+                              aria-label={violationCount > 0 ? "Tracking-plan violation" : "Delivery failed"}
+                            />
+                          ) : (
+                            <CheckCircle2
+                              className="size-3.5 shrink-0 text-ds-accent"
+                              aria-label="Allowed"
+                            />
+                          )}
+                          <span className="w-16 shrink-0 text-[0.6875rem] font-semibold tracking-wide text-ds-muted">
+                            {EVENT_KIND_UPPER[kind]}
+                          </span>
+                          <span className="truncate text-xs font-semibold text-ds-foreground">
+                            {formatDebuggerEventTitle(ev)}
+                          </span>
                         </span>
                         <span className="aui-num shrink-0 text-[0.6875rem] text-ds-muted">
-                          {formatTimestamp(ev.received_at)}
+                          {formatDebuggerTimestamp(ev.received_at)}
                         </span>
                       </div>
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                           <span className="text-[0.6875rem] text-ds-muted">{srcName}</span>
                           <ConsentPill scope={ev.consent_scope} />
                         </div>
-                        <div className="flex items-center gap-1">
+                        <div className="flex flex-wrap items-center gap-1">
+                          {violationCount > 0 ? (
+                            <Badge tone="err">
+                              <span className="aui-num">{violationCount}</span>&nbsp;
+                              {violationCount === 1 ? "violation" : "violations"}
+                            </Badge>
+                          ) : null}
                           {deliveredCount > 0 ? (
-                            <Badge tone="ok">{deliveredCount} sent</Badge>
+                            <Badge tone="ok">
+                              <span className="aui-num">{deliveredCount}</span>&nbsp;sent
+                            </Badge>
                           ) : null}
                           {failedCount > 0 ? (
-                            <Badge tone="err">{failedCount} failed</Badge>
+                            <Badge tone="err">
+                              <span className="aui-num">{failedCount}</span>&nbsp;failed
+                            </Badge>
+                          ) : null}
+                          {blockedCount > 0 ? (
+                            <Badge tone="neutral">
+                              <span className="aui-num">{blockedCount}</span>&nbsp;blocked
+                            </Badge>
                           ) : null}
                           {ev.deliveries.length === 0 ? (
                             <Badge tone="neutral">No routes</Badge>
@@ -335,118 +589,24 @@ function DebuggerInner() {
               </div>
             </Card>
 
-            {/* Right Pane: Event Inspector */}
-            <Card className="min-w-0 overflow-hidden">
-              {selectedEvent ? (
-                <>
-                  <CardHeader className="border-b border-ds-line py-3">
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <CardTitle className="truncate text-sm">
-                          {selectedEvent.event_name}
-                        </CardTitle>
-                        <CardDescription className="aui-mono mt-0.5 truncate text-[0.75rem]">
-                          {selectedEvent.event_id}
-                        </CardDescription>
-                      </div>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={handleCopyPayload}
-                        className="gap-1.5"
-                      >
-                        {copiedJson ? (
-                          <Check className="size-3.5 text-ds-success" aria-hidden="true" />
-                        ) : (
-                          <Copy className="size-3.5" aria-hidden="true" />
-                        )}
-                        <span>{copiedJson ? "Copied" : "Copy JSON"}</span>
-                      </Button>
-                    </div>
-                  </CardHeader>
-                  <CardContent className="max-h-[38rem] space-y-5 overflow-y-auto pt-4">
-                    <dl className="grid grid-cols-2 gap-3 rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-xs sm:grid-cols-3">
-                      <div>
-                        <dt className="text-[0.6875rem] text-ds-muted">Source</dt>
-                        <dd className="mt-0.5 font-medium text-ds-foreground">
-                          {sourceMap.get(selectedEvent.source_id)?.name ?? selectedEvent.source_id}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt className="text-[0.6875rem] text-ds-muted">Consent scope</dt>
-                        <dd className="mt-0.5">
-                          <ConsentPill scope={selectedEvent.consent_scope} />
-                        </dd>
-                      </div>
-                      <div>
-                        <dt className="text-[0.6875rem] text-ds-muted">Received</dt>
-                        <dd className="aui-num mt-0.5 font-medium text-ds-foreground">
-                          {formatRelativeTime(selectedEvent.received_at)}
-                        </dd>
-                      </div>
-                    </dl>
-
-                    <div className="space-y-2">
-                      <h3 className="text-xs font-semibold text-ds-foreground">
-                        Destination deliveries ({selectedEvent.deliveries.length})
-                      </h3>
-                      {selectedEvent.deliveries.length === 0 ? (
-                        <p className="text-xs text-ds-muted">
-                          No destinations matched routing and filter criteria for this event.
-                        </p>
-                      ) : (
-                        <div className="divide-y divide-ds-line-soft rounded-ds-sm border border-ds-line">
-                          {selectedEvent.deliveries.map((del, idx) => {
-                            const dest = destinationMap.get(del.destination_id);
-                            return (
-                              <div
-                                key={`${del.destination_id}-${idx}`}
-                                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
-                              >
-                                <div className="min-w-0">
-                                  <div className="font-medium text-ds-foreground">
-                                    {dest?.name ?? del.destination_id}
-                                  </div>
-                                  {del.last_error ? (
-                                    <p className="mt-0.5 text-[0.75rem] text-ds-danger">
-                                      {del.last_error}
-                                    </p>
-                                  ) : null}
-                                </div>
-                                <div className="flex items-center gap-2">
-                                  <span className="aui-num text-[0.6875rem] text-ds-muted">
-                                    {del.attempts} {del.attempts === 1 ? "attempt" : "attempts"}
-                                  </span>
-                                  <StatusPill status={del.status} />
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between">
-                        <h3 className="text-xs font-semibold text-ds-foreground">
-                          Masked event payload
-                        </h3>
-                        <span className="text-[0.6875rem] text-ds-muted">
-                          PII masked server-side
-                        </span>
-                      </div>
-                      <pre className="aui-mono overflow-x-auto rounded-ds-sm border border-ds-line bg-ds-subtle p-3 text-[0.75rem] leading-relaxed text-ds-foreground">
-                        {JSON.stringify(selectedEvent.payload, null, 2)}
-                      </pre>
-                    </div>
-                  </CardContent>
-                </>
-              ) : (
+            {selectedEvent ? (
+              <EventPayloadInspector
+                key={selectedEvent.event_id}
+                event={selectedEvent}
+                sourceName={sourceMap.get(selectedEvent.source_id)?.name ?? selectedEvent.source_id}
+                sourceKind={sourceMap.get(selectedEvent.source_id)?.kind}
+                destinationMap={destinationMap}
+                violations={violationsByEventId.get(selectedEvent.event_id)}
+                onTraceOrder={handleTraceOrder}
+                fetchEventLog={fetchEventLog}
+              />
+            ) : (
+              <Card className="min-w-0 overflow-hidden">
                 <CardContent className="py-12 text-center text-xs text-ds-muted">
                   Select an event on the left to inspect its masked payload and deliveries.
                 </CardContent>
-              )}
-            </Card>
+              </Card>
+            )}
           </div>
         )}
       </TabsContent>

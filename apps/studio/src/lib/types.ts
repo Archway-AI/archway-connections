@@ -560,3 +560,260 @@ export interface SyncsResponse {
   readonly data_graph: DataGraphSnapshot | null;
   readonly cdpDisabled?: boolean | undefined;
 }
+
+/* ── Segment-parity interactive CRUD, Catalog, Event Tester, Replay & Config types ── */
+
+export interface DestinationActionManifest {
+  readonly key: string;
+  readonly name: string;
+  readonly description: string;
+  readonly category?: string | undefined;
+  readonly default_trigger?: string | undefined;
+  readonly fields_schema: Readonly<Record<string, unknown>>;
+  readonly dynamic_fields: readonly string[];
+}
+
+export interface DestinationCatalogItem {
+  readonly type: string;
+  readonly label: string;
+  readonly category: string;
+  readonly limits: {
+    readonly maxBatch?: number | undefined;
+    readonly maxRps?: number | undefined;
+    readonly [key: string]: unknown;
+  };
+  readonly ordering?: "person" | undefined;
+  readonly credential_keys: readonly string[];
+  readonly config_schema: Readonly<Record<string, unknown>>;
+  readonly actions: readonly DestinationActionManifest[];
+}
+
+export interface DestinationCatalogResponse {
+  readonly destinations: readonly DestinationCatalogItem[];
+}
+
+export interface SourceConnectorEventSpec {
+  readonly topic: string;
+  readonly eventName: string;
+  readonly type: "track" | "identify";
+  readonly description: string;
+}
+
+export interface SourceConnectorSpecSummary {
+  readonly provider: string;
+  readonly label: string;
+  readonly version: number;
+  readonly signature: {
+    readonly scheme: string;
+    readonly headers: readonly string[];
+    readonly encoding: "hex" | "base64";
+    readonly timestamp: "header" | "payload";
+    readonly toleranceSec: number;
+  };
+  readonly topicHeader?: string | undefined;
+  readonly events: readonly SourceConnectorEventSpec[];
+  readonly consent: readonly string[];
+}
+
+export interface SourceConnectorsResponse {
+  readonly connectors: readonly SourceConnectorSpecSummary[];
+}
+
+export interface CreateSourcePayload {
+  readonly kind: string;
+  readonly name: string;
+  readonly default_consent_scope?: "marketing" | "analytics" | "denied" | "unknown" | undefined;
+  readonly environment?: "test" | "preview" | "production" | undefined;
+  readonly rate_limit_per_minute?: number | undefined;
+  readonly hmac_secret?: string | undefined;
+}
+
+export interface CreateSourceResponse {
+  readonly id: string;
+  readonly kind: string;
+  readonly name: string;
+  readonly default_consent_scope: string;
+  readonly write_key?: string | undefined;
+  readonly hmac_secret?: string | undefined;
+}
+
+export interface UpdateSourcePayload {
+  readonly rate_limit_per_minute?: number | undefined;
+  readonly default_consent_scope?: "marketing" | "analytics" | "denied" | "unknown" | undefined;
+  readonly environment?: "test" | "preview" | "production" | undefined;
+  readonly disabled?: boolean | undefined;
+}
+
+export interface RotateSourceCredentialsPayload {
+  readonly hmac_secret?: string | undefined;
+}
+
+export interface RotateSourceCredentialsResponse {
+  readonly id: string;
+  readonly kind: string;
+  readonly name: string;
+  readonly key_prefix: string | null;
+  readonly write_key?: string | undefined;
+  readonly hmac_secret?: string | undefined;
+}
+
+export interface EventFilterConfig {
+  readonly source_ids?: readonly string[] | null | undefined;
+  readonly include?: readonly string[] | undefined;
+  readonly exclude?: readonly string[] | undefined;
+  readonly when?: unknown;
+}
+
+export interface CreateDestinationPayload {
+  readonly type: string;
+  readonly name: string;
+  readonly enabled?: boolean | undefined;
+  readonly config?: Readonly<Record<string, unknown>> | undefined;
+  readonly event_filter?: EventFilterConfig | undefined;
+  readonly consent_category?: "marketing" | "analytics" | null | undefined;
+  readonly test_mode?: boolean | undefined;
+  readonly credential_ref?: string | null | undefined;
+  readonly retry_window_hours?: number | undefined;
+}
+
+export interface UpdateDestinationPayload {
+  readonly name?: string | undefined;
+  readonly enabled?: boolean | undefined;
+  readonly config?: Readonly<Record<string, unknown>> | undefined;
+  readonly event_filter?: EventFilterConfig | undefined;
+  readonly consent_category?: "marketing" | "analytics" | null | undefined;
+  readonly test_mode?: boolean | undefined;
+  readonly credential_ref?: string | null | undefined;
+  readonly retry_window_hours?: number | undefined;
+}
+
+export interface TestSendPayload {
+  readonly event?: unknown;
+  readonly source_id?: string | undefined;
+  readonly live?: boolean | undefined;
+}
+
+export interface TestSendHttpRecord {
+  readonly method?: string | undefined;
+  readonly url?: string | undefined;
+  readonly status?: number | null | undefined;
+  readonly duration_ms?: number | undefined;
+  readonly request?: unknown;
+  readonly response?: unknown;
+  readonly [key: string]: unknown;
+}
+
+export interface TestSendOutcome {
+  readonly ok: boolean;
+  readonly class?: string | undefined;
+  readonly message?: string | undefined;
+  readonly status?: number | null | undefined;
+}
+
+export interface TestSendResponse {
+  readonly decision: {
+    readonly kind: string;
+    readonly reason?: string | undefined;
+    readonly [key: string]: unknown;
+  };
+  readonly test_mode?: boolean | undefined;
+  readonly dry_run?: boolean | undefined;
+  readonly vendor_event?: string | undefined;
+  readonly match_inputs?: readonly string[] | undefined;
+  readonly transform_trace?: unknown;
+  readonly http?: readonly TestSendHttpRecord[] | undefined;
+  readonly outcomes?: readonly TestSendOutcome[] | undefined;
+  readonly error?: string | undefined;
+  readonly detail?: string | undefined;
+}
+
+export interface ReplayPayload {
+  readonly from: string;
+  readonly to: string;
+  readonly mode: "failed" | "all";
+}
+
+export interface ReplayResponse {
+  readonly queued?: number | undefined;
+  readonly reset?: number | undefined;
+  readonly skipped?: number | undefined;
+  readonly [key: string]: unknown;
+}
+
+export interface MoneyMapping {
+  readonly purchase: string;
+  readonly refund: string;
+}
+
+export interface MoneyDestinationItem {
+  readonly id: string;
+  readonly name: string;
+  readonly type: string;
+  readonly enabled: boolean;
+  readonly money: MoneyMapping;
+}
+
+export interface MoneyDestinationsResponse {
+  readonly destinations: readonly MoneyDestinationItem[];
+}
+
+export interface MoneyPreviewApplyPayload {
+  readonly money: MoneyMapping;
+  readonly revision?: string | undefined;
+}
+
+export interface MoneyPreviewApplyResponse {
+  readonly destination_id: string;
+  readonly type: string;
+  readonly name: string;
+  readonly enabled: boolean;
+  readonly before: MoneyMapping;
+  readonly after: MoneyMapping;
+  readonly revision: string;
+  readonly unsettled: number;
+  readonly applied: boolean;
+  readonly sample: {
+    readonly examined: number;
+    readonly changed: number;
+    readonly missing: number;
+    readonly unchanged: number;
+  };
+}
+
+export interface TrackingPropertyRule {
+  readonly type?: "string" | "boolean" | "number" | "integer" | "null" | undefined;
+  readonly required?: boolean | undefined;
+  readonly enum?: readonly (string | number | boolean | null)[] | undefined;
+}
+
+export interface TrackingEventRule {
+  readonly max_per_minute?: number | undefined;
+  readonly strip_unknown_properties?: boolean | undefined;
+  readonly properties?: Readonly<Record<string, TrackingPropertyRule>> | undefined;
+}
+
+export interface TrackingPlanRules {
+  readonly allow_unlisted_events: boolean;
+  readonly events: Readonly<Record<string, TrackingEventRule>>;
+}
+
+export interface TrackingPlanPutPayload {
+  readonly name: string;
+  readonly status: "draft" | "active" | "disabled";
+  readonly enforcement_mode: "observe" | "quarantine" | "drop";
+  readonly rules: TrackingPlanRules;
+}
+
+export interface ConfigExportV1Response {
+  readonly schema: string;
+  readonly schema_version: string;
+  readonly revision: string;
+  readonly content_sha256: string;
+  readonly config: Readonly<Record<string, unknown>>;
+  readonly [key: string]: unknown;
+}
+
+export interface ConfigDiffResponse {
+  readonly ok: boolean;
+  readonly [key: string]: unknown;
+}

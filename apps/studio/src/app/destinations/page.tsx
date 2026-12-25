@@ -1,8 +1,9 @@
 "use client";
 
 import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "next/navigation";
-import { Activity, RefreshCw, Route, ShieldAlert } from "lucide-react";
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Activity, FlaskConical, Plus, RefreshCw, Route, Search, Settings2, ShieldAlert } from "lucide-react";
 import {
   Badge,
   Button,
@@ -19,6 +20,7 @@ import {
   TabsList,
   TabsTrigger,
 } from "@archwayai/ui/ui";
+import { AddDestinationModal, LINK_BUTTON, READ_ONLY_HINT } from "../../components/AddDestinationModal.tsx";
 import { StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import {
@@ -27,22 +29,103 @@ import {
   formatRelativeTime,
   formatTimestamp,
   humanizeDestinationType,
+  humanizeSourceName,
 } from "../../lib/format.ts";
 import type {
   DeliveryLogEntry,
   DeliveryLogResponse,
   DestinationHealthResponse,
   DestinationRecord,
+  SourceRecord,
   StudioDeliveryItem,
   StudioDestinationSummary,
 } from "../../lib/types.ts";
 
+const STATUS_FILTERS = [
+  { value: "all", label: "All statuses", test: () => true },
+  { value: "enabled", label: "Enabled", test: (d: StudioDestinationSummary) => d.enabled },
+  { value: "disabled", label: "Disabled", test: (d: StudioDestinationSummary) => !d.enabled },
+  { value: "paused", label: "Paused", test: (d: StudioDestinationSummary) => d.paused_reason !== null },
+  { value: "reauth", label: "Needs reauth", test: (d: StudioDestinationSummary) => d.needs_reauth },
+] as const;
+
+type DestinationConnectionTab = "all" | "event_streams" | "storage" | "bridge";
+
+const STORAGE_DESTINATION_TYPES = new Set([
+  "bigquery_sink",
+  "bigquery",
+  "snowflake_sink",
+  "snowflake",
+  "databricks_sink",
+  "databricks",
+  "object_storage_sink",
+  "clickhouse",
+  "s3",
+  "gcs",
+]);
+
+function classifyDestinationConnection(type: string): Exclude<DestinationConnectionTab, "all"> {
+  const lower = type.toLowerCase();
+  if (lower === "segment") return "bridge";
+  if (STORAGE_DESTINATION_TYPES.has(lower) || lower.endsWith("_sink")) return "storage";
+  return "event_streams";
+}
+
+function destinationConnectionLabel(type: string): string {
+  const bucket = classifyDestinationConnection(type);
+  if (bucket === "storage") return "Storage";
+  if (bucket === "bridge") return "Bridge";
+  return "Event streams";
+}
+
+function sourceIdsOfRecord(dest: DestinationRecord | undefined): readonly string[] | null {
+  if (!dest) return null;
+  const ids = dest.event_filter["source_ids"];
+  return Array.isArray(ids) && ids.length > 0 ? ids.map(String) : null;
+}
+
+function SourcesCell({
+  sourceIds,
+  sourceNameById,
+}: {
+  readonly sourceIds: readonly string[] | null | undefined;
+  readonly sourceNameById: ReadonlyMap<string, string>;
+}) {
+  if (sourceIds === undefined) return <span className="text-ds-dim">-</span>;
+  if (sourceIds === null) return <span className="text-ds-muted">All sources</span>;
+  return (
+    <div className="flex flex-wrap items-center gap-1">
+      {sourceIds.slice(0, 2).map((sid) => (
+        <Link
+          key={sid}
+          href={`/sources/${encodeURIComponent(sid)}`}
+          onClick={(e) => e.stopPropagation()}
+          className="max-w-[7.5rem] truncate rounded-full border border-ds-line bg-ds-subtle px-2 py-0.5 text-[0.6875rem] text-ds-foreground hover:border-ds-accent hover:text-ds-accent"
+        >
+          {sourceNameById.get(sid) ?? sid.slice(0, 8)}
+        </Link>
+      ))}
+      {sourceIds.length > 2 ? (
+        <span className="aui-num rounded-full border border-ds-line bg-ds-subtle px-1.5 py-0.5 text-[0.6875rem] text-ds-muted">
+          +{sourceIds.length - 2}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
 function DestinationsInner() {
+  const router = useRouter();
   const searchParams = useSearchParams();
   const initialSelected = searchParams.get("selected");
 
-  const { overview, fetchJson, refreshOverview } = useStudio();
+  const { overview, fetchJson, refreshOverview, canWrite } = useStudio();
   const [activeTab, setActiveTab] = useState("connected");
+  const [connectionTab, setConnectionTab] = useState<DestinationConnectionTab>("all");
+  const [addOpen, setAddOpen] = useState(() => searchParams.get("add") === "1");
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [sources, setSources] = useState<readonly SourceRecord[] | null>(null);
 
   const [dests, setDests] = useState<readonly DestinationRecord[] | null>(null);
   const [destsLoading, setDestsLoading] = useState(true);
@@ -83,6 +166,52 @@ function DestinationsInner() {
   useEffect(() => {
     void loadDestinations();
   }, [loadDestinations]);
+
+  const loadSources = useCallback(async () => {
+    try {
+      const data = await fetchJson<readonly SourceRecord[]>("/api/studio/sources");
+      setSources(Array.isArray(data) ? data : []);
+    } catch {
+      // The Sources column falls back to the raw filter count. Nothing else depends on this list.
+      setSources(null);
+    }
+  }, [fetchJson]);
+
+  useEffect(() => {
+    void loadSources();
+  }, [loadSources]);
+
+  const sourceNameById = useMemo(
+    () => new Map((sources ?? []).map((s) => [s.id, humanizeSourceName(s.name, s.kind)] as const)),
+    [sources],
+  );
+
+  const destRecordById = useMemo(
+    () => new Map((dests ?? []).map((d) => [d.id, d] as const)),
+    [dests],
+  );
+
+  const sourcesTitle = (destId: string): string | undefined => {
+    const ids = destRecordById.get(destId)?.event_filter["source_ids"];
+    if (!Array.isArray(ids) || ids.length === 0) return undefined;
+    return ids.map((id) => sourceNameById.get(String(id)) ?? String(id)).join(", ");
+  };
+
+  const closeAdd = (open: boolean) => {
+    setAddOpen(open);
+    if (!open && searchParams.get("add") !== null) {
+      const params = new URLSearchParams(searchParams.toString());
+      params.delete("add");
+      const qs = params.toString();
+      router.replace(qs ? `/destinations?${qs}` : "/destinations");
+    }
+  };
+
+  const onCreated = (created: DestinationRecord) => {
+    setSelectedDestId(created.id);
+    void loadDestinations();
+    void refreshOverview();
+  };
 
   const enrichedDestinations: readonly StudioDestinationSummary[] = useMemo(() => {
     const summaryMap = new Map(
@@ -204,33 +333,76 @@ function DestinationsInner() {
 
   const selectedDest = enrichedDestinations.find((d) => d.id === selectedDestId) ?? null;
 
+  const connectionCounts = useMemo(() => {
+    const counts: Record<DestinationConnectionTab, number> = {
+      all: enrichedDestinations.length,
+      event_streams: 0,
+      storage: 0,
+      bridge: 0,
+    };
+    for (const d of enrichedDestinations) {
+      counts[classifyDestinationConnection(d.type)] += 1;
+    }
+    return counts;
+  }, [enrichedDestinations]);
+
+  const visibleDestinations = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const status = STATUS_FILTERS.find((f) => f.value === statusFilter) ?? STATUS_FILTERS[0];
+    return enrichedDestinations.filter(
+      (d) =>
+        (connectionTab === "all" || classifyDestinationConnection(d.type) === connectionTab) &&
+        status.test(d) &&
+        (!q ||
+          d.name.toLowerCase().includes(q) ||
+          d.type.toLowerCase().includes(q) ||
+          humanizeDestinationType(d.type).toLowerCase().includes(q) ||
+          destinationConnectionLabel(d.type).toLowerCase().includes(q)),
+    );
+  }, [enrichedDestinations, connectionTab, search, statusFilter]);
+
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-w-0 flex-col gap-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <TabsList>
-          <TabsTrigger value="connected">Connected destinations</TabsTrigger>
-          <TabsTrigger value="dlq">Delivery queue &amp; DLQ</TabsTrigger>
-          <TabsTrigger value="log">Delivery log</TabsTrigger>
-        </TabsList>
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={() => {
-            void loadDestinations();
-            void refreshOverview();
-            if (activeTab === "dlq") void loadDeliveries();
-            if (activeTab === "log") void loadLog();
-            if (selectedDestId) void loadHealth(selectedDestId);
-          }}
-          className="gap-1.5"
-        >
-          <RefreshCw className="size-3.5" aria-hidden="true" />
-          <span>Refresh</span>
-        </Button>
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0 max-w-full overflow-x-auto">
+          <TabsList>
+            <TabsTrigger value="connected">Connected destinations</TabsTrigger>
+            <TabsTrigger value="dlq">Delivery queue &amp; DLQ</TabsTrigger>
+            <TabsTrigger value="log">Delivery log</TabsTrigger>
+          </TabsList>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              void loadDestinations();
+              void loadSources();
+              void refreshOverview();
+              if (activeTab === "dlq") void loadDeliveries();
+              if (activeTab === "log") void loadLog();
+              if (selectedDestId) void loadHealth(selectedDestId);
+            }}
+            className="gap-1.5"
+          >
+            <RefreshCw className="size-3.5" aria-hidden="true" />
+            <span>Refresh</span>
+          </Button>
+          <Button
+            size="sm"
+            disabled={!canWrite}
+            title={canWrite ? undefined : READ_ONLY_HINT}
+            onClick={() => setAddOpen(true)}
+            className="gap-1.5"
+          >
+            <Plus className="size-3.5" aria-hidden="true" />
+            <span>Add destination</span>
+          </Button>
+        </div>
       </div>
 
       {/* Sub-tab 1: Connected Destinations + 24h Match-Input Coverage */}
-      <TabsContent value="connected" className="m-0 space-y-5">
+      <TabsContent value="connected" className="m-0 min-w-0 space-y-5">
         {destsError ? (
           <div
             role="alert"
@@ -245,33 +417,100 @@ function DestinationsInner() {
             icon={<Route className="size-5 text-ds-muted" aria-hidden="true" />}
             title="No destinations configured"
             description="Connect Meta CAPI, Google Ads, GA4, Klaviyo, or webhook destinations to start routing events."
+            {...(canWrite ? { primaryLabel: "Add destination", onPrimary: () => setAddOpen(true) } : {})}
           />
         ) : (
-          <div className="grid min-w-0 gap-5 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,0.95fr)]">
+          <div className="grid min-w-0 grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,0.95fr)]">
             <Card className="min-w-0 overflow-hidden">
               <CardHeader>
-                <CardTitle>Connected destinations</CardTitle>
+                <CardTitle>My destinations</CardTitle>
                 <CardDescription>
-                  Select any destination to inspect 24h health, queue depth, and match-input
-                  coverage.
+                  Select a row to inspect 24h health, or open a destination for Delivery Overview, Mappings, and Event Tester.
                 </CardDescription>
               </CardHeader>
-              <CardContent className="p-0">
+              <CardContent className="space-y-3 p-0">
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-5">
+                  <div
+                    role="tablist"
+                    aria-label="Filter destinations by connection type"
+                    className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-ds-sm border border-ds-line bg-ds-subtle p-0.5"
+                  >
+                    {(
+                      [
+                        { id: "all", label: "All" },
+                        { id: "event_streams", label: "Event streams" },
+                        { id: "storage", label: "Storage" },
+                        { id: "bridge", label: "Bridge" },
+                      ] as const
+                    ).map((t) => {
+                      const active = connectionTab === t.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => setConnectionTab(t.id)}
+                          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
+                            active
+                              ? "bg-ds-card text-ds-foreground shadow-sm"
+                              : "text-ds-muted hover:text-ds-foreground"
+                          }`}
+                        >
+                          <span>{t.label}</span>
+                          <span className="aui-num text-[0.6875rem] text-ds-dim">
+                            {formatCount(connectionCounts[t.id])}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
+                    <div className="relative min-w-[11rem] flex-1 max-w-xs">
+                      <Search
+                        className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-ds-dim"
+                        aria-hidden="true"
+                      />
+                      <Input
+                        value={search}
+                        onChange={(e) => setSearch(e.target.value)}
+                        placeholder="Search for destinations by name…"
+                        aria-label="Search destinations"
+                        className="pl-8"
+                      />
+                    </div>
+                    <SelectField
+                      aria-label="Filter destinations by status"
+                      value={statusFilter}
+                      onValueChange={setStatusFilter}
+                      options={STATUS_FILTERS.map(({ value, label }) => ({ value, label }))}
+                      className="w-40"
+                    />
+                  </div>
+                </div>
                 <div className="overflow-x-auto">
-                  <table className="w-full min-w-[38rem] text-left text-xs">
+                  <table className="w-full min-w-[40rem] text-left text-xs">
                     <thead>
-                      <tr className="border-y border-ds-line bg-ds-subtle/50 text-ds-muted">
-                        <th className="py-2.5 pl-5 pr-3 font-medium">Destination</th>
-                        <th className="py-2.5 pr-3 font-medium">Status</th>
-                        <th className="py-2.5 pr-3 font-medium">Breaker</th>
-                        <th className="py-2.5 pr-3 text-right font-medium">24h Del / Fail</th>
-                        <th className="py-2.5 pr-3 text-right font-medium">Pending / Blk</th>
-                        <th className="py-2.5 pr-5 text-right font-medium">Success</th>
+                      <tr className="border-y border-ds-line bg-ds-subtle/50 text-[0.6875rem] font-medium tracking-wide text-ds-muted uppercase">
+                        <th className="py-2.5 pl-4 pr-2.5">Name</th>
+                        <th className="py-2.5 pr-2.5">Sources</th>
+                        <th className="py-2.5 pr-2.5">Status</th>
+                        <th className="py-2.5 pr-2.5 text-right">24h Del / Fail</th>
+                        <th className="py-2.5 pr-4 text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-ds-line-soft">
-                      {enrichedDestinations.map((dest) => {
+                      {visibleDestinations.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="px-5 py-6 text-center text-ds-muted">
+                            No destinations match this filter.
+                          </td>
+                        </tr>
+                      ) : null}
+                      {visibleDestinations.map((dest) => {
                         const isSelected = dest.id === selectedDestId;
+                        const record = destRecordById.get(dest.id);
+                        const scopedIds = record ? sourceIdsOfRecord(record) : undefined;
                         return (
                           <tr
                             key={dest.id}
@@ -280,13 +519,22 @@ function DestinationsInner() {
                               isSelected ? "bg-ds-accent-soft" : "hover:bg-ds-subtle/60"
                             }`}
                           >
-                            <td className="py-3 pl-5 pr-3">
-                              <div className="font-medium text-ds-foreground">{dest.name}</div>
+                            <td className="py-3 pl-4 pr-2.5">
+                              <Link
+                                href={`/destinations/${encodeURIComponent(dest.id)}`}
+                                onClick={(e) => e.stopPropagation()}
+                                className="font-medium text-ds-foreground hover:text-ds-accent hover:underline"
+                              >
+                                {dest.name}
+                              </Link>
                               <div className="text-[0.6875rem] text-ds-muted">
-                                {humanizeDestinationType(dest.type)}
+                                {humanizeDestinationType(dest.type)} · {destinationConnectionLabel(dest.type)}
                               </div>
                             </td>
-                            <td className="py-3 pr-3">
+                            <td className="py-3 pr-2.5" title={sourcesTitle(dest.id)}>
+                              <SourcesCell sourceIds={scopedIds} sourceNameById={sourceNameById} />
+                            </td>
+                            <td className="py-3 pr-2.5">
                               <div className="flex flex-wrap gap-1">
                                 <StatusPill
                                   status={dest.enabled ? "active" : "disabled"}
@@ -299,32 +547,41 @@ function DestinationsInner() {
                                   <StatusPill status="reauth" label="Needs reauth" />
                                 ) : null}
                                 {dest.test_mode ? <Badge tone="warn">Test mode</Badge> : null}
+                                {dest.breaker_state !== "closed" ? (
+                                  <StatusPill status={dest.breaker_state} />
+                                ) : null}
                                 {overview?.dry_run_mode ? (
-                                  <Badge tone="warn">Shadow dry-run</Badge>
+                                  <Badge tone="warn">Shadow</Badge>
                                 ) : null}
                               </div>
                             </td>
-                            <td className="py-3 pr-3">
-                              <StatusPill status={dest.breaker_state} />
+                            <td className="aui-num py-3 pr-2.5 text-right whitespace-nowrap">
+                              <div>
+                                <span className="font-medium text-ds-foreground">
+                                  {formatCount(dest.delivered_24h)}
+                                </span>
+                                <span className="text-ds-dim"> / </span>
+                                <span
+                                  className={
+                                    dest.failed_24h > 0 ? "font-medium text-ds-danger" : "text-ds-muted"
+                                  }
+                                >
+                                  {formatCount(dest.failed_24h)}
+                                </span>
+                              </div>
+                              <div className="text-[0.6875rem] text-ds-muted">
+                                {formatRate(dest.success_rate_24h)}
+                              </div>
                             </td>
-                            <td className="aui-num py-3 pr-3 text-right">
-                              <span className="font-medium text-ds-foreground">
-                                {formatCount(dest.delivered_24h)}
-                              </span>
-                              <span className="text-ds-dim"> / </span>
-                              <span
-                                className={
-                                  dest.failed_24h > 0 ? "font-medium text-ds-danger" : "text-ds-muted"
-                                }
+                            <td className="py-3 pr-4 text-right whitespace-nowrap">
+                              <Link
+                                href={`/destinations/${encodeURIComponent(dest.id)}`}
+                                onClick={(e) => e.stopPropagation()}
+                                className="inline-flex items-center gap-1 font-medium text-ds-accent hover:underline"
                               >
-                                {formatCount(dest.failed_24h)}
-                              </span>
-                            </td>
-                            <td className="aui-num py-3 pr-3 text-right text-ds-muted">
-                              {formatCount(dest.pending)} / {formatCount(dest.blocked_consent_24h)}
-                            </td>
-                            <td className="aui-num py-3 pr-5 text-right font-medium text-ds-foreground">
-                              {formatRate(dest.success_rate_24h)}
+                                <Settings2 className="size-3.5" aria-hidden="true" />
+                                Open
+                              </Link>
                             </td>
                           </tr>
                         );
@@ -347,6 +604,21 @@ function DestinationsInner() {
                 <Activity className="size-4 text-ds-muted" aria-hidden="true" />
               </CardHeader>
               <CardContent className="space-y-5">
+                {selectedDest ? (
+                  <div className="flex flex-wrap gap-2">
+                    <Link href={`/destinations/${encodeURIComponent(selectedDest.id)}`} className={LINK_BUTTON.primary}>
+                      <Settings2 className="size-3.5" aria-hidden="true" />
+                      Configure
+                    </Link>
+                    <Link
+                      href={`/destinations/${encodeURIComponent(selectedDest.id)}?tab=tester`}
+                      className={LINK_BUTTON.secondary}
+                    >
+                      <FlaskConical className="size-3.5" aria-hidden="true" />
+                      Test event
+                    </Link>
+                  </div>
+                ) : null}
                 {healthLoading ? (
                   <p className="text-xs text-ds-muted">Loading 24h health…</p>
                 ) : healthError ? (
@@ -457,7 +729,7 @@ function DestinationsInner() {
       </TabsContent>
 
       {/* Sub-tab 2: Delivery Queue & DLQ */}
-      <TabsContent value="dlq" className="m-0 space-y-4">
+      <TabsContent value="dlq" className="m-0 min-w-0 space-y-4">
         <Card>
           <CardHeader>
             <CardTitle>Delivery queue &amp; dead-letter queue</CardTitle>
@@ -562,7 +834,7 @@ function DestinationsInner() {
       </TabsContent>
 
       {/* Sub-tab 3: Delivery Log */}
-      <TabsContent value="log" className="m-0 space-y-4">
+      <TabsContent value="log" className="m-0 min-w-0 space-y-4">
         <Card>
           <CardHeader>
             <CardTitle>Delivery log</CardTitle>
@@ -660,6 +932,9 @@ function DestinationsInner() {
           </CardContent>
         </Card>
       </TabsContent>
+
+      {/* Portals out of the tab layout. Opens from the header button, the empty state, or ?add=1. */}
+      <AddDestinationModal open={addOpen} onOpenChange={closeAdd} onCreated={onCreated} />
     </Tabs>
   );
 }
