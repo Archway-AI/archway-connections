@@ -470,6 +470,34 @@ describe("growth packs, governance routes and the links attribution loop on Post
     assert.equal(afterErasure.totals.attributed_net_revenue_minor, 0);
   });
 
+  it("a refund that arrives from the engine and from the shopify webhook source counts once", async () => {
+    clock = at("12:10");
+    const secret = "webhook-signing-secret-0123456789abcdef";
+    const source = await t.call("POST", `/admin/v1/workspaces/${w.slug}/sources`, { admin: true, body: { kind: "shopify", name: "shop-webhooks", hmac_secret: secret, default_consent_scope: "analytics" } });
+    assert.equal(source.status, 201, source.text);
+    const send = async (path: string, topic: string, body: Record<string, unknown>, key: string) => {
+      const raw = JSON.stringify(body);
+      const r = await t.call("POST", path, { raw, headers: { "x-shopify-topic": topic, "x-shopify-shop-domain": `${w.slug}.example.com`, "x-shopify-hmac-sha256": signShopifyBody(raw, key), "x-shopify-webhook-id": `wh_${Math.random().toString(36).slice(2)}` } });
+      assert.equal(r.status, 202, r.text);
+      assert.equal(r.json.status, "accepted", r.text);
+    };
+    const before = (await report()).totals;
+    await send("/v1/sources/engine", "orders/paid", {
+      id: "9101", currency: "USD", totalMinor: "5000", processed_at: "2026-12-06T12:00:00Z",
+      note_attributes: [{ name: "__archway_consent", value: "marketing" }, { name: "__archway_cid", value: "v_loop_f" }, { name: "__archway_touches", value: JSON.stringify({ v: 1, items: [{ ts: "2026-12-06T11:00:00Z", dir: 0, lp: "/", us: "qr", um: "print", uc: "spring_drop", ux: "spring-qr" }] }) }],
+    }, w.engineSecret);
+    const refund = { id: "re_9101", order_id: "9101", processed_at: "2026-12-06T12:05:00Z", transactions: [{ kind: "refund", status: "success", amount: "12.00", currency: "USD" }] };
+    await send("/v1/sources/engine", "refunds/create", refund, w.engineSecret);
+    await send(`/v1/sources/webhooks/shopify/${source.json.id}`, "refunds/create", refund, secret);
+    const copies = await t.db.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM events WHERE workspace_id = ${w.workspaceId}::uuid AND event_name = 'refund' AND payload -> 'properties' ->> 'refund_id' = 're_9101'`);
+    assert.equal(copies.rows[0]!.n, 2, "each source stored its own copy of the one refund");
+    const after = (await report()).totals;
+    assert.deepEqual(
+      [after.attributed_orders - before.attributed_orders, after.attributed_gross_revenue_minor - before.attributed_gross_revenue_minor, after.attributed_refunds_minor - before.attributed_refunds_minor, after.attributed_net_revenue_minor - before.attributed_net_revenue_minor],
+      [1, 5000, 1200, 3800],
+    );
+  });
+
   it("the route validates its query and must be mounted before the links module's `/links/:id`", async () => {
     for (const q of ["days=0", "days=366", "days=abc", "currency=US", "currency=EURO"]) assert.equal((await get(`/workspaces/${w.slug}/links/attribution?${q}`)).status, 400, q);
     assert.equal((await get("/workspaces/nope/links/attribution")).status, 404);
