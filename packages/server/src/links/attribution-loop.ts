@@ -18,13 +18,14 @@
 // and among the links that explain it the one that sets the most UTM values, then the oldest, then the lowest code. A link that sets its own code as `utm_content` is never confused
 // with another link or campaign that shares its other values.
 //
-// Money. One verified purchase for each order (the highest trust, then the first received). Refunds of the order in the same currency, one for each event id (the highest trust):
-// the sum of the individual refund amounts, or the largest cumulative refund snapshot, whichever is larger, never more than the purchase. The report is in one currency: the one
-// asked for, else the currency of the most attributed orders (alphabetical on a tie). An order in another currency is counted in `other_currency_orders` and adds no money.
+// Money. One verified purchase for each order (the highest trust, then the first received). Its amount and its refunds follow order-money-sql.ts, which the creator credit
+// report shares: one for each refund, however many sources sent it, and never more than the purchase. The report is in one currency: the one asked for, else the currency
+// of the most attributed orders (alphabetical on a tie). An order in another currency is counted in `other_currency_orders` and adds no money.
 import { sql } from "drizzle-orm";
 import { runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
+import { purchaseMoney, refundCtes } from "../order-money-sql.ts";
 
 export const MAX_REPORT_DAYS = 365;
 export const DEFAULT_REPORT_DAYS = 30;
@@ -135,32 +136,15 @@ export async function linkAttributionReport(deps: Deps, workspaceId: string, q: 
         ORDER BY o.order_id, ta.at DESC, t.n DESC, k.specificity DESC, k.created_at, k.code
       ),
       purchases AS (
-        SELECT DISTINCT ON (c.order_id) c.order_id, c.link_id,
-               CASE WHEN jsonb_typeof(e.payload -> 'properties' -> 'value_minor') = 'number' THEN (e.payload -> 'properties' ->> 'value_minor')::numeric ELSE 0 END AS gross,
-               upper(e.payload -> 'properties' ->> 'currency') AS currency
+        SELECT DISTINCT ON (c.order_id) c.order_id, c.link_id, ${purchaseMoney(sql`e.payload -> 'properties'`)}
         FROM credited c
         JOIN events e ON e.workspace_id = ${ws}::uuid AND e.event_name = 'purchase' AND e.trust >= 2
           AND (e.payload -> 'properties' ->> 'order_id' = c.order_id OR e.event_id = 'purchase_' || c.order_id)
         ORDER BY c.order_id, e.trust DESC, e.received_at, e.id
       ),
-      refund_events AS (
-        SELECT DISTINCT ON (e.event_id) p.order_id,
-               CASE WHEN jsonb_typeof(e.payload -> 'properties' -> 'refund_minor') = 'number' THEN (e.payload -> 'properties' ->> 'refund_minor')::numeric
-                    WHEN e.payload -> 'properties' -> 'cumulative_refund_minor' IS NULL AND jsonb_typeof(e.payload -> 'properties' -> 'value_minor') = 'number' THEN (e.payload -> 'properties' ->> 'value_minor')::numeric
-                    ELSE 0 END AS single,
-               CASE WHEN jsonb_typeof(e.payload -> 'properties' -> 'cumulative_refund_minor') = 'number' THEN (e.payload -> 'properties' ->> 'cumulative_refund_minor')::numeric ELSE 0 END AS cumulative
-        FROM purchases p
-        JOIN events e ON e.workspace_id = ${ws}::uuid AND e.event_name = 'refund' AND e.trust >= 2
-          AND (e.payload -> 'properties' ->> 'order_id' = p.order_id
-               OR (e.payload -> 'properties' ->> 'order_id' IS NULL AND e.event_id = 'refund_' || p.order_id || '_' || (e.payload -> 'properties' ->> 'refund_id')))
-          AND (e.payload -> 'properties' ->> 'currency' IS NULL OR upper(e.payload -> 'properties' ->> 'currency') IS NOT DISTINCT FROM p.currency)
-        ORDER BY e.event_id, e.trust DESC, e.received_at, e.id
-      ),
-      refunds AS (
-        SELECT order_id, GREATEST(sum(single), max(cumulative)) AS amount FROM refund_events GROUP BY order_id
-      )
+      ${refundCtes(ws, sql`purchases`, sql`link_id`)}
       SELECT c.link_id::text AS link_id, p.currency, p.order_id IS NOT NULL AS verified, count(*) AS orders,
-             COALESCE(sum(p.gross), 0) AS gross, COALESCE(sum(LEAST(COALESCE(f.amount, 0), p.gross)), 0) AS refunds
+             COALESCE(sum(p.gross), 0) AS gross, COALESCE(sum(f.amount), 0) AS refunds
       FROM credited c
       LEFT JOIN purchases p ON p.order_id = c.order_id
       LEFT JOIN refunds f ON f.order_id = c.order_id
@@ -209,8 +193,8 @@ export async function linkAttributionReport(deps: Deps, workspaceId: string, q: 
   };
 }
 
-/** The currency of the most verified attributed orders, alphabetical on a tie; null when there is none. */
-function pickCurrency(orders: readonly Aggregate[]): string | null {
+/** The currency of the most orders, alphabetical on a tie; null when there is none. The creator credit report picks its currency the same way. */
+export function pickCurrency(orders: readonly { currency: string | null; orders: string | number }[]): string | null {
   const counts = new Map<string, number>();
   for (const o of orders) if (o.currency) counts.set(o.currency, (counts.get(o.currency) ?? 0) + num(o.orders));
   return [...counts.entries()].sort(([a, x], [b, y]) => y - x || (a < b ? -1 : 1))[0]?.[0] ?? null;

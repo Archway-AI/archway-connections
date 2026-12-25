@@ -9,6 +9,10 @@ const MAX_CODE = 255;
 const MAX_CODES = 20;
 /** An email address, or a phone number with its country code. Tested on at most `MAX_CODE` characters. */
 const CONTACT_DETAIL = /(?:@|%40)[^\s@]+\.[^\s@]|^\+[\d\s().-]{7,}$/i;
+/** An email address anywhere in a text, or a text that is a phone number with its country code. */
+export const hasContactDetail = (text: string): boolean => CONTACT_DETAIL.test(text);
+/** Whether ingest keeps this trimmed code. A creator route registers no other (creators/routes.ts). */
+export const storableCode = (text: string): boolean => text.length > 0 && text.length <= MAX_CODE && !hasContactDetail(text) && !firstUnstorable(text);
 /** The two properties that this file fills. */
 export const DISCOUNT_PROPERTIES = ["coupon", "discount_codes"] as const;
 
@@ -20,7 +24,7 @@ export function discountCodes(order: Record<string, unknown>): { coupon?: string
     const { type, code } = (entry ?? {}) as { type?: unknown; code?: unknown };
     if (type !== "discount_code" || typeof code !== "string") continue;
     const text = code.trim();
-    if (text && text.length <= MAX_CODE && !CONTACT_DETAIL.test(text) && !firstUnstorable(text)) codes.add(text);
+    if (storableCode(text)) codes.add(text);
     if (codes.size === MAX_CODES) break;
   }
   if (codes.size === 0) return {};

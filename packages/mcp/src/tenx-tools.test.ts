@@ -34,9 +34,9 @@ function harness(reply: (call: Call) => Response = () => new Response(JSON.strin
 const base = `http://localhost/admin/v1/workspaces/${WS}`;
 
 describe("10x MCP tools", () => {
-  it("registers 20 tools, each known to the agent pack auditor, with honest annotations", () => {
+  it("registers 21 tools, each known to the agent pack auditor, with honest annotations", () => {
     const tenx = createTenxTools();
-    assert.equal(tenx.size, 20);
+    assert.equal(tenx.size, 21);
     const all = createConnectionsTools();
     for (const [name, tool] of tenx) {
       assert.ok(all.has(name), `${name} is registered`);
@@ -62,6 +62,8 @@ describe("10x MCP tools", () => {
       ["connections_reconciliation_report", {}, "GET", "/reconciliation"],
       ["connections_google_ads_diagnostics", { destination_id: UUID, request_id: "req.123:abc" }, "POST", `/destinations/${UUID}/diagnostics/data-manager`, { request_id: "req.123:abc" }],
       ["connections_links_attribution_report", { days: 60, currency: "EUR" }, "GET", "/links/attribution?days=60&currency=EUR"],
+      ["connections_creator_credit_report", { days: 60, currency: "EUR" }, "GET", "/creator-credit?days=60&currency=EUR"],
+      ["connections_creator_credit_report", {}, "GET", "/creator-credit"],
       ["cdp_journey_lift", { journey_id: UUID, currency: "USD", splitNodeId: "split_a", windowDays: 14, minProfilesPerArm: 50, asOf: "2026-11-30T00:00:00.000Z" }, "GET",
         `/cdp/journeys/${UUID}/lift?currency=USD&splitNodeId=split_a&windowDays=14&minProfilesPerArm=50&asOf=2026-11-30T00%3A00%3A00.000Z`],
       ["cdp_journey_lift", { journey_id: UUID, currency: "JPY" }, "GET", `/cdp/journeys/${UUID}/lift?currency=JPY`],

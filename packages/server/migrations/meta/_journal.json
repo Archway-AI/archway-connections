@@ -176,6 +176,13 @@
       "when": 1798430400000,
       "tag": "0029_frequency_caps_and_stripe_idx",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1798516800000,
+      "tag": "0030_creator_codes",
+      "breakpoints": true
     }
   ]
 }

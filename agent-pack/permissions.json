@@ -22,6 +22,7 @@
     "connections_reconciliation_report",
     "connections_google_ads_diagnostics",
     "connections_links_attribution_report",
+    "connections_creator_credit_report",
     "connections_dry_run_transform",
     "connections_governance_attention",
     "connections_governance_propose",
