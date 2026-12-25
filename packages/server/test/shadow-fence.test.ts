@@ -473,7 +473,7 @@ describe("CDP outbound fences (HttpCampaignsChannelActionPort + sendCohortBatch)
     assert.ok(sink.hits.every((h) => h.headers["authorization"] === undefined));
   });
 
-  it("sendCohortBatch makes 0 DNS lookups and 0 external HTTP calls for all 7 cohort destinations when CONNECTIONS_DRY_RUN_ALL=1", async (ctx) => {
+  it("sendCohortBatch makes 0 DNS lookups and 0 external HTTP calls for every cohort destination when CONNECTIONS_DRY_RUN_ALL=1", async (ctx) => {
     let dnsCalls = 0;
     const dnsMock = ctx.mock.method(dns, "lookup", async () => {
       dnsCalls++;
@@ -489,6 +489,9 @@ describe("CDP outbound fences (HttpCampaignsChannelActionPort + sendCohortBatch)
       meta_custom_audience: { audience_id: "123" },
       google_customer_match: { customer_id: "123", user_list_id: "456" },
       tiktok_custom_audience: { advertiser_id: "123", audience_id: "456" },
+      pinterest_audience: { ad_account_id: "123", customer_list_id: "456" },
+      snapchat_audience: { segment_id: "123" },
+      linkedin_matched_audience: { segment_id: "123" },
       hubspot_list: { list_id: "123" },
       salesforce_campaign: { instance_url: "https://example.my.salesforce.com", campaign_id: "701000000000001" },
       klaviyo_list: { list_id: "123" },

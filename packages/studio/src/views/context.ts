@@ -2,8 +2,9 @@
 
 import type { StudioApiClient } from "../api-client.ts";
 import { StudioApiError } from "../api-client.ts";
-import { el } from "../dom.ts";
+import { downloadText, el } from "../dom.ts";
 import type { Child } from "../dom.ts";
+import type { StudioTab } from "../tabs.ts";
 
 export type Tone = "info" | "ok" | "warn" | "error";
 
@@ -14,6 +15,8 @@ export interface ViewContext {
   readonly fail: (err: unknown, doing: string) => void;
   /** Registers cleanup (timers, listeners) that runs when the operator leaves the view or disconnects. */
   readonly onDispose: (fn: () => void) => void;
+  /** Switches to another tab. The current view is disposed. */
+  readonly open: (tab: StudioTab) => void;
 }
 
 export function errorText(err: unknown, doing: string): string {
@@ -34,7 +37,17 @@ export function errorText(err: unknown, doing: string): string {
 export function cdpDisabledState(): HTMLElement {
   return el("div", { class: "empty" },
     el("h3", undefined, "Optional CDP disabled"),
-    el("p", undefined, "This server runs Connections without the composable CDP. Audiences, lists, journeys and cohort syncs appear here when an operator sets CONNECTIONS_CDP_ENABLED=1."));
+    el("p", undefined, "This server runs Connections without the composable CDP. Audiences, lists, custom objects, suppressions, journeys and cohort syncs appear here when an operator sets CONNECTIONS_CDP_ENABLED=1."));
+}
+
+/** Fetches CSV text and offers it as a download. The text is never shown, so a large export costs nothing on the page. */
+export async function runCsvExport(ctx: ViewContext, doing: string, filename: string, fetchCsv: () => Promise<string>): Promise<void> {
+  try {
+    downloadText(filename, await fetchCsv());
+    ctx.status(`Downloaded ${filename}.`, "ok");
+  } catch (err) {
+    ctx.fail(err, doing);
+  }
 }
 
 export function section(title: string, ...children: Child[]): HTMLElement {

@@ -4,13 +4,14 @@
 
 ## Tools
 
-20 tools, 107 in total. Remote tools call the Admin API and need `CONNECTIONS_URL` and `CONNECTIONS_ADMIN_KEY`. Offline tools need neither.
+21 tools, 110 in total. Remote tools call the Admin API and need `CONNECTIONS_URL` and `CONNECTIONS_ADMIN_KEY`. Offline tools need neither.
 
 | Tool | Route | Kind |
 | --- | --- | --- |
 | `connections_reconciliation_report` | `GET /reconciliation?days&currency` | read |
 | `connections_google_ads_diagnostics` | `POST /destinations/:id/diagnostics/data-manager` `{ request_id }` | read |
 | `connections_links_attribution_report` | `GET /links/attribution?days&currency` | read |
+| `connections_creator_credit_report` | `GET /creator-credit?days&currency` | read |
 | `cdp_journey_lift` | `GET /cdp/journeys/:id/lift?currency&splitNodeId&windowDays&minProfilesPerArm&asOf` | read |
 | `cdp_evaluate_predictive_triggers` | `POST /cdp/triggers/evaluate`, always `dry_run: true` | read |
 | `cdp_preview_warehouse_materialize` | `POST /cdp/audiences/warehouse-materialize` | read |

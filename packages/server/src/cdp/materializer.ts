@@ -14,8 +14,120 @@ import { loadDataGraphSnapshot, materializerLockKey } from "./data-graph.ts";
 import { enrollAudienceTransitions } from "./journey-enroll.ts";
 import type { AudienceTransitions } from "./journey-enroll.ts";
 
-const COHORT_SYSTEM_SOURCE_NAME = "__archway_cdp_cohorts";
+/** The system source that cohort events are ingested through. */
+export const COHORT_SYSTEM_SOURCE_NAME = "__archway_cdp_cohorts";
 const COHORT_INGEST_CHUNK_SIZE = 100;
+
+/**
+ * The consent CTEs that decide the scope of a cohort event: `email_consent`, `analytics_consent` and
+ * `profile_withdrawals`. `$1` is the workspace and `$2` the as-of time. `profileIdsParam` names a `uuid[]` parameter
+ * that restricts every CTE to those profiles; without it they cover the whole workspace.
+ */
+export function cohortConsentCtes(profileIdsParam?: string): string {
+  const only = (column: string) => (profileIdsParam ? `\n           AND ${column} = ANY(${profileIdsParam}::uuid[])` : "");
+  return `email_consent AS (
+         SELECT DISTINCT ON (profile_id) profile_id, status, effective_at, source
+         FROM cdp_effective_consent
+         WHERE workspace_id = $1::uuid
+           AND channel = 'email'
+           AND purpose = 'marketing'
+           AND effective_at <= $2::timestamptz
+           -- An explicit email row stands through a cookie withdrawal; only a grant that cookie consent wrote (v1_consent) ends with the cookie.
+           AND (source <> 'v1_consent' OR status = 'subscribed')${only("profile_id")}
+         ORDER BY profile_id, effective_at DESC
+       ),
+       analytics_consent AS (
+         SELECT DISTINCT ON (profile_id) profile_id, status, effective_at
+         FROM cdp_effective_consent
+         WHERE workspace_id = $1::uuid
+           AND channel = 'analytics'
+           AND purpose = 'analytics'
+           AND effective_at <= $2::timestamptz${only("profile_id")}
+         ORDER BY profile_id, effective_at DESC
+       ),
+       profile_withdrawals AS (
+         SELECT pk.profile_id,
+                max(cw.effective_at) FILTER (WHERE cw.scope IN ('denied', 'unknown', 'analytics')) AS max_marketing_withdrawal_at,
+                max(cw.effective_at) FILTER (WHERE cw.scope IN ('denied', 'unknown')) AS max_analytics_withdrawal_at
+         FROM (
+           SELECT p_pk.profile_id, 'uid:' || lower(p_pk.profile_id::text) AS person_key
+           FROM cdp_profiles p_pk
+           WHERE p_pk.workspace_id = $1::uuid${only("p_pk.profile_id")}
+           UNION ALL
+           SELECT ci.profile_id,
+                  CASE ci.id_type
+                    WHEN 'email_hash' THEN 'em:' || ci.id_value_norm
+                    WHEN 'phone_hash' THEN 'ph:' || ci.id_value_norm
+                    WHEN 'instance_id' THEN 'iid:' || ci.id_value_norm
+                    ELSE 'uid:' || ci.id_value_norm
+                  END AS person_key
+           FROM cdp_identities ci
+           WHERE ci.workspace_id = $1::uuid${only("ci.profile_id")}
+         ) pk
+         JOIN consent_withdrawal_times cw
+           ON cw.workspace_id = $1::uuid
+          AND cw.person_key = pk.person_key
+          AND cw.effective_at <= $2::timestamptz
+          AND cw.scope IN ('denied', 'unknown', 'analytics')
+         GROUP BY pk.profile_id
+       )`;
+}
+
+/** Marketing consent of profile `p2`, joined to `email_consent c` and `profile_withdrawals pw`. */
+export const COHORT_EMAIL_SUBSCRIBED_SQL = `coalesce(
+                  p2.suppressed_at IS NULL
+                  AND coalesce(c.status = 'subscribed', false)
+                  AND (c.source <> 'v1_consent' OR pw.max_marketing_withdrawal_at IS NULL OR pw.max_marketing_withdrawal_at < c.effective_at),
+                  false
+                )`;
+
+/** Analytics consent of profile `p2`, joined to `analytics_consent ac` and `profile_withdrawals pw`. */
+export const COHORT_ANALYTICS_SUBSCRIBED_SQL = `coalesce(
+                  p2.suppressed_at IS NULL
+                  AND coalesce(ac.status = 'subscribed', false)
+                  AND (pw.max_analytics_withdrawal_at IS NULL OR pw.max_analytics_withdrawal_at <= ac.effective_at),
+                  false
+                )`;
+
+/**
+ * The `audience_entered` or `audience_exited` event of one transition. Its scope is marketing with email marketing
+ * consent, else analytics with analytics consent; with neither there is no event.
+ */
+export function cohortTransitionEvent(
+  transition: { readonly entered: boolean; readonly audienceId: string; readonly audienceName: string; readonly profileId: string },
+  consent: { readonly marketing: boolean; readonly analytics: boolean },
+  nowIso: string,
+): Record<string, unknown> | null {
+  const scope = consent.marketing ? "marketing" : consent.analytics ? "analytics" : null;
+  if (!scope) return null;
+  const { entered, audienceId, audienceName, profileId } = transition;
+  return {
+    event_id: `${entered ? "cohort_in" : "cohort_out"}_${audienceId.slice(0, 8)}_${profileId.slice(0, 8)}_${randomUUID().slice(0, 8)}`,
+    type: "track",
+    event_name: entered ? "audience_entered" : "audience_exited",
+    occurred_at: nowIso,
+    identity: { user_id: profileId },
+    consent: { scope },
+    properties: { audience_id: audienceId, audience_name: audienceName },
+  };
+}
+
+/** Queues cohort events in `cdp_cohort_outbox`, in the caller's transaction. `flushCohortOutbox` delivers them. */
+export async function insertCohortOutbox(
+  client: { query: (text: string, values?: unknown[]) => Promise<unknown> },
+  workspaceId: string,
+  nowIso: string,
+  cohortEvents: readonly Record<string, unknown>[],
+): Promise<void> {
+  if (cohortEvents.length === 0) return;
+  await client.query(
+    `INSERT INTO cdp_cohort_outbox (workspace_id, event_id, payload_json, created_at)
+     SELECT $1::uuid, t.eid, t.payload::jsonb, $2::timestamptz
+     FROM unnest($3::text[], $4::text[]) AS t(eid, payload)
+     ON CONFLICT (workspace_id, event_id) DO NOTHING`,
+    [workspaceId, nowIso, cohortEvents.map((e) => String(e.event_id)), cohortEvents.map((e) => JSON.stringify(e))],
+  );
+}
 
 export interface MaterializeResult {
   readonly workspace_id: string;
@@ -83,77 +195,17 @@ export async function materializeWorkspaceCdp(
            AND created_at <= $2::timestamptz
          GROUP BY profile_id
        ),
-       email_consent AS (
-         SELECT DISTINCT ON (profile_id) profile_id, status, effective_at, source
-         FROM cdp_effective_consent
-         WHERE workspace_id = $1::uuid
-           AND channel = 'email'
-           AND purpose = 'marketing'
-           AND effective_at <= $2::timestamptz
-           -- An explicit email row stands through a cookie withdrawal; only a grant that cookie consent wrote (v1_consent) ends with the cookie.
-           AND (source <> 'v1_consent' OR status = 'subscribed')
-         ORDER BY profile_id, effective_at DESC
-       ),
-       analytics_consent AS (
-         SELECT DISTINCT ON (profile_id) profile_id, status, effective_at
-         FROM cdp_effective_consent
-         WHERE workspace_id = $1::uuid
-           AND channel = 'analytics'
-           AND purpose = 'analytics'
-           AND effective_at <= $2::timestamptz
-         ORDER BY profile_id, effective_at DESC
-       ),
-       profile_withdrawals AS (
-         SELECT pk.profile_id,
-                max(cw.effective_at) FILTER (WHERE cw.scope IN ('denied', 'unknown', 'analytics')) AS max_marketing_withdrawal_at,
-                max(cw.effective_at) FILTER (WHERE cw.scope IN ('denied', 'unknown')) AS max_analytics_withdrawal_at
-         FROM (
-           SELECT p_pk.profile_id, 'uid:' || lower(p_pk.profile_id::text) AS person_key
-           FROM cdp_profiles p_pk
-           WHERE p_pk.workspace_id = $1::uuid
-           UNION ALL
-           SELECT ci.profile_id,
-                  CASE ci.id_type
-                    WHEN 'email_hash' THEN 'em:' || ci.id_value_norm
-                    WHEN 'phone_hash' THEN 'ph:' || ci.id_value_norm
-                    WHEN 'instance_id' THEN 'iid:' || ci.id_value_norm
-                    ELSE 'uid:' || ci.id_value_norm
-                  END AS person_key
-           FROM cdp_identities ci
-           WHERE ci.workspace_id = $1::uuid
-         ) pk
-         JOIN consent_withdrawal_times cw
-           ON cw.workspace_id = $1::uuid
-          AND cw.person_key = pk.person_key
-          AND cw.effective_at <= $2::timestamptz
-          AND cw.scope IN ('denied', 'unknown', 'analytics')
-         GROUP BY pk.profile_id
-       ),
+       ${cohortConsentCtes()},
        reconciled AS (
          SELECT p2.profile_id,
-                coalesce(
-                  p2.suppressed_at IS NULL
-                  AND coalesce(c.status = 'subscribed', false)
-                  AND (c.source <> 'v1_consent' OR pw.max_marketing_withdrawal_at IS NULL OR pw.max_marketing_withdrawal_at < c.effective_at),
-                  false
-                ) AS email_subscribed,
-                coalesce(
-                  p2.suppressed_at IS NULL
-                  AND coalesce(ac.status = 'subscribed', false)
-                  AND (pw.max_analytics_withdrawal_at IS NULL OR pw.max_analytics_withdrawal_at <= ac.effective_at),
-                  false
-                ) AS analytics_subscribed,
+                ${COHORT_EMAIL_SUBSCRIBED_SQL} AS email_subscribed,
+                ${COHORT_ANALYTICS_SUBSCRIBED_SQL} AS analytics_subscribed,
                 coalesce(p2.traits_cache, '{}'::jsonb) || jsonb_build_object(
                   'orders_count', coalesce(o.orders_count, 0),
                   'ltv_minor', coalesce(o.ltv_minor, 0),
                   'ltv_90d_minor', coalesce(o.ltv_90d_minor, 0),
                   'orders_30d', coalesce(o.orders_30d, 0),
-                  'email_subscribed', coalesce(
-                    p2.suppressed_at IS NULL
-                    AND coalesce(c.status = 'subscribed', false)
-                    AND (c.source <> 'v1_consent' OR pw.max_marketing_withdrawal_at IS NULL OR pw.max_marketing_withdrawal_at < c.effective_at),
-                    false
-                  )
+                  'email_subscribed', ${COHORT_EMAIL_SUBSCRIBED_SQL}
                 ) AS next_traits_cache
          FROM cdp_profiles p2
          LEFT JOIN order_agg o ON o.profile_id = p2.profile_id
@@ -273,37 +325,15 @@ export async function materializeWorkspaceCdp(
 
       for (const row of diffRes.rows) {
         const pid = String(row.profile_id);
-        if (row.is_now) {
-          audienceEntries += 1;
-          if (emitEvents) {
-            const scope = marketingSubscribed.has(pid) ? "marketing" : analyticsSubscribed.has(pid) ? "analytics" : null;
-            if (!scope) continue;
-            cohortEventsToEmit.push({
-              event_id: `cohort_in_${aud.audienceId.slice(0, 8)}_${pid.slice(0, 8)}_${randomUUID().slice(0, 8)}`,
-              type: "track",
-              event_name: "audience_entered",
-              occurred_at: nowIso,
-              identity: { user_id: pid },
-              consent: { scope },
-              properties: { audience_id: aud.audienceId, audience_name: aud.name },
-            });
-          }
-        } else {
-          audienceExits += 1;
-          if (emitEvents) {
-            const scope = marketingSubscribed.has(pid) ? "marketing" : analyticsSubscribed.has(pid) ? "analytics" : null;
-            if (!scope) continue;
-            cohortEventsToEmit.push({
-              event_id: `cohort_out_${aud.audienceId.slice(0, 8)}_${pid.slice(0, 8)}_${randomUUID().slice(0, 8)}`,
-              type: "track",
-              event_name: "audience_exited",
-              occurred_at: nowIso,
-              identity: { user_id: pid },
-              consent: { scope },
-              properties: { audience_id: aud.audienceId, audience_name: aud.name },
-            });
-          }
-        }
+        if (row.is_now) audienceEntries += 1;
+        else audienceExits += 1;
+        if (!emitEvents) continue;
+        const event = cohortTransitionEvent(
+          { entered: row.is_now, audienceId: aud.audienceId, audienceName: aud.name, profileId: pid },
+          { marketing: marketingSubscribed.has(pid), analytics: analyticsSubscribed.has(pid) },
+          nowIso,
+        );
+        if (event) cohortEventsToEmit.push(event);
       }
     }
 
@@ -318,17 +348,7 @@ export async function materializeWorkspaceCdp(
     const txDb = drizzle(client) as unknown as Db;
     const journeysEnrolled = await enrollAudienceTransitions(txDb, workspaceId, transitions, nowIso);
 
-    if (options.emitCohortEvents && cohortEventsToEmit.length > 0) {
-      const evIds = cohortEventsToEmit.map((e) => String(e.event_id));
-      const evPayloads = cohortEventsToEmit.map((e) => JSON.stringify(e));
-      await client.query(
-        `INSERT INTO cdp_cohort_outbox (workspace_id, event_id, payload_json, created_at)
-         SELECT $1::uuid, t.eid, t.payload::jsonb, $2::timestamptz
-         FROM unnest($3::text[], $4::text[]) AS t(eid, payload)
-         ON CONFLICT (workspace_id, event_id) DO NOTHING`,
-        [workspaceId, nowIso, evIds, evPayloads],
-      );
-    }
+    if (options.emitCohortEvents) await insertCohortOutbox(client, workspaceId, nowIso, cohortEventsToEmit);
 
     return {
       profilesTraitsUpdated,

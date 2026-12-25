@@ -1,8 +1,10 @@
-import { randomUUID } from "node:crypto";
-import { erasurePersonKeyForIdentity, IDENTITY_PRIORITY } from "@archwayai/connections-cdp";
+import { createHmac, randomUUID } from "node:crypto";
+import { erasurePersonKeyForIdentity, IDENTITY_PRIORITY, identityDenylist } from "@archwayai/connections-cdp";
+import { isPoisonIdentityId } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
+import { runWithWorkspaceScope } from "../db/client.ts";
 import { inTransaction } from "../deps.ts";
 import type { Deps } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
@@ -28,6 +30,66 @@ const splitBody = z.strictObject({
   reason: value,
 });
 const pageSize = z.coerce.number().int().min(1).max(250).default(100);
+/** A household's merchant key: the same value an event carries as `properties.household_id`, under the same rules as `linkGroups`. */
+const householdRef = z.string().trim().min(1).max(256).refine(v => !v.includes("\0") && !isPoisonIdentityId(v));
+const householdMemberBody = z.strictObject({ profile_id: z.string().regex(uuidPattern) });
+/** Members a household view lists, oldest link first. `member_count` is always the full count. */
+export const HOUSEHOLD_MEMBERS_LISTED = 100;
+
+type HouseholdView = {
+  household_id: string;
+  external_id: string;
+  created_at: string;
+  member_count: number;
+  members: { profile_id: string; linked_at: string }[];
+};
+
+async function householdView(deps: Deps, workspaceId: string, externalId: string): Promise<HouseholdView | undefined> {
+  const { rows } = await deps.db.execute<HouseholdView>(sql`SELECT h.household_id, h.external_id, h.created_at,
+      (SELECT count(*)::int FROM cdp_household_memberships m WHERE m.workspace_id=h.workspace_id AND m.household_id=h.household_id) AS member_count,
+      coalesce((SELECT jsonb_agg(jsonb_build_object('profile_id', l.profile_id, 'linked_at', l.linked_at) ORDER BY l.linked_at, l.profile_id)
+        FROM (SELECT profile_id, linked_at FROM cdp_household_memberships m
+              WHERE m.workspace_id=h.workspace_id AND m.household_id=h.household_id
+              ORDER BY linked_at, profile_id LIMIT ${HOUSEHOLD_MEMBERS_LISTED}) l), '[]'::jsonb) AS members
+    FROM cdp_households h WHERE h.workspace_id=${workspaceId}::uuid AND h.external_id=${externalId}`);
+  return rows[0];
+}
+
+type HouseholdMutation = { status: 200 | 201 | 400 | 404 | 409 | 410; body: Record<string, unknown> };
+
+/**
+ * Adds or removes one membership under the profile's erasure lock and the household's group lock (the lock `linkGroups` takes for the same key).
+ * Adding creates the household and its identity edge when they do not exist yet, exactly as an event with `properties.household_id` does.
+ */
+async function mutateHouseholdMember(deps: Deps, workspaceId: string, externalId: string, profileId: string, op: "add" | "remove"): Promise<HouseholdMutation> {
+  return runWithWorkspaceScope(workspaceId, () => inTransaction(deps, async tx => {
+    const policy = await loadPolicy(tx, workspaceId);
+    if (!policy.enable_household_graph) return { status: 409, body: { error: "household_graph_disabled" } };
+    await acquireErasureLocks(tx.db, [profileLockKey(workspaceId, profileId), `${workspaceId.toLowerCase()}:group:household:${externalId}`]);
+    if (op === "remove") {
+      const removed = await tx.db.execute(sql`DELETE FROM cdp_household_memberships m USING cdp_households h
+        WHERE h.workspace_id=${workspaceId}::uuid AND h.external_id=${externalId}
+          AND m.workspace_id=h.workspace_id AND m.household_id=h.household_id AND m.profile_id=${profileId}::uuid`);
+      if (!removed.rowCount) return { status: 404, body: { error: "member_not_found" } };
+      return { status: 200, body: (await householdView(tx, workspaceId, externalId))! };
+    }
+    if (identityDenylist(policy).has(externalId.toLowerCase())) return { status: 400, body: { error: "household_id_denylisted" } };
+    if (await isProfileTombstoned(tx.db, workspaceId, profileId)) return { status: 410, body: { error: "profile_erased" } };
+    const profile = await tx.db.execute(sql`SELECT 1 FROM cdp_profiles WHERE workspace_id=${workspaceId}::uuid AND profile_id=${profileId}::uuid`);
+    if (!profile.rowCount) return { status: 404, body: { error: "profile_not_found" } };
+    const provenance = createHmac("sha256", tx.secretKey).update(workspaceId).update("\0admin-household\0").update(externalId).digest("hex");
+    const linked = await tx.db.execute(sql`WITH entity AS (
+      INSERT INTO cdp_households (workspace_id,external_id) VALUES (${workspaceId}::uuid,${externalId})
+      ON CONFLICT (workspace_id,external_id) DO UPDATE SET external_id=EXCLUDED.external_id RETURNING household_id
+    ), edge AS (
+      INSERT INTO cdp_identity_edges (workspace_id,graph_type,profile_id,id_type,id_value_norm,source_event_id)
+      SELECT ${workspaceId}::uuid,'household',household_id,'household_id',${externalId},${provenance} FROM entity
+      ON CONFLICT (workspace_id,graph_type,id_type,id_value_norm) WHERE revoked_at IS NULL DO NOTHING
+    ) INSERT INTO cdp_household_memberships (workspace_id,household_id,profile_id)
+      SELECT ${workspaceId}::uuid,household_id,${profileId}::uuid FROM entity ON CONFLICT DO NOTHING`);
+    return { status: linked.rowCount ? 201 : 200, body: (await householdView(tx, workspaceId, externalId))! };
+  }));
+}
 
 async function splitIdentity(deps: Deps, workspaceId: string, source: string, body: z.infer<typeof splitBody>) {
   const { id_type: idType, id_value_norm: idValueNorm, reason } = body;
@@ -172,5 +234,34 @@ export function mountIdrRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: strin
       jsonb_agg(jsonb_build_object('profile_id',profile_id) ORDER BY profile_id) AS members
       FROM cdp_related.account WHERE workspace_id=${w.id}::uuid AND account_id=${account.data}::uuid GROUP BY account_id,external_id`);
     return rows[0] ? c.json(rows[0]) : c.json({ error: "not_found" }, 404);
+  });
+  // Households are addressed by their merchant key (`:id` is `cdp_households.external_id`), so a member can be added before the household exists.
+  // With `enable_household_graph` off every household route answers 409 `household_graph_disabled`: the request is valid, the workspace's IDR policy refuses it.
+  admin.get("/workspaces/:ws/cdp/households/:id", async c => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const household = householdRef.safeParse(c.req.param("id"));
+    if (!household.success) return c.json({ error: "invalid_household" }, 400);
+    if (!(await loadPolicy(deps, w.id)).enable_household_graph) return c.json({ error: "household_graph_disabled" }, 409);
+    const view = await runWithWorkspaceScope(w.id, () => householdView(deps, w.id, household.data));
+    return view ? c.json(view) : c.json({ error: "not_found" }, 404);
+  });
+  admin.post("/workspaces/:ws/cdp/households/:id/members", async c => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const household = householdRef.safeParse(c.req.param("id"));
+    const body = householdMemberBody.safeParse(await c.req.json().catch(() => null));
+    if (!household.success || !body.success) return c.json({ error: "invalid_household_member" }, 400);
+    const result = await mutateHouseholdMember(deps, w.id, household.data, canonicalUuid(body.data.profile_id), "add");
+    return c.json(result.body, result.status);
+  });
+  admin.delete("/workspaces/:ws/cdp/households/:id/members/:profileId", async c => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const household = householdRef.safeParse(c.req.param("id"));
+    const profile = z.string().regex(uuidPattern).safeParse(c.req.param("profileId"));
+    if (!household.success || !profile.success) return c.json({ error: "invalid_household_member" }, 400);
+    const result = await mutateHouseholdMember(deps, w.id, household.data, canonicalUuid(profile.data), "remove");
+    return c.json(result.body, result.status);
   });
 }

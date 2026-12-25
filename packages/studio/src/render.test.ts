@@ -286,6 +286,9 @@ describe("the page script in a browser-like DOM", () => {
       [`${W}/cdp/lists`]: { lists: [] },
       [`${W}/cdp/audience-syncs`]: [],
       [`${W}/cdp/cohort-outbox`]: { counts: { pending: 0, leased: 0, delivered: 0, dead_letter: 0 }, rows: [] },
+      [`${W}/cdp/objects/types`]: { types: [] },
+      [`${W}/cdp/suppressions`]: { suppressions: [], next_cursor: null },
+      [`${W}/studio/overview`]: { top_event_names: [] },
       [`${W}/cdp/journeys`]: { journeys: [{ journey_id: JOURNEY, name: "Winback", status: "active", updated_at: "2026-01-01T00:00:00Z", latest_version_num: 2, active_runs: 4 }] },
       [`${W}/cdp/journeys/${JOURNEY}/runs`]: { journey_id: JOURNEY, runs: [] },
       [`${W}/cdp/journeys/${JOURNEY}/lift`]: LIFT_WITH_SRM,
@@ -360,7 +363,10 @@ describe("the page script in a browser-like DOM", () => {
       inspector: /Live events[\s\S]*Order trace[\s\S]*Profile Decision API[\s\S]*Source connectors \(preview & replay\)[\s\S]*invoice_paid/,
       destinations: /Ads[\s\S]*circuit open[\s\S]*Reconciliation and signal quality/,
       governance: /Tracking plan[\s\S]*Contract violations[\s\S]*Consent audit[\s\S]*Erasure requests/,
-      audiences: /Audience builder[\s\S]*audience-ir\/1[\s\S]*sync blocked[\s\S]*Static lists[\s\S]*Cohort sync outbox/,
+      audiences: /Audience builder[\s\S]*audience-ir\/1[\s\S]*sync blocked[\s\S]*Static lists[\s\S]*Import profiles from CSV[\s\S]*Cohort syncs[\s\S]*No cohort syncs/,
+      objects: /Custom object types[\s\S]*No custom object types yet/,
+      suppressions: /Suppressions[\s\S]*No suppressions match[\s\S]*Suppress contacts/,
+      metrics: /Event metrics[\s\S]*lower bound[\s\S]*Build segment/,
       journeys: /Journey canvas[\s\S]*30-day virtual clock[\s\S]*Holdout lift \(CUPED · mSPRT · SRM\)[\s\S]*Frequency caps & quiet hours[\s\S]*does not serve frequency caps yet/,
     };
     for (const tab of tabs) {
@@ -372,6 +378,8 @@ describe("the page script in a browser-like DOM", () => {
       assert.equal(tab.getAttribute("aria-selected"), "true");
       assert.equal(all(root, (e) => e.tagName === "IMG").length, 0);
     }
+    tabs.find((t) => t.getAttribute("data-tab") === "journeys")!.fire("click");
+    await settle();
     assert.equal(all(root, (e) => e.tagName === "G" && e.className.startsWith("tile")).length, 13, "the sample journey draws 13 tiles");
 
     const buttonNamed = (label: string, scope: FakeNode = body) => all(scope, (e) => e.tagName === "BUTTON" && e.textContent === label)[0]!;
@@ -462,6 +470,41 @@ describe("the page script in a browser-like DOM", () => {
     assert.match(text(), /Would emit1[\s\S]*nothing ingested|nothing ingested[\s\S]*Would emit1/);
     assert.equal(statusLine.textContent, "");
     assert.equal(all(root, (e) => e.tagName === "IMG").length, 0);
+
+    // Cohort sync create: the form is driven by the adapter table, the body is exactly the strict one, and the secret leaves the DOM.
+    const AUDIENCE = "7a1f0c9e-0000-4000-8000-0000000000aa";
+    answers[`${W}/cdp/audiences`] = { audiences: [{ audience_id: AUDIENCE, name: "VIP", portability_tier: "portable", ir_json: {}, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z", graph_usable: true }] };
+    answers[`POST ${W}/cdp/audience-syncs`] = { sync_id: "s1", audience_id: AUDIENCE, name: "Weekly VIP", destination_type: "klaviyo_list", enabled: true, schedule_minutes: 60, last_synced_at: null, last_generation: 0 };
+    await openTab("audiences");
+    buttonNamed("New cohort sync").fire("click");
+    const card = all(root, (e) => e.tagName === "H3" && e.textContent === "New cohort sync")[0]!.parentNode as FakeElement;
+    const selectWith = (value: string) => all(card, (e) => e.tagName === "SELECT" && all(e, (o) => o.tagName === "OPTION" && o.getAttribute("value") === value).length > 0)[0]!;
+    const inputIn = (label: string) => all(card, (e) => e.tagName === "LABEL" && e.textContent.startsWith(label))[0]!.childNodes.find((n): n is FakeElement => n instanceof FakeElement && n.tagName === "INPUT")!;
+    selectWith(AUDIENCE).value = AUDIENCE;
+    selectWith(AUDIENCE).fire("change");
+    selectWith("klaviyo_list").value = "klaviyo_list";
+    selectWith("klaviyo_list").fire("change");
+    const typeInto = (control: FakeElement, value: string) => {
+      control.value = value;
+      control.fire("input");
+    };
+    typeInto(inputIn("Name"), "Weekly VIP");
+    typeInto(inputIn("List ID"), "L1");
+    typeInto(inputIn("External ID column"), "email");
+    const secret = inputIn("Private API key");
+    assert.equal(secret.getAttribute("type"), "password");
+    assert.equal(secret.getAttribute("autocomplete"), "off");
+    typeInto(secret, "sekret-value");
+    buttonNamed("Create sync").fire("click");
+    await settle();
+    const [created] = sent("/cdp/audience-syncs").filter((r) => r.init.method === "POST");
+    assert.deepEqual(JSON.parse(String(created!.init.body)), {
+      audience_id: AUDIENCE, name: "Weekly VIP", destination_type: "klaviyo_list", config: { list_id: "L1", external_id_field: "email" }, credentials: { token: "sekret-value" }, enabled: true, schedule_minutes: 60,
+    });
+    assert.equal(secret.value, "", "the credential is cleared from the DOM after submit");
+    assert.equal(requests.some((r) => r.url.includes("sekret-value")), false, "no credential in any URL");
+    assert.equal(text().includes("sekret-value"), false);
+    assert.equal(statusLine.textContent, "Created “Weekly VIP”.");
 
     cdpOn = false;
     tabs.find((t) => t.getAttribute("data-tab") === "audiences")!.fire("click");
