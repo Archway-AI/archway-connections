@@ -300,7 +300,11 @@ describe("Wave 4 real-time SSE event stream and 24h hourly metrics", () => {
     ac.abort();
     await reader.cancel().catch(() => {});
 
-    const receivedIds = [...buf.matchAll(/"event_id":"(burst_ev_\d{3})"/g)].map((m) => m[1]!);
+    const receivedIds = buf
+      .split("\n")
+      .filter((line) => line.startsWith("data: "))
+      .map((line) => (JSON.parse(line.slice(6)) as { event_id?: string }).event_id)
+      .filter((id): id is string => typeof id === "string" && id.startsWith("burst_ev_"));
     assert.equal(receivedIds.length, 125, "Expected all 125 burst events delivered with zero duplicates");
     assert.equal(new Set(receivedIds).size, 125);
 
