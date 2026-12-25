@@ -105,6 +105,8 @@ Code: `packages/server/src/links/attribution-loop.ts`, `packages/server/src/link
 
 `GET /workspaces/:ws/links/attribution?days=30&currency=USD` returns a `LinkAttributionReport`.
 
+A second report, [creator credit from discount codes](creator-credit.md), credits an order by the code that the shopper typed. It does not look at links, and this report does not look at codes. One order can be in both, so never add the two.
+
 ### The loop
 
 1. A shopper clicks a short link or scans its QR code. A native app may instead resolve a deferred deep link. The click is recorded as a `link_clicked` event, and the resolve is recorded on the deferred intent.
