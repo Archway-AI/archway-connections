@@ -193,10 +193,26 @@ export async function upsertProfile(
         }
         consentToWrite = filtered;
       }
-      for (const entry of consentToWrite) {
+      if (consentToWrite.length > 0) {
+        const consentIds = consentToWrite.map(() => randomUUID());
+        const channels = consentToWrite.map((entry) => entry.channel);
+        const purposes = consentToWrite.map((entry) => entry.purpose);
+        const statuses = consentToWrite.map((entry) => entry.status);
+        const sources = consentToWrite.map((entry) => entry.source);
+        const evidences = consentToWrite.map((entry) => JSON.stringify(entry.tcpa_evidence ? { tcpa: entry.tcpa_evidence } : {}));
+        const effectiveAts = consentToWrite.map((entry) => entry.effective_at ?? nowIso);
         await tx.db.execute(
           sql`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, evidence, effective_at)
-              VALUES (${randomUUID()}::uuid, ${workspaceId}::uuid, ${profileId}::uuid, ${entry.channel}, ${entry.purpose}, ${entry.status}, ${entry.source}, ${JSON.stringify(entry.tcpa_evidence ? { tcpa: entry.tcpa_evidence } : {})}::jsonb, ${entry.effective_at ?? nowIso}::timestamptz)`,
+              SELECT u.consent_id, ${workspaceId}::uuid, ${profileId}::uuid, u.channel, u.purpose, u.status, u.source, u.evidence, u.effective_at
+              FROM unnest(
+                ${sql.param(consentIds)}::uuid[],
+                ${sql.param(channels)}::text[],
+                ${sql.param(purposes)}::text[],
+                ${sql.param(statuses)}::text[],
+                ${sql.param(sources)}::text[],
+                ${sql.param(evidences)}::jsonb[],
+                ${sql.param(effectiveAts)}::timestamptz[]
+              ) AS u(consent_id, channel, purpose, status, source, evidence, effective_at)`,
         );
       }
       if (consentToWrite.some(entry => entry.purpose === "marketing" && entry.status !== "subscribed"
