@@ -5,7 +5,7 @@ import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { shopifyErasures, shopifyOrderBodies, shopifyShops } from "../db/schema.ts";
-import { eraseAnonymousVisits, eraseBrowserVisits, eraseOrders, erasePerson, eraseWorkspace, linkedOrderIds, type ErasureScope } from "../lifecycle.ts";
+import { discoverBuyerPersonKeysForOrders, eraseAnonymousVisits, eraseBrowserVisits, eraseOrders, erasePerson, eraseWorkspace, linkedOrderIds, type ErasureScope } from "../lifecycle.ts";
 import { ERASURE_SWEEP_DELAY_MS } from "../worker.ts";
 import type { PersonSubject } from "@archwayai/connections-spec";
 import { errorFacts } from "../safe-error.ts";
@@ -88,31 +88,32 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
     return;
   }
   const record = keepScope(job.id);
-  // The request's orders, and the others stored for this customer, with or without the ID.
+  const priorScope = openScope(deps, job.scopeSealed);
+  // The request's orders, any orders saved by an earlier interrupted attempt, and the others stored for this customer.
   const linked = subject.user_id ? await linkedOrderIds(deps, job.workspaceId, subject.user_id) : [];
-  const named = [...new Set([...orderIds, ...linked])];
-  // Kept before anything is deleted: a retry can no longer find these orders.
-  if (record && linked.length) await inTransaction(deps, (tx) => record(tx, { personKeys: [], eventIds: [], orderIds: linked }));
+  const named = [...new Set([...orderIds, ...(priorScope?.orderIds ?? []), ...linked])];
+  // Discover non-browser buyer keys (emails/phones/uids) and checkout IDs from the buyer's orders, checkout events,
+  // and post-retention CDP erasure_hashes BEFORE `eraseOrders` deletes events/graph rows, and persist them in the
+  // sealed scope so a crash mid-redaction never loses them on retry.
+  const discovered = await discoverBuyerPersonKeysForOrders(deps, job.workspaceId, subject, named);
+  const shopifyAliasKeys = subject.user_id && !subject.user_id.startsWith("shopify:") ? [`uid:shopify:${subject.user_id}`] : [];
+  const extraKeys = [
+    ...new Set([
+      ...(priorScope?.personKeys ?? []).filter((k) => !k.startsWith("iid:")),
+      ...discovered.personKeys,
+      ...shopifyAliasKeys,
+    ]),
+  ];
+  if (record && (linked.length > 0 || extraKeys.length > 0)) {
+    await inTransaction(deps, (tx) => record(tx, { personKeys: extraKeys, eventIds: [], orderIds: linked }));
+  }
   // Visits first, while the events that link this buyer's browsers to them still exist.
-  await eraseAnonymousVisits(deps, job.workspaceId, subject, named, record);
+  await eraseAnonymousVisits(deps, job.workspaceId, subject, named, record, extraKeys, discovered.checkoutIds);
   // Orders next: erasing the person removes the rows that name some of them, but not the ones stored without identity.
-  await eraseOrders(deps, job.workspaceId, named, record);
-  if (Object.values(subject).some(Boolean)) {
-    const erased = await erasePerson(deps, job.workspaceId, subject, "shopify:customers/redact", record, { keepOtherPeople: true });
+  await eraseOrders(deps, job.workspaceId, named, record, discovered.checkoutIds);
+  if (Object.values(subject).some(Boolean) || extraKeys.length > 0) {
+    const erased = await erasePerson(deps, job.workspaceId, subject, "shopify:customers/redact", record, { keepOtherPeople: true, extraKeys });
     if (erased.status !== "completed") throw new Error("shopify_customer_erasure_incomplete");
-    // Webhook-only Shopify profiles hold `external_id = shopify:<id>` without bare `customer_id = <id>`, so erase
-    // and tombstone the canonical `shopify:<id>` alias as well.
-    if (subject.user_id && !subject.user_id.startsWith("shopify:")) {
-      const aliasErased = await erasePerson(
-        deps,
-        job.workspaceId,
-        { user_id: `shopify:${subject.user_id}` },
-        "shopify:customers/redact",
-        record,
-        { keepOtherPeople: true },
-      );
-      if (aliasErased.status !== "completed") throw new Error("shopify_customer_erasure_incomplete");
-    }
   }
 }
 

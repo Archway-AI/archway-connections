@@ -303,6 +303,54 @@ describe("PostgreSQL 18 Row Level Security (Step 2 FORCE RLS) and workspace scop
         can_exec_apply_rls: false,
         can_exec_force_rls: false,
       });
+
+      // Verify PR #60-#70 tables (0027, 0029, 0030) are also granted DML to connections_runtime.
+      const newerTables = [
+        "commerce_products",
+        "commerce_product_variants",
+        "cdp_custom_object_types",
+        "cdp_custom_object_records",
+        "cdp_frequency_cap_policies",
+        "cdp_frequency_sends",
+        "creators",
+        "creator_codes",
+      ];
+      for (const tbl of newerTables) {
+        const res = await client.query<{ ok: boolean }>(
+          `SELECT
+             has_table_privilege('connections_runtime', $1, 'SELECT')
+             AND has_table_privilege('connections_runtime', $1, 'INSERT')
+             AND has_table_privilege('connections_runtime', $1, 'UPDATE')
+             AND has_table_privilege('connections_runtime', $1, 'DELETE')
+             AND NOT has_table_privilege('connections_runtime', $1, 'TRUNCATE') AS ok`,
+          [`public.${tbl}`],
+        );
+        assert.equal(res.rows[0]?.ok, true, `connections_runtime missing least-privilege DML on public.${tbl}`);
+      }
+
+      // Regression: running setup-app-role.sql as superuser `postgres` (the documented single-host command)
+      // must set ALTER DEFAULT PRIVILEGES FOR ROLE <database owner>, so future tables created by the
+      // migration owner role automatically grant DML to connections_runtime without a manual re-run.
+      const dbOwner = (
+        await client.query<{ owner: string }>(
+          "SELECT pg_get_userbyid(datdba) AS owner FROM pg_database WHERE datname = current_database()",
+        )
+      ).rows[0]!.owner;
+      await client.query(`SET LOCAL ROLE "${dbOwner}"`);
+      await client.query("CREATE TABLE public._setup_role_future_migration_probe (id uuid PRIMARY KEY)");
+      await client.query("RESET ROLE");
+      const futurePriv = await client.query<{ ok: boolean }>(`
+        SELECT
+          has_table_privilege('connections_runtime', 'public._setup_role_future_migration_probe', 'SELECT')
+          AND has_table_privilege('connections_runtime', 'public._setup_role_future_migration_probe', 'INSERT')
+          AND has_table_privilege('connections_runtime', 'public._setup_role_future_migration_probe', 'UPDATE')
+          AND has_table_privilege('connections_runtime', 'public._setup_role_future_migration_probe', 'DELETE') AS ok
+      `);
+      assert.equal(
+        futurePriv.rows[0]?.ok,
+        true,
+        `future tables created by database owner ${dbOwner} must automatically grant DML to connections_runtime`,
+      );
     } finally {
       await client.query("ROLLBACK");
       client.release();

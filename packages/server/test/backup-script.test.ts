@@ -172,12 +172,20 @@ describe("backup.sh", () => {
     }
 
     const srcDb = await createTestDb({ cdpEnabled: true });
-    const restoreDbName = `connections_backup_restore_${randomBytes(5).toString("hex")}`;
+    const restoreSuffix = randomBytes(5).toString("hex");
+    const restoreDbName = `connections_backup_restore_${restoreSuffix}`;
+    const restoreOwnerRole = `connections_restore_owner_${restoreSuffix}`;
+    const restoreOwnerPass = randomBytes(16).toString("hex");
     const admin = new pg.Client({ connectionString: ADMIN_URL });
     await admin.connect();
-    await admin.query(`CREATE DATABASE ${restoreDbName}`);
+    await admin.query(`CREATE ROLE ${restoreOwnerRole} LOGIN PASSWORD '${restoreOwnerPass}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`);
+    await admin.query(`CREATE DATABASE ${restoreDbName} OWNER ${restoreOwnerRole}`);
     const restoreUrl = new URL(ADMIN_URL);
     restoreUrl.pathname = `/${restoreDbName}`;
+    const restoreOwnerUrl = new URL(ADMIN_URL);
+    restoreOwnerUrl.username = restoreOwnerRole;
+    restoreOwnerUrl.password = restoreOwnerPass;
+    restoreOwnerUrl.pathname = `/${restoreDbName}`;
 
     try {
       // Seed rows across TWO workspaces in core, CDP, and attribution tables.
@@ -207,14 +215,54 @@ describe("backup.sh", () => {
            (uuidv7(), $3, $4, 'bkp_evt_b1', 'purchase', 'track', now(), 1, 'marketing', true, '{"ws":"b"}'::jsonb)`,
         [wsA, srcA, wsB, srcB],
       );
+      const profA = randomUUID();
+      const profB = randomUUID();
       await srcDb.pool.query(
         "INSERT INTO cdp_profiles (workspace_id, profile_id) VALUES ($1, $2), ($3, $4)",
-        [wsA, randomUUID(), wsB, randomUUID()],
+        [wsA, profA, wsB, profB],
       );
       await srcDb.pool.query(
         `INSERT INTO order_attribution (workspace_id, order_id, scope, ordered_at)
          VALUES ($1, 'ord-bkp-a', 'marketing', now()), ($2, 'ord-bkp-b', 'marketing', now())`,
         [wsA, wsB],
+      );
+      // Seed PR #60-#70 FORCE-RLS tables (0027, 0029, 0030) across BOTH workspaces so dump/restore proves every new table.
+      const creatorA = randomUUID();
+      const creatorB = randomUUID();
+      await srcDb.pool.query(
+        "INSERT INTO creators (id, workspace_id, key, name) VALUES ($1, $2, 'ana', 'Ana'), ($3, $4, 'ben', 'Ben')",
+        [creatorA, wsA, creatorB, wsB],
+      );
+      await srcDb.pool.query(
+        "INSERT INTO creator_codes (workspace_id, creator_id, code, starts_at) VALUES ($1, $2, 'ANA10', now()), ($3, $4, 'BEN10', now())",
+        [wsA, creatorA, wsB, creatorB],
+      );
+      await srcDb.pool.query(
+        `INSERT INTO cdp_frequency_cap_policies (workspace_id, policy_json)
+         VALUES ($1, '{"channels":{"email":{"max_per_day":2}}}'::jsonb), ($2, '{"channels":{"sms":{"max_per_day":1}}}'::jsonb)`,
+        [wsA, wsB],
+      );
+      await srcDb.pool.query(
+        `INSERT INTO cdp_frequency_sends (workspace_id, profile_id, channel, transactional, idempotency_key, sent_at)
+         VALUES ($1, $2, 'email', false, 'bkp-send-a', now()), ($3, $4, 'sms', false, 'bkp-send-b', now())`,
+        [wsA, profA, wsB, profB],
+      );
+      await srcDb.pool.query(
+        `INSERT INTO commerce_products (workspace_id, product_id, title, status, currency)
+         VALUES ($1, 'prod-a', 'Mug A', 'active', 'USD'), ($2, 'prod-b', 'Mug B', 'active', 'USD')`,
+        [wsA, wsB],
+      );
+      const objTypeA = randomUUID();
+      const objTypeB = randomUUID();
+      await srcDb.pool.query(
+        `INSERT INTO cdp_custom_object_types (workspace_id, object_type_id, slug, name, fields)
+         VALUES ($1, $2, 'pet', 'Pet', '{}'::jsonb), ($3, $4, 'vehicle', 'Vehicle', '{}'::jsonb)`,
+        [wsA, objTypeA, wsB, objTypeB],
+      );
+      await srcDb.pool.query(
+        `INSERT INTO cdp_custom_object_records (workspace_id, object_type_id, record_id, profile_id, attributes)
+         VALUES ($1, $2, 'rec-a', $3, '{"kind":"dog"}'::jsonb), ($4, $5, 'rec-b', $6, '{"kind":"van"}'::jsonb)`,
+        [wsA, objTypeA, profA, wsB, objTypeB, profB],
       );
 
       // Verify source DB truly enforces FORCE RLS on the non-superuser table owner before running backup.sh.
@@ -236,13 +284,23 @@ describe("backup.sh", () => {
       assert.equal(dumpRun.status, 0, `backup.sh failed:\nstdout: ${dumpRun.stdout}\nstderr: ${dumpRun.stderr}`);
       const dumpFile = join(backupsDir, onlyFile(backupsDir, /^postgres-.*\.dump$/));
 
-      // Restore the custom dump into a brand-new database and assert ALL rows across BOTH workspaces exist.
+      // Restore the custom dump as a non-superuser NOBYPASSRLS DB owner into a brand-new database and assert ALL rows across BOTH workspaces exist.
       const restoreRun = spawnSync(
         join(pgBin, "pg_restore"),
-        ["--no-owner", "--no-privileges", "--exit-on-error", "--dbname", restoreUrl.toString(), dumpFile],
-        { encoding: "utf8" },
+        ["--no-owner", "--no-privileges", "--exit-on-error", "--dbname", restoreOwnerUrl.toString(), dumpFile],
+        { encoding: "utf8", env: { PATH: `${pgBin}:/usr/bin:/bin`, PGOPTIONS: "-c archway.system_scope=1" } },
       );
       assert.equal(restoreRun.status, 0, `pg_restore failed:\n${restoreRun.stderr}`);
+
+      // Verify restored DB enforces FORCE RLS even on the non-superuser DB owner when unscoped.
+      const ownerCheck = new pg.Client({ connectionString: restoreOwnerUrl.toString() });
+      await ownerCheck.connect();
+      try {
+        const unscoped = await ownerCheck.query<{ n: number }>("SELECT count(*)::int AS n FROM events");
+        assert.equal(unscoped.rows[0]?.n, 0, "restored DB owner must fail closed when unscoped under FORCE RLS");
+      } finally {
+        await ownerCheck.end();
+      }
 
       const restored = new pg.Client({ connectionString: restoreUrl.toString() });
       await restored.connect();
@@ -259,18 +317,41 @@ describe("backup.sh", () => {
         const attrRows = await restored.query<{ order_id: string }>("SELECT order_id FROM order_attribution ORDER BY order_id");
         assert.deepEqual(attrRows.rows.map((r) => r.order_id), ["ord-bkp-a", "ord-bkp-b"]);
 
-        // FORCE RLS metadata itself must also be preserved on the restored database!
-        const forcedCheck = await restored.query<{ relforcerowsecurity: boolean }>(
-          `SELECT c.relforcerowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-           WHERE n.nspname = 'public' AND c.relname = 'events'`,
+        const creatorRows = await restored.query<{ key: string }>("SELECT key FROM creators ORDER BY key");
+        assert.deepEqual(creatorRows.rows.map((r) => r.key), ["ana", "ben"]);
+
+        const codeRows = await restored.query<{ code: string }>("SELECT code FROM creator_codes ORDER BY code");
+        assert.deepEqual(codeRows.rows.map((r) => r.code), ["ANA10", "BEN10"]);
+
+        const freqPolicyCount = await restored.query<{ n: number }>("SELECT count(*)::int AS n FROM cdp_frequency_cap_policies");
+        assert.equal(freqPolicyCount.rows[0]?.n, 2);
+
+        const freqSendRows = await restored.query<{ idempotency_key: string }>("SELECT idempotency_key FROM cdp_frequency_sends ORDER BY idempotency_key");
+        assert.deepEqual(freqSendRows.rows.map((r) => r.idempotency_key), ["bkp-send-a", "bkp-send-b"]);
+
+        const prodRows = await restored.query<{ product_id: string }>("SELECT product_id FROM commerce_products ORDER BY product_id");
+        assert.deepEqual(prodRows.rows.map((r) => r.product_id), ["prod-a", "prod-b"]);
+
+        const objRecRows = await restored.query<{ record_id: string }>("SELECT record_id FROM cdp_custom_object_records ORDER BY record_id");
+        assert.deepEqual(objRecRows.rows.map((r) => r.record_id), ["rec-a", "rec-b"]);
+
+        // FORCE RLS metadata itself must also be preserved across ALL core + PR #60-#70 tables on the restored database!
+        const unforced = await restored.query<{ relname: string }>(
+          `SELECT c.relname FROM pg_tables t
+           JOIN pg_class c ON c.relname = t.tablename
+           JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = t.schemaname
+           WHERE t.schemaname = 'public' AND t.tablename <> 'cdp_schema_migrations'
+             AND NOT (c.relrowsecurity AND c.relforcerowsecurity)
+           ORDER BY c.relname`,
         );
-        assert.equal(forcedCheck.rows[0]?.relforcerowsecurity, true);
+        assert.deepEqual(unforced.rows.map((r) => r.relname), []);
       } finally {
         await restored.end();
       }
     } finally {
       await srcDb.drop();
       await admin.query(`DROP DATABASE IF EXISTS ${restoreDbName} WITH (FORCE)`).catch(() => {});
+      await admin.query(`DROP ROLE IF EXISTS ${restoreOwnerRole}`).catch(() => {});
       await admin.end();
     }
   });

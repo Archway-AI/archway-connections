@@ -130,6 +130,7 @@ export async function depsFromEnv(
   const reportKey = authMode.mode === "oidc" ? undefined : env.CONNECTIONS_REPORT_KEY?.trim() || undefined;
   const cdpEnabled = env.CONNECTIONS_CDP_ENABLED === "1" || env.CONNECTIONS_CDP_ENABLED?.toLowerCase() === "true";
   const cdpRealtime = cdpRealtimeFromEnv(env, cdpEnabled);
+  const shopifyAppProfiles = cdpEnabled && flag(env.CONNECTIONS_SHOPIFY_APP_PROFILES);
   const trustProxy = env.TRUST_PROXY === "1" || env.TRUST_PROXY?.toLowerCase() === "true";
   const logSkippedDeliveries = !(env.CONNECTIONS_LOG_SKIPPED_DELIVERIES === "0" || env.CONNECTIONS_LOG_SKIPPED_DELIVERIES?.toLowerCase() === "false");
 
@@ -154,6 +155,7 @@ export async function depsFromEnv(
     ...(consoleOidc !== undefined ? { consoleOidc } : {}),
     ...(consoleOidcOptions !== undefined ? { consoleOidcOptions } : {}),
     ...(cdpRealtime ? { cdpRealtime } : {}),
+    ...(shopifyAppProfiles ? { shopifyAppProfiles: true } : {}),
     cronSecret: env.CRON_SECRET, metrics: new Metrics(), notifier, cdpEnabled, trustProxy, collectorOrigins, ingressGuard, shadowFence, logSkippedDeliveries,
     ...(replayHours ? { engineReplayWindowMs: replayHours * 3600_000 } : {}),
     // With CLICKHOUSE_URL set, an erasure also deletes the person from ClickHouse.
