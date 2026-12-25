@@ -201,6 +201,12 @@ describe("backup.sh", () => {
       ["encoded-nul", "postgresql://connections:pw%00SECRET@127.0.0.1:5432/connections"],
       ["encoded-tab", "postgresql://connections@127.0.0.1:5432/connections?application_name=ops%09prod"],
       ["malformed-query-param", "postgresql://connections@127.0.0.1:5432/connections?sslmode"],
+      ["malformed-pct-hex", "postgresql://connections@127.0.0.1:5432/connections?application_name=ops%ZZ"],
+      ["malformed-pct-short", "postgresql://connections@127.0.0.1:5432/connections?application_name=ops%2"],
+      ["malformed-pct-trailing", "postgresql://connections@127.0.0.1:5432/connections?application_name=ops%"],
+      ["invalid-sslmode", "postgresql://connections@127.0.0.1:5432/connections?sslmode=bogus"],
+      ["invalid-connect-timeout", "postgresql://connections@127.0.0.1:5432/connections?connect_timeout=10s"],
+      ["empty-param-value", "postgresql://connections@127.0.0.1:5432/connections?sslmode="],
     ];
     for (const [label, dsn] of cases) {
       const r = run(`reject-${label}`, { DATABASE_URL: dsn, CLICKHOUSE_URL: "" });

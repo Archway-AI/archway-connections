@@ -1058,3 +1058,231 @@ it("identity graph (N3 legacy phone alias prelock closure): late purchase enrich
   assert.equal((await rows("select 1 from commerce_orders where order_id = '551'")).length, 1);
   assert.equal((await rows("select 1 from cdp_events where event_id = 'refund_551_9551'")).length, 1);
 });
+
+it("identity graph (P1-A Pass-2 crash durability + CDP profile prelock): resumes late-discovered email tombstone and sink delivery after erasePerson or sink failure", async (ctx) => {
+  const { t, pixel, paid, redact, rows } = await setup(ctx, true);
+  const wsId = String((await rows("select id from workspaces"))[0]!.id);
+  const lateEmail = "p1a-late-crash@example.com";
+  const lateEmailHash = createHash("sha256").update(lateEmail).digest("hex");
+
+  // 1. Pass 1: unconsented order 551 with keyed checkout_ref, redacted omitting email.
+  await paid("551", 7001, { checkout_token: "tok-p1a-551" });
+  await redact(7001, ["551"]);
+  assert.deepEqual(await runShopifyErasures(t.deps), { done: 1, failed: 0 });
+
+  // 2. Late pre-redaction browser contact arrives after Pass 1 and projects into CDP.
+  await pixel({
+    event_id: "p1a_late_contact_551",
+    event_name: "checkout_contact_info_submitted",
+    clientId: "browser_p1a_late",
+    occurred_at: ago(30_000),
+    data: { checkout: { token: "tok-p1a-551", email: lateEmail } },
+  });
+  await drain(t.deps);
+  const lateProfileId = String(
+    (await rows("select profile_id from cdp_identities where id_type = 'email_hash' and id_value_norm = $1", [lateEmailHash]))[0]!.profile_id,
+  );
+
+  // 3. Prove sweepLateCheckoutEvents acquires the CDP profile advisory lock BEFORE deleting events,
+  //    AND inject a failure in erasePerson right after sweepLateCheckoutEvents commits (via a temporary trigger on privacy_erasure_tombstones).
+  const pLock = profileLockKey(wsId, lateProfileId);
+  await rows(`
+    create or replace function fail_p1a_tombstone_once() returns trigger as $$
+    begin
+      if new.person_key_hash = '${erasureHashOf(`em:${lateEmailHash}`)}' then
+        raise exception 'injected_p1a_erase_person_failure';
+      end if;
+      return new;
+    end;
+    $$ language plpgsql;
+    drop trigger if exists trg_fail_p1a_tombstone on privacy_erasure_tombstones;
+    create trigger trg_fail_p1a_tombstone before insert on privacy_erasure_tombstones
+      for each row execute function fail_p1a_tombstone_once();
+  `);
+
+  const sinkCalls: Array<{ personKeys: string[]; eventIds: string[]; receivedBefore?: Date }> = [];
+  let failSinkOnce = true;
+  const sweepNow = new Date(Date.now() + 45 * 60_000);
+  const sweepDeps = {
+    ...t.deps,
+    now: () => sweepNow,
+    erasureSinks: [{
+      name: "p1a-sink",
+      erase: async (input: { personKeys: string[]; eventIds: string[]; receivedBefore?: Date }) => {
+        if (failSinkOnce && input.eventIds.includes("p1a_late_contact_551")) {
+          failSinkOnce = false;
+          throw new Error("injected_p1a_final_sink_failure");
+        }
+        sinkCalls.push({ personKeys: [...input.personKeys], eventIds: [...input.eventIds], receivedBefore: input.receivedBefore });
+      },
+    }],
+  };
+
+  // Hold the late profile advisory lock while Pass 2 begins; verify Pass 2 blocks on the profile lock BEFORE deleting the event row!
+  const holder = await t.pool.connect();
+  let firstPass2Promise: Promise<{ done: number; failed: number }> | undefined;
+  try {
+    await holder.query("BEGIN");
+    await holder.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [pLock]);
+    firstPass2Promise = runShopifyErasures(sweepDeps);
+    let blocked = false;
+    for (let i = 0; i < 120; i++) {
+      const waiting = await rows("select 1 from pg_locks where locktype = 'advisory' and not granted and pid <> pg_backend_pid()");
+      if (waiting.length > 0) {
+        blocked = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(blocked, "sweepLateCheckoutEvents must acquire CDP profile advisory lock before event DML");
+    // Taking FOR UPDATE on the event row while holding the profile lock proves sweepLateCheckoutEvents did not lock events first!
+    await holder.query("SELECT id FROM events WHERE workspace_id = $1 AND event_id = 'p1a_late_contact_551' FOR UPDATE", [wsId]);
+    await holder.query("COMMIT");
+  } finally {
+    await holder.query("ROLLBACK").catch(() => {});
+    holder.release();
+  }
+
+  // First Pass-2 attempt deletes p1a_late_contact_551 (after sealing durable scope), then fails inside erasePerson!
+  assert.deepEqual(await firstPass2Promise, { done: 0, failed: 1 });
+  assert.deepEqual(await rows("select 1 from events where event_id = 'p1a_late_contact_551'"), []);
+
+  // Remove the erasePerson failure trigger; second Pass-2 attempt runs erasePerson (writes tombstone!), then fails on final sink call!
+  await rows("drop trigger if exists trg_fail_p1a_tombstone on privacy_erasure_tombstones; drop function if exists fail_p1a_tombstone_once();");
+  const retry1Deps = { ...sweepDeps, now: () => new Date(sweepNow.getTime() + 5 * 60_000) };
+  assert.deepEqual(await runShopifyErasures(retry1Deps), { done: 0, failed: 1 });
+
+  // Third Pass-2 attempt succeeds cleanly and delivers BOTH lateEmail and p1a_late_contact_551 to the sink!
+  const retry2Deps = { ...sweepDeps, now: () => new Date(sweepNow.getTime() + 10 * 60_000) };
+  assert.deepEqual(await runShopifyErasures(retry2Deps), { done: 1, failed: 0 });
+
+  assert.equal(
+    (await rows("select 1 from privacy_erasure_tombstones where person_key_hash = $1", [erasureHashOf(`em:${lateEmailHash}`)])).length,
+    1,
+    "retry after erasePerson failure must still tombstone late-discovered email from durable scope",
+  );
+  assert.deepEqual(await rows("select 1 from cdp_channel_endpoints where address_or_token = $1", [lateEmail]), []);
+  assert.ok(
+    sinkCalls.some((c) => c.eventIds.includes("p1a_late_contact_551") && c.personKeys.includes(`em:${lateEmailHash}`) && c.receivedBefore instanceof Date),
+    `retry after final sink failure must resend late contact event and email with cutoff: ${JSON.stringify(sinkCalls)}`,
+  );
+});
+
+it("identity graph (P1-B empty orderIds email-only redaction): carries discovered server order IDs into Pass 2 and rejects contradictory late order_id", async (ctx) => {
+  const { t, pixel, completed, paid, redact, rows } = await setup(ctx, true);
+  const buyerAEmail = "buyer-a-p1b@example.com";
+  const buyerBEmail = "buyer-b-p1b-innocent@example.com";
+  const buyerBHash = createHash("sha256").update(buyerBEmail).digest("hex");
+
+  // Buyer A order 551 with verified checkout tok-551 (redaction will be email-only with EMPTY orderIds!).
+  await completed("551", { clientId: "browser_a_p1b" });
+  await paid("551", 7001, { email: buyerAEmail });
+  // Buyer B order 772.
+  await completed("772", { clientId: "browser_b_p1b" });
+  await paid("772", 7002, { email: buyerBEmail });
+  await drain(t.deps);
+
+  // Email-only redaction with EMPTY orderIds (`orders_to_redact: []`).
+  await redact(undefined, [], { email: buyerAEmail });
+  const sinkCalls: Array<{ personKeys: string[]; eventIds: string[] }> = [];
+  const sinkDeps = {
+    ...t.deps,
+    erasureSinks: [{
+      name: "p1b-sink",
+      erase: async (input: { personKeys: string[]; eventIds: string[] }) => {
+        sinkCalls.push({ personKeys: [...input.personKeys], eventIds: [...input.eventIds] });
+      },
+    }],
+  };
+  assert.deepEqual(await runShopifyErasures(sinkDeps), { done: 1, failed: 0 });
+
+  // Late pre-cutoff browser contact arrives carrying Buyer A's verified checkout token `tok-551` BUT contradictory order `772` and Buyer B's email!
+  await pixel({
+    event_id: "p1b_contradictory_late_772",
+    event_name: "checkout_contact_info_submitted",
+    clientId: "browser_b_p1b",
+    occurred_at: ago(20_000),
+    data: { checkout: { token: "tok-551", email: buyerBEmail, order: { id: "772" } } },
+  });
+  await drain(t.deps);
+
+  const sweepDeps = { ...sinkDeps, now: () => new Date(Date.now() + 45 * 60_000) };
+  assert.deepEqual(await runShopifyErasures(sweepDeps), { done: 1, failed: 0 });
+
+  // Contradictory contact and Buyer B's identity MUST stay intact, untombstoned, and NEVER sent to sinks!
+  assert.equal((await rows("select 1 from events where event_id = 'p1b_contradictory_late_772'")).length, 1);
+  assert.equal((await rows("select 1 from cdp_channel_endpoints where address_or_token = $1", [buyerBEmail])).length, 1);
+  assert.equal((await rows("select 1 from cdp_identities where id_value_norm = $1", [buyerBHash])).length, 1);
+  assert.deepEqual(
+    await rows("select 1 from privacy_erasure_tombstones where person_key_hash = $1", [erasureHashOf(`em:${buyerBHash}`)]),
+    [],
+  );
+  assert.ok(
+    sinkCalls.every((c) => !c.eventIds.includes("p1b_contradictory_late_772") && !c.personKeys.includes(`em:${buyerBHash}`)),
+    `sink must never receive Buyer B's event or email: ${JSON.stringify(sinkCalls)}`,
+  );
+});
+
+it("identity graph (P1-C Pass-2 cutoff preservation): late contact recovery deletes pre-cutoff contact while preserving newer post-cutoff same-email contact and passing cutoff to sinks", async (ctx) => {
+  const { t, pixel, paid, redact, rows } = await setup(ctx, true);
+  const sharedEmail = "returning-p1c@example.com";
+  const sharedEmailHash = createHash("sha256").update(sharedEmail).digest("hex");
+
+  // 1. Pass 1 at t0: unconsented order 551 with keyed checkout_ref, redacted omitting email.
+  await paid("551", 7001, { checkout_token: "tok-p1c-551" });
+  await redact(7001, ["551"]);
+  const t0 = Date.now() + 1_000;
+  const pass1Deps = { ...t.deps, now: () => new Date(t0) };
+  assert.deepEqual(await runShopifyErasures(pass1Deps), { done: 1, failed: 0 });
+
+  // 2. Late pre-cutoff contact (occurred 30s BEFORE Pass-1 cutoff t0) on checkout tok-p1c-551.
+  await pixel({
+    event_id: "p1c_late_pre_cutoff",
+    event_name: "checkout_contact_info_submitted",
+    clientId: "browser_p1c_old",
+    occurred_at: new Date(t0 - 30_000).toISOString(),
+    data: { checkout: { token: "tok-p1c-551", email: sharedEmail } },
+  });
+  // 3. Newer post-cutoff contact (occurred 2m AFTER Pass-1 cutoff t0) using the SAME email on a DIFFERENT browser and DIFFERENT checkout!
+  await pixel({
+    event_id: "p1c_newer_post_cutoff",
+    event_name: "checkout_contact_info_submitted",
+    clientId: "browser_p1c_new",
+    occurred_at: new Date(t0 + 2 * 60_000).toISOString(),
+    data: { checkout: { token: "tok-p1c-999", email: sharedEmail } },
+  });
+  await drain(t.deps);
+
+  const sinkCalls: Array<{ personKeys: string[]; eventIds: string[]; receivedBefore?: Date }> = [];
+  const sweepDeps = {
+    ...t.deps,
+    now: () => new Date(t0 + 45 * 60_000),
+    erasureSinks: [{
+      name: "p1c-sink",
+      erase: async (input: { personKeys: string[]; eventIds: string[]; receivedBefore?: Date }) => {
+        sinkCalls.push({ personKeys: [...input.personKeys], eventIds: [...input.eventIds], receivedBefore: input.receivedBefore });
+      },
+    }],
+  };
+  assert.deepEqual(await runShopifyErasures(sweepDeps), { done: 1, failed: 0 });
+
+  // Pre-cutoff late contact is deleted from BOTH events and cdp_events.
+  assert.deepEqual(await rows("select 1 from events where event_id = 'p1c_late_pre_cutoff'"), []);
+  assert.deepEqual(await rows("select 1 from cdp_events where event_id = 'p1c_late_pre_cutoff'"), []);
+
+  // Newer post-cutoff contact MUST survive intact in events, cdp_events, and its returning CDP profile!
+  assert.equal((await rows("select 1 from events where event_id = 'p1c_newer_post_cutoff'")).length, 1);
+  assert.equal((await rows("select 1 from cdp_events where event_id = 'p1c_newer_post_cutoff'")).length, 1);
+  assert.equal((await rows("select 1 from cdp_identities where id_type = 'email_hash' and id_value_norm = $1", [sharedEmailHash])).length, 1);
+
+  // Every Pass-2 sink call MUST carry receivedBefore AND must NEVER include the newer post-cutoff event ID!
+  assert.ok(sinkCalls.length >= 1, "Pass 2 must notify sinks");
+  assert.ok(
+    sinkCalls.every((c) => c.receivedBefore instanceof Date && !c.eventIds.includes("p1c_newer_post_cutoff")),
+    `Pass 2 sink calls must all carry receivedBefore and exclude newer event IDs: ${JSON.stringify(sinkCalls)}`,
+  );
+  assert.ok(
+    sinkCalls.some((c) => c.eventIds.includes("p1c_late_pre_cutoff")),
+    `Pass 2 sink calls must include pre-cutoff late event ID: ${JSON.stringify(sinkCalls)}`,
+  );
+});

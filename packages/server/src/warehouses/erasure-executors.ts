@@ -482,7 +482,7 @@ export function createDatabricksErasureSink(opts: DatabricksErasureSinkOptions):
 export type WarehouseErasureDestination = { id: string; type: string; config: unknown; credentialRef?: string | null };
 export type WarehouseErasureOutcome = { ok: boolean; error?: string; receipt?: WarehouseErasureExecutionReceipt };
 export type WorkspaceWarehouseErasureRunnerDeps = WarehouseErasureRuntime & { credentials: CredentialSource };
-export type WorkspaceWarehouseErasureInput = { workspaceId: string; destinations: readonly WarehouseErasureDestination[]; personKeys: string[]; eventIds?: string[]; keepOtherPeople?: boolean };
+export type WorkspaceWarehouseErasureInput = { workspaceId: string; destinations: readonly WarehouseErasureDestination[]; personKeys: string[]; eventIds?: string[]; receivedBefore?: Date; keepOtherPeople?: boolean };
 
 type Executor = { credentialKeys: readonly string[]; create: (opts: ExecutorOptions<z.ZodType>) => ErasureSink };
 
@@ -519,7 +519,7 @@ export function createWorkspaceWarehouseErasureRunner(deps: WorkspaceWarehouseEr
       let receipt: WarehouseErasureExecutionReceipt | undefined;
       try {
         const sink = executor.create({ ...runtime, destinationId: d.id, workspaceId: input.workspaceId, config: d.config, credentials, onReceipt: (r) => { receipt = r; } });
-        await sink.erase({ workspaceId: input.workspaceId, personKeys: input.personKeys, eventIds: input.eventIds ?? [], ...(input.keepOtherPeople ? { keepOtherPeople: true } : {}) });
+        await sink.erase({ workspaceId: input.workspaceId, personKeys: input.personKeys, eventIds: input.eventIds ?? [], ...(input.receivedBefore ? { receivedBefore: input.receivedBefore } : {}), ...(input.keepOtherPeople ? { keepOtherPeople: true } : {}) });
         out[key] = receipt ? { ok: true, receipt } : { ok: false, error: "erasure_failed" };
       } catch (e) {
         out[key] = { ok: false, error: outcomeError(e) };
