@@ -128,11 +128,19 @@ export async function eraseFromClickHouse(ch: ClickHouseTarget, o: { personKeys:
   }
   // Constrain order-number erasure strictly to authenticated server commerce rows (`trust >= 2` and `purchase`/`refund`)
   // so a colliding trust-1 pixel `purchase_observed` row sharing `purchase_<order>` for another buyer is never deleted.
-  // Bound by `occurred_at <= receivedBefore` (not `received_at`) because ClickHouse worker delivery stamps `received_at`
-  // at worker mapping time, which can legitimately land after the redaction cutoff for an in-flight pre-cutoff order.
+  // Match complete mapped `order_id` when present (never splitting on underscores), and for legacy/consent-stripped rows
+  // where `order_id` is empty/null, match exact `purchase_<oid>` or exact `refund_<oid>_<refund_id>` (without truncating
+  // underscores in `<oid>`). Bound by `occurred_at <= receivedBefore` (not `received_at`) because ClickHouse worker delivery
+  // stamps `received_at` at worker mapping time, which can legitimately land after the redaction cutoff for an in-flight
+  // pre-cutoff order.
   const orderCutoff = o.receivedBefore ? ` AND occurred_at <= ${chString(chTime(o.receivedBefore))}` : "";
-  keyClauses.push(...batches([...new Set(o.orderIds ?? [])]).map((b) =>
-    `(trust >= 2 AND event_name IN ('purchase', 'refund') AND (startsWith(event_id, 'purchase_') OR startsWith(event_id, 'refund_')) AND splitByChar('_', event_id)[2] IN (${list(b)})${orderCutoff})`));
+  keyClauses.push(...batches([...new Set(o.orderIds ?? [])]).map((b) => {
+    const orderList = list(b);
+    const purchaseIds = list(b.map((id) => `purchase_${id}`));
+    const refundIdExpr = "JSONExtractString(properties_json, 'refund_id')";
+    const refundMatch = `(startsWith(event_id, 'refund_') AND ((notEmpty(${refundIdExpr}) AND endsWith(event_id, concat('_', ${refundIdExpr})) AND length(event_id) > 8 + length(${refundIdExpr}) AND substring(event_id, 8, greatest(toInt64(length(event_id)) - 8 - toInt64(length(${refundIdExpr})), 0)) IN (${orderList})) OR (empty(${refundIdExpr}) AND arrayStringConcat(arrayPopBack(arrayPopFront(splitByChar('_', event_id))), '_') IN (${orderList}))))`;
+    return `(trust >= 2 AND event_name IN ('purchase', 'refund') AND ((coalesce(order_id, '') != '' AND coalesce(order_id, '') IN (${orderList})) OR (coalesce(order_id, '') = '' AND (event_id IN (${purchaseIds}) OR ${refundMatch})))${orderCutoff})`;
+  }));
   const idCutoff = o.receivedBefore ? ` AND occurred_at <= ${chString(chTime(o.receivedBefore))}` : "";
   const idClauses = batches([...(o.eventIds ?? [])]).map((b) => `event_id IN (${list(b)})${theirs}${idCutoff}`);
   const found = new Set(o.eventIds);

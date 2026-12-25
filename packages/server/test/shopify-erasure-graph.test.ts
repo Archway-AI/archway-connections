@@ -1,13 +1,13 @@
 // A Shopify customer redaction with the identity graph on, with no ClickHouse: what goes, and what another buyer keeps.
 import assert from "node:assert/strict";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { it, type TestContext } from "node:test";
 import type pg from "pg";
 import { insertId as warehouseInsertId, mapClickHouse, mapWarehouseRow, personKeyHash, type EventsRow, type WarehouseEventRow } from "@archwayai/connections-destinations";
 import { legacyPhonePersonKeys, type ArchwayEvent } from "@archwayai/connections-spec";
 import { createApp } from "../src/app.ts";
 import { logConflict } from "../src/cdp/idr.ts";
-import { eraseBrowserVisits, eraseOrders, erasureHashOf, profileLockKey } from "../src/lifecycle.ts";
+import { eraseBrowserVisits, eraseOrders, erasePerson, erasureHashOf, profileLockKey } from "../src/lifecycle.ts";
 import { eraseFromClickHouse } from "../src/sinks/clickhouse-log.ts";
 import { orderRef } from "../src/sources/shopify-order-refs.ts";
 import { runShopifyErasures } from "../src/sources/shopify-shell-erasure.ts";
@@ -2263,13 +2263,14 @@ it("first-pass eraseOrders ClickHouse isolation (P1-2): never emits unguarded ev
   // Postgres preserves Buyer B's colliding trust-1 pixel row.
   assert.equal((await rows("select 1 from events where event_id = 'purchase_551' and trust = 1")).length, 1);
 
-  // ClickHouse MUST have emitted the trust-gated server order DELETE for order 551...
+  // ClickHouse MUST have emitted the trust-gated exact server order DELETE for order 551...
   assert.ok(
-    chDeletes.some((q) => q.includes("trust >= 2 AND event_name IN ('purchase', 'refund')") && q.includes("splitByChar('_', event_id)[2] IN ('551')")),
+    chDeletes.some((q) => q.includes("trust >= 2 AND event_name IN ('purchase', 'refund')") && q.includes("coalesce(order_id, '') IN ('551')") && q.includes("event_id IN ('purchase_551')")),
     `expected trust-gated orderIds DELETE in ${JSON.stringify(chDeletes)}`,
   );
-  // ...and MUST NEVER have emitted an unguarded `event_id IN ('purchase_551')` DELETE that matches Buyer B's trust-1 pixel row!
+  // ...and MUST NEVER have emitted an unguarded `event_id IN ('purchase_551')` DELETE outside the trust-gated clause!
   for (const q of chDeletes) {
+    if (q.includes("trust >= 2 AND event_name IN ('purchase', 'refund')")) continue;
     assert.ok(
       !q.includes("event_id IN ('purchase_551')"),
       `first/second pass must never emit bare event_id IN ('purchase_551') when only server order 551 matched: ${q}`,
@@ -2821,6 +2822,164 @@ it("Pass 2 replays additional same-owner purchases discovered in erasePerson (tw
   assert.equal((await rows("select 1 from events where event_id = 'purchase_772' and trust = 2")).length, 1);
 });
 
+/** Strict ClickHouse `DELETE FROM events WHERE ...` SQL evaluator matching `eraseFromClickHouse` semantics directly against `EventsRow`. */
+function evalChDelete(sqlText: string, row: EventsRow): boolean {
+  const prefix = "DELETE FROM events WHERE ";
+  assert.ok(sqlText.startsWith(prefix), `unexpected ClickHouse statement: ${sqlText}`);
+  const expr = sqlText.slice(prefix.length).trim();
+  let pos = 0;
+  const skipWs = () => { while (pos < expr.length && /\s/.test(expr[pos]!)) pos++; };
+  const peek = (s: string) => expr.startsWith(s, pos);
+  const consume = (s: string) => {
+    skipWs();
+    if (!expr.startsWith(s, pos)) throw new Error(`expected ${s} at ${pos} in ${expr}`);
+    pos += s.length;
+  };
+  const parseString = (): string => {
+    skipWs();
+    if (expr[pos] !== "'") throw new Error(`expected string literal at ${pos} in ${expr}`);
+    pos++;
+    let out = "";
+    while (pos < expr.length) {
+      const ch = expr[pos++]!;
+      if (ch === "\\") { out += expr[pos++] ?? ""; continue; }
+      if (ch === "'") return out;
+      out += ch;
+    }
+    throw new Error(`unterminated string literal in ${expr}`);
+  };
+  const parseStringList = (open: "(" | "[", close: ")" | "]"): string[] => {
+    consume(open);
+    const vals: string[] = [];
+    skipWs();
+    while (pos < expr.length && expr[pos] !== close) {
+      vals.push(parseString());
+      skipWs();
+      if (expr[pos] === ",") { pos++; skipWs(); }
+    }
+    consume(close);
+    return vals;
+  };
+  const rowEventId = String(row.event_id);
+  const rowEventName = String(row.event_name);
+  const rowTrust = Number(row.trust);
+  const rowKeys = (row.person_keys as string[]) ?? [];
+  const rowOccurred = String(row.occurred_at);
+  const rowReceived = String(row.received_at);
+  const rowOrderId = typeof row.order_id === "string" ? row.order_id : "";
+  const rowProps = (() => {
+    try { return JSON.parse(String(row.properties_json ?? "{}")) as Record<string, unknown>; } catch { return {}; }
+  })();
+  const rowRefundId = typeof rowProps.refund_id === "string" ? rowProps.refund_id : "";
+  const parseOr = (): boolean => {
+    let acc = parseAnd();
+    while (true) {
+      skipWs();
+      if (/^OR\b/.test(expr.slice(pos))) { pos += 2; acc = parseAnd() || acc; }
+      else break;
+    }
+    return acc;
+  };
+  const parseAnd = (): boolean => {
+    let acc = parseNot();
+    while (true) {
+      skipWs();
+      if (/^AND\b/.test(expr.slice(pos))) { pos += 3; acc = parseNot() && acc; }
+      else break;
+    }
+    return acc;
+  };
+  const parseNot = (): boolean => {
+    skipWs();
+    if (/^NOT\b/.test(expr.slice(pos))) { pos += 3; return !parseNot(); }
+    return parseAtom();
+  };
+  const parseAtom = (): boolean => {
+    skipWs();
+    if (peek("(")) { consume("("); const v = parseOr(); consume(")"); return v; }
+    if (peek("workspace_id = ")) { consume("workspace_id = "); return String(row.workspace_id) === parseString(); }
+    if (peek("trust >= ")) {
+      consume("trust >= ");
+      skipWs();
+      const m = /^\d+/.exec(expr.slice(pos));
+      if (!m) throw new Error(`expected int at ${pos} in ${expr}`);
+      pos += m[0].length;
+      return rowTrust >= Number(m[0]);
+    }
+    if (peek("event_name IN ")) { consume("event_name IN "); return parseStringList("(", ")").includes(rowEventName); }
+    if (peek("event_id IN ")) { consume("event_id IN "); return parseStringList("(", ")").includes(rowEventId); }
+    if (peek("startsWith(event_id, ")) { consume("startsWith(event_id, "); const p = parseString(); consume(")"); return rowEventId.startsWith(p); }
+    if (peek("coalesce(order_id, '') != ''")) { consume("coalesce(order_id, '') != ''"); return rowOrderId !== ""; }
+    if (peek("coalesce(order_id, '') = ''")) { consume("coalesce(order_id, '') = ''"); return rowOrderId === ""; }
+    if (peek("coalesce(order_id, '') IN ")) { consume("coalesce(order_id, '') IN "); return parseStringList("(", ")").includes(rowOrderId); }
+    if (peek("notEmpty(JSONExtractString(properties_json, 'refund_id'))")) {
+      consume("notEmpty(JSONExtractString(properties_json, 'refund_id'))");
+      return rowRefundId.length > 0;
+    }
+    if (peek("empty(JSONExtractString(properties_json, 'refund_id'))")) {
+      consume("empty(JSONExtractString(properties_json, 'refund_id'))");
+      return rowRefundId.length === 0;
+    }
+    if (peek("endsWith(event_id, concat('_', JSONExtractString(properties_json, 'refund_id')))")) {
+      consume("endsWith(event_id, concat('_', JSONExtractString(properties_json, 'refund_id')))");
+      return rowEventId.endsWith(`_${rowRefundId}`);
+    }
+    if (peek("length(event_id) > 8 + length(JSONExtractString(properties_json, 'refund_id'))")) {
+      consume("length(event_id) > 8 + length(JSONExtractString(properties_json, 'refund_id'))");
+      return Buffer.byteLength(rowEventId, "utf8") > 8 + Buffer.byteLength(rowRefundId, "utf8");
+    }
+    if (peek("substring(event_id, 8, greatest(toInt64(length(event_id)) - 8 - toInt64(length(JSONExtractString(properties_json, 'refund_id'))), 0)) IN ")) {
+      consume("substring(event_id, 8, greatest(toInt64(length(event_id)) - 8 - toInt64(length(JSONExtractString(properties_json, 'refund_id'))), 0)) IN ");
+      const targets = parseStringList("(", ")");
+      const eventBuf = Buffer.from(rowEventId, "utf8");
+      const len = Math.max(eventBuf.length - 8 - Buffer.byteLength(rowRefundId, "utf8"), 0);
+      const extracted = eventBuf.subarray(7, 7 + len).toString("utf8");
+      return targets.includes(extracted);
+    }
+    if (peek("arrayStringConcat(arrayPopBack(arrayPopFront(splitByChar('_', event_id))), '_') IN ")) {
+      consume("arrayStringConcat(arrayPopBack(arrayPopFront(splitByChar('_', event_id))), '_') IN ");
+      const parts = rowEventId.split("_");
+      const middle = parts.length > 2 ? parts.slice(1, -1).join("_") : "";
+      return parseStringList("(", ")").includes(middle);
+    }
+    if (peek("hasAny(person_keys, ")) {
+      consume("hasAny(person_keys, ");
+      const targets = new Set(parseStringList("[", "]"));
+      consume(")");
+      return rowKeys.some((k) => targets.has(k));
+    }
+    if (peek("arrayExists(pk -> NOT startsWith(pk, 'iid:'), person_keys)")) {
+      consume("arrayExists(pk -> NOT startsWith(pk, 'iid:'), person_keys)");
+      return rowKeys.some((k) => !k.startsWith("iid:"));
+    }
+    if (peek("arrayExists(pk -> startsWith(pk, 'uid:') AND trimBoth(substring(pk, 5)) IN ")) {
+      consume("arrayExists(pk -> startsWith(pk, 'uid:') AND trimBoth(substring(pk, 5)) IN ");
+      const targets = new Set(parseStringList("[", "]"));
+      consume(", person_keys)");
+      return rowKeys.some((k) => k.startsWith("uid:") && targets.has(k.slice(4).trim()));
+    }
+    if (peek("arrayExists(pk -> startsWith(pk, 'uid:') AND lower(trimBoth(substring(pk, 5))) IN ")) {
+      consume("arrayExists(pk -> startsWith(pk, 'uid:') AND lower(trimBoth(substring(pk, 5))) IN ");
+      const targets = new Set(parseStringList("[", "]"));
+      consume(", person_keys)");
+      return rowKeys.some((k) => k.startsWith("uid:") && targets.has(k.slice(4).trim().toLowerCase()));
+    }
+    if (peek("arrayExists(pk -> startsWith(pk, 'iid:') AND trimBoth(substring(pk, 5)) IN ")) {
+      consume("arrayExists(pk -> startsWith(pk, 'iid:') AND trimBoth(substring(pk, 5)) IN ");
+      const targets = new Set(parseStringList("[", "]"));
+      consume(", person_keys)");
+      return rowKeys.some((k) => k.startsWith("iid:") && targets.has(k.slice(4).trim()));
+    }
+    if (peek("occurred_at <= ")) { consume("occurred_at <= "); return rowOccurred <= parseString(); }
+    if (peek("received_at <= ")) { consume("received_at <= "); return rowReceived <= parseString(); }
+    throw new Error(`unrecognized ClickHouse predicate at ${pos}: ${expr.slice(pos)}`);
+  };
+  const result = parseOr();
+  skipWs();
+  assert.equal(pos, expr.length, `unparsed trailing SQL: ${expr.slice(pos)}`);
+  return result;
+}
+
 it("ClickHouse Pass 1 and Pass 2 DELETE statements erase delayed in-flight server purchases with independent checkout event IDs while preserving colliding Buyer B pixels and post-cutoff returning orders", async (ctx) => {
   const { t, post, pixel, completed, paid, redact, rows } = await setup(ctx, false);
   const wsId = String((await rows("select id from workspaces"))[0]!.id);
@@ -2938,131 +3097,6 @@ it("ClickHouse Pass 1 and Pass 2 DELETE statements erase delayed in-flight serve
     properties: { ...(storedSrv552.properties ?? {}), order_id: "999" },
   }, t0 + 2 * 60_000 + 1_000);
 
-  // Strict ClickHouse `DELETE FROM events WHERE ...` SQL evaluator matching `eraseFromClickHouse` semantics directly against `EventsRow`.
-  const evalChDelete = (sqlText: string, row: EventsRow): boolean => {
-    const prefix = "DELETE FROM events WHERE ";
-    assert.ok(sqlText.startsWith(prefix), `unexpected ClickHouse statement: ${sqlText}`);
-    const expr = sqlText.slice(prefix.length).trim();
-    let pos = 0;
-    const skipWs = () => { while (pos < expr.length && /\s/.test(expr[pos]!)) pos++; };
-    const peek = (s: string) => expr.startsWith(s, pos);
-    const consume = (s: string) => {
-      skipWs();
-      if (!expr.startsWith(s, pos)) throw new Error(`expected ${s} at ${pos} in ${expr}`);
-      pos += s.length;
-    };
-    const parseString = (): string => {
-      skipWs();
-      if (expr[pos] !== "'") throw new Error(`expected string literal at ${pos} in ${expr}`);
-      pos++;
-      let out = "";
-      while (pos < expr.length) {
-        const ch = expr[pos++]!;
-        if (ch === "\\") { out += expr[pos++] ?? ""; continue; }
-        if (ch === "'") return out;
-        out += ch;
-      }
-      throw new Error(`unterminated string literal in ${expr}`);
-    };
-    const parseStringList = (open: "(" | "[", close: ")" | "]"): string[] => {
-      consume(open);
-      const vals: string[] = [];
-      skipWs();
-      while (pos < expr.length && expr[pos] !== close) {
-        vals.push(parseString());
-        skipWs();
-        if (expr[pos] === ",") { pos++; skipWs(); }
-      }
-      consume(close);
-      return vals;
-    };
-    const rowEventId = String(row.event_id);
-    const rowEventName = String(row.event_name);
-    const rowTrust = Number(row.trust);
-    const rowKeys = (row.person_keys as string[]) ?? [];
-    const rowOccurred = String(row.occurred_at);
-    const rowReceived = String(row.received_at);
-    const parseOr = (): boolean => {
-      let acc = parseAnd();
-      while (true) {
-        skipWs();
-        if (/^OR\b/.test(expr.slice(pos))) { pos += 2; acc = parseAnd() || acc; }
-        else break;
-      }
-      return acc;
-    };
-    const parseAnd = (): boolean => {
-      let acc = parseNot();
-      while (true) {
-        skipWs();
-        if (/^AND\b/.test(expr.slice(pos))) { pos += 3; acc = parseNot() && acc; }
-        else break;
-      }
-      return acc;
-    };
-    const parseNot = (): boolean => {
-      skipWs();
-      if (/^NOT\b/.test(expr.slice(pos))) { pos += 3; return !parseNot(); }
-      return parseAtom();
-    };
-    const parseAtom = (): boolean => {
-      skipWs();
-      if (peek("(")) { consume("("); const v = parseOr(); consume(")"); return v; }
-      if (peek("workspace_id = ")) { consume("workspace_id = "); return String(row.workspace_id) === parseString(); }
-      if (peek("trust >= ")) {
-        consume("trust >= ");
-        skipWs();
-        const m = /^\d+/.exec(expr.slice(pos));
-        if (!m) throw new Error(`expected int at ${pos} in ${expr}`);
-        pos += m[0].length;
-        return rowTrust >= Number(m[0]);
-      }
-      if (peek("event_name IN ")) { consume("event_name IN "); return parseStringList("(", ")").includes(rowEventName); }
-      if (peek("event_id IN ")) { consume("event_id IN "); return parseStringList("(", ")").includes(rowEventId); }
-      if (peek("startsWith(event_id, ")) { consume("startsWith(event_id, "); const p = parseString(); consume(")"); return rowEventId.startsWith(p); }
-      if (peek("splitByChar('_', event_id)[2] IN ")) {
-        consume("splitByChar('_', event_id)[2] IN ");
-        const part = rowEventId.split("_")[1] ?? "";
-        return parseStringList("(", ")").includes(part);
-      }
-      if (peek("hasAny(person_keys, ")) {
-        consume("hasAny(person_keys, ");
-        const targets = new Set(parseStringList("[", "]"));
-        consume(")");
-        return rowKeys.some((k) => targets.has(k));
-      }
-      if (peek("arrayExists(pk -> NOT startsWith(pk, 'iid:'), person_keys)")) {
-        consume("arrayExists(pk -> NOT startsWith(pk, 'iid:'), person_keys)");
-        return rowKeys.some((k) => !k.startsWith("iid:"));
-      }
-      if (peek("arrayExists(pk -> startsWith(pk, 'uid:') AND trimBoth(substring(pk, 5)) IN ")) {
-        consume("arrayExists(pk -> startsWith(pk, 'uid:') AND trimBoth(substring(pk, 5)) IN ");
-        const targets = new Set(parseStringList("[", "]"));
-        consume(", person_keys)");
-        return rowKeys.some((k) => k.startsWith("uid:") && targets.has(k.slice(4).trim()));
-      }
-      if (peek("arrayExists(pk -> startsWith(pk, 'uid:') AND lower(trimBoth(substring(pk, 5))) IN ")) {
-        consume("arrayExists(pk -> startsWith(pk, 'uid:') AND lower(trimBoth(substring(pk, 5))) IN ");
-        const targets = new Set(parseStringList("[", "]"));
-        consume(", person_keys)");
-        return rowKeys.some((k) => k.startsWith("uid:") && targets.has(k.slice(4).trim().toLowerCase()));
-      }
-      if (peek("arrayExists(pk -> startsWith(pk, 'iid:') AND trimBoth(substring(pk, 5)) IN ")) {
-        consume("arrayExists(pk -> startsWith(pk, 'iid:') AND trimBoth(substring(pk, 5)) IN ");
-        const targets = new Set(parseStringList("[", "]"));
-        consume(", person_keys)");
-        return rowKeys.some((k) => k.startsWith("iid:") && targets.has(k.slice(4).trim()));
-      }
-      if (peek("occurred_at <= ")) { consume("occurred_at <= "); return rowOccurred <= parseString(); }
-      if (peek("received_at <= ")) { consume("received_at <= "); return rowReceived <= parseString(); }
-      throw new Error(`unrecognized ClickHouse predicate at ${pos}: ${expr.slice(pos)}`);
-    };
-    const result = parseOr();
-    skipWs();
-    assert.equal(pos, expr.length, `unparsed trailing SQL: ${expr.slice(pos)}`);
-    return result;
-  };
-
   // Order-only redaction listing ONLY order 551 (empty customer identity, orders_to_redact: ["551"]).
   await redact(undefined, ["551"]);
   const credentials = {
@@ -3177,4 +3211,295 @@ it("ClickHouse Pass 1 and Pass 2 DELETE statements erase delayed in-flight serve
     true,
     "Pass 2 ClickHouse must delete delayed independent checkout_started_552 on browser_ch_2",
   );
+});
+
+it("ClickHouse and Postgres exact order-ID matching handles underscore order IDs without over-deleting another buyer (552 vs 552_ext) or missing delayed 552_ext erasures", async (ctx) => {
+  const { t, rows } = await setup(ctx, true);
+  const shopDomain = "underscore-engine.myshopify.com";
+  const wsRes = await t.call("POST", "/admin/v1/workspaces", {
+    admin: true,
+    body: { slug: "underscore-engine", name: "Underscore Engine", shop_domain: shopDomain },
+  });
+  assert.equal(wsRes.status, 201, wsRes.text);
+  const wsId = String((wsRes.json as { id: string }).id);
+  const slug = "underscore-engine";
+  const hmacSecret = "engine-underscore-order-secret-0123456789";
+
+  // Configure an engine source + BigQuery, Snowflake, Databricks destinations on the workspace.
+  const srcRes = await t.call("POST", `/admin/v1/workspaces/${slug}/sources`, {
+    admin: true,
+    body: { kind: "engine", name: "engine-underscore", hmac_secret: hmacSecret },
+  });
+  assert.equal(srcRes.status, 201, srcRes.text);
+  await rows(
+    `insert into destinations (workspace_id, type, name, enabled, config)
+     values
+       ($1::uuid, 'bigquery_sink', 'bq-us', true, '{"projectId":"acme-analytics","datasetId":"archway","tableId":"events"}'::jsonb),
+       ($1::uuid, 'snowflake_sink', 'sf-us', true, '{"account":"acme-xy12345","database":"ANALYTICS","schema":"ARCHWAY","table":"EVENTS","warehouse":"COMPUTE_WH"}'::jsonb),
+       ($1::uuid, 'databricks_sink', 'dbx-us', true, '{"host":"https://dbc-12345678-9abc.cloud.databricks.com","warehouseId":"1234567890abcdef","catalog":"main","schema":"archway","table":"events"}'::jsonb)`,
+    [wsId],
+  );
+
+  const sendEngine = async (topic: string, bodyObj: Record<string, unknown>) => {
+    const raw = JSON.stringify(bodyObj);
+    const sig = createHmac("sha256", hmacSecret).update(raw, "utf8").digest("base64");
+    const res = await t.app.request("/v1/sources/engine", {
+      method: "POST",
+      body: raw,
+      headers: {
+        "content-type": "application/json",
+        "x-shopify-topic": topic,
+        "x-shopify-shop-domain": shopDomain,
+        "x-shopify-hmac-sha256": sig,
+      },
+    });
+    assert.equal(res.status, 202, await res.clone().text());
+  };
+
+  const nowMs = Date.now();
+  const t0 = nowMs + 1_000;
+  const processedAt = new Date(nowMs - 30_000).toISOString();
+  const refundAt = new Date(nowMs - 20_000).toISOString();
+  const consentedBlock = { consent_scope: "marketing" };
+
+  // Three independent buyers via real signed engine ingestion:
+  // Buyer A: order "552" (purchase_552 + refund_552_901)
+  await sendEngine("orders/paid", {
+    id: "552",
+    email: "underscore-buyer-a@example.com",
+    currency: "USD",
+    total_price: "25.00",
+    processed_at: processedAt,
+    customer: { id: "cust_a_552" },
+    line_items: [],
+    archway: consentedBlock,
+  });
+  await sendEngine("refunds/create", {
+    order_id: "552",
+    refund_id: "901",
+    currency: "USD",
+    amountMinor: 500,
+    processed_at: refundAt,
+    customer: { id: "cust_a_552" },
+    archway: consentedBlock,
+  });
+
+  // Buyer B (UNRELATED): underscore order "552_ext" (purchase_552_ext + refund_552_ext_902 + underscore refund_id re_902)
+  await sendEngine("orders/paid", {
+    id: "552_ext",
+    email: "underscore-buyer-b@example.com",
+    currency: "USD",
+    total_price: "40.00",
+    processed_at: processedAt,
+    customer: { id: "cust_b_552_ext" },
+    line_items: [],
+    archway: consentedBlock,
+  });
+  await sendEngine("refunds/create", {
+    order_id: "552_ext",
+    refund_id: "902",
+    currency: "USD",
+    amountMinor: 700,
+    processed_at: refundAt,
+    customer: { id: "cust_b_552_ext" },
+    archway: consentedBlock,
+  });
+  await sendEngine("refunds/create", {
+    order_id: "552_ext",
+    refund_id: "re_902",
+    currency: "USD",
+    amountMinor: 300,
+    processed_at: refundAt,
+    customer: { id: "cust_b_552_ext" },
+    archway: consentedBlock,
+  });
+
+  // Buyer C (control): order "772"
+  await sendEngine("orders/paid", {
+    id: "772",
+    email: "underscore-buyer-c@example.com",
+    currency: "USD",
+    total_price: "60.00",
+    processed_at: processedAt,
+    customer: { id: "cust_c_772" },
+    line_items: [],
+    archway: consentedBlock,
+  });
+
+  const payloadOf = async (eventId: string) =>
+    (await rows("select payload from events where workspace_id = $1::uuid and event_id = $2", [wsId, eventId]))[0]!.payload as ArchwayEvent;
+
+  const mapCh = (event: ArchwayEvent, workerNowMs: number): EventsRow => {
+    const res = mapClickHouse(event, { config: { database: "connections", table: "events" }, testMode: false, now: new Date(workerNowMs) });
+    assert.equal(res.kind, "item");
+    return res.item as EventsRow;
+  };
+  const mapWh = (event: ArchwayEvent, receivedAtMs: number): WarehouseEventRow => {
+    const res = mapWarehouseRow(event, new Date(receivedAtMs));
+    assert.equal(res.kind, "item");
+    return res.item as WarehouseEventRow;
+  };
+
+  const evA552 = await payloadOf("purchase_552");
+  const evARefund552 = await payloadOf("refund_552_901");
+  const evB552Ext = await payloadOf("purchase_552_ext");
+  const evBRefund552Ext = await payloadOf("refund_552_ext_902");
+  const evBRefund552ExtUnderscore = await payloadOf("refund_552_ext_re_902");
+  const evC772 = await payloadOf("purchase_772");
+
+  // Map ClickHouse rows (both normal mapped rows with `order_id` populated AND legacy/consent-stripped rows with `order_id = null`!).
+  const chA552 = mapCh(evA552, t0 + 1_000);
+  const chA552Legacy: EventsRow = { ...chA552, order_id: null, person_keys: [] };
+  const chARefund552 = mapCh(evARefund552, t0 + 1_000);
+  const chARefund552Legacy: EventsRow = { ...chARefund552, order_id: null, person_keys: [], properties_json: "{}" };
+
+  const chB552Ext = mapCh(evB552Ext, t0 + 1_000);
+  const chB552ExtLegacy: EventsRow = { ...chB552Ext, order_id: null, person_keys: [] };
+  const chBRefund552Ext = mapCh(evBRefund552Ext, t0 + 1_000);
+  const chBRefund552ExtLegacy: EventsRow = { ...chBRefund552Ext, order_id: null, person_keys: [], properties_json: "{}" };
+  const chBRefund552ExtRe = mapCh(evBRefund552ExtUnderscore, t0 + 1_000);
+  const chBRefund552ExtReLegacyWithProp: EventsRow = { ...chBRefund552ExtRe, order_id: null, person_keys: [] };
+
+  const chC772 = mapCh(evC772, nowMs - 10_000);
+  const chReturningPostCutoff = mapCh({
+    ...evB552Ext,
+    event_id: "purchase_999_ext",
+    occurred_at: new Date(t0 + 2 * 60_000).toISOString(),
+    properties: { ...(evB552Ext.properties ?? {}), order_id: "999_ext" },
+  }, t0 + 2 * 60_000 + 1_000);
+
+  const whB552Ext = mapWh(evB552Ext, t0 + 1_000);
+  const whBRefund552Ext = mapWh(evBRefund552Ext, t0 + 1_000);
+  const whC772 = mapWh(evC772, nowMs - 10_000);
+
+  const credentials = {
+    get: async (r: { type: string }): Promise<Record<string, string>> => ({
+      bigquery_sink: { access_token: "ya29.us_bq_0123456789" },
+      snowflake_sink: { programmatic_access_token: "sf_us_pat_0123456789" },
+      databricks_sink: { personal_access_token: "dapi_us_0123456789" },
+    } as Record<string, Record<string, string>>)[r.type] ?? {},
+  };
+
+  // --- (a) OVER-DELETION CHECK: Erase Buyer A ("552") via admin erasure endpoint ---
+  const chDeletesA: string[] = [];
+  const chFetchA = (async (_input: string | URL | Request, init?: RequestInit) => {
+    const q = String(init?.body ?? "");
+    if (q.startsWith("DELETE FROM events")) chDeletesA.push(q);
+    if (q.startsWith("SELECT count()")) return new Response("0\n", { status: 200 });
+    return new Response("", { status: 200 });
+  }) as typeof globalThis.fetch;
+  const whFetchNoop = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.startsWith("https://bigquery.googleapis.com/")) return new Response(JSON.stringify({ jobComplete: true, jobReference: { jobId: "job_us_a" }, numDmlAffectedRows: "2" }), { status: 200 });
+    if (url.startsWith("https://acme-xy12345.snowflakecomputing.com/")) return new Response(JSON.stringify({ statementHandle: "01b2-us-a", stats: { numRowsDeleted: 2 } }), { status: 200 });
+    if (url.startsWith("https://dbc-12345678-9abc.cloud.databricks.com")) return new Response(JSON.stringify({ statement_id: "01ef-us-a", status: { state: "SUCCEEDED" }, result: { data_array: [["2"]] } }), { status: 200 });
+    throw new Error(`unexpected ${url}`);
+  }) as typeof globalThis.fetch;
+
+  const adminApp = createApp({
+    ...t.deps,
+    autoWarehouseErasure: true,
+    credentials,
+    fetch: whFetchNoop,
+    now: () => new Date(t0),
+    erasureSinks: [{
+      name: "clickhouse",
+      erase: async (input: Parameters<typeof eraseFromClickHouse>[1]) => {
+        await eraseFromClickHouse({ url: "http://127.0.0.1:8123", database: "connections", fetch: chFetchA }, { ...input, purge: false });
+      },
+    }],
+  });
+  const eraseARes = await adminApp.request(`/admin/v1/workspaces/${slug}/erasures`, {
+    method: "POST",
+    body: JSON.stringify({ email: "underscore-buyer-a@example.com" }),
+    headers: { "content-type": "application/json", authorization: `Bearer ${t.deps.adminKey}` },
+  });
+  assert.equal(eraseARes.status, 200, await eraseARes.clone().text());
+  assert.equal(((await eraseARes.json()) as { status: string }).status, "completed");
+
+  // Postgres deleted Buyer A (552) and preserved ALL of Buyer B (552_ext) and Buyer C (772)!
+  assert.equal((await rows("select 1 from events where workspace_id = $1::uuid and event_id in ('purchase_552', 'refund_552_901')", [wsId])).length, 0);
+  assert.equal((await rows("select 1 from events where workspace_id = $1::uuid and event_id in ('purchase_552_ext', 'refund_552_ext_902', 'refund_552_ext_re_902')", [wsId])).length, 3);
+  assert.equal((await rows("select 1 from events where workspace_id = $1::uuid and event_id = 'purchase_772'", [wsId])).length, 1);
+
+  const deletedByA = (row: EventsRow) => chDeletesA.some((stmt) => evalChDelete(stmt, row));
+  assert.equal(deletedByA(chA552), true, "erasing Buyer A must delete mapped purchase_552 in ClickHouse");
+  assert.equal(deletedByA(chA552Legacy), true, "erasing Buyer A must delete legacy null-order_id purchase_552 in ClickHouse");
+  assert.equal(deletedByA(chARefund552), true, "erasing Buyer A must delete mapped refund_552_901 in ClickHouse");
+  assert.equal(deletedByA(chARefund552Legacy), true, "erasing Buyer A must delete legacy null-order_id refund_552_901 in ClickHouse");
+
+  assert.equal(deletedByA(chB552Ext), false, "erasing Buyer A (552) MUST NOT delete unrelated Buyer B mapped purchase_552_ext");
+  assert.equal(deletedByA(chB552ExtLegacy), false, "erasing Buyer A (552) MUST NOT delete unrelated Buyer B legacy purchase_552_ext");
+  assert.equal(deletedByA(chBRefund552Ext), false, "erasing Buyer A (552) MUST NOT delete unrelated Buyer B mapped refund_552_ext_902");
+  assert.equal(deletedByA(chBRefund552ExtLegacy), false, "erasing Buyer A (552) MUST NOT delete unrelated Buyer B legacy refund_552_ext_902");
+  assert.equal(deletedByA(chBRefund552ExtRe), false, "erasing Buyer A (552) MUST NOT delete unrelated Buyer B mapped refund_552_ext_re_902");
+  assert.equal(deletedByA(chBRefund552ExtReLegacyWithProp), false, "erasing Buyer A (552) MUST NOT delete unrelated Buyer B legacy refund_552_ext_re_902");
+  assert.equal(deletedByA(chC772), false, "erasing Buyer A (552) MUST NOT delete control Buyer C purchase_772");
+
+  // --- (b) UNDER-DELETION CHECK: Erase Buyer B ("552_ext") with cutoff = t0 while ClickHouse rows have received_at = t0 + 1s ---
+  const chDeletesB: string[] = [];
+  const whCallsB: { bq: Record<string, unknown>[]; sf: Record<string, unknown>[]; dbx: Record<string, unknown>[] } = { bq: [], sf: [], dbx: [] };
+  const chFetchB = (async (_input: string | URL | Request, init?: RequestInit) => {
+    const q = String(init?.body ?? "");
+    if (q.startsWith("DELETE FROM events")) chDeletesB.push(q);
+    if (q.startsWith("SELECT count()")) return new Response("0\n", { status: 200 });
+    return new Response("", { status: 200 });
+  }) as typeof globalThis.fetch;
+  const whFetchB = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    if (url.startsWith("https://bigquery.googleapis.com/")) { whCallsB.bq.push(body); return new Response(JSON.stringify({ jobComplete: true, jobReference: { jobId: "job_us_b" }, numDmlAffectedRows: "3" }), { status: 200 }); }
+    if (url.startsWith("https://acme-xy12345.snowflakecomputing.com/")) { whCallsB.sf.push(body); return new Response(JSON.stringify({ statementHandle: "01b2-us-b", stats: { numRowsDeleted: 3 } }), { status: 200 }); }
+    if (url.startsWith("https://dbc-12345678-9abc.cloud.databricks.com")) { whCallsB.dbx.push(body); return new Response(JSON.stringify({ statement_id: "01ef-us-b", status: { state: "SUCCEEDED" }, result: { data_array: [["3"]] } }), { status: 200 }); }
+    throw new Error(`unexpected ${url}`);
+  }) as typeof globalThis.fetch;
+
+  const eraseBResult = await erasePerson(
+    {
+      ...t.deps,
+      autoWarehouseErasure: true,
+      credentials,
+      fetch: whFetchB,
+      now: () => new Date(t0),
+      erasureSinks: [{
+        name: "clickhouse",
+        erase: async (input: Parameters<typeof eraseFromClickHouse>[1]) => {
+          await eraseFromClickHouse({ url: "http://127.0.0.1:8123", database: "connections", fetch: chFetchB }, { ...input, purge: false });
+        },
+      }],
+    },
+    wsId,
+    { email: "underscore-buyer-b@example.com" },
+    "underscore-under-deletion-test",
+    undefined,
+    { keepOtherPeople: true, before: new Date(t0) },
+  );
+  assert.equal(eraseBResult.status, "completed");
+
+  const deletedByB = (row: EventsRow) => chDeletesB.some((stmt) => evalChDelete(stmt, row));
+  assert.equal(deletedByB(chB552Ext), true, "erasing delayed 552_ext MUST delete mapped purchase_552_ext in ClickHouse");
+  assert.equal(deletedByB(chB552ExtLegacy), true, "erasing delayed 552_ext MUST delete legacy null-order_id purchase_552_ext in ClickHouse");
+  assert.equal(deletedByB(chBRefund552Ext), true, "erasing delayed 552_ext MUST delete mapped refund_552_ext_902 in ClickHouse");
+  assert.equal(deletedByB(chBRefund552ExtLegacy), true, "erasing delayed 552_ext MUST delete legacy null-order_id refund_552_ext_902 in ClickHouse");
+  assert.equal(deletedByB(chBRefund552ExtRe), true, "erasing delayed 552_ext MUST delete mapped refund_552_ext_re_902 in ClickHouse");
+  assert.equal(deletedByB(chBRefund552ExtReLegacyWithProp), true, "erasing delayed 552_ext MUST delete legacy refund_552_ext_re_902 (with refund_id prop) in ClickHouse");
+  assert.equal(deletedByB(chA552), false, "erasing 552_ext MUST NOT match order 552");
+  assert.equal(deletedByB(chA552Legacy), false, "erasing 552_ext MUST NOT match legacy order 552");
+  assert.equal(deletedByB(chC772), false, "erasing 552_ext MUST NOT match order 772");
+  assert.equal(deletedByB(chReturningPostCutoff), false, "erasing 552_ext MUST preserve post-cutoff returning order 999_ext");
+
+  // BigQuery, Snowflake, and Databricks ALSO target both delayed 552_ext purchase and refund while preserving 772!
+  const bqBParams = whCallsB.bq[0]!.queryParameters as Array<{ name: string; parameterValue: { arrayValues?: Array<{ value: string }> } }>;
+  const bqBServerIds = new Set(bqBParams.find((p) => p.name === "server_insert_ids")?.parameterValue.arrayValues?.map((v) => v.value) ?? []);
+  assert.ok(bqBServerIds.has(whB552Ext.insert_id) && bqBServerIds.has(whBRefund552Ext.insert_id) && !bqBServerIds.has(whC772.insert_id));
+  const sfB = whCallsB.sf[0]!.bindings as Record<string, { value: string }>;
+  const sfBServerIds = new Set<string>(JSON.parse(sfB["5"]!.value) as string[]);
+  assert.ok(sfBServerIds.has(whB552Ext.insert_id) && sfBServerIds.has(whBRefund552Ext.insert_id) && !sfBServerIds.has(whC772.insert_id));
+  const dbxBParams = whCallsB.dbx[0]!.parameters as Array<{ name: string; value: string }>;
+  const dbxBServerIds = new Set<string>(JSON.parse(dbxBParams.find((p) => p.name === "server_insert_ids")!.value) as string[]);
+  assert.ok(dbxBServerIds.has(whB552Ext.insert_id) && dbxBServerIds.has(whBRefund552Ext.insert_id) && !dbxBServerIds.has(whC772.insert_id));
+
+  // Postgres deleted Buyer B's 552_ext events and kept Buyer C's 772.
+  assert.equal((await rows("select 1 from events where workspace_id = $1::uuid and event_id in ('purchase_552_ext', 'refund_552_ext_902', 'refund_552_ext_re_902')", [wsId])).length, 0);
+  assert.equal((await rows("select 1 from events where workspace_id = $1::uuid and event_id = 'purchase_772'", [wsId])).length, 1);
 });
