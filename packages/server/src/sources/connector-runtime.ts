@@ -281,7 +281,11 @@ export function connectorSecret(deps: Pick<Deps, "secretKey" | "previousSecretKe
  */
 export function canonicalConnectorEvent(source: Pick<SourceRow, "id" | "workspaceId" | "defaultConsentScope">, e: ConnectorMappedEvent): CanonicalConnectorEvent {
   const idempotencyKey = connectorEventIdempotencyKey({ workspaceId: source.workspaceId, sourceId: source.id, provider: e.provider, eventKey: e.eventKey });
-  const optedOut = e.consent?.email_marketing === "unsubscribed" || e.consent?.sms_marketing === "unsubscribed";
+  const optedOut =
+    e.consent?.email_marketing === "unsubscribed" ||
+    e.consent?.email_marketing === "suppressed" ||
+    e.consent?.sms_marketing === "unsubscribed" ||
+    e.consent?.sms_marketing === "suppressed";
   return {
     idempotencyKey,
     // A channel opt-out can narrow this event's scope. It never grants consent the source does not have.

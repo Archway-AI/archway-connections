@@ -342,8 +342,14 @@ describe("Klaviyo spam and bounce projection", () => {
     };
   };
 
-  it("projects Marked Email as Spam as suppressed in the consent ledger, never subscribed", async () => {
-    const e = project("Marked Email as Spam", { consent_status: "subscribed", properties: { consent: "subscribed" } });
+  it("projects Marked Email as Spam as suppressed in the consent ledger, narrows marketing scope, and never writes subscribed", async () => {
+    const mapped = mapConnectorWebhook("klaviyo", {
+      payload: { topic: "Marked Email as Spam", id: `evt_${randomUUID()}`, occurred_at: NOW.toISOString(), profile: { id: "p1", email: EMAIL }, consent_status: "subscribed", properties: { consent: "subscribed" } },
+    });
+    assert.ok(mapped.ok && mapped.events.length === 1);
+    const canonical = canonicalConnectorEvent(sourceRow("klaviyo", { defaultConsentScope: "marketing" }), mapped.events[0]!);
+    assert.equal(canonical.scope, "analytics", "spam suppression narrows a marketing-default connector source to analytics");
+    const e = EventEnvelope.parse(canonical.event);
     assert.equal(e.event_name, "consent_updated");
     assert.equal(e.properties?.consent_status, "suppressed");
     assert.deepEqual(consentStatementsOf(e, true), [{ channel: "email", status: "suppressed", source: "klaviyo", onChange: false }]);
