@@ -484,4 +484,84 @@ describe("CDP Journey Worker batching, concurrency, and fail-closed safety (Live
       SELECT status FROM journey_runs WHERE workspace_id = ${overlapWs.workspaceId}::uuid AND run_id = ${targetRunId}::uuid`);
     assert.equal(finalRun.rows[0]?.status, "completed");
   });
+
+  it("batches journey_node_status upserts with O(1) SQL queries as node count grows from 2 to 25", async () => {
+    const w = await seedWorkspace(t, { slug: "jw-node-status-batch", scope: "marketing" });
+
+    const createWithNodes = async (nodeCount: number) => {
+      const journeyId = randomUUID();
+      const versionId = randomUUID();
+      const nodes: JourneyGraph["nodes"] = [
+        { id: "n_0", type: "entry", triggerKind: "event", eventName: "signup", next: nodeCount > 1 ? "n_1" : null },
+      ];
+      const nodeStatuses: Record<string, "draft" | "live" | "manual" | "disabled"> = { n_0: "draft" };
+      for (let i = 1; i < nodeCount; i++) {
+        nodes.push({
+          id: `n_${i}`,
+          type: "send_message",
+          channel: "email",
+          templateVersionId: randomUUID(),
+          next: i + 1 < nodeCount ? `n_${i + 1}` : null,
+        });
+        nodeStatuses[`n_${i}`] = i % 2 === 0 ? "draft" : "manual";
+      }
+      const graph: JourneyGraph = {
+        journeyId,
+        versionId,
+        versionNum: 1,
+        entryNodeId: "n_0",
+        exitRules: [],
+        nodes,
+      };
+      const counter = countPoolSql(t.deps.db.$client);
+      try {
+        counter.reset();
+        const res = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/journeys`, {
+          admin: true,
+          body: { journey_id: journeyId, name: `Batch ${nodeCount}`, status: "draft", graph, node_statuses: nodeStatuses },
+        });
+        assert.equal(res.status, 201, res.text);
+        return { journeyId, sqlCount: counter.dataCount };
+      } finally {
+        counter.restore();
+      }
+    };
+
+    const small = await createWithNodes(2);
+    const large = await createWithNodes(25);
+    assert.equal(
+      large.sqlCount,
+      small.sqlCount,
+      `creating a 25-node journey (${large.sqlCount} SQL queries) must use the same query count as a 2-node journey (${small.sqlCount} SQL queries)`,
+    );
+
+    // Verify all 25 rows persisted with exact expected statuses and can be updated cleanly in a single statement.
+    const rows = await t.db.execute<{ node_id: string; status: string }>(sql`
+      SELECT node_id, status FROM journey_node_status
+      WHERE workspace_id = ${w.workspaceId}::uuid AND journey_id = ${large.journeyId}::uuid
+      ORDER BY node_id`);
+    assert.equal(rows.rows.length, 25);
+    assert.equal(rows.rows.find((r) => r.node_id === "n_0")?.status, "draft");
+    assert.equal(rows.rows.find((r) => r.node_id === "n_1")?.status, "manual");
+    assert.equal(rows.rows.find((r) => r.node_id === "n_24")?.status, "draft");
+
+    // Re-upsert without graph (the second code path) updating all 25 statuses to disabled in O(1) queries.
+    const updates = Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`n_${i}`, "disabled"]));
+    const counter = countPoolSql(t.deps.db.$client);
+    try {
+      counter.reset();
+      const res = await t.call("POST", `/admin/v1/workspaces/${w.slug}/cdp/journeys`, {
+        admin: true,
+        body: { journey_id: large.journeyId, name: "Batch 25 Updated", status: "draft", node_statuses: updates },
+      });
+      assert.equal(res.status, 201, res.text);
+      assert.ok(counter.dataCount <= small.sqlCount, `expected <=${small.sqlCount} SQL queries on 25-node update, got ${counter.dataCount}`);
+    } finally {
+      counter.restore();
+    }
+    const after = await t.db.execute<{ status: string }>(sql`
+      SELECT DISTINCT status FROM journey_node_status
+      WHERE workspace_id = ${w.workspaceId}::uuid AND journey_id = ${large.journeyId}::uuid`);
+    assert.deepEqual(after.rows.map((r) => r.status), ["disabled"]);
+  });
 });

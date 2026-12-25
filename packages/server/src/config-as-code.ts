@@ -1868,10 +1868,12 @@ export async function applyCdpAssets(
         ${!existing || existing.status === "draft" ? nowIso : null}::timestamptz)
     `);
 
-    for (const node of boundGraph.nodes) {
+    const nodeIds = [...new Set(boundGraph.nodes.map((node) => node.id))];
+    if (nodeIds.length > 0) {
       await tx.db.execute(sql`
         INSERT INTO journey_node_status (workspace_id, journey_id, node_id, status, updated_at)
-        VALUES (${workspaceId}::uuid, ${journeyId}::uuid, ${node.id}, 'draft', ${nowIso}::timestamptz)
+        SELECT ${workspaceId}::uuid, ${journeyId}::uuid, u.node_id, 'draft', ${nowIso}::timestamptz
+        FROM unnest(${sql.param(nodeIds)}::text[]) AS u(node_id)
         ON CONFLICT (workspace_id, journey_id, node_id) DO NOTHING
       `);
     }
