@@ -476,6 +476,9 @@ export const creators = pgTable("creators", {
   updatedAt: ts("updated_at").notNull().defaultNow(),
 }, (t) => [unique("creators_workspace_key_ux").on(t.workspaceId, t.key), unique("creators_workspace_id_ux").on(t.workspaceId, t.id)]);
 
+/** The one form in which two discount codes are compared, in SQL on both sides. JavaScript's `toLowerCase` is another rule and is never mixed in. */
+export const codeKey = (code: unknown) => sql<string>`lower(btrim(${code}::text))`;
+
 /** One assignment of a discount code to a creator, for [startsAt, endsAt). History: a row is never edited, except to set its end. */
 export const creatorCodes = pgTable("creator_codes", {
   id: id(),
