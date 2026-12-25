@@ -19,7 +19,9 @@ const NOW = "2026-12-20T12:00:00.000Z";
 /** Before every order of these tests. */
 const EARLY = "2026-12-01T00:00:00.000Z";
 
-type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+/** A request body. Answers are read as `JSON.parse` returns them, as in helpers.ts. */
+type Body = Record<string, unknown>;
+type Listed = { id: string; key: string; name: string; codes: { id: string; code: string; starts_at: string; ends_at: string | null }[] };
 type Workspace = Awaited<ReturnType<typeof seedWorkspace>>;
 
 describe("creator credit from discount codes", () => {
@@ -43,7 +45,7 @@ describe("creator credit from discount codes", () => {
       headers: { authorization: `Bearer ${ADMIN_KEY}`, ...(body === undefined ? {} : { "content-type": "application/json" }), ...init.headers },
     });
     const text = await res.text();
-    return { status: res.status, text, headers: res.headers, json: (text.startsWith("{") ? JSON.parse(text) : {}) as Json };
+    return { status: res.status, text, headers: res.headers, json: text.startsWith("{") ? JSON.parse(text) : {} };
   };
 
   let shops = 0;
@@ -55,8 +57,8 @@ describe("creator credit from discount codes", () => {
     assert.equal(r.status, 201, r.text);
     return r.json.id;
   };
-  const assign = (w: Workspace, id: string, body: Json) => call("POST", `${admin(w)}/creators/${id}/codes`, { body });
-  const end = (w: Workspace, id: string, codeId: string, body: Json = {}) => call("POST", `${admin(w)}/creators/${id}/codes/${codeId}/end`, { body });
+  const assign = (w: Workspace, id: string, body: Body) => call("POST", `${admin(w)}/creators/${id}/codes`, { body });
+  const end = (w: Workspace, id: string, codeId: string, body: Body = {}) => call("POST", `${admin(w)}/creators/${id}/codes/${codeId}/end`, { body });
   /** A new creator that has held `code` since before the orders. */
   const owner = async (w: Workspace, key: string, code: string, startsAt = EARLY): Promise<{ id: string; codeId: string }> => {
     const id = await creator(w, key);
@@ -64,7 +66,7 @@ describe("creator credit from discount codes", () => {
     assert.equal(r.status, 201, r.text);
     return { id, codeId: r.json.id };
   };
-  const listed = async (w: Workspace): Promise<Json[]> => {
+  const listed = async (w: Workspace): Promise<Listed[]> => {
     const r = await call("GET", `${admin(w)}/creators`);
     assert.equal(r.status, 200, r.text);
     return r.json.creators;
@@ -140,7 +142,7 @@ describe("creator credit from discount codes", () => {
       const w = await workspace();
       const ana = await owner(w, "ana", "  ANA10 ");
       const bo = await creator(w, "bo");
-      assert.equal((await listed(w))[0]!.codes[0].code, "ANA10", "stored as entered, trimmed");
+      assert.equal((await listed(w))[0]!.codes[0]!.code, "ANA10", "stored as entered, trimmed");
       for (const code of ["ana10", " Ana10 ", "ANA10"]) {
         for (const id of [bo, ana.id]) {
           const r = await assign(w, id, { code });
@@ -154,7 +156,7 @@ describe("creator credit from discount codes", () => {
       const w = await workspace();
       const ana = await owner(w, "ana", "MOVE", "2026-12-10T00:00:00Z");
       const bo = await creator(w, "bo");
-      const error = async (p: Promise<{ status: number; json: Json }>) => {
+      const error = async (p: ReturnType<typeof call>) => {
         const r = await p;
         return [r.status, r.json.error];
       };
@@ -173,7 +175,7 @@ describe("creator credit from discount codes", () => {
       assert.deepEqual([voided.status, voided.json.ends_at], [200, "2026-12-15T00:00:00.000Z"]);
       const again = await assign(w, bo, { code: "MOVE" });
       assert.deepEqual([again.status, again.json.starts_at], [201, NOW]);
-      assert.deepEqual((await listed(w)).map((c) => [c.key, c.codes.map((x: Json) => [x.code, x.starts_at, x.ends_at])]), [
+      assert.deepEqual((await listed(w)).map((c) => [c.key, c.codes.map((x) => [x.code, x.starts_at, x.ends_at])]), [
         ["ana", [["MOVE", "2026-12-10T00:00:00.000Z", "2026-12-15T00:00:00.000Z"]]],
         ["bo", [["Move", "2026-12-15T00:00:00.000Z", "2026-12-15T00:00:00.000Z"], ["MOVE", NOW, null]]],
       ]);
@@ -210,14 +212,14 @@ describe("creator credit from discount codes", () => {
       const [a, b] = [await workspace(), await workspace()];
       const inA = await owner(a, "ana", "SAME");
       const inB = await owner(b, "ana", "SAME");
-      assert.deepEqual((await listed(a)).map((c) => [c.id, c.codes.map((x: Json) => x.id)]), [[inA.id, [inA.codeId]]]);
+      assert.deepEqual((await listed(a)).map((c) => [c.id, c.codes.map((x) => x.id)]), [[inA.id, [inA.codeId]]]);
       assert.deepEqual((await listed(b)).map((c) => c.id), [inB.id]);
       assert.equal((await call("PATCH", `${admin(a)}/creators/${inB.id}`, { body: { name: "Taken" } })).status, 404);
       assert.equal((await call("DELETE", `${admin(a)}/creators/${inB.id}`)).status, 404);
       assert.equal((await assign(a, inB.id, { code: "NEW" })).status, 404);
       assert.equal((await end(a, inB.id, inB.codeId)).status, 404);
       assert.equal((await end(a, inA.id, inB.codeId)).status, 404);
-      assert.equal((await listed(b))[0]!.codes[0].ends_at, null);
+      assert.equal((await listed(b))[0]!.codes[0]!.ends_at, null);
       await assert.rejects(
         t.db.execute(sql`INSERT INTO creator_codes (workspace_id, creator_id, code, starts_at) VALUES (${a.workspaceId}::uuid, ${inB.id}::uuid, 'FOREIGN', now())`),
         (e: unknown) => (e as { cause?: { constraint?: string } }).cause?.constraint === "creator_codes_creator_fk",
@@ -242,7 +244,7 @@ describe("creator credit from discount codes", () => {
   });
 
   /** A signed Shopify delivery to the engine source, or to a `shopify` webhook source. */
-  const deliver = async (w: Workspace, path: string, secret: string, topic: string, body: Json) => {
+  const deliver = async (w: Workspace, path: string, secret: string, topic: string, body: Body) => {
     const raw = JSON.stringify(body);
     const r = await call("POST", path, {
       raw,
@@ -251,7 +253,7 @@ describe("creator credit from discount codes", () => {
     assert.deepEqual([r.status, r.json.status], [202, "accepted"], r.text);
   };
   const codesOf = (codes: readonly string[]) => ({ discount_applications: codes.map((code) => ({ type: "discount_code", code })) });
-  type Order = { codes?: string[]; at?: string; minor?: number; currency?: string; consent?: "denied" | "analytics" | "marketing"; cid?: string; touches?: Json[]; email?: string; bodyConsent?: "marketing" };
+  type Order = { codes?: string[]; at?: string; minor?: number; currency?: string; consent?: "denied" | "analytics" | "marketing"; cid?: string; touches?: Body[]; email?: string; bodyConsent?: "marketing" };
   /** A paid order from the engine source. Without `consent` the order states none, and the consent gate removes its order id. */
   const paid = (w: Workspace, id: string, o: Order = {}) => {
     const attributes = o.consent
@@ -277,7 +279,7 @@ describe("creator credit from discount codes", () => {
     return [m.credited_orders, m.credited_gross_revenue_minor, m.credited_refunds_minor, m.credited_net_revenue_minor];
   };
   const eventsOf = async (w: Workspace, name = "purchase") =>
-    (await t.db.execute<{ event_id: string; trust: number; consent_scope: string; payload: Json }>(sql`
+    (await t.db.execute<{ event_id: string; trust: number; consent_scope: string; payload: { properties: Body } }>(sql`
       SELECT event_id, trust, consent_scope, payload FROM events WHERE workspace_id = ${w.workspaceId}::uuid AND event_name = ${name} ORDER BY received_at, id`)).rows;
   /** A workspace in which `ana` has held `ANA10` since before the orders. */
   const shopWithAna = async (): Promise<Workspace> => {
@@ -291,7 +293,7 @@ describe("creator credit from discount codes", () => {
     const secret = `webhook-signing-secret-${randomBytes(16).toString("hex")}`;
     const source = await call("POST", `${admin(w)}/sources`, { body: { kind: "shopify", name: "shop-webhooks", hmac_secret: secret, default_consent_scope: scope } });
     assert.equal(source.status, 201, source.text);
-    return (topic: string, body: Json) => deliver(w, `/v1/sources/webhooks/shopify/${source.json.id}`, secret, topic, body);
+    return (topic: string, body: Body) => deliver(w, `/v1/sources/webhooks/shopify/${source.json.id}`, secret, topic, body);
   };
   /** A provisioned store of the public Shopify app, in which `ana` holds `ANA10`. */
   const appStore = async (shop: { shopId: string; shopDomain: string }) => {
@@ -301,7 +303,7 @@ describe("creator credit from discount codes", () => {
     const id = provisioned.json.workspaceId as string;
     const w = { slug: id, workspaceId: id } as Workspace;
     await owner(w, "ana", "ANA10");
-    const event = async (topic: "orders/paid" | "order_transactions/create", body: Json) => {
+    const event = async (topic: "orders/paid" | "order_transactions/create", body: Body) => {
       const r = await bridge("order-event", { ...shop, topic, body: JSON.stringify(body) });
       assert.deepEqual([r.status, r.json.status], [200, "accepted"], r.text);
     };
@@ -579,7 +581,7 @@ describe("creator credit from discount codes", () => {
   });
 
   /** A signed post of the public Shopify app's server to the bridge. */
-  async function bridge(action: string, body: Json) {
+  async function bridge(action: string, body: Body) {
     const path = `/v1/host/shopify/shell/${action}`;
     const raw = JSON.stringify({ installationGeneration: 1, ...body });
     const timestamp = String(Math.floor(clock.getTime() / 1000));

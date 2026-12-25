@@ -8,7 +8,7 @@ Code: `packages/server/src/creators/routes.ts`, `packages/server/src/creators/cr
 
 - Shopify finds a discount code without regard to case. So `ANA10` and `ana10` are one code here. Source: [`codeDiscountNodeByCode`](https://shopify.dev/docs/api/admin-graphql/latest/queries/codeDiscountNodeByCode) (retrieved 2026-12-24).
 - One Shopify order can hold more than one code. So the report needs a rule for which creator gets the order. Source: [Discounts FAQ](https://help.shopify.com/en/manual/discounts/discounts-faq) (retrieved 2026-12-24).
-- Affiliate tools give one order to one affiliate, and commonly give a coupon priority over a link. Source: [UpPromote tracking types and priority](https://docs.uppromote.com/management/referrals/tracking-types-priority) (retrieved 2026-12-24).
+- UpPromote, an affiliate app, gives one order to one affiliate, and a coupon has priority over a link there. Source: [UpPromote tracking types and priority](https://docs.uppromote.com/management/referrals/tracking-types-priority) (retrieved 2026-12-24).
 
 ## Creators and codes
 
