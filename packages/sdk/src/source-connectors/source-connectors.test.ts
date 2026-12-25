@@ -604,12 +604,12 @@ describe("klaviyo mapping", () => {
   });
   it("maps a bounce to message_bounced with no consent: soft only when Klaviyo says soft, else hard", () => {
     const bounced = (extra: Record<string, unknown>) => only(map(entry("Bounced Email", extra)));
-    for (const extra of [{ bounce_type: "soft" }, { bounce_type: "Soft Bounce" }, { type: "SOFT_BOUNCE" }, { properties: { bounce_type: "soft-bounce" } }, { properties: { type: "softbounce" } }]) {
+    for (const extra of [{ bounce_type: "soft" }, { bounce_type: "Soft Bounce" }, { type: "SOFT_BOUNCE" }, { properties: { bounce_type: "soft-bounce" } }, { properties: { "Bounce Type": "Soft" } }, { properties: { type: "softbounce" } }]) {
       const e = bounced(extra);
       assert.deepEqual([e.eventName, e.type, e.consent], ["message_bounced", "track", undefined], JSON.stringify(extra));
       assert.deepEqual(e.properties, { provider: "klaviyo", channel: "email", bounce_type: "soft", profile_id: "p1", source_event_id: "evt_Bounced Email" });
     }
-    for (const extra of [{}, { bounce_type: "hard" }, { type: "event" }, { properties: { bounce_type: "Hard Bounce" } }, { bounce_type: "softer" }]) {
+    for (const extra of [{}, { bounce_type: "hard" }, { bounce_type: "hard", type: "soft" }, { type: "event" }, { properties: { bounce_type: "Hard Bounce" } }, { bounce_type: "softer" }]) {
       const e = bounced(extra);
       assert.deepEqual([e.eventName, e.consent, e.properties.bounce_type, e.properties.channel], ["message_bounced", undefined, "hard", "email"], JSON.stringify(extra));
     }

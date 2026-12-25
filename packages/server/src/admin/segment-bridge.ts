@@ -1,10 +1,10 @@
 import { SEGMENT_TARGETS, segmentConfig } from "@archwayai/connections-destinations";
-import { and, count, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, count, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
 import { loadWithdrawalSnapshot } from "../consent-withdrawal.ts";
 import { runWithWorkspaceScope } from "../db/client.ts";
-import { deliveries, destinations, events, sources, workspaces } from "../db/schema.ts";
+import { deliveries, deliveryLog, destinations, events, sources, workspaces } from "../db/schema.ts";
 import { inTransaction, nowOf, type Deps } from "../deps.ts";
 import { hasActiveEngineSource, planDelivery, storedEvent, type DestinationRow } from "../router.ts";
 import { sha256Hex } from "../secrets.ts";
@@ -20,6 +20,12 @@ export const Handoff = z.strictObject({
 }).refine((v) => !v.allow_unsettled_rollback || v.to === "segment", {
   message: "allow_unsettled_rollback is only allowed when rolling back to segment",
   path: ["allow_unsettled_rollback"],
+});
+
+export const SettleAmbiguousRequest = z.strictObject({
+  resolution: z.enum(["delivered", "dropped"]),
+  delivery_ids: z.array(z.uuid().toLowerCase()).min(1).max(500).optional(),
+  reason: z.string().trim().min(1).max(200).optional(),
 });
 
 function conflict(error: string): never {
@@ -105,8 +111,6 @@ async function lockSource(tx: Deps, d: DestinationRow) {
 }
 
 const open = ["pending", "in_flight", "maybe_delivered"] as const;
-/** A `maybe_delivered` row may already have reached the vendor, so rollback keeps it for an operator to settle. */
-const droppableOnRollback = ["pending", "in_flight"] as const;
 export function checkRouteChange(before: Route, after: Route) {
   if (!before.eventFilter.segment_since && !before.eventFilter.handoff) return { requiresDrain: false };
   if (singleSource(before) !== singleSource(after)) conflict("fixed_collection_source");
@@ -192,13 +196,24 @@ export function segmentHandoff(deps: Deps, workspaceId: string, id: string, inpu
       const handoff = { at: updatedAt.toISOString(), relay: relay.id, target: input.target, owner: input.to };
       if (!toDirect && input.allow_unsettled_rollback === true && unsettled > 0) {
         // Emergency rollback disables `direct` so the worker would return `gone` and strand pending direct deliveries
-        // forever. Drop direct's unsent queue. Its maybe_delivered rows stay, so a later cutover refuses until they are settled.
+        // forever. Drop only direct's unsent queue (pending or claimed before markSending). Rows already mid-HTTP
+        // (`send_started_at IS NOT NULL`) keep their lease so the worker records their outcome, and `maybe_delivered`
+        // rows stay until an operator settles them via POST /destinations/:id/settle-ambiguous.
         const dropped = await tx.db.update(deliveries)
           .set({ status: "dropped", leaseToken: null, lockedUntil: null, lastError: "handoff_rollback", lastErrorClass: "drop", updatedAt })
-          .where(and(eq(deliveries.workspaceId, workspaceId), eq(deliveries.destinationId, direct.id), inArray(deliveries.status, [...droppableOnRollback])))
+          .where(and(
+            eq(deliveries.workspaceId, workspaceId),
+            eq(deliveries.destinationId, direct.id),
+            or(eq(deliveries.status, "pending"), and(eq(deliveries.status, "in_flight"), isNull(deliveries.sendStartedAt))),
+          ))
           .returning({ id: deliveries.id });
         droppedOnRollback = dropped.length;
-        maybeDeliveredPreserved = counts.filter(r => r.id === direct.id && r.status === "maybe_delivered").reduce((n, r) => n + r.n, 0);
+        const [preserved] = await tx.db.select({ n: count() }).from(deliveries).where(and(
+          eq(deliveries.workspaceId, workspaceId),
+          eq(deliveries.destinationId, direct.id),
+          eq(deliveries.status, "maybe_delivered"),
+        ));
+        maybeDeliveredPreserved = preserved?.n ?? 0;
       }
       await tx.db.update(destinations).set({
         enabled: targets.length > 0, config: targets.length ? { ...config, targets } : config, updatedAt,
@@ -217,6 +232,80 @@ export function segmentHandoff(deps: Deps, workspaceId: string, id: string, inpu
       segment: totals(relay.id),
       direct: totals(direct.id),
       comparison,
+    };
+  });
+}
+
+/**
+ * Operator settlement for ambiguous (`maybe_delivered`) deliveries after confirming vendor receipt or deciding to drop.
+ * Serialized inside `changeDestinations` so settlement cannot race with a handoff switch.
+ */
+export function settleAmbiguousDeliveries(
+  deps: Deps,
+  workspaceId: string,
+  destinationId: string,
+  input: z.infer<typeof SettleAmbiguousRequest>,
+) {
+  return changeDestinations(deps, workspaceId, async (tx, rows) => {
+    const dest = rows.find((d) => d.id === destinationId);
+    if (!dest) {
+      throw new HTTPException(404, { res: Response.json({ error: "not_found" }, { status: 404 }) });
+    }
+    const updatedAt = nowOf(tx);
+    const ids = input.delivery_ids ? [...new Set(input.delivery_ids)] : undefined;
+    const whereClause = and(
+      eq(deliveries.workspaceId, workspaceId),
+      eq(deliveries.destinationId, dest.id),
+      eq(deliveries.status, "maybe_delivered"),
+      ids ? inArray(deliveries.id, ids) : undefined,
+    );
+    const defaultNote = input.resolution === "delivered" ? "operator_settled_delivered" : "operator_settled_dropped";
+    const auditNote = input.reason ?? defaultNote;
+    const settledRows = await tx.db.update(deliveries)
+      .set(input.resolution === "delivered"
+        ? {
+            status: "delivered",
+            deliveredAt: updatedAt,
+            leaseToken: null,
+            lockedUntil: null,
+            sendStartedAt: null,
+            lastError: null,
+            lastErrorClass: null,
+            updatedAt,
+          }
+        : {
+            status: "dropped",
+            leaseToken: null,
+            lockedUntil: null,
+            sendStartedAt: null,
+            lastError: auditNote,
+            lastErrorClass: "drop",
+            updatedAt,
+          })
+      .where(whereClause)
+      .returning({ id: deliveries.id, eventId: deliveries.eventId, attempts: deliveries.attempts });
+    if (settledRows.length > 0) {
+      await tx.db.insert(deliveryLog).values(settledRows.map((row) => ({
+        workspaceId,
+        destinationId: dest.id,
+        deliveryId: row.id,
+        eventId: row.eventId,
+        attempt: row.attempts,
+        outcome: input.resolution,
+        error: auditNote,
+        createdAt: updatedAt,
+      })));
+    }
+    const [remaining] = await tx.db.select({ n: count() }).from(deliveries).where(and(
+      eq(deliveries.workspaceId, workspaceId),
+      eq(deliveries.destinationId, dest.id),
+      eq(deliveries.status, "maybe_delivered"),
+    ));
+    return {
+      destination_id: dest.id,
+      resolution: input.resolution,
+      settled: settledRows.length,
+      remaining_maybe_delivered: remaining?.n ?? 0,
     };
   });
 }

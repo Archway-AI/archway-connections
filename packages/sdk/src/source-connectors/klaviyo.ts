@@ -35,8 +35,14 @@ const optOut = (channel: "email" | "sms", status: "unsubscribed" | "suppressed" 
 const bounce: Route["build"] = (c) => {
   if (!c.unique) return "invalid: bounce needs an event id or a profile id";
   const extra = object(c.a.properties);
-  // `type` can also be a JSON:API resource type such as "event", so any field that says soft counts.
-  const soft = [c.a.bounce_type, c.a.type, extra?.bounce_type, extra?.type].some((v) => /^soft(?:[_ -]?bounce)?$/i.test(text(v, 64) ?? ""));
+  // Prefer explicit bounce_type fields over generic `type` (which can be a JSON:API resource type or unrelated field).
+  const explicitBounceType = [c.a.bounce_type, extra?.bounce_type, extra?.["Bounce Type"]]
+    .map((v) => text(v, 64))
+    .find((v): v is string => v !== undefined);
+  const fallbackType = [c.a.type, extra?.type]
+    .map((v) => text(v, 64))
+    .find((v): v is string => v !== undefined && /^(?:soft|hard)(?:[_ -]?bounce)?$/i.test(v));
+  const soft = /^soft(?:[_ -]?bounce)?$/i.test(explicitBounceType ?? fallbackType ?? "");
   return {
     eventKey: `message_bounced:email:${c.unique}`,
     properties: props({ provider: "klaviyo", channel: "email", bounce_type: soft ? "soft" : "hard", profile_id: c.profileId, source_event_id: c.eventId }),

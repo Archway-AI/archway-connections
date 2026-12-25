@@ -14,7 +14,7 @@ import { cors } from "hono/cors";
 import { z } from "zod";
 import { MoneyRequest, destinationMoney, listMoneyDestinations, preserveMoney, supportsMoney } from "./admin/destination-money.ts";
 import { moneyPage } from "./admin/money-page.ts";
-import { changeDestinations, checkPatch, destinationFilter, Handoff, segmentHandoff } from "./admin/segment-bridge.ts";
+import { changeDestinations, checkPatch, destinationFilter, Handoff, segmentHandoff, SettleAmbiguousRequest, settleAmbiguousDeliveries } from "./admin/segment-bridge.ts";
 import { destinationHealth, listEngineRejections, listEvents, listLog, traceOrder } from "./admin/inspect.ts";
 import { getStudioOverview, listDeliveries, parseDeliveryStatusFilter } from "./admin/studio-overview.ts";
 import { getWorkspaceGrowthOverview, GROWTH_ENVIRONMENTS, type GrowthEnvironment } from "./admin/growth-analytics.ts";
@@ -2164,6 +2164,15 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       );
     }
     return runHandoff();
+  });
+
+  admin.post("/workspaces/:ws/destinations/:id/settle-ambiguous", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const destId = c.req.param("id");
+    if (!w || !UUID_RE.test(destId)) return c.json({ error: "not_found" }, 404);
+    const input = SettleAmbiguousRequest.safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return c.json({ error: "invalid_body", issues: input.error.issues }, 400);
+    return c.json(await settleAmbiguousDeliveries(deps, w.id, destId, input.data));
   });
 
   admin.get("/workspaces/:ws/destinations/:id/health", async (c) => {

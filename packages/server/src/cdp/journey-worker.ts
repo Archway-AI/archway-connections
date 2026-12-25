@@ -1082,7 +1082,7 @@ export async function runJourneyWorkerCycle(
               const counted = sendRes.status === "sent" || sendRes.status === "delivered" || sendRes.status === "queued";
               if (counted) runMessagesSent += 1;
               // A dry run reached nobody. Its row would cap the first real send after shadow cutover.
-              const dryRun = sendRes.dryRun === true || sendRes.sendId.startsWith("dry_run:");
+              const dryRun = sendRes.dryRun === true || (sendRes.dryRun === undefined && sendRes.sendId.startsWith("dry_run:"));
               if (dryRun || !counted) await releaseReservedSlot();
               logStep(node.id, sendRes.status, { send_id: sendRes.sendId, channel: node.channel, ...(dryRun ? { dry_run: true } : {}) });
               curId = node.next;

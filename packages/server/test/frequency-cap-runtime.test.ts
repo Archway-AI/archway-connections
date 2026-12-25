@@ -511,7 +511,7 @@ describe("journey worker send_message under frequency caps", () => {
     assert.equal(t.w.sends.length, 1, "the live send records its own row");
   });
 
-  it("treats a dry_run: send id without the flag as a dry run", async () => {
+  it("treats a dry_run: send id without the flag as a dry run, but keeps a slot when dryRun is explicitly false", async () => {
     const t = setup({
       at: "2026-06-01T12:00:00.000Z",
       policy: policy({ rules: [{ id: "email_day", scope: "email", maxSends: 1, windowSec: 86_400 }] }),
@@ -520,6 +520,15 @@ describe("journey worker send_message under frequency caps", () => {
     const summary = await t.cycle();
     assert.deepEqual([summary.completed, summary.messagesSent], [1, 1]);
     assert.equal(t.w.sends.length, 0);
+
+    const live = setup({
+      at: "2026-06-01T12:00:00.000Z",
+      policy: policy({ rules: [{ id: "email_day", scope: "email", maxSends: 1, windowSec: 86_400 }] }),
+      send: async () => ({ sendId: "dry_run:esp_real_msg_1", status: "sent", dryRun: false }),
+    });
+    const liveSummary = await live.cycle();
+    assert.deepEqual([liveSummary.completed, liveSummary.messagesSent], [1, 1]);
+    assert.equal(live.w.sends.length, 1, "explicit dryRun: false keeps its frequency cap slot");
   });
 
   it("does not count its own prior ledger row or delete a previously sent row on retry failure", async () => {
@@ -596,7 +605,7 @@ describe("frequency caps on PostgreSQL 18", { skip: pgSkip }, () => {
     };
     const res = await t.call("POST", `/admin/v1/workspaces/${slug}/cdp/journeys`, {
       admin: true,
-      body: { journey_id: journeyId, name: `freqcap ${channel} ${nodeStatus}`, status: "active", graph, node_statuses: { send: nodeStatus } },
+      body: { journey_id: journeyId, name: `freqcap ${channel} ${nodeStatus} ${journeyId.slice(0, 8)}`, status: "active", graph, node_statuses: { send: nodeStatus } },
     });
     assert.equal(res.status, 201, res.text);
     return journeyId;

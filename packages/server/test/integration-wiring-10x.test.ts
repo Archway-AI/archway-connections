@@ -1377,10 +1377,10 @@ describe("Connections 10x integrated app wiring", () => {
     assert.equal(fwdAgainApp.status, 200, fwdAgainApp.text);
     assert.equal(fwdAgainApp.json.applied, true);
 
-    // 8. Emergency rollback drops direct's pending rows but keeps a maybe_delivered row, which may already have reached the vendor.
-    //    That row stays unsettled, so the next forward cutover refuses with 409 until an operator settles it.
+    // 8. Emergency rollback drops direct's unsent pending rows, leaves mid-HTTP in_flight (send_started_at IS NOT NULL)
+    //    and maybe_delivered rows untouched, and blocks the next forward cutover until an operator settles them via Admin API.
     const routedIds: string[] = [];
-    for (const n of [1, 2]) {
+    for (const n of [1, 2, 3]) {
       const ev = await t.call("POST", "/v1/t", {
         key: rbWs.writeKey,
         body: { event: "Product Viewed", messageId: `w3_rb_md_${n}_${randomUUID()}`, userId: "rb_user", timestamp: new Date(Date.now() + 1_000).toISOString(), consent: { scope: "marketing" } },
@@ -1392,14 +1392,19 @@ describe("Connections 10x integrated app wiring", () => {
       sql`SELECT id::text, status FROM deliveries WHERE workspace_id = ${rbWs.workspaceId}::uuid AND destination_id = ${destinationId}::uuid ORDER BY id`,
     ));
     for (const r of (await directRows(directRes.json.id)).rows) if (r.status === "pending") routedIds.push(r.id);
-    assert.equal(routedIds.length, 2);
+    assert.equal(routedIds.length, 3);
     const ambiguousId = routedIds[0]!;
+    const activeSendId = routedIds[1]!;
+    const unsentPendingId = routedIds[2]!;
     await runWithWorkspaceScope(rbWs.workspaceId, () => t.deps.db.execute(
       sql`UPDATE deliveries SET status = 'maybe_delivered', last_error_class = 'ambiguous' WHERE id = ${ambiguousId}::uuid`,
     ));
+    await runWithWorkspaceScope(rbWs.workspaceId, () => t.deps.db.execute(
+      sql`UPDATE deliveries SET status = 'in_flight', lease_token = ${randomUUID()}::uuid, send_started_at = now() WHERE id = ${activeSendId}::uuid`,
+    ));
     const mdPrev = await t.call("POST", handoffPath, { admin: true, body: { target: "Klaviyo", direct_id: directRes.json.id, to: "segment" } });
     assert.equal(mdPrev.status, 200, mdPrev.text);
-    assert.equal(mdPrev.json.unsettled, 2);
+    assert.equal(mdPrev.json.unsettled, 3);
     const mdEmerg = await t.call("POST", handoffPath, {
       admin: true,
       body: { target: "Klaviyo", direct_id: directRes.json.id, to: "segment", revision: mdPrev.json.revision, allow_unsettled_rollback: true },
@@ -1410,15 +1415,45 @@ describe("Connections 10x integrated app wiring", () => {
     assert.equal(mdEmerg.json.maybe_delivered_preserved, 1);
     const afterRollback = new Map((await directRows(directRes.json.id)).rows.map(r => [r.id, r.status]));
     assert.equal(afterRollback.get(ambiguousId), "maybe_delivered", "rollback keeps the ambiguous delivery record");
-    assert.equal(afterRollback.get(routedIds[1]!), "dropped");
+    assert.equal(afterRollback.get(activeSendId), "in_flight", "rollback keeps an in_flight delivery whose HTTP send already started");
+    assert.equal(afterRollback.get(unsentPendingId), "dropped", "rollback drops unsent pending rows");
+
+    // Simulate the mid-HTTP worker completing ambiguously as maybe_delivered too.
+    await runWithWorkspaceScope(rbWs.workspaceId, () => t.deps.db.execute(
+      sql`UPDATE deliveries SET status = 'maybe_delivered', lease_token = null, last_error_class = 'ambiguous' WHERE id = ${activeSendId}::uuid`,
+    ));
+
     const mdFwdPrev = await t.call("POST", handoffPath, { admin: true, body: { target: "Klaviyo", direct_id: directRes.json.id, to: "direct" } });
     assert.equal(mdFwdPrev.status, 200, mdFwdPrev.text);
-    assert.equal(mdFwdPrev.json.unsettled, 1);
+    assert.equal(mdFwdPrev.json.unsettled, 2);
     const mdFwdApp = await t.call("POST", handoffPath, { admin: true, body: { target: "Klaviyo", direct_id: directRes.json.id, to: "direct", revision: mdFwdPrev.json.revision } });
     assert.equal(mdFwdApp.status, 409, mdFwdApp.text);
     assert.equal(mdFwdApp.json.error, "unsettled_deliveries");
-    // Once an operator settles the ambiguous row, the forward cutover goes through.
-    await runWithWorkspaceScope(rbWs.workspaceId, () => t.deps.db.execute(sql`UPDATE deliveries SET status = 'delivered' WHERE id = ${ambiguousId}::uuid`));
+
+    // Operator settles one ambiguous row as delivered and the second as dropped through the Admin API (writing delivery_log audit rows).
+    const settlePath = `/admin/v1/workspaces/${rbWs.workspaceId}/destinations/${directRes.json.id}/settle-ambiguous`;
+    const settleOne = await t.call("POST", settlePath, {
+      admin: true,
+      body: { resolution: "delivered", delivery_ids: [ambiguousId], reason: "verified in Klaviyo UI" },
+    });
+    assert.equal(settleOne.status, 200, settleOne.text);
+    assert.deepEqual(settleOne.json, { destination_id: directRes.json.id, resolution: "delivered", settled: 1, remaining_maybe_delivered: 1 });
+
+    const settleRest = await t.call("POST", settlePath, {
+      admin: true,
+      body: { resolution: "dropped", reason: "confirmed absent and superseded by relay" },
+    });
+    assert.equal(settleRest.status, 200, settleRest.text);
+    assert.deepEqual(settleRest.json, { destination_id: directRes.json.id, resolution: "dropped", settled: 1, remaining_maybe_delivered: 0 });
+
+    const auditLog = await runWithWorkspaceScope(rbWs.workspaceId, () => t.deps.db.execute<{ delivery_id: string; outcome: string; error: string }>(
+      sql`SELECT delivery_id::text, outcome, error FROM delivery_log WHERE workspace_id = ${rbWs.workspaceId}::uuid AND destination_id = ${directRes.json.id}::uuid ORDER BY id`,
+    ));
+    assert.deepEqual(auditLog.rows, [
+      { delivery_id: ambiguousId, outcome: "delivered", error: "verified in Klaviyo UI" },
+      { delivery_id: activeSendId, outcome: "dropped", error: "confirmed absent and superseded by relay" },
+    ]);
+
     const settledPrev = await t.call("POST", handoffPath, { admin: true, body: { target: "Klaviyo", direct_id: directRes.json.id, to: "direct" } });
     assert.equal(settledPrev.json.unsettled, 0, settledPrev.text);
     const settledApp = await t.call("POST", handoffPath, { admin: true, body: { target: "Klaviyo", direct_id: directRes.json.id, to: "direct", revision: settledPrev.json.revision } });
