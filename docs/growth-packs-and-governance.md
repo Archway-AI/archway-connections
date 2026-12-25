@@ -114,7 +114,7 @@ A second report, [creator credit from discount codes](creator-credit.md), credit
    - A browser reuses a counted plain web redirect for one minute. A repeat click in that minute does not reach the server, so it is not counted. An edited, disabled or expired link reaches that browser at most a minute late. Click counts are not unique visitors.
    - A click states no consent, so it has consent `unknown`. It is not sent to destinations that need analytics or marketing consent, such as ClickHouse. The analytics overview reads click numbers from PostgreSQL, also when ClickHouse is configured. Its other numbers then come from ClickHouse and leave clicks out.
    - Ad click IDs on the short link pass through to the web destination: the parameters in `CLICK_ID_QUERY_PARAMS`, such as `gclid` and `fbclid`, and also Google's `_gl` and Klaviyo's `_kx`. No other parameter does. The click event and the deferred intent do not store them. They are not added to app store or Android fallback redirects. They are also left out when the URL would be longer than 2048 characters.
-2. The redirect adds the link's UTM values to the target URL.
+2. The redirect adds the link's UTM values to the target URL. It leaves out a value that the target already sets, and it keeps the rest of the target's query as written.
 3. The Pixel records the visit as `context.touch`, and the cart carries the touches in `__archway_touches`.
 4. The signed paid order writes its fact to `order_attribution`.
 5. The report reads the fact through `order_attribution_readable`. It credits the order to the link whose UTM values the latest explained touch carries. It adds the verified (trust ≥ 2) purchase amount and subtracts verified refunds.

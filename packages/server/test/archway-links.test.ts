@@ -472,6 +472,23 @@ describe("Archway Links public redirect — ad click IDs, counted clicks, cache 
   };
   const intentsOf = async (linkId: string) => t.db.select().from(deferredLinkIntents).where(eq(deferredLinkIntents.linkId, linkId));
 
+  it("adds the UTM values and leaves every other part of the target's query as written", async () => {
+    const cases = [
+      ["https://shop.example/discount/SAVE10?redirect=/collections/sale", "&utm_source=sms&utm_campaign=winter+sale"],
+      ["https://shop.example/s?q=rain%20jacket&sizes=s,m&options[prefix]=last&ref=me@shop", "&utm_source=sms&utm_campaign=winter+sale"],
+      ["https://cdn.example/f?Expires=1&Signature=a%2fB%3D+~*!&empty=&flag", "&utm_source=sms&utm_campaign=winter+sale"],
+      ["https://shop.example/p?utm_source=own&a=/b", "&utm_campaign=winter+sale"],
+      ["https://shop.example/p?utm_source=own&utm_campaign=&a=/b", ""],
+      ["https://shop.example/p", "?utm_source=sms&utm_campaign=winter+sale"],
+      ["https://shop.example/p??a=/b", "&utm_source=sms&utm_campaign=winter+sale"],
+    ] as const;
+    for (const [i, [target, added]] of cases.entries()) {
+      await createLink({ code: `keepquery${i}`, target_url: `${target}#top`, utm_params: { utm_source: "sms", utm_campaign: "winter sale" } });
+      const res = await open(`/l/keepquery${i}`);
+      assert.equal(res.headers.get("location"), `${target}${added}#top`);
+    }
+  });
+
   it("passes ad click IDs to the web destination and stores none of them", async () => {
     const id = await createLink({ code: "adclick", target_url: "https://shop.example/p", utm_params: { utm_source: "qr" } });
     const res = await open("/l/adclick?fbclid=FbNew1&ScCid=Snap-1&coupon=secret&platform=web");
