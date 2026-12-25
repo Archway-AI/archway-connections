@@ -9,7 +9,7 @@ import {
   JourneyGraphSchema,
 } from "@archwayai/connections-cdp";
 import type { IdentityPolicy, IdentityType, JourneyGraph, NormalizedIdentityKey, ProfilePatchOp } from "@archwayai/connections-cdp";
-import { canonicalPhoneDigits, isPoisonIdentityId, legacyPhonePersonKeys, reconcileEffectiveAt } from "@archwayai/connections-spec";
+import { canonicalPhoneDigits, isPoisonIdentityId, legacyPhonePersonKeys, reconcileEffectiveAt, sanitizeIdentityId } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import { needsOrderedChannelProjection, projectChannelEffects, pushEndpointOf } from "./channel-projection.ts";
@@ -21,7 +21,7 @@ import { enrollJourneyRuns } from "./journey-enroll.ts";
 import { withdrawalFor } from "../consent-withdrawal.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
-import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, erasureHashOf, findErasureTombstones, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
+import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, erasureHashOf, findErasureTombstones, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
 import { hasActiveEngineSource, storedEvent } from "../router.ts";
 import type { EventRow } from "../router.ts";
 
@@ -202,13 +202,32 @@ async function mergeAnonProfileIntoKnown(
   return true;
 }
 
-export function aliasPreviousPersonKeys(event: ArchwayEvent): string[] {
+function previousIdPersonKeys(event: ArchwayEvent): string[] {
   if (event.type !== "alias") return [];
   const rawPrev = typeof event.properties?.previous_id === "string" ? event.properties.previous_id.trim() : "";
   if (!rawPrev || isPoisonIdentityId(rawPrev)) return [];
   const keys = new Set<string>([`iid:${rawPrev}`, `uid:${rawPrev}`]);
   if (UUID_RE.test(rawPrev)) keys.add(`uid:${canonicalUuid(rawPrev)}`);
   return [...keys];
+}
+
+// `mapWebhook` (sources/webhook-events.ts) names a Shopify customer `shopify:<webhook source id>:<customer id>`; canonical import names the same customer
+// `shopify:<customer id>` (an external_id, beside the bare customer_id). The webhook name implies the canonical one, so the projection links both and a
+// customer seen first by either path, then by the other, stays one profile.
+const SHOPIFY_WEBHOOK_USER_ID_RE = /^shopify:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:(.+)$/i;
+
+/** `uid:shopify:<customer id>` for a Shopify webhook customer, else nothing. */
+export function shopifyCustomerPersonKeys(event: Pick<ArchwayEvent, "identity">): string[] {
+  const customerId = sanitizeIdentityId(event.identity?.user_id?.trim().match(SHOPIFY_WEBHOOK_USER_ID_RE)?.[1]);
+  return customerId ? [`uid:shopify:${customerId}`] : [];
+}
+
+/**
+ * Person keys an event implies beyond its own identity: the previous id of an alias, and the canonical id of a Shopify webhook customer.
+ * Ingest locks and checks the erasure tombstones of these keys with the event's own, so an erased customer cannot come back through the other name.
+ */
+export function aliasPreviousPersonKeys(event: ArchwayEvent): string[] {
+  return [...previousIdPersonKeys(event), ...shopifyCustomerPersonKeys(event)];
 }
 
 function identityPairsFromPersonKeys(keys: readonly string[]): { idTypes: string[]; idValues: string[]; directProfileIds: string[] } {
@@ -437,7 +456,7 @@ function prepareStaticBulkEntry(
   if (scope !== "marketing" && scope !== "analytics") return { kind: "skip" };
 
   const event = storedEvent(row.payload);
-  if (needsOrderedChannelProjection(event)) return { kind: "ordered" };
+  if (needsOrderedChannelProjection(event) || shopifyCustomerPersonKeys(event).length > 0) return { kind: "ordered" };
   const normalizedIds = extractNormalizedIdentities({
     customerId: event.identity?.user_id ?? null,
     email: event.traits?.email ?? null,
@@ -1040,6 +1059,40 @@ export async function stitchAppInstanceToProfile(
   return { stitched: true };
 }
 
+/** Why a verified profile did not get the device: the request's consent does not allow linking, or the profile or the device was erased, or the IDR policy refused the link. */
+export type InstanceBindOutcome =
+  | { readonly stitched: true; readonly mergedFromProfileId?: string }
+  | { readonly stitched: false; readonly reason: "consent_required" | "erased" | "refused" };
+
+/** The person keys whose erasure locks `bindInstanceToProfile` takes. A caller that locks first passes these too, so the bind takes no new lock. */
+export function instanceBindPersonKeys(profileId: string, instanceId: string): string[] {
+  return [`uid:${canonicalUuid(profileId)}`, `iid:${instanceId.trim()}`];
+}
+
+/**
+ * Binds an anonymous device (`instance_id`) to a profile that a signed token proved: a click token on landing, or the profile a deferred link was clicked for.
+ * Only a request with analytics or marketing consent binds, as the deferred-link stitch requires. It takes the erasure locks of both keys and of the device's
+ * current owner in one call, refuses an erased profile or device, and leaves the IDR policy (denylist, caps, split protection) to `stitchAppInstanceToProfile`.
+ * An anonymous profile that owns the device merges into the verified one.
+ */
+export async function bindInstanceToProfile(
+  tx: Deps,
+  input: { workspaceId: string; profileId: string; instanceId: string; scope: ConsentScope; eventId: string; nowIso: string },
+): Promise<InstanceBindOutcome> {
+  const { workspaceId, profileId, instanceId, scope, eventId, nowIso } = input;
+  const cleanId = instanceId.trim();
+  if (scope !== "analytics" && scope !== "marketing") return { stitched: false, reason: "consent_required" };
+  if (!tx.cdpEnabled || !cleanId || isPoisonIdentityId(cleanId) || !UUID_RE.test(profileId)) return { stitched: false, reason: "refused" };
+  const keys = instanceBindPersonKeys(profileId, cleanId);
+  const owners = await resolveBatchCdpProfileIds(tx, workspaceId, [keys[1]!]);
+  const guards = erasureGuardsForKeys(workspaceId, keys);
+  await acquireErasureLocks(tx.db, [...guards.lockKeys, ...owners.map((pid) => profileLockKey(workspaceId, pid))]);
+  if (await hasAnyErasureTombstone(tx.db, workspaceId, guards.tombstoneHashes)) return { stitched: false, reason: "erased" };
+  const result = await stitchAppInstanceToProfile(tx, workspaceId, profileId, cleanId, eventId, nowIso);
+  if (!result.stitched) return { stitched: false, reason: "refused" };
+  return result.mergedFromProfileId ? { stitched: true, mergedFromProfileId: result.mergedFromProfileId } : { stitched: true };
+}
+
 export async function projectEventToCdpAndJourneys(
   tx: Deps,
   row: EventRow,
@@ -1083,7 +1136,8 @@ export async function projectEventToCdpAndJourneys(
   const uid = stored.identity?.user_id ?? "";
   if (profileRef && (row.type !== "track" || group || !UUID_RE.test(uid))) return EMPTY_RESULT;
   const event = group || profileRef ? { ...stored, traits: {} } : stored;
-  const aliasPrevKeys = row.type === "alias" ? aliasPreviousPersonKeys(event) : [];
+  const aliasPrevKeys = previousIdPersonKeys(event);
+  const shopifyKeys = profileRef ? [] : shopifyCustomerPersonKeys(event);
   const deniedPrevious = aliasPrevKeys.find(key => config.blocked.has(key.slice(4).toLowerCase()));
   if (deniedPrevious) {
     await logConflict(tx, row.workspaceId, { reason: "denylisted_identifier", idType: "instance_id", idValueNorm: deniedPrevious.slice(4) }, row.eventId);
@@ -1094,7 +1148,7 @@ export async function projectEventToCdpAndJourneys(
   const legacyPhoneHashes = new Set(legacyPhoneKeys.map((key) => key.slice(3)));
   const currentLookup = profileRef
     ? { idTypes: [], idValues: [], directProfileIds: [canonicalUuid(uid)] }
-    : identityPairsFromPersonKeys([...row.personKeys, ...legacyPhoneKeys]);
+    : identityPairsFromPersonKeys([...row.personKeys, ...legacyPhoneKeys, ...shopifyKeys]);
   const prevLookup = aliasPrevKeys.length > 0 ? identityPairsFromPersonKeys(aliasPrevKeys) : { idTypes: [], idValues: [], directProfileIds: [] };
   if (
     currentLookup.idTypes.length === 0 &&
@@ -1195,6 +1249,7 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
     email: event.traits?.email ?? null,
     phone: event.traits?.phone ?? null,
     instanceId: event.identity?.instance_id ?? null,
+    externalId: shopifyKeys[0]?.slice(4) ?? null,
   });
 
   const incomingHasKnownId = normalizedIds.some((id) => id.priority < 40);

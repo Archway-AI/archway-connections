@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { request as httpRequest } from "node:http";
-import { verifyCustomerToken } from "@archwayai/connections-cdp";
+import { MAX_CLICK_TOKEN_LENGTH, verifyCustomerToken } from "@archwayai/connections-cdp";
 import {
   buildAndroidAssetLinks,
   buildAppleAppSiteAssociation,
@@ -31,13 +31,14 @@ import {
 import type { DeferredLinkMechanism } from "../db/schema.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
-import { resolveBatchCdpProfileIds, stitchAppInstanceToProfile } from "../cdp/bridge.ts";
+import { bindInstanceToProfile, instanceBindPersonKeys, resolveBatchCdpProfileIds, stitchAppInstanceToProfile } from "../cdp/bridge.ts";
 import { storeAndRouteBatchIn, storeAndRouteIn } from "../ingest.ts";
 import type { SourceRow } from "../ingest.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
 import { attributeRequest } from "../order-attribution.ts";
 import { errorFacts } from "../safe-error.ts";
 import { sha256Hex } from "../secrets.ts";
+import { profileOfClickToken } from "./attribution-loop.ts";
 import { isCountedClick, withIncomingClickIds } from "./visitor.ts";
 
 const LINKS_SYSTEM_SOURCE_NAME = "__archway_links_system";
@@ -80,6 +81,18 @@ function verifyCustomerTokenAnyKey(
     if (verified.ok) return { ok: true, profileId: canonicalUuid(verified.claims.profileId) };
   }
   return { ok: false };
+}
+
+/** The profile on a live, unconsumed deferred intent (left there by a click with a valid `_kx`), read before the intent is consumed. */
+async function pendingIntentProfile(tx: Deps, workspaceId: string, tokenHash: string, mechanism: DeferredLinkMechanism, now: Date): Promise<string | null> {
+  const res = await tx.db.execute<{ profile_id: string | null }>(
+    sql`SELECT profile_id FROM deferred_link_intents
+        WHERE workspace_id = ${workspaceId}::uuid AND token_hash = ${tokenHash} AND mechanism = ${mechanism}
+          AND consumed_at IS NULL AND expires_at > ${now.toISOString()}::timestamptz
+        LIMIT 1`,
+  );
+  const pid = res.rows[0]?.profile_id;
+  return pid ? canonicalUuid(String(pid)) : null;
 }
 
 function requestHostname(c: Context): string | null {
@@ -443,6 +456,11 @@ export function mountPublicLinkRoutes(
       deps.cdpEnabled && stitchTokenParam
         ? verifyCustomerTokenAnyKey(stitchTokenParam, deps, link.workspaceId)
         : null;
+    // A `_kx` that does not verify (expired, tampered, another vendor's) is ignored here; it still reaches the web target like any click id.
+    const clickTokenParam = c.req.query("_kx");
+    const clickProfileId = deps.cdpEnabled
+      ? profileOfClickToken(deps, clickTokenParam, { workspaceId: link.workspaceId, linkId: link.id })
+      : null;
 
     let deferredMechanism: DeferredLinkMechanism | null = null;
     let deferredToken: string | null = null;
@@ -483,8 +501,12 @@ export function mountPublicLinkRoutes(
 
     if (verifiedStitch?.ok || (deferredMechanism && deferredToken)) {
       await runWithWorkspaceScope(link.workspaceId, () => inTransaction(deps, async (tx) => {
+        const deferredProfileId = deferredMechanism ? clickProfileId : null;
+        await acquireErasureLocks(tx.db, [
+          ...(verifiedStitch?.ok ? [profileLockKey(link.workspaceId, verifiedStitch.profileId)] : []),
+          ...(deferredProfileId ? [profileLockKey(link.workspaceId, deferredProfileId)] : []),
+        ]);
         if (verifiedStitch?.ok) {
-          await acquireErasureLocks(tx.db, [profileLockKey(link.workspaceId, verifiedStitch.profileId)]);
           const tombstoned = await isProfileTombstoned(tx.db, link.workspaceId, verifiedStitch.profileId);
           if (!tombstoned) {
             const stitchRawToken = generateShortCode(24);
@@ -505,12 +527,16 @@ export function mountPublicLinkRoutes(
         }
 
         if (deferredMechanism && deferredToken) {
+          // The app that installs from this click resolves the intent with its instance id, which then binds to the clicked-for profile.
+          const intentProfileId = deferredProfileId && !(await isProfileTombstoned(tx.db, link.workspaceId, deferredProfileId))
+            ? deferredProfileId
+            : null;
           await tx.db.insert(deferredLinkIntents).values({
             workspaceId: link.workspaceId,
             linkId: link.id,
             tokenHash: sha256Hex(deferredToken),
             mechanism: deferredMechanism,
-            profileId: null,
+            profileId: intentProfileId,
             targetUrl: resolvedWebTarget,
             appRoute: link.appRoute,
             campaignId: link.campaignId,
@@ -553,7 +579,7 @@ export function mountPublicLinkRoutes(
       });
     }
 
-    c.header("cache-control", counted && stitchTokenParam === undefined ? CLICK_REUSE_CACHE_CONTROL : "no-store");
+    c.header("cache-control", counted && stitchTokenParam === undefined && clickTokenParam === undefined ? CLICK_REUSE_CACHE_CONTROL : "no-store");
     c.header("referrer-policy", "no-referrer");
     return c.redirect(visitorWebTarget, 302);
   });
@@ -735,9 +761,13 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
     const consumed = await inTransaction(deps, async (tx) => {
       const cleanInstance = instance_id?.trim() || undefined;
       const cleanUser = user_id?.trim() || undefined;
+      const scope = consent_scope ?? source.defaultConsentScope;
+      // A click with a valid `_kx` left its profile on the intent. Its keys join the one lock call, so binding the instance below takes no new lock.
+      const intentProfileId = cleanInstance ? await pendingIntentProfile(tx, workspaceId, tokenHash, mechanism, now) : null;
       const preCandidateKeys = [
         ...(cleanInstance ? [`iid:${cleanInstance}`] : []),
         ...(cleanUser ? [`uid:${cleanUser}`] : []),
+        ...(intentProfileId && cleanInstance ? instanceBindPersonKeys(intentProfileId, cleanInstance) : []),
       ];
       if (preCandidateKeys.length > 0) {
         const mappedProfiles = await resolveBatchCdpProfileIds(tx, workspaceId, preCandidateKeys);
@@ -754,6 +784,7 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
         app_route: string | null;
         campaign_id: string | null;
         utm_params: Record<string, string>;
+        profile_id: string | null;
       }>(
         sql`UPDATE deferred_link_intents
             SET consumed_at = ${now.toISOString()}::timestamptz
@@ -762,12 +793,17 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
               AND mechanism = ${mechanism}
               AND consumed_at IS NULL
               AND expires_at > ${now.toISOString()}::timestamptz
-            RETURNING id, link_id, target_url, app_route, campaign_id, utm_params`,
+            RETURNING id, link_id, target_url, app_route, campaign_id, utm_params, profile_id`,
       );
       const row = res.rows[0];
       if (!row) return null;
 
-      const scope = consent_scope ?? source.defaultConsentScope;
+      if (cleanInstance && intentProfileId && row.profile_id && canonicalUuid(String(row.profile_id)) === intentProfileId) {
+        await bindInstanceToProfile(tx, {
+          workspaceId, profileId: intentProfileId, instanceId: cleanInstance, scope, eventId: `lnk_kx_${row.id}`, nowIso: now.toISOString(),
+        });
+      }
+
       const identityBlock =
         cleanInstance || cleanUser
           ? {
@@ -815,6 +851,39 @@ export function mountPubLinkRoutes(pub: Hono<PubEnv>, deps: Deps): void {
       campaign_id: consumed.campaign_id,
       utm_params: consumed.utm_params ?? {},
     });
+  });
+
+  const ClickTokenStitchSchema = z.object({
+    click_token: z.string().min(1).max(MAX_CLICK_TOKEN_LENGTH),
+    instance_id: z.string().min(1).max(128),
+    consent_scope: z.enum(["marketing", "analytics", "denied", "unknown"]).optional(),
+  });
+
+  // The landing page of a message link posts the `_kx` it arrived with and its own instance id. A valid token binds the instance to the token's profile
+  // (attribution-loop.ts). Any outcome other than a bad body or an invalid token is `{ stitched: false }`, without the reason.
+  pub.post("/links/click-token/stitch", async (c) => {
+    const rawBody = c.var.hasParsedBody ? c.var.parsedBody : await c.req.json().catch(() => null);
+    const parsedBody = ClickTokenStitchSchema.safeParse(rawBody);
+    if (!parsedBody.success) return c.json({ error: "invalid_body", issues: parsedBody.error.issues }, 400);
+    if (!deps.cdpEnabled) return c.json({ error: "cdp_disabled" }, 404);
+    const { click_token, instance_id, consent_scope } = parsedBody.data;
+    const source = c.var.source;
+    const now = nowOf(deps);
+    const instance = instance_id.trim();
+    // As on the deferred resolve: what the request states is read whether or not the token is valid.
+    await attributeRequest(deps, source, [{
+      event_id: `lnk_kx_${randomUUID()}`, event_name: "click_token_resolved", type: "track", occurred_at: now.toISOString(),
+      identity: instance ? { instance_id: instance } : {},
+      ...(consent_scope !== undefined ? { consent: { scope: consent_scope } } : {}),
+    }], {});
+
+    const profileId = profileOfClickToken(deps, click_token, { workspaceId: source.workspaceId });
+    if (!profileId) return c.json({ error: "invalid_click_token" }, 401);
+    const outcome = await inTransaction(deps, (tx) => bindInstanceToProfile(tx, {
+      workspaceId: source.workspaceId, profileId, instanceId: instance, scope: consent_scope ?? source.defaultConsentScope,
+      eventId: `lnk_kx_${randomUUID()}`, nowIso: now.toISOString(),
+    }));
+    return c.json({ stitched: outcome.stitched }, 200, { "cache-control": "no-store" });
   });
 }
 
