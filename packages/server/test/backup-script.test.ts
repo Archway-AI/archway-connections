@@ -183,7 +183,7 @@ describe("backup.sh", () => {
     assert.ok(passNoSlashQueryAt.pgArgv.includes("postgresql://connections@127.0.0.1:5432?application_name=ops@prod"), passNoSlashQueryAt.pgArgv);
   });
 
-  it("rejects keyword/value DSNs and credential-bearing or scope-overriding DATABASE_URL query parameters (N6)", () => {
+  it("rejects keyword/value DSNs, fragments, control chars, and credential-bearing or scope-overriding DATABASE_URL query parameters (N6)", () => {
     const cases: Array<[string, string]> = [
       ["kv-dsn", "host=127.0.0.1 port=5432 dbname=connections user=connections password=SECRET"],
       ["query-password", "postgresql://connections@127.0.0.1:5432/connections?password=SECRET"],
@@ -191,12 +191,66 @@ describe("backup.sh", () => {
       ["query-oauth-secret", "postgresql://connections@127.0.0.1:5432/connections?oauth_client_secret=SECRET"],
       ["query-sslpassword", "postgresql://connections@127.0.0.1:5432/connections?sslpassword=SECRET"],
       ["query-options-override", "postgresql://connections@127.0.0.1:5432/connections?options=-c%20archway.system_scope=0"],
+      ["fragment-password", "postgresql://connections:pw@127.0.0.1:5432/connections#?password=SECRET"],
+      ["fragment-bare", "postgresql://connections@127.0.0.1:5432/connections#frag"],
+      ["raw-tab", "postgresql://connections@127.0.0.1:5432/connections\t"],
+      ["raw-lf", "postgresql://connections@127.0.0.1:5432/connections\n"],
+      ["raw-cr", "postgresql://connections@127.0.0.1:5432/connections\r"],
+      ["encoded-lf", "postgresql://connections:pw%0aSECRET@127.0.0.1:5432/connections"],
+      ["encoded-cr", "postgresql://connections:pw%0DSECRET@127.0.0.1:5432/connections"],
+      ["encoded-nul", "postgresql://connections:pw%00SECRET@127.0.0.1:5432/connections"],
+      ["encoded-tab", "postgresql://connections@127.0.0.1:5432/connections?application_name=ops%09prod"],
+      ["malformed-query-param", "postgresql://connections@127.0.0.1:5432/connections?sslmode"],
     ];
     for (const [label, dsn] of cases) {
       const r = run(`reject-${label}`, { DATABASE_URL: dsn, CLICKHOUSE_URL: "" });
       assert.notEqual(r.status, 0, `${label} must be rejected`);
       assert.equal(r.pgArgv, "", `${label} must fail before invoking pg_dump`);
       assert.ok(!r.stderr.includes("SECRET"), `${label} must never echo secret values on stderr`);
+    }
+  });
+
+  it("terminates non-zero on INT and TERM after cleaning up temp files without running pg_dump, rename, or prune (N9)", () => {
+    for (const [sig, expectedCode] of [["INT", 130], ["TERM", 143]] as const) {
+      const dir = join(root, `signal-${sig.toLowerCase()}`);
+      const stubs = join(dir, "stubs");
+      const backups = join(dir, "pg");
+      mkdirSync(stubs, { recursive: true });
+      mkdirSync(backups, { recursive: true });
+      old(join(backups, "postgres-20200101T000000Z.dump"), 30);
+      // Intercept `chmod 600 "$TMP_DUMP"` right after temp dump prep and deliver SIGINT/SIGTERM to backup.sh.
+      writeFileSync(
+        join(stubs, "chmod"),
+        `#!/bin/sh
+/bin/chmod "$@"
+case "$2" in
+  *.tmp.*)
+    printf '%s' "$2" > "${dir}/tmp_dump.path"
+    kill -${sig} "$PPID"
+    ;;
+esac
+`,
+      );
+      chmodSync(join(stubs, "chmod"), 0o755);
+      writeFileSync(join(stubs, "pg_dump"), `#!/bin/sh\necho ran > "${dir}/pg_dump.ran"\nexit 0\n`);
+      chmodSync(join(stubs, "pg_dump"), 0o755);
+      writeFileSync(join(stubs, "pg_restore"), `#!/bin/sh\necho ran > "${dir}/pg_restore.ran"\nexit 0\n`);
+      chmodSync(join(stubs, "pg_restore"), 0o755);
+      const r = spawnSync("/bin/sh", [SCRIPT], {
+        encoding: "utf8",
+        env: {
+          PATH: `${stubs}:/usr/bin:/bin`,
+          BACKUP_DIR: backups,
+          DATABASE_URL: "postgresql://connections:pw@127.0.0.1:5432/connections",
+          CLICKHOUSE_URL: "",
+        },
+      });
+      assert.equal(r.status, expectedCode, `${sig} must exit ${expectedCode}, got status=${r.status} signal=${r.signal} stderr=${r.stderr}`);
+      assert.ok(!existsSync(join(dir, "pg_dump.ran")), `${sig} must not continue into pg_dump`);
+      assert.ok(!existsSync(join(dir, "pg_restore.ran")), `${sig} must not continue into pg_restore`);
+      const tmpPath = readFileSync(join(dir, "tmp_dump.path"), "utf8").trim();
+      assert.ok(tmpPath && !existsSync(tmpPath), `${sig} must clean up temp dump file`);
+      assert.deepEqual(readdirSync(backups), ["postgres-20200101T000000Z.dump"], `${sig} must neither publish nor prune`);
     }
   });
 

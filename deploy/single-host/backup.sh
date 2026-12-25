@@ -14,15 +14,20 @@ chmod 700 "$BACKUP_DIR"
 
 TMP_PGPASS=""
 TMP_DUMP=""
+# shellcheck disable=SC2329 # invoked via EXIT/INT/TERM traps below
 cleanup() {
   if [ -n "$TMP_PGPASS" ] && [ -f "$TMP_PGPASS" ]; then
     rm -f "$TMP_PGPASS"
   fi
+  TMP_PGPASS=""
   if [ -n "$TMP_DUMP" ] && [ -f "$TMP_DUMP" ]; then
     rm -f "$TMP_DUMP"
   fi
+  TMP_DUMP=""
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 # Percent-decode a URI component (matching libpq URI semantics).
 uri_decode() {
@@ -34,7 +39,7 @@ uri_decode() {
         hex="${str#%}"
         hex="${hex%"${hex#??}"}"
         oct="$(printf '%o' "0x$hex")"
-        out="${out}$(printf "\\$oct")"
+        out="${out}$(printf '%b' "\\0$oct")"
         str="${str#???}"
         ;;
       *)
@@ -58,12 +63,27 @@ if [ -z "$PG_DSN" ]; then
   exit 1
 fi
 
-# Reject control characters (newlines / carriage returns) in DATABASE_URL before parsing.
-CR="$(printf '\r')"
+# Reject fragments ('#'), raw ASCII control characters (0x00-0x1F, 0x7F including tab/CR/LF), and percent-encoded
+# control characters (%00-%1F, %7F) anywhere in the raw DATABASE_URL BEFORE parsing so no ambiguous delimiter or
+# hidden suffix can bypass query allowlisting or inject control bytes into libpq/pgpass.
 case "$PG_DSN" in
+  *"#"*)
+    echo "backup: DATABASE_URL must not contain '#' fragments" >&2
+    exit 1
+    ;;
   *"
-"*|*"$CR"*)
+"*)
     echo "backup: DATABASE_URL must not contain control characters" >&2
+    exit 1
+    ;;
+esac
+if LC_ALL=C printf '%s' "$PG_DSN" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+  echo "backup: DATABASE_URL must not contain control characters" >&2
+  exit 1
+fi
+case "$PG_DSN" in
+  *%0[0-9A-Fa-f]*|*%1[0-9A-Fa-f]*|*%7[Ff]*)
+    echo "backup: DATABASE_URL must not contain percent-encoded control characters" >&2
     exit 1
     ;;
 esac
@@ -83,13 +103,13 @@ rest="${PG_DSN#*://}"
 authority="${rest%%[/?]*}"
 suffix="${rest#"$authority"}"
 
-# Validate query parameters against a strict allowlist of safe, non-secret, non-scope-overriding libpq parameters.
-# This blocks credential-bearing query params (password, passfile, sslpassword, sslkey, oauth_client_secret, etc.)
-# as well as `options` overrides that could disable archway.system_scope=1.
+# Split path and query strictly, validate EVERY query parameter against a strict allowlist of non-secret,
+# non-scope-overriding libpq parameters, and rebuild the query string exclusively from validated entries.
+clean_query=""
 case "$suffix" in
   *\?*)
+    db_path="${suffix%%\?*}"
     query="${suffix#*\?}"
-    query="${query%%#*}"
     rem="$query"
     while [ -n "$rem" ]; do
       case "$rem" in
@@ -103,10 +123,18 @@ case "$suffix" in
           ;;
       esac
       [ -z "$pair" ] && continue
+      case "$pair" in
+        *=*) ;;
+        *)
+          echo "backup: malformed DATABASE_URL query parameter" >&2
+          exit 1
+          ;;
+      esac
       raw_key="${pair%%=*}"
       dec_key="$(uri_decode "$raw_key" | tr '[:upper:]' '[:lower:]')"
       case "$dec_key" in
         sslmode|sslrootcert|sslcert|sslnegotiation|sslcompression|sslminprotocolversion|sslmaxprotocolversion|sslsni|channel_binding|connect_timeout|application_name|target_session_attrs|keepalives|keepalives_idle|keepalives_interval|keepalives_count|tcp_user_timeout)
+          clean_query="${clean_query:+${clean_query}&}${pair}"
           ;;
         *)
           echo "backup: unsupported or credential-bearing DATABASE_URL query parameter" >&2
@@ -115,10 +143,14 @@ case "$suffix" in
       esac
     done
     ;;
+  *)
+    db_path="$suffix"
+    ;;
 esac
 
 # Strip any embedded URI password into a private 0600 temporary PGPASSFILE and keep PGPASSWORD unset.
 unset PGPASSWORD
+clean_authority="$authority"
 case "$authority" in
   *@*)
     userinfo="${authority%@*}"
@@ -130,11 +162,15 @@ case "$authority" in
         pg_pass="$(uri_decode "${userinfo#*:}")"
         case "${pg_user}${pg_pass}" in
           *"
-"*|*"$CR"*)
-            echo "backup: decoded Postgres credentials must not contain newlines" >&2
+"*)
+            echo "backup: decoded Postgres credentials must not contain control characters" >&2
             exit 1
             ;;
         esac
+        if LC_ALL=C printf '%s%s' "$pg_user" "$pg_pass" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+          echo "backup: decoded Postgres credentials must not contain control characters" >&2
+          exit 1
+        fi
         TMP_PGPASS="$(mktemp "${TMPDIR:-/tmp}/connections-backup-pgpass.XXXXXX")"
         chmod 600 "$TMP_PGPASS"
         if [ -n "$pg_user" ]; then
@@ -144,11 +180,17 @@ case "$authority" in
         fi
         esc_pass="$(pgpass_escape "$pg_pass")"
         printf '*:*:*:%s:%s\n' "$esc_user" "$esc_pass" > "$TMP_PGPASS"
-        PG_DSN="${scheme}://${raw_user}@${hostport}${suffix}"
+        clean_authority="${raw_user}@${hostport}"
         ;;
     esac
     ;;
 esac
+
+# Reconstruct the passwordless connection URI strictly from validated components.
+PG_DSN="${scheme}://${clean_authority}${db_path}"
+if [ -n "$clean_query" ]; then
+  PG_DSN="${PG_DSN}?${clean_query}"
+fi
 
 # Write to a unique same-directory 0600 temp file (XXXXXX suffix for POSIX/BSD/GNU mktemp compatibility),
 # verify archive readability, and rename atomically before pruning.
