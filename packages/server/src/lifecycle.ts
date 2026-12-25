@@ -431,7 +431,7 @@ class ErasureLineageChangedError extends Error {
 }
 
 /** What an erasure is deleting, handed out inside the deleting transaction so it can be kept with it. */
-export type ErasureScope = { personKeys: string[]; eventIds: string[]; orderIds?: string[]; checkoutIds?: string[]; checkoutRefs?: string[]; latePersonKeys?: string[] };
+export type ErasureScope = { personKeys: string[]; eventIds: string[]; orderIds?: string[]; checkoutIds?: string[]; checkoutRefs?: string[]; latePersonKeys?: string[]; lateEventIds?: string[] };
 export type RecordErasureScope = (tx: Deps, scope: ErasureScope) => Promise<void>;
 
 export async function erasePerson(deps: Deps, workspaceId: string, subject: PersonSubject, reference?: string, record?: RecordErasureScope,
@@ -440,14 +440,17 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
    * and no instance id is blocked afterwards. It is a request to delete what is held, not to refuse what the browser does later.
    * `extraKeys` carries additional non-browser person keys discovered from the buyer's own orders/checkouts (e.g. an email hash
    * stored on an order or checkout event when a redaction request omitted the email).
+   * `extraEventIds` carries durably sealed pre-cutoff event IDs already deleted from Postgres by a preceding sweep step so
+   * automatic warehouse erasures (BigQuery, Snowflake, Databricks) still explicitly delete late-arriving pre-cutoff rows.
    * When `before` is provided (second-pass late-arrival sweep), local event/graph deletion, profile pruning, and downstream
    * sink notifications are bounded strictly to pre-cutoff activity (`<= before`) so newer returning-customer data stays intact.
    */
-  o: { keepOtherPeople?: boolean; extraKeys?: readonly string[]; before?: Date } = {}): Promise<ErasureResult> {
+  o: { keepOtherPeople?: boolean; extraKeys?: readonly string[]; extraEventIds?: readonly string[]; before?: Date } = {}): Promise<ErasureResult> {
   return runWithWorkspaceScope(workspaceId, async () => {
   // A phone also erases what earlier releases stored under the bare 10-digit hash (identity, endpoint, events, withdrawals), and tombstones both.
   const keys = [...new Set([...personKeysOf(subject), ...legacyPhonePersonKeys(subject.phone), ...(o.extraKeys ?? [])])];
-  if (keys.length === 0) throw new Error("erasure needs at least one of email, phone, user_id, instance_id");
+  const extraEventIds = [...new Set((o.extraEventIds ?? []).filter((id) => typeof id === "string" && id.length > 0))];
+  if (keys.length === 0 && extraEventIds.length === 0) throw new Error("erasure needs at least one of email, phone, user_id, instance_id");
   const now = nowOf(deps);
   const requestId = reference?.slice(0, 200) ?? `erasure:${now.toISOString()}`;
 
@@ -653,7 +656,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     // Fail closed if a pending payload cannot be decrypted (never drop linked identities or mark completed).
     const lookupHashes = [...new Set([...guards.tombstoneHashes, ...erasedProfiles.map((pid) => hashKey(`profile:${pid}`))])];
     const pendingKeySet = new Set<string>(expandedKeys);
-    const pendingEventIdSet = new Set<string>();
+    const pendingEventIdSet = new Set<string>((o.extraEventIds ?? []).filter((id) => typeof id === "string" && id.length > 0));
     const pendingWarehouseSet = new Set<string>();
     if (lookupHashes.length > 0) {
       const pendingRows = await tx.db.execute<{ encrypted_payload: string }>(
@@ -1338,7 +1341,7 @@ export async function eraseOrders(
       const verifiedBuyerKeys = new Set<string>();
       const verifiedBrowsers = new Set<string>();
       const lockKeysSet = new Set<string>(seedKeys);
-      const matchedById = new Map<string, { id: string; eventId: string; personKeys: string[]; orderId: unknown; checkoutId: unknown }>();
+      const matchedById = new Map<string, { id: string; eventId: string; trust: number; personKeys: string[]; orderId: unknown; checkoutId: unknown }>();
 
       // 1. Authoritative server rows (`trust >= 2`) for the named orders.
       const oClauses = orderClauses();
@@ -1346,6 +1349,7 @@ export async function eraseOrders(
         const serverRows = await txDeps.db.select({
           id: events.id,
           eventId: events.eventId,
+          trust: events.trust,
           personKeys: events.personKeys,
           checkoutRef: events.checkoutRef,
           orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
@@ -1401,6 +1405,7 @@ export async function eraseOrders(
         const browserRows = await txDeps.db.select({
           id: events.id,
           eventId: events.eventId,
+          trust: events.trust,
           personKeys: events.personKeys,
           orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
           checkoutId: sql<unknown>`${events.payload} -> 'properties' -> 'checkout_id'`,
@@ -1484,15 +1489,42 @@ export async function eraseOrders(
       };
     };
 
+    // Server-authenticated `purchase_<oid>` / `refund_<oid>_*` rows whose order ID is already in `orderIds` are erased
+    // via the trust-gated `orderIds` predicate (`trust >= 2 AND event_name IN ('purchase', 'refund')`), so never emit
+    // them as bare `eventIds` unless a verified `trust < 2` browser row was also matched for that `eventId` — preventing
+    // any colliding trust-1 pixel `purchase_observed` row belonging to another buyer from being deleted.
+    const sinkEventIdsOf = (
+      rows: readonly { eventId: string; trust: number }[],
+      coveredOrders: ReadonlySet<string>,
+    ): string[] => {
+      const browserMatchedIds = new Set(rows.filter((r) => r.trust < 2).map((r) => r.eventId));
+      const out = new Set<string>();
+      for (const r of rows) {
+        if (r.trust < 2 || browserMatchedIds.has(r.eventId)) {
+          out.add(r.eventId);
+          continue;
+        }
+        const serverOid = r.eventId.startsWith("purchase_")
+          ? r.eventId.slice("purchase_".length)
+          : r.eventId.startsWith("refund_")
+            ? r.eventId.split("_")[1]
+            : undefined;
+        if (!serverOid || !coveredOrders.has(serverOid)) out.add(r.eventId);
+      }
+      return [...out];
+    };
+
     const { present: hasCdpPre } = await cdpErasureSchema(deps.db);
     const preDiscovered = await discoverVerifiedIn(deps, initialCheckoutIds, initialCheckoutRefs, new Set(), new Set(), hasCdpPre);
-    const preEventIds = preDiscovered.matched.map((r) => r.eventId);
+    const preOrderIds = [...preDiscovered.allowedOrderIds];
+    const preSinkEventIds = sinkEventIdsOf(preDiscovered.matched, preDiscovered.allowedOrderIds);
     for (const sink of deps.erasureSinks ?? []) {
       await sink.erase({
         workspaceId,
         personKeys: [...preDiscovered.verifiedBuyerKeys],
-        eventIds: preEventIds,
-        orderIds: [...orderIds],
+        eventIds: preSinkEventIds,
+        orderIds: preOrderIds,
+        keepOtherPeople: true,
       });
     }
 
@@ -1536,6 +1568,7 @@ export async function eraseOrders(
         }
 
         const eventIds = afterLock.matched.map((r) => r.eventId);
+        const sinkEventIds = sinkEventIdsOf(afterLock.matched, afterLock.allowedOrderIds);
         const discoveredPayload: EraseOrdersDiscovered = {
           personKeys: [...afterLock.verifiedBuyerKeys],
           browsers: [...afterLock.verifiedBrowsers],
@@ -1547,10 +1580,10 @@ export async function eraseOrders(
           ...orderIds.map((orderId) => ({ eventId: "", orderId })),
           ...afterLock.matched,
         ]);
-        // Persist EVERY verified buyer key, browser, order ID, checkout ID, keyed checkout_ref, and event ID atomically
+        // Persist EVERY verified buyer key, browser, order ID, checkout ID, keyed checkout_ref, and sink event ID atomically
         // BEFORE deleting rows so neither concurrent arrivals nor a crash/late second-pass event can ever lose discovery evidence.
         if (
-          eventIds.length > 0 ||
+          sinkEventIds.length > 0 ||
           discoveredPayload.personKeys.length > 0 ||
           discoveredPayload.orderIds.length > 0 ||
           discoveredPayload.checkoutIds.length > 0 ||
@@ -1558,7 +1591,7 @@ export async function eraseOrders(
         ) {
           await record?.(tx, {
             personKeys: [...discoveredPayload.personKeys, ...discoveredPayload.browsers],
-            eventIds,
+            eventIds: sinkEventIds,
             orderIds: discoveredPayload.orderIds,
             checkoutIds: discoveredPayload.checkoutIds,
             checkoutRefs: discoveredPayload.checkoutRefs,
@@ -1571,7 +1604,7 @@ export async function eraseOrders(
           await tx.db.delete(events).where(idMatch);
         }
         await eraseGraphRows(tx, workspaceId, { eventIds: afterLock.allEventIds, orderIds }, { prelocked: true });
-        return { deleted: afterLock.deleteIds.length, eventIds, discovered: discoveredPayload };
+        return { deleted: afterLock.deleteIds.length, eventIds: sinkEventIds, discovered: discoveredPayload };
       });
 
     let result: { deleted: number; eventIds: string[]; discovered: EraseOrdersDiscovered } = {
@@ -1595,13 +1628,13 @@ export async function eraseOrders(
       }
     }
     // If concurrent events arrived after pre-sink notification, notify sinks with the newly discovered keys and event IDs too.
-    const preEventSet = new Set(preEventIds);
+    const preEventSet = new Set(preSinkEventIds);
     const preKeySet = new Set(preDiscovered.verifiedBuyerKeys);
     const lateEventIds = result.eventIds.filter((id) => !preEventSet.has(id));
     const extraSinkKeys = result.discovered.personKeys.filter((k) => !preKeySet.has(k));
     if ((extraSinkKeys.length > 0 || lateEventIds.length > 0) && (deps.erasureSinks?.length ?? 0) > 0) {
       for (const sink of deps.erasureSinks ?? []) {
-        await sink.erase({ workspaceId, personKeys: extraSinkKeys, eventIds: lateEventIds, orderIds: [...orderIds], keepOtherPeople: true });
+        await sink.erase({ workspaceId, personKeys: extraSinkKeys, eventIds: lateEventIds, orderIds: result.discovered.orderIds, keepOtherPeople: true });
       }
     }
     opts.onDiscovered?.(result.discovered);
@@ -1889,6 +1922,7 @@ export async function sweepLateCheckoutEvents(
             eventIds: afterLock.eventIds,
             checkoutIds: checkouts,
             latePersonKeys: personKeys,
+            lateEventIds: afterLock.eventIds,
           });
           const idMatch = and(eq(events.workspaceId, workspaceId), sql`${events.id} = ANY(${sql.param(afterLock.deleteIds)}::uuid[])`);
           await tx.db.select({ id: events.id }).from(events).where(idMatch).orderBy(events.id).for("update");
@@ -1936,7 +1970,7 @@ export async function eraseBrowserVisits(deps: Deps, workspaceId: string, browse
       until ? lte(events.occurredAt, until) : undefined,
     );
     const preEventIds = (await deps.db.select({ eventId: events.eventId }).from(events).where(match)).map((r) => r.eventId);
-    if (preEventIds.length) for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds: preEventIds, keepOtherPeople: true });
+    if (preEventIds.length) for (const sink of deps.erasureSinks ?? []) await sink.erase({ workspaceId, personKeys: [], eventIds: preEventIds, ...(until ? { receivedBefore: until } : {}), keepOtherPeople: true });
 
     const browserValues = browsers.map((key) => key.slice("iid:".length));
     const seedProfiles = new Set<string>();
@@ -1973,7 +2007,7 @@ export async function eraseBrowserVisits(deps: Deps, workspaceId: string, browse
         }
 
         // The browsers are kept even with nothing to delete yet: the second pass looks for what they send late.
-        await record?.(tx, { personKeys: [...browsers], eventIds: afterLock.eventIds });
+        await record?.(tx, { personKeys: [...browsers], eventIds: afterLock.eventIds, ...(until ? { lateEventIds: afterLock.eventIds } : {}) });
         if (afterLock.eventIds.length) {
           await deleteLogRows(tx, workspaceId, afterLock.eventIds, match!);
           await tx.db.delete(events).where(match);
