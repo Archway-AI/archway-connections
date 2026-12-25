@@ -2,7 +2,8 @@
 // (creators/credit-report.ts). Both take their amounts from verified (trust >= 2) events, by the same rules.
 //   Purchase   `value_minor` of the one purchase event that the report chose for the order (0 when it is no number), and its `currency` in upper case.
 //   Refunds    the verified `refund` events of the order in the purchase's currency, or with no currency, whatever their date. The order of a refund is `properties.order_id`;
-//              when the consent gate removed it, the one inside the event id `refund_<order>_<refund id>`. Copies with one `refund_id` (else event id)
+//              when the consent gate removed it, the one inside the event id `refund_<order>_<refund id>`. Copies with one `refund_id` (else the one
+//              inside the event id, else the event id)
 //              are one refund, so a refund that two sources sent counts once: its individual amount comes from the copy with the highest trust, then the first received, that
 //              has one, and its cumulative figure is the largest of the copies, because one source can send the first and another source the second. The amount is the sum of the individual amounts (`refund_minor`, else
 //              `value_minor` when there is no cumulative figure) or the largest cumulative snapshot, whichever is larger, and never more than the purchase.
@@ -22,15 +23,15 @@ export const purchaseMoney = (properties: SQL): SQL => sql`
  */
 export const refundCtes = (workspaceId: string, purchases: SQL, credit: SQL): SQL => sql`
   refund_copies AS (
-    SELECT COALESCE(e.payload -> 'properties' ->> 'order_id',
+    SELECT COALESCE(r.order_id,
                     CASE WHEN starts_with(e.event_id, 'refund_') AND right(e.event_id, length(r.refund_id) + 1) = '_' || r.refund_id AND length(e.event_id) >= length(r.refund_id) + 8
                          THEN substr(e.event_id, 8, length(e.event_id) - length(r.refund_id) - 8) END) AS order_id,
-           COALESCE(r.refund_id, e.event_id) AS refund, upper(e.payload -> 'properties' ->> 'currency') AS currency,
+           COALESCE(r.refund_id, CASE WHEN starts_with(e.event_id, 'refund_' || r.order_id || '_') THEN NULLIF(substr(e.event_id, length(r.order_id) + 9), '') END, e.event_id) AS refund, upper(e.payload -> 'properties' ->> 'currency') AS currency,
            CASE WHEN jsonb_typeof(e.payload -> 'properties' -> 'refund_minor') = 'number' THEN (e.payload -> 'properties' ->> 'refund_minor')::numeric
                 WHEN e.payload -> 'properties' -> 'cumulative_refund_minor' IS NULL AND jsonb_typeof(e.payload -> 'properties' -> 'value_minor') = 'number' THEN (e.payload -> 'properties' ->> 'value_minor')::numeric END AS single,
            CASE WHEN jsonb_typeof(e.payload -> 'properties' -> 'cumulative_refund_minor') = 'number' THEN (e.payload -> 'properties' ->> 'cumulative_refund_minor')::numeric END AS cumulative,
            e.trust, e.received_at, e.id
-    FROM events e CROSS JOIN LATERAL (SELECT e.payload -> 'properties' ->> 'refund_id' AS refund_id) r
+    FROM events e CROSS JOIN LATERAL (SELECT e.payload -> 'properties' ->> 'order_id' AS order_id, e.payload -> 'properties' ->> 'refund_id' AS refund_id) r
     WHERE e.workspace_id = ${workspaceId}::uuid AND e.event_name = 'refund' AND e.trust >= 2
   ),
   order_lines AS ( -- each purchase (refund IS NULL) and every refund

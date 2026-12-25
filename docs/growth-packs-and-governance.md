@@ -149,7 +149,7 @@ These rules are deterministic.
 ### Money
 
 - Each order counts one verified purchase: the copy with the highest trust, then the first received.
-- Each refund counts once. A refund is known by its `refund_id`, or by its event id when it has none. So a refund that two sources sent, such as the engine source and the webhook source, counts once. The refunded amount is the larger of two figures: the sum of the individual refund amounts, or the largest cumulative snapshot. It is never more than the purchase.
+- Each refund counts once. A refund is known by its `refund_id`, else by the id inside its event id `refund_<order>_<refund>`, else by its event id. So a refund that two sources sent, such as the engine source and the webhook source, counts once. The refunded amount is the larger of two figures: the sum of the individual refund amounts, or the largest cumulative snapshot. It is never more than the purchase.
 - A report has one currency. It is the currency you ask for. If you ask for none, it is the currency with the most attributed orders. Orders in any other currency count in `other_currency_orders` and add no money.
 
 ### Mounting

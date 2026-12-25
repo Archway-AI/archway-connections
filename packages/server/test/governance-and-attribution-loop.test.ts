@@ -498,6 +498,16 @@ describe("growth packs, governance routes and the links attribution loop on Post
       [1, 5000, 1200, 3800],
     );
 
+    // A server can send the same refund under the engine's event id and leave out its refund_id. The id is then read from the event id.
+    const direct = await t.call("POST", "/v1/track", { key: w.writeKey, body: {
+      event_id: "refund_9101_re_9101", event_name: "refund", source: "server", occurred_at: "2026-12-06T12:05:00Z", identity: { instance_id: "v_loop_f" }, consent: { scope: "marketing" },
+      properties: { order_id: "9101", refund_minor: 1200, value_minor: 1200, currency: "USD" },
+    } });
+    assert.equal(direct.json.accepted, 1, direct.text);
+    const trusted = await t.db.execute<{ n: number }>(sql`SELECT count(*)::int AS n FROM events WHERE workspace_id = ${w.workspaceId}::uuid AND event_id = 'refund_9101_re_9101' AND trust >= 2`);
+    assert.equal(trusted.rows[0]!.n, 2);
+    assert.equal((await report()).totals.attributed_refunds_minor, after.attributed_refunds_minor);
+
     // One source sends the running total of an order and the other the amount of each refund. Neither figure is lost: 500 + 300 is refunded.
     await order("9102");
     const hook = (id: string, amount: string) => send(`/v1/sources/webhooks/shopify/${source.json.id}`, "refunds/create",
