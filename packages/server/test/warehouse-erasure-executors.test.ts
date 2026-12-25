@@ -11,6 +11,7 @@ import type { DatabricksErasureReceipt, WarehouseErasureReceipt } from "@archway
 import type { CredentialRequest } from "@archwayai/connections-sdk";
 import type { ErasureSink } from "../src/deps.ts";
 import { errorLabel } from "../src/safe-error.ts";
+import { eraseFromClickHouse } from "../src/sinks/clickhouse-log.ts";
 import {
   createBigQueryErasureSink, createDatabricksErasureSink, createSnowflakeErasureSink, createWorkspaceWarehouseErasureRunner, WarehouseErasureError,
 } from "../src/warehouses/erasure-executors.ts";
@@ -507,6 +508,103 @@ describe("workspace warehouse erasure runner", () => {
     assert.ok(verifyErasureReceipt(result["snowflake_sink:d_sf"]!.receipt!.receipt as WarehouseErasureReceipt));
     assert.ok(verifyDatabricksErasureReceipt(result["databricks_sink:d_dbx"]!.receipt!.receipt as DatabricksErasureReceipt));
     assert.equal((result["bigquery_sink:d_bq"]!.receipt!.receipt as WarehouseErasureReceipt).event_id_hashes?.length, 2);
+  });
+
+  it("enforces receivedBefore cutoff in BigQuery, Snowflake, and Databricks DELETE statements and verifies cutoff receipts", async () => {
+    const credentials = {
+      get: async (r: CredentialRequest): Promise<Record<string, string>> => ({
+        bigquery_sink: { access_token: "ya29.runner_cut_bq_0123456789" },
+        snowflake_sink: { programmatic_access_token: "sf_runner_cut_pat_0123456789" },
+        databricks_sink: { personal_access_token: "dapi_runner_cut_0123456789" },
+      } as Record<string, Record<string, string>>)[r.type] ?? {},
+    };
+    const cutoff = new Date("2026-12-25T10:05:00.000Z");
+    const bodies: Record<string, Record<string, unknown>> = {};
+    const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (url.startsWith("https://bigquery.googleapis.com/")) {
+        bodies.bq = parsed;
+        return new Response(JSON.stringify({ jobComplete: true, jobReference: { jobId: "job_cut" }, numDmlAffectedRows: "1" }), { status: 200 });
+      }
+      if (url.startsWith("https://acme-xy12345.snowflakecomputing.com/")) {
+        bodies.sf = parsed;
+        return new Response(JSON.stringify({ statementHandle: "01b2-cut", stats: { numRowsDeleted: 1 } }), { status: 200 });
+      }
+      if (url.startsWith(DBX_HOST)) {
+        bodies.dbx = parsed;
+        return new Response(JSON.stringify({ statement_id: "01ef-cut", status: { state: "SUCCEEDED" }, result: { data_array: [["1"]] } }), { status: 200 });
+      }
+      throw new Error(`unexpected ${url}`);
+    }) as typeof globalThis.fetch;
+
+    const result = await createWorkspaceWarehouseErasureRunner({ credentials, fetch, now: () => NOW })({
+      workspaceId: WS,
+      personKeys: ["em:5f2b0c3a"],
+      eventIds: ["evt_pre_cutoff_1"],
+      receivedBefore: cutoff,
+      keepOtherPeople: true,
+      destinations: [
+        { id: "d_bq", type: "bigquery_sink", config: BQ_CONFIG },
+        { id: "d_sf", type: "snowflake_sink", config: SF_CONFIG },
+        { id: "d_dbx", type: "databricks_sink", config: DBX_CONFIG },
+      ],
+    });
+    assert.equal(result["bigquery_sink:d_bq"]!.ok, true);
+    assert.equal(result["snowflake_sink:d_sf"]!.ok, true);
+    assert.equal(result["databricks_sink:d_dbx"]!.ok, true);
+
+    // BigQuery: named TIMESTAMP @received_before bounds person_key_hashes (never unbounded).
+    assert.match(String(bodies.bq!.query), /received_at <= @received_before AND occurred_at <= @received_before/);
+    const bqParams = bodies.bq!.queryParameters as Array<{ name: string; parameterType: { type: string }; parameterValue: { value?: string } }>;
+    assert.deepEqual(
+      bqParams.find((p) => p.name === "received_before"),
+      { name: "received_before", parameterType: { type: "TIMESTAMP" }, parameterValue: { value: cutoff.toISOString() } },
+    );
+    const bqReceipt = result["bigquery_sink:d_bq"]!.receipt!.receipt as WarehouseErasureReceipt;
+    assert.equal(bqReceipt.received_before, cutoff.toISOString());
+    assert.ok(verifyErasureReceipt(bqReceipt));
+    assert.equal(verifyErasureReceipt({ ...bqReceipt, received_before: "2099-01-01T00:00:00.000Z" }), false);
+
+    // Snowflake: TO_TIMESTAMP_TZ(?) bounds person_key_hashes with cutoff bindings.
+    assert.match(String(bodies.sf!.statement), /received_at <= TO_TIMESTAMP_TZ\(\?\) AND occurred_at <= TO_TIMESTAMP_TZ\(\?\)/);
+    const sfBindings = bodies.sf!.bindings as Record<string, { type: string; value: string }>;
+    assert.equal(sfBindings["3"]?.value, cutoff.toISOString());
+    assert.equal(sfBindings["4"]?.value, cutoff.toISOString());
+    const sfReceipt = result["snowflake_sink:d_sf"]!.receipt!.receipt as WarehouseErasureReceipt;
+    assert.equal(sfReceipt.received_before, cutoff.toISOString());
+    assert.ok(verifyErasureReceipt(sfReceipt));
+    assert.equal(verifyErasureReceipt({ ...sfReceipt, received_before: "2099-01-01T00:00:00.000Z" }), false);
+
+    // Databricks: CAST(:received_before AS TIMESTAMP) bounds person_key_hashes with named cutoff parameter.
+    assert.match(String(bodies.dbx!.statement), /received_at <= CAST\(:received_before AS TIMESTAMP\) AND occurred_at <= CAST\(:received_before AS TIMESTAMP\)/);
+    const dbxParams = bodies.dbx!.parameters as Array<{ name: string; value: string; type: string }>;
+    assert.deepEqual(
+      dbxParams.find((p) => p.name === "received_before"),
+      { name: "received_before", value: cutoff.toISOString(), type: "STRING" },
+    );
+    const dbxReceipt = result["databricks_sink:d_dbx"]!.receipt!.receipt as DatabricksErasureReceipt;
+    assert.equal(dbxReceipt.received_before, cutoff.toISOString());
+    assert.ok(verifyDatabricksErasureReceipt(dbxReceipt));
+    assert.equal(verifyDatabricksErasureReceipt({ ...dbxReceipt, received_before: "2099-01-01T00:00:00.000Z" }), false);
+  });
+
+  it("ClickHouse orderIds erasure constrains DELETE to authenticated server commerce rows (trust >= 2, purchase/refund) and receivedBefore cutoff", async () => {
+    const queries: string[] = [];
+    const fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const q = String(init?.body ?? "");
+      queries.push(q);
+      return new Response("", { status: 200 });
+    }) as typeof globalThis.fetch;
+    const cutoff = new Date("2026-12-25T10:05:00.000Z");
+    await eraseFromClickHouse(
+      { url: "http://127.0.0.1:8123", database: "connections", fetch },
+      { workspaceId: WS, personKeys: ["em:buyer_a_hash"], orderIds: ["551"], receivedBefore: cutoff, keepOtherPeople: true, purge: false },
+    );
+    const orderDelete = queries.find((q) => q.startsWith("DELETE FROM events") && q.includes("splitByChar('_', event_id)[2] IN ('551')"));
+    assert.ok(orderDelete, `expected orderIds DELETE query in ${JSON.stringify(queries)}`);
+    assert.match(orderDelete, /trust >= 2 AND event_name IN \('purchase', 'refund'\)/);
+    assert.match(orderDelete, /received_at <= '2026-12-25 10:05:00\.000'/);
   });
 });
 

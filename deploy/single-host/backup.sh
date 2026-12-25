@@ -145,6 +145,12 @@ case "$suffix" in
         echo "backup: empty DATABASE_URL query parameter value" >&2
         exit 1
       fi
+      case "$raw_val" in
+        *=*) echo "backup: invalid '=' in DATABASE_URL query parameter value" >&2; exit 1 ;;
+      esac
+      case "$dec_val" in
+        *=*) echo "backup: invalid '=' in DATABASE_URL query parameter value" >&2; exit 1 ;;
+      esac
       case "$dec_key" in
         sslmode)
           case "$dec_val" in
@@ -164,7 +170,7 @@ case "$suffix" in
             *) echo "backup: invalid DATABASE_URL boolean parameter value" >&2; exit 1 ;;
           esac
           ;;
-        sslminprotocolversion|sslmaxprotocolversion)
+        ssl_min_protocol_version|ssl_max_protocol_version)
           case "$dec_val" in
             TLSv1|TLSv1.1|TLSv1.2|TLSv1.3) ;;
             *) echo "backup: invalid DATABASE_URL TLS protocol parameter value" >&2; exit 1 ;;
@@ -186,6 +192,11 @@ case "$suffix" in
           case "$dec_val" in
             *[!0-9]*) echo "backup: invalid DATABASE_URL numeric parameter value" >&2; exit 1 ;;
           esac
+          num_norm="$(printf '%s' "$dec_val" | sed 's/^0*//')"
+          if [ "${#num_norm}" -gt 9 ]; then
+            echo "backup: DATABASE_URL numeric parameter value out of range" >&2
+            exit 1
+          fi
           ;;
         sslrootcert|sslcert|application_name)
           ;;

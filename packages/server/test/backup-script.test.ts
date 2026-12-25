@@ -181,6 +181,13 @@ describe("backup.sh", () => {
     assert.equal(passNoSlashQueryAt.pgPassfileContent, "*:*:*:connections:p@ss\n");
     assert.ok(!existsSync(passNoSlashQueryAt.pgPassfilePath));
     assert.ok(passNoSlashQueryAt.pgArgv.includes("postgresql://connections@127.0.0.1:5432?application_name=ops@prod"), passNoSlashQueryAt.pgArgv);
+
+    const tlsBounds = run("pg-tls-bounds", {
+      DATABASE_URL: "postgresql://connections@127.0.0.1:5432/connections?sslmode=verify-full&ssl_min_protocol_version=TLSv1.2&ssl_max_protocol_version=TLSv1.3&connect_timeout=15",
+      CLICKHOUSE_URL: "",
+    });
+    assert.equal(tlsBounds.status, 0, tlsBounds.stderr);
+    assert.ok(tlsBounds.pgArgv.includes("ssl_min_protocol_version=TLSv1.2&ssl_max_protocol_version=TLSv1.3&connect_timeout=15"), tlsBounds.pgArgv);
   });
 
   it("rejects keyword/value DSNs, fragments, control chars, and credential-bearing or scope-overriding DATABASE_URL query parameters (N6)", () => {
@@ -206,6 +213,12 @@ describe("backup.sh", () => {
       ["malformed-pct-trailing", "postgresql://connections@127.0.0.1:5432/connections?application_name=ops%"],
       ["invalid-sslmode", "postgresql://connections@127.0.0.1:5432/connections?sslmode=bogus"],
       ["invalid-connect-timeout", "postgresql://connections@127.0.0.1:5432/connections?connect_timeout=10s"],
+      ["overflow-connect-timeout", "postgresql://connections@127.0.0.1:5432/connections?connect_timeout=999999999999"],
+      ["bad-tls-min-name", "postgresql://connections@127.0.0.1:5432/connections?sslminprotocolversion=TLSv1.2"],
+      ["bad-tls-max-name", "postgresql://connections@127.0.0.1:5432/connections?sslmaxprotocolversion=TLSv1.3"],
+      ["equals-in-app-name", "postgresql://connections@127.0.0.1:5432/connections?application_name=x=y"],
+      ["equals-in-sslcert", "postgresql://connections@127.0.0.1:5432/connections?sslcert=a=b"],
+      ["equals-in-sslrootcert", "postgresql://connections@127.0.0.1:5432/connections?sslrootcert=a=b"],
       ["empty-param-value", "postgresql://connections@127.0.0.1:5432/connections?sslmode="],
     ];
     for (const [label, dsn] of cases) {
