@@ -51,4 +51,14 @@ node --test packages/cdp/src/scoring.test.ts packages/cdp/src/holdout-lift.test.
 
 The Node package uses the bundled WASM with a TypeScript fallback if the module is unavailable. The parity tests require a real WebAssembly instance. They check discrete values exactly and compare numeric outputs within an absolute tolerance of `1e-9`, for single batches and for a 25,000-profile cohort scored in 10,000-profile chunks. The lift tests compare WASM and TypeScript within `1e-9`, as an absolute difference up to 1 and a relative difference above it.
 
+## Reproduce a scoring comparison
+
+Each Rust batch reuses one 1,024-point integration grid per repeat frequency and evaluates the integral once per distinct pair of frequency and exact age. Recency and spend still apply to individual rows. A cohort with many repeated ages benefits more than a cohort with a unique frequency per row. The score writer also decodes each profile's JSON once for both the trait rows and profile cache.
+
+Use three independent source trees with their own frozen dependency installs. Keep the pre-change build intact, use this checkout as the candidate and make a disposable copy of the candidate with just `packages/cdp/wasm/archway_cdp_scoring.wasm` moved outside the tree. From the candidate, set `TEST_DATABASE_ADMIN_URL` to a disposable PostgreSQL database at `127.0.0.1` with database name `postgres`. Run `node scripts/scoring-benchmark.mjs /path/to/original /path/to/fallback`.
+
+The script checks the server package resolution, binary hashes, active engine, calibrations, persisted scores and profile caches. Round zero warms all three variants. Compare elapsed times for rounds one through six, one per execution order. The API measurements cover the in-process HTTP handler and local database. Cohort measurements include frame conversion, calibration and reading every score. Node CPU excludes PostgreSQL and RSS is shared across variants. Synthetic timings cannot predict throughput for a customer workspace.
+
+To roll back, restore the previous package and matching server revision together and restart the process. Node caches its module choice. Verify the returned engine and compare a fixed cohort and its cached traits with the prior run. A missing binary at startup exercises the TypeScript fallback only.
+
 The module embeds standard-library paths that include the rustc commit hash, so its bytes depend on the Rust toolchain. The crate's own source paths are relative. See [holdout lift](holdout-lift.md) for the experiment and trigger APIs that read these scores.

@@ -340,22 +340,24 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
         profile_id: chunk.profileIds[index]!, scores: traits(scores[i]!, features[i]!.rfm.frequencyCount > 0),
       }));
       scored += profiles.length;
+      // Decode each profile once. Regrouping the 14 returned traits inside the update
+      // can run the aggregate once per profile when planner statistics are stale.
       const saved = await tx.db.execute<{ count: number }>(sql`
-        WITH upserted AS (
+        WITH scored AS MATERIALIZED (
+          SELECT profile_id, scores
+          FROM jsonb_to_recordset(${JSON.stringify(profiles)}::jsonb) AS p(profile_id uuid, scores jsonb)
+        ), upserted AS (
           INSERT INTO cdp_profile_computed_traits (workspace_id, profile_id, trait_key, value_json, computed_at)
           SELECT ${workspaceId}::uuid, p.profile_id, s.key, s.value, ${computedAt}::timestamptz
-          FROM jsonb_to_recordset(${JSON.stringify(profiles)}::jsonb) AS p(profile_id uuid, scores jsonb)
+          FROM scored p
           CROSS JOIN LATERAL jsonb_each(p.scores) s
           ON CONFLICT (workspace_id, profile_id, trait_key) DO UPDATE
             SET value_json = excluded.value_json, computed_at = excluded.computed_at
-          RETURNING profile_id, trait_key, value_json
-        ), refreshed AS (
-          SELECT profile_id, jsonb_object_agg(trait_key, value_json) AS traits FROM upserted GROUP BY profile_id
+          RETURNING 1
         ), cache AS (
-          UPDATE cdp_profiles p SET traits_cache = p.traits_cache || r.traits
-          FROM refreshed r
+          UPDATE cdp_profiles p SET traits_cache = p.traits_cache || r.scores
+          FROM scored r
           WHERE p.workspace_id = ${workspaceId}::uuid AND p.profile_id = r.profile_id
-          RETURNING p.profile_id
         )
         SELECT count(*)::int AS count FROM upserted
       `);

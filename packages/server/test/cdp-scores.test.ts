@@ -161,6 +161,8 @@ test("scores every profile of a workspace larger than the chunk size exactly as 
   `)).rows;
   const run = (chunkSize?: number) => computeScores(t.deps, w.workspaceId, { asOf, ...(chunkSize ? { chunkSize } : {}) });
 
+  await t.pool.query("UPDATE cdp_profiles SET traits_cache = $1 WHERE workspace_id = $2",
+    [{ loyalty: "gold", predicted_aov: -1 }, w.workspaceId]);
   const streamed = await run(3);
   assert.equal(streamed.scanned, 10);
   assert.equal(streamed.scored, 10);
@@ -169,16 +171,22 @@ test("scores every profile of a workspace larger than the chunk size exactly as 
   assert.equal(streamed.persisted, rows.length);
   assert.equal(new Set(rows.map((row) => row.profile_id)).size, 10);
   assert.equal(rows.filter((row) => row.trait_key === "predicted_aov" && Number(row.value_json) > 0).length, 10);
-  const cached = await t.db.execute<{ traits_cache: Record<string, unknown> }>(sql`
-    SELECT traits_cache FROM cdp_profiles WHERE workspace_id = ${w.workspaceId}::uuid
-  `);
-  assert.ok(cached.rows.every((row) => typeof row.traits_cache.predicted_aov === "number"));
+  async function verifyCache() {
+    const cached = await t.pool.query(`
+      SELECT p.traits_cache, jsonb_object_agg(t.trait_key,t.value_json) AS scores
+      FROM cdp_profiles p JOIN cdp_profile_computed_traits t USING (workspace_id,profile_id)
+      WHERE p.workspace_id = $1 GROUP BY p.profile_id, p.traits_cache`, [w.workspaceId]);
+    assert.equal(cached.rowCount, ids.length);
+    for (const row of cached.rows) assert.deepEqual(row.traits_cache, { loyalty: "gold", ...row.scores });
+  }
+  await verifyCache();
 
   // Chunks are ranked and calibrated against the whole cohort, so the chunk size does not change a score.
   for (const chunkSize of [4, 100, undefined]) {
     const again = await run(chunkSize);
     assert.deepEqual(again.calibration, streamed.calibration);
     assert.deepEqual(await stored(), rows);
+    await verifyCache();
   }
 
   await assert.rejects(run(-1), { code: "invalid_score_options" });
