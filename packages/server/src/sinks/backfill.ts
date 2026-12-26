@@ -3,16 +3,18 @@
 // Re-running is safe at every level: the batch token makes ClickHouse drop an identical batch, and ReplacingMergeTree keeps one row per (workspace_id, event_id) at merge.
 // Row versions come from the stored event (trust and the Postgres received_at), never from the clock, so a re-run is the same row every time.
 // A live row's received_at (and so its version) is the worker's clock at send time, because the worker calls map() with its own `now`; at equal trust a live row is newer than its backfilled twin, which is the right way round.
+import { createHash } from "node:crypto";
 import { allowsIntegration, applyConsentGate, effectiveScope, satisfies } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { clickhouseAdapter, clickhouseConfig, dbOf } from "@archwayai/connections-destinations";
 import type { ClickHouseTarget } from "@archwayai/connections-destinations";
 import type { MappedItem } from "@archwayai/connections-sdk";
-import { and, asc, eq, gt, gte, lt } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, lt, lte } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import { events } from "../db/schema.ts";
+import { normalizeUuidLower } from "../console-http.ts";
 import { loadWithdrawalSnapshot } from "../consent-withdrawal.ts";
 import type { WithdrawalSnapshot } from "../consent-withdrawal.ts";
 import { erasureGuardsForKeys, findErasureTombstones } from "../lifecycle.ts";
@@ -30,12 +32,36 @@ export type BackfillOptions = {
   /** Rows read and sent per request. At most the adapter's maxBatchSize. A re-run with the same size sends identical batches, which ClickHouse drops. */
   batchSize?: number;
   table?: string;
+  /** Apply the same eligibility checks and measure JSONEachRow payloads without contacting the sink. */
+  estimate?: boolean;
+  /** Per invocation limit on eligible insert rows, including retry attempts. */
+  maxRows?: number;
+  resume?: string;
+  prepareSink?: () => Promise<void>;
   log?: (line: Record<string, unknown>) => void;
 };
-export type BackfillResult = { read: number; sent: number; skippedConsent: number; skippedIntegration: number; skippedMap: number; batches: number };
+export type BackfillResult = {
+  read: number; sent: number; skippedConsent: number; skippedIntegration: number; skippedMap: number; batches: number;
+  status: "estimated" | "paused" | "complete";
+  eligible: number;
+  estimatedPayloadBytes: number | null;
+  attemptedRows: number;
+  providerCost: null;
+  resume: string | null;
+};
 
-export async function backfillEvents(db: Db, ch: ClickHouseTarget, o: BackfillOptions = {}): Promise<BackfillResult> {
-  const run = async (): Promise<BackfillResult> => {
+export async function backfillEvents(db: Db, ch: ClickHouseTarget, options: BackfillOptions = {}): Promise<BackfillResult> {
+  const run = () => runBackfill(db, ch, { ...options });
+  return options.workspaceId ? runWithWorkspaceScope(options.workspaceId, run) : runWithSystemScope(run);
+}
+
+async function runBackfill(db: Db, ch: ClickHouseTarget, o: BackfillOptions): Promise<BackfillResult> {
+  if (o.batchSize !== undefined && (!Number.isSafeInteger(o.batchSize) || o.batchSize <= 0)) throw new Error("batchSize must be a positive integer");
+  if (o.maxRows !== undefined && (!Number.isSafeInteger(o.maxRows) || o.maxRows < 0)) throw new Error("maxRows must be a nonnegative integer");
+  if (o.resume !== undefined && o.maxRows === undefined) throw new Error("resuming requires an explicit maxRows");
+  if (o.estimate && o.maxRows !== undefined) throw new Error("use estimate separately from maxRows");
+  const bounded = o.estimate || o.maxRows !== undefined;
+  if (bounded && !o.workspaceId) throw new Error("a bounded backfill requires a workspace");
   const batchSize = Math.min(o.batchSize ?? clickhouseAdapter.limits.maxBatchSize, clickhouseAdapter.limits.maxBatchSize);
   const config = clickhouseConfig.parse({ url: ch.url, database: dbOf(ch), table: o.table });
   const credentials = { ...(ch.user ? { user: ch.user } : {}), ...(ch.password ? { password: ch.password } : {}) };
@@ -43,13 +69,42 @@ export async function backfillEvents(db: Db, ch: ClickHouseTarget, o: BackfillOp
   if (o.workspaceId) filters.push(eq(events.workspaceId, o.workspaceId));
   if (o.from) filters.push(gte(events.occurredAt, o.from));
   if (o.to) filters.push(lt(events.occurredAt, o.to));
-  const result: BackfillResult = { read: 0, sent: 0, skippedConsent: 0, skippedIntegration: 0, skippedMap: 0, batches: 0 };
+  const result: BackfillResult = {
+    read: 0, sent: 0, skippedConsent: 0, skippedIntegration: 0, skippedMap: 0, batches: 0,
+    status: o.estimate ? "estimated" : "complete", eligible: 0, estimatedPayloadBytes: o.estimate ? 0 : null,
+    attemptedRows: 0, providerCost: null, resume: null,
+  };
+  // The checksum catches a cursor pasted into the wrong operation. Workspace access remains governed by RLS.
+  const checkpoint = (through: string, after?: string) => {
+    const scope = [o.workspaceId, o.from, o.to, config.url, config.database, config.table, through, after];
+    return ["v1", through, after ?? "", createHash("sha256").update(JSON.stringify(scope)).digest("hex")].join(".");
+  };
+  let through: string | undefined;
   let lastId: string | undefined;
+  if (o.resume !== undefined) {
+    const [, end, after] = o.resume.split(".");
+    if (!end || !normalizeUuidLower(end) || (after && (!normalizeUuidLower(after) || after >= end)) ||
+      o.resume !== checkpoint(end, after || undefined)) throw new Error("invalid or mismatched backfill checkpoint");
+    through = end;
+    lastId = after || undefined;
+  } else if (bounded) {
+    const [end] = await db.select({ id: events.id }).from(events).where(and(...filters)).orderBy(desc(events.id)).limit(1);
+    if (!end) return result;
+    through = end.id;
+    if (o.estimate) result.resume = checkpoint(through);
+  }
+  if (through) filters.push(lte(events.id, through));
+  if (!o.estimate && o.maxRows !== 0) await o.prepareSink?.();
   for (;;) {
+    if (through && lastId === through) break;
+    if (through && result.attemptedRows === o.maxRows) {
+      result.status = "paused";
+      result.resume = checkpoint(through, lastId);
+      break;
+    }
     const rows = await db.select().from(events).where(and(...filters, lastId ? gt(events.id, lastId) : undefined)).orderBy(asc(events.id)).limit(batchSize);
     if (rows.length === 0) break;
-    lastId = rows.at(-1)!.id;
-    result.read += rows.length;
+    let processed = 0;
     const items: MappedItem[] = [];
     const sentRecords: Array<{ workspaceId: string; eventId: string; personKeys: string[]; tombstoneHashes: string[] }> = [];
 
@@ -80,6 +135,8 @@ export async function backfillEvents(db: Db, ch: ClickHouseTarget, o: BackfillOp
     }
 
     for (const row of rows) {
+      if (o.maxRows !== undefined && result.attemptedRows + items.length >= o.maxRows) break;
+      processed++;
       // Honor erasure tombstones and active consent withdrawals before backfilling historical rows into ClickHouse.
       const hashes = rowGuards.get(row.id) ?? [];
       if (hashes.length > 0) {
@@ -102,7 +159,13 @@ export async function backfillEvents(db: Db, ch: ClickHouseTarget, o: BackfillOp
       items.push({ eventId: row.eventId, item: mapped.item, matchInputs: mapped.matchInputs, vendorEventName: mapped.vendorEventName });
       sentRecords.push({ workspaceId: row.workspaceId, eventId: row.eventId, personKeys: row.personKeys, tombstoneHashes: hashes });
     }
-    if (items.length > 0) {
+    result.read += processed;
+    result.eligible += items.length;
+    if (o.estimate) {
+      result.estimatedPayloadBytes = (result.estimatedPayloadBytes ?? 0) + Buffer.byteLength(items.map(item => JSON.stringify(item.item)).join("\n"));
+    } else if (items.length > 0) {
+      result.attemptedRows += items.length;
+      if (through) o.log?.({ msg: "backfill attempt", rows: items.length, attemptedRows: result.attemptedRows, resume: checkpoint(through, lastId) });
       const sent = await clickhouseAdapter.send(items, { config, credentials, testMode: false, fetch: ch.fetch ?? fetch, now: new Date() });
       const failed = sent.outcomes.find((x) => !x.ok);
       if (failed && !failed.ok) throw new Error(`backfill stopped after ${result.sent} rows; re-run to continue: ${failed.error.message}`);
@@ -143,10 +206,10 @@ export async function backfillEvents(db: Db, ch: ClickHouseTarget, o: BackfillOp
       result.sent += items.length;
       result.batches++;
     }
-    o.log?.({ msg: "backfill batch", ...result, lastId });
-    if (rows.length < batchSize) break;
+    lastId = rows[processed - 1]!.id;
+    if (!o.estimate) o.log?.({ msg: "backfill batch", ...result, status: "progress", lastId,
+      resume: through && through !== lastId ? checkpoint(through, lastId) : null });
+    if (processed === rows.length && rows.length < batchSize) break;
   }
   return result;
-  };
-  return o.workspaceId ? runWithWorkspaceScope(o.workspaceId, run) : runWithSystemScope(run);
 }

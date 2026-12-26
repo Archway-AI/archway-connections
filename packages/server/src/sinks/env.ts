@@ -17,6 +17,24 @@ export const parseSinkArgs = (args: string[]) => parseArgs({
   options: { from: { type: "string" }, to: { type: "string" }, workspace: { type: "string" }, batch: { type: "string" }, "from-id": { type: "string" }, "settle-seconds": { type: "string" } },
 }).values;
 
+export function parseBackfillArgs(args: string[]) {
+  const { values, tokens } = parseArgs({
+    args: args[0] === "--" ? args.slice(1) : args,
+    tokens: true,
+    options: {
+      from: { type: "string" }, to: { type: "string" }, workspace: { type: "string" }, batch: { type: "string" },
+      estimate: { type: "boolean" }, "max-rows": { type: "string" }, resume: { type: "string" },
+    },
+  });
+  const seen = new Set<string>();
+  for (const token of tokens) {
+    if (token.kind !== "option") continue;
+    if (seen.has(token.name)) throw new Error(`duplicate --${token.name}`);
+    seen.add(token.name);
+  }
+  return values;
+}
+
 export function parseDate(name: string, value: string | undefined): Date | undefined {
   if (value === undefined) return undefined;
   const d = new Date(value);
