@@ -1,5 +1,7 @@
 // Both handlers run in process. Only disposable PostgreSQL uses a socket.
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
@@ -7,6 +9,8 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { HttpCampaignsChannelActionPort } from "../packages/server/src/cdp/campaigns-channel-port.ts";
 import { PostgresJourneyRunner } from "@archwayai/connections-cdp";
+import { drain } from "../packages/server/src/worker.ts";
+import { signShopifyBody } from "../packages/server/src/sources/engine.ts";
 import { runJourneyWorkerCycle } from "../packages/server/src/cdp/journey-worker.ts";
 import { createTestApp, evt, seedWorkspace } from "../packages/server/test/helpers.ts";
 
@@ -20,8 +24,6 @@ const campaigns = await import(pathToFileURL(resolve(runtime, "src/index.ts")));
 const { CaptureMailProvider, UnifiedSenderService } = await import(pathToFileURL(
   resolve(runtime, "node_modules/@archwayai/sender-port/dist/index.js"),
 ));
-let clock = Date.parse("2026-12-15T15:00:00.000Z");
-const now = () => new Date(clock);
 const tenant = "commerce:local:flow";
 const email = "riley@example.test";
 const phone = "+12125550130";
@@ -44,12 +46,12 @@ async function storedTemplate(pool, ws, channel, content) {
   return version;
 }
 
-test("Connections and Campaigns use the same profile, channel, template and review decision", async t => {
+async function channelFixture(t, now) {
   const cleanup = new globalThis.AsyncDisposableStack();
   t.after(() => cleanup.disposeAsync());
   const cdp = await createTestApp({ cdpEnabled: true, now });
   cleanup.defer(() => cdp.drop());
-  const { workspaceId, writeKey } = await seedWorkspace(cdp, { scope: "marketing" });
+  const { workspaceId, writeKey, engineSecret } = await seedWorkspace(cdp, { scope: "marketing" });
   await cdp.pool.query("CREATE SCHEMA campaign_fixture");
   const pool = new Pool({ connectionString: cdp.url, options: "-c search_path=campaign_fixture", max: 8 });
   // pg-pool can resolve end() before its idle clients finish disconnecting.
@@ -84,16 +86,15 @@ test("Connections and Campaigns use the same profile, channel, template and revi
   const pushStore = new campaigns.PostgresPushStore(pool, hmacSecret);
   const flows = new campaigns.PostgresFlowStudioStore(pool);
   const lookups = [];
-  let unavailable = false;
-  let pauseLookup;
+  const faults = { unavailable: false, pauseLookup: undefined };
   const directory = new campaigns.HttpConnectionsAudienceDirectory({
     baseUrl: "https://connections.test", adminKey: cdp.deps.adminKey,
     async fetch(url, init) {
       const dest = new URL(url);
       assert.equal(dest.origin, "https://connections.test");
       lookups.push(dest.searchParams.get("channel"));
-      if (pauseLookup) await pauseLookup();
-      if (unavailable) return new Response(null, { status: 503 });
+      if (faults.pauseLookup) await faults.pauseLookup();
+      if (faults.unavailable) return new Response(null, { status: 503 });
       return cdp.app.request(new Request(url, init));
     },
   });
@@ -124,6 +125,16 @@ test("Connections and Campaigns use the same profile, channel, template and revi
     },
   });
   const profiles = `/admin/v1/workspaces/${workspaceId}/cdp/profiles`;
+  await request("sender-domains", { tenant_key: tenant, domain: "mail.example.test", physical_postal_address: "100 Fixture Road, Test, TX 78701", status: "active" }, 201);
+  return { cdp, workspaceId, engineSecret, writeKey, pool, request, api, port, profiles, flows, dispatches,
+    mail, sms, push, smsSenders, pushStore, lookups, faults };
+}
+
+test("Connections and Campaigns use the same profile, channel, template and review decision", async t => {
+  let clock = Date.parse("2026-12-15T15:00:00.000Z");
+  const now = () => new Date(clock);
+  const { cdp, workspaceId, writeKey, pool, request, api, port, profiles, flows, dispatches,
+    mail, sms, push, smsSenders, pushStore, lookups, faults } = await channelFixture(t, now);
   const profile = await cdp.call("POST", profiles, { admin: true, body: {
     customer_id: "subscriber", email, phone, attributes: { first_name: "Riley", timezone: "UTC" },
     consent: ["email", "push", "sms", "in_app"].map(channel => ({
@@ -149,7 +160,6 @@ test("Connections and Campaigns use the same profile, channel, template and revi
   const app = { workspaceId, platform: "ios_apns", appIdentifier: "test.example.reminders" };
   await pushStore.upsertPushApp({ ...app, tenantKey: tenant, credentialRef: "env:CAPTURE", environment: "capture", quietHoursPolicy });
   await pushStore.registerDeviceToken({ ...app, profileId, token, timezone: "UTC" });
-  await request("sender-domains", { tenant_key: tenant, domain: "mail.example.test", physical_postal_address: "100 Fixture Road, Test, TX 78701", status: "active" }, 201);
   const template = await request("templates", { tenant_key: tenant, name: "Welcome", document }, 201);
   for (const event of ["validate", "publish"]) await request(`templates/version/${template.version.id}/transition`, { event, actor: "marketer" });
   const templates = {
@@ -219,10 +229,10 @@ test("Connections and Campaigns use the same profile, channel, template and revi
   const attempts = () => dispatches.filter(d => d.journey_run_id === runId);
   assert.equal(attempts().length, 0);
   clock += 2_000;
-  unavailable = true;
+  faults.unavailable = true;
   assert.equal((await cycle()).deferred, 1);
   assert.equal(mail.sent.length, 1);
-  unavailable = false;
+  faults.unavailable = false;
   clock += 61_000;
   const final = await cycle();
   assert.equal(final.completed, 1);
@@ -319,12 +329,12 @@ test("Connections and Campaigns use the same profile, channel, template and revi
   clock += 61_000;
   const lookup = Promise.withResolvers();
   const releaseLookup = Promise.withResolvers();
-  pauseLookup = () => {
-    pauseLookup = undefined;
+  faults.pauseLookup = () => {
+    faults.pauseLookup = undefined;
     lookup.resolve();
     return releaseLookup.promise;
   };
-  unavailable = true;
+  faults.unavailable = true;
   const firstWorker = runJourneyWorkerCycle(cdp.deps, { channelPort: port, workerId: "first", limit: 1, deferRetrySec: 60 });
   try {
     await Promise.race([lookup.promise, firstWorker]);
@@ -335,7 +345,7 @@ test("Connections and Campaigns use the same profile, channel, template and revi
   } finally {
     releaseLookup.resolve();
     await firstWorker;
-    unavailable = false;
+    faults.unavailable = false;
   }
   assert.equal((await firstWorker).deferred, 1);
   assert.equal(await emailSlots(), 0);
@@ -360,4 +370,134 @@ test("Connections and Campaigns use the same profile, channel, template and revi
   assert.equal(mail.sent.length, 3);
   assert.deepEqual(cdp.vendor.requests, []);
   t.diagnostic("Two journeys shared one email slot. A concurrent unsubscribe blocked both retries and a new message without removing list membership or consuming quota.");
+});
+
+// This separate process stops after claiming the work. It cannot finish a step,
+// release its lease or pass in-memory state to the replacement worker.
+async function claimAndExit(dbUrl, at) {
+  const claim = `
+    import { PostgresJourneyRunner } from "@archwayai/connections-cdp";
+    import { createDb } from "./packages/server/src/db/client.ts";
+    const database = new URL(process.env.TEST_JOURNEY_DB);
+    if (database.hostname !== "127.0.0.1" || !database.pathname.startsWith("/connections_test_")) {
+      throw new Error("Expected an isolated test database");
+    }
+    const { pool } = createDb(database.href);
+    const runner = new PostgresJourneyRunner({
+      sql: pool, now: () => new Date(process.env.CLAIM_TIME),
+    });
+    const work = await runner.claimDueBatch("lost-worker", 10, 60);
+    process.stdout.write(JSON.stringify(work.map(item => item.runId)), () => process.exit(0));
+  `;
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "--eval", claim], {
+    cwd: new URL("../", import.meta.url),
+    env: { TEST_JOURNEY_DB: dbUrl, CLAIM_TIME: at.toISOString() },
+    timeout: 60_000,
+  });
+  return JSON.parse(stdout);
+}
+
+test("an edited flow recovers abandoned claims across spring DST, purchase and withdrawal", async t => {
+  let clock = Date.parse("2027-03-14T06:45:00Z");
+  const now = () => new Date(clock);
+  const { cdp, workspaceId, engineSecret, request, port, profiles, flows, dispatches, mail } = await channelFixture(t, now);
+  const addProfile = async name => {
+    const result = await cdp.call("POST", profiles, { admin: true, body: {
+      customer_id: name, email: name + "@example.test",
+      attributes: { first_name: name, timezone: "America/New_York" },
+      consent: [{ channel: "email", status: "subscribed", effective_at: now().toISOString() }],
+    } });
+    assert.equal(result.status, 201, result.json.error);
+    return result.json.profile_id;
+  };
+  const labels = ["paid", "withdrawn", "original", "edited"];
+  const ids = Object.fromEntries(await Promise.all(labels.map(async name => [name, await addProfile(name)])));
+  const journeyId = randomUUID();
+  const publish = async (versionNum, subject) => {
+    const template = await request("templates", { tenant_key: tenant, name: subject, document: { ...document, subject } }, 201);
+    const templateVersionId = template.version.id;
+    for (const event of ["validate", "publish"]) {
+      await request(`templates/version/${templateVersionId}/transition`, { event, actor: "marketer" });
+    }
+    const nodes = [
+      { id: "entry", type: "entry", triggerKind: "event", eventName: "checkout_started", next: "delay" },
+      { id: "delay", type: "time_delay", delaySec: 3600, next: "email" },
+      { id: "email", type: "send_message", channel: "email", templateVersionId, next: null },
+    ];
+    const exitRules = [{ eventName: "purchase", matchCorrelationKey: false, reason: "purchased" }];
+    await request("flows/drafts", {
+      flow_id: journeyId, tenant_key: tenant, actor_kind: "person",
+      graph_json: { entryNodeId: "entry", nodes, exitRules },
+    }, 201);
+    const { versionId } = await request(`flows/${journeyId}/publish`, {
+      name: "Wait", trigger_event: "checkout_started", rollout_policy: "stay",
+      actor_kind: "person", base_receipt_ref: "local_review",
+    }, 201);
+    const graph = { journeyId, versionId, versionNum, entryNodeId: "entry", exitRules, nodes };
+    const active = await cdp.call("POST", `/admin/v1/workspaces/${workspaceId}/cdp/journeys`, {
+      admin: true, body: { journey_id: journeyId, name: "Wait", status: "active", graph, node_statuses: { email: "live" } },
+    });
+    assert.equal(active.status, 201, active.json.error);
+    await flows.setNodeMode(workspaceId, journeyId, "email", "live");
+    return { graph, templateVersionId };
+  };
+  const runner = new PostgresJourneyRunner({ sql: cdp.pool, now, channelPort: port });
+  const enroll = (profileId, version) => runner.enroll({ workspaceId, profileId, graph: version.graph });
+  const work = workerId => runJourneyWorkerCycle(cdp.deps, { channelPort: port, workerId });
+  const status = async run => (await cdp.pool.query("SELECT status FROM journey_runs WHERE run_id=$1", [run.runId])).rows[0].status;
+  const localTime = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  });
+
+  const first = await publish(1, "Original email");
+  const enrolled = await Promise.all(labels.slice(0, 3).map(name => enroll(ids[name], first)));
+  assert.equal(localTime.format(now()), "01:45");
+  assert.equal((await work("start")).waiting, 3);
+  assert.equal(mail.sent.length, 0);
+  clock += 5 * 60_000;
+
+  const paid = JSON.stringify({
+    id: 95001, number: 5001, email: "paid@example.test", currency: "USD", totalMinor: "2500",
+    checkout_token: "ck_a", processed_at: now().toISOString(), customer: { id: "paid", first_name: "Shopper" },
+    archway: { consent_scope: "marketing", client_id: "cid_a" },
+  });
+  const payment = await cdp.call("POST", "/v1/sources/engine", { raw: paid, headers: {
+    "x-shopify-topic": "orders/paid", "x-shopify-shop-domain": "shop.example.com",
+    "x-shopify-hmac-sha256": signShopifyBody(paid, engineSecret), "x-shopify-webhook-id": "wh_paid_dst_1",
+  } });
+  assert.equal(payment.status, 202, payment.json.error);
+  await drain(cdp.deps);
+  assert.equal(await status(enrolled[0]), "exited");
+  const withdrawal = await cdp.call("POST", profiles + "/" + ids.withdrawn + "/consent", {
+    admin: true, body: { channel: "email", status: "unsubscribed", effective_at: now().toISOString() },
+  });
+  assert.ok([200, 201].includes(withdrawal.status), withdrawal.json.error);
+  t.diagnostic("Signed orders/paid closed one waiting run. A second subscriber withdrew before the clock changed.");
+
+  const second = await publish(2, "Edited email");
+  assert.notEqual(first.graph.versionId, second.graph.versionId);
+  const later = await enroll(ids.edited, second);
+  assert.equal((await work("edited")).waiting, 1);
+  clock += 55 * 60_000;
+  assert.equal(localTime.format(now()), "03:45");
+  const abandoned = await claimAndExit(cdp.url, now());
+  assert.deepEqual(abandoned.sort(), enrolled.slice(1).map(run => run.runId).sort());
+  await work("too-early");
+  assert.equal(mail.sent.length, 0);
+  clock += 61_000;
+  await work("recovered");
+  assert.deepEqual(mail.sent.map(message => message.toEmail), ["original@example.test"]);
+  assert.equal(await status(enrolled[2]), "completed");
+  clock += 240_000;
+  await work("edited-due");
+  await work("retry");
+  assert.equal(await status(later), "completed");
+  assert.deepEqual(mail.sent.map(message => message.toEmail), ["original@example.test", "edited@example.test"]);
+  for (const [name, version] of [["original", first], ["edited", second]]) {
+    const attempts = dispatches.filter(item => item.profile_id === ids[name]);
+    assert.equal(attempts.length, 1);
+    assert.equal(attempts[0].version_id, version.graph.versionId);
+    assert.equal(attempts[0].template_version_id, version.templateVersionId);
+  }
+  t.diagnostic("The hour crossed 01:45 EST to 03:45 EDT. A separate process exited with two claims. No early takeover. Old and new enrollments each received their pinned template once.");
 });
