@@ -204,6 +204,13 @@
       "when": 1798776000000,
       "tag": "0033_pruned_backfills",
       "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1798862400000,
+      "tag": "0034_source_partitions",
+      "breakpoints": true
     }
   ]
 }
