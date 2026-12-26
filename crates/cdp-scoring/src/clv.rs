@@ -238,8 +238,12 @@ impl Quadrature {
                 let mid = left + (2 * j + 1) as f64 * half;
                 for (node, w) in NODES.into_iter().zip(WEIGHTS) {
                     let s = mid + node * half;
-                    let p = (-softplus(-s)).exp();
                     let weight = w * half * (log_density(s) - peak).exp();
+                    if weight == 0. {
+                        continue;
+                    }
+                    // The normalized model bounds s above -208, so p stays strictly positive.
+                    let p = (-softplus(-s)).exp();
                     self.denominator += weight;
                     self.nodes.push((p, weight));
                 }
@@ -254,14 +258,20 @@ impl Quadrature {
         }
         let horizons = [90. / rate, 365. / rate];
         let mut integrals = [0.; 2];
-        for &(p, weight) in &self.nodes {
+        // Stage independent logarithms and exponentials together, but add each
+        // contribution in the original order to keep forecast rounding unchanged.
+        let (blocks, tail) = self.nodes.as_chunks::<8>();
+        for block in blocks {
+            let logs = block.map(|(p, _)| horizons.map(|t| (p * t).ln_1p()));
+            let numerators = logs.map(|row| row.map(|log| -(-shape * log).exp_m1()));
+            for (&(p, weight), [orders_90, orders_365]) in block.iter().zip(numerators) {
+                integrals[0] += weight * (orders_90 / p);
+                integrals[1] += weight * (orders_365 / p);
+            }
+        }
+        for &(p, weight) in tail {
             for (integral, &horizon) in integrals.iter_mut().zip(&horizons) {
-                let conditional = if p == 0. {
-                    shape * horizon
-                } else {
-                    -(-shape * (p * horizon).ln_1p()).exp_m1() / p
-                };
-                *integral += weight * conditional;
+                *integral += weight * (-(-shape * (p * horizon).ln_1p()).exp_m1() / p);
             }
         }
         integrals.map(|sum| sum / self.denominator)
@@ -510,6 +520,26 @@ mod tests {
             assert_eq!(grid.integrations, 12);
             assert_ne!(forecasts[0], forecasts[4]);
             assert_eq!(forecasts[0], forecasts[12]);
+        }
+    }
+
+    #[test]
+    fn forecasts_match_scalar_sums_for_full_and_partial_blocks() {
+        let mut grid = Quadrature::default();
+        for i in 1..=17 {
+            let weight = 1. / i as f64;
+            grid.nodes.push((i as f64 / 20., weight));
+            grid.denominator += weight;
+
+            let expected = [90., 365.].map(|days| {
+                let mut sum = 0.;
+                for &(p, w) in &grid.nodes {
+                    let conditional = -(-3.5 * (p * (days / 38.)).ln_1p()).exp_m1() / p;
+                    sum += w * conditional;
+                }
+                sum / grid.denominator
+            });
+            assert_eq!(grid.integrate(3.5, 38.), expected);
         }
     }
 
