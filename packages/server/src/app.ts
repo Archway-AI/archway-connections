@@ -26,6 +26,8 @@ import { RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, v
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
 import { ingestRaw } from "./ingest.ts";
+import { MetricHistoryBusy } from "./cdp/metric-history.ts";
+import { metricAttributionInputs, parseMetricRequest } from "./metric-ingest.ts";
 import type { PreloadedTrackingPlan, SourceRow } from "./ingest.ts";
 import { AttributionPending, attributeRequest, attributeWebhook, engineRequestMessage, listOrderAttribution, readBatch, recordAttribution } from "./order-attribution.ts";
 import { proxyClientIp, rateLimitIp } from "./client-ip.ts";
@@ -826,7 +828,10 @@ export function createApp(deps: Deps) {
     return decorateSurfaceResponse(c.req.path, c.json({ error: "internal_error" }, 500));
   });
 
-  app.get("/healthz", (c) => c.json({ ok: true }));
+  app.get("/healthz", (c) => {
+    c.header("x-archway-cdp-enabled", deps.cdpEnabled ? "1" : "0");
+    return c.json({ ok: true });
+  });
   app.get("/readyz", async (c) => {
     const ready = await checkReadinessSingleFlight();
     return ready
@@ -1471,6 +1476,27 @@ export function createApp(deps: Deps) {
     return c.json(s.body, s.status);
   };
 
+  const collectMetrics = async (c: Context, source: SourceRow, mode: "single" | "batch" | "backfill", plan?: PreloadedTrackingPlan) => {
+    const parsed = parseMetricRequest(source, await readJson(c), mode, nowOf(deps));
+    if (!parsed) return c.json({ error: "invalid_metrics" }, 400);
+    const reqMeta = mode === "backfill" ? {} : meta(c);
+    const { kept, dropped } = filterWithIngressGuard(source, parsed.messages, reqMeta);
+    const results = await ingestRaw(deps, parsed.source, kept, reqMeta, undefined, plan);
+    const summary = summarize(results);
+    const duplicate = results.filter(r => r.status === "duplicate").length;
+    return c.json({
+      ...summary.body, accepted: summary.body.accepted - duplicate, duplicate,
+      dropped: (summary.body.dropped ?? 0) + dropped.length, results: [...results, ...dropped],
+    }, summary.status);
+  };
+  const handleMetrics = (mode: "single" | "batch") => async (c: Context<Env>) => {
+    const raw = await readJson(c);
+    await attribute(c, () => ({ events: metricAttributionInputs(raw, mode === "single") }), meta(c));
+    return admit(c) ?? collectMetrics(c, c.var.source, mode, c.var.preloadedPlan);
+  };
+  pub.post("/metrics", handleMetrics("single"));
+  pub.post("/metrics/batch", handleMetrics("batch"));
+
   // Canonical endpoints + Segment HTTP Tracking API 1-letter shorthands (/v1/t, /v1/b, /v1/i, /v1/p, /v1/s, /v1/g, /v1/a).
   pub.post("/track", handleTrack);
   pub.post("/t", handleTrack);
@@ -1644,6 +1670,7 @@ export function createApp(deps: Deps) {
   app.all("/studio/*", (c) => studio.fetch(c.req.raw));
   app.get("/admin/money", () => moneyPage());
   app.route("/admin/v1", adminApp(deps, {
+    backfillMetrics: (c, source) => collectMetrics(c, source, "backfill"),
     resolveAdminCaller,
     resolveReportCaller,
     rejectConflictingStoreHeader,
@@ -1694,6 +1721,7 @@ const SAMPLE_PURCHASE = (now: Date) => ({
 });
 
 type AdminAppHelpers = {
+  readonly backfillMetrics: (c: Context, source: SourceRow) => Promise<Response>;
   readonly resolveAdminCaller: (c: Context) => Promise<
     | { readonly ok: true; readonly principal: ConnectionsAdminPrincipal }
     | { readonly ok: false; readonly response: Response }
@@ -1920,6 +1948,22 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const limit = parseQueryInt(c.req.query("limit"), { min: 1, max: MAX_TRACKING_VIOLATIONS });
     if (!limit.ok) return c.json({ error: "invalid_limit" }, 400);
     return c.json({ violations: await listTrackingViolations(deps, w.id, limit.value ?? 50) });
+  });
+
+  admin.post("/workspaces/:ws/sources/:id/metrics/backfill", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const id = c.req.param("id");
+    if (!w || !UUID_RE.test(id)) return c.json({ error: "not_found" }, 404);
+    const [source] = await deps.db.select().from(sources).where(and(
+      eq(sources.workspaceId, w.id), eq(sources.id, id), eq(sources.kind, "http"), isNull(sources.disabledAt),
+    ));
+    if (!source) return c.json({ error: "not_found" }, 404);
+    try {
+      return await helpers.backfillMetrics(c, source);
+    } catch (error) {
+      if (error instanceof MetricHistoryBusy) return c.json({ error: "audiences_busy" }, 503, { "retry-after": "5" });
+      throw error;
+    }
   });
 
   admin.post("/workspaces/:ws/sources", async (c) => {

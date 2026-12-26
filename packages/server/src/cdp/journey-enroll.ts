@@ -1,6 +1,6 @@
 // Journey enrollment shared by every trigger: events (bridge), audience entries and exits (materializer) and dates (sweep).
 import { randomUUID } from "node:crypto";
-import { dateTriggerMatch, journeyEntryNode, JourneyGraphSchema, journeyReentryPolicy } from "@archwayai/connections-cdp";
+import { dateTriggerMatch, filterRowByPrivacy, journeyEntryNode, JourneyGraphSchema, journeyReentryPolicy } from "@archwayai/connections-cdp";
 import type { JourneyEntryNode, JourneyGraph } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
@@ -8,6 +8,9 @@ import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Db } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
+import { isProfileTombstoned } from "../lifecycle.ts";
+import { loadDataGraph } from "./data-graph.ts";
+import { filterObjectAttributes } from "./profile-resolve.ts";
 
 type SqlDb = Pick<Db, "execute">;
 
@@ -26,7 +29,8 @@ const ENROLL_CHUNK = 1_000;
  * Enrolls profiles into a journey version in one statement per chunk and registers their exit subscriptions.
  * A profile with no run of this journey and correlation key enters as entry 1. Otherwise it enters again only when its
  * last run has ended and either the enrollment carries a key not seen before, or the journey allows re-entry and the
- * cooldown since the last entry has passed. A concurrent enrollment that picks the same entry number or key loses on the
+ * cooldown since the last entry has passed. A new object date can supersede a run still waiting on the previous date.
+ * A concurrent enrollment that picks the same entry number or key loses on the
  * unique index and is dropped, so retries and races converge. Returns the new run ids.
  */
 export async function enrollJourneyRuns(
@@ -40,6 +44,8 @@ export async function enrollJourneyRuns(
   const eligible = entries.filter((entry) => !requiresCorrelation || (entry.correlationKey ?? "") !== "");
   if (eligible.length === 0) return [];
   const policy = journeyReentryPolicy(graph);
+  const entryNode = journeyEntryNode(graph);
+  const objectDate = entryNode?.triggerKind === "date_property" && entryNode.dateProperty?.source === "object";
   // One subscription per exit event. A rule without correlation matching makes the event match any correlation key.
   const matchesCorrelation = new Map<string, boolean>();
   for (const rule of graph.exitRules) {
@@ -71,6 +77,7 @@ export async function enrollJourneyRuns(
             AND r.profile_id = i.profile_id AND r.correlation_key = i.correlation_key
         ) prior
         WHERE prior.last_seq IS NULL
+           OR (${objectDate}::boolean AND i.enrollment_key IS NOT NULL)
            OR (NOT prior.active AND (
                 i.enrollment_key IS NOT NULL
                 OR (${policy.kind === "reenter"}::boolean
@@ -190,8 +197,12 @@ export async function runDateJourneySweep(deps: Deps): Promise<{ readonly journe
   return { journeys, enrolled };
 }
 
+function objectDateKey(objectType: string, field: string, recordId: string, occurrence: string): string {
+  return `date:${objectType}.${field}:${recordId}:${occurrence}`;
+}
+
 async function dueDateEntries(
-  db: SqlDb,
+  db: Db,
   workspaceId: string,
   date: NonNullable<JourneyEntryNode["dateProperty"]>,
   nowIso: string,
@@ -214,18 +225,103 @@ async function dueDateEntries(
       triggerPayload: trigger(row.value),
     }));
   }
+  const objectType = date.objectType;
+  if (!objectType) return [];
   const value = sql`(r.attributes ->> ${date.field})`;
   const { rows } = await db.execute<{ profile_id: string; record_id: string; value: string; attributes: Record<string, unknown> }>(sql`
     SELECT r.profile_id, r.record_id, ${value} AS value, r.attributes
     FROM cdp_custom_object_records r
     JOIN cdp_custom_object_types ot ON ot.workspace_id = r.workspace_id AND ot.object_type_id = r.object_type_id
     JOIN cdp_profiles p ON p.workspace_id = r.workspace_id AND p.profile_id = r.profile_id
-    WHERE r.workspace_id = ${workspaceId}::uuid AND ot.slug = ${date.objectType ?? ""} AND p.suppressed_at IS NULL
+    WHERE r.workspace_id = ${workspaceId}::uuid AND ot.slug = ${objectType} AND p.suppressed_at IS NULL
       AND ${isDate(value)} AND ${valueMatches(value)}
     ORDER BY r.profile_id, r.record_id`);
-  return rows.map((row) => ({
-    profileId: String(row.profile_id),
-    enrollmentKey: `date:${date.objectType}.${date.field}:${row.record_id}:${match.occurrence}`,
-    triggerPayload: { ...trigger(row.value), object_type: date.objectType, record_id: row.record_id, record: row.attributes },
-  }));
+  if (!rows.length) return [];
+  const { graph } = await loadDataGraph(db, workspaceId);
+  return rows.flatMap((row) => {
+    const record = filterObjectAttributes(graph, row.attributes);
+    if (record[date.field] !== row.value) return [];
+    return [{
+      profileId: String(row.profile_id),
+      correlationKey: row.record_id,
+      enrollmentKey: objectDateKey(objectType, date.field, row.record_id, match.occurrence),
+      triggerPayload: { ...trigger(row.value), object_type: objectType, record_id: row.record_id, record },
+    }];
+  });
+}
+
+type ObjectTriggerResolution =
+  | { status: "not_applicable" }
+  | { status: "unavailable" }
+  | { status: "resolved"; trigger: Record<string, unknown> };
+
+/** Rebuild a date trigger from the exact linked record. An event or manual payload cannot establish a date enrollment. */
+export async function resolveJourneyObjectTrigger(
+  deps: Deps,
+  workspaceId: string,
+  runId: string,
+  expected?: { profileId: string; journeyId: string; versionId: string; claimToken?: string },
+  context: "segmentation" | "personalization" = "personalization",
+): Promise<ObjectTriggerResolution> {
+  return runWithWorkspaceScope(workspaceId, async (): Promise<ObjectTriggerResolution> => {
+    const { rows: [run] } = await deps.db.execute<{
+      profile_id: string; journey_id: string; journey_version_id: string; graph_json: unknown;
+    }>(sql`
+      SELECT jr.profile_id, jr.journey_id, jr.journey_version_id, jv.graph_json
+      FROM journey_runs jr JOIN journey_versions jv
+        ON jv.workspace_id = jr.workspace_id AND jv.journey_id = jr.journey_id AND jv.version_id = jr.journey_version_id
+      WHERE jr.workspace_id = ${workspaceId}::uuid AND jr.run_id = ${runId}::uuid`);
+    const unavailable = { status: "unavailable" } as const;
+    if (!run || (expected && (
+      run.profile_id !== expected.profileId.toLowerCase() || run.journey_id !== expected.journeyId.toLowerCase() ||
+      run.journey_version_id !== expected.versionId.toLowerCase()
+    ))) return unavailable;
+    const parsed = JourneyGraphSchema.safeParse(run.graph_json);
+    if (!parsed.success) return unavailable;
+    const entry = journeyEntryNode(parsed.data);
+    if (!entry) return unavailable;
+    if (entry.triggerKind !== "date_property" || entry.dateProperty?.source !== "object") return { status: "not_applicable" };
+
+    const { field, objectType, recurrence } = entry.dateProperty;
+    if (!objectType) return unavailable;
+    const [snapshot, tombstoned] = await Promise.all([
+      loadDataGraph(deps.db, workspaceId), isProfileTombstoned(deps.db, workspaceId, run.profile_id),
+    ]);
+    if (tombstoned) return unavailable;
+    // Check the owner and the worker lease in the same snapshot as the live record. A reused record id after
+    // deletion must not revive an earlier enrollment. Never use or return the old record snapshot.
+    const lease = expected?.claimToken === undefined ? sql``
+      : sql`AND jr.status = 'running' AND jr.lease_owner = ${expected.claimToken}`;
+    const { rows: [row] } = await deps.db.execute<{
+      attributes: Record<string, unknown>; trigger_payload: Record<string, unknown>; enrollment_key: string; created_at: Date | string;
+    }>(sql`
+      SELECT r.attributes, jr.trigger_payload - 'record' AS trigger_payload, jr.enrollment_key, jr.created_at
+      FROM journey_runs jr
+      JOIN cdp_profiles p ON p.workspace_id = jr.workspace_id AND p.profile_id = jr.profile_id
+      JOIN cdp_custom_object_types ot ON ot.workspace_id = jr.workspace_id AND ot.slug = ${objectType}
+      JOIN cdp_custom_object_records r ON r.workspace_id = jr.workspace_id AND r.object_type_id = ot.object_type_id
+        AND r.profile_id = jr.profile_id AND r.record_id = jr.trigger_payload ->> 'record_id' AND r.created_at <= jr.created_at
+      WHERE jr.workspace_id = ${workspaceId}::uuid AND jr.run_id = ${runId}::uuid AND jr.profile_id = ${run.profile_id}::uuid
+        AND jr.journey_id = ${run.journey_id}::uuid AND jr.journey_version_id = ${run.journey_version_id}::uuid
+        AND jr.enrollment_key IS NOT NULL AND jr.trigger_event_id IS NULL AND p.suppressed_at IS NULL ${lease}`);
+    if (!row) return unavailable;
+    const payload = row.trigger_payload;
+    const recordId = payload.record_id;
+    const match = dateTriggerMatch(new Date(row.created_at).toISOString(), recurrence);
+    if (typeof recordId !== "string" || !recordId ||
+        row.enrollment_key !== objectDateKey(objectType, field, recordId, match.occurrence) ||
+        payload.object_type !== objectType || payload.date_property !== field || payload.occurrence_date !== match.occurrence) {
+      return unavailable;
+    }
+    const record = filterObjectAttributes(snapshot.graph, row.attributes);
+    const value = record[field];
+    if (typeof value !== "string" || value !== payload.date_value || !/^\d{4}-\d{2}-\d{2}/.test(value)) return unavailable;
+    if ("date" in match ? value.slice(0, 10) !== match.date : !match.monthDays.includes(value.slice(5, 10))) return unavailable;
+    const trigger = {
+      date_property: field, date_value: value, occurrence_date: match.occurrence, object_type: objectType, record_id: recordId, record,
+    };
+    if (snapshot.isDefault) return { status: "resolved", trigger };
+    const properties = filterRowByPrivacy(snapshot.graph, "events", { properties: trigger }, context).row.properties;
+    return { status: "resolved", trigger: (properties ?? {}) as Record<string, unknown> };
+  });
 }

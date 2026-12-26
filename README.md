@@ -88,6 +88,7 @@ node scripts/verify-meta.ts    # also verify-ga4, verify-google-ads, verify-goog
 - [Computed traits](docs/computed-traits.md) and [scoring](docs/scoring.md) describe how to build and query profile features.
 - [Cohort destinations](docs/cohort-destinations.md) covers audience syncs, consent changes and removal delivery.
 - [Workspace contracts, Data Graph and identity resolution](docs/composable-core.md) covers configuration, privacy and profile splits.
+- [Custom metrics](docs/custom-metrics.md) covers client and server retries, batch collection and historical imports.
 - [Static lists and portable assets](docs/cdp-lists-and-assets.md) covers list membership, mixed audience resolution and JSON exchange for segments, lists and journeys.
 - `docs/engine-source.md`: connecting the commerce engine, and the consent gap for server events.
 - `docs/spec-alignment.md`: where the event spec differs from the other Archway specs.

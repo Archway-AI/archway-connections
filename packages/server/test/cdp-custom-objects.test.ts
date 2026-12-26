@@ -106,6 +106,12 @@ describe("custom objects on Postgres 18", () => {
     const page2 = await api("GET", `/objects/pets/records?profile_id=${owner}&limit=2&cursor=${page1.json.next_cursor}`);
     assert.deepEqual(page2.json.records.map((r: { record_id: string }) => r.record_id), ["a3"]);
     assert.equal(page2.json.next_cursor, null);
+    const preview = await api("GET", `/profiles/${owner}/objects`);
+    assert.equal(preview.status, 200);
+    assert.equal(preview.json.profile_id, owner);
+    assert.deepEqual(preview.json.objects.map((o: { id: string }) => o.id).sort(), ["a1", "a2", "a3"]);
+    assert.deepEqual(preview.json.objects[0].fields, { species: "hamster" });
+    assert.equal((await api("GET", `/profiles/${randomUUID()}/objects`)).status, 404);
     const perProfile = await api("GET", `/profiles/${owner.toUpperCase()}/objects/pets`);
     assert.equal(perProfile.status, 200, perProfile.text);
     assert.deepEqual(perProfile.json.records.map((r: { record_id: string }) => r.record_id), ["a1", "a2", "a3"]);
@@ -140,6 +146,24 @@ describe("custom objects on Postgres 18", () => {
     assert.equal(await count(among({ kind: "object", slug: "nothing", exists: false })), 0);
   });
 
+  it("filters profile previews and paginated results consistently without exposing another workspace", async () => {
+    const owner = await profile();
+    const schema = { slug: "membership", name: "Membership", fields: { plan: { type: "string" }, ssn: { type: "string" } } };
+    assert.equal((await api("POST", "/objects/define", schema)).status, 201);
+    const batch = Array.from({ length: 26 }, (_, i) => ({
+      record_id: `ref-${i}`, profile_id: owner, attributes: { plan: "annual", ssn: "sensitive-fixture" },
+    }));
+    const imported = await api("POST", "/objects/membership/append", { records: batch });
+    assert.equal(imported.json.created, 26, imported.text);
+    const preview = await api("GET", `/profiles/${owner}/objects`);
+    assert.equal(preview.json.objects.length, 25);
+    assert.deepEqual(preview.json.objects[0].fields, { plan: "annual" });
+    const full = await api("GET", `/profiles/${owner}/objects/membership`);
+    assert.equal(full.json.records.length, 26);
+    for (const result of [preview, full]) assert.doesNotMatch(result.text, /sensitive-fixture/);
+    assert.equal((await api("GET", `/profiles/${owner}/objects`, undefined, other.slug)).status, 404);
+  });
+
   it("erases a profile's records with the profile and moves them to the survivor on merge", async () => {
     const [erased, absorbed, survivor] = [await profile(), await profile(), await profile()];
     await api("POST", "/objects/pets/records", { records: [
@@ -149,6 +173,8 @@ describe("custom objects on Postgres 18", () => {
     ] });
     const erase = await t.call("POST", `/admin/v1/workspaces/${w.slug}/erasures`, { admin: true, body: { user_id: erased } });
     assert.equal(erase.status, 200, erase.text);
+    assert.equal((await api("GET", `/profiles/${erased}/objects`)).status, 404);
+    assert.equal((await api("GET", `/profiles/${erased}/objects/pets`)).status, 404);
     assert.equal((await t.db.$client.query("SELECT 1 FROM cdp_custom_object_records WHERE profile_id = $1", [erased])).rowCount, 0);
     assert.equal((await api("GET", "/objects/pets/records/e1")).status, 404);
     assert.equal((await api("GET", "/objects/pets/records/free")).status, 200);
@@ -158,5 +184,34 @@ describe("custom objects on Postgres 18", () => {
     const merged = await api("POST", "/profiles/merge", { from_profile_id: absorbed, to_profile_id: survivor });
     assert.equal(merged.status, 201, merged.text);
     assert.equal((await api("GET", "/objects/pets/records/m1")).json.profile_id, survivor);
+  });
+
+  it("adds fields without rewriting existing definitions and keeps profile ownership on import and retry", async () => {
+    const workspace = await seedWorkspace(t, { slug: "object-import" });
+    const send = (path: string, body: unknown) => api("POST", "/objects/" + path, body, workspace.slug);
+    const first = await profile(workspace.slug);
+    const second = await profile(workspace.slug);
+    const row = { record_id: "repeat", profile_id: first, attributes: { species: "dog", age: 4 } };
+    assert.equal((await send("define", PETS)).status, 201);
+    assert.equal((await send("define", PETS)).status, 200);
+    assert.equal((await send("define", { ...PETS, fields: { age: { type: "integer" } } })).status, 409);
+    assert.equal((await send("define", { ...PETS, fields: { ...PETS.fields, color: { type: "string" } } })).status, 200);
+    assert.deepEqual((await send("pets/append", row)).json, { created: 1, unchanged: 0, updated: 0 });
+    assert.equal((await send("pets/append", row)).json.unchanged, 1);
+    const update = { ...row, attributes: { age: 5 } };
+    assert.equal((await send("pets/append", update)).status, 400);
+    assert.equal((await send("pets/append", { ...row, attributes: { species: "cat" } })).status, 409);
+    assert.equal((await send("pets/merge", update)).json.updated, 1);
+    assert.equal((await send("pets/merge", update)).json.unchanged, 1);
+    const conflicting = { ...row, profile_id: second };
+    assert.equal((await send("pets/merge", { records: [{ ...row, record_id: "new" }, conflicting] })).status, 409);
+    assert.equal((await send("pets/merge", { record_id: "repeat", attributes: row.attributes })).status, 409);
+    assert.equal((await send("pets/merge", { ...row, record_id: "unknown", profile_id: await profile(other.slug) })).status, 404);
+    const current = await api("GET", "/objects/pets/records", undefined, workspace.slug);
+    assert.equal(current.json.records.length, 1);
+    assert.equal(current.json.records[0].profile_id, first);
+    assert.deepEqual(current.json.records[0].attributes, { species: "dog", age: 5 });
+    const race = await Promise.all([row, conflicting].map(r => send("pets/append", { ...r, record_id: "race" })));
+    assert.deepEqual(race.map(r => r.status).sort(), [200, 409]);
   });
 });

@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { isBlockedHostname } from "@archwayai/connections-sdk";
 import { z } from "zod";
+import { DEFAULT_COMMERCE_SCHEMA_GRAPH, evaluateColumnAccess, evaluateEventPropertyAccess, evaluateTraitAccess, filterRowByPrivacy, filterTraitsByPrivacy } from "./privacy-firewall.ts";
+import type { ColumnAccessContext, SchemaGraph } from "./privacy-firewall.ts";
 import { erasureTombstoneHash } from "./profiles.ts";
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
@@ -287,6 +289,8 @@ export interface ChannelActionPort {
     readonly channel: MessagingChannel;
     readonly templateVersionId: string;
     readonly idempotencyKey: string;
+    /** Set by the worker after rechecking the enrolled object. Never inferred from template variables. */
+    readonly triggerSource?: "object_date";
     readonly contextVars: Readonly<Record<string, unknown>>;
   }): Promise<{ readonly sendId: string; readonly status: "queued" | "sent" | "delivered" | "suppressed" | "deferred" | "held_for_review" | "skipped"; readonly dryRun?: boolean }>;
   retract(sendId: string, reason: string, workspaceId?: string): Promise<void>;
@@ -329,9 +333,38 @@ export function pickRandomSplitArm(
   return { key: fallback.key, isHoldout: fallback.isHoldout, bucket, next: fallback.next };
 }
 
-function readPath(root: Record<string, unknown>, path: string): unknown {
+export function journeyDataView(
+  snapshot: { readonly graph: SchemaGraph; readonly isDefault: boolean },
+  triggerPayload: Record<string, unknown>,
+  context: ColumnAccessContext,
+) {
+  const { graph: dataGraph, isDefault } = snapshot;
+  return {
+    // The default graph accepts custom fields, but registered restrictions and sensitive nested keys still apply.
+    allowSplitKey: (key: string, trait: boolean) => {
+      if (!isDefault) return true;
+      const column = trait
+        ? evaluateTraitAccess(dataGraph, dataGraph.parentModel, key, "segmentation")
+        : evaluateColumnAccess(dataGraph, dataGraph.parentModel, key, "segmentation");
+      return column.privacy === "unknown_column" ? evaluateEventPropertyAccess(dataGraph, key, "segmentation").allowed : column.allowed;
+    },
+    allowProfileId: isDefault || evaluateColumnAccess(dataGraph, dataGraph.parentModel, "profile_id", context).allowed,
+    attributes: (row: Record<string, unknown>) =>
+      isDefault && context !== "external_sync"
+        ? row
+        : filterRowByPrivacy(dataGraph, dataGraph.parentModel, row, context).row,
+    traits: (row: Record<string, unknown>) => (isDefault ? row : filterTraitsByPrivacy(dataGraph, row, context)),
+    eventProperties: (properties: Record<string, unknown>) =>
+      filterRowByPrivacy(dataGraph, "events", { properties }, context).row.properties ?? {},
+    trigger: isDefault
+      ? triggerPayload
+      : filterRowByPrivacy(dataGraph, "events", { properties: triggerPayload }, context).row.properties ?? {},
+  };
+}
+
+function readPath(root: Record<string, unknown>, parts: string[]): unknown {
   let cur: unknown = root;
-  for (const part of path.split(".")) {
+  for (const part of parts) {
     if (cur === null || cur === undefined || typeof cur !== "object") return undefined;
     cur = Object.hasOwn(cur, part) ? (cur as Record<string, unknown>)[part] : undefined;
   }
@@ -344,7 +377,7 @@ function evalSplitPredicate(
   expected: unknown,
 ): boolean {
   switch (op) {
-    case "exists": return actual !== undefined && actual !== null;
+    case "exists": return actual !== undefined && actual !== null && actual !== "";
     case "eq": return actual === expected;
     case "neq": return actual !== expected;
     case "gt": return typeof actual === "number" && typeof expected === "number" && actual > expected;
@@ -354,11 +387,42 @@ function evalSplitPredicate(
   }
 }
 
+export function selectJourneyBranch(
+  node: Extract<JourneyNode, { type: "conditional_split" }>,
+  view: ReturnType<typeof journeyDataView>,
+  profile: Readonly<Record<string, unknown>>,
+  traits: Readonly<Record<string, unknown>>,
+  variables: Record<string, unknown>,
+  events: ReadonlyMap<string, Record<string, unknown>>,
+) {
+  const attributes = view.attributes(profile);
+  const vars = { ...view.attributes(variables) };
+  for (const [alias, properties] of events) vars[alias] = view.eventProperties(properties);
+  const scope = {
+    ...attributes,
+    profile: attributes,
+    person: attributes,
+    traits: view.traits(traits),
+    trigger: view.trigger,
+    vars,
+    context_vars: { ...vars, trigger: view.trigger },
+  };
+  return node.branches.find(branch => {
+    const parts = branch.field.split(".").filter(Boolean);
+    if (!parts.length || parts.some((key, index) => FORBIDDEN_KEYS.has(key) || !view.allowSplitKey(key, index === 1 && parts[0] === "traits"))) return false;
+    return evalSplitPredicate(readPath(scope, parts), branch.op, branch.value);
+  });
+}
+
 export interface SimulationProfile {
   readonly profileId: string;
   readonly attributes: Readonly<Record<string, unknown>>;
   readonly correlationKey?: string;
   readonly consentEmailSubscribed?: boolean;
+  readonly consentSmsSubscribed?: boolean;
+  readonly consentPushSubscribed?: boolean;
+  readonly traits?: Readonly<Record<string, unknown>>;
+  readonly triggerProps?: Readonly<Record<string, unknown>>;
   readonly futureEvents?: readonly {
     readonly eventName: string;
     readonly atOffsetSec: number;
@@ -402,6 +466,7 @@ export function simulateJourney(
   profiles: readonly SimulationProfile[],
   options: {
     readonly horizonSec?: number;
+    readonly dataGraph?: { readonly graph: SchemaGraph; readonly isDefault: boolean };
     readonly nodeStatuses?: Readonly<Record<string, JourneyNodeStatus>>;
   } = {},
 ): JourneySimulationReport {
@@ -413,6 +478,10 @@ export function simulateJourney(
   for (const profile of profiles) {
     const events = [...(profile.futureEvents ?? [])].sort((a, b) => a.atOffsetSec - b.atOffsetSec);
     const consumedEventIndices = new Set<number>();
+    const matchedEvents = new Map<string, Record<string, unknown>>();
+    const view = journeyDataView(
+      options.dataGraph ?? { graph: DEFAULT_COMMERCE_SCHEMA_GRAPH, isDefault: true }, profile.triggerProps ?? {}, "segmentation",
+    );
     const trace: SimulationStepTrace[] = [];
     const messagesWouldSend: { nodeId: string; channel: MessagingChannel; templateVersionId: string }[] = [];
     const holdoutArms: { nodeId: string; armKey: string; isHoldout: boolean; bucket: number }[] = [];
@@ -504,7 +573,7 @@ export function simulateJourney(
             consumedEventIndices.add(hitIdx);
             const matched = node.branches.find((b) => b.eventName === hit.eventName)!;
             clockSec = hit.atOffsetSec;
-            if (matched.alias) contextVars[matched.alias] = hit.properties ?? {};
+            if (matched.alias) matchedEvents.set(matched.alias, hit.properties ?? {});
             trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: `matched:${hit.eventName}` });
             currentId = matched.next;
           } else if (deadline > horizonSec) {
@@ -519,8 +588,7 @@ export function simulateJourney(
           break;
         }
         case "conditional_split": {
-          const scope = { profile: attributes, context_vars: contextVars };
-          const hit = node.branches.find((b) => evalSplitPredicate(readPath(scope, b.field), b.op, b.value));
+          const hit = selectJourneyBranch(node, view, attributes, profile.traits ?? {}, contextVars, matchedEvents);
           trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: hit ? `branch:${hit.label}` : "branch:else" });
           currentId = hit ? hit.next : node.elseNext;
           break;
@@ -539,7 +607,14 @@ export function simulateJourney(
             currentId = null;
             break;
           }
-          if (node.channel === "email" && profile.consentEmailSubscribed === false) {
+          if (nodeStatus === "draft") {
+            trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: "skipped_draft" });
+            currentId = node.next;
+            break;
+          }
+          if ((node.channel === "email" && profile.consentEmailSubscribed === false) ||
+              (node.channel === "sms" && profile.consentSmsSubscribed === false) ||
+              (node.channel === "push" && profile.consentPushSubscribed === false)) {
             trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: "skipped_unsubscribed" });
             currentId = node.next;
             break;
@@ -550,11 +625,13 @@ export function simulateJourney(
           break;
         }
         case "set_variable":
+          matchedEvents.delete(node.key);
           contextVars[node.key] = node.value;
           trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: `set:${node.key}` });
           currentId = node.next;
           break;
         case "assign_coupon":
+          matchedEvents.delete(node.contextKey);
           contextVars[node.contextKey] = `SIM-${node.poolId.slice(0, 6).toUpperCase()}`;
           trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: `coupon:${node.poolId}` });
           currentId = node.next;

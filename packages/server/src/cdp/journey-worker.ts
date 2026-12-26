@@ -1,8 +1,7 @@
 import { createHmac, randomUUID } from "node:crypto";
 import {
-  evaluateColumnAccess,
-  filterRowByPrivacy,
-  filterTraitsByPrivacy,
+  journeyDataView,
+  selectJourneyBranch,
   isSafeJourneyWebhookUrl,
   JourneyGraphSchema,
   journeyWebhookRetryDelaySec,
@@ -39,6 +38,7 @@ import {
 import { resolveShadowFence, sendShadowSinkSummary } from "../shadow-fence.ts";
 import { deterministicInAppMessageId } from "./campaigns-channel-port.ts";
 import { loadDataGraph } from "./data-graph.ts";
+import { resolveJourneyObjectTrigger } from "./journey-enroll.ts";
 import {
   evaluateProfileFrequencyCap,
   loadWorkspaceFrequencyCapPolicy,
@@ -50,6 +50,7 @@ import {
 const MAX_NODES_PER_CLAIM = 32;
 const MAX_TOTAL_NODES_PER_RUN = 250;
 const DEFAULT_CONCURRENCY = 16;
+const HOLD_REF = "__hold_ref:";
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 type DataGraphSnapshot = Awaited<ReturnType<typeof loadDataGraph>>;
@@ -65,7 +66,10 @@ interface PrefetchedProfile {
   readonly suppressedAt: Date | string | null;
 }
 
+type HoldEvent = { event_id: string; event_name: string; profile_id: string; properties: Record<string, unknown> };
+
 interface WorkspaceCyclePrefetch {
+  readonly holdEvents: Map<string, HoldEvent>;
   readonly versions: Map<string, ParsedJourneyVersion>;
   readonly nodeStatusesByJourney: Map<string, Map<string, JourneyNodeStatus>>;
   readonly profiles: Map<string, PrefetchedProfile>;
@@ -123,36 +127,6 @@ export interface JourneyWorkerCycleSummary {
   readonly failed: number;
   readonly messagesSent: number;
   readonly retractionsRetried: number;
-}
-
-function readSafePath(scope: Record<string, unknown>, path: string): unknown {
-  let cur: unknown = scope;
-  for (const part of path.split(".").filter(Boolean)) {
-    if (FORBIDDEN_KEYS.has(part) || cur === null || cur === undefined || typeof cur !== "object") return undefined;
-    const obj = cur as Record<string, unknown>;
-    if (!Object.hasOwn(obj, part)) return undefined;
-    cur = obj[part];
-  }
-  return cur;
-}
-
-function evalSplitOp(op: "eq" | "neq" | "gt" | "gte" | "lt" | "lte" | "exists", actual: unknown, expected: unknown): boolean {
-  switch (op) {
-    case "exists":
-      return actual !== undefined && actual !== null && actual !== "";
-    case "eq":
-      return actual === expected;
-    case "neq":
-      return actual !== expected;
-    case "gt":
-      return typeof actual === "number" && typeof expected === "number" && actual > expected;
-    case "gte":
-      return typeof actual === "number" && typeof expected === "number" && actual >= expected;
-    case "lt":
-      return typeof actual === "number" && typeof expected === "number" && actual < expected;
-    case "lte":
-      return typeof actual === "number" && typeof expected === "number" && actual <= expected;
-  }
 }
 
 /** Retry-After in seconds, from either form the header allows. */
@@ -275,17 +249,20 @@ async function prefetchWorkspaces(
 ): Promise<Map<string, WorkspaceCyclePrefetch>> {
   const byWorkspace = new Map<
     string,
-    { versionIds: Set<string>; journeyIds: Set<string>; profileIds: Set<string> }
+    { versionIds: Set<string>; journeyIds: Set<string>; profileIds: Set<string>; eventIds: Set<string> }
   >();
   for (const item of claimed) {
     let bucket = byWorkspace.get(item.workspaceId);
     if (!bucket) {
-      bucket = { versionIds: new Set(), journeyIds: new Set(), profileIds: new Set() };
+      bucket = { versionIds: new Set(), journeyIds: new Set(), profileIds: new Set(), eventIds: new Set() };
       byWorkspace.set(item.workspaceId, bucket);
     }
     bucket.versionIds.add(item.journeyVersionId);
     bucket.journeyIds.add(item.journeyId);
     bucket.profileIds.add(canonicalUuid(item.profileId));
+    for (const [key, id] of Object.entries(item.contextVars)) {
+      if ((key === "__hold_event_id" || key.startsWith(HOLD_REF)) && typeof id === "string") bucket.eventIds.add(id);
+    }
   }
 
   const entries = [...byWorkspace.entries()];
@@ -300,7 +277,7 @@ async function prefetchWorkspaces(
         tombstoneHashes.push(h1, h2);
       }
 
-      const [verRes, statusRes, profRes, tombstoneHits, dataGraph, frequencyCapPolicy] = await Promise.all([
+      const [verRes, statusRes, profRes, eventRes, tombstoneHits, dataGraph, frequencyCapPolicy] = await Promise.all([
         db.execute<{ version_id: string; graph_json: unknown }>(
           sql`SELECT version_id, graph_json FROM journey_versions
               WHERE workspace_id = ${workspaceId}::uuid AND version_id = ANY(${sql.param(versionIds)}::uuid[])`,
@@ -318,6 +295,11 @@ async function prefetchWorkspaces(
           sql`SELECT profile_id, attributes, traits_cache, suppressed_at FROM cdp_profiles
               WHERE workspace_id = ${workspaceId}::uuid AND profile_id = ANY(${sql.param(profileIds)}::uuid[])`,
         ),
+        keys.eventIds.size
+          ? db.execute<HoldEvent>(sql`SELECT event_id, event_name, profile_id, properties FROM cdp_events
+                WHERE workspace_id = ${workspaceId}::uuid AND event_id = ANY(${sql.param([...keys.eventIds])}::text[])
+                  AND profile_id = ANY(${sql.param(profileIds)}::uuid[])`)
+          : { rows: [] },
         findErasureTombstones(db, workspaceId, tombstoneHashes),
         loadDataGraph(db, workspaceId).then(
           (value) => ({ ok: true as const, value }),
@@ -359,6 +341,7 @@ async function prefetchWorkspaces(
         });
       }
 
+      const holdEvents = new Map(eventRes.rows.map(row => [row.event_id, row]));
       const tombstonedProfiles = new Set<string>();
       for (const pid of profileIds) {
         const [h1, h2] = profileTombstoneHashes(pid);
@@ -369,31 +352,12 @@ async function prefetchWorkspaces(
 
       return [
         workspaceId,
-        { versions, nodeStatusesByJourney, profiles, tombstonedProfiles, dataGraph, frequencyCapPolicy },
+        { versions, nodeStatusesByJourney, profiles, holdEvents, tombstonedProfiles, dataGraph, frequencyCapPolicy },
       ] as const;
     }),
   );
 
   return new Map(prefetched);
-}
-
-function makeGraphView(
-  snapshot: DataGraphSnapshot,
-  triggerPayload: Record<string, unknown>,
-  context: ColumnAccessContext,
-) {
-  const { graph: dataGraph, isDefault } = snapshot;
-  return {
-    allowProfileId: isDefault || evaluateColumnAccess(dataGraph, dataGraph.parentModel, "profile_id", context).allowed,
-    attributes: (row: Record<string, unknown>) =>
-      isDefault && context !== "external_sync"
-        ? row
-        : filterRowByPrivacy(dataGraph, dataGraph.parentModel, row, context).row,
-    traits: (row: Record<string, unknown>) => (isDefault ? row : filterTraitsByPrivacy(dataGraph, row, context)),
-    trigger: isDefault
-      ? triggerPayload
-      : filterRowByPrivacy(dataGraph, "events", { properties: triggerPayload }, context).row.properties ?? {},
-  };
 }
 
 export async function runJourneyWorkerCycle(
@@ -572,7 +536,26 @@ export async function runJourneyWorkerCycle(
         const { graph, nodeMap } = version;
         const nodeStatuses = ws.nodeStatusesByJourney.get(item.journeyId) ?? new Map<string, JourneyNodeStatus>();
         const contextVars: Record<string, unknown> = { ...item.contextVars };
-        const triggerPayload: Record<string, unknown> = item.triggerPayload;
+        // Keep event references inside the run. Resolve the original owner and current privacy policy on each claim.
+        const publicVars = () => Object.fromEntries(Object.entries(contextVars)
+          .filter(([key]) => !key.startsWith(HOLD_REF) && key !== "__hold_event_id"));
+        const matchedEvents = new Map<string, Record<string, unknown>>();
+        for (const [key, id] of Object.entries(contextVars)) {
+          if (!key.startsWith(HOLD_REF)) continue;
+          const event = typeof id === "string" ? ws.holdEvents.get(id) : undefined;
+          if (!event || event.profile_id !== canonicalProfileId) {
+            logStep(item.currentNodeId, "hold_event_unavailable");
+            return {
+              steps: pendingSteps,
+              terminalUpdate: makeTerminal(item.currentNodeId, "exited", true),
+              waiting: 0, deferred: 0, messagesSent: 0,
+            };
+          }
+          matchedEvents.set(key.slice(HOLD_REF.length), event.properties);
+        }
+        const entry = nodeMap.get(graph.entryNodeId);
+        const objectDate = entry?.type === "entry" && entry.triggerKind === "date_property" && entry.dateProperty?.source === "object";
+        let triggerPayload: Record<string, unknown> = objectDate ? {} : item.triggerPayload;
         const profileRow = ws.profiles.get(canonicalProfileId);
         let isSuppressed = !profileRow || profileRow.suppressedAt !== null;
         let profileAttrs: Record<string, unknown> = profileRow?.attributes ?? {};
@@ -580,7 +563,7 @@ export async function runJourneyWorkerCycle(
 
         const graphView = (context: ColumnAccessContext) => {
           if (!ws.dataGraph.ok) throw ws.dataGraph.error;
-          return makeGraphView(ws.dataGraph.value, triggerPayload, context);
+          return journeyDataView(ws.dataGraph.value, triggerPayload, context);
         };
 
         const guardExternalAction = async (
@@ -647,6 +630,19 @@ export async function runJourneyWorkerCycle(
           if (!hasCalledExternal) pendingSteps.length = 0;
           settled = true;
         };
+        const refreshObjectTrigger = async (node: JourneyNode): Promise<boolean> => {
+          const result = await resolveJourneyObjectTrigger(deps, item.workspaceId, item.runId, {
+            profileId: item.profileId, journeyId: item.journeyId, versionId: item.journeyVersionId, claimToken: item.claimToken,
+          }, node.type === "conditional_split" ? "segmentation" : "personalization");
+          if (result.status === "resolved") {
+            triggerPayload = result.trigger;
+            return true;
+          }
+          logStep(node.id, "object_date_unavailable");
+          terminalUpdate = makeTerminal(node.id, "exited", true);
+          settled = true;
+          return false;
+        };
 
         while (!settled && curId && steps < MAX_NODES_PER_CLAIM && totalSteps < MAX_TOTAL_NODES_PER_RUN) {
           const node = nodeMap.get(curId);
@@ -657,6 +653,11 @@ export async function runJourneyWorkerCycle(
           }
           steps += 1;
           totalSteps += 1;
+
+          // A wait or even the preceding action can outlive the record, its owner or its original date.
+          const usesObject = node.type === "conditional_split" || node.type === "webhook" ||
+            node.type === "assign_coupon" || node.type === "update_profile";
+          if (objectDate && usesObject && !(await refreshObjectTrigger(node))) break;
 
           switch (node.type) {
             case "entry":
@@ -715,40 +716,37 @@ export async function runJourneyWorkerCycle(
               const waitingKey = `__hold_started:${node.id}`;
               const matchedKey = `__hold_matched:${node.id}`;
               const matchedEvent = typeof contextVars[matchedKey] === "string" ? String(contextVars[matchedKey]) : null;
-              if (matchedEvent) {
-                const matchedBranch = node.branches.find((b) => b.eventName === matchedEvent);
+              if (matchedEvent || contextVars[waitingKey] === true) {
+                const matchedBranch = node.branches.find(b => b.eventName === matchedEvent);
+                if (matchedBranch?.alias) {
+                  const id = contextVars.__hold_event_id;
+                  const event = typeof id === "string" ? ws.holdEvents.get(id) : undefined;
+                  if (!event || event.profile_id !== canonicalProfileId || event.event_name !== matchedEvent) {
+                    logStep(node.id, "hold_event_unavailable");
+                    terminalUpdate = makeTerminal(node.id, "exited", true);
+                    settled = true;
+                    break;
+                  }
+                  contextVars[HOLD_REF + matchedBranch.alias] = event.event_id;
+                  matchedEvents.set(matchedBranch.alias, event.properties);
+                }
+                delete contextVars.__hold_event_id;
                 delete contextVars[matchedKey];
                 delete contextVars[waitingKey];
                 delete contextVars.__hold_branches;
+                const next = matchedBranch ? matchedBranch.next : node.timeoutNext;
                 const resumed = await deps.db.execute<{ run_id: string }>(
-                  sql`UPDATE journey_runs SET context_vars = ${JSON.stringify(contextVars)}::jsonb, timeout_at = NULL
-                      WHERE workspace_id = ${item.workspaceId}::uuid AND run_id = ${item.runId}::uuid AND lease_owner = ${item.claimToken} AND status = 'running'
-                      RETURNING run_id`,
+                  sql`UPDATE journey_runs SET context_vars = ${JSON.stringify(contextVars)}::jsonb, timeout_at = NULL,
+                        current_node_id = ${next ?? node.id}
+                      WHERE ${ownsRun} RETURNING run_id`,
                 );
                 if (!resumed.rows[0]) {
-                  if (!hasCalledExternal) pendingSteps.length = 0;
-                  settled = true;
+                  stopOnLostLease();
                   break;
                 }
-                logStep(node.id, "hold_matched", { event_name: matchedEvent });
-                curId = matchedBranch ? matchedBranch.next : node.timeoutNext;
-                break;
-              }
-              if (contextVars[waitingKey] === true) {
-                delete contextVars[waitingKey];
-                delete contextVars.__hold_branches;
-                const resumed = await deps.db.execute<{ run_id: string }>(
-                  sql`UPDATE journey_runs SET context_vars = ${JSON.stringify(contextVars)}::jsonb, timeout_at = NULL
-                      WHERE workspace_id = ${item.workspaceId}::uuid AND run_id = ${item.runId}::uuid AND lease_owner = ${item.claimToken} AND status = 'running'
-                      RETURNING run_id`,
-                );
-                if (!resumed.rows[0]) {
-                  if (!hasCalledExternal) pendingSteps.length = 0;
-                  settled = true;
-                  break;
-                }
-                logStep(node.id, "hold_timed_out");
-                curId = node.timeoutNext;
+                if (matchedBranch) logStep(node.id, "hold_matched", { event_name: matchedEvent });
+                else logStep(node.id, "hold_timed_out");
+                curId = next;
                 break;
               }
               const wakeAt = new Date(now.getTime() + node.timeoutSec * 1000).toISOString();
@@ -782,27 +780,9 @@ export async function runJourneyWorkerCycle(
             }
 
             case "conditional_split": {
-              const view = graphView("segmentation");
-              const attributes = view.attributes(profileAttrs);
-              const evalScope: Record<string, unknown> = {
-                ...attributes,
-                person: attributes,
-                traits: view.traits(profileTraits),
-                trigger: view.trigger,
-                vars: view.attributes(contextVars),
-              };
-              let matchedNext: string | null = node.elseNext;
-              let matchedLabel = "else";
-              for (const br of node.branches) {
-                const actual = readSafePath(evalScope, br.field);
-                if (evalSplitOp(br.op, actual, br.value)) {
-                  matchedNext = br.next;
-                  matchedLabel = br.label;
-                  break;
-                }
-              }
-              logStep(node.id, "split", { branch: matchedLabel });
-              curId = matchedNext;
+              const hit = selectJourneyBranch(node, graphView("segmentation"), profileAttrs, profileTraits, publicVars(), matchedEvents);
+              logStep(node.id, "split", { branch: hit ? hit.label : "else" });
+              curId = hit ? hit.next : node.elseNext;
               break;
             }
 
@@ -820,6 +800,8 @@ export async function runJourneyWorkerCycle(
 
             case "set_variable": {
               if (!FORBIDDEN_KEYS.has(node.key)) {
+                matchedEvents.delete(node.key);
+                delete contextVars[HOLD_REF + node.key];
                 contextVars[node.key] = node.value;
                 const updated = await deps.db.execute<{ run_id: string }>(
                   sql`UPDATE journey_runs SET context_vars = ${JSON.stringify(contextVars)}::jsonb
@@ -951,9 +933,20 @@ export async function runJourneyWorkerCycle(
                   logStep(node.id, "frequency_cap_release_failed", { channel: node.channel }),
                 );
               };
+              if (objectDate) {
+                try {
+                  if (!(await refreshObjectTrigger(node))) {
+                    await releaseReservedSlot();
+                    break;
+                  }
+                } catch (err) {
+                  await releaseReservedSlot();
+                  throw err;
+                }
+              }
               if (isManualInApp) {
                 const view = graphView("personalization");
-                const personalContext = view.attributes(contextVars);
+                const personalContext = view.attributes(publicVars());
                 const messageId = deterministicInAppMessageId(item.workspaceId, idempotencyKey);
                 const payloadJson = JSON.stringify({
                   template_version_id: node.templateVersionId,
@@ -1018,7 +1011,7 @@ export async function runJourneyWorkerCycle(
               let sendRes: Awaited<ReturnType<ChannelActionPort["send"]>>;
               try {
                 const view = graphView("personalization");
-                const personalContext = view.attributes(contextVars);
+                const personalContext = view.attributes(publicVars());
                 sendRes = await options.channelPort.send({
                   workspaceId: item.workspaceId,
                   journeyId: item.journeyId,
@@ -1028,6 +1021,7 @@ export async function runJourneyWorkerCycle(
                   channel: node.channel,
                   templateVersionId: node.templateVersionId,
                   idempotencyKey,
+                  ...(objectDate ? { triggerSource: "object_date" as const } : {}),
                   contextVars: {
                     ...personalContext,
                     trigger: view.trigger,
@@ -1253,7 +1247,11 @@ export async function runJourneyWorkerCycle(
                 break;
               }
               // The code itself stays out of the step log. A lost lease loses nothing: the same key returns the same code.
-              if (!FORBIDDEN_KEYS.has(node.contextKey)) contextVars[node.contextKey] = allocation.code;
+              if (!FORBIDDEN_KEYS.has(node.contextKey)) {
+                matchedEvents.delete(node.contextKey);
+                delete contextVars[HOLD_REF + node.contextKey];
+                contextVars[node.contextKey] = allocation.code;
+              }
               if (!(await saveContext())) {
                 stopOnLostLease();
                 break;

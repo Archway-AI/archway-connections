@@ -12,6 +12,7 @@ import type { IdentityPolicy, IdentityType, JourneyGraph, NormalizedIdentityKey,
 import { canonicalPhoneDigits, isPoisonIdentityId, legacyPhonePersonKeys, reconcileEffectiveAt, sanitizeIdentityId } from "@archwayai/connections-spec";
 import type { ArchwayEvent, ConsentScope } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
+import { projectMetricHistory } from "./metric-history.ts";
 import { needsOrderedChannelProjection, projectChannelEffects, pushEndpointOf } from "./channel-projection.ts";
 import { COOKIE_CONSENT_SOURCE, COOKIE_MARKETING_CHANNELS } from "./consent-channels.ts";
 import { linkGroups, logConflict, moveMemberships, refuseUnsafeLink, splitProtected } from "./idr.ts";
@@ -341,6 +342,7 @@ export function prepareBatchCdpProjection(tx: Deps, workspaceId: string, lockedP
 }
 
 type ProjectionOptions = {
+  readonly history?: HistoricalProjection[];
   readonly userIdKind?: "profile";
   readonly sourceKind?: string;
   readonly poison?: PoisonIdentity;
@@ -365,6 +367,8 @@ const PROVENANCE_EVENTS = new Set(["purchase", "refund", "message_opened", "mess
 type CdpEventProjection = {
   row: EventRow; event: ArchwayEvent; profileId: string; effectiveAt: string; createdAt: string;
 };
+
+type HistoricalProjection = CdpEventProjection & { createdProfile: boolean };
 
 async function insertCdpEvents(tx: Deps, workspaceId: string, projections: CdpEventProjection[]): Promise<void> {
   if (projections.length === 0) return;
@@ -918,12 +922,17 @@ async function projectSafeBatchSlice(
 }
 
 export async function projectEventsToCdpAndJourneys(
-  tx: Deps, workspaceId: string, events: readonly BatchProjection[], batch: BatchCdpProjection, userIdKind?: "profile", sourceKind?: string,
+  tx: Deps, workspaceId: string, events: readonly BatchProjection[], batch: BatchCdpProjection, userIdKind?: "profile", sourceKind?: string, historyOnly = false,
 ): Promise<void> {
   if (!tx.cdpEnabled || events.length === 0) return;
-  if (userIdKind) {
+  if (userIdKind || historyOnly) {
+    const history: HistoricalProjection[] | undefined = historyOnly ? [] : undefined;
     for (const { row, withdrawn, poison, pairedShop, revocationKeys } of events) {
-      await projectEventToCdpAndJourneys(tx, row, { withdrawn, batch, poison, pairedShop, revocationKeys, userIdKind, sourceKind });
+      await projectEventToCdpAndJourneys(tx, row, { withdrawn, batch, poison, pairedShop, revocationKeys, userIdKind, sourceKind, history });
+    }
+    if (history?.length) {
+      await projectMetricHistory(tx.db.$client, workspaceId, nowOf(tx).toISOString(), history,
+        () => insertCdpEvents(tx, workspaceId, history));
     }
     return;
   }
@@ -1403,16 +1412,28 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
     }
   }
 
+  const observedAt = options?.history ? effectiveAtIso : nowIso;
+  const identityTimes = options?.history
+    ? sql`first_seen_at = least(cdp_identities.first_seen_at, EXCLUDED.first_seen_at),
+          last_seen_at = greatest(cdp_identities.last_seen_at, EXCLUDED.last_seen_at)`
+    : sql`last_seen_at = EXCLUDED.last_seen_at`;
   for (const id of normalizedIds) {
     await tx.db.execute(
       sql`INSERT INTO cdp_identities (workspace_id, id_type, id_value_norm, profile_id, priority, first_seen_at, last_seen_at, source_event_id)
-          VALUES (${row.workspaceId}::uuid, ${id.idType}, ${id.idValueNorm}, ${primaryProfile}::uuid, ${id.priority}, ${nowIso}::timestamptz, ${nowIso}::timestamptz, ${row.eventId})
+          VALUES (${row.workspaceId}::uuid, ${id.idType}, ${id.idValueNorm}, ${primaryProfile}::uuid, ${id.priority}, ${observedAt}::timestamptz, ${observedAt}::timestamptz, ${row.eventId})
           ON CONFLICT (workspace_id, id_type, id_value_norm) DO UPDATE
-          SET last_seen_at = EXCLUDED.last_seen_at
+          SET ${identityTimes}
           WHERE cdp_identities.profile_id = ${primaryProfile}::uuid`,
     );
   }
 
+  if (options?.history) {
+    options.history.push({
+      row, event, profileId: primaryProfile, effectiveAt: effectiveAtIso, createdAt: nowIso,
+      createdProfile: !matchedProfiles.includes(primaryProfile),
+    });
+    return { ...EMPTY_RESULT, projectedProfileIds: [primaryProfile] };
+  }
   if (group) await linkGroups(tx, row.workspaceId, primaryProfile, event, config.policy, config.blocked);
 
   const attrOps = extractSafeAttributeOps(event);
@@ -1590,11 +1611,16 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
           SET status = 'waiting_time',
               next_wake_at = ${nowIso}::timestamptz,
               timeout_at = NULL,
-              context_vars = coalesce(context_vars, '{}'::jsonb) || jsonb_build_object('__hold_matched:' || current_node_id, ${row.eventName}::text),
+              context_vars = coalesce(context_vars, '{}'::jsonb) || jsonb_build_object(
+                '__hold_matched:' || current_node_id, ${row.eventName}::text,
+                '__hold_event_id', ${row.eventId}::text
+              ),
               updated_at = ${nowIso}::timestamptz
           WHERE workspace_id = ${row.workspaceId}::uuid
             AND profile_id = ${profileId}::uuid
             AND status = 'waiting_event'
+            AND ${effectiveAtIso}::timestamptz BETWEEN updated_at AND ${nowIso}::timestamptz
+            AND ${nowIso}::timestamptz <= timeout_at
             AND (context_vars -> '__hold_branches') ? ${row.eventName}::text`,
     );
   }

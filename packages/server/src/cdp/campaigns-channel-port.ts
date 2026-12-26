@@ -207,6 +207,9 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
     // Campaigns fills an omitted SMS body, or push title or body, only from a stored template version, which must be a
     // UUID. Without one an SMS needs its own body and a push its own title and body. Anything less is skipped here.
     const fields = this.channelFields[req.channel](req.contextVars);
+    if (req.channel === "email" && req.triggerSource === "object_date") {
+      fields.trigger_props = { trigger: req.contextVars.trigger };
+    }
     const fromTemplate = UUID_RE.test(req.templateVersionId);
     const ownText = req.channel === "sms" ? fields.body !== undefined : fields.title !== undefined && fields.body !== undefined;
     if (req.channel !== "email" && !fromTemplate && !ownText) {
@@ -276,6 +279,9 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
           ...fields,
           idempotency_key: req.idempotencyKey,
           ...(nodeMode ? { node_mode: nodeMode } : {}),
+          // Campaigns can impose manual approval on a live Connections step.
+          ...((nodeMode === "manual" || nodeMode === "live") && req.contextVars.__journey_version_id === versionId &&
+            UUID_RE.test(versionId) && UUID_RE.test(req.journeyRunId) ? { review_context: "connections-v1" } : {}),
           ...(typeof req.contextVars.__exit_event === "string" ? { exit_event: req.contextVars.__exit_event } : {}),
           ...(typeof req.contextVars.__cycle_id === "string" ? { cycle_id: req.contextVars.__cycle_id } : {}),
         }),
