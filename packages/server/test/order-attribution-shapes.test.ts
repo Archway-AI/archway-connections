@@ -133,18 +133,18 @@ describe("the whole cart is read", () => {
 describe("the readers of shape and cart are switched off", () => {
   it("the old shape reading loses the denied cart of a body with order_id and transactions (a switch of the tests)", async () => {
     await app(8);
-    h.t.deps.attributionBreak = "shapes";
+    h.t.deps.attributionVariant = "shapes";
     try {
       assert.notEqual(await failingOrder(h.t, a.shape, [O, onWebhook("orders/create", { id: "o5", order_id: "o5", transactions: [], note_attributes: DENIED_CART })], [], [false]), undefined);
-    } finally { h.t.deps.attributionBreak = undefined; }
+    } finally { h.t.deps.attributionVariant = undefined; }
   });
   it("the old cart limit loses a denial at position 101 (a switch of the tests)", async () => {
     await app(8);
-    h.t.deps.attributionBreak = "cartlimit";
+    h.t.deps.attributionVariant = "cartlimit";
     try {
       const list = Array.from({ length: 100 }, (_, i) => ({ name: `note_${i}`, value: "x" }));
       const cart = [...list, { name: "__archway_consent", value: "denied" }, ...attrs("marketing", { cid: V }).slice(1)];
       assert.notEqual(await failingOrder(h.t, a.shape, [O, onWebhook("orders/create", { id: "o5", note_attributes: cart })], [], [false]), undefined);
-    } finally { h.t.deps.attributionBreak = undefined; }
+    } finally { h.t.deps.attributionVariant = undefined; }
   });
 });

@@ -242,34 +242,35 @@ describe("each rule broken once is noticed", () => {
     return out;
   };
   it("one view that subtracts every refusal at read time: a refusal that arrives first is ignored", async () => {
-    assert.deepEqual(await missed("view", () => breakView(true)), []);
+    // The step also takes away what a refusal hides, which would hide the break: that is left to the prune here, so that only the view can hide them.
+    assert.deepEqual(await missed("view", async () => { h.t.deps.attributionVariant = "later"; await breakView(true); }), []);
   });
   it("the fact keeps every key the order names: without them a copy that names one more key is not seen to differ", async () => {
-    assert.deepEqual(await missed("keys", async () => { h.t.deps.attributionBreak = "keys"; }), []);
+    assert.deepEqual(await missed("keys", async () => { h.t.deps.attributionVariant = "keys"; }), []);
   });
   it("a later copy never adds: copies that differ are not refused", async () => {
-    assert.deepEqual(await missed("copies", async () => { h.t.deps.attributionBreak = "copies"; }), []);
+    assert.deepEqual(await missed("copies", async () => { h.t.deps.attributionVariant = "copies"; }), []);
   });
   it("links: a message that names an order or checkout with another key writes no link, so a refusal or erasure of the other key does not reach the order", async () => {
-    assert.deepEqual(await missed("linking", async () => { h.t.deps.attributionBreak = "linking"; }), []);
+    assert.deepEqual(await missed("linking", async () => { h.t.deps.attributionVariant = "linking"; }), []);
   });
   it("reading as received: read as ingest stores it (and without the projection of a message that fails the full parse), a refund, a browser event that states no consent or a rejected denial names nothing", async () => {
-    assert.deepEqual(await missed("gated", async () => { h.t.deps.attributionBreak = "gated"; }), []);
+    assert.deepEqual(await missed("gated", async () => { h.t.deps.attributionVariant = "gated"; }), []);
   });
   it("a dated refusal belongs to the message with its own times: two denials with one event id and two times keep only the first time", async () => {
-    assert.deepEqual(await missed("untimed", async () => { h.t.deps.attributionBreak = "untimed"; }), []);
+    assert.deepEqual(await missed("untimed", async () => { h.t.deps.attributionVariant = "untimed"; }), []);
   });
   it("a closure stays with its order: written as a refusal of the shopper, it travels through the checkout and hides another order", async () => {
-    assert.deepEqual(await missed("closure", async () => { h.t.deps.attributionBreak = "closure"; }), []);
+    assert.deepEqual(await missed("closure", async () => { h.t.deps.attributionVariant = "closure"; }), []);
   });
   it("one reader of a signed body: a webhook that records only what its mapper makes of the body names neither its email nor its cart's denial", async () => {
-    assert.deepEqual(await missed("bodies", async () => { h.t.deps.attributionBreak = "bodies"; }), []);
+    assert.deepEqual(await missed("bodies", async () => { h.t.deps.attributionVariant = "bodies"; }), []);
   });
   it("the whole reach of a fact: a dated withdrawal that meets only the visitor of the cart does not hide an order whose body names the visitor", async () => {
-    assert.deepEqual(await missed("reach", () => breakReach(true)), []);
+    assert.deepEqual(await missed("reach", async () => { h.t.deps.attributionVariant = "later"; await breakReach(true); }), []);
   });
   it("a body that is not read in full is a refusal: read up to the limit and no further, an erasure of an email beyond the limit does not hide the order", async () => {
-    assert.deepEqual(await missed("overflow", async () => { h.t.deps.attributionBreak = "overflow"; }), []);
+    assert.deepEqual(await missed("overflow", async () => { h.t.deps.attributionVariant = "overflow"; }), []);
   });
 });
 

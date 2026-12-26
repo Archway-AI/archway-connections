@@ -95,8 +95,8 @@ describe("an order that a message names under any alias of the order or of the e
 describe("an alias that gives its previous identity under `data` refuses that visitor, as under `properties`", () => {
   it("without the previous identity in the keys of the step, the refusal of that visitor is missed (a switch of the tests)", async () => {
     await app(4);
-    h.t.deps.attributionBreak = "guardkeys";
-    try { assert.notEqual(await failingOrder(h.t, a.shape, [O("v1"), send("/v1/track", base({ event_id: "denial_alias_03", type: "alias", event_name: "alias", identity: { user_id: "buyer_42" }, data: { previous_id: "v1" } }))], [], [false]), undefined); } finally { h.t.deps.attributionBreak = undefined; }
+    h.t.deps.attributionVariant = "guardkeys";
+    try { assert.notEqual(await failingOrder(h.t, a.shape, [O("v1"), send("/v1/track", base({ event_id: "denial_alias_03", type: "alias", event_name: "alias", identity: { user_id: "buyer_42" }, data: { previous_id: "v1" } }))], [], [false]), undefined); } finally { h.t.deps.attributionVariant = undefined; }
   });
   const alias = (place: "data" | "properties") => send("/v1/track", base({ event_id: "denial_alias_02", type: "alias", event_name: "alias", identity: { user_id: "buyer_42" }, [place]: { previous_id: "v1" } }));
   for (const place of ["properties", "data"] as const) {

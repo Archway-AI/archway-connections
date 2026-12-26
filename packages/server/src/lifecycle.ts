@@ -16,9 +16,9 @@ import { currentRlsScope, runWithSystemScope, runWithWorkspaceScope } from "./db
 import type { Deps } from "./deps.ts";
 import { inTransaction, nowOf } from "./deps.ts";
 import { deliveries, destinations, erasureReceipts, events, sources, workspaces } from "./db/schema.ts";
-import { pruneAttribution, refuseErasedEvents } from "./order-attribution.ts";
+import { anchorsOfEvents, forgetRefused, pruneAttribution } from "./order-attribution.ts";
 import { DEFAULT_REPLAY_WINDOW_MS } from "./sources/engine.ts";
-import { errorFacts, errorLabel } from "./safe-error.ts";
+import { errorFacts, errorLabel, retryDeadlock } from "./safe-error.ts";
 import { seal, unseal } from "./secrets.ts";
 import { createWorkspaceWarehouseErasureRunner } from "./warehouses/erasure-executors.ts";
 
@@ -30,8 +30,8 @@ export function retentionFromEnv(env: Record<string, string | undefined> = proce
   return { eventsDays: n("RETENTION_EVENTS_DAYS", DEFAULT_RETENTION.eventsDays), deliveriesDays: n("RETENTION_DELIVERIES_DAYS", DEFAULT_RETENTION.deliveriesDays), logDays: n("RETENTION_LOG_DAYS", DEFAULT_RETENTION.logDays) };
 }
 
-/** `attributionFailed` is present (and true) only when the prune of attribution threw in this pass; the rest of the pass ran. */
-export type PruneResult = { log: number; deliveries: number; events: number; attributionFailed?: true };
+/** `attributionFailed` is present (and true) only when the prune of attribution threw in this pass; the rest of the pass ran. `attributionUnfinished` is present when it stopped at its limit with rows left. */
+export type PruneResult = { log: number; deliveries: number; events: number; attributionFailed?: true; attributionUnfinished?: true };
 
 /** Far longer than Shopify retries a webhook (four hours), after which an order body is not sent again. */
 const SHOPIFY_ORDER_BODY_DAYS = 30;
@@ -84,11 +84,9 @@ export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETEN
   // the deletion removes. The next pass runs the prune again. The failure is logged with its class and code only, and the result says so. The line is written after the deletion has ended: the logger of production
   // (`process.stdout.write`) can throw, and a logger that throws must neither stop a batch of the deletion nor hide an error of the deletion, which still reaches the caller.
   let attributionFailure: ReturnType<typeof errorFacts> | undefined;
+  let unfinished = false;
   try {
-    for (let i = 0; i < maxBatches; i++) {
-      const done = await pruneAttribution(deps, { factsBefore: retainedBefore, refusalsBefore: retainedBefore, batch });
-      if (Math.max(done.emptied, done.facts, done.links, done.refusals) < batch) break;
-    }
+    unfinished = (await pruneAttribution(deps, { factsBefore: retainedBefore, refusalsBefore: retainedBefore, batch, maxRows: batch * maxBatches })).unfinished;
   } catch (e) {
     attributionFailure = errorFacts(e);
   }
@@ -100,7 +98,7 @@ export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETEN
       try { deps.log?.({ level: "warn", msg: "attribution prune failed", ...attributionFailure }); } catch { /* a logger that fails says nothing more, and it does not replace the error of the deletion */ }
     }
   }
-  return { log, deliveries: dels, events: evs, ...(attributionFailure ? { attributionFailed: true as const } : {}) };
+  return { log, deliveries: dels, events: evs, ...(attributionFailure ? { attributionFailed: true as const } : {}), ...(unfinished ? { attributionUnfinished: true as const } : {}) };
   });
 }
 
@@ -502,7 +500,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     before?: Date;
   } = {}): Promise<ErasureResult> {
   return runWithWorkspaceScope(workspaceId, async () => {
-  // A phone also erases what earlier releases stored under the bare 10-digit hash (identity, endpoint, events, withdrawals), and tombstones both.
+  // A phone also erases what earlier releases stored under their own hashes of it (identity, endpoint, events, withdrawals), and tombstones each.
   const keys = [...new Set([...personKeysOf(subject), ...legacyPhonePersonKeys(subject.phone), ...(o.extraKeys ?? [])])];
   const extraBrowserKeys = [...new Set((o.extraBrowserKeys ?? []).filter((k) => typeof k === "string" && k.startsWith("iid:")))];
   const extraAllowedPersonKeys = [...new Set((o.extraAllowedPersonKeys ?? []).filter((k) => typeof k === "string" && k.length > 0))];
@@ -835,7 +833,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       sql`SELECT id, event_id, trust, payload ->> 'source' AS source, person_keys, payload -> 'properties' -> 'order_id' AS order_id, payload -> 'properties' -> 'refund_id' AS refund_id, payload -> 'properties' -> 'checkout_id' AS checkout_id FROM events
           WHERE workspace_id = ${workspaceId}::uuid
             AND (person_keys && ${pgTextArray(allExpandedKeys)}${eventPaddedIid}${eventPaddedUid}${uuidEventOverlap})${ownOnly}
-            ${o.before ? sql`AND occurred_at <= ${o.before.toISOString()}::timestamptz` : sql``}`,
+            ${o.before ? sql`AND occurred_at <= ${o.before.toISOString()}::timestamptz` : sql``}
+          ORDER BY id FOR UPDATE`,
     );
     const found = foundRes.rows.map((r) => ({
       id: String(r.id),
@@ -847,8 +846,6 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       refundId: r.refund_id,
     }));
     const ids = found.map((r) => r.id);
-    // The orders and checkouts of the deleted events are refused for good for ad credit, so a copy of such an order that arrives later cannot return them (order-attribution.ts).
-    await refuseErasedEvents(tx, workspaceId, foundRes.rows.map((r) => ({ eventId: String(r.event_id), orderId: r.order_id, checkoutId: r.checkout_id })));
     const trimmedIidSet = new Set(trimmedIids);
     const trimmedUidSet = new Set(trimmedUids);
     const scopedExpandedKeys = new Set<string>(allExpandedKeys);
@@ -1090,6 +1087,10 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
             ON CONFLICT (workspace_id, key_hash) DO UPDATE SET encrypted_payload = EXCLUDED.encrypted_payload, updated_at = EXCLUDED.updated_at`,
       );
     }
+    // Ad credit: the orders and checkouts of the deleted events, and those that name an erased key, are refused for good and forgotten, so a copy that arrives later cannot return them (order-attribution.ts).
+    await forgetRefused(tx, workspaceId, {
+      refuse: anchorsOfEvents(foundRes.rows.map((r) => ({ eventId: String(r.event_id), orderId: r.order_id, checkoutId: r.checkout_id }))), keys: tombstoneHashes,
+    });
 
       // Persist newly discovered provenance-bound warehouse targets, verified browser ownership keys, server order IDs,
       // and verified server-row owner keys atomically inside this erasure transaction so Pass 2 replays every event
@@ -1126,7 +1127,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
   let done!: Awaited<ReturnType<typeof runErasureTx>>;
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      done = await runErasureTx();
+      done = await retryDeadlock(deps, runErasureTx);
       break;
     } catch (err) {
       if (err instanceof ErasureLineageChangedError && attempt < 4) {
@@ -1848,10 +1849,6 @@ export async function eraseOrders(
           checkoutIds: [...afterLock.verifiedCheckouts],
           checkoutRefs: [...afterLock.verifiedCheckoutRefs],
         };
-        await refuseErasedEvents(tx, workspaceId, [
-          ...orderIds.map((orderId) => ({ eventId: "", orderId })),
-          ...afterLock.matched,
-        ]);
         // Persist EVERY verified buyer key, browser, order ID, checkout ID, keyed checkout_ref, sink event ID, and
         // provenance-bound warehouse target atomically BEFORE deleting rows so neither concurrent arrivals nor a
         // crash/order-only redaction can ever lose warehouse deletion evidence.
@@ -1880,6 +1877,10 @@ export async function eraseOrders(
           await tx.db.delete(events).where(idMatch);
         }
         await eraseGraphRows(tx, workspaceId, { eventIds: afterLock.allEventIds, orderIds }, { prelocked: true });
+        // The facts and links of the orders go, and the orders and their checkouts are refused for good, so a copy that arrives later is not stored. Last, after the events, as in the erasure of a person.
+        await forgetRefused(tx, workspaceId, {
+          refuse: anchorsOfEvents([...orderIds.map((orderId) => ({ eventId: "", orderId })), ...afterLock.matched]),
+        });
         return { deleted: afterLock.deleteIds.length, eventIds: sinkEventIds, discovered: discoveredPayload };
       });
 
@@ -1890,7 +1891,7 @@ export async function eraseOrders(
     };
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
-        result = await runOrderTx();
+        result = await retryDeadlock(deps, runOrderTx);
         break;
       } catch (err) {
         if (err instanceof ErasureLineageChangedError && attempt < 4) {
@@ -2212,7 +2213,6 @@ export async function sweepLateCheckoutEvents(
         const browsers = [...afterLock.discoveredBrowsers];
         const checkouts = [...afterLock.verifiedCheckouts];
         if (afterLock.deleteIds.length > 0) {
-          await refuseErasedEvents(tx, workspaceId, afterLock.matched);
           // Atomically persist all late-discovered evidence (including provenance-bound warehouse insert_ids) into
           // `scope_sealed` BEFORE deleting events so an interrupted person-erasure or sink call resumes cleanly on retry.
           await record?.(tx, {
@@ -2228,6 +2228,7 @@ export async function sweepLateCheckoutEvents(
           await deleteLogRows(tx, workspaceId, afterLock.eventIds, idMatch!);
           await tx.db.delete(events).where(idMatch);
           await eraseGraphRows(tx, workspaceId, { eventIds: afterLock.eventIds, browsers }, { prelocked: true });
+          await forgetRefused(tx, workspaceId, { refuse: anchorsOfEvents(afterLock.matched) });
         }
         return { eventIds: afterLock.eventIds, targets: afterLock.targets, personKeys, browsers, checkoutIds: checkouts };
       });
@@ -2241,7 +2242,7 @@ export async function sweepLateCheckoutEvents(
     };
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
-        result = await runSweepTx();
+        result = await retryDeadlock(deps, runSweepTx);
         break;
       } catch (err) {
         if (err instanceof ErasureLineageChangedError && attempt < 4) {
@@ -2363,7 +2364,7 @@ export async function eraseWorkspace(deps: Deps, workspaceId: string): Promise<v
       if (!sink.eraseWorkspace) throw new Error(`erasure sink ${sink.name} cannot erase a workspace`);
       await sink.eraseWorkspace(workspaceId);
     }
-    await inTransaction(deps, async (tx) => {
+    await retryDeadlock(deps, () => inTransaction(deps, async (tx) => {
       await tx.db.delete(workspaces).where(eq(workspaces.id, workspaceId));
       const rest = await tx.db.execute<{ table_name: string }>(sql`
         SELECT c.table_name FROM information_schema.columns c
@@ -2372,7 +2373,7 @@ export async function eraseWorkspace(deps: Deps, workspaceId: string): Promise<v
       for (const { table_name } of rest.rows) {
         await tx.db.execute(sql`DELETE FROM ${sql.identifier(table_name)} WHERE workspace_id::text = ${workspaceId}`);
       }
-    });
+    }));
     invalidateProfileDecisionCache(workspaceId);
   });
 }

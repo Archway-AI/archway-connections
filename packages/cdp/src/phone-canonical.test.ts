@@ -35,14 +35,26 @@ describe("canonical phone digits", () => {
     assert.equal(extractNormalizedIdentities({ phone: "+15551234567" })[0]?.idValueNorm, sha("15551234567"));
   });
 
-  it("offers the legacy bare 10-digit hash beside the canonical one for US/CA numbers only", () => {
-    for (const spelling of ["+1 (555) 123-4567", "5551234567", "+15551234567", "1-555-123-4567"]) {
-      assert.deepEqual(legacyPhoneHashCandidates(spelling), [sha("15551234567"), sha("5551234567")], spelling);
-      assert.deepEqual(legacyPhonePersonKeys(spelling), [`ph:${sha("5551234567")}`], spelling);
+  it("offers the hash of the digits as every earlier spelling of the number had them, behind the canonical one", () => {
+    for (const spelling of ["+1 (555) 123-4567", "+15551234567", "1-555-123-4567", "001 555 123 4567"]) {
+      assert.deepEqual(legacyPhoneHashCandidates(spelling), ["15551234567", "0015551234567", "5551234567"].map(sha), spelling);
     }
-    assert.deepEqual(legacyPhoneHashCandidates("+44 20 7946 0958"), [sha("442079460958")]);
-    assert.deepEqual(legacyPhonePersonKeys("+44 20 7946 0958"), []);
+    for (const spelling of ["+44 20 7946 0958", "0044 20 7946 0958", "442079460958"]) {
+      assert.deepEqual(legacyPhoneHashCandidates(spelling), ["442079460958", "00442079460958"].map(sha), spelling);
+      assert.deepEqual(legacyPhonePersonKeys(spelling), [`ph:${sha("00442079460958")}`], spelling);
+    }
     assert.deepEqual(legacyPhoneHashCandidates("123"), []);
+  });
+
+  it("reads ten digits without a prefix both as a US/CA number and as a number with its country code", () => {
+    assert.deepEqual(legacyPhoneHashCandidates("45 32 12 34 56"), ["14532123456", "0014532123456", "4532123456", "004532123456"].map(sha));
+    assert.deepEqual(legacyPhoneHashCandidates("+45 32 12 34 56"), ["4532123456", "004532123456"].map(sha));
+  });
+
+  it("knows the hash of a short number behind 00, which has no canonical hash", () => {
+    assert.equal(canonicalPhoneDigits("0000000"), undefined);
+    assert.deepEqual(legacyPhonePersonKeys("0000000"), [`ph:${sha("0000000")}`]);
+    assert.deepEqual(legacyPhonePersonKeys("123456"), []);
   });
 
   it("blocks a denylisted number in any spelling", () => {

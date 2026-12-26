@@ -27,20 +27,27 @@ export function canonicalPhoneDigits(phone: string | null | undefined): string |
 }
 
 /**
- * Phone hashes to match on read and guard paths: the canonical hash first, then the legacy hash of the bare 10-digit national number
- * that earlier releases stored for US/CA numbers (`1XXXXXXXXXX` canonical, `XXXXXXXXXX` legacy). Writes keep using the canonical hash only.
+ * The hashes under which earlier releases stored this number, without the canonical one. They hashed the digits as written, so one number has its canonical digits, the same digits behind a "00" prefix, and
+ * for a US/CA number the bare ten digits. Ten bare digits can also be another country's number with its country code (Denmark, Norway, Singapore), so for that spelling the ten digits behind "00" count too.
+ * A number of fewer than seven digits behind "00" has no canonical hash, and had one as written.
  */
-export function legacyPhoneHashCandidates(phone: string | null | undefined): string[] {
+function legacyPhoneHashes(phone: string | null | undefined): string[] {
+  const written = phone?.replace(/\D/g, "") ?? "";
   const digits = canonicalPhoneDigits(phone);
-  if (!digits) return [];
-  const hashes = [sha(digits)];
-  if (/^1[2-9]\d{9}$/.test(digits)) hashes.push(sha(digits.slice(1)));
-  return hashes;
+  if (!digits) return written.length >= 7 ? [sha(written)] : [];
+  const bare = /^1[2-9]\d{9}$/.test(digits) ? digits.slice(1) : undefined;
+  return [`00${digits}`, ...(bare ? [bare] : []), ...(bare && written === bare ? [`00${bare}`] : [])].map(sha);
 }
 
-/** The legacy-hash `ph:` person keys for a phone, for read and guard paths only (never stored): empty unless the number has a legacy form. */
+/** Phone hashes to match on read and guard paths: the canonical hash first, then the ones of earlier releases. Writes keep using the canonical hash only. Empty for a number that has no canonical hash. */
+export function legacyPhoneHashCandidates(phone: string | null | undefined): string[] {
+  const digits = canonicalPhoneDigits(phone);
+  return digits ? [sha(digits), ...legacyPhoneHashes(phone)] : [];
+}
+
+/** The `ph:` person keys of earlier releases for a phone, for read and guard paths only (never stored as the key of a person). */
 export function legacyPhonePersonKeys(phone: string | null | undefined): string[] {
-  return legacyPhoneHashCandidates(phone).slice(1).map((hash) => `ph:${hash}`);
+  return legacyPhoneHashes(phone).map((hash) => `ph:${hash}`);
 }
 
 /** Keys for the identifiers present, primary first. Empty when the event carries no identifier at all. */

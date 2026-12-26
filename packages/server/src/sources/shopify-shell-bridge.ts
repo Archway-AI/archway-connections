@@ -13,9 +13,10 @@ import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import { destinations, events, shopifyErasures, shopifyOrderBodies, shopifyShops, sources, workspaces } from "../db/schema.ts";
 import { MemoryRateLimiter } from "../ratelimit.ts";
 import type { SourceRateLimiter } from "../ratelimit.ts";
-import { errorFacts } from "../safe-error.ts";
+import { errorFacts, retryDeadlock } from "../safe-error.ts";
 import { newWriteKey, seal, unseal } from "../secrets.ts";
-import { ingestEnginePayload } from "./engine-ingest.ts";
+import { attributeBridgeOrderBeforeIngest, AttributionPending, bridgeAttributionTargets, cleanupOrphanedBridgeAttribution, reconcileDeactivatedShopAttribution } from "../order-attribution.ts";
+import { ingestEnginePayload, recordEnginePayloadRejectionIfInvalid } from "./engine-ingest.ts";
 import { exportCustomerData } from "../lifecycle.ts";
 import type { CustomerRedaction } from "./shopify-shell-erasure.ts";
 import { SHOPIFY_PIXEL_RATE_LIMIT_PER_MINUTE, SHOPIFY_PIXEL_SOURCE_NAME, SHOPIFY_SHELL_SOURCE_NAME } from "./shopify-source-names.ts";
@@ -164,6 +165,13 @@ async function provision(deps: Deps, input: z.infer<typeof InstallationBody>) {
         if (bound.workspace.shopDomain !== input.shopDomain) {
           await tx.db.update(workspaces).set({ shopDomain: input.shopDomain }).where(eq(workspaces.id, bound.workspace.id));
         }
+        if (bound.source.disabledAt) {
+          // Drain all pages of orphaned facts and fallback links left behind by an interrupted deactivation cleanup before reactivating.
+          for (;;) {
+            const drained = await reconcileDeactivatedShopAttribution(tx, bound.workspace.id, bound.source.disabledAt);
+            if (drained.facts === 0 && drained.links === 0) break;
+          }
+        }
         await tx.db.update(sources).set({ disabledAt: null }).where(eq(sources.id, bound.source.id));
         return answer("active", bound.shop);
       }
@@ -245,55 +253,117 @@ async function orderEvent(deps: Deps, limiter: SourceRateLimiter, input: z.infer
 
 async function storeOrder(deps: Deps, limiter: SourceRateLimiter, input: z.infer<typeof OrderEventBody>) {
   const bound = await runWithSystemScope(() => bindingFor(deps, input.shopId));
-  if (bound?.shop.erasingAt) throw erasing();
   // A changed domain or a newer installation also answers this: the caller provisions, which records it, and sends again.
   if (!bound || bound.workspace.shopDomain !== input.shopDomain || bound.shop.installationGeneration < input.installationGeneration) {
+    if (bound?.shop.erasingAt) throw erasing();
     throw new Refusal(404, "shop_not_provisioned");
+  }
+  const reconcileDeactivatedRetry = async (parsedBody: Record<string, unknown>) => {
+    if (input.topic !== "orders/paid") return;
+    await inTransaction(deps, (tx) => assertBodyBelongsToShop(tx, bound, input.shopId, input.body, parsedBody));
+    const targets = bridgeAttributionTargets(deps, bound.source, input.topic, input.body, nowOf(deps));
+    if (targets.orderIds.length > 0 || targets.anchorHashes.length > 0) {
+      await cleanupOrphanedBridgeAttribution(deps, bound.workspace.id, targets.orderIds, targets.anchorHashes);
+    }
+  };
+  if (bound.shop.erasingAt) {
+    const parsedErasing = parsedObject(input.body);
+    if (parsedErasing) {
+      await runWithWorkspaceScope(bound.workspace.id, () => reconcileDeactivatedRetry(parsedErasing)).catch(() => {});
+    }
+    throw erasing();
   }
   return runWithWorkspaceScope(bound.workspace.id, async () => {
     const slot = await limiter.take(deps.db, bound.source.id, bound.source.rateLimitPerMinute, nowOf(deps));
     if (!slot.disabled && !slot.ok) return { limited: slot.retryAfterSec };
-    if (!parsedObject(input.body)) throw new Refusal(400, "invalid_order_body");
-    return retryDeadlock(() => inTransaction(deps, async (tx) => {
-      // Parsed for each attempt: the fields removed below are needed again if the transaction runs a second time.
-      const payload = parsedObject(input.body)!;
-      // Shared locks: an uninstall or a redaction waits for this event, and an event after either one sees it.
-      const [shopRow] = await tx.db.select().from(shopifyShops).where(eq(shopifyShops.shopId, input.shopId)).for("share");
-      if (shopRow?.erasingAt) throw erasing();
-      const [source] = await tx.db.select().from(sources).where(eq(sources.id, bound.source.id)).for("share");
-      if (!source || source.disabledAt) throw new Refusal(409, "source_disabled");
-      await assertBodyBelongsToShop(tx, bound, input.shopId, input.body, payload);
-      // The status URL carries the order's access key, and neither block below is part of a Shopify payload.
-      delete payload.order_status_url;
-      delete payload.archway;
-      delete payload.consent_scope;
-      const refund = input.topic === "order_transactions/create";
-      const mapped = refund ? settledRefund(payload) : payload;
-      if (!mapped) return { body: { status: "ignored" } };
-      const outcome = await ingestEnginePayload(tx, source, refund ? "refunds/create" : input.topic, mapped, nowOf(tx));
-      // An erased identity is dropped from an order before it is stored. If one is refused all the same, the money must not be: ask to be sent it again.
-      if (outcome.accepted && "issues" in outcome.result && outcome.result.issues?.some((issue: { message: string }) => issue.message === "person_erased")) {
-        log(deps, { level: "error", msg: "shopify_order_not_stored", shopId: input.shopId, topic: input.topic });
-        throw new Refusal(503, "order_not_stored");
+    const parsedPrecheck = parsedObject(input.body);
+    if (!parsedPrecheck) throw new Refusal(400, "invalid_order_body");
+    let attributionPending: Error | undefined;
+    let createdAttributionOrders: string[] = [];
+    let createdAnchorHashes: string[] = [];
+    if (input.topic === "orders/paid") {
+      // 1. Hold shared shop/source locks + verify shop ownership INSIDE the attribution transaction so an active
+      //    uninstall/erasure cannot race mid-attribution, while committing refusals, links, and facts BEFORE the
+      //    purchase enters `events` (eliminating any pre-refusal creator-credit window with zero lock contention
+      //    against customer redactions).
+      try {
+        const attrRes = await attributeBridgeOrderBeforeIngest(
+          deps,
+          bound.source,
+          input.topic,
+          input.body,
+          nowOf(deps),
+          Infinity,
+          async (tx) => {
+            const [shopRow] = await tx.db.select().from(shopifyShops).where(eq(shopifyShops.shopId, input.shopId)).for("share");
+            if (shopRow?.erasingAt) throw erasing();
+            const [source] = await tx.db.select().from(sources).where(eq(sources.id, bound.source.id)).for("share");
+            if (!source || source.disabledAt) throw new Refusal(409, "source_disabled");
+            await assertBodyBelongsToShop(tx, bound, input.shopId, input.body, parsedPrecheck);
+          },
+        );
+        attributionPending = attrRes.pending;
+        createdAttributionOrders = attrRes.insertedOrderIds;
+        createdAnchorHashes = attrRes.anchorHashes;
+      } catch (err) {
+        if (err instanceof AttributionPending) {
+          const checkPayload = parsedObject(input.body)!;
+          delete checkPayload.order_status_url;
+          delete checkPayload.archway;
+          delete checkPayload.consent_scope;
+          await recordEnginePayloadRejectionIfInvalid(deps, bound.source, input.topic, checkPayload, nowOf(deps));
+        } else if (err instanceof Refusal && (err.code === "source_disabled" || err.code === "shop_erasing")) {
+          // If an earlier deactivation cleanup was interrupted and this disabled/erasing order retries, reconcile any
+          // unaccepted orphaned fact/links for this verified shop body before returning 409/503.
+          await reconcileDeactivatedRetry(parsedPrecheck);
+        }
+        throw err;
       }
-      return { body: outcome.accepted ? outcome.result : outcome.rejection };
-    }));
-  });
-}
-
-/**
- * Orders of one shop and a redaction can lock the same rows in opposite order. Postgres then ends one transaction, which
- * changed nothing, so it runs again.
- */
-async function retryDeadlock<T>(run: () => Promise<T>): Promise<T> {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await run();
-    } catch (err) {
-      const facts = errorFacts(err);
-      if (attempt >= 3 || (facts.code !== "40P01" && facts.cause_code !== "40P01")) throw err;
     }
-  }
+    // 2. Orders of one shop and a redaction can lock the same rows in opposite order.
+    let answer: { body: unknown };
+    try {
+      answer = await retryDeadlock(deps, () => inTransaction(deps, async (tx) => {
+        // Parsed for each attempt: the fields removed below are needed again if the transaction runs a second time.
+        const payload = parsedObject(input.body)!;
+        // Shared locks: an uninstall or a redaction waits for this event, and an event after either one sees it.
+        const [shopRow] = await tx.db.select().from(shopifyShops).where(eq(shopifyShops.shopId, input.shopId)).for("share");
+        if (shopRow?.erasingAt) throw erasing();
+        const [source] = await tx.db.select().from(sources).where(eq(sources.id, bound.source.id)).for("share");
+        if (!source || source.disabledAt) throw new Refusal(409, "source_disabled");
+        await assertBodyBelongsToShop(tx, bound, input.shopId, input.body, payload);
+        // The status URL carries the order's access key, and neither block below is part of a Shopify payload.
+        delete payload.order_status_url;
+        delete payload.archway;
+        delete payload.consent_scope;
+        const refund = input.topic === "order_transactions/create";
+        const mapped = refund ? settledRefund(payload) : payload;
+        if (!mapped) return { body: { status: "ignored" } };
+        const outcome = await ingestEnginePayload(tx, source, refund ? "refunds/create" : input.topic, mapped, nowOf(tx));
+        // An erased identity is dropped from an order before it is stored. If one is refused all the same, the money must not be: ask to be sent it again.
+        if (outcome.accepted && "issues" in outcome.result && outcome.result.issues?.some((issue: { message: string }) => issue.message === "person_erased")) {
+          log(deps, { level: "error", msg: "shopify_order_not_stored", shopId: input.shopId, topic: input.topic });
+          throw new Refusal(503, "order_not_stored");
+        }
+        return { body: outcome.accepted ? outcome.result : outcome.rejection };
+      }));
+    } catch (err) {
+      // If the shop became disabled or erasing between the attribution commit and purchase ingestion, reconcile any
+      // newly written unaccepted `order_attribution` row and fallback links so no orphaned attribution survives.
+      if (
+        (createdAttributionOrders.length > 0 || createdAnchorHashes.length > 0) &&
+        err instanceof Refusal &&
+        (err.code === "source_disabled" || err.code === "shop_erasing")
+      ) {
+        await cleanupOrphanedBridgeAttribution(deps, bound.workspace.id, createdAttributionOrders, createdAnchorHashes);
+      }
+      throw err;
+    }
+    // 3. If only the `order_attribution` insert failed inside its savepoint, the refusals, links, and order event
+    //    committed cleanly above; reply 503 now so the app retries and records the fact idempotently.
+    if (attributionPending) throw attributionPending;
+    return answer;
+  });
 }
 
 async function uninstall(deps: Deps, input: z.infer<typeof InstallationBody>) {

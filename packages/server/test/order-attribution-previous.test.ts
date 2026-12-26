@@ -45,7 +45,7 @@ describe("an alias event links the previous identity to the order that it names"
   });
   it("without the previous identity in the keys of the step, the set is noticed (a switch of the tests)", async () => {
     await app(12);
-    h.t.deps.attributionBreak = "guardkeys";
-    try { assert.notEqual(await failingOrder(h.t, a.shape, [O, eraseOld(), alias()], [], [false]), undefined); } finally { h.t.deps.attributionBreak = undefined; }
+    h.t.deps.attributionVariant = "guardkeys";
+    try { assert.notEqual(await failingOrder(h.t, a.shape, [O, eraseOld(), alias()], [], [false]), undefined); } finally { h.t.deps.attributionVariant = undefined; }
   });
 });
