@@ -72,7 +72,7 @@ function originalIntent(row: Entry): SnapshotRow["intent"] {
 
 const review: Record<Kind, string> = {
   Source: "Check collection mode and create a new source key.",
-  Destination: "Reconnect the account and check field mappings. Credentials stay out of this review.",
+  Destination: "Credential required. Reconnect the account and check field mappings. Credentials are never imported.",
   Subscription: "Check the action and trigger together. This file cannot be translated as a single Website setup.",
   Model: "Verify the model query and unique primary key.",
   Sync: "Check destination match, write mode and removal behavior before scheduling.",
@@ -91,11 +91,12 @@ const review: Record<Kind, string> = {
   Other: "Unrecognized resource. Check the original export.",
 };
 
+const invalid = { ok: false, error: "Check the platform and JSON format. Use unique keys and valid resource lists." } as const;
+
 export function reviewSnapshot(platform: Platform, text: string): Snapshot {
   if (text.length > MAX_IMPORT_BYTES || new TextEncoder().encode(text).length > MAX_IMPORT_BYTES) {
     return { ok: false, error: "Use a JSON file of 256 KiB or less." };
   }
-  const invalid = { ok: false, error: "Check the platform and JSON format. Use one export with unique keys and valid resource lists." } as const;
   let root: unknown;
   try {
     root = parseJson(text);
@@ -103,6 +104,10 @@ export function reviewSnapshot(platform: Platform, text: string): Snapshot {
     return invalid;
   }
   if (!record(root)) return invalid;
+  return inventory(platform, root);
+}
+
+function inventory(platform: Platform, root: Entry, index?: (entry: SnapshotRow, row: Entry, implicit: boolean) => void): Snapshot {
   const data = record(root.data) ? root.data : root;
   const rows: SnapshotRow[] = [];
   const counts = new Map<Kind, number>();
@@ -128,9 +133,9 @@ export function reviewSnapshot(platform: Platform, text: string): Snapshot {
   }
   if (!emptyList && !lists.some(([kind]) => kind !== "Other")) return invalid;
   const page = pagination(root, data, lists.reduce((total, [, entries]) => total + entries.length, 0));
-  const canTranslate = platform === "Segment" && page === "single" && parseSegmentImport(text).ok;
+  const canTranslate = platform === "Segment" && page === "single" && parseSegmentImport(JSON.stringify(root)).ok;
 
-  function append(kind: Kind, row: Entry, parent?: string) {
+  function append(kind: Kind, row: Entry, parent?: string, implicit = false) {
     const ordinal = (counts.get(kind) ?? 0) + 1;
     counts.set(kind, ordinal);
     seen.add(kind);
@@ -142,6 +147,7 @@ export function reviewSnapshot(platform: Platform, text: string): Snapshot {
       kind, ordinal, parent, intent: originalIntent(row), status,
       reason: translated ? "Only the trigger switch carries over. Review Archway field mappings separately." : review[kind],
     });
+    index?.(rows[rows.length - 1]!, row, implicit);
     return kind + " " + ordinal;
   }
 
@@ -151,11 +157,11 @@ export function reviewSnapshot(platform: Platform, text: string): Snapshot {
       const schedule = row.schedule ?? row.reverseETLSchedule;
       if (schedule != null && !record(schedule)) return false;
       if ("schedulePaused" in row) {
-        append("Schedule", { disabled: row.schedulePaused }, label);
+        append("Schedule", { disabled: row.schedulePaused }, label, true);
       } else if (record(schedule)) {
-        append("Schedule", schedule, label);
+        append("Schedule", schedule, label, true);
       }
-      if (row.syncTemplateId != null || row.syncTemplateOverrides != null) append("Template", {}, label);
+      if (row.syncTemplateId != null || row.syncTemplateOverrides != null) append("Template", {}, label, true);
     }
     for (const key of children[kind] ?? []) {
       if (!Object.hasOwn(row, key)) continue;
@@ -174,4 +180,166 @@ export function reviewSnapshot(platform: Platform, text: string): Snapshot {
   const expected: Kind[] = ["Source", "Destination", "Model", "Sync", "Subscription", "Schedule", "Transformation",
     "Function", "Tracking plan", "Consent", "Policy", "Activation", "Identity"];
   return { ok: true, rows, missing: expected.filter(kind => !seen.has(kind)), pagination: page };
+}
+
+type PageFile = { name: string; text: string };
+type IndexRow = Pick<SnapshotRow, "intent" | "status"> & { label: string; key: string; binding: string };
+export type Baseline = { ready: true; scope: string; items: IndexRow[] };
+export type FileReview = Extract<Snapshot, { ok: false }> | (Extract<Snapshot, { ok: true }> & {
+  comparison: Baseline | { ready: false; reason: string };
+});
+
+type Complete = { root: Entry; scope: string[] };
+
+function nonempty(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+// Segment cursors are opaque and local to one resource list. Check both links,
+// including the terminal page, before presenting any joined list as complete.
+function segmentPages(pages: Entry[]): Complete | null {
+  type Page = { meta: Entry; rows: Entry[] };
+  const lists = new Map<string, Map<string, Page>>();
+  for (const root of pages) {
+    if (Object.keys(root).length !== 1 || !record(root.data)) return null;
+    const { pagination: meta, ...list } = root.data;
+    const [key] = Object.keys(list);
+    if (!key || !Object.hasOwn(collections, key) || Object.keys(list).length !== 1 ||
+        !Array.isArray(list[key]) || !list[key].every(record) || !record(meta) ||
+        !nonempty(meta.current) || (meta.next != null && !nonempty(meta.next)) ||
+        (meta.previous != null && !nonempty(meta.previous)) ||
+        Object.keys(meta).some(k => !["current", "previous", "next", "totalEntries"].includes(k))) return null;
+    const group = lists.get(key) ?? new Map<string, Page>();
+    if (group.has(meta.current)) return null;
+    group.set(meta.current, { meta, rows: list[key] });
+    lists.set(key, group);
+  }
+  const data: Entry = {};
+  for (const [key, pagesByCursor] of lists) {
+    const all = [...pagesByCursor.values()];
+    const starts = all.filter(p => p.meta.previous == null);
+    if (starts.length !== 1) return null;
+    let current = starts[0]!;
+    const joined: Entry[] = [];
+    while (true) {
+      pagesByCursor.delete(current.meta.current as string);
+      joined.push(...current.rows);
+      if (current.meta.next == null) break;
+      const next = pagesByCursor.get(current.meta.next as string);
+      if (!current.rows.length || !next || next.meta.previous !== current.meta.current) return null;
+      current = next;
+    }
+    if (pagesByCursor.size || all.some(p => p.meta.totalEntries != null && p.meta.totalEntries !== joined.length)) return null;
+    data[key] = joined;
+  }
+  return { root: { data: { ...data, pagination: { current: "joined" } } }, scope: [...lists.keys()].sort() };
+}
+
+// Hightouch returns hasMore but the offset exists only on the request. Operators
+// supply that number in each filename. Never infer it from file selection order.
+function hightouchPages(pages: Entry[], files: PageFile[]): Complete | null {
+  const offsets = pages.map((page, i) => {
+    const match = /^offset-(0|[1-9]\d*)\.json$/i.exec(files[i]!.name);
+    return { page, offset: match ? Number(match[1]) : -1 };
+  }).sort((a, b) => a.offset - b.offset);
+  const rows: Entry[] = [];
+  for (const [i, { page, offset }] of offsets.entries()) {
+    if (offset !== rows.length || !Array.isArray(page.data) || !page.data.every(record) ||
+        Object.keys(page).some(k => k !== "data" && k !== "hasMore") ||
+        page.hasMore !== (i < pages.length - 1) || !page.data.length) return null;
+    rows.push(...page.data);
+  }
+  const kind = hightouchKind(rows[0]!);
+  if (kind === "Other" || rows.some(row => hightouchKind(row) !== kind)) return null;
+  return { root: { data: rows, hasMore: false }, scope: [kind] };
+}
+
+function identifier(value: unknown): value is string | number {
+  return (nonempty(value) && value.length <= 256) || (typeof value === "number" && Number.isSafeInteger(value));
+}
+
+async function fingerprint(value: string): Promise<string> {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(bytes), n => n.toString(16).padStart(2, "0")).join("");
+}
+
+export async function reviewFiles(platform: Platform, files: PageFile[]): Promise<FileReview> {
+  if (!files.length || files.length > 100 || files.reduce((size, f) => size + f.text.length, 0) > MAX_IMPORT_BYTES ||
+      files.reduce((size, f) => size + new TextEncoder().encode(f.text).length, 0) > MAX_IMPORT_BYTES) {
+    return { ok: false, error: "Choose up to 100 JSON files with a combined size of 256 KiB or less." };
+  }
+  let pages: unknown[];
+  try {
+    pages = files.map(f => parseJson(f.text));
+  } catch {
+    return invalid;
+  }
+  if (!pages.every(record)) return invalid;
+  const root = pages[0]!;
+  let complete: Complete | null = null;
+  if (platform === "Segment") complete = segmentPages(pages);
+  if (platform === "Hightouch") complete = hightouchPages(pages, files);
+  if (platform === "RudderStack" && pages.length === 1 && Array.isArray(root.sources) &&
+      !["pagination", "hasMore", "next", "previous", "data"].some(k => k in root)) {
+    complete = { root, scope: ["workspace"] };
+  }
+  if (!complete) {
+    const reason = "Comparison unavailable. Check page links, offsets and the selected platform.";
+    if (files.length > 1) return { ok: false, error: "Incomplete or conflicting pages. " + reason };
+    const single = inventory(platform, root);
+    return single.ok ? { ...single, comparison: { ready: false, reason } } : single;
+  }
+
+  const keys = new Map<string, string>();
+  const bindings = new Map<string, string>();
+  const unique = new Set<string>();
+  const workspaces = new Set<unknown>();
+  if (root.workspaceId != null) workspaces.add(root.workspaceId);
+  const destinations = new Set<unknown>();
+  let ambiguous = false;
+  const snapshot = inventory(platform, complete.root, (entry, row, implicit) => {
+    if (row.workspaceId != null) workspaces.add(row.workspaceId);
+    if (entry.kind === "Subscription" && !entry.parent && row.destinationId != null) destinations.add(row.destinationId);
+    if (entry.kind === "Other" || (!implicit && !identifier(row.id)) ||
+        (("enabled" in row || "disabled" in row) && entry.intent === "Unknown")) ambiguous = true;
+    if (ambiguous) return;
+    const key = JSON.stringify([entry.parent && keys.get(entry.parent), entry.kind, implicit ? null : row.id]);
+    if (unique.has(key)) ambiguous = true;
+    unique.add(key);
+    const label = entry.kind + " " + entry.ordinal;
+    keys.set(label, key);
+    const references = [row.sourceId, row.modelId, row.destinationId, row.actionId, row.actionSlug, row.syncTemplateId];
+    if (references.some(value => value != null && value !== "" && !identifier(value))) ambiguous = true;
+    bindings.set(label, JSON.stringify(references));
+  });
+  if (!snapshot.ok) return snapshot;
+  if (ambiguous || workspaces.size > 1 || destinations.size > 1 ||
+      [...workspaces, ...destinations].some(id => !identifier(id))) {
+    return { ...snapshot, comparison: { ready: false, reason: "Comparison unavailable. Check for missing or duplicate IDs, conflicting switches, unknown resources or mixed accounts." } };
+  }
+  const scope = await fingerprint(JSON.stringify([platform, complete.scope, [...workspaces], [...destinations]]));
+  const items = await Promise.all(snapshot.rows.map(async row => {
+    const label = row.kind + " " + row.ordinal;
+    const [key, binding] = await Promise.all([fingerprint(keys.get(label)!), fingerprint(bindings.get(label)!)]);
+    return { label, intent: row.intent, status: row.status, key, binding };
+  }));
+  return { ...snapshot, comparison: { ready: true, scope, items } };
+}
+
+export function compareInventory(before: Baseline, after: Baseline) {
+  if (before.scope !== after.scope) return { ok: false, error: "Comparison unavailable. Use the same workspace and resource lists." } as const;
+  const remaining = new Map(before.items.map(row => [row.key, row]));
+  const changes: string[] = [];
+  for (const row of after.items) {
+    const previous = remaining.get(row.key);
+    if (!previous) changes.push(row.label + " · Added");
+    else {
+      if (previous.binding !== row.binding) changes.push(row.label + " · Binding changed");
+      if (previous.intent !== row.intent) changes.push(row.label + " · " + previous.intent + " → " + row.intent);
+      if (previous.status !== row.status) changes.push(row.label + " · " + previous.status + " → " + row.status);
+    }
+    remaining.delete(row.key);
+  }
+  for (const row of remaining.values()) changes.push("Baseline " + row.label + " · Removed");
+  return { ok: true, changes } as const;
 }

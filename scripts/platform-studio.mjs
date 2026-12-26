@@ -76,7 +76,7 @@ test("Studio reviews three exports privately and reads each holdout revision ind
   const sentinel = "fixture-do-not-transmit";
   page.on("request", request => {
     if ([request.url(), request.postData(), ...Object.values(request.headers())].some(value => value?.includes(sentinel))
-      || request.method() !== "GET") leaked.push(request.method());
+      || new URL(request.url()).origin !== fixture.appOrigin || request.method() !== "GET") leaked.push(request.method());
   });
   const segment = JSON.parse(await readFile("docs/examples/segment-klaviyo-subscriptions.json", "utf8"));
   segment.data.subscriptions[0].name = sentinel;
@@ -84,6 +84,35 @@ test("Studio reviews three exports privately and reads each holdout revision ind
   const rudder = { sources: [{ id: "1", enabled: true, sourceDefinition: { name: "Javascript" }, destinations: [
     { id: "2", enabled: false, destinationDefinition: { name: "KLAVIYO" }, transformations: [{ code: sentinel }] },
   ] }] };
+  const upload = async files => {
+    await page.getByLabel("Workspace JSON").setInputFiles(files.map(([name, value]) => ({
+      name: name + ".json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(value)),
+    })));
+  };
+  const list = (key, rows, pagination) => ({ data: { [key]: rows, pagination } });
+  const functions = ["functions", list("functions", [{ id: "fn1", code: sentinel }], { current: "first" })];
+  const first = ["first", list("destinations", [{ id: "d1", enabled: false }], { current: "first", next: "second", totalEntries: 2 })];
+  const second = ["second", list("destinations", [{ id: "d2", enabled: true }], { current: "second", previous: "first", totalEntries: 2 })];
+  await upload([second, first, functions]);
+  await visible("Unsupported");
+  await visible(/Credential required/);
+  await visible("Disabled");
+  await click("Use as baseline");
+  await visible(/Baseline ready/);
+  await upload([functions, first, second]);
+  await visible("No inventory changes");
+  const changed = structuredClone(second);
+  changed[1].data.destinations[0].enabled = false;
+  await upload([first, changed, functions]);
+  await visible("Destination 2 · Enabled → Disabled");
+  await upload([first, functions]);
+  await visible(/Incomplete or conflicting pages/);
+  assert.equal(await page.getByText("Destination 2 · Enabled → Disabled", { exact: true }).count(), 0);
+  await upload([first, second, functions]);
+  await visible("No inventory changes");
+  assert.ok(!(await page.locator("body").innerText()).includes(sentinel));
+  await click("Clear baseline");
+  t.diagnostic("Segment joined two unordered cursor pages and one function list. Reimport matched, one switch changed, a missing page blocked comparison.");
   let current = "Segment";
   for (const [platform, data, expected] of [
     ["Segment", segment, ["Translated", "Disabled"]],
@@ -104,9 +133,25 @@ test("Studio reviews three exports privately and reads each holdout revision ind
     for (const item of expected) await visible(item);
     assert.ok(!(await page.locator("body").innerText()).includes(sentinel));
     await capture(page, platform);
+    if (platform === "Hightouch") {
+      const pages = [
+        ["offset-0", { data: [sync], hasMore: true }],
+        ["offset-1", { data: [{ ...sync, id: 41 }], hasMore: false }],
+      ];
+      await upload(pages);
+      await click("Use as baseline");
+      await visible(/Baseline ready/);
+      await upload(pages.toReversed());
+      await visible("No inventory changes");
+      await upload([pages[1]]);
+      await visible(/Comparison unavailable/);
+      assert.equal(await page.getByText("No inventory changes").count(), 0);
+    }
     t.diagnostic(platform + " review, disabled intent and privacy passed");
   }
   assert.deepEqual(leaked, []);
+  assert.equal(fixture.vendor.requests.length, 0);
+  t.diagnostic("No provider calls or off-origin browser requests during export review and comparison.");
   await page.goto(fixture.appOrigin + "/metrics");
   for (const version of versions) {
     await visible("Choose one version to compare.");

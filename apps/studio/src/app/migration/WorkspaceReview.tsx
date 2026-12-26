@@ -3,11 +3,11 @@
 import { useRef, useState } from "react";
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, SelectField } from "@archwayai/ui/ui";
 import { MAX_IMPORT_BYTES } from "../../lib/segment-import.ts";
-import { platforms, reviewSnapshot, type Platform, type Snapshot } from "../../lib/workspace-snapshot.ts";
+import { compareInventory, platforms, reviewFiles, type Baseline, type FileReview, type Platform, type Snapshot } from "../../lib/workspace-snapshot.ts";
 
 const help: Record<Platform, string> = {
-  Segment: "Use a Public API list response or a sources and destinations export. Reference schema 74.2.0.",
-  Hightouch: "Use a list of syncs, models, sources or destinations from the REST API. Reference schema 1.0.0.",
+  Segment: "Select every page of each Public API list together. Studio checks the cursor links. Workspace exports without cursors support review only.",
+  Hightouch: "Select one REST API list. Name files offset-0.json, offset-100.json and so on using each request’s actual offset. Keep the same query and order.",
   RudderStack: "Use a workspace configuration with sources and nested destinations. Check its version with the workspace owner.",
 };
 
@@ -28,7 +28,7 @@ function Findings({ result }: { result: Extract<Snapshot, { ok: true }> }) {
         {rows.length} resources · {rows.filter(row => row.intent === "Disabled").length} disabled · {rows.filter(row => row.status === "Unsupported").length} unsupported
       </p>
       <p className="text-xs text-ds-muted">
-        Numbers follow the file order within each type. Switches show the original setting. A disabled parent can still block a child. Unknown means the setting is missing or ambiguous.
+        Numbers follow page order within each type. Switches show the original setting. A disabled parent can still block a child. Unknown means the setting is missing or ambiguous.
       </p>
       <ol className="divide-y divide-ds-line">
         {rows.slice(0, limit).map(row => (
@@ -55,27 +55,62 @@ function Findings({ result }: { result: Extract<Snapshot, { ok: true }> }) {
   );
 }
 
+function Comparison({ baseline, current, onSave }: {
+  baseline: Baseline | null;
+  current: Extract<FileReview, { ok: true }>["comparison"];
+  onSave: (value: Baseline | null) => void;
+}) {
+  const diff = baseline && current.ready ? compareInventory(baseline, current) : null;
+  return (
+    <div className="space-y-2 rounded-ds-sm border border-ds-line p-3 text-sm">
+      <h3 className="font-medium">Compare inventory</h3>
+      <p className="text-ds-muted">
+        Compare resources, binding IDs, switches and review status in this tab. Settings, triggers, credentials and code are excluded. Use exports from the same workspace.
+      </p>
+      {!current.ready && <p role="alert">{current.reason}</p>}
+      {diff && !diff.ok && <p role="alert">{diff.error}</p>}
+      {baseline === current && <p role="status">Baseline ready. Choose the next export above.</p>}
+      {baseline !== current && diff?.ok && (
+        <>
+          <p role="status" className="font-medium">{diff.changes.length ? `Inventory changes (${diff.changes.length})` : "No inventory changes"}</p>
+          {diff.changes.length > 0 && (
+            <ol className="max-h-52 space-y-1 overflow-auto">
+              {diff.changes.map((item, index) => <li key={index}>{item}</li>)}
+            </ol>
+          )}
+        </>
+      )}
+      {baseline ? <Button variant="secondary" onClick={() => onSave(null)}>Clear baseline</Button> :
+        current.ready && <Button variant="secondary" onClick={() => onSave(current)}>Use as baseline</Button>}
+    </div>
+  );
+}
+
 export function WorkspaceReview() {
   const [open, setOpen] = useState(false);
   const [platform, setPlatform] = useState<Platform>("Segment");
-  const [result, setResult] = useState<Snapshot | "reading" | null>(null);
+  const [baseline, setBaseline] = useState<Baseline | null>(null);
+  const [result, setResult] = useState<FileReview | "reading" | null>(null);
   const version = useRef(0);
 
   function clear() {
     version.current++;
     setResult(null);
+    setBaseline(null);
   }
 
-  async function read(file: File) {
+  async function read(files: File[]) {
     const request = ++version.current;
-    if (file.size > MAX_IMPORT_BYTES) {
-      setResult({ ok: false, error: "Use a JSON file of 256 KiB or less." });
+    if (files.length > 100 || files.reduce((total, file) => total + file.size, 0) > MAX_IMPORT_BYTES) {
+      setResult({ ok: false, error: "Choose up to 100 JSON files with a combined size of 256 KiB or less." });
       return;
     }
     setResult("reading");
     try {
-      const text = await file.text();
-      if (request === version.current) setResult(reviewSnapshot(platform, text));
+      const pages = await Promise.all(files.map(async file => ({ name: file.name, text: await file.text() })));
+      if (request !== version.current) return;
+      const review = await reviewFiles(platform, pages);
+      if (request === version.current) setResult(review);
     } catch {
       if (request === version.current) setResult({ ok: false, error: "Couldn’t read the file. Choose a JSON export." });
     }
@@ -98,15 +133,20 @@ export function WorkspaceReview() {
           <>
             <SelectField aria-label="Export platform" value={platform} options={platforms.map(value => ({ value, label: value }))} className="w-full"
               onValueChange={value => { clear(); setPlatform(value as Platform); }} />
-            <p className="text-sm text-ds-muted">{help[platform]} Remove credentials first. Use a JSON file up to 256 KiB.</p>
-            <input type="file" aria-label="Workspace JSON" accept=".json,application/json" className="block w-full min-w-0 text-sm file:mr-3 file:cursor-pointer file:rounded-ds-sm file:border file:border-ds-line file:px-3 file:py-2"
+            <p className="text-sm text-ds-muted">{help[platform]} Remove credentials first. Select up to 100 JSON files, 256 KiB in total.</p>
+            <input type="file" multiple aria-label="Workspace JSON" accept=".json,application/json" className="block w-full min-w-0 text-sm file:mr-3 file:cursor-pointer file:rounded-ds-sm file:border file:border-ds-line file:px-3 file:py-2"
               onChange={event => {
-                const file = event.target.files?.[0];
+                const files = Array.from(event.target.files ?? []);
                 event.target.value = "";
-                if (file) void read(file);
+                if (files.length) void read(files);
               }} />
             {result === "reading" ? <p role="status">Reading export…</p> : result && (
-              result.ok ? <Findings result={result} /> : <p role="alert" className="text-sm text-ds-danger">{result.error}</p>
+              result.ok ? (
+                <>
+                  <Comparison baseline={baseline} current={result.comparison} onSave={setBaseline} />
+                  <Findings result={result} />
+                </>
+              ) : <p role="alert" className="text-sm text-ds-danger">{result.error}</p>
             )}
           </>
         )}
