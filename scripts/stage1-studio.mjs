@@ -9,7 +9,9 @@ import { runDueRetlSyncs } from "../packages/server/src/retl/scheduler.ts";
 import { startFixture } from "./stage1-fixtures.mjs";
 
 const tools = createRequire(resolve(process.env.PLAYWRIGHT_DIR ?? ".", "package.json"));
-const { chromium } = tools("playwright-core");
+const { chromium, firefox } = tools("playwright-core");
+const engine = process.env.STUDIO_BROWSER ?? "chromium";
+assert.ok(engine === "chromium" || engine === "firefox", "Choose chromium or firefox for STUDIO_BROWSER");
 const output = process.env.STUDIO_EVIDENCE_DIR;
 const desktop = { width: 1440, height: 1000 };
 const mobile = { width: 390, height: 844 };
@@ -65,7 +67,7 @@ test("Stage 1 in Studio", { timeout: 240_000 }, async t => {
   const cleanup = new globalThis.AsyncDisposableStack();
   t.after(() => cleanup.disposeAsync());
   const fixture = await startFixture(cleanup);
-  const browser = await chromium.launch({ headless: true });
+  const browser = await (engine === "firefox" ? firefox : chromium).launch({ headless: true });
   cleanup.defer(() => browser.close());
   const page = await browser.newPage({ viewport: desktop, reducedMotion: "reduce" });
   page.setDefaultTimeout(15_000);
@@ -75,7 +77,7 @@ test("Stage 1 in Studio", { timeout: 240_000 }, async t => {
     const path = new URL(r.url()).pathname;
     if (r.status() >= 400 && path.startsWith("/api/")) t.diagnostic(r.request().method() + " " + path + " " + r.status());
   });
-  t.diagnostic("Chromium " + browser.version() + ", Studio + Connections on loopback, simulated vendors");
+  t.diagnostic(browser.browserType().name() + " " + browser.version() + ", Studio + Connections on loopback, simulated vendors");
   try {
     const source = await createWebsite(page, fixture.appOrigin);
     t.diagnostic("OIDC login, test Pixel creation and reopen passed");
