@@ -1,7 +1,7 @@
 // Google OAuth for the Google Ads family of adapters: the refresh-token grant against the token endpoint.
 // https://developers.google.com/google-ads/api/rest/auth (token URL, form-encoded refresh-token grant)
 import { createHash } from "node:crypto";
-import { request, retryAfterMs } from "@archwayai/connections-sdk";
+import { makeScrubber, request, retryAfterMs } from "@archwayai/connections-sdk";
 import type { DeliveryError, HttpRecord } from "@archwayai/connections-sdk";
 
 export const TOKEN_URL = "https://www.googleapis.com/oauth2/v3/token";
@@ -145,7 +145,8 @@ export async function accessToken(ctx: { credentials: Record<string, string>; fe
       summary: { grant_type: "refresh_token" },
       excerptChars: 0,
     });
-    if (r.error) return { record: r.record, error: r.error };
+    const scrub = makeScrubber([client_id, client_secret, refresh_token, ctx.staleToken]);
+    if (r.error) return { record: r.record, error: { ...r.error, message: scrub(r.error.message) } };
     const body = parseJson(r.text);
     const token = typeof body?.access_token === "string" ? body.access_token : undefined;
     if (r.status === 200 && token) {
@@ -155,7 +156,7 @@ export async function accessToken(ctx: { credentials: Record<string, string>; fe
       return { record: r.record, token, cached: false };
     }
     cache.delete(key);
-    const code = typeof body?.error === "string" ? body.error : undefined;
+    const code = typeof body?.error === "string" ? scrub(body.error).slice(0, 128) : undefined;
     r.record.responseExcerpt = code ?? "";
     return { record: r.record, error: { message: `token endpoint HTTP ${r.status}${code ? `: ${code}` : ""}`, status: r.status, code, retryAfterMs: retryAfterMs(r.headers) } };
   })();
