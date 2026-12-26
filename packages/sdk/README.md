@@ -61,3 +61,9 @@ Run recorded fixtures as well. A structural comparison cannot verify changed map
 ## License
 
 Apache-2.0. See [LICENSE](./LICENSE) and [NOTICE](./NOTICE).
+
+## Compare match coverage offline
+
+`compareMatchRates(grants, sample)` returns separate treatment and holdout counts for one measurement snapshot. Supply grants from the host's approved inventory. Each grant pins a workspace, provider, region and revision. An exact match is required. Use pseudonymous UUIDs for subjects and provide one observation per person, including missing outcomes. A subject may appear only once across both arms.
+
+Suppression takes precedence over withheld consent. Only eligible people with observable outcomes enter the match-rate denominator. Empty denominators stay unknown. A reported exposure in the holdout, after suppression or without marketing consent fails the comparison. The observed difference is descriptive. The function never authorizes activation and does not contact a provider, establish a regional agreement or independently verify the supplied grants, feedback, exposures or consent. See [the tests](src/match-report.test.ts).

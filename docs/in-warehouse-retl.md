@@ -21,9 +21,9 @@ The local Reverse ETL runner (`retl/runner.ts`) loads a whole model into Connect
 
 1. Create both tables if missing, then stage the model as hashes. The row hash covers the sorted hash columns and the consent scope.
 2. Refuse null or duplicate primary keys.
-3. Count added, updated, removed and unchanged rows.
-4. Stream the changes in keyset pages ordered by `primary_key_hash` (default 5,000 rows). An added or updated change carries only `selectColumns`: the primary key, the hash columns and the consent column. A removed change carries hashes only, because the state keeps no raw key.
-5. Upsert the stage into the state, delete removed keys in `diff` mode, and clear the stage.
+3. Count added, updated, removed and unchanged rows. At 5,000 or more staged rows, PostgreSQL first refreshes statistics on sync IDs and primary key hashes in both tables. Fresh syncs can otherwise trigger repeated full scans before autovacuum updates the estimates.
+4. Stream changes in bounded pages ordered by `primary_key_hash` (default 5,000 rows). An added or updated change carries only `selectColumns`: the primary key, the hash columns and the consent column. A removed change carries hashes only, because the state keeps no raw key.
+5. Apply updates, remove missing keys in `diff` mode and clear the stage. PostgreSQL prunes before insertion to avoid scanning a new baseline for removals.
 
 A dry run executes the same steps and then rolls back, so nothing changes. If `onBatch` throws, the whole run rolls back and the next run streams the same changes again. Downstream delivery should therefore be idempotent per change, as the event ids of the local runner are. The modes behave like the local runner: `insert_only` ignores updates, `upsert` ignores removals, and `diff` emits removals.
 
