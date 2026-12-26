@@ -1,3 +1,4 @@
+export { createOfflineWebClient, type OfflineWebOptions } from "./offline.ts";
 export { ConnectionsWebClient, createConnectionsWebClient, LIBRARY_NAME, LIBRARY_VERSION } from "./client.ts";
 export { DeviceWebClient } from "./device.ts";
 export type { DeviceEvent, DevicePlugin, DeviceSend, DeviceWebOptions } from "./device.ts";

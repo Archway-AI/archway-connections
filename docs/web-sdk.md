@@ -86,7 +86,7 @@ The field names follow the collector's `archway.event.v1` schema in `@archwayai/
 - The page title goes in `context.title`.
 - `li_fat_id` goes in `properties.li_fat_id`. `context.click_ids` is a closed list without it, and an unknown key rejects the event.
 
-`traits` are sent only on `identify`. Known spec traits (`email`, `phone`, `first_name` and so on) stay at the top level. Other primitive traits go in `traits.extra`. Traits are kept in memory and never written to storage. Switching known users runs `reset()`. This discards pending consent events and saved attribution, clears traits and rotates the anonymous ID. Previously consented events already queued for delivery retain their original identity.
+`traits` are sent only on `identify`. Known spec traits (`email`, `phone`, `first_name` and so on) stay at the top level. Other primitive traits go in `traits.extra`. Traits are kept in memory and never written to storage. Switching known users runs `reset()`. This discards pending consent events and saved attribution, clears traits and rotates the anonymous ID. On the default client, previously consented events already queued for delivery retain their original identity. On the offline client a reset discards them.
 
 ## Storage and attribution
 
@@ -125,7 +125,21 @@ Every adapter takes `{ source }` to override the `consent.source` label. Stoppin
 
 ## Delivery
 
-Events queue in memory. A full batch (`maxBatchSize`) flushes at once; a partial batch flushes after `flushIntervalMs`. Concurrent `flush()` calls share one drain. A batch is retried with backoff on 408, 429, 5xx and network errors, with the same event ids, so the collector deduplicates. Other 4xx answers (400, 401, 403, 413) drop the batch and count in `stats().rejected`. After `maxRetries`, the batch goes back to the front of the queue for the next flush, and `stats().failedBatches` counts it.
+By default, events queue in memory. A full batch (`maxBatchSize`) flushes at once; a partial batch flushes after `flushIntervalMs`. Concurrent `flush()` calls share one drain. A batch is retried with backoff on 408, 429, 5xx and network errors, with the same event ids, so the collector deduplicates. Other 4xx answers (400, 401, 403, 413) drop the batch and count in `stats().rejected`. After `maxRetries`, the batch goes back to the front of the queue for the next flush, and `stats().failedBatches` counts it.
+
+### Offline restart
+
+`await createOfflineWebClient({ endpoint, writeKey, currentUserId, consent })` enables restart recovery for the Web SDK on a secure origin. Resolve the application session first. Use the authenticated user ID or `null` for a logged-out visitor. Call `identify()` at login and `reset()` at logout. Changing users rotates the anonymous ID and discards old queued work. This option requires consent checks and HTTP acknowledgements. It rejects `requireConsent: false`, `allowBeaconFallback: true` and custom beacon URLs.
+
+Only opt in where local event storage is permitted. The offline client uses a separate first-party identity namespace derived from the storage key, collector URL, batch path and public write key. Changing any of these starts a separate identity and queue. The namespace uses a SHA-256 digest. The delivery journal contains no authentication header or client configuration. Other scripts on this origin can read saved event IDs, user IDs, properties, URLs and context in plain text. Exclude secrets, personal details and sensitive query strings at capture. The journal never goes into the cookie.
+
+- Each page needs a fresh consent decision. Unknown consent keeps new events in memory. Only unexpired entries matching the current user, anonymous ID, scope and purpose decisions resume. Global Privacy Control applies before recovery. A changed decision discards queued work and stops later retries. Denial also clears identity. A request already sent cannot be recalled.
+- The version 1 journal keeps the newest entries up to the smaller of `maxQueueSize` and 200, and at most 262,144 UTF-16 code units per snapshot. Each entry is eligible for recovery for 24 hours from first queueing. Expired and incompatible entries are discarded on the next restore. This is a replay cutoff, not a browser guarantee of physical deletion at 24 hours.
+- A call carrying nonempty traits or a single record larger than 261,120 code units stays in memory. Storage failures leave the live queue working. Never depend on browser storage as a source of record.
+- Restored entries go ahead of new page events with their original event IDs and occurrence times. The journal retires a batch after acceptance or permanent rejection. An interrupted request may be repeated with the same IDs. Keep collector deduplication enabled. HTTP acceptance establishes collector receipt only.
+- Use one active client for each namespace. A storage event announcing a changed journal, logout or replacement stops the older tab. Recreate the client when returning to a stopped tab. Simultaneous tab writes have no transactional guarantee.
+
+The local `scripts/offline-studio.mjs` exercise uses a persistent Playwright profile, loopback collector and simulated prior library label with the same storage schema. It covers restart, upgrade, logout, replacement, consent withdrawal and sibling-tab reset. It does not test an earlier published library or native mobile storage.
 
 ### Unload delivery
 

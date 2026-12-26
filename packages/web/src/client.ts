@@ -134,18 +134,18 @@ export class ConnectionsWebClient {
   private readonly fetchImpl?: typeof fetch;
   private readonly store: FirstPartyStore;
   private readonly cfg: { batch: number; flushMs: number; maxQ: number; maxP: number; retries: number; baseMs: number; maxMs: number; winDays: number };
-  private state: Persisted;
+  protected state: Persisted;
   private traits: Record<string, unknown> = {};
   protected consent: ConsentState = { scope: "unknown", source: "default" };
-  private consentGen = 0;
-  private queue: WireEvent[] = [];
-  private pending: WireEvent[] = [];
+  protected consentGen = 0;
+  protected queue: WireEvent[] = [];
+  protected pending: WireEvent[] = [];
   private timer?: ReturnType<typeof setTimeout>;
   private inflight?: Promise<void>;
   private lastPage?: string;
-  private cleanups: (() => void)[] = [];
+  protected cleanups: (() => void)[] = [];
   private destroyed = false;
-  private readonly counts = { sent: 0, rejected: 0, failedBatches: 0, retries: 0, droppedByConsent: 0, droppedOverflow: 0 };
+  protected readonly counts = { sent: 0, rejected: 0, failedBatches: 0, retries: 0, droppedByConsent: 0, droppedOverflow: 0 };
 
   private readonly opts: ConnectionsWebOptions;
   protected endDeviceSession?(): void;
@@ -325,7 +325,7 @@ export class ConnectionsWebClient {
     if (touch) this.persist();
   }
 
-  private now(): Date {
+  protected now(): Date {
     return this.opts.now?.() ?? new Date();
   }
 
@@ -449,7 +449,7 @@ export class ConnectionsWebClient {
     return kept;
   }
 
-  private enqueue(ev: WireEvent): void {
+  protected enqueue(ev: WireEvent): void {
     const ready = this.stampAndTrim(ev);
     if (!ready) return void this.counts.droppedByConsent++;
     this.queue.push(ready);
@@ -489,7 +489,7 @@ export class ConnectionsWebClient {
   }
 
   /** True when the batch is done (accepted or refused for good). False when it should go back on the queue. */
-  private settle(batch: WireEvent[], res: Response | undefined): boolean {
+  protected settle(batch: WireEvent[], res: Response | undefined): boolean {
     if (res?.ok) {
       this.counts.sent += batch.length;
       return true;

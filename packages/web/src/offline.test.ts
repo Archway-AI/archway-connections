@@ -1,0 +1,219 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import { parseEvent } from "@archwayai/connections-spec";
+import { createOfflineWebClient, createStaticConsentAdapter } from "./index.ts";
+import type { ConnectionsWebOptions, WireEvent } from "./index.ts";
+
+function fixture(t: TestContext) {
+  const records = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => records.get(k) ?? null,
+    setItem: (k: string, v: string) => { records.set(k, v); },
+    removeItem: (k: string) => { records.delete(k); },
+  };
+  const navigator = { globalPrivacyControl: false };
+  const window = { location: { href: "https://shop.example/", hostname: "shop.example", protocol: "https:" }, localStorage: storage, navigator };
+  let clock = Date.parse("2026-12-01T00:00:00Z");
+  const sent: WireEvent[] = [];
+  const open = async (currentUserId: string | null = null, options: Partial<ConnectionsWebOptions> = {}) => {
+    const client = await createOfflineWebClient({
+      window, currentUserId, writeKey: "wk_not_for_storage", endpoint: "/collect", flushIntervalMs: 60_000, maxRetries: 0,
+      now: () => new Date(clock),
+      fetch: async (_url, opts) => {
+        const { batch } = JSON.parse(String(opts?.body));
+        for (const event of batch) assert.ok(parseEvent(event).ok);
+        sent.push(...batch);
+        return new Response("", { status: 202 });
+      },
+      ...options,
+    });
+    t.after(() => client.destroy());
+    return client;
+  };
+  return { open, records, sent, storage, navigator, advance(ms: number) { clock += ms; } };
+}
+
+const grants = { consent: createStaticConsentAdapter("analytics") };
+
+test("restores only granted events in FIFO order including anonymous events before login and retires acknowledged entries", async t => {
+  const { open, records, sent } = fixture(t);
+  const first = await open();
+  first.track("unresolved");
+  assert.equal(records.size, 0);
+  first.destroy();
+  const offline = await open(null, { ...grants, fetch: async () => { throw new Error("offline"); } });
+  const ids = [offline.track("anonymous"), offline.identify("buyer"), offline.track("signed_in")];
+  await offline.flush();
+  assert.equal(offline.stats().queued, 3);
+  assert.doesNotMatch(JSON.stringify([...records]), /wk_not_for_storage|unresolved/);
+  offline.destroy();
+  const resumed = await open("buyer");
+  const next = resumed.track("new_page");
+  await resumed.flush();
+  assert.equal(sent.length, 0);
+  resumed.setConsent("analytics");
+  resumed.setConsent("analytics");
+  await resumed.flush();
+  assert.deepEqual(sent.map(e => e.event_id), [...ids, next]);
+  assert.deepEqual(sent.map(e => e.identity.user_id), [undefined, "buyer", "buyer", "buyer"]);
+  resumed.destroy();
+  const done = await open("buyer", grants);
+  await done.flush();
+  assert.equal(sent.length, 4);
+});
+
+test("a different collector, key or batch path cannot open a saved login or queue", async t => {
+  const { open, sent } = fixture(t);
+  const first = await open(null, grants);
+  const id = first.identify("private");
+  first.destroy();
+  for (const option of [{ endpoint: "/other" }, { writeKey: "different" }, { batchPath: "/other" }]) {
+    const next = await open(null, { ...grants, ...option });
+    assert.notEqual(next.getAnonymousId(), first.getAnonymousId());
+    await next.flush();
+    next.destroy();
+  }
+  assert.equal(sent.length, 0);
+  await (await open("private", grants)).flush();
+  assert.deepEqual(sent.map(e => e.event_id), [id]);
+});
+
+test("logout, user replacement, denial and lower consent cannot revive a prior marketing batch", async t => {
+  for (const reason of ["logout", "replacement", "reset", "denial", "downgrade", "gpc"]) {
+    const { open, records, sent, navigator } = fixture(t);
+    const first = await open();
+    first.setConsent("marketing");
+    first.identify("prior", { email: "old@example.test" });
+    first.track("private_cart");
+    first.destroy();
+    const current = await open(reason === "replacement" ? "next" : reason === "logout" ? null : "prior");
+    if (reason === "reset") current.reset();
+    if (reason === "denial") current.setConsent("denied");
+    if (reason === "gpc") navigator.globalPrivacyControl = true;
+    current.setConsent(reason === "downgrade" ? "analytics" : "marketing");
+    navigator.globalPrivacyControl = false;
+    current.setConsent("marketing");
+    await current.flush();
+    assert.equal(sent.length, 0, reason);
+    assert.doesNotMatch(JSON.stringify([...records]), /old@example|private_cart/);
+  }
+});
+
+test("retains unacknowledged in-flight work, ignores a stale completion, and never repeats a permanent rejection", async t => {
+  const { open, sent } = fixture(t);
+  const waiting = Promise.withResolvers<Response>();
+  const first = await open(null, { ...grants, fetch: () => waiting.promise });
+  const id = first.track("in_flight");
+  const flushing = first.flush();
+  const second = first.track("next");
+  first.destroy();
+  const recovered = await open(null, grants);
+  const third = recovered.track("recent");
+  waiting.resolve(new Response("", { status: 202 }));
+  await flushing;
+  recovered.destroy();
+  const restart = await open(null, grants);
+  await restart.flush();
+  assert.deepEqual(sent.map(e => e.event_id), [id, second, third]);
+  restart.destroy();
+  const refused = await open(null, { ...grants, fetch: async () => new Response("", { status: 400 }) });
+  refused.track("refused");
+  await refused.flush();
+  refused.destroy();
+  await (await open(null, grants)).flush();
+  assert.equal(sent.length, 3);
+});
+
+test("bounds count and age without extending lifetime on restore", async t => {
+  const { open, sent, advance } = fixture(t);
+  const c = await open(null, { ...grants, maxQueueSize: 2 });
+  c.track("overflow");
+  c.track("expired");
+  advance(12 * 3600_000);
+  const kept = c.track("kept");
+  c.destroy();
+  const mid = await open(null, grants);
+  assert.equal(mid.stats().queued, 2);
+  mid.destroy();
+  advance(13 * 3600_000);
+  await (await open(null, grants)).flush();
+  assert.deepEqual(sent.map(e => e.event_id), [kept]);
+});
+
+test("rejects incompatible or malformed snapshots and keeps delivering in memory when storage is unavailable", async t => {
+  const { open, records, storage, sent } = fixture(t);
+  for (const raw of ["{", '{"version":999}', '{"version":1,"entries":[{}]}']) {
+    const first = await open(null, grants);
+    first.track("stale");
+    first.destroy();
+    const key = [...records].find(([, value]) => value.includes("stale"))![0];
+    records.set(key, raw);
+    const next = await open(null, grants);
+    assert.equal(next.stats().queued, 0);
+    next.destroy();
+  }
+  storage.setItem = () => { throw new Error("storage denied"); };
+  const client = await open(null, grants);
+  const id = client.track("live");
+  await client.flush();
+  assert.deepEqual(sent.map(e => e.event_id), [id]);
+});
+
+test("traits stay in memory and oversized events cannot displace unrelated restart records", async t => {
+  const { open, records, sent } = fixture(t);
+  const c = await open(null, grants);
+  c.identify("owner", { email: "never-save@example.test" });
+  const id = c.track("kept");
+  assert.doesNotMatch(JSON.stringify([...records]), /never-save@example/);
+  c.track("large", { blob: "x".repeat(300_000) });
+  c.destroy();
+  await (await open("owner", grants)).flush();
+  assert.deepEqual(sent.map(e => e.event_id), [id]);
+});
+
+test("a new grant after a failed in-flight request cannot revive the prior owner's data", async t => {
+  const { open, sent } = fixture(t);
+  const pending = Promise.withResolvers<Response>();
+  const c = await open("old", { ...grants, fetch: () => pending.promise });
+  c.track("old_customer");
+  const work = c.flush();
+  const next = c.identify("new");
+  pending.resolve(new Response("", { status: 503 }));
+  await work;
+  c.destroy();
+  await (await open("new", grants)).flush();
+  assert.deepEqual(sent.map(e => e.event_id), [next]);
+});
+
+test("an immediate withdrawal during an automatic flush leaves no pending journal", async t => {
+  const { open, records } = fixture(t);
+  const c = await open(null, { ...grants, maxBatchSize: 1, fetch: async () => {
+    c.setConsent("denied");
+    return new Response("", { status: 503 });
+  } });
+  c.track("withdrawal");
+  await c.flush();
+  assert.equal(records.size, 0);
+});
+
+test("consent changes during retry backoff prevent the old payload reaching a new session", async t => {
+  const { open, sent } = fixture(t);
+  const attempts: string[] = [];
+  const client = await open(null, {
+    ...grants, maxRetries: 1, retryBaseMs: 1,
+    fetch: async (_url, init) => {
+      attempts.push(JSON.parse(String(init?.body)).batch[0].event_name);
+      queueMicrotask(() => {
+        client.setConsent("unknown");
+        client.setConsent("analytics");
+      });
+      return new Response("", { status: 503 });
+    },
+  });
+  client.track("stale");
+  await client.flush();
+  client.destroy();
+  await (await open(null, grants)).flush();
+  assert.deepEqual(attempts, ["stale"]);
+  assert.deepEqual(sent, []);
+});

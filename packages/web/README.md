@@ -32,6 +32,23 @@ const collect = createFirstPartyCollectHandler({ upstreamOrigin: "https://collec
 export default { fetch: collect };
 ```
 
+### Optional offline restart
+
+The standard client keeps the event queue in memory. For a site that permits first-party event storage, use the offline client and supply the authenticated session on every page. Wait until the session is known. Pass `null` only for a logged-out visitor.
+
+```ts
+import { createOfflineWebClient, createOneTrustAdapter } from "@archwayai/connections-web";
+
+const connections = await createOfflineWebClient({
+  endpoint: "/collect",
+  writeKey: "wk_live_…",
+  currentUserId: session?.userId ?? null,
+  consent: createOneTrustAdapter(),
+});
+```
+
+This opt-in writes permitted events and identifiers to `localStorage` in plain text. Never include secrets or sensitive data in properties, URLs or page titles. Calls containing traits stay in memory. The offline client waits for fresh permission after each restart. Call `reset()` at logout. Use a single active client per collector and storage key. See [offline delivery limits](../../docs/web-sdk.md#offline-restart) before enabling it.
+
 See [docs/web-sdk.md](../../docs/web-sdk.md) for the wire format, the consent rules, delivery and the proxy's security model.
 
 ## Run a browser action alongside the collector
