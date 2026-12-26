@@ -480,6 +480,12 @@ async function verifyUncertainSummary(t, page, { appOrigin, db, vendor }, storef
   const counts = async () => (await db.call("GET", path + "/studio/overview", { admin: true })).json.counts;
   const before = await counts();
   assert.equal(before.deliveries_uncertain_24h, 0);
+  const rehearsal = await storefront.track("product_view");
+  const simulated = await db.pool.query(`
+    UPDATE deliveries d SET status = 'delivered', last_error_class = 'dry_run', delivered_at = now(), attempts = 1
+    FROM destinations dst WHERE d.destination_id = dst.id AND dst.test_mode AND dst.type = 'segment'
+    AND d.event_id = $1 AND d.status = 'pending'`, [rehearsal.eventId]);
+  assert.equal(simulated.rowCount, 1);
   const { eventId } = await storefront.track("product_view");
   // Seed the visible state here. recovery-proof.mjs exercises the actual lost HTTP response.
   const { rows } = await db.pool.query(`
@@ -499,6 +505,18 @@ async function verifyUncertainSummary(t, page, { appOrigin, db, vendor }, storef
   await visible(page, "24h Accepted / Failed");
   await visible(page, /1 uncertain/);
   await screenshot(page, "14-uncertain-destinations");
+  await page.goto(appOrigin + "/debugger?event=product_view");
+  const filters = page.getByRole("group", { name: "Filter by delivery status" });
+  const inspect = id => page.getByRole("button", { name: "Inspect " + id, exact: true });
+  await inspect(rehearsal.eventId).waitFor();
+  await filters.getByRole("button", { name: /Dry run/ }).click();
+  await inspect(rehearsal.eventId).getByText("1 dry run").waitFor();
+  await filters.getByRole("button", { name: /Uncertain/ }).click();
+  await inspect(eventId).getByText("1 uncertain").waitFor();
+  await filters.getByRole("button", { name: /Accepted/ }).click();
+  await inspect(rehearsal.eventId).waitFor({ state: "hidden" });
+  await inspect(eventId).waitFor({ state: "hidden" });
+  t.diagnostic("Dry run and Uncertain filters isolated the two seeded Segment deliveries. Neither appeared as accepted.");
   const settled = await db.call("POST", path + "/destinations/" + rows[0].destination_id + "/settle-ambiguous", {
     admin: true, body: { resolution: "dropped", delivery_ids: [rows[0].id], reason: "No request in the test receiver" },
   });

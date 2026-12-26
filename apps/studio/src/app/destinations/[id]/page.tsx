@@ -1149,7 +1149,7 @@ function DeliveryTab({
             {funnel ? formatCount(funnel.filtered) : "-"}
           </div>
           <div className="aui-num mt-0.5 text-[0.6875rem] text-ds-muted">
-            {funnel ? `${formatCount(funnel.blockedConsent)} consent-blocked` : "-"}
+            {funnel ? `${formatCount(funnel.blockedConsent)} consent-blocked${funnel.dryRun ? ` · ${formatCount(funnel.dryRun)} dry run` : ""}` : "-"}
           </div>
         </div>
 
@@ -1188,7 +1188,7 @@ function DeliveryTab({
         <div className="min-w-0 rounded-ds-md border border-ds-accent bg-ds-card p-3.5">
           <div className="flex items-start justify-between gap-2">
             <div>
-              <div className="text-[0.6875rem] font-medium text-ds-accent">Accepted requests</div>
+              <div className="text-[0.6875rem] font-medium text-ds-accent">Accepted deliveries</div>
               <div className="aui-num mt-1 text-xl font-semibold text-ds-foreground">
                 {funnel ? formatCount(funnel.delivered) : "-"}
               </div>
@@ -1197,7 +1197,7 @@ function DeliveryTab({
               <MiniSparkline
                 values={hourly24h.map((b) => b.delivered)}
                 tone="accent"
-                label="24-hour accepted requests"
+                label="24-hour accepted deliveries"
                 className="mt-1 h-5 w-16"
               />
             ) : null}
@@ -1211,7 +1211,7 @@ function DeliveryTab({
       {deliverySparklinePoints ? (
         <Card className="min-w-0">
           <CardHeader>
-            <CardTitle>Accepted requests (24h)</CardTitle>
+            <CardTitle>Accepted deliveries (24h)</CardTitle>
             <CardDescription>
               Hourly delivery and failure throughput to {destination.name}.
             </CardDescription>

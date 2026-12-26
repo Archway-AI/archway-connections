@@ -94,3 +94,18 @@ Use readback after processing, including after an uncertain response. Repeat onl
 ```sh
 check_klaviyo --readback "$STUDIO_EVIDENCE_DIR/readback.json"
 ```
+
+## Read a delivery outcome
+
+An accepted delivery counts one destination event. A batch can include
+multiple events in a single request. HTTP 202 alone does not confirm that
+a record is stored. Check the destination receipt before resolving an
+uncertain write.
+
+The Admin API now reports simulated completions as `dry_run` in the event
+inspector, delivery list and health counts. Filter by `status=dry_run`
+to review them. The worker keeps a terminal row and an attempt record.
+Studio excludes rehearsals and `maybe_delivered` from accepted counts,
+last success and the success rate. When no accepted or failed outcome
+exists, the rate is unavailable. A later verified acceptance supersedes
+an earlier simulation.

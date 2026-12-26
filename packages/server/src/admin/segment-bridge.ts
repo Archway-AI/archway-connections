@@ -1,3 +1,4 @@
+import { deliveryOutcome } from "./delivery-outcome.ts";
 import { isDeepStrictEqual } from "node:util";
 import { SEGMENT_TARGETS, segmentConfig } from "@archwayai/connections-destinations";
 import { and, count, desc, eq, inArray, isNull, or } from "drizzle-orm";
@@ -212,9 +213,11 @@ export async function handoffWithinChange(
     if (input.revision !== revision) conflict("stale_preview");
     await lockSource(tx, relay);
   }
-  const counts = await tx.db.select({ id: deliveries.destinationId, status: deliveries.status, n: count() })
+  const history = tx.db.select({ id: deliveries.destinationId, status: deliveryOutcome("deliveries").as("outcome") })
     .from(deliveries).where(and(eq(deliveries.workspaceId, workspaceId), inArray(deliveries.destinationId, [relay.id, direct.id])))
-    .groupBy(deliveries.destinationId, deliveries.status);
+    .as("history");
+  const counts = await tx.db.select({ id: history.id, status: history.status, n: count() })
+    .from(history).groupBy(history.id, history.status);
   const totals = (id: string) => Object.fromEntries(counts.filter(r => r.id === id).map(r => [r.status, r.n]));
   const unsettled = counts.filter(r => open.some(status => status === r.status)).reduce((n, r) => n + r.n, 0);
   if (applied && unsettled && !(input.to === "segment" && input.allow_unsettled_rollback === true)) conflict("unsettled_deliveries");

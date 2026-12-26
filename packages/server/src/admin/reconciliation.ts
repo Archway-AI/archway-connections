@@ -9,6 +9,7 @@
 //   held             one browser purchase event at one destination that the paired-shop rule held (router.ts), read from the delivery row or, when a verified
 //                    event with the same event id has since replaced that row, from its delivery_log entry.
 // The window is [now - days, now] on the event's own time (occurred_at). A currency that is not three capital letters is reported as XXX (ISO 4217: no currency).
+import { dryRunDelivery } from "./delivery-outcome.ts";
 import { LEGACY_MONEY, MoneyMappingSchema } from "@archwayai/connections-sdk";
 import type { MoneyMapping } from "@archwayai/connections-sdk";
 import { and, eq, sql } from "drizzle-orm";
@@ -191,7 +192,7 @@ const minor = (field: string) => sql.raw(`case when jsonb_typeof(e.payload -> 'p
 
 function readParts(workspaceId: string, from: Date, to: Date, currency: string | null) {
   const agg = (q: ReturnType<typeof sql>) => sql`(select coalesce(jsonb_agg(x), '[]'::jsonb) from (${q}) x)`;
-  const isDryRun = sql`(coalesce(d.last_error_class, '') = 'dry_run' or (d.status = 'delivered' and exists (select 1 from delivery_log l where l.delivery_id = d.id and l.outcome = 'dry_run' and not exists (select 1 from delivery_log l2 where l2.delivery_id = d.id and l2.outcome = 'delivered' and l2.id > l.id))))`;
+  const isDryRun = dryRunDelivery("d");
   return sql`
     with m as (
       select e.id, e.event_id, e.event_name, e.trust, e.received_at,

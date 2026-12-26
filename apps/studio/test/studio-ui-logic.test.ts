@@ -93,6 +93,7 @@ describe("Delivery Overview funnel reconciliation", () => {
     const funnel = computeDeliveryFunnel({
       counts: {
         delivered: 11840,
+        dry_run: 13,
         maybe_delivered: 7,
         dead: 2,
         dropped: 1,
@@ -104,12 +105,13 @@ describe("Delivery Overview funnel reconciliation", () => {
 
     assert.equal(funnel.delivered, 11840);
     assert.equal(funnel.maybeDelivered, 7);
-    assert.equal(funnel.filtered, 355);
+    assert.equal(funnel.dryRun, 13);
+    assert.equal(funnel.filtered, 368);
     assert.equal(funnel.queued, 6);
     assert.equal(funnel.failed, 3);
     assert.equal(funnel.pendingOrFailed, 16);
     assert.equal(funnel.totalEligible, funnel.delivered + funnel.filtered + funnel.pendingOrFailed);
-    assert.equal(funnel.totalEligible, 12211);
+    assert.equal(funnel.totalEligible, 12224);
   });
 });
 

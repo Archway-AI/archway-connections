@@ -66,7 +66,7 @@ const EVENT_KIND_FILTERS: readonly ("all" | EventKind)[] = [
   "order",
 ];
 
-type DeliveryFilterKey = "all" | "delivered" | "uncertain" | "failed" | "blocked_consent" | "no_routes";
+type DeliveryFilterKey = "all" | "delivered" | "uncertain" | "dry_run" | "failed" | "blocked_consent" | "no_routes";
 
 const DELIVERY_FILTERS: ReadonlyArray<{
   readonly key: DeliveryFilterKey;
@@ -79,6 +79,11 @@ const DELIVERY_FILTERS: ReadonlyArray<{
     label: "Accepted",
     matches: (ev) =>
       ev.deliveries.some((d) => d.status === "delivered"),
+  },
+  {
+    key: "dry_run",
+    label: "Dry run",
+    matches: (ev) => ev.deliveries.some((d) => d.status === "dry_run"),
   },
   {
     key: "uncertain",
@@ -481,6 +486,7 @@ function DebuggerInner() {
                     (d) => d.status === "delivered",
                   ).length;
                   const uncertainCount = ev.deliveries.filter((d) => d.status === "maybe_delivered").length;
+                  const rehearsed = ev.deliveries.filter((d) => d.status === "dry_run").length;
                   const failedCount = ev.deliveries.filter(
                     (d) => d.status === "dead" || d.status === "dropped" || d.status === "failed",
                   ).length;
@@ -541,6 +547,7 @@ function DebuggerInner() {
                             </Badge>
                           ) : null}
                           {uncertainCount > 0 ? <Badge tone="warn">{formatCount(uncertainCount)} uncertain</Badge> : null}
+                          {rehearsed > 0 ? <Badge tone="neutral">{formatCount(rehearsed)} dry run</Badge> : null}
                           {failedCount > 0 ? (
                             <Badge tone="err">
                               <span className="aui-num">{failedCount}</span>&nbsp;failed

@@ -860,6 +860,7 @@ function DestinationsInner() {
                 options={[
                   { value: "all", label: "All outcomes" },
                   { value: "delivered", label: "Accepted" },
+                  { value: "dry_run", label: "Dry run" },
                   { value: "retry", label: "Retry" },
                   { value: "dead", label: "Dead" },
                   { value: "dropped", label: "Dropped" },

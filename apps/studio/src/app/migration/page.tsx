@@ -87,7 +87,7 @@ function Comparison({ result }: { result: Preview }) {
         <p className="text-sm text-ds-muted">Some events qualify for only one route. Review their identity and integration settings in the debugger.</p>
       )}
       <p className="text-sm tabular-nums">
-        Delivery history · Segment {segment.delivered ?? 0} · Klaviyo {direct.delivered ?? 0} · Blocked by consent {(segment.blocked_consent ?? 0) + (direct.blocked_consent ?? 0)} · Open {unsettled}
+        Delivery history · Segment {segment.delivered ?? 0} · Klaviyo {direct.delivered ?? 0} · Dry runs {(segment.dry_run ?? 0) + (direct.dry_run ?? 0)} · Blocked by consent {(segment.blocked_consent ?? 0) + (direct.blocked_consent ?? 0)} · Open {unsettled}
       </p>
       {unsettled > 0 && (
         <p role="alert" className="text-sm text-ds-danger">
