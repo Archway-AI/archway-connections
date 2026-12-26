@@ -4,10 +4,14 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { computeConnectionsConfigV1Hash } from "@archwayai/connections-sdk";
 
-function run(env, entry, args, input = "") {
+function run(env, entry, args, { input = "", denied = false } = {}) {
   const path = fileURLToPath(new URL("../packages/mcp/dist/" + entry + "-main.js", import.meta.url));
   return new Promise((resolve, reject) => {
-    const child = execFile(process.execPath, [path, ...args], { env, timeout: 20_000 }, (error, stdout) => {
+    const child = execFile(process.execPath, [path, ...args], { env, timeout: 20_000 }, (error, stdout, stderr) => {
+      if (denied) {
+        if (error?.code === 1 && !stdout.trim()) return resolve(stderr);
+        return reject(new Error(entry + " expected a denied request without config output"));
+      }
       if (error) reject(new Error(entry + " config export failed"));
       else resolve(stdout);
     });
@@ -31,7 +35,7 @@ async function callMcp(env, name, parameters) {
     { method: "notifications/initialized" },
     { id: 2, method: "tools/call", params: { name, arguments: { workspace: "studio", ...parameters } } },
   ].map(message => JSON.stringify({ jsonrpc: "2.0", ...message })).join("\n");
-  const output = await run(env, "mcp", [], input + "\n");
+  const output = await run(env, "mcp", [], { input: input + "\n" });
   const replies = output.trim().split("\n").map(parse);
   assert.ok(replies.length === 2 && replies[0].id === 1 && replies[0].result?.protocolVersion === protocolVersion);
   assert.equal(replies[1].id, 2);
@@ -43,6 +47,34 @@ async function readMcp(env, name = "connections_config_export", parameters = {})
   assert.ok(result?.structuredContent && !result.isError, "MCP readback failed for " + name);
   assert.ok(isDeepStrictEqual(result.structuredContent, parse(result.content[0].text)), "MCP text and structured exports disagree");
   return result.structuredContent;
+}
+
+export async function verifyConfigAccess(apiBaseUrl, operatorKey, { denied = false } = {}) {
+  assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && operatorKey);
+  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: operatorKey };
+  const [api, cli, mcp] = await Promise.all([
+    fetch(apiBaseUrl + "/v1/config/export", {
+      headers: { authorization: "Bearer " + operatorKey, "x-archway-workspace": "studio" },
+      signal: AbortSignal.timeout(15_000), redirect: "error",
+    }),
+    run(env, "cli", ["config", "export", "studio", "--json"], { denied }),
+    callMcp(env, "connections_config_export", {}),
+  ]);
+  if (!denied) {
+    assert.equal(api.status, 200);
+    const config = await api.json();
+    assert.ok(config.revision && config.config);
+    assert.ok(isDeepStrictEqual(config, parse(cli)), "CLI and owner API exports disagree");
+    assert.ok(!mcp.isError && isDeepStrictEqual(config, mcp.structuredContent), "MCP and owner API exports disagree");
+    assert.ok(isDeepStrictEqual(config, parse(mcp.content[0].text)), "MCP text and structured exports disagree");
+    return config;
+  }
+  assert.equal(api.status, 403);
+  assert.deepEqual(await api.json(), { error: "forbidden" });
+  assert.equal(parse(cli).error.status, 403);
+  assert.equal(mcp.isError, true);
+  assert.match(parse(mcp.content[0].text).error, /Admin API HTTP 403/);
+  assert.equal(mcp.structuredContent, undefined);
 }
 
 export async function verifyDiagnosis({ apiBaseUrl, viewerKey, readbackKey }, id) {
@@ -137,17 +169,7 @@ function verifySettings({ sources, destinations, retlSyncs }, phase) {
 
 export async function verifySurfaces({ apiBaseUrl: readbackUrl, readbackKey }, phase) {
   assert.ok(["setup", "direct", "rollback", "paused"].includes(phase));
-  assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(readbackUrl) && readbackKey, "Loopback readback service required");
-  const response = await fetch(readbackUrl + "/v1/config/export", {
-    headers: { authorization: "Bearer " + readbackKey, "x-archway-workspace": "studio" },
-    signal: AbortSignal.timeout(15_000), redirect: "error",
-  });
-  assert.equal(response.status, 200, "Owner API config export failed");
-  const api = parse(await response.text());
-  const env = { CONNECTIONS_URL: readbackUrl, CONNECTIONS_ADMIN_KEY: readbackKey };
-  const [cli, mcp] = await Promise.all([run(env, "cli", ["config", "export", "studio", "--json"]), readMcp(env)]);
-  assert.ok(isDeepStrictEqual(api, parse(cli)), "CLI and owner API exports disagree");
-  assert.ok(isDeepStrictEqual(api, mcp), "MCP and owner API exports disagree");
+  const api = await verifyConfigAccess(readbackUrl, readbackKey);
   assert.ok(api.config.schema === "archway.connections.config.v1" && api.config.schema_version === "1");
   const digest = computeConnectionsConfigV1Hash(api.config.resources);
   assert.ok(api.content_sha256 === digest && api.config.content_sha256 === digest && api.revision === "sha256:" + digest,

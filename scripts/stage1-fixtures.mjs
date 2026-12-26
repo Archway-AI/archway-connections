@@ -36,7 +36,7 @@ async function listen(cleanup, handler) {
 
 // A one-use authorization code. Studio must perform its own PKCE exchange and both
 // the Studio proxy and the API independently verify the resulting signed token.
-async function consoleFixture(cleanup, appOrigin, workspaceId, otherWorkspaceId) {
+async function consoleFixture(cleanup, appOrigin, workspaceId, otherWorkspaceId, directory) {
   const { privateKey, publicKey } = rsa();
   const kid = "studio-fixture";
   const jwks = { keys: [{ ...publicKey.export({ format: "jwk" }), kid, use: "sig", alg: "RS256" }] };
@@ -53,7 +53,7 @@ async function consoleFixture(cleanup, appOrigin, workspaceId, otherWorkspaceId)
     const encode = obj => Buffer.from(JSON.stringify(obj)).toString("base64url");
     const payload = encode({ alg: "RS256", typ: "at+jwt", kid }) + "." + encode({
       iss: issuer, aud: appOrigin, sub: subject, client_id: clientId, actor_kind: "person",
-      org_id: org, org_role: role, store_id: store, iat: now - 5, exp: now + lifetime, name: "Studio operator",
+      org_id: org, org_role: role, store_id: store ?? undefined, iat: now - 5, exp: now + lifetime, name: "Studio operator",
     });
     return payload + "." + sign("RSA-SHA256", Buffer.from(payload), privateKey).toString("base64url");
   }
@@ -104,11 +104,18 @@ async function consoleFixture(cleanup, appOrigin, workspaceId, otherWorkspaceId)
   };
   const parsed = validateConsoleOidcConfig(env, { allowLoopbackHttp: true, storeScope: "optional" });
   assert.ok(parsed.ok);
-  const verifier = createConsoleOidcVerifier(parsed.config, {
-    jwks, authorizeOrgScope: createStaticOrgScopeAuthorizer(parsed.config.orgGrants),
-  });
+  const access = directory
+    ? await directory({ orgId, storeId, workspaceId, otherOrgId, otherStoreId, otherWorkspaceId })
+    : { authorizeOrgScope: createStaticOrgScopeAuthorizer(parsed.config.orgGrants) };
+  const verifier = createConsoleOidcVerifier(parsed.config, { jwks, ...access });
   const otherKey = otherWorkspaceId ? tokenFor("usr_unrelated", "owner", otherOrgId, otherStoreId) : undefined;
-  return { verifier, env, otherKey, readbackKey: tokenFor("usr_stage1_readback"), viewerKey: tokenFor("usr_stage1_viewer", "viewer") };
+  return {
+    verifier, env, otherKey,
+    operatorKey: directory && tokenFor("usr_stage1"),
+    orgKey: directory && tokenFor("usr_stage1", "owner", orgId, null),
+    readbackKey: tokenFor("usr_stage1_readback"),
+    viewerKey: tokenFor("usr_stage1_viewer", "viewer"),
+  };
 }
 
 async function startStudio(cleanup, env, port) {
@@ -227,7 +234,7 @@ async function vendorFixture(cleanup) {
   };
 }
 
-export async function startFixture(cleanup, { cdpEnabled = false, secondWorkspace = false } = {}) {
+export async function startFixture(cleanup, { cdpEnabled = false, secondWorkspace = false, directory } = {}) {
   const admin = URL.parse(process.env.TEST_DATABASE_ADMIN_URL);
   assert.ok(admin?.hostname === host && !admin.search && admin.pathname === "/postgres",
     "Set TEST_DATABASE_ADMIN_URL to a disposable PostgreSQL cluster at 127.0.0.1");
@@ -271,7 +278,7 @@ export async function startFixture(cleanup, { cdpEnabled = false, secondWorkspac
     admin: true, body: { slug: "unrelated", name: "Second shop", shop_domain: "unrelated.example.test" },
   }) : null;
   if (other) assert.equal(other.status, 201);
-  const oidc = await consoleFixture(cleanup, appOrigin, ws.json.id, other?.json.id);
+  const oidc = await consoleFixture(cleanup, appOrigin, ws.json.id, other?.json.id, directory && (ids => directory(db.pool, ids)));
   const { adminKey: _adminKey, ...common } = db.deps;
   const deps = { ...common, consoleOidcVerifier: oidc.verifier, warehouseLoopbackOrigin: warehouse.origin };
   const server = await startConnectionsServer({ host, port: 0, deps });
@@ -283,6 +290,8 @@ export async function startFixture(cleanup, { cdpEnabled = false, secondWorkspac
   }, port);
   return {
     appOrigin, apiBaseUrl, db, vendor, warehouse, deps, cleanup, workspaceId: ws.json.id,
+    operatorKey: oidc.operatorKey,
+    orgKey: oidc.orgKey,
     readbackKey: oidc.readbackKey,
     viewerKey: oidc.viewerKey,
     otherKey: oidc.otherKey,

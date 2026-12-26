@@ -64,6 +64,12 @@ The warehouse checks cover the silent baseline, profile fields after recovery an
 
 This proof covers a synthetic Segment destination subscriptions export, the version 1 mapping subset and warehouse profile upserts. Full workspace export conversion, arbitrary subscription logic, live cloud warehouses, subscription writes, live provider acceptance and production routing changes are outside this rehearsal.
 
+### Remove a member during an edit
+
+With the same loopback database, built CLI and browser tools, use a fresh evidence directory and run `node --test scripts/membership-studio.mjs`. The test saves one tracking plan edit and opens another. It deactivates the member in a local PostgreSQL directory before the second save. It checks the rejected save and reload, both OIDC scopes, the CLI and MCP exports, a foreign source binding and the remaining owner's view.
+
+The fixture supplies the API verifier's `resolveBinding` and `authorizeOrgScope` callbacks. Both read current membership on each request. A deployment using static store bindings or organization grants alone cannot observe directory removal this way. Verify both callbacks against the identity service used by that deployment.
+
 ## Qualify a dedicated Klaviyo test account
 
 This optional command runs separately from Studio. [Klaviyo test accounts](https://developers.klaviyo.com/en/docs/create_a_test_account) share the provider’s production infrastructure. Use only a dedicated, approved test account with all flows in draft. Keep the account isolated throughout the check. Scope the credential to [accounts](https://developers.klaviyo.com/en/reference/get_accounts) and [flows](https://developers.klaviyo.com/en/reference/get_flows) read access, profile and event read/write access and metric read access for the included event metrics. Never inject the credential into the browser test.
