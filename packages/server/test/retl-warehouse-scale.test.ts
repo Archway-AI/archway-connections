@@ -844,6 +844,39 @@ describe("Klaviyo email changes across accounts", () => {
     assert.equal(outcome!.reason, "unconfirmed_update");
   });
 
+  it("distinguishes lost acknowledgements and failed verification from pre-write failures per account", async () => {
+    const cases = ["lost", "malformed", "failed", "throttled", "expired", "clear"] as const;
+    const accounts = cases.map(() => account());
+    const destinations = accounts.map(a => a.binding);
+    const preview = await runKlaviyoEmailChange({ ...input, destinations });
+    for (const [index, mode] of cases.entries()) {
+      const { binding, writes } = accounts[index]!;
+      const transport = binding.runtime.fetch!;
+      binding.runtime = { ...binding.runtime, fetch: async (url, init) => {
+        if (init?.method === "GET" && writes.length && (mode === "throttled" || mode === "expired")) {
+          return new Response(null, { status: mode === "throttled" ? 429 : 401 });
+        }
+        const response = await transport(url, init);
+        if (init?.method === "PATCH") {
+          if (mode === "lost") throw new Error("connection lost after update");
+          if (mode === "malformed") return new Response("{");
+          if (mode === "failed") return new Response(null, { status: 503 });
+        }
+        return response;
+      } };
+    }
+    const apply = () => runKlaviyoEmailChange({
+      ...input, dryRun: false,
+      destinations: destinations.map((binding, i) => ({ ...binding, reviewDigest: preview[i]!.review_digest })),
+    });
+    const result = await apply();
+    assert.deepEqual(result.map(r => [r.status, r.reason]), cases.map(mode =>
+      mode === "clear" ? ["ok", undefined] : ["blocked", "unconfirmed_update"]));
+    assert.ok(accounts.every(a => a.owner.email === input.row.email));
+    await apply();
+    assert.ok(accounts.every(a => a.writes.length === 1));
+  });
+
   it("checks each test account before row disclosure and isolates a credential failure and a PATCH conflict", async () => {
     const swapped = account();
     const failing = account();

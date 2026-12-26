@@ -423,17 +423,24 @@ async function checkEmailChange(
   if (reviewDigest !== digest) return { status: "blocked", reason: "stale_review" };
 
   // The external ID selects the entity. Never change that key, create a profile or merge two profiles.
-  const { body } = await http("PATCH", `${klaviyoProfiles}${profile.id}/`, {
-    data: { type: "profile", id: profile.id, attributes: { email } },
-  });
-  const updated = z.object({ data: klaviyoProfile }).safeParse(body);
-  if (!updated.success || updated.data.data.id !== profile.id) return { status: "blocked", reason: "unconfirmed_update" };
-  const saved = await lookupProfile(http, "external_id", ready.match);
-  if (saved?.id !== profile.id || saved.attributes?.external_id !== ready.match ||
-      saved.attributes.email?.toLowerCase() !== email.toLowerCase()) {
-    return { status: "blocked", reason: "unconfirmed_update" };
+  const unconfirmed = { status: "blocked", reason: "unconfirmed_update" } as const;
+  let acknowledged = false;
+  try {
+    const { body } = await http("PATCH", `${klaviyoProfiles}${profile.id}/`, {
+      data: { type: "profile", id: profile.id, attributes: { email } },
+    });
+    const updated = z.object({ data: klaviyoProfile }).safeParse(body);
+    if (!updated.success || updated.data.data.id !== profile.id) return unconfirmed;
+    acknowledged = true;
+    const saved = await lookupProfile(http, "external_id", ready.match);
+    if (saved?.id !== profile.id || saved.attributes?.external_id !== ready.match ||
+        saved.attributes.email?.toLowerCase() !== email.toLowerCase()) return unconfirmed;
+    return { status: "ok" };
+  } catch (error) {
+    // A lost PATCH response or failed verification may hide a committed update.
+    if (error instanceof VendorFailure && (acknowledged || error.status === "retry")) return unconfirmed;
+    throw error;
   }
-  return { status: "ok" };
 }
 
 /** Trusted callers supply workspace-bound destinations. Preview reads only. Each reviewed account settles independently. */
