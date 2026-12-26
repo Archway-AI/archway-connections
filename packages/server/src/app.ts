@@ -67,7 +67,7 @@ import type { ActionLedgerBridge } from "./governance/action-ledger-bridge.ts";
 import { mountWarehouseScaleRoutes } from "./warehouses/scale-routes.ts";
 import { evaluateIngressGuard } from "./ingress-guard.ts";
 import { reviewQuarantine } from "./contracts/review.ts";
-import { listTrackingPlans, listTrackingViolations, MAX_TRACKING_VIOLATIONS, putTrackingPlan } from "./contracts/plans.ts";
+import { listTrackingPlans, listTrackingViolations, MAX_TRACKING_VIOLATIONS, putTrackingPlan, TrackingPlanVersionConflict } from "./contracts/plans.ts";
 import { parseTrackingPlan } from "./contracts/rules.ts";
 import {
   applyAdminSecurityHeadersToResponse,
@@ -821,6 +821,9 @@ export function createApp(deps: Deps) {
   // The one place an unexpected error ends. Hono's default prints the error, and a database error carries the failing statement with its parameters: a producer's raw email,
   // phone and name. This handler logs the class and code only, never the message, the request body, the query string or any parameter, and answers with no detail.
   app.onError((err, c) => {
+    if (err instanceof TrackingPlanVersionConflict) {
+      return decorateSurfaceResponse(c.req.path, c.json({ error: "tracking_plan_version_conflict" }, 409));
+    }
     if (err instanceof HTTPException) {
       return decorateSurfaceResponse(c.req.path, err.getResponse());
     }
@@ -1923,9 +1926,13 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       {
         workspaceId: w.id,
         actionType: "connections.tracking_plan.put",
-        riskTier: "medium",
+        riskTier: plan.enforcement_mode === "drop" || plan.rules.sources?.some((s) => s.enforcement_mode === "drop") ? "high" : "medium",
         summary: `Update tracking plan ${plan.name} (${plan.status})`,
-        impactPreview: { name: plan.name, status: plan.status, event_rule_count: Object.keys(plan.rules.events).length, allow_unlisted_events: plan.rules.allow_unlisted_events },
+        impactPreview: {
+          name: plan.name, status: plan.status, event_rule_count: Object.keys(plan.rules.events).length,
+          allow_unlisted_events: plan.rules.allow_unlisted_events,
+          ...(plan.rules.versions && { version_count: Object.keys(plan.rules.versions).length, source_count: plan.rules.sources?.length ?? 0 }),
+        },
         ...(auditActor ? { actor: { kind: auditActor.actorKind === "person" ? "person" as const : "agent" as const, id: auditActor.actorId } } : {}),
       },
       async () => {

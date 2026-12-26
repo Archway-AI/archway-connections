@@ -894,6 +894,13 @@ describe("Estate archway.connections.config.v1 engine, overlays, adapters, diff 
     assert.ok(riskyPlan.risk.reasons.some((r) => r.includes('enforcementMode "drop"')));
     assert.ok(riskyPlan.risk.reasons.some((r) => r.includes("customDomain")));
 
+    const staged = structuredClone(sampleV1());
+    const stagedPlan = staged.resources.trackingPlans![0]!;
+    stagedPlan.enforcementMode = "observe";
+    stagedPlan.rules.versions = { v1: { allow_unlisted_events: true, events: {} } };
+    stagedPlan.rules.sources = [{ name: "web", version: "v1", enforcement_mode: "drop" }];
+    assert.equal(diffConnectionsConfigV1(current, canonicalizeConnectionsConfigV1(staged)).risk.level, "high");
+
     // Prune delete plan
     const prunePlan = diffConnectionsConfigV1(current, partialDesired, { prune: true });
     assert.equal(prunePlan.summary.delete, 4);

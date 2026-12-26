@@ -94,9 +94,9 @@ const trackingPropertyType = z.enum(["string", "boolean", "number", "integer", "
 const trackingPropertyName = z
   .string()
   .regex(PROPERTY_NAME_RE)
-  .refine((n) => !FORBIDDEN_OBJECT_KEYS.has(n));
+  .refine((n) => !Object.hasOwn(Object.prototype, n));
 
-function matchesTrackingPropertyType(value: unknown, type: z.infer<typeof trackingPropertyType>): boolean {
+export function matchesTrackingPropertyType(value: unknown, type: z.infer<typeof trackingPropertyType>): boolean {
   switch (type) {
     case "null":
       return value === null;
@@ -113,6 +113,7 @@ const TrackingPropertyRuleSchema = z
   .strictObject({
     type: trackingPropertyType.optional(),
     required: z.boolean().default(false),
+    required_if: z.strictObject({ property: trackingPropertyName, equals: trackingPrimitive }).optional(),
     enum: z.array(trackingPrimitive).min(1).max(20).optional(),
   })
   .refine(
@@ -124,12 +125,43 @@ const TrackingEventRuleSchema = z.strictObject({
   max_per_minute: z.number().int().min(1).max(MAX_SOURCE_RATE_LIMIT_PER_MINUTE).optional(),
   strip_unknown_properties: z.boolean().default(false),
   properties: z.record(trackingPropertyName, TrackingPropertyRuleSchema).default({}),
+}).refine(({ properties }) => {
+  const entries = Object.entries(properties);
+  return entries.length <= 50 && entries.every(([name, rule]) => {
+    const when = rule.required_if;
+    if (!when) return true;
+    if (rule.required || name === when.property || !Object.hasOwn(properties, when.property)) return false;
+    return properties[when.property]?.enum?.includes(when.equals) === true;
+  });
+}, "Use at most 50 fields and required_if only with another field's declared enum value");
+
+const trackingEvents = z.record(
+  EventName.refine((name) => !Object.hasOwn(Object.prototype, name)),
+  TrackingEventRuleSchema,
+).refine((events) => Object.keys(events).length <= 100);
+const trackingVersion = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/)
+  .refine((name) => !Object.hasOwn(Object.prototype, name) && name !== "prototype");
+const trackingContract = z.strictObject({
+  allow_unlisted_events: z.boolean().default(true),
+  events: trackingEvents,
 });
 
-export const ConnectionsTrackingRulesSchema = z.strictObject({
-  allow_unlisted_events: z.boolean().default(true),
-  events: z.record(EventName.refine((n) => !FORBIDDEN_OBJECT_KEYS.has(n)), TrackingEventRuleSchema).default({}),
-});
+export const ConnectionsTrackingRulesSchema = trackingContract.extend({
+  events: trackingEvents.default({}),
+  versions: z.record(trackingVersion, trackingContract)
+    .refine((versions) => Object.keys(versions).length > 0 && Object.keys(versions).length <= 20).optional(),
+  sources: z.array(z.strictObject({
+    name: z.string().min(1).max(128).refine((name) => name.trim().length > 0),
+    version: trackingVersion,
+    enforcement_mode: z.enum(["observe", "quarantine", "drop"]),
+  })).max(100).optional(),
+}).refine(({ sources, versions }) => {
+  if (!sources || !versions) return !sources && !versions;
+  return new Set(sources.map((s) => s.name)).size === sources.length
+    && sources.every((s) => Object.hasOwn(versions, s.version));
+}, "Bind each named source once and only to a declared contract version");
+
+export const TrackingRulesDocumentSchema = ConnectionsTrackingRulesSchema.safeExtend({ events: trackingEvents });
 
 export const ConnectionsRetlColumnMappingSchema = z.strictObject({
   user_id: safeColName.optional(),

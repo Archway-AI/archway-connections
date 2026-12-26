@@ -17,7 +17,7 @@ Code: `packages/server/src/governance/action-ledger-bridge.ts`, `packages/server
 | Action type | Typical risk |
 | --- | --- |
 | `connections.config.apply` | high |
-| `connections.tracking_plan.put` | medium |
+| `connections.tracking_plan.put` | medium, high when any [source or default](tracking-plan-versions.md) uses drop |
 | `connections.profile.split` | high |
 | `connections.segment.handoff` | medium |
 | `connections.audience_sync.activate` | high |

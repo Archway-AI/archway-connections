@@ -1935,9 +1935,10 @@ export function diffConnectionsConfigV1(
 
     if (change.section === "trackingPlans" && (change.action === "create" || change.action === "update")) {
       const after = change.after as ConnectionsTrackingPlanV1;
-      if (after.enforcementMode === "drop") {
+      const modes = [after.enforcementMode, ...(after.rules.sources ?? []).map((source) => source.enforcement_mode)];
+      if (modes.includes("drop")) {
         elevate("high", `trackingPlans.${change.key} uses enforcementMode "drop"`);
-      } else if (after.enforcementMode === "quarantine") {
+      } else if (modes.includes("quarantine")) {
         elevate("medium", `trackingPlans.${change.key} uses enforcementMode "quarantine"`);
       }
     }
@@ -2116,9 +2117,29 @@ export function getConnectionsConfigJsonSchema(): Record<string, unknown> {
           rules: {
             type: "object",
             additionalProperties: false,
+            dependentRequired: { versions: ["sources"], sources: ["versions"] },
             properties: {
               allow_unlisted_events: { type: "boolean" },
               events: { type: "object" },
+              versions: {
+                type: "object", minProperties: 1, maxProperties: 20,
+                propertyNames: { pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
+                additionalProperties: {
+                  type: "object", additionalProperties: false, required: ["events"],
+                  properties: { allow_unlisted_events: { type: "boolean" }, events: { type: "object" } },
+                },
+              },
+              sources: {
+                type: "array", maxItems: 100,
+                items: {
+                  type: "object", additionalProperties: false, required: ["name", "version", "enforcement_mode"],
+                  properties: {
+                    name: { type: "string", minLength: 1, maxLength: 128 },
+                    version: { type: "string", pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
+                    enforcement_mode: { type: "string", enum: ["observe", "quarantine", "drop"] },
+                  },
+                },
+              },
             },
           },
         },

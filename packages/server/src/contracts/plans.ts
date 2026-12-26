@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, ne, sql } from "drizzle-orm";
 import { currentRlsScope, runWithWorkspaceScope } from "../db/client.ts";
 import { trackingPlans, trackingPlanViolations, workspaces } from "../db/schema.ts";
@@ -61,15 +62,26 @@ export async function listTrackingPlans(deps: Deps, workspaceId: string) {
   return currentRlsScope() ? run() : runWithWorkspaceScope(workspaceId, run);
 }
 
+export class TrackingPlanVersionConflict extends Error {}
+
 export function putTrackingPlan(deps: Deps, workspaceId: string, plan: PlanInput) {
   const run = () => inTransaction(deps, async (tx) => {
     // The workspace row serializes concurrent activation and the per-workspace plan limit.
     const [workspace] = await tx.db.select({ id: workspaces.id }).from(workspaces)
       .where(eq(workspaces.id, workspaceId)).for("no key update");
     if (!workspace) return undefined;
-    const current = await tx.db.select({ id: trackingPlans.id, name: trackingPlans.name }).from(trackingPlans)
-      .where(eq(trackingPlans.workspaceId, workspaceId)).limit(MAX_TRACKING_PLANS);
-    if (current.length >= MAX_TRACKING_PLANS && !current.some(({ name }) => name === plan.name)) return undefined;
+    const current = await tx.db.select({
+      name: trackingPlans.name,
+      status: trackingPlans.status,
+      versions: sql<TrackingRules["versions"] | null>`CASE WHEN ${trackingPlans.name} = ${plan.name} THEN ${trackingPlans.rulesJson}->'versions' END`,
+    }).from(trackingPlans).where(eq(trackingPlans.workspaceId, workspaceId)).limit(MAX_TRACKING_PLANS);
+    const previous = current.find(({ name }) => name === plan.name);
+    if (current.length >= MAX_TRACKING_PLANS && !previous) return undefined;
+    if (previous?.versions && previous.status !== "draft") {
+      const changed = Object.entries(previous.versions).some(([label, contract]) =>
+        !isDeepStrictEqual(plan.rules.versions?.[label], contract));
+      if (changed || plan.status === "draft") throw new TrackingPlanVersionConflict();
+    }
     const now = nowOf(tx);
     if (plan.status === "active") {
       await tx.db.update(trackingPlans).set({ status: "disabled", version: sql`${trackingPlans.version} + 1`, updatedAt: now })
