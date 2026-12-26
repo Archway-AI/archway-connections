@@ -67,7 +67,7 @@ export async function createStorefront({ browser, apiBaseUrl, writeKey }) {
   const origin = "http://127.0.0.1:" + server.address().port;
   async function boot() {
     await page.evaluate(async key => {
-      const { createPixel, manualConsent } = await import("/index.js");
+      const { capGpc, consentScope, createPixel, manualConsent } = await import("/index.js");
       const { createPixelCollector } = await import("/connections.js");
       const bridge = createPixelCollector({ writeKey: key, withdrawalStore: sessionStorage });
       const consent = manualConsent();
@@ -77,13 +77,16 @@ export async function createStorefront({ browser, apiBaseUrl, writeKey }) {
       globalThis.storefront = async ({ method, args }) => {
         let event;
         if (method === "consent") {
-          const [scope] = args;
-          const marketing = scope === "marketing";
-          consent.set({
-            decided: scope !== "unknown", source: "cmp",
-            categories: { analytics: marketing || scope === "analytics", marketing, saleOfData: marketing, preferences: false },
-          });
-          if (!marketing) await bridge.withdraw(scope);
+          const [choice] = args;
+          const marketing = choice === "marketing" || choice === "gpc";
+          const snapshot = capGpc({
+            decided: choice !== "unknown", source: "cmp", gpc: choice === "gpc",
+            categories: { analytics: marketing || choice === "analytics", marketing, saleOfData: marketing, preferences: false },
+          }, window);
+          const effective = consentScope(snapshot);
+          if (effective === "marketing") await bridge.retryWithdrawal();
+          consent.set(snapshot);
+          if (effective !== "marketing") await bridge.withdraw(effective);
         } else {
           event = pixel[method](...args);
           if (!event.sequence) throw new Error("Pixel rejected " + event.event_name);

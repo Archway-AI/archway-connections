@@ -82,6 +82,7 @@ it("restores only the permitted subject for this source and retries a lost withd
   assert.equal(withdrawalStore.rows.size, 0);
   encoded.encode(batch);
   assert.equal(withdrawalStore.rows.size, 1);
+  await createPixelCollector(options).retryWithdrawal();
   await createPixelCollector({ ...options, writeKey: "other" }).withdraw();
   await createPixelCollector({ ...options, collector: "/other/v1/batch" }).withdraw();
   assert.equal(calls.length, 0);
@@ -90,13 +91,66 @@ it("restores only the permitted subject for this source and retries a lost withd
   assert.doesNotMatch(saved, /session-111|example-event|test-key|collect|traits|consent_updated/);
   const reloaded = createPixelCollector(options);
   assert.equal(reloaded.encode(batch), null);
-  await reloaded.withdraw();
+  await reloaded.retryWithdrawal();
   assert.equal(calls.length, 2);
   assert.equal(calls[0], calls[1]);
   assert.deepEqual(JSON.parse(calls[0]!).events[0].identity, { instance_id: "shop-instance", user_id: "shopper-01" });
   assert.equal(withdrawalStore.rows.size, 0);
+  await reloaded.retryWithdrawal();
   await createPixelCollector(options).withdraw();
   assert.equal(calls.length, 2);
+  assert.ok(reloaded.encode(batch));
+});
+
+it("keeps the user only for withdrawal on the same identified instance, never on anonymous tracking", async () => {
+  const current = identity.instance_id;
+  for (const [instance_id, user_id, expected] of [
+    [current, null, identity.user_id],
+    ["changed-instance", null, null],
+    [current, "other-user", "other-user"],
+    [current, "x".repeat(129), null],
+    [null, null, null],
+  ] as const) {
+    const withdrawals: unknown[] = [];
+    const options = {
+      writeKey: "test-key", withdrawalStore: store(),
+      fetch: async (_: unknown, init?: RequestInit) => {
+        withdrawals.push(JSON.parse(String(init?.body)).events[0].identity);
+        return accepted();
+      },
+    };
+    const first = createPixelCollector(options);
+    first.encode(batch);
+    await first.withdraw("analytics");
+    const onReload = createPixelCollector(options);
+    const changed = { ...event("analytics"), identity: { instance_id, user_id } };
+    const before = structuredClone(changed);
+    const out = onReload.encode({ ...batch, consent: consent("analytics"), events: [changed] });
+    assert.deepEqual(out?.events, [before]);
+    await createPixelCollector(options).withdraw();
+    assert.deepEqual(withdrawals.slice(1), instance_id ? [{ instance_id, user_id: expected }] : []);
+  }
+});
+
+it("retries only the original pending downgrade before a fresh grant", async () => {
+  const updates: string[] = [];
+  const options = {
+    writeKey: "test-key", withdrawalStore: store(),
+    fetch: async (_: unknown, init?: RequestInit) => {
+      updates.push(String(init?.body));
+      return updates.length === 1 ? new Response(null, { status: 503 }) : accepted();
+    },
+  };
+  const initial = createPixelCollector(options);
+  initial.encode(batch);
+  await assert.rejects(initial.withdraw("analytics"), /declined/);
+  const reloaded = createPixelCollector(options);
+  assert.equal(reloaded.encode(batch), null);
+  await reloaded.retryWithdrawal();
+  await reloaded.retryWithdrawal();
+  assert.equal(updates.length, 2);
+  assert.equal(updates[0], updates[1]);
+  assert.ok(reloaded.encode(batch));
 });
 
 it("keeps an analytics subject for a subsequent full opt-out and ignores stale acknowledgements", async () => {

@@ -10,7 +10,7 @@ Stage 1 covers a **test Website handoff** and an **incremental Warehouse profile
 4. Send test events through the Pixel. **Preview switch** compares eligibility under current consent across up to 100 recent events. Historical totals include earlier decisions. Investigate discrepancies and allow outstanding deliveries to settle. A changed configuration requires a new review.
 5. Choose **Switch to Klaviyo**. Identify maps to profile import and each enabled product event maps to its named metric. No subscription or list change is requested. **Preview rollback** followed by **Return to Segment** assigns future traffic to the relay. Neither operation automatically replays history.
 
-Keep the CMP’s consent record across page loads. The browser bridge remembers the last encoded subject for an explicit full withdrawal on the current page. The server checks withdrawals again on replay. A withdrawal cannot recall an already accepted vendor write.
+Keep the consent manager’s decision across page loads. The [Pixel bridge](../packages/web/README.md#use-an-existing-archway-pixel) can use an approved first-party store to retry a withdrawal after navigation. The rehearsal opts in to same-tab session storage. Without a store, the bridge remembers the subject only on the current page. The server checks withdrawals again on replay. A withdrawal cannot recall an already accepted vendor write.
 
 ## Warehouse
 
@@ -38,7 +38,9 @@ The Pixel directory must contain `index.js` and any imported `chunk-*.js` files.
 
 The test uses real navigation, signed OIDC login, Studio’s backend proxy, PostgreSQL, collector, worker and scheduler. The clock advances through two schedule windows. Only the test harness substitutes transports. Segment stays in memory. A loopback HTTP receiver handles Klaviyo profile imports and events. An unexpected URL or provider credential lookup fails the test.
 
-The evidence directory contains screenshots, simulated requests in `receipts.json` and 14 independent readbacks in `readback.json`. The first 503 follows a stored event. The retry must leave one copy. A later 503 precedes storage and consent withdrawal must prevent a retry. The warehouse checks cover the silent baseline, profile fields after recovery and the identities that must remain absent. Counts in each readback cover the identities queried at that step.
+The evidence directory contains screenshots, simulated requests in `receipts.json` and 14 independent readbacks in `readback.json`. The first 503 follows a stored event. The retry must leave one copy. A later 503 precedes storage and consent withdrawal on the next page must prevent a retry. The test also checks that Global Privacy Control stops new marketing deliveries, then drops the response to a full opt-out after the collector commits it. Retrying after reload must return a duplicate for that same decision and the database must still show the shopper’s denial.
+
+The warehouse checks cover the silent baseline, profile fields after recovery and the identities that must remain absent. Counts in each readback cover the identities queried at that step.
 
 This proof covers the specified mapping subset and warehouse profile upserts. Full workspace export conversion, arbitrary subscription logic, live cloud warehouses, subscription writes, live provider acceptance and production routing changes are outside this rehearsal.
 

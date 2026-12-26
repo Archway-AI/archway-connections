@@ -252,12 +252,24 @@ async function website(t, page, browser, source, fixture) {
   )).rows.map(r => r.status);
   assert.deepEqual(await statuses(), ["pending", "pending"]);
   await shop.reload();
-  const downgrade = await shop.consent("analytics");
-  assert.deepEqual(downgrade.results.map(r => r.status), ["accepted"]);
+  const downgrade = await shop.consent("gpc");
+  assert.ok(downgrade.results.length > 0);
+  const decisions = await db.pool.query(
+    `select consent_scope, ('uid:web-1' = any(person_keys)) as identified
+       from events where event_id = any($1::text[]) and event_name = 'consent_updated'
+       order by identified desc`,
+    [downgrade.results.map(r => r.event_id)],
+  );
+  // The bridge covers the known shopper. Pixel's own consent_changed event
+  // covers the newly loaded page with its anonymous browser identity.
+  assert.deepEqual(decisions.rows, [
+    { consent_scope: "analytics", identified: true },
+    { consent_scope: "analytics", identified: false },
+  ]);
   await drain();
   assert.deepEqual(await statuses(), ["blocked_consent", "blocked_consent"]);
   assert.equal(requests.length, beforeWithdrawal);
-  t.diagnostic("An analytics-only decision on the next page stopped both new marketing deliveries without another track event.");
+  t.diagnostic("The Pixel capped marketing at analytics for a GPC signal. Both new marketing deliveries stopped without another track event.");
 
   // Simulate a lost response *after* the collector has committed a full opt-out.
   // The fixture retains the two upstream receipts until a page call succeeds.
@@ -269,9 +281,15 @@ async function website(t, page, browser, source, fixture) {
   assert.deepEqual(retried.results.map(r => r.status), ["accepted", "duplicate"]);
   assert.ok(retried.results[0].event_id);
   assert.equal(retried.results[0].event_id, retried.results[1].event_id);
+  const lastDecision = await db.pool.query(
+    `select w.scope from consent_withdrawals w join events e on w.workspace_id = e.workspace_id
+     where e.event_id = $1 and w.person_key = 'uid:web-1' and w.effective_at = e.occurred_at`,
+    [retried.results[0].event_id],
+  );
+  assert.deepEqual(lastDecision.rows, [{ scope: "denied" }]);
   await shop.reload();
   assert.equal((await shop.consent("denied")).results.length, 0);
-  t.diagnostic("Lost consent response recovered across reload with one accepted update, one duplicate and no further sends.");
+  t.diagnostic("Lost consent response recovered across reload. The same shopper's denial persisted with one accepted update, one duplicate and no further sends.");
   assert.equal(requests.length, beforeWithdrawal);
   await page.goto(appOrigin + "/destinations/" + rows[0].destination_id);
   await click(page, "Replay deliveries");

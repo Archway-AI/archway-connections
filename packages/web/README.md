@@ -39,20 +39,33 @@ See [docs/web-sdk.md](../../docs/web-sdk.md) for the wire format, the consent ru
 Point the Pixel at the first-party handler above. Give it the Website source's public write key through the encoder. Run only one browser collector for these events.
 
 ```ts
-import { createPixel, manualConsent } from "@archwayai/pixel";
+import { capGpc, consentScope, createPixel, manualConsent } from "@archwayai/pixel";
 import { createPixelCollector } from "@archwayai/connections-web";
 
 const consent = manualConsent();
-const { collector, encode, withdraw } = createPixelCollector({ writeKey: websiteWriteKey });
+function withdrawalStorage() {
+  try { return { withdrawalStore: window.sessionStorage }; }
+  catch { return {}; }
+}
+const { collector, encode, withdraw, retryWithdrawal } = createPixelCollector({
+  writeKey: websiteWriteKey,
+  // Opt in only when your consent manager permits this storage.
+  ...withdrawalStorage(),
+});
 const pixel = createPixel({ collector, encode, consent });
 
 async function onConsentChanged(snapshot: Parameters<typeof consent.set>[0]) {
-  consent.set(snapshot);
-  if (!snapshot.decided || !snapshot.categories.analytics) {
-    await withdraw(snapshot.decided ? "denied" : "unknown");
-  }
+  const decision = capGpc(snapshot, window);
+  const scope = consentScope(decision);
+  if (scope === "marketing") await retryWithdrawal();
+  consent.set(decision);
+  if (scope !== "marketing") await withdraw(scope);
   await pixel.flush();
 }
 ```
 
-Call `onConsentChanged` with each CMP snapshot. The encoder skips undecided captures even after a later grant. It also drops unsent marketing events on a downgrade. Pixel itself clears the queue on full denial. The explicit withdrawal sends only a consent record with the last encoded instance and user IDs so Connections can stop pending deliveries. Retry a failed withdrawal before resuming collection. Its event ID and time stay stable during retries on the same page. Cross-page consent enforcement requires your CMP's durable record.
+Apply the consent manager’s current decision on each page and process changes in order. Keep collection paused while the manager loads. Reserve an explicit `unknown` update for a reset of consent. The Pixel drops its queue on full denial. The bridge also tells Connections to stop earlier queued work when the shopper removes marketing permission, including when Global Privacy Control limits consent to analytics.
+
+By default the bridge keeps the withdrawal subject in memory for the current page. The optional `withdrawalStore` implements `getItem`, `setItem` and `removeItem`. The example uses same-tab session storage when available. Browser storage is scoped by the first-party collector path and public write key. Use opaque IDs. The record contains the instance and user IDs for withdrawal plus the pending decision’s scope, time and event ID when needed. It never grants permission or identifies anonymous tracking events. Keep it available until the withdrawal has been acknowledged.
+
+Await withdrawal before resuming collection. On a failed response, call `retryWithdrawal()` when connectivity returns. The retry uses the original ID and timestamp. A confirmed opt-out clears that subject. An analytics-only decision retains it in case the shopper later opts out completely. Unavailable storage limits recovery to the current page. Closing the tab ends session storage. Your consent manager owns the durable decision across visits.
