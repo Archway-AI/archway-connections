@@ -8,7 +8,7 @@ import { activeTrackingPlan } from "../contracts/plans.ts";
 import { sources } from "../db/schema.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
-import { defaultsFor, storeAndRouteIn } from "../ingest.ts";
+import { defaultsFor, storeAndRouteBatchIn } from "../ingest.ts";
 import type { SourceRow } from "../ingest.ts";
 import { catalogVariantEvents, CatalogUpsertSchema, productListPrice } from "./catalog-model.ts";
 import type { CatalogEventName, CatalogProduct, StoredVariant } from "./catalog-model.ts";
@@ -217,10 +217,17 @@ async function emitCatalogEvents(
   });
   const plan = await activeTrackingPlan(tx, workspaceId);
   const assessed = plan ? await enforceTrackingPlan(tx, source, plan, items, nowOf(tx)) : items;
-  for (const item of assessed) {
-    if ("blocked" in item && item.blocked) continue;
-    const result = await storeAndRouteIn(tx, source, item.event, false);
-    if (result.status === "accepted") counts[item.event.event_name as CatalogEventName] += 1;
+  const unblocked = assessed.filter((item) => !("blocked" in item && item.blocked));
+  if (unblocked.length === 0) return counts;
+  const results = await storeAndRouteBatchIn(
+    tx,
+    source,
+    unblocked.map((item) => ({ event: item.event, stated: false })),
+  );
+  for (let i = 0; i < unblocked.length; i++) {
+    if (results[i]?.status === "accepted") {
+      counts[unblocked[i]!.event.event_name as CatalogEventName] += 1;
+    }
   }
   return counts;
 }

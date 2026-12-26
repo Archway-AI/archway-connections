@@ -15,6 +15,7 @@ import { withScopedClient } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { canonicalUuid, erasureGuardsForKeys, erasureHashOf } from "../lifecycle.ts";
+import { isPlainRecord } from "../plain-record.ts";
 import { loadDataGraphSnapshot } from "./data-graph.ts";
 
 const SCORE_KEY_LIST = [...SCORE_KEYS];
@@ -704,10 +705,6 @@ SELECT
 
 function toIsoString(value: Date | string): string {
   return (value instanceof Date ? value : new Date(value)).toISOString();
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function isValidIsoTimestamp(value: string): boolean {

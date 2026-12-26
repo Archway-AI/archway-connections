@@ -324,10 +324,27 @@ export async function issueErasureCertificate(deps: Deps, workspaceId: string, r
         (id, workspace_id, erasure_receipt_id, seq, prev_chain_hash, certificate_hash, signature_hmac, certificate_json, created_at)
         VALUES (${certificateId}::uuid, ${workspaceId}::uuid, ${receipt.id}::uuid, ${payload.seq}, ${payload.prev_chain_hash}, ${certificateHash},
           ${certificate.signature_hmac}, ${JSON.stringify(certificate)}::jsonb, ${payload.issued_at}::timestamptz)`);
-      for (const o of outcomes) {
+      if (outcomes.length > 0) {
+        const seenKeys = new Set<string>();
+        for (const o of outcomes) {
+          const key = `${o.kind}:${o.ref}`;
+          if (seenKeys.has(key)) {
+            throw new Error(`Duplicate erasure fan-out outcome for target ${key}`);
+          }
+          seenKeys.add(key);
+        }
+        const ordered = [...outcomes].sort((a, b) => a.kind.localeCompare(b.kind) || a.ref.localeCompare(b.ref));
         await tx.db.execute(sql`INSERT INTO compliance_erasure_fanout
           (certificate_id, workspace_id, target_kind, target_ref, status, idempotency_key, http_status, error, updated_at)
-          VALUES (${certificateId}::uuid, ${workspaceId}::uuid, ${o.kind}, ${o.ref}, ${o.status}, ${o.idempotencyKey}, ${o.httpStatus}, ${o.error}, ${payload.issued_at}::timestamptz)`);
+          SELECT ${certificateId}::uuid, ${workspaceId}::uuid, u.target_kind, u.target_ref, u.status, u.idempotency_key, u.http_status, u.error, ${payload.issued_at}::timestamptz
+          FROM unnest(
+            ${sql.param(ordered.map((o) => o.kind))}::text[],
+            ${sql.param(ordered.map((o) => o.ref))}::text[],
+            ${sql.param(ordered.map((o) => o.status))}::text[],
+            ${sql.param(ordered.map((o) => o.idempotencyKey))}::text[],
+            ${sql.param(ordered.map((o) => o.httpStatus))}::integer[],
+            ${sql.param(ordered.map((o) => o.error))}::text[]
+          ) AS u(target_kind, target_ref, status, idempotency_key, http_status, error)`);
       }
       return { kind: "issued" as const, created: true, certificate, fanout: await fanoutOfTx(tx, workspaceId, certificateId) };
     });
@@ -405,27 +422,57 @@ export async function retryCertificateFanout(
       : found.fanout.filter((r) => VENDOR_KINDS.has(r.target_kind)).map((r) => ({ kind: r.target_kind, ref: r.target_ref }));
     // Atomically insert new vendor targets as pending or claim failed/skipped(with subject)/stale-pending vendor targets inside the advisory lock.
     // Local sink rows (clickhouse, warehouse) are never mutated by vendor fan-out retries.
+    const toInsertMap = new Map<string, { kind: FanoutTargetKind; ref: string }>();
+    const toReclaimMap = new Map<string, { kind: FanoutTargetKind; ref: string }>();
     for (const t of candidates) {
       const key = `${t.kind}:${t.ref}`;
       if (skip.has(key)) continue;
       if (!existingByKey.has(key)) {
-        const ins = await tx.db.execute<{ target_ref: string }>(sql`INSERT INTO compliance_erasure_fanout
-          (certificate_id, workspace_id, target_kind, target_ref, status, idempotency_key, http_status, error, updated_at)
-          VALUES (${certificateId}::uuid, ${workspaceId}::uuid, ${t.kind}, ${t.ref}, 'pending', ${idempotencyKeyOf(certId, t.kind, t.ref)}, null, null, ${claimAt}::timestamptz)
-          ON CONFLICT (certificate_id, target_kind, target_ref) DO NOTHING
-          RETURNING target_ref`);
-        if (ins.rows.length === 0) skip.add(key);
-        continue;
+        if (!toInsertMap.has(key)) toInsertMap.set(key, t);
+      } else if (!toReclaimMap.has(key)) {
+        toReclaimMap.set(key, t);
       }
+    }
+    const toInsert = [...toInsertMap.values()].sort((a, b) => a.kind.localeCompare(b.kind) || a.ref.localeCompare(b.ref));
+    if (toInsert.length > 0) {
+      const ins = await tx.db.execute<{ target_kind: string; target_ref: string }>(sql`INSERT INTO compliance_erasure_fanout
+        (certificate_id, workspace_id, target_kind, target_ref, status, idempotency_key, http_status, error, updated_at)
+        SELECT ${certificateId}::uuid, ${workspaceId}::uuid, u.target_kind, u.target_ref, 'pending', u.idempotency_key, null, null, ${claimAt}::timestamptz
+        FROM unnest(
+          ${sql.param(toInsert.map((t) => t.kind))}::text[],
+          ${sql.param(toInsert.map((t) => t.ref))}::text[],
+          ${sql.param(toInsert.map((t) => idempotencyKeyOf(certId, t.kind, t.ref)))}::text[]
+        ) AS u(target_kind, target_ref, idempotency_key)
+        ON CONFLICT (certificate_id, target_kind, target_ref) DO NOTHING
+        RETURNING target_kind, target_ref`);
+      const insertedKeys = new Set(ins.rows.map((r) => `${r.target_kind}:${r.target_ref}`));
+      for (const t of toInsert) {
+        const key = `${t.kind}:${t.ref}`;
+        if (!insertedKeys.has(key)) skip.add(key);
+      }
+    }
+    const toReclaim = [...toReclaimMap.values()].sort((a, b) => a.kind.localeCompare(b.kind) || a.ref.localeCompare(b.ref));
+    if (toReclaim.length > 0) {
       const reclaimable = reclaimSkipped
-        ? sql`(status IN ('failed', 'skipped') OR (status = 'pending' AND updated_at < ${staleBefore}::timestamptz))`
-        : sql`(status = 'failed' OR (status = 'pending' AND updated_at < ${staleBefore}::timestamptz))`;
-      const upd = await tx.db.execute<{ target_ref: string }>(sql`UPDATE compliance_erasure_fanout
+        ? sql`(f.status IN ('failed', 'skipped') OR (f.status = 'pending' AND f.updated_at < ${staleBefore}::timestamptz))`
+        : sql`(f.status = 'failed' OR (f.status = 'pending' AND f.updated_at < ${staleBefore}::timestamptz))`;
+      const upd = await tx.db.execute<{ target_kind: string; target_ref: string }>(sql`UPDATE compliance_erasure_fanout AS f
         SET status = 'pending', updated_at = ${claimAt}::timestamptz
-        WHERE certificate_id = ${certificateId}::uuid AND target_kind = ${t.kind} AND target_ref = ${t.ref}
+        FROM unnest(
+          ${sql.param(toReclaim.map((t) => t.kind))}::text[],
+          ${sql.param(toReclaim.map((t) => t.ref))}::text[]
+        ) AS u(target_kind, target_ref)
+        WHERE f.workspace_id = ${workspaceId}::uuid
+          AND f.certificate_id = ${certificateId}::uuid
+          AND f.target_kind = u.target_kind
+          AND f.target_ref = u.target_ref
           AND ${reclaimable}
-        RETURNING target_ref`);
-      if (upd.rows.length === 0) skip.add(key);
+        RETURNING f.target_kind, f.target_ref`);
+      const reclaimedKeys = new Set(upd.rows.map((r) => `${r.target_kind}:${r.target_ref}`));
+      for (const t of toReclaim) {
+        const key = `${t.kind}:${t.ref}`;
+        if (!reclaimedKeys.has(key)) skip.add(key);
+      }
     }
     return { kind: "claimed" as const, found, subjectHashes, skip };
   });
@@ -437,13 +484,31 @@ export async function retryCertificateFanout(
     skip,
   );
   const updatedAt = nowOf(deps).toISOString();
+  const activeOutcomes = outcomes.filter((o) => !skip.has(`${o.kind}:${o.ref}`));
   const fanout = await inWorkspaceScope(deps, workspaceId, async (tx) => {
     await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`compliance:fanout-retry:${certificateId.toLowerCase()}`}, 0))`);
-    for (const o of outcomes) {
-      if (skip.has(`${o.kind}:${o.ref}`)) continue;
+    if (activeOutcomes.length > 0) {
+      // Preserve sequential SQL conflict semantics: once a target reaches a terminal state
+      // ('completed' or 'accepted'), later duplicate outcomes for the same target must not overwrite it.
+      const deduped = new Map<string, FanoutOutcome>();
+      for (const o of activeOutcomes) {
+        const key = `${o.kind}:${o.ref}`;
+        const previous = deduped.get(key);
+        if (previous && (previous.status === "completed" || previous.status === "accepted")) continue;
+        deduped.set(key, o);
+      }
+      const ordered = [...deduped.values()].sort((a, b) => a.kind.localeCompare(b.kind) || a.ref.localeCompare(b.ref));
       await tx.db.execute(sql`INSERT INTO compliance_erasure_fanout
         (certificate_id, workspace_id, target_kind, target_ref, status, idempotency_key, http_status, error, updated_at)
-        VALUES (${certificateId}::uuid, ${workspaceId}::uuid, ${o.kind}, ${o.ref}, ${o.status}, ${o.idempotencyKey}, ${o.httpStatus}, ${o.error}, ${updatedAt}::timestamptz)
+        SELECT ${certificateId}::uuid, ${workspaceId}::uuid, u.target_kind, u.target_ref, u.status, u.idempotency_key, u.http_status, u.error, ${updatedAt}::timestamptz
+        FROM unnest(
+          ${sql.param(ordered.map((o) => o.kind))}::text[],
+          ${sql.param(ordered.map((o) => o.ref))}::text[],
+          ${sql.param(ordered.map((o) => o.status))}::text[],
+          ${sql.param(ordered.map((o) => o.idempotencyKey))}::text[],
+          ${sql.param(ordered.map((o) => o.httpStatus))}::integer[],
+          ${sql.param(ordered.map((o) => o.error))}::text[]
+        ) AS u(target_kind, target_ref, status, idempotency_key, http_status, error)
         ON CONFLICT (certificate_id, target_kind, target_ref) DO UPDATE
           SET status = EXCLUDED.status, http_status = EXCLUDED.http_status, error = EXCLUDED.error, updated_at = EXCLUDED.updated_at
           WHERE compliance_erasure_fanout.status NOT IN ('completed', 'accepted')`);
@@ -452,7 +517,7 @@ export async function retryCertificateFanout(
   });
   return {
     kind: "retried",
-    retried_count: outcomes.filter((o) => !skip.has(`${o.kind}:${o.ref}`)).length,
+    retried_count: activeOutcomes.length,
     certificate: found.certificate,
     fanout,
   };

@@ -29,6 +29,7 @@ import {
 import type { DestinationAdapter, ItemOutcome, MapResult, RouteCheckResult } from "@archwayai/connections-sdk";
 import { effectiveScope, Item, satisfies, toMajor } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
+import { normalized } from "../adapter-helpers.ts";
 
 export const PINTEREST_API_BASE = "https://api.pinterest.com/v5";
 export const PINTEREST_EVENT_NAMES = ["add_to_cart", "checkout", "custom", "lead", "page_visit", "search", "signup", "view_category", "watch_video"] as const;
@@ -111,11 +112,6 @@ function normalizeZip(v: string, country: string | undefined): string | undefine
   return z;
 }
 
-function normalized(raw: string | null | undefined, normalise: (v: string) => string | undefined): string | undefined {
-  const trimmed = raw?.trim();
-  if (!trimmed) return undefined;
-  return isSha256Hex(trimmed) ? trimmed.toLowerCase() : normalise(trimmed);
-}
 const hashed = (v: string | undefined): string[] | undefined => (v === undefined ? undefined : [isSha256Hex(v) ? v : sha256Hex(v)]);
 
 function queryParam(url: string | null | undefined, name: string): string | undefined {

@@ -15,6 +15,7 @@ import type { ActionDestinationAdapter, ActionMappedItem, DeliveryError, ItemOut
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { Item, toMajor } from "@archwayai/connections-spec";
 import { z } from "zod";
+import { scalarProps } from "../adapter-helpers.ts";
 
 export const BRAZE_REST_ENDPOINT = /^https:\/\/rest\.[a-z]{2,4}-\d{2}\.braze\.(?:com|eu)$/;
 const PURCHASE_NAMES = ["purchase", "purchase_observed", "order_completed"];
@@ -60,14 +61,6 @@ function identifierOf(event: ArchwayEvent): { external_id: string } | { email: s
   return email ? { email } : undefined;
 }
 const matchInputsOf = (id: { external_id: string } | { email: string }): string[] => ("external_id" in id ? ["external_id"] : ["email"]);
-
-function scalarProps(src: Record<string, unknown>): Record<string, string | number | boolean | null> {
-  const out: Record<string, string | number | boolean | null> = {};
-  for (const [k, v] of Object.entries(src)) {
-    if (typeof v === "string" || typeof v === "boolean" || v === null || (typeof v === "number" && Number.isFinite(v))) out[k] = v;
-  }
-  return out;
-}
 
 const OBJECT_REJECTED = "braze_object_rejected";
 const EMAIL_SHAPE = /[^\s@"'<>(),;:]+@[^\s@"'<>(),;:]+\.[A-Za-z]{2,}/g;

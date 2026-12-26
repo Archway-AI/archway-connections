@@ -34,6 +34,7 @@ import { proxyClientIp, rateLimitIp } from "./client-ip.ts";
 import { MemoryRateLimiter, SourceRateLimiter } from "./ratelimit.ts";
 import { erasePerson, listErasures, pruneOnce, retentionFromEnv } from "./lifecycle.ts";
 import { replayRange } from "./replay.ts";
+import { isPlainRecord } from "./plain-record.ts";
 import { decide } from "./router.ts";
 import type { DestinationRow } from "./router.ts";
 import { errorFacts } from "./safe-error.ts";
@@ -233,10 +234,6 @@ function parseIfMatchHeader(
     return { present: true, ok: false };
   }
   return { present: true, ok: true, revision: unwrapped };
-}
-
-function isPlainRecord(val: unknown): val is Record<string, unknown> {
-  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
 }
 
 const RequiredConfigPayload = z.unknown().refine((v) => v !== undefined, "config is required");

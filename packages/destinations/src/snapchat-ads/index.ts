@@ -28,6 +28,7 @@ import {
 import type { DestinationAdapter, MapResult, RouteCheckResult } from "@archwayai/connections-sdk";
 import { effectiveScope, Item, satisfies, toMajor } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
+import { normalized } from "../adapter-helpers.ts";
 
 export const SNAPCHAT_API_BASE = "https://tr.snapchat.com/v3";
 
@@ -85,11 +86,6 @@ export function normalizeSnapEmail(raw: string): string | undefined {
 /** Digits with the country code and no `+`. */
 export const normalizeSnapPhone = (raw: string, region?: string): string | undefined => toE164(raw, { region })?.slice(1);
 
-function normalized(raw: string | null | undefined, normalise: (v: string) => string | undefined): string | undefined {
-  const trimmed = raw?.trim();
-  if (!trimmed) return undefined;
-  return isSha256Hex(trimmed) ? trimmed.toLowerCase() : normalise(trimmed);
-}
 const hashed = (v: string | undefined): string[] | undefined => (v === undefined ? undefined : [isSha256Hex(v) ? v : sha256Hex(v)]);
 
 /** The ScCid URL parameter, matched without case. */
