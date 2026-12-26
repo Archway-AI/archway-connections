@@ -484,8 +484,10 @@ export async function runInWarehouseDiff(
     const staged = vendorCount(check?.staged_rows);
     if (vendorCount(check?.keyed_rows) !== staged) throw new WarehouseSafeError("model returned rows without a primary key");
     if (vendorCount(check?.distinct_keys) !== staged) throw new WarehouseSafeError("model returned duplicate primary key values");
-    // The shared stage is empty between runs. A one-row estimate can cause a full rescan per existing key.
+    // Both the newly committed baseline and the transient stage can have one-row estimates
+    // before autovacuum sees them. That turns a removal check into a full rescan per key.
     if (plan.dialect === "postgres" && staged >= DEFAULT_DIFF_PAGE_SIZE) {
+      await executor.run(managed(`ANALYZE ${plan.stateTable} (sync_id, primary_key_hash)`));
       await executor.run(managed(`ANALYZE ${plan.stageTable} (sync_id, primary_key_hash)`));
     }
     const [counts] = await executor.rows(plan.diffCountsSql, [], 1);
