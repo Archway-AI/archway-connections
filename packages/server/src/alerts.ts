@@ -1,5 +1,5 @@
-// Alerts: dead letters, lag over a threshold, a breaker that is open or probing. `evaluateAlerts` looks at the queue gauges and sends each firing alert through a Notifier,
-// at most once per cooldown per alert, even with many workers evaluating (the claim is one row in Postgres). Messages hold destination names and numbers, never event data.
+// Cooldowns limit queue warnings. Incidents send once per state change across all workers.
+import { EnvCredentialSource } from "@archwayai/connections-sdk";
 import { sql } from "drizzle-orm";
 import { runWithSystemScope } from "./db/client.ts";
 import type { Db } from "./db/client.ts";
@@ -9,9 +9,11 @@ import { claimQuarantines } from "./contracts/review.ts";
 import { queueGauges } from "./metrics.ts";
 import { errorFacts } from "./safe-error.ts";
 
-export type Alert = { message: string; value: number; at: Date } & (
+type IncidentKind = "delivery_throttled" | "destination_stopped" | "sync_failed";
+export type Alert = { workspaceId: string; message: string; value: number; at: Date } & (
   | { kind: "dead_letters" | "lag" | "breaker_open"; destinationId: string; destination: string; type: string }
-  | { kind: "contract_quarantine"; workspaceId: string; sourceId: string; planId: string; planVersion: number }
+  | { kind: IncidentKind; resourceId: string; phase: "firing" | "recovered" }
+  | { kind: "contract_quarantine"; sourceId: string; planId: string; planVersion: number }
 );
 export type AlertKind = Alert["kind"];
 
@@ -25,7 +27,7 @@ export class SlackWebhookNotifier implements Notifier {
   readonly #url: string;
   readonly #fetch: typeof fetch;
   constructor(url: string, fetchImpl: typeof fetch = fetch) { this.#url = url; this.#fetch = fetchImpl; }
-  async notify(alert: Alert): Promise<void> {
+  async notify<T extends { message: string }>(alert: T): Promise<void> {
     const res = await this.#fetch(this.#url, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -44,8 +46,25 @@ export class MemoryNotifier implements Notifier {
   async notify(alert: Alert): Promise<void> { this.alerts.push(alert); }
 }
 
-/** SLACK_WEBHOOK_URL turns alerts on. The URL is a secret: it comes from the environment and is never logged. */
-export const notifierFromEnv = (env: Record<string, string | undefined> = process.env, fetchImpl: typeof fetch = fetch): Notifier | undefined => (env.SLACK_WEBHOOK_URL ? new SlackWebhookNotifier(env.SLACK_WEBHOOK_URL, fetchImpl) : undefined);
+/** Once workspace routing is configured, a missing owner must never fall back to a shared channel. */
+export function notifierFromEnv(env: Record<string, string | undefined> = process.env, fetchImpl: typeof fetch = fetch): Notifier | undefined {
+  if (!Object.keys(env).some(name => /^CONNECTIONS_WS_.+_ALERTS_SLACK_WEBHOOK_URL$/.test(name))) {
+    return env.SLACK_WEBHOOK_URL ? new SlackWebhookNotifier(env.SLACK_WEBHOOK_URL, fetchImpl) : undefined;
+  }
+  const credentials = new EnvCredentialSource(env, { requireRef: true });
+  return {
+    async notify(alert) {
+      const { webhook_url } = await credentials.get({
+        workspaceId: alert.workspaceId, destinationId: "alerts", ref: "alerts", type: "slack", keys: ["webhook_url"],
+      });
+      // Existing queue warnings contain user-defined names. Owner channels only receive IDs and measurements.
+      const message = "destination" in alert
+        ? `Workspace ${alert.workspaceId} destination ${alert.destinationId} ${alert.kind} (${alert.value})`
+        : alert.message;
+      await new SlackWebhookNotifier(webhook_url!, fetchImpl).notify({ message });
+    },
+  };
+}
 
 export type AlertConfig = { lagSeconds: number; deadLetters: number; cooldownMs: number };
 export const DEFAULT_ALERTS: AlertConfig = { lagSeconds: 300, deadLetters: 1, cooldownMs: 30 * 60_000 };
@@ -63,16 +82,58 @@ async function claimAlert(db: Db, key: string, now: Date, cooldownMs: number, va
   return (res.rowCount ?? 0) > 0;
 }
 
-/** Looks at every enabled destination and sends the alerts that fire and are not in cooldown. Returns what it sent. */
+type Incident = { kind: IncidentKind; workspaceId: string; resourceId: string; firing: boolean };
+const incidentKey = (i: Incident) => `incident:${i.kind}:${i.workspaceId}:${i.resourceId}`;
+
+/** Incident rows hold the acknowledged phase (0 closed, 1 open). While sending, last_sent_at
+ * is a 60-second lease. A crash before acknowledgment leaves the previous phase intact. */
+async function notifyIncident(deps: Deps, notifier: Notifier, incident: Incident, now: Date): Promise<Alert | undefined> {
+  const key = incidentKey(incident);
+  const { kind, workspaceId, resourceId, firing } = incident;
+  const prior = firing ? 0 : 1;
+  const lease = new Date(+nowOf(deps) + 60_000);
+  const claim = await deps.db.execute(sql`
+    INSERT INTO alert_state (key, last_sent_at, last_value) VALUES (${key}, ${lease}, ${prior})
+    ON CONFLICT (key) DO UPDATE SET last_sent_at = ${lease}
+     WHERE alert_state.last_value = ${prior} AND alert_state.last_sent_at <= ${now}
+    RETURNING key`);
+  if (!claim.rowCount) return;
+  const alert: Alert = {
+    kind, workspaceId, resourceId, at: now, value: firing ? 1 : 0, phase: firing ? "firing" : "recovered",
+    message: `${firing ? "Incident" : "Recovered"} ${kind} in workspace ${workspaceId}, ${kind === "sync_failed" ? "sync" : "destination"} ${resourceId}.`,
+  };
+  let delivered = false;
+  try {
+    await notifier.notify(alert);
+    delivered = true;
+  } catch (e) {
+    deps.log?.({ level: "warn", msg: "incident not delivered", workspaceId, kind, ...errorFacts(e) });
+  }
+  await deps.db.execute(sql`UPDATE alert_state SET last_value = ${delivered ? alert.value : prior}, last_sent_at = ${nowOf(deps)}
+    WHERE key = ${key} AND last_sent_at = ${lease} AND last_value = ${prior}`);
+  if (delivered) return alert;
+}
+
+/** Evaluate the same workspace-scoped conditions after a worker restart. Only drained queues and fresh syncs recover. */
 export async function evaluateAlerts(deps: Deps, cfg: AlertConfig = DEFAULT_ALERTS): Promise<Alert[]> {
   const notifier = deps.notifier;
   if (!notifier) return [];
   return runWithSystemScope(async () => {
     const now = nowOf(deps);
     const sent: Alert[] = [];
+    const open = await deps.db.execute<{ key: string }>(sql`
+      SELECT key FROM alert_state WHERE key LIKE 'incident:%' AND last_value = 1`);
+    const active = new Set(open.rows.map(r => r.key));
+    const changes: Incident[] = [];
     for (const g of await queueGauges(deps.db, now)) {
+      const drained = g.enabled && !g.paused && !g.pending && !g.in_flight && !g.dead;
+      for (const kind of ["delivery_throttled", "destination_stopped"] as const) {
+        const firing = g.pending > 0 && (kind === "delivery_throttled" ? g.enabled && g.paused : !g.enabled);
+        const incident = { kind, workspaceId: g.workspace_id, resourceId: g.destination_id, firing };
+        if ((firing || drained) && firing !== active.has(incidentKey(incident))) changes.push(incident);
+      }
       if (!g.enabled) continue;
-      const base = { destinationId: g.destination_id, destination: g.destination, type: g.type, at: now };
+      const base = { workspaceId: g.workspace_id, destinationId: g.destination_id, destination: g.destination, type: g.type, at: now };
       const firing: (Alert & { key: string })[] = [];
       if (g.breaker && g.breaker !== "closed") firing.push({ ...base, kind: "breaker_open", key: `breaker:${g.destination_id}`, value: g.breaker === "open" ? 2 : 1, message: `circuit breaker ${g.breaker.replace("_", " ")} for ${g.destination} (${g.type}): the vendor is failing, deliveries are paused and queued` });
       if (g.dead >= Math.max(1, cfg.deadLetters)) firing.push({ ...base, kind: "dead_letters", key: `dead:${g.destination_id}`, value: g.dead, message: `${g.dead} dead-letter deliveries for ${g.destination} (${g.type}): they ran out of retries and need a look or a replay` });
@@ -85,6 +146,20 @@ export async function evaluateAlerts(deps: Deps, cfg: AlertConfig = DEFAULT_ALER
           deps.log?.({ level: "warn", msg: "alert not delivered", kind: alert.kind, ...errorFacts(e) });
         }
       }
+    }
+    const syncs = await deps.db.execute<{ id: string; workspace_id: string; firing: boolean }>(sql`
+      SELECT id, workspace_id, last_run_status = 'error' AS firing FROM retl_syncs
+      WHERE enabled AND (last_run_status = 'error' OR (
+        last_run_status = 'ok' AND last_run_at >= updated_at AND EXISTS (
+          SELECT 1 FROM alert_state a WHERE a.key = 'incident:sync_failed:' || workspace_id || ':' || id
+            AND a.last_value = 1)))`);
+    for (const sync of syncs.rows) {
+      const incident: Incident = { kind: "sync_failed", workspaceId: sync.workspace_id, resourceId: sync.id, firing: sync.firing };
+      if (sync.firing !== active.has(incidentKey(incident))) changes.push(incident);
+    }
+    for (const change of changes) {
+      const alert = await notifyIncident(deps, notifier, change, now);
+      if (alert) sent.push(alert);
     }
     for (const incident of await claimQuarantines(deps, now)) {
       const { workspace_id: workspaceId, source_id: sourceId, plan_id: planId, plan_version: planVersion, events: value } = incident;
