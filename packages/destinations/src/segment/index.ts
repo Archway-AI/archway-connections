@@ -1,6 +1,6 @@
 import { classifyByStatus, failAll, httpError, okAll, request } from "@archwayai/connections-sdk";
 import type { DestinationAdapter } from "@archwayai/connections-sdk";
-import { allowsIntegration, effectiveScope } from "@archwayai/connections-spec";
+import { allowsIntegration, effectiveScope, EventName } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { z } from "zod";
 
@@ -22,6 +22,7 @@ type Target = keyof typeof SEGMENT_TARGETS;
 const target = z.enum(Object.keys(SEGMENT_TARGETS) as Target[]);
 export const segmentConfig = z.strictObject({
   region: z.enum(["us", "eu"]).default("us"),
+  eventMap: z.record(EventName, z.string().trim().min(1).max(256)).optional(),
   targets: z.array(target).min(1).max(target.options.length).refine(
     names => new Set(names.map(name => SEGMENT_TARGETS[name])).size === names.length,
     "Choose one Segment integration per destination type",
@@ -58,11 +59,13 @@ function segmentContext({ context, identity }: ArchwayEvent) {
   };
 }
 
-function fields(event: ArchwayEvent) {
+function fields(event: ArchwayEvent, eventMap: SegmentConfig["eventMap"]) {
   const properties = event.properties;
   switch (event.type) {
-    case "track":
-      return { event: event.segment_event ?? event.event_name, properties };
+    case "track": {
+      const override = eventMap && Object.hasOwn(eventMap, event.event_name) ? eventMap[event.event_name] : undefined;
+      return { event: override ?? event.segment_event ?? event.event_name, properties };
+    }
     case "identify":
       return { traits: segmentTraits(event.traits) };
     case "group":
@@ -107,7 +110,7 @@ export const segmentAdapter: DestinationAdapter<SegmentConfig> = {
     const { user_id: userId, instance_id: anonymousId } = event.identity;
     if (!userId && !anonymousId) return { kind: "skip", reason: "Segment requires userId or anonymousId" };
     if (event.event_id.length > 100) return { kind: "skip", reason: "Segment messageId exceeds 100 characters" };
-    const payload = fields(event);
+    const payload = fields(event, config.eventMap);
     if (!payload) return { kind: "skip", reason: "Unsupported or incomplete Segment message" };
     const item = {
       type: event.type, messageId: event.event_id, timestamp: event.occurred_at,

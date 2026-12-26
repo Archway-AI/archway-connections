@@ -234,8 +234,8 @@ async function website(t, page, browser, source, fixture) {
   await drain();
   assert.ok(requests.every(r => r.path === "segment"));
   const forwarded = requests.flatMap(r => r.body.batch);
-  assert.deepEqual(forwarded.map(item => item.event ?? item.type).sort(), ["identify", "product_added", "product_view"]);
-  for (const item of forwarded) assert.deepEqual(item.integrations, { All: false, Klaviyo: true });
+  assert.deepEqual(forwarded.map(item => item.event ?? item.type).sort(), ["Product Added", "Product Viewed", "identify"]);
+  for (const item of forwarded) assert.deepEqual(item.integrations, { All: false, "Klaviyo (Actions)": true });
   const preview = await migrate("Preview switch", "preview");
   assert.equal(preview.result.unsettled, 0);
   assert.equal(preview.result.comparison.both, 3);
@@ -416,8 +416,15 @@ async function website(t, page, browser, source, fixture) {
   assert.equal(requests.length, beforeWithdrawal + 1);
   assert.equal(requests.at(-1).path, "segment");
   assert.equal(requests.at(-1).body.batch.length, 1);
+  await fresh.track("product_view");
+  await drain();
+  assert.equal(requests.length, beforeWithdrawal + 2);
+  assert.equal(requests.at(-1).path, "segment");
+  const [returned] = requests.at(-1).body.batch;
+  assert.equal(returned.event, "Product Viewed");
+  assert.deepEqual(returned.integrations, { All: false, "Klaviyo (Actions)": true });
   await vendor.check("Return to Segment", [web], ["web-2"]);
-  t.diagnostic("Rolled back on a mobile viewport. Segment alone accepted the next new profile and no history was replayed.");
+  t.diagnostic("Mobile rollback restored Segment alone. The next Identify and Product Viewed matched the imported Actions rules without replay.");
   return web;
 }
 

@@ -17,6 +17,8 @@ const actions = {
   "Order Completed": { event: "purchase_observed", action: null },
 } as const;
 const triggers = Object.keys(actions) as (keyof typeof actions)[];
+const relayTarget = "Klaviyo (Actions)";
+const legacyRelayConfig = segmentConfig.parse({ targets: ["Klaviyo"] });
 const manifest = z.strictObject({
   schema_version: z.literal("1"),
   destination: z.literal("Klaviyo"),
@@ -64,7 +66,7 @@ function testRoutes(workspaceId: string, sourceId: string, mappings: ReturnType<
   return [
     {
       ...common, type: "segment", name: "Website · Segment · " + sourceId, enabled: true,
-      config: segmentConfig.parse({ targets: ["Klaviyo"] }), credentialRef: "WEBSITE_TEST_SEGMENT",
+      config: segmentConfig.parse({ targets: [relayTarget], eventMap }), credentialRef: "WEBSITE_TEST_SEGMENT",
       eventFilter: destinationFilter("segment", true, now, filter),
     },
     {
@@ -125,13 +127,15 @@ export function websiteMigration(deps: Deps, workspaceId: string, input: z.infer
     const mappings = mappingsFor(direct.eventFilter.include ?? []);
     if (!mappings.some(m => m.enabled) || mappings.some(m => m.enabled && !m.action)) conflict("website_route_conflict");
     const [relayRoute, directRoute] = testRoutes(workspaceId, sourceId, mappings, now);
-    assertRoute(segment, relayRoute);
+    // A pre-Actions rehearsal must return to its original Segment target on rollback.
+    const legacy = input.action !== "setup" && isDeepStrictEqual(segment.config, legacyRelayConfig);
+    assertRoute(segment, legacy ? { ...relayRoute, config: legacyRelayConfig } : relayRoute);
     assertRoute(direct, directRoute);
     const owner = direct.enabled ? "direct" : "segment";
     if (input.action === "inspect" || input.action === "setup") return { state: "ready", mappings, owner };
 
     const result = await handoffWithinChange(tx, workspaceId, rows, segment.id, {
-      target: "Klaviyo", direct_id: direct.id, to: input.to,
+      target: legacy ? "Klaviyo" : relayTarget, direct_id: direct.id, to: input.to,
       revision: input.action === "apply" ? input.revision : undefined,
     });
     return {
