@@ -1,4 +1,5 @@
 import { createHash, createHmac } from "node:crypto";
+import { klaviyoAdapter } from "@archwayai/connections-destinations";
 import { createPinnedFetch, isBlockedHostname, readBoundedText, resolvePublicDns } from "@archwayai/connections-sdk";
 import { resolveShadowFence, sendShadowSinkSummary } from "../shadow-fence.ts";
 import type { ShadowFenceConfig } from "../shadow-fence.ts";
@@ -414,10 +415,15 @@ export async function sendCohortBatch(input: Input): Promise<void> {
       }
       case "klaviyo_list":
         await request(
-          `https://a.klaviyo.com/api/lists/${id(config, "list_id")}/relationships/profiles/`,
+          `https://a.klaviyo.com/api/lists/${id(config, "list_id")}/relationships/profiles`,
           action === "add" ? "POST" : "DELETE",
           { data: members.map((m) => ({ type: "profile", id: m.external_id })) },
-          { authorization: `Klaviyo-API-Key ${credentials.token!}`, revision: "2025-01-15" },
+          {
+            authorization: `Klaviyo-API-Key ${credentials.token!}`,
+            revision: klaviyoAdapter.configSchema.parse({}).revision,
+            accept: "application/vnd.api+json",
+            "content-type": "application/vnd.api+json",
+          },
         );
         break;
     }
