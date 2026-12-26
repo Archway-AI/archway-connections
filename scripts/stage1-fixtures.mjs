@@ -44,6 +44,17 @@ async function consoleFixture(cleanup, appOrigin, workspaceId) {
   const orgId = "org_stage1";
   const pending = new Map();
   const redirect = appOrigin + "/auth/callback";
+  // The scheduler advances the browser by two 15-minute intervals.
+  const lifetime = 45 * 60;
+  function tokenFor(subject) {
+    const now = Math.floor(Date.now() / 1000);
+    const encode = obj => Buffer.from(JSON.stringify(obj)).toString("base64url");
+    const payload = encode({ alg: "RS256", typ: "at+jwt", kid }) + "." + encode({
+      iss: issuer, aud: appOrigin, sub: subject, client_id: clientId, actor_kind: "person",
+      org_id: orgId, org_role: "owner", store_id: storeId, iat: now - 5, exp: now + lifetime, name: "Studio operator",
+    });
+    return payload + "." + sign("RSA-SHA256", Buffer.from(payload), privateKey).toString("base64url");
+  }
   const issuer = await listen(cleanup, async (req, res) => {
     const { pathname, searchParams } = new URL(req.url, issuer);
     const send = body => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -76,16 +87,7 @@ async function consoleFixture(cleanup, appOrigin, workspaceId) {
           createHash("sha256").update(form.get("code_verifier") ?? "").digest("base64url") !== challenge) {
         return res.writeHead(400).end();
       }
-      // The scheduling proof advances the page clock through two 15-minute intervals.
-      const lifetime = 45 * 60;
-      const now = Math.floor(Date.now() / 1000);
-      const encode = obj => Buffer.from(JSON.stringify(obj)).toString("base64url");
-      const payload = encode({ alg: "RS256", typ: "at+jwt", kid }) + "." + encode({
-        iss: issuer, aud: appOrigin, sub: "usr_stage1", client_id: clientId, actor_kind: "person",
-        org_id: orgId, org_role: "owner", store_id: storeId, iat: now - 5, exp: now + lifetime, name: "Studio operator",
-      });
-      const token = payload + "." + sign("RSA-SHA256", Buffer.from(payload), privateKey).toString("base64url");
-      return send({ access_token: token, expires_in: lifetime, token_type: "Bearer" });
+      return send({ access_token: tokenFor("usr_stage1"), expires_in: lifetime, token_type: "Bearer" });
     }
     res.writeHead(404).end();
   });
@@ -100,7 +102,7 @@ async function consoleFixture(cleanup, appOrigin, workspaceId) {
   const verifier = createConsoleOidcVerifier(parsed.config, {
     jwks, authorizeOrgScope: createStaticOrgScopeAuthorizer(parsed.config.orgGrants),
   });
-  return { verifier, env };
+  return { verifier, env, readbackKey: tokenFor("usr_stage1_readback") };
 }
 
 async function startStudio(cleanup, env, port) {
@@ -264,6 +266,7 @@ export async function startFixture(cleanup) {
   }, port);
   return {
     appOrigin, apiBaseUrl, db, vendor, warehouse, deps, cleanup,
+    readbackKey: oidc.readbackKey,
     async drain() {
       for (let i = 0; i < 10; i++) {
         const result = await runWorkerOnce(deps);

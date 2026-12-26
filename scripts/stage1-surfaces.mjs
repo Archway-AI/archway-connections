@@ -1,0 +1,104 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { computeConnectionsConfigV1Hash } from "@archwayai/connections-sdk";
+
+// Run the package entrypoints with only the disposable server binding. Never
+// include process output or workspace documents in a test failure.
+function run(env, entry, args, input = "") {
+  const path = fileURLToPath(new URL("../packages/mcp/dist/" + entry + "-main.js", import.meta.url));
+  return new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [path, ...args], { env, timeout: 20_000 }, (error, stdout) => {
+      if (error) reject(new Error(entry + " config export failed"));
+      else resolve(stdout);
+    });
+    child.stdin.on("error", () => reject(new Error(entry + " input failed")));
+    child.stdin.end(input);
+  });
+}
+
+function parse(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    assert.fail("Invalid JSON in Stage 1 config readback");
+  }
+}
+
+async function readMcp(env) {
+  const protocolVersion = "2025-03-26";
+  const input = [
+    { id: 1, method: "initialize", params: { protocolVersion, capabilities: {}, clientInfo: { name: "stage1", version: "1" } } },
+    { method: "notifications/initialized" },
+    { id: 2, method: "tools/call", params: { name: "connections_config_export", arguments: { workspace: "studio" } } },
+  ].map(message => JSON.stringify({ jsonrpc: "2.0", ...message })).join("\n");
+  const output = await run(env, "mcp", [], input + "\n");
+  const replies = output.trim().split("\n").map(parse);
+  assert.ok(replies.length === 2 && replies[0].id === 1 && replies[0].result?.protocolVersion === protocolVersion);
+  const { id, result } = replies[1];
+  assert.ok(id === 2 && result?.structuredContent && !result.isError, "MCP config export failed");
+  assert.ok(isDeepStrictEqual(result.structuredContent, parse(result.content[0].text)), "MCP text and structured exports disagree");
+  return result.structuredContent;
+}
+
+function verifySettings({ sources, destinations, retlSyncs }, phase) {
+  const pixel = sources[0];
+  assert.ok(sources.length === 1 && pixel.kind === "pixel" && pixel.name === "Storefront pixel" &&
+    pixel.environment === "test" && pixel.disabled === false && pixel.defaultConsentScope === "unknown",
+  "Expected one test Pixel with unknown consent");
+  assert.ok(destinations.every(d => d.testMode === true && d.consentCategory === "marketing"),
+    "Every route must require marketing consent and test mode");
+
+  const website = destinations.filter(d => isDeepStrictEqual(d.eventFilter.sourceNames, [pixel.name]));
+  const relay = website.find(d => d.type === "segment");
+  const direct = website.find(d => d.type === "klaviyo");
+  assert.ok(website.length === 2 && relay?.enabled === (phase !== "direct") && direct?.enabled === (phase === "direct"),
+    "Unexpected Website owner");
+  assert.ok(isDeepStrictEqual(relay.config.targets, ["Klaviyo (Actions)"]));
+  assert.ok(isDeepStrictEqual(relay.config.eventMap, direct.config.eventMap));
+  assert.ok(isDeepStrictEqual(direct.config.eventMap, { product_added: "Product Added", product_view: "Product Viewed" }));
+  assert.ok(isDeepStrictEqual(relay.eventFilter, direct.eventFilter), "Website filters disagree");
+  assert.ok(isDeepStrictEqual(direct.eventFilter.include, ["identify", "product_added", "product_view"]));
+  assert.ok(isDeepStrictEqual(direct.eventFilter.exclude, ["checkout_started", "purchase_observed"]));
+
+  const expected = phase === "paused" ? [
+    { name: "Warehouse profiles", driver: "postgres", schedule: 15 },
+    { name: "BigQuery profiles", driver: "bigquery", schedule: null },
+  ] : [];
+  assert.equal(retlSyncs.length, expected.length);
+  assert.equal(destinations.length, 2 + expected.length);
+  for (const { name, driver, schedule } of expected) {
+    const sync = retlSyncs.find(s => s.name === name);
+    assert.ok(sync?.driver === driver && sync.enabled === false && sync.scheduleMinutes === schedule,
+      "Unexpected Warehouse schedule or activation");
+    assert.ok(sync.eventType === "identify" && sync.syncMode === "upsert" && sync.defaultConsentScope === "unknown");
+    assert.ok(sync.querySql === "SELECT user_id, email, first_name, consent_scope FROM warehouse_profiles");
+    assert.ok(sync.primaryKeyColumn === "user_id" && isDeepStrictEqual(sync.columnMapping,
+      { email: "email", first_name: "first_name", consent_scope: "consent_scope" }));
+    const route = destinations.find(d => isDeepStrictEqual(d.eventFilter.sourceNames, ["retl:" + name]));
+    assert.ok(route?.type === "klaviyo" && route.enabled === false && isDeepStrictEqual(route.eventFilter.include, ["identify"]),
+      "Expected a paused Klaviyo profile route for each warehouse");
+  }
+}
+
+export async function verifySurfaces({ apiBaseUrl: readbackUrl, readbackKey }, phase) {
+  assert.ok(["setup", "direct", "rollback", "paused"].includes(phase));
+  assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(readbackUrl) && readbackKey, "Loopback readback service required");
+  const response = await fetch(readbackUrl + "/v1/config/export", {
+    headers: { authorization: "Bearer " + readbackKey, "x-archway-workspace": "studio" },
+    signal: AbortSignal.timeout(15_000), redirect: "error",
+  });
+  assert.equal(response.status, 200, "Owner API config export failed");
+  const api = parse(await response.text());
+  const env = { CONNECTIONS_URL: readbackUrl, CONNECTIONS_ADMIN_KEY: readbackKey };
+  const [cli, mcp] = await Promise.all([run(env, "cli", ["config", "export", "studio", "--json"]), readMcp(env)]);
+  assert.ok(isDeepStrictEqual(api, parse(cli)), "CLI and owner API exports disagree");
+  assert.ok(isDeepStrictEqual(api, mcp), "MCP and owner API exports disagree");
+  assert.ok(api.config.schema === "archway.connections.config.v1" && api.config.schema_version === "1");
+  const digest = computeConnectionsConfigV1Hash(api.config.resources);
+  assert.ok(api.content_sha256 === digest && api.config.content_sha256 === digest && api.revision === "sha256:" + digest,
+    "Saved config revision does not describe the exported settings");
+  verifySettings(api.config.resources, phase);
+  return api.revision;
+}

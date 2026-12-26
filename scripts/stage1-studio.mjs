@@ -7,6 +7,7 @@ import test from "node:test";
 import { createStorefront } from "./stage1-pixel.mjs";
 import { runDueRetlSyncs } from "../packages/server/src/retl/scheduler.ts";
 import { startFixture } from "./stage1-fixtures.mjs";
+import { verifySurfaces } from "./stage1-surfaces.mjs";
 
 const tools = createRequire(resolve(process.env.PLAYWRIGHT_DIR ?? ".", "package.json"));
 const { chromium, firefox } = tools("playwright-core");
@@ -84,6 +85,8 @@ test("Stage 1 in Studio", { timeout: 240_000 }, async t => {
     await screenshot(page, "01-source");
     const websiteProfile = await website(t, page, browser, source, fixture);
     await warehouse(t, page, fixture, websiteProfile);
+    await verifySurfaces(fixture, "paused");
+    t.diagnostic("Owner API, built CLI and MCP stdio agreed with Studio on both paused syncs and their schedules.");
     assert.deepEqual(errors, []);
     if (output) await writeReceipts(fixture.vendor);
   } catch (err) {
@@ -219,6 +222,7 @@ async function website(t, page, browser, source, fixture) {
   await page.reload();
   await visible(page, "Segment owns test delivery");
   assert.equal(await page.getByText("Disabled", { exact: true }).count(), 2);
+  const initialConfig = await verifySurfaces(fixture, "setup");
   assert.equal((await shop.track("product_view")).results.length, 0);
   await shop.consent("marketing");
   await shop.identify("web-1", "shopper@example.test");
@@ -245,6 +249,7 @@ async function website(t, page, browser, source, fixture) {
   await visible(page, "Klaviyo owns test delivery");
   await page.reload();
   await visible(page, "Klaviyo owns test delivery");
+  assert.notEqual(await verifySurfaces(fixture, "direct"), initialConfig);
   await drain();
   assert.equal(requests.length, beforeSwitch);
   await vendor.check("Switch without backfill", [], ["web-1", "web-2"]);
@@ -406,6 +411,8 @@ async function website(t, page, browser, source, fixture) {
   await page.reload();
   await visible(page, "Segment owns test delivery");
   await page.setViewportSize(desktop);
+  assert.equal(await verifySurfaces(fixture, "rollback"), initialConfig);
+  t.diagnostic("Studio, owner API, built CLI and MCP stdio agreed on all five switches. Rollback restored the original configuration digest.");
   await drain();
   assert.equal(requests.length, beforeWithdrawal);
   const fresh = await createStorefront({ browser, apiBaseUrl, writeKey: source.write_key });
