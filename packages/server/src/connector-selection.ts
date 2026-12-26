@@ -1,5 +1,5 @@
 import { googleAdsDataManagerAdapter as google, segmentConfig } from "@archwayai/connections-destinations";
-import { failAll, MissingCredentials } from "@archwayai/connections-sdk";
+import { MissingCredentials } from "@archwayai/connections-sdk";
 import type { CredentialRequest, MappedItem } from "@archwayai/connections-sdk";
 import { z } from "zod";
 import type { Deps } from "./deps.ts";
@@ -88,14 +88,14 @@ export function withDataManagerSelection(
     ...google,
     async send(items, ctx) {
       const binding = leases.get(ctx.credentials);
-      try {
-        if (binding && authorized(binding.request, await binding.lease.readGrant(ctx.signal), ctx.config, items)) {
-          return google.send(items, ctx);
+      return google.send(items, ctx, async () => {
+        try {
+          if (binding && authorized(binding.request, await binding.lease.readGrant(ctx.signal), ctx.config, items)) return;
+        } catch {
+          return { status: 503, code: "UNAVAILABLE", message: "Google Ads grant lookup unavailable" };
         }
-      } catch {
-        return { http: [], outcomes: failAll(items.length, { status: 503, code: "UNAVAILABLE", message: "Google Ads grant lookup unavailable" }) };
-      }
-      return { http: [], outcomes: failAll(items.length, { status: 403, code: "PERMISSION_DENIED", message: "Google Ads selection requires authorization" }) };
+        return { status: 403, code: "PERMISSION_DENIED", message: "Google Ads selection requires authorization" };
+      });
     },
   };
   return {

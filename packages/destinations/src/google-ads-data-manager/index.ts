@@ -255,8 +255,15 @@ const eventIndex = (field: string | undefined): number | undefined => {
 };
 
 // ---- Send -------------------------------------------------------------------------------------------------------------------------------
-async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<GoogleAdsDataManagerConfig>["send"]>[1]): Promise<SendResult> {
+async function send(
+  items: MappedItem[],
+  ctx: Parameters<DestinationAdapter<GoogleAdsDataManagerConfig>["send"]>[1],
+  checkGrant?: () => Promise<DeliveryError | undefined>,
+): Promise<SendResult> {
   const fail = (http: HttpRecord[], error: DeliveryError): SendResult => ({ http, outcomes: items.map(() => ({ ok: false as const, error })) });
+  // Keep ctx.fetch stable for OAuth cache and in-flight coalescing. A token response never proves current authority.
+  let blocked = checkGrant && await checkGrant();
+  if (blocked) return fail([], blocked);
   const auth = await accessToken(ctx);
   if (!auth.token) return fail([auth.record], auth.error!);
 
@@ -285,6 +292,8 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Goog
     },
   });
 
+  blocked = checkGrant && await checkGrant();
+  if (blocked) return fail([auth.record], blocked);
   let r = await postIngest(auth.token);
   const http: HttpRecord[] = [auth.record, r.record];
   const tokensUsed: string[] = [auth.token];
@@ -292,10 +301,14 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Goog
     // Discard any un-scrubbed upstream 401 body before retrying with a fresh OAuth token.
     r.record.responseExcerpt = "";
     invalidateAccessToken(ctx, auth.token);
+    blocked = checkGrant && await checkGrant();
+    if (blocked) return fail(http, blocked);
     const refreshed = await accessToken({ ...ctx, forceRefresh: true, staleToken: auth.token });
     http.push(refreshed.record);
     if (!refreshed.token) return fail(http, refreshed.error!);
     tokensUsed.push(refreshed.token);
+    blocked = checkGrant && await checkGrant();
+    if (blocked) return fail(http, blocked);
     r = await postIngest(refreshed.token);
     http.push(r.record);
   }
@@ -342,7 +355,7 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Goog
   return fail(http, make(code, first ? `${first.field ?? ""} ${first.description ?? ""}`.trim() : e.message ?? ""));
 }
 
-export const googleAdsDataManagerAdapter: DestinationAdapter<GoogleAdsDataManagerConfig> = {
+export const googleAdsDataManagerAdapter: DestinationAdapter<GoogleAdsDataManagerConfig> & { send: typeof send } = {
   type: "google_ads_data_manager",
   label: "Google Ads (Data Manager API)",
   category: "marketing",
