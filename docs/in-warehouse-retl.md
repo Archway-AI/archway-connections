@@ -78,6 +78,17 @@ Vendor notes:
 - Every `mirror_delete` row needs an explicit flag. True, 1, t, yes and y request removal. False, 0, f, no and n request upsert. Missing or ambiguous flags stop the whole batch before dispatch. Conflicting operations on the same eligible key also stop the batch. A missing row in a snapshot never requests deletion on its own.
 - Klaviyo mirror removal requests [permanent profile deletion](https://developers.klaviyo.com/en/reference/request_profile_deletion) by email or phone number. An external ID is invalid for this operation. An `ok` result with `deletion_requested` records submission only. Verify completion separately before considering reinsertion, which requires fresh marketing permission. Use list membership operations to remove someone from a list while keeping the profile.
 
+### Review an email change across Klaviyo test accounts
+
+Use `runKlaviyoEmailChange` in a trusted server job for one warehouse row. The generic Admin and MCP previews remain offline. This separate operation reads the provider on preview and requires an explicit apply. Supply the workspace's graph, an `update_only` Klaviyo profile spec matching `external_id` with one `email` mapping, and a fresh row with marketing consent.
+
+1. Resolve each binding server-side from the authorized workspace. Pass distinct `destinationId`, `accountId` and `runtime` values in `destinations`. Each credential needs `accounts:read` and `profiles:read`. An update also requires `profiles:write`.
+2. Omit `dryRun` to preview. The operation [verifies each test account](https://developers.klaviyo.com/en/reference/get_accounts) before sending any row values. It [looks up the external ID and proposed email separately](https://developers.klaviyo.com/en/reference/get_profiles). A missing profile stays missing. A second owner, ambiguous lookup or incomplete page prevents a write. Each result names a local destination ID and omits raw identifiers and profile values.
+3. After operator approval, pass each approved destination's `review_digest` back as its `reviewDigest` and set `dryRun: false`. A digest detects changes to the binding, profile ID or old and new addresses. It confers no permission. Recheck authorization and load current consent before applying.
+4. The operation repeats the reads and [updates only the reviewed profile's email by profile ID](https://developers.klaviyo.com/en/reference/update_profile). It checks the saved email on the same profile by external ID before reporting success. If the readback disagrees, reconcile the account before continuing. It never creates or merges a profile. Repeating a completed change reports `unchanged`.
+
+The lookups and update are separate requests. A competing edit can still occur after the final read. Inspect a rejected write such as HTTP 409 or an uncertain transport result in that account before retrying. Review again against current data. Other accounts settle independently.
+
 ## Admin routes
 
 | Route | Body | Result |

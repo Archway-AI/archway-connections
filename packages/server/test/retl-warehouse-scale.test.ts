@@ -8,7 +8,7 @@ import type { SchemaGraph, WarehouseQuery } from "@archwayai/connections-cdp";
 import { Hono } from "hono";
 import pg from "pg";
 import type { Deps } from "../src/deps.ts";
-import { ObjectActionError, runObjectActions } from "../src/retl/object-actions.ts";
+import { ObjectActionError, runKlaviyoEmailChange, runObjectActions } from "../src/retl/object-actions.ts";
 import type { ObjectActionRuntime } from "../src/retl/object-actions.ts";
 import { WarehouseSafeError } from "../src/warehouses/common.ts";
 import {
@@ -730,6 +730,153 @@ function vendorReply(request: RequestRecord): Reply {
   }
   throw new Error(`unexpected vendor request ${request.method} ${request.path}`);
 }
+
+describe("Klaviyo email changes across accounts", () => {
+  const input = {
+    graph: crmGraph,
+    spec: {
+      model: "crm_contacts", target: "klaviyo_profile", sync_mode: "update_only",
+      match_key: { source_column: "external_id", target_field: "external_id" },
+      field_mappings: [{ source_column: "email", target_field: "email" }], consent: { column: "consent" },
+    },
+    row: { external_id: "stable-source-id", email: "new+vip@example.test", consent: "marketing" },
+  };
+  function account() {
+    const owner = { id: "01SAME", external_id: input.row.external_id, email: "old@example.test" };
+    const profiles = [owner];
+    const accountInfo = { type: "account", id: randomUUID().replaceAll("-", ""), attributes: { test_account: true } };
+    const writes: unknown[] = [];
+    let reads = 0;
+    const runtime: ObjectActionRuntime = {
+      credentials: { token: "synthetic-key" },
+      fetch: async (url, init) => {
+        const target = new URL(String(url));
+        if (init?.method === "GET") {
+          reads++;
+          if (target.pathname === "/api/accounts") return Response.json({ data: [accountInfo] });
+          const filter = target.searchParams.get("filter");
+          const parsed = /^equals\((external_id|email),"([^"]+)"\)$/.exec(filter ?? "");
+          if (!parsed || target.pathname !== "/api/profiles/") return new Response(null, { status: 400 });
+          const matches = profiles.filter(p => (parsed[1] === "email" ? p.email : p.external_id) === parsed[2]);
+          return Response.json({ data: matches.map(({ id, ...attributes }) => ({ type: "profile", id, attributes })) });
+        }
+        const body = JSON.parse(String(init?.body));
+        writes.push({ method: init?.method, path: target.pathname, body });
+        owner.email = body.data.attributes.email;
+        return Response.json({ data: { type: "profile", id: owner.id } });
+      },
+    };
+    return { binding: { destinationId: randomUUID(), accountId: accountInfo.id, runtime }, accountInfo, profiles, owner, writes, reads: () => reads };
+  }
+
+  it("reviews independently and PATCHes only the reviewed profile, preserving an email owned by someone else", async () => {
+    const conflict = account();
+    const other = { id: "01OTHER", external_id: "another-id", email: input.row.email };
+    conflict.profiles.push(other);
+    const eligible = account();
+    const destinations = [conflict.binding, eligible.binding];
+    const offline = await runObjectActions({ ...input, rows: [input.row], runtime: eligible.binding.runtime, dryRun: true });
+    assert.equal(offline.totals.planned, 1);
+    assert.equal(eligible.reads(), 0);
+    const preview = await runKlaviyoEmailChange({ ...input, destinations });
+    assert.deepEqual(preview.map(r => [r.destination_id, r.status, r.reason]), [
+      [conflict.binding.destinationId, "blocked", "email_owned_by_another_profile"],
+      [eligible.binding.destinationId, "planned", undefined],
+    ]);
+    assert.equal(preview[0]!.review_digest, undefined);
+    assert.match(preview[1]!.review_digest!, /^[a-f0-9]{64}$/);
+    assert.equal(conflict.writes.length + eligible.writes.length, 0);
+    const requests = destinations.map((binding, index) => ({ ...binding, reviewDigest: preview[index]!.review_digest }));
+    const apply = () => runKlaviyoEmailChange({ ...input, destinations: requests, dryRun: false });
+    const result = await apply();
+    assert.deepEqual(result.map(r => [r.status, r.reason]), [["blocked", "review_required"], ["ok", undefined]]);
+    assert.equal(conflict.writes.length, 0);
+    assert.equal(conflict.owner.email, "old@example.test");
+    assert.equal(other.email, input.row.email);
+    assert.equal(eligible.owner.email, input.row.email);
+    assert.equal((await apply())[1]!.reason, "unchanged");
+    assert.deepEqual(eligible.writes, [{ method: "PATCH", path: "/api/profiles/01SAME/",
+      body: { data: { type: "profile", id: "01SAME", attributes: { email: input.row.email } } } }]);
+    assert.doesNotMatch(JSON.stringify([preview, result]), /example\.test|stable-source-id|synthetic-key|01SAME|01OTHER/);
+  });
+
+  it("blocks changed bindings, stale profiles, reassigned email and lost consent after review", async () => {
+    const a = account();
+    const [plan] = await runKlaviyoEmailChange({ ...input, destinations: [a.binding] });
+    const apply = async (binding = a.binding, row = input.row) => {
+      const [outcome] = await runKlaviyoEmailChange({
+        ...input, row, destinations: [{ ...binding, reviewDigest: plan!.review_digest }], dryRun: false,
+      });
+      return outcome!.reason;
+    };
+    const reads = a.reads();
+    assert.equal(await apply(a.binding, { ...input.row, consent: "denied" }), "consent");
+    assert.equal(a.reads(), reads);
+    assert.equal(await apply({ ...a.binding, destinationId: randomUUID() }), "stale_review");
+    assert.equal(await apply(a.binding, { ...input.row, email: "other@example.test" }), "stale_review");
+    a.owner.id = "01MOVED";
+    assert.equal(await apply(), "stale_review");
+    a.owner.id = "01SAME";
+    a.owner.email = "another@example.test";
+    assert.equal(await apply(), "stale_review");
+    a.profiles.push({ id: "01OTHER", external_id: "another", email: input.row.email });
+    assert.equal(await apply(), "email_owned_by_another_profile");
+    a.profiles[1]!.external_id = input.row.external_id;
+    assert.equal(await apply(), "ambiguous_match");
+    a.profiles.length = 0;
+    assert.equal(await apply(), "not_found");
+    assert.equal(a.writes.length, 0);
+  });
+
+  it("withholds success if an acknowledged change cannot be read back on the same profile", async () => {
+    const accountA = account();
+    const transport = accountA.binding.runtime.fetch!;
+    accountA.binding.runtime = {
+      ...accountA.binding.runtime,
+      fetch: async (url, init) => init?.method === "PATCH"
+        ? Response.json({ data: { type: "profile", id: accountA.owner.id } }) : transport(url, init),
+    };
+    const [plan] = await runKlaviyoEmailChange({ ...input, destinations: [accountA.binding] });
+    const [outcome] = await runKlaviyoEmailChange({
+      ...input, dryRun: false, destinations: [{ ...accountA.binding, reviewDigest: plan!.review_digest }],
+    });
+    assert.equal(outcome!.status, "blocked");
+    assert.equal(outcome!.reason, "unconfirmed_update");
+  });
+
+  it("checks each test account before row disclosure and isolates a credential failure and a PATCH conflict", async () => {
+    const swapped = account();
+    const failing = account();
+    const race = account();
+    const clear = account();
+    const destinations = [swapped, failing, race, clear].map(a => a.binding);
+    const preview = await runKlaviyoEmailChange({ ...input, destinations });
+    const before = swapped.reads();
+    swapped.accountInfo.id = "DifferentAccount";
+    failing.binding.runtime = { ...failing.binding.runtime, fetch: async () => new Response(null, { status: 401 }) };
+    const raceTransport = race.binding.runtime.fetch!;
+    race.binding.runtime = {
+      ...race.binding.runtime,
+      fetch: async (url, init) => init?.method === "PATCH"
+        ? new Response(null, { status: 409 }) : raceTransport(url, init),
+    };
+    const result = await runKlaviyoEmailChange({
+      ...input, dryRun: false,
+      destinations: destinations.map((binding, index) => ({ ...binding, reviewDigest: preview[index]!.review_digest })),
+    });
+    assert.deepEqual(result.map(r => [r.status, r.reason]), [
+      ["blocked", "account_mismatch"], ["reauth", "http_401"], ["rejected", "http_409"], ["ok", undefined],
+    ]);
+    assert.equal(swapped.reads(), before + 1);
+    assert.deepEqual([swapped, failing, race, clear].map(a => a.writes.length), [0, 0, 0, 1]);
+    swapped.accountInfo.id = swapped.binding.accountId;
+    swapped.accountInfo.attributes.test_account = false;
+    const [blocked] = await runKlaviyoEmailChange({ ...input, destinations: [swapped.binding] });
+    assert.equal(blocked!.reason, "account_mismatch");
+    assert.equal(swapped.reads(), before + 2);
+    assert.doesNotMatch(JSON.stringify(result), /DifferentAccount|example\.test|synthetic-key/);
+  });
+});
 
 describe("CRM direct object actions", () => {
   const runtime = (extra: Partial<ObjectActionRuntime> = {}): ObjectActionRuntime => ({
