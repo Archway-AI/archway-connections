@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { EXTERNAL_WAREHOUSE_KINDS } from "@archwayai/connections-cdp";
-import { ConsentScope, EventName, parseEvent, satisfies } from "@archwayai/connections-spec";
+import { ConsentScope, EventName, Identity, parseEvent, satisfies } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
 import { MissingCredentials, validateReadOnlySql } from "@archwayai/connections-sdk";
 import { chQuery, clickhouseUrlProblem } from "@archwayai/connections-destinations";
@@ -286,6 +286,16 @@ export function projectRetlRows(rawRows: Record<string, unknown>[], sync: RetlSy
     ));
     rows.forEach((row, i) => {
       if (projected.has(row.rowKey)) throw new RetlSafeError("Reverse ETL query returned duplicate primary key values");
+      if (testOnly) {
+        const rawId = ownCell(rawRows[offset + i]!, sync.columnMapping.user_id ?? sync.primaryKeyColumn);
+        const identity = Identity.safeParse(row.identity);
+        if (!identity.success || !identity.data.user_id || identity.data.user_id !== String(rawId) ||
+            (typeof rawId === "number" && !Number.isSafeInteger(rawId))) {
+          throw new RetlSafeError("Use a stable customer ID that is valid as a Klaviyo external ID.");
+        }
+        // Hash the complete row for change detection, but never let a bad profile field reject a withdrawal.
+        if (row.effectiveConsentScope !== "marketing") row.traits = {};
+      }
       projected.set(row.rowKey, { ...row, rowHash: hashes[i]! });
     });
   }
