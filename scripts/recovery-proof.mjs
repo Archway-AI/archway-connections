@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { promisify } from "node:util";
 import test from "node:test";
+import { httpError, request } from "@archwayai/connections-sdk";
 import { createTestApp, evt, fakeAdapter, seedWorkspace } from "../packages/server/test/helpers.ts";
 import { runWorkerOnce } from "../packages/server/src/worker.ts";
 
@@ -92,4 +95,152 @@ test("restore one writer and retry only the throttled and corrected records", as
   assert.ok([...received.values()].every(n => n === 1));
   assert.equal(batches.length, 4);
   t.diagnostic("Restored six PostgreSQL tables. Switched test credentials. One automatic retry, two corrected replays, 101 distinct synthetic receipts with no doubles.");
+});
+
+test("restore a lost HTTP acknowledgement and settle only the verified unkeyed receipt", async t => {
+  let now = Date.parse("2026-12-06T12:00:00Z");
+  const attempts = [];
+  const effects = [];
+  const receiver = createServer(async (req, res) => {
+    const account = req.url.slice(1);
+    if (req.method === "GET") {
+      const receipts = effects.filter(e => e.account === account && e.visibleAt <= now);
+      return res.end(JSON.stringify(receipts.map(({ receipt, action }) => ({ receipt, action }))));
+    }
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const key = req.headers["idempotency-key"];
+    const action = JSON.parse(body);
+    attempts.push({ account, key, action });
+    const prior = key && effects.find(e => e.account === account && e.key === key);
+    if (prior) return res.end(JSON.stringify({ receipt: prior.receipt }));
+    // Every unkeyed POST commits a new effect. Lose the acknowledgement before sending any headers.
+    effects.push({ account, key, action, receipt: "receipt-" + effects.length, visibleAt: now + 120_000 });
+  });
+  receiver.listen(0, "127.0.0.1");
+  await once(receiver, "listening");
+  t.after(() => {
+    receiver.close();
+    receiver.closeAllConnections();
+  });
+  const url = account => `http://127.0.0.1:${receiver.address().port}/${account}`;
+  const readback = async account => {
+    const res = await fetch(url(account), { redirect: "error", signal: AbortSignal.timeout(2000) });
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  const keyed = "metric_keyed";
+  const unkeyed = "increment_unkeyed";
+  async function open() {
+    const adapter = fakeAdapter("fake_marketing", "marketing", { maxBatchSize: 1, requestsPerSecond: 100 }, {
+      idempotent: item => item.eventId === keyed,
+    });
+    adapter.send = async ([item], ctx) => {
+      const metric = item.eventId === keyed;
+      const result = await request({
+        fetch: ctx.fetch, method: "POST", url: url(ctx.credentials.token),
+        headers: metric ? { "Idempotency-Key": item.eventId } : {},
+        json: metric ? "metric" : "increment", summary: {}, timeoutMs: 500,
+      });
+      const outcome = result.status === 200 ? { ok: true } : { ok: false, error: result.error ?? httpError(result) };
+      return { http: [result.record], outcomes: [outcome] };
+    };
+    const app = await createTestApp({
+      now: () => new Date(now), adapters: { fake_marketing: adapter }, fetch,
+      credentials: { get: async ({ workspaceId }) => ({ token: workspaceId }) },
+    });
+    t.after(() => app.drop());
+    return app;
+  }
+  const origin = await open();
+  async function send(slug, ids) {
+    const w = await seedWorkspace(origin, { slug, scope: "marketing", destinations: [{ name: "marketing", type: "fake_marketing" }] });
+    const result = await origin.call("POST", "/v1/batch", { key: w.writeKey, body: { batch: ids.map(event_id => evt({ event_id })) } });
+    assert.equal(result.status, 202);
+    return w;
+  }
+  const shop = await send("shop", [unkeyed, keyed]);
+  const other = await send("other", [unkeyed]);
+  const first = await runWorkerOnce(origin.deps);
+  assert.deepEqual([first.maybe_delivered, first.retried, first.delivered], [2, 1, 0]);
+  assert.equal(effects.length, 3);
+  assert.equal(attempts.length, 3);
+  const replica = await open();
+  await copyData(origin, replica);
+  const deliveries = async () => (await replica.pool.query(
+    "SELECT id, workspace_id, event_id, status, attempts FROM deliveries ORDER BY id",
+  )).rows;
+  const restored = await deliveries();
+  const uncertain = restored.find(d => d.workspace_id === shop.workspaceId && d.event_id === unkeyed);
+  const foreign = restored.find(d => d.workspace_id === other.workspaceId);
+  const pending = restored.find(d => d.workspace_id === shop.workspaceId && d.event_id === keyed);
+  assert.equal(restored.length, 3);
+  for (const row of [uncertain, foreign, pending]) {
+    assert.equal(row.attempts, 1);
+    assert.equal(row.status, row === pending ? "pending" : "maybe_delivered");
+  }
+  const history = async () => (await replica.pool.query(
+    "SELECT delivery_id, attempt, outcome, error FROM delivery_log ORDER BY id",
+  )).rows;
+  const lost = await history();
+  assert.equal(lost.length, 3);
+  for (const delivery of restored) {
+    const row = lost.find(entry => entry.delivery_id === delivery.id);
+    assert.match(row.error, /TimeoutError/);
+    assert.equal(row.attempt, 1);
+    assert.equal(row.outcome, delivery === pending ? "retry" : "maybe_delivered");
+  }
+  now += 60_000;
+  assert.deepEqual(await readback(shop.workspaceId), []);
+  const retry = await runWorkerOnce(replica.deps);
+  assert.deepEqual([retry.claimed, retry.delivered], [1, 1]);
+  const path = (workspace, destination) => `/admin/v1/workspaces/${workspace}/destinations/${destination}`;
+  const destination = path(shop.workspaceId, shop.dests.marketing);
+  const replay = await replica.call("POST", destination + "/replay", {
+    admin: true, body: { from: "2026-12-06T00:00:00Z", to: "2026-12-07T00:00:00Z", mode: "failed" },
+  });
+  assert.equal(replay.status, 200);
+  assert.equal(replay.json.requeued, 0);
+  assert.equal((await runWorkerOnce(replica.deps)).claimed, 0);
+  assert.deepEqual((await deliveries()).filter(d => d.event_id === unkeyed), restored.filter(d => d.event_id === unkeyed));
+  t.diagnostic("Three loopback POSTs committed before SDK timeouts. Restored two uncertain writes. Only the keyed metric retried while receipt lookup was empty.");
+
+  now += 60_000;
+  const receipts = await readback(shop.workspaceId);
+  assert.deepEqual(receipts.map(r => r.action).sort(), ["increment", "metric"]);
+  const verified = receipts.find(r => r.action === "increment");
+  assert.equal(verified.receipt, effects.find(e => e.account === shop.workspaceId && e.action === "increment").receipt);
+  const reason = "Verified " + verified.receipt;
+  const settle = dest => replica.call("POST", dest + "/settle-ambiguous", {
+    admin: true, body: { resolution: "delivered", delivery_ids: [uncertain.id], reason },
+  });
+  assert.equal((await settle(path(other.workspaceId, shop.dests.marketing))).status, 404);
+  const wrongTenant = await settle(path(other.workspaceId, other.dests.marketing));
+  assert.equal(wrongTenant.status, 200);
+  assert.equal(wrongTenant.json.settled, 0);
+  assert.equal(wrongTenant.json.remaining_maybe_delivered, 1);
+  for (const count of [1, 0]) {
+    const result = await settle(destination);
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.json, { destination_id: shop.dests.marketing, resolution: "delivered", settled: count, remaining_maybe_delivered: 0 });
+  }
+  assert.equal((await runWorkerOnce(replica.deps)).claimed, 0);
+  const final = await deliveries();
+  assert.equal(final.length, 3);
+  assert.deepEqual(final.find(d => d.id === pending.id), { ...pending, status: "delivered", attempts: 2 });
+  assert.deepEqual(final.find(d => d.id === uncertain.id), { ...uncertain, status: "delivered" });
+  assert.deepEqual(final.find(d => d.id === foreign.id), foreign);
+  assert.deepEqual(await history(), [
+    ...lost,
+    { delivery_id: pending.id, attempt: 2, outcome: "delivered", error: null },
+    { delivery_id: uncertain.id, attempt: 1, outcome: "delivered", error: reason },
+  ]);
+  const metric = { account: shop.workspaceId, key: keyed, action: "metric" };
+  assert.deepEqual(attempts.filter(a => a.action === "metric"), [metric, metric]);
+  for (const account of [shop.workspaceId, other.workspaceId]) {
+    assert.deepEqual(attempts.filter(a => a.account === account && a.action === "increment"), [{ account, key: undefined, action: "increment" }]);
+  }
+  assert.equal(attempts.length, 4);
+  assert.equal(effects.length, 3);
+  t.diagnostic("Four attempts, three effects. Delayed readback verified one unkeyed receipt. Settlement logged once. The other workspace retained its uncertain delivery.");
 });
