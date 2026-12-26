@@ -19,6 +19,7 @@ import { defaultsFor, storeAndRouteBatchIn } from "../ingest.ts";
 import { errorLabel } from "../safe-error.ts";
 import { validateWarehouseSql, WarehouseSafeError } from "../warehouses/common.ts";
 import { queryWarehouseConnection } from "../warehouses/connections.ts";
+import { isIsolatedTestWorkspace } from "../test-workspace.ts";
 
 export const DEFAULT_RETL_MAX_ROWS = 10_000;
 const INGEST_CHUNK_SIZE = 100;
@@ -272,14 +273,55 @@ function projectRow(row: Record<string, unknown>, sync: RetlSyncRow): Omit<Proje
 
 type SyncState = Map<string, typeof retlSyncState.$inferSelect>;
 
+function boundRowHash(fingerprint: string, contentHash: string) {
+  return `${fingerprint}:${contentHash}`;
+}
+
+function boundFingerprint(rowHash: string) {
+  return rowHash.split(":", 1)[0]!;
+}
+
+function withdrawalsFromRejectedSnapshot(rawRows: Record<string, unknown>[], sync: RetlSyncRow, existing: SyncState) {
+  const { primaryKeyColumn } = sync;
+  const { user_id = primaryKeyColumn, consent_scope, email, first_name } = sync.columnMapping;
+  if (!consent_scope || !email) return [];
+  const keyByCustomer = new Map<string, string>();
+  for (const prior of existing.values()) {
+    if (prior.lastConsentScope === "marketing" && prior.lastIdentity.user_id) {
+      keyByCustomer.set(prior.lastIdentity.user_id, prior.rowKey);
+    }
+  }
+  const withdrawals = new Map<string, Record<string, unknown>>();
+  for (const raw of rawRows) {
+    if (!Object.hasOwn(raw, consent_scope)) continue;
+    const scope = asString(raw[consent_scope])?.toLowerCase();
+    if (scope === "marketing") continue;
+    const key = asString(ownCell(raw, primaryKeyColumn));
+    const customer = asString(ownCell(raw, user_id));
+    for (const originalKey of new Set([key, customer && keyByCustomer.get(customer)])) {
+      if (!originalKey) continue;
+      const prior = existing.get(originalKey);
+      if (prior?.lastConsentScope !== "marketing" || !prior.lastIdentity.user_id) continue;
+      const earlier = withdrawals.get(originalKey);
+      if (earlier && (earlier[consent_scope] === "denied" || scope === "analytics")) continue;
+      withdrawals.set(originalKey, {
+        [email]: ownCell(raw, email) ?? null,
+        ...(first_name && { [first_name]: ownCell(raw, first_name) ?? null }),
+        [primaryKeyColumn]: originalKey,
+        [user_id]: prior.lastIdentity.user_id,
+        [consent_scope]: scope,
+      });
+    }
+  }
+  return [...withdrawals.values()];
+}
+
 export function projectRetlRows(rawRows: Record<string, unknown>[], sync: RetlSyncRow, testOnly: boolean, existing?: SyncState) {
   const matchColumn = sync.columnMapping.user_id ?? sync.primaryKeyColumn;
   const separateMatch = testOnly && matchColumn !== sync.primaryKeyColumn;
   const owners = new Map<string, string>();
   if (separateMatch && existing) {
-    // Only separate matches store a stable fingerprint beside the content hash. A held
-    // row keeps its binding without retaining a raw customer ID in lastIdentity.
-    for (const entry of existing.values()) owners.set(entry.rowHash.split(":")[0]!, entry.rowKey);
+    for (const entry of existing.values()) owners.set(boundFingerprint(entry.rowHash), entry.rowKey);
   }
   if (testOnly) {
     const { email, consent_scope, first_name } = sync.columnMapping;
@@ -309,13 +351,12 @@ export function projectRetlRows(rawRows: Record<string, unknown>[], sync: RetlSy
           const fingerprint = sha256(canonicalJson([sync.workspaceId, sync.name, identity.data.user_id]));
           const owner = owners.get(fingerprint);
           const previous = existing?.get(row.rowKey);
-          if ((owner && owner !== row.rowKey) || (previous && !previous.rowHash.startsWith(fingerprint + ":"))) {
+          if ((owner && owner !== row.rowKey) || (previous && boundFingerprint(previous.rowHash) !== fingerprint)) {
             throw new RetlSafeError("Each warehouse key must match one unique, stable Klaviyo external ID.");
           }
           owners.set(fingerprint, row.rowKey);
-          rowHash = fingerprint + ":" + rowHash;
+          rowHash = boundRowHash(fingerprint, rowHash);
         }
-        // Hash the complete row for change detection, but never let a bad profile field reject a withdrawal.
         if (row.effectiveConsentScope !== "marketing") {
           row.traits = {};
           row.storedIdentity = {};
@@ -328,12 +369,11 @@ export function projectRetlRows(rawRows: Record<string, unknown>[], sync: RetlSy
 }
 
 export async function checkTestWarehouse(deps: Deps, workspaceId: string, sourceId?: string) {
-  const [production] = await deps.db.select({ id: sources.id }).from(sources)
-    .where(and(eq(sources.workspaceId, workspaceId), eq(sources.environment, "production"))).limit(1);
-  if (production || !deps.adapters.klaviyo) throw new RetlSafeError("Use an isolated test workspace with Klaviyo available.");
-  const routes = (await deps.db.select().from(destinations).where(and(
-    eq(destinations.workspaceId, workspaceId), eq(destinations.enabled, true),
-  ))).filter(d => !d.eventFilter.source_ids || (sourceId && d.eventFilter.source_ids.includes(sourceId)));
+  const all = await deps.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId));
+  if (!deps.adapters.klaviyo || !await isIsolatedTestWorkspace(deps, workspaceId, all)) {
+    throw new RetlSafeError("Use an isolated test workspace with Klaviyo available.");
+  }
+  const routes = all.filter(d => d.enabled && (!d.eventFilter.source_ids || (sourceId && d.eventFilter.source_ids.includes(sourceId))));
   if (!sourceId && !routes.length) return;
   const [direct] = routes;
   if (!sourceId || routes.length !== 1 || !direct || direct.type !== "klaviyo" || !direct.testMode ||
@@ -480,27 +520,9 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
       projected = projectRetlRows(rawRows, activeSync, testOnly, existing);
     } catch (error) {
       if (!testOnly || dryRun || !(error instanceof RetlSafeError)) throw error;
-      // Never redirect a pending withdrawal to a new identity. Process only known
-      // grants through the ordinary consent gate, then report the rejected snapshot.
-      const { primaryKeyColumn, columnMapping } = activeSync;
-      const withdrawals = new Map<string, Record<string, unknown>>();
-      for (const raw of rawRows) {
-        const key = asString(ownCell(raw, primaryKeyColumn));
-        if (!key) continue;
-        const prior = existing.get(key);
-        if (prior?.lastConsentScope !== "marketing" || !prior.lastIdentity.user_id) continue;
-        const scopeColumn = columnMapping.consent_scope;
-        if (!scopeColumn || !Object.hasOwn(raw, scopeColumn) || asString(raw[scopeColumn])?.toLowerCase() === "marketing") continue;
-        const earlier = withdrawals.get(key);
-        if (earlier) {
-          const oldScope = asString(earlier[scopeColumn])?.toLowerCase();
-          const newScope = asString(raw[scopeColumn])?.toLowerCase();
-          if (oldScope === "denied" || newScope === "analytics") continue;
-        }
-        withdrawals.set(key, { ...raw, [columnMapping.user_id ?? primaryKeyColumn]: prior.lastIdentity.user_id });
-      }
-      if (!withdrawals.size) throw error;
-      projected = projectRetlRows([...withdrawals.values()], activeSync, true, existing);
+      const withdrawals = withdrawalsFromRejectedSnapshot(rawRows, activeSync, existing);
+      if (!withdrawals.length) throw error;
+      projected = projectRetlRows(withdrawals, activeSync, true, existing);
       projectionError = error;
     }
 

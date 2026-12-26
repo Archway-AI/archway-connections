@@ -27,6 +27,7 @@ import type { StoredTrackingPlanRow } from "./contracts/plans.ts";
 import { groupLockKeys, poisonIdentityFromRaw } from "./cdp/idr.ts";
 import type { PoisonIdentity } from "./cdp/idr.ts";
 import { triggerRealtimeAfterIngest } from "./cdp/realtime-evaluator.ts";
+import { isIsolatedTestWorkspace } from "./test-workspace.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TIMELY_BROWSER_BEFORE_MS = 24 * 3600_000;
@@ -956,6 +957,14 @@ async function storePreparedBatch(
 
   const { tombstones, withdrawals, dests, hasActiveEngine, serverEventIds, serverOrderIds, serverCheckoutIds, resolvedProfileIds, enrichmentPersonKeys } =
     await loadPostLockReadBundle(tx, source.workspaceId, items, opts.dests, cdpTwoPhase, extraPersonKeys);
+
+  if (source.kind === "pixel" && dests.some(d =>
+    d.eventFilter.rehearsal === "website" && d.eventFilter.source_ids?.includes(source.id)) &&
+    (source.environment !== "test" || !await isIsolatedTestWorkspace(tx, source.workspaceId, dests))) {
+    return items.map(({ values }) => ({
+      event_id: values.eventId, status: "rejected", issues: [{ path: "source", message: "Use an isolated test workspace." }],
+    }));
+  }
 
   if (cdpTwoPhase) {
     // If late browser-purchase enrichment matched an existing server purchase or refund carrying person keys not yet

@@ -9,6 +9,7 @@ import { deliveries, deliveryLog, destinations, events, sources, workspaces } fr
 import { inTransaction, nowOf, type Deps } from "../deps.ts";
 import { hasActiveEngineSource, planDelivery, storedEvent, type DestinationRow } from "../router.ts";
 import { sha256Hex } from "../secrets.ts";
+import { isIsolatedTestWorkspace } from "../test-workspace.ts";
 
 type Target = keyof typeof SEGMENT_TARGETS;
 export const Handoff = z.strictObject({
@@ -57,21 +58,26 @@ function singleSource(d: Route): string {
   return ids[0]!;
 }
 
-async function validateRoutes(tx: Deps, workspaceId: string) {
+async function validateRoutes(tx: Deps, workspaceId: string, previous: readonly Route[]) {
   const rows = await tx.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId));
   if (!rows.some(d => d.type === "segment" || d.eventFilter.rehearsal)) return;
   const eligible = await tx.db.select({ id: sources.id }).from(sources).where(and(
     eq(sources.workspaceId, workspaceId), inArray(sources.kind, ["http", "pixel"]),
   ));
-  validateRouteOwnership(rows, new Set(eligible.map(s => s.id)));
+  validateRouteOwnership(rows, new Set(eligible.map(s => s.id)), previous);
 }
 
-export function validateRouteOwnership(rows: readonly Route[], eligible: ReadonlySet<string>) {
-  // Rehearsals are isolated even if a later admin edit adds a catch-all destination.
-  for (const test of rows.filter(d => d.eventFilter.rehearsal)) {
-    const source = singleSource(test);
-    if (!test.testMode || rows.some(d => d.enabled && !d.testMode &&
-      (!d.eventFilter.source_ids || d.eventFilter.source_ids.includes(source)))) conflict("test_route_required");
+export function validateRouteOwnership(rows: readonly Route[], eligible: ReadonlySet<string>, previous: readonly Route[] = []) {
+  const rehearsals = rows.filter(d => d.eventFilter.rehearsal);
+  if (rehearsals.length) {
+    const existing = previous.some(d => d.eventFilter.rehearsal);
+    for (const route of rows) {
+      if (route.eventFilter.rehearsal) singleSource(route);
+      if (route.testMode) continue;
+      const unchangedDuringRecovery = existing && !route.eventFilter.rehearsal &&
+        previous.some(before => before.id === route.id && isDeepStrictEqual(before, route));
+      if (!unchangedDuringRecovery) conflict("test_route_required");
+    }
   }
   const relays = rows.filter(d => d.type === "segment");
   if (!relays.length) return;
@@ -106,16 +112,13 @@ export function changeDestinations<T>(deps: Deps, workspaceId: string, change: (
     const current = await tx.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId))
       .orderBy(destinations.id).for("no key update");
     const result = await change(tx, current);
-    await validateRoutes(tx, workspaceId);
+    await validateRoutes(tx, workspaceId, current);
     return result;
   }));
 }
 
-// Withdrawals affect the whole workspace, even when the two routes are source-bound.
-export async function requireWebsiteTestWorkspace(tx: Deps, workspaceId: string) {
-  const [live] = await tx.db.select({ id: sources.id }).from(sources)
-    .where(and(eq(sources.workspaceId, workspaceId), eq(sources.environment, "production"))).limit(1);
-  if (live) conflict("website_test_workspace_required");
+export async function requireWebsiteTestWorkspace(tx: Deps, workspaceId: string, routes: readonly Route[]) {
+  if (!await isIsolatedTestWorkspace(tx, workspaceId, routes)) conflict("website_test_workspace_required");
 }
 
 async function lockSource(tx: Deps, d: DestinationRow) {
@@ -191,7 +194,7 @@ export async function handoffWithinChange(
       singleSource(relay) !== singleSource(direct) || relay.testMode !== direct.testMode) conflict("invalid_handoff_pair");
   const config = segmentConfig.parse(relay.config);
   const toDirect = input.to === "direct";
-  if (toDirect && relay.eventFilter.rehearsal === "website") await requireWebsiteTestWorkspace(tx, workspaceId);
+  if (toDirect && relay.eventFilter.rehearsal === "website") await requireWebsiteTestWorkspace(tx, workspaceId, rows);
   const prior = direct.eventFilter.handoff;
   if (toDirect ? !relay.enabled || !config.targets.includes(input.target) || direct.enabled
     : !direct.enabled || prior?.relay !== relay.id || prior.target !== input.target) conflict("invalid_handoff_state");

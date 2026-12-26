@@ -51,7 +51,6 @@ export async function checkWebsiteSourceChange(
   const production = environment === "production";
   const changesPixelPolicy = id && (environment === "preview" || default_consent_scope === "marketing");
   if (!production && !changesPixelPolicy) return;
-  // Serialize with changeDestinations before reading the current rehearsal bindings.
   await tx.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, workspaceId)).for("no key update");
   const rehearsals = await tx.select({ filter: destinations.eventFilter }).from(destinations).where(and(
     eq(destinations.workspaceId, workspaceId), sql`${destinations.eventFilter}->>'rehearsal' = 'website'`,
@@ -124,7 +123,7 @@ export function websiteMigration(deps: Deps, workspaceId: string, input: z.infer
     if (!pair.length && input.action === "inspect") return { state: "empty" };
 
     if (input.action === "review" || input.action === "setup") {
-      await requireWebsiteTestWorkspace(tx, workspaceId);
+      await requireWebsiteTestWorkspace(tx, workspaceId, rows);
       const mappings = mappingsFor(input.manifest.subscriptions.filter(s => s.enabled).map(s => actions[s.trigger].event));
       const routes = testRoutes(workspaceId, sourceId, mappings, now);
       const revision = sha256Hex(JSON.stringify([workspaceId, sourceId, source, mappings, routes[1].config, routes[1].eventFilter, routes[0].config]));
@@ -145,7 +144,6 @@ export function websiteMigration(deps: Deps, workspaceId: string, input: z.infer
     const mappings = mappingsFor(direct.eventFilter.include ?? []);
     if (!mappings.some(m => m.enabled) || mappings.some(m => m.enabled && !m.action)) conflict("website_route_conflict");
     const [relayRoute, directRoute] = testRoutes(workspaceId, sourceId, mappings, now);
-    // A pre-Actions rehearsal must return to its original Segment target on rollback.
     const legacy = input.action !== "setup" && isDeepStrictEqual(segment.config, legacyRelayConfig);
     assertRoute(segment, legacy ? { ...relayRoute, config: legacyRelayConfig } : relayRoute);
     assertRoute(direct, directRoute);
