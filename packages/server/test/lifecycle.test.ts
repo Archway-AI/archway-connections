@@ -132,6 +132,28 @@ describe("erasure", () => {
     assert.ok(seen[0]!.some((k) => k.startsWith("em:")) && !seen[0]!.join(" ").includes("example.com"));
   });
 
+  it("keeps an absent sink pending until it confirms the original event scope", async () => {
+    await seedTwo();
+    const attempts: Parameters<ErasureSink["erase"]>[0][] = [];
+    const sink: ErasureSink = { name: "archive", async erase(input) {
+      attempts.push(input);
+      if (attempts.length === 1) throw new Error("unreachable");
+    } };
+    const erase = (...sinks: ErasureSink[]) => erasePerson({ ...t.deps, erasureSinks: sinks }, w.workspaceId, person);
+    assert.equal((await erase(sink)).status, "partial");
+    assert.equal((await erase()).status, "partial");
+    const other = await erase({ name: "other", async erase() {} });
+    assert.equal(other.status, "partial");
+    assert.deepEqual(other.sinks.archive, { ok: false, error: "erasure_sink_not_configured" });
+    const result = await erase(sink);
+    assert.equal(result.status, "completed");
+    assert.equal(result.events_deleted, 0);
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0]!.eventIds.length, 1);
+    assert.deepEqual(attempts[1], attempts[0]);
+    assert.equal((await t.pool.query("select * from privacy_erasure_pending_sinks")).rowCount, 0);
+  });
+
   it("is an admin endpoint: refuses an empty subject, erases, and lists receipts without identifiers", async () => {
     await seedTwo();
     assert.equal((await t.call("POST", `/admin/v1/workspaces/${w.slug}/erasures`, { admin: true, body: {} })).status, 400);

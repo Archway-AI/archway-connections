@@ -545,6 +545,11 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
   }
   const now = nowOf(deps);
   const requestId = reference?.slice(0, 200) ?? `erasure:${now.toISOString()}`;
+  const configuredSinks = [...(deps.erasureSinks ?? [])];
+  const sinkNames = new Set(configuredSinks.map(sink => sink.name));
+  if (sinkNames.size !== configuredSinks.length || [...sinkNames].some(name => !name.trim())) {
+    throw new Error("Erasure sinks need distinct, non-empty names");
+  }
   const pendingScopeHash = o.pendingSinkKey ? hashKey(`pending_scope:${workspaceId}:${o.pendingSinkKey}`) : undefined;
   const directEventSetSeed = [...new Set([
     ...extraEventTargets.map((t) => t.insertId ?? t.eventId),
@@ -808,6 +813,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       }
     };
     for (const t of extraEventTargets) addTarget(t, false);
+    // A deployment can temporarily remove a sink. Its earlier work must survive that change.
+    const pendingSinks = new Set(sinkNames);
     const pendingWarehouseSet = new Set<string>();
     const loadedPendingHashes = new Set<string>();
     if (lookupHashes.length > 0) {
@@ -824,7 +831,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         seenCiphertexts.add(ciphertext);
         const decoded = JSON.parse(
           unseal(ciphertext, deps.secretKey, { previousSecretKeys: deps.previousSecretKeys }),
-        ) as { keys?: string[]; browserKeys?: string[]; allowedKeys?: string[]; eventIds?: string[]; orderIds?: string[]; eventTargets?: WarehouseEventTarget[]; pendingWarehouses?: string[] };
+        ) as { keys?: string[]; browserKeys?: string[]; allowedKeys?: string[]; eventIds?: string[]; orderIds?: string[]; eventTargets?: WarehouseEventTarget[]; pendingWarehouses?: string[]; pendingSinks?: string[] };
         for (const k of decoded.keys ?? []) pendingKeySet.add(k);
         for (const bk of decoded.browserKeys ?? []) if (typeof bk === "string" && bk.startsWith("iid:")) pendingBrowserKeySet.add(bk);
         for (const ak of decoded.allowedKeys ?? []) if (typeof ak === "string" && ak.length > 0) pendingAllowedKeySet.add(ak);
@@ -837,6 +844,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         for (const oid of decoded.orderIds ?? []) if (typeof oid === "string" && oid.length > 0) pendingOrderIdSet.add(oid);
         for (const t of decoded.eventTargets ?? []) if (t && typeof t.eventId === "string" && t.eventId.length > 0) addTarget(t, true);
         for (const wh of decoded.pendingWarehouses ?? []) pendingWarehouseSet.add(wh);
+        for (const name of decoded.pendingSinks ?? []) pendingSinks.add(name);
       }
     }
     const allExpandedKeys = [...pendingKeySet];
@@ -1102,19 +1110,17 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
             ON CONFLICT (workspace_id, person_key_hash) DO NOTHING`,
       );
     }
-    if (pendingSinkHashes.length > 0 && ((deps.erasureSinks?.length ?? 0) > 0 || allPendingWarehouses.length > 0)) {
-      sealedPayload = seal(
-        JSON.stringify({
-          keys: finalExpandedKeys,
-          ...(finalBrowserKeys.length > 0 ? { browserKeys: finalBrowserKeys } : {}),
-          ...(finalAllowedExtraKeys.length > 0 ? { allowedKeys: finalAllowedExtraKeys } : {}),
-          eventIds: finalEventIds,
-          ...(finalOrderIds.length > 0 ? { orderIds: finalOrderIds } : {}),
-          ...(finalEventTargets.length > 0 ? { eventTargets: finalEventTargets } : {}),
-          ...(allPendingWarehouses.length > 0 ? { pendingWarehouses: allPendingWarehouses } : {}),
-        }),
-        deps.secretKey,
-      );
+    const retryScope = {
+      keys: finalExpandedKeys,
+      ...(finalBrowserKeys.length > 0 ? { browserKeys: finalBrowserKeys } : {}),
+      ...(finalAllowedExtraKeys.length > 0 ? { allowedKeys: finalAllowedExtraKeys } : {}),
+      eventIds: finalEventIds,
+      ...(finalOrderIds.length > 0 ? { orderIds: finalOrderIds } : {}),
+      ...(finalEventTargets.length > 0 ? { eventTargets: finalEventTargets } : {}),
+      ...(allPendingWarehouses.length > 0 ? { pendingWarehouses: allPendingWarehouses } : {}),
+    };
+    if (pendingSinkHashes.length > 0 && (pendingSinks.size > 0 || allPendingWarehouses.length > 0)) {
+      sealedPayload = seal(JSON.stringify({ ...retryScope, pendingSinks: [...pendingSinks] }), deps.secretKey);
       await tx.db.execute(
         sql`INSERT INTO privacy_erasure_pending_sinks (workspace_id, key_hash, encrypted_payload, updated_at)
             SELECT ${workspaceId}::uuid, h, ${sealedPayload}, ${now.toISOString()}::timestamptz
@@ -1147,6 +1153,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
         allowedExtraKeys: finalAllowedExtraKeys,
         tombstoneHashes,
         pendingSinkHashes,
+        pendingSinks,
+        retryScope,
         sealedPayload,
         warehouseDests: warehouseTargets,
         cancelled: cancelledCount,
@@ -1175,9 +1183,11 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     const label = errorLabel(e);
     return status !== undefined ? `${label} HTTP ${status}`.slice(0, 120) : label.slice(0, 120);
   };
-  const sinks: ErasureResult["sinks"] = {};
+  const sinks: ErasureResult["sinks"] = Object.fromEntries(
+    [...done.pendingSinks].map(name => [name, { ok: false, error: "erasure_sink_not_configured" }]),
+  );
   const allowedWarehouseKeys = [...new Set([...done.expandedKeys, ...done.browserKeys, ...done.allowedExtraKeys])];
-  for (const sink of deps.erasureSinks ?? []) {
+  for (const sink of configuredSinks) {
     try {
       await sink.erase({
         workspaceId,
@@ -1242,6 +1252,17 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
   if (status === "completed" && done.sealedPayload && done.pendingSinkHashes.length > 0) {
     await deps.db.execute(
       sql`DELETE FROM privacy_erasure_pending_sinks
+          WHERE workspace_id = ${workspaceId}::uuid
+            AND key_hash = ANY(${pgTextArrayTop(done.pendingSinkHashes)})
+            AND encrypted_payload = ${done.sealedPayload}`,
+    );
+  }
+  // Only still-outstanding names need to return. Fence this update exactly like completion.
+  if (status === "partial" && done.sealedPayload && configuredSinks.some(sink => sinks[sink.name]?.ok)) {
+    const pendingSinks = [...done.pendingSinks].filter(name => !sinks[name]?.ok);
+    const updated = seal(JSON.stringify({ ...done.retryScope, pendingSinks }), deps.secretKey);
+    await deps.db.execute(
+      sql`UPDATE privacy_erasure_pending_sinks SET encrypted_payload = ${updated}
           WHERE workspace_id = ${workspaceId}::uuid
             AND key_hash = ANY(${pgTextArrayTop(done.pendingSinkHashes)})
             AND encrypted_payload = ${done.sealedPayload}`,
