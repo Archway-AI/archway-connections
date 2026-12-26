@@ -8,7 +8,7 @@ The local Reverse ETL runner (`retl/runner.ts`) loads a whole model into Connect
 | `warehouses/warehouse-materialize.ts` | Mode 3. Computes an AudienceIR audience with a salted holdout inside the warehouse and emits entered and exited cohort deltas. |
 | `warehouses/redshift.ts` | Redshift Data API driver with its own SigV4 signer and the shared read-only SQL guard. |
 | `retl/object-actions.ts` | Maps rows to HubSpot, Salesforce and Klaviyo records and syncs them, behind the privacy firewall and the consent gate. |
-| `warehouses/scale-routes.ts` | `mountWarehouseScaleRoutes(admin, deps, workspaceOf)`, the admin routes below. It is not mounted in `app.ts` yet. |
+| `warehouses/scale-routes.ts` | `mountWarehouseScaleRoutes(admin, deps, workspaceOf)`, the admin routes below. The server mounts these routes in `app.ts`. |
 
 ## In-warehouse hash diff
 
@@ -38,7 +38,9 @@ A dry run executes the same steps and then rolls back, so nothing changes. If `o
 
 The model SQL goes through the same read-only guard as Reverse ETL. ClickHouse and Postgres use `validateReadOnlySql`. The HTTP warehouses use the stricter `validateWarehouseSql`. Identifiers, the sync id and the page cursor must match strict patterns before they are written into SQL. Only planner output is typed `ManagedSql`, and only `ManagedSql` reaches the write path of an executor.
 
-The model is evaluated twice per run: once to stage it and once per page to fetch the changed rows. A model that is not deterministic, for example one that uses `NOW()`, can therefore return a changed row that differs from its staged hash.
+Use deterministic SQL. The PostgreSQL executor takes a transaction-scoped advisory lock for the state table and sync ID. A competing run fails before staging. The model and payload use one repeatable-read snapshot. A single cursor fetches bounded pages, and a changed payload that no longer matches its staged hash aborts the run. A concurrent change appears in the next run. An unchanged snapshot skips the payload query. Executors without a cursor use keyset queries and require a stable source for the entire run.
+
+Use the same PostgreSQL client inside `onBatch` to enqueue local delivery intents in the same transaction. If interrupted, the next run recomputes uncommitted pages. External side effects cannot be rolled back by this transaction. Read current consent again before delivery.
 
 ## Mode 3 audience materialization
 
@@ -84,7 +86,7 @@ Vendor notes:
 
 ## Not yet wired
 
-- `app.ts` does not mount `mountWarehouseScaleRoutes`. Wave 3B does that.
+- The admin planning route only returns SQL. Enabling a schedule on a regular sync does not grant warehouse write access.
 - The cohort sync outbox does not consume `CohortDeltaBatch` yet. Until it does, do not commit a stateful materialization from a route, because the deltas would be lost.
 - Only Postgres and Redshift have write executors. Snowflake, BigQuery, Databricks and ClickHouse are plan-only until their drivers can run managed statements.
 - `scale-routes.ts` repeats the credential unsealing from `connections.ts`, because that file was out of scope. Move it there when Redshift joins `EXTERNAL_WAREHOUSE_KINDS`.

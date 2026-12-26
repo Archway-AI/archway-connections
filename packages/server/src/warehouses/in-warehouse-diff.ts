@@ -291,6 +291,9 @@ export function planInWarehouseDiff(spec: InWarehouseDiffSpec): InWarehouseDiffP
   const hashColumns = [...new Set(spec.hashColumns.map((column) => sqlIdentifier(column, "hash column")))].sort();
   const consentColumn = spec.consentColumn === undefined ? undefined : sqlIdentifier(spec.consentColumn, "consent column");
   const selectColumns = [...new Set([pk, ...hashColumns, ...(consentColumn ? [consentColumn] : [])])];
+  if (selectColumns.some(column => /^archway_(change|pk_hash|row_hash|consent_scope|source_pk_hash|source_row_hash)$/i.test(column))) {
+    throw new WarehouseSafeError("alias model columns that conflict with reserved delta fields");
+  }
 
   const state = stateTableName(dialect, spec.stateNamespace, RETL_STATE_TABLE);
   const stage = stateTableName(dialect, spec.stateNamespace, RETL_STAGE_TABLE);
@@ -319,11 +322,14 @@ export function planInWarehouseDiff(spec: InWarehouseDiffSpec): InWarehouseDiffP
       ? ` UNION ALL SELECT 'removed' AS archway_change, r.primary_key_hash AS archway_pk_hash, r.row_hash AS archway_row_hash,` +
         ` r.last_consent_scope AS archway_consent_scope FROM ${state} r WHERE r.sync_id = ${sync} AND ${unstaged("r")}`
       : "") +
-    `), archway_source AS (SELECT ${pkHash} AS archway_source_pk_hash, ${selectColumns.map((column) => `${m(column)} AS ${d.quote(column)}`).join(", ")}` +
+    `), archway_source AS (SELECT ${pkHash} AS archway_source_pk_hash, ` +
+    (dialect === "postgres" ? `${rowHash} AS archway_source_row_hash, ` : "") +
+    selectColumns.map((column) => `${m(column)} AS ${d.quote(column)}`).join(", ") +
     ` FROM ${modelSource})` +
     ` SELECT c.archway_change, c.archway_pk_hash, c.archway_row_hash, c.archway_consent_scope,` +
     ` ${selectColumns.map((column) => `src.${d.quote(column)}`).join(", ")}` +
-    ` FROM archway_changes c LEFT JOIN archway_source src ON src.archway_source_pk_hash = c.archway_pk_hash`;
+    ` FROM archway_changes c LEFT JOIN archway_source src ON src.archway_source_pk_hash = c.archway_pk_hash` +
+    (dialect === "postgres" ? " AND src.archway_source_row_hash = c.archway_row_hash" : "");
 
   return {
     dialect, syncId, syncMode, stateTable: state, stageTable: stage, selectColumns,
@@ -371,7 +377,8 @@ export interface InWarehouseExecutor {
   run(sql: ManagedSql, parameters?: readonly WarehouseParameter[]): Promise<void>;
   rows(sql: ManagedSql, parameters?: readonly WarehouseParameter[], maxRows?: number): Promise<WarehouseRow[]>;
   /** Runs `work` in one transaction. `rollback: true` discards every write, which is how a dry run stays side-effect free. */
-  atomic<T>(work: () => Promise<T>, options: { rollback: boolean }): Promise<T>;
+  atomic<T>(work: () => Promise<T>, options: { rollback: boolean; snapshotKey?: string }): Promise<T>;
+  streamDeltas?(query: ManagedSql, pageSize: number): AsyncIterable<WarehouseRow[]>;
 }
 
 /** Executes against a PostgreSQL client. Parameters bind positionally as `$1..$n` in plan order. */
@@ -387,10 +394,24 @@ export function postgresInWarehouseExecutor(client: pg.ClientBase, options: { st
       if (result.rows.length > maxRows) throw new WarehouseSafeError("warehouse query returned more than the row limit", "limit");
       return result.rows as WarehouseRow[];
     },
-    async atomic(work, { rollback }) {
-      await client.query("BEGIN");
+    async *streamDeltas(query, pageSize) {
+      if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > MAX_WAREHOUSE_ROWS) throw new WarehouseSafeError("invalid delta page size");
+      await client.query(`DECLARE archway_delta_page NO SCROLL CURSOR FOR ${query} ORDER BY archway_pk_hash`);
+      for (;;) {
+        const { rows } = await client.query<WarehouseRow>(`FETCH FORWARD ${pageSize} FROM archway_delta_page`);
+        if (rows.length) yield rows;
+        if (rows.length < pageSize) break;
+      }
+      await client.query("CLOSE archway_delta_page");
+    },
+    async atomic(work, { rollback, snapshotKey }) {
+      await client.query(snapshotKey ? "BEGIN ISOLATION LEVEL REPEATABLE READ" : "BEGIN");
       try {
         await client.query(`SET LOCAL statement_timeout = ${timeout}`);
+        if (snapshotKey) {
+          const { rows } = await client.query("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS acquired", [snapshotKey]);
+          if (!rows[0]?.acquired) throw new WarehouseSafeError("this warehouse sync is already running");
+        }
         const result = await work();
         await client.query(rollback ? "ROLLBACK" : "COMMIT");
         return result;
@@ -426,15 +447,26 @@ function readDelta(plan: InWarehouseDiffPlan, raw: WarehouseRow): InWarehouseDel
   if (!HASH.test(primaryKeyHash) || !HASH.test(rowHash) || !scope.success) throw malformed();
   if (change === "removed") return { change, primaryKeyHash, rowHash, consentScope: scope.data };
   if (change !== "added" && change !== "updated") throw malformed();
+  if (raw[plan.selectColumns[0]!] == null) throw incomplete();
   const row: WarehouseRow = {};
   for (const column of plan.selectColumns) Object.defineProperty(row, column, { value: raw[column] ?? null, enumerable: true });
   return { change, primaryKeyHash, rowHash, consentScope: scope.data, row };
 }
 
-/**
- * Stages the model, diffs it against `archway_retl_state`, streams the changes in keyset pages and commits the new state,
- * all in one transaction. A failed batch rolls everything back, so the next run streams the same changes again.
- */
+async function* deltaPages(executor: InWarehouseExecutor, plan: InWarehouseDiffPlan, pageSize: number) {
+  if (executor.streamDeltas) {
+    yield* executor.streamDeltas(plan.diffDeltasSql, pageSize);
+    return;
+  }
+  let after = "";
+  for (;;) {
+    const page = await executor.rows(pagedDeltasSql(plan, after, pageSize), [], pageSize);
+    if (page.length) yield page;
+    if (page.length < pageSize) return;
+    after = String(page.at(-1)!.archway_pk_hash).trim();
+  }
+}
+
 export async function runInWarehouseDiff(
   executor: InWarehouseExecutor,
   plan: InWarehouseDiffPlan,
@@ -461,9 +493,10 @@ export async function runInWarehouseDiff(
     let after = "";
     let batches = 0;
     let streamed = 0;
-    for (;;) {
-      const page = await executor.rows(pagedDeltasSql(plan, after, pageSize), [], pageSize);
-      if (page.length === 0) break;
+    const expected = summary.added + summary.updated + summary.removed;
+    const pages = expected ? deltaPages(executor, plan, pageSize) : [];
+    for await (const page of pages) {
+      if (!page.length || page.length > pageSize || streamed + page.length > expected) throw incomplete();
       const deltas = page.map((raw) => readDelta(plan, raw));
       for (const delta of deltas) {
         if (delta.primaryKeyHash <= after) throw incomplete();
@@ -472,10 +505,9 @@ export async function runInWarehouseDiff(
       await options.onBatch?.({ index: batches, dryRun, deltas });
       batches++;
       streamed += deltas.length;
-      if (page.length < pageSize) break;
     }
-    if (streamed !== summary.added + summary.updated + summary.removed) throw incomplete();
+    if (streamed !== expected) throw incomplete();
     if (!dryRun) for (const sql of plan.commitStateSql) await executor.run(sql);
     return { dry_run: dryRun, rows_scanned: staged, ...summary, batches };
-  }, { rollback: dryRun });
+  }, { rollback: dryRun, snapshotKey: `${plan.stateTable}:${plan.syncId}` });
 }
