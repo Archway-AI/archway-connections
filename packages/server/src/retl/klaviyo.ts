@@ -49,7 +49,9 @@ export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: 
   if (input.action === "pause") {
     return changeDestinations(deps, workspaceId, async (tx, routes) => {
       const [current] = await testProfileSync(tx, workspaceId, input.id).for("update");
-      if (!current?.sync.enabled || current.sync.runningToken || syncRevision(current.sync) !== input.revision) {
+      const now = nowOf(tx);
+      if (!current?.sync.enabled || (current.sync.runningUntil && current.sync.runningUntil > now) ||
+          syncRevision(current.sync) !== input.revision) {
         throw new RetlSafeError("The sync changed or is running. Refresh before pausing.");
       }
       // An unrelated source added since setup can stop new runs. It must not prevent a safe pause.
@@ -60,8 +62,9 @@ export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: 
         eq(deliveries.destinationId, direct.id), inArray(deliveries.status, ["pending", "in_flight", "maybe_delivered"]),
       )).limit(1);
       if (open) throw new RetlSafeError("Settle outstanding deliveries before pausing this sync.");
-      const now = nowOf(tx);
-      await tx.db.update(retlSyncs).set({ enabled: false, updatedAt: now }).where(eq(retlSyncs.id, input.id));
+      await tx.db.update(retlSyncs).set({
+        enabled: false, runningToken: null, runningUntil: null, updatedAt: now,
+      }).where(eq(retlSyncs.id, input.id));
       await tx.db.update(destinations).set({ enabled: false, updatedAt: now }).where(eq(destinations.id, direct.id));
       return { paused: true };
     });
