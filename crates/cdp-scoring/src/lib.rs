@@ -216,27 +216,29 @@ pub struct EngagementScore {
     pub status: EngagementStatus,
 }
 
+impl EngagementFeatures {
+    fn score(&self) -> EngagementScore {
+        let weighted = 0.1 * bounded_positive(self.verified_opens, 1e6)
+            + 0.3 * bounded_positive(self.human_clicks, 1e6)
+            + 0.4 * bounded_positive(self.sessions, 1e6)
+            + 0.8 * bounded_positive(self.purchases, 1e6);
+        let score_0_100 = -100. * (-weighted).exp_m1();
+        let status = if score_0_100 >= 60. {
+            EngagementStatus::Active
+        } else if score_0_100 >= 20. {
+            EngagementStatus::Cooling
+        } else {
+            EngagementStatus::SunsetCandidate
+        };
+        EngagementScore {
+            score_0_100: score_0_100 + 0.,
+            status,
+        }
+    }
+}
+
 pub fn score_engagement_sunset_batch(rows: &[EngagementFeatures]) -> Vec<EngagementScore> {
-    rows.iter()
-        .map(|row| {
-            let weighted = 0.1 * bounded_positive(row.verified_opens, 1e6)
-                + 0.3 * bounded_positive(row.human_clicks, 1e6)
-                + 0.4 * bounded_positive(row.sessions, 1e6)
-                + 0.8 * bounded_positive(row.purchases, 1e6);
-            let score_0_100 = -100. * (-weighted).exp_m1();
-            let status = if score_0_100 >= 60. {
-                EngagementStatus::Active
-            } else if score_0_100 >= 20. {
-                EngagementStatus::Cooling
-            } else {
-                EngagementStatus::SunsetCandidate
-            };
-            EngagementScore {
-                score_0_100: score_0_100 + 0.,
-                status,
-            }
-        })
-        .collect()
+    rows.iter().map(EngagementFeatures::score).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -246,31 +248,41 @@ pub struct SendTimeScore {
     pub distribution: [f64; 24],
 }
 
+#[derive(Clone)]
+struct SendTimePrior([f64; 24]);
+
+impl SendTimePrior {
+    fn new(counts: [f64; 24]) -> Self {
+        let prior = counts.map(|value| bounded_positive(value, 1e12) + 1.);
+        let total: f64 = prior.iter().sum();
+        Self(prior.map(|value| 12. * (value / total)))
+    }
+
+    fn score(&self, local_hours: &[f64; 24]) -> SendTimeScore {
+        let counts = local_hours.map(|value| bounded_positive(value, 1e6));
+        let samples: f64 = counts.iter().sum();
+        let mut distribution = [0.; 24];
+        let mut best_local_hour = 0;
+        for h in 0..24 {
+            distribution[h] = (counts[h] + self.0[h]) / (samples + 12.);
+            if distribution[h] > distribution[best_local_hour] {
+                best_local_hour = h;
+            }
+        }
+        SendTimeScore {
+            best_local_hour,
+            confidence_0_1: samples / (samples + 12.),
+            distribution,
+        }
+    }
+}
+
 pub fn score_send_time_affinity_batch(
     rows: &[[f64; 24]],
     prior_counts: [f64; 24],
 ) -> Vec<SendTimeScore> {
-    let prior = prior_counts.map(|value| bounded_positive(value, 1e12) + 1.);
-    let prior_total: f64 = prior.iter().sum();
-    rows.iter()
-        .map(|row| {
-            let counts = row.map(|value| bounded_positive(value, 1e6));
-            let samples: f64 = counts.iter().sum();
-            let mut distribution = [0.; 24];
-            let mut best_local_hour = 0;
-            for h in 0..24 {
-                distribution[h] = (counts[h] + 12. * (prior[h] / prior_total)) / (samples + 12.);
-                if distribution[h] > distribution[best_local_hour] {
-                    best_local_hour = h;
-                }
-            }
-            SendTimeScore {
-                best_local_hour,
-                confidence_0_1: samples / (samples + 12.),
-                distribution,
-            }
-        })
-        .collect()
+    let prior = SendTimePrior::new(prior_counts);
+    rows.iter().map(|row| prior.score(row)).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -302,7 +314,7 @@ pub struct CohortBuilder {
 #[derive(Clone)]
 pub struct Cohort {
     ranks: RfmRanks,
-    prior: [f64; 24],
+    prior: SendTimePrior,
     pub model: Model,
     pub rows: usize,
     pub fitting_rows: usize,
@@ -339,7 +351,7 @@ impl CohortBuilder {
         };
         Cohort {
             ranks: self.ranks,
-            prior: self.prior,
+            prior: SendTimePrior::new(self.prior),
             model,
             rows: self.rows,
             fitting_rows: self.fitting.len(),
@@ -349,26 +361,25 @@ impl CohortBuilder {
 }
 
 impl Cohort {
+    fn from_batch(rows: &[ProfileFeatures], model: Option<Model>) -> Self {
+        let mut builder = CohortBuilder::default();
+        builder.push(rows);
+        builder.finish(model)
+    }
+
     pub fn score(&self, rows: &[ProfileFeatures]) -> Vec<ProfileScore> {
+        self.iter_scores(rows).collect()
+    }
+
+    fn iter_scores(&self, rows: &[ProfileFeatures]) -> impl Iterator<Item = ProfileScore> {
         let clv =
             score_clv_bgnbd_batch(&rows.iter().map(|r| r.clv).collect::<Vec<_>>(), self.model);
-        let engagement =
-            score_engagement_sunset_batch(&rows.iter().map(|r| r.engagement).collect::<Vec<_>>());
-        let send = score_send_time_affinity_batch(
-            &rows.iter().map(|r| r.local_hours).collect::<Vec<_>>(),
-            self.prior,
-        );
-        rows.iter()
-            .zip(clv)
-            .zip(engagement)
-            .zip(send)
-            .map(|(((row, clv), engagement), send_time)| ProfileScore {
-                rfm: self.ranks.score(row.rfm),
-                clv,
-                engagement,
-                send_time,
-            })
-            .collect()
+        rows.iter().zip(clv).map(|(row, clv)| ProfileScore {
+            rfm: self.ranks.score(row.rfm),
+            clv,
+            engagement: row.engagement.score(),
+            send_time: self.prior.score(&row.local_hours),
+        })
     }
 }
 
@@ -377,8 +388,6 @@ pub fn score_profiles(
     rows: &[ProfileFeatures],
     model: Option<Model>,
 ) -> (Model, Vec<ProfileScore>) {
-    let mut builder = CohortBuilder::default();
-    builder.push(rows);
-    let cohort = builder.finish(model);
+    let cohort = Cohort::from_batch(rows, model);
     (cohort.model, cohort.score(rows))
 }

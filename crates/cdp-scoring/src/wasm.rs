@@ -83,11 +83,11 @@ fn header_model(state: &State) -> Option<Option<Model>> {
     }
 }
 
-fn write_scores(output: &mut Vec<f64>, model: Model, scores: &[ProfileScore]) -> *const f64 {
+fn write_scores(output: &mut Vec<f64>, cohort: &Cohort, rows: &[ProfileFeatures]) -> *const f64 {
     output.clear();
-    output.reserve(OUT_HEADER + scores.len() * OUT_WIDTH);
-    output.extend_from_slice(&model.as_array());
-    for s in scores {
+    output.reserve(OUT_HEADER + rows.len() * OUT_WIDTH);
+    output.extend_from_slice(&cohort.model.as_array());
+    for s in cohort.iter_scores(rows) {
         output.extend_from_slice(&[
             f64::from(s.rfm.recency),
             f64::from(s.rfm.frequency),
@@ -126,8 +126,8 @@ pub extern "C" fn score_profiles(rows: usize) -> *const f64 {
     let (Some(features), Some(model)) = (frame(state, rows), header_model(state)) else {
         return std::ptr::null();
     };
-    let (model, scores) = super::score_profiles(&features, model);
-    write_scores(&mut state.output, model, &scores)
+    let cohort = Cohort::from_batch(&features, model);
+    write_scores(&mut state.output, &cohort, &features)
 }
 
 /// Starts pass one of a chunked cohort, discarding any earlier cohort.
@@ -184,9 +184,7 @@ pub extern "C" fn score_profiles_with_model(rows: usize) -> *const f64 {
     let (Session::Ready(cohort), Some(features)) = (&state.session, frame(state, rows)) else {
         return std::ptr::null();
     };
-    let scores = cohort.score(&features);
-    let model = cohort.model;
-    write_scores(&mut state.output, model, &scores)
+    write_scores(&mut state.output, cohort, &features)
 }
 
 /// Treatment then holdout as (profiles, converters, net revenue, net revenue variance), then the

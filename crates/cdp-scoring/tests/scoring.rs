@@ -332,6 +332,14 @@ fn same_scores(left: &[ProfileScore], right: &[ProfileScore]) {
             r.clv.expected_next_order_days
         );
         assert_eq!(l.engagement.status, r.engagement.status);
+        assert_eq!(
+            l.engagement.score_0_100.to_bits(),
+            r.engagement.score_0_100.to_bits()
+        );
+        assert_eq!(
+            l.send_time.confidence_0_1.to_bits(),
+            r.send_time.confidence_0_1.to_bits()
+        );
         assert_eq!(l.send_time.best_local_hour, r.send_time.best_local_hour);
         assert_eq!(l.send_time.distribution, r.send_time.distribution);
     }
@@ -354,6 +362,14 @@ fn chunked_cohorts_score_exactly_like_one_batch() {
             .flat_map(|part| cohort.score(part))
             .collect();
         same_scores(&scored, &whole);
+    }
+    let hours: Vec<_> = rows.iter().map(|r| r.local_hours).collect();
+    let prior = std::array::from_fn(|h| hours.iter().map(|row| row[h]).sum());
+    for (expected, score) in score_send_time_affinity_batch(&hours, prior)
+        .iter()
+        .zip(&whole)
+    {
+        assert_eq!(expected.distribution, score.send_time.distribution);
     }
     let rfm: Vec<_> = rows.iter().map(|r| r.rfm).collect();
     assert_eq!(
