@@ -24,7 +24,7 @@ function parse(text) {
   }
 }
 
-async function readMcp(env, name = "connections_config_export", parameters = {}) {
+async function callMcp(env, name, parameters) {
   const protocolVersion = "2025-03-26";
   const input = [
     { id: 1, method: "initialize", params: { protocolVersion, capabilities: {}, clientInfo: { name: "stage1", version: "1" } } },
@@ -34,13 +34,18 @@ async function readMcp(env, name = "connections_config_export", parameters = {})
   const output = await run(env, "mcp", [], input + "\n");
   const replies = output.trim().split("\n").map(parse);
   assert.ok(replies.length === 2 && replies[0].id === 1 && replies[0].result?.protocolVersion === protocolVersion);
-  const { id, result } = replies[1];
-  assert.ok(id === 2 && result?.structuredContent && !result.isError, "MCP readback failed for " + name);
+  assert.equal(replies[1].id, 2);
+  return replies[1].result;
+}
+
+async function readMcp(env, name = "connections_config_export", parameters = {}) {
+  const result = await callMcp(env, name, parameters);
+  assert.ok(result?.structuredContent && !result.isError, "MCP readback failed for " + name);
   assert.ok(isDeepStrictEqual(result.structuredContent, parse(result.content[0].text)), "MCP text and structured exports disagree");
   return result.structuredContent;
 }
 
-export async function verifyDiagnosis({ apiBaseUrl, viewerKey }, id) {
+export async function verifyDiagnosis({ apiBaseUrl, viewerKey, readbackKey }, id) {
   assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && viewerKey);
   const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: viewerKey };
   const headers = { authorization: "Bearer " + viewerKey };
@@ -60,7 +65,31 @@ export async function verifyDiagnosis({ apiBaseUrl, viewerKey }, id) {
   ]);
   assert.deepEqual(parse(cli), mcp);
   assert.deepEqual([mcp.current.rows_scanned, mcp.previous.rows_scanned, mcp.change.events_accepted], [101, 100, 2]);
+  assert.equal(mcp.source, "retl_syncs.last_run_summary");
+  assert.equal(mcp.as_of, mcp.current.as_of);
+  assert.ok(Number.isFinite(Date.parse(mcp.as_of)));
+  assert.match(mcp.finding, /2 more events accepted/);
   assert.equal(mcp.activation_allowed, false);
+  const ownerSnapshot = async () => {
+    const response = await fetch(base + "studio/retl/syncs", {
+      headers: { authorization: "Bearer " + readbackKey }, redirect: "error", signal: AbortSignal.timeout(15000),
+    });
+    assert.ok(response.ok);
+    const row = (await response.json()).find(sync => sync.id === id);
+    assert.ok(row.column_mapping.first_name && row.column_mapping.email && row.column_mapping.consent_scope);
+    return row.klaviyo_test_revision;
+  };
+  const revision = await ownerSnapshot();
+  assert.ok(revision);
+  assert.deepEqual(mcp.mapping_draft, {
+    status: "review_required", base_revision: revision,
+    diff: [{ op: "remove", path: "/column_mapping/first_name" }],
+  });
+  const denied = await callMcp({ ...env, CONNECTIONS_MCP_ALLOW_MUTATIONS: "1" },
+    "connections_run_retl_sync", { sync_id: id, confirm: true });
+  assert.equal(denied?.isError, true);
+  assert.match(parse(denied.content[0].text).error, /Admin API HTTP 403/);
+  assert.equal(await ownerSnapshot(), revision);
   assert.doesNotMatch(cli, /warehouse_profiles|test_warehouse|query_sql|example\.test/);
 }
 

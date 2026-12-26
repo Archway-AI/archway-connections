@@ -467,7 +467,7 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
     },
     {
       name: "connections_explain_retl_sync",
-      description: "Compare recorded sync attempts and completed row, consent and event counts. Use the as-of times when citing observations. Null is unknown. Event acceptance does not prove delivery. Never infer causality or approve a send.",
+      description: "Compare recorded sync attempts and completed row, consent and event counts. Cite the source and as-of times. A mapping_draft proposes removing optional profile fields for operator review only. Null is unknown. Event acceptance does not prove delivery. Never infer causality or approve a send.",
       inputSchema: z.strictObject({ workspace: WorkspaceRef, sync_id: UuidRef }),
       annotations: READ_API,
       async execute(input, ctx) {

@@ -2541,7 +2541,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const w = await workspaceOf(c.req.param("ws"));
     const sync = w && await retlOf(w.id, c.req.param("id"));
     if (!sync) return c.json({ error: "not_found" }, 404);
-    return c.json(diagnoseRetlSync(sync));
+    return c.json(diagnoseRetlSync(sync, syncRevision(sync)));
   });
 
   admin.patch("/workspaces/:ws/retl/syncs/:id", async (c) => {

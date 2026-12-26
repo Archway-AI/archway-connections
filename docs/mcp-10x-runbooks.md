@@ -2,6 +2,14 @@
 
 `@archwayai/connections-mcp` exposes every Connections 10x capability as a typed MCP tool. Three agent-pack skills chain those tools into closed loops: diagnose a ROAS drop, launch a holdout, and prove an erasure. Each loop ends with a Decision Card or a warrant request for a human. No loop applies, sends or deletes on its own.
 
+## Reviewing sync findings
+
+A viewer can use `connections_explain_retl_sync` or `archway-connections retl explain`. Cite `source`, `sync_id` and `as_of` with the finding. On failure the timestamp refers to the failed attempt. Use `previous.as_of` for the last completed counts.
+
+The optional `mapping_draft` shows which standard name and address mappings an operator could remove to minimize profile data. It excludes identity, consent, custom traits and source columns. A null draft means none of these standard targets are mapped. Removing a mapping leaves other copies of the data intact. The draft grants no authority to write, run or send.
+
+An operator should compare `base_revision` with a fresh diagnosis before reviewing the diff. Discard a stale draft. Review the full configuration and preview its effect on existing rows separately. Never submit this partial diff as a replacement mapping.
+
 ## Tools
 
 22 tools here, 111 in total. Remote tools call the Admin API and need `CONNECTIONS_URL` and `CONNECTIONS_ADMIN_KEY`. Offline tools need neither.

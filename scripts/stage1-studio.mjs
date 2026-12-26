@@ -576,6 +576,7 @@ async function warehouse(t, page, fixture, web) {
   const delta = await sync("Run changes", "run");
   assert.deepEqual([delta.added, delta.updated, delta.unchanged, delta.events_accepted], [1, 1, 99, 2]);
   await verifyDiagnosis(fixture, started.id);
+  t.diagnostic("Viewer received a dated finding and first-name removal diff. MCP confirmation returned HTTP 403. Owner re-read the unchanged revision.");
   t.diagnostic("Read-only CLI and MCP agreed on 100 to 101 rows and two additional accepted events, without model SQL or source values.");
   await click(page, "Pause sync");
   await sync("Confirm pause", "pause", 409);

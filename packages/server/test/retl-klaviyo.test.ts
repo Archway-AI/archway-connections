@@ -80,7 +80,14 @@ it("reviews the exact warehouse snapshot, admits only changes, recovers and roll
   const pause = (revision: string) => action({ action: "pause", id, revision });
   const initial = (await list())[0];
   const explain = () => t.call("GET", path + "/syncs/" + id + "/diagnosis", { admin: true });
-  assert.equal((await explain()).json.current.kind, "silent_baseline");
+  const baseline = (await explain()).json;
+  assert.equal(baseline.current.kind, "silent_baseline");
+  assert.match(baseline.finding, /baseline/i);
+  assert.deepEqual(baseline.mapping_draft, {
+    status: "review_required", base_revision: initial.klaviyo_test_revision,
+    diff: [{ op: "remove", path: "/column_mapping/first_name" }],
+  });
+  assert.doesNotMatch(JSON.stringify(baseline.mapping_draft), /"name"|"scope"|email|consent/);
   assert.equal((await t.call("POST", "/admin/v1/workspaces", { admin: true, body: { slug: "other", name: "Other" } })).status, 201);
   assert.equal((await t.call("GET", path.replace("isolated", "other") + "/syncs/" + id + "/diagnosis", { admin: true })).status, 404);
   assert.equal(initial.last_run_summary.phase, "Silent baseline");
@@ -109,6 +116,9 @@ it("reviews the exact warehouse snapshot, admits only changes, recovers and roll
   assert.equal(problem.last_completed_summary.queued_for_test, 1);
   const failedReport = await explain();
   assert.equal(failedReport.json.current, null);
+  assert.match(failedReport.json.finding, /failed/i);
+  assert.equal(failedReport.json.as_of, problem.last_run_at);
+  assert.equal(failedReport.json.mapping_draft.base_revision, problem.klaviyo_test_revision);
   assert.equal(failedReport.json.previous.held_by_consent, 3);
   assert.equal(failedReport.json.change, null);
   assert.doesNotMatch(failedReport.text, /test_warehouse|warehouse_profiles|example\.com|last_run_error|query_sql/);
@@ -116,6 +126,9 @@ it("reviews the exact warehouse snapshot, admits only changes, recovers and roll
   assert.equal((await run()).json.events_emitted, 0);
   const recovered = (await explain()).json;
   assert.equal(recovered.change.events_accepted, -4);
+  assert.match(recovered.finding, /4 fewer events accepted/);
+  assert.equal(recovered.as_of, recovered.current.as_of);
+  assert.notEqual(recovered.mapping_draft.base_revision, initial.klaviyo_test_revision);
   assert.equal(recovered.change.queued_for_test, -1);
   assert.equal(recovered.change.rows_scanned, 0);
   assert.equal(recovered.previous.held_by_consent, 3);

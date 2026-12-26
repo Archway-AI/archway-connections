@@ -436,7 +436,29 @@ function runCounts(summary: RetlRunSummaryRecord) {
   };
 }
 
-export function diagnoseRetlSync(sync: RetlSyncRow) {
+function syncFinding(
+  status: RetlSyncRow["lastRunStatus"],
+  current: ReturnType<typeof runCounts> | null,
+  acceptedChange: number | undefined,
+) {
+  if (status === "error") return "The latest attempt failed. Any previous counts belong to an earlier completion.";
+  if (!current) return "No completed run is available.";
+  if (current.kind === "silent_baseline") return "The silent baseline recorded rows without sending events.";
+  const counts = [
+    `${current.rows_scanned} rows scanned`,
+    `${current.held_by_consent ?? "unknown"} held by consent`,
+    `${current.events_rejected} events rejected`,
+  ].join(", ");
+  let comparison = "No comparable prior sync.";
+  if (acceptedChange === 0) comparison = "Event acceptance was unchanged.";
+  else if (acceptedChange !== undefined) {
+    const count = Math.abs(acceptedChange);
+    comparison = `${count} ${acceptedChange > 0 ? "more" : "fewer"} event${count === 1 ? "" : "s"} accepted than in the prior sync.`;
+  }
+  return `${counts}. ${comparison} Acceptance does not confirm delivery.`;
+}
+
+export function diagnoseRetlSync(sync: RetlSyncRow, revision: string) {
   const latest = sync.lastRunSummary;
   const current = sync.lastRunStatus === "ok" && latest ? runCounts(latest) : null;
   const prior = current ? latest?.previous : latest;
@@ -451,8 +473,16 @@ export function diagnoseRetlSync(sync: RetlSyncRow) {
     held_by_consent: current.held_by_consent === null || previous.held_by_consent === null
       ? null : current.held_by_consent - previous.held_by_consent,
   } : null;
+  // Only standard, optional profile targets can be proposed for removal. Never echo column names.
+  const optional = ["first_name", "last_name", "city", "region", "postal_code", "country"] as const;
+  const diff = optional.filter(key => sync.columnMapping[key]).map(key => ({
+    op: "remove", path: `/column_mapping/${key}`,
+  }));
   return {
     source: "retl_syncs.last_run_summary", sync_id: sync.id, last_attempt_at: sync.lastRunAt,
+    as_of: sync.lastRunStatus === "error" ? sync.lastRunAt : current?.as_of ?? null,
+    finding: syncFinding(sync.lastRunStatus, current, change?.events_accepted),
+    mapping_draft: diff.length ? { status: "review_required", base_revision: revision, diff } : null,
     status: sync.lastRunStatus, current, previous, change, activation_allowed: false,
   };
 }
