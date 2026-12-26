@@ -25,7 +25,15 @@ function LiftResult({ data }: { data: LiftSummary }) {
   const decimal = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: 2 });
   return (
     <div aria-live="polite" className="space-y-3 border-t border-ds-line pt-4 text-sm">
-      <Badge tone={experiment.status === "harm" ? "warn" : "neutral"}>{labels[experiment.status] ?? "Review required"}</Badge>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Badge tone={experiment.status === "harm" ? "warn" : "neutral"}>{labels[experiment.status] ?? "Review required"}</Badge>
+        <Button variant="secondary" size="sm" onClick={() => {
+          const link = document.createElement("a");
+          link.download = "journey-lift.json";
+          link.href = "data:application/json;charset=utf-8," + encodeURIComponent(JSON.stringify(data, null, 2));
+          link.click();
+        }}>Export summary</Button>
+      </div>
       {ci95 && ci95[1] < 0 && <p className="text-ds-danger">Conversion fell. The entire 95% interval is below zero.</p>}
       <p className="break-words text-xs text-ds-muted">
         {experiment.journey_version_id && <>Version {experiment.journey_version_id} · </>}
@@ -40,6 +48,7 @@ function LiftResult({ data }: { data: LiftSummary }) {
         ))}
       </div>
       <p>{formatCount(experiment.incomplete_profiles)} profiles still in the observation window</p>
+      <p className="text-xs text-ds-muted">As of {data.as_of}</p>
       <p>Net revenue difference per profile in {data.currency} minor units</p>
       <p className="font-medium tabular-nums">
         {revenue.absolute_lift_minor === null ? "Unavailable" : decimal(revenue.absolute_lift_minor)}

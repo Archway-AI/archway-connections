@@ -314,6 +314,8 @@ export function bodyRowIssues(
 }
 
 export interface LiftSummary {
+  as_of: string;
+  journey_id: string;
   currency: string;
   window_days: number;
   split_node_id?: string | null;

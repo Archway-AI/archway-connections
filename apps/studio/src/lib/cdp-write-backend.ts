@@ -766,6 +766,7 @@ export async function handleLiftGet(request: Request, options: ReadOptions = {})
   const { status, recommendation, journey_version_id, incomplete_profiles, assigned_profiles } = experiment;
   const { absolute_lift_minor, ci95_minor } = net_revenue_per_user;
   return studioJsonResponse({
+    as_of: res.data.as_of, journey_id: id,
     currency, window_days, split_node_id,
     arms: { treatment: { profiles: arms.treatment.profiles }, holdout: { profiles: arms.holdout.profiles } },
     experiment: { status, recommendation, journey_version_id, incomplete_profiles, assigned_profiles },

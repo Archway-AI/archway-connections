@@ -181,7 +181,7 @@ export default function MetricsPage() {
           )}
         </CardContent>
       </Card>
-      <JourneyLift key={activeWorkspaceId} />
+      {activeWorkspaceId && <JourneyLift key={activeWorkspaceId} />}
 
       {segmentFor ? (
         <BuildSegmentDialog metric={segmentFor} workspaceId={activeWorkspaceId} onClose={() => setSegmentFor(null)} />

@@ -118,6 +118,15 @@ test("Studio reviews three exports privately and reads each holdout revision ind
     assert.equal(await page.getByText("1 included of 1 assigned", { exact: true }).count(), 2);
     await page.getByLabel("Currency").fill("EUR");
     await visible("Net revenue difference per profile in EUR minor units");
+    const downloading = page.waitForEvent("download");
+    await click("Export summary");
+    const download = await downloading;
+    const summary = JSON.parse(await readFile(await download.path(), "utf8"));
+    assert.deepEqual([summary.experiment.journey_version_id, summary.currency, summary.experiment.status], [version, "EUR", "insufficient_sample"]);
+    assert.deepEqual(summary.arms, { treatment: { profiles: 1 }, holdout: { profiles: 1 } });
+    assert.deepEqual(summary.experiment.assigned_profiles, { treatment: 1, holdout: 1 });
+    assert.ok(Number.isFinite(Date.parse(summary.as_of)));
+    assert.doesNotMatch(JSON.stringify(summary), /profile_id|email|customer_id/);
     await capture(page, "holdout");
     await click("Clear selection");
   }

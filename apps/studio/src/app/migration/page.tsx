@@ -319,7 +319,7 @@ function MigrationPanel({ sourceId }: { sourceId: string }) {
 }
 
 export default function MigrationPage() {
-  const { canWrite, fetchJson } = useStudio();
+  const { canWrite, fetchJson, activeWorkspaceId } = useStudio();
   const [sources, setSources] = useState<SourceRecord[] | null>(null);
   const [selected, setSelected] = useState("");
   const [failed, setFailed] = useState(false);
@@ -355,7 +355,7 @@ export default function MigrationPage() {
         </CardContent>
       </Card>
       {canWrite && selected && sources && <MigrationPanel key={selected} sourceId={selected} />}
-      <WorkspaceReview />
+      {activeWorkspaceId && <WorkspaceReview key={activeWorkspaceId} />}
     </div>
   );
 }
