@@ -1,0 +1,399 @@
+import assert from "node:assert/strict";
+import { mkdir, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
+import test from "node:test";
+import { createStorefront } from "./stage1-pixel.mjs";
+import { runDueRetlSyncs } from "../packages/server/src/retl/scheduler.ts";
+import { startFixture } from "./stage1-fixtures.mjs";
+
+const tools = createRequire(resolve(process.env.PLAYWRIGHT_DIR ?? ".", "package.json"));
+const { chromium } = tools("playwright-core");
+const output = process.env.STUDIO_EVIDENCE_DIR;
+const desktop = { width: 1440, height: 1000 };
+const mobile = { width: 390, height: 844 };
+const button = (page, name) => page.getByRole("button", { name, exact: true }).first();
+const click = async (page, name) => button(page, name).click();
+const visible = (page, text) => page.getByText(text).first().waitFor();
+
+async function screenshot(page, name) {
+  await page.evaluate(() => globalThis.document.fonts.ready);
+  assert.ok(await page.evaluate(() => globalThis.document.documentElement.scrollWidth <= globalThis.innerWidth + 1), name + " horizontal overflow");
+  if (output) {
+    await mkdir(output, { recursive: true });
+    // Keep the fixed mobile navigation at the bottom of the full-height capture.
+    const original = page.viewportSize();
+    if (original.width === mobile.width) {
+      const height = await page.evaluate(() => globalThis.document.documentElement.scrollHeight);
+      await page.setViewportSize({ width: original.width, height });
+    }
+    await page.screenshot({
+      path: resolve(output, name + ".png"), fullPage: true, animations: "disabled",
+      mask: [page.getByText(/^key:/)], maskColor: "#dedcd8",
+    });
+    if (original.width === mobile.width) await page.setViewportSize(original);
+  }
+}
+
+async function createWebsite(page, appOrigin) {
+  await page.goto(appOrigin + "/sources");
+  await click(page, "Add source");
+  await page.getByRole("button", { name: /Web Pixel/ }).first().click();
+  await page.getByLabel("Source name").fill("Storefront pixel");
+  const environment = page.locator("#add-source-env");
+  if (await environment.evaluate(el => el.tagName) === "SELECT") await environment.selectOption("test");
+  else {
+    await environment.click();
+    await page.getByRole("option", { name: "Test", exact: true }).click();
+  }
+  const created = page.waitForResponse(r => r.url().endsWith("/api/studio/sources") && r.request().method() === "POST");
+  await click(page, "Create source");
+  const response = await created;
+  assert.equal(response.status(), 201);
+  const source = await response.json();
+  assert.equal(response.request().postDataJSON().environment, "test");
+  assert.equal(source.default_consent_scope, "unknown");
+  assert.ok(source.write_key);
+  await click(page, "Done");
+  await page.reload();
+  await visible(page, "Storefront pixel");
+  return source;
+}
+
+test("Stage 1 in Studio", { timeout: 240_000 }, async t => {
+  const cleanup = new globalThis.AsyncDisposableStack();
+  t.after(() => cleanup.disposeAsync());
+  const fixture = await startFixture(cleanup);
+  const browser = await chromium.launch({ headless: true });
+  cleanup.defer(() => browser.close());
+  const page = await browser.newPage({ viewport: desktop, reducedMotion: "reduce" });
+  page.setDefaultTimeout(15_000);
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.name));
+  page.on("response", r => {
+    const path = new URL(r.url()).pathname;
+    if (r.status() >= 400 && path.startsWith("/api/")) t.diagnostic(r.request().method() + " " + path + " " + r.status());
+  });
+  t.diagnostic("Chromium " + browser.version() + ", Studio + Connections on loopback, simulated vendors");
+  try {
+    const source = await createWebsite(page, fixture.appOrigin);
+    t.diagnostic("OIDC login, test Pixel creation and reopen passed");
+    await screenshot(page, "01-source");
+    await website(t, page, browser, source, fixture);
+    await warehouse(t, page, fixture);
+    assert.deepEqual(errors, []);
+    if (output) await writeReceipts(fixture.vendor.requests);
+  } catch (err) {
+    const path = new URL(page.url()).pathname;
+    const headings = await page.locator("h1,h2,[role=alert]").allTextContents();
+    t.diagnostic("Stopped on " + path + ", page errors " + errors.join(",") + ", headings " + headings.join(" ").slice(0, 220));
+    // Playwright diagnostic URLs can contain a one-use Console callback code.
+    if (err?.name === "AssertionError") throw err;
+    assert.fail(String(err?.message ?? err).replace(/\?[^\s"']+/g, "?[redacted]"));
+  }
+});
+
+async function post(page, name, endpoint, action, expected = 200) {
+  const result = page.waitForResponse(r => r.request().method() === "POST" &&
+    new URL(r.url()).pathname.endsWith(endpoint) && (!action || r.request().postDataJSON()?.action === action));
+  const [response] = await Promise.all([result, click(page, name)]);
+  assert.equal(response.status(), expected, name + " status " + response.status());
+  return response.json();
+}
+
+async function website(t, page, browser, source, fixture) {
+  const { appOrigin, apiBaseUrl, db, vendor, drain, advance } = fixture;
+  const { requests } = vendor;
+  const migrate = (name, action, status) => post(page, name, "/api/studio/migration", action, status);
+  const shop = await createStorefront({ browser, apiBaseUrl, writeKey: source.write_key });
+  fixture.cleanup.defer(shop.close);
+  await page.locator('a[href="/migration"]:visible').first().click();
+  await click(page, "Load example");
+  const manifest = page.getByLabel("Segment mappings");
+  const example = JSON.parse(await manifest.inputValue());
+  example.subscriptions[4].enabled = true;
+  await manifest.fill(JSON.stringify(example));
+  await migrate("Review mappings", "review", 400);
+  await visible(page, "Unsupported mappings.");
+  await click(page, "Load example");
+  const reviewed = await migrate("Review mappings", "review");
+  assert.deepEqual(reviewed.mappings.filter(m => m.enabled).map(m => m.trigger), ["Identify", "Product Added", "Product Viewed"]);
+  assert.deepEqual(reviewed.mappings.filter(m => !m.enabled).map(m => m.trigger), ["Checkout Started", "Order Completed"]);
+  await visible(page, "Set up test routes");
+  await screenshot(page, "02-mapping-review");
+  assert.equal(requests.length, 0);
+  const setup = await migrate("Set up test routes", "setup");
+  assert.equal(setup.owner, "segment");
+  await page.reload();
+  await visible(page, "Segment owns test delivery");
+  assert.equal(await page.getByText("Disabled", { exact: true }).count(), 2);
+  assert.equal((await shop.track("product_view")).results.length, 0);
+  await shop.consent("marketing");
+  await shop.identify("web-1", "shopper@example.test");
+  const first = await shop.track("product_added");
+  const retry = await shop.track("product_added", {}, { id: first.eventId });
+  assert.equal(retry.results[0].status, "duplicate");
+  await shop.track("product_view");
+  await shop.track("checkout_started");
+  await shop.track("purchase_observed");
+  const busy = await migrate("Preview switch", "preview");
+  assert.equal(busy.result.unsettled, 3);
+  assert.ok(await button(page, "Switch to Klaviyo").isDisabled());
+  await drain();
+  assert.ok(requests.every(r => r.path === "segment"));
+  const forwarded = requests.flatMap(r => r.body.batch);
+  assert.deepEqual(forwarded.map(item => item.event ?? item.type).sort(), ["identify", "product_added", "product_view"]);
+  for (const item of forwarded) assert.deepEqual(item.integrations, { All: false, Klaviyo: true });
+  const preview = await migrate("Preview switch", "preview");
+  assert.equal(preview.result.unsettled, 0);
+  assert.equal(preview.result.comparison.both, 3);
+  const beforeSwitch = requests.length;
+  await screenshot(page, "02b-switch-ready");
+  await migrate("Switch to Klaviyo", "apply");
+  await visible(page, "Klaviyo owns test delivery");
+  await page.reload();
+  await visible(page, "Klaviyo owns test delivery");
+  await drain();
+  assert.equal(requests.length, beforeSwitch);
+  t.diagnostic("5 mappings reopened, 3 enabled, 2 disabled, 1 duplicate, 3 pending prevented cutover. Segment alone accepted 3 before the switch.");
+  await shop.identify("web-1", "shopper@example.test");
+  await drain();
+  assert.equal(requests.at(-1).path, "profile");
+  const profile = requests.at(-1).body.data;
+  assert.equal(profile.type, "profile");
+  assert.equal(profile.attributes.external_id, "web-1");
+  assert.equal(profile.attributes.email, "shopper@example.test");
+  assert.ok(!("subscriptions" in profile.attributes));
+
+  const added = await shop.track("product_added");
+  vendor.unavailableOnce();
+  await drain();
+  const failure = requests.at(-1);
+  assert.equal(failure.status, 503);
+  assert.equal(failure.body.data.attributes.unique_id, added.eventId);
+  const open = await migrate("Preview rollback", "preview");
+  assert.equal(open.result.unsettled, 1);
+  await visible(page, "Return to Segment");
+  assert.ok(await button(page, "Return to Segment").isDisabled());
+  await screenshot(page, "03-retry-open");
+  advance();
+  await drain();
+  assert.equal(requests.at(-1).status, 202);
+  assert.deepEqual(requests.at(-1).body, failure.body);
+  await shop.track("product_view");
+  await shop.track("checkout_started");
+  await shop.track("purchase_observed");
+  await drain();
+  const direct = requests.slice(beforeSwitch);
+  assert.deepEqual(direct.map(r => r.path), ["profile", "event", "event", "event"]);
+  for (const r of direct) {
+    assert.equal(r.contentType, "application/vnd.api+json");
+    assert.ok(r.revision);
+    if (r.path === "event") {
+      const { metric, profile, unique_id } = r.body.data.attributes;
+      assert.equal(metric.data.type, "metric");
+      assert.equal(profile.data.type, "profile");
+      assert.equal(profile.data.attributes.external_id, "web-1");
+      assert.ok(unique_id);
+    }
+  }
+  assert.deepEqual(direct.filter(r => r.status === 202).map(r => r.body.data.attributes.metric.data.attributes.name),
+    ["Product Added", "Product Viewed"]);
+  t.diagnostic("One profile without subscription changes. Two metrics accepted. 503 retry kept the full body and unique_id. Disabled actions stayed silent.");
+
+  const revoked = await shop.track("product_view");
+  vendor.unavailableOnce();
+  await drain();
+  assert.equal(requests.at(-1).status, 503);
+  const beforeWithdrawal = requests.length;
+  const queued = await shop.track("product_added");
+  await shop.consent("denied");
+  assert.equal((await shop.track("product_added")).results.length, 0);
+  advance();
+  await drain();
+  const { rows } = await db.pool.query(
+    "select destination_id, status from deliveries where event_id = any($1::text[])", [[revoked.eventId, queued.eventId]],
+  );
+  assert.deepEqual(rows.map(r => r.status), ["blocked_consent", "blocked_consent"]);
+  assert.equal(requests.length, beforeWithdrawal);
+  await page.goto(appOrigin + "/destinations/" + rows[0].destination_id);
+  await click(page, "Replay deliveries");
+  await page.locator("#replay-to").fill(new Date().toISOString());
+  const replay = await post(page, "Replay failed", "/replay");
+  assert.equal(replay.requeued, 0);
+  assert.ok(replay.blocked_consent >= 2);
+  await visible(page, "Replay receipt");
+  await screenshot(page, "04-replay");
+  await drain();
+  assert.equal(requests.length, beforeWithdrawal);
+  t.diagnostic("Unknown and denied never tracked. Withdrawal stopped one pending event and one retry. Failed-only replay requeued zero.");
+
+  await page.goto(appOrigin + "/migration");
+  const rollback = await migrate("Preview rollback", "preview");
+  assert.equal(rollback.result.unsettled, 0);
+  await page.setViewportSize(mobile);
+  await visible(page, "Return to Segment");
+  await screenshot(page, "05-rollback-mobile");
+  await migrate("Return to Segment", "apply");
+  await visible(page, "Segment owns test delivery");
+  await page.reload();
+  await visible(page, "Segment owns test delivery");
+  await page.setViewportSize(desktop);
+  await drain();
+  assert.equal(requests.length, beforeWithdrawal);
+  const fresh = await createStorefront({ browser, apiBaseUrl, writeKey: source.write_key });
+  fixture.cleanup.defer(fresh.close);
+  await fresh.consent("marketing");
+  await fresh.identify("web-2", "other@example.test");
+  await drain();
+  assert.equal(requests.length, beforeWithdrawal + 1);
+  assert.equal(requests.at(-1).path, "segment");
+  assert.equal(requests.at(-1).body.batch.length, 1);
+  t.diagnostic("Rolled back on a mobile viewport. Segment alone accepted the next new profile and no history was replayed.");
+}
+
+
+async function warehouse(t, page, fixture) {
+  const { db, vendor, drain, advance, deps } = fixture;
+  const { db: warehouse, bigqueryRows } = fixture.warehouse;
+  const { requests } = vendor;
+  const sync = (name, action, status) => post(page, name, "/api/studio/syncs", action, status);
+  const change = query => warehouse.runtimePool.query(query);
+  const before = requests.length;
+  await page.clock.install({ time: deps.now() });
+  await page.locator('a[href="/syncs"]:visible').first().click();
+  await click(page, "New Klaviyo sync");
+  await page.getByRole("combobox", { name: "Schedule" }).selectOption("15");
+  await sync("Preview profiles", "preview");
+  await visible(page, "100 rows · 100 marketing · 0 held by consent");
+  await screenshot(page, "06-warehouse-preview");
+  await change("update warehouse_profiles set first_name = 'First change' where user_id = 'wh-1'");
+  await sync("Start with silent baseline", "start", 409);
+  await visible(page, "Preview profiles");
+  await sync("Preview profiles", "preview");
+  const started = await sync("Start with silent baseline", "start");
+  await visible(page, "Silent baseline saved.");
+  await page.reload();
+  const stateCount = async () => Number((await db.pool.query(
+    "select count(*) from retl_sync_state where sync_id = $1", [started.id],
+  )).rows[0].count);
+  assert.equal(await stateCount(), 100);
+  const same = await sync("Run changes", "run");
+  assert.equal(same.unchanged, 100);
+  assert.equal(same.events_emitted, 0);
+  await drain();
+  assert.equal(requests.length, before);
+  t.diagnostic("PostgreSQL changed after preview. Stale start refused. Re-reviewed 100 rows, 100 durable keys, repeat emitted zero.");
+
+  await change("update warehouse_profiles set first_name = 'Updated' where user_id = 'wh-1'");
+  await change("insert into warehouse_profiles values ('wh-101', 'new@example.test', 'New', 'marketing')");
+  const delta = await sync("Run changes", "run");
+  assert.deepEqual([delta.added, delta.updated, delta.unchanged, delta.events_accepted], [1, 1, 99, 2]);
+  await click(page, "Pause sync");
+  await sync("Confirm pause", "pause", 409);
+  await drain();
+  const changed = requests.slice(before);
+  assert.equal(changed.length, 2);
+  assert.ok(changed.every(r => r.path === "profile" && r.status === 201 && !("subscriptions" in r.body.data.attributes)));
+  assert.deepEqual(changed.map(r => r.body.data.attributes.external_id).sort(), ["wh-1", "wh-101"]);
+  assert.deepEqual(changed.map(r => r.body.data.attributes.first_name).sort(), ["New", "Updated"]);
+  assert.equal(await stateCount(), 101);
+  t.diagnostic("Pause refused while pending. One new and one changed profile yielded exactly two profile requests, with zero subscription writes.");
+
+  await change("update warehouse_profiles set first_name = 'Recovered' where user_id = 'wh-101'");
+  await change("alter table warehouse_profiles rename to unavailable");
+  await sync("Run changes", "run", 502);
+  await visible(page, "Retry changes");
+  await page.reload();
+  await visible(page, "Retry changes");
+  await visible(page, "Last completed run");
+  await visible(page, "101 rows scanned · 2 queued for test · 0 held by consent");
+  assert.equal(await page.getByText("Latest changes").count(), 0);
+  assert.equal(await stateCount(), 101);
+  await screenshot(page, "07-query-failure");
+  await change("alter table unavailable rename to warehouse_profiles");
+  const recovered = await sync("Retry changes", "run");
+  assert.equal(recovered.events_accepted, 1);
+  await drain();
+  assert.equal(requests.length, before + 3);
+  assert.equal(requests.at(-1).body.data.attributes.first_name, "Recovered");
+  assert.equal((await sync("Run changes", "run")).events_emitted, 0);
+  t.diagnostic("Query failure cleared stale totals and retained the checkpoint. Repair emitted the outstanding change exactly once.");
+
+  await change("update warehouse_profiles set first_name = 'Revoke before delivery' where user_id = 'wh-1'");
+  const queued = await sync("Run changes", "run");
+  assert.equal(queued.queued_for_test, 1);
+  await change("update warehouse_profiles set consent_scope = case user_id when 'wh-1' then 'denied' when 'wh-2' then 'analytics' else null end where user_id in ('wh-1','wh-2','wh-3')");
+  advance(16);
+  await page.clock.setSystemTime(deps.now());
+  const scheduled = await runDueRetlSyncs(deps);
+  assert.equal(scheduled.executed, 1);
+  await drain();
+  const holds = await db.pool.query(
+    "select count(*) from deliveries d join destinations dst on dst.id = d.destination_id where d.status = 'blocked_consent' and dst.credential_ref = 'test_klaviyo'",
+  );
+  assert.equal(Number(holds.rows[0].count), 4);
+  assert.equal(scheduled.results[0].held_by_consent, 3);
+  assert.equal(requests.length, before + 3);
+  await page.reload();
+  await click(page, "Pause sync");
+  await sync("Confirm pause", "pause");
+  await visible(page, "Paused. Production routing is unchanged.");
+  await change("update warehouse_profiles set first_name = 'After pause' where user_id = 'wh-101'");
+  advance(16);
+  await page.clock.setSystemTime(deps.now());
+  assert.equal((await runDueRetlSyncs(deps)).checked, 0);
+  await drain();
+  assert.equal(requests.length, before + 3);
+  await page.reload();
+  await visible(page, "Paused. Production routing is unchanged.");
+  await screenshot(page, "08-warehouse-paused");
+  t.diagnostic("15-minute schedule ran once. Denied, analytics-only and unknown held. Withdrawal also stopped a previously queued profile. Pause survived reload and the next schedule did no work.");
+
+  await click(page, "New Klaviyo sync");
+  await page.getByRole("combobox", { name: "Warehouse driver" }).selectOption("bigquery");
+  await page.getByLabel("Sync name").fill("BigQuery profiles");
+  await sync("Preview profiles", "preview");
+  await page.setViewportSize(mobile);
+  await visible(page, "Start with silent baseline");
+  await screenshot(page, "09-bigquery-mobile");
+  await sync("Start with silent baseline", "start");
+  await drain();
+  assert.equal(requests.length, before + 3);
+  bigqueryRows[0][2] = "Changed";
+  assert.equal((await sync("Run changes", "run")).events_accepted, 1);
+  await drain();
+  assert.equal(requests.length, before + 4);
+  assert.equal(requests.at(-1).body.data.attributes.external_id, "bq-1");
+  assert.equal(requests.at(-1).body.data.attributes.first_name, "Changed");
+  await click(page, "Pause sync");
+  await sync("Confirm pause", "pause");
+  await page.reload();
+  await visible(page, "BigQuery profiles");
+  await page.getByText("Paused. Production routing is unchanged.").nth(1).waitFor();
+  await screenshot(page, "10-both-paused");
+  assert.equal((await db.pool.query("select count(*) from destinations where enabled and type != 'segment'")).rows[0].count, "0");
+  assert.equal((await db.pool.query("select count(*) from destinations where not test_mode")).rows[0].count, "0");
+  assert.equal((await db.pool.query("select count(*) from sources where environment != 'test'")).rows[0].count, "0");
+  assert.equal((await db.pool.query("select count(*) from destinations where enabled and type = 'segment'")).rows[0].count, "1");
+  t.diagnostic("Loopback BigQuery driver saved a silent baseline, accepted one updated profile and paused. Every destination remained test-only.");
+}
+
+
+// No URLs, provider headers, raw identifiers, tokens or event properties in retained evidence.
+async function writeReceipts(requests) {
+  const effects = new Map();
+  const receipts = requests.flatMap(({ path, body, status, revision }) => {
+    const items = path === "segment" ? body.batch : [body.data.attributes];
+    return items.map(item => {
+      const key = item.messageId ?? item.unique_id;
+      if (key && !effects.has(key)) effects.set(key, effects.size + 1);
+      return {
+        transport: "in-memory", path, status, revision,
+        action: path === "segment" ? item.event ?? item.type : item.metric?.data.attributes.name ?? "Update profile",
+        ...(key && { occurrence: effects.get(key) }),
+      };
+    });
+  });
+  await writeFile(resolve(output, "receipts.json"), JSON.stringify(receipts, null, 2) + "\n");
+}

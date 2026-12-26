@@ -1,0 +1,41 @@
+# Rehearse a Klaviyo migration in Studio
+
+Stage 1 covers a **test Website handoff** and an **incremental Warehouse profile sync** in an isolated workspace. Use synthetic data. The two workflows share Connections’ consent rules, destination adapters and delivery worker. Production routing stays in place.
+
+## Website
+
+1. In **Sources**, add a Web Pixel, choose **Test** and leave default consent at **Unknown**. Use the public write key once to configure the [first-party Pixel collector](../packages/web/README.md#use-an-existing-archway-pixel).
+2. Open **Website migration**. Choose the test Pixel and load the example or paste the matching version 1 mapping manifest. Review all five rows. This subset accepts explicit on/off states for Identify, Product Added and Product Viewed. Checkout Started and Order Completed must stay disabled. Supply only the mapping manifest. The importer rejects additional settings and unsupported triggers.
+3. Choose **Set up test routes**. This installs one source-bound Segment relay targeting Klaviyo and one paused Klaviyo destination. Both require a user ID and marketing consent. The stock adapters dry-run these routes without provider credentials. A successful test delivery records the adapter decision. A live provider receipt requires separate evidence.
+4. Send test events through the Pixel. **Preview switch** compares eligibility under current consent across up to 100 recent events. Historical totals include earlier decisions. Investigate discrepancies and allow outstanding deliveries to settle. A changed configuration requires a new review.
+5. Choose **Switch to Klaviyo**. Identify maps to profile import and each enabled product event maps to its named metric. No subscription or list change is requested. **Preview rollback** followed by **Return to Segment** assigns future traffic to the relay. Neither operation automatically replays history.
+
+Keep the CMP’s consent record across page loads. The browser bridge remembers the last encoded subject for an explicit full withdrawal on the current page. The server checks withdrawals again on replay. A withdrawal cannot recall an already accepted vendor write.
+
+## Warehouse
+
+1. Use a separate test warehouse and an isolated workspace without production sources or unscoped routes. This implementation reads the workspace-scoped `test_warehouse` connection. PostgreSQL requires an explicit loopback URL. BigQuery requires a loopback driver fixture with sealed test credentials. The browser test supplies both.
+2. In **Warehouse syncs**, choose **New Klaviyo sync**. Select a driver, read-only query, unique primary key and columns for email, optional first name and consent. Choose manual or scheduled execution. Use a stable customer identifier. Consent must be explicit for each row.
+3. **Preview profiles** scans 1–10,000 rows. **Start with silent baseline** reads again, rejects changes to the reviewed definition or projected rows and records the initial checkpoint with zero outbound events. Use a new preview if the data changed.
+4. **Run changes** emits profile updates for new and changed rows. Unchanged rows have no effect. Consent holds are reported separately from profiles queued for testing. A query failure shows the previous completed run separately. Repair the input and choose **Retry changes**. For a destination retry, inspect Deliveries and let the worker handle backoff.
+5. Choose **Pause sync** and **Confirm pause** once open deliveries settle. This disables the test destination and the schedule. It leaves the checkpoint and any completed effects in place. The warehouse rehearsal leaves the incumbent integration alone throughout.
+
+## Repeat the browser proof
+
+Use Node 24 or 26, pnpm, a disposable PostgreSQL 18 cluster, a built Archway Pixel ESM directory and a local Playwright installation with Chromium. Run from the repository root. The test creates and removes only its generated databases and runs the Next.js development server on loopback. Next may generate its standard app guidance file on first launch.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build
+export TEST_DATABASE_ADMIN_URL=postgresql://postgres@127.0.0.1:55491/postgres
+export PLAYWRIGHT_DIR=/path/to/project-with-playwright-core
+export ARCHWAY_PIXEL_DIST=/path/to/pixel/esm
+export STUDIO_EVIDENCE_DIR="$(mktemp -d)"
+pnpm test:stage1:studio
+```
+
+The Pixel directory must contain `index.js` and any imported `chunk-*.js` files. A single ESM bundle from `packages/pixel/src/index.ts` also works. Use only a disposable loopback database URL without query parameters. The harness creates a non-superuser test role for row-level security and supplies its own short-lived local Console issuer. No live API keys are needed.
+
+The test uses real navigation, signed OIDC login, Studio’s backend proxy, PostgreSQL, collector, worker and scheduler. The clock advances through two schedule windows. To test provider failures the **test harness only** runs the real wire encoders against an in-memory transport. An unexpected URL or provider credential lookup fails the test. The optional output directory receives screenshots and a redacted list of simulated attempts. The expected error responses cover an unsupported mapping, a stale snapshot, an attempt to pause with pending deliveries and a missing warehouse table.
+
+This proof covers the specified mapping subset and warehouse profile upserts. Full workspace export conversion, arbitrary subscription logic, live cloud warehouses, subscription writes, live provider acceptance and production routing changes are outside this rehearsal.
