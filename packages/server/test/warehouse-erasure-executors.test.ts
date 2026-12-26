@@ -605,11 +605,12 @@ describe("workspace warehouse erasure runner", () => {
     const keyDelete = queries.find((q) => q.startsWith("DELETE FROM events") && q.includes("hasAny(person_keys, ['em:buyer_a_hash'])"));
     assert.ok(keyDelete, `expected personKeys DELETE query in ${JSON.stringify(queries)}`);
     assert.match(keyDelete, /received_at <= '2026-12-25 10:05:00\.000' AND occurred_at <= '2026-12-25 10:05:00\.000'/);
-    const orderDelete = queries.find((q) => q.startsWith("DELETE FROM events") && q.includes("coalesce(order_id, '') IN ('551', '552_ext')"));
+    const orderDelete = queries.find((q) => q.startsWith("DELETE FROM events") && q.includes("trimBoth(coalesce(order_id, '')) IN ('551', '552_ext')"));
     assert.ok(orderDelete, `expected exact orderIds DELETE query in ${JSON.stringify(queries)}`);
     assert.match(orderDelete, /trust >= 2 AND event_name IN \('purchase', 'refund'\)/);
     assert.match(orderDelete, /event_id IN \('purchase_551', 'purchase_552_ext'\)/);
-    assert.match(orderDelete, /arrayStringConcat\(arrayPopBack\(arrayPopFront\(splitByChar\('_', event_id\)\)\), '_'\) IN \('551', '552_ext'\)/);
+    assert.match(orderDelete, /notEmpty\(trimBoth\(JSONExtractString\(properties_json, 'refund_id'\)\)\)/);
+    assert.match(orderDelete, /empty\(trimBoth\(JSONExtractString\(properties_json, 'refund_id'\)\)\) AND arrayStringConcat\(arrayPopBack\(arrayPopFront\(splitByChar\('_', event_id\)\)\), '_'\) IN \('551', '552_ext'\)/);
     assert.ok(!orderDelete.includes("splitByChar('_', event_id)[2]"), `orderIds DELETE must never truncate underscore order IDs via [2]: ${orderDelete}`);
     assert.match(orderDelete, /occurred_at <= '2026-12-25 10:05:00\.000'/);
     assert.ok(!orderDelete.includes("received_at <="), `orderIds DELETE must bound occurred_at (not worker mapping received_at): ${orderDelete}`);

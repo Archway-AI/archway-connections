@@ -137,9 +137,10 @@ export async function eraseFromClickHouse(ch: ClickHouseTarget, o: { personKeys:
   keyClauses.push(...batches([...new Set(o.orderIds ?? [])]).map((b) => {
     const orderList = list(b);
     const purchaseIds = list(b.map((id) => `purchase_${id}`));
-    const refundIdExpr = "JSONExtractString(properties_json, 'refund_id')";
+    const orderIdExpr = "trimBoth(coalesce(order_id, ''))";
+    const refundIdExpr = "trimBoth(JSONExtractString(properties_json, 'refund_id'))";
     const refundMatch = `(startsWith(event_id, 'refund_') AND ((notEmpty(${refundIdExpr}) AND endsWith(event_id, concat('_', ${refundIdExpr})) AND length(event_id) > 8 + length(${refundIdExpr}) AND substring(event_id, 8, greatest(toInt64(length(event_id)) - 8 - toInt64(length(${refundIdExpr})), 0)) IN (${orderList})) OR (empty(${refundIdExpr}) AND arrayStringConcat(arrayPopBack(arrayPopFront(splitByChar('_', event_id))), '_') IN (${orderList}))))`;
-    return `(trust >= 2 AND event_name IN ('purchase', 'refund') AND ((coalesce(order_id, '') != '' AND coalesce(order_id, '') IN (${orderList})) OR (coalesce(order_id, '') = '' AND (event_id IN (${purchaseIds}) OR ${refundMatch})))${orderCutoff})`;
+    return `(trust >= 2 AND event_name IN ('purchase', 'refund') AND ((${orderIdExpr} != '' AND ${orderIdExpr} IN (${orderList})) OR (${orderIdExpr} = '' AND (event_id IN (${purchaseIds}) OR ${refundMatch})))${orderCutoff})`;
   }));
   const idCutoff = o.receivedBefore ? ` AND occurred_at <= ${chString(chTime(o.receivedBefore))}` : "";
   const idClauses = batches([...(o.eventIds ?? [])]).map((b) => `event_id IN (${list(b)})${theirs}${idCutoff}`);
