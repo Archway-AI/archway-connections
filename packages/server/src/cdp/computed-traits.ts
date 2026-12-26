@@ -50,7 +50,10 @@ const positiveYear = (timestamp: string) => !timestamp.startsWith("0000-");
 const utcTimestamp = z.iso.datetime().refine(positiveYear);
 const filterTimestamp = z.iso.datetime({ offset: true }).refine((timestamp) =>
   positiveYear(timestamp) && /(?:Z|[+-](?:0[0-9]|1[0-5]):[0-5][0-9])$/.test(timestamp));
-const ComputeOptionsSchema = z.strictObject({ asOf: utcTimestamp.optional() });
+const ComputeOptionsSchema = z.strictObject({
+  asOf: utcTimestamp.optional(),
+  profileIds: z.array(z.guid().toLowerCase()).min(1).max(1000).transform(ids => [...new Set(ids)]).optional(),
+});
 const reservedKeys = new Set([
   ...Object.keys(DEFAULT_COMMERCE_SCHEMA_GRAPH.traits ?? {}),
   ...Object.keys(DEFAULT_COMMERCE_SCHEMA_GRAPH.models.customers!.columns),
@@ -309,12 +312,15 @@ function aggregate(aggregation: TraitDefinition["aggregation"]): SQL {
 
 async function persistTrait(
   db: Db, workspaceId: string, def: TraitDefinition, source: SQL, cutoff: string, computedAt: string,
+  profileIds?: string[],
 ) {
+  // Apply the same selection to stale values, including profiles no longer eligible.
+  const selected = profileIds ? sql`AND profile_id = ANY(${sql.param(profileIds)}::uuid[])` : sql.empty();
   const result = await db.execute<{ count: number }>(sql`
     WITH eligible AS MATERIALIZED (
       SELECT p.profile_id, p.workspace_id, p.attributes
       FROM cdp_profiles p
-      WHERE p.workspace_id = ${workspaceId}::uuid AND p.suppressed_at IS NULL AND p.created_at <= ${cutoff}::timestamptz
+      WHERE p.workspace_id = ${workspaceId}::uuid AND p.suppressed_at IS NULL AND p.created_at <= ${cutoff}::timestamptz ${selected}
       ORDER BY p.profile_id
       FOR NO KEY UPDATE OF p
     ), source_rows AS (
@@ -331,13 +337,13 @@ async function persistTrait(
       RETURNING profile_id, value_json
     ), pruned AS (
       DELETE FROM cdp_profile_computed_traits t
-      WHERE t.workspace_id = ${workspaceId}::uuid AND t.trait_key = ${def.key}
+      WHERE t.workspace_id = ${workspaceId}::uuid AND t.trait_key = ${def.key} ${selected}
         AND NOT EXISTS (SELECT 1 FROM results r WHERE r.profile_id = t.profile_id)
     ), cache_values AS (
       SELECT profile_id, value_json FROM upserted
       UNION ALL
       SELECT p.profile_id, NULL::jsonb FROM cdp_profiles p
-      WHERE p.workspace_id = ${workspaceId}::uuid AND p.traits_cache ? ${def.key}
+      WHERE p.workspace_id = ${workspaceId}::uuid AND p.traits_cache ? ${def.key} ${selected}
         AND NOT EXISTS (SELECT 1 FROM results r WHERE r.profile_id = p.profile_id)
     ), cached AS (
       UPDATE cdp_profiles p
@@ -428,16 +434,20 @@ export async function upsertTrait(
   });
 }
 
-async function computeTraits(deps: Deps, workspaceId: string, asOf: string | undefined) {
+async function computeTraits(deps: Deps, workspaceId: string, options: z.output<typeof ComputeOptionsSchema>) {
+  const { asOf, profileIds } = options;
   return withTraitLock(deps, workspaceId, async (db) => {
     const computedAt = nowOf(deps).toISOString();
     const cutoff = asOf ?? computedAt;
     const snapshot = await loadDataGraph(db, workspaceId, false);
-    const defs = await db.execute<TraitRow>(sql`
-      SELECT ${traitColumns} FROM cdp_computed_traits WHERE workspace_id = ${workspaceId}::uuid ORDER BY key
+    const defs = await db.execute<TraitRow & { ready: boolean | null }>(sql`
+      SELECT ${traitColumns}, ready FROM cdp_computed_traits
+      LEFT JOIN cdp_managed_trait_keys USING (workspace_id, key)
+      WHERE workspace_id = ${workspaceId}::uuid ORDER BY key
     `);
     let persisted = 0;
     const skipped: string[] = [];
+    const requiresFullRefresh: string[] = [];
     for (const row of defs.rows) {
       if (!row.enabled) continue;
       const parsed = StoredTraitDefinitionSchema.safeParse(row);
@@ -451,10 +461,16 @@ async function computeTraits(deps: Deps, workspaceId: string, asOf: string | und
         skipped.push(row.key);
         continue;
       }
-      persisted += await persistTrait(db, workspaceId, row, source, cutoff, computedAt);
-      await setTraitReady(db, workspaceId, row.key, true);
+      if (profileIds && !row.ready) {
+        skipped.push(row.key);
+        requiresFullRefresh.push(row.key);
+        continue;
+      }
+      persisted += await persistTrait(db, workspaceId, row, source, cutoff, computedAt, profileIds);
+      if (!profileIds) await setTraitReady(db, workspaceId, row.key, true);
     }
-    return { computed_at: computedAt, as_of: cutoff, persisted, skipped };
+    const result = { computed_at: computedAt, as_of: cutoff, persisted, skipped };
+    return profileIds ? { ...result, requires_full_refresh: requiresFullRefresh } : result;
   });
 }
 
@@ -513,6 +529,6 @@ export function mountTraitRoutes(
     }
     const parsed = ComputeOptionsSchema.safeParse(json);
     if (!parsed.success) return c.json({ error: "invalid_trait_compute_options" }, 400);
-    return c.json(await computeTraits(deps, w.id, parsed.data.asOf));
+    return c.json(await computeTraits(deps, w.id, parsed.data));
   });
 }
