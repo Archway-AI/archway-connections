@@ -9,6 +9,7 @@ import { nowOf } from "../deps.ts";
 import type { Deps } from "../deps.ts";
 import { loadDataGraph } from "./data-graph.ts";
 import { lookupRecipients } from "./recipients.ts";
+import { mountScoreEvaluation } from "./score-evaluation.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const instant = z.iso.datetime().refine((value) => !value.startsWith("0000-"));
@@ -23,8 +24,8 @@ export const LiftOptionsSchema = z.strictObject({
   cupedLookbackDays: z.coerce.number().int().min(1).max(365).optional(),
   expectedHoldoutShare: z.coerce.number().gt(0).lt(1).optional(),
   sequentialAlpha: z.coerce.number().min(0.001).max(0.25).default(0.05),
-  minRevenueLiftMinor: z.string().trim().min(1).pipe(z.coerce.number().int().nonnegative()).optional(),
-  maxConversionLoss: z.string().trim().min(1).pipe(z.coerce.number().min(0).max(1)).optional(),
+  minRevenueLiftMinor: z.string().trim().min(1).pipe(z.coerce.number<string>().int().nonnegative()).optional(),
+  maxConversionLoss: z.string().trim().min(1).pipe(z.coerce.number<string>().min(0).max(1)).optional(),
 }).refine((o) => (o.minRevenueLiftMinor === undefined) === (o.maxConversionLoss === undefined));
 
 export class LiftInputError extends Error {
@@ -437,6 +438,7 @@ export async function evaluatePredictiveTriggers(deps: Deps, workspaceId: string
 }
 
 export function mountLiftRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: string) => Promise<{ id: string } | undefined>) {
+  mountScoreEvaluation(admin, deps, workspaceOf, computeJourneyHoldoutLift);
   admin.get("/workspaces/:ws/cdp/journeys/:journeyId/lift", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     const journeyId = c.req.param("journeyId");
