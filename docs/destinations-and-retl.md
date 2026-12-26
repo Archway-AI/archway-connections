@@ -113,5 +113,11 @@ doesn't acquire a lease, query the warehouse or advance the checkpoint.
 | `upstream_pending` | Complete a run with the current settings. |
 | `upstream_due` | Let the next upstream refresh finish. |
 
+Admin and config changes to a running sync return HTTP 409. An emergency
+disable revokes its lease, preventing the driver from committing more work.
+Already committed batches remain. Klaviyo test syncs keep their reviewed
+pause procedure. After editing a prerequisite, run it successfully before
+running a dependent sync.
+
 Pollers prioritize runnable work. When the prerequisite recovers, a dependent
 that is still due can run on the next claim.

@@ -25,7 +25,7 @@ import { nowOf } from "./deps.ts";
 import { runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
 import { destinations, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
 import { diagnoseRetlSync, RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
-import { checkDependency, dependencyConflict, lockDependencies, RetlBlocked } from "./retl/dependencies.ts";
+import { checkDependency, dependencyConflict, guardRetlEdit, lockDependencies, RetlBlocked } from "./retl/dependencies.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import { KlaviyoSyncAction, manageKlaviyoSync, syncRevision, testProfileSync } from "./retl/klaviyo.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
@@ -2560,6 +2560,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (nextMode === "diff" && !nextRemoved) return c.json({ error: "invalid_body", issues: [{ path: ["removed_event_name"], message: "diff mode requires removed_event_name" }] }, 400);
     const [updated] = await deps.db.transaction(async (tx) => {
       if (b.data.depends_on_sync_id !== undefined) await checkDependency(tx, w.id, existing.id, b.data.depends_on_sync_id);
+      const edit = await guardRetlEdit(tx, w.id, existing.id, b.data.enabled, nowOf(deps));
       if (b.data.default_consent_scope !== undefined || b.data.name !== undefined) {
         await tx
           .update(sources)
@@ -2576,17 +2577,17 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
           ...(b.data.enabled !== undefined ? { enabled: b.data.enabled } : {}),
           ...(b.data.driver !== undefined ? { driver: b.data.driver } : {}),
           ...(b.data.connection_ref !== undefined ? { connectionRef: b.data.connection_ref } : {}),
-          querySql: nextSql,
+          ...(b.data.query_sql !== undefined ? { querySql: nextSql } : {}),
           ...(b.data.primary_key_column !== undefined ? { primaryKeyColumn: b.data.primary_key_column } : {}),
           ...(b.data.event_name !== undefined ? { eventName: b.data.event_name } : {}),
           ...(b.data.event_type !== undefined ? { eventType: b.data.event_type } : {}),
-          syncMode: nextMode,
-          removedEventName: nextRemoved ?? null,
+          ...(b.data.sync_mode !== undefined ? { syncMode: nextMode } : {}),
+          ...(b.data.removed_event_name !== undefined ? { removedEventName: nextRemoved } : {}),
           ...(b.data.column_mapping !== undefined ? { columnMapping: b.data.column_mapping } : {}),
           ...(b.data.default_consent_scope !== undefined ? { defaultConsentScope: b.data.default_consent_scope } : {}),
           ...(b.data.depends_on_sync_id !== undefined ? { dependsOnSyncId: b.data.depends_on_sync_id } : {}),
           ...(b.data.schedule_minutes !== undefined ? { scheduleMinutes: b.data.schedule_minutes } : {}),
-          updatedAt: nowOf(deps),
+          ...edit,
         })
         .where(eq(retlSyncs.id, existing.id))
         .returning();

@@ -207,3 +207,70 @@ test("a poll rechecks readiness when another sync fails between selection and cl
   assert.equal(poll.executed, 1);
   assert.deepEqual(poll.blocked, [{ sync_id: child, depends_on_sync_id: parent, reason: "upstream_failed" }]);
 });
+
+test("a busy parent refuses admin and config edits, tied edits require a new run, and disable fences the driver", async ctx => {
+  const clock = new Date("2026-11-01T05:45:00Z");
+  const t = await createTestApp({ now: () => clock });
+  ctx.after(() => t.drop());
+  const w = await seedWorkspace(t);
+  const admin = "/admin/v1/workspaces/" + w.slug;
+  const api = admin + "/retl/syncs";
+  const create = async (name: string, parent?: string) => {
+    const response = await t.call("POST", api, { admin: true, body: { ...definition, name, depends_on_sync_id: parent } });
+    assert.equal(response.status, 201);
+    return response.json.id as string;
+  };
+  const parent = await create("people");
+  const child = await create("orders", parent);
+  const patch = (body: object) => t.call("PATCH", api + "/" + parent, { admin: true, body });
+  const run = (id: string, driver: RetlQueryDriver) => runRetlSync(t.deps, id, { workspaceId: w.workspaceId, driver });
+  const hold = async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const result = run(parent, { query: async () => {
+      entered.resolve();
+      await release.promise;
+      return [{ user_id: "buyer" }];
+    } });
+    await entered.promise;
+    return { release: release.resolve, result };
+  };
+  const next = "SELECT user_id FROM updated_people";
+  const first = await hold();
+  try {
+    assert.equal((await patch({ query_sql: next })).status, 409);
+    const legacy = (await t.call("GET", admin + "/config", { admin: true })).json.config;
+    legacy.retlSyncs.find((s: { name: string }) => s.name === "people").querySql = next;
+    const refused = await t.call("POST", admin + "/config/apply", { admin: true, body: { config: legacy } });
+    assert.equal(refused.status, 409, refused.text);
+    assert.equal(refused.json.error, "retl_busy_or_changed");
+    const headers = { "x-archway-workspace": w.slug };
+    const config = (await t.call("GET", "/v1/config/export", { admin: true, headers })).json.config;
+    config.resources.retlSyncs.find((s: { name: string }) => s.name === "people").querySql = next;
+    const plan = await t.call("POST", "/v1/config/diff", { admin: true, headers, body: { config } });
+    assert.equal(plan.status, 200, plan.text);
+    const applied = await t.call("POST", "/v1/config/apply", { admin: true, headers, body: {
+      config, expected_revision: plan.json.current_revision, plan_hash: plan.json.plan_hash,
+      dry_run: false, idempotency_key: "retl-busy-edit",
+    } });
+    assert.equal(applied.status, 409, applied.text);
+    assert.equal(applied.json.error, "retl_busy_or_changed");
+  } finally {
+    first.release();
+    await first.result;
+  }
+  assert.equal((await patch({ query_sql: next })).status, 200);
+  const empty = { query: async () => [] };
+  await assert.rejects(run(child, empty), /upstream_pending/);
+  await run(parent, empty);
+  await run(child, empty);
+
+  const busy = await hold();
+  try {
+    assert.equal((await patch({ enabled: false })).status, 200);
+  } finally {
+    busy.release();
+    await assert.rejects(busy.result, /lease expired|superseded/);
+  }
+  await assert.rejects(run(child, empty), /upstream_disabled/);
+});

@@ -48,11 +48,6 @@ export async function lockDependencies(db: DbTx, workspaceId: string) {
 
 export async function checkDependency(tx: DbTx, workspaceId: string, id: string | null, parentId: string | null) {
   await lockDependencies(tx, workspaceId);
-  if (id) {
-    const target = await tx.execute(sql`SELECT id FROM retl_syncs WHERE workspace_id = ${workspaceId}::uuid AND id = ${id}::uuid
-      AND running_token IS NULL FOR UPDATE`);
-    if (!target.rowCount) dependencyConflict();
-  }
   if (!parentId) return;
   const { rows } = await tx.execute<{ eligible: boolean }>(sql`
     WITH RECURSIVE chain AS (
@@ -65,4 +60,24 @@ export async function checkDependency(tx: DbTx, workspaceId: string, id: string 
     )
     SELECT count(*) > 0 AND bool_and(id IS DISTINCT FROM ${id}::uuid) AS eligible FROM chain`);
   if (!rows[0]?.eligible) dependencyConflict();
+}
+
+// Lock before editing the sync or its source. A disable can revoke a busy lease,
+// so an old driver cannot renew it or stamp a later edit as successful.
+export async function guardRetlEdit(
+  tx: Pick<DbTx, "execute">, workspaceId: string, id: string, enabled: boolean | undefined, now: Date,
+) {
+  const instant = now.toISOString();
+  const target = await tx.execute(sql`
+    SELECT id FROM retl_syncs WHERE workspace_id = ${workspaceId}::uuid AND id = ${id}::uuid
+      AND (${enabled === false} OR running_token IS NULL OR running_until <= ${instant}::timestamptz)
+    FOR UPDATE`);
+  if (!target.rowCount) {
+    throw new HTTPException(409, { res: Response.json({ error: "retl_busy_or_changed" }, { status: 409 }) });
+  }
+  return {
+    runningToken: null, runningUntil: null,
+    // Separate edits from successful attempts even when the app clock has not ticked.
+    updatedAt: sql`greatest(${instant}::timestamptz, last_run_at + interval '1 microsecond')`,
+  };
 }

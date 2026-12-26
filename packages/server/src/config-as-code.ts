@@ -58,7 +58,7 @@ import type {
 } from "@archwayai/connections-sdk";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
-import { dependencyConflict } from "./retl/dependencies.ts";
+import { dependencyConflict, guardRetlEdit } from "./retl/dependencies.ts";
 import { currentRlsScope, runWithWorkspaceScope } from "./db/client.ts";
 import { preserveMoney, supportsMoney } from "./admin/destination-money.ts";
 import {
@@ -1444,6 +1444,7 @@ export async function applyWorkspaceConfig(
       } else if (action === "update") {
         const existing = existingRetl.byKey.get(sync.name);
         if (existing) {
+          const edit = await guardRetlEdit(tx.db, workspaceId, existing.id, sync.enabled, now);
           await tx.db
             .update(sources)
             .set({ name: `retl:${sync.name}`, defaultConsentScope: sync.defaultConsentScope })
@@ -1464,7 +1465,7 @@ export async function applyWorkspaceConfig(
               columnMapping: sync.columnMapping,
               defaultConsentScope: sync.defaultConsentScope,
               scheduleMinutes: sync.scheduleMinutes,
-              updatedAt: now,
+              ...edit,
             })
             .where(and(eq(retlSyncs.id, existing.id), eq(retlSyncs.workspaceId, workspaceId)));
           appliedCounts.retlSyncs! += 1;
@@ -3499,6 +3500,7 @@ export async function applyWorkspaceConfigV1(
       } else if (action === "update") {
         const existing = existingRetl.byKey.get(sync.name);
         if (existing) {
+          const edit = await guardRetlEdit(tx.db, workspaceId, existing.id, sync.enabled, now);
           await tx.db
             .update(sources)
             .set({ name: `retl:${sync.name}`, defaultConsentScope: sync.defaultConsentScope })
@@ -3519,7 +3521,7 @@ export async function applyWorkspaceConfigV1(
               columnMapping: sync.columnMapping,
               defaultConsentScope: sync.defaultConsentScope,
               scheduleMinutes: sync.scheduleMinutes,
-              updatedAt: now,
+              ...edit,
             })
             .where(and(eq(retlSyncs.id, existing.id), eq(retlSyncs.workspaceId, workspaceId)));
           appliedCounts.retlSyncs! += 1;
