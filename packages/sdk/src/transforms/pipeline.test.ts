@@ -171,6 +171,38 @@ describe("output bounds", () => {
   });
 });
 
+describe("Segment property copies", () => {
+  const copy = { op: "copy", from: "properties.cart.item.label", target: "properties.result" };
+  const segment = { ...copy, path_mode: "segment" };
+
+  it("preserves a falsy parent only when requested, with the same result in preview and delivery", async () => {
+    const ops = [{ ...copy, target: "properties.strict" }, segment];
+    const pipeline = compile(ops);
+    for (const item of [null, false, 0, ""]) {
+      const event = sampleEvent("marketing", { properties: { cart: { item } } });
+      const output = keep(await runTransformPipeline(event, pipeline));
+      assert.deepEqual(output.properties, { cart: { item }, result: item });
+      const preview = await previewTransform({ version: "archway.transform/1", ops }, event);
+      assert.ok(preview.ok);
+      assert.deepEqual(keep(preview.result), output);
+    }
+  });
+
+  it("skips missing and inherited fields, preserves nested Unicode values and applies both consent gates", async () => {
+    const label = { text: "東京 👩🏾‍💻", options: [false, null, "Cafe\u0301"] };
+    const properties = { cart: { item: { label } }, plan: "trial", email: EMAIL };
+    const ops = [
+      segment,
+      { ...segment, from: "properties.cart.toString", target: "properties.inherited" },
+      { ...segment, from: "properties.plan.title", target: "properties.absent" },
+      { ...segment, from: "properties.email", target: "properties.raw" },
+      { ...segment, from: "properties.plan", target: "properties.customer_id" },
+    ];
+    const output = keep(await runTransformPipeline(sampleEvent("unknown", { properties }), compile(ops)));
+    assert.deepEqual(output.properties, { cart: properties.cart, plan: "trial", result: label });
+  });
+});
+
 describe("previewTransform", () => {
   it("lists changed paths and the new event name, and returns issues for a bad spec", async () => {
     const preview = await previewTransform({ version: "archway.transform/1", ops: [

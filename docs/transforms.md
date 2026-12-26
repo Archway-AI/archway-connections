@@ -35,7 +35,7 @@ Ops run in order. Each sees the result of the ones before it. Every op except `a
 | `rename_event` | `to` | Sets `event_name`. `to` must be lower snake case, as in the envelope. |
 | `drop_event` | `reason` | Stops the pipeline. The result is `{ kind: "drop", reason }`. |
 | `set` | `target`, `value`, `overwrite?` | Writes a string (up to 1,024 characters), finite number, boolean or null. `overwrite` defaults to true. With false, an existing value is kept. |
-| `copy` | `from`, `target` | Copies a readable value (a deep copy). A missing source is skipped. |
+| `copy` | `from`, `target`, `path_mode?` | Copies a readable value (a deep copy). A missing source is skipped. See [Segment path mode](#segment-path-mode). |
 | `rename` | `from`, `target` | Moves a property. A missing source is skipped. |
 | `delete` | `target` | Removes a property. |
 | `coerce` | `target`, `to` | `string`, `number`, `integer`, `boolean`, `lowercase`, `uppercase` or `trim`. A value that cannot be converted is left alone and the trace says `not_coercible`. `number` accepts decimal text only (not `0x10`, not empty). `boolean` accepts true/false, 1/0, yes/no, y/n, on/off. |
@@ -53,6 +53,18 @@ Ops run in order. Each sees the result of the ones before it. Every op except `a
 - Never readable: `context.ip`, `context.user_agent`, `context.click_ids.*`, `context.device.*`, `event_id` (it can hold an order id, such as `purchase_<order id>`), `consent.*`.
 
 Each segment is an identifier (`[A-Za-z_][A-Za-z0-9_-]*`, up to 64 characters). A path has at most 8 segments. `__proto__`, `constructor` and `prototype` are refused in every segment, in `allowlist_properties.keys`, in `map_enum.mapping` keys and in `when` filters. A property whose key is not an identifier (for example `"Order Total"`) cannot be addressed by an op.
+
+### Segment path mode
+
+For a Segment Actions `@path` mapping such as `$.properties.cart.item`, use the corresponding dot path in a `copy` operation.
+
+```json
+{ "op": "copy", "from": "properties.cart.item", "target": "properties.item", "path_mode": "segment" }
+```
+
+If `cart` is `null`, `false`, `0` or `""`, this operation copies that value into `properties.item`. Omit `path_mode` to skip the copy in those four cases. Both modes skip a missing field and preserve an explicit null at the end of the path.
+
+This option applies only to `copy` from `properties.*`. It supports the safe dot paths above. Array indexes, quoted keys and other Segment directives are outside its scope. The same consent checks run before and after the transform.
 
 ### Bounds
 

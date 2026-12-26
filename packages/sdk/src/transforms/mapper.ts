@@ -42,6 +42,15 @@ const hashSourceView = (gated: ArchwayEvent, work: WorkingEvent): Obj => ({ ...r
 const propSegments = (path: string): string[] => path.split(".").slice(1);
 const getProp = (work: WorkingEvent, path: string): unknown => readPath(work, path);
 
+function readSegmentProperty(properties: Obj, segments: readonly string[]): unknown {
+  let value: unknown = properties;
+  for (const key of segments) {
+    if (value === null || value === false || value === 0 || value === "") return value;
+    value = readPath(value, key);
+  }
+  return value;
+}
+
 function setProp(work: WorkingEvent, path: string, value: unknown, overwrite = true): StepResult {
   const segs = propSegments(path);
   // Check the whole path before creating anything, so a conflict leaves the working copy untouched.
@@ -151,11 +160,13 @@ export function compileDeclarativeOp(op: DeclarativeOp): CompiledDeclarativeOp {
       return () => ({ outcome: "dropped", reason: op.reason });
     case "set":
       return (work) => setProp(work, op.target, op.value, op.overwrite ?? true);
-    case "copy":
+    case "copy": {
+      const segments = op.path_mode === "segment" ? propSegments(op.from) : undefined;
       return (work, gated) => {
-        const value = readPath(readableView(gated, work), op.from);
+        const value = segments ? readSegmentProperty(work.properties, segments) : readPath(readableView(gated, work), op.from);
         return value === undefined ? done("skipped_missing") : setProp(work, op.target, structuredClone(value));
       };
+    }
     case "rename": {
       // Moving a value into itself (a → a.b) or out of itself (a.b → a) has no sensible result.
       const nested = op.target.startsWith(`${op.from}.`) || op.from.startsWith(`${op.target}.`);

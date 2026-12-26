@@ -70,7 +70,11 @@ export const TransformOpSchema = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("rename_event"), to: TransformEventNameSchema, when }),
   z.strictObject({ op: z.literal("drop_event"), reason: ReasonSchema, when }),
   z.strictObject({ op: z.literal("set"), target: PropertyPathSchema, value: JsonPrimitiveSchema, overwrite: z.boolean().optional(), when }),
-  z.strictObject({ op: z.literal("copy"), from: ReadablePathSchema, target: PropertyPathSchema, when }),
+  z.strictObject({
+    op: z.literal("copy"), from: ReadablePathSchema, target: PropertyPathSchema, path_mode: z.literal("segment").optional(), when,
+  }).refine(op => op.path_mode === undefined || op.from.startsWith("properties."), {
+    path: ["from"], message: "Segment path mode requires a properties source",
+  }),
   z.strictObject({ op: z.literal("rename"), from: PropertyPathSchema, target: PropertyPathSchema, when }),
   z.strictObject({ op: z.literal("delete"), target: PropertyPathSchema, when }),
   z.strictObject({ op: z.literal("coerce"), target: PropertyPathSchema, to: CoerceTargetSchema, when }),
