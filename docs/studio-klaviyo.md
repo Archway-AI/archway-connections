@@ -36,6 +36,39 @@ pnpm test:stage1:studio
 
 The Pixel directory must contain `index.js` and any imported `chunk-*.js` files. A single ESM bundle from `packages/pixel/src/index.ts` also works. Use only a disposable loopback database URL without query parameters. The harness creates a non-superuser test role for row-level security and supplies its own short-lived local Console issuer. No live API keys are needed.
 
-The test uses real navigation, signed OIDC login, Studio’s backend proxy, PostgreSQL, collector, worker and scheduler. The clock advances through two schedule windows. To test provider failures the **test harness only** runs the real wire encoders against an in-memory transport. An unexpected URL or provider credential lookup fails the test. The optional output directory receives screenshots and a redacted list of simulated attempts. The expected error responses cover an unsupported mapping, a stale snapshot, an attempt to pause with pending deliveries and a missing warehouse table.
+The test uses real navigation, signed OIDC login, Studio’s backend proxy, PostgreSQL, collector, worker and scheduler. The clock advances through two schedule windows. Only the test harness substitutes transports. Segment stays in memory. A loopback HTTP receiver handles Klaviyo profile imports and events. An unexpected URL or provider credential lookup fails the test.
+
+The evidence directory contains screenshots, simulated requests in `receipts.json` and 14 independent readbacks in `readback.json`. The first 503 follows a stored event. The retry must leave one copy. A later 503 precedes storage and consent withdrawal must prevent a retry. The warehouse checks cover the silent baseline, profile fields after recovery and the identities that must remain absent. Counts in each readback cover the identities queried at that step.
 
 This proof covers the specified mapping subset and warehouse profile upserts. Full workspace export conversion, arbitrary subscription logic, live cloud warehouses, subscription writes, live provider acceptance and production routing changes are outside this rehearsal.
+
+## Qualify a dedicated Klaviyo test account
+
+This optional command runs separately from Studio. [Klaviyo test accounts](https://developers.klaviyo.com/en/docs/create_a_test_account) share the provider’s production infrastructure. Use only a dedicated, approved test account with all flows in draft. Keep the account isolated throughout the check. Scope the credential to [accounts](https://developers.klaviyo.com/en/reference/get_accounts) and [flows](https://developers.klaviyo.com/en/reference/get_flows) read access, profile and event read/write access and metric read access for the included event metrics. Never inject the credential into the browser test.
+
+In the designated Doppler config, bind `CONNECTIONS_SANDBOX_KLAVIYO_ACCOUNT_ID` to the independently verified test ID and `CONNECTIONS_SANDBOX_KLAVIYO_PRIVATE_API_KEY` to its scoped key. The reader rejects a mismatched ID, a missing or false `test_account` flag, non-draft flows and paginated or ambiguous results.
+
+Run the read-only target check first. Set the project and config explicitly for the selected account.
+
+```sh
+check_klaviyo() {
+  doppler run --project "$QA_PROJECT" --config "$QA_CONFIG" \
+    --only-secrets CONNECTIONS_SANDBOX_KLAVIYO_ACCOUNT_ID,CONNECTIONS_SANDBOX_KLAVIYO_PRIVATE_API_KEY \
+    -- node scripts/stage1-qualify.mjs "$@"
+}
+check_klaviyo --target
+```
+
+**The following command writes to Klaviyo.** Use it once with a successful rehearsal completed within 15 minutes. The command checks that the run’s synthetic identities are absent. It then claims that proof file before sending. Keep the original file and its `.send-claimed` companion together.
+
+```sh
+check_klaviyo --send-test "$STUDIO_EVIDENCE_DIR/readback.json"
+```
+
+The probe uses the browser run’s time and UUID to generate fresh external IDs and fixed sample data. It sends five [profile imports](https://developers.klaviyo.com/en/reference/create_or_update_profile) and three [event requests](https://developers.klaviyo.com/en/reference/create_event) through the adapter. Two attempts share one event ID. It sends no contact details, captured payloads or subscription changes. This checks provider behavior for the synthetic cases independently of Studio’s test routes.
+
+Use readback after processing, including after an uncertain response. Repeat only the read. A [202 can hide a duplicate or a dropped event](https://developers.klaviyo.com/en/reference/events). A passing read requires four distinct profiles with the expected warehouse values, two matching events on the website profile, no warehouse events and three absent controls. Stop to investigate any discrepancy. The command leaves the synthetic records in the test account.
+
+```sh
+check_klaviyo --readback "$STUDIO_EVIDENCE_DIR/readback.json"
+```
