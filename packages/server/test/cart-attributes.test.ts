@@ -25,6 +25,19 @@ const withConsent = (consent: string, ...rest: ReturnType<typeof attr>[]) => [at
 const order = (extra: Record<string, unknown> = {}) => ({ id: "5001", currency: "USD", totalMinor: "4250", ...extra });
 
 describe("reading the cart attributes of a paid order", () => {
+  it("keeps exact platform parents only on the readable touch, separate from the campaign label", () => {
+    const touch = { ...touches.items[1], cmp: "120200000000000013", aset: "120200000000000014" };
+    const cart = (consent: string, item: object) => read(full(consent, { v: 1, items: [item] }));
+    const saved = cart("analytics", touch).touches![0]!;
+    assert.deepEqual([saved.utm_campaign, saved.campaign_id, saved.adset_id, saved.ad_id],
+      ["spring", touch.cmp, touch.aset, "ad_123"]);
+    assert.equal(cart("denied", touch).touches, undefined);
+    assert.equal(cart("unknown", touch).touches, undefined);
+    const invalid = cart("marketing", { ...touch, cmp: Number(touch.cmp), aset: "bad?fbclid=x" }).touches![0]!;
+    assert.equal(invalid.campaign_id, undefined);
+    assert.equal(invalid.adset_id, undefined);
+    assert.equal(invalid.ad_id, "ad_123");
+  });
   it("reads the visitor, the touches in readable names, and the known click ids at marketing", () => {
     const cart = read(full());
     assert.equal(cart.consentScope, "marketing");
