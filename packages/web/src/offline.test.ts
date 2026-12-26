@@ -217,3 +217,122 @@ test("consent changes during retry backoff prevent the old payload reaching a ne
   assert.deepEqual(attempts, ["stale"]);
   assert.deepEqual(sent, []);
 });
+
+test("a reset or consent change while restoring a batch aborts its remaining events", async t => {
+  for (const reason of ["reset", "downgrade", "regrant"]) {
+    const { open } = fixture(t);
+    const original = await open("a");
+    original.setConsent("marketing");
+    const first = original.track("first");
+    original.track("second");
+    original.track("third");
+    original.destroy();
+    const attempts: WireEvent[] = [];
+    const client = await open("a", {
+      maxBatchSize: 1,
+      fetch: async (_url, init) => {
+        attempts.push(...JSON.parse(String(init?.body)).batch);
+        if (attempts.length === 1) {
+          if (reason === "reset") {
+            client.reset();
+            client.identify("b");
+          } else if (reason === "downgrade") client.setConsent("analytics");
+          else {
+            client.setConsent("unknown");
+            client.setConsent("marketing");
+          }
+        }
+        return new Response("", { status: 202 });
+      },
+    });
+    client.setConsent("marketing");
+    await client.flush();
+    assert.deepEqual(attempts.filter(e => e.identity.user_id === "a").map(e => e.event_id), [first], reason);
+    assert.equal(attempts.filter(e => e.identity.user_id === "b").length, Number(reason === "reset"));
+  }
+});
+
+test("a memory-only login updates ownership without persisting traits or losing anonymous history", async t => {
+  const { open, records, sent } = fixture(t);
+  const client = await open(null, grants);
+  const earlier = client.track("anonymous");
+  client.identify("alice", { email: "test@example.test" });
+  client.destroy();
+  assert.doesNotMatch(JSON.stringify([...records]), /test@example/);
+  await (await open("alice", grants)).flush();
+  assert.deepEqual(sent.map(e => [e.event_id, e.identity.user_id]), [[earlier, undefined]]);
+});
+
+test("overflow from a memory-only event retires dropped rows during enqueue and failed requeue", async t => {
+  for (const inFlight of [false, true]) {
+    const { open, sent } = fixture(t);
+    const response = Promise.withResolvers<Response>();
+    const settings = { ...grants, maxQueueSize: 1 };
+    const client = await open("alice", inFlight ? { ...settings, fetch: () => response.promise } : settings);
+    client.track("older");
+    const flushing = inFlight ? client.flush() : undefined;
+    client.identify("alice", { email: "a@example.test" });
+    response.resolve(new Response("", { status: 503 }));
+    await (flushing ?? client.flush());
+    assert.equal(client.stats().droppedOverflow, 1);
+    client.destroy();
+    await (await open("alice", grants)).flush();
+    assert.deepEqual(sent.map(e => e.type), inFlight ? [] : ["identify"]);
+  }
+});
+
+test("Global Privacy Control enabled after capture stops marketing requests on flush and retry", async t => {
+  for (const retry of [false, true]) {
+    const { open, navigator, sent } = fixture(t);
+    const attempts: string[] = [];
+    const client = await open(null, {
+      maxRetries: 1, retryBaseMs: 1,
+      fetch: async (_url, init) => {
+        attempts.push(JSON.parse(String(init?.body)).batch[0].consent.scope);
+        navigator.globalPrivacyControl = true;
+        return new Response("", { status: 503 });
+      },
+    });
+    client.setConsent("marketing");
+    client.track("before_gpc");
+    navigator.globalPrivacyControl = !retry;
+    await client.flush();
+    assert.deepEqual(attempts, retry ? ["marketing"] : []);
+    client.destroy();
+    navigator.globalPrivacyControl = false;
+    await (await open(null, { consent: createStaticConsentAdapter("marketing") })).flush();
+    assert.deepEqual(sent, []);
+  }
+});
+
+test("withdrawal overwrites both identity and journal when removeItem is blocked", async t => {
+  const { open, records, sent, storage } = fixture(t);
+  const first = await open("alice", grants);
+  const previous = first.getAnonymousId();
+  first.track("withdrawn");
+  storage.removeItem = () => { throw new Error("remove unavailable"); };
+  first.setConsent("denied");
+  first.destroy();
+  assert.doesNotMatch(JSON.stringify([...records]), /withdrawn|alice/);
+  const restarted = await open("alice", grants);
+  await restarted.flush();
+  assert.notEqual(restarted.getAnonymousId(), previous);
+  assert.deepEqual(sent, []);
+});
+
+test("evicting a queued event does not retire an earlier in-flight request", async t => {
+  const { open, sent } = fixture(t);
+  const response = Promise.withResolvers<Response>();
+  const client = await open("alice", { ...grants, maxQueueSize: 2, fetch: () => response.promise });
+  const first = client.track("in_flight");
+  const sending = client.flush();
+  client.track("overflow");
+  client.identify("alice", { email: "a@example.test" });
+  client.identify("alice", { email: "b@example.test" });
+  assert.equal(client.stats().droppedOverflow, 1);
+  client.destroy();
+  await (await open("alice", grants)).flush();
+  response.resolve(new Response("", { status: 202 }));
+  await sending;
+  assert.deepEqual(sent.map(e => e.event_id), [first]);
+});

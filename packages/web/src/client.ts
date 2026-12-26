@@ -133,7 +133,7 @@ export class ConnectionsWebClient {
   private readonly url: string;
   private readonly fetchImpl?: typeof fetch;
   private readonly store: FirstPartyStore;
-  private readonly cfg: { batch: number; flushMs: number; maxQ: number; maxP: number; retries: number; baseMs: number; maxMs: number; winDays: number };
+  private readonly batch: number;
   protected state: Persisted;
   private traits: Record<string, unknown> = {};
   protected consent: ConsentState = { scope: "unknown", source: "default" };
@@ -152,22 +152,13 @@ export class ConnectionsWebClient {
   protected onCapture?(event: WireEvent): void;
 
   constructor(opts: ConnectionsWebOptions) {
-    this.opts = opts;
+    this.opts = { ...opts };
     const win = (this.win = opts.window ?? (globalThis as unknown as BrowserLikeWindow));
     if (!win.location) throw new TypeError("window required");
     if (!opts.writeKey?.trim()) throw new TypeError("writeKey required");
     this.url = resolveEndpoint(opts.endpoint, opts.batchPath ?? "/v1/batch", win.location.href);
     this.fetchImpl = opts.fetch ?? (typeof fetch === "function" ? fetch.bind(globalThis) : undefined);
-    this.cfg = {
-      batch: Math.min(Math.max(opts.maxBatchSize ?? 20, 1), 100),
-      flushMs: opts.flushIntervalMs ?? 5000,
-      maxQ: opts.maxQueueSize ?? 200,
-      maxP: opts.maxPendingConsent ?? 100,
-      retries: opts.maxRetries ?? 3,
-      baseMs: opts.retryBaseMs ?? 500,
-      maxMs: opts.retryMaxMs ?? 30_000,
-      winDays: opts.attributionWindowDays ?? 90,
-    };
+    this.batch = Math.min(Math.max(opts.maxBatchSize ?? 20, 1), 100);
     this.store = createFirstPartyStore(win, { key: opts.storageKey, cookieDomain: opts.cookieDomain, cookieMaxAgeDays: opts.cookieMaxAgeDays });
     const saved = attempt(() => JSON.parse(this.store.read() ?? "") as Persisted);
     this.state = saved && typeof saved.id === "string" && /^[\w-]{8,64}$/.test(saved.id) ? saved : { id: uuid() };
@@ -321,7 +312,7 @@ export class ConnectionsWebClient {
     if (this.consent.scope === "denied") return;
     const loc = this.win.location;
     const touch = captureTouch(loc.href, this.win.document?.referrer, loc.hostname, this.now().toISOString());
-    Object.assign(this.state, mergeTouches(this.state, touch, this.now().getTime(), this.cfg.winDays));
+    Object.assign(this.state, mergeTouches(this.state, touch, this.now().getTime(), this.opts.attributionWindowDays ?? 90));
     if (touch) this.persist();
   }
 
@@ -329,9 +320,13 @@ export class ConnectionsWebClient {
     return this.opts.now?.() ?? new Date();
   }
 
-  private persist(): void {
+  private canSend(): boolean {
     const s = this.consent.scope;
-    if (s === "analytics" || s === "marketing" || (s === "unknown" && this.opts.requireConsent === false)) {
+    return s === "analytics" || s === "marketing" || (s === "unknown" && this.opts.requireConsent === false);
+  }
+
+  private persist(): void {
+    if (this.canSend()) {
       const { id, uid } = this.state;
       this.store.write(JSON.stringify(this.state), JSON.stringify({ id, uid }));
     }
@@ -342,7 +337,7 @@ export class ConnectionsWebClient {
     this.timer = undefined;
   }
 
-  private trimCap(list: WireEvent[], max: number): void {
+  protected trimCap(list: WireEvent[], max: number): void {
     const over = list.length - max;
     if (over > 0) {
       list.splice(0, over);
@@ -350,11 +345,14 @@ export class ConnectionsWebClient {
     }
   }
 
+  protected effectiveScope(scope: ConsentScope): ConsentScope {
+    return scope === "marketing" && this.win.navigator?.globalPrivacyControl ? "analytics" : scope;
+  }
+
   protected applyConsent(next: ConsentState): void {
     if (this.destroyed) return;
-    const gpc = this.win.navigator?.globalPrivacyControl === true;
     const prev = this.consent.scope;
-    const scope = gpc && next.scope === "marketing" ? "analytics" : next.scope;
+    const scope = this.effectiveScope(next.scope);
     this.consent = { ...next, scope };
     if (scope === "denied") {
       this.consentGen++;
@@ -363,17 +361,21 @@ export class ConnectionsWebClient {
       this.queue = [];
       return this.reset();
     }
-    if (scope === "unknown" && this.opts.requireConsent !== false) {
+    if (!this.canSend()) {
       this.clearTimer();
       if (this.queue.length) {
         this.pending.push(...this.queue.splice(0));
-        this.trimCap(this.pending, this.cfg.maxP);
+        this.trimCap(this.pending, this.opts.maxPendingConsent ?? 100);
       }
       return;
     }
     this.persist();
     if (this.queue.length) this.queue = this.filterForSend(this.queue);
-    for (const ev of this.pending.splice(0)) this.enqueue(ev);
+    const gen = this.consentGen;
+    for (const ev of this.pending.splice(0)) {
+      this.enqueue(ev);
+      if (gen !== this.consentGen) return;
+    }
     if (this.opts.emitConsentEvent && scope !== prev && scope !== "unknown") this.capture("consent", "consent_updated");
   }
 
@@ -410,9 +412,9 @@ export class ConnectionsWebClient {
       ...(Object.keys(props).length ? { properties: props } : {}),
     };
     const scope = this.consent.scope;
-    if (scope === "unknown" && this.opts.requireConsent !== false) {
+    if (!this.canSend()) {
       this.pending.push(ev);
-      this.trimCap(this.pending, this.cfg.maxP);
+      this.trimCap(this.pending, this.opts.maxPendingConsent ?? 100);
     } else {
       if (scope === "marketing") this.onCapture?.(ev);
       this.enqueue(ev);
@@ -420,12 +422,12 @@ export class ConnectionsWebClient {
     return ev.event_id;
   }
 
-  /** Stamps active consent and trims identifiers and URL click-id parameters it forbids. Returns null on denial. */
-  private stampAndTrim(ev: WireEvent): WireEvent | null {
-    const { scope, source, ...purposes } = this.consent;
-    if (scope === "denied" || (scope === "unknown" && this.opts.requireConsent !== false)) return null;
+  /** Stamps active consent and trims identifiers and URL click-id parameters it forbids. Returns false on denial. */
+  private stampAndTrim(ev: WireEvent): boolean {
+    const scope = this.effectiveScope(this.consent.scope);
+    if (!this.canSend()) return false;
     const { li_fat_id, ...ids } = ev.context.click_ids as Record<string, string>;
-    ev.consent = { ...purposes, scope, source, ...(this.win.navigator?.globalPrivacyControl ? { gpc: true } : {}) };
+    ev.consent = { ...this.consent, scope, ...(this.win.navigator?.globalPrivacyControl ? { gpc: true } : {}) };
     ev.context.click_ids = scope === "marketing" ? ids : scope === "analytics" && ids.ga ? { ga: ids.ga } : {};
     if (scope === "marketing") {
       if (li_fat_id) ev.properties = { li_fat_id, ...ev.properties };
@@ -436,31 +438,26 @@ export class ConnectionsWebClient {
         ev.properties = Object.keys(rest).length ? rest : undefined;
       }
     }
-    return ev;
+    return true;
   }
 
-  private filterForSend(batch: WireEvent[]): WireEvent[] {
-    const kept: WireEvent[] = [];
-    for (const ev of batch) {
-      const trimmed = this.stampAndTrim(ev);
-      if (trimmed) kept.push(trimmed);
-      else this.counts.droppedByConsent++;
-    }
+  protected filterForSend(batch: WireEvent[]): WireEvent[] {
+    const kept = batch.filter(ev => this.stampAndTrim(ev));
+    this.counts.droppedByConsent += batch.length - kept.length;
     return kept;
   }
 
   protected enqueue(ev: WireEvent): void {
-    const ready = this.stampAndTrim(ev);
-    if (!ready) return void this.counts.droppedByConsent++;
-    this.queue.push(ready);
-    this.trimCap(this.queue, this.cfg.maxQ);
-    if (this.queue.length >= this.cfg.batch) void this.flush();
+    if (!this.stampAndTrim(ev)) return void this.counts.droppedByConsent++;
+    this.queue.push(ev);
+    this.trimCap(this.queue, this.opts.maxQueueSize ?? 200);
+    if (this.queue.length >= this.batch) void this.flush();
     else this.schedule();
   }
 
   private schedule(): void {
     if (!this.timer && this.queue.length && !this.destroyed && !this.inflight) {
-      this.timer = setTimeout(() => void this.flush(), this.cfg.flushMs);
+      this.timer = setTimeout(() => void this.flush(), this.opts.flushIntervalMs ?? 5000);
     }
   }
 
@@ -469,7 +466,7 @@ export class ConnectionsWebClient {
     const allowed = this.filterForSend(batch);
     if (!allowed.length) return;
     this.queue.unshift(...allowed);
-    this.trimCap(this.queue, this.cfg.maxQ);
+    this.trimCap(this.queue, this.opts.maxQueueSize ?? 200);
     this.schedule();
   }
 
@@ -505,7 +502,7 @@ export class ConnectionsWebClient {
   private async drain(): Promise<void> {
     while (this.queue.length && !this.destroyed) {
       const gen = this.consentGen;
-      let batch = this.filterForSend(this.queue.splice(0, this.cfg.batch));
+      let batch = this.filterForSend(this.queue.splice(0, this.batch));
       if (!batch.length) continue;
       const aborted = () => {
         if (this.consentGen === gen) return false;
@@ -520,15 +517,15 @@ export class ConnectionsWebClient {
         }
         const res = await this.request(this.body(batch)).catch(() => undefined);
         if (this.settle(batch, res) || aborted()) break;
-        if (attempt >= this.cfg.retries) {
+        if (attempt >= (this.opts.maxRetries ?? 3)) {
           this.counts.failedBatches++;
           this.requeue(batch, gen);
           this.opts.onError?.({ code: "failed", status: res?.status, message: `batch failed (${batch.length})` });
           return;
         }
         this.counts.retries++;
-        const wait = retryAfterMs(res?.headers.get("retry-after"), this.now().getTime()) ?? this.cfg.baseMs * 2 ** attempt * (0.5 + Math.random() / 2);
-        await new Promise((r) => setTimeout(r, Math.min(wait, this.cfg.maxMs)));
+        const wait = retryAfterMs(res?.headers.get("retry-after"), this.now().getTime()) ?? (this.opts.retryBaseMs ?? 500) * 2 ** attempt * (0.5 + Math.random() / 2);
+        await new Promise((r) => setTimeout(r, Math.min(wait, this.opts.retryMaxMs ?? 30_000)));
       }
     }
   }
@@ -539,7 +536,7 @@ export class ConnectionsWebClient {
     let budget = KEEPALIVE_BUDGET;
     while (this.queue.length) {
       const gen = this.consentGen;
-      const batch = this.filterForSend(this.queue.splice(0, this.cfg.batch));
+      const batch = this.filterForSend(this.queue.splice(0, this.batch));
       if (!batch.length) continue;
       const body = this.body(batch);
       const size = new TextEncoder().encode(body).length;

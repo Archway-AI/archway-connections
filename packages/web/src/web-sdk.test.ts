@@ -259,6 +259,16 @@ describe("fail-closed consent", () => {
     assert.deepEqual(sent()[0]!.consent, { scope: "analytics", source: "static", gpc: true });
   });
 
+  it("rechecks Global Privacy Control when flushing queued marketing events", async () => {
+    const win = makeWindow();
+    const { c, sent } = setup({ consent: createStaticConsentAdapter("marketing") }, win);
+    c.page();
+    win.navigator.globalPrivacyControl = true;
+    await c.flush();
+    assert.deepEqual(sent()[0]!.consent, { scope: "analytics", source: "static", gpc: true });
+    assert.doesNotMatch(JSON.stringify(sent()[0]!.context), /gclid|fbclid/);
+  });
+
   it("writes nothing to cookies or localStorage before consent", () => {
     const { c, win } = setup();
     c.page();

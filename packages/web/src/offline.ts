@@ -1,6 +1,6 @@
 import { clean } from "./attribution.ts";
 import { ConnectionsWebClient, type ConnectionsWebOptions, type PageInput } from "./client.ts";
-import { attempt } from "./storage.ts";
+import { attempt, clearStored } from "./storage.ts";
 import type { BrowserLikeWindow, ConsentState, StorageLike, WireEvent } from "./types.ts";
 
 export interface OfflineWebOptions extends ConnectionsWebOptions {
@@ -94,7 +94,7 @@ class OfflineClient extends ConnectionsWebClient {
     this.counts.droppedByConsent += this.queue.length;
     this.queue = [];
     this.entries.clear();
-    attempt(() => this.storage?.removeItem(this.key));
+    clearStored(this.storage, this.key);
   }
 
   private restore(consent: string): void {
@@ -116,7 +116,7 @@ class OfflineClient extends ConnectionsWebClient {
 
   protected override applyConsent(next: ConsentState): void {
     if (this.closed) return;
-    const scope = this.win.navigator?.globalPrivacyControl && next.scope === "marketing" ? "analytics" : next.scope;
+    const scope = this.effectiveScope(next.scope);
     const consent = consentKey({ ...next, scope });
     if (scope !== "denied" && (this.consent.scope === "analytics" || this.consent.scope === "marketing") && consent !== consentKey(this.consent)) {
       this.discard();
@@ -125,11 +125,33 @@ class OfflineClient extends ConnectionsWebClient {
     super.applyConsent(next);
   }
 
+  private limitedByGpc(): boolean {
+    if (this.consent.scope !== "marketing" || !this.win.navigator?.globalPrivacyControl) return false;
+    this.applyConsent(this.consent);
+    return true;
+  }
+
+  protected override filterForSend(batch: WireEvent[]): WireEvent[] {
+    if (!this.limitedByGpc()) return super.filterForSend(batch);
+    this.counts.droppedByConsent += batch.length;
+    return [];
+  }
+
+  protected override trimCap(list: WireEvent[], max: number): void {
+    if (list.length > max) this.retire(list.slice(0, list.length - max));
+    super.trimCap(list, max);
+  }
+
   protected override enqueue(event: WireEvent): void {
+    if (this.limitedByGpc()) return void this.counts.droppedByConsent++;
     const generation = this.consentGen;
     super.enqueue(event);
     if (!this.storage || this.entries.has(event) || generation !== this.consentGen || this.closed) return;
-    if (event.traits && Object.keys(event.traits).length) return;
+    if (event.traits && Object.keys(event.traits).length) {
+      // The anonymous prefix now belongs to the logged-in session, even when identify is memory only.
+      this.save();
+      return;
+    }
     const encoded = JSON.stringify({ event, expires: this.now().getTime() + DAY });
     if (encoded.length > MAX_CHARS - 1024) return;
     this.entries.set(event, encoded);
@@ -139,12 +161,14 @@ class OfflineClient extends ConnectionsWebClient {
 
   protected override settle(batch: WireEvent[], response: Response | undefined): boolean {
     const settled = super.settle(batch, response);
-    if (settled && !this.closed) {
-      let changed = false;
-      for (const event of batch) if (this.entries.delete(event)) changed = true;
-      if (changed) this.save();
-    }
+    if (settled && !this.closed) this.retire(batch);
     return settled;
+  }
+
+  private retire(batch: WireEvent[]): void {
+    let changed = false;
+    for (const event of batch) if (this.entries.delete(event)) changed = true;
+    if (changed) this.save();
   }
 
   private save(): void {
@@ -161,7 +185,7 @@ class OfflineClient extends ConnectionsWebClient {
       const raw = prefix + Array.from(this.entries.values()).join(",") + "]}";
       if (attempt(() => { storage.setItem(this.key, raw); return true; })) return;
     }
-    attempt(() => storage.removeItem(this.key));
+    clearStored(storage, this.key);
   }
 }
 
