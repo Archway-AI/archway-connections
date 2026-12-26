@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { it, type TestContext } from "node:test";
 import { klaviyoAdapter, segmentAdapter } from "@archwayai/connections-destinations";
-import { destinations } from "../src/db/schema.ts";
+import { eq } from "drizzle-orm";
+import { destinations, sources } from "../src/db/schema.ts";
 import { runWorkerOnce } from "../src/worker.ts";
-import { createTestApp, seedWorkspace } from "./helpers.ts";
+import { createTestApp } from "./helpers.ts";
 
 const base = "/admin/v1/workspaces/shop";
 const manifest = {
@@ -23,7 +24,10 @@ async function setup(ctx: TestContext) {
     credentials: { async get() { throw new Error("Rehearsals must not resolve provider keys"); } },
   });
   ctx.after(() => t.drop());
-  const w = await seedWorkspace(t);
+  const workspace = await t.call("POST", "/admin/v1/workspaces", { admin: true, body: { slug: "shop", name: "Shop" } });
+  assert.equal(workspace.status, 201);
+  const http = await t.call("POST", base + "/sources", { admin: true, body: { kind: "http", environment: "test", name: "Web" } });
+  assert.equal(http.status, 201);
   const pixel = await t.call("POST", base + "/sources", { admin: true, body: { kind: "pixel", environment: "test", name: "Storefront" } });
   assert.equal(pixel.status, 201);
   const migrate = (body: object) => t.call("POST", base + "/website-migration", {
@@ -37,7 +41,7 @@ async function setup(ctx: TestContext) {
       ...(event === "Order Completed" && { properties: { orderId: "sample", currency: "USD", revenue: 42 } }),
     },
   });
-  return { t, w, source: pixel.json.id, migrate, review, save, track };
+  return { t, workspaceId: workspace.json.id, httpSourceId: http.json.id, source: pixel.json.id, migrate, review, save, track };
 }
 
 it("imports one test pair, preserves disabled mappings, drains and hands off only future consented traffic", async ctx => {
@@ -79,8 +83,8 @@ it("imports one test pair, preserves disabled mappings, drains and hands off onl
 });
 
 it("rejects unsupported imports, cross-source changes, live routes and changes after review", async ctx => {
-  const { t, w, source, migrate, review, save } = await setup(ctx);
-  assert.equal((await migrate({ action: "review", source_id: w.httpSourceId, manifest })).json.error, "test_pixel_required");
+  const { t, httpSourceId, source, migrate, review, save } = await setup(ctx);
+  assert.equal((await migrate({ action: "review", source_id: httpSourceId, manifest })).json.error, "test_pixel_required");
   for (const invalid of [
     { ...manifest, unexpected: true },
     { ...manifest, subscriptions: manifest.subscriptions.map(s => ({ ...s, enabled: true })) },
@@ -132,4 +136,55 @@ it("binds the reviewed subscription states and keeps a supported but disabled me
   const another = await track("web_subset_002", "Product Added");
   assert.deepEqual(Object.values(another.json.results[0].routed), ["filtered"]);
   assert.equal((await migrate({ action: "inspect" })).json.owner, "direct");
+});
+
+it("requires an isolated workspace at review and again at setup", async ctx => {
+  const { t, review, save } = await setup(ctx);
+  const reviewed = await review();
+  assert.equal(reviewed.status, 200);
+  const added = await t.call("POST", base + "/sources", { admin: true, body: { kind: "http", name: "Live" } });
+  assert.equal(added.status, 201);
+  assert.equal((await review()).json.error, "website_test_workspace_required");
+  assert.equal((await save(reviewed.json.revision)).json.error, "website_test_workspace_required");
+  assert.equal((await t.db.select().from(destinations)).length, 0);
+});
+
+it("prevents live sources, syncs and implicit marketing after installing a Website rehearsal", async ctx => {
+  const { t, review, save, httpSourceId, source } = await setup(ctx);
+  assert.equal((await save((await review()).json.revision)).status, 200);
+  const create = (body: object) => t.call("POST", base + "/sources", { admin: true, body });
+  const patch = (id: string, body: object) => t.call("PATCH", base + "/sources/" + id, { admin: true, body });
+  const sync = await t.call("POST", base + "/retl/syncs", { admin: true, body: {
+    name: "live", driver: "postgres", connection_ref: "profiles", query_sql: "SELECT id FROM profiles", primary_key_column: "id",
+  } });
+  assert.equal(sync.json.error, "website_test_workspace_required");
+  assert.equal((await create({ kind: "http", name: "Live" })).json.error, "website_test_workspace_required");
+  assert.equal((await patch(httpSourceId, { environment: "production" })).json.error, "website_test_workspace_required");
+  assert.equal((await patch(source, { default_consent_scope: "marketing" })).json.error, "use_rehearsal_controls");
+  assert.equal((await patch(source, { environment: "preview" })).json.error, "use_rehearsal_controls");
+  assert.equal((await patch(source, { rate_limit_per_minute: 120 })).status, 200);
+  assert.equal((await create({ kind: "pixel", name: "Test", environment: "test" })).status, 201);
+  const rows = await t.db.select().from(sources);
+  assert.equal(rows.length, 3);
+  assert.ok(rows.every(s => s.environment === "test" && s.defaultConsentScope === "unknown"));
+});
+
+it("allows inspection and rollback of a legacy Klaviyo relay after workspace drift", async ctx => {
+  const { t, review, save, migrate, httpSourceId } = await setup(ctx);
+  assert.equal((await save((await review()).json.revision)).status, 200);
+  const legacy = { region: "us", targets: ["Klaviyo"] };
+  await t.db.update(destinations).set({ config: legacy }).where(eq(destinations.type, "segment"));
+  assert.equal((await migrate({ action: "inspect" })).json.owner, "segment");
+  const switchTo = async (to: string) => {
+    const next = await migrate({ action: "preview", to });
+    assert.equal(next.status, 200);
+    return migrate({ action: "apply", to, revision: next.json.result.revision });
+  };
+  assert.equal((await switchTo("direct")).json.owner, "direct");
+  await t.db.update(sources).set({ environment: "production" }).where(eq(sources.id, httpSourceId));
+  assert.equal((await migrate({ action: "inspect" })).json.owner, "direct");
+  assert.equal((await switchTo("segment")).json.owner, "segment");
+  const [relay] = await t.db.select().from(destinations).where(eq(destinations.type, "segment"));
+  assert.deepEqual(relay?.config, legacy);
+  assert.equal((await migrate({ action: "preview", to: "direct" })).json.error, "website_test_workspace_required");
 });
