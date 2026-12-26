@@ -1,3 +1,4 @@
+import type { HttpBatchProfile } from "./http-batch.ts";
 import type { ClickHouseTarget } from "@archwayai/connections-destinations";
 import type { CredentialSource, DestinationAdapter } from "@archwayai/connections-sdk";
 import type {
@@ -26,6 +27,8 @@ export type PgReadinessPool = {
 /** Everything the service needs from outside, in one place, so tests and the end-to-end run replace it. */
 export type Deps = {
   db: Db;
+  /** Dedicated HTTP source IDs eligible for larger SDK batches with header authentication. */
+  httpBatchProfiles?: ReadonlyMap<string, HttpBatchProfile>;
   /** Optional PG pool handle used by bounded single-flight `/readyz` checks (`BEGIN READ ONLY` + `statement_timeout`). */
   pool?: PgReadinessPool;
   /** Optional custom readiness probe overriding the default database check on `GET /readyz`. */

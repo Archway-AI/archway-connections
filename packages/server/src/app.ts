@@ -48,6 +48,7 @@ import { SHOPIFY_PIXEL_MAX_BATCH_EVENTS, SHOPIFY_PIXEL_SOURCE_NAME } from "./sou
 import { CONNECTOR_SOURCE_KINDS, connectorProviderOfKind, isWebhookProvider, WEBHOOK_PROVIDERS, webhookAad } from "./sources/providers.ts";
 import { connectorAad } from "./sources/connector-runtime.ts";
 import { mountAdminSourceConnectorRoutes, mountSourceConnectorWebhookRoute } from "./sources/connector-routes.ts";
+import { httpBatchProfiles, readProfiledBatch, type HttpBatchProfile } from "./http-batch.ts";
 import { authenticateWebhook, readWebhookBytes } from "./sources/webhook-auth.ts";
 import { mapWebhook } from "./sources/webhook-events.ts";
 import { drain } from "./worker.ts";
@@ -193,7 +194,7 @@ const decompress = promisify(gunzip);
 const ENGINE_RATE_LIMIT_PER_MIN = 600;
 const ENGINE_PREAUTH_RATE_LIMIT_PER_MIN = 1200;
 
-type Env = { Variables: { source: SourceRow; preloadedPlan?: PreloadedTrackingPlan; parsedBody?: unknown; hasParsedBody?: boolean; /** The slot that the middleware took for a POST to a collection route, which answers 429 after the step (see `admit`). */ slot?: { ok: boolean; retryAfterSec: number } } };
+type Env = { Variables: { source: SourceRow; batchProfile?: HttpBatchProfile; preloadedPlan?: PreloadedTrackingPlan; parsedBody?: unknown; hasParsedBody?: boolean; /** The slot that the middleware took for a POST to a collection route, which answers 429 after the step (see `admit`). */ slot?: { ok: boolean; retryAfterSec: number } } };
 
 const tooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_BODY_BYTES }, 413);
 const adminTooLarge = (c: Context) => c.json({ error: "payload_too_large", max_bytes: MAX_ADMIN_BODY_BYTES }, 413);
@@ -1314,9 +1315,14 @@ export function createApp(deps: Deps) {
     if (!c.var.slot) throw new Error("the middleware took no slot for a collection route");
     return refused(c, c.var.slot);
   };
-  pub.use("*", bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge }));
+  const batchProfiles = httpBatchProfiles(deps.httpBatchProfiles);
+  const nativeLimit = bodyLimit({ maxSize: MAX_BODY_BYTES, onError: tooLarge });
+  // Only header authentication can identify a source before reading a larger upload.
+  const deferBatchBody = (c: Context<Env>) => batchProfiles.size > 0 && c.req.method === "POST"
+    && ["/v1/b", "/v1/batch"].includes(c.req.path) && !!writeKeyOf(c);
+  pub.use("*", (c, next) => deferBatchBody(c) ? next() : nativeLimit(c, next));
   const sourceLimiter = new SourceRateLimiter();
-  pub.use("*", async (c, next) => {
+  const readCompressed = async (c: Context<Env>) => {
     const encoding = c.req.header("content-encoding")?.toLowerCase();
     if (encoding && encoding !== "identity") {
       if (encoding !== "gzip" || !["/v1/b", "/v1/batch"].includes(c.req.path)) return c.json({ error: "unsupported_encoding" }, 415);
@@ -1330,6 +1336,13 @@ export function createApp(deps: Deps) {
         if (err instanceof Error && "code" in err && err.code === "ERR_BUFFER_TOO_LARGE") return tooLarge(c);
         return c.json({ error: "invalid_batch" }, 400);
       }
+    }
+  };
+  pub.use("*", async (c, next) => {
+    const deferred = deferBatchBody(c);
+    if (!deferred) {
+      const problem = await readCompressed(c);
+      if (problem) return problem;
     }
     let key = writeKeyOf(c);
     if (!key) {
@@ -1380,6 +1393,10 @@ export function createApp(deps: Deps) {
       // body with the key in it and no credentials, which needs no preflight.
       c.header("access-control-allow-origin", "*");
     }
+    if (deferred && source.kind === "http" && source.name !== SHOPIFY_PIXEL_SOURCE_NAME) {
+      const profile = batchProfiles.get(source.id);
+      if (profile) c.set("batchProfile", profile);
+    }
     const resolvedSource = source;
     return runWithWorkspaceScope(resolvedSource.workspaceId, async () => {
       // The slot is taken here for every route, directly after the source is found, as on main: two requests that overlap take their slots in the order in which their sources were found.
@@ -1393,6 +1410,13 @@ export function createApp(deps: Deps) {
       } else {
         const limited = refused(c, gate);
         if (limited) return limited;
+      }
+      if (deferred && !c.var.batchProfile) {
+        return nativeLimit(c, async () => {
+          const problem = await readCompressed(c);
+          if (problem) c.res = problem;
+          else await next();
+        });
       }
       await next();
     });
@@ -1424,10 +1448,11 @@ export function createApp(deps: Deps) {
   };
 
   const filterWithIngressGuard = (source: SourceRow, raws: unknown[], reqMeta: { userAgent?: string }) => {
-    if (!deps.ingressGuard) return { kept: raws, dropped: [] as Array<{ event_id: string | null; status: "dropped_guardrail"; reason: string }> };
+    const droppedAt: number[] = [];
+    if (!deps.ingressGuard) return { kept: raws, droppedAt, dropped: [] as Array<{ event_id: string | null; status: "dropped_guardrail"; reason: string }> };
     const kept: unknown[] = [];
     const dropped: Array<{ event_id: string | null; status: "dropped_guardrail"; reason: string }> = [];
-    for (const raw of raws) {
+    for (const [index, raw] of raws.entries()) {
       const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
       const evType = typeof rec?.type === "string" ? rec.type.trim().toLowerCase() : null;
       const explicitName = typeof rec?.event_name === "string" ? rec.event_name : typeof rec?.event === "string" ? rec.event : null;
@@ -1441,9 +1466,12 @@ export function createApp(deps: Deps) {
         eventId: evId,
       });
       if (verdict.allow) kept.push(raw);
-      else dropped.push({ event_id: evId, status: "dropped_guardrail", reason: verdict.reason });
+      else {
+        droppedAt.push(index);
+        dropped.push({ event_id: evId, status: "dropped_guardrail", reason: verdict.reason });
+      }
     }
-    return { kept, dropped };
+    return { kept, dropped, droppedAt };
   };
 
   // A collection route records what its messages state, then answers with the allowance of its source (the middleware took the slot when it found the source, as on main), then runs the code that it always ran:
@@ -1469,7 +1497,38 @@ export function createApp(deps: Deps) {
     return c.json(s.body, s.status);
   };
   const handleBatch = async (c: Context<Env>) => {
-    const raw = await readJson(c);
+    let raw: unknown;
+    if (c.var.batchProfile) {
+      const encoding = c.req.header("content-encoding")?.toLowerCase();
+      if (encoding && encoding !== "identity" && encoding !== "gzip") return c.json({ error: "unsupported_encoding" }, 415);
+      const upload = await readProfiledBatch(c.req.raw, c.var.batchProfile, encoding === "gzip", MAX_BODY_BYTES, MAX_BATCH_EVENTS);
+      if (!upload.ok) return c.json(upload.body, upload.status);
+      if ("chunks" in upload) {
+        const reqMeta = meta(c);
+        if (reqMeta.origin !== undefined && !deps.collectorOrigins?.includes(reqMeta.origin)) return c.json({ error: "forbidden" }, 403);
+        for (const chunk of upload.chunks) await attribute(c, () => readBatch(chunk.raw), reqMeta);
+        const limited = admit(c);
+        if (limited) return limited;
+
+        const stored: Awaited<ReturnType<typeof ingestRaw>> = [];
+        type GuardDrop = ReturnType<typeof filterWithIngressGuard>["dropped"][number];
+        const results: Array<GuardDrop | typeof stored[number]> = [];
+        for (const { body } of upload.chunks) {
+          const { kept, dropped, droppedAt } = filterWithIngressGuard(c.var.source, body.events, reqMeta);
+          const saved = kept.length
+            ? await ingestRaw(deps, c.var.source, kept, { ...reqMeta, sentAt: body.sentAt }, body.consent, c.var.preloadedPlan)
+            : [];
+          stored.push(...saved);
+          const ordered: typeof results = [...saved];
+          dropped.forEach((drop, i) => ordered.splice(droppedAt[i]!, 0, drop));
+          results.push(...ordered);
+        }
+        const summary = summarize(stored);
+        const dropped = (summary.body.dropped ?? 0) + results.length - stored.length;
+        return c.json({ ...summary.body, ...(dropped ? { dropped } : {}), results }, summary.status);
+      }
+      raw = upload.native;
+    } else raw = await readJson(c);
     await attribute(c, () => readBatch(raw), meta(c));
     const limited = admit(c);
     if (limited) return limited;
