@@ -6,7 +6,7 @@ One Apache-2.0 install of Connections can replace three tools:
 - Server-side conversion tracking (Elevar). The pipeline sends verified purchases and refunds with explicit money.
 - Owned links (Branch, Bitly). Short links, QR codes and deferred deep links report the verified net revenue of each link.
 
-The Action Ledger governs every risky change.
+Connections can submit selected changes to the Action Ledger for review.
 
 ## Action Ledger v2 governance
 
@@ -23,7 +23,7 @@ Code: `packages/server/src/governance/action-ledger-bridge.ts`, `packages/server
 | `connections.audience_sync.activate` | high |
 | `connections.journey.go_live` | high |
 
-A `GovernedMutationRequest` is `{ workspaceId, actorKind, actorId, actionType, idempotencyKey, riskTier, summary, impactPreview }`. It is parsed at the boundary. The parse refuses the request when:
+A `GovernedMutationRequest` carries `{ workspaceId, actorKind, actorId, actionType, idempotencyKey, riskTier, summary, impactPreview }` and optional server-generated `configReview`. It is parsed at the boundary. The parse refuses the request when:
 
 - the summary or the impact preview holds an email, a phone number, a key named for personal data (`email`, `phone`, `address`, `ip` and so on) or a raw secret;
 - `actorId` is not an opaque id. An email address is not accepted.
@@ -55,11 +55,24 @@ The ledger answers with a receipt signed with Ed25519. `verifyActionReceipt(rece
 | Variable | Meaning |
 | --- | --- |
 | `CONNECTIONS_ACTION_LEDGER_MODE` | `off`, `advisory` or `enforced`. Any other value stops the process at startup. |
+| `CONNECTIONS_ACTION_LEDGER_CONFIG_REVIEW` | `off` by default. `independent` requires enforced mode and the extension below. |
 | `CONNECTIONS_ACTION_LEDGER_URL` | The ledger's origin. Must be https on a public host. Required unless the mode is off. |
 | `CONNECTIONS_ACTION_LEDGER_TOKEN` | The bearer token of this install. |
 | `CONNECTIONS_ACTION_LEDGER_RECEIPT_PUBLIC_KEY` | The ledger's Ed25519 key, as PEM or base64 DER. Required in enforced mode. |
 
 A plain-http loopback origin is accepted only when code passes `loopbackOrigin`. Tests do this. The environment and requests cannot set it.
+
+### Independent review for configuration promotion
+
+Enable `independent` only with Console OIDC and a ledger that supports this extension. The ordinary v2 redemption reply lacks reviewer evidence and cannot authorize a promotion under this policy. The local conformance test uses signed Console tokens, PostgreSQL and a simulated ledger. Verify your ledger separately before enabling the setting.
+
+1. Export the source workspace with `GET /v1/config/export`. Prepare the target overlay with the target environment's credential references. Keep destinations disabled for a draft promotion. Review activation separately.
+2. As the target operator, call `POST /v1/config/diff` against the target. Send the same config, overlay and prune setting to `POST /v1/config/apply` with `dry_run: false`, the target's `current_revision` as `expected_revision`, the reviewed `plan_hash` and a fresh `idempotency_key`. The server checks the plan before contacting the ledger. Without a warrant it returns 428 and a Decision Card link.
+3. A different authorized person reviews the target diff. The ledger must authenticate that person and bind its approval to the proposal's `config_review`. This object contains `expected_revision`, `plan_hash` and `request_sha256`. The last field covers workspace, requesting Console actor, config, overlay, prune, revision, plan and caller key. The ledger key is `cfg_` followed by the digest. The database keeps the caller's original key. The ledger receives no config values or credential references.
+4. Resubmit the same request with the single-use warrant in `x-archway-warrant`. Alongside the usual redemption fields, the trusted ledger must return `config_review: { request_sha256, approver: { kind: "person", id: "console:<sub>" } }`. Return the approved digest from the original proposal. Use stable, case-sensitive subject IDs from the same Console issuer as the operator. Connections rejects missing or matching identities, an incorrect digest and stale reviews. A rejected proof can consume a warrant. Review the fresh diff and obtain a new warrant before retrying.
+5. The writer checks the target revision and plan again inside the transaction. Verify the receipt, read back the target bindings and check for an empty second diff.
+
+This also covers the v1 form of `POST /admin/v1/workspaces/:ws/config/apply`. The policy refuses legacy config writes without a reviewed plan and writes authenticated by a shared admin key. Previews remain available. Direct destination edits, test warehouse operations and other admin routes retain their existing controls. This setting alone cannot enforce independent review across every mutation path.
 
 ### The wire protocol
 

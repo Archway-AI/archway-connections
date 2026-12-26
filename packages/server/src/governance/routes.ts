@@ -11,14 +11,14 @@ import type { workspaces } from "../db/schema.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { actionLedgerConfigFromEnv, createActionLedgerBridge, GOVERNED_ACTION_TYPES, GovernedMutationRequestSchema, WARRANT_HEADER } from "./action-ledger-bridge.ts";
-import type { ActionLedgerBridge, GovernedActionType } from "./action-ledger-bridge.ts";
+import type { ActionLedgerBridge, GovernedActionType, GovernedMutationRequest } from "./action-ledger-bridge.ts";
 
 type WorkspaceRow = typeof workspaces.$inferSelect;
 
 export type GovernanceActor = { readonly kind: "person" | "agent"; readonly id: string };
 
 const requestGovernanceActor = new WeakMap<Request, GovernanceActor>();
-const requestGovernanceBridge = new WeakMap<Request, ActionLedgerBridge>();
+const requestGovernanceBridge = new WeakMap<Context, ActionLedgerBridge>();
 
 export function setRequestGovernanceActor(req: Request, actor: GovernanceActor): void {
   requestGovernanceActor.set(req, actor);
@@ -28,13 +28,13 @@ export function getRequestGovernanceActor(req: Request): GovernanceActor | undef
   return requestGovernanceActor.get(req);
 }
 
-/** Attaches an app-local Action Ledger bridge to a request so multiple apps sharing `Deps` never overwrite each other's bridge. */
-export function setRequestGovernanceBridge(req: Request, bridge: ActionLedgerBridge): void {
-  requestGovernanceBridge.set(req, bridge);
+/** Body limits may replace the raw request. Hono keeps the same context throughout the request. */
+export function setRequestGovernanceBridge(context: Context, bridge: ActionLedgerBridge): void {
+  requestGovernanceBridge.set(context, bridge);
 }
 
-export function getRequestGovernanceBridge(req: Request): ActionLedgerBridge | undefined {
-  return requestGovernanceBridge.get(req);
+export function getRequestGovernanceBridge(context: Context): ActionLedgerBridge | undefined {
+  return requestGovernanceBridge.get(context);
 }
 
 const ACTOR_SAFE_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
@@ -70,10 +70,11 @@ export async function governAdminMutation(
     readonly impactPreview: Record<string, unknown>;
     readonly idempotencyKey?: string;
     readonly actor?: GovernanceActor;
+    readonly configReview?: GovernedMutationRequest["configReview"];
   },
   execute: () => Promise<Response>,
 ): Promise<Response> {
-  const bridge = getRequestGovernanceBridge(c.req.raw) ?? deps.actionLedgerBridge;
+  const bridge = getRequestGovernanceBridge(c) ?? deps.actionLedgerBridge;
   if (!bridge || bridge.mode === "off") return execute();
   const rawIdem = input.idempotencyKey?.trim() || c.req.header("idempotency-key")?.trim();
   const idempotencyKey = rawIdem && /^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$/.test(rawIdem)
@@ -89,6 +90,7 @@ export async function governAdminMutation(
     riskTier: input.riskTier,
     summary: input.summary,
     impactPreview: input.impactPreview,
+    configReview: input.configReview,
   });
   if (!parsed.success) {
     return c.json({ error: "governance_request_invalid", issues: issuesOf(parsed.error) }, 400);

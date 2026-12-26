@@ -13,7 +13,7 @@
 // personal data or a raw secret is refused before anything is sent.
 import { createHash, createPublicKey, verify as verifySignature } from "node:crypto";
 import type { KeyObject } from "node:crypto";
-import { canonicalJsonV1, isBlockedHostname, makeScrubber, scanRawSecretsInText } from "@archwayai/connections-sdk";
+import { canonicalJsonV1, CONFIG_V1_REVISION_PATTERN, isBlockedHostname, makeScrubber, scanRawSecretsInText } from "@archwayai/connections-sdk";
 import { z } from "zod";
 
 export const ACTION_LEDGER_API_VERSION = "2026-12-12";
@@ -101,6 +101,16 @@ export function previewProblem(value: unknown, path = "impact_preview"): Preview
 const ActorId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/, "an opaque id: letters, digits, `_`, `.`, `:` and `-`, never an email");
 const IdempotencyKey = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$/, "8 to 128 characters: letters, digits, `_`, `.`, `:` and `-`");
 
+const ConfigReview = z.strictObject({
+  expected_revision: z.string().regex(CONFIG_V1_REVISION_PATTERN),
+  plan_hash: z.string().regex(CONFIG_V1_REVISION_PATTERN),
+  request_sha256: z.string().regex(/^[0-9a-f]{64}$/),
+});
+const ConfigApproval = z.object({
+  approver: z.object({ kind: z.literal("person"), id: z.string().regex(/^console:[A-Za-z0-9._:-]{1,120}$/) }),
+  request_sha256: ConfigReview.shape.request_sha256,
+});
+
 export const GovernedMutationRequestSchema = z
   .strictObject({
     workspaceId: z.uuid(),
@@ -111,6 +121,7 @@ export const GovernedMutationRequestSchema = z
     riskTier: z.enum(["medium", "high"]),
     summary: z.string().trim().min(1).max(280),
     impactPreview: z.record(z.string().min(1).max(64), z.unknown()),
+    configReview: ConfigReview.optional(),
   })
   .superRefine((r, ctx) => {
     for (const [value, path] of [[r.summary, "summary"], [r.impactPreview, "impactPreview"]] as const) {
@@ -134,6 +145,7 @@ export type ActionLedgerConfig =
       /** The ledger's Ed25519 receipt key. Required in enforced mode: a receipt that cannot be verified is not a receipt. */
       readonly receiptPublicKey?: KeyObject;
       readonly timeoutMs?: number;
+      readonly independentConfigReview?: boolean;
     };
 
 export class ActionLedgerConfigError extends Error {
@@ -174,6 +186,9 @@ export function receiptKeyFrom(raw: string): KeyObject {
  */
 export function actionLedgerConfigFromEnv(env: Readonly<Record<string, string | undefined>>): ActionLedgerConfig {
   const mode = (env.CONNECTIONS_ACTION_LEDGER_MODE ?? "off").trim().toLowerCase();
+  const review = env.CONNECTIONS_ACTION_LEDGER_CONFIG_REVIEW?.trim() || "off";
+  if (review !== "off" && review !== "independent") throw new ActionLedgerConfigError("CONNECTIONS_ACTION_LEDGER_CONFIG_REVIEW must be off or independent");
+  if (review === "independent" && mode !== "enforced") throw new ActionLedgerConfigError("independent config review needs enforced mode");
   if (mode === "off" || mode === "") return { mode: "off" };
   if (mode !== "advisory" && mode !== "enforced") throw new ActionLedgerConfigError("CONNECTIONS_ACTION_LEDGER_MODE must be off, advisory or enforced");
   const url = env.CONNECTIONS_ACTION_LEDGER_URL?.trim();
@@ -181,7 +196,7 @@ export function actionLedgerConfigFromEnv(env: Readonly<Record<string, string | 
   const keyText = env.CONNECTIONS_ACTION_LEDGER_RECEIPT_PUBLIC_KEY?.trim();
   if (mode === "enforced" && !keyText) throw new ActionLedgerConfigError("CONNECTIONS_ACTION_LEDGER_RECEIPT_PUBLIC_KEY is required in enforced mode");
   const token = env.CONNECTIONS_ACTION_LEDGER_TOKEN?.trim();
-  return { mode, origin: ledgerOrigin(url), ...(token ? { token } : {}), ...(keyText ? { receiptPublicKey: receiptKeyFrom(keyText) } : {}) };
+  return { mode, ...(review === "independent" && { independentConfigReview: true }), origin: ledgerOrigin(url), ...(token ? { token } : {}), ...(keyText ? { receiptPublicKey: receiptKeyFrom(keyText) } : {}) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -262,7 +277,11 @@ const ProposalReply = z.object({
   status: z.enum(["approved", "pending_approval", "rejected"]),
   decision_card_url: z.string().max(2048).optional(),
 });
-const RedeemReply = z.object({ warrant_id: z.string().min(1).max(128), action_id: z.string().min(1).max(128) });
+const RedeemReply = z.object({
+  warrant_id: z.string().min(1).max(128),
+  action_id: z.string().min(1).max(128),
+  config_review: z.unknown().optional(),
+});
 const SettleReply = z.object({ receipt: z.unknown() });
 const AttentionReply = z.object({
   pending_count: z.number().int().min(0),
@@ -282,7 +301,7 @@ export type Proposal = {
 
 export type GovernanceRefusal = {
   readonly status: "refused";
-  readonly code: "ledger_unavailable" | "proposal_invalid" | "proposal_rejected" | "warrant_required" | "warrant_invalid" | "warrant_already_redeemed";
+  readonly code: "ledger_unavailable" | "proposal_invalid" | "proposal_rejected" | "warrant_required" | "warrant_invalid" | "warrant_already_redeemed" | "independent_review_required";
   /** The HTTP status that a route answers with. */
   readonly httpStatus: 403 | 409 | 422 | 428 | 503;
   readonly actionId: string | null;
@@ -326,6 +345,7 @@ export class OutcomeUnknownError extends Error {
 export type ActionLedgerBridge = {
   readonly mode: ActionLedgerMode;
   readonly receipts: ReceiptStore;
+  readonly independentConfigReview?: boolean;
   /** Proposes a mutation without running it, for a Decision Card. */
   propose(request: GovernedMutationRequest): Promise<ProposeResult>;
   /** Proposes, redeems the warrant, runs `execute` and settles its outcome, as the mode says. */
@@ -359,7 +379,8 @@ export function createActionLedgerBridge(config: ActionLedgerConfig, o: BridgeOp
       async attention() { return { mode: "off", ledger: "off", pendingCount: null, actionTypes: [] }; },
     };
   }
-  const { mode, token, receiptPublicKey } = config;
+  const { mode, token, receiptPublicKey, independentConfigReview } = config;
+  if (independentConfigReview && mode !== "enforced") throw new ActionLedgerConfigError("independent config review needs enforced mode");
   if (mode === "enforced" && !receiptPublicKey) throw new ActionLedgerConfigError("enforced mode needs the ledger's receipt key");
   const origin = o.loopbackOrigin !== undefined ? ledgerOrigin(o.loopbackOrigin, { allowLoopback: true }) : ledgerOrigin(config.origin);
   const doFetch = o.fetch ?? globalThis.fetch;
@@ -413,6 +434,7 @@ export function createActionLedgerBridge(config: ActionLedgerConfig, o: BridgeOp
       action_type: r.actionType,
       idempotency_key: r.idempotencyKey,
       risk_tier: r.riskTier,
+      ...(r.configReview && { config_review: r.configReview }),
       // What <ImpactPreview /> renders: a headline, the risk and the preview's fields as label and value, in the order given.
       impact: {
         headline: r.summary, risk_tier: r.riskTier, action_type: r.actionType,
@@ -450,7 +472,7 @@ export function createActionLedgerBridge(config: ActionLedgerConfig, o: BridgeOp
   };
 
   return {
-    mode, receipts,
+    mode, receipts, independentConfigReview,
 
     async propose(r) {
       const reply = await proposeAtLedger(r);
@@ -463,6 +485,8 @@ export function createActionLedgerBridge(config: ActionLedgerConfig, o: BridgeOp
     async govern(r, warrantToken, execute) {
       const warnings: string[] = [];
       const enforced = mode === "enforced";
+      const requireReview = independentConfigReview && r.actionType === "connections.config.apply" && r.riskTier === "high";
+      if (requireReview && (!r.configReview || r.actorKind !== "person")) return refuse("independent_review_required", 403);
       const proposed = await proposeAtLedger(r);
       if (!proposed.ok) {
         const code = proposed.kind === "unavailable" ? "ledger_unavailable" : "proposal_invalid";
@@ -492,6 +516,11 @@ export function createActionLedgerBridge(config: ActionLedgerConfig, o: BridgeOp
             if (enforced) return refuse(refusal[0], refusal[1], proposal);
             warnings.push(refusal[0]);
           } else if (redeemed.ok) {
+            if (requireReview) {
+              const approval = ConfigApproval.safeParse(redeemed.body.config_review);
+              if (!approval.success || approval.data.approver.id === r.actorId) return refuse("independent_review_required", 403, proposal);
+              if (approval.data.request_sha256 !== r.configReview?.request_sha256) return refuse("warrant_invalid", 403, proposal);
+            }
             warrantId = redeemed.body.warrant_id;
           }
         }
