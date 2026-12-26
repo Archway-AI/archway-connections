@@ -315,6 +315,8 @@ export const DEFAULT_COMMERCE_SCHEMA_GRAPH: SchemaGraph = {
         profile_id: { name: "profile_id", valueType: "uuid", privacy: "approved" },
         country: { name: "country", valueType: "string", privacy: "approved" },
         locale: { name: "locale", valueType: "string", privacy: "approved" },
+        preferred_language: { name: "preferred_language", valueType: "string", privacy: "sync_blocked", sensitivity: "internal", allowed_uses: ["segmentation", "personalization"] },
+        language: { name: "language", valueType: "string", privacy: "sync_blocked", sensitivity: "internal", allowed_uses: ["segmentation", "personalization"] },
         timezone: { name: "timezone", valueType: "string", privacy: "approved" },
         tier: { name: "tier", valueType: "string", privacy: "approved" },
         ltv_minor: { name: "ltv_minor", valueType: "integer", privacy: "approved" },

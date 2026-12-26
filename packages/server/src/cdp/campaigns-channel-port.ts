@@ -277,6 +277,7 @@ export class HttpCampaignsChannelActionPort implements ChannelActionPort {
           // Campaigns refuses an SMS or push whose template_version_id is not a UUID.
           ...(req.channel === "email" || fromTemplate ? { template_version_id: req.templateVersionId } : {}),
           ...fields,
+          ...(req.languagePlan ? { language_plan: req.languagePlan } : {}),
           idempotency_key: req.idempotencyKey,
           ...(nodeMode ? { node_mode: nodeMode } : {}),
           // Campaigns can impose manual approval on a live Connections step.

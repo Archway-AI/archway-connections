@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
-import type { JourneyGraph } from "@archwayai/connections-cdp";
+import type { JourneyGraph, JourneyLanguagePlan } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import { HttpCampaignsChannelActionPort } from "../src/cdp/campaigns-channel-port.ts";
 import { resolveJourneyObjectTrigger, runDateJourneySweep } from "../src/cdp/journey-enroll.ts";
@@ -12,6 +12,7 @@ import type { TestApp } from "./helpers.ts";
 
 type RequestBody = {
   node_id: string; journey_run_id: string; profile_id: string; review_context?: string;
+  language_plan?: JourneyLanguagePlan; idempotency_key: string; version_id: string;
   trigger_props?: { trigger: { record_id: string; record: Record<string, unknown> } };
 };
 
@@ -39,6 +40,21 @@ describe("object date journeys on PostgreSQL", () => {
       api("POST", "/objects/subscriptions/records", {
         records: [{ record_id: recordId, profile_id: profileId, attributes: { due: date, plan, ssn: "private-fixture" } }],
       });
+    const source = { sourceLanguage: "en", defaultLanguage: "en" };
+    const plans: Record<"email" | "sms" | "push", JourneyLanguagePlan> = {
+      email: {
+        ...source, languageProperty: "preferred_language",
+        translations: [{ channel: "email", locale: "fr", fromName: "Boutique", subject: "Renouvellement", previewText: "À bientôt", templateVersionId: randomUUID() }],
+      },
+      sms: {
+        ...source, languageProperty: "language", useLocaleWhenMissing: false,
+        translations: [{ channel: "sms", locale: "fr", smsBody: "Votre forfait {{ trigger.record.plan }}" }],
+      },
+      push: {
+        ...source,
+        translations: [{ channel: "push", locale: "fr", pushTitle: "Abonnement", pushBody: "Renouveler", pushDeepLink: "app://renew/fr", pushImageUrl: "https://images.example.com/fr.jpg" }],
+      },
+    };
     const graph: JourneyGraph = {
       journeyId: randomUUID(), versionId: randomUUID(), versionNum: 1, entryNodeId: "entry", exitRules: [],
       nodes: [
@@ -48,9 +64,9 @@ describe("object date journeys on PostgreSQL", () => {
         { id: "split", type: "conditional_split", branches: [
           { label: "eligible", field: "trigger.record.plan", op: "neq", value: "expired", next: "email" },
         ], elseNext: null },
-        { id: "email", type: "send_message", channel: "email", templateVersionId: randomUUID(), next: "sms" },
-        { id: "sms", type: "send_message", channel: "sms", templateVersionId: randomUUID(), next: "push" },
-        { id: "push", type: "send_message", channel: "push", templateVersionId: randomUUID(), next: null },
+        { id: "email", type: "send_message", channel: "email", templateVersionId: randomUUID(), languagePlan: plans.email, next: "sms" },
+        { id: "sms", type: "send_message", channel: "sms", templateVersionId: randomUUID(), languagePlan: plans.sms, next: "push" },
+        { id: "push", type: "send_message", channel: "push", templateVersionId: randomUUID(), languagePlan: plans.push, next: null },
       ],
     };
     await api("POST", "/journeys", {
@@ -75,7 +91,7 @@ describe("object date journeys on PostgreSQL", () => {
       run_id: string; status: string; trigger_payload: { record_id: string; record: Record<string, unknown> };
     }>(sql`SELECT run_id, status, trigger_payload FROM journey_runs
       WHERE workspace_id = ${workspaceId}::uuid AND journey_id = ${graph.journeyId}::uuid ORDER BY created_at`)).rows;
-    return { slug, workspaceId, owner, profile, due, write, graph, api, sent, cycle, runs, queueId };
+    return { slug, workspaceId, owner, profile, due, write, graph, plans, api, sent, cycle, runs, queueId };
   }
 
   it("refreshes the exact linked record after a delay and again before each channel", async () => {
@@ -107,6 +123,11 @@ describe("object date journeys on PostgreSQL", () => {
     assert.ok(f.sent.every((body) => body.profile_id === f.owner && body.review_context === "connections-v1"));
     const first = f.sent.filter((body) => body.journey_run_id === id);
     assert.deepEqual(first.map((body) => body.node_id), ["email", "sms", "push"]);
+    assert.deepEqual(first.map((body) => body.language_plan), [f.plans.email, f.plans.sms, f.plans.push]);
+    for (const body of first) {
+      assert.equal(body.version_id, f.graph.versionId);
+      assert.equal(body.idempotency_key, `journey:${f.graph.journeyId}:run:${id}:node:${body.node_id}`);
+    }
     assert.deepEqual(first.map((body) => body.trigger_props?.trigger), ["annual", "updated", "updated"].map((plan) => ({
       record_id: "first", record: { due: f.due, plan }, date_property: "due", date_value: f.due,
       occurrence_date: f.due, object_type: "subscriptions",
@@ -155,6 +176,7 @@ describe("object date journeys on PostgreSQL", () => {
     assert.equal(f.sent.length, 1);
     assert.equal(f.sent[0]!.journey_run_id, run!.run_id);
     assert.equal(f.sent[0]!.review_context, "connections-v1");
+    assert.deepEqual(f.sent[0]!.language_plan, f.plans.email);
     assert.equal((await f.runs()).find((r) => r.run_id === run!.run_id)?.status, "awaiting_review");
     const review = (overrides: Record<string, string> = {}) => {
       const params = new URLSearchParams({
