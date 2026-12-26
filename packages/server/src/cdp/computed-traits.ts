@@ -21,6 +21,7 @@ import { inTransaction, nowOf } from "../deps.ts";
 import type { Deps } from "../deps.ts";
 import { invalidateTraitAudiences } from "./audience-plan.ts";
 import { loadDataGraph, materializerLockKey } from "./data-graph.ts";
+import { invalidateProfileDecisionCache } from "./decision-api.ts";
 
 const windows = { "7d": 7, "30d": 30, "90d": 90, "365d": 365, lifetime: null };
 const comparisons = { eq: sql`=`, neq: sql`<>`, gt: sql`>`, gte: sql`>=`, lt: sql`<`, lte: sql`<=` };
@@ -377,11 +378,14 @@ export async function invalidateTrait(db: Db, workspaceId: string, key: string, 
 const traitColumns = sql`id, key, name, source_kind, event_name, entity_name, property_path, aggregation, "window", filter_json, enabled, updated_at`;
 
 async function withTraitLock<T>(deps: Deps, workspaceId: string, work: (db: Db) => Promise<T>) {
-  return runWithWorkspaceScope(workspaceId, () => inTransaction(deps, async ({ db }) => {
+  const result = await runWithWorkspaceScope(workspaceId, () => inTransaction(deps, async ({ db }) => {
     await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(workspaceId)}, 0))`);
     await db.execute(sql`SET LOCAL TIME ZONE 'UTC'`);
     return work(db);
   }));
+  // Changing a trait can revoke direct and dependent memberships in the same transaction.
+  invalidateProfileDecisionCache(workspaceId, { settle: false });
+  return result;
 }
 
 export async function upsertTrait(

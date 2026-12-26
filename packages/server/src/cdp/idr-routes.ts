@@ -9,6 +9,7 @@ import { inTransaction } from "../deps.ts";
 import type { Deps } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
 import { revokeCohorts } from "./cohort-sync.ts";
+import { invalidateProfileDecisionCache } from "./decision-api.ts";
 import { loadPolicy, profileConsentKeys } from "./idr.ts";
 import { governAdminMutation } from "../governance/routes.ts";
 
@@ -212,6 +213,7 @@ export function mountIdrRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: strin
       },
       async () => {
         const result = await splitIdentity(deps, w.id, profileId, data.data);
+        if (result.status === 200) invalidateProfileDecisionCache(w.id, { settle: false });
         return c.json(result.body, result.status);
       },
     );

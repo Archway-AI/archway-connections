@@ -11,6 +11,7 @@ import { sources } from "../db/schema.ts";
 import { ingestRaw } from "../ingest.ts";
 import { reconcileCohorts } from "./cohort-sync.ts";
 import { loadDataGraphSnapshot, materializerLockKey } from "./data-graph.ts";
+import { invalidateProfileDecisionCache } from "./decision-api.ts";
 import { enrollAudienceTransitions } from "./journey-enroll.ts";
 import type { AudienceTransitions } from "./journey-enroll.ts";
 
@@ -339,9 +340,9 @@ export async function materializeWorkspaceCdp(
 
     await client.query(`UPDATE cdp_profiles SET previous_audiences_cache = NULL
       WHERE workspace_id = $1::uuid AND previous_audiences_cache IS NOT NULL`, [workspaceId]);
-    if (version > 0) {
-      await client.query("UPDATE cdp_data_graphs SET audiences_ready = true WHERE workspace_id = $1::uuid AND NOT audiences_ready", [workspaceId]);
-    }
+    const restored = version > 0 && (await client.query(
+      "UPDATE cdp_data_graphs SET audiences_ready = true WHERE workspace_id = $1::uuid AND NOT audiences_ready", [workspaceId],
+    )).rowCount === 1;
 
     await reconcileCohorts(client, deps, workspaceId, graph, nowIso);
     // In this transaction, so a committed audience transition and the journey runs it starts cannot part.
@@ -351,6 +352,7 @@ export async function materializeWorkspaceCdp(
     if (options.emitCohortEvents) await insertCohortOutbox(client, workspaceId, nowIso, cohortEventsToEmit);
 
     return {
+      restored,
       profilesTraitsUpdated,
       audiencesEvaluated: orderedAudiences.length,
       audienceEntries,
@@ -359,6 +361,9 @@ export async function materializeWorkspaceCdp(
     };
   });
 
+  if (summary.restored || summary.profilesTraitsUpdated || summary.audienceEntries || summary.audienceExits) {
+    invalidateProfileDecisionCache(workspaceId, { settle: false });
+  }
   const cohortEventsEmitted = options.emitCohortEvents ? await flushCohortOutbox(deps, workspaceId) : 0;
 
   return {

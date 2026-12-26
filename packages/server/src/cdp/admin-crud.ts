@@ -170,6 +170,7 @@ export function mountAdminCdpCrudRoutes(
       return result.rows[0]!.version;
     });
     if (version === undefined) return c.json({ error: "invalid_data_graph_storage" }, 400);
+    invalidateProfileDecisionCache(w.id, { settle: false });
     return c.json({ graph, version, isDefault });
   });
 
@@ -865,6 +866,7 @@ export function mountAdminCdpCrudRoutes(
       if (pgCode === "22P02") return c.json({ error: "invalid_audience_input" }, 400);
       throw err;
     }
+    invalidateProfileDecisionCache(w.id, { settle: false });
     return c.json({ audience_id: audienceId, name: body.data.name.trim(), portability_tier: tier, ir: irWithWs }, 201);
   });
 
@@ -907,6 +909,7 @@ export function mountAdminCdpCrudRoutes(
     });
     if (!deleted) return c.json({ error: "not_found" }, 404);
     if (deleted === "in_use") return c.json({ error: "audience_in_use" }, 409);
+    invalidateProfileDecisionCache(w.id, { settle: false });
     return c.json({ deleted: true, audience_id: deleted });
   });
 

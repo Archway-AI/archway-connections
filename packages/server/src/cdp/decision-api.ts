@@ -295,7 +295,9 @@ export async function decideProfile(deps: Deps, workspaceId: string, input: Prof
 
   if (!input.bypass_cache) {
     const hit = decisionCache.get(cacheKey);
-    if (hit && !(await hasAnyErasureTombstone(deps.db, ws, hit.tombstoneHashes))) {
+    // Consent, membership or erasure can change while the tombstone read waits for a connection.
+    if (hit && !(await hasAnyErasureTombstone(deps.db, ws, hit.tombstoneHashes))
+      && decisionCache.token(ws) === token && hit.expiresAt > decisionCache.now()) {
       return { state: hit.state, as_of: nowOf(deps).toISOString(), etag: hit.etag, cache: "HIT" };
     }
     if (hit) decisionCache.delete(cacheKey);
