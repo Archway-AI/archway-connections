@@ -765,10 +765,21 @@ export async function handleLiftGet(request: Request, options: ReadOptions = {})
   const { arms, experiment, net_revenue_per_user, conversion, currency, window_days, split_node_id } = res.data;
   const { status, recommendation, journey_version_id, incomplete_profiles, assigned_profiles } = experiment;
   const { absolute_lift_minor, ci95_minor } = net_revenue_per_user;
+  const { suppressed, erased } = res.data.excluded_profiles;
+  const armSummary = (arm: LiftSummary["arms"]["treatment"]) => ({
+    profiles: arm.profiles,
+    converters: arm.converters,
+    conversion_rate: arm.conversion_rate,
+    gross_revenue_minor: arm.gross_revenue_minor,
+    refunds_minor: arm.refunds_minor,
+    net_revenue_minor: arm.net_revenue_minor,
+    net_revenue_per_user_minor: arm.net_revenue_per_user_minor,
+  });
   return studioJsonResponse({
     as_of: res.data.as_of, journey_id: id,
     currency, window_days, split_node_id,
-    arms: { treatment: { profiles: arms.treatment.profiles }, holdout: { profiles: arms.holdout.profiles } },
+    excluded_profiles: { suppressed, erased },
+    arms: { treatment: armSummary(arms.treatment), holdout: armSummary(arms.holdout) },
     experiment: { status, recommendation, journey_version_id, incomplete_profiles, assigned_profiles },
     conversion: { absolute_lift: conversion.absolute_lift, ci95: conversion.ci95 },
     net_revenue_per_user: { absolute_lift_minor, ci95_minor },

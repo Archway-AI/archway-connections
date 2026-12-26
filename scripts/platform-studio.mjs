@@ -1,43 +1,15 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import test from "node:test";
 import { startFixture } from "./stage1-fixtures.mjs";
+import { seedJourney } from "./studio-journey.mjs";
 
 const tools = createRequire(resolve(process.env.PLAYWRIGHT_DIR ?? ".", "package.json"));
 const engine = process.env.STUDIO_BROWSER ?? "chromium";
 assert.ok(["chromium", "firefox"].includes(engine));
 const output = process.env.STUDIO_EVIDENCE_DIR;
-
-async function seed({ db, workspaceId }) {
-  const journey = randomUUID();
-  const versions = [randomUUID(), randomUUID()];
-  await db.pool.query("INSERT INTO journeys (workspace_id, journey_id, name, status) VALUES ($1,$2,'Welcome trial','active')", [workspaceId, journey]);
-  for (const [i, version] of versions.entries()) {
-    const graph = { journeyId: journey, versionId: version, versionNum: i + 1, entryNodeId: "split", nodes: [
-      { id: "split", type: "random_split", salt: "trial", arms: [
-        { key: "variant", weightPct: 50, isHoldout: false, next: null },
-        { key: "control", weightPct: 50, isHoldout: true, next: null },
-      ] },
-    ] };
-    await db.pool.query(`INSERT INTO journey_versions (workspace_id, version_id, journey_id, version_num, graph_json, actor_kind, actor_id, published_at)
-      VALUES ($1,$2,$3,$4,$5,'admin_api','fixture',now()-interval '45 days')`, [workspaceId, version, journey, i+1, graph]);
-    for (const holdout of [true, false]) {
-      const profile = randomUUID();
-      const run = randomUUID();
-      await db.pool.query(`INSERT INTO cdp_profiles (workspace_id,profile_id,created_at)
-        VALUES ($1,$2,now()-interval '50 days')`, [workspaceId, profile]);
-      await db.pool.query(`INSERT INTO journey_runs (workspace_id,run_id,journey_id,journey_version_id,profile_id,entry_seq,current_node_id,status,created_at)
-        VALUES ($1,$2,$3,$4,$5,1,'done','completed',now()-interval '40 days')`, [workspaceId, run, journey, version, profile]);
-      await db.pool.query(`INSERT INTO journey_run_steps (workspace_id,run_id,node_id,outcome,detail,executed_at)
-        VALUES ($1,$2,'split','random_split',$3,now()-interval '40 days')`,
-      [workspaceId, run, { arm: holdout ? "control" : "variant", is_holdout: holdout, bucket: 1 }]);
-    }
-  }
-  return versions;
-}
 
 async function capture(page, name) {
   const desktop = page.viewportSize();
@@ -56,7 +28,12 @@ test("Studio reviews three exports privately and reads each holdout revision ind
   const cleanup = new globalThis.AsyncDisposableStack();
   t.after(() => cleanup.disposeAsync());
   const fixture = await startFixture(cleanup, { cdpEnabled: true });
-  const versions = await seed(fixture);
+  const { publish, assign } = await seedJourney(fixture);
+  const versions = [await publish(1), await publish(2)];
+  for (const version of versions) {
+    await assign(version, { holdout: true });
+    await assign(version, { holdout: false });
+  }
   const browser = await tools("playwright-core")[engine].launch({ headless: true });
   cleanup.defer(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1360, height: 940 }, reducedMotion: "reduce" });
@@ -168,7 +145,11 @@ test("Studio reviews three exports privately and reads each holdout revision ind
     const download = await downloading;
     const summary = JSON.parse(await readFile(await download.path(), "utf8"));
     assert.deepEqual([summary.experiment.journey_version_id, summary.currency, summary.experiment.status], [version, "EUR", "insufficient_sample"]);
-    assert.deepEqual(summary.arms, { treatment: { profiles: 1 }, holdout: { profiles: 1 } });
+    const arm = {
+      profiles: 1, converters: 0, conversion_rate: 0, gross_revenue_minor: 0,
+      refunds_minor: 0, net_revenue_minor: 0, net_revenue_per_user_minor: 0,
+    };
+    assert.deepEqual(summary.arms, { treatment: arm, holdout: arm });
     assert.deepEqual(summary.experiment.assigned_profiles, { treatment: 1, holdout: 1 });
     assert.ok(Number.isFinite(Date.parse(summary.as_of)));
     assert.doesNotMatch(JSON.stringify(summary), /profile_id|email|customer_id/);

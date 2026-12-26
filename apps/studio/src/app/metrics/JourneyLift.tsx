@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, SelectField } from "@archwayai/ui/ui";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import type { LiftSummary } from "../../lib/cdp-types.ts";
-import { formatCount } from "../../lib/format.ts";
+import { formatCount, formatRate } from "../../lib/format.ts";
 import { ErrorAlert } from "../audiences/write-ui.tsx";
 
 type Journey = { name: string; journey_id: string };
@@ -24,7 +24,7 @@ function LiftResult({ data }: { data: LiftSummary }) {
   const { absolute_lift: difference, ci95 } = data.conversion;
   const decimal = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: 2 });
   return (
-    <div aria-live="polite" className="space-y-3 border-t border-ds-line pt-4 text-sm">
+    <div role="region" aria-label="Journey results" aria-live="polite" className="space-y-3 border-t border-ds-line pt-4 text-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Badge tone={experiment.status === "harm" ? "warn" : "neutral"}>{labels[experiment.status] ?? "Review required"}</Badge>
         <Button variant="secondary" size="sm" onClick={() => {
@@ -39,15 +39,39 @@ function LiftResult({ data }: { data: LiftSummary }) {
         {experiment.journey_version_id && <>Version {experiment.journey_version_id} · </>}
         {data.split_node_id && <>Split {data.split_node_id} · </>}{data.window_days} days per profile
       </p>
-      <div className="grid gap-3 sm:grid-cols-2">
-        {(["treatment", "holdout"] as const).map(arm => (
-          <div key={arm}>
-            <h3 className="font-medium">{arm === "treatment" ? "Treatment" : "Holdout"}</h3>
-            <p className="tabular-nums">{formatCount(arms[arm].profiles)} included of {formatCount(experiment.assigned_profiles[arm])} assigned</p>
-          </div>
-        ))}
+      <p>Conversion counts profiles with positive net revenue. Amounts are in {data.currency} minor units.</p>
+      <div className="grid gap-6 sm:grid-cols-2 sm:gap-8">
+        {(["treatment", "holdout"] as const).map(key => {
+          const arm = arms[key];
+          const label = key === "treatment" ? "Treatment" : "Holdout";
+          const { profiles, converters, conversion_rate: rate, net_revenue_per_user_minor: average } = arm;
+          return (
+            <div key={key} role="group" aria-label={label} className="space-y-2 tabular-nums">
+              <h3 className="font-medium">{label}</h3>
+              <p>{formatCount(profiles)} included of {formatCount(experiment.assigned_profiles[key])} assigned</p>
+              {profiles === 0 ? <p className="text-ds-muted">No included profiles</p> : <>
+                <p>{formatCount(converters)} of {formatCount(profiles)} converted ({formatRate(rate)})</p>
+                {rate !== null && (
+                  <div role="meter" aria-label={label + " conversions"} aria-valuemin={0}
+                    aria-valuemax={profiles} aria-valuenow={converters} className="h-2 overflow-hidden rounded-full bg-ds-subtle">
+                    <div className="h-full rounded-full bg-ds-accent" style={{ width: `${rate * 100}%` }} />
+                  </div>
+                )}
+                <dl className="grid grid-cols-[1fr_auto] gap-x-2 gap-y-1 text-right">
+                  <dt className="text-left">Gross</dt><dd>{formatCount(arm.gross_revenue_minor)}</dd>
+                  <dt className="text-left">Refunds</dt><dd>{formatCount(arm.refunds_minor)}</dd>
+                  <dt className="text-left">Net</dt><dd>{formatCount(arm.net_revenue_minor)}</dd>
+                  <dt className="text-left">Net per profile</dt><dd>{average === null ? "Unavailable" : decimal(average)}</dd>
+                </dl>
+              </>}
+            </div>
+          );
+        })}
       </div>
-      <p>{formatCount(experiment.incomplete_profiles)} profiles still in the observation window</p>
+      <p className="text-xs text-ds-muted">
+        Excluded {formatCount(data.excluded_profiles.suppressed)} suppressed and {formatCount(data.excluded_profiles.erased)} erased profiles.
+        {" "}Open observation windows · {formatCount(experiment.incomplete_profiles)}. Late orders and refunds can change these results.
+      </p>
       <p className="text-xs text-ds-muted">As of {data.as_of}</p>
       <p>Net revenue difference per profile in {data.currency} minor units</p>
       <p className="font-medium tabular-nums">

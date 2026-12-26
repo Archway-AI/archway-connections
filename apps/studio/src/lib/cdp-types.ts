@@ -320,7 +320,16 @@ export interface LiftSummary {
   currency: string;
   window_days: number;
   split_node_id?: string | null;
-  arms: Record<"treatment" | "holdout", { profiles: number }>;
+  excluded_profiles: { suppressed: number; erased: number };
+  arms: Record<"treatment" | "holdout", {
+    profiles: number;
+    converters: number;
+    conversion_rate: number | null;
+    gross_revenue_minor: number;
+    refunds_minor: number;
+    net_revenue_minor: number;
+    net_revenue_per_user_minor: number | null;
+  }>;
   experiment: {
     status: string;
     recommendation: "withhold" | "review_only";
