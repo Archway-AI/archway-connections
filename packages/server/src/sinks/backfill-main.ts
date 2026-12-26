@@ -11,7 +11,7 @@ const { db, pool } = createDb(process.env.DATABASE_URL!, { max: 2 });
 try {
   const result = await backfillEvents(db, ch, {
     from: parseDate("from", args.from), to: parseDate("to", args.to), workspaceId: await resolveWorkspace(db, args.workspace), batchSize: parsePositive("batch", args.batch),
-    estimate: args.estimate, maxRows: parsePositive("max-rows", args["max-rows"]), resume: args.resume,
+    estimate: args.estimate, resendConfirmed: args["resend-confirmed"], maxRows: parsePositive("max-rows", args["max-rows"]), resume: args.resume,
     prepareSink: async () => { await applySchema(ch); },
     log: (line) => process.stdout.write(JSON.stringify(line) + "\n"),
   });

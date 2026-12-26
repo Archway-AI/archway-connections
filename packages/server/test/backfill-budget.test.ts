@@ -31,6 +31,10 @@ test("estimate and pause ClickHouse backfill before the next insert, then resume
   let respond = 200;
   const target = { url, fetch: (async (input, init) => {
     const body = String(init?.body);
+    if (body.startsWith("WITH [")) {
+      const rows = body.slice(6, body.indexOf("]")).split(",").length;
+      return Response.json({ rows, data: Array.from({ length: rows }, (_, i) => ({ seq: i + 1, version: "0" })) });
+    }
     requests.push({
       ids: body.split("\n").map(line => JSON.parse(line).event_id),
       token: new URL(String(input)).searchParams.get("insert_deduplication_token"),
@@ -67,6 +71,13 @@ test("estimate and pause ClickHouse backfill before the next insert, then resume
   await assert.rejects(run({ resume: preview.resume }), /maxRows/);
   await assert.rejects(run({ resume: preview.resume, maxRows: 1, table: "other" }), /checkpoint/);
   await assert.rejects(run({ resume: preview.resume, maxRows: 1, from: new Date(0) }), /checkpoint/);
+  await assert.rejects(run({ resume: preview.resume, maxRows: 1, workspaceId: "11111111-2222-4333-8444-555555555555" }), /checkpoint/);
+  for (const changed of [{ database: "another_db" }, { url: "http://127.0.0.1:2" }]) {
+    await assert.rejects(backfillEvents(app.runtimeDb, { ...target, ...changed }, {
+      workspaceId, resume: preview.resume, maxRows: 1,
+    }), /checkpoint/);
+  }
+  await assert.rejects(run({ estimate: true, resendConfirmed: true }), /maxRows/);
   await assert.rejects(run({ maxRows: -1 }), /maxRows/);
   await assert.rejects(run({ batchSize: 0 }), /batchSize/);
   assert.equal(requests.length, 0);
@@ -94,7 +105,7 @@ test("estimate and pause ClickHouse backfill before the next insert, then resume
   assert.deepEqual(requests.at(-1)?.ids, ["event_three"]);
 });
 
-test("backfill CLI counts a retried row again while ClickHouse keeps one copy", async t => {
+test("backfill CLI counts an explicit resend again while ClickHouse keeps one copy", async t => {
   const ch = await createTestClickHouse();
   if (!ch) return t.skip(SKIP_MESSAGE);
   t.after(() => ch.drop());
@@ -121,7 +132,7 @@ test("backfill CLI counts a retried row again while ClickHouse keeps one copy", 
   const first = await cli("--max-rows", "1", "--resume", estimate.resume);
   assert.equal(first.status, "paused");
   assert.equal(await count(), 1);
-  const retry = await cli("--max-rows", "1", "--resume", estimate.resume);
+  const retry = await cli("--max-rows", "1", "--resume", estimate.resume, "--resend-confirmed");
   assert.equal(retry.attemptedRows, 1);
   assert.equal(retry.resume, first.resume);
   assert.equal(await count(), 1);

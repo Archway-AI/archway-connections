@@ -23,7 +23,7 @@ export function parseBackfillArgs(args: string[]) {
     tokens: true,
     options: {
       from: { type: "string" }, to: { type: "string" }, workspace: { type: "string" }, batch: { type: "string" },
-      estimate: { type: "boolean" }, "max-rows": { type: "string" }, resume: { type: "string" },
+      estimate: { type: "boolean" }, "resend-confirmed": { type: "boolean" }, "max-rows": { type: "string" }, resume: { type: "string" },
     },
   });
   const seen = new Set<string>();
