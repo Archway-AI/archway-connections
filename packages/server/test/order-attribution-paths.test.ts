@@ -267,17 +267,19 @@ describe("an order whose copy carries no signed time, and an order that the prun
 
 describe("prune in small batches, and two bodies of the engine that share a visitor", () => {
   it("a hidden fact that is old, and another that sorts before it and is recent: no pass of a batch of one removes a fact before it refuses its order", async () => {
+    // The step empties what a refusal hides. With the switch "later" it leaves that to the prune, as a refusal that overlaps the order does.
+    h.t.deps.attributionVariant = "later";
     setClock("2026-09-01T12:00:00Z");
     await a.postOrder("pb2", attrs("marketing", { cid: "v_pb2" }), { processed_at: "2026-09-01T11:00:00Z" });
     await a.track(a.consentEvent("denied", "2026-09-01T11:30:00Z", "v_pb2"));
     setClock("2026-12-06T12:00:00Z");
     await a.postOrder("pb1", attrs("marketing", { cid: "v_pb1" }), { processed_at: "2026-12-06T11:00:00Z" });
     await a.track(a.consentEvent("denied", "2026-12-06T11:30:00Z", "v_pb1"));
+    h.t.deps.attributionVariant = undefined;
     assert.deepEqual(await ids(), []);
     await pruneOnce(h.t.deps, undefined, { batch: 1, maxBatches: 1 });
-    assert.equal((await h.t.db.execute(sql`select count(*)::int as n from order_attribution where order_id = 'pb2'`)).rows[0]!.n, 1, "the old hidden fact waits until it is emptied");
-    await pruneOnce(h.t.deps);
-    assert.equal((await h.t.db.execute(sql`select count(*)::int as n from order_attribution where order_id = 'pb2'`)).rows[0]!.n, 0, "and then it goes");
+    assert.equal((await h.t.db.execute(sql`select count(*)::int as n from order_attribution where order_id = 'pb2'`)).rows[0]!.n, 0, "the old hidden fact is emptied, and then it goes");
+    assert.equal((await h.t.db.execute(sql`select count(*)::int as n from order_attribution where order_id = 'pb1' and order_hash is null`)).rows[0]!.n, 1, "the recent one is emptied");
     await a.postOrder("pb2", attrs("marketing", { cid: "v_pb2" }), { processed_at: "2026-12-06T11:45:00Z" });
     assert.deepEqual(await ids(), [], "a copy with a newer signed time finds the order refused");
   });

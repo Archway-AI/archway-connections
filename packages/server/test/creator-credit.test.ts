@@ -720,6 +720,159 @@ describe("creator credit from discount codes", () => {
       assert.ok(many - few <= 5 * 500, `${few} rows handled with 1 code, ${many} with 501`);
       assert.deepEqual(money(await creditOf(w), "ana"), [20, 100_000, 0, 100_000]);
     });
+
+    it("never exposes creator credit on the Shopify app bridge during interleaving, Transaction 2 failure, or crash while preserving unstated-consent credit (N4)", async () => {
+      const shop = { shopId: "7791", shopDomain: "credit-atomic.myshopify.com" };
+      const { w, publishableKey } = await appStore(shop);
+      let failTx2Hook: (() => Promise<void>) | undefined;
+      const n4App = createApp({
+        ...t.deps,
+        shopifyShellSecret: SHELL_SECRET,
+        attributionAfterRefusals: async () => {
+          if (failTx2Hook) await failTx2Hook();
+        },
+      });
+      const sendBridgeOrder = async (orderId: number, over: Body = {}) => {
+        const path = "/v1/host/shopify/shell/order-event";
+        const raw = JSON.stringify({
+          installationGeneration: 1,
+          ...shop,
+          topic: "orders/paid",
+          body: JSON.stringify({
+            id: orderId,
+            order_number: orderId,
+            currency: "USD",
+            total_price: "25.00",
+            processed_at: "2026-12-20T11:00:00.000Z",
+            checkout_token: `co_atomic_${orderId}`,
+            email: `buyer-${orderId}@example.com`,
+            customer: { id: 90_000 + orderId, email: `buyer-${orderId}@example.com` },
+            ...codesOf(["ANA10"]),
+            ...over,
+          }),
+        });
+        const timestamp = String(Math.floor(clock.getTime() / 1000));
+        const nonce = randomBytes(16).toString("hex");
+        const res = await n4App.request(path, {
+          method: "POST",
+          body: raw,
+          headers: {
+            "content-type": "application/json",
+            "x-archway-timestamp": timestamp,
+            "x-archway-nonce": nonce,
+            "x-archway-signature": signShopifyShellRequest(SHELL_SECRET, { path, timestamp, nonce, body: raw }),
+          },
+        });
+        const text = await res.text();
+        return { status: res.status, text, json: text.startsWith("{") ? JSON.parse(text) : {} };
+      };
+
+      // Pre-existing visitor withdrawal for v_prior_denied before the order arrives.
+      const priorWithdraw = await app.request("/v1/batch", {
+        method: "POST",
+        body: JSON.stringify({
+          writeKey: publishableKey,
+          events: [{
+            event_id: "withdraw_prior_denied",
+            event_name: "consent_updated",
+            occurred_at: "2026-12-20T11:30:00.000Z",
+            clientId: "v_prior_denied",
+            consent: { scope: "denied", analytics_storage: "denied", ad_storage: "denied" },
+          }],
+        }),
+      });
+      assert.equal(priorWithdraw.status, 202, await priorWithdraw.text());
+
+      // 1. Mid-flight interleaving & crash inside the atomic purchase+attribution transaction:
+      //    a concurrent `creatorCreditReport` sees ZERO credit (uncommitted transaction isolation), and aborting
+      //    rolls back the entire purchase so no refused order is ever exposed in `events`.
+      let midFlightReport: CreatorCreditReport | undefined;
+      failTx2Hook = async () => {
+        midFlightReport = await creatorCreditReport(t.deps, w.workspaceId);
+        throw new Error("simulated crash before commit");
+      };
+      try {
+        const rCrashed = await sendBridgeOrder(8800, { note_attributes: [{ name: "__archway_consent", value: "denied" }, { name: "__archway_cid", value: "v_denied_0" }] });
+        assert.deepEqual([rCrashed.status, rCrashed.json], [503, { error: "retry" }]);
+        assert.ok(midFlightReport, "mid-flight report ran concurrently inside the transaction");
+        assert.deepEqual([money(midFlightReport), midFlightReport.totals.refused_orders], [[0, 0, 0, 0], 0], "uncommitted purchase never exposes credit mid-flight");
+        const rolledBackCrash = await t.db.execute(sql`SELECT 1 FROM events WHERE workspace_id = ${w.workspaceId}::uuid AND event_id = 'purchase_8800'`);
+        assert.equal(rolledBackCrash.rows.length, 0, "aborted transaction rolls back purchase_8800 completely");
+      } finally {
+        failTx2Hook = undefined;
+      }
+
+      // 2. Statement-level `order_attribution` failure (savepoint keeps the purchase event + refusals + links and replies 503):
+      //    denied, unknown, unreadable, AND pre-existing withdrawn visitor orders ALL stay excluded from creator credit!
+      await t.db.execute(sql`CREATE OR REPLACE FUNCTION fail_order_attr_stmt_n4() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'order_attribution unavailable'; END $$`);
+      await t.db.execute(sql`CREATE TRIGGER fail_order_attr_stmt_n4 BEFORE INSERT ON order_attribution FOR EACH STATEMENT EXECUTE FUNCTION fail_order_attr_stmt_n4()`);
+      try {
+        // (a) Cart explicitly denied, unknown, and unreadable -> refused atomically without even touching order_attribution!
+        const rDenied = await sendBridgeOrder(8801, { note_attributes: [{ name: "__archway_consent", value: "denied" }, { name: "__archway_cid", value: "v_denied_1" }] });
+        assert.deepEqual([rDenied.status, rDenied.json.status], [200, "accepted"]);
+        const rUnknown = await sendBridgeOrder(8802, { note_attributes: [{ name: "__archway_consent", value: "unknown" }] });
+        assert.deepEqual([rUnknown.status, rUnknown.json.status], [200, "accepted"]);
+        const rInvalid = await sendBridgeOrder(8803, { note_attributes: [{ name: "__archway_consent", value: "bogus_scope" }] });
+        assert.deepEqual([rInvalid.status, rInvalid.json.status], [200, "accepted"]);
+
+        // (b) Pre-existing withdrawn visitor on a consented cart -> statement trigger fails order_attribution insert,
+        //     savepoint keeps order + fallback cart-visitor link and replies 503, AND credit report STILL refuses it!
+        const rPrior = await sendBridgeOrder(8804, { note_attributes: [{ name: "__archway_consent", value: "marketing" }, { name: "__archway_cid", value: "v_prior_denied" }] });
+        assert.deepEqual([rPrior.status, rPrior.json], [503, { error: "retry" }]);
+
+        // (c) Consented coded order whose fact insert fails with 503 -> savepoint keeps order + fallback cart-visitor link.
+        const rConsented = await sendBridgeOrder(8805, { note_attributes: [{ name: "__archway_consent", value: "marketing" }, { name: "__archway_cid", value: "v_late_withdraw" }] });
+        assert.deepEqual([rConsented.status, rConsented.json], [503, { error: "retry" }]);
+      } finally {
+        await t.db.execute(sql`DROP TRIGGER fail_order_attr_stmt_n4 ON order_attribution`);
+      }
+
+      // Before v_late_withdraw withdraws, 8801..8804 are all refused (4) and 8805 is credited (1).
+      const beforeLateWithdraw = await creditOf(w);
+      assert.deepEqual([money(beforeLateWithdraw), beforeLateWithdraw.totals.refused_orders], [[1, 2500, 0, 2500], 4]);
+
+      // Now v_late_withdraw withdraws analytics consent BEFORE Shopify retries 8805 -> fallback cart link blocks credit immediately!
+      const lateWithdraw = await app.request("/v1/batch", {
+        method: "POST",
+        body: JSON.stringify({
+          writeKey: publishableKey,
+          events: [{
+            event_id: "withdraw_late_after_tx1",
+            event_name: "consent_updated",
+            occurred_at: "2026-12-20T11:45:00.000Z",
+            clientId: "v_late_withdraw",
+            consent: { scope: "denied", analytics_storage: "denied", ad_storage: "denied" },
+          }],
+        }),
+      });
+      assert.equal(lateWithdraw.status, 202, await lateWithdraw.text());
+      const afterLateWithdraw = await creditOf(w);
+      assert.deepEqual([money(afterLateWithdraw), afterLateWithdraw.totals.refused_orders], [[0, 0, 0, 0], 5], "post-savepoint withdrawal blocks credit even before retry");
+
+      // 3. If writing `attribution_refusals` itself fails inside Transaction 1, Transaction 1 rolls back WHOLE:
+      //    no purchase event commits to `events`, and zero credit is exposed.
+      await t.db.execute(sql`CREATE OR REPLACE FUNCTION fail_refusals_n4() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refusals table unavailable'; END $$`);
+      await t.db.execute(sql`CREATE TRIGGER fail_refusals_n4 BEFORE INSERT ON attribution_refusals FOR EACH ROW EXECUTE FUNCTION fail_refusals_n4()`);
+      try {
+        const rFailRefusal = await sendBridgeOrder(8806, { note_attributes: [{ name: "__archway_consent", value: "denied" }] });
+        assert.deepEqual([rFailRefusal.status, rFailRefusal.json], [503, { error: "retry" }]);
+      } finally {
+        await t.db.execute(sql`DROP TRIGGER fail_refusals_n4 ON attribution_refusals`);
+      }
+      const rolledBack = await t.db.execute(sql`SELECT 1 FROM events WHERE workspace_id = ${w.workspaceId}::uuid AND event_id = 'purchase_8806'`);
+      assert.equal(rolledBack.rows.length, 0, "refused order must never commit to events when refusal persistence fails");
+      assert.deepEqual([money(await creditOf(w)), (await creditOf(w)).totals.refused_orders], [[0, 0, 0, 0], 5]);
+
+      // 4. Replaying the denied/withdrawn orders stays refused; a genuinely unstated order still earns credit!
+      const replayDenied = await sendBridgeOrder(8801, { note_attributes: [{ name: "__archway_consent", value: "denied" }, { name: "__archway_cid", value: "v_denied_1" }] });
+      assert.deepEqual([replayDenied.status, replayDenied.json.status], [200, "duplicate"]);
+      const replayPrior = await sendBridgeOrder(8804, { note_attributes: [{ name: "__archway_consent", value: "marketing" }, { name: "__archway_cid", value: "v_prior_denied" }] });
+      assert.deepEqual([replayPrior.status, replayPrior.json.status], [200, "duplicate"]);
+      const unstated = await sendBridgeOrder(8807);
+      assert.deepEqual([unstated.status, unstated.json.status], [200, "accepted"]);
+      const finalReport = await creditOf(w);
+      assert.deepEqual([money(finalReport, "ana"), finalReport.totals.refused_orders], [[1, 2500, 0, 2500], 5]);
+    });
   });
 
   /** A signed post of the public Shopify app's server to the bridge. */

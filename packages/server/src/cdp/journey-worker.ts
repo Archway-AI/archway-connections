@@ -1023,6 +1023,7 @@ export async function runJourneyWorkerCycle(
                   profileId: item.profileId,
                   channel: node.channel,
                   templateVersionId: node.templateVersionId,
+                  ...(node.languagePlan ? { languagePlan: node.languagePlan } : {}),
                   idempotencyKey,
                   ...(objectDate ? { triggerSource: "object_date" as const } : {}),
                   contextVars: {

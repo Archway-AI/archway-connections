@@ -370,7 +370,8 @@ describe("cases of order attribution, group 4", () => {
     const named = await a.post("orders/paid", a.order("r41", attrs("marketing", { cid: "c_r41" }), { email: "erased.signed@example.test", archway: { client_id: "c_r41", consent_scope: "marketing" } }));
     assert.equal(named.status, 202, named.text);
     assert.equal(await count(sql`select count(*) as n from events where event_id = 'purchase_r41'`), 0, "the rejected order is not stored");
-    assert.equal(await count(sql`select count(*) as n from attribution_links where anchor_hash = ${erasureHashOf("order:r41")} and key_hash = ${erasureHashOf(personKeysOf({ email: "erased.signed@example.test" })[0]!)}`), 1, "but its order is linked to the erased email");
+    assert.equal(await count(sql`select count(*) as n from attribution_links where anchor_hash = ${erasureHashOf("order:r41")} and key_hash = ${erasureHashOf(personKeysOf({ email: "erased.signed@example.test" })[0]!)}`), 0, "and no link holds the hash of the erased email");
+    assert.equal(await count(sql`select count(*) as n from attribution_refusals where kind = 'order' and subject_hash = ${erasureHashOf("order:r41")} and covers_until = 'infinity'`), 1, "its order is refused for good");
     await a.postOrder("r41", attrs("marketing", { cid: "c_r41_again" }));
     assert.deepEqual(await ids(), [], "the resend without the email");
   });
@@ -424,11 +425,10 @@ describe("growth, prune and the read path", () => {
     assert.deepEqual([await rows(), await absolute()], [6, 1]);
     setClock("2026-12-09T12:00:00Z");
     await pruneOnce(h.t.deps);
-    // Prune emptied the fact that the denial hides, and closed its order: that is the second absolute row.
-    assert.deepEqual([await rows(), await absolute()], [6, 2], "inside the replay window nothing is compacted");
+    assert.deepEqual([await rows(), await absolute()], [6, 1], "inside the replay window nothing is compacted");
     setClock("2026-12-14T12:00:00Z");
     await pruneOnce(h.t.deps);
-    assert.deepEqual([await rows(), await absolute()], [6, 2], "after the replay window and inside the retention of events a message can still be sent again, so nothing is compacted");
+    assert.deepEqual([await rows(), await absolute()], [6, 1], "after the replay window and inside the retention of events a message can still be sent again, so nothing is compacted");
     assert.deepEqual(await a.shape(), before, "and the readable rows are the same");
     setClock("2027-03-20T12:00:00Z");
     await pruneOnce(h.t.deps);

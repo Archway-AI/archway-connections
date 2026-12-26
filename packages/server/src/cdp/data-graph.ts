@@ -13,8 +13,14 @@ import type { Db } from "../db/client.ts";
 
 type DataGraphRow = { version: number; graph_json: unknown };
 
+// The built-in graph can be saved verbatim. Only upgrade exact copies of the
+// previous default, so a merchant-defined graph never gains an undeclared field.
+const previousDefault = structuredClone(DEFAULT_COMMERCE_SCHEMA_GRAPH);
+Reflect.deleteProperty(previousDefault.models.customers!.columns, "preferred_language");
+Reflect.deleteProperty(previousDefault.models.customers!.columns, "language");
+
 export function validateDataGraph(raw: unknown) {
-  if (isDeepStrictEqual(raw, DEFAULT_COMMERCE_SCHEMA_GRAPH)) {
+  if (isDeepStrictEqual(raw, DEFAULT_COMMERCE_SCHEMA_GRAPH) || isDeepStrictEqual(raw, previousDefault)) {
     return { success: true as const, graph: DEFAULT_COMMERCE_SCHEMA_GRAPH, isDefault: true };
   }
   const parsed = DataGraphSchema.safeParse(raw);

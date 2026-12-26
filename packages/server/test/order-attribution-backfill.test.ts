@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { sql } from "drizzle-orm";
 import { runWithSystemScope } from "../src/db/client.ts";
-import { erasureGuardsForKeys, erasureHashOf } from "../src/lifecycle.ts";
+import { erasureGuardsForKeys, erasureHashOf, pruneOnce } from "../src/lifecycle.ts";
 import { ANALYTICS, api, attrs, DENIED, MARKETING, reset, startAttribution } from "./attribution-harness.ts";
 
 let h: Awaited<ReturnType<typeof startAttribution>>;
@@ -153,13 +153,16 @@ describe("the backfill links the order and the checkout of a retained event to e
     await reapplyMigration();
     assert.deepEqual(await links(), []);
   });
-  it("what the stored event holds is what the backfill links, as the step links it: a denied purchase names its order by its event id", async () => {
+  it("a denied purchase, whose event keeps its order in its event id: the step writes no link, and the prune removes the links that the backfill writes", async () => {
     await reset(h.t);
     await a.track(a.browserPurchase("o30", DENIED));
-    const live = await links();
-    assert.ok(live.length > 0, "the step linked the order of the denied purchase to the key that its event holds");
+    assert.deepEqual(await links(), []);
     await reapplyMigration();
-    assert.deepEqual(await links(), live);
+    assert.ok((await links()).length > 0, "the backfill linked the order to the key that its event holds");
+    await pruneOnce(h.t.deps);
+    assert.deepEqual(await links(), []);
+    await paid("o30")();
+    assert.deepEqual(await a.shape(), []);
   });
   it("the same links after the migration as before it, for an event with a checkout and every kind of person key", async () => {
     await reset(h.t);

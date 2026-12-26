@@ -79,11 +79,11 @@ describe("a customer id of a signed body, in every form, meets an erasure of the
 describe("the reader of a number id is switched off", () => {
   it("then a number order id of a browser event is not read, and the table above notices (a switch of the tests)", async () => {
     await app(12);
-    h.t.deps.attributionBreak = "ids";
+    h.t.deps.attributionVariant = "ids";
     try {
       await reset(h.t);
       const steps = [browser({ order_id: 12345 }), erase({ instance_id: V }), rawOrder("\"12345\"")];
       assert.notEqual(await failingOrder(h.t, a.shape, steps, [], [false]), undefined);
-    } finally { h.t.deps.attributionBreak = undefined; }
+    } finally { h.t.deps.attributionVariant = undefined; }
   });
 });

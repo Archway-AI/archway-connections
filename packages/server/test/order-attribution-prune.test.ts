@@ -58,13 +58,13 @@ describe("an order that the prune removed does not come back", () => {
 });
 
 describe("a link that the prune removes", () => {
-  it("is kept when its chain hides something: a link of an order to a denied checkout survives the prune, and the order that arrives later is hidden", async () => {
+  it("is not needed when its chain is refused for good: a denied checkout refuses the order that is linked to it, the links go, and the order that arrives after the prune is hidden", async () => {
     // A browser purchase links the order to its checkout. A denied checkout refuses the checkout for good. The order arrives only after the prune.
     await a.track(a.browserPurchase("pl1", MARKETING, { properties: { order_id: "pl1", checkout_id: "co_pl1", currency: "USD", value_minor: 4250 } }));
     await a.track({ event_name: "checkout_started", occurred_at: "2026-12-06T10:59:00Z", identity: { instance_id: "v_prune_5" }, consent: DENIED, properties: { checkout_id: "co_pl1", currency: "USD" } });
     setClock(day(91));
     await pruneOnce(h.t.deps);
-    assert.equal(await count(sql`select count(*) as n from attribution_links`) > 0, true, "the link of the chain is kept");
+    assert.equal(await count(sql`select count(*) as n from attribution_links`), 0, "no link is kept");
     await a.postOrder("pl1", attrs("marketing", { cid: "v_prune_6" }), { processed_at: day(91).toISOString() });
     assert.deepEqual(await ids(), []);
   });
@@ -79,6 +79,40 @@ describe("a link that the prune removes", () => {
     await erasePerson(h.t.deps, h.w.workspaceId, { email });
     await a.postOrder("pl2", attrs("marketing", { cid: "v_prune_7" }), { processed_at: day(91).toISOString() });
     assert.deepEqual(await ids(), ["pl2"], "the erasure of the email does not reach an order whose only link is gone");
+  });
+
+  it("stays while it is newer than the retention, also when no order has arrived", async () => {
+    await a.track(a.browserPurchase("pl8", MARKETING, { properties: { order_id: "pl8", checkout_id: "co_pl8", currency: "USD", value_minor: 4250 } }));
+    const links = () => count(sql`select count(*) as n from attribution_links`);
+    const stored = await links();
+    assert.ok(stored > 0);
+    setClock(day(50));
+    await pruneOnce(h.t.deps);
+    assert.equal(await links(), stored);
+  });
+
+  it("goes when it leads to an order that is refused for good, also when the order has no fact and no link of its own", async () => {
+    await a.track(a.browserPurchase("pl9", MARKETING, { properties: { order_id: "pl9", checkout_id: "co_pl9", currency: "USD", value_minor: 4250 } }));
+    const order = sql`encode(sha256(convert_to('erasure:order:pl9', 'UTF8')), 'hex')`;
+    await h.t.db.execute(sql`insert into attribution_refusals (workspace_id, kind, subject_hash, scope, source, covers_until, created_at) values (${w.workspaceId}, 'order', ${order}, 'analytics', '', 'infinity', ${day(0).toISOString()}::timestamptz)`);
+    await h.t.db.execute(sql`delete from attribution_links where anchor_hash = ${order}`);
+    assert.ok(await count(sql`select count(*) as n from attribution_links where key_hash = ${order}`) > 0, "a link of the checkout leads to the order");
+    await pruneOnce(h.t.deps);
+    assert.equal(await count(sql`select count(*) as n from attribution_links where key_hash = ${order}`), 0);
+  });
+
+  it("does not go while a fact reaches it through more than one order and checkout: a withdrawal of the visitor at the end of the chain hides the order", async () => {
+    const purchase = (checkout: string) => a.track(a.browserPurchase(`pl6_${checkout}`, MARKETING, { event_id: `pl6_${checkout}`, properties: { order_id: "pl6", checkout_id: checkout, currency: "USD", value_minor: 4250 } }));
+    await purchase("co_pl6_a");
+    await purchase("co_pl6_b");
+    await a.track({ event_name: "checkout_started", occurred_at: "2026-12-06T10:59:00Z", identity: { instance_id: "v_prune_10" }, consent: MARKETING, properties: { checkout_id: "co_pl6_b", currency: "USD" } });
+    setClock(day(50));
+    await a.postOrder("pl7", attrs("marketing", { cid: "v_prune_9" }), { processed_at: day(50).toISOString(), checkout_token: "co_pl6_a" });
+    setClock(day(91));
+    await pruneOnce(h.t.deps);
+    assert.deepEqual(await ids(), ["pl7"]);
+    await a.track(a.consentEvent("denied", day(91).toISOString(), "v_prune_10"));
+    assert.deepEqual(await ids(), []);
   });
 });
 

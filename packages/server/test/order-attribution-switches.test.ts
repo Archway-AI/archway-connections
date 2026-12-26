@@ -1,4 +1,4 @@
-// Each rule of the step, switched off once, is noticed by a case of its own. A switch is a test-only value of `deps.attributionBreak` that brings back the reading that the rule replaced;
+// Each rule of the step, switched off once, is noticed by a case of its own. A switch is a test-only value of `deps.attributionVariant` that brings back the reading that the rule replaced;
 // the case that the rule was written for must then give other rows than it gives with the rule.
 import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
@@ -17,11 +17,11 @@ const app = async (cost: number) => {
 };
 after(async () => { await h?.t.drop(); });
 
-type Switch = NonNullable<Deps["attributionBreak"]>;
+type Switch = NonNullable<Deps["attributionVariant"]>;
 /** Runs a case with a rule switched off, and gives the description of the first order of arrival that gives other rows than `expected`. The rule is on again afterwards. */
 async function withSwitch(sw: Switch, steps: () => Step[], expected: unknown[], prunes: readonly boolean[] = [false]): Promise<string | undefined> {
-  h.t.deps.attributionBreak = sw;
-  try { return await failingOrder(h.t, a.shape, steps(), expected, prunes); } finally { delete h.t.deps.attributionBreak; }
+  h.t.deps.attributionVariant = sw;
+  try { return await failingOrder(h.t, a.shape, steps(), expected, prunes); } finally { delete h.t.deps.attributionVariant; }
 }
 
 const O = (cid = "v1", id = "o5"): Step => ({ name: `O${id}`, send: () => { setClock("2026-12-06T12:00:00Z"); return a.postOrder(id, attrs("marketing", { cid })); } });

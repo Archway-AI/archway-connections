@@ -1,12 +1,13 @@
 // Two or three requests at the same time, with explicit pauses, and every order of start: no deadlock, no retry after a deadlock, and the same readable rows.
 // The step takes no lock. Its rows are added with ON CONFLICT DO NOTHING, refusals, then links, then facts, each statement in key order.
+// What removes rows writes its refusals, then changes facts, then links, each statement in key order.
 // A pause is a trigger that sleeps after a row is written, so the transaction that wrote it stays open while the other one starts.
 // The last test puts a lock into the step on purpose and shows that these tests notice it.
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { sql } from "drizzle-orm";
-import { acquireErasureLocks, erasePerson, erasureGuardsForKeys } from "../src/lifecycle.ts";
+import { acquireErasureLocks, eraseOrders, erasePerson, eraseWorkspace, erasureGuardsForKeys, erasureHashOf, pruneOnce } from "../src/lifecycle.ts";
 import { createTestApp, evt, seedWorkspace } from "./helpers.ts";
 import { ANALYTICS, api, attrs, DENIED, reset, startAttribution } from "./attribution-harness.ts";
 
@@ -67,6 +68,16 @@ describe("an order against a withdrawal", () => {
       assert.deepEqual(await a.read(), []);
     });
   }
+});
+
+describe("two refusals of one chain", () => {
+  it("a denied copy of the order and a denial of its checkout, each naming one of the two: no deadlock, and the order and its links are gone", async () => {
+    await order("lk9", attrs("marketing", { cid: "v_lk" }), { checkout_token: "co_lk9" })();
+    const checkout = () => a.track({ event_name: "checkout_started", occurred_at: at("11:10"), identity: { instance_id: "v_lk_d" }, consent: DENIED, properties: { checkout_id: "co_lk9", currency: "USD" } });
+    settled(await overlap("attribution_refusals", order("lk9", attrs("denied", { cid: "v_lk" })), checkout));
+    const { rows } = await h.t.db.execute(sql`select (select count(*)::int from order_attribution) as facts, (select count(*)::int from attribution_links) as links`);
+    assert.deepEqual([await a.read(), rows], [[], [{ facts: 0, links: 0 }]]);
+  });
 });
 
 describe("a copy that loses the insert of the fact", () => {
@@ -175,6 +186,71 @@ describe("group events with a stripped property, in two requests at the same tim
   }
 });
 
+describe("requests that remove facts and links of the same orders", () => {
+  /** Runs `sends` at the same time. After each statement that changes one of these tables its transaction stays open for a while, so each has changed one table when it comes to the next one. */
+  async function together(...sends: (() => Promise<unknown>)[]) {
+    const logs: { msg?: unknown }[] = [];
+    h.t.deps.log = (line) => { logs.push(line); };
+    await run(`create or replace function pause_change() returns trigger language plpgsql as $$ begin perform pg_sleep(${PAUSE_MS / 1000}); return null; end $$`);
+    for (const table of ["order_attribution", "attribution_links"]) await run(`create trigger pause_change after update or delete on ${table} for each statement execute function pause_change()`);
+    try {
+      const all = await Promise.all(sends.map((send) => outcome(send())));
+      assert.deepEqual(all.map((r) => r.error), sends.map(() => undefined));
+    } finally {
+      h.t.deps.log = undefined;
+      for (const table of ["order_attribution", "attribution_links"]) await run(`drop trigger pause_change on ${table}`);
+    }
+    assert.deepEqual(retries(logs), [], "nothing was retried after a deadlock");
+  }
+  const two = async () => { for (const id of ["lk7", "lk8"]) await order(id, attrs("marketing", { cid: "v_lk" }), { email: "lk@example.test", checkout_token: `co_${id}` })(); };
+  const left = async () => (await h.t.db.execute(sql`select (select count(*)::int from order_attribution where order_hash is not null) as facts, (select count(*)::int from attribution_links where key_hash = ${erasureHashOf("em:lk@example.test")}) as links`)).rows[0];
+  for (const [name, second] of [["a withdrawal", withdrawal], ["a second erasure", erase({ instance_id: "v_lk" })], ["the prune", () => pruneOnce(h.t.deps)], ["an erasure of the orders", () => eraseOrders(h.t.deps, h.w.workspaceId, ["lk8", "lk7"])]] as const) {
+    it(`an erasure by email and ${name}: no deadlock, and no value or link of the shopper is left`, async () => {
+      await two();
+      await together(erase({ email: "lk@example.test" }), second);
+      assert.deepEqual([await a.read(), await left()], [[], { facts: 0, links: 0 }]);
+    });
+  }
+
+  /** The first `times` changes of a stored fact end as the victim of a deadlock does. A sequence keeps its value when the transaction rolls back. */
+  async function deadlockFirst(times: number, send: () => Promise<unknown>): Promise<Outcome> {
+    await run("create sequence deadlock_count");
+    await run("grant usage on sequence deadlock_count to public");
+    await run(`create or replace function deadlock_first() returns trigger language plpgsql as $$ begin if nextval('deadlock_count') <= ${times} then raise exception 'deadlock detected' using errcode = '40P01'; end if; return null; end $$`);
+    await run("create trigger deadlock_first after update or delete on order_attribution for each row execute function deadlock_first()");
+    try { return await outcome(send()); } finally { await run("drop trigger deadlock_first on order_attribution"); await run("drop function deadlock_first"); await run("drop sequence deadlock_count"); }
+  }
+  for (const [name, send] of [["an erasure of a person", erase({ email: "lk@example.test" })], ["an erasure of orders", () => eraseOrders(h.t.deps, h.w.workspaceId, ["lk7", "lk8"])]] as const) {
+    it(`${name} that is the victim of a deadlock twice runs again and takes effect; a third time it fails and says so`, async () => {
+      await two();
+      assert.deepEqual(await deadlockFirst(2, send), { status: 202 });
+      assert.deepEqual(await left(), { facts: 0, links: 0 });
+      await reset(h.t);
+      await two();
+      assert.match((await deadlockFirst(3, send)).error ?? "", /^40P01/);
+      assert.deepEqual((await left())!.facts, 2, "nothing of it was kept");
+    });
+  }
+  it("an erasure of a workspace that is the victim of a deadlock twice runs again and takes effect; a third time it fails and says so", async () => {
+    const w = await seedWorkspace(h.t, { slug: "erased-shop" });
+    await run(`insert into order_attribution (workspace_id, order_id, scope, order_hash, ordered_at, received_at) values ('${w.workspaceId}', 'lk9', 'none', 'hash_lk9', now(), now())`);
+    const kept = async () => (await run(`select (select count(*)::int from workspaces where id = '${w.workspaceId}') as workspaces, (select count(*)::int from order_attribution where workspace_id = '${w.workspaceId}') as facts`)).rows[0];
+    const erased = () => eraseWorkspace(h.t.deps, w.workspaceId);
+    assert.match((await deadlockFirst(3, erased)).error ?? "", /^40P01/);
+    assert.deepEqual(await kept(), { workspaces: 1, facts: 1 }, "nothing of it was kept");
+    assert.deepEqual(await deadlockFirst(2, erased), { status: 202 });
+    assert.deepEqual(await kept(), { workspaces: 0, facts: 0 });
+  });
+  it("a prune that is the victim of a deadlock twice runs the statement again", async () => {
+    await two();
+    h.t.deps.attributionVariant = "later";
+    try { await withdrawal(); } finally { h.t.deps.attributionVariant = undefined; }
+    let result: Awaited<ReturnType<typeof pruneOnce>> | undefined;
+    await deadlockFirst(2, async () => { result = await pruneOnce(h.t.deps); });
+    assert.deepEqual([result?.attributionFailed, await left()], [undefined, { facts: 0, links: 0 }]);
+  });
+});
+
 describe("a lock in the step, added on purpose", () => {
   it("a step that takes the visitor's erasure lock after it wrote a refusal deadlocks with an erasure, and the same pair runs clean without the lock", async () => {
     const pair = async (broken: boolean) => {
@@ -192,8 +268,8 @@ describe("a lock in the step, added on purpose", () => {
     const noticed = broken.one.error !== undefined || broken.two.error !== undefined || retries(broken.logs).length > 0;
     console.log(`lock added: ${JSON.stringify({ one: broken.one, two: broken.two, retries: retries(broken.logs).length })}`);
     assert.ok(noticed, "a lock in the step must show as a deadlock");
-    // The deadlock victim is the erasure (an error) or the step (which starts again once, and its log names the failure).
-    const deadlocked = [broken.one.error, broken.two.error].some((e) => e?.startsWith("40P01")) || broken.logs.some((l) => /retried/i.test(String(l.msg)) && (l as { cause_code?: unknown }).cause_code === "40P01");
+    // The deadlock victim is the erasure or the step. Each runs again, and its line in the log names the deadlock.
+    const deadlocked = [broken.one.error, broken.two.error].some((e) => e?.startsWith("40P01")) || broken.logs.some((l) => l.msg === "transaction retried after a deadlock" || (/retried/i.test(String(l.msg)) && (l as { cause_code?: unknown }).cause_code === "40P01"));
     assert.ok(deadlocked, "the failure is a PostgreSQL deadlock (40P01)");
   });
 });

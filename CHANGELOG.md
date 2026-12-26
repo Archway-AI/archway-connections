@@ -33,6 +33,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Shopify app text mask (server):** the mask for email addresses in titles and item names now reads each word once. It gives the same result for normal text, and it replaces a word with an address in full, also when the word is longer than an address can be.
 - **Profiles (server):** events from the public Shopify app's stores no longer build CDP profiles, also with `CONNECTIONS_CDP_ENABLED=1`. See "Profiles" in `docs/shopify-app-bridge.md`.
 
+### Fixed
+- **Orders from the Shopify app had no attribution fact (server):** a paid order that arrives on `/v1/host/shopify/shell/order-event` now gets its row in `order_attribution`, by the step that the engine route uses. When that step fails the answer is `503` and the order stays, so the app's next try records the fact. A customer redaction deletes the facts of the customer's orders.
+- **What order attribution stores (server):** a row holds the values that the consent of its order allows, and hashes of its keys, the checkout token among them. The rows follow a refusal, a withdrawal and a redaction in the transaction that records it. The rows of a request that overlapped it follow at the next prune, or in the second pass of a Shopify redaction. An order that states no consent has the scope `none` and is not readable. See "What follows a refusal" in `docs/engine-source.md`.
+- **Prune of order attribution (server):** a pass reads the facts and the links in pages and ends when nothing that it removes is left. The result has `attributionUnfinished` when it stopped at its limit (`maxBatches`) with rows left.
+- **Migration `0031` (server):** an index of `attribution_links` by key. Build it first with `CREATE INDEX CONCURRENTLY`, or stop everything that writes while the migrations run (see the notes in the file).
+- **Migrations (server):** the start stops, and names the migrations, when a migration of the build is older than the newest one applied and never ran. Before, it was skipped without a message.
+- **Deadlocks (server):** the erasures, the prune and the Shopify bridge write the attribution tables in one order, and a transaction that PostgreSQL ends for a deadlock runs again, three times at most.
+- **A rejected Shopify order (server):** it answers `200` when its attribution step has run, and `503` when the step failed, so the app sends it again. Each try adds one rejection.
+- **Phones in order attribution (server):** a phone is looked up by the hash of its number with the country code, the hash of that number behind `00`, and the hash of its national form for a US or Canadian number, in every place that names it. Copies of an order are compared by phone, whichever of these hashes each holds. The rows are not rewritten.
+- **Source connectors and order attribution (server):** a webhook or a live replay of a source connector runs the attribution step before its events are stored. When the step fails the answer is `503`, nothing is stored, and the provider sends the webhook again.
+- **Ad ids in the page address of the Shopify pixel (server):** `ad_id`, `fbadid`, `tw_adid`, `adset_id`, `campaign_id` and `placement` were removed from the addresses of a store's pixel at every consent. They now follow the rule of every other source: kept at `analytics` and `marketing`, removed below. `@archwayai/connections-spec` exports the list as `AD_ID_QUERY_PARAMS`.
+
 ## [0.2.0] - 2026-12-13 (`spec`, `sdk`, `destinations` `0.2.0`; `node`, `mcp` `0.1.0`)
 
 ### Added
