@@ -274,3 +274,39 @@ test("a busy parent refuses admin and config edits, tied edits require a new run
   }
   await assert.rejects(run(child, empty), /upstream_disabled/);
 });
+
+test("concurrent PATCH requests cannot leave a diff sync without its removal event", async ctx => {
+  const t = await createTestApp();
+  ctx.after(() => t.drop());
+  const w = await seedWorkspace(t);
+  const api = "/admin/v1/workspaces/" + w.slug + "/retl/syncs";
+  const created = await t.call("POST", api, { admin: true, body: {
+    ...definition, name: "people", sync_mode: "upsert", removed_event_name: "person_removed",
+  } });
+  assert.equal(created.status, 201);
+  const patch = (body: object) => t.call("PATCH", api + "/" + created.json.id, { admin: true, body });
+  const holder = await t.pool.connect();
+  let edits;
+  try {
+    await holder.query("BEGIN");
+    await holder.query("SELECT id FROM retl_syncs WHERE id = $1 FOR UPDATE", [created.json.id]);
+    edits = Promise.all([patch({ sync_mode: "diff" }), patch({ removed_event_name: null })]);
+    // Both requests have read the initial state and are waiting for the same row lock.
+    const deadline = Date.now() + 5000;
+    for (;;) {
+      const waiting = await t.pool.query(`SELECT pid FROM pg_stat_activity
+        WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%retl_syncs%'`);
+      if (waiting.rowCount === 2) break;
+      assert.ok(Date.now() < deadline, "both edits must contend for the sync");
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  } finally {
+    await holder.query("ROLLBACK");
+    holder.release();
+  }
+  const results = await edits;
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 400]);
+  const [sync] = (await t.call("GET", api, { admin: true })).json;
+  assert.deepEqual([sync.sync_mode, sync.removed_event_name],
+    results[0].status === 200 ? ["diff", "person_removed"] : ["upsert", null]);
+});

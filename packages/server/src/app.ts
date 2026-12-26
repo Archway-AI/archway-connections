@@ -2552,15 +2552,15 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (test) return c.json({ error: "use_klaviyo_sync_actions" }, 409);
     const b = RetlSyncPatchSchema.safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
-    const nextSql = b.data.query_sql ?? existing.querySql;
-    const sqlCheck = validateRetlSql(nextSql, b.data.driver ?? existing.driver);
-    if (!sqlCheck.ok) return c.json({ error: "invalid_body", issues: [{ path: ["query_sql"], message: sqlCheck.error }] }, 400);
-    const nextMode = b.data.sync_mode ?? existing.syncMode;
-    const nextRemoved = b.data.removed_event_name !== undefined ? b.data.removed_event_name : existing.removedEventName;
-    if (nextMode === "diff" && !nextRemoved) return c.json({ error: "invalid_body", issues: [{ path: ["removed_event_name"], message: "diff mode requires removed_event_name" }] }, 400);
-    const [updated] = await deps.db.transaction(async (tx) => {
+    return deps.db.transaction(async (tx) => {
       if (b.data.depends_on_sync_id !== undefined) await checkDependency(tx, w.id, existing.id, b.data.depends_on_sync_id);
-      const edit = await guardRetlEdit(tx, w.id, existing.id, b.data.enabled, nowOf(deps));
+      const { current, edit } = await guardRetlEdit(tx, w.id, existing.id, b.data.enabled, nowOf(deps));
+      const nextSql = b.data.query_sql ?? current.querySql;
+      const sqlCheck = validateRetlSql(nextSql, b.data.driver ?? current.driver);
+      if (!sqlCheck.ok) return c.json({ error: "invalid_body", issues: [{ path: ["query_sql"], message: sqlCheck.error }] }, 400);
+      const nextMode = b.data.sync_mode ?? current.syncMode;
+      const nextRemoved = b.data.removed_event_name !== undefined ? b.data.removed_event_name : current.removedEventName;
+      if (nextMode === "diff" && !nextRemoved) return c.json({ error: "invalid_body", issues: [{ path: ["removed_event_name"], message: "diff mode requires removed_event_name" }] }, 400);
       if (b.data.default_consent_scope !== undefined || b.data.name !== undefined) {
         await tx
           .update(sources)
@@ -2570,7 +2570,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
           })
           .where(eq(sources.id, existing.sourceId));
       }
-      return tx
+      const [updated] = await tx
         .update(retlSyncs)
         .set({
           ...(b.data.name !== undefined ? { name: b.data.name } : {}),
@@ -2591,8 +2591,8 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
         })
         .where(eq(retlSyncs.id, existing.id))
         .returning();
+      return c.json(retlView(updated!));
     });
-    return c.json(retlView(updated!));
   });
 
   admin.delete("/workspaces/:ws/retl/syncs/:id", async (c) => {

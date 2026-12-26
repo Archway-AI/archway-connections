@@ -1444,7 +1444,7 @@ export async function applyWorkspaceConfig(
       } else if (action === "update") {
         const existing = existingRetl.byKey.get(sync.name);
         if (existing) {
-          const edit = await guardRetlEdit(tx.db, workspaceId, existing.id, sync.enabled, now);
+          const { edit } = await guardRetlEdit(tx.db, workspaceId, existing.id, sync.enabled, now);
           await tx.db
             .update(sources)
             .set({ name: `retl:${sync.name}`, defaultConsentScope: sync.defaultConsentScope })
@@ -3500,7 +3500,7 @@ export async function applyWorkspaceConfigV1(
       } else if (action === "update") {
         const existing = existingRetl.byKey.get(sync.name);
         if (existing) {
-          const edit = await guardRetlEdit(tx.db, workspaceId, existing.id, sync.enabled, now);
+          const { edit } = await guardRetlEdit(tx.db, workspaceId, existing.id, sync.enabled, now);
           await tx.db
             .update(sources)
             .set({ name: `retl:${sync.name}`, defaultConsentScope: sync.defaultConsentScope })
