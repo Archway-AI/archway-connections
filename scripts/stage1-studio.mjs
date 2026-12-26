@@ -226,7 +226,9 @@ async function website(t, page, browser, source, fixture) {
   assert.equal(requests.at(-1).status, 503);
   const beforeWithdrawal = requests.length;
   const queued = await shop.track("product_added");
-  await shop.consent("denied");
+  await shop.reload();
+  const withdrawal = await shop.consent("denied");
+  t.diagnostic("Withdrawal receipts after page reload: " + withdrawal.results.length);
   assert.equal((await shop.track("product_added")).results.length, 0);
   advance();
   await drain();
@@ -234,6 +236,7 @@ async function website(t, page, browser, source, fixture) {
     "select destination_id, status from deliveries where event_id = any($1::text[])", [[revoked.eventId, queued.eventId]],
   );
   assert.deepEqual(rows.map(r => r.status), ["blocked_consent", "blocked_consent"]);
+  assert.equal(withdrawal.results.length, 1);
   assert.equal(requests.length, beforeWithdrawal);
   await page.goto(appOrigin + "/destinations/" + rows[0].destination_id);
   await click(page, "Replay deliveries");

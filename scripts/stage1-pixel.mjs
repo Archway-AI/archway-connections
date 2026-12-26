@@ -60,12 +60,11 @@ export async function createStorefront({ browser, apiBaseUrl, writeKey }) {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const origin = "http://127.0.0.1:" + server.address().port;
-  try {
-    await page.goto(origin);
+  async function boot() {
     await page.evaluate(async key => {
       const { createPixel, manualConsent } = await import("/index.js");
       const { createPixelCollector } = await import("/connections.js");
-      const bridge = createPixelCollector({ writeKey: key });
+      const bridge = createPixelCollector({ writeKey: key, withdrawalStore: sessionStorage });
       const consent = manualConsent();
       const pixel = createPixel({
         environment: "test", collector: bridge.collector, encode: bridge.encode, consent,
@@ -88,6 +87,10 @@ export async function createStorefront({ browser, apiBaseUrl, writeKey }) {
         return event?.event_id;
       };
     }, writeKey);
+  }
+  try {
+    await page.goto(origin);
+    await boot();
   } catch (error) {
     await close();
     throw error;
@@ -105,6 +108,10 @@ export async function createStorefront({ browser, apiBaseUrl, writeKey }) {
 
   return {
     page, close,
+    async reload() {
+      await page.reload();
+      await boot();
+    },
     consent: scope => run("consent", scope),
     identify: (userId, email) => run("identify", userId, { email }),
     track: (name, properties, options) => {
