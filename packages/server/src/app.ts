@@ -14,6 +14,7 @@ import { cors } from "hono/cors";
 import { z } from "zod";
 import { MoneyRequest, destinationMoney, listMoneyDestinations, preserveMoney, supportsMoney } from "./admin/destination-money.ts";
 import { moneyPage } from "./admin/money-page.ts";
+import { WebsiteMigration, websiteMigration } from "./admin/website-migration.ts";
 import { changeDestinations, checkPatch, destinationFilter, Handoff, segmentHandoff, SettleAmbiguousRequest, settleAmbiguousDeliveries } from "./admin/segment-bridge.ts";
 import { destinationHealth, formatEventStreamCursor, listEngineRejections, listEvents, listEventsSince, listLog, parseEventStreamCursor, sourceMetrics, traceOrder } from "./admin/inspect.ts";
 import { getStudioOverview, listDeliveries, parseDeliveryStatusFilter } from "./admin/studio-overview.ts";
@@ -24,6 +25,7 @@ import { runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
 import { destinations, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
 import { RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
+import { KlaviyoSyncAction, manageKlaviyoSync, syncRevision, testProfileSync } from "./retl/klaviyo.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
 import { ingestRaw } from "./ingest.ts";
 import type { PreloadedTrackingPlan, SourceRow } from "./ingest.ts";
@@ -2166,6 +2168,28 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     return c.json(await destinationMoney(deps, w.id, c.req.param("id"), input.data));
   });
 
+  admin.post("/workspaces/:ws/website-migration", async c => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const parsed = WebsiteMigration.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ error: "invalid_website_migration" }, 400);
+    const input = parsed.data;
+    c.header("cache-control", "no-store");
+    const run = async () => c.json(await websiteMigration(deps, w.id, input));
+    if (input.action !== "setup" && input.action !== "apply") return run();
+    return governAdminMutation(c, deps, {
+      workspaceId: w.id,
+      actionType: "connections.segment.handoff",
+      riskTier: "high",
+      summary: input.action === "setup" ? "Set up test website routes" : "Switch test website delivery to " + input.to,
+      impactPreview: {
+        source_id: input.source_id, target: "Klaviyo", test_mode: true, revision: input.revision,
+        to: input.action === "setup" ? "segment" : input.to,
+      },
+      idempotencyKey: "website-" + input.action + "-" + input.revision,
+    }, run);
+  });
+
   admin.post("/workspaces/:ws/destinations/:id/segment-handoff", async c => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
@@ -2374,7 +2398,9 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     last_run_at: s.lastRunAt,
     last_run_status: s.lastRunStatus,
     last_run_error: s.lastRunError,
-    last_run_summary: s.lastRunSummary,
+    // The durable summary belongs to the last completed run. Never report its totals as a failed attempt.
+    last_run_summary: s.lastRunStatus === "error" ? null : s.lastRunSummary,
+    ...(s.lastRunStatus === "error" && s.lastRunSummary && { last_completed_summary: s.lastRunSummary }),
     updated_at: s.updatedAt,
   });
   const retlOf = async (workspaceId: string, id: string): Promise<RetlSyncRow | undefined> => {
@@ -2382,6 +2408,30 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const [r] = await deps.db.select().from(retlSyncs).where(and(eq(retlSyncs.id, id), eq(retlSyncs.workspaceId, workspaceId)));
     return r;
   };
+
+  admin.post("/workspaces/:ws/retl/klaviyo", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const input = KlaviyoSyncAction.safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return c.json({ error: "invalid_body", detail: "Check the test connection, model and profile columns." }, 400);
+    const action = input.data;
+    const execute = async () => c.json(await manageKlaviyoSync(deps, w.id, action));
+    c.header("cache-control", "no-store");
+    try {
+      if (action.action === "preview" || action.action === "run") return await execute();
+      return await governAdminMutation(c, deps, {
+        workspaceId: w.id, actionType: "connections.config.apply", riskTier: "medium",
+        summary: action.action === "start" ? "Configure a test warehouse sync" : "Pause a test warehouse sync",
+        impactPreview: { operation: action.action, target: "Klaviyo", test_mode: true },
+        idempotencyKey: "warehouse-" + action.action + "-" + action.revision,
+      }, execute);
+    } catch (error) {
+      if (error instanceof MissingCredentials) return c.json({ error: "missing_credentials", detail: "Configure the test warehouse connection." }, 424);
+      if (error instanceof RetlSafeError) return c.json({ error: "retl_error", detail: error.message }, 409);
+      if (error instanceof HTTPException) throw error;
+      return c.json({ error: "warehouse_failed", detail: "Check the model SQL and test connection, then retry." }, 502);
+    }
+  });
 
   admin.post("/workspaces/:ws/retl/syncs", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
@@ -2424,13 +2474,20 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
   admin.get("/workspaces/:ws/retl/syncs", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
-    return c.json((await deps.db.select().from(retlSyncs).where(eq(retlSyncs.workspaceId, w.id))).map(retlView));
+    const rows = await deps.db.select({ sync: retlSyncs, environment: sources.environment }).from(retlSyncs)
+      .innerJoin(sources, eq(sources.id, retlSyncs.sourceId)).where(eq(retlSyncs.workspaceId, w.id));
+    return c.json(rows.map(({ sync, environment }) => ({
+      ...retlView(sync),
+      ...(environment === "test" && { klaviyo_test_revision: syncRevision(sync) }),
+    })));
   });
 
   admin.patch("/workspaces/:ws/retl/syncs/:id", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     const existing = w ? await retlOf(w.id, c.req.param("id")) : undefined;
     if (!w || !existing) return c.json({ error: "not_found" }, 404);
+    const [test] = await testProfileSync(deps, w.id, existing.id);
+    if (test) return c.json({ error: "use_klaviyo_sync_actions" }, 409);
     const b = RetlSyncPatchSchema.safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
     const nextSql = b.data.query_sql ?? existing.querySql;

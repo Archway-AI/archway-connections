@@ -10,7 +10,7 @@ import { z } from "zod";
 import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
-import { RETL_DRIVERS, retlSyncState, retlSyncs, sources } from "../db/schema.ts";
+import { RETL_DRIVERS, destinations, retlSyncState, retlSyncs, sources, workspaces } from "../db/schema.ts";
 import type { RetlColumnMappingRecord, RetlRowIdentityRecord, RetlRunSummaryRecord } from "../db/schema.ts";
 import { enforceTrackingPlan } from "../contracts/enforce.ts";
 import type { BlockedContract } from "../contracts/enforce.ts";
@@ -28,6 +28,7 @@ export type RetlSyncRow = typeof retlSyncs.$inferSelect;
 
 const FORBIDDEN_MAP_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const colName = z.string().min(1).max(128).refine((k) => !FORBIDDEN_MAP_KEYS.has(k), "forbidden column name");
+export { colName as RetlColumnName };
 const safeMapKey = z.string().min(1).max(64).refine((k) => !FORBIDDEN_MAP_KEYS.has(k), "forbidden key name");
 
 export const RetlColumnMappingSchema: z.ZodType<RetlColumnMappingRecord> = z.object({
@@ -84,7 +85,7 @@ export function validateRetlSql(raw: string, driver: RetlSyncRow["driver"]): Ret
 }
 
 export type RetlQueryDriver = {
-  query(sync: RetlSyncRow, deps: Deps, maxRows: number): Promise<Record<string, unknown>[]>;
+  query(sync: RetlSyncRow, deps: Deps, maxRows: number, testOnly?: boolean): Promise<Record<string, unknown>[]>;
 };
 
 export class RetlSafeError extends Error {
@@ -115,7 +116,11 @@ const asString = (v: unknown): string | undefined => {
 };
 
 export const defaultRetlDriver: RetlQueryDriver = {
-  async query(sync, deps, maxRows) {
+  async query(sync, deps, maxRows, testOnly = false) {
+    if (testOnly && (sync.connectionRef !== "test_warehouse" ||
+        !(sync.driver === "postgres" || (sync.driver === "bigquery" && deps.warehouseLoopbackOrigin)))) {
+      throw new RetlSafeError("Configure an isolated warehouse test connection.");
+    }
     const validated = validateRetlSql(sync.querySql, sync.driver);
     if (!validated.ok) throw new RetlSafeError(`invalid Reverse ETL SQL: ${validated.error}`);
 
@@ -127,6 +132,13 @@ export const defaultRetlDriver: RetlQueryDriver = {
         ref: sync.connectionRef,
         keys: ["url"],
       });
+      if (testOnly) {
+        const url = URL.parse(creds.url ?? "");
+        if (!url || !["postgres:", "postgresql:"].includes(url.protocol) ||
+            !["127.0.0.1", "[::1]"].includes(url.hostname) || url.search) {
+          throw new RetlSafeError("The test warehouse must be a local PostgreSQL fixture.");
+        }
+      }
       const client = new pg.Client({ connectionString: creds.url! });
       await client.connect();
       try {
@@ -258,12 +270,52 @@ function projectRow(row: Record<string, unknown>, sync: RetlSyncRow): Omit<Proje
   return { rowKey, identity, traits, properties, consent, effectiveConsentScope, storedIdentity };
 }
 
+export function projectRetlRows(rawRows: Record<string, unknown>[], sync: RetlSyncRow, testOnly: boolean) {
+  if (testOnly) {
+    const { email, consent_scope, first_name } = sync.columnMapping;
+    const required = [sync.primaryKeyColumn, email, consent_scope, ...(first_name ? [first_name] : [])];
+    if (rawRows.some(row => required.some(key => !key || !Object.hasOwn(row, key)))) {
+      throw new RetlSafeError("Check the primary key, email, name and consent columns in the model.");
+    }
+  }
+  const projected = new Map<string, ProjectedRow>();
+  for (let offset = 0; offset < rawRows.length; offset += INGEST_CHUNK_SIZE) {
+    const rows = rawRows.slice(offset, offset + INGEST_CHUNK_SIZE).map((raw) => projectRow(raw, sync));
+    const hashes = hashRetlRowsBatch(rows.map(({ identity, traits, properties, effectiveConsentScope }) =>
+      ({ identity, traits, properties, consent: { scope: effectiveConsentScope } }),
+    ));
+    rows.forEach((row, i) => {
+      if (projected.has(row.rowKey)) throw new RetlSafeError("Reverse ETL query returned duplicate primary key values");
+      projected.set(row.rowKey, { ...row, rowHash: hashes[i]! });
+    });
+  }
+  return projected;
+}
+
+export async function checkTestWarehouse(deps: Deps, workspaceId: string, sourceId?: string) {
+  const [production] = await deps.db.select({ id: sources.id }).from(sources)
+    .where(and(eq(sources.workspaceId, workspaceId), eq(sources.environment, "production"))).limit(1);
+  if (production || !deps.adapters.klaviyo) throw new RetlSafeError("Use an isolated test workspace with Klaviyo available.");
+  const routes = (await deps.db.select().from(destinations).where(and(
+    eq(destinations.workspaceId, workspaceId), eq(destinations.enabled, true),
+  ))).filter(d => !d.eventFilter.source_ids || (sourceId && d.eventFilter.source_ids.includes(sourceId)));
+  if (!sourceId && !routes.length) return;
+  const [direct] = routes;
+  if (!sourceId || routes.length !== 1 || !direct || direct.type !== "klaviyo" || !direct.testMode ||
+      direct.consentCategory !== "marketing" || direct.credentialRef !== "test_klaviyo" || Object.keys(direct.config).length ||
+      canonicalJson(direct.eventFilter) !== canonicalJson({ source_ids: [sourceId], include: ["identify"], rehearsal: "warehouse" })) {
+    throw new RetlSafeError("Isolate this source to one test Klaviyo profile destination.");
+  }
+  return direct;
+}
+
 export type RetlRunOptions = {
   dryRun?: boolean;
   maxRows?: number;
   driver?: RetlQueryDriver;
   workspaceId?: string;
   requireScheduleDue?: boolean;
+  testProfileOnly?: boolean;
 };
 
 export type RetlRunResult = RetlRunSummaryRecord & {
@@ -322,6 +374,7 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
             eq(retlSyncs.id, syncId),
             ...(opts.workspaceId ? [eq(retlSyncs.workspaceId, opts.workspaceId)] : []),
             or(isNull(retlSyncs.runningUntil), lte(retlSyncs.runningUntil, now)),
+            ...(opts.testProfileOnly ? [eq(retlSyncs.enabled, true)] : []),
             ...(opts.requireScheduleDue
               ? [
                   eq(retlSyncs.enabled, true),
@@ -371,24 +424,20 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
     const [source] = await deps.db.select().from(sources).where(eq(sources.id, activeSync.sourceId)).limit(1);
     if (!source) throw new RetlSafeError(`Reverse ETL source not found: ${activeSync.sourceId}`);
 
-    const rawRows = await driver.query(activeSync, deps, maxRows);
+    const testOnly = source.environment === "test";
+    if (opts.testProfileOnly && !testOnly) throw new RetlSafeError("Use a test warehouse sync.");
+    if (testOnly) {
+      if (!activeSync.enabled || source.disabledAt) throw new RetlSafeError("This warehouse sync is paused.");
+      await checkTestWarehouse(deps, activeSync.workspaceId, source.id);
+    }
+    const rawRows = await driver.query(activeSync, deps, maxRows, testOnly);
     if (rawRows.length > maxRows) {
       throw new RetlSafeError(`Reverse ETL query returned more than maxRows (${maxRows}); add a filter or raise maxRows`);
     }
 
     if (!dryRun) await assertAndRenewLease(deps, activeSync.id, leaseToken!);
 
-    const projected = new Map<string, ProjectedRow>();
-    for (let offset = 0; offset < rawRows.length; offset += INGEST_CHUNK_SIZE) {
-      const rows = rawRows.slice(offset, offset + INGEST_CHUNK_SIZE).map((raw) => projectRow(raw, activeSync));
-      const hashes = hashRetlRowsBatch(rows.map(({ identity, traits, properties, effectiveConsentScope }) =>
-        ({ identity, traits, properties, consent: { scope: effectiveConsentScope } }),
-      ));
-      rows.forEach((row, i) => {
-        if (projected.has(row.rowKey)) throw new RetlSafeError("Reverse ETL query returned duplicate primary key values");
-        projected.set(row.rowKey, { ...row, rowHash: hashes[i]! });
-      });
-    }
+    const projected = projectRetlRows(rawRows, activeSync, testOnly);
 
     const existingRows = await deps.db.select().from(retlSyncState).where(eq(retlSyncState.syncId, activeSync.id));
     const existing = new Map(existingRows.map((r) => [r.rowKey, r]));
@@ -552,6 +601,8 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
     let eventsEmitted = 0;
     let eventsAccepted = 0;
     let eventsRejected = 0;
+    let queued = 0;
+    let held = 0;
     const parseDefaults = defaultsFor(source, {}, deps);
 
     for (let i = 0; i < changes.length; i += INGEST_CHUNK_SIZE) {
@@ -576,6 +627,12 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
       }
 
       const chunk = await inTransaction(deps, async (tx) => {
+        let testDestinationId: string | undefined;
+        if (testOnly) {
+          // Serialize the route check and the outbox write with destination edits.
+          await tx.db.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, activeSync.workspaceId)).for("share");
+          testDestinationId = (await checkTestWarehouse(tx, activeSync.workspaceId, source.id))?.id;
+        }
         await assertAndRenewLease(tx, sync.id, leaseToken!);
         const plan = parsedItems.length > 0 ? await activeTrackingPlan(tx, source.workspaceId) : undefined;
         const items = plan ? await enforceTrackingPlan(tx, source, plan, parsedItems, nowOf(tx)) : parsedItems;
@@ -592,7 +649,14 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
         const upserts: StateUpsert[] = [...eventlessUpserts];
         for (let idx = 0; idx < items.length; idx++) {
           const res = results[idx]!;
-          if (res.status === "accepted") accepted++;
+          if (res.status === "accepted") {
+            accepted++;
+            if (testDestinationId) {
+              const decision = res.routed[testDestinationId];
+              if (decision === "pending") queued++;
+              if (decision === "blocked_consent") held++;
+            }
+          }
           if (res.status === "accepted" || res.status === "duplicate") upserts.push(toStateUpsert(items[idx]!.change));
           else rejected++;
         }
@@ -630,6 +694,7 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
       events_emitted: eventsEmitted,
       events_accepted: eventsAccepted,
       events_rejected: eventsRejected,
+      ...(testOnly && { queued_for_test: queued, held_by_consent: held }),
       duration_ms: Math.round(performance.now() - started),
     };
 

@@ -2034,7 +2034,7 @@ async function readWorkspaceConfigV1(
   };
 
   const exportedDestinations: ConnectionsDestinationV1[] = destRows.map((d) => {
-    const { source_ids: sourceIds, segment_since: _since, handoff: _handoff, ...predicates } = d.eventFilter;
+    const { source_ids: sourceIds, segment_since: _since, handoff: _handoff, rehearsal: _rehearsal, ...predicates } = d.eventFilter;
     return {
       type: d.type,
       name: d.name,

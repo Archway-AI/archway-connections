@@ -624,9 +624,16 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
   const fence = resolveShadowFence(deps.shadowFence);
   const fenced = isDestinationFenced(dest.type, fence);
 
+  // These built-in adapters have no network step in test mode. Rehearsals
+  // must never resolve a provider key or be converted into a live send.
+  const rehearsal = dest.eventFilter.rehearsal;
+  if (rehearsal && (!dest.testMode || (dest.type !== "segment" && dest.type !== "klaviyo"))) {
+    await flush(rows.map(r => failFin(r, { message: "invalid rehearsal route" }, "drop", plain)));
+    return;
+  }
   let credentials: Record<string, string>;
   try {
-    credentials = await deps.credentials.get({ workspaceId: dest.workspaceId, destinationId: dest.id, type: dest.type, ref: dest.credentialRef, keys: adapter.credentialKeys });
+    credentials = rehearsal ? {} : await deps.credentials.get({ workspaceId: dest.workspaceId, destinationId: dest.id, type: dest.type, ref: dest.credentialRef, keys: adapter.credentialKeys });
   } catch (e) {
     if (fenced && e instanceof MissingCredentials) {
       credentials = {};
