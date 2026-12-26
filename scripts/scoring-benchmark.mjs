@@ -74,7 +74,10 @@ function start() {
 async function cohort(size, shape) {
   const input = Array.from({ length: size }, (_, i) => {
     const frequency = shape === "distinct" ? i : i % 5;
-    const age = shape === "repeated" ? 45 + i % 91 : 45 + i % 91 + i / (size + 1);
+    // Rotate whole groups of five so every frequency sees the same mixture of ages.
+    const wholeDays = shape === "repeated" || (shape === "mixed" && Math.floor(i / 5) % 5 !== 0);
+    const fraction = shape === "mixed" ? (i + 1) / (size + 1) : i / (size + 1);
+    const age = 45 + i % 91 + (wholeDays ? 0 : fraction);
     return {
       rfm: { recencyDays: i % 91, frequencyCount: frequency + 1, monetaryNet: 100 + i % 791 },
       clv: { frequency, recency: frequency ? i % 30 : 0, age, monetaryAvg: 10 + i % 791 },
@@ -140,5 +143,6 @@ async function api(size) {
 for (const size of [1, 500, 2500]) await api(size);
 for (const size of [1, 500, 10000]) await cohort(size, "fractional");
 await cohort(10000, "repeated");
+await cohort(10000, "mixed");
 await cohort(500, "distinct");
 emit({ complete: true, load: loadavg() });
