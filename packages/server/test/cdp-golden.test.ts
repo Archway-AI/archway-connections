@@ -66,37 +66,80 @@ it("a withdrawal committed during a warm decision's tombstone read supersedes th
   }
 });
 
-it("a withdrawal committed while a cold decision waits for holdouts supersedes the resolved grant", async ctx => {
-  const t = await createTestApp({ cdpEnabled: true });
+// A peer server commits in the same database without changing this process's cache generation.
+async function peerWithdrawal(t: TestApp, w: Workspace, id: string) {
+  await t.pool.query(`INSERT INTO cdp_consent_ledger (consent_id, workspace_id, profile_id, channel, purpose, status, source, effective_at)
+    VALUES (gen_random_uuid(), $1, $2, 'email', 'marketing', 'unsubscribed', 'test', $3)`,
+  [w.workspaceId, id, new Date(start)]);
+}
+
+it("a peer withdrawal overrides a warm public decision and its conditional ETag", async ctx => {
+  const t = await createTestApp({ cdpEnabled: true, now: () => new Date(start + 1000) });
   ctx.after(() => t.drop());
   const w = await seedWorkspace(t);
-  const api = admin(t, w);
-  const profile = await api("profiles", {
-    customer_id: "member-cold", email: "cold@example.test",
-    consent: [{ channel: "email", purpose: "marketing", status: "subscribed" }],
+  const profile = await admin(t, w)("profiles", {
+    customer_id: "member-peer", email: "peer@example.test",
+    consent: [{ channel: "email", purpose: "marketing", status: "subscribed", effective_at: new Date(start - day).toISOString() }],
   });
   assert.equal(profile.status, 201);
-  const input = ProfileDecisionRequestSchema.parse({ customer_id: "member-cold", fields: ["consent", "holdouts"] });
-  const lock = await t.pool.connect();
-  await lock.query("BEGIN");
-  await lock.query("LOCK TABLE journey_run_steps IN ACCESS EXCLUSIVE MODE");
-  const pending = decideProfile(t.deps, w.workspaceId, input);
-  try {
-    const deadline = Date.now() + 2500;
-    while (!(await lock.query("SELECT 1 FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND relation='journey_run_steps'::regclass AND NOT granted")).rowCount) {
-      assert.ok(Date.now() < deadline, "holdout query must be waiting");
-      await new Promise(resolve => setTimeout(resolve, 15));
-    }
-    const withdrawal = await api(`profiles/${profile.json.profile_id}/consent`, { channel: "email", status: "unsubscribed" });
-    assert.equal(withdrawal.status, 201);
-  } finally {
-    await lock.query("ROLLBACK");
-    lock.release();
-  }
-  const { state } = await pending;
-  assert.equal(state.status, "resolved");
-  assert.equal(state.consent?.["email:marketing"], "unsubscribed");
+  const read = (etag?: string) => t.call("POST", "/v1/profiles/decision", {
+    key: w.writeKey, body: { customer_id: "member-peer", fields: ["consent", "holdouts"] },
+    headers: etag ? { "if-none-match": etag } : {},
+  });
+  const before = await read();
+  assert.equal(before.status, 200);
+  const etag = before.headers.get("etag")!;
+  assert.equal(before.json.consent["email:marketing"], "subscribed");
+  const warm = await read(etag);
+  assert.equal(warm.status, 304);
+  assert.equal(warm.headers.get("x-decision-cache"), "HIT");
+  await peerWithdrawal(t, w, profile.json.profile_id);
+  const after = await read(etag);
+  assert.equal(after.status, 200);
+  assert.equal(after.json.consent["email:marketing"], "unsubscribed");
+  assert.equal(after.headers.get("x-decision-cache"), "MISS");
+  assert.notEqual(after.headers.get("etag"), etag);
+  assert.equal(after.headers.get("cache-control"), "private, no-store");
+  assert.equal(warm.headers.get("cache-control"), "private, no-store");
 });
+
+for (const writer of ["local", "peer"]) {
+  it("a " + writer + " withdrawal during holdout lookup supersedes the cold decision", async ctx => {
+    const t = await createTestApp({ cdpEnabled: true, now: () => new Date(start + 1000) });
+    ctx.after(() => t.drop());
+    const w = await seedWorkspace(t);
+    const api = admin(t, w);
+    const profile = await api("profiles", {
+      customer_id: "member-cold", email: "cold@example.test",
+      consent: [{ channel: "email", purpose: "marketing", status: "subscribed", effective_at: new Date(start - day).toISOString() }],
+    });
+    assert.equal(profile.status, 201);
+    const input = ProfileDecisionRequestSchema.parse({ customer_id: "member-cold", fields: ["consent", "holdouts"] });
+    const lock = await t.pool.connect();
+    await lock.query("BEGIN");
+    await lock.query("LOCK TABLE journey_run_steps IN ACCESS EXCLUSIVE MODE");
+    const pending = decideProfile(t.deps, w.workspaceId, input);
+    try {
+      const deadline = Date.now() + 2500;
+      while (!(await lock.query("SELECT 1 FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND relation='journey_run_steps'::regclass AND NOT granted")).rowCount) {
+        assert.ok(Date.now() < deadline, "holdout query must be waiting");
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+      if (writer === "peer") {
+        await peerWithdrawal(t, w, profile.json.profile_id);
+      } else {
+        const withdrawal = await api(`profiles/${profile.json.profile_id}/consent`, { channel: "email", status: "unsubscribed" });
+        assert.equal(withdrawal.status, 201);
+      }
+    } finally {
+      await lock.query("ROLLBACK");
+      lock.release();
+    }
+    const { state } = await pending;
+    assert.equal(state.status, "resolved");
+    assert.equal(state.consent?.["email:marketing"], "unsubscribed");
+  });
+}
 
 it("incremental and batch membership agree after late and duplicate events, then expire a warm decision on rebuild", async (ctx) => {
   let clock = new Date(start);
