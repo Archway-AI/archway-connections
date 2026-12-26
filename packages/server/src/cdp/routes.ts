@@ -34,7 +34,7 @@ import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { activeTrackingPlan } from "../contracts/plans.ts";
 import { enforceTrackingPlan } from "../contracts/enforce.ts";
-import { storeAndRouteIn } from "../ingest.ts";
+import { storeAndRouteBatchIn } from "../ingest.ts";
 import type { SourceRow } from "../ingest.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, isProfileTombstoned } from "../lifecycle.ts";
 import { rateLimitIp } from "../client-ip.ts";
@@ -306,11 +306,15 @@ async function persistInboxEvents(
   if (!items.length) return;
   const plan = await activeTrackingPlan(tx, workspaceId);
   const assessed = plan ? await enforceTrackingPlan(tx, source, plan, items, nowOf(tx)) : items;
+  const unblocked = assessed.filter((item) => !("blocked" in item && item.blocked));
+  if (unblocked.length === 0) return;
   // All telemetry in this operation is for the one profile already locked by the inbox transaction.
-  for (const item of assessed) {
-    if ("blocked" in item && item.blocked) continue;
-    await storeAndRouteIn(tx, { ...source, userIdKind: "profile" }, item.event, false, opts.dests, undefined, { prelocked: true });
-  }
+  await storeAndRouteBatchIn(
+    tx,
+    { ...source, userIdKind: "profile" },
+    unblocked.map((item) => ({ event: item.event, stated: false })),
+    { prelocked: true, lockedProfileIds: new Set([canonicalUuid(profileId)]), dests: opts.dests },
+  );
 }
 
 function mapMessageRow(row: Record<string, unknown>): InAppFeedMessage {

@@ -369,6 +369,73 @@ export async function routeToDestination(deps: Deps, dest: DestinationRow, row: 
 
 type EventToRoute = { row: EventRow; withdrawn: ConsentScope | null; pairedShop?: boolean };
 
+/** Routes events with distinct event IDs and preloaded consent to one destination (enabled or ordinary disabled, as in replay). */
+export async function routeEventsToDestination(
+  deps: Deps,
+  dest: DestinationRow,
+  eventsToRoute: readonly EventToRoute[],
+  opts: RouteOptions = {},
+): Promise<RouteDecision[]> {
+  if (eventsToRoute.length === 0) return [];
+  const run = async (): Promise<RouteDecision[]> => {
+    const adapter = deps.adapters[dest.type];
+    if (!adapter) {
+      const skipped: RouteDecision = { kind: "skipped", reason: `no adapter for type ${dest.type}` };
+      return eventsToRoute.map(() => skipped);
+    }
+    const now = nowOf(deps);
+    const category = stricter(adapter.category, dest.consentCategory);
+    let parsedConfig: ParsedDestConfig | undefined;
+    const decisions: RouteDecision[] = new Array<RouteDecision>(eventsToRoute.length);
+    const deliveriesToWrite: DeliveryInsert[] = [];
+    for (let i = 0; i < eventsToRoute.length; i++) {
+      const { row, withdrawn, pairedShop } = eventsToRoute[i]!;
+      const event = storedEvent(row.payload);
+      let rawDecision: RouteDecision;
+      if (event.properties?.backfill === true) {
+        rawDecision = { kind: "filtered" };
+      } else if (dest.eventFilter.source_ids && !dest.eventFilter.source_ids.includes(row.sourceId)) {
+        rawDecision = { kind: "filtered" };
+      } else if (!allowsIntegration(event.integrations, dest.type)) {
+        rawDecision = { kind: "filtered" };
+      } else {
+        const scope = effectiveScope(event.consent);
+        const gated = applyConsentGate(event, scope);
+        rawDecision = decideWithGated(
+          adapter,
+          dest,
+          scope,
+          gated,
+          now,
+          category,
+          () => (parsedConfig ??= parseDestConfig(adapter, dest.config)),
+        );
+      }
+      const planned = finalizePlannedDecision(adapter, dest, category, rawDecision, event, row.personKeys, withdrawn, pairedShop);
+      decisions[i] = planned.decision;
+      if (planned.status) {
+        deliveriesToWrite.push({
+          workspaceId: dest.workspaceId,
+          destinationId: dest.id,
+          eventRowId: row.id,
+          eventId: row.eventId,
+          status: planned.status,
+          trust: row.trust,
+          matchInputs: planned.matchInputs ?? null,
+          orderingKey: planned.orderingKey ?? null,
+          lastError: planned.reason ?? null,
+          nextAttemptAt: now,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+    }
+    await persistDeliveries(deps, deliveriesToWrite, opts);
+    return decisions;
+  };
+  return currentRlsScope() ? run() : runWithWorkspaceScope(dest.workspaceId, run);
+}
+
 /** Routes events with distinct event IDs and preloaded consent to the supplied destinations. */
 export async function routeEvents(deps: Deps, eventsToRoute: readonly EventToRoute[], dests: readonly DestinationRow[], opts: RouteOptions = {}): Promise<Record<string, RouteDecision["kind"]>[]> {
   if (eventsToRoute.length === 0) return [];

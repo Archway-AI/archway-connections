@@ -29,6 +29,7 @@ import {
 import type { DeliveryError, DestinationAdapter, ErrorClass, MapResult, RouteCheckResult } from "@archwayai/connections-sdk";
 import { effectiveScope, Item, satisfies, toMajor } from "@archwayai/connections-spec";
 import type { ArchwayEvent } from "@archwayai/connections-spec";
+import { normalized } from "../adapter-helpers.ts";
 
 export const TIKTOK_EVENTS_URL = "https://business-api.tiktok.com/open_api/v1.3/event/track/";
 
@@ -85,12 +86,6 @@ export function normalizeTikTokEmail(raw: string): string | undefined {
 /** TikTok phone normalization: E.164 with leading `+`. */
 export const normalizeTikTokPhone = (raw: string, region?: string): string | undefined => toE164(raw, { region });
 
-/** An already-hashed value passes through lowercased; anything else is normalized. Undefined when it cannot be used. */
-function normalized(raw: string | null | undefined, normalise: (v: string) => string | undefined): string | undefined {
-  const trimmed = raw?.trim();
-  if (!trimmed) return undefined;
-  return isSha256Hex(trimmed) ? trimmed.toLowerCase() : normalise(trimmed);
-}
 const hashOf = (v: string | undefined): string | undefined => (v === undefined ? undefined : isSha256Hex(v) ? v : sha256Hex(v));
 
 function queryParam(url: string | null | undefined, name: string): string | undefined {

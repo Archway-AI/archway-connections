@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isPlainRecord } from "./plain-record.ts";
 import {
   assertAudienceIrBounds,
   AudienceCompileError,
@@ -4142,12 +4143,6 @@ function assertUuidWorkspaceId(tenantId: unknown): string {
   return normalized;
 }
 
-function isPlainRecordObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
 export type ConnectionsConfigV1ValidationErrorCode = Extract<
   ConfigAdapterErrorCode,
   "VALIDATION_FAILED" | "UNSUPPORTED_SCHEMA_VERSION" | "SECRET_DETECTED"
@@ -4226,7 +4221,7 @@ function buildPlanEnvelopeFromSnapshot(
 }
 
 function validateConnectionsConfigSyncForAdapter(deps: Deps, input: unknown): ConnectionsConfigV1 {
-  if (!isPlainRecordObject(input)) {
+  if (!isPlainRecord(input)) {
     throw connectionsValidationError("VALIDATION_FAILED", "Config input must be a plain JSON object.");
   }
 
@@ -4473,7 +4468,7 @@ export function createConnectionsConfigAdapter(deps: Deps): ConnectionsConfigAda
     ): Promise<ApplyResult<ConnectionsConfigV1>> {
       const workspaceId = assertValidConnectionsTenantContext(ctx);
 
-      if (!isPlainRecordObject(plan)) {
+      if (!isPlainRecord(plan)) {
         throw connectionsValidationError("VALIDATION_FAILED", "ConfigPlanEnvelope must be a plain object.");
       }
       if (plan.schema !== CONNECTIONS_CONFIG_V1_SCHEMA_ID || plan.configVersion !== CONNECTIONS_CONFIG_V1_SCHEMA_VERSION) {
@@ -4525,7 +4520,7 @@ export function createConnectionsConfigAdapter(deps: Deps): ConnectionsConfigAda
         plan.raw && typeof plan.raw === "object"
           ? (plan.raw as { readonly desired?: unknown }).desired
           : undefined;
-      if (!isPlainRecordObject(rawDesired)) {
+      if (!isPlainRecord(rawDesired)) {
         throw new ConfigAdapterError(
           "STALE_PLAN",
           "Config plan is missing canonical desired configuration.",

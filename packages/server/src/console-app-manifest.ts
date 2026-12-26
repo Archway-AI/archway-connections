@@ -1,4 +1,5 @@
 import { normalizeUuidLower, parseStrictCanonicalHttpsUrl } from "./console-http.ts";
+import { isPlainRecord } from "./plain-record.ts";
 
 // Built dynamically to keep the repository strictly clean-room (zero literal live-key prefixes in source).
 const RAW_SECRET_VALUE_RE = new RegExp(
@@ -165,12 +166,6 @@ function hasControlChar(value: string): boolean {
     if (code < 0x20 || code === 0x7f) return true;
   }
   return false;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
 }
 
 function rejectExtraKeys(

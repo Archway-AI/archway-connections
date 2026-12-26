@@ -473,6 +473,7 @@ export type BatchIngestItem = {
 
 type BatchIngestOptions = {
   readonly prelocked?: boolean;
+  readonly lockedProfileIds?: ReadonlySet<string>;
   readonly dests?: DestinationRow[];
   readonly skipCdpProjection?: boolean;
   readonly lockSource?: boolean;
@@ -931,7 +932,7 @@ async function storePreparedBatch(
   const cdpTwoPhase = !opts.prelocked && !opts.skipCdpProjection && tx.cdpEnabled;
   const extraPersonKeys = opts.extraPersonKeys ?? [];
   const extraProfileIds = opts.extraProfileIds ?? [];
-  let lockedProfileIds = new Set<string>();
+  let lockedProfileIds = new Set<string>(opts.lockedProfileIds ?? []);
   let guardProfileIds: string[] = [];
   let stage1Locks: string[] = [];
   if (!opts.prelocked) {
