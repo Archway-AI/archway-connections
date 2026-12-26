@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import test from "node:test";
@@ -98,7 +98,11 @@ async function channelFixture(t, now) {
       return cdp.app.request(new Request(url, init));
     },
   });
+  const webhookKey = randomBytes(32);
+  const feedback = [];
   const api = campaigns.createCampaignsApi({
+    resendWebhookSecretsByWorkspace: { [workspaceId]: ["whsec_" + webhookKey.toString("base64")] },
+    onEvent: event => { feedback.push(event); },
     adminKey, hmacSecret, sender, suppressions, deliverability, directory, flows, now,
     repo: new campaigns.PostgresCampaignRepository(pool), coupons: new campaigns.PostgresCouponPoolAllocator(pool),
     smsProvider: sms, smsSenders, smsSuppressions: new campaigns.PostgresSuppressionStore(pool, "sms"),
@@ -127,14 +131,14 @@ async function channelFixture(t, now) {
   const profiles = `/admin/v1/workspaces/${workspaceId}/cdp/profiles`;
   await request("sender-domains", { tenant_key: tenant, domain: "mail.example.test", physical_postal_address: "100 Fixture Road, Test, TX 78701", status: "active" }, 201);
   return { cdp, workspaceId, engineSecret, writeKey, pool, request, api, port, profiles, flows, dispatches,
-    mail, sms, push, smsSenders, pushStore, lookups, faults };
+    mail, sms, push, smsSenders, pushStore, lookups, faults, webhookKey, feedback };
 }
 
 test("Connections and Campaigns use the same profile, channel, template and review decision", async t => {
   let clock = Date.parse("2026-12-15T15:00:00.000Z");
   const now = () => new Date(clock);
   const { cdp, workspaceId, writeKey, pool, request, api, port, profiles, flows, dispatches,
-    mail, sms, push, smsSenders, pushStore, lookups, faults } = await channelFixture(t, now);
+    mail, sms, push, smsSenders, pushStore, lookups, faults, webhookKey, feedback } = await channelFixture(t, now);
   const profile = await cdp.call("POST", profiles, { admin: true, body: {
     customer_id: "subscriber", email, phone, attributes: { first_name: "Riley", timezone: "UTC" },
     consent: ["email", "push", "sms", "in_app"].map(channel => ({
@@ -258,12 +262,53 @@ test("Connections and Campaigns use the same profile, channel, template and revi
     WHERE workspace_id = $1 AND profile_id = $2 AND journey_run_id = $3`, [workspaceId, profileId, runId]);
   assert.deepEqual(notices.rows, [{ delivery_status: "delivered" }]);
   t.diagnostic("One delayed journey retried with the same key and delivered an in-app notice. WhatsApp unavailable.");
+  const unsubscribe = async ({ headers }) => {
+    assert.equal(headers["List-Unsubscribe-Post"], "List-Unsubscribe=One-Click");
+    const response = await api.fetch(new Request(headers["List-Unsubscribe"].slice(1, -1), {
+      method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: headers["List-Unsubscribe-Post"],
+    }));
+    assert.equal(response.status, 200);
+    const { event_id } = await response.json();
+    assert.ok(event_id);
+    return event_id;
+  };
   const blocked = await send("email", { contextVars: { __journey_version_id: versionId, __node_mode: "manual" } });
   assert.equal(blocked.status, "held_for_review");
-  await ingest("message_bounced", { properties: { channel: "email", bounce_type: "hard" }, traits: { email } });
+  const scheduled = mail.sent[1];
+  const id = randomUUID();
+  const timestamp = Math.floor(clock / 1000);
+  const body = JSON.stringify({
+    type: "email.bounced", created_at: now().toISOString(),
+    data: { email_id: scheduled.providerMessageId, to: [scheduled.toEmail], bounce: { type: "Permanent" } },
+  });
+  const signature = createHmac("sha256", webhookKey).update(id + "." + timestamp + "." + body).digest("base64");
+  const bounce = async () => {
+    const response = await api.fetch(new Request("https://campaigns.test/v1/webhooks/email/resend?workspace_id=" + workspaceId, {
+      method: "POST", body,
+      headers: { "svix-id": id, "svix-timestamp": String(timestamp), "svix-signature": "v1," + signature },
+    }));
+    assert.equal(response.status, 200);
+    const result = await response.json();
+    assert.equal(result.kind, "hard_bounce");
+    assert.equal(result.results[0].provider_message_id, scheduled.providerMessageId);
+    return result.results[0].event_id;
+  };
+  const bounceId = await bounce();
+  assert.equal(await bounce(), bounceId);
+  const matching = feedback.filter(event => event.event_id === bounceId);
+  assert.equal(matching.length, 1);
+  const [event] = matching;
+  assert.equal(event.event_name, "message_bounced");
+  assert.equal(event.properties.message_id, scheduled.providerMessageId);
+  assert.equal(event.properties.bounce_type, "hard");
+  await ingest(event.event_name, { properties: event.properties, traits: { email: scheduled.toEmail } });
   assert.equal((await release(blocked)).status, "suppressed");
   assert.equal(mail.sent.length, 2);
-  t.diagnostic("Exit retraction, CDP outage retry and hard bounce during review passed");
+  assert.equal(await unsubscribe(scheduled), await unsubscribe(scheduled));
+  assert.equal((await send("email")).status, "suppressed");
+  assert.equal(mail.sent.length, 2);
+  t.diagnostic("Published journey, delayed render, captured receipt, one signed bounce after retry and one-click unsubscribe on the same message. The next send was suppressed.");
   assert.equal(sms.sent[0].toPhoneE164, phone);
   assert.match(sms.sent[0].body, /Your code is WELCOME20/);
   await ingest("sms_opt_out", { properties: { keyword: "STOP" } });
@@ -285,19 +330,6 @@ test("Connections and Campaigns use the same profile, channel, template and revi
   const sendOther = () => send("email", { profileId: subscriber.json.profile_id });
   assert.equal((await sendOther()).status, "sent");
   assert.equal(mail.sent[2].toEmail, "other@example.test");
-  const { headers } = mail.sent[2];
-  assert.equal(headers["List-Unsubscribe-Post"], "List-Unsubscribe=One-Click");
-  const url = headers["List-Unsubscribe"].slice(1, -1);
-  const unsubscribe = async () => {
-    const response = await api.fetch(new Request(url, {
-      method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: headers["List-Unsubscribe-Post"],
-    }));
-    assert.equal(response.status, 200);
-    const { event_id } = await response.json();
-    assert.ok(event_id);
-    return event_id;
-  };
   const subscriberId = subscriber.json.profile_id;
   const base = `/admin/v1/workspaces/${workspaceId}/cdp`;
   const list = await cdp.call("POST", `${base}/lists`, { admin: true, body: { name: "Weekly" } });
@@ -341,7 +373,7 @@ test("Connections and Campaigns use the same profile, channel, template and revi
     assert.equal(await emailSlots(), 1);
     assert.equal((await cycle()).deferred, 1);
     assert.equal(emailAttempts().length, 1);
-    assert.equal(await unsubscribe(), await unsubscribe());
+    assert.equal(await unsubscribe(mail.sent[2]), await unsubscribe(mail.sent[2]));
   } finally {
     releaseLookup.resolve();
     await firstWorker;
