@@ -39,6 +39,19 @@ it("reviews the exact warehouse snapshot, admits only changes, recovers and roll
   assert.equal((await preview({ connection_ref: "live" })).status, 400);
   assert.equal((await preview({ driver: "bigquery" })).status, 409);
   assert.equal((await preview({ query_sql: "SELECT id, email FROM warehouse_profiles" })).status, 409);
+  const isolated = "/admin/v1/workspaces/isolated";
+  const http = await t.call("POST", isolated + "/sources", {
+    admin: true, body: { kind: "http", name: "test shop", environment: "test" },
+  });
+  const otherRoute = await t.call("POST", isolated + "/destinations", {
+    admin: true, body: { type: "klaviyo", name: "other", enabled: true, test_mode: false,
+      credential_ref: "other", event_filter: { source_ids: [http.json.id] } },
+  });
+  assert.equal(otherRoute.status, 201);
+  assert.equal((await preview()).status, 409);
+  const repaired = await t.call("PATCH", isolated + "/destinations/" + otherRoute.json.id,
+    { admin: true, body: { test_mode: true } });
+  assert.equal(repaired.status, 200);
   const first = await preview();
   assert.equal(first.status, 200, first.text);
   assert.deepEqual([first.json.rows, first.json.marketing, first.json.held], [4, 1, 3]);
@@ -54,7 +67,7 @@ it("reviews the exact warehouse snapshot, admits only changes, recovers and roll
   assert.equal((await start(receipt.json.revision)).status, 409);
   assert.deepEqual(await t.db.select().from(events), []);
   const { id } = started.json;
-  const [route] = await t.db.select().from(destinations);
+  const route = (await t.db.select().from(destinations)).find(d => d.eventFilter.rehearsal === "warehouse");
   const promote = await t.call("PATCH", "/admin/v1/workspaces/isolated/destinations/" + route!.id, {
     admin: true, body: { test_mode: false },
   });
@@ -125,7 +138,7 @@ it("reviews the exact warehouse snapshot, admits only changes, recovers and roll
   assert.equal(saved?.runningUntil, null);
   assert.equal(saved?.lastRunStatus, "ok");
   assert.equal((await list())[0].enabled, false);
-  assert.equal((await t.db.select().from(destinations))[0]?.enabled, false);
+  assert.equal((await t.db.select().from(destinations)).find(d => d.eventFilter.rehearsal === "warehouse")?.enabled, false);
   await wh.db.execute(sql`UPDATE warehouse_profiles SET name = 'After' WHERE id = 'u1'`);
   now.setMinutes(now.getMinutes() + 16);
   assert.equal((await run()).status, 409);

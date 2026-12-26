@@ -180,8 +180,28 @@ it("prevents live sources, syncs and implicit marketing after installing a Websi
   assert.ok(rows.every(s => s.environment === "test" && s.defaultConsentScope === "unknown"));
 });
 
+it("isolates consent across sources before and after rehearsal setup", async ctx => {
+  const { t, review, save, httpSourceId } = await setup(ctx);
+  const create = (name: string) => t.call("POST", base + "/destinations", { admin: true, body: {
+    type: "klaviyo", name, enabled: true, test_mode: false, credential_ref: "other",
+    event_filter: { source_ids: [httpSourceId] },
+  } });
+  const plan = await review();
+  const other = await create("Other");
+  assert.equal(other.status, 201);
+  assert.equal((await review()).status, 409);
+  assert.equal((await save(plan.json.revision)).status, 409);
+  const change = (test_mode: boolean) => t.call("PATCH", base + "/destinations/" + other.json.id,
+    { admin: true, body: { test_mode } });
+  assert.equal((await change(true)).status, 200);
+  assert.equal((await save((await review()).json.revision)).status, 200);
+  assert.equal((await create("Another")).json.error, "test_route_required");
+  assert.equal((await change(false)).json.error, "test_route_required");
+  assert.ok((await t.db.select().from(destinations)).every(d => d.testMode));
+});
+
 it("allows inspection and rollback of a legacy Klaviyo relay after workspace drift", async ctx => {
-  const { t, review, save, migrate, httpSourceId } = await setup(ctx);
+  const { t, review, save, migrate, httpSourceId, track } = await setup(ctx);
   assert.equal((await save((await review()).json.revision)).status, 200);
   const legacy = { region: "us", targets: ["Klaviyo"] };
   await t.db.update(destinations).set({ config: legacy }).where(eq(destinations.type, "segment"));
@@ -192,10 +212,19 @@ it("allows inspection and rollback of a legacy Klaviyo relay after workspace dri
     return migrate({ action: "apply", to, revision: next.json.result.revision });
   };
   assert.equal((await switchTo("direct")).json.owner, "direct");
+  const [source] = await t.db.select().from(sources).where(eq(sources.id, httpSourceId));
+  await t.db.insert(destinations).values({
+    workspaceId: source!.workspaceId, type: "klaviyo", name: "Other", enabled: true, testMode: false,
+    credentialRef: "other", eventFilter: { source_ids: [httpSourceId] },
+  });
+  assert.equal((await track("web_drift_0001", "Product Viewed", "denied")).json.results[0].status, "rejected");
+  assert.deepEqual((await t.pool.query("SELECT scope FROM consent_withdrawals")).rows, []);
   await t.db.update(sources).set({ environment: "production" }).where(eq(sources.id, httpSourceId));
   assert.equal((await migrate({ action: "inspect" })).json.owner, "direct");
   assert.equal((await switchTo("segment")).json.owner, "segment");
   const [relay] = await t.db.select().from(destinations).where(eq(destinations.type, "segment"));
   assert.deepEqual(relay?.config, legacy);
+  await t.db.update(destinations).set({ testMode: true }).where(eq(destinations.name, "Other"));
+  assert.equal((await track("web_drift_0002", "Product Viewed")).json.results[0].status, "rejected");
   assert.equal((await migrate({ action: "preview", to: "direct" })).json.error, "website_test_workspace_required");
 });

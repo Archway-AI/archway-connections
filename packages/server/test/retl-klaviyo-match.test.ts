@@ -26,7 +26,7 @@ async function setup(ctx: TestContext) {
   env["CONNECTIONS_WS_" + ws.json.id.toUpperCase().replaceAll("-", "_") + "_TEST_WAREHOUSE_RETL_POSTGRES_URL"] = wh.runtimeUrl;
   const action = (body: object) => t.call("POST", "/admin/v1/workspaces/shop/retl/klaviyo", { admin: true, body });
   const preview = (model = definition) => action({ action: "preview", definition: model });
-  const start = (revision: string) => action({ action: "start", definition, revision });
+  const start = (revision: string, model = definition) => action({ action: "start", definition: model, revision });
   return { t, warehouse: wh.runtimePool, preview, start, run: (id: string) => action({ action: "run", id }) };
 }
 
@@ -86,4 +86,50 @@ it("uses the customer ID for delivery and preserves a withdrawal when a match be
   const repaired = await run(id);
   assert.equal(repaired.json.unchanged, 2);
   assert.equal(repaired.json.queued_for_test, 0);
+});
+
+for (const [change, sql] of [
+  ["the warehouse key moves", "UPDATE profiles SET row_id = 3 WHERE row_id = 1"],
+  ["the email column disappears", "ALTER TABLE profiles RENAME COLUMN email TO old_email"],
+  ["the name column disappears", "ALTER TABLE profiles RENAME COLUMN name TO old_name"],
+] as const) {
+  it(`blocks queued marketing after withdrawal when ${change}`, async ctx => {
+    const { t, warehouse, preview, start, run } = await setup(ctx);
+    await warehouse.query("ALTER TABLE profiles ADD COLUMN name text");
+    const model = {
+      ...definition, query_sql: "SELECT * FROM profiles",
+      column_mapping: { ...definition.column_mapping, first_name: "name" },
+    };
+    const started = await start((await preview(model)).json.revision, model);
+    assert.equal(started.status, 200);
+    const { id } = started.json;
+    await warehouse.query("UPDATE profiles SET email = 'new@example.test' WHERE row_id = 1");
+    assert.equal((await run(id)).json.queued_for_test, 1);
+    await warehouse.query("UPDATE profiles SET scope = 'denied' WHERE row_id = 1");
+    await warehouse.query(sql);
+    assert.equal((await run(id)).status, 409);
+    assert.equal((await run(id)).status, 409);
+    const state = await t.db.select().from(retlSyncState).orderBy(retlSyncState.rowKey);
+    assert.deepEqual(state.map(r => [r.rowKey, r.lastConsentScope, r.lastIdentity]), [["1", "denied", {}], ["2", "denied", {}]]);
+    assert.equal((await t.db.select().from(events)).length, 2);
+    assert.equal((await runWorkerOnce(t.deps)).claimed, 0);
+  });
+}
+
+it("holds both prior grants when a withdrawn customer and a marketing customer swap keys", async ctx => {
+  const { t, warehouse, preview, start, run } = await setup(ctx);
+  await warehouse.query("UPDATE profiles SET scope = 'marketing'");
+  const started = await start((await preview()).json.revision);
+  assert.equal(started.status, 200);
+  const { id } = started.json;
+  await warehouse.query("UPDATE profiles SET email = 'new-' || email");
+  assert.equal((await run(id)).json.queued_for_test, 2);
+  await warehouse.query("UPDATE profiles SET row_id = 3 - row_id, scope = CASE WHEN row_id = 1 THEN 'denied' ELSE 'marketing' END");
+  assert.equal((await run(id)).status, 409);
+  const withdrawals = await t.pool.query("SELECT person_key, scope FROM consent_withdrawals WHERE person_key LIKE 'uid:%' ORDER BY person_key");
+  assert.deepEqual(withdrawals.rows, [
+    { person_key: "uid:member-1", scope: "denied" },
+    { person_key: "uid:member-2", scope: "denied" },
+  ]);
+  assert.equal((await runWorkerOnce(t.deps)).claimed, 0);
 });
