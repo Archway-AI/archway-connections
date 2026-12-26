@@ -366,8 +366,8 @@ describe("compliance certificates (PG18 + loopback HTTP)", () => {
     assert.ok(p.erasures.tombstones_total >= 9);
     assert.deepEqual(p.order_attribution, { refusals: 3, by_kind: { checkout: 1, order: 2 }, by_scope: { analytics: 1, marketing: 2 } });
     assert.equal(p.data_graph_firewall.source, "default");
-    assert.deepEqual(p.data_graph_firewall.fields_by_privacy, { approved: 30, blocked: 1, redacted: 2, sync_blocked: 5, sync_only: 2 });
-    assert.equal(p.data_graph_firewall.guarded_fields, 8);
+    assert.deepEqual(p.data_graph_firewall.fields_by_privacy, { approved: 30, blocked: 1, redacted: 2, sync_blocked: 7, sync_only: 2 });
+    assert.equal(p.data_graph_firewall.guarded_fields, 10);
     assert.equal(p.data_graph_firewall.guard_violations, 0);
     assert.equal(p.data_graph_firewall.invariant_holds, true);
 
