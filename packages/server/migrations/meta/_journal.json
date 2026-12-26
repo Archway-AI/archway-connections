@@ -183,6 +183,13 @@
       "when": 1798516800000,
       "tag": "0030_creator_codes",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1798689600000,
+      "tag": "0032_contract_review",
+      "breakpoints": true
     }
   ]
 }

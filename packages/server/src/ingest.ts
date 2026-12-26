@@ -21,7 +21,8 @@ import { isShopifyAppSource, pixelRefusal, restrictShopifyAppEvent } from "./sou
 import { hasActiveEngineSource, planBatchDeliveries, routeEvent, storedEvent } from "./router.ts";
 import type { DestinationRow, EventRow, EventToPlan, RouteDecision } from "./router.ts";
 import { enforceTrackingPlan } from "./contracts/enforce.ts";
-import type { BlockedContract, TrackingPlan } from "./contracts/enforce.ts";
+import { resolveCorrections } from "./contracts/review.ts";
+import type { BlockedContract, CorrectionKey, TrackingPlan } from "./contracts/enforce.ts";
 import { activeTrackingPlan, parseActiveTrackingPlanRow } from "./contracts/plans.ts";
 import type { StoredTrackingPlanRow } from "./contracts/plans.ts";
 import { groupLockKeys, poisonIdentityFromRaw } from "./cdp/idr.ts";
@@ -254,7 +255,7 @@ const storeEngineEventIn = (deps: Deps, source: SourceRow, parsed: ArchwayEvent,
     inTransaction(deps, async (tx) => {
       const plan = await activeTrackingPlan(tx, source.workspaceId);
       const item: { event: ArchwayEvent; stated: boolean; blocked?: BlockedContract } = { event: parsed, stated: ownConsent };
-      const result = plan ? (await enforceTrackingPlan(tx, source, plan, [item], nowOf(tx)))[0]! : item;
+      const result: typeof item & { correction?: CorrectionKey } = plan ? (await enforceTrackingPlan(tx, source, plan, [item], nowOf(tx)))[0]! : item;
       const { event } = result;
       const order = source.name === SHOPIFY_SHELL_SOURCE_NAME && (event.event_name === "purchase" || event.event_name === "refund");
       const txScope = withProfileScope(tx, source);
@@ -283,11 +284,15 @@ const storeEngineEventIn = (deps: Deps, source: SourceRow, parsed: ArchwayEvent,
           }
           lockedProfileIds = new Set(allProfileIds);
         }
-        return storeAndRouteIn(tx, source, clean, ownConsent, undefined, undefined, {
+        const stored = await storeAndRouteIn(tx, source, clean, ownConsent, undefined, undefined, {
           prelocked: true,
           lockedProfileIds,
           blocked: result.blocked,
         });
+        if (plan && result.correction && stored.status === "accepted") {
+          await resolveCorrections(tx, source, plan, [result.correction], nowOf(tx));
+        }
+        return stored;
       };
       if (result.blocked && (!ownConsent || effectiveScope(event.consent) === "marketing")) {
         return storeLocked(event);
@@ -1644,7 +1649,7 @@ async function storeIngressBatch(
 ): Promise<IngestResult[]> {
   const tx = withProfileScope(deps, source);
   const lockSource = source.kind === "pixel" || source.kind === "http";
-  let items: readonly (ParsedIngress & { blocked?: BlockedContract })[];
+  let items: readonly (ParsedIngress & { blocked?: BlockedContract; correction?: CorrectionKey })[];
   let sourceLocked = false;
   if (plan) {
     // A handoff locks only its affected source. Concurrent captures share this lock through outbox insertion.
@@ -1658,12 +1663,17 @@ async function storeIngressBatch(
   }
   const correlationKeys = items.flatMap(({ event, blocked }) => blocked ? [] : correlationKeysFor(event, tx, source.workspaceId));
   const prepared = items.map(({ event, stated, raw, blocked }) => ({ ...prepareEvent(tx, source, event, stated, raw), blocked }));
-  return storePreparedBatch(tx, source, prepared, {
+  const results = await storePreparedBatch(tx, source, prepared, {
     lockSource: lockSource && !sourceLocked,
     correlationKeys,
     extraPersonKeys: seedLocks.extraPersonKeys,
     extraProfileIds: seedLocks.extraProfileIds,
   });
+  if (plan) {
+    const accepted = items.flatMap(({ correction }, i) => correction && results[i]?.status === "accepted" ? [correction] : []);
+    if (accepted.length) await resolveCorrections(tx, source, plan, accepted, receivedAt);
+  }
+  return results;
 }
 
 async function runIngressBatchTx(

@@ -415,11 +415,17 @@ export const trackingPlanViolations = pgTable("tracking_plan_violations", {
   planId: uuid("plan_id").notNull().references(() => trackingPlans.id, { onDelete: "cascade" }),
   eventId: text("event_id").notNull(),
   eventName: text("event_name").notNull(),
+  planVersion: integer("plan_version"),
+  resolvedAt: ts("resolved_at"),
+  alertClaim: uuid("alert_claim"),
+  alertClaimUntil: ts("alert_claim_until"),
   ruleCode: text("rule_code").notNull(),
   actionTaken: text("action_taken").notNull(),
   samplePath: text("sample_path").notNull(),
   occurredAt: ts("occurred_at").notNull().defaultNow(),
 }, t => [
+  index("tracking_plan_review_ix").on(t.workspaceId, t.sourceId, t.planId, t.planVersion, t.eventId, t.eventName)
+    .where(sql`${t.actionTaken} = 'quarantined' AND ${t.planVersion} IS NOT NULL AND ${t.resolvedAt} IS NULL`),
   index("tracking_plan_violations_recent_ix").on(t.workspaceId, t.occurredAt.desc()),
   index("tracking_plan_violations_prune_ix").on(t.occurredAt),
 ]);

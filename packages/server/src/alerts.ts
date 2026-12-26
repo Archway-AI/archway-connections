@@ -5,11 +5,15 @@ import { runWithSystemScope } from "./db/client.ts";
 import type { Db } from "./db/client.ts";
 import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
+import { claimQuarantines } from "./contracts/review.ts";
 import { queueGauges } from "./metrics.ts";
 import { errorFacts } from "./safe-error.ts";
 
-export type AlertKind = "dead_letters" | "lag" | "breaker_open";
-export type Alert = { kind: AlertKind; destinationId: string; destination: string; type: string; message: string; value: number; at: Date };
+export type Alert = { message: string; value: number; at: Date } & (
+  | { kind: "dead_letters" | "lag" | "breaker_open"; destinationId: string; destination: string; type: string }
+  | { kind: "contract_quarantine"; workspaceId: string; sourceId: string; planId: string; planVersion: number }
+);
+export type AlertKind = Alert["kind"];
 
 /** Where alerts go. A Slack webhook is one implementation; a test collects them in memory. */
 export interface Notifier {
@@ -81,6 +85,24 @@ export async function evaluateAlerts(deps: Deps, cfg: AlertConfig = DEFAULT_ALER
           deps.log?.({ level: "warn", msg: "alert not delivered", kind: alert.kind, ...errorFacts(e) });
         }
       }
+    }
+    for (const incident of await claimQuarantines(deps, now)) {
+      const { workspace_id: workspaceId, source_id: sourceId, plan_id: planId, plan_version: planVersion, events: value } = incident;
+      const alert: Alert = {
+        kind: "contract_quarantine", workspaceId, sourceId, planId, planVersion, value, at: now,
+        message: `Tracking plan ${planId} revision ${planVersion} quarantined ${value} event(s) from source ${sourceId} in workspace ${workspaceId}. Review contract violations in Studio.`,
+      };
+      try {
+        await notifier.notify(alert);
+      } catch (e) {
+        await deps.db.execute(sql`UPDATE tracking_plan_violations SET alert_claim = NULL, alert_claim_until = NULL
+          WHERE workspace_id = ${workspaceId} AND source_id = ${sourceId} AND alert_claim = ${incident.claim}`);
+        deps.log?.({ level: "warn", msg: "quarantine alert not delivered", ...errorFacts(e) });
+        continue;
+      }
+      await deps.db.execute(sql`UPDATE tracking_plan_violations SET alert_claim_until = NULL
+        WHERE workspace_id = ${workspaceId} AND source_id = ${sourceId} AND alert_claim = ${incident.claim}`);
+      sent.push(alert);
     }
     return sent;
   });

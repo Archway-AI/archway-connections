@@ -25,7 +25,7 @@ const parsedRulesCache = new Map<string, ParsedTrackingRules>();
 export function parseActiveTrackingPlanRow(plan: StoredTrackingPlanRow) {
   const cacheKey = `${plan.id}:${plan.version}`;
   const cached = parsedRulesCache.get(cacheKey);
-  if (cached) return { id: plan.id, mode: plan.mode, rules: cached };
+  if (cached) return { id: plan.id, version: plan.version, mode: plan.mode, rules: cached };
   const parsed = TrackingRules.safeParse(plan.rules);
   if (!parsed.success) throw new Error("Invalid stored tracking plan");
   if (parsedRulesCache.size >= MAX_CACHED_PLANS) {
@@ -33,7 +33,7 @@ export function parseActiveTrackingPlanRow(plan: StoredTrackingPlanRow) {
     if (oldest !== undefined) parsedRulesCache.delete(oldest);
   }
   parsedRulesCache.set(cacheKey, parsed.data);
-  return { id: plan.id, mode: plan.mode, rules: parsed.data };
+  return { id: plan.id, version: plan.version, mode: plan.mode, rules: parsed.data };
 }
 
 function planView(plan: PlanRow) {
@@ -94,6 +94,7 @@ export async function listTrackingViolations(deps: Deps, workspaceId: string, li
   const table = trackingPlanViolations;
   const run = () => deps.db.select({
     id: table.id, source_id: table.sourceId, plan_id: table.planId, event_id: table.eventId, event_name: table.eventName,
+    plan_version: table.planVersion, resolved_at: table.resolvedAt,
     rule_code: table.ruleCode, action_taken: table.actionTaken, sample_path: table.samplePath, occurred_at: table.occurredAt,
   }).from(table).where(eq(table.workspaceId, workspaceId)).orderBy(desc(table.occurredAt), desc(table.id)).limit(limit);
   return currentRlsScope() ? run() : runWithWorkspaceScope(workspaceId, run);

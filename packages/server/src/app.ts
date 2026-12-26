@@ -65,6 +65,7 @@ import type { GovernanceActor } from "./governance/routes.ts";
 import type { ActionLedgerBridge } from "./governance/action-ledger-bridge.ts";
 import { mountWarehouseScaleRoutes } from "./warehouses/scale-routes.ts";
 import { evaluateIngressGuard } from "./ingress-guard.ts";
+import { reviewQuarantine } from "./contracts/review.ts";
 import { listTrackingPlans, listTrackingViolations, MAX_TRACKING_VIOLATIONS, putTrackingPlan } from "./contracts/plans.ts";
 import { parseTrackingPlan } from "./contracts/rules.ts";
 import {
@@ -1937,6 +1938,9 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!w) return c.json({ error: "not_found" }, 404);
     const limit = parseQueryInt(c.req.query("limit"), { min: 1, max: MAX_TRACKING_VIOLATIONS });
     if (!limit.ok) return c.json({ error: "invalid_limit" }, 400);
+    const review = c.req.query("review");
+    if (review === "open") return c.json(await reviewQuarantine(deps, w.id, limit.value ?? 50));
+    if (review !== undefined) return c.json({ error: "invalid_review" }, 400);
     return c.json({ violations: await listTrackingViolations(deps, w.id, limit.value ?? 50) });
   });
 

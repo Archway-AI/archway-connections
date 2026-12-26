@@ -10,6 +10,7 @@ import { evaluateProperties, MAX_MINUTE_LIMIT, SAMPLE_PATH } from "./rules.ts";
 import type { RuleCode } from "./rules.ts";
 
 export type TrackingPlan = NonNullable<Awaited<ReturnType<typeof activeTrackingPlan>>>;
+export type CorrectionKey = { eventId: string; eventName: string };
 export type BlockedContract = {
   event_id: string;
   status: "quarantined_contract" | "dropped_contract";
@@ -21,7 +22,7 @@ const fingerprint = (secret: string, scope: string, kind: string, value: string)
 
 export async function enforceTrackingPlan<T extends { event: ArchwayEvent }>(
   tx: Deps, source: { workspaceId: string; id: string; kind: string }, plan: TrackingPlan, items: readonly T[], now: Date,
-): Promise<(T & { blocked?: BlockedContract })[]> {
+): Promise<(T & { blocked?: BlockedContract; correction?: CorrectionKey })[]> {
   const workspaceId = source.workspaceId;
   const names = new Map<string, string>();
   const safeName = (name: string): string => {
@@ -70,14 +71,18 @@ export async function enforceTrackingPlan<T extends { event: ArchwayEvent }>(
   const violations: (typeof trackingPlanViolations.$inferInsert)[] = [];
   const results = assessed.map(({ item, event, problems, rate }) => {
     if (rate && rate.ordinal > availableByBucket.get(rate.bucket)!) problems.add("event_rate_cap");
-    if (problems.size === 0) return item;
+    if (problems.size === 0) {
+      if (plan.mode !== "quarantine") return item;
+      const eventId = fingerprint(tx.secretKey, `${workspaceId}:${source.id}`, "id", event.event_id);
+      return { ...item, correction: { eventId, eventName: safeName(event.event_name) } };
+    }
     const rule_codes = [...problems];
     const enforcing = plan.mode !== "observe";
     const blocking = enforcing && rule_codes.some((code) => code !== "unlisted_property");
     const eventId = fingerprint(tx.secretKey, `${workspaceId}:${source.id}`, "id", event.event_id);
     for (const rule of rule_codes) {
       violations.push({
-        workspaceId, sourceId: source.id, planId: plan.id, eventId, eventName: safeName(event.event_name), ruleCode: rule,
+        workspaceId, sourceId: source.id, planId: plan.id, planVersion: plan.version, eventId, eventName: safeName(event.event_name), ruleCode: rule,
         actionTaken: blocking ? (plan.mode === "drop" ? "dropped" : "quarantined") : enforcing ? "stripped" : "observed",
         samplePath: SAMPLE_PATH[rule], occurredAt: now,
       });
