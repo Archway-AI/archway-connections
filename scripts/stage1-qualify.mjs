@@ -28,7 +28,9 @@ function projection(proof, mode) {
     { externalId: id("wh-101"), firstName: "Recovered", events: [] },
     { externalId: id("bq-1"), firstName: "Changed", events: [] },
   ];
-  return { time: new Date(ms), profiles: [web, ...warehouse], absent: ["web-2", "wh-2", "wh-3"].map(id) };
+  const absent = ["web-2", "wh-2", "wh-3"];
+  if (proof.checkpoints.some(row => row.step === "Withdrawal after a key change")) absent.push("wh-4");
+  return { time: new Date(ms), profiles: [web, ...warehouse], absent: absent.map(id) };
 }
 
 async function sendTest({ apiKey, fetch }, { profiles, time }) {

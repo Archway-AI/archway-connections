@@ -58,7 +58,7 @@ The Pixel directory must contain `index.js` and any imported `chunk-*.js` files.
 
 The test uses real navigation, signed OIDC login, Studio’s backend proxy, PostgreSQL, collector, worker and scheduler. The clock advances through two schedule windows. Only the test harness substitutes transports. Segment stays in memory. A loopback HTTP receiver handles Klaviyo profile imports and events. An unexpected URL or provider credential lookup fails the test.
 
-The evidence directory contains screenshots, simulated requests in `receipts.json` and 14 independent readbacks in `readback.json`. The first 503 follows a stored event. The retry must leave one copy. A later 503 precedes storage and consent withdrawal on the next page must prevent a retry. The test also checks that Global Privacy Control stops new marketing deliveries, then drops the response to a full opt-out after the collector commits it. Retrying after reload must return a duplicate for that same decision and the database must still show the shopper’s denial.
+The evidence directory contains screenshots, simulated requests in `receipts.json` and 15 independent readbacks in `readback.json`. The first 503 follows a stored event. The retry must leave one copy. A later 503 precedes storage and consent withdrawal on the next page must prevent a retry. The test also checks that Global Privacy Control stops new marketing deliveries, then drops the response to a full opt-out after the collector commits it. Retrying after reload must return a duplicate for that same decision and the database must still show the shopper’s denial.
 
 The warehouse checks cover the silent baseline, profile fields after recovery and the identities that must remain absent. Counts in each readback cover the identities queried at that step.
 
@@ -89,7 +89,7 @@ check_klaviyo --send-test "$STUDIO_EVIDENCE_DIR/readback.json"
 
 The probe uses the browser run’s time and UUID to generate fresh external IDs and fixed sample data. It sends five [profile imports](https://developers.klaviyo.com/en/reference/create_or_update_profile) and three [event requests](https://developers.klaviyo.com/en/reference/create_event) through the adapter. Two attempts share one event ID. It sends no contact details, captured payloads or subscription changes. This checks provider behavior for the synthetic cases independently of Studio’s test routes.
 
-Use readback after processing, including after an uncertain response. Repeat only the read. A [202 can hide a duplicate or a dropped event](https://developers.klaviyo.com/en/reference/events). A passing read requires four distinct profiles with the expected warehouse values, two matching events on the website profile, no warehouse events and three absent controls. Stop to investigate any discrepancy. The command leaves the synthetic records in the test account.
+Use readback after processing, including after an uncertain response. Repeat only the read. A [202 can hide a duplicate or a dropped event](https://developers.klaviyo.com/en/reference/events). A passing read requires four distinct profiles with the expected warehouse values, two matching events on the website profile, no warehouse events and four absent controls, including the customer whose warehouse key changed. Earlier runs have three controls. Stop to investigate any discrepancy. The command leaves the synthetic records in the test account.
 
 ```sh
 check_klaviyo --readback "$STUDIO_EVIDENCE_DIR/readback.json"

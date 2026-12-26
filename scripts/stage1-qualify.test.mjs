@@ -19,6 +19,7 @@ async function localTarget(t) {
   const receiver = await startReceiver(cleanup);
   const dir = cleanup.use(await mkdtempDisposable(join(tmpdir(), "stage1-claim-")));
   const writes = [];
+  const lookups = [];
   const target = {
     accountId: "Fixture1", apiKey: "fixture-only",
     file: join(dir.path, "readback.json"),
@@ -26,6 +27,7 @@ async function localTarget(t) {
       const url = new URL(input);
       assert.equal(url.origin, "https://a.klaviyo.com");
       assert.equal(options.redirect, "error");
+      if (url.pathname === "/api/profiles") lookups.push(url.searchParams.get("filter"));
       if (options.method === "POST") {
         assert.ok(["/api/profile-import", "/api/events"].includes(url.pathname));
         assert.doesNotMatch(options.body, /email|phone|subscriptions|@|https?:/i);
@@ -34,11 +36,11 @@ async function localTarget(t) {
       return fetch(receiver.origin + url.pathname + url.search, options);
     },
   };
-  return { target, writes, receiver };
+  return { target, writes, receiver, lookups };
 }
 
 test("a fresh synthetic namespace supports one send and repeatable GET-only reconciliation", async t => {
-  const { target, writes } = await localTarget(t);
+  const { target, writes, lookups } = await localTarget(t);
   const proof = completedRun();
   assert.deepEqual(await qualify({ ...target, mode: "target" }), { writes: 0 });
   await assert.rejects(qualify({ ...target, mode: "send-test", proof, accountId: "Other" }));
@@ -54,6 +56,7 @@ test("a fresh synthetic namespace supports one send and repeatable GET-only reco
   }
   const legacy = { ...proof, checkpoints: proof.checkpoints.toSpliced(11, 1) };
   assert.deepEqual(await qualify({ ...target, mode: "readback", proof: legacy }), { profiles: 4, events: 2 });
+  assert.deepEqual(lookups.map(filter => filter.includes(prefix + "wh-4")), [true, true, true, false]);
   await assert.rejects(qualify({ ...target, mode: "send-test", proof }));
   assert.equal(writes.length, 8);
 });
