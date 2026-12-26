@@ -35,6 +35,8 @@ export async function verifyDebugger(t, page, fixture, source, eventId, screensh
   assert.deepEqual(entries.map((e) => e.responseStatus).sort(), [202, 503]);
   await exact("503").waitFor();
   await exact("202").waitFor();
+  await exact("Accepted means the destination accepted the request. Confirm the stored result in the destination.").waitFor();
+  assert.equal(await page.getByText("Confirmed", { exact: true }).count(), 0);
   await screenshot(page, "11-debugger-retry");
   assert.equal(new URL(fixture.apiBaseUrl).hostname, "127.0.0.1");
   assert.ok(fixture.otherKey);

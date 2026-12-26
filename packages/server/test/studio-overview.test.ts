@@ -358,3 +358,40 @@ describe("Connections Studio server endpoints (/studio/overview and /deliveries)
     assert.equal(deadItem?.last_error, "delivery_retry_exhausted");
   });
 });
+
+it("counts uncertain writes separately until the operator reconciles a receipt", async ctx => {
+  const t = await createTestApp({ adapters: { fake_marketing: fakeAdapter("fake_marketing", "marketing") } });
+  ctx.after(() => t.drop());
+  const ids = [];
+  for (const slug of ["receipts", "unrelated"]) {
+    const w = await seedWorkspace(t, {
+      slug, scope: "marketing", destinations: [{ type: "fake_marketing", name: "marketing" }],
+    });
+    const ing = await t.call("POST", "/v1/track", { key: w.writeKey, body: evt({ occurred_at: new Date().toISOString() }) });
+    assert.equal(ing.status, 202);
+    const rows = await t.pool.query(
+      "UPDATE deliveries SET status = 'maybe_delivered', attempts = 1 WHERE workspace_id = $1 RETURNING id", [w.workspaceId],
+    );
+    assert.equal(rows.rowCount, 1);
+    ids.push({ id: rows.rows[0].id, destination: w.dests.marketing });
+  }
+  const path = "/admin/v1/workspaces/receipts";
+  async function check(accepted: number, uncertain: number, rate: number | null) {
+    const overview = await t.call("GET", path + "/studio/overview", { admin: true });
+    const growth = await t.call("GET", path + "/analytics/overview?days=30", { admin: true });
+    assert.equal(overview.status, 200);
+    assert.equal(growth.status, 200);
+    const { counts, destinations_summary: [dest] } = overview.json;
+    const [metrics] = growth.json.destinations;
+    assert.deepEqual([counts.deliveries_delivered_24h, counts.deliveries_uncertain_24h], [accepted, uncertain]);
+    assert.deepEqual([dest.delivered_24h, dest.uncertain_24h, dest.success_rate_24h], [accepted, uncertain, rate]);
+    assert.deepEqual([metrics.delivered, metrics.uncertain, metrics.success_rate], [accepted, uncertain, rate]);
+  }
+  await check(0, 1, null);
+  const receipt = ids[0]!;
+  const settled = await t.call("POST", path + "/destinations/" + receipt.destination + "/settle-ambiguous", {
+    admin: true, body: { resolution: "delivered", delivery_ids: [receipt.id], reason: "Matched receiver receipt" },
+  });
+  assert.equal(settled.json.settled, 1);
+  await check(1, 0, 1);
+});

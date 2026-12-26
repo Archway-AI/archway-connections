@@ -1176,7 +1176,7 @@ function DeliveryTab({
           </div>
           <div className="aui-num mt-0.5 text-[0.6875rem] text-ds-muted">
             {funnel
-              ? `${formatCount(funnel.queued)} queued · ${formatCount(funnel.failed)} failed${funnel.maybeDelivered > 0 ? ` · ${formatCount(funnel.maybeDelivered)} ambiguous` : ""}`
+              ? `${formatCount(funnel.queued)} queued · ${formatCount(funnel.failed)} failed${funnel.maybeDelivered > 0 ? ` · ${formatCount(funnel.maybeDelivered)} uncertain` : ""}`
               : "-"}
           </div>
         </div>
@@ -1188,7 +1188,7 @@ function DeliveryTab({
         <div className="min-w-0 rounded-ds-md border border-ds-accent bg-ds-card p-3.5">
           <div className="flex items-start justify-between gap-2">
             <div>
-              <div className="text-[0.6875rem] font-medium text-ds-accent">Successful delivery</div>
+              <div className="text-[0.6875rem] font-medium text-ds-accent">Accepted requests</div>
               <div className="aui-num mt-1 text-xl font-semibold text-ds-foreground">
                 {funnel ? formatCount(funnel.delivered) : "-"}
               </div>
@@ -1197,7 +1197,7 @@ function DeliveryTab({
               <MiniSparkline
                 values={hourly24h.map((b) => b.delivered)}
                 tone="accent"
-                label="24-hour successful deliveries"
+                label="24-hour accepted requests"
                 className="mt-1 h-5 w-16"
               />
             ) : null}
@@ -1211,7 +1211,7 @@ function DeliveryTab({
       {deliverySparklinePoints ? (
         <Card className="min-w-0">
           <CardHeader>
-            <CardTitle>Successful delivery (24h)</CardTitle>
+            <CardTitle>Accepted requests (24h)</CardTitle>
             <CardDescription>
               Hourly delivery and failure throughput to {destination.name}.
             </CardDescription>
@@ -1219,7 +1219,7 @@ function DeliveryTab({
           <CardContent>
             <SparklineChart
               data={deliverySparklinePoints}
-              primaryLabel="Delivered"
+              primaryLabel="Accepted"
               secondaryLabel="Failed"
               emptyText="No hourly delivery attempts recorded in the last 24 hours."
             />
@@ -1229,7 +1229,7 @@ function DeliveryTab({
 
       <div className="grid min-w-0 grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
         <KpiCard className="min-w-0" label="Success rate" value={health ? kpi(formatRate(health.success_rate)) : null} />
-        <KpiCard className="min-w-0" label="Delivered (24h)" value={health ? formatCount(count("delivered")) : null} />
+        <KpiCard className="min-w-0" label="Accepted (24h)" value={health ? formatCount(count("delivered")) : null} />
         <KpiCard
           className="min-w-0"
           label="Failed (24h)"

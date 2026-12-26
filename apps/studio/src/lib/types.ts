@@ -16,6 +16,7 @@ export interface StudioOverviewCounts {
   readonly events_total: number;
   readonly events_24h: number;
   readonly deliveries_delivered_24h: number;
+  readonly deliveries_uncertain_24h: number;
   readonly deliveries_failed_24h: number;
   readonly deliveries_pending: number;
   readonly deliveries_blocked_consent_24h: number;
@@ -61,6 +62,7 @@ export interface StudioDestinationSummary {
   readonly needs_reauth: boolean;
   readonly breaker_state: string;
   readonly delivered_24h: number;
+  readonly uncertain_24h: number;
   readonly failed_24h: number;
   readonly pending: number;
   readonly blocked_consent_24h: number;

@@ -331,7 +331,9 @@ export default function StudioOverviewPage() {
             caption={`${formatCount(c.deliveries_pending)} pending · ${formatCount(c.deliveries_blocked_consent_24h)} consent-blocked`}
           />
           <KpiCard
-            label="Deliveries (24h)"
+            label="Accepted (24h)"
+            delta={c.deliveries_uncertain_24h > 0 ? `${formatCount(c.deliveries_uncertain_24h)} uncertain` : undefined}
+            deltaTone="warn"
             value={formatCount(c.deliveries_delivered_24h)}
             caption={`${formatCount(c.tracking_plans_active)} active tracking ${c.tracking_plans_active === 1 ? "plan" : "plans"}`}
           />
@@ -593,7 +595,7 @@ export default function StudioOverviewPage() {
                     <tr className="border-b border-ds-line text-ds-muted">
                       <th className="py-2 pr-3 font-medium">Destination</th>
                       <th className="py-2 pr-3 font-medium">Status</th>
-                      <th className="py-2 pr-3 text-right font-medium">Delivered</th>
+                      <th className="py-2 pr-3 text-right font-medium">Accepted</th>
                       <th className="py-2 text-right font-medium">Success</th>
                     </tr>
                   </thead>
@@ -635,6 +637,7 @@ export default function StudioOverviewPage() {
                         </td>
                         <td className="aui-num py-2.5 pr-3 text-right font-medium text-ds-foreground">
                           {formatCount(dest.delivered_24h)}
+                          {dest.uncertain_24h > 0 && <div className="text-xs text-ds-muted">{formatCount(dest.uncertain_24h)} uncertain</div>}
                         </td>
                         <td className="aui-num py-2.5 text-right text-ds-muted">
                           {formatRate(dest.success_rate_24h)}

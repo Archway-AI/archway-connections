@@ -87,12 +87,13 @@ test("Stage 1 in Studio", { timeout: 600_000 }, async t => {
     const source = await createWebsite(page, fixture.appOrigin);
     t.diagnostic("OIDC login, test Pixel creation and reopen passed");
     await screenshot(page, "01-source");
-    const { websiteProfile, retryEventId } = await website(t, page, browser, source, fixture);
+    const { websiteProfile, retryEventId, storefront } = await website(t, page, browser, source, fixture);
     await warehouse(t, page, fixture, websiteProfile);
     await verifySurfaces(fixture, "paused");
     assert.ok(completeRehearsal(fixture.vendor.checkpoints), "The receiver checks must match the qualification command");
     t.diagnostic("Owner API, built CLI and MCP stdio agreed with Studio on both paused syncs and their schedules.");
     await verifyDebugger(t, page, fixture, source, retryEventId, screenshot);
+    await verifyUncertainSummary(t, page, fixture, storefront);
     assert.deepEqual(errors, []);
     if (output) await writeReceipts(fixture.vendor);
   } catch (err) {
@@ -470,7 +471,44 @@ async function website(t, page, browser, source, fixture) {
   assert.deepEqual(returned.integrations, { All: false, "Klaviyo (Actions)": true });
   await vendor.check("Return to Segment", [web], ["web-2"]);
   t.diagnostic("Mobile rollback restored Segment alone. The next Identify and Product Viewed matched the imported Actions rules without replay.");
-  return { websiteProfile: web, retryEventId: added.eventId };
+  return { websiteProfile: web, retryEventId: added.eventId, storefront: fresh };
+}
+
+async function verifyUncertainSummary(t, page, { appOrigin, db, vendor }, storefront) {
+  const writes = vendor.requests.length;
+  const path = "/admin/v1/workspaces/studio";
+  const counts = async () => (await db.call("GET", path + "/studio/overview", { admin: true })).json.counts;
+  const before = await counts();
+  assert.equal(before.deliveries_uncertain_24h, 0);
+  const { eventId } = await storefront.track("product_view");
+  // Seed the visible state here. recovery-proof.mjs exercises the actual lost HTTP response.
+  const { rows } = await db.pool.query(`
+    UPDATE deliveries d SET status = 'maybe_delivered', attempts = 1
+    FROM destinations dst WHERE d.destination_id = dst.id AND dst.test_mode AND dst.type = 'segment'
+    AND d.event_id = $1 AND d.status = 'pending' RETURNING d.id, d.destination_id`, [eventId]);
+  assert.equal(rows.length, 1);
+  const summary = await counts();
+  assert.equal(summary.deliveries_delivered_24h, before.deliveries_delivered_24h);
+  assert.equal(summary.deliveries_uncertain_24h, 1);
+  await page.setViewportSize(desktop);
+  await page.goto(appOrigin + "/");
+  await visible(page, "Accepted (24h)");
+  await visible(page, "1 uncertain");
+  await screenshot(page, "13-uncertain-overview");
+  await page.goto(appOrigin + "/destinations");
+  await visible(page, "24h Accepted / Failed");
+  await visible(page, /1 uncertain/);
+  await screenshot(page, "14-uncertain-destinations");
+  const settled = await db.call("POST", path + "/destinations/" + rows[0].destination_id + "/settle-ambiguous", {
+    admin: true, body: { resolution: "dropped", delivery_ids: [rows[0].id], reason: "No request in the test receiver" },
+  });
+  assert.equal(settled.json.settled, 1);
+  await page.goto(appOrigin + "/");
+  await visible(page, "Accepted (24h)");
+  assert.equal(await page.getByText(/1 uncertain/).count(), 0);
+  assert.equal((await counts()).deliveries_delivered_24h, before.deliveries_delivered_24h);
+  assert.equal(vendor.requests.length, writes);
+  t.diagnostic("A seeded uncertain outcome appeared on Overview and Destinations. Reconciliation cleared it without changing accepted counts or sending.");
 }
 
 

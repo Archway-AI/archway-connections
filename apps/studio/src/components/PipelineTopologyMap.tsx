@@ -580,7 +580,7 @@ function DestinationNodeCard({
         </span>
         <span className="flex min-w-0 items-center gap-2 text-[0.6875rem] text-ds-muted">
           <span>
-            <span className="aui-num font-medium text-ds-foreground">{formatCount(dest.delivered24h)}</span> delivered
+            <span className="aui-num font-medium text-ds-foreground">{formatCount(dest.delivered24h)}</span> accepted
           </span>
           <span className="text-ds-dim" aria-hidden="true">·</span>
           <span>

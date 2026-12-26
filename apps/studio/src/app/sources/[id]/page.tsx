@@ -833,7 +833,8 @@ function OverviewTab({
                             ) : destSum ? (
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <Badge tone="ok" className="aui-num">
-                                  {formatCount(destSum.delivered_24h)} delivered
+                                  {formatCount(destSum.delivered_24h)} accepted
+                                  {destSum.uncertain_24h > 0 && ` · ${formatCount(destSum.uncertain_24h)} uncertain`}
                                 </Badge>
                                 <Badge tone={destSum.failed_24h > 0 ? "err" : "neutral"} className="aui-num">
                                   {formatCount(destSum.failed_24h)} failed

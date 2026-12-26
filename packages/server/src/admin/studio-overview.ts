@@ -26,6 +26,7 @@ export interface StudioOverviewCounts {
   readonly events_total: number;
   readonly events_24h: number;
   readonly deliveries_delivered_24h: number;
+  readonly deliveries_uncertain_24h: number;
   readonly deliveries_failed_24h: number;
   readonly deliveries_pending: number;
   readonly deliveries_blocked_consent_24h: number;
@@ -71,6 +72,7 @@ export interface StudioDestinationSummary {
   readonly needs_reauth: boolean;
   readonly breaker_state: string;
   readonly delivered_24h: number;
+  readonly uncertain_24h: number;
   readonly failed_24h: number;
   readonly pending: number;
   readonly blocked_consent_24h: number;
@@ -164,6 +166,7 @@ export async function getStudioOverview(
         events_total: number;
         events_24h: number;
         deliveries_delivered_24h: number;
+        deliveries_uncertain_24h: number;
         deliveries_failed_24h: number;
         deliveries_pending: number;
         deliveries_blocked_consent_24h: number;
@@ -183,7 +186,8 @@ export async function getStudioOverview(
           (select count(*)::int from destinations where workspace_id = ${workspace.id}::uuid and paused_reason is not null) as destinations_paused,
           (select count(*)::int from events where workspace_id = ${workspace.id}::uuid) as events_total,
           (select count(*)::int from events where workspace_id = ${workspace.id}::uuid and received_at >= ${since24hIso}::timestamptz) as events_24h,
-          (select count(*)::int from deliveries where workspace_id = ${workspace.id}::uuid and status in ('delivered', 'maybe_delivered') and created_at >= ${since24hIso}::timestamptz) as deliveries_delivered_24h,
+          (select count(*)::int from deliveries where workspace_id = ${workspace.id}::uuid and status = 'delivered' and created_at >= ${since24hIso}::timestamptz) as deliveries_delivered_24h,
+          (select count(*)::int from deliveries where workspace_id = ${workspace.id}::uuid and status = 'maybe_delivered' and created_at >= ${since24hIso}::timestamptz) as deliveries_uncertain_24h,
           (select count(*)::int from deliveries where workspace_id = ${workspace.id}::uuid and status in ('dead', 'dropped') and created_at >= ${since24hIso}::timestamptz) as deliveries_failed_24h,
           (select count(*)::int from deliveries where workspace_id = ${workspace.id}::uuid and status in ('pending', 'in_flight')) as deliveries_pending,
           (select count(*)::int from deliveries where workspace_id = ${workspace.id}::uuid and status = 'blocked_consent' and created_at >= ${since24hIso}::timestamptz) as deliveries_blocked_consent_24h,
@@ -276,6 +280,7 @@ export async function getStudioOverview(
         needs_reauth_at: Date | string | null;
         breaker_state: string | null;
         delivered_24h: number;
+        uncertain_24h: number;
         failed_24h: number;
         pending: number;
         blocked_consent_24h: number;
@@ -292,6 +297,7 @@ export async function getStudioOverview(
           d.needs_reauth_at,
           rt.breaker_state,
           coalesce(dl.delivered_24h, 0)::int as delivered_24h,
+          coalesce(dl.uncertain_24h, 0)::int as uncertain_24h,
           coalesce(dl.failed_24h, 0)::int as failed_24h,
           coalesce(dl.pending, 0)::int as pending,
           coalesce(dl.blocked_consent_24h, 0)::int as blocked_consent_24h,
@@ -301,7 +307,8 @@ export async function getStudioOverview(
         left join (
           select
             destination_id,
-            count(*) filter (where status in ('delivered', 'maybe_delivered') and created_at >= ${since24hIso}::timestamptz)::int as delivered_24h,
+            count(*) filter (where status = 'delivered' and created_at >= ${since24hIso}::timestamptz)::int as delivered_24h,
+            count(*) filter (where status = 'maybe_delivered' and created_at >= ${since24hIso}::timestamptz)::int as uncertain_24h,
             count(*) filter (where status in ('dead', 'dropped') and created_at >= ${since24hIso}::timestamptz)::int as failed_24h,
             count(*) filter (where status in ('pending', 'in_flight'))::int as pending,
             count(*) filter (where status = 'blocked_consent' and created_at >= ${since24hIso}::timestamptz)::int as blocked_consent_24h,
@@ -349,6 +356,7 @@ export async function getStudioOverview(
       events_total: int(c?.events_total),
       events_24h: int(c?.events_24h),
       deliveries_delivered_24h: int(c?.deliveries_delivered_24h),
+      deliveries_uncertain_24h: int(c?.deliveries_uncertain_24h),
       deliveries_failed_24h: int(c?.deliveries_failed_24h),
       deliveries_pending: int(c?.deliveries_pending),
       deliveries_blocked_consent_24h: int(c?.deliveries_blocked_consent_24h),
@@ -397,6 +405,7 @@ export async function getStudioOverview(
         needs_reauth: row.needs_reauth_at !== null,
         breaker_state: row.breaker_state ?? "closed",
         delivered_24h: delivered24h,
+        uncertain_24h: int(row.uncertain_24h),
         failed_24h: failed24h,
         pending: int(row.pending),
         blocked_consent_24h: int(row.blocked_consent_24h),
