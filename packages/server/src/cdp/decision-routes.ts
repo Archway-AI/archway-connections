@@ -24,9 +24,13 @@ function ifNoneMatchHits(header: string | undefined, etag: string): boolean {
 
 function respond(c: Context, decision: ProfileDecision): Response {
   const resolved = decision.state.status === "resolved";
+  let cacheControl = "no-store";
+  if (decision.state.status === "resolved") {
+    cacheControl = decision.state.consent === undefined ? `private, max-age=${DECISION_CACHE_TTL_MS / 1000}` : "private, no-store";
+  }
   const headers = {
     etag: decision.etag,
-    "cache-control": resolved ? `private, max-age=${DECISION_CACHE_TTL_MS / 1000}` : "no-store",
+    "cache-control": cacheControl,
     "x-decision-cache": decision.cache,
     vary: "Authorization, X-Write-Key",
   };
