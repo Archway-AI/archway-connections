@@ -2,6 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { MemoryNotifier, evaluateAlerts } from "../src/alerts.ts";
 import { inTransaction } from "../src/deps.ts";
+import { parseEvent } from "@archwayai/connections-spec";
+import { eq, sql } from "drizzle-orm";
+import { sources } from "../src/db/schema.ts";
+import { defaultsFor, storeAndRoute } from "../src/ingest.ts";
 import { runRetlSync } from "../src/retl/runner.ts";
 import { claimQuarantines } from "../src/contracts/review.ts";
 import { runWithSystemScope } from "../src/db/client.ts";
@@ -57,11 +61,28 @@ test("quarantine alerts once per source and clears only after accepting a valid 
   const open = await review();
   assert.equal(open.violations.length, 1);
   assert.equal(open.open_events, 2);
-  assert.equal(await send({ ...valid, properties: { ...valid.properties, stray: true } }), "accepted");
+  const [original] = await fixture.db.select().from(sources).where(eq(sources.id, w.httpSourceId));
+  assert.ok(original);
+  const correction = parseEvent({ ...valid, properties: { ...valid.properties, stray: true } }, defaultsFor(original, {}, deps));
+  assert.ok(correction.ok);
+  let delayed!: Promise<string>;
+  await runWithSystemScope(() => inTransaction(deps, async tx => {
+    assert.equal((await storeAndRoute(tx, original, correction.event)).status, "accepted");
+    // Keep the correction uncommitted until the delayed invalid copy reaches the same key.
+    let finished = false;
+    delayed = send(invalid).finally(() => { finished = true; });
+    const deadline = Date.now() + 5000;
+    while (!finished && Date.now() < deadline) {
+      const blocked = await tx.db.execute(sql`SELECT 1 FROM pg_locks WHERE NOT granted
+        AND pg_backend_pid() = ANY(pg_blocking_pids(pid)) LIMIT 1`);
+      if (blocked.rowCount) break;
+    }
+  }));
+  assert.equal(await delayed, "quarantined_contract");
   assert.equal(await send(valid), "duplicate");
   assert.equal((await review()).open_events, 1);
   const history = await fixture.call("GET", path + "/violations", { admin: true });
-  assert.equal(history.json.violations.filter((v: { resolved_at: string | null }) => v.resolved_at).length, 4);
+  assert.equal(history.json.violations.filter((v: { resolved_at: string | null }) => v.resolved_at).length, 6);
   assert.equal(history.json.violations[0].plan_version, first.version);
   assert.equal(await send(invalid), "quarantined_contract");
   assert.equal((await review()).open_events, 1, "a delayed invalid retry must not reopen a corrected event");

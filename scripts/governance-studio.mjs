@@ -61,7 +61,8 @@ test("Studio preserves source contracts and tracks a corrected quarantine throug
   await button("Edit plan").click();
   await page.getByRole("tab", { name: "Raw rules JSON" }).click();
   const raw = page.getByRole("textbox", { name: "Raw rules JSON" });
-  await raw.fill(JSON.stringify({ events: {}, allow_unlisted_events: false, versions: { v1, v2 }, sources }, null, 2));
+  const defaults = { legacy_quote: { properties: { price }, max_per_minute: 12 } };
+  await raw.fill(JSON.stringify({ events: defaults, allow_unlisted_events: false, versions: { v1, v2 }, sources }, null, 2));
   await save();
   const before = (await owner("GET", "/tracking-plans")).tracking_plans[0];
   assert.deepEqual(before.rules.sources, sources);
@@ -80,9 +81,9 @@ test("Studio preserves source contracts and tracks a corrected quarantine throug
   await save();
   assert.deepEqual((await owner("GET", "/tracking-plans")).tracking_plans[0], before);
 
-  const send = async (from, properties) => {
+  const send = async (from, properties, eventName = "cart_quote", eventId = "quote-test-0003") => {
     const result = await db.call("POST", "/v1/b", { key: from.write_key, body: { batch: [{
-      type: "track", event_name: "cart_quote", event_id: "quote-test-0003",
+      type: "track", event_name: eventName, event_id: eventId,
       identity: { instance_id: "fixture-shopper" }, occurred_at: new Date().toISOString(), properties,
     }] } });
     assert.equal(result.status, 202);
@@ -120,6 +121,15 @@ test("Studio preserves source contracts and tracks a corrected quarantine throug
   await capture("mobile");
   const events = await db.pool.query("SELECT source_id FROM events WHERE workspace_id=$1 AND event_id=$2", [workspaceId, "quote-test-0003"]);
   assert.deepEqual(events.rows.map(r => r.source_id).sort(), [web.id, checkout.id].sort());
+  await page.setViewportSize({ width: 1440, height: 960 });
+  assert.equal(await send(web, { price: 8 }, "legacy_quote", "quote-test-0004"), "accepted");
+  await page.goto(appOrigin + "/schemas?tab=catalog");
+  const legacy = page.getByRole("row").filter({ hasText: "legacy_quote" });
+  await legacy.getByRole("button", { name: "Add rule to plan" }).click();
+  assert.deepEqual(JSON.parse(await raw.inputValue()), before.rules);
+  await save();
+  assert.deepEqual((await owner("GET", "/tracking-plans")).tracking_plans[0], before);
+  t.diagnostic("Adding a rule from an uncovered source left a required default field and its rate cap untouched.");
   assert.deepEqual(errors, []);
   t.diagnostic(engine + " " + browser.version() + " preserved both versions and source bindings on reload and a second save.");
   t.diagnostic("One grouped alert, two initial failures, partial correction held. Three resolved rule records, one warning, one stored event per source.");

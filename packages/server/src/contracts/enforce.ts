@@ -25,6 +25,17 @@ export async function enforceTrackingPlan<T extends { event: ArchwayEvent }>(
 ): Promise<(T & { blocked?: BlockedContract; correction?: CorrectionKey })[]> {
   const workspaceId = source.workspaceId;
   const { rules, mode = plan.mode } = contractForSource(plan.rules, source.name);
+  if (mode === "quarantine" && items.length) {
+    // The correction and a delayed retry must see one another's committed
+    // reviews. Acquire the batch in one stable order before any rate locks.
+    const scope = `contract:${workspaceId}:${source.id}:${plan.id}:${plan.version}:`;
+    await tx.db.execute(sql`
+      SELECT pg_advisory_xact_lock(key) FROM (
+        SELECT DISTINCT hashtextextended(${scope}::text || event_id, 0) AS key
+        FROM unnest(${sql.param(items.map(({ event }) => event.event_id))}::text[]) AS batch(event_id)
+        ORDER BY key
+      ) AS ordered_keys`);
+  }
   const names = new Map<string, string>();
   const safeName = (name: string): string => {
     const found = names.get(name);

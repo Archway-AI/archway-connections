@@ -564,6 +564,10 @@ function SchemasInner() {
     }
     const target = enforcedPlans(plans)[0] ?? null;
     const base = target ? planToDraft(target) : emptyPlanDraft();
+    if (base.rawRules) {
+      openEditor(base, false);
+      return;
+    }
     const rule: EventRuleDraft = {
       id: nextDraftId(),
       name: row.name,
@@ -580,14 +584,7 @@ function SchemasInner() {
           enumText: "",
         })),
     };
-    if (base.rawRules) {
-      const generated = draftToPayload({ ...base, events: [rule] });
-      if (!generated.ok) return setNotice(generated.error);
-      const { events } = generated.payload.rules;
-      openEditor({ ...base, rawRules: { ...base.rawRules, events: { ...target?.rules.events, ...events } } }, false);
-    } else {
-      openEditor({ ...base, events: [...base.events, rule] }, target === null);
-    }
+    openEditor({ ...base, events: [...base.events, rule] }, target === null);
   };
 
   const handleSaved = (saved: TrackingPlanRecord | null, name: string) => {
@@ -1303,8 +1300,9 @@ function TrackingPlanEditor({
         <DialogHeader>
           <DialogTitle>{seed.isNew ? "New tracking plan" : `Edit ${seed.draft.name}`}</DialogTitle>
           <DialogDescription>
-            Event rules are checked at ingress. Observe logs violations, quarantine holds events,
-            and drop discards them.
+            {seed.draft.rawRules?.versions
+              ? "Add a version and update its source binding. Default rules only apply to sources without a binding."
+              : "Observe records rule failures. Quarantine requires a corrected submission. Drop discards invalid events."}
           </DialogDescription>
         </DialogHeader>
 

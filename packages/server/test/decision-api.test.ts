@@ -65,7 +65,14 @@ describe("migration 0028_cdp_identities_lower_uuid_idx", () => {
     const e30 = JOURNAL.entries.find((e) => e.tag === "0030_creator_codes");
     assert.ok(e30);
     assert.ok(e30.when > e29.when);
-    assert.equal(JOURNAL.entries.at(-1)?.tag, e30.tag);
+    const after = JOURNAL.entries.slice(JOURNAL.entries.indexOf(e30) + 1);
+    assert.deepEqual(after.slice(0, 2).map(e => e.tag), ["0031_retl_dependencies", "0032_contract_review"]);
+    let prior = e30;
+    for (const entry of after) {
+      assert.equal(entry.idx, prior.idx + 1);
+      assert.ok(entry.when > prior.when);
+      prior = entry;
+    }
   });
 
   it("creates the indexes on a fresh CDP database and on upgrade from main's 0027_cdp_campaigns_parity, keeping every RLS table FORCE RLS", async (ctx) => {
@@ -78,8 +85,14 @@ describe("migration 0028_cdp_identities_lower_uuid_idx", () => {
     assert.ok(fresh.rls >= 70, `expected at least 70 RLS tables (including 0027 W0-D tables), got ${fresh.rls}`);
     assert.equal(fresh.forced, fresh.rls);
 
-    // Roll the database back to main's 0027_cdp_campaigns_parity state: keep 0027 tables and journal row,
-    // remove only 0028's indexes, collation, and journal row, and restore 0027's helper function.
+    // Rewind this empty test database for an upgrade from 0027. Undo the new
+    // non-repeatable DDL before replaying the journal, including dependent indexes.
+    await t.pool.query(`ALTER TABLE tracking_plan_violations
+      DROP COLUMN alert_claim_until, DROP COLUMN alert_claim, DROP COLUMN resolved_at, DROP COLUMN plan_version`);
+    await t.pool.query(`ALTER TABLE retl_syncs DROP CONSTRAINT retl_syncs_dependency_fk,
+      DROP CONSTRAINT retl_syncs_workspace_id_ux, DROP COLUMN depends_on_sync_id`);
+    assert.equal(await indexDef(t.pool, "tracking_plan_review_ix"), undefined);
+    assert.equal(await indexDef(t.pool, "retl_syncs_dependency_ix"), undefined);
     await t.pool.query(`DROP INDEX ${INDEX}`);
     await t.pool.query(`DROP INDEX ${RUNS_INDEX}`);
     await t.pool.query(`DROP INDEX ${STEPS_INDEX}`);
@@ -94,6 +107,8 @@ describe("migration 0028_cdp_identities_lower_uuid_idx", () => {
     assertIndexShape(await indexDef(t.pool));
     assert.ok(await indexDef(t.pool, RUNS_INDEX), `${RUNS_INDEX} must be restored on upgrade from 0027`);
     assert.ok(await indexDef(t.pool, STEPS_INDEX), `${STEPS_INDEX} must be restored on upgrade from 0027`);
+    assert.ok(await indexDef(t.pool, "tracking_plan_review_ix"));
+    assert.ok(await indexDef(t.pool, "retl_syncs_dependency_ix"));
     const upgraded = await rlsState(t.pool);
     assert.deepEqual(upgraded, fresh);
     const applied = await t.pool.query<{ n: number }>("SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations");
