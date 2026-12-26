@@ -1657,7 +1657,7 @@ function DestinationWorkspace() {
           </TabsList>
         </div>
 
-        <TabsContent value="settings" className="m-0 min-w-0 space-y-5">
+        <TabsContent value="settings" className="m-0 max-w-6xl min-w-0 space-y-5">
           <div className="grid min-w-0 gap-5 xl:grid-cols-2">
             <GeneralCard
               key={`general-${formKey}`}

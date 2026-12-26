@@ -1073,6 +1073,7 @@ function DebuggerTab({
       ) : null}
 
       <ListDetailSplit
+        label="Events"
         toolbar={
           <>
             {/* Toolbar: Live | Pause + Search + Event Type chips + Full Debugger link */}
@@ -1156,7 +1157,7 @@ function DebuggerTab({
                       active
                         ? "border-ds-accent bg-ds-accent-soft text-ds-accent"
                         : "border-ds-line bg-ds-card text-ds-muted hover:text-ds-foreground"
-                    }`}
+                    } ${kindCounts[k] === 0 && !active ? "max-xl:hidden" : ""}`}
                   >
                     <span>{k === "all" ? "All" : EVENT_KIND_LABEL[k]}</span>
                     <span className="aui-num text-[0.6875rem]">{formatCount(kindCounts[k])}</span>
@@ -1164,6 +1165,11 @@ function DebuggerTab({
                 );
               })}
             </div>
+            {search.trim() && events !== null ? (
+              <p role="status" className="text-xs text-ds-muted">
+                {formatCount(filtered.length)} {filtered.length === 1 ? "event matches" : "events match"}
+              </p>
+            ) : null}
           </>
         }
         list={
@@ -1238,7 +1244,7 @@ function DebuggerTab({
           />
         ) : (
           <p className="px-4 py-16 text-center text-xs text-ds-muted">
-              Select an event on the left to inspect its Pretty call, Raw JSON, violations, and destination deliveries.
+            {filtered.length === 0 ? "No event selected." : "Select an event to see its payload, violations and deliveries."}
             </p>
         )
         }

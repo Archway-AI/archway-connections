@@ -123,7 +123,7 @@ function FilterChip({
         active
           ? "border-ds-accent bg-ds-accent-soft text-ds-accent"
           : "border-ds-line bg-ds-card text-ds-muted hover:text-ds-foreground"
-      }`}
+      } ${count === 0 && !active ? "max-xl:hidden" : ""}`}
     >
       <span>{label}</span>
       <span className="aui-num text-[0.6875rem]">{formatCount(count)}</span>
@@ -446,7 +446,7 @@ function DebuggerInner() {
                 ? `Updated ${formatTimestamp(lastLoadedAt)}`
                 : streamMode === "connecting"
                   ? "Connecting…"
-                  : null}
+                  : <span className="sr-only">Live</span>}
             </span>
             <Button
               variant="secondary"
@@ -476,6 +476,7 @@ function DebuggerInner() {
         ) : null}
 
         <ListDetailSplit
+          label="Events"
           toolbar={
             <>
         <div className="flex min-w-0 flex-wrap items-center gap-3">
@@ -537,12 +538,16 @@ function DebuggerInner() {
             </>
           }
           list={
-            !eventsLoading && filteredEvents.length === 0 ? (
-              <EmptyState
-            icon={<Activity className="size-5 text-ds-muted" aria-hidden="true" />}
-            title="No events match these filters"
-            description="Adjust the source, event name, type, or delivery filters, or press Play stream to watch new events arrive."
-          />
+            filteredEvents.length === 0 ? (
+              eventsLoading ? (
+                <p className="px-3.5 py-10 text-center text-xs text-ds-muted">Loading events…</p>
+              ) : (
+                <EmptyState
+                  icon={<Activity className="size-5 text-ds-muted" aria-hidden="true" />}
+                  title="No events match these filters"
+                  description="Change the source, event name, type or delivery filters. New events appear here while the stream is live."
+                />
+              )
             ) : (
               <div className="divide-y divide-ds-line-soft">
                 {filteredEvents.map((ev) => {
@@ -644,7 +649,7 @@ function DebuggerInner() {
               />
             ) : (
               <p className="px-4 py-16 text-center text-xs text-ds-muted">
-                  Select an event on the left to inspect its masked payload and deliveries.
+                {filteredEvents.length === 0 ? "No event selected." : "Select an event to see its payload and deliveries."}
                 </p>
             )
           }
