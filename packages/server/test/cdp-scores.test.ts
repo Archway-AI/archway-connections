@@ -186,6 +186,8 @@ test("scores every profile of a workspace larger than the chunk size exactly as 
 
   await t.pool.query("UPDATE cdp_profiles SET traits_cache = $1 WHERE workspace_id = $2",
     [{ loyalty: "gold", predicted_aov: -1 }, w.workspaceId]);
+  await t.pool.query(`INSERT INTO cdp_profile_computed_traits (workspace_id, profile_id, trait_key, value_json)
+    VALUES ($1, $2, 'predicted_aov', '-1')`, [w.workspaceId, ids[0]]);
   const streamed = await run(3);
   assert.equal(streamed.scanned, 10);
   assert.equal(streamed.scored, 10);
@@ -204,12 +206,25 @@ test("scores every profile of a workspace larger than the chunk size exactly as 
   }
   await verifyCache();
 
+  // An extra hour still contains all expected JSON values but must be repaired.
+  await t.pool.query(`UPDATE cdp_profiles SET traits_cache = jsonb_set(traits_cache, '{send_time_distribution,24}', '0')
+    WHERE workspace_id = $1 AND profile_id = $2`, [w.workspaceId, ids[0]]);
+  const otherVersions = async () => (await t.pool.query(`
+    SELECT profile_id, xmin::text FROM cdp_profiles
+    WHERE workspace_id = $1 AND profile_id <> $2 ORDER BY profile_id`, [w.workspaceId, ids[0]])).rows;
+  const unchanged = await otherVersions();
+
   // Chunks are ranked and calibrated against the whole cohort, so the chunk size does not change a score.
   for (const chunkSize of [4, 100, undefined]) {
     const again = await run(chunkSize);
+    assert.equal(again.persisted, rows.length);
+    const fresh = await t.pool.query(`SELECT 1 FROM cdp_profile_computed_traits
+      WHERE workspace_id = $1 AND computed_at = $2`, [w.workspaceId, again.computedAt]);
+    assert.equal(fresh.rowCount, rows.length);
     assert.deepEqual(again.calibration, streamed.calibration);
     assert.deepEqual(await stored(), rows);
     await verifyCache();
+    assert.deepEqual(await otherVersions(), unchanged);
   }
 
   await assert.rejects(run(-1), { code: "invalid_score_options" });

@@ -347,24 +347,33 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
         profile_id: chunk.profileIds[index]!, scores: traits(scores[i]!, features[i]!.rfm.frequencyCount > 0),
       }));
       scored += profiles.length;
-      // Decode each profile once. Regrouping the 14 returned traits inside the update
-      // can run the aggregate once per profile when planner statistics are stale.
+      // Bound the target side of the join. A full page is ordered by profile_id,
+      // but a few changed profiles can span the entire page.
+      const target = profiles.length === chunk.profileIds.length
+        ? sql`t.profile_id BETWEEN ${profiles[0]!.profile_id}::uuid AND ${profiles.at(-1)!.profile_id}::uuid`
+        : sql`t.profile_id = ANY(${sql.param(profiles.map(p => p.profile_id))}::uuid[])`;
       const saved = await tx.db.execute<{ count: number }>(sql`
         WITH scored AS MATERIALIZED (
           SELECT profile_id, scores
           FROM jsonb_to_recordset(${JSON.stringify(profiles)}::jsonb) AS p(profile_id uuid, scores jsonb)
         ), upserted AS (
-          INSERT INTO cdp_profile_computed_traits (workspace_id, profile_id, trait_key, value_json, computed_at)
-          SELECT ${workspaceId}::uuid, p.profile_id, s.key, s.value, ${computedAt}::timestamptz
-          FROM scored p
-          CROSS JOIN LATERAL jsonb_each(p.scores) s
-          ON CONFLICT (workspace_id, profile_id, trait_key) DO UPDATE
-            SET value_json = excluded.value_json, computed_at = excluded.computed_at
+          MERGE INTO cdp_profile_computed_traits t
+          USING (
+            SELECT ${workspaceId}::uuid AS workspace_id, p.profile_id, s.key, s.value, ${computedAt}::timestamptz AS computed_at
+            FROM scored p
+            CROSS JOIN LATERAL jsonb_each(p.scores) s
+          ) r
+          ON t.workspace_id = r.workspace_id AND t.profile_id = r.profile_id AND t.trait_key = r.key
+            AND ${target}
+          WHEN MATCHED THEN UPDATE SET value_json = r.value, computed_at = r.computed_at
+          WHEN NOT MATCHED THEN INSERT (workspace_id, profile_id, trait_key, value_json, computed_at)
+            VALUES (r.workspace_id, r.profile_id, r.key, r.value, r.computed_at)
           RETURNING 1
         ), cache AS (
           UPDATE cdp_profiles p SET traits_cache = p.traits_cache || r.scores
           FROM scored r
           WHERE p.workspace_id = ${workspaceId}::uuid AND p.profile_id = r.profile_id
+            AND p.traits_cache IS DISTINCT FROM (p.traits_cache || r.scores)
         )
         SELECT count(*)::int AS count FROM upserted
       `);
