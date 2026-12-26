@@ -33,12 +33,23 @@ export async function verifyDebugger(t, page, fixture, source, eventId, screensh
   await exact("503").waitFor();
   await exact("202").waitFor();
   await screenshot(page, "11-debugger-retry");
-  const other = await db.call("POST", "/admin/v1/workspaces", {
-    admin: true, body: { slug: "unrelated", name: "Second shop", shop_domain: "unrelated.example.test" },
+  assert.equal(new URL(fixture.apiBaseUrl).hostname, "127.0.0.1");
+  assert.ok(fixture.otherKey);
+  const readAsOther = (path) => fetch(fixture.apiBaseUrl + "/admin/v1/workspaces/" + path, {
+    headers: { authorization: "Bearer " + fixture.otherKey }, redirect: "error",
   });
-  assert.equal(other.status, 201);
-  assert.deepEqual(await admin("unrelated/events?source_id=" + source.id), []);
-  assert.deepEqual((await admin("unrelated/log?event_row_id=" + row.id)).entries, []);
+  const hidden = await readAsOther("unrelated/events?source_id=" + source.id);
+  assert.equal(hidden.status, 200);
+  assert.deepEqual(await hidden.json(), []);
+  const logOutside = await readAsOther("unrelated/log?event_row_id=" + row.id);
+  assert.equal(logOutside.status, 200);
+  const empty = await logOutside.json();
+  assert.deepEqual(empty.entries, []);
+  assert.deepEqual(empty.deliveries, []);
+  for (const query of ["events?source_id=" + source.id, "log?event_row_id=" + row.id]) {
+    const denied = await readAsOther("studio/" + query);
+    assert.ok([403, 404].includes(denied.status), "Other operator cannot read the original workspace");
+  }
   t.diagnostic("Reloaded the exact Pixel event with explicit consent, protocol, two attempts and 503/202. Second workspace saw no events or attempts.");
 
   const feed = await db.call("POST", "/admin/v1/workspaces/studio/sources", {

@@ -35,22 +35,24 @@ async function listen(cleanup, handler) {
 
 // A one-use authorization code. Studio must perform its own PKCE exchange and both
 // the Studio proxy and the API independently verify the resulting signed token.
-async function consoleFixture(cleanup, appOrigin, workspaceId) {
+async function consoleFixture(cleanup, appOrigin, workspaceId, otherWorkspaceId) {
   const { privateKey, publicKey } = rsa();
   const kid = "studio-fixture";
   const jwks = { keys: [{ ...publicKey.export({ format: "jwk" }), kid, use: "sig", alg: "RS256" }] };
   const storeId = "11111111-1111-4111-8111-111111111111";
   const clientId = "connections-studio";
   const orgId = "org_stage1";
+  const otherStoreId = "22222222-2222-4222-8222-222222222222";
+  const otherOrgId = "org_unrelated";
   const pending = new Map();
   const redirect = appOrigin + "/auth/callback";
   const lifetime = 45 * 60;
-  function tokenFor(subject, role = "owner") {
+  function tokenFor(subject, role = "owner", org = orgId, store = storeId) {
     const now = Math.floor(Date.now() / 1000);
     const encode = obj => Buffer.from(JSON.stringify(obj)).toString("base64url");
     const payload = encode({ alg: "RS256", typ: "at+jwt", kid }) + "." + encode({
       iss: issuer, aud: appOrigin, sub: subject, client_id: clientId, actor_kind: "person",
-      org_id: orgId, org_role: role, store_id: storeId, iat: now - 5, exp: now + lifetime, name: "Studio operator",
+      org_id: org, org_role: role, store_id: store, iat: now - 5, exp: now + lifetime, name: "Studio operator",
     });
     return payload + "." + sign("RSA-SHA256", Buffer.from(payload), privateKey).toString("base64url");
   }
@@ -93,15 +95,19 @@ async function consoleFixture(cleanup, appOrigin, workspaceId) {
   const env = {
     CONSOLE_OIDC_ISSUER: issuer, CONSOLE_OIDC_CLIENT_ID: clientId, CONSOLE_OIDC_AUDIENCE: appOrigin,
     CONSOLE_OIDC_JWKS_URL: issuer + "/jwks", CONSOLE_OIDC_ALLOW_LOOPBACK_HTTP: "true",
-    CONSOLE_STORE_BINDINGS_JSON: JSON.stringify([{ storeId, orgId, tenantId: workspaceId }]),
-    CONSOLE_ORG_GRANTS_JSON: JSON.stringify({ [orgId]: [workspaceId] }),
+    CONSOLE_STORE_BINDINGS_JSON: JSON.stringify([
+      { storeId, orgId, tenantId: workspaceId },
+      ...(otherWorkspaceId ? [{ storeId: otherStoreId, orgId: otherOrgId, tenantId: otherWorkspaceId }] : []),
+    ]),
+    CONSOLE_ORG_GRANTS_JSON: JSON.stringify({ [orgId]: [workspaceId], ...(otherWorkspaceId ? { [otherOrgId]: [otherWorkspaceId] } : {}) }),
   };
   const parsed = validateConsoleOidcConfig(env, { allowLoopbackHttp: true, storeScope: "optional" });
   assert.ok(parsed.ok);
   const verifier = createConsoleOidcVerifier(parsed.config, {
     jwks, authorizeOrgScope: createStaticOrgScopeAuthorizer(parsed.config.orgGrants),
   });
-  return { verifier, env, readbackKey: tokenFor("usr_stage1_readback"), viewerKey: tokenFor("usr_stage1_viewer", "viewer") };
+  const otherKey = otherWorkspaceId ? tokenFor("usr_unrelated", "owner", otherOrgId, otherStoreId) : undefined;
+  return { verifier, env, otherKey, readbackKey: tokenFor("usr_stage1_readback"), viewerKey: tokenFor("usr_stage1_viewer", "viewer") };
 }
 
 async function startStudio(cleanup, env, port) {
@@ -216,7 +222,7 @@ async function vendorFixture(cleanup) {
   };
 }
 
-export async function startFixture(cleanup, { cdpEnabled = false } = {}) {
+export async function startFixture(cleanup, { cdpEnabled = false, secondWorkspace = false } = {}) {
   const admin = URL.parse(process.env.TEST_DATABASE_ADMIN_URL);
   assert.ok(admin?.hostname === host && !admin.search && admin.pathname === "/postgres",
     "Set TEST_DATABASE_ADMIN_URL to a disposable PostgreSQL cluster at 127.0.0.1");
@@ -256,7 +262,11 @@ export async function startFixture(cleanup, { cdpEnabled = false } = {}) {
   await once(reserve, "listening");
   const port = reserve.address().port;
   const appOrigin = "http://" + host + ":" + port;
-  const oidc = await consoleFixture(cleanup, appOrigin, ws.json.id);
+  const other = secondWorkspace ? await db.call("POST", "/admin/v1/workspaces", {
+    admin: true, body: { slug: "unrelated", name: "Second shop", shop_domain: "unrelated.example.test" },
+  }) : null;
+  if (other) assert.equal(other.status, 201);
+  const oidc = await consoleFixture(cleanup, appOrigin, ws.json.id, other?.json.id);
   const { adminKey: _adminKey, ...common } = db.deps;
   const deps = { ...common, consoleOidcVerifier: oidc.verifier, warehouseLoopbackOrigin: warehouse.origin };
   const server = await startConnectionsServer({ host, port: 0, deps });
@@ -270,6 +280,7 @@ export async function startFixture(cleanup, { cdpEnabled = false } = {}) {
     appOrigin, apiBaseUrl, db, vendor, warehouse, deps, cleanup, workspaceId: ws.json.id,
     readbackKey: oidc.readbackKey,
     viewerKey: oidc.viewerKey,
+    otherKey: oidc.otherKey,
     async drain() {
       for (let i = 0; i < 10; i++) {
         const result = await runWorkerOnce(deps);

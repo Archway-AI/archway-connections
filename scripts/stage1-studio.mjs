@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import test from "node:test";
+import { redactKlaviyoBody } from "@archwayai/connections-destinations";
 import { createStorefront } from "./stage1-pixel.mjs";
 import { runDueRetlSyncs } from "../packages/server/src/retl/scheduler.ts";
 import { startFixture } from "./stage1-fixtures.mjs";
@@ -69,7 +70,7 @@ async function createWebsite(page, appOrigin) {
 test("Stage 1 in Studio", { timeout: 240_000 }, async t => {
   const cleanup = new globalThis.AsyncDisposableStack();
   t.after(() => cleanup.disposeAsync());
-  const fixture = await startFixture(cleanup);
+  const fixture = await startFixture(cleanup, { secondWorkspace: true });
   const browser = await (engine === "firefox" ? firefox : chromium).launch({ headless: true });
   cleanup.defer(() => browser.close());
   const page = await browser.newPage({ viewport: desktop, reducedMotion: "reduce" });
@@ -295,6 +296,37 @@ async function website(t, page, browser, source, fixture) {
   assert.equal(requests.at(-1).status, 202);
   assert.deepEqual(requests.at(-1).body, failure.body);
   await vendor.check("Retry without a duplicate", [web], ["web-2"]);
+  const tester = await browser.newPage({ viewport: desktop, reducedMotion: "reduce" });
+  try {
+    const { rows: [match] } = await db.pool.query(`SELECT e.id, d.destination_id FROM events e
+      JOIN deliveries d ON e.id=d.event_row_id WHERE e.event_id=$1 AND e.source_id=$2 AND d.attempts=2`,
+    [added.eventId, source.id]);
+    assert.ok(match);
+    const beforePreview = requests.length;
+    await tester.goto(appOrigin + "/sources");
+    await visible(tester, "Storefront pixel");
+    await tester.goto(appOrigin + "/destinations/" + match.destination_id + "?tab=tester&event=" + match.id);
+    const response = tester.waitForResponse(r => r.url().endsWith("/test-send") && r.request().method() === "POST");
+    await click(tester, "Preview Klaviyo request");
+    const receipt = await response;
+    assert.equal(receipt.status(), 200);
+    const input = receipt.request().postDataJSON();
+    assert.equal(input.event.event_id, added.eventId);
+    assert.equal(input.source_id, source.id);
+    assert.equal(input.preview, true);
+    assert.ok(!input.live);
+    const result = await receipt.json();
+    assert.equal(result.preview?.revision, failure.revision, result.decision?.reason);
+    assert.equal(result.preview.url, "https://a.klaviyo.com/api/events");
+    assert.deepEqual(result.preview.body, redactKlaviyoBody(failure.body));
+    assert.ok(!JSON.stringify(result).includes(added.eventId));
+    assert.equal(requests.length, beforePreview);
+    await visible(tester, "Klaviyo request preview");
+    await screenshot(tester, "03b-destination-preview");
+    t.diagnostic("Klaviyo preview used the exact source row. Its redacted request matched the captured event at " + failure.revision + ". No preview send.");
+  } finally {
+    await tester.close();
+  }
   const viewed = await shop.track("product_view");
   web.events.push(await expectedEvent(viewed.eventId, "Product Viewed", {
     ProductID: "sku-17", ProductName: "Canvas tote", Price: 24,

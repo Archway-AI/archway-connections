@@ -76,7 +76,7 @@ const DELIVERY_FILTERS: ReadonlyArray<{
   { key: "all", label: "All", matches: () => true },
   {
     key: "delivered",
-    label: "Delivered",
+    label: "Accepted",
     matches: (ev) =>
       ev.deliveries.some((d) => d.status === "delivered"),
   },
@@ -537,7 +537,7 @@ function DebuggerInner() {
                           ) : null}
                           {deliveredCount > 0 ? (
                             <Badge tone="ok">
-                              <span className="aui-num">{deliveredCount}</span>&nbsp;sent
+                              <span className="aui-num">{deliveredCount}</span>&nbsp;accepted
                             </Badge>
                           ) : null}
                           {uncertainCount > 0 ? <Badge tone="warn">{formatCount(uncertainCount)} uncertain</Badge> : null}

@@ -610,7 +610,9 @@ export function EventPayloadInspector({
                       <span className="aui-num text-[0.6875rem] text-ds-muted">
                         {formatCount(del.attempts)} {del.attempts === 1 ? "attempt" : "attempts"}
                       </span>
-                      <StatusPill status={del.status} />
+                      <StatusPill status={del.status} label={
+                        del.status === "delivered" ? "Accepted" : del.status === "maybe_delivered" ? "Uncertain" : undefined
+                      } />
                     </div>
                   </div>
                 );
@@ -618,6 +620,9 @@ export function EventPayloadInspector({
             </div>
           )}
 
+          {event.deliveries.some((delivery) => delivery.status === "delivered") && (
+            <p className="text-xs text-ds-muted">Accepted means the destination accepted the request. Confirm the stored result in the destination.</p>
+          )}
           {logOpen && log.status === "loaded" && log.entries.length > 30 && (
             <p className="text-xs text-ds-muted">Showing the 30 most recent attempts. Earlier attempts are outside this view.</p>
           )}
