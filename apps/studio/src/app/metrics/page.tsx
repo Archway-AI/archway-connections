@@ -18,6 +18,7 @@ import { formatMetricCount, METRIC_WINDOWS, type MetricEntry, type MetricsRespon
 import { errorText, useStudioWriteAccess } from "../../lib/cdp-write-client.ts";
 import { ErrorAlert, ReadOnlyBanner, WriteButton } from "../audiences/write-ui.tsx";
 import { BuildSegmentDialog } from "./BuildSegmentDialog.tsx";
+import { JourneyLift } from "./JourneyLift.tsx";
 
 export default function MetricsPage() {
   const { fetchJson, activeWorkspaceId } = useStudio();
@@ -180,6 +181,7 @@ export default function MetricsPage() {
           )}
         </CardContent>
       </Card>
+      <JourneyLift key={activeWorkspaceId} />
 
       {segmentFor ? (
         <BuildSegmentDialog metric={segmentFor} workspaceId={activeWorkspaceId} onClose={() => setSegmentFor(null)} />

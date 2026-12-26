@@ -730,6 +730,48 @@ export async function handleSuppressionsGet(request: Request, options: ReadOptio
   return studioJsonResponse(res.data, 200);
 }
 
+export async function handleLiftGet(request: Request, options: ReadOptions = {}): Promise<Response> {
+  const gate = await authorizeRead(request, options);
+  if ("denied" in gate) return gate.denied;
+  const params = new URL(request.url).searchParams;
+  if (!params.has("journeyId")) {
+    const list = await fetchConnectionsBackendJson<{ journeys: { journey_id: string; name: string }[] }>(
+      gate.auth, "/cdp/journeys", backendOptions(options),
+    );
+    if (!list.ok) {
+      if (list.status === 404) return studioJsonResponse({ journeys: [] }, 200);
+      return studioErrorResponse(list.error, list.status);
+    }
+    return studioJsonResponse({ journeys: list.data.journeys.map(({ journey_id, name }) => ({ journey_id, name })) }, 200);
+  }
+  const id = normalizeUuidLower(params.get("journeyId") ?? "");
+  const query = queryFrom(request, ["currency", "journeyVersionId", "splitNodeId"]);
+  if (!id || !/^[A-Z]{3}$/.test(query.currency ?? "")) return studioErrorResponse("invalid_lift_options", 400);
+  const res = await fetchConnectionsBackendJson<import("./cdp-types.ts").LiftSummary>(
+    gate.auth, `/cdp/journeys/${id}/lift`, backendOptions(options, query),
+  );
+  if (!res.ok) {
+    if (res.status === 409 && isPlainObject(res.body)) {
+      for (const key of ["journey_version_ids", "split_node_ids"]) {
+        const ids = res.body[key];
+        if (Array.isArray(ids) && ids.length && ids.every(id => typeof id === "string" && id.length <= 128)) {
+          return studioJsonResponse({ choose: key, ids }, 200);
+        }
+      }
+    }
+    return studioErrorResponse(res.error, res.status);
+  }
+  const { arms, experiment, net_revenue_per_user, currency, window_days, split_node_id } = res.data;
+  const { status, journey_version_id, incomplete_profiles, assigned_profiles } = experiment;
+  const { absolute_lift_minor, ci95_minor } = net_revenue_per_user;
+  return studioJsonResponse({
+    currency, window_days, split_node_id,
+    arms: { treatment: { profiles: arms.treatment.profiles }, holdout: { profiles: arms.holdout.profiles } },
+    experiment: { status, journey_version_id, incomplete_profiles, assigned_profiles },
+    net_revenue_per_user: { absolute_lift_minor, ci95_minor },
+  }, 200);
+}
+
 export async function handleMetricsGet(request: Request, options: ReadOptions = {}): Promise<Response> {
   const gate = await authorizeRead(request, options);
   if ("denied" in gate) return gate.denied;

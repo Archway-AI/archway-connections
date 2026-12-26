@@ -1,0 +1,115 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, SelectField } from "@archwayai/ui/ui";
+import { useStudio } from "../../components/StudioProvider.tsx";
+import type { LiftSummary } from "../../lib/cdp-types.ts";
+import { formatCount } from "../../lib/format.ts";
+import { ErrorAlert } from "../audiences/write-ui.tsx";
+
+type Journey = { name: string; journey_id: string };
+type Choice = { choose: "journey_version_ids" | "split_node_ids"; ids: string[] };
+type Result = Choice | LiftSummary;
+const path = "/api/studio/metrics/lift";
+const labels: Record<string, string> = {
+  no_assignments: "No assignments", unknown_allocation: "Missing allocation history",
+  allocation_mismatch: "Unexpected group sizes", insufficient_sample: "Too few profiles",
+  window_open: "Observation in progress", inconclusive: "Inconclusive",
+  harm: "Potential harm", positive: "Positive estimate",
+};
+
+function LiftResult({ data }: { data: LiftSummary }) {
+  const { experiment, arms, net_revenue_per_user: revenue } = data;
+  const interval = revenue.ci95_minor;
+  const decimal = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  return (
+    <div aria-live="polite" className="space-y-3 border-t border-ds-line pt-4 text-sm">
+      <Badge tone="neutral">{labels[experiment.status] ?? "Review required"}</Badge>
+      <p className="break-words text-xs text-ds-muted">
+        {experiment.journey_version_id && <>Version {experiment.journey_version_id} · </>}
+        {data.split_node_id && <>Split {data.split_node_id} · </>}{data.window_days} days per profile
+      </p>
+      <div className="grid gap-3 sm:grid-cols-2">
+        {(["treatment", "holdout"] as const).map(arm => (
+          <div key={arm}>
+            <h3 className="font-medium">{arm === "treatment" ? "Treatment" : "Holdout"}</h3>
+            <p className="tabular-nums">{formatCount(arms[arm].profiles)} included of {formatCount(experiment.assigned_profiles[arm])} assigned</p>
+          </div>
+        ))}
+      </div>
+      <p>{formatCount(experiment.incomplete_profiles)} profiles still in the observation window</p>
+      <p>Net revenue difference per profile in {data.currency} minor units</p>
+      <p className="font-medium tabular-nums">
+        {revenue.absolute_lift_minor === null ? "Unavailable" : decimal(revenue.absolute_lift_minor)}
+        {interval ? ` · 95% interval ${decimal(interval[0])} to ${decimal(interval[1])}` : " · Interval unavailable"}
+      </p>
+      <p className="text-xs text-ds-muted">Review only. This report cannot enable delivery or change a journey.</p>
+    </div>
+  );
+}
+
+export function JourneyLift() {
+  const { fetchJson } = useStudio();
+  const [journeys, setJourneys] = useState<Journey[]>([]);
+  const [journey, setJourney] = useState("");
+  const [currency, setCurrency] = useState("USD");
+  const [selection, setSelection] = useState<Record<string, string>>({});
+  const [report, setReport] = useState<{ key: string; result: Result }>();
+  const [error, setError] = useState<string>();
+  const [refresh, setRefresh] = useState(0);
+  const key = new URLSearchParams({ journeyId: journey, currency, ...selection }).toString();
+  const result = report?.key === key ? report.result : undefined;
+  useEffect(() => {
+    let current = true;
+    setError(undefined);
+    if (!journey) {
+      fetchJson<{ journeys: Journey[] }>(path).then(({ journeys }) => {
+        if (!current) return;
+        setJourneys(journeys);
+        setJourney(journeys[0]?.journey_id ?? "");
+      }).catch(() => { if (current) setError("Could not load journeys."); });
+    } else if (/^[A-Z]{3}$/.test(currency)) {
+      fetchJson<Result>(path + "?" + key).then(result => {
+        if (current) setReport({ key, result });
+      }).catch(() => { if (current) setError("Could not load this comparison."); });
+    }
+    return () => { current = false; };
+  }, [fetchJson, currency, key, journey, refresh]);
+  if (!journeys.length && !error) return null;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Journey lift</CardTitle>
+        <CardDescription>Compare net revenue for randomly assigned treatment and holdout groups. Suppressed and erased profiles are excluded.</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div className="flex flex-wrap items-end gap-3">
+          {journeys.length > 0 && <>
+            <div className="min-w-0 flex-1 basis-56 space-y-1 text-sm">
+              <span>Journey</span>
+              <SelectField aria-label="Journey" className="w-full" value={journey}
+                options={journeys.map(j => ({ value: j.journey_id, label: j.name }))}
+                onValueChange={value => { setJourney(value); setSelection({}); }} />
+            </div>
+            <label className="grid gap-1 text-sm">Currency
+              <input className="w-24 rounded-ds-sm border border-ds-line bg-transparent px-3 py-2" value={currency}
+                maxLength={3} onChange={e => setCurrency(e.target.value.toUpperCase())} />
+            </label>
+          </>}
+          <Button variant="secondary" onClick={() => { setReport(undefined); setRefresh(v => v + 1); }}>Reload lift</Button>
+        </div>
+        <ErrorAlert message={error ?? null} />
+        {!/^[A-Z]{3}$/.test(currency) ? <p>Enter a three-letter currency code.</p> :
+          error ? null : !result ? <p role="status">Loading comparison…</p> :
+          "choose" in result ? (
+            <div className="space-y-2">
+              <p>{result.choose === "journey_version_ids" ? "Choose one version to compare." : "Choose one split to compare."}</p>
+              {result.ids.map(id => <Button key={id} variant="secondary" className="max-w-full whitespace-normal break-all"
+                onClick={() => setSelection({ ...selection, [result.choose === "journey_version_ids" ? "journeyVersionId" : "splitNodeId"]: id })}>{id}</Button>)}
+            </div>
+          ) : <LiftResult data={result} />}
+        {Object.keys(selection).length > 0 && <Button variant="secondary" onClick={() => setSelection({})}>Clear selection</Button>}
+      </CardContent>
+    </Card>
+  );
+}

@@ -312,3 +312,17 @@ export function bodyRowIssues(
   }
   return out;
 }
+
+export interface LiftSummary {
+  currency: string;
+  window_days: number;
+  split_node_id?: string | null;
+  arms: Record<"treatment" | "holdout", { profiles: number }>;
+  experiment: {
+    status: string;
+    journey_version_id: string | null;
+    incomplete_profiles: number;
+    assigned_profiles: Record<"treatment" | "holdout", number>;
+  };
+  net_revenue_per_user: { absolute_lift_minor: number | null; ci95_minor: [number, number] | null };
+}

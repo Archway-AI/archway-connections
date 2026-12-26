@@ -216,7 +216,7 @@ async function vendorFixture(cleanup) {
   };
 }
 
-export async function startFixture(cleanup) {
+export async function startFixture(cleanup, { cdpEnabled = false } = {}) {
   const admin = URL.parse(process.env.TEST_DATABASE_ADMIN_URL);
   assert.ok(admin?.hostname === host && !admin.search && admin.pathname === "/postgres",
     "Set TEST_DATABASE_ADMIN_URL to a disposable PostgreSQL cluster at 127.0.0.1");
@@ -225,6 +225,7 @@ export async function startFixture(cleanup) {
   const vendor = await vendorFixture(cleanup);
   let offset = 0;
   const db = await createTestApp({
+    cdpEnabled,
     adapters: vendor.adapters, now: () => new Date(Date.now() + offset),
     logSkippedDeliveries: true,
     credentials: {
@@ -266,7 +267,7 @@ export async function startFixture(cleanup) {
     ...oidc.env, APP_ORIGIN: appOrigin, CONNECTIONS_API_URL: apiBaseUrl, CONNECTIONS_BACKEND_AUTH_MODE: "oidc",
   }, port);
   return {
-    appOrigin, apiBaseUrl, db, vendor, warehouse, deps, cleanup,
+    appOrigin, apiBaseUrl, db, vendor, warehouse, deps, cleanup, workspaceId: ws.json.id,
     readbackKey: oidc.readbackKey,
     async drain() {
       for (let i = 0; i < 10; i++) {
