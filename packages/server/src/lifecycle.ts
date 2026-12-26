@@ -74,8 +74,23 @@ export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETEN
   // Remember the destination on just the rows outside the normal horizon, until the events themselves expire.
   const delCutoff = cutoff(retention.deliveriesDays);
   const dels = await loop(async () => (await deps.db.execute<{ n: number }>(sql`
-    with gone as (
-      delete from deliveries where id in (select id from deliveries where status not in ('pending', 'in_flight') and updated_at < ${delCutoff} limit ${batch})
+    with candidates as (
+      select id, destination_id from deliveries
+      where status not in ('pending', 'in_flight') and updated_at < ${delCutoff}
+      order by updated_at limit ${batch}
+    ), locked_destinations as (
+      -- Match replay's destination-before-delivery lock order. Busy work waits for a later prune pass.
+      select id from destinations where id in (select destination_id from candidates)
+      order by id for no key update skip locked
+    ), eligible as (
+      -- Recheck eligibility on the target row as we lock it. Replay may have requeued a candidate.
+      select d.id from deliveries d
+      join candidates c on c.id = d.id
+      join locked_destinations l on l.id = d.destination_id
+      where d.status not in ('pending', 'in_flight') and d.updated_at < ${delCutoff}
+      order by d.id for update of d skip locked
+    ), gone as (
+      delete from deliveries where id in (select id from eligible)
       returning workspace_id, event_id, destination_id
     ), marked as (
       update destinations set deliveries_pruned_through = greatest(coalesce(deliveries_pruned_through, ${delCutoff}), ${delCutoff})
