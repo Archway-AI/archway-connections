@@ -7,6 +7,7 @@ import {
   identityDenylist,
   extractNormalizedIdentities,
   JourneyGraphSchema,
+  journeyRequiresCorrelation,
 } from "@archwayai/connections-cdp";
 import type { IdentityPolicy, IdentityType, JourneyGraph, NormalizedIdentityKey, ProfilePatchOp } from "@archwayai/connections-cdp";
 import { canonicalPhoneDigits, isPoisonIdentityId, legacyPhonePersonKeys, reconcileEffectiveAt, sanitizeIdentityId } from "@archwayai/connections-spec";
@@ -23,11 +24,10 @@ import { withdrawalFor } from "../consent-withdrawal.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { acquireErasureLocks, canonicalUuid, erasureGuardsForKeys, erasureHashOf, findErasureTombstones, hasAnyErasureTombstone, isProfileTombstoned, profileLockKey } from "../lifecycle.ts";
-import { hasActiveEngineSource, storedEvent } from "../router.ts";
+import { hasActiveEngineSource, isCommerceObservation, PAIRED_COMMERCE_EVENTS, storedEvent } from "../router.ts";
 import type { EventRow } from "../router.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const PURCHASE_EVENTS = new Set(["purchase", "purchase_observed"]);
 const SCOPE_RANK: Record<ConsentScope, number> = { denied: 0, unknown: 1, analytics: 2, marketing: 3 };
 const minScope = (a: ConsentScope, b: ConsentScope): ConsentScope => (SCOPE_RANK[a] <= SCOPE_RANK[b] ? a : b);
 
@@ -453,7 +453,7 @@ function prepareStaticBulkEntry(
   const { row, withdrawn, poison } = item;
   if (poison || row.type === "group" || row.eventName === "group" || row.type === "alias") return { kind: "ordered" };
   if (row.eventName === "consent_updated" && row.consentStated) return { kind: "ordered" };
-  if (PURCHASE_EVENTS.has(row.eventName) || triggerEvents.has(row.eventName)) return { kind: "ordered" };
+  if (PAIRED_COMMERCE_EVENTS.has(row.eventName) || triggerEvents.has(row.eventName)) return { kind: "ordered" };
   if ((row.consentScope !== "marketing" && row.consentScope !== "analytics") || row.personKeys.length === 0) {
     return { kind: "skip" };
   }
@@ -1203,7 +1203,7 @@ export async function projectEventToCdpAndJourneys(
   const effectiveConsent = withdrawn ? minScope(row.consentScope, withdrawn) : row.consentScope;
   if (effectiveConsent !== "analytics" && effectiveConsent !== "marketing") return EMPTY_RESULT;
 
-  if (row.trust < 2 && PURCHASE_EVENTS.has(row.eventName)) {
+  if (isCommerceObservation(row)) {
     if (options?.pairedShop ?? await hasActiveEngineSource(tx, row.workspaceId)) return EMPTY_RESULT;
   }
 
@@ -1517,9 +1517,15 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
   }
 
   const corrKeys = candidateCorrelationKeys(event.properties);
-  const corrFilter = corrKeys.length > 0
-    ? sql`(s.correlation_key = '' OR s.correlation_key = ANY(${pgTextArray(corrKeys)}))`
-    : sql`s.correlation_key = ''`;
+  // Keep the legacy checkout/cart/order lookup for runs without an explicit field.
+  // Bind string properties only. Numeric IDs must not match a string key by coercion.
+  const eventFields: Record<string, string> = Object.create(null);
+  for (const [field, value] of Object.entries(event.properties ?? {})) {
+    if (typeof value === "string" && value.trim()) eventFields[field] = value.trim();
+  }
+  const matchesRun = sql`CASE WHEN r.context_vars ? '__correlation_field'
+    THEN r.correlation_key = (${JSON.stringify(eventFields)}::jsonb ->> (r.context_vars ->> '__correlation_field'))
+    ELSE r.correlation_key = ANY(${pgTextArray(corrKeys)}) END`;
   const reason = `exit_event:${row.eventName}`;
   const exitedRunIds: string[] = [];
   const retractedMessageIds: string[] = [];
@@ -1548,12 +1554,11 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
   for (const profileId of exitProfiles) {
     const exitRes = await tx.db.execute<{ exited_run_ids: string[] | null; retracted_message_ids: string[] | null }>(
       sql`WITH matched AS (
-            SELECT s.run_id
+            SELECT s.run_id, s.correlation_key
             FROM journey_exit_subscriptions s
             WHERE s.workspace_id = ${row.workspaceId}::uuid
               AND s.profile_id = ${profileId}::uuid
               AND s.event_name = ${row.eventName}
-              AND ${corrFilter}
           ),
           exited AS (
             UPDATE journey_runs r
@@ -1561,6 +1566,7 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
             FROM matched m
             WHERE r.workspace_id = ${row.workspaceId}::uuid
               AND r.run_id = m.run_id
+              AND (m.correlation_key = '' OR ${matchesRun})
               AND r.status IN ('running', 'waiting_time', 'waiting_event', 'waiting_delivery', 'awaiting_review')
             RETURNING r.run_id
           ),
@@ -1607,7 +1613,7 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
     for (const id of out?.retracted_message_ids ?? []) retractedMessageIds.push(String(id));
 
     await tx.db.execute(
-      sql`UPDATE journey_runs
+      sql`UPDATE journey_runs r
           SET status = 'waiting_time',
               next_wake_at = ${nowIso}::timestamptz,
               timeout_at = NULL,
@@ -1621,7 +1627,9 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
             AND status = 'waiting_event'
             AND ${effectiveAtIso}::timestamptz BETWEEN updated_at AND ${nowIso}::timestamptz
             AND ${nowIso}::timestamptz <= timeout_at
-            AND (context_vars -> '__hold_branches') ? ${row.eventName}::text`,
+            AND (context_vars -> '__hold_branches') ? ${row.eventName}::text
+            AND ((context_vars ->> '__hold_match_correlation') IS DISTINCT FROM 'true'
+              OR ${matchesRun})`,
     );
   }
 
@@ -1635,10 +1643,9 @@ const ANONYMOUS_IDENTITY_PRIORITY = 40;
         continue;
       }
       const corrField = entryNode.correlationField;
-      const resolvedCorr =
-        corrField && typeof event.properties?.[corrField] === "string" && event.properties[corrField].trim()
-          ? event.properties[corrField].trim()
-          : entryCorrKey;
+      const explicitKey = corrField ? eventFields[corrField] : undefined;
+      if (corrField && !explicitKey && journeyRequiresCorrelation(graph)) continue;
+      const resolvedCorr = explicitKey ?? entryCorrKey;
       const runIds = await enrollJourneyRuns(tx.db, row.workspaceId, graph, [{
         profileId: primaryProfile,
         correlationKey: resolvedCorr,

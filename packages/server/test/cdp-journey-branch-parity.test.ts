@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, describe, it } from "node:test";
-import { PostgresJourneyRunner } from "@archwayai/connections-cdp";
+import { JourneyNodeSchema, PostgresJourneyRunner } from "@archwayai/connections-cdp";
 import type { ChannelActionPort, JourneyGraph, JourneyNode, JourneySimulationReport, SimulationProfile } from "@archwayai/connections-cdp";
 import { runJourneyWorkerCycle } from "../src/cdp/journey-worker.ts";
 import { createTestApp, seedWorkspace } from "./helpers.ts";
@@ -14,12 +14,14 @@ describe("journey preview and execution (PostgreSQL 18)", () => {
   before(async () => { t = await createTestApp({ cdpEnabled: true, now: () => clock }); });
   after(() => t.drop());
 
-  async function start(slug: string, path: JourneyNode[]) {
+  async function start(slug: string, path: JourneyNode[], options: {
+    correlationField?: string; exitRules?: JourneyGraph["exitRules"];
+  } = {}) {
     const ws = await seedWorkspace(t, { slug, scope: "marketing" });
     const graph: JourneyGraph = {
-      journeyId: randomUUID(), versionId: randomUUID(), versionNum: 1, entryNodeId: "entry", exitRules: [],
+      journeyId: randomUUID(), versionId: randomUUID(), versionNum: 1, entryNodeId: "entry", exitRules: options.exitRules ?? [],
       nodes: [
-        { id: "entry", type: "entry", triggerKind: "event", eventName: "trial_started", next: path[0]!.id },
+        { id: "entry", type: "entry", triggerKind: "event", eventName: "trial_started", correlationField: options.correlationField, next: path[0]!.id },
         ...path,
         ...(["email", "sms", "push"] as const).map(channel => ({
           id: channel, type: "send_message" as const, channel, templateVersionId: randomUUID(), next: null,
@@ -63,7 +65,7 @@ describe("journey preview and execution (PostgreSQL 18)", () => {
       `SELECT r.profile_id, s.detail FROM journey_run_steps s JOIN journey_runs r USING (workspace_id, run_id)
        WHERE r.workspace_id = $1 AND r.journey_id = $2 AND s.outcome = $3`, [ws.workspaceId, graph.journeyId, outcome],
     )).rows;
-    return { ws, attempts, enroll, simulate, cycle, steps };
+    return { ws, graph, attempts, enroll, simulate, cycle, steps };
   }
 
   for (const reverse of [false, true]) {
@@ -162,6 +164,62 @@ describe("journey preview and execution (PostgreSQL 18)", () => {
     assert.equal(draft.profiles[0]?.trace.at(-1)?.outcome, "skipped_draft");
     assert.deepEqual(draft.profiles[0]?.messagesWouldSend, []);
   });
+
+  it("keeps correlation settings private to the run", () => {
+    for (const key of ["__correlation_field", "__hold_match_correlation"]) {
+      const variable = { id: "set", type: "set_variable", key, value: "checkout_id", next: null };
+      const coupon = { id: "coupon", type: "assign_coupon", poolId: "offer", contextKey: key, next: null };
+      assert.equal(JourneyNodeSchema.safeParse(variable).success, false);
+      assert.equal(JourneyNodeSchema.safeParse(coupon).success, false);
+    }
+  });
+
+  for (const field of ["order_id", "subscription_id"]) {
+    it(`matches a hold and an exit only on the configured ${field} for the same buyer`, async () => {
+      const f = await start("hold-" + field.replace("_", "-"), [
+        { id: "hold", type: "hold_until", matchCorrelationKey: true, timeoutSec: 60, timeoutNext: "email",
+          branches: [{ eventName: "trial_cancelled", next: "sms" }] },
+      ], {
+        correlationField: field,
+        exitRules: [{ eventName: "trial_voided", reason: "voided", matchCorrelationKey: true }],
+      });
+      const track = async (eventName: string, properties: Record<string, string>) => {
+        const res = await t.call("POST", "/v1/track", { key: f.ws.writeKey, body: {
+          event_id: randomUUID(), event_name: eventName, occurred_at: clock.toISOString(), identity: { user_id: "buyer" },
+          properties, consent: { scope: "marketing" },
+        } });
+        assert.equal(res.status, 202, res.text);
+      };
+      for (const id of ["a", "b", "c"]) await track("trial_started", { [field]: id, cart_id: "shared" });
+      assert.equal((await f.cycle()).waiting, 3);
+      tick(10);
+      await track("trial_cancelled", { [field]: "a", checkout_id: "b" });
+      assert.equal((await f.cycle()).messagesSent, 1);
+      await track("trial_cancelled", { checkout_id: "b" });
+      assert.equal((await f.cycle()).messagesSent, 0);
+      await track("trial_voided", { [field]: "c", cart_id: "b" });
+      tick(51);
+      assert.equal((await f.cycle()).messagesSent, 1);
+      const report = await f.simulate(["a", "b", "c"].map(correlationKey => ({
+        profileId: "buyer", attributes: {}, correlationKey: ` ${correlationKey} `, futureEvents: [
+          { eventName: "trial_cancelled", correlationKey: "a", atOffsetSec: 10 },
+          { eventName: "trial_voided", correlationKey: "c ", atOffsetSec: 11 },
+        ],
+      })));
+      assert.deepEqual(f.attempts.map(req => req.channel), ["sms", "email"]);
+      assert.ok(f.attempts.every(req => !("__correlation_field" in req.contextVars) && !("__hold_match_correlation" in req.contextVars)));
+      assert.deepEqual(report.profiles.map(p => p.messagesWouldSend[0]?.channel), ["sms", "email", undefined]);
+      await track("trial_started", { cart_id: "unrelated" });
+      await track("trial_started", { [field]: " ", checkout_id: "unrelated" });
+      assert.equal((await f.cycle()).waiting, 0);
+      await assert.rejects(f.enroll({}), /correlationKey/);
+      const noOrder = await t.call("POST", `/admin/v1/workspaces/${f.ws.slug}/cdp/journeys/simulate`, {
+        admin: true, body: { graph: f.graph, profiles: [{ profileId: "buyer" }] },
+      });
+      assert.equal(noOrder.status, 400);
+      assert.match(noOrder.json.detail, /correlationKey/);
+    });
+  }
 
   it("keeps the first matching event and its allowed properties for the right person, otherwise times out", async () => {
     const f = await start("branch-waits", [

@@ -2,6 +2,7 @@ import { createHmac, randomUUID } from "node:crypto";
 import {
   journeyDataView,
   selectJourneyBranch,
+  isJourneyCorrelationState,
   isSafeJourneyWebhookUrl,
   JourneyGraphSchema,
   journeyWebhookRetryDelaySec,
@@ -538,7 +539,7 @@ export async function runJourneyWorkerCycle(
         const contextVars: Record<string, unknown> = { ...item.contextVars };
         // Keep event references inside the run. Resolve the original owner and current privacy policy on each claim.
         const publicVars = () => Object.fromEntries(Object.entries(contextVars)
-          .filter(([key]) => !key.startsWith(HOLD_REF) && key !== "__hold_event_id"));
+          .filter(([key]) => !key.startsWith(HOLD_REF) && key !== "__hold_event_id" && !isJourneyCorrelationState(key)));
         const matchedEvents = new Map<string, Record<string, unknown>>();
         for (const [key, id] of Object.entries(contextVars)) {
           if (!key.startsWith(HOLD_REF)) continue;
@@ -734,6 +735,7 @@ export async function runJourneyWorkerCycle(
                 delete contextVars[matchedKey];
                 delete contextVars[waitingKey];
                 delete contextVars.__hold_branches;
+                delete contextVars.__hold_match_correlation;
                 const next = matchedBranch ? matchedBranch.next : node.timeoutNext;
                 const resumed = await deps.db.execute<{ run_id: string }>(
                   sql`UPDATE journey_runs SET context_vars = ${JSON.stringify(contextVars)}::jsonb, timeout_at = NULL,
@@ -752,6 +754,7 @@ export async function runJourneyWorkerCycle(
               const wakeAt = new Date(now.getTime() + node.timeoutSec * 1000).toISOString();
               contextVars[waitingKey] = true;
               contextVars.__hold_branches = node.branches.map((b) => b.eventName);
+              if (node.matchCorrelationKey) contextVars.__hold_match_correlation = true;
               contextVars.__total_steps = totalSteps;
               const parked = await deps.db.execute<{ run_id: string }>(
                 sql`UPDATE journey_runs
