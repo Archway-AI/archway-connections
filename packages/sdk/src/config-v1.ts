@@ -11,6 +11,7 @@ import {
   ConnectionsTrackingRulesSchema,
   DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE,
   MAX_SOURCE_RATE_LIMIT_PER_MINUTE,
+  checkRetlDependencies,
   validateConnectionsConfig,
 } from "./config-as-code.ts";
 import type {
@@ -286,6 +287,7 @@ export const ConnectionsRetlSyncV1Schema = z.strictObject({
   columnMapping: ConnectionsRetlColumnMappingSchema.default({}),
   defaultConsentScope: ConsentScope.default("unknown"),
   scheduleMinutes: z.number().int().min(1).max(10_080).nullable().optional().default(null),
+  dependsOn: z.string().trim().min(1).max(128).optional(),
   observedLastRunStatus: z.enum(["ok", "error"]).nullable().optional(),
 });
 
@@ -777,6 +779,7 @@ function normalizeResourcesV1(
         columnMapping: stableSortValue(r.columnMapping) as z.output<typeof ConnectionsRetlColumnMappingSchema>,
         defaultConsentScope: r.defaultConsentScope,
         scheduleMinutes: r.scheduleMinutes ?? null,
+        ...(r.dependsOn && { dependsOn: r.dependsOn }),
       }))
       .sort((a, b) => compareCodePoints(a.name, b.name));
   }
@@ -1169,6 +1172,7 @@ export function validateConnectionsConfigV1(
 
   if (res.retlSyncs) {
     checkUniqueKeys("resources.retlSyncs", res.retlSyncs.map((r) => r.name.trim()), issues);
+    checkRetlDependencies(res.retlSyncs, issues, "resources.retlSyncs");
     for (const sync of res.retlSyncs) {
       const sqlCheck =
         sync.driver === "postgres" || sync.driver === "clickhouse"
@@ -1950,6 +1954,9 @@ export function diffConnectionsConfigV1(
           `retlSyncs.${change.key} widens defaultConsentScope from "${before.defaultConsentScope}" to "${after.defaultConsentScope}"`,
         );
       }
+      if (before?.dependsOn && before.dependsOn !== after.dependsOn) {
+        elevate("medium", `retlSyncs.${change.key} changes a run prerequisite`);
+      }
       if (after.enabled && !before?.enabled) {
         elevate("medium", `retlSyncs.${change.key} enables scheduled Reverse ETL ingestion`);
       }
@@ -2133,6 +2140,7 @@ export function getConnectionsConfigJsonSchema(): Record<string, unknown> {
           removedEventName: { type: ["string", "null"] },
           columnMapping: { type: "object" },
           defaultConsentScope: { $ref: "#/$defs/ConsentScope" },
+          dependsOn: { type: "string", minLength: 1, maxLength: 128 },
           scheduleMinutes: { type: ["integer", "null"], minimum: 1, maximum: 10080 },
           observedLastRunStatus: { type: ["string", "null"], enum: ["ok", "error", null] },
         },

@@ -187,6 +187,13 @@
     {
       "idx": 26,
       "version": "7",
+      "when": 1798603200000,
+      "tag": "0031_retl_dependencies",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
       "when": 1798689600000,
       "tag": "0032_contract_review",
       "breakpoints": true

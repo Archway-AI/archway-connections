@@ -297,6 +297,7 @@ export const ConnectionsWorkspaceConfigSchema = z.strictObject({
         columnMapping: ConnectionsRetlColumnMappingSchema.default({}),
         defaultConsentScope: ConsentScope.default("unknown"),
         scheduleMinutes: z.number().int().min(1).max(10_080).nullable().optional().default(null),
+        dependsOn: z.string().trim().min(1).max(128).optional(),
         observedLastRunStatus: z.enum(["ok", "error"]).nullable().optional(),
       }),
     )
@@ -664,6 +665,7 @@ export function normalizeConnectionsConfig(config: ConnectionsWorkspaceConfig): 
         columnMapping: stableSortValue(r.columnMapping) as z.output<typeof ConnectionsRetlColumnMappingSchema>,
         defaultConsentScope: r.defaultConsentScope,
         scheduleMinutes: r.scheduleMinutes ?? null,
+        ...(r.dependsOn && { dependsOn: r.dependsOn }),
       }))
       .sort((a, b) => compareCodePoints(a.name, b.name)),
     linkDomain: config.linkDomain
@@ -689,6 +691,31 @@ export function normalizeConnectionsConfig(config: ConnectionsWorkspaceConfig): 
 /** Computes a deterministic SHA-256 digest over a normalized portable Connections config, ignoring volatile observed* fields. */
 export function computeConnectionsConfigDigest(config: ConnectionsWorkspaceConfig): string {
   return createHash("sha256").update(canonicalJson(normalizeConnectionsConfig(config)), "utf8").digest("hex");
+}
+
+export function checkRetlDependencies(
+  syncs: readonly { name: string; dependsOn?: string }[],
+  issues: ConnectionsConfigValidationIssue[],
+  path: string,
+) {
+  const parents = new Map(syncs.map(s => [s.name, s.dependsOn]));
+  const checked = new Set<string>();
+  for (const sync of syncs) {
+    const branch = new Set<string>();
+    let name: string | undefined = sync.name;
+    while (name && !checked.has(name)) {
+      if (!parents.has(name) || branch.has(name)) {
+        issues.push({
+          path: `${path}.${sync.name}.dependsOn`, severity: "error", code: "invalid_retl_dependency",
+          message: "Include every prerequisite in retlSyncs and remove dependency cycles.",
+        });
+        break;
+      }
+      branch.add(name);
+      name = parents.get(name);
+    }
+    for (const key of branch) checked.add(key);
+  }
 }
 
 function checkUniqueKeys(
@@ -959,6 +986,7 @@ export function validateConnectionsConfig(
     }
   }
 
+  checkRetlDependencies(cfg.retlSyncs, issues, "retlSyncs");
   for (const sync of cfg.retlSyncs) {
     const sqlCheck =
       sync.driver === "postgres" || sync.driver === "clickhouse"

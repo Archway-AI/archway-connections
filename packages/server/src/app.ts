@@ -25,6 +25,7 @@ import { nowOf } from "./deps.ts";
 import { runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
 import { destinations, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
 import { diagnoseRetlSync, RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
+import { checkDependency, dependencyConflict, lockDependencies, RetlBlocked } from "./retl/dependencies.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import { KlaviyoSyncAction, manageKlaviyoSync, syncRevision, testProfileSync } from "./retl/klaviyo.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
@@ -2438,6 +2439,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     column_mapping: s.columnMapping,
     default_consent_scope: s.defaultConsentScope,
     schedule_minutes: s.scheduleMinutes,
+    depends_on_sync_id: s.dependsOnSyncId,
     last_run_at: s.lastRunAt,
     last_run_status: s.lastRunStatus,
     last_run_error: s.lastRunError,
@@ -2482,6 +2484,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const b = RetlSyncInputSchema.safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
     const created = await deps.db.transaction(async (tx) => {
+      if (b.data.depends_on_sync_id) await checkDependency(tx, w.id, null, b.data.depends_on_sync_id);
       await checkWebsiteSourceChange(tx, w.id, { environment: "production" });
       const [src] = await tx
         .insert(sources)
@@ -2507,6 +2510,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
           columnMapping: b.data.column_mapping,
           defaultConsentScope: b.data.default_consent_scope,
           scheduleMinutes: b.data.schedule_minutes ?? null,
+          dependsOnSyncId: b.data.depends_on_sync_id,
         })
         .onConflictDoNothing()
         .returning();
@@ -2548,6 +2552,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const nextRemoved = b.data.removed_event_name !== undefined ? b.data.removed_event_name : existing.removedEventName;
     if (nextMode === "diff" && !nextRemoved) return c.json({ error: "invalid_body", issues: [{ path: ["removed_event_name"], message: "diff mode requires removed_event_name" }] }, 400);
     const [updated] = await deps.db.transaction(async (tx) => {
+      if (b.data.depends_on_sync_id !== undefined) await checkDependency(tx, w.id, existing.id, b.data.depends_on_sync_id);
       if (b.data.default_consent_scope !== undefined || b.data.name !== undefined) {
         await tx
           .update(sources)
@@ -2572,6 +2577,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
           removedEventName: nextRemoved ?? null,
           ...(b.data.column_mapping !== undefined ? { columnMapping: b.data.column_mapping } : {}),
           ...(b.data.default_consent_scope !== undefined ? { defaultConsentScope: b.data.default_consent_scope } : {}),
+          ...(b.data.depends_on_sync_id !== undefined ? { dependsOnSyncId: b.data.depends_on_sync_id } : {}),
           ...(b.data.schedule_minutes !== undefined ? { scheduleMinutes: b.data.schedule_minutes } : {}),
           updatedAt: nowOf(deps),
         })
@@ -2587,6 +2593,10 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!w || !existing) return c.json({ error: "not_found" }, 404);
     const now = nowOf(deps);
     await deps.db.transaction(async (tx) => {
+      await lockDependencies(tx, w.id);
+      const [dependent] = await tx.select({ id: retlSyncs.id }).from(retlSyncs)
+        .where(and(eq(retlSyncs.workspaceId, w.id), eq(retlSyncs.dependsOnSyncId, existing.id))).limit(1);
+      if (dependent) dependencyConflict();
       await tx.delete(retlSyncs).where(eq(retlSyncs.id, existing.id));
       await tx.update(sources).set({ disabledAt: now, name: `retl:deleted:${existing.id}` }).where(eq(sources.id, existing.sourceId));
     });
@@ -2603,6 +2613,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       const result = await runRetlSync(deps, existing.id, { dryRun: b.data.dry_run, maxRows: b.data.max_rows, workspaceId: w.id });
       return c.json(result);
     } catch (e) {
+      if (e instanceof RetlBlocked) return c.json({ error: "retl_blocked", ...e.detail }, 409);
       if (e instanceof MissingCredentials) return c.json({ error: "missing_credentials", detail: e.message }, 424);
       if (e instanceof RetlSafeError) {
         const status = /already running|lease expired/.test(e.message) ? 409 : 400;

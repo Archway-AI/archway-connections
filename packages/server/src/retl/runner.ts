@@ -19,6 +19,7 @@ import { defaultsFor, storeAndRouteBatchIn } from "../ingest.ts";
 import { errorLabel } from "../safe-error.ts";
 import { validateWarehouseSql, WarehouseSafeError } from "../warehouses/common.ts";
 import { queryWarehouseConnection } from "../warehouses/connections.ts";
+import { dependencyBlock, RetlBlocked } from "./dependencies.ts";
 import { isIsolatedTestWorkspace } from "../test-workspace.ts";
 
 export const DEFAULT_RETL_MAX_ROWS = 10_000;
@@ -62,6 +63,7 @@ export const RetlSyncBaseSchema = z.object({
   removed_event_name: EventName.nullable().optional(),
   column_mapping: RetlColumnMappingSchema,
   default_consent_scope: ConsentScope,
+  depends_on_sync_id: z.uuid().nullable().optional(),
   schedule_minutes: z.number().int().min(1).max(10_080).nullable().optional(),
 });
 
@@ -390,6 +392,7 @@ export type RetlRunOptions = {
   driver?: RetlQueryDriver;
   workspaceId?: string;
   requireScheduleDue?: boolean;
+  observedAt?: Date;
   testProfileOnly?: boolean;
 };
 
@@ -478,7 +481,8 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
   } else {
     leaseToken = randomUUID();
     const until = new Date(now.getTime() + SYNC_LEASE_MS);
-    const nowIso = now.toISOString();
+    const dueAt = opts.observedAt ?? now;
+    const nowIso = dueAt.toISOString();
     [sync] = await runLookupScope(() =>
       deps.db
         .update(retlSyncs)
@@ -488,6 +492,7 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
             eq(retlSyncs.id, syncId),
             ...(opts.workspaceId ? [eq(retlSyncs.workspaceId, opts.workspaceId)] : []),
             or(isNull(retlSyncs.runningUntil), lte(retlSyncs.runningUntil, now)),
+            sql`(${dependencyBlock(now)}) IS NULL`,
             ...(opts.testProfileOnly ? [eq(retlSyncs.enabled, true)] : []),
             ...(opts.requireScheduleDue
               ? [
@@ -510,6 +515,8 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
             id: retlSyncs.id,
             name: retlSyncs.name,
             enabled: retlSyncs.enabled,
+            dependsOnSyncId: retlSyncs.dependsOnSyncId,
+            blocked: dependencyBlock(now),
             scheduleMinutes: retlSyncs.scheduleMinutes,
             lastRunAt: retlSyncs.lastRunAt,
             runningUntil: retlSyncs.runningUntil,
@@ -524,10 +531,11 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
         (!exists.runningUntil || exists.runningUntil.getTime() <= now.getTime()) &&
         (!exists.enabled ||
           exists.scheduleMinutes === null ||
-          (exists.lastRunAt !== null && exists.lastRunAt.getTime() + exists.scheduleMinutes * 60_000 > now.getTime()))
+          (exists.lastRunAt !== null && exists.lastRunAt.getTime() + exists.scheduleMinutes * 60_000 > dueAt.getTime()))
       ) {
         throw new RetlSafeError(`Reverse ETL sync ${exists.name} is not due yet`);
       }
+      if (exists.dependsOnSyncId && exists.blocked) throw new RetlBlocked(syncId, exists.dependsOnSyncId, exists.blocked);
       throw new RetlSafeError(`Reverse ETL sync ${exists.name} is already running`);
     }
   }

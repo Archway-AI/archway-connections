@@ -58,6 +58,7 @@ import type {
 } from "@archwayai/connections-sdk";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
+import { dependencyConflict } from "./retl/dependencies.ts";
 import { currentRlsScope, runWithWorkspaceScope } from "./db/client.ts";
 import { preserveMoney, supportsMoney } from "./admin/destination-money.ts";
 import {
@@ -137,6 +138,37 @@ function indexByTrimmedKey<T>(
     }
   }
   return { byKey, ambiguous };
+}
+
+// Bind only after all syncs exist. Both config writers hold the workspace lock here.
+async function bindRetlDependencies(
+  tx: Deps, workspaceId: string, desired: readonly { name: string; dependsOn?: string }[],
+  before: ReadonlyMap<string, { dependsOnSyncId: string | null }>,
+) {
+  const linked = desired.filter(s => s.dependsOn || before.get(s.name)?.dependsOnSyncId);
+  if (!linked.length) return;
+  const stored = indexByTrimmedKey(
+    await tx.db.select({ id: retlSyncs.id, name: retlSyncs.name, parent: retlSyncs.dependsOnSyncId })
+      .from(retlSyncs).where(eq(retlSyncs.workspaceId, workspaceId)),
+    row => row.name,
+  );
+  const lookup = (name: string) => {
+    const row = stored.byKey.get(name);
+    if (!row || stored.ambiguous.has(name)) dependencyConflict();
+    return row;
+  };
+  const links: { id: string; parent: string | null }[] = [];
+  for (const sync of linked) {
+    const row = lookup(sync.name);
+    const parent = sync.dependsOn ? lookup(sync.dependsOn).id : null;
+    if (row.parent !== parent) links.push({ id: row.id, parent });
+  }
+  if (!links.length) return;
+  const updated = await tx.db.execute(sql`
+    UPDATE retl_syncs r SET depends_on_sync_id = edge.parent
+      FROM jsonb_to_recordset(${JSON.stringify(links)}::jsonb) AS edge(id uuid, parent uuid)
+     WHERE r.id = edge.id AND r.workspace_id = ${workspaceId}::uuid AND r.running_token IS NULL`);
+  if (updated.rowCount !== links.length) dependencyConflict();
 }
 
 function rewriteAudienceConditionRefs(
@@ -357,6 +389,7 @@ type CoreConfigSnapshot = {
     removed_event_name: string | null;
     column_mapping: typeof retlSyncs.$inferSelect.columnMapping;
     default_consent_scope: typeof retlSyncs.$inferSelect.defaultConsentScope;
+    depends_on: string | null;
     schedule_minutes: typeof retlSyncs.$inferSelect.scheduleMinutes;
     last_run_status: typeof retlSyncs.$inferSelect.lastRunStatus;
   }>;
@@ -395,8 +428,9 @@ async function loadCoreConfigSnapshot(deps: Deps, workspaceId: string): Promise<
       ) r), '[]'::jsonb) AS tracking_plans,
       coalesce((SELECT jsonb_agg(r) FROM (
         SELECT source_id, name, enabled, driver, connection_ref, query_sql, primary_key_column, event_name,
-               event_type, sync_mode, removed_event_name, column_mapping, default_consent_scope, schedule_minutes, last_run_status
-        FROM retl_syncs WHERE workspace_id = ${workspaceId}::uuid
+               event_type, sync_mode, removed_event_name, column_mapping, default_consent_scope, schedule_minutes, last_run_status,
+               (SELECT parent.name FROM retl_syncs parent WHERE parent.workspace_id = r.workspace_id AND parent.id = r.depends_on_sync_id) AS depends_on
+        FROM retl_syncs r WHERE workspace_id = ${workspaceId}::uuid
       ) r), '[]'::jsonb) AS retl_syncs,
       (SELECT row_to_json(ld) FROM (
         SELECT custom_domain, brand_name, apple_team_id, apple_bundle_ids, apple_app_clip_ids, apple_paths,
@@ -511,6 +545,7 @@ async function readWorkspaceConfig(deps: Deps, workspaceId: string, purpose: "ex
     columnMapping: r.column_mapping,
     defaultConsentScope: r.default_consent_scope,
     scheduleMinutes: r.schedule_minutes,
+    ...(r.depends_on && { dependsOn: r.depends_on.trim() }),
     observedLastRunStatus: r.last_run_status,
   }));
 
@@ -1139,10 +1174,14 @@ function checkRehearsalChanges(
     }
   }
   const testSources = new Set(core.sources.filter(s => s.environment === "test").map(s => s.id));
+  const testSyncs = new Set<string>();
   const syncBindings = new Map<string, string | undefined>();
   for (const sync of core.retl_syncs) {
     syncBindings.set(sync.name.trim(), environmentBinding(sync.connection_ref));
-    if (testSources.has(sync.source_id) && actions.has("retlSyncs:" + sync.name.trim())) conflict();
+    if (testSources.has(sync.source_id)) {
+      testSyncs.add(sync.name.trim());
+      if (actions.has("retlSyncs:" + sync.name.trim())) conflict();
+    }
   }
   if (pixels.size) {
     const pixelNames = new Set(core.sources.filter(s => pixels.has(s.id)).map(s => s.name.trim()));
@@ -1156,6 +1195,7 @@ function checkRehearsalChanges(
   for (const sync of desired.retlSyncs ?? []) {
     const action = actions.get("retlSyncs:" + sync.name);
     if (!action) continue;
+    if (sync.dependsOn && testSyncs.has(sync.dependsOn)) conflict();
     if (pixels.size && action === "create") conflict();
     const ref = environmentBinding(sync.connectionRef);
     if (ref === "TEST_WAREHOUSE" && syncBindings.get(sync.name) !== ref) conflict();
@@ -1431,6 +1471,8 @@ export async function applyWorkspaceConfig(
         }
       }
     }
+
+    await bindRetlDependencies(tx, workspaceId, desired.retlSyncs, existingRetl.byKey);
 
     const existingDests = indexByTrimmedKey(currentDestinations, d => d.name);
     const sourceId = (name: string) => {
@@ -2138,6 +2180,7 @@ async function readWorkspaceConfigV1(
     columnMapping: r.column_mapping,
     defaultConsentScope: r.default_consent_scope,
     scheduleMinutes: r.schedule_minutes,
+    ...(r.depends_on && { dependsOn: r.depends_on.trim() }),
   }));
 
   const exportedLinkDomain: ConnectionsLinkDomainV1 | null = ld
@@ -3483,6 +3526,8 @@ export async function applyWorkspaceConfigV1(
         }
       }
     }
+
+    await bindRetlDependencies(tx, workspaceId, desired.retlSyncs ?? [], existingRetl.byKey);
 
     // 3. Destinations (create / update, plus prune deletes BEFORE source pruning)
     const existingDests = indexByTrimmedKey(currentDestinations, (d) => d.name);

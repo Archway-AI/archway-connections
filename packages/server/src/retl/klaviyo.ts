@@ -33,7 +33,9 @@ export const KlaviyoSyncAction = z.discriminatedUnion("action", [
 ]);
 
 export function syncRevision(sync: RetlSyncRow) {
-  return sha256Hex(canonicalJson(sync));
+  // Existing test syncs cannot have a prerequisite. Keep their review tokens valid across the additive migration.
+  const { dependsOnSyncId, ...previous } = sync;
+  return sha256Hex(canonicalJson(dependsOnSyncId === null ? previous : sync));
 }
 
 export function testProfileSync(deps: Deps, workspaceId: string, id: string) {
@@ -84,7 +86,7 @@ export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: 
     driver: d.driver, connectionRef: d.connection_ref, querySql: d.query_sql,
     primaryKeyColumn: d.primary_key_column, columnMapping: d.column_mapping, defaultConsentScope: "unknown",
     eventType: "identify", eventName: "identify", syncMode: "upsert", removedEventName: null,
-    scheduleMinutes: d.schedule_minutes, runningToken: null, runningUntil: null, createdAt: now, updatedAt: now,
+    scheduleMinutes: d.schedule_minutes, dependsOnSyncId: null, runningToken: null, runningUntil: null, createdAt: now, updatedAt: now,
     lastRunAt: now, lastRunStatus: "ok", lastRunError: null, lastRunSummary: null,
   };
   const rows = await defaultRetlDriver.query(sync, deps, DEFAULT_RETL_MAX_ROWS, true);

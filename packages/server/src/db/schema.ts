@@ -4,7 +4,7 @@
 //   delivery_log what happened on each attempt (no secrets, no raw personal data)
 import type { FilterNode } from "@archwayai/connections-sdk";
 import { sql } from "drizzle-orm";
-import { bigint, boolean, date, doublePrecision, foreignKey, index, integer, jsonb, pgTable, primaryKey, smallint, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { bigint, boolean, check, date, doublePrecision, foreignKey, index, integer, jsonb, pgTable, primaryKey, smallint, text, timestamp, unique, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { CONNECTOR_SOURCE_KINDS, WEBHOOK_PROVIDERS } from "../sources/providers.ts";
 
 const id = () => uuid("id").primaryKey().default(sql`uuidv7()`);
@@ -345,6 +345,7 @@ export const retlSyncs = pgTable("retl_syncs", {
   columnMapping: jsonb("column_mapping").$type<RetlColumnMappingRecord>().notNull().default({}),
   defaultConsentScope: text("default_consent_scope", { enum: ["marketing", "analytics", "denied", "unknown"] }).notNull().default("unknown"),
   scheduleMinutes: integer("schedule_minutes"),
+  dependsOnSyncId: uuid("depends_on_sync_id"),
   /** Lease columns preventing overlapping concurrent runs of the same sync across pooled connections and workers. */
   runningToken: uuid("running_token"),
   runningUntil: ts("running_until"),
@@ -354,7 +355,13 @@ export const retlSyncs = pgTable("retl_syncs", {
   lastRunSummary: jsonb("last_run_summary").$type<RetlRunSummaryRecord>(),
   createdAt: ts("created_at").notNull().defaultNow(),
   updatedAt: ts("updated_at").notNull().defaultNow(),
-}, (t) => [unique("retl_syncs_workspace_name_ux").on(t.workspaceId, t.name)]);
+}, (t) => [
+  unique("retl_syncs_workspace_name_ux").on(t.workspaceId, t.name),
+  unique("retl_syncs_workspace_id_ux").on(t.workspaceId, t.id),
+  check("retl_syncs_no_self_check", sql`${t.dependsOnSyncId} <> ${t.id}`),
+  foreignKey({ name: "retl_syncs_dependency_fk", columns: [t.workspaceId, t.dependsOnSyncId], foreignColumns: [t.workspaceId, t.id] }),
+  index("retl_syncs_dependency_ix").on(t.workspaceId, t.dependsOnSyncId).where(sql`${t.dependsOnSyncId} IS NOT NULL`),
+]);
 
 export type RetlRowIdentityRecord = {
   user_id?: string;

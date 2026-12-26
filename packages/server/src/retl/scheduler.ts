@@ -5,6 +5,7 @@ import { runWithSystemScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { retlSyncs } from "../db/schema.ts";
+import { dependencyBlock, RetlBlocked } from "./dependencies.ts";
 import { RetlSafeError, runRetlSync } from "./runner.ts";
 import type { RetlQueryDriver, RetlRunResult } from "./runner.ts";
 
@@ -12,6 +13,7 @@ export interface ScheduledRetlPollSummary {
   readonly checked: number;
   readonly executed: number;
   readonly skippedRunning: number;
+  readonly blocked: readonly RetlBlocked["detail"][];
   readonly failed: number;
   readonly results: readonly RetlRunResult[];
 }
@@ -26,7 +28,7 @@ export async function runDueRetlSyncs(
 
   const due = await runWithSystemScope(() =>
     deps.db
-      .select()
+      .select({ id: retlSyncs.id, workspaceId: retlSyncs.workspaceId })
       .from(retlSyncs)
       .where(
         and(
@@ -39,10 +41,11 @@ export async function runDueRetlSyncs(
           ),
         ),
       )
-      .orderBy(sql`${retlSyncs.lastRunAt} ASC NULLS FIRST, ${retlSyncs.id} ASC`)
+      .orderBy(sql`(${dependencyBlock(now)}) IS NOT NULL, ${retlSyncs.lastRunAt} ASC NULLS FIRST, ${retlSyncs.id} ASC`)
       .limit(limit),
   );
 
+  const blocked: RetlBlocked["detail"][] = [];
   const results: RetlRunResult[] = [];
   let skippedRunning = 0;
   let failed = 0;
@@ -51,12 +54,15 @@ export async function runDueRetlSyncs(
       const res = await runRetlSync(deps, sync.id, {
         workspaceId: sync.workspaceId,
         requireScheduleDue: true,
+        observedAt: now,
         ...(options.driver ? { driver: options.driver } : {}),
         ...(options.maxRows !== undefined ? { maxRows: options.maxRows } : {}),
       });
       results.push(res);
     } catch (err) {
-      if (err instanceof RetlSafeError && (err.message.includes("already running") || err.message.includes("not due yet"))) {
+      if (err instanceof RetlBlocked) {
+        blocked.push(err.detail);
+      } else if (err instanceof RetlSafeError && (err.message.includes("already running") || err.message.includes("not due yet"))) {
         skippedRunning += 1;
       } else {
         failed += 1;
@@ -68,6 +74,7 @@ export async function runDueRetlSyncs(
     checked: due.length,
     executed: results.length,
     skippedRunning,
+    blocked,
     failed,
     results,
   };
