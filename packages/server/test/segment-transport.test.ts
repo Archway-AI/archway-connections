@@ -3,6 +3,7 @@ import { it } from "node:test";
 import { gzipSync } from "node:zlib";
 import { eq } from "drizzle-orm";
 import { createApp, MAX_BODY_BYTES } from "../src/app.ts";
+import { startConnectionsServer } from "../src/http-server.ts";
 import { events, sources } from "../src/db/schema.ts";
 import { createTestApp, seedWorkspace } from "./helpers.ts";
 
@@ -47,4 +48,41 @@ it("decodes bounded gzip mobile batches before body-key authentication and prese
   assert.equal(stored[0]!.payload.segment_event, "Trial: Button Clicked");
   assert.equal(stored[0]!.payload.source, "android");
   assert.ok(!JSON.stringify(stored).includes(w.writeKey));
+});
+
+it("accepts a resized batch after refusing an oversized HTTP upload", async (ctx) => {
+  const t = await createTestApp();
+  ctx.after(() => t.drop());
+  const server = await startConnectionsServer({ deps: t.deps, host: "127.0.0.1", port: 0, env: {} });
+  ctx.after(() => server.close());
+  const w = await seedWorkspace(t, { scope: "analytics" });
+  const batch = [{ type: "track", event: "Button Clicked", anonymousId: "visitor", messageId: "resized_batch_01" }];
+  const body = JSON.stringify({ writeKey: w.writeKey, batch });
+  const post = (bytes: number, encoding: "identity" | "gzip" = "identity") => {
+    const payload = body.padEnd(bytes);
+    return fetch(server.url + "/v1/batch", {
+      method: "POST",
+      headers: { "content-type": "application/json", "content-encoding": encoding },
+      body: encoding === "gzip" ? new Uint8Array(gzipSync(payload)) : payload,
+    });
+  };
+
+  const refused = await post(MAX_BODY_BYTES + 1);
+  assert.equal(refused.status, 413);
+  assert.deepEqual(await refused.json(), { error: "payload_too_large", max_bytes: MAX_BODY_BYTES });
+  assert.equal(refused.headers.get("connection"), "close");
+  const resized = await post(MAX_BODY_BYTES);
+  assert.equal(resized.status, 202);
+  assert.equal(resized.headers.get("connection"), "keep-alive");
+  assert.equal((await resized.json()).accepted, 1);
+
+  // The entire compressed request was read before the decoded limit fired.
+  const inflated = await post(MAX_BODY_BYTES + 1, "gzip");
+  assert.equal(inflated.status, 413);
+  await inflated.arrayBuffer();
+  assert.equal(inflated.headers.get("connection"), "keep-alive");
+  const retry = await post(MAX_BODY_BYTES, "gzip");
+  assert.equal(retry.status, 202);
+  assert.equal((await retry.json()).results[0].status, "duplicate");
+  assert.equal((await t.db.select().from(events)).length, 1);
 });

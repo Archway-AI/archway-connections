@@ -137,7 +137,16 @@ export async function startConnectionsServer(
   let server: Server | undefined;
   try {
     app = createApp(deps);
-    const requestListener = getRequestListener(app.fetch);
+    const handleRequest = app.fetch;
+    const requestListener = getRequestListener(async (request, bindings) => {
+      const response = await handleRequest(request, bindings);
+      // A length check can reject a batch before its upload finishes. A pooled
+      // client must send its resized batch on a fresh HTTP/1 connection.
+      if (response.status === 413 && bindings.incoming.httpVersionMajor === 1 && !bindings.incoming.readableEnded) {
+        bindings.outgoing.setHeader("Connection", "close");
+      }
+      return response;
+    });
 
     server = createServer((req, res) => {
       const pathname = resolvePathnameFromRawUrl(req.url);
