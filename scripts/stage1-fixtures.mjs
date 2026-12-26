@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { once } from "node:events";
+import { delimiter, dirname } from "node:path";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
@@ -111,15 +112,14 @@ async function consoleFixture(cleanup, appOrigin, workspaceId, otherWorkspaceId)
 }
 
 async function startStudio(cleanup, env, port) {
-  const standalone = process.env.STUDIO_STANDALONE === "1";
-  const cwd = standalone ? new URL(".next/standalone/apps/studio/", studioDir) : studioDir;
-  const child = spawn(process.execPath, standalone ? ["server.js"] : [
+  const child = spawn(process.execPath, [
     studioRequire.resolve("next/dist/bin/next"), "dev", "--hostname", host, "--port", String(port),
   ], {
-    cwd: fileURLToPath(cwd), stdio: ["ignore", "pipe", "pipe"],
+    cwd: fileURLToPath(studioDir), stdio: ["ignore", "pipe", "pipe"],
+    // Keep CSS workers on the selected Node runtime in this allowlisted environment.
     env: {
-      ...env, PATH: process.env.PATH, HOME: process.env.HOME, NEXT_TELEMETRY_DISABLED: "1",
-      ...(standalone ? { HOSTNAME: host, PORT: String(port), NODE_ENV: "production" } : {}),
+      ...env, PATH: [dirname(process.execPath), process.env.PATH].filter(Boolean).join(delimiter),
+      HOME: process.env.HOME, NEXT_TELEMETRY_DISABLED: "1",
     },
   });
   // Never forward Next request logs. The callback URL carries an ephemeral code.

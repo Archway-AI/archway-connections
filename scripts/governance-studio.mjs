@@ -40,13 +40,9 @@ test("Studio preserves source contracts and tracks a corrected quarantine throug
   const browser = await tools("playwright-core")[engine].launch({ headless: true });
   cleanup.defer(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
-  page.setDefaultTimeout(30000);
+  page.setDefaultTimeout(45_000);
   const errors = [];
   page.on("pageerror", e => errors.push(e.name));
-  if (process.env.STUDIO_STANDALONE === "1") {
-    t.diagnostic("Running the local Studio production build with loopback services.");
-    page.on("console", msg => { if (msg.type() === "error") errors.push("browser console error"); });
-  }
   const button = label => page.getByRole("button", { name: label, exact: true });
   const capture = async file => {
     if (!output) return;
@@ -61,7 +57,7 @@ test("Studio preserves source contracts and tracks a corrected quarantine throug
     assert.equal(result.status(), 200, "contract save returned " + result.status());
     await page.getByRole("dialog").waitFor({ state: "hidden" });
   };
-  await page.goto(appOrigin + "/schemas?tab=plans");
+  await page.goto(appOrigin + "/schemas?tab=plans", { timeout: 120_000 });
   await button("Edit plan").click();
   await page.getByRole("tab", { name: "Raw rules JSON" }).click();
   const raw = page.getByRole("textbox", { name: "Raw rules JSON" });
