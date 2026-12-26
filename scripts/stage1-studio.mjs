@@ -7,7 +7,7 @@ import test from "node:test";
 import { createStorefront } from "./stage1-pixel.mjs";
 import { runDueRetlSyncs } from "../packages/server/src/retl/scheduler.ts";
 import { startFixture } from "./stage1-fixtures.mjs";
-import { verifySurfaces } from "./stage1-surfaces.mjs";
+import { verifyDiagnosis, verifySurfaces } from "./stage1-surfaces.mjs";
 import { completeRehearsal } from "./stage1-proof.mjs";
 
 const tools = createRequire(resolve(process.env.PLAYWRIGHT_DIR ?? ".", "package.json"));
@@ -483,6 +483,8 @@ async function warehouse(t, page, fixture, web) {
   await change("insert into warehouse_profiles values ('wh-101', 'new@example.test', 'New', 'marketing')");
   const delta = await sync("Run changes", "run");
   assert.deepEqual([delta.added, delta.updated, delta.unchanged, delta.events_accepted], [1, 1, 99, 2]);
+  await verifyDiagnosis(fixture, started.id);
+  t.diagnostic("Read-only CLI and MCP agreed on 100 to 101 rows and two additional accepted events, without model SQL or source values.");
   await click(page, "Pause sync");
   await sync("Confirm pause", "pause", 409);
   await drain();

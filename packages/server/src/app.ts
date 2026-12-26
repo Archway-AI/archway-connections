@@ -23,7 +23,7 @@ import type { Deps } from "./deps.ts";
 import { nowOf } from "./deps.ts";
 import { runWithSystemScope, runWithWorkspaceScope } from "./db/client.ts";
 import { destinations, retlSyncs, sources, trackingPlans, workspaces } from "./db/schema.ts";
-import { RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
+import { diagnoseRetlSync, RetlSafeError, RetlSyncInputSchema, RetlSyncPatchSchema, runRetlSync, validateRetlSql } from "./retl/runner.ts";
 import { runDueRetlSyncs } from "./retl/scheduler.ts";
 import { KlaviyoSyncAction, manageKlaviyoSync, syncRevision, testProfileSync } from "./retl/klaviyo.ts";
 import type { RetlSyncRow } from "./retl/runner.ts";
@@ -2488,6 +2488,13 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       ...retlView(sync),
       ...(environment === "test" && { klaviyo_test_revision: syncRevision(sync) }),
     })));
+  });
+
+  admin.get("/workspaces/:ws/retl/syncs/:id/diagnosis", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    const sync = w && await retlOf(w.id, c.req.param("id"));
+    if (!sync) return c.json({ error: "not_found" }, 404);
+    return c.json(diagnoseRetlSync(sync));
   });
 
   admin.patch("/workspaces/:ws/retl/syncs/:id", async (c) => {

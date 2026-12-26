@@ -81,6 +81,7 @@ it("reviews the exact warehouse snapshot, admits only changes, recovers and roll
   const initial = (await list())[0];
   const explain = () => t.call("GET", path + "/syncs/" + id + "/diagnosis", { admin: true });
   assert.equal((await explain()).json.current.kind, "silent_baseline");
+  assert.equal((await t.call("POST", "/admin/v1/workspaces", { admin: true, body: { slug: "other", name: "Other" } })).status, 201);
   assert.equal((await t.call("GET", path.replace("isolated", "other") + "/syncs/" + id + "/diagnosis", { admin: true })).status, 404);
   assert.equal(initial.last_run_summary.phase, "Silent baseline");
   assert.equal(initial.last_run_summary.held_by_consent, 3);
@@ -114,7 +115,8 @@ it("reviews the exact warehouse snapshot, admits only changes, recovers and roll
   await wh.db.execute(sql`ALTER TABLE unavailable RENAME TO warehouse_profiles`);
   assert.equal((await run()).json.events_emitted, 0);
   const recovered = (await explain()).json;
-  assert.equal(recovered.change.events_accepted, -1);
+  assert.equal(recovered.change.events_accepted, -4);
+  assert.equal(recovered.change.queued_for_test, -1);
   assert.equal(recovered.change.rows_scanned, 0);
   assert.equal(recovered.previous.held_by_consent, 3);
   assert.equal(recovered.current.unchanged, 4);

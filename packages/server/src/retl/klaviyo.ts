@@ -113,6 +113,7 @@ export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: 
     }).onConflictDoNothing().returning();
     if (!source) throw new RetlSafeError("This sync name already exists. Refresh to view it.");
     const baseline = {
+      as_of: now.toISOString(),
       phase: "Silent baseline", dry_run: false, rows_scanned: projected.length, marketing, held_by_consent: receipt.held,
       added: 0, updated: 0, removed: 0, unchanged: projected.length, events_emitted: 0, events_accepted: 0, events_rejected: 0,
       duration_ms: Math.round(performance.now() - started),

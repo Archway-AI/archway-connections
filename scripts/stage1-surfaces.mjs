@@ -24,20 +24,33 @@ function parse(text) {
   }
 }
 
-async function readMcp(env) {
+async function readMcp(env, name = "connections_config_export", parameters = {}) {
   const protocolVersion = "2025-03-26";
   const input = [
     { id: 1, method: "initialize", params: { protocolVersion, capabilities: {}, clientInfo: { name: "stage1", version: "1" } } },
     { method: "notifications/initialized" },
-    { id: 2, method: "tools/call", params: { name: "connections_config_export", arguments: { workspace: "studio" } } },
+    { id: 2, method: "tools/call", params: { name, arguments: { workspace: "studio", ...parameters } } },
   ].map(message => JSON.stringify({ jsonrpc: "2.0", ...message })).join("\n");
   const output = await run(env, "mcp", [], input + "\n");
   const replies = output.trim().split("\n").map(parse);
   assert.ok(replies.length === 2 && replies[0].id === 1 && replies[0].result?.protocolVersion === protocolVersion);
   const { id, result } = replies[1];
-  assert.ok(id === 2 && result?.structuredContent && !result.isError, "MCP config export failed");
+  assert.ok(id === 2 && result?.structuredContent && !result.isError, "MCP readback failed for " + name);
   assert.ok(isDeepStrictEqual(result.structuredContent, parse(result.content[0].text)), "MCP text and structured exports disagree");
   return result.structuredContent;
+}
+
+export async function verifyDiagnosis({ apiBaseUrl, readbackKey }, id) {
+  assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && readbackKey);
+  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: readbackKey };
+  const [cli, mcp] = await Promise.all([
+    run(env, "cli", ["retl", "explain", "studio", id, "--json"]),
+    readMcp(env, "connections_explain_retl_sync", { sync_id: id }),
+  ]);
+  assert.deepEqual(parse(cli), mcp);
+  assert.deepEqual([mcp.current.rows_scanned, mcp.previous.rows_scanned, mcp.change.events_accepted], [101, 100, 2]);
+  assert.equal(mcp.activation_allowed, false);
+  assert.doesNotMatch(cli, /warehouse_profiles|test_warehouse|query_sql|example\.test/);
 }
 
 function verifySettings({ sources, destinations, retlSyncs }, phase) {

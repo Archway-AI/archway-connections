@@ -308,6 +308,8 @@ export type RetlColumnMappingRecord = {
 };
 
 export type RetlRunSummaryRecord = {
+  as_of?: string;
+  previous?: Omit<RetlRunSummaryRecord, "previous">;
   phase?: string;
   marketing?: number;
   held_by_consent?: number;

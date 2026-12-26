@@ -42,6 +42,7 @@ export const KNOWN_CONNECTIONS_MCP_TOOLS: ReadonlySet<string> = new Set([
   "connections_test_send",
   "connections_resolve_dynamic_field",
   "connections_list_retl_syncs",
+  "connections_explain_retl_sync",
   "connections_preview_retl_sync",
   "connections_update_destination_money",
   "connections_update_destination_filter",

@@ -268,6 +268,10 @@ export class ConnectionsAdminClient {
     return this.call("POST", `/admin/v1/workspaces/${seg(workspace)}/destinations/${seg(destinationId)}/replay`, body);
   }
 
+  diagnoseRetlSync(workspace: string, id: string): Promise<unknown> {
+    return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/retl/syncs/${seg(id)}/diagnosis`, undefined, undefined, true);
+  }
+
   listRetlSyncs(workspace: string): Promise<unknown[]> {
     return this.call("GET", `/admin/v1/workspaces/${seg(workspace)}/retl/syncs`);
   }

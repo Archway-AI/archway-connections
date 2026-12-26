@@ -414,6 +414,45 @@ async function assertAndRenewLease(deps: Deps, syncId: string, leaseToken: strin
   if (!held) throw new RetlSafeError("Reverse ETL sync lease expired or was superseded by another run");
 }
 
+// Keep exactly one comparison in the existing JSON column, even across intervening failures.
+function lastCompletion(sync: RetlSyncRow) {
+  if (!sync.lastRunSummary) return undefined;
+  const { previous: _previous, ...summary } = sync.lastRunSummary;
+  return summary;
+}
+
+function runCounts(summary: RetlRunSummaryRecord) {
+  return {
+    kind: summary.phase === "Silent baseline" ? "silent_baseline" : "sync",
+    as_of: summary.as_of ?? null,
+    rows_scanned: summary.rows_scanned, added: summary.added, updated: summary.updated,
+    removed: summary.removed, unchanged: summary.unchanged, held_by_consent: summary.held_by_consent ?? null,
+    events_accepted: summary.events_accepted, events_rejected: summary.events_rejected,
+    queued_for_test: summary.queued_for_test ?? null,
+  };
+}
+
+export function diagnoseRetlSync(sync: RetlSyncRow) {
+  const latest = sync.lastRunSummary;
+  const current = sync.lastRunStatus === "ok" && latest ? runCounts(latest) : null;
+  const prior = current ? latest?.previous : latest;
+  const previous = prior ? runCounts(prior) : null;
+  const comparable = current?.kind === "sync" && previous?.kind === "sync";
+  const change = comparable ? {
+    rows_scanned: current.rows_scanned - previous.rows_scanned,
+    events_accepted: current.events_accepted - previous.events_accepted,
+    events_rejected: current.events_rejected - previous.events_rejected,
+    queued_for_test: current.queued_for_test === null || previous.queued_for_test === null
+      ? null : current.queued_for_test - previous.queued_for_test,
+    held_by_consent: current.held_by_consent === null || previous.held_by_consent === null
+      ? null : current.held_by_consent - previous.held_by_consent,
+  } : null;
+  return {
+    source: "retl_syncs.last_run_summary", sync_id: sync.id, last_attempt_at: sync.lastRunAt,
+    status: sync.lastRunStatus, current, previous, change, activation_allowed: false,
+  };
+}
+
 export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptions = {}): Promise<RetlRunResult> {
   const started = performance.now();
   const maxRows = opts.maxRows ?? DEFAULT_RETL_MAX_ROWS;
@@ -770,6 +809,7 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
 
     if (projectionError) throw projectionError;
     const summary: RetlRunSummaryRecord = {
+      as_of: now.toISOString(),
       dry_run: false,
       rows_scanned: projected.size,
       added,
@@ -785,7 +825,7 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
 
     const [released] = await deps.db
       .update(retlSyncs)
-      .set({ lastRunAt: now, lastRunStatus: "ok", lastRunError: null, lastRunSummary: summary, runningToken: null, runningUntil: null, updatedAt: now })
+      .set({ lastRunAt: now, lastRunStatus: "ok", lastRunError: null, lastRunSummary: { ...summary, previous: lastCompletion(sync) }, runningToken: null, runningUntil: null, updatedAt: now })
       .where(and(eq(retlSyncs.id, sync.id), eq(retlSyncs.runningToken, leaseToken!)))
       .returning({ id: retlSyncs.id });
     if (!released) throw new RetlSafeError("Reverse ETL sync lease expired or was superseded by another run");

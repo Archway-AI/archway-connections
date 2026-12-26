@@ -466,6 +466,15 @@ export function createConnectionsTools(): Map<string, ToolDefinition<unknown>> {
       },
     },
     {
+      name: "connections_explain_retl_sync",
+      description: "Compare recorded sync attempts and completed row, consent and event counts. Use the as-of times when citing observations. Null is unknown. Event acceptance does not prove delivery. Never infer causality or approve a send.",
+      inputSchema: z.strictObject({ workspace: WorkspaceRef, sync_id: UuidRef }),
+      annotations: READ_API,
+      async execute(input, ctx) {
+        return requireClient(ctx).diagnoseRetlSync(input.workspace, input.sync_id);
+      },
+    },
+    {
       name: "connections_preview_retl_sync",
       description: "Run a read-only dry-run diff preview (`dry_run: true`) on a Reverse ETL sync to inspect exact added/updated/removed/unchanged counts without mutating state or emitting events.",
       inputSchema: z.object({
