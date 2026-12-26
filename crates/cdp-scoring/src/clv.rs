@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::bounded_positive;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
 pub struct ClvFeatures {
@@ -122,9 +123,26 @@ fn softplus(x: f64) -> f64 {
 }
 
 pub fn score_clv_bgnbd_batch(rows: &[ClvFeatures], model: Model) -> Vec<ClvScore> {
+    score_page(rows, model, None)
+}
+
+// Only a calibrated session can share forecasts. The limit covers five
+// purchase frequencies over a year without growing with unique timestamps.
+const MAX_FORECASTS: usize = 2_048;
+pub(super) type ForecastCache = BTreeMap<(u64, u64), [f64; 2]>;
+
+fn forecast_key(row: ClvFeatures) -> (u64, u64) {
+    (row.frequency.to_bits(), row.age.to_bits())
+}
+
+pub(super) fn score_page(
+    rows: &[ClvFeatures],
+    model: Model,
+    cache: Option<&mut ForecastCache>,
+) -> Vec<ClvScore> {
     let m = model.normalized();
     let normalized: Vec<_> = rows.iter().map(|row| row.normalized()).collect();
-    let forecasts = Quadrature::default().forecast(&normalized, m);
+    let forecasts = Quadrature::default().forecast(&normalized, m, cache);
     normalized
         .into_iter()
         .zip(forecasts)
@@ -173,21 +191,40 @@ struct Quadrature {
 }
 
 impl Quadrature {
-    fn forecast(&mut self, rows: &[ClvFeatures], model: Model) -> Vec<[f64; 2]> {
+    fn forecast(
+        &mut self,
+        rows: &[ClvFeatures],
+        model: Model,
+        mut cache: Option<&mut ForecastCache>,
+    ) -> Vec<[f64; 2]> {
+        let mut forecasts = vec![[0.; 2]; rows.len()];
         let mut order: Vec<_> = (0..rows.len()).collect();
+        if let Some(saved) = cache.as_deref() {
+            order.retain(|&i| {
+                if let Some(&pair) = saved.get(&forecast_key(rows[i])) {
+                    forecasts[i] = pair;
+                    return false;
+                }
+                true
+            });
+        }
         order.sort_unstable_by(|&i, &j| {
             rows[i]
                 .frequency
                 .total_cmp(&rows[j].frequency)
                 .then_with(|| rows[i].age.total_cmp(&rows[j].age))
         });
-        let mut forecasts = vec![[0.; 2]; rows.len()];
         for group in order.chunk_by(|&i, &j| rows[i].frequency == rows[j].frequency) {
             let frequency = rows[group[0]].frequency;
             self.prepare(model.a, model.b + frequency);
             for same_age in group.chunk_by(|&i, &j| rows[i].age == rows[j].age) {
                 let rate = model.alpha + rows[same_age[0]].age;
                 let expected = self.integrate(model.r + frequency, rate);
+                if let Some(saved) = cache.as_deref_mut()
+                    && saved.len() < MAX_FORECASTS
+                {
+                    saved.insert(forecast_key(rows[same_age[0]]), expected);
+                }
                 for &i in same_age {
                     forecasts[i] = expected;
                 }
@@ -514,13 +551,91 @@ mod tests {
                 })
                 .collect();
             let mut grid = Quadrature::default();
-            let forecasts = grid.forecast(&rows, Model::default());
+            let forecasts = grid.forecast(&rows, Model::default(), None);
             assert_eq!(forecasts.len(), size);
             assert_eq!(grid.grids, 4);
             assert_eq!(grid.integrations, 12);
             assert_ne!(forecasts[0], forecasts[4]);
             assert_eq!(forecasts[0], forecasts[12]);
         }
+    }
+
+    #[test]
+    fn pages_skip_integrations_for_exactly_repeated_forecast_inputs() {
+        let model = Model::default();
+        let mut cache = ForecastCache::new();
+        let mut grid = Quadrature::default();
+        for page in 0..10 {
+            let rows: Vec<_> = (page * 500..(page + 1) * 500)
+                .map(|i| ClvFeatures {
+                    frequency: (i % 5) as f64,
+                    age: (45 + i % 91) as f64,
+                    recency: (i % 31) as f64,
+                    monetary_avg: i as f64,
+                })
+                .collect();
+            let forecasts = grid.forecast(&rows, model, Some(&mut cache));
+            // Each page covers the same 455 pairs in a different order.
+            assert_eq!(
+                forecasts,
+                Quadrature::default().forecast(&rows, model, None)
+            );
+            assert_eq!(grid.integrations, 455);
+            assert_eq!(grid.grids, 5);
+        }
+    }
+
+    #[test]
+    fn normalized_keys_do_not_round_age_or_reuse_individual_scores() {
+        let mut cache = ForecastCache::new();
+        let model = Model::default();
+        let original = ClvFeatures {
+            frequency: 2.8,
+            age: 60.,
+            recency: 10.,
+            monetary_avg: 10.,
+        };
+        let first = score_page(&[original], model, Some(&mut cache))[0];
+        let other = ClvFeatures {
+            frequency: 2.,
+            recency: 59.,
+            monetary_avg: 120.,
+            ..original
+        };
+        let second = score_page(&[other], model, Some(&mut cache))[0];
+        assert_eq!(cache.len(), 1);
+        assert_ne!(first.p_alive, second.p_alive);
+        assert_ne!(first.predicted_aov, second.predicted_aov);
+        let fresh = score_clv_bgnbd_batch(&[other], model)[0];
+        assert_eq!(second.predicted_clv_365d, fresh.predicted_clv_365d);
+        let next = ClvFeatures {
+            age: other.age.next_up(),
+            ..other
+        };
+        score_page(&[next], model, Some(&mut cache));
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn a_full_cache_computes_new_pairs_without_growing() {
+        let mut cache = ForecastCache::new();
+        let mut grid = Quadrature::default();
+        let model = Model::default();
+        let input: Vec<_> = (0..=MAX_FORECASTS)
+            .map(|i| ClvFeatures {
+                frequency: 1.,
+                age: (i + 1) as f64,
+                recency: 0.,
+                monetary_avg: 0.,
+            })
+            .collect();
+        let first = grid.forecast(&input, model, Some(&mut cache));
+        assert_eq!(cache.len(), MAX_FORECASTS);
+        let last_pair = [input[0], input[MAX_FORECASTS]];
+        let next = grid.forecast(&last_pair, model, Some(&mut cache));
+        assert_eq!(cache.len(), MAX_FORECASTS);
+        assert_eq!(grid.integrations, input.len() + 1);
+        assert_eq!(next, [first[0], first[MAX_FORECASTS]]);
     }
 
     #[test]

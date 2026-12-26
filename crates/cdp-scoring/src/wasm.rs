@@ -18,7 +18,7 @@ const LIFT_V2_OUT: usize = 28;
 enum Session {
     Idle,
     Building(CohortBuilder),
-    Ready(Cohort),
+    Ready(Cohort, clv::ForecastCache),
 }
 
 struct State {
@@ -83,11 +83,16 @@ fn header_model(state: &State) -> Option<Option<Model>> {
     }
 }
 
-fn write_scores(output: &mut Vec<f64>, cohort: &Cohort, rows: &[ProfileFeatures]) -> *const f64 {
+fn write_scores(
+    output: &mut Vec<f64>,
+    cohort: &Cohort,
+    rows: &[ProfileFeatures],
+    cache: Option<&mut clv::ForecastCache>,
+) -> *const f64 {
     output.clear();
     output.reserve(OUT_HEADER + rows.len() * OUT_WIDTH);
     output.extend_from_slice(&cohort.model.as_array());
-    for s in cohort.iter_scores(rows) {
+    for s in cohort.iter_scores(rows, cache) {
         output.extend_from_slice(&[
             f64::from(s.rfm.recency),
             f64::from(s.rfm.frequency),
@@ -127,7 +132,7 @@ pub extern "C" fn score_profiles(rows: usize) -> *const f64 {
         return std::ptr::null();
     };
     let cohort = Cohort::from_batch(&features, model);
-    write_scores(&mut state.output, &cohort, &features)
+    write_scores(&mut state.output, &cohort, &features, None)
 }
 
 /// Starts pass one of a chunked cohort, discarding any earlier cohort.
@@ -173,7 +178,7 @@ pub extern "C" fn calibrate_from_sample() -> *const f64 {
         cohort.fitting_rows as f64,
         cohort.calibration_rows as f64,
     ]);
-    state.session = Session::Ready(cohort);
+    state.session = Session::Ready(cohort, clv::ForecastCache::new());
     state.output.as_ptr()
 }
 
@@ -181,10 +186,16 @@ pub extern "C" fn calibrate_from_sample() -> *const f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn score_profiles_with_model(rows: usize) -> *const f64 {
     let state = &mut *STATE.lock().unwrap();
-    let (Session::Ready(cohort), Some(features)) = (&state.session, frame(state, rows)) else {
+    let features = frame(state, rows);
+    let (Session::Ready(cohort, cache), Some(features)) = (&mut state.session, features) else {
         return std::ptr::null();
     };
-    write_scores(&mut state.output, cohort, &features)
+    write_scores(
+        &mut state.output,
+        cohort,
+        &features,
+        (rows < cohort.rows).then_some(cache),
+    )
 }
 
 /// Treatment then holdout as (profiles, converters, net revenue, net revenue variance), then the

@@ -368,12 +368,19 @@ impl Cohort {
     }
 
     pub fn score(&self, rows: &[ProfileFeatures]) -> Vec<ProfileScore> {
-        self.iter_scores(rows).collect()
+        self.iter_scores(rows, None).collect()
     }
 
-    fn iter_scores(&self, rows: &[ProfileFeatures]) -> impl Iterator<Item = ProfileScore> {
-        let clv =
-            score_clv_bgnbd_batch(&rows.iter().map(|r| r.clv).collect::<Vec<_>>(), self.model);
+    fn iter_scores(
+        &self,
+        rows: &[ProfileFeatures],
+        cache: Option<&mut clv::ForecastCache>,
+    ) -> impl Iterator<Item = ProfileScore> {
+        let clv = clv::score_page(
+            &rows.iter().map(|r| r.clv).collect::<Vec<_>>(),
+            self.model,
+            cache,
+        );
         rows.iter().zip(clv).map(|(row, clv)| ProfileScore {
             rfm: self.ranks.score(row.rfm),
             clv,
