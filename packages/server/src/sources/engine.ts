@@ -153,7 +153,7 @@ export type EngineBody = {
   orderTopic: boolean;
 };
 
-/** The old readings that the tests switch back on to show that the sets notice them (see `attributionBreak`). */
+/** The old readings that the tests switch back on to show that the sets notice them (see `attributionVariant`). */
 export type OldReading = "shapes" | "cartlimit" | undefined;
 
 const idsOf = (...values: (string | undefined)[]): string[] => [...new Set(values.filter((v): v is string => v !== undefined))];

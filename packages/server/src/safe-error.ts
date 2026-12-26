@@ -34,6 +34,19 @@ export const isTransient = (e: unknown): boolean => {
   return /connection terminated|terminating connection|timeout exceeded when trying to connect|the database system is (starting up|shutting down)|connection (refused|reset)|client has encountered a connection error/i.test(err?.message ?? "");
 };
 
+/** PostgreSQL ends one of two transactions that wait for each other, and that one changed nothing, so it runs again: three times at most, with a line in the log each time. `run` holds the whole transaction. */
+export async function retryDeadlock<T>(deps: { log?: (line: Record<string, unknown>) => void }, run: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await run();
+    } catch (err) {
+      const facts = errorFacts(err);
+      if (attempt >= 3 || (facts.code !== "40P01" && facts.cause_code !== "40P01")) throw err;
+      deps.log?.({ level: "warn", msg: "transaction retried after a deadlock", attempt });
+    }
+  }
+}
+
 const INLINE_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 const INLINE_URL_USERINFO_RE = /(https?:\/\/)([^/@\s]+@)/gi;
 const MAX_PERSISTED_DELIVERY_REASON_CHARS = 300;

@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { eq, sql } from "drizzle-orm";
 import { events, orderAttribution } from "../src/db/schema.ts";
-import { eraseOrders, erasePerson, pruneOnce } from "../src/lifecycle.ts";
+import { eraseOrders, erasePerson, erasureHashOf, pruneOnce } from "../src/lifecycle.ts";
 import { runWorkerOnce } from "../src/worker.ts";
 import { countPoolSql, evt } from "./helpers.ts";
 import { ANALYTICS, api, attrs, CID, CLOCK, DENIED, MARKETING, PROCESSED_AT, reset, startAttribution, TOUCH_ROW } from "./attribution-harness.ts";
@@ -83,10 +83,11 @@ describe("storing the facts of a paid order", () => {
     await a.postOrder("5004", attrs("analytics").slice(1));
     await a.postOrder("5005");
     await a.postOrder("5006", [{ name: "__archway_consent", value: "granted" }, ...attrs("analytics").slice(1)]);
-    // every paid order has its row. A denied cart gives a row that is never readable, and an order without a cart gives an empty, readable row.
-    assert.deepEqual((await stored()).map((r) => [r.orderId, r.scope, r.visitorId, r.touches, r.clickIds]), [["5003", "none", null, [], {}], ["5004", "marketing", null, [], {}], ["5005", "marketing", null, [], {}], ["5006", "none", null, [], {}]]);
-    // The consent "granted" is no consent that the cart can state: it is read as a refusal, and the order is stored and hidden.
-    assert.deepEqual((await a.read()).map((r) => [r.order_id, r.visitor_id, r.touches, r.click_ids]), [["5004", null, [], {}], ["5005", null, [], {}]]);
+    // A refused order has no row. An order that states no consent has an empty row that is not readable, and nothing is refused.
+    assert.deepEqual((await stored()).map((r) => [r.orderId, r.scope, r.visitorId, r.touches, r.clickIds]), [["5004", "none", null, [], {}], ["5005", "none", null, [], {}]]);
+    // The consent "granted" is no consent that the cart can state: it is read as a refusal.
+    assert.deepEqual((await a.read()).map((r) => [r.order_id, r.visitor_id, r.touches, r.click_ids]), []);
+    assert.equal(await count(sql`select count(*) as n from attribution_refusals where kind = 'order'`), 2, "the refused orders 5003 and 5006");
     assert.equal((await db().select().from(events).where(eq(events.eventName, "purchase"))).length, 4);
   });
 
@@ -247,7 +248,7 @@ describe("a refusal wins whatever arrives first", () => {
     await a.postOrder("5001", attrs("marketing"), { archway: { client_id: CID, consent_scope: "analytics" }, processed_at: "2026-12-06T11:00:01Z" });
     await a.postOrder("5002", attrs("marketing"), { archway: { client_id: CID, consent_scope: "denied" } });
     assert.deepEqual(await a.shape(), [["5001", "analytics", {}]]);
-    assert.deepEqual((await stored()).map((r) => [r.orderId, r.scope]), [["5001", "analytics"], ["5002", "none"]], "a refused order has a row that is never readable");
+    assert.deepEqual((await stored()).map((r) => [r.orderId, r.scope]), [["5001", "analytics"]], "a refused order has no row");
   });
 
   it("a denial of another workspace does not reach this one", async () => {
@@ -260,7 +261,8 @@ describe("a refusal wins whatever arrives first", () => {
 
   it("the checkout id is stored and matched in both orders of arrival", async () => {
     await a.postOrder("5001", attrs("marketing"), { checkout_token: "co_1" });
-    assert.equal((await stored())[0]!.checkoutId, "co_1");
+    assert.equal((await stored())[0]!.checkoutId, null, "the token itself is not stored");
+    assert.equal((await stored())[0]!.checkoutHash, erasureHashOf("checkout:co_1"));
     await a.track(a.browserPurchase("other", DENIED, { event_id: randomUUID(), properties: { order_id: "x1", checkout_id: "co_1", currency: "USD", value_minor: 1 } }));
     await a.track(a.browserPurchase("other2", ANALYTICS, { event_id: randomUUID(), properties: { order_id: "x2", checkout_id: "co_2", currency: "USD", value_minor: 1 } }));
     await a.postOrder("5002", attrs("marketing"), { checkout_token: "co_2" });
@@ -311,7 +313,7 @@ describe("erasure and prune delete the facts that a refusal hides", () => {
     assert.deepEqual((await a.read()).map((r) => r.order_id), ["5003"]);
     assert.equal((await db().select().from(events).where(eq(events.eventId, "purchase_5004"))).length, 1);
     await pruneOnce(h.t.deps);
-    assert.deepEqual((await stored()).map((r) => [r.orderId, r.scope]), [["5001", "none"], ["5002", "none"], ["5003", "marketing"], ["5004", "none"]], "the hidden facts are emptied, and keep their keys");
+    assert.deepEqual((await stored()).map((r) => [r.orderId, r.scope]), [["5003", "marketing"]], "the facts of the erased visitor are gone");
   });
 
   it("erasing the events of an order refuses the order for good, whoever the cart names", async () => {
@@ -375,11 +377,12 @@ describe("erasure and prune delete the facts that a refusal hides", () => {
     assert.deepEqual((await refusals()).map((r) => [r.kind, new Date(r.covers_until).toISOString()]), [["visitor", "2026-08-01T12:00:00.000Z"], ["visitor", "2026-08-01T09:00:00.000Z"]]);
   });
 
-  it("prune leaves the click ids of a marketing refusal to the retention, and the read path hides them", async () => {
+  it("a marketing refusal removes the click ids from the fact, and prune changes nothing", async () => {
     await a.postOrder("5001", attrs("marketing"));
     await a.track(a.consentEvent("analytics", "2026-12-06T11:30:00Z"));
+    assert.deepEqual((await stored())[0]!.clickIds, {});
     await pruneOnce(h.t.deps);
-    assert.deepEqual((await stored())[0]!.clickIds, { gclid: "g1" });
+    assert.deepEqual((await stored())[0]!.clickIds, {});
     assert.deepEqual(await a.shape(), [["5001", "analytics", {}]]);
   });
 });
@@ -503,7 +506,7 @@ describe("concurrency", () => {
 
   it("a batch of 50 stated browser events writes its refusals in one statement, in key order", async () => {
     const batch = Array.from({ length: 50 }, (_, i) => ({ event_id: randomUUID(), event_name: "purchase", occurred_at: "2026-12-06T10:59:30Z", identity: { instance_id: `cid_batch_${i % 5}` }, consent: i % 2 ? DENIED : ANALYTICS, properties: { order_id: `b${String(i).padStart(3, "0")}`, currency: "USD", value_minor: 1 } }));
-    const counter = countPoolSql(h.t.deps.db.$client, /attribution_refusals/);
+    const counter = countPoolSql(h.t.deps.db.$client, /INSERT INTO attribution_refusals[^;]*FROM stated/);
     try {
       await a.batch(batch);
       assert.equal(counter.count, 1, `statements on attribution_refusals for a batch of 50: one write, got ${counter.count}`);

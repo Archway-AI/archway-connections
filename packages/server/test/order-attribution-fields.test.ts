@@ -92,16 +92,16 @@ describe("a consent that is present and cannot be read refuses what the message 
 describe("the same sets with the projection of the old reading", () => {
   it("lose the denial of the field table (a switch of the tests)", async () => {
     await app(10);
-    h.t.deps.attributionBreak = "projection";
+    h.t.deps.attributionVariant = "projection";
     try {
       assert.notEqual(await failingOrder(h.t, a.shape, steps(denial({ environment: "staging" })), [], [false]), undefined, "the break must be noticed");
-    } finally { h.t.deps.attributionBreak = undefined; }
+    } finally { h.t.deps.attributionVariant = undefined; }
   });
   it("and the unreadable consent (a switch of the tests)", async () => {
     await app(10);
-    h.t.deps.attributionBreak = "unreadable";
+    h.t.deps.attributionVariant = "unreadable";
     try {
       assert.notEqual(await failingOrder(h.t, a.shape, steps(denial({ consent: { scope: "bogus" }, event_name: "page_view" })), [], [false]), undefined, "the break must be noticed");
-    } finally { h.t.deps.attributionBreak = undefined; }
+    } finally { h.t.deps.attributionVariant = undefined; }
   });
 });

@@ -34,6 +34,65 @@ export function isSafeJourneyWebhookUrl(raw: string): boolean {
 }
 
 export type MessagingChannel = "email" | "sms" | "push" | "in_app_modal" | "in_app_feed";
+
+// Plans belong to the immutable journey version. Campaigns chooses a variant from
+// fresh, privacy-filtered recipient attributes at delivery (including after review).
+function canonicalLanguage(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return;
+  const code = raw.trim().replaceAll("_", "-");
+  if (!/^[a-z]{2,3}(-[a-z]{4})?(-[a-z]{2}|-\d{3})?$/i.test(code)) return;
+  try {
+    return Intl.getCanonicalLocales(code)[0];
+  } catch {
+    return;
+  }
+}
+
+const messageLocale = z.string().transform(canonicalLanguage).pipe(z.string());
+
+function validPushLink(raw: string, kind: "image" | "deepLink"): boolean {
+  const value = raw.trim();
+  if (!value) return true;
+  if (kind === "deepLink") {
+    for (const char of value) if (char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127) return false;
+    if (/^(?:javascript|data|file|vbscript|blob|about):/i.test(value)) return false;
+    if (!/^https:\/\//i.test(value)) return /^[a-z][a-z0-9+.-]{1,31}:\/\//i.test(value);
+  }
+  const url = URL.parse(value);
+  if (url?.protocol !== "https:" || url.username || url.password) return false;
+  if (kind === "deepLink") return true;
+  const hostname = url.hostname.replace(/\.+$/, "").replace(/^\[|\]$/g, "");
+  return !isBlockedHostname(hostname) && (isIP(hostname) !== 0 || hostname.includes("."));
+}
+
+const journeyLanguagePlan = z.strictObject({
+  sourceLanguage: messageLocale,
+  defaultLanguage: messageLocale,
+  languageProperty: z.enum(["preferred_language", "language"]).optional(),
+  useLocaleWhenMissing: z.boolean().optional(),
+  translations: z.array(z.discriminatedUnion("channel", [
+    z.strictObject({
+      locale: messageLocale, channel: z.literal("email"), templateVersionId: z.uuid(),
+      subject: z.string().trim().min(1).max(256).regex(/^[^\r\n]+$/), previewText: z.string().max(256).optional(),
+      fromName: z.string().max(255).regex(/^[^\r\n]+$/).regex(/\S/).optional(),
+    }),
+    z.strictObject({
+      locale: messageLocale, channel: z.literal("sms"), smsBody: z.string().max(1600).regex(/\S/),
+    }),
+    z.strictObject({
+      locale: messageLocale, channel: z.literal("push"),
+      pushTitle: z.string().max(200).regex(/\S/), pushBody: z.string().max(2000).regex(/\S/),
+      pushDeepLink: z.string().max(2048).refine(url => validPushLink(url, "deepLink")).optional(),
+      pushImageUrl: z.string().max(2048).refine(url => validPushLink(url, "image")).optional(),
+    }),
+  ])).min(1).max(20),
+}).refine(plan => {
+  const languages = new Set([plan.sourceLanguage, ...plan.translations.map(t => t.locale)]);
+  return languages.size === plan.translations.length + 1 && languages.has(plan.defaultLanguage);
+}, "Languages must be unique and include the default");
+
+export type JourneyLanguagePlan = z.infer<typeof journeyLanguagePlan>;
+
 export type JourneyNodeStatus = "draft" | "live" | "manual" | "disabled";
 export type JourneyRunStatus =
   | "running"
@@ -125,9 +184,12 @@ export const JourneyNodeSchema = z.discriminatedUnion("type", [
     type: z.literal("send_message"),
     channel: z.enum(["email", "sms", "push", "in_app_modal", "in_app_feed"]),
     templateVersionId: z.string().min(1),
+    languagePlan: journeyLanguagePlan.optional(),
     /** When true, bypasses frequency cap rules with `allowTransactionalOverride: true` and does not count against them. */
     transactional: z.boolean().optional(),
     next: z.string().nullable(),
+  }).refine(node => !node.languagePlan || node.languagePlan.translations.every(t => t.channel === node.channel), {
+    path: ["languagePlan"], message: "All translations must match the message channel",
   }),
   z.object({
     id: SafeKey,
@@ -312,6 +374,7 @@ export interface ChannelActionPort {
     readonly profileId: string;
     readonly channel: MessagingChannel;
     readonly templateVersionId: string;
+    readonly languagePlan?: JourneyLanguagePlan;
     readonly idempotencyKey: string;
     /** Set by the worker after rechecking the enrolled object. Never inferred from template variables. */
     readonly triggerSource?: "object_date";
@@ -462,11 +525,18 @@ export interface SimulationStepTrace {
   readonly outcome: string;
 }
 
+interface SimulatedMessage {
+  readonly nodeId: string;
+  readonly channel: MessagingChannel;
+  readonly templateVersionId: string;
+  readonly locale?: string;
+}
+
 export interface SimulationProfileResult {
   readonly profileId: string;
   readonly finalStatus: "completed" | "exited" | "awaiting_review" | "window_ended" | "step_limit_exceeded";
   readonly exitReason?: string;
-  readonly messagesWouldSend: readonly { readonly nodeId: string; readonly channel: MessagingChannel; readonly templateVersionId: string }[];
+  readonly messagesWouldSend: readonly SimulatedMessage[];
   readonly holdoutArms: readonly { readonly nodeId: string; readonly armKey: string; readonly isHoldout: boolean; readonly bucket: number }[];
   readonly trace: readonly SimulationStepTrace[];
 }
@@ -480,6 +550,62 @@ export interface JourneySimulationReport {
 }
 
 const MAX_SIMULATION_STEPS = 100;
+
+// Keep the simulator's preferred-language names and fallback order aligned with
+// Campaigns chooseTranslation. Only Campaigns resolves the actual delivery.
+// Prefer the generic language to an arbitrary regional spelling. If only
+// regional versions exist, favor the same script, then the configured order.
+function matchMessageLanguage(language: string | undefined, plan: JourneyLanguagePlan): string {
+  if (!language) return plan.defaultLanguage;
+  const available = [plan.sourceLanguage, ...plan.translations.map(t => t.locale)];
+  if (available.includes(language)) return language;
+  const requested = new Intl.Locale(language);
+  const base = requested.language;
+  if (requested.script && available.includes(base + "-" + requested.script)) return base + "-" + requested.script;
+  if (available.includes(base)) return base;
+  const alternatives = available.filter(code => code.startsWith(base + "-"));
+  const script = requested.maximize().script;
+  return alternatives.find(code => new Intl.Locale(code).maximize().script === script)
+    ?? alternatives[0] ?? plan.defaultLanguage;
+}
+
+const languageNames = new Map<string, string>();
+function preferredLanguage(value: string) {
+  if (value !== value.trim()) return;
+  if (value.toLowerCase() === "france") return "fr";
+  if (languageNames.size === 0) {
+    for (const code of ["ar", "cs", "da", "de", "el", "en", "es", "fi", "fr", "he", "hi", "hu", "id", "it", "ja", "ko", "nl", "no", "pl", "pt", "ro", "ru", "sv", "th", "tr", "uk", "vi", "zh"]) {
+      for (const display of ["en", code]) {
+        const name = new Intl.DisplayNames([display], { type: "language" }).of(code);
+        if (name) languageNames.set(name.toLowerCase(), code);
+      }
+    }
+  }
+  return languageNames.get(value.toLowerCase()) ?? canonicalLanguage(value);
+}
+
+function simulatedMessage(
+  node: Extract<JourneyNode, { type: "send_message" }>,
+  attributes: Readonly<Record<string, unknown>>,
+  graph: SchemaGraph,
+): SimulatedMessage {
+  const source = { nodeId: node.id, channel: node.channel, templateVersionId: node.templateVersionId };
+  const plan = node.languagePlan;
+  if (!plan) return source;
+  const { row } = filterRowByPrivacy(graph, graph.parentModel, {
+    locale: attributes.locale, language: attributes.language, preferred_language: attributes.preferred_language,
+  }, "internal_personalization");
+  const preferred = plan.languageProperty && row[plan.languageProperty];
+  const language = typeof preferred === "string" && preferred.trim()
+    ? preferredLanguage(preferred)
+    : plan.languageProperty && plan.useLocaleWhenMissing === false ? undefined : canonicalLanguage(row.locale);
+  const locale = matchMessageLanguage(language, plan);
+  const match = plan.translations.find(t => t.locale === locale);
+  return {
+    ...source, locale,
+    templateVersionId: match?.channel === "email" ? match.templateVersionId : node.templateVersionId,
+  };
+}
 
 /**
  * 30-day (default) virtual-clock Dry-Run Simulator: evaluates a draft or live JourneyGraph across synthetic or sampled
@@ -497,6 +623,7 @@ export function simulateJourney(
   const { graph, nodeMap } = validateJourneyGraph(rawGraph);
   const horizonSec = options.horizonSec ?? 30 * 86_400;
   const tileArrivals = new Map<string, number>();
+  const dataGraph = options.dataGraph ?? { graph: DEFAULT_COMMERCE_SCHEMA_GRAPH, isDefault: true };
 
   const results: SimulationProfileResult[] = [];
   const requiresHoldKey = hasCorrelatedHold(graph);
@@ -507,11 +634,9 @@ export function simulateJourney(
     const events = [...(profile.futureEvents ?? [])].sort((a, b) => a.atOffsetSec - b.atOffsetSec);
     const consumedEventIndices = new Set<number>();
     const matchedEvents = new Map<string, Record<string, unknown>>();
-    const view = journeyDataView(
-      options.dataGraph ?? { graph: DEFAULT_COMMERCE_SCHEMA_GRAPH, isDefault: true }, profile.triggerProps ?? {}, "segmentation",
-    );
+    const view = journeyDataView(dataGraph, profile.triggerProps ?? {}, "segmentation");
     const trace: SimulationStepTrace[] = [];
-    const messagesWouldSend: { nodeId: string; channel: MessagingChannel; templateVersionId: string }[] = [];
+    const messagesWouldSend: SimulatedMessage[] = [];
     const holdoutArms: { nodeId: string; armKey: string; isHoldout: boolean; bucket: number }[] = [];
     const contextVars: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     let attributes: Readonly<Record<string, unknown>> = profile.attributes;
@@ -649,7 +774,7 @@ export function simulateJourney(
             currentId = node.next;
             break;
           }
-          messagesWouldSend.push({ nodeId: node.id, channel: node.channel, templateVersionId: node.templateVersionId });
+          messagesWouldSend.push(simulatedMessage(node, attributes, dataGraph.graph));
           trace.push({ nodeId: node.id, nodeType: node.type, atOffsetSec: clockSec, outcome: `would_send:${node.channel}` });
           currentId = node.next;
           break;
