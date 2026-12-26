@@ -97,3 +97,7 @@ node scripts/verify-meta.ts    # also verify-ga4, verify-google-ads, verify-goog
 - `deploy/single-host/README.md`: running on one host with systemd, Postgres and ClickHouse over Tailscale; backup and restore.
 - `docs/dogfood.md`: turnkey Docker Compose quickstart, Monday → Month 2/6 smoke verification, and live vendor sandbox `test-send`.
 - `docs/clickhouse.md`: the ClickHouse analytics copy: tables, deduplication, backfill, delivery-log export, erasure, running it locally and on a droplet.
+
+## Design
+
+[DESIGN.md](DESIGN.md) says how Connections uses the shared Archway frame, sign-in and design rules. Read it before you change a screen.
