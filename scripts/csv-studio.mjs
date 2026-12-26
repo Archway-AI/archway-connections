@@ -13,7 +13,7 @@ const output = process.env.STUDIO_EVIDENCE_DIR;
 test("Studio imports twice without restoring consent, and only the operator downloads formula-safe CSV", async t => {
   const cleanup = new globalThis.AsyncDisposableStack();
   t.after(() => cleanup.disposeAsync());
-  const { db, appOrigin, workspaceId, apiBaseUrl, viewerKey, vendor } = await startFixture(cleanup, { cdpEnabled: true });
+  const { db, appOrigin, workspaceId, apiBaseUrl, viewerKey, vendor, advance } = await startFixture(cleanup, { cdpEnabled: true });
   const root = "/admin/v1/workspaces/" + workspaceId + "/cdp";
   const post = async (path, body, status) => {
     const res = await db.call("POST", root + path, { admin: true, body });
@@ -93,6 +93,32 @@ test("Studio imports twice without restoring consent, and only the operator down
   assert.deepEqual(lines.slice(1).map(line => line.split(",")[0]).sort(), ids.toSorted());
   assert.match(body, /ready@example\.test,,'=1\+1,/);
   assert.deepEqual(await consent(), ids);
+  await post("/traits", {
+    key: "weekly_purchases", name: "Weekly purchases", event_name: "purchase",
+    source_kind: "events", aggregation: "count", window: "7d",
+  }, 200);
+  advance(1);
+  const first = await post("/traits/compute", {}, 200);
+  const inspect = async (id, computedAt) => {
+    await page.goto(appOrigin + "/profiles/" + id);
+    const trait = page.locator("dt").filter({ hasText: /^weekly_purchases$/ }).locator("..");
+    const stamp = trait.locator("time");
+    await stamp.waitFor();
+    assert.equal(await stamp.getAttribute("datetime"), computedAt);
+    assert.match(await stamp.innerText(), /^Refreshed /);
+    return trait;
+  };
+  await inspect(ids[0], first.computed_at);
+  advance(2);
+  const next = await post("/traits/compute", { profileIds: [ids[1]] }, 200);
+  assert.notEqual(next.computed_at, first.computed_at);
+  const trait = await inspect(ids[1], next.computed_at);
+  await trait.locator("dd").scrollIntoViewIfNeeded();
+  if (output) await page.screenshot({ path: resolve(output, "profile-refresh.png"), animations: "disabled" });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await inspect(ids[0], first.computed_at);
+  assert.ok(await page.evaluate(() => globalThis.document.documentElement.scrollWidth <= globalThis.innerWidth + 1));
+  t.diagnostic("A scoped refresh advanced only the selected profile's weekly purchase timestamp. Desktop and mobile matched the persisted UTC values.");
   assert.deepEqual(errors, []);
   assert.deepEqual(vendor.errors, []);
   t.diagnostic("The viewer could list but not export. The operator downloaded two distinct profiles with formula escaping. Consent was unchanged.");

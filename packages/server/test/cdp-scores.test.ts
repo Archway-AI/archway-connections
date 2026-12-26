@@ -70,6 +70,8 @@ test("scores only the selected workspace and derives local-time affinity from hu
     const inspected = await t.call("GET", path + `/profiles/${human}`, { admin: true });
     assert.equal(inspected.status, 200, inspected.text);
     assert.equal(inspected.json.traits.engagement_status, "active");
+    assert.equal(inspected.json.trait_computed_at.engagement_status, response.json.computedAt);
+    assert.deepEqual(Object.keys(inspected.json.trait_computed_at).sort(), Object.keys(inspected.json.traits).sort());
     const resolveActive = () => t.call("POST", path + "/audiences/resolve", {
       admin: true,
       body: { context: "analytics", ir: {
@@ -132,6 +134,10 @@ test("requires mixed-currency workspaces to choose a currency and refuses unclas
     } },
   } } });
   assert.equal(custom.status, 200, custom.text);
+  const restricted = await t.call("GET", path + "/profiles/" + profileId, { admin: true });
+  assert.equal(restricted.status, 200);
+  assert.deepEqual(restricted.json.traits, {});
+  assert.deepEqual(restricted.json.trait_computed_at, {});
   const refused = await request({ asOf, currency: "USD" });
   assert.equal(refused.status, 400, refused.text);
   assert.equal(refused.json.error, "unsupported_scoring_graph");

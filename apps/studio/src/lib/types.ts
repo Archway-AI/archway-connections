@@ -379,6 +379,7 @@ export interface ProfileDetailResponse {
   readonly suppressed: boolean;
   readonly attributes: Readonly<Record<string, unknown>>;
   readonly traits: Readonly<Record<string, unknown>>;
+  readonly trait_computed_at?: Readonly<Record<string, string>>;
   readonly audiences: Readonly<Record<string, unknown>>;
   readonly identities: readonly ProfileIdentity[];
   readonly endpoints: readonly ProfileEndpoint[];

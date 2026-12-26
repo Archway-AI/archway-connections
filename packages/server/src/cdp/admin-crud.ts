@@ -278,6 +278,7 @@ export function mountAdminCdpCrudRoutes(
       collection: string;
       attributes: Record<string, unknown> | null;
       traits_cache: Record<string, unknown> | null;
+      trait_computed_at: Record<string, string>;
       audiences_cache: Record<string, unknown> | null;
       suppressed_at: string | null;
       created_at: string;
@@ -300,6 +301,12 @@ export function mountAdminCdpCrudRoutes(
               ) AS tombstoned,
               (SELECT row_to_json(pr) FROM (
                 SELECT p.profile_id, p.collection, p.attributes, p.traits_cache,
+                       coalesce((
+                         SELECT jsonb_object_agg(t.trait_key, t.computed_at)
+                         FROM cdp_profile_computed_traits t
+                         WHERE t.workspace_id = p.workspace_id AND t.profile_id = p.profile_id
+                           AND t.value_json = (p.traits_cache -> t.trait_key)
+                       ), '{}'::jsonb) AS trait_computed_at,
                        CASE WHEN ${membershipsReady(w.id)} THEN p.audiences_cache ELSE '{}'::jsonb END AS audiences_cache,
                        p.suppressed_at, p.created_at, p.updated_at,
                        coalesce((SELECT jsonb_agg(r) FROM (
@@ -359,13 +366,18 @@ export function mountAdminCdpCrudRoutes(
     }));
 
     const { graph, isDefault } = graphSnapshot;
+    const traits = isDefault ? prof.traits_cache ?? {} : filterTraitsByPrivacy(graph, prof.traits_cache ?? {}, "personalization");
+    const computed = Object.entries(prof.trait_computed_at)
+      .filter(([key]) => Object.hasOwn(traits, key))
+      .map(([key, timestamp]) => [key, new Date(timestamp).toISOString()]);
     return c.json({
       profile_id: profileId,
       collection: String(prof.collection),
       as_of: nowIso,
       suppressed: prof.suppressed_at !== null,
       attributes: filterRowByPrivacy(graph, graph.parentModel, prof.attributes ?? {}, "internal_personalization").row,
-      traits: isDefault ? prof.traits_cache ?? {} : filterTraitsByPrivacy(graph, prof.traits_cache ?? {}, "personalization"),
+      traits,
+      trait_computed_at: Object.fromEntries(computed),
       audiences: prof.audiences_cache ?? {},
       identities: prof.identities,
       endpoints: prof.endpoints,
