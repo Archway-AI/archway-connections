@@ -95,6 +95,63 @@ fn bg_nbd_and_gamma_gamma_match_independent_closed_form() {
 }
 
 #[test]
+fn matching_purchase_histories_keep_their_weight_and_individual_spend() {
+    let rows = [
+        (1., 14., 50., 40.),
+        (2., 12., 54., 10.),
+        (0., 0., 49., 9000.),
+        (3., 36., 38., 40.),
+        (0., 0., 49., 4000.),
+        (1., 22., 50., 79.),
+        (1., 14., 50., 30.),
+        (2., 12., 54., 50.),
+        (1., 14., 50., 10.),
+        (2., 12., 54., 30.),
+        (2., 12., 54., 55.),
+    ]
+    .map(|(frequency, recency, age, monetary_avg)| ClvFeatures {
+        frequency,
+        recency,
+        age,
+        monetary_avg,
+    });
+    // Reference fit from the original per-profile likelihoods.
+    let expected = [
+        2.542394742031071,
+        38.49053972883402,
+        7.61762855577012,
+        7.1966258819012925,
+        4.532593812267305,
+        3.294855420923479,
+        21.655725991943797,
+    ];
+    for (actual, target) in calibrate_from_sample(&rows)
+        .as_array()
+        .into_iter()
+        .zip(expected)
+    {
+        close(actual, target, 1e-10);
+    }
+}
+
+#[test]
+fn first_purchases_only_supply_the_prior_when_nobody_repeats() {
+    let rows = [10., 20., 30., 40., 50., 60.].map(|monetary_avg| ClvFeatures {
+        frequency: 0.,
+        recency: 0.,
+        age: 30.,
+        monetary_avg,
+    });
+    assert_eq!(
+        calibrate(&rows),
+        Model {
+            gamma: 17.5,
+            ..Model::default()
+        }
+    );
+}
+
+#[test]
 fn calibration_and_extreme_inputs_are_finite_and_deterministic() {
     let baseline = Model::default();
     assert_eq!(calibrate(&[]), baseline);
@@ -313,6 +370,7 @@ fn large_cohorts_calibrate_on_an_order_independent_stratified_sample() {
     let mut reversed = rows.clone();
     reversed.reverse();
     let model = calibrate_from_sample(&rows);
+    assert_eq!(calibrate(&sample), model);
     assert_eq!(calibrate_from_sample(&reversed), model);
     assert_ne!(model, Model::default());
     assert_eq!(calibration_sample(&rows[..500]).len(), 500);

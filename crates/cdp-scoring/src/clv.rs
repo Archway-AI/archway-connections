@@ -109,8 +109,12 @@ pub struct ClvScore {
     pub expected_next_order_days: Option<f64>,
 }
 
-fn log_dropout(x: f64, recency: f64, age: f64, m: Model) -> f64 {
-    m.a.ln() - (m.b + x - 1.).ln() + (m.r + x) * ((age - recency) / (m.alpha + recency)).ln_1p()
+fn dropout_intercept(x: f64, m: Model) -> f64 {
+    m.a.ln() - (m.b + x - 1.).ln()
+}
+
+fn log_time_ratio(recency: f64, age: f64, alpha: f64) -> f64 {
+    ((age - recency) / (alpha + recency)).ln_1p()
 }
 
 fn softplus(x: f64) -> f64 {
@@ -136,7 +140,8 @@ pub fn score_clv_bgnbd_batch(rows: &[ClvFeatures], model: Model) -> Vec<ClvScore
             let p_alive = if x == 0. {
                 1.
             } else {
-                (-softplus(log_dropout(x, recency, age, m))).exp()
+                (-softplus(dropout_intercept(x, m) + shape * log_time_ratio(recency, age, m.alpha)))
+                    .exp()
             };
             let observed = if monetary_avg > 0. { x } else { 0. };
             let spend = m.p * (m.gamma + observed * monetary_avg) / (m.p * observed + m.q - 1.);
@@ -314,7 +319,102 @@ pub fn calibration_sample(rows: &[ClvFeatures]) -> Vec<ClvFeatures> {
 }
 
 pub fn calibrate_from_sample(rows: &[ClvFeatures]) -> Model {
-    calibrate(&calibration_sample(rows))
+    if rows.len() <= MAX_CALIBRATION_ROWS {
+        return calibrate(rows);
+    }
+    // Sampling a larger cohort already normalizes and sorts it.
+    fit_sorted(&calibration_sample(rows))
+}
+
+struct PurchaseHistory<'a> {
+    row: &'a ClvFeatures,
+    count: usize,
+    log_rate: f64,
+    log_ratio: f64,
+}
+
+fn fit_transactions(rows: &[ClvFeatures], model: Model) -> Model {
+    let mut histories: Vec<_> = rows
+        .chunk_by(|l, r| l.frequency == r.frequency && l.age == r.age && l.recency == r.recency)
+        .map(|group| PurchaseHistory {
+            row: &group[0],
+            count: group.len(),
+            log_rate: 0.,
+            log_ratio: 0.,
+        })
+        .collect();
+    let mut previous_alpha = None;
+    optimize(model, 0..4, |m| {
+        let baseline = m.r * m.alpha.ln() - log_gamma(m.r) - log_beta(m.a, m.b);
+        let changed = previous_alpha.replace(m.alpha) != Some(m.alpha);
+        let mut sum = 0.;
+        for group in histories.chunk_by_mut(|l, r| l.row.frequency == r.row.frequency) {
+            let x = group[0].row.frequency;
+            let shape = m.r + x;
+            let common = baseline + log_gamma(shape) + log_beta(m.a, m.b + x);
+            let intercept = if x > 0. { dropout_intercept(x, m) } else { 0. };
+            for history in group {
+                if changed {
+                    let row = history.row;
+                    history.log_rate = (m.alpha + row.age).ln();
+                    if x > 0. {
+                        history.log_ratio = log_time_ratio(row.recency, row.age, m.alpha);
+                    }
+                }
+                let survived = common - shape * history.log_rate;
+                let value = survived
+                    + if x > 0. {
+                        softplus(intercept + shape * history.log_ratio)
+                    } else {
+                        0.
+                    };
+                // Multiplying by count would change rounding near the optimizer's threshold.
+                for _ in 0..history.count {
+                    sum += value;
+                }
+            }
+        }
+        sum / rows.len() as f64
+    })
+}
+
+struct SpendObservation {
+    frequency: f64,
+    log_mean: f64,
+    total: f64,
+    log_rate: f64,
+}
+
+fn fit_spend(rows: &[&ClvFeatures], model: Model) -> Model {
+    let mut spending: Vec<_> = rows
+        .iter()
+        .map(|row| SpendObservation {
+            frequency: row.frequency,
+            log_mean: row.monetary_avg.ln(),
+            total: row.monetary_avg * row.frequency,
+            log_rate: 0.,
+        })
+        .collect();
+    let mut previous_gamma = None;
+    optimize(model, 4..7, |m| {
+        let baseline = m.q * m.gamma.ln() - log_gamma(m.q);
+        let changed = previous_gamma.replace(m.gamma) != Some(m.gamma);
+        let mut sum = 0.;
+        for group in spending.chunk_by_mut(|l, r| l.frequency == r.frequency) {
+            let x = group[0].frequency;
+            let px = m.p * x;
+            let common = baseline + log_gamma(px + m.q) - log_gamma(px);
+            let log_frequency = px * x.ln();
+            for row in group {
+                if changed {
+                    row.log_rate = (m.gamma + row.total).ln();
+                }
+                sum +=
+                    common + (px - 1.) * row.log_mean + log_frequency - (px + m.q) * row.log_rate;
+            }
+        }
+        sum / spending.len() as f64
+    })
 }
 
 /// Fit the BG/NBD and Gamma-Gamma likelihoods by deterministic bounded log-space search.
@@ -322,63 +422,33 @@ pub fn calibrate_from_sample(rows: &[ClvFeatures]) -> Model {
 pub fn calibrate(rows: &[ClvFeatures]) -> Model {
     let mut rows: Vec<_> = rows.iter().map(|r| r.normalized()).collect();
     rows.sort_unstable_by(calibration_order);
-    let monetary: Vec<_> = rows
+    fit_sorted(&rows)
+}
+
+fn fit_sorted(rows: &[ClvFeatures]) -> Model {
+    let mut monetary: Vec<_> = rows
         .iter()
         .filter(|r| r.frequency > 0. && r.monetary_avg > 0.)
         .collect();
     let mut m = Model::default();
-    let prior_samples: Vec<_> = if monetary.is_empty() {
-        rows.iter().filter(|r| r.monetary_avg > 0.).collect()
-    } else {
-        monetary.clone()
-    };
-    if !prior_samples.is_empty() {
-        let mean =
-            prior_samples.iter().map(|r| r.monetary_avg).sum::<f64>() / prior_samples.len() as f64;
+    let has_repeat_spend = !monetary.is_empty();
+    if !has_repeat_spend {
+        monetary.extend(rows.iter().filter(|r| r.monetary_avg > 0.));
+    }
+    if !monetary.is_empty() {
+        let mean = monetary.iter().map(|r| r.monetary_avg).sum::<f64>() / monetary.len() as f64;
         m.gamma = mean * (m.q - 1.) / m.p;
     }
     if rows.len() >= 5 && rows.iter().filter(|r| r.frequency > 0.).count() >= 2 {
-        m = optimize(m, 0..4, |m| {
-            let baseline = m.r * m.alpha.ln() - log_gamma(m.r) - log_beta(m.a, m.b);
-            let mut sum = 0.;
-            for group in rows.chunk_by(|l, r| l.frequency == r.frequency) {
-                let x = group[0].frequency;
-                let shape = m.r + x;
-                let common = baseline + log_gamma(shape) + log_beta(m.a, m.b + x);
-                for row in group {
-                    let survived = common - shape * (m.alpha + row.age).ln();
-                    sum += survived
-                        + if x > 0. {
-                            softplus(log_dropout(x, row.recency, row.age, m))
-                        } else {
-                            0.
-                        };
-                }
-            }
-            sum / rows.len() as f64
-        });
+        m = fit_transactions(rows, m);
     }
-    if monetary.len() >= 5
+    if has_repeat_spend
+        && monetary.len() >= 5
         && monetary
             .iter()
             .any(|r| r.monetary_avg != monetary[0].monetary_avg)
     {
-        m = optimize(m, 4..7, |m| {
-            let baseline = m.q * m.gamma.ln() - log_gamma(m.q);
-            let mut sum = 0.;
-            for group in monetary.chunk_by(|l, r| l.frequency == r.frequency) {
-                let x = group[0].frequency;
-                let px = m.p * x;
-                let common = baseline + log_gamma(px + m.q) - log_gamma(px);
-                let log_frequency = px * x.ln();
-                for row in group {
-                    let mean = row.monetary_avg;
-                    sum += common + (px - 1.) * mean.ln() + log_frequency
-                        - (px + m.q) * (m.gamma + mean * x).ln();
-                }
-            }
-            sum / monetary.len() as f64
-        });
+        m = fit_spend(&monetary, m);
     }
     m
 }
@@ -386,7 +456,7 @@ pub fn calibrate(rows: &[ClvFeatures]) -> Model {
 fn optimize(
     start: Model,
     dimension: std::ops::Range<usize>,
-    likelihood: impl Fn(Model) -> f64,
+    mut likelihood: impl FnMut(Model) -> f64,
 ) -> Model {
     let mut parameters = start.as_array();
     let mut best = likelihood(start);
@@ -399,6 +469,9 @@ fn optimize(
                 for direction in [-1_f64, 1.] {
                     let mut candidate = parameters;
                     candidate[i] = (initial * (direction * step).exp()).clamp(lo, hi);
+                    if candidate[i] == initial {
+                        continue;
+                    }
                     let score = likelihood(Model::from_array(candidate));
                     if score > best + 1e-8 {
                         parameters = candidate;
