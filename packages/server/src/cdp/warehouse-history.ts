@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type pg from "pg";
-import { evaluateColumnAccess, evaluateTraitAccess } from "@archwayai/connections-cdp";
-import { withScopedClient } from "../db/client.ts";
+import { DEFAULT_COMMERCE_SCHEMA_GRAPH, evaluateColumnAccess, evaluateTraitAccess } from "@archwayai/connections-cdp";
+import { currentRlsScope, withScopedClient } from "../db/client.ts";
 import { nowOf, type Deps } from "../deps.ts";
 import { erasureHashOf } from "../lifecycle.ts";
 import { loadDataGraphSnapshot } from "./data-graph.ts";
@@ -10,7 +10,7 @@ import { loadDataGraphSnapshot } from "./data-graph.ts";
 export const WAREHOUSE_HISTORY_V1_SQL = `
   CREATE SCHEMA connections_history_v1;
   CREATE TABLE connections_history_v1.snapshots (
-    workspace_id uuid NOT NULL, observed_at timestamptz NOT NULL, graph_version integer NOT NULL,
+    workspace_id uuid NOT NULL, observed_at timestamptz NOT NULL, graph_version integer NOT NULL, graph_digest text NOT NULL,
     PRIMARY KEY (workspace_id, observed_at)
   );
   CREATE TABLE connections_history_v1.profiles (
@@ -62,6 +62,15 @@ type HistorySelection = {
   listIds?: readonly string[];
 };
 
+function historyScope(id: string) {
+  const workspaceId = id.trim().toLowerCase();
+  const scope = currentRlsScope();
+  if (scope?.kind === "workspace" && scope.workspaceId !== workspaceId) {
+    throw new Error("Warehouse history unavailable");
+  }
+  return { kind: "workspace", workspaceId } as const;
+}
+
 async function copyBatches<Row extends pg.QueryResultRow>(
   source: pg.PoolClient, query: string, params: unknown[],
   write: (rows: Row[]) => Promise<unknown>,
@@ -87,8 +96,8 @@ const profileQuery = `
 export async function syncWarehouseHistory(
   deps: Pick<Deps, "db" | "now">, target: pg.Pool, selection: HistorySelection,
 ) {
-  const workspaceId = selection.workspaceId.trim().toLowerCase();
-  const scope = { kind: "workspace", workspaceId } as const;
+  const scope = historyScope(selection.workspaceId);
+  const { workspaceId } = scope;
   const marker = (hash: string) => createHash("sha256").update(workspaceId + ":" + hash).digest("hex");
   const profileKey = (id: string) => marker(erasureHashOf("profile:" + id));
 
@@ -96,20 +105,29 @@ export async function syncWarehouseHistory(
     await warehouse.query("SELECT pg_advisory_xact_lock(hashtextextended('history:' || $1, 0))", [workspaceId]);
     const observedAt = nowOf(deps);
     const point = [workspaceId, observedAt];
-    const newer = await warehouse.query(`
-      SELECT 1 FROM connections_history_v1.snapshots WHERE workspace_id = $1 AND observed_at > $2 LIMIT 1
-    `, point);
-    if (newer.rowCount) throw new Error("Cannot backdate a current warehouse observation");
+    const { rows: [latest] } = await warehouse.query<{ observed_at: Date; graph_version: number; graph_digest: string }>(`
+      SELECT observed_at, graph_version, graph_digest FROM connections_history_v1.snapshots
+      WHERE workspace_id = $1 ORDER BY observed_at DESC LIMIT 1
+    `, [workspaceId]);
+    if (latest && latest.observed_at > observedAt) throw new Error("Cannot backdate a current warehouse observation");
 
     return withScopedClient(deps.db, scope, async source => {
-      const workspace = await source.query("SELECT 1 FROM workspaces WHERE id = $1", [workspaceId]);
-      if (!workspace.rowCount) throw new Error("Unknown warehouse workspace");
+      // Bind each version to its published policy. Derived trait readiness may vary within that version.
+      const { rows: [workspace] } = await source.query<{ digest: string }>(`
+        SELECT encode(sha256(convert_to(coalesce(g.graph_json, $2::jsonb)::text, 'UTF8')), 'hex') AS digest
+        FROM workspaces w LEFT JOIN cdp_data_graphs g ON g.workspace_id = w.id WHERE w.id = $1
+      `, [workspaceId, DEFAULT_COMMERCE_SCHEMA_GRAPH]);
+      if (!workspace) throw new Error("Unknown warehouse workspace");
       const { graph, version } = await loadDataGraphSnapshot(source, workspaceId);
+      if (latest && version < latest.graph_version) throw new Error("Warehouse Data Graph regression");
+      if (latest && version === latest.graph_version && workspace.digest !== latest.graph_digest) {
+        throw new Error("Warehouse Data Graph conflict");
+      }
       const allowed = (key: string) => {
         const verdict = evaluateColumnAccess(graph, graph.parentModel, key, "warehouse_export");
         return verdict.allowed && verdict.privacy === "approved";
       };
-      const identifiers = new Set(["profile_id", "customer_id", "external_id", "email_hash", "phone_hash", "instance_id"]);
+      const identifiers = new Set(["profile_id", "customer_id", "external_id", "email", "phone", "email_hash", "phone_hash", "instance_id"]);
       const attributes = selection.attributes.filter(key => !identifiers.has(key) && allowed(key));
       const identityKinds = (selection.identityKinds ?? []).filter(kind =>
         (kind === "customer_id" || kind === "external_id") && allowed(kind));
@@ -131,7 +149,10 @@ export async function syncWarehouseHistory(
       );
 
       await warehouse.query("DELETE FROM connections_history_v1.snapshots WHERE workspace_id = $1 AND observed_at = $2", point);
-      await warehouse.query("INSERT INTO connections_history_v1.snapshots VALUES ($1, $2, $3)", [...point, version]);
+      await warehouse.query(`
+        INSERT INTO connections_history_v1.snapshots (workspace_id, observed_at, graph_version, graph_digest)
+        VALUES ($1, $2, $3, $4)
+      `, [...point, version, workspace.digest]);
       if (allowed("profile_id")) {
         // Apply current policy to older observations too, even when the profile no longer exists.
         await warehouse.query(`
@@ -228,8 +249,10 @@ export async function syncWarehouseHistory(
   });
 }
 
-export async function readWarehouseHistory(target: pg.Pool, workspaceId: string, asOf: Date) {
-  return withScopedClient({ $client: target }, { kind: "workspace", workspaceId }, async warehouse => {
+export async function readWarehouseHistory(target: pg.Pool, id: string, asOf: Date) {
+  const scope = historyScope(id);
+  const { workspaceId } = scope;
+  return withScopedClient({ $client: target }, scope, async warehouse => {
     const point = await warehouse.query<{ observed_at: Date; graph_version: number }>(`
       SELECT observed_at, graph_version FROM connections_history_v1.snapshots
       WHERE workspace_id = $1 AND observed_at <= $2 ORDER BY observed_at DESC LIMIT 1

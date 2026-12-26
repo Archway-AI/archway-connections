@@ -1,8 +1,17 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { it } from "node:test";
+import { it, type TestContext } from "node:test";
+import { runWithWorkspaceScope } from "../src/db/client.ts";
 import { readWarehouseHistory, syncWarehouseHistory, WAREHOUSE_HISTORY_V1_SQL } from "../src/cdp/warehouse-history.ts";
-import { createTestApp, createTestDb, seedWorkspace } from "./helpers.ts";
+import { createTestApp, createTestDb, seedWorkspace, type TestApp } from "./helpers.ts";
+
+async function restoredWorkspace(t: TestContext, app: TestApp, workspaceId: string, now: () => Date) {
+  const restored = await createTestApp({ cdpEnabled: true, now });
+  t.after(() => restored.drop());
+  const workspace = await app.pool.query("SELECT * FROM workspaces WHERE id = $1", [workspaceId]);
+  await restored.pool.query("INSERT INTO workspaces SELECT * FROM jsonb_populate_record(NULL::workspaces, $1)", [workspace.rows[0]]);
+  return restored;
+}
 
 it("projects governed profile history, then purges merged IDs even on a stale backfill", async t => {
   const yesterday = new Date("2026-12-24T12:00:00Z");
@@ -72,6 +81,11 @@ it("projects governed profile history, then purges merged IDs even on a stale ba
   assert.equal(isolated?.profiles.length, 1);
   assert.notEqual(isolated.profiles[0]?.profile_key, previous.profile_key);
   assert.equal((await target.query("SELECT * FROM connections_history_v1.profiles")).rowCount, 0);
+  await runWithWorkspaceScope(south.workspaceId, async () => {
+    await assert.rejects(read(yesterday), /Warehouse history unavailable/);
+    await assert.rejects(sync(north.workspaceId), /Warehouse history unavailable/);
+    assert.deepEqual(await readWarehouseHistory(target, south.workspaceId, today), isolated);
+  });
 
   now = today;
   await post(north.slug, "cdp/profiles/merge", {
@@ -104,10 +118,11 @@ it("projects governed profile history, then purges merged IDs even on a stale ba
 
   // A pre-erasure restore has both old IDs and no tombstones. Replay it against the same warehouse.
   const lateAlias = randomUUID();
-  const stale = await createTestApp({ cdpEnabled: true, now: () => now });
-  t.after(() => stale.drop());
-  const workspace = await app.pool.query("SELECT * FROM workspaces WHERE id = $1", [north.workspaceId]);
-  await stale.pool.query("INSERT INTO workspaces SELECT * FROM jsonb_populate_record(NULL::workspaces, $1)", [workspace.rows[0]]);
+  const stale = await restoredWorkspace(t, app, north.workspaceId, () => now);
+  const path = "/admin/v1/workspaces/north/cdp/data-graph";
+  const { graph } = (await app.call("GET", path, { admin: true })).json;
+  const restoredPolicy = await stale.call("PUT", path, { admin: true, body: { graph } });
+  assert.equal(restoredPolicy.status, 200, restoredPolicy.text);
   await stale.pool.query(`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes)
     VALUES ($1, $2, '{"tier":"stale"}'), ($1, $3, '{"tier":"stale"}'), ($1, $4, '{"tier":"late"}')`,
   [north.workspaceId, survivor, absorbed, lateAlias]);
@@ -181,4 +196,60 @@ it("redacts history after Data Graph restrictions and rolls back failed multi-ba
   await sync();
   assert.deepEqual((await readWarehouseHistory(target, workspaceId, original))?.profiles, []);
   assert.deepEqual((await readWarehouseHistory(target, workspaceId, now))?.profiles, []);
+});
+
+it("rejects restored or divergent Data Graphs and blocks direct contact fields even if declared public", async t => {
+  let now = new Date("2026-12-21T12:00:00Z");
+  const app = await createTestApp({ cdpEnabled: true, now: () => now });
+  t.after(() => app.drop());
+  const warehouse = await createTestDb();
+  t.after(() => warehouse.drop());
+  const target = warehouse.runtimePool;
+  await target.query(WAREHOUSE_HISTORY_V1_SQL);
+  const { workspaceId, slug } = await seedWorkspace(app);
+  const stale = await restoredWorkspace(t, app, workspaceId, () => now);
+  const profileId = randomUUID();
+  for (const source of [app, stale]) {
+    await source.pool.query(`INSERT INTO cdp_profiles (workspace_id, profile_id, attributes, traits_cache)
+      VALUES ($1, $2, '{"tier":"gold","email":"a@example.invalid","phone":"1234567890"}',
+        '{"vip_score":5,"email":"b@example.invalid","phone":"1234567891"}')`, [workspaceId, profileId]);
+  }
+  const sync = (source: TestApp) => syncWarehouseHistory(source.deps, target, {
+    workspaceId, attributes: ["tier", "email", "phone"], traits: ["vip_score", "email", "phone"],
+  });
+  const read = (date: Date) => readWarehouseHistory(target, workspaceId, date);
+  const original = await sync(app);
+  assert.equal(original.graphVersion, 0);
+  const before = await read(original.observedAt);
+  assert.deepEqual(before?.profiles[0]?.attributes, { tier: "gold" });
+  assert.deepEqual(before?.profiles[0]?.traits, { vip_score: 5 });
+
+  const field = (name: string, valueType: string) =>
+    ({ name, valueType, sensitivity: "public", allowed_uses: ["warehouse_export"] });
+  const contact = { email: field("email", "string"), phone: field("phone", "string") };
+  const publish = async (source: TestApp, allowTier: boolean) => {
+    const graph = { parentModel: "person", models: { person: {
+      name: "person", kind: "parent", tableName: "cdp_profiles", primaryKey: "profile_id",
+      columns: { profile_id: field("profile_id", "uuid"), ...contact, ...(allowTier ? { tier: field("tier", "string") } : {}) },
+    } }, traits: contact };
+    const result = await source.call("PUT", `/admin/v1/workspaces/${slug}/cdp/data-graph`, { admin: true, body: { graph } });
+    assert.equal(result.status, 200, result.text);
+  };
+  await publish(app, false);
+  now = new Date("2026-12-22T12:00:00Z");
+  assert.equal((await sync(app)).graphVersion, 1);
+  const restricted = await read(now);
+  for (const capture of [await read(original.observedAt), restricted]) {
+    assert.deepEqual(capture?.profiles[0]?.attributes, {});
+    assert.deepEqual(capture?.profiles[0]?.traits, {});
+  }
+
+  now = new Date("2026-12-23T12:00:00Z");
+  await assert.rejects(sync(stale), /Data Graph regression/);
+  assert.deepEqual(await read(now), restricted);
+  await publish(stale, true);
+  await assert.rejects(sync(stale), /Data Graph conflict/);
+  assert.deepEqual(await read(now), restricted);
+  await sync(app);
+  assert.equal((await read(now))?.observed_at.getTime(), now.getTime());
 });
