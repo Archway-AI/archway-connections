@@ -141,9 +141,10 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
     await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(workspaceId)}, 0))`);
     const access = scoringGraphAccess((await loadDataGraph(tx.db, workspaceId, false)).graph);
     if (!access) throw new ScoreInputError("unsupported_scoring_graph");
+    // pg_timezone_names enumerates the entire catalog, even for an exact lookup.
+    const knownZone = timezone === "UTC" ? sql`true` : sql`EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = ${timezone})`;
     const clock = await tx.db.execute<{ computed_at: Date; timezone_known: boolean }>(sql`
-      SELECT clock_timestamp() AS computed_at,
-        EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = ${timezone}) AS timezone_known
+      SELECT clock_timestamp() AS computed_at, ${knownZone} AS timezone_known
     `);
     if (!clock.rows[0]!.timezone_known) throw new ScoreInputError("unknown_timezone");
     const computedAt = (deps.now?.() ?? new Date(clock.rows[0]!.computed_at)).toISOString();
@@ -166,6 +167,7 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
     if (eligibleCount > maxProfiles) throw new ScoreInputError("scoring_cohort_too_large");
     if (ambiguous) throw new ScoreInputError("ambiguous_currency");
 
+    const profileZone = access.profileTimezone ? sql`p.attributes ->> 'timezone'` : sql`NULL::text`;
     const scorer = createCohortScorer();
     const chunks: PackedChunk[] = [];
     let unconvertedRefunds = 0;
@@ -174,7 +176,7 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
     for (;;) {
       const features = await tx.db.execute<FeatureRow>(sql`
         WITH eligible AS MATERIALIZED (
-          SELECT p.profile_id, p.updated_at, p.attributes ->> 'timezone' AS profile_zone
+          SELECT p.profile_id, p.updated_at, ${profileZone} AS profile_zone
           FROM cdp_profiles p
           WHERE p.workspace_id = ${workspaceId}::uuid AND p.suppressed_at IS NULL AND p.created_at <= ${cutoff}::timestamptz
             AND p.profile_id > ${after}::uuid
@@ -182,8 +184,13 @@ export async function computeScores(deps: Deps, workspaceId: string, options?: u
           LIMIT ${chunkSize}
           FOR UPDATE OF p
         ), profiles AS MATERIALIZED (
-          SELECT p.profile_id, coalesce(CASE WHEN ${access.profileTimezone}::boolean THEN zone.name END, ${timezone}) AS zone
-          FROM eligible p LEFT JOIN pg_timezone_names zone ON zone.name = p.profile_zone
+          SELECT p.profile_id, CASE
+            WHEN p.profile_zone IS NULL THEN ${timezone}::text
+            WHEN p.profile_zone IN ('UTC', ${timezone}) THEN p.profile_zone
+            WHEN p.profile_zone IN (SELECT name FROM pg_timezone_names) THEN p.profile_zone
+            ELSE ${timezone}::text
+          END AS zone
+          FROM eligible p
         ), paid AS MATERIALIZED (
           SELECT o.profile_id, o.order_id, o.currency, o.total_minor, o.created_at
           FROM profiles p JOIN commerce_orders o USING (profile_id)

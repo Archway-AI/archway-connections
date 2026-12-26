@@ -22,7 +22,7 @@ Scoring honors the workspace Data Graph. The parent model must map `cdp_profiles
 - Events: `event_id`, `profile_id`, `event_name`, `effective_at`, `properties`.
 - Event properties: `order_id`, `refund_id`, `refund_minor`, `value_minor`, `cumulative_refund_minor`, `currency`, `presentment_currency`, `presentment_total_minor`, `channel`, `verified_human`, `is_bot`, `apple_mpp`, `is_mpp`.
 
-Scoring returns `unsupported_scoring_graph` when a graph leaves out any of these fields, blocks it, marks it `secret`, or omits `segmentation` from its allowed uses. A graph that classifies `events.properties` must register each listed property under `eventProperties`. When the parent model does not allow `timezone`, local hours use the request timezone. The built-in commerce graph allows every field.
+Scoring returns `unsupported_scoring_graph` when a graph leaves out any of these fields, blocks it, marks it `secret`, or omits `segmentation` from its allowed uses. A graph that classifies `events.properties` must register each listed property under `eventProperties`. When the parent model omits `timezone`, local hours use the request timezone. Missing or unrecognized profile zones also fall back to the request timezone. UTC and the already validated request zone need no further catalog lookup. PostgreSQL still checks other IANA names, including their daylight saving rules for each event. The built-in commerce graph allows every field.
 
 | Scores | Interpretation |
 | --- | --- |

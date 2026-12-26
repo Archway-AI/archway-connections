@@ -88,6 +88,16 @@ test("scores only the selected workspace and derives local-time affinity from hu
     assert.equal(bad.status, 400, bad.text);
     assert.deepEqual(await saved(), scores);
 
+    // The request zone is the fallback for a missing or unrecognized profile zone.
+    for (const [profileZone, hour] of [[null, 18], ["Etc/NoSuchZone", 18], ["UTC", 22], ["America/New_York", 18]] as const) {
+      await t.db.execute(sql`
+        UPDATE cdp_profiles SET attributes = ${JSON.stringify(profileZone ? { timezone: profileZone } : {})}::jsonb
+        WHERE workspace_id = ${w.workspaceId}::uuid AND profile_id = ${human}::uuid
+      `);
+      await computeScores(t.deps, w.workspaceId, { asOf, timezone: "America/New_York", chunkSize: 1 });
+      assert.equal((await saved()).find(row => row.profile_id === human)!.score.best_send_hour, hour);
+    }
+
     await t.db.execute(sql`UPDATE cdp_profiles SET suppressed_at = now() WHERE profile_id = ${human}::uuid`);
     await computeScores(t.deps, w.workspaceId, { asOf });
     assert.deepEqual((await saved()).map((row) => row.profile_id), [proxy]);
