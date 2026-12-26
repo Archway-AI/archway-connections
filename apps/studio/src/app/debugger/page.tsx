@@ -36,6 +36,7 @@ import {
   inferEventKind,
   type EventKind,
 } from "../../components/EventPayloadInspector.tsx";
+import { ListDetailSplit } from "../../components/ListDetailSplit.tsx";
 import { ConsentPill, StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import {
@@ -441,13 +442,11 @@ function DebuggerInner() {
               </button>
             </div>
             <span className="aui-num text-[0.6875rem] text-ds-muted" aria-live="polite">
-              {streaming
-                ? streamMode === "sse"
-                  ? "Live · SSE"
-                  : streamMode === "polling"
-                    ? "Live · Polling (5s)"
-                    : "Connecting…"
-                : `Updated ${formatTimestamp(lastLoadedAt)}`}
+              {!streaming
+                ? `Updated ${formatTimestamp(lastLoadedAt)}`
+                : streamMode === "connecting"
+                  ? "Connecting…"
+                  : null}
             </span>
             <Button
               variant="secondary"
@@ -467,20 +466,32 @@ function DebuggerInner() {
       </div>
 
       <TabsContent value="stream" className="m-0 min-w-0 space-y-4">
+        {eventsError ? (
+          <div
+            role="alert"
+            className="rounded-ds-sm border border-ds-danger/40 bg-ds-danger-soft px-3.5 py-2.5 text-xs text-ds-danger"
+          >
+            {eventsError}
+          </div>
+        ) : null}
+
+        <ListDetailSplit
+          toolbar={
+            <>
         <div className="flex min-w-0 flex-wrap items-center gap-3">
           <SelectField
             aria-label="Filter by source"
             value={sourceFilter}
             onValueChange={setSourceFilter}
             options={sourceOptions}
-            className="w-52"
+            className="min-w-0 flex-1 basis-40"
           />
           <Input
             value={eventNameFilter}
             onChange={(e) => setEventNameFilter(e.target.value)}
-            placeholder="Exact event name (e.g. purchase)"
+            placeholder="Exact event name"
             aria-label="Filter by exact event name"
-            className="w-56"
+            className="min-w-0 flex-1 basis-40"
           />
           <div className="relative min-w-0 flex-1 basis-56">
             <Search
@@ -490,7 +501,7 @@ function DebuggerInner() {
             <Input
               value={textFilter}
               onChange={(e) => setTextFilter(e.target.value)}
-              placeholder="Search loaded events, IDs, or masked payload text…"
+              placeholder="Search loaded events…"
               aria-label="Search loaded events"
               className="pl-8"
             />
@@ -523,35 +534,17 @@ function DebuggerInner() {
             ))}
           </div>
         </div>
-
-        {eventsError ? (
-          <div
-            role="alert"
-            className="rounded-ds-sm border border-ds-danger/40 bg-ds-danger-soft px-3.5 py-2.5 text-xs text-ds-danger"
-          >
-            {eventsError}
-          </div>
-        ) : null}
-
-        {!eventsLoading && filteredEvents.length === 0 ? (
-          <EmptyState
+            </>
+          }
+          list={
+            !eventsLoading && filteredEvents.length === 0 ? (
+              <EmptyState
             icon={<Activity className="size-5 text-ds-muted" aria-hidden="true" />}
             title="No events match these filters"
             description="Adjust the source, event name, type, or delivery filters, or press Play stream to watch new events arrive."
           />
-        ) : (
-          <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]">
-            {/* Left Pane: Event Stream */}
-            <Card className="min-w-0 overflow-hidden">
-              <CardHeader className="border-b border-ds-line py-3">
-                <div className="flex items-center justify-between gap-2">
-                  <CardTitle className="text-sm">Event stream</CardTitle>
-                  <span className="aui-num text-xs text-ds-muted">
-                    {formatCount(filteredEvents.length)} loaded
-                  </span>
-                </div>
-              </CardHeader>
-              <div className="max-h-[38rem] divide-y divide-ds-line-soft overflow-y-auto">
+            ) : (
+              <div className="divide-y divide-ds-line-soft">
                 {filteredEvents.map((ev) => {
                   const active = selectedEvent && String(selectedEvent.id) === String(ev.id);
                   const srcName = sourceMap.get(ev.source_id)?.name ?? "Source";
@@ -635,9 +628,10 @@ function DebuggerInner() {
                   );
                 })}
               </div>
-            </Card>
-
-            {selectedEvent ? (
+            )
+          }
+          detail={
+            selectedEvent ? (
               <EventPayloadInspector
                 key={selectedEvent.event_id}
                 event={selectedEvent}
@@ -649,14 +643,12 @@ function DebuggerInner() {
                 fetchEventLog={fetchEventLog}
               />
             ) : (
-              <Card className="min-w-0 overflow-hidden">
-                <CardContent className="py-12 text-center text-xs text-ds-muted">
+              <p className="px-4 py-16 text-center text-xs text-ds-muted">
                   Select an event on the left to inspect its masked payload and deliveries.
-                </CardContent>
-              </Card>
-            )}
-          </div>
-        )}
+                </p>
+            )
+          }
+        />
       </TabsContent>
 
       <TabsContent value="trace" className="m-0 space-y-5">

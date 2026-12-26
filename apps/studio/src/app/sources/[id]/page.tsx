@@ -62,6 +62,7 @@ import {
   inferEventKind,
   type EventKind,
 } from "../../../components/EventPayloadInspector.tsx";
+import { ListDetailSplit } from "../../../components/ListDetailSplit.tsx";
 import {
   destinationRouting,
   routingIncludesSource as routingHas,
@@ -1065,131 +1066,117 @@ function DebuggerTab({
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
-      {/* Toolbar: Live | Pause + Search + Event Type chips + Full Debugger link */}
-      <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-        <div
-          role="group"
-          aria-label="Live stream toggle"
-          className="inline-flex rounded-ds-sm border border-ds-line bg-ds-subtle p-0.5"
-        >
-          <button
-            type="button"
-            aria-pressed={live}
-            onClick={() => setLive(true)}
-            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
-              live
-                ? "bg-ds-card text-ds-foreground shadow-sm"
-                : "text-ds-muted hover:text-ds-foreground"
-            }`}
-          >
-            <span className="relative flex size-2" aria-hidden="true">
-              {live ? (
-                <span className="absolute inline-flex size-full animate-ping rounded-full bg-ds-success opacity-60" />
-              ) : null}
-              <span className={`relative inline-flex size-2 rounded-full ${live ? "bg-ds-success" : "bg-ds-dim"}`} />
-            </span>
-            <span>
-              {live
-                ? streamMode === "sse"
-                  ? "Live · SSE"
-                  : streamMode === "polling"
-                    ? "Live · Polling"
-                    : "Live"
-                : "Live"}
-            </span>
-          </button>
-          <button
-            type="button"
-            aria-pressed={!live}
-            onClick={() => setLive(false)}
-            className={`cursor-pointer rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
-              !live
-                ? "bg-ds-card text-ds-foreground shadow-sm"
-                : "text-ds-muted hover:text-ds-foreground"
-            }`}
-          >
-            Pause
-          </button>
-        </div>
-
-        <div className="relative min-w-0 flex-1 basis-56">
-          <Search
-            className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ds-muted"
-            aria-hidden="true"
-          />
-          <Input
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Type to search events, paths, users, or payload…"
-            aria-label="Search source events"
-            className="pl-8"
-          />
-        </div>
-
-        <Button size="sm" variant="secondary" onClick={() => void load()} disabled={loading} className="gap-1.5">
-          <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
-          <span>Refresh</span>
-        </Button>
-
-        <Link
-          href={`/debugger?source=${encodeURIComponent(source.id)}`}
-          className="inline-flex items-center gap-1 text-xs font-medium text-ds-accent hover:underline"
-        >
-          <span>Full Debugger</span>
-          <ArrowUpRight className="size-3.5" aria-hidden="true" />
-        </Link>
-      </div>
-
-      {/* Event Type Chips: All | Track | Page | Identify | Screen | Group | Order */}
-      <div role="group" aria-label="Filter by event type" className="flex min-w-0 flex-wrap items-center gap-1.5">
-        {SOURCE_DEBUGGER_KINDS.map((k) => {
-          const active = kindFilter === k;
-          return (
-            <button
-              key={k}
-              type="button"
-              aria-pressed={active}
-              onClick={() => setKindFilter(k)}
-              className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
-                active
-                  ? "border-ds-accent bg-ds-accent-soft text-ds-accent"
-                  : "border-ds-line bg-ds-card text-ds-muted hover:text-ds-foreground"
-              }`}
-            >
-              <span>{k === "all" ? "All" : EVENT_KIND_LABEL[k]}</span>
-              <span className="aui-num text-[0.6875rem]">{formatCount(kindCounts[k])}</span>
-            </button>
-          );
-        })}
-      </div>
-
       {error ? (
         <p role="alert" className="text-xs text-ds-danger">
           {error}
         </p>
       ) : null}
 
-      <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)]">
-        {/* Left Pane: Dense Segment-style Event Stream */}
-        <Card className="min-w-0 overflow-hidden">
-          <CardHeader className="border-b border-ds-line py-3">
-            <div className="flex items-center justify-between gap-2">
-              <CardTitle className="text-sm">Real-time event stream</CardTitle>
-              <span className="aui-num text-xs text-ds-muted">
-                {formatCount(filtered.length)} events
-              </span>
+      <ListDetailSplit
+        toolbar={
+          <>
+            {/* Toolbar: Live | Pause + Search + Event Type chips + Full Debugger link */}
+            <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+              <div
+                role="group"
+                aria-label="Live stream toggle"
+                className="inline-flex rounded-ds-sm border border-ds-line bg-ds-subtle p-0.5"
+              >
+                <button
+                  type="button"
+                  aria-pressed={live}
+                  onClick={() => setLive(true)}
+                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
+                    live
+                      ? "bg-ds-card text-ds-foreground shadow-sm"
+                      : "text-ds-muted hover:text-ds-foreground"
+                  }`}
+                >
+                  <span className="relative flex size-2" aria-hidden="true">
+                    {live ? (
+                      <span className="absolute inline-flex size-full animate-ping rounded-full bg-ds-success opacity-60" />
+                    ) : null}
+                    <span className={`relative inline-flex size-2 rounded-full ${live ? "bg-ds-success" : "bg-ds-dim"}`} />
+                  </span>
+                  <span>Live</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={!live}
+                  onClick={() => setLive(false)}
+                  className={`cursor-pointer rounded-ds-sm px-2.5 py-1 text-xs font-medium transition-colors ${
+                    !live
+                      ? "bg-ds-card text-ds-foreground shadow-sm"
+                      : "text-ds-muted hover:text-ds-foreground"
+                  }`}
+                >
+                  Pause
+                </button>
+              </div>
+
+              <div className="relative min-w-0 flex-1 basis-56">
+                <Search
+                  className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ds-muted"
+                  aria-hidden="true"
+                />
+                <Input
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search events…"
+                  aria-label="Search source events"
+                  className="pl-8"
+                />
+              </div>
+
+              <Button size="sm" variant="secondary" onClick={() => void load()} disabled={loading} className="gap-1.5">
+                <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
+                <span>Refresh</span>
+              </Button>
+
+              <Link
+                href={`/debugger?source=${encodeURIComponent(source.id)}`}
+                className="inline-flex items-center gap-1 text-xs font-medium text-ds-accent hover:underline"
+              >
+                <span>Full Debugger</span>
+                <ArrowUpRight className="size-3.5" aria-hidden="true" />
+              </Link>
             </div>
-          </CardHeader>
-          {events === null ? (
-            <CardContent className="py-8 text-xs text-ds-muted">Loading live events…</CardContent>
+
+            {/* Event Type Chips: All | Track | Page | Identify | Screen | Group | Order */}
+            <div role="group" aria-label="Filter by event type" className="flex min-w-0 flex-wrap items-center gap-1.5">
+              {SOURCE_DEBUGGER_KINDS.map((k) => {
+                const active = kindFilter === k;
+                return (
+                  <button
+                    key={k}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setKindFilter(k)}
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
+                      active
+                        ? "border-ds-accent bg-ds-accent-soft text-ds-accent"
+                        : "border-ds-line bg-ds-card text-ds-muted hover:text-ds-foreground"
+                    }`}
+                  >
+                    <span>{k === "all" ? "All" : EVENT_KIND_LABEL[k]}</span>
+                    <span className="aui-num text-[0.6875rem]">{formatCount(kindCounts[k])}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        }
+        list={
+          events === null ? (
+            <p className="px-3.5 py-8 text-xs text-ds-muted">Loading live events…</p>
           ) : filtered.length === 0 ? (
-            <CardContent className="py-10 text-center text-xs text-ds-muted">
+            <p className="px-3.5 py-10 text-center text-xs text-ds-muted">
               {events.length === 0
                 ? "Waiting for events to flow through this source…"
                 : "No events match your search or type filter."}
-            </CardContent>
+            </p>
           ) : (
-            <ul className="max-h-[42rem] divide-y divide-ds-line-soft overflow-y-auto">
+            <ul className="divide-y divide-ds-line-soft">
               {filtered.map((ev) => {
                 const key = String(ev.id);
                 const active = selected !== null && String(selected.id) === key;
@@ -1235,11 +1222,10 @@ function DebuggerTab({
                 );
               })}
             </ul>
-          )}
-        </Card>
-
-        {/* Right Pane: Shared Segment-grade Pretty | Raw | Violations Inspector */}
-        {selected ? (
+          )
+        }
+        detail={
+          selected ? (
           <EventPayloadInspector
             key={String(selected.id)}
             event={selected}
@@ -1251,13 +1237,12 @@ function DebuggerTab({
             fetchEventLog={fetchEventLog}
           />
         ) : (
-          <Card className="min-w-0">
-            <CardContent className="py-16 text-center text-xs text-ds-muted">
+          <p className="px-4 py-16 text-center text-xs text-ds-muted">
               Select an event on the left to inspect its Pretty call, Raw JSON, violations, and destination deliveries.
-            </CardContent>
-          </Card>
-        )}
-      </div>
+            </p>
+        )
+        }
+      />
     </div>
   );
 }
