@@ -13,6 +13,12 @@ const SafeKey = z
   .max(128)
   .refine((k) => !FORBIDDEN_KEYS.has(k), { message: "forbidden key name" });
 
+export function isJourneyCorrelationState(key: string): boolean {
+  return key === "__correlation_field" || key === "__hold_match_correlation";
+}
+
+const ContextKey = SafeKey.refine(key => !isJourneyCorrelationState(key), { message: "reserved correlation state" });
+
 export function isSafeJourneyWebhookUrl(raw: string): boolean {
   let u: URL;
   try {
@@ -81,6 +87,8 @@ export const JourneyNodeSchema = z.discriminatedUnion("type", [
   z.object({
     id: SafeKey,
     type: z.literal("hold_until"),
+    /** Only resume for an event matching this run's correlation key. Unset keeps profile-wide holds. */
+    matchCorrelationKey: z.boolean().optional(),
     branches: z.array(z.object({ eventName: z.string().min(1), alias: SafeKey.optional(), next: z.string().nullable() })).min(1).max(9),
     timeoutSec: z.number().int().min(1).max(31_536_000),
     timeoutNext: z.string().nullable(),
@@ -131,7 +139,7 @@ export const JourneyNodeSchema = z.discriminatedUnion("type", [
   z.object({
     id: SafeKey,
     type: z.literal("set_variable"),
-    key: SafeKey,
+    key: ContextKey,
     value: z.unknown(),
     next: z.string().nullable(),
   }),
@@ -139,7 +147,7 @@ export const JourneyNodeSchema = z.discriminatedUnion("type", [
     id: SafeKey,
     type: z.literal("assign_coupon"),
     poolId: z.string().min(1),
-    contextKey: SafeKey.default("coupon_code"),
+    contextKey: ContextKey.default("coupon_code"),
     next: z.string().nullable(),
   }),
   z.object({
@@ -211,9 +219,25 @@ export function journeyReentryPolicy(graph: JourneyGraph): JourneyReentryPolicy 
   return { kind: "reenter", cooldownSec: graph.reentryCooldownSeconds ?? 0 };
 }
 
+function hasCorrelatedHold(graph: JourneyGraph): boolean {
+  return graph.nodes.some(node => node.type === "hold_until" && node.matchCorrelationKey);
+}
+
+export function journeyRequiresCorrelation(graph: JourneyGraph): boolean {
+  return graph.exitRules.some(rule => rule.matchCorrelationKey) || hasCorrelatedHold(graph);
+}
+
 export function journeyEntryNode(graph: JourneyGraph): JourneyEntryNode | undefined {
   const node = graph.nodes.find((n) => n.id === graph.entryNodeId);
   return node?.type === "entry" ? node : undefined;
+}
+
+/** Pin the selected field on the run. The same value in another ID field belongs to a different entity. */
+export function journeyCorrelationContext(graph: JourneyGraph): Record<string, string> {
+  const entry = journeyEntryNode(graph);
+  return entry?.triggerKind === "event" && entry.correlationField && journeyRequiresCorrelation(graph)
+    ? { __correlation_field: entry.correlationField }
+    : {};
 }
 
 const isLeapYear = (year: number) => (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
@@ -475,7 +499,11 @@ export function simulateJourney(
   const tileArrivals = new Map<string, number>();
 
   const results: SimulationProfileResult[] = [];
+  const requiresHoldKey = hasCorrelatedHold(graph);
   for (const profile of profiles) {
+    if (requiresHoldKey && !profile.correlationKey?.trim()) {
+      throw new Error("Journey simulation requires a non-empty correlationKey when a hold uses matchCorrelationKey.");
+    }
     const events = [...(profile.futureEvents ?? [])].sort((a, b) => a.atOffsetSec - b.atOffsetSec);
     const consumedEventIndices = new Set<number>();
     const matchedEvents = new Map<string, Record<string, unknown>>();
@@ -492,11 +520,12 @@ export function simulateJourney(
     let finalStatus: SimulationProfileResult["finalStatus"] = "completed";
     let exitReason: string | undefined;
 
+    const sameCorrelation = (key?: string) => profile.correlationKey !== undefined && key?.trim() === profile.correlationKey.trim();
     const matchesExitRule = (e: { readonly eventName: string; readonly correlationKey?: string }): boolean =>
       graph.exitRules.some(
         (rule) =>
           rule.eventName === e.eventName &&
-          (!rule.matchCorrelationKey || (profile.correlationKey !== undefined && e.correlationKey === profile.correlationKey)),
+          (!rule.matchCorrelationKey || sameCorrelation(e.correlationKey)),
       );
 
     const findExitBetween = (fromSec: number, toSec: number) =>
@@ -559,7 +588,8 @@ export function simulateJourney(
               !consumedEventIndices.has(idx) &&
               e.atOffsetSec >= clockSec &&
               e.atOffsetSec <= Math.min(deadline, horizonSec) &&
-              (matchesExitRule(e) || branchNames.has(e.eventName)),
+              (matchesExitRule(e) || (branchNames.has(e.eventName) &&
+                (!node.matchCorrelationKey || sameCorrelation(e.correlationKey)))),
           );
           const hit = hitIdx >= 0 ? events[hitIdx] : undefined;
           if (hit && matchesExitRule(hit)) {
@@ -787,10 +817,10 @@ export class PostgresJourneyRunner {
     triggerPayload?: Record<string, unknown>;
   }): Promise<{ runId: string }> {
     validateJourneyGraph(params.graph);
-    const requiresCorrelation = params.graph.exitRules.some((r) => r.matchCorrelationKey);
+    const requiresCorrelation = journeyRequiresCorrelation(params.graph);
     const corr = params.correlationKey?.trim() ?? "";
     if (requiresCorrelation && !corr) {
-      throw new Error("Journey enrollment requires a non-empty correlationKey because an exit rule uses matchCorrelationKey.");
+      throw new Error("Journey enrollment requires a non-empty correlationKey when an exit rule or hold uses matchCorrelationKey.");
     }
     const runId = randomUUID();
     const nowIso = this.now().toISOString();
@@ -838,8 +868,8 @@ export class PostgresJourneyRunner {
            INSERT INTO journey_runs (
              workspace_id, run_id, journey_id, journey_version_id, profile_id,
              correlation_key, entry_seq, trigger_event_id, trigger_payload,
-             current_node_id, status, next_wake_at, created_at, updated_at
-           ) VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6, 1, $7, $8::jsonb, $9, 'waiting_time', $10::timestamptz, $10::timestamptz, $10::timestamptz)
+             current_node_id, status, next_wake_at, created_at, updated_at, context_vars
+           ) VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, $6, 1, $7, $8::jsonb, $9, 'waiting_time', $10::timestamptz, $10::timestamptz, $10::timestamptz, $13::jsonb)
            RETURNING workspace_id, run_id, profile_id
          ),
          inserted_subs AS (
@@ -864,6 +894,7 @@ export class PostgresJourneyRunner {
           nowIso,
           subEvents,
           subCorrKeys,
+          JSON.stringify(journeyCorrelationContext(params.graph)),
         ],
       );
       return { runId };

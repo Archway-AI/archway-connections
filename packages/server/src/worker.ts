@@ -20,7 +20,7 @@ import { deliveries, destinationRuntime, destinations, rateBuckets } from "./db/
 import type { LOG_OUTCOMES } from "./db/schema.ts";
 import { takeTokens } from "./ratelimit.ts";
 import { errorFacts, errorLabel, extractEventPiiNeedles, isTransient, scrubDeliveryReason } from "./safe-error.ts";
-import { hasActiveEngineSource, OBSERVATIONAL_DESTINATIONS, PAIRED_BROWSER_PURCHASE_HOLD_REASON, PURCHASE_EVENTS, storedEvent } from "./router.ts";
+import { hasActiveEngineSource, OBSERVATIONAL_DESTINATIONS, PAIRED_COMMERCE_EVENTS, pairedHoldReason, storedEvent } from "./router.ts";
 import { DEFAULT_BREAKER, evaluateRuntimeRow, markHalfOpen, recordRequest, verdictOf } from "./runtime.ts";
 import type { BreakerOptions, RuntimeRow } from "./runtime.ts";
 import { buildDryRunHttpRecord, isDestinationFenced, resolveShadowFence, sendShadowSinkSummary } from "./shadow-fence.ts";
@@ -655,6 +655,7 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
   try {
     for (const row of rows) {
       let event: ArchwayEvent = applyConsentGate(storedEvent(row.payload));
+      const originalName = event.event_name;
       const pii: (string | undefined)[] = extractEventPiiNeedles(event);
       if (transformPipeline) {
         const transformed = await runTransformPipeline(event, transformPipeline);
@@ -676,15 +677,16 @@ async function work(deps: Deps, dest: DestinationRow, adapter: AnyAdapter | unde
         }
         event = transformed.event;
       }
-      // Enforce paired-shop browser purchase deduplication for every claimed row (both pre-upgrade queued rows and post-transform renames).
-      // Preserve maybe_delivered if an earlier worker already started sending this row so a later verified event cannot overwrite it and duplicate the purchase.
-      if (row.trust < 2 && PURCHASE_EVENTS.has(event.event_name) && !OBSERVATIONAL_DESTINATIONS.has(dest.type)) {
+      // Enforce paired-shop purchase and refund deduplication for every claimed row (both pre-upgrade queued rows and post-transform renames).
+      // Preserve maybe_delivered if an earlier worker already started sending this row so a later verified event cannot overwrite it and duplicate the conversion.
+      const commerceName = PAIRED_COMMERCE_EVENTS.has(originalName) ? originalName : event.event_name;
+      if (row.trust < 2 && PAIRED_COMMERCE_EVENTS.has(commerceName) && !OBSERVATIONAL_DESTINATIONS.has(dest.type)) {
         hasActiveEngine ??= await hasActiveEngineSource(deps, dest.workspaceId);
         if (hasActiveEngine) {
           if (row.sendStartedAt) {
             early.push({ row, f: { status: "maybe_delivered", outcome: "maybe_delivered", counter: "maybe_delivered", error: "an earlier send of this event may have reached the vendor before paired-shop hold; not sent again", errorClass: "ambiguous" } });
           } else {
-            early.push({ row, f: { status: "skipped", outcome: "skipped", counter: "skipped", error: PAIRED_BROWSER_PURCHASE_HOLD_REASON } });
+            early.push({ row, f: { status: "skipped", outcome: "skipped", counter: "skipped", error: pairedHoldReason(commerceName) } });
           }
           continue;
         }

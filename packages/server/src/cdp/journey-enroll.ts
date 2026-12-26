@@ -1,6 +1,6 @@
 // Journey enrollment shared by every trigger: events (bridge), audience entries and exits (materializer) and dates (sweep).
 import { randomUUID } from "node:crypto";
-import { dateTriggerMatch, filterRowByPrivacy, journeyEntryNode, JourneyGraphSchema, journeyReentryPolicy } from "@archwayai/connections-cdp";
+import { dateTriggerMatch, filterRowByPrivacy, journeyCorrelationContext, journeyEntryNode, JourneyGraphSchema, journeyReentryPolicy, journeyRequiresCorrelation } from "@archwayai/connections-cdp";
 import type { JourneyEntryNode, JourneyGraph } from "@archwayai/connections-cdp";
 import { sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
@@ -40,7 +40,7 @@ export async function enrollJourneyRuns(
   entries: readonly JourneyEnrollment[],
   nowIso: string,
 ): Promise<string[]> {
-  const requiresCorrelation = graph.exitRules.some((rule) => rule.matchCorrelationKey);
+  const requiresCorrelation = journeyRequiresCorrelation(graph);
   const eligible = entries.filter((entry) => !requiresCorrelation || (entry.correlationKey ?? "") !== "");
   if (eligible.length === 0) return [];
   const policy = journeyReentryPolicy(graph);
@@ -86,11 +86,12 @@ export async function enrollJourneyRuns(
       inserted AS (
         INSERT INTO journey_runs (
           workspace_id, run_id, journey_id, journey_version_id, profile_id, correlation_key, entry_seq, enrollment_key,
-          trigger_event_id, trigger_payload, current_node_id, status, next_wake_at, created_at, updated_at
+          trigger_event_id, trigger_payload, current_node_id, status, next_wake_at, created_at, updated_at, context_vars
         )
         SELECT ${workspaceId}::uuid, d.run_id, ${graph.journeyId}::uuid, ${graph.versionId}::uuid, d.profile_id, d.correlation_key,
                d.entry_seq, d.enrollment_key, d.trigger_event_id, d.trigger_payload, ${graph.entryNodeId}, 'waiting_time',
-               ${nowIso}::timestamptz, ${nowIso}::timestamptz, ${nowIso}::timestamptz
+               ${nowIso}::timestamptz, ${nowIso}::timestamptz, ${nowIso}::timestamptz,
+               ${JSON.stringify(journeyCorrelationContext(graph))}::jsonb
         FROM decided d ORDER BY d.ord
         ON CONFLICT DO NOTHING
         RETURNING run_id, profile_id, correlation_key
