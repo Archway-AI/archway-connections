@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
+import { createApp } from "../src/app.ts";
+import { api, attrs, DENIED, startAttribution } from "./attribution-harness.ts";
 import { startConnectionsServer } from "../src/http-server.ts";
 import { drain } from "../src/worker.ts";
 import { createTestApp, fakeAdapter, seedWorkspace } from "./helpers.ts";
@@ -14,6 +16,43 @@ const encode = (batch: unknown[]) => JSON.stringify({ sentAt: clock.toISOString(
 const pad = (json: string, bytes: number) => json + " ".repeat(bytes - Buffer.byteLength(json));
 
 for (const [profile, bytes] of [["segment", 500_000], ["rudderstack", 4_000_000]] as const) {
+  test(profile + " records bounded withdrawals before rejecting an envelope or refusing its slot", async ctx => {
+    const { t, w } = await startAttribution();
+    ctx.after(() => t.drop());
+    const a = api(t, w);
+    const limited = await t.call("POST", "/admin/v1/workspaces/shop/sources", {
+      admin: true, body: { kind: "http", name: "limited", rate_limit_per_minute: 1 },
+    });
+    assert.equal(limited.status, 201);
+    const app = createApp({ ...t.deps, httpBatchProfiles: new Map([[w.httpSourceId, profile], [limited.json.id, profile]]) });
+    const send = async (body: unknown, key = w.writeKey) => (await app.request("/v1/b", {
+      method: "POST", headers: { authorization: "Bearer " + key }, body: JSON.stringify(body),
+    })).status;
+    const denial = (id: string) => ({
+      event_id: "denial_time_" + id, event_name: "consent_updated", identity: { instance_id: id },
+      consent: DENIED, occurred_at: "2026-12-06T10:00:00Z",
+    });
+    const cases = [
+      { sentAt: 7, batch: [denial("v1")] },
+      { sentAt: 7, batch: [...Array(100).fill(null), denial("v2")] },
+      { sentAt: 7, events: [denial("v3")], batch: [denial("ignored")] },
+      { sentAt: 7, batch: [...Array(2499).fill(null), denial("v4"), denial("ignored")] },
+      { sentAt: 7, batch: [{ ...denial("v5"), messageId: "other_id" }] },
+    ];
+    await a.postOrder("ignored", attrs("marketing", { cid: "ignored" }));
+    for (const [i, body] of cases.entries()) {
+      const id = "v" + (i + 1);
+      await a.postOrder(id, attrs("marketing", { cid: id }));
+      assert.equal((await a.shape()).length, 2);
+      assert.equal(await send(body), 400);
+      assert.deepEqual(await a.shape(), [["ignored", "marketing", { gclid: "g1" }]]);
+    }
+    await a.postOrder("capped", attrs("marketing", { cid: "capped" }));
+    assert.equal(await send({ batch: [null] }, limited.json.write_key), 400);
+    assert.equal(await send({ sentAt: 7, batch: [denial("capped")] }, limited.json.write_key), 429);
+    assert.deepEqual(await a.shape(), [["ignored", "marketing", { gclid: "g1" }]]);
+  });
+
   test(profile + " HTTP batch receipts match ordered input, stored events and worker effects", async ctx => {
     const t = await createTestApp({
       now: () => clock, adapters: { fake_analytics: fakeAdapter("fake_analytics", "analytics") },
@@ -118,3 +157,24 @@ for (const [profile, bytes] of [["segment", 500_000], ["rudderstack", 4_000_000]
     ctx.diagnostic(profile + " • 111 stored, 109 distinct worker effects, one withheld, one unknown consent. Retries delivered no duplicate.");
   });
 }
+
+
+test("native uploads on a mixed host spend no rate slot on invalid gzip or a size rejection", async ctx => {
+  const t = await createTestApp();
+  ctx.after(() => t.drop());
+  const selected = await seedWorkspace(t);
+  const app = createApp({ ...t.deps, httpBatchProfiles: new Map([[selected.httpSourceId, "segment"]]) });
+  for (const kind of ["http", "pixel"]) {
+    const native = await t.call("POST", "/admin/v1/workspaces/shop/sources", {
+      admin: true, body: { kind, name: "native-" + kind, rate_limit_per_minute: 1 },
+    });
+    assert.equal(native.status, 201);
+    const send = async (body: string, gzip = false) => (await app.request("/v1/batch", {
+      method: "POST", headers: { "x-write-key": native.json.write_key, ...(gzip ? { "content-encoding": "gzip" } : {}) }, body,
+    })).status;
+    assert.equal(await send("broken", true), 400);
+    assert.equal(await send(pad("{}", 524_289)), 413);
+    assert.equal(await send(encode([track(kind)])), 202);
+    assert.equal(await send(encode([track(kind)])), 429);
+  }
+});

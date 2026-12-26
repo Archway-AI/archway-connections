@@ -26,6 +26,7 @@ export function httpBatchProfiles(config?: ReadonlyMap<string, HttpBatchProfile>
  */
 function checkWireSizes(json: string) {
   const keys = new Set<string>();
+  let ambiguous = false;
   let depth = 0;
   let keyStart = -1;
   let expectingKey = false;
@@ -39,7 +40,7 @@ function checkWireSizes(json: string) {
       else if (ch === '"') {
         if (expectingKey) {
           const key = JSON.parse(json.slice(keyStart, i + 1)) as string;
-          if (keys.has(key)) return { error: "ambiguous_batch" } as const;
+          if (keys.has(key)) ambiguous = true;
           keys.add(key);
           batchKey = key === "batch";
           expectingKey = false;
@@ -64,12 +65,13 @@ function checkWireSizes(json: string) {
       if (depth === 1 && ch === ",") expectingKey = true;
     }
   }
+  if (ambiguous) return { error: "ambiguous_batch" } as const;
 }
 
-type Chunk = { raw: Record<string, unknown>; body: typeof BatchBody._output };
+type Envelope = { parts: Record<string, unknown>[]; rejection?: { error: string; max_events?: number } };
 type Preflight =
   | { ok: false; status: 400 | 413; body: { error: string; max_bytes?: number; max_events?: number; index?: number } }
-  | { ok: true; chunks: Chunk[] }
+  | { ok: true; envelope: Envelope }
   | { ok: true; native: unknown };
 
 export async function readProfiledBatch(
@@ -99,25 +101,42 @@ export async function readProfiledBatch(
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return invalid;
   if (!Object.hasOwn(raw, "batch")) return size > nativeBytes ? tooLarge(nativeBytes) : { ok: true, native: raw };
   if (size > limit.bytes) return tooLarge(limit.bytes);
-  if (Object.hasOwn(raw, "events") || !Array.isArray(raw.batch) || !raw.batch.length) return invalid;
-  if (raw.batch.length > limit.events) {
-    return { ok: false, status: 400, body: { error: "invalid_batch", max_events: limit.events } };
-  }
   const problem = checkWireSizes(json);
-  if (problem) return { ok: false, status: problem.error === "event_too_large" ? 413 : 400, body: problem };
-  for (const [index, event] of raw.batch.entries()) {
-    if (event && typeof event === "object" && event.messageId !== undefined
-      && event.event_id !== undefined && event.event_id !== event.messageId) {
-      return { ok: false, status: 400, body: { error: "conflicting_event_id", index } };
-    }
+  if (problem?.error === "event_too_large") return { ok: false, status: 413, body: problem };
+
+  // Preserve native readBatch precedence (events before batch) on mixed envelopes.
+  // Attribution reads at most one native chunk for these invalid shapes.
+  if (Object.hasOwn(raw, "events") || !Array.isArray(raw.batch) || !raw.batch.length) {
+    return { ok: true, envelope: { parts: [raw], rejection: invalid.body } };
   }
-  const chunks: Chunk[] = [];
-  for (let i = 0; i < raw.batch.length; i += chunkSize) {
-    const part = { batch: raw.batch.slice(i, i + chunkSize), consent: raw.consent, integrations: raw.integrations,
-      sentAt: raw.sentAt, sent_at: raw.sent_at };
+  const parts: Record<string, unknown>[] = [];
+  const count = Math.min(raw.batch.length, limit.events);
+  for (let i = 0; i < count; i += chunkSize) {
+    parts.push({
+      batch: raw.batch.slice(i, Math.min(i + chunkSize, count)), consent: raw.consent,
+      integrations: raw.integrations, sentAt: raw.sentAt, sent_at: raw.sent_at,
+    });
+  }
+  const rejection = raw.batch.length > limit.events ? { error: "invalid_batch", max_events: limit.events } : problem;
+  return { ok: true, envelope: { parts, rejection } };
+}
+
+/** Run only after recording the bounded raw messages and checking the rate slot. */
+export function validateProfiledBatch({ parts, rejection }: Envelope) {
+  if (rejection) return { ok: false, body: rejection } as const;
+  const chunks: Array<typeof BatchBody._output> = [];
+  let index = 0;
+  for (const part of parts) {
     const body = BatchBody.safeParse(part);
-    if (!body.success) return invalid;
-    chunks.push({ raw: part, body: body.data });
+    if (!body.success) return { ok: false, body: { error: "invalid_batch" } } as const;
+    for (const event of body.data.events) {
+      if (event && typeof event === "object" && "messageId" in event && "event_id" in event
+        && event.event_id !== event.messageId) {
+        return { ok: false, body: { error: "conflicting_event_id", index } } as const;
+      }
+      index++;
+    }
+    chunks.push(body.data);
   }
-  return { ok: true, chunks };
+  return { ok: true, chunks } as const;
 }

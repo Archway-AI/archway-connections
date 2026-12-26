@@ -48,7 +48,7 @@ import { SHOPIFY_PIXEL_MAX_BATCH_EVENTS, SHOPIFY_PIXEL_SOURCE_NAME } from "./sou
 import { CONNECTOR_SOURCE_KINDS, connectorProviderOfKind, isWebhookProvider, WEBHOOK_PROVIDERS, webhookAad } from "./sources/providers.ts";
 import { connectorAad } from "./sources/connector-runtime.ts";
 import { mountAdminSourceConnectorRoutes, mountSourceConnectorWebhookRoute } from "./sources/connector-routes.ts";
-import { httpBatchProfiles, readProfiledBatch, type HttpBatchProfile } from "./http-batch.ts";
+import { httpBatchProfiles, readProfiledBatch, validateProfiledBatch, type HttpBatchProfile } from "./http-batch.ts";
 import { authenticateWebhook, readWebhookBytes } from "./sources/webhook-auth.ts";
 import { mapWebhook } from "./sources/webhook-events.ts";
 import { drain } from "./worker.ts";
@@ -1398,8 +1398,7 @@ export function createApp(deps: Deps) {
       if (profile) c.set("batchProfile", profile);
     }
     const resolvedSource = source;
-    return runWithWorkspaceScope(resolvedSource.workspaceId, async () => {
-      // The slot is taken here for every route, directly after the source is found, as on main: two requests that overlap take their slots in the order in which their sources were found.
+    const takeSlot = () => runWithWorkspaceScope(resolvedSource.workspaceId, async () => {
       const gate = await sourceLimiter.take(deps.db, resolvedSource.id, resolvedSource.rateLimitPerMinute, nowOf(deps));
       if (gate.disabled) return c.json({ error: "unauthorized" }, 401);
       c.set("source", resolvedSource);
@@ -1411,15 +1410,15 @@ export function createApp(deps: Deps) {
         const limited = refused(c, gate);
         if (limited) return limited;
       }
-      if (deferred && !c.var.batchProfile) {
-        return nativeLimit(c, async () => {
-          const problem = await readCompressed(c);
-          if (problem) c.res = problem;
-          else await next();
-        });
-      }
       await next();
     });
+    if (deferred && !c.var.batchProfile) {
+      return nativeLimit(c, async () => {
+        const response = await readCompressed(c) ?? await takeSlot();
+        if (response) c.res = response;
+      });
+    }
+    return takeSlot();
   });
   const trustProxy = deps.trustProxy === true;
   const enginePreAuthLimiter = new MemoryRateLimiter();
@@ -1503,17 +1502,19 @@ export function createApp(deps: Deps) {
       if (encoding && encoding !== "identity" && encoding !== "gzip") return c.json({ error: "unsupported_encoding" }, 415);
       const upload = await readProfiledBatch(c.req.raw, c.var.batchProfile, encoding === "gzip", MAX_BODY_BYTES, MAX_BATCH_EVENTS);
       if (!upload.ok) return c.json(upload.body, upload.status);
-      if ("chunks" in upload) {
+      if ("envelope" in upload) {
         const reqMeta = meta(c);
         if (reqMeta.origin !== undefined && !deps.collectorOrigins?.includes(reqMeta.origin)) return c.json({ error: "forbidden" }, 403);
-        for (const chunk of upload.chunks) await attribute(c, () => readBatch(chunk.raw), reqMeta);
+        for (const part of upload.envelope.parts) await attribute(c, () => readBatch(part), reqMeta);
         const limited = admit(c);
         if (limited) return limited;
+        const validated = validateProfiledBatch(upload.envelope);
+        if (!validated.ok) return c.json(validated.body, 400);
 
         const stored: Awaited<ReturnType<typeof ingestRaw>> = [];
         type GuardDrop = ReturnType<typeof filterWithIngressGuard>["dropped"][number];
         const results: Array<GuardDrop | typeof stored[number]> = [];
-        for (const { body } of upload.chunks) {
+        for (const body of validated.chunks) {
           const { kept, dropped, droppedAt } = filterWithIngressGuard(c.var.source, body.events, reqMeta);
           const saved = kept.length
             ? await ingestRaw(deps, c.var.source, kept, { ...reqMeta, sentAt: body.sentAt }, body.consent, c.var.preloadedPlan)

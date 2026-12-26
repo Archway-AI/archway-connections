@@ -49,6 +49,8 @@ Only header-authenticated `POST /v1/batch` and `POST /v1/b` requests carrying a 
 
 Archway uses decimal byte limits and caps both profiles at 2,500 items to bound server work. The per-event count uses the original UTF-8 JSON value, including escapes and internal whitespace. HTTP 413 applies to the whole request when any byte limit fails. Invalid envelopes, conflicting `event_id` and `messageId`, or excess items return 400. Avoid duplicate keys. For every retry, preserve each message ID and payload.
 
+An authenticated, size-valid batch still records order attribution refusals before a 400 or 429. This protects a linked order when a denial arrives in a malformed envelope. The reader handles the first 2,500 items of a profiled batch, or the first 100 native items when both `events` and `batch` are present. Send remaining items in a corrected request.
+
 The request consumes a single source rate-limit slot. Archway checks all sizes before ingest and processes up to 100 events per transaction in input order. Earlier chunks may commit if a later chunk encounters a database outage. Retry with the original IDs and reconcile each result. The response uses Archway's ordered receipts. HTTP 202 can contain duplicates, consent restrictions, guard drops and individual rejections. These profiles do not emulate vendor success codes, ingestion policies, hosted throughput or destination delivery.
 
 ### Browser
