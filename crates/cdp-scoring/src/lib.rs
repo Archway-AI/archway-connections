@@ -350,7 +350,8 @@ impl CohortBuilder {
 
 impl Cohort {
     pub fn score(&self, rows: &[ProfileFeatures]) -> Vec<ProfileScore> {
-        let clv = score_clv_bgnbd_batch(&rows.iter().map(|r| r.clv).collect::<Vec<_>>(), self.model);
+        let clv =
+            score_clv_bgnbd_batch(&rows.iter().map(|r| r.clv).collect::<Vec<_>>(), self.model);
         let engagement =
             score_engagement_sunset_batch(&rows.iter().map(|r| r.engagement).collect::<Vec<_>>());
         let send = score_send_time_affinity_batch(
@@ -372,7 +373,10 @@ impl Cohort {
 }
 
 /// Scores one batch as a whole cohort: the single-chunk case of `CohortBuilder` and `Cohort`.
-pub fn score_profiles(rows: &[ProfileFeatures], model: Option<Model>) -> (Model, Vec<ProfileScore>) {
+pub fn score_profiles(
+    rows: &[ProfileFeatures],
+    model: Option<Model>,
+) -> (Model, Vec<ProfileScore>) {
     let mut builder = CohortBuilder::default();
     builder.push(rows);
     let cohort = builder.finish(model);

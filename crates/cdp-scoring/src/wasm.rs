@@ -300,7 +300,8 @@ pub extern "C" fn compute_holdout_lift_v2() -> *const f64 {
         c.map_or(f64::NAN, |x| x.theta),
         c.map_or(f64::NAN, |x| x.variance_reduction_pct),
         c.map_or(f64::NAN, |x| x.adjusted_lift),
-        c.and_then(|x| x.adjusted_relative_lift_pct).unwrap_or(f64::NAN),
+        c.and_then(|x| x.adjusted_relative_lift_pct)
+            .unwrap_or(f64::NAN),
         c.map_or(f64::NAN, |x| x.adjusted_ci95.0),
         c.map_or(f64::NAN, |x| x.adjusted_ci95.1),
         c.and_then(|x| x.adjusted_t).unwrap_or(f64::NAN),
