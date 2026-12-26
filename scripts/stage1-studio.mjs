@@ -501,18 +501,22 @@ async function warehouse(t, page, fixture, web) {
   await change("update warehouse_profiles set first_name = 'Revoke before delivery' where user_id = 'wh-1'");
   const queued = await sync("Run changes", "run");
   assert.equal(queued.queued_for_test, 1);
-  await change("update warehouse_profiles set consent_scope = case user_id when 'wh-1' then 'denied' when 'wh-2' then 'analytics' else null end where user_id in ('wh-1','wh-2','wh-3')");
+  await change(`update warehouse_profiles set first_name = repeat('x', 101),
+    consent_scope = case user_id when 'wh-1' then 'denied' when 'wh-2' then 'analytics' else null end
+    where user_id in ('wh-1','wh-2','wh-3')`);
   advance(16);
   await page.clock.setSystemTime(deps.now());
   const scheduled = await runDueRetlSyncs(deps);
   assert.equal(scheduled.executed, 1);
   await drain();
+  assert.equal(requests.length, before + 3, "An invalid optional name must not undo a consent withdrawal");
   const holds = await db.pool.query(
     "select count(*) from deliveries d join destinations dst on dst.id = d.destination_id where d.status = 'blocked_consent' and dst.credential_ref = 'test_klaviyo'",
   );
   assert.equal(Number(holds.rows[0].count), 4);
   assert.equal(scheduled.results[0].held_by_consent, 3);
-  assert.equal(requests.length, before + 3);
+  assert.equal(scheduled.results[0].events_rejected, 0);
+  t.diagnostic("All three non-marketing decisions applied despite invalid names. No pending profile reached the receiver.");
   await page.reload();
   await click(page, "Pause sync");
   await sync("Confirm pause", "pause");
