@@ -827,7 +827,7 @@ describe("CRM direct object actions", () => {
     const upsert = await run({ ...spec, sync_mode: "upsert" });
     assert.deepEqual(upsert.outcomes.map((o) => [o.status, o.reason]), [["ok", undefined], ["blocked", "consent"], ["blocked", "consent"]]);
     assert.equal(requests[0]!.headers.authorization, "Klaviyo-API-Key vendor-token-123");
-    assert.equal(requests[0]!.headers.revision, "2025-01-15");
+    assert.equal(requests[0]!.headers.revision, "2026-10-15");
     assert.deepEqual(JSON.parse(requests[0]!.body), { data: { type: "profile", attributes: { email: "ada@example.com", properties: { plan: "pro" } } } });
     const insert = await run({ ...spec, sync_mode: "insert_only" }, [people[0]!]);
     assert.deepEqual(insert.outcomes.map((o) => [o.status, o.reason]), [["skipped", "exists"]]);
@@ -838,6 +838,95 @@ describe("CRM direct object actions", () => {
       [{ ...people[0]!, is_deleted: "true", consent: "denied" }]);
     assert.deepEqual(removal.outcomes.map((o) => [o.op, o.status]), [["delete", "ok"]]);
     assert.equal(vendor.klaviyo.size, 0);
+  });
+
+  it("previews a mirror deletion, then reinserts the same key with a new mapping after removal", async () => {
+    vendor.reset();
+    requests.length = 0;
+    const row = people[0]!;
+    const spec = {
+      target: "klaviyo_profile", sync_mode: "mirror_delete", match_key: { source_column: "email", target_field: "email" },
+      field_mappings: [{ source_column: "plan", target_field: "properties.plan" }], consent: { column: "consent" },
+      delete_behavior: { flag_column: "is_deleted", mode: "delete" },
+    };
+    const remapped = { ...spec, field_mappings: [{ source_column: "plan", target_field: "properties.tier" }] };
+    const removed = { ...row, consent: "denied", is_deleted: true };
+    const preview = async (config: typeof spec, input: Record<string, unknown>) => {
+      const before = requests.length;
+      const plan = await run(config, [input], true);
+      assert.equal(requests.length, before);
+      assert.equal(plan.totals.planned, 1);
+      return plan.outcomes[0]!;
+    };
+    const original = await preview(spec, row);
+    assert.equal(original.op, "upsert");
+    assert.deepEqual(original.fields, ["email", "properties.plan"]);
+    await run(spec, [row]);
+    const removal = await preview(spec, removed);
+    assert.equal(removal.op, "delete");
+    assert.deepEqual(removal.fields, []);
+    assert.equal(removal.match_hash, original.match_hash);
+    assert.equal(vendor.klaviyo.size, 1);
+    const submission = await run(spec, [removed]);
+    assert.equal(submission.outcomes[0]!.reason, "deletion_requested");
+    assert.deepEqual(JSON.parse(requests[1]!.body).data.attributes.profile.data.attributes, { email: row.email });
+    assert.equal(vendor.klaviyo.size, 0);
+    const inserted = await preview(remapped, row);
+    assert.equal(inserted.match_hash, original.match_hash);
+    assert.deepEqual(inserted.fields, ["email", "properties.tier"]);
+    assert.equal((await run(remapped, [{ ...row, consent: "denied" }])).totals.blocked, 1);
+    await run(remapped, [row]);
+    assert.deepEqual(sent(), ["POST /api/profile-import/", "POST /api/data-privacy-deletion-jobs/", "POST /api/profile-import/"]);
+    assert.deepEqual([...vendor.klaviyo.values()].map((p) => p.properties), [{ email: row.email, properties: { tier: row.plan } }]);
+  });
+
+  it("refuses ambiguous mirror flags and unsupported deletions before dispatching any row", async () => {
+    requests.length = 0;
+    const spec = {
+      target: "klaviyo_profile", sync_mode: "mirror_delete", match_key: { source_column: "email", target_field: "email" },
+      consent: { column: "consent" }, delete_behavior: { flag_column: "is_deleted", mode: "delete" },
+    };
+    const invalid = (error: unknown) => error instanceof ObjectActionError && error.code === "invalid_spec";
+    for (const dryRun of [true, false]) {
+      for (const flag of [undefined, null, "maybe", 2, ["true"]]) {
+        await assert.rejects(run(spec, [people[0]!, { ...people[1]!, is_deleted: flag }], dryRun), invalid);
+      }
+      const opposite = { ...people[0]!, email: people[0]!.email.toUpperCase(), is_deleted: true };
+      await assert.rejects(run(spec, [people[0]!, opposite], dryRun), invalid);
+      await assert.rejects(run(spec, [opposite, people[0]!], dryRun), invalid);
+      for (const override of [
+        { sync_mode: "upsert" }, { target: "klaviyo_event" },
+        { match_key: { source_column: "external_id", target_field: "external_id" } },
+      ]) {
+        await assert.rejects(run({ ...spec, ...override }, [{ ...people[0]!, is_deleted: true }], dryRun), invalid);
+      }
+    }
+    assert.equal(requests.length, 0);
+  });
+
+  it("never patches the first Klaviyo profile in an ambiguous, paginated or malformed lookup", async () => {
+    const match = { type: "profile", id: "01K1234" };
+    for (const [body, reason] of [
+      [{ data: [match, { ...match, id: "01K5678" }] }, "ambiguous_match"],
+      [{ data: [match], links: { next: "next-page" } }, "ambiguous_match"],
+      [{ data: [null] }, "unreadable_response"],
+      [{ data: [{ ...match, type: "event" }] }, "unreadable_response"],
+      [{}, "unreadable_response"],
+    ] as const) {
+      const methods: string[] = [];
+      const report = await runObjectActions({
+        graph: crmGraph, rows: [people[0]!],
+        spec: { model: "crm_contacts", target: "klaviyo_profile", sync_mode: "update_only",
+          match_key: { source_column: "email", target_field: "email" }, consent: { column: "consent" } },
+        runtime: runtime({ fetch: async (_url, options) => {
+          methods.push(options!.method!);
+          return Response.json(body);
+        } }),
+      });
+      assert.deepEqual(methods, ["GET"]);
+      assert.equal(report.outcomes[0]!.status, reason === "ambiguous_match" ? "rejected" : "retry");
+      assert.equal(report.outcomes[0]!.reason, reason);
+    }
   });
 
   it("dry_run plans every record without one request and never echoes raw values", async () => {

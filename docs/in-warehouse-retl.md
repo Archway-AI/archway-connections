@@ -74,7 +74,9 @@ Vendor notes:
 
 - HubSpot upserts with `batch/upsert` and an `idProperty`. That property must be unique on the HubSpot side, which `email` is for contacts. `mirror_delete` archives.
 - Salesforce upserts through sObject Collections, by an External ID field. Match values are escaped in SOQL. `mirror_delete` deletes.
-- Klaviyo uses `profile-import` for upserts and `data-privacy-deletion-jobs` for `mirror_delete`. A target field of the form `properties.<name>` maps to a custom property.
+- Klaviyo uses the destination adapter’s revision and `profile-import` for upserts. A target field of the form `properties.<name>` maps to a custom property. Update-only requires exactly one matching profile. Multiple matches and a next page both stop the update.
+- Every `mirror_delete` row needs an explicit flag. True, 1, t, yes and y request removal. False, 0, f, no and n request upsert. Missing or ambiguous flags stop the whole batch before dispatch. Conflicting operations on the same eligible key also stop the batch. A missing row in a snapshot never requests deletion on its own.
+- Klaviyo mirror removal requests [permanent profile deletion](https://developers.klaviyo.com/en/reference/request_profile_deletion) by email or phone number. An external ID is invalid for this operation. An `ok` result with `deletion_requested` records submission only. Verify completion separately before considering reinsertion, which requires fresh marketing permission. Use list membership operations to remove someone from a list while keeping the profile.
 
 ## Admin routes
 
