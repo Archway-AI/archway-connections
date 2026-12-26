@@ -8,6 +8,7 @@ import { MAX_IMPORT_BYTES, parseSegmentImport } from "../../lib/segment-import.t
 import { StudioApiError } from "../../lib/studio-client.ts";
 import type { SourceRecord } from "../../lib/types.ts";
 import { Field, TextArea } from "../audiences/write-ui.tsx";
+import { WorkspaceReview } from "./WorkspaceReview.tsx";
 
 const example = `{
   "schema_version": "1",
@@ -354,6 +355,7 @@ export default function MigrationPage() {
         </CardContent>
       </Card>
       {canWrite && selected && sources && <MigrationPanel key={selected} sourceId={selected} />}
+      <WorkspaceReview />
     </div>
   );
 }
