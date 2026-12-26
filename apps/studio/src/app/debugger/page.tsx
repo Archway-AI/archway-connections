@@ -123,7 +123,7 @@ function FilterChip({
         active
           ? "border-ds-accent bg-ds-accent-soft text-ds-accent"
           : "border-ds-line bg-ds-card text-ds-muted hover:text-ds-foreground"
-      } ${count === 0 && !active ? "max-xl:hidden" : ""}`}
+      } ${count === 0 && !active && label !== "All" ? "max-xl:hidden" : ""}`}
     >
       <span>{label}</span>
       <span className="aui-num text-[0.6875rem]">{formatCount(count)}</span>

@@ -1157,7 +1157,7 @@ function DebuggerTab({
                       active
                         ? "border-ds-accent bg-ds-accent-soft text-ds-accent"
                         : "border-ds-line bg-ds-card text-ds-muted hover:text-ds-foreground"
-                    } ${kindCounts[k] === 0 && !active ? "max-xl:hidden" : ""}`}
+                    } ${kindCounts[k] === 0 && !active && k !== "all" ? "max-xl:hidden" : ""}`}
                   >
                     <span>{k === "all" ? "All" : EVENT_KIND_LABEL[k]}</span>
                     <span className="aui-num text-[0.6875rem]">{formatCount(kindCounts[k])}</span>
