@@ -361,7 +361,7 @@ function SourceWorkspace() {
           />
         </TabsContent>
 
-        <TabsContent value="settings" className="m-0">
+        <TabsContent value="settings" className="m-0 max-w-6xl">
           <SettingsTab
             source={source}
             schemas={schemas}
