@@ -53,7 +53,11 @@ The Node package uses the bundled WASM with a TypeScript fallback if the module 
 
 ## Reproduce a scoring comparison
 
-Each Rust batch constructs a 1,024-point integration grid per repeat frequency. It skips only weights that round to zero and evaluates the integral once per distinct pair of frequency and exact age. Blocks of eight grid points group independent logarithms and exponentials together. Both horizons still accumulate in grid order, including any partial block. Recency and spend still apply to individual rows. A cohort with many repeated ages benefits more than a cohort with a unique frequency per row. The score writer also decodes each profile's JSON once for both the trait rows and profile cache.
+Each Rust batch constructs a 1,024-point integration grid per repeat frequency. It skips only weights that round to zero and evaluates the integral once per distinct pair of frequency and exact age. Blocks of eight grid points group independent logarithms and exponentials together. Both horizons still accumulate in grid order, including any partial block. Recency and spend still apply to individual rows.
+
+When a cohort spans pages, Wasm keeps up to 2,048 forecast pairs between pages. Each key combines normalized repeat frequency and exact age. A full cache keeps its entries and computes any additional pairs as needed. Starting a new calibration clears the entries. Single-page scoring bypasses the cache. Expect the largest benefit when the same ages and frequencies recur across pages. Compare whole-day and fractional ages in separate runs to measure how much reuse your inputs support.
+
+The score writer also decodes each profile's JSON once for both the trait rows and profile cache.
 
 Use three independent source trees with their own frozen dependency installs. Keep the pre-change build intact, use this checkout as the candidate and make a disposable copy of the candidate with just `packages/cdp/wasm/archway_cdp_scoring.wasm` moved outside the tree. From the candidate, set `TEST_DATABASE_ADMIN_URL` to a disposable PostgreSQL database at `127.0.0.1` with database name `postgres`. Run `node scripts/scoring-benchmark.mjs /path/to/original /path/to/fallback`.
 
