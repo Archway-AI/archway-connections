@@ -14,6 +14,8 @@ import {
 import { runWorkerOnce } from "../packages/server/src/worker.ts";
 import { sealWarehouseConnection } from "../packages/server/src/warehouses/connections.ts";
 import { createTestApp, createTestDb } from "../packages/server/test/helpers.ts";
+import { startReceiver } from "./stage1-receiver.mjs";
+import { verifyReadback } from "./stage1-readback.mjs";
 
 const host = "127.0.0.1";
 const studioDir = new URL("../apps/studio/", import.meta.url);
@@ -159,12 +161,19 @@ async function warehouseFixture(cleanup) {
   return { db, config, origin, bigqueryRows };
 }
 
-// Test-only transport. Exercise each adapter's wire encoder with an in-memory
-// fetch function. An accidentally live destination must fail before encoding.
-function vendorFixture() {
+// Segment stays in memory. Every Klaviyo request goes to the same ephemeral
+// HTTP receiver, including GETs made independently of the delivery worker.
+async function vendorFixture(cleanup) {
+  const receiver = await startReceiver(cleanup);
   const requests = [];
-  let nextStatus;
+  const checkpoints = [];
   const errors = [];
+  const loopback = (input, init) => {
+    const url = new URL(input);
+    assert.equal(url.origin, "https://a.klaviyo.com");
+    assert.ok(url.pathname.startsWith("/api/"));
+    return fetch(receiver.origin + url.pathname + url.search, { ...init, redirect: "error" });
+  };
   const capture = async (url, init) => {
     const path = new Map([
       ["https://api.segment.io/v1/batch", "segment"],
@@ -176,11 +185,10 @@ function vendorFixture() {
       throw new Error("Unexpected adapter request");
     }
     const headers = new Headers(init.headers);
-    const status = nextStatus ?? ({ segment: 200, profile: 201, event: 202 })[path];
-    nextStatus = undefined;
+    const response = path === "segment" ? Response.json({}) : await loopback(url, init);
     const body = JSON.parse(init.body);
-    requests.push({ path, status, body, revision: headers.get("revision"), contentType: headers.get("content-type") });
-    return new Response(status === 202 ? null : JSON.stringify(status >= 400 ? { errors: [{ title: "Unavailable" }] } : {}), { status });
+    requests.push({ path, status: response.status, body, revision: headers.get("revision"), contentType: headers.get("content-type") });
+    return response;
   };
   const record = adapter => ({
     ...adapter,
@@ -194,7 +202,13 @@ function vendorFixture() {
     },
   });
   return {
-    requests, errors, unavailableOnce() { nextStatus = 503; },
+    requests, errors, checkpoints, failOnce: receiver.failOnce,
+    async check(step, profiles, absent) {
+      const counts = await verifyReadback({
+        accountId: "Fixture1", apiKey: "fixture-only", profiles, absent, fetch: loopback,
+      });
+      checkpoints.push({ step, ...counts, confirmedAbsent: absent.length });
+    },
     adapters: { klaviyo: record(klaviyoAdapter), segment: record(segmentAdapter) },
   };
 }
@@ -205,7 +219,7 @@ export async function startFixture(cleanup) {
     "Set TEST_DATABASE_ADMIN_URL to a disposable PostgreSQL cluster at 127.0.0.1");
   assert.equal(process.env.TEST_DB_PREFIX, undefined);
   const warehouse = await warehouseFixture(cleanup);
-  const vendor = vendorFixture();
+  const vendor = await vendorFixture(cleanup);
   let offset = 0;
   const db = await createTestApp({
     adapters: vendor.adapters, now: () => new Date(Date.now() + offset),

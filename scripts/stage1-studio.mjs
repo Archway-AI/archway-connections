@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
@@ -79,10 +80,10 @@ test("Stage 1 in Studio", { timeout: 240_000 }, async t => {
     const source = await createWebsite(page, fixture.appOrigin);
     t.diagnostic("OIDC login, test Pixel creation and reopen passed");
     await screenshot(page, "01-source");
-    await website(t, page, browser, source, fixture);
-    await warehouse(t, page, fixture);
+    const websiteProfile = await website(t, page, browser, source, fixture);
+    await warehouse(t, page, fixture, websiteProfile);
     assert.deepEqual(errors, []);
-    if (output) await writeReceipts(fixture.vendor.requests);
+    if (output) await writeReceipts(fixture.vendor);
   } catch (err) {
     const path = new URL(page.url()).pathname;
     const headings = await page.locator("h1,h2,[role=alert]").allTextContents();
@@ -155,6 +156,7 @@ async function website(t, page, browser, source, fixture) {
   await visible(page, "Klaviyo owns test delivery");
   await drain();
   assert.equal(requests.length, beforeSwitch);
+  await vendor.check("Switch without backfill", [], ["web-1", "web-2"]);
   t.diagnostic("5 mappings reopened, 3 enabled, 2 disabled, 1 duplicate, 3 pending prevented cutover. Segment alone accepted 3 before the switch.");
   await shop.identify("web-1", "shopper@example.test");
   await drain();
@@ -165,12 +167,24 @@ async function website(t, page, browser, source, fixture) {
   assert.equal(profile.attributes.email, "shopper@example.test");
   assert.ok(!("subscriptions" in profile.attributes));
 
+  // Compare receipt timestamps to the source ledger, independent of the wire encoder.
+  async function expectedEvent(eventId, metric, properties) {
+    const { rows } = await db.pool.query("select occurred_at from events where event_id = $1", [eventId]);
+    assert.equal(rows.length, 1);
+    return { metric, properties, timestamp: Math.floor(new Date(rows[0].occurred_at).getTime() / 1000) };
+  }
+  const web = { externalId: "web-1", events: [] };
+  await vendor.check("Identify", [web], ["web-2"]);
   const added = await shop.track("product_added");
-  vendor.unavailableOnce();
+  vendor.failOnce("after");
   await drain();
   const failure = requests.at(-1);
   assert.equal(failure.status, 503);
   assert.equal(failure.body.data.attributes.unique_id, added.eventId);
+  web.events.push(await expectedEvent(added.eventId, "Product Added", {
+    AddedItemProductID: "sku-17", AddedItemProductName: "Canvas tote", AddedItemPrice: 24,
+  }));
+  await vendor.check("Stored before 503", [web], ["web-2"]);
   const open = await migrate("Preview rollback", "preview");
   assert.equal(open.result.unsettled, 1);
   await visible(page, "Return to Segment");
@@ -180,7 +194,11 @@ async function website(t, page, browser, source, fixture) {
   await drain();
   assert.equal(requests.at(-1).status, 202);
   assert.deepEqual(requests.at(-1).body, failure.body);
-  await shop.track("product_view");
+  await vendor.check("Retry without a duplicate", [web], ["web-2"]);
+  const viewed = await shop.track("product_view");
+  web.events.push(await expectedEvent(viewed.eventId, "Product Viewed", {
+    ProductID: "sku-17", ProductName: "Canvas tote", Price: 24,
+  }));
   await shop.track("checkout_started");
   await shop.track("purchase_observed");
   await drain();
@@ -199,10 +217,11 @@ async function website(t, page, browser, source, fixture) {
   }
   assert.deepEqual(direct.filter(r => r.status === 202).map(r => r.body.data.attributes.metric.data.attributes.name),
     ["Product Added", "Product Viewed"]);
-  t.diagnostic("One profile without subscription changes. Two metrics accepted. 503 retry kept the full body and unique_id. Disabled actions stayed silent.");
+  await vendor.check("Two enabled metrics", [web], ["web-2"]);
+  t.diagnostic("Loopback GET confirmed one stored event before and after a 503 retry. Both metrics matched the source time, item and price.");
 
   const revoked = await shop.track("product_view");
-  vendor.unavailableOnce();
+  vendor.failOnce("before");
   await drain();
   assert.equal(requests.at(-1).status, 503);
   const beforeWithdrawal = requests.length;
@@ -226,6 +245,7 @@ async function website(t, page, browser, source, fixture) {
   await screenshot(page, "04-replay");
   await drain();
   assert.equal(requests.length, beforeWithdrawal);
+  await vendor.check("Withdrawal and failed-only replay", [web], ["web-2"]);
   t.diagnostic("Unknown and denied never tracked. Withdrawal stopped one pending event and one retry. Failed-only replay requeued zero.");
 
   await page.goto(appOrigin + "/migration");
@@ -249,11 +269,13 @@ async function website(t, page, browser, source, fixture) {
   assert.equal(requests.length, beforeWithdrawal + 1);
   assert.equal(requests.at(-1).path, "segment");
   assert.equal(requests.at(-1).body.batch.length, 1);
+  await vendor.check("Return to Segment", [web], ["web-2"]);
   t.diagnostic("Rolled back on a mobile viewport. Segment alone accepted the next new profile and no history was replayed.");
+  return web;
 }
 
 
-async function warehouse(t, page, fixture) {
+async function warehouse(t, page, fixture, web) {
   const { db, vendor, drain, advance, deps } = fixture;
   const { db: warehouse, bigqueryRows } = fixture.warehouse;
   const { requests } = vendor;
@@ -283,6 +305,8 @@ async function warehouse(t, page, fixture) {
   assert.equal(same.events_emitted, 0);
   await drain();
   assert.equal(requests.length, before);
+  const silent = Array.from({ length: 99 }, (_, index) => "wh-" + (index + 2));
+  await vendor.check("Silent warehouse baseline", [], ["wh-1", ...silent]);
   t.diagnostic("PostgreSQL changed after preview. Stale start refused. Re-reviewed 100 rows, 100 durable keys, repeat emitted zero.");
 
   await change("update warehouse_profiles set first_name = 'Updated' where user_id = 'wh-1'");
@@ -297,6 +321,9 @@ async function warehouse(t, page, fixture) {
   assert.ok(changed.every(r => r.path === "profile" && r.status === 201 && !("subscriptions" in r.body.data.attributes)));
   assert.deepEqual(changed.map(r => r.body.data.attributes.external_id).sort(), ["wh-1", "wh-101"]);
   assert.deepEqual(changed.map(r => r.body.data.attributes.first_name).sort(), ["New", "Updated"]);
+  const updated = { externalId: "wh-1", firstName: "Updated", events: [] };
+  const added = { externalId: "wh-101", firstName: "New", events: [] };
+  await vendor.check("Warehouse delta", [updated, added], ["wh-2", "wh-3"]);
   assert.equal(await stateCount(), 101);
   t.diagnostic("Pause refused while pending. One new and one changed profile yielded exactly two profile requests, with zero subscription writes.");
 
@@ -310,14 +337,18 @@ async function warehouse(t, page, fixture) {
   await visible(page, "101 rows scanned · 2 queued for test · 0 held by consent");
   assert.equal(await page.getByText("Latest changes").count(), 0);
   assert.equal(await stateCount(), 101);
+  await vendor.check("Unchanged after query failure", [updated, added], ["wh-2", "wh-3"]);
   await screenshot(page, "07-query-failure");
   await change("alter table unavailable rename to warehouse_profiles");
   const recovered = await sync("Retry changes", "run");
   assert.equal(recovered.events_accepted, 1);
   await drain();
   assert.equal(requests.length, before + 3);
+  assert.equal(requests.at(-1).status, 200);
   assert.equal(requests.at(-1).body.data.attributes.first_name, "Recovered");
   assert.equal((await sync("Run changes", "run")).events_emitted, 0);
+  added.firstName = "Recovered";
+  await vendor.check("Warehouse recovery and repeat", [updated, added], ["wh-2", "wh-3"]);
   t.diagnostic("Query failure cleared stale totals and retained the checkpoint. Repair emitted the outstanding change exactly once.");
 
   await change("update warehouse_profiles set first_name = 'Revoke before delivery' where user_id = 'wh-1'");
@@ -348,6 +379,7 @@ async function warehouse(t, page, fixture) {
   await page.reload();
   await visible(page, "Paused. Production routing is unchanged.");
   await screenshot(page, "08-warehouse-paused");
+  await vendor.check("Withdrawal and pause", [updated, added], ["wh-2", "wh-3"]);
   t.diagnostic("15-minute schedule ran once. Denied, analytics-only and unknown held. Withdrawal also stopped a previously queued profile. Pause survived reload and the next schedule did no work.");
 
   await click(page, "New Klaviyo sync");
@@ -376,12 +408,17 @@ async function warehouse(t, page, fixture) {
   assert.equal((await db.pool.query("select count(*) from destinations where not test_mode")).rows[0].count, "0");
   assert.equal((await db.pool.query("select count(*) from sources where environment != 'test'")).rows[0].count, "0");
   assert.equal((await db.pool.query("select count(*) from destinations where enabled and type = 'segment'")).rows[0].count, "1");
+  await vendor.check("Both warehouse schedules paused", [
+    web, updated, added, { externalId: "bq-1", firstName: "Changed", events: [] },
+  ], ["web-2", "wh-2", "wh-3"]);
+  await vendor.check("Other baseline rows still absent", [], silent);
+  t.diagnostic("Independent loopback readback matched four profiles, two events and all excluded identities.");
   t.diagnostic("Loopback BigQuery driver saved a silent baseline, accepted one updated profile and paused. Every destination remained test-only.");
 }
 
 
 // No URLs, provider headers, raw identifiers, tokens or event properties in retained evidence.
-async function writeReceipts(requests) {
+async function writeReceipts({ requests, checkpoints }) {
   const effects = new Map();
   const receipts = requests.flatMap(({ path, body, status, revision }) => {
     const items = path === "segment" ? body.batch : [body.data.attributes];
@@ -389,11 +426,14 @@ async function writeReceipts(requests) {
       const key = item.messageId ?? item.unique_id;
       if (key && !effects.has(key)) effects.set(key, effects.size + 1);
       return {
-        transport: "in-memory", path, status, revision,
+        transport: path === "segment" ? "in-memory" : "loopback-http", path, status, revision,
         action: path === "segment" ? item.event ?? item.type : item.metric?.data.attributes.name ?? "Update profile",
         ...(key && { occurrence: effects.get(key) }),
       };
     });
   });
   await writeFile(resolve(output, "receipts.json"), JSON.stringify(receipts, null, 2) + "\n");
+  // This synthetic namespace keeps a separate account check tied to one completed rehearsal.
+  const readback = { transport: "loopback-http", liveProvider: false, run: Date.now() + "-" + randomUUID(), checkpoints };
+  await writeFile(resolve(output, "readback.json"), JSON.stringify(readback, null, 2) + "\n");
 }
