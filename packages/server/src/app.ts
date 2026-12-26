@@ -2598,11 +2598,12 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!w) return c.json({ error: "not_found" }, 404);
     const q = c.req.query();
     if (q.destination_id && !UUID_RE.test(q.destination_id)) return c.json({ error: "invalid_query", detail: "destination_id must be a UUID" }, 400);
+    if (q.event_row_id !== undefined && !UUID_RE.test(q.event_row_id)) return c.json({ error: "invalid_query", detail: "event_row_id must be a UUID" }, 400);
     const beforeId = parseQueryInt(q.before_id, { min: 1, max: Number.MAX_SAFE_INTEGER });
     if (!beforeId.ok) return c.json({ error: "invalid_query", detail: "before_id must be a positive integer" }, 400);
     const limit = parseQueryInt(q.limit, { min: 1, max: 500 });
     if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 500" }, 400);
-    return c.json(await listLog(deps, w.id, { destinationId: q.destination_id, status: q.status, eventId: q.event_id, beforeId: beforeId.value, limit: limit.value }));
+    return c.json(await listLog(deps, w.id, { eventRowId: q.event_row_id, destinationId: q.destination_id, status: q.status, eventId: q.event_id, beforeId: beforeId.value, limit: limit.value }));
   });
   admin.get("/workspaces/:ws/events", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));

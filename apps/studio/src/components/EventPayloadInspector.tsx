@@ -243,7 +243,7 @@ export interface EventPayloadInspectorProps {
   readonly violations?: readonly TrackingViolationRecord[] | undefined;
   readonly onTraceOrder?: ((orderId: string) => void) | undefined;
   readonly onViewInSchema?: ((eventName: string) => void) | undefined;
-  readonly fetchEventLog?: ((eventId: string) => Promise<readonly DeliveryLogEntry[]>) | undefined;
+  readonly fetchEventLog?: ((rowId: string) => Promise<readonly DeliveryLogEntry[]>) | undefined;
 }
 
 export function EventPayloadInspector({
@@ -288,9 +288,9 @@ export function EventPayloadInspector({
     const next = !logOpen;
     setLogOpen(next);
     if (!next || !fetchEventLog) return;
-    if (log.status === "loading" || log.status === "loaded") return;
+    if (log.status === "loading") return;
     setLog({ status: "loading" });
-    fetchEventLog(event.event_id).then(
+    fetchEventLog(String(event.id)).then(
       (entries) => setLog({ status: "loaded", entries }),
       (err: unknown) =>
         setLog({
@@ -429,6 +429,24 @@ export function EventPayloadInspector({
             <dd className="aui-num mt-0.5 font-medium text-ds-foreground">
               {formatDebuggerTimestamp(event.occurred_at)}
             </dd>
+          </div>
+          <div>
+            <dt className="text-[0.6875rem] text-ds-muted">Consent origin</dt>
+            <dd>{event.consent_stated === undefined ? "Unknown" : event.consent_stated ? "Explicit" : "Source default"}</dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="text-[0.6875rem] text-ds-muted">Stored protocol</dt>
+            <dd className="aui-mono break-all">{nonEmptyString(event.payload.protocol_version) ?? "Unknown"}</dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="text-[0.6875rem] text-ds-muted">Producer build</dt>
+            <dd className="aui-mono break-all">{nonEmptyString(event.payload.build) ?? "Unknown"}</dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="text-[0.6875rem] text-ds-muted">Message routing</dt>
+            <dd className="break-words">{isPlainObject(event.payload.integrations)
+              ? Object.entries(event.payload.integrations).map(([key, enabled]) => key + (enabled ? " on" : " off")).join(", ") || "Defaults"
+              : "Defaults"}</dd>
           </div>
         </dl>
 

@@ -59,7 +59,7 @@ export async function listEvents(deps: Deps, workspaceId: string, q: { sourceId?
     const rows = await deps.db.select().from(events).where(where).orderBy(desc(events.receivedAt), desc(events.id)).limit(limit);
     const ds = rows.length ? await deps.db.select().from(deliveries).where(inArray(deliveries.eventRowId, rows.map((r) => r.id))) : [];
     return rows.map((r) => ({
-      id: r.id, event_id: r.eventId, event_name: r.eventName, source_id: r.sourceId, occurred_at: r.occurredAt, received_at: r.receivedAt, consent_scope: r.consentScope, payload: maskEvent(r.payload),
+      id: r.id, event_id: r.eventId, event_name: r.eventName, source_id: r.sourceId, occurred_at: r.occurredAt, received_at: r.receivedAt, consent_scope: r.consentScope, consent_stated: r.consentStated, payload: maskEvent(r.payload),
       deliveries: ds.filter((d) => d.eventRowId === r.id && (!q.destinationId || d.destinationId === q.destinationId)).map((d) => ({ destination_id: d.destinationId, status: d.status, attempts: d.attempts, last_error: d.lastError })),
     }));
   });
@@ -97,6 +97,7 @@ export async function listEventsSince(
       occurred_at: r.occurredAt,
       received_at: r.receivedAt,
       consent_scope: r.consentScope,
+      consent_stated: r.consentStated,
       payload: maskEvent(r.payload),
       deliveries: ds
         .filter((d) => d.eventRowId === r.id && (!q.destinationId || d.destinationId === q.destinationId))
@@ -211,11 +212,13 @@ export async function sourceMetrics(deps: Deps, workspaceId: string, sourceId: s
   });
 }
 
-export async function listLog(deps: Deps, workspaceId: string, q: { destinationId?: string; status?: string; eventId?: string; beforeId?: number; limit?: number }) {
+export async function listLog(deps: Deps, workspaceId: string, q: { destinationId?: string; status?: string; eventId?: string; eventRowId?: string; beforeId?: number; limit?: number }) {
   return runWithWorkspaceScope(workspaceId, async () => {
     const limit = Math.min(Math.max(q.limit ?? 100, 1), 500);
     const rows = await deps.db.select().from(deliveryLog).where(and(
       eq(deliveryLog.workspaceId, workspaceId), q.destinationId ? eq(deliveryLog.destinationId, q.destinationId) : undefined,
+      q.eventRowId ? inArray(deliveryLog.deliveryId, deps.db.select({ id: deliveries.id }).from(deliveries)
+        .where(and(eq(deliveries.workspaceId, workspaceId), eq(deliveries.eventRowId, q.eventRowId)))) : undefined,
       q.status ? sql`${deliveryLog.outcome} = ${q.status}` : undefined, q.eventId ? eq(deliveryLog.eventId, q.eventId) : undefined, q.beforeId ? lt(deliveryLog.id, q.beforeId) : undefined,
     )).orderBy(desc(deliveryLog.id)).limit(limit);
     return { entries: rows, next_before_id: rows.length === limit ? rows.at(-1)!.id : null };

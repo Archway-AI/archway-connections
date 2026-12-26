@@ -122,6 +122,7 @@ export interface EventRecord {
   readonly occurred_at: string;
   readonly received_at: string;
   readonly consent_scope: string;
+  readonly consent_stated?: boolean;
   readonly payload: Record<string, unknown>;
   readonly deliveries: readonly EventDeliveryOutcome[];
 }

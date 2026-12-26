@@ -1013,17 +1013,18 @@ function DebuggerTab({
   const violationsByEventId = useMemo(() => {
     const map = new Map<string, TrackingViolationRecord[]>();
     for (const v of violations) {
+      if (v.source_id !== source.id) continue;
       const arr = map.get(v.event_id);
       if (arr) arr.push(v);
       else map.set(v.event_id, [v]);
     }
     return map;
-  }, [violations]);
+  }, [violations, source.id]);
 
   const fetchEventLog = useCallback(
-    async (eventId: string): Promise<readonly DeliveryLogEntry[]> => {
+    async (rowId: string): Promise<readonly DeliveryLogEntry[]> => {
       const res = await fetchJson<DeliveryLogResponse>(
-        `/api/studio/log?event_id=${encodeURIComponent(eventId)}&limit=30`,
+        `/api/studio/log?event_row_id=${encodeURIComponent(rowId)}&limit=30`,
       );
       return res.entries ?? [];
     },

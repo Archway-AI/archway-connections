@@ -72,7 +72,7 @@ const EVENT_KIND_FILTERS: readonly ("all" | EventKind)[] = [
   "order",
 ];
 
-type DeliveryFilterKey = "all" | "delivered" | "failed" | "blocked_consent" | "no_routes";
+type DeliveryFilterKey = "all" | "delivered" | "uncertain" | "failed" | "blocked_consent" | "no_routes";
 
 const DELIVERY_FILTERS: ReadonlyArray<{
   readonly key: DeliveryFilterKey;
@@ -84,7 +84,12 @@ const DELIVERY_FILTERS: ReadonlyArray<{
     key: "delivered",
     label: "Delivered",
     matches: (ev) =>
-      ev.deliveries.some((d) => d.status === "delivered" || d.status === "maybe_delivered"),
+      ev.deliveries.some((d) => d.status === "delivered"),
+  },
+  {
+    key: "uncertain",
+    label: "Uncertain",
+    matches: (ev) => ev.deliveries.some((d) => d.status === "maybe_delivered"),
   },
   {
     key: "failed",
@@ -268,17 +273,18 @@ function DebuggerInner() {
   const violationsByEventId = useMemo(() => {
     const map = new Map<string, TrackingViolationRecord[]>();
     for (const v of violations) {
-      const list = map.get(v.event_id);
+      const key = v.source_id + ":" + v.event_id;
+      const list = map.get(key);
       if (list) list.push(v);
-      else map.set(v.event_id, [v]);
+      else map.set(key, [v]);
     }
     return map;
   }, [violations]);
 
   const fetchEventLog = useCallback(
-    async (eventId: string): Promise<readonly DeliveryLogEntry[]> => {
+    async (rowId: string): Promise<readonly DeliveryLogEntry[]> => {
       const res = await fetchJson<DeliveryLogResponse>(
-        `/api/studio/log?event_id=${encodeURIComponent(eventId)}&limit=30`,
+        `/api/studio/log?event_row_id=${encodeURIComponent(rowId)}&limit=30`,
       );
       return res.entries ?? [];
     },
@@ -556,15 +562,16 @@ function DebuggerInner() {
                   const active = selectedEvent && String(selectedEvent.id) === String(ev.id);
                   const srcName = sourceMap.get(ev.source_id)?.name ?? "Source";
                   const deliveredCount = ev.deliveries.filter(
-                    (d) => d.status === "delivered" || d.status === "maybe_delivered",
+                    (d) => d.status === "delivered",
                   ).length;
+                  const uncertainCount = ev.deliveries.filter((d) => d.status === "maybe_delivered").length;
                   const failedCount = ev.deliveries.filter(
                     (d) => d.status === "dead" || d.status === "dropped" || d.status === "failed",
                   ).length;
                   const blockedCount = ev.deliveries.filter(
                     (d) => d.status === "blocked_consent",
                   ).length;
-                  const violationCount = violationsByEventId.get(ev.event_id)?.length ?? 0;
+                  const violationCount = violationsByEventId.get(ev.source_id + ":" + ev.event_id)?.length ?? 0;
                   const kind = inferEventKind(ev);
                   return (
                     <button
@@ -616,6 +623,7 @@ function DebuggerInner() {
                               <span className="aui-num">{deliveredCount}</span>&nbsp;sent
                             </Badge>
                           ) : null}
+                          {uncertainCount > 0 ? <Badge tone="warn">{formatCount(uncertainCount)} uncertain</Badge> : null}
                           {failedCount > 0 ? (
                             <Badge tone="err">
                               <span className="aui-num">{failedCount}</span>&nbsp;failed
@@ -639,12 +647,12 @@ function DebuggerInner() {
 
             {selectedEvent ? (
               <EventPayloadInspector
-                key={selectedEvent.event_id}
+                key={String(selectedEvent.id)}
                 event={selectedEvent}
                 sourceName={sourceMap.get(selectedEvent.source_id)?.name ?? selectedEvent.source_id}
                 sourceKind={sourceMap.get(selectedEvent.source_id)?.kind}
                 destinationMap={destinationMap}
-                violations={violationsByEventId.get(selectedEvent.event_id)}
+                violations={violationsByEventId.get(selectedEvent.source_id + ":" + selectedEvent.event_id)}
                 onTraceOrder={handleTraceOrder}
                 fetchEventLog={fetchEventLog}
               />
