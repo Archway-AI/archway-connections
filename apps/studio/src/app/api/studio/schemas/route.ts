@@ -7,6 +7,7 @@ import {
 import type {
   EngineRejectionRecord,
   ErasureRecord,
+  QuarantineReview,
   TrackingPlanRecord,
   TrackingViolationRecord,
 } from "../../../../lib/types.ts";
@@ -19,7 +20,7 @@ export async function GET(request: Request): Promise<Response> {
     return studioErrorResponse(auth.error, auth.status);
   }
 
-  const [plansRes, violationsRes, rejectionsRes, erasuresRes] = await Promise.all([
+  const [plansRes, violationsRes, rejectionsRes, erasuresRes, reviewRes] = await Promise.all([
     fetchConnectionsBackendJson<{ readonly tracking_plans?: readonly TrackingPlanRecord[] }>(
       auth,
       "/tracking-plans",
@@ -33,6 +34,9 @@ export async function GET(request: Request): Promise<Response> {
       query: { limit: "100" },
     }),
     fetchConnectionsBackendJson<readonly ErasureRecord[]>(auth, "/erasures"),
+    fetchConnectionsBackendJson<QuarantineReview>(auth, "/tracking-plans/violations", {
+      query: { limit: "100", review: "open" },
+    }),
   ]);
 
   for (const res of [plansRes, violationsRes, rejectionsRes, erasuresRes]) {
@@ -43,6 +47,7 @@ export async function GET(request: Request): Promise<Response> {
 
   return studioJsonResponse(
     {
+      quarantine: reviewRes.ok && typeof reviewRes.data.open_events === "number" ? reviewRes.data : null,
       tracking_plans: plansRes.ok ? (plansRes.data.tracking_plans ?? []) : [],
       violations: violationsRes.ok ? (violationsRes.data.violations ?? []) : [],
       engine_rejections: rejectionsRes.ok && Array.isArray(rejectionsRes.data) ? rejectionsRes.data : [],

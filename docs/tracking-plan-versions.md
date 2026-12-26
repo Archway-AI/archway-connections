@@ -88,3 +88,29 @@ The numeric revision tracks changes to the entire plan. Each named version
 remains immutable within its plan row. Keep that row when rolling back.
 A versioned plan can hold up to 20 versions and 100 bindings within 64 KiB
 including expanded defaults.
+
+## Investigate a quarantine
+
+In Studio, expand the tracking plan under Schemas and Governance to see each
+source, version, enforcement mode and the full rules. Edit a versioned plan in
+Raw rules JSON. Give bindings the exact source name without surrounding spaces.
+Keep the existing labels when introducing a new version.
+
+Contract violations shows the count of distinct open events across the workspace
+and up to 100 recent rule failures. A single event can violate multiple rules.
+Expand the identifier to compare its fingerprint. Custom names and IDs are
+redacted. Older failures without a plan revision stay in history only.
+
+Correct the input at the original source. Resubmit the same ID and event name
+under the same plan revision, or rerun a warehouse sync after fixing its row.
+The server closes the matching review only after accepting the correction.
+A delayed invalid copy remains blocked. Changing the plan leaves earlier
+reviews in history and does not certify those inputs. The review log follows
+the workspace's violation retention policy. Delivery still requires consent.
+
+When an alert notifier is configured, workers group open violations by
+workspace, source and plan revision. A rejected notification can retry on
+the next evaluation. If a worker exits, another can reclaim the batch after
+20 minutes. A receiver that accepted a request before the worker lost its
+acknowledgment may see a duplicate. No quarantined payload is sent or stored
+for replay by this feature.

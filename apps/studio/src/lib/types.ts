@@ -419,15 +419,21 @@ export interface IdrResponse {
   readonly conflicts: readonly IdrConflict[];
 }
 
+interface PlanEvents {
+  readonly allow_unlisted_events?: boolean | undefined;
+  readonly events?: Readonly<Record<string, unknown>> | undefined;
+}
+
 export interface TrackingPlanRecord {
   readonly id: string;
   readonly workspace_id: string;
   readonly name: string;
   readonly status: string;
   readonly enforcement_mode: string;
-  readonly rules: {
-    readonly allow_unlisted_events?: boolean | undefined;
-    readonly events?: Readonly<Record<string, unknown>> | undefined;
+  readonly rules: PlanEvents & {
+    readonly versions?: Readonly<Record<string, PlanEvents>>;
+    readonly sources?: readonly { readonly name: string; readonly version: string; readonly enforcement_mode: string }[];
+    readonly [key: string]: unknown;
   };
   readonly version: number;
   readonly created_at: string;
@@ -435,6 +441,8 @@ export interface TrackingPlanRecord {
 }
 
 export interface TrackingViolationRecord {
+  readonly plan_version?: number | null;
+  readonly resolved_at?: string | null;
   readonly id: string | number;
   readonly source_id: string | null;
   readonly plan_id: string | null;
@@ -471,7 +479,13 @@ export interface ErasureRecord {
   readonly completed_at: string | null;
 }
 
+export interface QuarantineReview {
+  readonly open_events: number;
+  readonly violations: readonly TrackingViolationRecord[];
+}
+
 export interface SchemasResponse {
+  readonly quarantine?: QuarantineReview | null;
   readonly tracking_plans: readonly TrackingPlanRecord[];
   readonly violations: readonly TrackingViolationRecord[];
   readonly engine_rejections: readonly EngineRejectionRecord[];

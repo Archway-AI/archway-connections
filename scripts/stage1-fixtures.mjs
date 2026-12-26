@@ -111,11 +111,16 @@ async function consoleFixture(cleanup, appOrigin, workspaceId, otherWorkspaceId)
 }
 
 async function startStudio(cleanup, env, port) {
-  const child = spawn(process.execPath, [
+  const standalone = process.env.STUDIO_STANDALONE === "1";
+  const cwd = standalone ? new URL(".next/standalone/apps/studio/", studioDir) : studioDir;
+  const child = spawn(process.execPath, standalone ? ["server.js"] : [
     studioRequire.resolve("next/dist/bin/next"), "dev", "--hostname", host, "--port", String(port),
   ], {
-    cwd: fileURLToPath(studioDir), stdio: ["ignore", "pipe", "pipe"],
-    env: { ...env, PATH: process.env.PATH, HOME: process.env.HOME, NEXT_TELEMETRY_DISABLED: "1" },
+    cwd: fileURLToPath(cwd), stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...env, PATH: process.env.PATH, HOME: process.env.HOME, NEXT_TELEMETRY_DISABLED: "1",
+      ...(standalone ? { HOSTNAME: host, PORT: String(port), NODE_ENV: "production" } : {}),
+    },
   });
   // Never forward Next request logs. The callback URL carries an ephemeral code.
   child.stdout.resume();
