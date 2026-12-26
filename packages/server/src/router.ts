@@ -20,7 +20,15 @@ import { scrubDeliveryReason } from "./safe-error.ts";
 /** Raw observational sinks that mirror incoming telemetry rather than counting conversions/revenue. */
 export const OBSERVATIONAL_DESTINATIONS = new Set(["webhook", "clickhouse"]);
 export const PURCHASE_EVENTS = new Set(["purchase", "purchase_observed", "order_completed"]);
+export const PAIRED_COMMERCE_EVENTS = new Set([...PURCHASE_EVENTS, "refund", "order_refunded"]);
+export const PAIRED_BROWSER_REFUND_HOLD_REASON = "paired shop: browser refund observation held for context; awaiting verified commerce refund";
 export const PAIRED_BROWSER_PURCHASE_HOLD_REASON = "paired shop: browser purchase observation held for context; awaiting verified commerce purchase";
+
+export const isCommerceObservation = (row: Pick<EventRow, "trust" | "eventName">): boolean =>
+  row.trust < 2 && PAIRED_COMMERCE_EVENTS.has(row.eventName);
+
+export const pairedHoldReason = (eventName: string) =>
+  PURCHASE_EVENTS.has(eventName) ? PAIRED_BROWSER_PURCHASE_HOLD_REASON : PAIRED_BROWSER_REFUND_HOLD_REASON;
 
 /** True when this workspace has an active signed commerce engine source (paired-shop mode). */
 export async function hasActiveEngineSource(deps: Deps, workspaceId: string): Promise<boolean> {
@@ -145,14 +153,14 @@ function finalizePlannedDecision(
     finalDecision = { kind: "blocked_consent", category, scope: withdrawn, withdrawn: true };
   }
   if (finalDecision.kind === "pending" && pairedShop && !OBSERVATIONAL_DESTINATIONS.has(dest.type)) {
-    finalDecision = { kind: "skipped", reason: PAIRED_BROWSER_PURCHASE_HOLD_REASON };
+    finalDecision = { kind: "skipped", reason: pairedHoldReason(event.event_name) };
   }
   if (finalDecision.kind === "filtered") return { decision: finalDecision };
   const status = STATUS_FOR[finalDecision.kind];
   const matchInputs = finalDecision.kind === "pending" ? finalDecision.matchInputs : null;
   const orderingKey = finalDecision.kind === "pending" && adapter.ordering === "person" ? (personKeysList[0] ?? personKeys(event)[0] ?? null) : null;
   const reason = finalDecision.kind === "skipped"
-    ? (finalDecision.reason === PAIRED_BROWSER_PURCHASE_HOLD_REASON
+    ? (finalDecision.reason === pairedHoldReason(event.event_name)
       ? finalDecision.reason
       : scrubDeliveryReason(finalDecision.reason, event))
     : finalDecision.kind === "blocked_consent"
@@ -349,8 +357,7 @@ export async function routeToDestination(deps: Deps, dest: DestinationRow, row: 
     const now = nowOf(deps);
     const event = storedEvent(row.payload);
     const withdrawn = opts.withdrawn === undefined ? await withdrawalFor(deps, row.workspaceId, row.personKeys, row.occurredAt) : opts.withdrawn;
-    const isBrowserPurchase = row.trust < 2 && PURCHASE_EVENTS.has(row.eventName);
-    const pairedShop = isBrowserPurchase && !OBSERVATIONAL_DESTINATIONS.has(dest.type)
+    const pairedShop = isCommerceObservation(row) && !OBSERVATIONAL_DESTINATIONS.has(dest.type)
       ? opts.pairedShop ?? await hasActiveEngineSource(deps, row.workspaceId)
       : false;
     const { decision, delivery } = planDelivery(adapter, dest, row, event, now, withdrawn, pairedShop);
@@ -411,7 +418,7 @@ export async function routeEvent(deps: Deps, row: EventRow, known?: DestinationR
     const withdrawn = opts.withdrawn === undefined
       ? await withdrawalFor(deps, row.workspaceId, row.personKeys, row.occurredAt) ?? null
       : opts.withdrawn;
-    const pairedShop = row.trust < 2 && PURCHASE_EVENTS.has(row.eventName) ? opts.pairedShop ?? await hasActiveEngineSource(deps, row.workspaceId) : undefined;
+    const pairedShop = isCommerceObservation(row) ? opts.pairedShop ?? await hasActiveEngineSource(deps, row.workspaceId) : undefined;
     return (await routeEvents(deps, [{ row, withdrawn, pairedShop }], dests, opts))[0]!;
   };
   return currentRlsScope() ? run() : runWithWorkspaceScope(row.workspaceId, run);

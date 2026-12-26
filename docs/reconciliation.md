@@ -28,6 +28,19 @@ GET /admin/v1/workspaces/:ws/reconciliation?days=30&currency=USD
 
 A paired shop that saw a $24 browser purchase, a $25 verified purchase, and refunds of $5 and $7 shows $25 gross, $12 refunded and $13 net. The drift is -$1. If Meta and GA4 both held the browser purchase, two duplicates were prevented, worth $48.
 
+### Keep post-purchase messages specific to an order
+
+On a shop paired with a signed commerce engine, browser purchases and refunds remain observations. They can reach the raw webhook and ClickHouse sinks. They cannot create CDP audience membership, change journeys or queue a conversion at an ad or analytics destination. The worker checks pairing again before dispatch. Standalone shops keep their existing browser tracking. Give public clients a `pixel` key and keep `http` credentials on the server.
+
+For a purchase journey, use `correlationField: "order_id"` on the entry node. Choose how a refund should change the next message.
+
+- To stop a pending upsell for the returned order, add `{ "eventName": "refund", "matchCorrelationKey": true, "reason": "refund" }` to `exitRules`. A separate refund journey can schedule the replacement message with the same order key.
+- To choose a different reminder within a run, set `matchCorrelationKey: true` on its `hold_until` node and give `refund` a branch. Only a refund on the matching order can resume this hold. An exit rule for the same event takes precedence. Other orders continue toward their own deadlines.
+
+New runs with a correlated hold or exit use the entry's `correlationField` for matching. If that field is set, the entry event needs a nonempty string in that field. For example, a matching `cart_id` cannot stand in for `order_id`. Runs without a named field and runs enrolled before this change retain the checkout, cart and order ID lookup. Use a nonempty `correlationKey` on the preview profile and each matching future event. By default holds listen across the profile.
+
+A refund trigger also matches a partial refund. A return request without a settled refund requires its own event and must not reduce verified revenue.
+
 ### Destinations
 
 There is one entry for each enabled destination.

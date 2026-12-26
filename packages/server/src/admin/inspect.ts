@@ -5,7 +5,7 @@ import { matchesCommerceId } from "../db/commerce.ts";
 import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import { deliveries, deliveryLog, destinations, engineRejections, events, sources } from "../db/schema.ts";
-import { hasActiveEngineSource, PAIRED_BROWSER_PURCHASE_HOLD_REASON } from "../router.ts";
+import { hasActiveEngineSource, PAIRED_BROWSER_PURCHASE_HOLD_REASON, PAIRED_BROWSER_REFUND_HOLD_REASON } from "../router.ts";
 
 export const maskEmail = (e: string): string => { const [u, d] = e.split("@"); return d ? `${u!.slice(0, 1)}***@${d}` : "***"; };
 export const maskPhone = (p: string): string => `***${p.replace(/\D/g, "").slice(-2)}`;
@@ -369,6 +369,7 @@ const TRACE_SAFE_CURRENCY_RE = /^[A-Z]{3}$/;
 
 const STATIC_SAFE_DELIVERY_ERRORS = new Set<string>([
   PAIRED_BROWSER_PURCHASE_HOLD_REASON,
+  PAIRED_BROWSER_REFUND_HOLD_REASON,
   "invalid destination config",
   "invalid destination transform config",
   "consent withdrawn",

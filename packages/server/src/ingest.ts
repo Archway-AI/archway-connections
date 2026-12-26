@@ -20,7 +20,7 @@ import { aliasPreviousPersonKeys, prepareBatchCdpProjection, projectEventsToCdpA
 import { SHOPIFY_PIXEL_SOURCE_NAME, SHOPIFY_SHELL_SOURCE_NAME } from "./sources/shopify-source-names.ts";
 import { orderRef, orderRefs, SHOPIFY_ORDER_PIXEL_MAX_GAP_MS } from "./sources/shopify-order-refs.ts";
 import { isShopifyAppSource, pixelRefusal, restrictShopifyAppEvent } from "./sources/shopify-source-privacy.ts";
-import { hasActiveEngineSource, planBatchDeliveries, routeEvent, storedEvent } from "./router.ts";
+import { hasActiveEngineSource, isCommerceObservation, planBatchDeliveries, PURCHASE_EVENTS, routeEvent, storedEvent } from "./router.ts";
 import type { DestinationRow, EventRow, EventToPlan, RouteDecision } from "./router.ts";
 import { enforceTrackingPlan } from "./contracts/enforce.ts";
 import type { BlockedContract, TrackingPlan } from "./contracts/enforce.ts";
@@ -34,7 +34,6 @@ import { triggerRealtimeAfterIngest } from "./cdp/realtime-evaluator.ts";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TIMELY_BROWSER_BEFORE_MS = 24 * 3600_000;
 const TIMELY_BROWSER_AFTER_MS = 5 * 60_000;
-const PURCHASE_EVENTS = new Set(["purchase", "purchase_observed", "order_completed"]);
 
 /** The public Shopify app's sources are stored and routed as on an install without the CDP, unless `shopifyAppProfiles` is set. */
 const withProfileScope = (tx: Deps, source: SourceRow): Deps =>
@@ -456,7 +455,7 @@ async function finishEvent(
     : item.legacyPhoneKeys.length
       ? await withdrawalFor(tx, row.workspaceId, [...row.personKeys, ...item.legacyPhoneKeys], row.occurredAt) ?? null
       : undefined;
-  const pairedShop = isBrowserPurchase(row) ? (preloadedPairedShop ?? await hasActiveEngineSource(tx, row.workspaceId)) : undefined;
+  const pairedShop = isCommerceObservation(row) ? (preloadedPairedShop ?? await hasActiveEngineSource(tx, row.workspaceId)) : undefined;
   const routed = await routeEvent(tx, row, dests, { withdrawn, pairedShop });
   if (!skipCdpProjection) {
     await projectEventToCdpAndJourneys(tx, row, { revocationKeys: item.revocationKeys, withdrawn, batch, pairedShop, poison: item.poison, userIdKind: source.userIdKind, sourceKind: source.kind });
@@ -642,14 +641,14 @@ async function loadPostLockReadBundle(
   const allTombstoneHashes = [...tombstoneHashSet];
   // A withdrawal recorded under a phone's legacy bare 10-digit hash still covers a late event of that phone.
   const allPersonKeys = [...new Set(items.flatMap((item) => [...item.values.personKeys, ...item.legacyPhoneKeys]))];
-  const hasBrowserPurchase = items.some((item) => !item.blocked && isBrowserPurchase(item.values));
+  const hasObservation = items.some((item) => !item.blocked && isCommerceObservation(item.values));
 
   const purchaseEventIds = new Set<string>();
   const shortOrderIds = new Set<string>();
   const longOrderIds = new Set<string>();
   const shortCheckoutIds = new Set<string>();
   const longCheckoutIds = new Set<string>();
-  if (hasBrowserPurchase) {
+  if (hasObservation) {
     for (const item of items) {
       if (item.blocked) continue;
       const corr = browserPurchaseCorrelation(item);
@@ -693,7 +692,7 @@ async function loadPostLockReadBundle(
     ? sql`COALESCE((SELECT jsonb_agg(to_jsonb(d)) FROM destinations d WHERE d.workspace_id = ${workspaceId}::uuid), '[]'::jsonb)`
     : sql`NULL::jsonb`;
 
-  const engineExpr = hasBrowserPurchase
+  const engineExpr = hasObservation
     ? sql`EXISTS (SELECT 1 FROM sources WHERE workspace_id = ${workspaceId}::uuid AND kind = 'engine' AND disabled_at IS NULL AND hmac_secret_sealed IS NOT NULL)`
     : sql`false`;
 
@@ -1037,7 +1036,7 @@ async function storePreparedBatch(
       // Capture pre-existing withdrawal coverage BEFORE applying this slice's withdrawals
       // so monotonic same-person events preserve exact sequential routing error reasons.
       const withdrawn = withdrawals.forEvent([...item.values.personKeys, ...item.legacyPhoneKeys], item.values.occurredAt) ?? null;
-      const pairedShop = isBrowserPurchase(item.values) ? hasActiveEngine : undefined;
+      const pairedShop = isCommerceObservation(item.values) ? hasActiveEngine : undefined;
       withdrawnPerEntry[i] = withdrawn;
       pairedShopPerEntry[i] = pairedShop;
       toPlan[i] = {
