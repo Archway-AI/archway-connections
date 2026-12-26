@@ -145,8 +145,35 @@ export { drain, runWorkerOnce, workerLoop } from "./worker.ts";
 export { BigQueryWarehouseDriver, SnowflakeWarehouseDriver, DatabricksWarehouseDriver } from "./warehouses/drivers.ts";
 export type { BigQueryWarehouseConfig, SnowflakeWarehouseConfig, DatabricksWarehouseConfig } from "./warehouses/drivers.ts";
 export { sealWarehouseConnection, WarehouseAudienceExecutor } from "./warehouses/connections.ts";
-export { applyWorkspaceConfig, ConfigExportSecretError, diffWorkspaceConfig, exportWorkspaceConfig, validateWorkspaceConfigForServer } from "./config-as-code.ts";
-export type { ConfigAuditActor, ConnectionsConfigApplyResult, ConnectionsConfigExportResult, ServerConfigValidationResult } from "./config-as-code.ts";
+export {
+  applyWorkspaceConfig,
+  applyWorkspaceConfigV1,
+  classifyConfigV1ValidationError,
+  ConfigExportSecretError,
+  ConfigV1ApplyError,
+  createConnectionsConfigAdapter,
+  diffWorkspaceConfig,
+  diffWorkspaceConfigV1,
+  exportWorkspaceConfig,
+  exportWorkspaceConfigV1,
+  validateWorkspaceConfigForServer,
+  validateWorkspaceConfigV1,
+} from "./config-as-code.ts";
+export type {
+  ConfigAuditActor,
+  ConfigV1DestructiveAuthorization,
+  ConfigV1PlannedSnapshot,
+  ConnectionsConfigAdapter,
+  ConnectionsConfigApplyResult,
+  ConnectionsConfigExportResult,
+  ConnectionsConfigV1,
+  ConnectionsConfigV1ApplyReceipt,
+  ConnectionsConfigV1Diff,
+  ConnectionsConfigV1ExportResult,
+  ConnectionsConfigV1ValidationErrorCode,
+  ServerConfigV1ValidationResult,
+  ServerConfigValidationResult,
+} from "./config-as-code.ts";
 export {
   CANONICAL_BACKFILL_SOURCE_NAME,
   importCanonicalItems,

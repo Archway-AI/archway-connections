@@ -85,6 +85,7 @@ import {
 import {
   applyWorkspaceConfig,
   applyWorkspaceConfigV1,
+  classifyConfigV1ValidationError,
   ConfigExportSecretError,
   ConfigV1ApplyError,
   diffWorkspaceConfig,
@@ -182,7 +183,10 @@ function decorateSurfaceResponse(path: string, response: Response): Response {
 
 function auditActorOf(principal: ConnectionsAdminPrincipal): ConfigAuditActor | undefined {
   if (principal.authSource === "console_oidc") {
-    return { actorKind: "person", actorId: principal.actor };
+    return {
+      actorKind: principal.actorKind === "person" ? "person" : "system",
+      actorId: principal.actor,
+    };
   }
   return undefined;
 }
@@ -261,6 +265,7 @@ const V1ApplyWrapperSchema = z.strictObject({
   overlay: z.unknown().optional(),
   dry_run: z.boolean().optional(),
   prune: z.boolean().optional(),
+  authorize_destructive: z.boolean().optional(),
   plan_hash: StrictRevisionToken.optional(),
   expected_plan_hash: StrictRevisionToken.optional(),
   expected_revision: StrictRevisionToken.optional(),
@@ -280,6 +285,7 @@ function hasV1ApplySignals(c: Context, body: unknown): boolean {
   if (
     "overlay" in body ||
     "prune" in body ||
+    "authorize_destructive" in body ||
     "plan_hash" in body ||
     "expected_plan_hash" in body ||
     "expected_revision" in body ||
@@ -422,9 +428,14 @@ async function handleConfigV1Diff(c: Context, deps: Deps, workspaceId: string, p
     const res = await diffWorkspaceConfigV1(deps, workspaceId, config, { overlay, prune });
     if (!res.ok) {
       if (res.cdpDisabled) return c.json({ error: { code: "CDP_DISABLED", message: "CDP is disabled on this server" } }, 404);
+      const failureSource =
+        overlay !== undefined && res.issues.some((i) => i.path.startsWith("overlay"))
+          ? overlay
+          : config;
+      const errCode = classifyConfigV1ValidationError(failureSource, res.issues);
       return c.json(
         {
-          error: { code: "CONFIG_INVALID", message: "Desired config failed validation" },
+          error: { code: errCode, message: "Desired config failed validation" },
           issues: res.issues,
           warnings: res.warnings,
           ...(res.adapted_from ? { adapted_from: res.adapted_from } : {}),
@@ -454,6 +465,7 @@ async function handleConfigV1Apply(
   workspaceId: string,
   preParsedBody?: unknown,
   auditActor?: ConfigAuditActor,
+  principal?: ConnectionsAdminPrincipal,
 ) {
   const body = preParsedBody !== undefined ? preParsedBody : await c.req.json().catch(() => null);
   if (!isPlainRecord(body)) {
@@ -463,6 +475,7 @@ async function handleConfigV1Apply(
   let overlay: unknown;
   let dryRun = true;
   let prune = false;
+  let bodyAuthorizeDestructive: boolean | undefined;
   let bodyExpectedRevision: string | undefined;
   let bodyPlanHash: string | undefined;
   let bodyExpectedPlanHash: string | undefined;
@@ -473,6 +486,7 @@ async function handleConfigV1Apply(
     "overlay" in body ||
     "dry_run" in body ||
     "prune" in body ||
+    "authorize_destructive" in body ||
     "plan_hash" in body ||
     "expected_plan_hash" in body ||
     "expected_revision" in body ||
@@ -486,6 +500,7 @@ async function handleConfigV1Apply(
     overlay = parsed.data.overlay;
     dryRun = parsed.data.dry_run !== false;
     prune = parsed.data.prune === true;
+    bodyAuthorizeDestructive = parsed.data.authorize_destructive;
     bodyExpectedRevision = parsed.data.expected_revision;
     bodyPlanHash = parsed.data.plan_hash;
     bodyExpectedPlanHash = parsed.data.expected_plan_hash;
@@ -551,6 +566,20 @@ async function handleConfigV1Apply(
   }
   const idempotencyKey = headerIdem ?? bodyIdempotencyKey;
 
+  const destructiveAuthorization = (() => {
+    if (dryRun) return undefined;
+    if (principal?.authSource === "console_oidc") {
+      const isAuthorizedPerson =
+        principal.actorKind === "person" &&
+        (principal.orgRole === "owner" || principal.orgRole === "admin");
+      return { authorized: isAuthorizedPerson && bodyAuthorizeDestructive === true };
+    }
+    if (principal?.authSource === "static_key") {
+      return { authorized: principal.localRole === "operator" && bodyAuthorizeDestructive === true };
+    }
+    return { authorized: false };
+  })();
+
   c.header("cache-control", "no-store");
   const runApply = async () => {
     try {
@@ -562,6 +591,7 @@ async function handleConfigV1Apply(
         expectedPlanHash,
         idempotencyKey,
         ...(auditActor ? { auditActor } : {}),
+        ...(destructiveAuthorization ? { destructiveAuthorization } : {}),
       });
       if (!res.ok) {
         if (res.cdpDisabled) return c.json({ error: { code: "CDP_DISABLED", message: "CDP is disabled on this server" } }, 404);
@@ -1062,7 +1092,7 @@ export function createApp(deps: Deps) {
         : { kind: "agent", id: auth.principal.actor },
     );
     return runWithWorkspaceScope(target.workspaceId!, () =>
-      handleConfigV1Apply(c, deps, target.workspaceId!, undefined, auditActorOf(auth.principal)),
+      handleConfigV1Apply(c, deps, target.workspaceId!, undefined, auditActorOf(auth.principal), auth.principal),
     );
   });
   // Keep non-GET /v1/config/schema.json and unmatched /v1/config/* routes from falling through into public write-key ingest auth.
@@ -2922,9 +2952,10 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
     const auditActor = getAuditActor(c);
+    const principal = principalByRequest.get(c.req.raw);
     const body = await c.req.json().catch(() => null);
     if (hasV1ApplySignals(c, body)) {
-      return handleConfigV1Apply(c, deps, w.id, body, auditActor);
+      return handleConfigV1Apply(c, deps, w.id, body, auditActor, principal);
     }
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       return c.json({ error: "invalid_body" }, 400);
