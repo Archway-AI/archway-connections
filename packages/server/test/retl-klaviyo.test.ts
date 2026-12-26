@@ -3,7 +3,8 @@ import { it } from "node:test";
 import { sql } from "drizzle-orm";
 import { ADAPTERS } from "@archwayai/connections-destinations";
 import { EnvCredentialSource } from "@archwayai/connections-sdk";
-import { deliveries, destinations, events } from "../src/db/schema.ts";
+import { deliveries, destinations, events, retlSyncs } from "../src/db/schema.ts";
+import { runRetlSync } from "../src/retl/runner.ts";
 import { runDueRetlSyncs } from "../src/retl/scheduler.ts";
 import { runWorkerOnce } from "../src/worker.ts";
 import { createTestApp, createTestDb } from "./helpers.ts";
@@ -92,6 +93,22 @@ it("reviews the exact warehouse snapshot, admits only changes, recovers and roll
   await wh.db.execute(sql`ALTER TABLE unavailable RENAME TO warehouse_profiles`);
   assert.equal((await run()).json.events_emitted, 0);
   assert.equal((await pause(initial.klaviyo_test_revision)).status, 409);
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const delayed = runRetlSync(t.deps, id, {
+    workspaceId: workspace.json.id, testProfileOnly: true,
+    driver: {
+      async query() {
+        entered.resolve();
+        await resume.promise;
+        return [{ id: "late", email: "late@example.test", name: "Late", scope: "marketing" }];
+      },
+    },
+  });
+  await Promise.race([entered.promise, delayed]);
+  const running = (await list())[0];
+  assert.equal((await pause(running.klaviyo_test_revision)).status, 409);
+  now.setMinutes(now.getMinutes() + 5);
   // A newly added unrelated source prevents new tests but must not strand an existing sync.
   const other = await t.call("POST", "/admin/v1/workspaces/isolated/sources", {
     admin: true, body: { kind: "http", name: "unrelated", environment: "production" },
@@ -99,7 +116,14 @@ it("reviews the exact warehouse snapshot, admits only changes, recovers and roll
   assert.equal(other.status, 201);
   assert.equal((await preview()).status, 409);
   const stopped = await pause((await list())[0].klaviyo_test_revision);
-  assert.equal(stopped.status, 200, stopped.text);
+  resume.resolve();
+  const outcome = await delayed.catch(error => error);
+  assert.equal(stopped.status, 200, "Pause must reclaim an expired lease without another run");
+  assert.match(outcome.message, /lease expired/);
+  const [saved] = await t.db.select().from(retlSyncs);
+  assert.equal(saved?.runningToken, null);
+  assert.equal(saved?.runningUntil, null);
+  assert.equal(saved?.lastRunStatus, "ok");
   assert.equal((await list())[0].enabled, false);
   assert.equal((await t.db.select().from(destinations))[0]?.enabled, false);
   await wh.db.execute(sql`UPDATE warehouse_profiles SET name = 'After' WHERE id = 'u1'`);
