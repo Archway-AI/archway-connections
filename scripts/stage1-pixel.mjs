@@ -82,7 +82,7 @@ export async function createStorefront({ browser, apiBaseUrl, writeKey }) {
           const snapshot = capGpc({
             decided: choice !== "unknown", source: "cmp", gpc: choice === "gpc",
             categories: { analytics: marketing || choice === "analytics", marketing, saleOfData: marketing, preferences: false },
-          }, window);
+          }, globalThis);
           const effective = consentScope(snapshot);
           if (effective === "marketing") await bridge.retryWithdrawal();
           consent.set(snapshot);
