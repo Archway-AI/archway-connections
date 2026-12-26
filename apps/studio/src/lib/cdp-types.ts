@@ -208,11 +208,12 @@ export interface ProfileSplitBody {
 }
 
 export const CONSENT_DEFAULTS = ["subscribed", "unsubscribed", "not_subscribed"] as const;
-/** `POST /api/studio/profiles/import-csv?source&default_email_consent&default_sms_consent`, body `text/csv`. */
+/** `POST /api/studio/profiles/import-csv?source&default_email_consent&default_sms_consent&report=skips`, body `text/csv`. */
 export interface ProfileImportResponse {
   readonly imported: number;
   readonly updated: number;
   readonly skipped: number;
+  readonly skip_counts?: Readonly<Record<"duplicate" | "unchanged" | "refused", number>>;
   readonly errors: readonly { readonly row: number; readonly message: string }[];
   readonly warnings: readonly { readonly row: number; readonly message: string }[];
 }

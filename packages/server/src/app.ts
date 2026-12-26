@@ -1833,6 +1833,21 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
   admin.use("/workspaces/:ws", guardWorkspaceRequest);
   admin.use("/workspaces/:ws/*", guardWorkspaceRequest);
 
+  // Bulk contact downloads require the same operator authority as Studio's export action.
+  for (const resource of ["lists/:listId", "audiences/:audienceId", "suppressions"]) {
+    admin.use(`/workspaces/:ws/cdp/${resource}/export.csv`, async (c, next) => {
+      const caller = principalByRequest.get(c.req.raw);
+      if (caller?.localRole !== "operator") return c.json({ error: "forbidden" }, 403);
+      if (
+        caller.authSource === "console_oidc" &&
+        (caller.actorKind !== "person" || (caller.orgRole !== "owner" && caller.orgRole !== "admin"))
+      ) {
+        return c.json({ error: "forbidden" }, 403);
+      }
+      await next();
+    });
+  }
+
   const adapterOf = (type: string) => (Object.hasOwn(deps.adapters, type) ? deps.adapters[type] : undefined);
   const workspaceOf = async (ref: string) => {
     if (UUID_RE.test(ref)) {

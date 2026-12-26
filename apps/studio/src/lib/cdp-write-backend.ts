@@ -104,7 +104,7 @@ export const CDP_WRITE_ROUTES = {
   profileImport: spec("POST", () => "/cdp/profiles/import-csv", {
     body: "csv",
     maxBodyBytes: 8 * MIB,
-    query: ["source", "default_email_consent", "default_sms_consent", "tcpa_sender_id", "tcpa_disclosure_hash"],
+    query: ["source", "report", "default_email_consent", "default_sms_consent", "tcpa_sender_id", "tcpa_disclosure_hash"],
   }),
   suppressionsBulk: spec("POST", () => "/cdp/suppressions/bulk", {
     body: "json_or_csv",
