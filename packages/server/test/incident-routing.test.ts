@@ -177,3 +177,36 @@ test("workspace queue warnings omit destination names and preserve the owner rou
   });
   assert.deepEqual(posts, [{ url: owner, body: JSON.stringify({ text: `[connections] Workspace ${id} destination d lag (1200)` }) }]);
 });
+
+test("one slow owner does not hold up another workspace's incident", async ctx => {
+  const t = await createTestApp({ adapters: { fake_analytics: fakeAdapter("fake_analytics", "analytics") } });
+  ctx.after(() => t.drop());
+  const routes: Record<string, string> = {};
+  for (const slug of ["north", "south"]) {
+    const workspace = await seedWorkspace(t, {
+      slug, scope: "analytics", destinations: [{ name: "warehouse", type: "fake_analytics" }],
+    });
+    routes[hookName(workspace.workspaceId)] = "https://hooks.example.test/" + slug;
+    const res = await t.call("POST", "/v1/track", { key: workspace.writeKey, body: evt({ event_id: "backlog_" + slug }) });
+    assert.equal(res.status, 202);
+    const path = "/admin/v1/workspaces/" + slug + "/destinations/" + workspace.dests.warehouse;
+    assert.equal((await t.call("PATCH", path, { admin: true, body: { enabled: false } })).status, 200);
+  }
+  const release = Promise.withResolvers<void>();
+  const received = new Set<string>();
+  let timeout: NodeJS.Timeout | undefined;
+  const notifier = notifierFromEnv(routes, async url => {
+    received.add(String(url));
+    timeout ??= setTimeout(() => release.reject(new Error("Second owner never reached")), 5000);
+    if (received.size === 2) release.resolve();
+    await release.promise;
+    return new Response("ok");
+  })!;
+  try {
+    const sent = await evaluateAlerts({ ...t.deps, notifier });
+    assert.equal(sent.length, 2);
+    assert.deepEqual(received, new Set(Object.values(routes)));
+  } finally {
+    clearTimeout(timeout);
+  }
+});

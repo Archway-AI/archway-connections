@@ -83,7 +83,7 @@ Give each workspace owner a private Slack incoming webhook. Set `CONNECTIONS_WS_
 
 A single workspace route switches **all** alert kinds to workspace routing. Missing routes fail closed and retry on a later evaluation. The worker sends IDs, status and measurements to owners and omits custom names, event data, queries and exception text. With no workspace routes, `SLACK_WEBHOOK_URL` selects the existing shared operations channel across all workspaces. Shared queue warnings can include destination names. Leave both settings unset to disable notifications.
 
-Every `ALERT_INTERVAL_MS` (default 30 seconds), the worker checks for changes. A sustained incident opens once, including across worker restarts.
+Every `ALERT_INTERVAL_MS` (default 30 seconds), the worker checks for changes. A sustained incident opens once, including across worker restarts. Each notification describes the state at the last check. Workers deliver incident changes before queue warnings, with up to four workspaces at a time. Each workspace receives its changes in sequence. The shared channel remains serial. Slow webhooks can delay the next check. Delivery processing runs independently.
 
 | Incident | Opens when | Recovers when |
 | --- | --- | --- |

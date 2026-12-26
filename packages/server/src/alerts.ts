@@ -19,6 +19,7 @@ export type AlertKind = Alert["kind"];
 
 /** Where alerts go. A Slack webhook is one implementation; a test collects them in memory. */
 export interface Notifier {
+  readonly workspaceScoped?: boolean;
   notify(alert: Alert): Promise<void>;
 }
 
@@ -53,6 +54,7 @@ export function notifierFromEnv(env: Record<string, string | undefined> = proces
   }
   const credentials = new EnvCredentialSource(env, { requireRef: true });
   return {
+    workspaceScoped: true,
     async notify(alert) {
       const { webhook_url } = await credentials.get({
         workspaceId: alert.workspaceId, destinationId: "alerts", ref: "alerts", type: "slack", keys: ["webhook_url"],
@@ -125,6 +127,7 @@ export async function evaluateAlerts(deps: Deps, cfg: AlertConfig = DEFAULT_ALER
       SELECT key FROM alert_state WHERE key LIKE 'incident:%' AND last_value = 1`);
     const active = new Set(open.rows.map(r => r.key));
     const changes: Incident[] = [];
+    const warnings: (Alert & { key: string })[] = [];
     for (const g of await queueGauges(deps.db, now)) {
       const drained = g.enabled && !g.paused && !g.pending && !g.in_flight && !g.dead;
       for (const kind of ["delivery_throttled", "destination_stopped"] as const) {
@@ -134,18 +137,9 @@ export async function evaluateAlerts(deps: Deps, cfg: AlertConfig = DEFAULT_ALER
       }
       if (!g.enabled) continue;
       const base = { workspaceId: g.workspace_id, destinationId: g.destination_id, destination: g.destination, type: g.type, at: now };
-      const firing: (Alert & { key: string })[] = [];
-      if (g.breaker && g.breaker !== "closed") firing.push({ ...base, kind: "breaker_open", key: `breaker:${g.destination_id}`, value: g.breaker === "open" ? 2 : 1, message: `circuit breaker ${g.breaker.replace("_", " ")} for ${g.destination} (${g.type}): the vendor is failing, deliveries are paused and queued` });
-      if (g.dead >= Math.max(1, cfg.deadLetters)) firing.push({ ...base, kind: "dead_letters", key: `dead:${g.destination_id}`, value: g.dead, message: `${g.dead} dead-letter deliveries for ${g.destination} (${g.type}): they ran out of retries and need a look or a replay` });
-      if ((g.lag_s ?? 0) > cfg.lagSeconds) firing.push({ ...base, kind: "lag", key: `lag:${g.destination_id}`, value: Math.round(g.lag_s ?? 0), message: `delivery lag ${Math.round((g.lag_s ?? 0) / 60)} min for ${g.destination} (${g.type}), over the ${Math.round(cfg.lagSeconds / 60)} min limit; ${g.pending} pending` });
-      for (const { key, ...alert } of firing) {
-        if (!(await claimAlert(deps.db, key, now, cfg.cooldownMs, alert.value))) continue;
-        try { await notifier.notify(alert); sent.push(alert); } catch (e) {
-          // Not delivered: release the claim so the next evaluation tries again.
-          await deps.db.execute(sql`delete from alert_state where key = ${key}`);
-          deps.log?.({ level: "warn", msg: "alert not delivered", kind: alert.kind, ...errorFacts(e) });
-        }
-      }
+      if (g.breaker && g.breaker !== "closed") warnings.push({ ...base, kind: "breaker_open", key: `breaker:${g.destination_id}`, value: g.breaker === "open" ? 2 : 1, message: `circuit breaker ${g.breaker.replace("_", " ")} for ${g.destination} (${g.type}): the vendor is failing, deliveries are paused and queued` });
+      if (g.dead >= Math.max(1, cfg.deadLetters)) warnings.push({ ...base, kind: "dead_letters", key: `dead:${g.destination_id}`, value: g.dead, message: `${g.dead} dead-letter deliveries for ${g.destination} (${g.type}): they ran out of retries and need a look or a replay` });
+      if ((g.lag_s ?? 0) > cfg.lagSeconds) warnings.push({ ...base, kind: "lag", key: `lag:${g.destination_id}`, value: Math.round(g.lag_s ?? 0), message: `delivery lag ${Math.round((g.lag_s ?? 0) / 60)} min for ${g.destination} (${g.type}), over the ${Math.round(cfg.lagSeconds / 60)} min limit; ${g.pending} pending` });
     }
     const syncs = await deps.db.execute<{ id: string; workspace_id: string; firing: boolean }>(sql`
       SELECT id, workspace_id, last_run_status = 'error' AS firing FROM retl_syncs
@@ -157,9 +151,28 @@ export async function evaluateAlerts(deps: Deps, cfg: AlertConfig = DEFAULT_ALER
       const incident: Incident = { kind: "sync_failed", workspaceId: sync.workspace_id, resourceId: sync.id, firing: sync.firing };
       if (sync.firing !== active.has(incidentKey(incident))) changes.push(incident);
     }
-    for (const change of changes) {
-      const alert = await notifyIncident(deps, notifier, change, now);
-      if (alert) sent.push(alert);
+    // Dispatch observed phase changes before cooldown warnings. Keep each owner in order
+    // and allow up to four independent routes to progress when a webhook is slow.
+    const owners = Map.groupBy(changes, change => change.workspaceId);
+    const pending = owners.values();
+    const sendNextOwner = async () => {
+      for (const batch of pending) {
+        for (const change of batch) {
+          const alert = await notifyIncident(deps, notifier, change, now);
+          if (alert) sent.push(alert);
+        }
+      }
+    };
+    const concurrency = notifier.workspaceScoped ? Math.min(4, owners.size) : 1;
+    const results = await Promise.allSettled(Array.from({ length: concurrency }, sendNextOwner));
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+    for (const { key, ...alert } of warnings) {
+      if (!(await claimAlert(deps.db, key, now, cfg.cooldownMs, alert.value))) continue;
+      try { await notifier.notify(alert); sent.push(alert); } catch (e) {
+        // Not delivered: release the claim so the next evaluation tries again.
+        await deps.db.execute(sql`delete from alert_state where key = ${key}`);
+        deps.log?.({ level: "warn", msg: "alert not delivered", kind: alert.kind, ...errorFacts(e) });
+      }
     }
     for (const incident of await claimQuarantines(deps, now)) {
       const { workspace_id: workspaceId, source_id: sourceId, plan_id: planId, plan_version: planVersion, events: value } = incident;
