@@ -720,6 +720,7 @@ export interface UpdateDestinationPayload {
 }
 
 export interface TestSendPayload {
+  readonly preview?: boolean | undefined;
   readonly event?: unknown;
   readonly source_id?: string | undefined;
   readonly live?: boolean | undefined;
@@ -743,6 +744,7 @@ export interface TestSendOutcome {
 }
 
 export interface TestSendResponse {
+  readonly preview?: unknown;
   readonly decision: {
     readonly kind: string;
     readonly reason?: string | undefined;

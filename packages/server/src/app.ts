@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
+import { klaviyoAdapter, klaviyoPreviewSkip, previewKlaviyoRequest, type KlaviyoItem } from "@archwayai/connections-destinations";
 import { applyBatchIntegrations, applyConsentGate, BatchBody, parseEvent, personKeysOf } from "@archwayai/connections-spec";
 import { buildConnectionsMcpManifest, compileTransformPipeline, CONFIG_V1_REVISION_PATTERN, DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE, describeAdapter, FilterInputSchema, getConnectionsConfigJsonSchema, makeScrubber, MAX_SOURCE_RATE_LIMIT_PER_MINUTE, MissingCredentials, parseTransformSpec, runTransformPipeline, scrubDeep, TransformSpecError } from "@archwayai/connections-sdk";
 import type { ActionDestinationAdapter, CompiledTransformPipeline } from "@archwayai/connections-sdk";
@@ -2287,15 +2288,22 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (!w || !d) return c.json({ error: "not_found" }, 404);
     const adapter = adapterOf(d.type);
     if (!adapter) return c.json({ error: "no_adapter" }, 400);
-    const b = z.object({ event: z.unknown().optional(), source_id: SourceId.optional(), live: z.boolean().optional() }).safeParse(await c.req.json().catch(() => ({})));
+    const rawBody = await c.req.text();
+    const b = z.object({
+      event: z.unknown().optional(), source_id: SourceId.optional(),
+      live: z.boolean().optional(), preview: z.boolean().optional(),
+    }).safeParse(rawBody.trim() ? await c.req.json().catch(() => null) : {});
     if (!b.success) return c.json({ error: "invalid_body" }, 400);
+    const preview = b.data.preview;
+    if (preview && (b.data.live || adapter.map !== klaviyoAdapter.map || d.type !== "klaviyo")) return c.json({ error: "invalid_preview" }, 400);
     if (d.eventFilter.source_ids && !b.data.source_id) return c.json({ error: "source_id_required" }, 400);
     if (b.data.source_id && !await sourcesInWorkspace(w.id, [b.data.source_id])) return c.json({ error: "invalid_source_id" }, 400);
     const now = nowOf(deps);
     const parsed = parseEvent(b.data.event ?? SAMPLE_PURCHASE(now), { now, consent: { scope: "unknown" } });
-    if (!parsed.ok) return c.json({ error: "invalid_event", issues: parsed.issues }, 400);
+    if (!parsed.ok) return c.json({ error: "invalid_event", ...(preview ? {} : { issues: parsed.issues }) }, 400);
     const testMode = b.data.live ? d.testMode : true;
     const decision = decide(adapter, { ...d, testMode }, parsed.event, now, b.data.source_id);
+    if (preview && decision.kind === "skipped") return c.json({ decision: { kind: "skipped", reason: klaviyoPreviewSkip(decision.reason) } });
     if (decision.kind !== "pending") return c.json({ decision });
     let event = applyConsentGate(parsed.event);
     const { transform: rawTransform, ...adapterConfigRaw } = (d.config ?? {}) as Record<string, unknown>;
@@ -2310,6 +2318,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       }
       try {
         const tr = await runTransformPipeline(event, pipeline);
+        if (preview && tr.kind === "drop") return c.json({ decision: { kind: "skipped", reason: "The transform dropped this event." } });
         if (tr.kind === "drop") return c.json({ decision: { kind: "skipped", reason: `transform dropped: ${tr.reason}` }, transform_trace: tr.trace });
         if (tr.kind === "error") return c.json({ error: "transform_failed", code: tr.code }, 422);
         event = tr.event;
@@ -2319,6 +2328,14 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       }
     }
     const mapped = adapter.map(event, { config, testMode, now });
+    if (preview) {
+      if (mapped.kind === "skip") return c.json({ decision: { kind: "skipped", reason: klaviyoPreviewSkip(mapped.reason) } });
+      return c.json({
+        decision: { kind: "pending" }, test_mode: true, dry_run: true,
+        match_inputs: mapped.matchInputs,
+        preview: previewKlaviyoRequest(mapped.item as KlaviyoItem, config),
+      });
+    }
     if (mapped.kind === "skip") return c.json({ decision: { kind: "skipped", reason: mapped.reason }, ...(transformTrace ? { transform_trace: transformTrace } : {}) });
     const fence = resolveShadowFence(deps.shadowFence);
     const fenced = isDestinationFenced(d.type, fence);
