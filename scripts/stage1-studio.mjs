@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import test from "node:test";
@@ -102,6 +102,96 @@ async function post(page, name, endpoint, action, expected = 200) {
   return response.json();
 }
 
+// Exercise the public response shape with synthetic data. No live workspace or API key.
+async function importSubscriptions(t, page, source, migrate) {
+  const raw = await readFile(new URL("../docs/examples/segment-klaviyo-subscriptions.json", import.meta.url), "utf8");
+  const observed = [];
+  const leaks = [];
+  const watch = request => {
+    const url = new URL(request.url());
+    const body = request.postData() ?? "";
+    if (/DemoKlaviyoDestination|DemoSubscription|DemoEventAction|do-not-transmit|local-export\.json/.test(url.href + body)) {
+      leaks.push(request.method());
+    }
+    if (request.method() === "POST" && url.pathname === "/api/studio/migration") observed.push(request.postDataJSON());
+  };
+  page.on("request", watch);
+  const file = page.getByLabel("Import Segment JSON", { exact: true });
+  const upload = data => file.setInputFiles({
+    name: "local-export.json", mimeType: "application/json", buffer: Buffer.from(data),
+  });
+  const review = button(page, "Review mappings");
+  const setup = button(page, "Set up test routes");
+  const ack = page.getByRole("checkbox", { name: "Use Archway field mappings", exact: true });
+  const text = page.getByLabel("Segment mappings", { exact: true });
+  const manifest = {
+    schema_version: "1", destination: "Klaviyo",
+    subscriptions: ["Identify", "Product Added", "Product Viewed", "Checkout Started", "Order Completed"]
+      .map((trigger, index) => ({ trigger, enabled: index < 3 })),
+  };
+  await page.setViewportSize(mobile);
+  const incomplete = JSON.parse(raw);
+  incomplete.data.pagination.next = "more";
+  await upload(JSON.stringify(incomplete));
+  await page.getByRole("alert").filter({ hasText: /complete/i }).waitFor();
+  assert.ok(await review.isDisabled());
+  await screenshot(page, "01b-incomplete-mobile");
+
+  const custom = JSON.parse(raw);
+  custom.data.subscriptions[0].settings.metric_name = "do-not-transmit";
+  await text.fill(JSON.stringify(custom));
+  await review.click();
+  await page.getByRole("alert").filter({ hasText: /settings/i }).waitFor();
+  assert.equal(observed.length, 0);
+  assert.equal(leaks.length, 0);
+  t.diagnostic("Incomplete file and custom metric rejected locally with zero migration requests.");
+
+  const pasted = JSON.parse(raw);
+  pasted.data.subscriptions[0].enabled = false;
+  await text.fill(JSON.stringify(pasted));
+  const first = await migrate("Review mappings", "review");
+  assert.deepEqual(first.mappings.filter(m => m.enabled).map(m => m.trigger), ["Identify", "Product Added"]);
+  await ack.waitFor();
+  assert.ok(await setup.isDisabled());
+  await ack.check();
+  assert.ok(await setup.isEnabled());
+  await click(page, "Edit mappings");
+  await upload(" ".repeat(262_145));
+  await page.getByRole("alert").filter({ hasText: /256 KiB/ }).waitFor();
+  assert.ok(await review.isDisabled());
+  assert.equal(observed.length, 1);
+  await upload(raw);
+  await visible(page, "4 subscriptions loaded.");
+  // File selection must replace the earlier paste and require a fresh review.
+  const latest = await migrate("Review mappings", "review");
+  assert.notEqual(latest.revision, first.revision);
+  assert.deepEqual(latest.mappings.filter(m => m.enabled).map(m => m.trigger), ["Identify", "Product Added", "Product Viewed"]);
+  await ack.waitFor();
+  const missing = page.getByRole("listitem").filter({ hasText: "Missing from export" });
+  assert.equal(await missing.count(), 1);
+  assert.match(await missing.innerText(), /Order Completed/);
+  assert.match(await missing.innerText(), /Disabled/);
+  assert.ok(!await ack.isChecked());
+  assert.ok(await setup.isDisabled());
+  await screenshot(page, "02a-import-mobile");
+  await page.setViewportSize(desktop);
+  await screenshot(page, "02-mapping-review");
+  await ack.check();
+  const saved = await migrate("Set up test routes", "setup");
+  assert.equal(saved.owner, "segment");
+  page.off("request", watch);
+  assert.equal(leaks.length, 0);
+  const original = structuredClone(manifest);
+  original.subscriptions[2].enabled = false;
+  assert.match(latest.revision, /^[a-f0-9]{64}$/);
+  assert.deepEqual(observed, [
+    { source_id: source.id, action: "review", manifest: original },
+    { source_id: source.id, action: "review", manifest },
+    { source_id: source.id, action: "setup", manifest, revision: latest.revision },
+  ]);
+  t.diagnostic("Paste enabled two triggers. Oversized replacement cleared the draft. File upload enabled three with a new review and fresh acknowledgement. Setup used only the latest revision. No export metadata or settings in migration requests.");
+}
+
 async function website(t, page, browser, source, fixture) {
   const { appOrigin, apiBaseUrl, db, vendor, drain, advance } = fixture;
   const { requests } = vendor;
@@ -121,10 +211,9 @@ async function website(t, page, browser, source, fixture) {
   assert.deepEqual(reviewed.mappings.filter(m => m.enabled).map(m => m.trigger), ["Identify", "Product Added", "Product Viewed"]);
   assert.deepEqual(reviewed.mappings.filter(m => !m.enabled).map(m => m.trigger), ["Checkout Started", "Order Completed"]);
   await visible(page, "Set up test routes");
-  await screenshot(page, "02-mapping-review");
+  await click(page, "Edit mappings");
+  await importSubscriptions(t, page, source, migrate);
   assert.equal(requests.length, 0);
-  const setup = await migrate("Set up test routes", "setup");
-  assert.equal(setup.owner, "segment");
   await page.reload();
   await visible(page, "Segment owns test delivery");
   assert.equal(await page.getByText("Disabled", { exact: true }).count(), 2);

@@ -1,9 +1,10 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
-import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, SelectField } from "@archwayai/ui/ui";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Checkbox, SelectField } from "@archwayai/ui/ui";
 import { useStudio } from "../../components/StudioProvider.tsx";
+import { MAX_IMPORT_BYTES, parseSegmentImport } from "../../lib/segment-import.ts";
 import { StudioApiError } from "../../lib/studio-client.ts";
 import type { SourceRecord } from "../../lib/types.ts";
 import { Field, TextArea } from "../audiences/write-ui.tsx";
@@ -35,6 +36,12 @@ type Migration =
   | { state: "ready"; mappings: Mapping[]; owner: Owner; result?: Preview }
   | { state: "preview"; mappings: Mapping[]; owner: Owner; result: Preview };
 
+type Projection = Extract<ReturnType<typeof parseSegmentImport>, { ok: true }>;
+type Draft = { kind: "text"; text: string } | { kind: "reading" } | { kind: "loaded"; projection: Projection };
+type PanelState =
+  | Exclude<Migration, { state: "review" }>
+  | (Extract<Migration, { state: "review" }> & { projection: Projection; acknowledged: boolean });
+
 const messages: Record<string, string> = {
   test_pixel_required: "Choose an enabled test Pixel source. Marketing consent must be explicit.",
   website_route_conflict: "This source has a conflicting route or edited mappings. Check Destinations before continuing.",
@@ -47,7 +54,6 @@ const messages: Record<string, string> = {
 };
 
 function errorMessage(err: unknown) {
-  if (err instanceof SyntaxError) return "Check the JSON in Segment mappings.";
   const message = err instanceof StudioApiError && messages[err.code];
   if (message) return message;
   return "Couldn’t load the migration. Refresh to check the saved routes.";
@@ -92,26 +98,38 @@ function Comparison({ result }: { result: Preview }) {
 
 function MigrationPanel({ sourceId }: { sourceId: string }) {
   const { mutateJson, refreshOverview } = useStudio();
-  const [state, setState] = useState<Migration | null>(null);
-  const [raw, setRaw] = useState("");
+  const [state, setState] = useState<PanelState | null>(null);
+  const [draft, setDraft] = useState<Draft>({ kind: "text", text: "" });
+  const fileInput = useRef<HTMLInputElement>(null);
+  const fileVersion = useRef(0);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const request = useCallback(async (
     action: "inspect" | "review" | "setup" | "preview" | "apply",
-    { text, ...params }: { text?: string; to?: Owner; revision?: string } = {},
+    { projection, ...params }: { projection?: Projection; to?: Owner; revision?: string } = {},
     signal?: AbortSignal,
   ) => {
+    if (action === "inspect") {
+      fileVersion.current++;
+      setDraft({ kind: "text", text: "" });
+      setState(null);
+    }
     setBusy(true);
     setError(null);
     try {
       const body = {
         source_id: sourceId, action, ...params,
-        ...(text !== undefined ? { manifest: JSON.parse(text) } : {}),
+        ...(projection && { manifest: projection.manifest }),
       };
       const next = await mutateJson<Migration>("/api/studio/migration", { method: "POST", body, signal });
       if (signal?.aborted) return;
-      setState(next);
+      if (next.state === "review") {
+        if (!projection || action !== "review") throw new Error("Unexpected review");
+        setState({ ...next, projection, acknowledged: false });
+      } else {
+        setState(next);
+      }
       if (action === "apply" || action === "setup") void refreshOverview();
     } catch (err) {
       if (!signal?.aborted) {
@@ -126,21 +144,69 @@ function MigrationPanel({ sourceId }: { sourceId: string }) {
   useEffect(() => {
     const controller = new AbortController();
     void request("inspect", {}, controller.signal);
-    return () => controller.abort();
+    return () => {
+      fileVersion.current++;
+      controller.abort();
+    };
   }, [request]);
 
+  function editText(text: string) {
+    fileVersion.current++;
+    setError(null);
+    setDraft({ kind: "text", text });
+  }
+
+  async function loadFile(file: File) {
+    const version = ++fileVersion.current;
+    setError(null);
+    setDraft({ kind: "reading" });
+    try {
+      if (file.size > MAX_IMPORT_BYTES) {
+        setError("Choose a JSON file up to 256 KiB.");
+      } else {
+        const text = await file.text();
+        if (version !== fileVersion.current) return;
+        const result = parseSegmentImport(text);
+        if (result.ok) {
+          setDraft({ kind: "loaded", projection: result });
+          return;
+        }
+        setError(result.error);
+      }
+    } catch {
+      if (version !== fileVersion.current) return;
+      setError("Studio couldn’t read the file. Choose another JSON file or paste the mappings.");
+    }
+    setDraft({ kind: "text", text: "" });
+  }
+
+  function review() {
+    if (draft.kind === "reading") return;
+    const projection = draft.kind === "text" ? parseSegmentImport(draft.text) : draft.projection;
+    if (!projection.ok) {
+      setDraft({ kind: "text", text: "" });
+      setError(projection.error);
+      return;
+    }
+    if (projection.source === "segment") setDraft({ kind: "loaded", projection });
+    void request("review", { projection });
+  }
+
   const configured = state?.state === "ready" || state?.state === "preview";
+  const reviewing = state?.state === "review";
   const direct = configured && state.owner === "direct";
   const to = direct ? "segment" : "direct";
   return (
     <Card>
       <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
         <div>
-          <CardTitle>{configured ? "Test delivery" : "Import Segment mappings"}</CardTitle>
+          <CardTitle>{configured ? "Test delivery" : reviewing ? "Review Klaviyo mappings" : "Import Segment mappings"}</CardTitle>
           <CardDescription>
             {configured
               ? "Only future events move. Earlier deliveries stay with their original route."
-              : "Use a sanitized mapping manifest. Leave out keys, customer data and workspace exports."}
+              : reviewing
+                ? "Check which triggers will send test data. Missing triggers start disabled."
+                : "Use the subscriptions response for one Segment Klaviyo destination or a version 1 manifest. Only trigger names and enabled states leave this browser."}
           </CardDescription>
         </div>
         <Button size="sm" variant="secondary" disabled={busy} onClick={() => void request("inspect")}>Refresh</Button>
@@ -150,12 +216,34 @@ function MigrationPanel({ sourceId }: { sourceId: string }) {
         {state === null && busy && <p role="status" className="text-sm text-ds-muted">Checking saved routes…</p>}
         {state?.state === "empty" && (
           <>
-            <Field htmlFor="segment-mappings" label="Segment mappings" hint="Paste version 1 JSON or load the example to rehearse the migration.">
-              <TextArea id="segment-mappings" rows={11} spellCheck={false} value={raw} maxLength={6000} disabled={busy} onChange={e => setRaw(e.target.value)} />
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                hidden ref={fileInput} type="file" accept=".json,application/json"
+                aria-label="Import Segment JSON" disabled={busy}
+                onChange={event => {
+                  const file = event.currentTarget.files?.[0];
+                  event.currentTarget.value = "";
+                  if (file) void loadFile(file);
+                }}
+              />
+              <Button variant="secondary" disabled={busy} onClick={() => fileInput.current?.click()}>Import Segment JSON</Button>
+              <Button variant="ghost" disabled={busy} onClick={() => editText(example)}>Load example</Button>
+            </div>
+            {draft.kind === "reading" && <p role="status" className="text-sm text-ds-muted">Reading JSON…</p>}
+            {draft.kind === "loaded" && (
+              <p role="status" className="text-sm font-medium tabular-nums">
+                {draft.projection.imported} {draft.projection.imported === 1 ? "subscription" : "subscriptions"} loaded.
+              </p>
+            )}
+            <Field htmlFor="segment-mappings" label="Segment mappings" hint="Up to 256 KiB. Omit keys, customer data and full workspace exports.">
+              <TextArea
+                id="segment-mappings" rows={draft.kind === "loaded" ? 3 : 8} spellCheck={false} autoComplete="off"
+                placeholder={draft.kind === "loaded" ? "Paste JSON to replace these mappings" : "Or paste JSON here"}
+                value={draft.kind === "text" ? draft.text : ""} disabled={busy} onChange={e => editText(e.target.value)}
+              />
             </Field>
             <div className="flex flex-wrap gap-2">
-              <Button variant="secondary" disabled={busy} onClick={() => setRaw(example)}>Load example</Button>
-              <Button variant="primary" disabled={busy || !raw.trim()} onClick={() => void request("review", { text: raw })}>Review mappings</Button>
+              <Button variant="primary" disabled={busy || draft.kind === "reading" || (draft.kind === "text" && !draft.text.trim())} onClick={review}>Review mappings</Button>
             </div>
           </>
         )}
@@ -172,6 +260,7 @@ function MigrationPanel({ sourceId }: { sourceId: string }) {
                   <span className="font-medium">{m.trigger}</span>
                   <span className="flex flex-wrap items-center gap-2 text-xs text-ds-muted">
                     {m.enabled && m.action}
+                    {reviewing && state.projection.missing.includes(m.trigger) && <span>Missing from export</span>}
                     <Badge tone={m.enabled ? "ok" : "neutral"}>{m.enabled ? "Enabled" : "Disabled"}</Badge>
                   </span>
                 </li>
@@ -182,10 +271,30 @@ function MigrationPanel({ sourceId }: { sourceId: string }) {
         )}
         {state?.state === "review" && (
           <>
+            {state.projection.source === "segment" && (
+              <div className="space-y-2 rounded-ds-sm border border-ds-line p-3 text-sm">
+                <h3 className="font-semibold">Review field mappings</h3>
+                <p id="mapping-differences" className="text-ds-muted">
+                  Only trigger settings carry over. Archway uses the user ID as Klaviyo’s external ID, maps product details to item fields and uses its own event ID for retries.
+                </p>
+                <div className="flex items-center gap-2">
+                  <Checkbox
+                    id="accept-mappings" aria-describedby="mapping-differences" disabled={busy} checked={state.acknowledged}
+                    onCheckedChange={value => setState({ ...state, acknowledged: value === true })}
+                  />
+                  <label htmlFor="accept-mappings" className="font-medium">Use Archway field mappings</label>
+                </div>
+              </div>
+            )}
             <p className="text-sm">Segment starts active. Klaviyo stays paused until you switch.</p>
             <div className="flex flex-wrap gap-2">
               <Button variant="secondary" disabled={busy} onClick={() => setState({ state: "empty" })}>Edit mappings</Button>
-              <Button variant="primary" disabled={busy} onClick={() => void request("setup", { text: raw, revision: state.revision })}>Set up test routes</Button>
+              <Button
+                variant="primary" disabled={busy || (state.projection.source === "segment" && !state.acknowledged)}
+                onClick={() => void request("setup", { projection: state.projection, revision: state.revision })}
+              >
+                Set up test routes
+              </Button>
             </div>
           </>
         )}

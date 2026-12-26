@@ -5,12 +5,26 @@ Stage 1 covers a **test Website handoff** and an **incremental Warehouse profile
 ## Website
 
 1. In **Sources**, add a Web Pixel, choose **Test** and leave default consent at **Unknown**. Use the public write key once to configure the [first-party Pixel collector](../packages/web/README.md#use-an-existing-archway-pixel).
-2. Open **Website migration**. Choose the test Pixel and load the example or paste the matching version 1 mapping manifest. Review all five rows. This subset accepts explicit on/off states for Identify, Product Added and Product Viewed. Checkout Started and Order Completed must stay disabled. Supply only the mapping manifest. The importer rejects additional settings and unsupported triggers.
+2. Open **Website migration** and choose the test Pixel. Load the version 1 example, paste a mapping manifest or import a Segment subscriptions response. Choose **Review mappings** and check all five rows. For a Segment response, review the differences below and confirm **Use Archway field mappings**.
 3. Choose **Set up test routes**. This installs one source-bound Segment relay targeting Klaviyo and one paused Klaviyo destination. Both require a user ID and marketing consent. The stock adapters dry-run these routes without provider credentials. A successful test delivery records the adapter decision. A live provider receipt requires separate evidence.
 4. Send test events through the Pixel. **Preview switch** compares eligibility under current consent across up to 100 recent events. Historical totals include earlier decisions. Investigate discrepancies and allow outstanding deliveries to settle. A changed configuration requires a new review.
 5. Choose **Switch to Klaviyo**. Identify maps to profile import and each enabled product event maps to its named metric. No subscription or list change is requested. **Preview rollback** followed by **Return to Segment** assigns future traffic to the relay. Neither operation automatically replays history.
 
 Keep the consent manager’s decision across page loads. The [Pixel bridge](../packages/web/README.md#use-an-existing-archway-pixel) can use an approved first-party store to retry a withdrawal after navigation. The rehearsal opts in to same-tab session storage. Without a store, the bridge remembers the subject only on the current page. The server checks withdrawals again on replay. A withdrawal cannot recall an already accepted vendor write.
+
+### Import subscriptions from Segment
+
+Use the [synthetic Klaviyo Actions sample](examples/segment-klaviyo-subscriptions.json) or the complete JSON response from [List Subscriptions from Destination](https://docs.segmentapis.com/tag/Destinations/#operation/listSubscriptionsFromDestination) for one Klaviyo Actions destination. Paste the response or select its JSON file, up to 256 KiB. Leave credentials and customer records out. Studio does not contact Segment or change the original destination.
+
+The browser converts the [subscription records](https://github.com/segmentio/public-api-sdk-typescript/blob/master/model/destinationSubscription.ts) to five trigger switches. Subscription names, IDs and field settings stay in the browser. In the sample, Segment explicitly disables Checkout Started. Studio marks Order Completed as **Missing from export** and disables it by default. Review and setup use the same version 1 manifest, and setup requires the server’s review revision. Editing the import requires another review.
+
+| Segment input | What the rehearsal does |
+| --- | --- |
+| [Upsert Profile](https://github.com/segmentio/action-destinations/blob/main/packages/destination-actions/src/destinations/klaviyo/upsertProfile/index.ts) for Identify | Updates a profile. The user ID maps to the external ID. Supported optional paths cover email and first and last names. |
+| [Track Event](https://github.com/segmentio/action-destinations/blob/main/packages/destination-actions/src/destinations/klaviyo/trackEvent/index.ts) for Product Added or Product Viewed | Uses the event name as the metric and the Connections event ID for retries. Archway converts product properties to its Klaviyo fields. Compare the actual item ID, name, amount and timestamp before planning a migration. |
+| Checkout Started and Order Completed | Remain disabled. |
+
+Selecting an export does not authenticate its origin. Confirm that it comes from the intended destination. Only switch states carry over. Both routes require a known user and marketing consent, even if the old mapping also used anonymous IDs. The importer blocks partial pages, mixed destinations, duplicate rules, custom expressions, unsupported fields, list or subscription actions and warehouse schedules. If a rule needs a different transformation, leave that workload on Segment until it can be mapped and tested separately.
 
 ## Warehouse
 
@@ -42,7 +56,7 @@ The evidence directory contains screenshots, simulated requests in `receipts.jso
 
 The warehouse checks cover the silent baseline, profile fields after recovery and the identities that must remain absent. Counts in each readback cover the identities queried at that step.
 
-This proof covers the specified mapping subset and warehouse profile upserts. Full workspace export conversion, arbitrary subscription logic, live cloud warehouses, subscription writes, live provider acceptance and production routing changes are outside this rehearsal.
+This proof covers a synthetic Segment destination subscriptions export, the version 1 mapping subset and warehouse profile upserts. Full workspace export conversion, arbitrary subscription logic, live cloud warehouses, subscription writes, live provider acceptance and production routing changes are outside this rehearsal.
 
 ## Qualify a dedicated Klaviyo test account
 
