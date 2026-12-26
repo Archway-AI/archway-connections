@@ -15,3 +15,4 @@ export type { FirstPartyStore, StoreOptions } from "./storage.ts";
 export { createFirstPartyCollectHandler } from "./edge-proxy.ts";
 export type { FirstPartyCollectOptions } from "./edge-proxy.ts";
 export type * from "./types.ts";
+export { createPixelCollector } from "./pixel.ts";

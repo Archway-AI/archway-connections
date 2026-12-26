@@ -33,3 +33,26 @@ export default { fetch: collect };
 ```
 
 See [docs/web-sdk.md](../../docs/web-sdk.md) for the wire format, the consent rules, delivery and the proxy's security model.
+
+## Use an existing Archway Pixel
+
+Point the Pixel at the first-party handler above. Give it the Website source's public write key through the encoder. Run only one browser collector for these events.
+
+```ts
+import { createPixel, manualConsent } from "@archwayai/pixel";
+import { createPixelCollector } from "@archwayai/connections-web";
+
+const consent = manualConsent();
+const { collector, encode, withdraw } = createPixelCollector({ writeKey: websiteWriteKey });
+const pixel = createPixel({ collector, encode, consent });
+
+async function onConsentChanged(snapshot: Parameters<typeof consent.set>[0]) {
+  consent.set(snapshot);
+  if (!snapshot.decided || !snapshot.categories.analytics) {
+    await withdraw(snapshot.decided ? "denied" : "unknown");
+  }
+  await pixel.flush();
+}
+```
+
+Call `onConsentChanged` with each CMP snapshot. The encoder skips undecided captures even after a later grant. It also drops unsent marketing events on a downgrade. Pixel itself clears the queue on full denial. The explicit withdrawal sends only a consent record with the last encoded instance and user IDs so Connections can stop pending deliveries. Retry a failed withdrawal before resuming collection. Its event ID and time stay stable during retries on the same page. Cross-page consent enforcement requires your CMP's durable record.
