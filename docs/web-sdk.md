@@ -86,7 +86,7 @@ The field names follow the collector's `archway.event.v1` schema in `@archwayai/
 - The page title goes in `context.title`.
 - `li_fat_id` goes in `properties.li_fat_id`. `context.click_ids` is a closed list without it, and an unknown key rejects the event.
 
-`traits` are sent only on `identify`. Known spec traits (`email`, `phone`, `first_name` and so on) stay at the top level. Other primitive traits go in `traits.extra`. Traits are kept in memory and never written to storage. Switching to a different `userId` via `identify(newUserId, traits)` clears the previous user's in-memory traits even if `reset()` was not called.
+`traits` are sent only on `identify`. Known spec traits (`email`, `phone`, `first_name` and so on) stay at the top level. Other primitive traits go in `traits.extra`. Traits are kept in memory and never written to storage. Switching known users runs `reset()`. This discards pending consent events and saved attribution, clears traits and rotates the anonymous ID. Previously consented events already queued for delivery retain their original identity.
 
 ## Storage and attribution
 

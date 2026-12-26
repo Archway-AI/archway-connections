@@ -203,10 +203,7 @@ export class ConnectionsWebClient {
     const uid = clean(userId, 128);
     if (!uid) return this.invalid("userId required");
     if (this.consent.scope === "denied") return this.capture("identify", "identify");
-    if (this.state.uid && this.state.uid !== uid) {
-      this.endDeviceSession?.();
-      this.traits = {};
-    }
+    if (this.state.uid && this.state.uid !== uid) this.reset();
     this.state.uid = uid;
     this.traits = { ...this.traits, ...traits };
     this.persist();
@@ -278,7 +275,10 @@ export class ConnectionsWebClient {
   /** Logout: a new anonymous id, no user id, no traits. Consent stays as it is, so a denial survives. */
   reset(): void {
     this.endDeviceSession?.();
-    this.state = { id: uuid(), first: this.state.first, last: this.state.last };
+    this.counts.droppedByConsent += this.pending.length;
+    this.pending = [];
+    this.store.clear();
+    this.state = { id: uuid() };
     this.traits = {};
     this.persist();
   }
@@ -318,6 +318,7 @@ export class ConnectionsWebClient {
   }
 
   private captureAttribution(): void {
+    if (this.consent.scope === "denied") return;
     const loc = this.win.location;
     const touch = captureTouch(loc.href, this.win.document?.referrer, loc.hostname, this.now().toISOString());
     Object.assign(this.state, mergeTouches(this.state, touch, this.now().getTime(), this.cfg.winDays));
@@ -358,13 +359,9 @@ export class ConnectionsWebClient {
     if (scope === "denied") {
       this.consentGen++;
       this.clearTimer();
-      this.counts.droppedByConsent += this.pending.length + this.queue.length;
-      this.pending = [];
+      this.counts.droppedByConsent += this.queue.length;
       this.queue = [];
-      this.store.clear();
-      this.traits = {};
-      this.state = { id: uuid() };
-      return;
+      return this.reset();
     }
     if (scope === "unknown" && this.opts.requireConsent !== false) {
       this.clearTimer();

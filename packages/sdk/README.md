@@ -49,7 +49,7 @@ assertDestinationCompatibility(previous, candidate, [
 ]);
 ```
 
-The check accepts appended actions because the SDK routes to the first match. It flags changed credentials, OAuth scopes, ordering, limits, consent, triggers, dynamic fields and any edit to an existing JSON schema. Some compatible schema edits will need review. A failure identifies affected bindings by the previous destination type, even if the inventory contains other types. Use `compareDestinationContracts` to read the same report without throwing on incompatibility. Neither helper needs credential values or configuration.
+Adding an action requires review because a new fallback can send a previously skipped event. It flags changed credentials, OAuth scopes, ordering, limits, consent, triggers, dynamic fields and any edit to an existing JSON schema. Some compatible schema edits will need review. A failure identifies affected bindings by the previous destination type, even if the inventory contains other types. Use `compareDestinationContracts` to read the same report without throwing on incompatibility. Neither helper needs credential values or configuration.
 
 Run recorded fixtures as well. A structural comparison cannot verify changed mapper code, provider behavior, the completeness of your inventory or whether an account has actually granted the declared scopes.
 

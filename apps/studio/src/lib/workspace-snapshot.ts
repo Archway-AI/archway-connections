@@ -57,6 +57,7 @@ function pagination(root: Entry, data: Entry, count: number): Pagination {
 }
 
 function hightouchKind(row: Entry): Kind {
+  if ("overrideConfig" in row && "schedulePaused" in row) return "Template";
   if ("modelId" in row && "destinationId" in row) return "Sync";
   if ("queryType" in row && "primaryKey" in row) return "Model";
   if ("type" in row && "configuration" in row) return "redactedFields" in row ? "Destination" : "Source";
@@ -146,10 +147,12 @@ export function reviewSnapshot(platform: Platform, text: string): Snapshot {
 
   function visit(kind: Kind, row: Entry, parent?: string): boolean {
     const label = append(kind, row, parent);
-    if (kind === "Sync" || kind === "Subscription") {
+    if (kind === "Sync" || kind === "Subscription" || kind === "Template") {
       const schedule = row.schedule ?? row.reverseETLSchedule;
-      if (schedule != null) {
-        if (!record(schedule)) return false;
+      if (schedule != null && !record(schedule)) return false;
+      if ("schedulePaused" in row) {
+        append("Schedule", { disabled: row.schedulePaused }, label);
+      } else if (record(schedule)) {
         append("Schedule", schedule, label);
       }
       if (row.syncTemplateId != null || row.syncTemplateOverrides != null) append("Template", {}, label);

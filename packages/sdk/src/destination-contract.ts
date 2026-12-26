@@ -17,9 +17,9 @@ export type DestinationBinding = {
 
 export type DestinationContractChange =
   | { code: "type" | "credential_keys" | "oauth_scopes" | "category" | "ordering" | "limits" | "config_schema" }
-  | { code: "action_removed" | "action_order" | "action_category" | "default_trigger" | "dynamic_fields" | "fields_schema"; action: string };
+  | { code: "action_added" | "action_removed" | "action_order" | "action_category" | "default_trigger" | "dynamic_fields" | "fields_schema"; action: string };
 
-/** Conservative structural check. An added action may follow the existing first-match chain. */
+/** A new fallback can turn a previously skipped event into a send. */
 export function compareDestinationContracts(
   previous: DestinationContract,
   candidate: DestinationContract,
@@ -41,6 +41,10 @@ export function compareDestinationContracts(
   if (!isDeepStrictEqual(new Set(previous.oauthScopes), new Set(candidate.oauthScopes))) changes.push({ code: "oauth_scopes" });
 
   const actions = new Map(after.actions.map((action) => [action.key, action]));
+  const existing = new Set(before.actions.map(action => action.key));
+  for (const action of actions.keys()) {
+    if (!existing.has(action)) changes.push({ code: "action_added", action });
+  }
   for (const [index, prior] of before.actions.entries()) {
     const action = prior.key;
     const next = actions.get(action);
