@@ -111,6 +111,13 @@ export function changeDestinations<T>(deps: Deps, workspaceId: string, change: (
   }));
 }
 
+// Withdrawals affect the whole workspace, even when the two routes are source-bound.
+export async function requireWebsiteTestWorkspace(tx: Deps, workspaceId: string) {
+  const [live] = await tx.db.select({ id: sources.id }).from(sources)
+    .where(and(eq(sources.workspaceId, workspaceId), eq(sources.environment, "production"))).limit(1);
+  if (live) conflict("website_test_workspace_required");
+}
+
 async function lockSource(tx: Deps, d: DestinationRow) {
   const [source] = await tx.db.select({ id: sources.id }).from(sources).where(and(
     eq(sources.id, singleSource(d)), eq(sources.workspaceId, d.workspaceId), isNull(sources.disabledAt),
@@ -184,6 +191,7 @@ export async function handoffWithinChange(
       singleSource(relay) !== singleSource(direct) || relay.testMode !== direct.testMode) conflict("invalid_handoff_pair");
   const config = segmentConfig.parse(relay.config);
   const toDirect = input.to === "direct";
+  if (toDirect && relay.eventFilter.rehearsal === "website") await requireWebsiteTestWorkspace(tx, workspaceId);
   const prior = direct.eventFilter.handoff;
   if (toDirect ? !relay.enabled || !config.targets.includes(input.target) || direct.enabled
     : !direct.enabled || prior?.relay !== relay.id || prior.target !== input.target) conflict("invalid_handoff_state");

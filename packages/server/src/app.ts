@@ -14,7 +14,7 @@ import { cors } from "hono/cors";
 import { z } from "zod";
 import { MoneyRequest, destinationMoney, listMoneyDestinations, preserveMoney, supportsMoney } from "./admin/destination-money.ts";
 import { moneyPage } from "./admin/money-page.ts";
-import { WebsiteMigration, websiteMigration } from "./admin/website-migration.ts";
+import { checkWebsiteSourceChange, WebsiteMigration, websiteMigration } from "./admin/website-migration.ts";
 import { changeDestinations, checkPatch, destinationFilter, Handoff, segmentHandoff, SettleAmbiguousRequest, settleAmbiguousDeliveries } from "./admin/segment-bridge.ts";
 import { destinationHealth, formatEventStreamCursor, listEngineRejections, listEvents, listEventsSince, listLog, parseEventStreamCursor, sourceMetrics, traceOrder } from "./admin/inspect.ts";
 import { getStudioOverview, listDeliveries, parseDeliveryStatusFilter } from "./admin/studio-overview.ts";
@@ -1959,10 +1959,14 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
       sealed = seal(supplied, deps.secretKey, { aad: connectorAad(w.id, id, connectorProvider) });
       keyHash = `connector:${connectorProvider}:${sha256Hex(`${w.id}:${id}:${supplied}`)}`;
     }
-    const [s] = await deps.db.insert(sources).values({
-      id, workspaceId: w.id, kind, name: b.data.name, keyPrefix: key?.prefix ?? null, keyHash, hmacSecretSealed: sealed,
-      defaultConsentScope: b.data.default_consent_scope ?? "unknown", environment: b.data.environment ?? "production", rateLimitPerMinute: b.data.rate_limit_per_minute ?? DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE,
-    }).onConflictDoNothing().returning();
+    const environment = b.data.environment ?? "production";
+    const [s] = await deps.db.transaction(async tx => {
+      await checkWebsiteSourceChange(tx, w.id, { environment });
+      return tx.insert(sources).values({
+        id, workspaceId: w.id, kind, name: b.data.name, keyPrefix: key?.prefix ?? null, keyHash, hmacSecretSealed: sealed,
+        defaultConsentScope: b.data.default_consent_scope ?? "unknown", environment, rateLimitPerMinute: b.data.rate_limit_per_minute ?? DEFAULT_SOURCE_RATE_LIMIT_PER_MINUTE,
+      }).onConflictDoNothing().returning();
+    });
     if (!s) return c.json({ error: "conflict" }, 409);
     return c.json({ id: s.id, kind: s.kind, name: s.name, default_consent_scope: s.defaultConsentScope, ...(key ? { write_key: key.key } : {}), ...(hmac ? { hmac_secret: hmac } : {}) }, 201);
   });
@@ -1989,12 +1993,15 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (Object.keys(b.data).length === 0) return c.json({ error: "invalid_body" }, 400);
     const { disabled } = b.data;
     const disableAt = deps.now ? sql`${nowOf(deps).toISOString()}::timestamptz` : sql`clock_timestamp()`;
-    const [s] = await deps.db.update(sources).set({
-      rateLimitPerMinute: b.data.rate_limit_per_minute,
-      defaultConsentScope: b.data.default_consent_scope,
-      environment: b.data.environment,
-      disabledAt: disabled === undefined ? undefined : disabled ? sql`coalesce(${sources.disabledAt}, ${disableAt})` : null,
-    }).where(and(eq(sources.id, existing.id), eq(sources.workspaceId, w.id))).returning();
+    const [s] = await deps.db.transaction(async tx => {
+      await checkWebsiteSourceChange(tx, w.id, { id: existing.id, ...b.data });
+      return tx.update(sources).set({
+        rateLimitPerMinute: b.data.rate_limit_per_minute,
+        defaultConsentScope: b.data.default_consent_scope,
+        environment: b.data.environment,
+        disabledAt: disabled === undefined ? undefined : disabled ? sql`coalesce(${sources.disabledAt}, ${disableAt})` : null,
+      }).where(and(eq(sources.id, existing.id), eq(sources.workspaceId, w.id))).returning();
+    });
     if (!s) return c.json({ error: "not_found" }, 404);
     return c.json({ id: s.id, kind: s.kind, name: s.name, key_prefix: s.keyPrefix, default_consent_scope: s.defaultConsentScope, environment: s.environment, rate_limit_per_minute: s.rateLimitPerMinute, disabled: s.disabledAt !== null });
   });
@@ -2439,6 +2446,7 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     const b = RetlSyncInputSchema.safeParse(await c.req.json().catch(() => null));
     if (!b.success) return c.json({ error: "invalid_body", issues: b.error.issues }, 400);
     const created = await deps.db.transaction(async (tx) => {
+      await checkWebsiteSourceChange(tx, w.id, { environment: "production" });
       const [src] = await tx
         .insert(sources)
         .values({ workspaceId: w.id, kind: "reverse_etl", name: `retl:${b.data.name}`, defaultConsentScope: b.data.default_consent_scope, environment: "production" })

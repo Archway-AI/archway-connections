@@ -41,7 +41,7 @@ async function setup(ctx: TestContext) {
       ...(event === "Order Completed" && { properties: { orderId: "sample", currency: "USD", revenue: 42 } }),
     },
   });
-  return { t, workspaceId: workspace.json.id, httpSourceId: http.json.id, source: pixel.json.id, migrate, review, save, track };
+  return { t, httpSourceId: http.json.id, source: pixel.json.id, migrate, review, save, track };
 }
 
 it("imports one test pair, preserves disabled mappings, drains and hands off only future consented traffic", async ctx => {
@@ -147,6 +147,17 @@ it("requires an isolated workspace at review and again at setup", async ctx => {
   assert.equal((await review()).json.error, "website_test_workspace_required");
   assert.equal((await save(reviewed.json.revision)).json.error, "website_test_workspace_required");
   assert.equal((await t.db.select().from(destinations)).length, 0);
+});
+
+it("serializes a production source racing setup so only one can succeed", async ctx => {
+  const { t, review, save } = await setup(ctx);
+  const reviewed = await review();
+  const [installed, created] = await Promise.all([
+    save(reviewed.json.revision),
+    t.call("POST", base + "/sources", { admin: true, body: { kind: "http", name: "Live" } }),
+  ]);
+  assert.deepEqual([installed.status, created.status], installed.status === 200 ? [200, 409] : [409, 201]);
+  assert.equal((installed.status === 409 ? installed : created).json.error, "website_test_workspace_required");
 });
 
 it("prevents live sources, syncs and implicit marketing after installing a Website rehearsal", async ctx => {

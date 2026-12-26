@@ -43,6 +43,7 @@ type PanelState =
   | (Extract<Migration, { state: "review" }> & { projection: Projection; acknowledged: boolean });
 
 const messages: Record<string, string> = {
+  website_test_workspace_required: "Choose an isolated test workspace without production sources. Consent applies across the workspace.",
   test_pixel_required: "Choose an enabled test Pixel source. Marketing consent must be explicit.",
   website_route_conflict: "This source has a conflicting route or edited mappings. Check Destinations before continuing.",
   invalid_website_migration: "Unsupported mappings. Use each trigger in the example once and keep checkout and order events disabled. Enable at least one supported trigger.",

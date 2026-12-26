@@ -1,13 +1,14 @@
 import { isDeepStrictEqual } from "node:util";
 import { klaviyoAdapter, segmentConfig } from "@archwayai/connections-destinations";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
 import { z } from "zod";
-import { destinations, sources } from "../db/schema.ts";
+import type { DbTx } from "../db/client.ts";
+import { destinations, sources, workspaces } from "../db/schema.ts";
 import { nowOf, type Deps } from "../deps.ts";
 import type { DestinationRow } from "../router.ts";
 import { sha256Hex } from "../secrets.ts";
-import { changeDestinations, destinationFilter, handoffWithinChange } from "./segment-bridge.ts";
+import { changeDestinations, destinationFilter, handoffWithinChange, requireWebsiteTestWorkspace } from "./segment-bridge.ts";
 
 const actions = {
   "Identify": { event: "identify", action: "Update profile" },
@@ -41,6 +42,22 @@ export const WebsiteMigration = z.discriminatedUnion("action", [
 
 function conflict(error: string): never {
   throw new HTTPException(409, { res: Response.json({ error }, { status: 409 }) });
+}
+
+export async function checkWebsiteSourceChange(
+  tx: DbTx, workspaceId: string,
+  { id, environment, default_consent_scope }: { id?: string; environment?: string; default_consent_scope?: string },
+) {
+  const production = environment === "production";
+  const changesPixelPolicy = id && (environment === "preview" || default_consent_scope === "marketing");
+  if (!production && !changesPixelPolicy) return;
+  // Serialize with changeDestinations before reading the current rehearsal bindings.
+  await tx.select({ id: workspaces.id }).from(workspaces).where(eq(workspaces.id, workspaceId)).for("no key update");
+  const rehearsals = await tx.select({ filter: destinations.eventFilter }).from(destinations).where(and(
+    eq(destinations.workspaceId, workspaceId), sql`${destinations.eventFilter}->>'rehearsal' = 'website'`,
+  ));
+  if (production && rehearsals.length) conflict("website_test_workspace_required");
+  if (id && rehearsals.some(r => r.filter.source_ids?.includes(id))) conflict("use_rehearsal_controls");
 }
 
 function mappingsFor(include: string[]) {
@@ -107,6 +124,7 @@ export function websiteMigration(deps: Deps, workspaceId: string, input: z.infer
     if (!pair.length && input.action === "inspect") return { state: "empty" };
 
     if (input.action === "review" || input.action === "setup") {
+      await requireWebsiteTestWorkspace(tx, workspaceId);
       const mappings = mappingsFor(input.manifest.subscriptions.filter(s => s.enabled).map(s => actions[s.trigger].event));
       const routes = testRoutes(workspaceId, sourceId, mappings, now);
       const revision = sha256Hex(JSON.stringify([workspaceId, sourceId, source, mappings, routes[1].config, routes[1].eventFilter, routes[0].config]));
