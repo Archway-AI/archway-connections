@@ -65,6 +65,12 @@ Supply 1 to 1,000 UUIDs. Repeated IDs count once. Unknown profiles and IDs
 outside the workspace have no effect. Omit `profileIds` for a full refresh.
 An empty array returns HTTP 400.
 
+Profile 360 shows the last successful computation beside each visible trait.
+The profile detail API returns these UTC timestamps in `trait_computed_at`.
+The time describes when the calculation ran. Use the compute response's
+`as_of` for the input cutoff, which may be earlier. The API omits timestamps
+for hidden keys and for cached values that differ from the computed result.
+
 Each selected profile gets a fresh calculation over the whole applicable
 window. Suppression, expiration or missing values can clear the stored
 result and cache. Other profiles keep their values and computation times.

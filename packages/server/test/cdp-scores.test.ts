@@ -128,15 +128,22 @@ test("requires mixed-currency workspaces to choose a currency and refuses unclas
   assert.equal(paid.json.calibration.gamma, 200);
   const custom = await t.call("PUT", path + "/data-graph", { admin: true, body: { graph: {
     parentModel: "person",
+    traits: { visible_count: { name: "visible_count", valueType: "integer", sensitivity: "public", allowed_uses: ["personalization"] } },
     models: { person: {
       name: "person", kind: "parent", tableName: "cdp_profiles", primaryKey: "profile_id",
       columns: { profile_id: { name: "profile_id", valueType: "uuid", sensitivity: "public", allowed_uses: ["segmentation"] } },
     } },
   } } });
   assert.equal(custom.status, 200, custom.text);
+  // A graph replacement normally invalidates these rows. Simulate pre-existing
+  // data so the GET must enforce both permissions and the value match itself.
+  await t.pool.query("UPDATE cdp_profiles SET traits_cache = $1 WHERE profile_id = $2",
+    [{ hidden_rank: 7, visible_count: 2 }, profileId]);
+  await t.pool.query(`INSERT INTO cdp_profile_computed_traits(workspace_id,profile_id,trait_key,value_json,computed_at)
+    VALUES ($1,$2,'hidden_rank','7',now()), ($1,$2,'visible_count','1',now())`, [w.workspaceId, profileId]);
   const restricted = await t.call("GET", path + "/profiles/" + profileId, { admin: true });
   assert.equal(restricted.status, 200);
-  assert.deepEqual(restricted.json.traits, {});
+  assert.deepEqual(restricted.json.traits, { visible_count: 2 });
   assert.deepEqual(restricted.json.trait_computed_at, {});
   const refused = await request({ asOf, currency: "USD" });
   assert.equal(refused.status, 400, refused.text);
