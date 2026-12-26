@@ -783,6 +783,44 @@ describe("CMP adapters", () => {
     assert.equal(userB.traits?.first_name, "Bea");
   });
 
+  it("a later grant cannot release a previous customer's pending events or attribution", async () => {
+    for (const explicit of [true, false]) {
+      const win = makeWindow();
+      const { c, sent } = setup({}, win);
+      c.identify("first");
+      c.track("private_cart");
+      const first = c.getAnonymousId();
+      if (explicit) c.reset();
+      win.location.href = "https://shop.example.com/";
+      c.identify("second");
+      c.setConsent("marketing");
+      await c.flush();
+      assert.notEqual(c.getAnonymousId(), first);
+      assert.deepEqual(sent().map(e => e.identity.user_id), ["second"]);
+      assert.doesNotMatch(JSON.stringify(sent()), /private_cart|G-1/);
+      assert.equal(c.stats().droppedByConsent, 2);
+    }
+  });
+
+  it("a page observed during denial cannot leave attribution for a later visitor", async () => {
+    const win = makeWindow();
+    const { c, sent } = setup({}, win);
+    c.setConsent("denied");
+    c.page();
+    win.location.href = "https://shop.example.com/";
+    c.setConsent("marketing");
+    c.identify("new");
+    await c.flush();
+    assert.doesNotMatch(JSON.stringify(sent()), /G-1|spring/);
+    c.setConsent("unknown");
+    c.reset();
+    const next = setup({}, win);
+    next.c.setConsent("marketing");
+    next.c.track("new_session");
+    await next.c.flush();
+    assert.equal(next.sent()[0]!.identity.user_id, undefined);
+  });
+
   it("an adapter that throws leaves consent unknown", () => {
     const win = makeWindow();
     Object.defineProperty(win, "Cookiebot", { get: () => assert.fail("boom") });

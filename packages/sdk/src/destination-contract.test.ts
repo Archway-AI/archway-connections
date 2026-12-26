@@ -54,10 +54,17 @@ const bindings = [
 
 test("a partner action advertises its schema and sends only the eligible payload through the SDK", async () => {
   const original = defineActionDestination({ ...rewards, actions: {} });
-  assertDestinationCompatibility({ ...current, revision: "v0", manifest: describeAdapter(original) }, current, bindings);
+  const before = { ...current, revision: "v0", manifest: describeAdapter(original) };
+  assert.throws(() => assertDestinationCompatibility(before, current, bindings), assert.AssertionError);
   assert.equal(credit.key, "credit");
   assert.deepEqual(credit.fields_schema.required, ["event", "program", "points"]);
   const event = { event_name: "loyalty_credit", source: "server", properties: { points: 15 }, consent: { scope: "marketing" } };
+  await runContractCase(original, {
+    name: "formerly ignored event",
+    sources: [{ url: "https://rewards.invalid/contract/v0", retrievedOn: "2026-12-26", note: "Synthetic local test" }],
+    config: { program: "summer" }, credentials: {}, events: [{ ...event, event_id: "evt_awarded" }],
+    expect: { map: [{ kind: "skip" }] },
+  });
   for (const status of [202, 401, 429]) {
     await runContractCase(rewards, {
       name: "synthetic loyalty contract",
@@ -82,12 +89,14 @@ test("a partner action advertises its schema and sends only the eligible payload
   }
 });
 
-test("appending a new action preserves the saved contract and its first-match routing order", () => {
+test("appending a new action can expand routing for enabled and paused bindings", () => {
   const previous = JSON.parse(JSON.stringify(current)) as DestinationContract;
   const bonus = { ...credit, key: "bonus", default_trigger: 'event_name == "bonus"' };
   const next = { ...current, revision: "v2", manifest: { ...manifest, actions: [credit, bonus] } };
-  assertDestinationCompatibility(previous, next, bindings);
-  assert.deepEqual(compareDestinationContracts(previous, next, bindings).affected, []);
+  const result = compareDestinationContracts(previous, next, bindings);
+  assert.equal(result.compatible, false);
+  assert.deepEqual(result.changes, [{ code: "action_added", action: "bonus" }]);
+  assert.deepEqual(result.affected.map(binding => binding.workspaceId), ["one", "two"]);
   const reordered = { ...next, manifest: { ...manifest, actions: [bonus, credit] } };
   assert.throws(() => assertDestinationCompatibility(previous, reordered, bindings), assert.AssertionError);
 });

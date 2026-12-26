@@ -11,6 +11,13 @@ function review(platform: Platform, value: unknown) {
   return result;
 }
 
+it("distinguishes a paused Hightouch template from an executable sync", () => {
+  const report = review("Hightouch", { hasMore: false, data: [
+    { modelId: 1, destinationId: 2, schedule: null, schedulePaused: true, overrideConfig: { token: "do-not-transmit" } },
+  ] });
+  assert.deepEqual(report.rows.map(r => [r.kind, r.intent]), [["Template", "Unknown"], ["Schedule", "Disabled"]]);
+});
+
 it("uses the Website importer for a supported Segment page without exposing names or IDs", () => {
   const report = review("Segment", segment);
   assert.equal(report.pagination, "single");

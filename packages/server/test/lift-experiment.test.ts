@@ -130,6 +130,7 @@ test("lift follows the randomized version and withholds action on immature or di
   assert.equal(harm.experiment.status, "harm");
   assert.equal(harm.experiment.recommendation, "withhold");
   assert.equal(harm.experiment.activation_allowed, false);
+  assert.equal((await lift()).json.experiment.status, "harm");
 
   await assign(second, candidates.slice(0, 2), 2);
   const mixed = await lift();
