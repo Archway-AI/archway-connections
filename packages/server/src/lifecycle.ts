@@ -380,14 +380,16 @@ function pgRefundOrderMatch(
   refundIdPropExpr: SQL,
   orderIdsArrayExpr: SQL,
 ): SQL {
+  const trimmedOrderId = sql`btrim(COALESCE((${orderIdPropExpr}), ''))`;
+  const trimmedRefundId = sql`btrim(COALESCE((${refundIdPropExpr}), ''))`;
   return sql`(
-    (COALESCE((${orderIdPropExpr}), '') <> '' AND octet_length((${orderIdPropExpr})) <= 1024 AND (${orderIdPropExpr}) = ANY(${orderIdsArrayExpr}))
-    OR (COALESCE((${orderIdPropExpr}), '') = '' AND ${eventIdExpr} LIKE 'refund!_%' ESCAPE '!' AND (
-      (COALESCE((${refundIdPropExpr}), '') <> '' AND octet_length((${refundIdPropExpr})) <= 1024
-        AND right(${eventIdExpr}, length((${refundIdPropExpr})) + 1) = '_' || (${refundIdPropExpr})
-        AND length(${eventIdExpr}) > 8 + length((${refundIdPropExpr}))
-        AND substring(${eventIdExpr} FROM 8 FOR GREATEST(length(${eventIdExpr}) - 8 - length((${refundIdPropExpr})), 0)) = ANY(${orderIdsArrayExpr}))
-      OR (COALESCE((${refundIdPropExpr}), '') = ''
+    (${trimmedOrderId} <> '' AND octet_length(${trimmedOrderId}) <= 1024 AND ${trimmedOrderId} = ANY(${orderIdsArrayExpr}))
+    OR (${trimmedOrderId} = '' AND ${eventIdExpr} LIKE 'refund!_%' ESCAPE '!' AND (
+      (${trimmedRefundId} <> '' AND octet_length(${trimmedRefundId}) <= 1024
+        AND right(${eventIdExpr}, length(${trimmedRefundId}) + 1) = '_' || ${trimmedRefundId}
+        AND length(${eventIdExpr}) > 8 + length(${trimmedRefundId})
+        AND substring(${eventIdExpr} FROM 8 FOR GREATEST(length(${eventIdExpr}) - 8 - length(${trimmedRefundId}), 0)) = ANY(${orderIdsArrayExpr}))
+      OR (${trimmedRefundId} = ''
         AND ${eventIdExpr} LIKE 'refund!_%!_%' ESCAPE '!'
         AND regexp_replace(substring(${eventIdExpr} FROM 8), '_[^_]+$', '') = ANY(${orderIdsArrayExpr}))
     ))
@@ -829,8 +831,8 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       ? sql` AND ((NOT EXISTS (SELECT 1 FROM unnest(person_keys) pk WHERE pk NOT LIKE 'iid:%') AND NOT ${serverOrder})
           OR person_keys && ${pgTextArray(allExpandedKeys.filter((k) => !k.startsWith("iid:")))}${eventPaddedUid}${uuidEventOverlap})`
       : sql``;
-    const foundRes = await tx.db.execute<{ id: string; event_id: string; trust: number; source: string | null; person_keys: string[]; order_id: unknown; checkout_id: unknown }>(
-      sql`SELECT id, event_id, trust, payload ->> 'source' AS source, person_keys, payload -> 'properties' -> 'order_id' AS order_id, payload -> 'properties' -> 'checkout_id' AS checkout_id FROM events
+    const foundRes = await tx.db.execute<{ id: string; event_id: string; trust: number; source: string | null; person_keys: string[]; order_id: unknown; refund_id: unknown; checkout_id: unknown }>(
+      sql`SELECT id, event_id, trust, payload ->> 'source' AS source, person_keys, payload -> 'properties' -> 'order_id' AS order_id, payload -> 'properties' -> 'refund_id' AS refund_id, payload -> 'properties' -> 'checkout_id' AS checkout_id FROM events
           WHERE workspace_id = ${workspaceId}::uuid
             AND (person_keys && ${pgTextArray(allExpandedKeys)}${eventPaddedIid}${eventPaddedUid}${uuidEventOverlap})${ownOnly}
             ${o.before ? sql`AND occurred_at <= ${o.before.toISOString()}::timestamptz` : sql``}`,
@@ -842,6 +844,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
       source: r.source === null || r.source === undefined ? null : String(r.source),
       personKeys: Array.isArray(r.person_keys) ? r.person_keys.map(String) : [],
       orderId: r.order_id,
+      refundId: r.refund_id,
     }));
     const ids = found.map((r) => r.id);
     // The orders and checkouts of the deleted events are refused for good for ad credit, so a copy of such an order that arrives later cannot return them (order-attribution.ts).
@@ -853,7 +856,7 @@ export async function erasePerson(deps: Deps, workspaceId: string, subject: Pers
     for (const r of found) {
       addTarget(warehouseTargetForRow(workspaceId, r), true);
       if (r.trust >= 2) {
-        const oid = extractRowOrderId(r.eventId, r.orderId);
+        const oid = extractRowOrderId(r.eventId, r.orderId, r.refundId);
         if (oid) {
           discoveredServerOrderIds.add(oid);
           pendingOrderIdSet.add(oid);
@@ -1297,20 +1300,40 @@ async function resolveCheckoutRefsToIds(
   return [...new Set(resolved)];
 }
 
-function extractRowOrderId(eventId: string, orderIdProp: unknown): string | undefined {
+function extractRowOrderId(eventId: string, orderIdProp: unknown, refundIdProp?: unknown): string | undefined {
   if (typeof orderIdProp === "string" && orderIdProp.trim()) return orderIdProp.trim();
   if (typeof orderIdProp === "number" && Number.isFinite(orderIdProp)) return String(orderIdProp);
   if (eventId.startsWith("purchase_")) return eventId.slice("purchase_".length) || undefined;
   if (eventId.startsWith("refund_")) {
     const body = eventId.slice("refund_".length);
+    const refundId =
+      typeof refundIdProp === "string" && refundIdProp.trim()
+        ? refundIdProp.trim()
+        : typeof refundIdProp === "number" && Number.isFinite(refundIdProp)
+          ? String(refundIdProp)
+          : undefined;
+    if (refundId !== undefined) {
+      // Explicit refund_id present: strip exact `_${refundId}` suffix and never fall back to last-underscore splitting,
+      // matching PostgreSQL `pgRefundOrderMatch` and ClickHouse `eraseFromClickHouse` identically.
+      const suffix = `_${refundId}`;
+      if (body.length > suffix.length && body.endsWith(suffix)) {
+        return body.slice(0, body.length - suffix.length) || undefined;
+      }
+      return undefined;
+    }
     const lastUnderscore = body.lastIndexOf("_");
     return lastUnderscore > 0 ? body.slice(0, lastUnderscore) : undefined;
   }
   return undefined;
 }
 
-function hasConflictingOrderId(eventId: string, orderIdProp: unknown, allowedOrderIds: ReadonlySet<string>): boolean {
-  const oid = extractRowOrderId(eventId, orderIdProp);
+function hasConflictingOrderId(
+  eventId: string,
+  orderIdProp: unknown,
+  allowedOrderIds: ReadonlySet<string>,
+  refundIdProp?: unknown,
+): boolean {
+  const oid = extractRowOrderId(eventId, orderIdProp, refundIdProp);
   if (oid === undefined) return false;
   return allowedOrderIds.size === 0 || !allowedOrderIds.has(oid);
 }
@@ -1441,6 +1464,7 @@ export async function discoverBuyerPersonKeysForOrders(
           eventId: events.eventId,
           personKeys: events.personKeys,
           orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
+          refundId: sql<unknown>`${events.payload} -> 'properties' -> 'refund_id'`,
           checkoutId: sql<string | null>`${events.payload} -> 'properties' ->> 'checkout_id'`,
           checkoutRef: events.checkoutRef,
         })
@@ -1448,7 +1472,7 @@ export async function discoverBuyerPersonKeysForOrders(
         .where(and(eq(events.workspaceId, workspaceId), sql`${events.trust} >= 2`, or(...serverConds)));
       for (const row of serverRows) {
         if (hasConflictingUid(row.personKeys, expectedUids)) continue;
-        const oid = extractRowOrderId(row.eventId, row.orderId);
+        const oid = extractRowOrderId(row.eventId, row.orderId, row.refundId);
         if (oid) allowedOrderIds.add(oid);
         for (const pk of row.personKeys) {
           if (!pk.startsWith("iid:")) discoveredKeys.add(pk);
@@ -1476,6 +1500,7 @@ export async function discoverBuyerPersonKeysForOrders(
           eventId: events.eventId,
           personKeys: events.personKeys,
           orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
+          refundId: sql<unknown>`${events.payload} -> 'properties' -> 'refund_id'`,
         })
         .from(events)
         .where(and(
@@ -1485,7 +1510,7 @@ export async function discoverBuyerPersonKeysForOrders(
         ));
       for (const row of checkoutRows) {
         if (hasConflictingUid(row.personKeys, effectiveUids)) continue;
-        if (hasConflictingOrderId(row.eventId, row.orderId, allowedOrderIds)) continue;
+        if (hasConflictingOrderId(row.eventId, row.orderId, allowedOrderIds, row.refundId)) continue;
         for (const pk of row.personKeys) {
           if (!pk.startsWith("iid:")) discoveredKeys.add(pk);
         }
@@ -1578,7 +1603,7 @@ export async function eraseOrders(
       const verifiedBuyerKeys = new Set<string>();
       const verifiedBrowsers = new Set<string>();
       const lockKeysSet = new Set<string>(seedKeys);
-      const matchedById = new Map<string, { id: string; eventId: string; trust: number; source: string | null; personKeys: string[]; orderId: unknown; checkoutId: unknown }>();
+      const matchedById = new Map<string, { id: string; eventId: string; trust: number; source: string | null; personKeys: string[]; orderId: unknown; refundId: unknown; checkoutId: unknown }>();
 
       // 1. Authoritative server rows (`trust >= 2`) for the named orders.
       const oClauses = orderClauses();
@@ -1591,6 +1616,7 @@ export async function eraseOrders(
           personKeys: events.personKeys,
           checkoutRef: events.checkoutRef,
           orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
+          refundId: sql<unknown>`${events.payload} -> 'properties' -> 'refund_id'`,
           checkoutId: sql<unknown>`${events.payload} -> 'properties' -> 'checkout_id'`,
         }).from(events).where(and(eq(events.workspaceId, workspaceId), sql`${events.trust} >= 2`, or(...oClauses)));
 
@@ -1598,7 +1624,7 @@ export async function eraseOrders(
           if (hasConflictingUid(row.personKeys, expectedUids)) continue;
           matchedById.set(row.id, row);
           const cid = typeof row.checkoutId === "string" && row.checkoutId.trim() ? row.checkoutId.trim() : undefined;
-          const oid = extractRowOrderId(row.eventId, row.orderId);
+          const oid = extractRowOrderId(row.eventId, row.orderId, row.refundId);
           if (oid) allowedOrderIds.add(oid);
           if (cid) {
             verifiedCheckouts.add(cid);
@@ -1647,6 +1673,7 @@ export async function eraseOrders(
           source: sql<string | null>`${events.payload} ->> 'source'`,
           personKeys: events.personKeys,
           orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
+          refundId: sql<unknown>`${events.payload} -> 'properties' -> 'refund_id'`,
           checkoutId: sql<unknown>`${events.payload} -> 'properties' -> 'checkout_id'`,
         }).from(events).where(and(
           eq(events.workspaceId, workspaceId),
@@ -1657,10 +1684,10 @@ export async function eraseOrders(
 
         for (const row of browserRows) {
           if (hasConflictingUid(row.personKeys, effectiveUids)) continue;
-          if (hasConflictingOrderId(row.eventId, row.orderId, allowedOrderIds)) continue;
+          if (hasConflictingOrderId(row.eventId, row.orderId, allowedOrderIds, row.refundId)) continue;
           const cid = typeof row.checkoutId === "string" && row.checkoutId.trim() ? row.checkoutId.trim() : undefined;
           const checkoutProven = cid !== undefined && verifiedCheckouts.has(cid);
-          const oid = extractRowOrderId(row.eventId, row.orderId);
+          const oid = extractRowOrderId(row.eventId, row.orderId, row.refundId);
           // Quarantine conflicting browser events whose checkout_id contradicts the server order's proven checkout.
           if (!checkoutProven && oid && serverOrdersWithCheckoutProof.has(oid)) continue;
           // Also quarantine an untrusted order_id-only browser event carrying another checkout_id when any verified checkout exists for this redaction.
@@ -1739,7 +1766,7 @@ export async function eraseOrders(
     // them as bare `eventIds` unless a verified `trust < 2` browser row was also matched for that `eventId` — preventing
     // any colliding trust-1 pixel `purchase_observed` row belonging to another buyer from being deleted.
     const sinkEventIdsOf = (
-      rows: readonly { eventId: string; trust: number; orderId?: unknown }[],
+      rows: readonly { eventId: string; trust: number; orderId?: unknown; refundId?: unknown }[],
       coveredOrders: ReadonlySet<string>,
     ): string[] => {
       const browserMatchedIds = new Set(rows.filter((r) => r.trust < 2).map((r) => r.eventId));
@@ -1750,7 +1777,7 @@ export async function eraseOrders(
           continue;
         }
         const serverOid = r.eventId.startsWith("purchase_") || r.eventId.startsWith("refund_")
-          ? extractRowOrderId(r.eventId, r.orderId)
+          ? extractRowOrderId(r.eventId, r.orderId, r.refundId)
           : undefined;
         if (!serverOid || !coveredOrders.has(serverOid)) out.add(r.eventId);
       }
@@ -1967,6 +1994,7 @@ export async function eraseAnonymousVisits(
         personKeys: events.personKeys,
         checkoutRef: events.checkoutRef,
         orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
+        refundId: sql<unknown>`${events.payload} -> 'properties' -> 'refund_id'`,
         checkoutId: sql<unknown>`${events.payload} -> 'properties' -> 'checkout_id'`,
       }).from(events).where(and(
         eq(events.workspaceId, workspaceId),
@@ -1978,7 +2006,7 @@ export async function eraseAnonymousVisits(
       for (const r of rows) {
         if (r.trust < 2 || hasConflictingUid(r.personKeys, expectedUids)) continue;
         const cid = typeof r.checkoutId === "string" && r.checkoutId.trim() ? r.checkoutId.trim() : undefined;
-        const oid = extractRowOrderId(r.eventId, r.orderId);
+        const oid = extractRowOrderId(r.eventId, r.orderId, r.refundId);
         if (oid) allowedOrderIds.add(oid);
         if (cid) {
           verifiedCheckoutSet.add(cid);
@@ -1995,7 +2023,7 @@ export async function eraseAnonymousVisits(
         const directlySelfIdentified =
           r.personKeys.some((k) => !k.startsWith("iid:") && verifiedNonBrowserSet.has(k)) &&
           !r.personKeys.some((k) => !k.startsWith("iid:") && !verifiedNonBrowserSet.has(k));
-        if (hasConflictingOrderId(r.eventId, r.orderId, allowedOrderIds) && !(allowedOrderIds.size === 0 && directlySelfIdentified)) {
+        if (hasConflictingOrderId(r.eventId, r.orderId, allowedOrderIds, r.refundId) && !(allowedOrderIds.size === 0 && directlySelfIdentified)) {
           continue;
         }
         for (const k of r.personKeys) {
@@ -2012,6 +2040,7 @@ export async function eraseAnonymousVisits(
         eventId: events.eventId,
         personKeys: events.personKeys,
         orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
+        refundId: sql<unknown>`${events.payload} -> 'properties' -> 'refund_id'`,
         checkoutId: sql<unknown>`${events.payload} -> 'properties' -> 'checkout_id'`,
       }).from(events).where(and(
         eq(events.workspaceId, workspaceId),
@@ -2024,10 +2053,10 @@ export async function eraseAnonymousVisits(
       ));
       for (const r of browserOrderRows) {
         if (hasConflictingUid(r.personKeys, expectedUids)) continue;
-        if (hasConflictingOrderId(r.eventId, r.orderId, allowedOrderIds)) continue;
+        if (hasConflictingOrderId(r.eventId, r.orderId, allowedOrderIds, r.refundId)) continue;
         const cid = typeof r.checkoutId === "string" && r.checkoutId.trim() ? r.checkoutId.trim() : undefined;
         const checkoutProven = cid !== undefined && verifiedCheckoutSet.has(cid);
-        const oid = extractRowOrderId(r.eventId, r.orderId);
+        const oid = extractRowOrderId(r.eventId, r.orderId, r.refundId);
         if (!checkoutProven && oid && serverOrdersWithCheckoutProof.has(oid)) continue;
         if (!checkoutProven && cid && verifiedCheckoutSet.size > 0) continue;
         if (!checkoutProven && r.personKeys.some((pk) => !pk.startsWith("iid:") && !verifiedNonBrowserSet.has(pk))) continue;
@@ -2089,6 +2118,7 @@ export async function sweepLateCheckoutEvents(
           source: sql<string | null>`${events.payload} ->> 'source'`,
           personKeys: events.personKeys,
           orderId: sql<unknown>`${events.payload} -> 'properties' -> 'order_id'`,
+          refundId: sql<unknown>`${events.payload} -> 'properties' -> 'refund_id'`,
           checkoutId: sql<unknown>`${events.payload} -> 'properties' -> 'checkout_id'`,
         }).from(events).where(and(
           eq(events.workspaceId, workspaceId),
@@ -2098,7 +2128,7 @@ export async function sweepLateCheckoutEvents(
         ));
         for (const row of rows) {
           if (hasConflictingUid(row.personKeys, expectedUids)) continue;
-          if (hasConflictingOrderId(row.eventId, row.orderId, allowedOrderIds)) continue;
+          if (hasConflictingOrderId(row.eventId, row.orderId, allowedOrderIds, row.refundId)) continue;
           matched.push(row);
           deleteIds.push(row.id);
           eventIds.push(row.eventId);

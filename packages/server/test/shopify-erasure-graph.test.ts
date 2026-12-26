@@ -8,6 +8,7 @@ import { legacyPhonePersonKeys, type ArchwayEvent } from "@archwayai/connections
 import { createApp } from "../src/app.ts";
 import { logConflict } from "../src/cdp/idr.ts";
 import { eraseBrowserVisits, eraseOrders, erasePerson, erasureHashOf, profileLockKey } from "../src/lifecycle.ts";
+import { unseal } from "../src/secrets.ts";
 import { eraseFromClickHouse } from "../src/sinks/clickhouse-log.ts";
 import { orderRef } from "../src/sources/shopify-order-refs.ts";
 import { runShopifyErasures } from "../src/sources/shopify-shell-erasure.ts";
@@ -2265,7 +2266,7 @@ it("first-pass eraseOrders ClickHouse isolation (P1-2): never emits unguarded ev
 
   // ClickHouse MUST have emitted the trust-gated exact server order DELETE for order 551...
   assert.ok(
-    chDeletes.some((q) => q.includes("trust >= 2 AND event_name IN ('purchase', 'refund')") && q.includes("coalesce(order_id, '') IN ('551')") && q.includes("event_id IN ('purchase_551')")),
+    chDeletes.some((q) => q.includes("trust >= 2 AND event_name IN ('purchase', 'refund')") && q.includes("trimBoth(coalesce(order_id, '')) IN ('551')") && q.includes("event_id IN ('purchase_551')")),
     `expected trust-gated orderIds DELETE in ${JSON.stringify(chDeletes)}`,
   );
   // ...and MUST NEVER have emitted an unguarded `event_id IN ('purchase_551')` DELETE outside the trust-gated clause!
@@ -2866,11 +2867,11 @@ function evalChDelete(sqlText: string, row: EventsRow): boolean {
   const rowKeys = (row.person_keys as string[]) ?? [];
   const rowOccurred = String(row.occurred_at);
   const rowReceived = String(row.received_at);
-  const rowOrderId = typeof row.order_id === "string" ? row.order_id : "";
+  const rowOrderId = typeof row.order_id === "string" ? row.order_id.trim() : "";
   const rowProps = (() => {
     try { return JSON.parse(String(row.properties_json ?? "{}")) as Record<string, unknown>; } catch { return {}; }
   })();
-  const rowRefundId = typeof rowProps.refund_id === "string" ? rowProps.refund_id : "";
+  const rowRefundId = typeof rowProps.refund_id === "string" ? rowProps.refund_id.trim() : "";
   const parseOr = (): boolean => {
     let acc = parseAnd();
     while (true) {
@@ -2909,27 +2910,27 @@ function evalChDelete(sqlText: string, row: EventsRow): boolean {
     if (peek("event_name IN ")) { consume("event_name IN "); return parseStringList("(", ")").includes(rowEventName); }
     if (peek("event_id IN ")) { consume("event_id IN "); return parseStringList("(", ")").includes(rowEventId); }
     if (peek("startsWith(event_id, ")) { consume("startsWith(event_id, "); const p = parseString(); consume(")"); return rowEventId.startsWith(p); }
-    if (peek("coalesce(order_id, '') != ''")) { consume("coalesce(order_id, '') != ''"); return rowOrderId !== ""; }
-    if (peek("coalesce(order_id, '') = ''")) { consume("coalesce(order_id, '') = ''"); return rowOrderId === ""; }
-    if (peek("coalesce(order_id, '') IN ")) { consume("coalesce(order_id, '') IN "); return parseStringList("(", ")").includes(rowOrderId); }
-    if (peek("notEmpty(JSONExtractString(properties_json, 'refund_id'))")) {
-      consume("notEmpty(JSONExtractString(properties_json, 'refund_id'))");
+    if (peek("trimBoth(coalesce(order_id, '')) != ''")) { consume("trimBoth(coalesce(order_id, '')) != ''"); return rowOrderId !== ""; }
+    if (peek("trimBoth(coalesce(order_id, '')) = ''")) { consume("trimBoth(coalesce(order_id, '')) = ''"); return rowOrderId === ""; }
+    if (peek("trimBoth(coalesce(order_id, '')) IN ")) { consume("trimBoth(coalesce(order_id, '')) IN "); return parseStringList("(", ")").includes(rowOrderId); }
+    if (peek("notEmpty(trimBoth(JSONExtractString(properties_json, 'refund_id')))")) {
+      consume("notEmpty(trimBoth(JSONExtractString(properties_json, 'refund_id')))");
       return rowRefundId.length > 0;
     }
-    if (peek("empty(JSONExtractString(properties_json, 'refund_id'))")) {
-      consume("empty(JSONExtractString(properties_json, 'refund_id'))");
+    if (peek("empty(trimBoth(JSONExtractString(properties_json, 'refund_id')))")) {
+      consume("empty(trimBoth(JSONExtractString(properties_json, 'refund_id')))");
       return rowRefundId.length === 0;
     }
-    if (peek("endsWith(event_id, concat('_', JSONExtractString(properties_json, 'refund_id')))")) {
-      consume("endsWith(event_id, concat('_', JSONExtractString(properties_json, 'refund_id')))");
+    if (peek("endsWith(event_id, concat('_', trimBoth(JSONExtractString(properties_json, 'refund_id'))))")) {
+      consume("endsWith(event_id, concat('_', trimBoth(JSONExtractString(properties_json, 'refund_id'))))");
       return rowEventId.endsWith(`_${rowRefundId}`);
     }
-    if (peek("length(event_id) > 8 + length(JSONExtractString(properties_json, 'refund_id'))")) {
-      consume("length(event_id) > 8 + length(JSONExtractString(properties_json, 'refund_id'))");
+    if (peek("length(event_id) > 8 + length(trimBoth(JSONExtractString(properties_json, 'refund_id')))")) {
+      consume("length(event_id) > 8 + length(trimBoth(JSONExtractString(properties_json, 'refund_id')))");
       return Buffer.byteLength(rowEventId, "utf8") > 8 + Buffer.byteLength(rowRefundId, "utf8");
     }
-    if (peek("substring(event_id, 8, greatest(toInt64(length(event_id)) - 8 - toInt64(length(JSONExtractString(properties_json, 'refund_id'))), 0)) IN ")) {
-      consume("substring(event_id, 8, greatest(toInt64(length(event_id)) - 8 - toInt64(length(JSONExtractString(properties_json, 'refund_id'))), 0)) IN ");
+    if (peek("substring(event_id, 8, greatest(toInt64(length(event_id)) - 8 - toInt64(length(trimBoth(JSONExtractString(properties_json, 'refund_id')))), 0)) IN ")) {
+      consume("substring(event_id, 8, greatest(toInt64(length(event_id)) - 8 - toInt64(length(trimBoth(JSONExtractString(properties_json, 'refund_id')))), 0)) IN ");
       const targets = parseStringList("(", ")");
       const eventBuf = Buffer.from(rowEventId, "utf8");
       const len = Math.max(eventBuf.length - 8 - Buffer.byteLength(rowRefundId, "utf8"), 0);
@@ -3503,3 +3504,256 @@ it("ClickHouse and Postgres exact order-ID matching handles underscore order IDs
   assert.equal((await rows("select 1 from events where workspace_id = $1::uuid and event_id in ('purchase_552_ext', 'refund_552_ext_902', 'refund_552_ext_re_902')", [wsId])).length, 0);
   assert.equal((await rows("select 1 from events where workspace_id = $1::uuid and event_id = 'purchase_772'", [wsId])).length, 1);
 });
+
+for (const direction of ["erase-552", "erase-552_ext"] as const) {
+  it(`consent-stripped refund with underscore refund_id (refund_552_ext_901 / refund_id=ext_901) agrees across TypeScript, Postgres, ClickHouse, and all 3 warehouses across both passes (${direction})`, async (ctx) => {
+    const { t, post, rows } = await setup(ctx, true);
+    const wsRow = (await rows("select id, shop_domain from workspaces"))[0]!;
+    const wsId = String(wsRow.id);
+    const shopDomain = String(wsRow.shop_domain);
+    const srcRow = (await rows("select hmac_secret_sealed from sources where workspace_id = $1::uuid and kind = 'engine' limit 1", [wsId]))[0]!;
+    const hmacSecret = unseal(String(srcRow.hmac_secret_sealed), t.deps.secretKey);
+    await rows(
+      `insert into destinations (workspace_id, type, name, enabled, config)
+       values
+         ($1::uuid, 'bigquery_sink', 'bq-rf', true, '{"projectId":"acme-analytics","datasetId":"archway","tableId":"events"}'::jsonb),
+         ($1::uuid, 'snowflake_sink', 'sf-rf', true, '{"account":"acme-xy12345","database":"ANALYTICS","schema":"ARCHWAY","table":"EVENTS","warehouse":"COMPUTE_WH"}'::jsonb),
+         ($1::uuid, 'databricks_sink', 'dbx-rf', true, '{"host":"https://dbc-12345678-9abc.cloud.databricks.com","warehouseId":"1234567890abcdef","catalog":"main","schema":"archway","table":"events"}'::jsonb)`,
+      [wsId],
+    );
+
+    const sendEngine = async (topic: string, bodyObj: Record<string, unknown>) => {
+      const raw = JSON.stringify(bodyObj);
+      const sig = createHmac("sha256", hmacSecret).update(raw, "utf8").digest("base64");
+      const res = await t.app.request("/v1/sources/engine", {
+        method: "POST",
+        body: raw,
+        headers: {
+          "content-type": "application/json",
+          "x-shopify-topic": topic,
+          "x-shopify-shop-domain": shopDomain,
+          "x-shopify-hmac-sha256": sig,
+        },
+      });
+      assert.equal(res.status, 202, await res.clone().text());
+    };
+
+    const nowMs = Date.now();
+    const t0 = nowMs + 1_000;
+    const processedAt = new Date(nowMs - 40_000).toISOString();
+    const refundAt = new Date(nowMs - 30_000).toISOString();
+    const consented = { consent_scope: "marketing" };
+
+    // Buyer A: consented purchase_552 + unconsented signed refund_552_ext_901 whose order_id is stripped by
+    // applyConsentGate while explicit properties.refund_id = "ext_901" stays intact!
+    await sendEngine("orders/paid", {
+      id: "552",
+      email: "rf-buyer-a@example.com",
+      currency: "USD",
+      total_price: "25.00",
+      processed_at: processedAt,
+      customer: { id: "rf_cust_a" },
+      line_items: [],
+      archway: consented,
+    });
+    await sendEngine("refunds/create", {
+      order_id: "552",
+      refund_id: "ext_901",
+      currency: "USD",
+      amountMinor: 500,
+      processed_at: refundAt,
+      customer: { id: "rf_cust_a" },
+      archway: { consent_scope: "denied" },
+    });
+
+    // Buyer B (UNRELATED): order "552_ext" (purchase_552_ext, refund_552_ext_902, refund_552_ext_re_902).
+    await sendEngine("orders/paid", {
+      id: "552_ext",
+      email: "rf-buyer-b@example.com",
+      currency: "USD",
+      total_price: "40.00",
+      processed_at: processedAt,
+      customer: { id: "rf_cust_b" },
+      line_items: [],
+      archway: consented,
+    });
+    await sendEngine("refunds/create", {
+      order_id: "552_ext",
+      refund_id: "902",
+      currency: "USD",
+      amountMinor: 700,
+      processed_at: refundAt,
+      customer: { id: "rf_cust_b" },
+      archway: consented,
+    });
+    await sendEngine("refunds/create", {
+      order_id: "552_ext",
+      refund_id: "re_902",
+      currency: "USD",
+      amountMinor: 300,
+      processed_at: refundAt,
+      customer: { id: "rf_cust_b" },
+      archway: consented,
+    });
+
+    // Buyer C (control): order "772".
+    await sendEngine("orders/paid", {
+      id: "772",
+      email: "rf-buyer-c@example.com",
+      currency: "USD",
+      total_price: "60.00",
+      processed_at: processedAt,
+      customer: { id: "rf_cust_c" },
+      line_items: [],
+      archway: consented,
+    });
+
+    const payloadOf = async (eventId: string) =>
+      (await rows("select payload from events where workspace_id = $1::uuid and event_id = $2", [wsId, eventId]))[0]!.payload as ArchwayEvent;
+
+    const evA552 = await payloadOf("purchase_552");
+    const evARefundStripped = await payloadOf("refund_552_ext_901");
+    const evB552Ext = await payloadOf("purchase_552_ext");
+    const evBRefund902 = await payloadOf("refund_552_ext_902");
+    const evBRefundRe902 = await payloadOf("refund_552_ext_re_902");
+    const evC772 = await payloadOf("purchase_772");
+
+    // Verify applyConsentGate genuinely stripped order_id while keeping refund_id = "ext_901" on Buyer A's refund!
+    assert.equal((evARefundStripped.properties as Record<string, unknown>).order_id, undefined);
+    assert.equal((evARefundStripped.properties as Record<string, unknown>).refund_id, "ext_901");
+
+    const mapCh = (event: ArchwayEvent, workerNowMs: number): EventsRow => {
+      const res = mapClickHouse(event, { config: { database: "connections", table: "events" }, testMode: false, now: new Date(workerNowMs) });
+      assert.equal(res.kind, "item");
+      return res.item as EventsRow;
+    };
+    const mapWh = (event: ArchwayEvent, receivedAtMs: number): WarehouseEventRow => {
+      const res = mapWarehouseRow(event, new Date(receivedAtMs));
+      assert.equal(res.kind, "item");
+      return res.item as WarehouseEventRow;
+    };
+
+    const chA552 = mapCh(evA552, t0 + 1_000);
+    const chARefundStripped = mapCh(evARefundStripped, t0 + 1_000);
+    assert.equal(chARefundStripped.order_id, null);
+    const chB552Ext = mapCh(evB552Ext, t0 + 1_000);
+    const chBRefund902 = mapCh(evBRefund902, t0 + 1_000);
+    const chBRefundRe902 = mapCh(evBRefundRe902, t0 + 1_000);
+    const chC772 = mapCh(evC772, nowMs - 10_000);
+
+    const whA552 = mapWh(evA552, t0 + 1_000);
+    const whARefundInsertId = warehouseInsertId({
+      workspace_id: wsId,
+      source: evARefundStripped.source,
+      event_id: evARefundStripped.event_id,
+      trust: 2,
+    });
+    const whB552Ext = mapWh(evB552Ext, t0 + 1_000);
+    const whBRefund902 = mapWh(evBRefund902, t0 + 1_000);
+    const whBRefundRe902 = mapWh(evBRefundRe902, t0 + 1_000);
+    const whC772 = mapWh(evC772, nowMs - 10_000);
+
+    // Enqueue order-only Shopify redaction for EITHER "552" (Direction 1) OR "552_ext" (Direction 2)!
+    const targetOrder = direction === "erase-552" ? "552" : "552_ext";
+    const unrelatedOrder = direction === "erase-552" ? "552_ext" : "552";
+    await post("redact-customer", { ...store, body: JSON.stringify({ customer: {}, orders_to_redact: [targetOrder] }) });
+
+    const credentials = {
+      get: async (r: { type: string }): Promise<Record<string, string>> => ({
+        bigquery_sink: { access_token: "ya29.rf_bq_0123456789" },
+        snowflake_sink: { programmatic_access_token: "sf_rf_pat_0123456789" },
+        databricks_sink: { personal_access_token: "dapi_rf_0123456789" },
+      } as Record<string, Record<string, string>>)[r.type] ?? {},
+    };
+    type PhaseCap = { chDeletes: string[]; chOrderInputs: string[][]; bq: Record<string, unknown>[]; sf: Record<string, unknown>[]; dbx: Record<string, unknown>[] };
+    const captured: Record<"pass1" | "pass2", PhaseCap> = {
+      pass1: { chDeletes: [], chOrderInputs: [], bq: [], sf: [], dbx: [] },
+      pass2: { chDeletes: [], chOrderInputs: [], bq: [], sf: [], dbx: [] },
+    };
+    let phase: "pass1" | "pass2" = "pass1";
+    const chFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const q = String(init?.body ?? "");
+      if (q.startsWith("DELETE FROM events")) captured[phase].chDeletes.push(q);
+      if (q.startsWith("SELECT count()")) return new Response("0\n", { status: 200 });
+      return new Response("", { status: 200 });
+    }) as typeof globalThis.fetch;
+    const whFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (url.startsWith("https://bigquery.googleapis.com/")) { captured[phase].bq.push(body); return new Response(JSON.stringify({ jobComplete: true, jobReference: { jobId: `job_rf_${phase}` }, numDmlAffectedRows: "2" }), { status: 200 }); }
+      if (url.startsWith("https://acme-xy12345.snowflakecomputing.com/")) { captured[phase].sf.push(body); return new Response(JSON.stringify({ statementHandle: `01b2-rf-${phase}`, stats: { numRowsDeleted: 2 } }), { status: 200 }); }
+      if (url.startsWith("https://dbc-12345678-9abc.cloud.databricks.com")) { captured[phase].dbx.push(body); return new Response(JSON.stringify({ statement_id: `01ef-rf-${phase}`, status: { state: "SUCCEEDED" }, result: { data_array: [["2"]] } }), { status: 200 }); }
+      throw new Error(`unexpected ${url}`);
+    }) as typeof globalThis.fetch;
+
+    const deps = {
+      ...t.deps,
+      autoWarehouseErasure: true,
+      credentials,
+      fetch: whFetch,
+      erasureSinks: [{
+        name: "clickhouse",
+        erase: async (input: Parameters<typeof eraseFromClickHouse>[1]) => {
+          if (input.orderIds?.length) captured[phase].chOrderInputs.push([...input.orderIds]);
+          await eraseFromClickHouse({ url: "http://127.0.0.1:8123", database: "connections", fetch: chFetch }, { ...input, purge: false });
+        },
+      }],
+    };
+
+    // Pass 1 at t0
+    phase = "pass1";
+    assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(t0) }), { done: 1, failed: 0 });
+
+    // Inspect durable scope_sealed BEFORE Pass 2: unrelated order ID MUST NEVER enter sealed scope!
+    const jobRow = (await rows("select scope_sealed from shopify_erasures where shop_workspace_id = $1::uuid", [wsId]))[0]!;
+    const sealedScope = JSON.parse(unseal(String(jobRow.scope_sealed), t.deps.secretKey)) as { orderIds?: string[] };
+    assert.deepEqual(sealedScope.orderIds ?? [], [targetOrder], `sealed scope orderIds must contain ONLY [${targetOrder}] and never ${unrelatedOrder}: ${JSON.stringify(sealedScope)}`);
+
+    // Pass 2 at t0 + 45m
+    phase = "pass2";
+    assert.deepEqual(await runShopifyErasures({ ...deps, now: () => new Date(t0 + 45 * 60_000) }), { done: 1, failed: 0 });
+    assert.equal((await rows("select 1 from shopify_erasures where shop_workspace_id = $1::uuid", [wsId])).length, 0);
+    assert.equal((await rows("select 1 from privacy_erasure_pending_sinks where workspace_id = $1::uuid", [wsId])).length, 0);
+
+    // Check PostgreSQL final state + ClickHouse + BigQuery + Snowflake + Databricks across BOTH passes!
+    const expectADeleted = direction === "erase-552";
+    const expectBDeleted = direction === "erase-552_ext";
+
+    assert.equal((await rows("select 1 from events where workspace_id = $1::uuid and event_id = 'purchase_552'", [wsId])).length, expectADeleted ? 0 : 1);
+    assert.equal((await rows("select 1 from events where workspace_id = $1::uuid and event_id = 'refund_552_ext_901'", [wsId])).length, expectADeleted ? 0 : 1);
+    assert.equal((await rows("select 1 from events where workspace_id = $1::uuid and event_id = 'purchase_552_ext'", [wsId])).length, expectBDeleted ? 0 : 1);
+    assert.equal((await rows("select 1 from events where workspace_id = $1::uuid and event_id = 'refund_552_ext_902'", [wsId])).length, expectBDeleted ? 0 : 1);
+    assert.equal((await rows("select 1 from events where workspace_id = $1::uuid and event_id = 'refund_552_ext_re_902'", [wsId])).length, expectBDeleted ? 0 : 1);
+    assert.equal((await rows("select 1 from events where workspace_id = $1::uuid and event_id = 'purchase_772'", [wsId])).length, 1);
+
+    for (const phaseName of ["pass1", "pass2"] as const) {
+      const cap = captured[phaseName];
+      const allForwardedOrders = new Set(cap.chOrderInputs.flat());
+      assert.deepEqual([...allForwardedOrders], [targetOrder], `${phaseName} forwarded ClickHouse orderIds must be strictly [${targetOrder}]`);
+
+      const chDeleted = (row: EventsRow) => cap.chDeletes.some((stmt) => evalChDelete(stmt, row));
+      assert.equal(chDeleted(chA552), expectADeleted, `${phaseName} ClickHouse purchase_552`);
+      assert.equal(chDeleted(chARefundStripped), expectADeleted, `${phaseName} ClickHouse consent-stripped refund_552_ext_901`);
+      assert.equal(chDeleted(chB552Ext), expectBDeleted, `${phaseName} ClickHouse purchase_552_ext`);
+      assert.equal(chDeleted(chBRefund902), expectBDeleted, `${phaseName} ClickHouse refund_552_ext_902`);
+      assert.equal(chDeleted(chBRefundRe902), expectBDeleted, `${phaseName} ClickHouse refund_552_ext_re_902`);
+      assert.equal(chDeleted(chC772), false, `${phaseName} ClickHouse control purchase_772`);
+
+      const bqParams = cap.bq[0]!.queryParameters as Array<{ name: string; parameterValue: { arrayValues?: Array<{ value: string }> } }>;
+      const bqServerIds = new Set(bqParams.find((p) => p.name === "server_insert_ids")?.parameterValue.arrayValues?.map((v) => v.value) ?? []);
+      const sfB = cap.sf[0]!.bindings as Record<string, { value: string }>;
+      const sfServerIds = new Set<string>(JSON.parse(sfB["5"]!.value) as string[]);
+      const dbxParams = cap.dbx[0]!.parameters as Array<{ name: string; value: string }>;
+      const dbxServerIds = new Set<string>(JSON.parse(dbxParams.find((p) => p.name === "server_insert_ids")!.value) as string[]);
+
+      for (const [whName, serverIds] of [["BigQuery", bqServerIds], ["Snowflake", sfServerIds], ["Databricks", dbxServerIds]] as const) {
+        assert.equal(serverIds.has(whA552.insert_id), expectADeleted, `${phaseName} ${whName} purchase_552`);
+        assert.equal(serverIds.has(whARefundInsertId), expectADeleted, `${phaseName} ${whName} refund_552_ext_901`);
+        assert.equal(serverIds.has(whB552Ext.insert_id), expectBDeleted, `${phaseName} ${whName} purchase_552_ext`);
+        assert.equal(serverIds.has(whBRefund902.insert_id), expectBDeleted, `${phaseName} ${whName} refund_552_ext_902`);
+        assert.equal(serverIds.has(whBRefundRe902.insert_id), expectBDeleted, `${phaseName} ${whName} refund_552_ext_re_902`);
+        assert.equal(serverIds.has(whC772.insert_id), false, `${phaseName} ${whName} control purchase_772`);
+      }
+    }
+  });
+}
