@@ -313,7 +313,7 @@ export function EventPayloadInspector({
             ) : (
               <CheckCircle2
                 className="mt-0.5 size-4 shrink-0 text-ds-accent"
-                aria-label="Allowed"
+                aria-label="Received"
               />
             )}
             <div className="min-w-0 space-y-0.5">
@@ -325,7 +325,7 @@ export function EventPayloadInspector({
                 <span className={matchingViolations.length > 0 ? "font-medium text-ds-danger" : "text-ds-muted"}>
                   {matchingViolations.length > 0
                     ? `${formatCount(matchingViolations.length)} ${matchingViolations.length === 1 ? "violation" : "violations"}`
-                    : "Allowed"}
+                    : "No recorded violations"}
                 </span>
                 <span className="text-ds-dim" aria-hidden="true">·</span>
                 <span className="aui-mono truncate text-[0.6875rem] text-ds-muted">{event.event_id}</span>
@@ -437,6 +437,11 @@ export function EventPayloadInspector({
           <div className="min-w-0">
             <dt className="text-[0.6875rem] text-ds-muted">Stored protocol</dt>
             <dd className="aui-mono break-all">{nonEmptyString(event.payload.protocol_version) ?? "Unknown"}</dd>
+          </div>
+          <div className="min-w-0">
+            <dt className="text-[0.6875rem] text-ds-muted">Consent policy</dt>
+            <dd className="aui-mono break-all">{isPlainObject(event.payload.consent)
+              ? nonEmptyString(event.payload.consent.policy_revision) ?? "Unknown" : "Unknown"}</dd>
           </div>
           <div className="min-w-0">
             <dt className="text-[0.6875rem] text-ds-muted">Producer build</dt>

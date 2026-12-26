@@ -21,6 +21,9 @@ export async function verifyDebugger(t, page, fixture, source, eventId, screensh
   await exact("archway.event.v1").waitFor();
   await exact("Consent stated in record").locator("..").getByText("Yes", { exact: true }).waitFor();
   await exact("2 attempts").waitFor();
+  await exact("test-marketing-v3").waitFor();
+  await exact("storefront-fixture-7").waitFor();
+  await screenshot(page, "11-debugger-policy");
   const row = (await admin("studio/events?source_id=" + source.id)).find((r) => r.event_id === eventId);
   assert.equal(row.consent_stated, true);
   const log = page.waitForResponse((res) => {
@@ -50,7 +53,7 @@ export async function verifyDebugger(t, page, fixture, source, eventId, screensh
     const denied = await readAsOther("studio/" + query);
     assert.ok([403, 404].includes(denied.status), "Other operator cannot read the original workspace");
   }
-  t.diagnostic("Reloaded the exact Pixel event with explicit consent, protocol, two attempts and 503/202. Second workspace saw no events or attempts.");
+  t.diagnostic("Reloaded the exact Pixel event with policy test-marketing-v3, build storefront-fixture-7, protocol archway.event.v1, two attempts and 503/202. Second workspace saw no events or attempts.");
 
   const feed = await db.call("POST", "/admin/v1/workspaces/studio/sources", {
     admin: true, body: { name: "Burst", kind: "http", environment: "test" },
@@ -127,6 +130,8 @@ export async function verifyDebugger(t, page, fixture, source, eventId, screensh
   await page.getByLabel("Search loaded events").fill("burst_id_210");
   await inspect("burst_id_210").click();
   await exact("All off").waitFor();
+  await exact("No recorded violations").waitFor();
+  assert.equal(await page.getByText("Allowed", { exact: true }).count(), 0);
   await page.setViewportSize({ width: 390, height: 844 });
   await screenshot(page, "12-debugger-burst-mobile");
   assert.equal(vendor.requests.length, writes);

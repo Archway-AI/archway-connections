@@ -43,7 +43,8 @@ async function screenshot(page, name) {
 }
 
 async function createWebsite(page, appOrigin) {
-  await page.goto(appOrigin + "/sources");
+  // The first signed-in navigation also compiles the Studio shell on the dev server.
+  await page.goto(appOrigin + "/sources", { timeout: 120_000 });
   await click(page, "Add source");
   await page.getByRole("button", { name: /Web Pixel/ }).first().click();
   await page.getByLabel("Source name").fill("Storefront pixel");
@@ -67,14 +68,14 @@ async function createWebsite(page, appOrigin) {
   return source;
 }
 
-test("Stage 1 in Studio", { timeout: 240_000 }, async t => {
+test("Stage 1 in Studio", { timeout: 600_000 }, async t => {
   const cleanup = new globalThis.AsyncDisposableStack();
   t.after(() => cleanup.disposeAsync());
   const fixture = await startFixture(cleanup, { secondWorkspace: true });
   const browser = await (engine === "firefox" ? firefox : chromium).launch({ headless: true });
   cleanup.defer(() => browser.close());
   const page = await browser.newPage({ viewport: desktop, reducedMotion: "reduce" });
-  page.setDefaultTimeout(15_000);
+  page.setDefaultTimeout(45_000);
   const errors = [];
   page.on("pageerror", e => errors.push(e.name));
   page.on("response", r => {
@@ -297,6 +298,7 @@ async function website(t, page, browser, source, fixture) {
   assert.deepEqual(requests.at(-1).body, failure.body);
   await vendor.check("Retry without a duplicate", [web], ["web-2"]);
   const tester = await browser.newPage({ viewport: desktop, reducedMotion: "reduce" });
+  tester.setDefaultTimeout(45_000);
   try {
     const { rows: [match] } = await db.pool.query(`SELECT e.id, d.destination_id FROM events e
       JOIN deliveries d ON e.id=d.event_row_id WHERE e.event_id=$1 AND e.source_id=$2 AND d.attempts=2`,

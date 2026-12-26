@@ -72,7 +72,7 @@ export async function createStorefront({ browser, apiBaseUrl, writeKey }) {
       const bridge = createPixelCollector({ writeKey: key, withdrawalStore: sessionStorage });
       const consent = manualConsent();
       const pixel = createPixel({
-        environment: "test", collector: bridge.collector, encode: bridge.encode, consent,
+        environment: "test", build: "storefront-fixture-7", collector: bridge.collector, encode: bridge.encode, consent,
       });
       globalThis.storefront = async ({ method, args }) => {
         let event;
@@ -80,7 +80,7 @@ export async function createStorefront({ browser, apiBaseUrl, writeKey }) {
           const [choice] = args;
           const marketing = choice === "marketing" || choice === "gpc";
           const snapshot = capGpc({
-            decided: choice !== "unknown", source: "cmp", gpc: choice === "gpc",
+            decided: choice !== "unknown", source: "cmp", policyRevision: "test-marketing-v3", gpc: choice === "gpc",
             categories: { analytics: marketing || choice === "analytics", marketing, saleOfData: marketing, preferences: false },
           }, globalThis);
           const effective = consentScope(snapshot);

@@ -1141,7 +1141,7 @@ function DebuggerTab({
                         ) : (
                           <CheckCircle2
                             className="size-3.5 shrink-0 text-ds-accent"
-                            aria-label="Allowed"
+                            aria-label="Received"
                           />
                         )}
                         <span className="w-16 shrink-0 text-[0.6875rem] font-semibold tracking-wide text-ds-muted">
