@@ -34,6 +34,44 @@ export default { fetch: collect };
 
 See [docs/web-sdk.md](../../docs/web-sdk.md) for the wire format, the consent rules, delivery and the proxy's security model.
 
+## Run a browser action alongside the collector
+
+`DeviceWebClient` adds opt-in marketing actions for selected `track` events. The standard client sends only to the collector. Use one client on the page. Keep vendor imports and cookie writes inside the lazy loader, including any initialization that happens at module import.
+
+```ts
+import { DeviceWebClient, createOneTrustAdapter } from "@archwayai/connections-web";
+
+const connections = new DeviceWebClient({
+  endpoint: "/collect",
+  writeKey: websiteWriteKey,
+  consent: createOneTrustAdapter(),
+  devicePlugins: [{
+    name: "purchase",
+    enabled: true,
+    events: ["purchase"],
+    properties: ["currency", "value_minor"],
+    async load(signal) {
+      const { sendPurchase, clearDeviceState } = await import("./purchase-action.js");
+      signal.throwIfAborted();
+      signal.addEventListener("abort", clearDeviceState, { once: true });
+      return event => sendPurchase(event.event_id, event.properties, signal);
+    },
+  }],
+});
+
+connections.order({ orderId: "1001", currency: "USD", valueMinor: 12500 });
+```
+
+The site supplies `purchase-action.js`. The SDK loads an enabled plugin on the first matching event captured under marketing consent. Unknown permission, a conflicting purpose, analytics alone and Global Privacy Control block the action. This rule also applies with `requireConsent: false`. Events held before consent and cloud retries never invoke it. Each action receives the event name, ID, timestamp and explicitly selected scalar properties. Identity, traits, URLs and nested properties stay out of the action.
+
+Use the same `event_id` for device and server delivery. This example produces `purchase_1001`. A receiving system must deduplicate the two receipts by that ID. Confirm vendor support before enabling a mixed route.
+
+The SDK aborts the plugin signal when permission falls below marketing, when a known user changes, or on `reset()` or `destroy()`. Load trusted code only. Pass the signal to requests, check it after every asynchronous load, and clear cookies and listeners on abort. The SDK cannot retract a completed send or stop third-party code that ignores cancellation. Call `reset()` on logout. After denial, the client discards stored identity and ignores further identification until consent changes.
+
+Device sends are best effort. The SDK allows up to 100 pending actions per plugin. Use `onDeviceError(name, stage)` for load, send or overflow failures. A new matching event can retry a failed load. `flush()` and `stats()` cover cloud delivery only. The cloud queue can retry offline events on the same page. It lives in memory and does not survive reload. First-party identity can survive reload with permission.
+
+After building the packages, run `PLAYWRIGHT_DIR=/path/to/playwright-project node --test scripts/device-studio.mjs` from the repository root. The script uses `playwright-core` and a loopback collector and device. It defaults to Chromium and also accepts `STUDIO_BROWSER=firefox`.
+
 ## Use an existing Archway Pixel
 
 Point the Pixel at the first-party handler above. Give it the Website source's public write key through the encoder. Run only one browser collector for these events.

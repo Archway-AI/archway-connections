@@ -129,14 +129,14 @@ function mapTraits(traits: Record<string, unknown>): Record<string, unknown> {
 }
 
 export class ConnectionsWebClient {
-  private readonly win: BrowserLikeWindow;
+  protected readonly win: BrowserLikeWindow;
   private readonly url: string;
   private readonly fetchImpl?: typeof fetch;
   private readonly store: FirstPartyStore;
   private readonly cfg: { batch: number; flushMs: number; maxQ: number; maxP: number; retries: number; baseMs: number; maxMs: number; winDays: number };
   private state: Persisted;
   private traits: Record<string, unknown> = {};
-  private consent: ConsentState = { scope: "unknown", source: "default" };
+  protected consent: ConsentState = { scope: "unknown", source: "default" };
   private consentGen = 0;
   private queue: WireEvent[] = [];
   private pending: WireEvent[] = [];
@@ -148,6 +148,8 @@ export class ConnectionsWebClient {
   private readonly counts = { sent: 0, rejected: 0, failedBatches: 0, retries: 0, droppedByConsent: 0, droppedOverflow: 0 };
 
   private readonly opts: ConnectionsWebOptions;
+  protected endDeviceSession?(): void;
+  protected onCapture?(event: WireEvent): void;
 
   constructor(opts: ConnectionsWebOptions) {
     this.opts = opts;
@@ -200,7 +202,11 @@ export class ConnectionsWebClient {
   identify(userId: string, traits: Record<string, unknown> = {}): string | undefined {
     const uid = clean(userId, 128);
     if (!uid) return this.invalid("userId required");
-    if (this.state.uid && this.state.uid !== uid) this.traits = {};
+    if (this.consent.scope === "denied") return this.capture("identify", "identify");
+    if (this.state.uid && this.state.uid !== uid) {
+      this.endDeviceSession?.();
+      this.traits = {};
+    }
     this.state.uid = uid;
     this.traits = { ...this.traits, ...traits };
     this.persist();
@@ -271,6 +277,7 @@ export class ConnectionsWebClient {
 
   /** Logout: a new anonymous id, no user id, no traits. Consent stays as it is, so a denial survives. */
   reset(): void {
+    this.endDeviceSession?.();
     this.state = { id: uuid(), first: this.state.first, last: this.state.last };
     this.traits = {};
     this.persist();
@@ -300,6 +307,7 @@ export class ConnectionsWebClient {
   /** Stops timers, listeners, the CMP adapter and auto page views. Queued events are not sent; call `flush` first. */
   destroy(): void {
     this.destroyed = true;
+    this.endDeviceSession?.();
     this.clearTimer();
     for (const c of this.cleanups.splice(0)) c();
   }
@@ -320,15 +328,12 @@ export class ConnectionsWebClient {
     return this.opts.now?.() ?? new Date();
   }
 
-  private canStore(): boolean {
-    const s = this.consent.scope;
-    return s === "analytics" || s === "marketing" || (s === "unknown" && this.opts.requireConsent === false);
-  }
-
   private persist(): void {
-    if (!this.canStore()) return;
-    const { id, uid } = this.state;
-    this.store.write(JSON.stringify(this.state), JSON.stringify({ id, uid }));
+    const s = this.consent.scope;
+    if (s === "analytics" || s === "marketing" || (s === "unknown" && this.opts.requireConsent === false)) {
+      const { id, uid } = this.state;
+      this.store.write(JSON.stringify(this.state), JSON.stringify({ id, uid }));
+    }
   }
 
   private clearTimer(): void {
@@ -344,7 +349,7 @@ export class ConnectionsWebClient {
     }
   }
 
-  private applyConsent(next: ConsentState): void {
+  protected applyConsent(next: ConsentState): void {
     if (this.destroyed) return;
     const gpc = this.win.navigator?.globalPrivacyControl === true;
     const prev = this.consent.scope;
@@ -357,6 +362,8 @@ export class ConnectionsWebClient {
       this.pending = [];
       this.queue = [];
       this.store.clear();
+      this.traits = {};
+      this.state = { id: uuid() };
       return;
     }
     if (scope === "unknown" && this.opts.requireConsent !== false) {
@@ -375,6 +382,7 @@ export class ConnectionsWebClient {
 
   private capture(type: WireEvent["type"], name: string, properties?: Record<string, unknown>, opts: EventOptions = {}, traits?: Record<string, unknown>): string | undefined {
     if (this.destroyed) return undefined;
+    if (this.consent.scope === "denied") return void this.counts.droppedByConsent++;
     const props = attempt(() => JSON.parse(JSON.stringify(properties ?? {})) as Record<string, unknown>);
     if (!props) return this.invalid("invalid properties");
     const win = this.win;
@@ -405,14 +413,11 @@ export class ConnectionsWebClient {
       ...(Object.keys(props).length ? { properties: props } : {}),
     };
     const scope = this.consent.scope;
-    if (scope === "denied") {
-      this.counts.droppedByConsent++;
-      return undefined;
-    }
     if (scope === "unknown" && this.opts.requireConsent !== false) {
       this.pending.push(ev);
       this.trimCap(this.pending, this.cfg.maxP);
     } else {
+      if (scope === "marketing") this.onCapture?.(ev);
       this.enqueue(ev);
     }
     return ev.event_id;
