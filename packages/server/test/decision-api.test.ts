@@ -17,6 +17,7 @@ import type { Deps } from "../src/deps.ts";
 import { erasureHashOf } from "../src/lifecycle.ts";
 import { ADMIN_KEY, SECRET_KEY, createTestApp, createTestDb, fixtureCredentials, seedWorkspace } from "./helpers.ts";
 import type { TestApp } from "./helpers.ts";
+import { rewindConnectionsTables } from "./upgrade-fixture.ts";
 
 const sha256Hex = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
 const INDEX = "cdp_identities_lower_uuid_ix";
@@ -85,12 +86,7 @@ describe("migration 0028_cdp_identities_lower_uuid_idx", () => {
     assert.ok(fresh.rls >= 70, `expected at least 70 RLS tables (including 0027 W0-D tables), got ${fresh.rls}`);
     assert.equal(fresh.forced, fresh.rls);
 
-    // Rewind this empty test database for an upgrade from 0027. Undo the new
-    // non-repeatable DDL before replaying the journal, including dependent indexes.
-    await t.pool.query(`ALTER TABLE tracking_plan_violations
-      DROP COLUMN alert_claim_until, DROP COLUMN alert_claim, DROP COLUMN resolved_at, DROP COLUMN plan_version`);
-    await t.pool.query(`ALTER TABLE retl_syncs DROP CONSTRAINT retl_syncs_dependency_fk,
-      DROP CONSTRAINT retl_syncs_workspace_id_ux, DROP COLUMN depends_on_sync_id`);
+    await rewindConnectionsTables(t);
     assert.equal(await indexDef(t.pool, "tracking_plan_review_ix"), undefined);
     assert.equal(await indexDef(t.pool, "retl_syncs_dependency_ix"), undefined);
     await t.pool.query(`DROP INDEX ${INDEX}`);
