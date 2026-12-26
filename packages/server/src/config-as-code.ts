@@ -405,8 +405,6 @@ async function loadCoreConfigSnapshot(deps: Deps, workspaceId: string): Promise<
       ) ld) AS link_domain
   `);
   const row = res.rows[0];
-  // The warehouse rehearsal stores {} to use the adapter defaults. Compare
-  // those defaults to the normalized plan without rewriting the stored route.
   for (const route of row?.destinations ?? []) {
     if (route.event_filter.rehearsal !== "warehouse" || Object.keys(route.config).length) continue;
     const defaults = adapterOf(deps, route.type)?.configSchema.safeParse({});
@@ -1120,8 +1118,6 @@ function environmentBinding(ref: string | SecretRef | null) {
   return value?.replace(/^env:/, "").toUpperCase().replaceAll("-", "_");
 }
 
-// Portable documents omit the rehearsal marker and warehouse checkpoint.
-// Only Studio's reviewed setup can create or change these resources safely.
 function checkRehearsalChanges(
   core: CoreConfigSnapshot,
   desired: ConnectionsWorkspaceConfig | ConnectionsConfigV1Resources,

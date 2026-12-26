@@ -44,7 +44,6 @@ async function consoleFixture(cleanup, appOrigin, workspaceId) {
   const orgId = "org_stage1";
   const pending = new Map();
   const redirect = appOrigin + "/auth/callback";
-  // The scheduler advances the browser by two 15-minute intervals.
   const lifetime = 45 * 60;
   function tokenFor(subject) {
     const now = Math.floor(Date.now() / 1000);

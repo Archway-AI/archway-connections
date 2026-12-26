@@ -4,8 +4,6 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { computeConnectionsConfigV1Hash } from "@archwayai/connections-sdk";
 
-// Run the package entrypoints with only the disposable server binding. Never
-// include process output or workspace documents in a test failure.
 function run(env, entry, args, input = "") {
   const path = fileURLToPath(new URL("../packages/mcp/dist/" + entry + "-main.js", import.meta.url));
   return new Promise((resolve, reject) => {
@@ -75,7 +73,7 @@ function verifySettings({ sources, destinations, retlSyncs }, phase) {
     assert.ok(sync.eventType === "identify" && sync.syncMode === "upsert" && sync.defaultConsentScope === "unknown");
     const columns = "user_id, email, first_name, consent_scope FROM warehouse_profiles";
     const distinct = driver === "postgres";
-    assert.equal(sync.querySql, (distinct ? "SELECT row_id, " : "SELECT ") + columns);
+    assert.ok(sync.querySql === (distinct ? "SELECT row_id, " : "SELECT ") + columns, "Unexpected Warehouse model");
     assert.ok(sync.primaryKeyColumn === (distinct ? "row_id" : "user_id") && isDeepStrictEqual(sync.columnMapping,
       { ...(distinct && { user_id: "user_id" }), email: "email", first_name: "first_name", consent_scope: "consent_scope" }));
     const route = destinations.find(d => isDeepStrictEqual(d.eventFilter.sourceNames, ["retl:" + name]));

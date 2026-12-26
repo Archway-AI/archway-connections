@@ -538,7 +538,6 @@ async function warehouse(t, page, fixture, web) {
   assert.equal(scheduled.results[0].held_by_consent, 3);
   assert.equal(scheduled.results[0].events_rejected, 0);
   t.diagnostic("All three non-marketing decisions applied despite invalid names. No pending profile reached the receiver.");
-  // Leave a worker lease behind without a process to release it.
   const until = new Date(deps.now().getTime() + 5 * 60_000);
   await db.pool.query("update retl_syncs set running_token = $1, running_until = $2 where id = $3",
     [randomUUID(), until, started.id]);

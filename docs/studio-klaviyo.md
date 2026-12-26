@@ -4,9 +4,9 @@ Stage 1 covers a **test Website handoff** and an **incremental Warehouse profile
 
 ## Website
 
-1. In **Sources**, add a Web Pixel, choose **Test** and leave default consent at **Unknown**. Use the public write key once to configure the [first-party Pixel collector](../packages/web/README.md#use-an-existing-archway-pixel).
+1. Use a dedicated test workspace and keep production sources out of it. Keep every destination in test mode, even on unrelated sources, because consent applies across the workspace. In **Sources**, add a Web Pixel, choose **Test** and leave default consent at **Unknown**. Use the public write key once to configure the [first-party Pixel collector](../packages/web/README.md#use-an-existing-archway-pixel).
 2. Open **Website migration** and choose the test Pixel. Load the version 1 example, paste a mapping manifest or import a Segment subscriptions response. Choose **Review mappings** and check all five rows. For a Segment response, review the differences below and confirm **Use Archway field mappings**.
-3. Choose **Set up test routes**. This installs one source-bound Segment relay targeting Klaviyo and one paused Klaviyo destination. Both require a user ID and marketing consent. The stock adapters dry-run these routes without provider credentials. A successful test delivery records the adapter decision. A live provider receipt requires separate evidence.
+3. Choose **Set up test routes**. This installs one source-bound Segment relay targeting [Klaviyo (Actions)](https://www.twilio.com/docs/segment/connections/destinations/catalog/actions-klaviyo) and one paused Klaviyo destination. The relay sends the exact Track names used in the imported rules. An earlier rehearsal keeps its original Segment target on rollback. Both routes require a user ID and marketing consent. The stock adapters dry-run these routes without provider credentials. A successful test delivery records the adapter decision. A live provider receipt requires separate evidence.
 4. Send test events through the Pixel. **Preview switch** compares eligibility under current consent across up to 100 recent events. Historical totals include earlier decisions. Investigate discrepancies and allow outstanding deliveries to settle. A changed configuration requires a new review.
 5. Choose **Switch to Klaviyo**. Identify maps to profile import and each enabled product event maps to its named metric. No subscription or list change is requested. **Preview rollback** followed by **Return to Segment** assigns future traffic to the relay. Neither operation automatically replays history.
 
@@ -28,11 +28,17 @@ Selecting an export does not authenticate its origin. Confirm that it comes from
 
 ## Warehouse
 
-1. Use a separate test warehouse and an isolated workspace without production sources or unscoped routes. This implementation reads the workspace-scoped `test_warehouse` connection. PostgreSQL requires an explicit loopback URL. BigQuery requires a loopback driver fixture with sealed test credentials. The browser test supplies both.
-2. In **Warehouse syncs**, choose **New Klaviyo sync**. Select a driver, read-only query, unique primary key and columns for email, optional first name and consent. Choose manual or scheduled execution. Use a stable customer identifier. Consent must be explicit for each row.
+1. Use a separate test warehouse and an isolated workspace with every destination in test mode and no production sources or unscoped routes. This implementation reads the workspace-scoped `test_warehouse` connection. PostgreSQL requires an explicit loopback URL. BigQuery requires a loopback driver fixture with sealed test credentials. The browser test supplies both.
+2. In **Warehouse syncs**, choose **New Klaviyo sync**. Select a driver and a read-only query. Use **Primary key** for the stable row key. If Klaviyo matches customers on a separate column, enter it in **Klaviyo external ID column**. For example, use `row_id` for the primary key and `user_id` for the external ID. Each key must stay unique and keep the same customer match. Leaving the external ID blank uses the primary key. Map email, optional first name and explicit consent. Choose manual or scheduled execution.
 3. **Preview profiles** scans 1–10,000 rows. **Start with silent baseline** reads again, rejects changes to the reviewed definition or projected rows and records the initial checkpoint with zero outbound events. Use a new preview if the data changed.
 4. **Run changes** emits profile updates for new and changed rows. Unchanged rows have no effect. Consent holds are reported separately from profiles queued for testing. A query failure shows the previous completed run separately. Repair the input and choose **Retry changes**. For a destination retry, inspect Deliveries and let the worker handle backoff.
-5. Choose **Pause sync** and **Confirm pause** once open deliveries settle. This disables the test destination and the schedule. It leaves the checkpoint and any completed effects in place. The warehouse rehearsal leaves the incumbent integration alone throughout.
+5. Choose **Pause sync** and **Confirm pause** once open deliveries settle. If a worker stops responding, refresh after its lease expires and pause without rerunning the query. Pause disables the destination and schedule, retaining the checkpoint and completed effects. The warehouse rehearsal leaves the incumbent integration alone throughout.
+
+An invalid optional contact field does not override a withdrawal. If a previously matched row changes customer ID, the sync rejects the new match. When a key moves or two keys swap, a withdrawal holds the queued profiles associated with both the original key and the known customer ID. The hold also applies if the name or email column disappears from the results. Repair the model before retrying.
+
+### Check the saved configuration
+
+Reload Studio and review the owner, enabled triggers, key columns and schedule. The browser suite independently compares the owner API export with the built CLI command `archway-connections config export studio --json` and MCP tool `connections_config_export`. It verifies the version 1 content hash and compares the post-rollback settings with the original. These exports describe settings. They omit runtime checkpoints and delivery history. Use Studio’s reviewed setup to create another rehearsal. Generic configuration imports cannot recreate the test bindings as production resources.
 
 ## Repeat the browser proof
 
@@ -48,7 +54,7 @@ export STUDIO_EVIDENCE_DIR="$(mktemp -d)"
 pnpm test:stage1:studio
 ```
 
-The Pixel directory must contain `index.js` and any imported `chunk-*.js` files. A single ESM bundle from `packages/pixel/src/index.ts` also works. Use only a disposable loopback database URL without query parameters. The harness creates a non-superuser test role for row-level security and supplies its own short-lived local Console issuer. No live API keys are needed.
+The Pixel directory must contain `index.js` and any imported `chunk-*.js` files. A single ESM bundle from `packages/pixel/src/index.ts` also works. Use only a disposable loopback database URL without query parameters. The harness creates a non-superuser test role for row-level security and supplies its own short-lived local Console issuer. No live API keys are needed. To repeat with Playwright Firefox installed, choose a fresh evidence directory and run `STUDIO_BROWSER=firefox pnpm test:stage1:studio`.
 
 The test uses real navigation, signed OIDC login, Studio’s backend proxy, PostgreSQL, collector, worker and scheduler. The clock advances through two schedule windows. Only the test harness substitutes transports. Segment stays in memory. A loopback HTTP receiver handles Klaviyo profile imports and events. An unexpected URL or provider credential lookup fails the test.
 
