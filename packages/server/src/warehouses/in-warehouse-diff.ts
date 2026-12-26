@@ -331,6 +331,8 @@ export function planInWarehouseDiff(spec: InWarehouseDiffSpec): InWarehouseDiffP
     ` FROM archway_changes c LEFT JOIN archway_source src ON src.archway_source_pk_hash = c.archway_pk_hash` +
     (dialect === "postgres" ? " AND src.archway_source_row_hash = c.archway_row_hash" : "");
 
+  const merge = mergeSql(dialect, { target: state, source: stage, scope, key: "primary_key_hash", values: [["row_hash", "row_hash"], ["last_consent_scope", "consent_scope"]] });
+  const prune = syncMode === "diff" ? [deleteMissingSql(dialect, state, stage, scope, "primary_key_hash")] : [];
   return {
     dialect, syncId, syncMode, stateTable: state, stageTable: stage, selectColumns,
     createStateTableSql: createTableSql(dialect, state, [
@@ -355,8 +357,8 @@ export function planInWarehouseDiff(spec: InWarehouseDiffSpec): InWarehouseDiffP
     ),
     diffDeltasSql: managed(deltas),
     commitStateSql: [
-      ...mergeSql(dialect, { target: state, source: stage, scope, key: "primary_key_hash", values: [["row_hash", "row_hash"], ["last_consent_scope", "consent_scope"]] }),
-      ...(syncMode === "diff" ? [deleteMissingSql(dialect, state, stage, scope, "primary_key_hash")] : []),
+      // PostgreSQL sees stale cardinalities for newly inserted sync IDs. Never rescan a new baseline for removals.
+      ...(dialect === "postgres" ? [...prune, ...merge] : [...merge, ...prune]),
       managed(`DELETE FROM ${stage} WHERE sync_id = ${sync}`),
     ],
   };
@@ -482,6 +484,10 @@ export async function runInWarehouseDiff(
     const staged = vendorCount(check?.staged_rows);
     if (vendorCount(check?.keyed_rows) !== staged) throw new WarehouseSafeError("model returned rows without a primary key");
     if (vendorCount(check?.distinct_keys) !== staged) throw new WarehouseSafeError("model returned duplicate primary key values");
+    // The shared stage is empty between runs. A one-row estimate can cause a full rescan per existing key.
+    if (plan.dialect === "postgres" && staged >= DEFAULT_DIFF_PAGE_SIZE) {
+      await executor.run(managed(`ANALYZE ${plan.stageTable} (sync_id, primary_key_hash)`));
+    }
     const [counts] = await executor.rows(plan.diffCountsSql, [], 1);
     const changedRows = vendorCount(counts?.changed_rows);
     const summary = {
