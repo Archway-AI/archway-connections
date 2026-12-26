@@ -227,6 +227,7 @@ async function website(t, page, browser, source, fixture) {
   const beforeWithdrawal = requests.length;
   const queued = await shop.track("product_added");
   await shop.reload();
+  assert.equal((await shop.track("product_view")).results.length, 0, "Reload cannot restore permission");
   const withdrawal = await shop.consent("denied");
   t.diagnostic("Withdrawal receipts after page reload: " + withdrawal.results.length);
   assert.equal((await shop.track("product_added")).results.length, 0);
@@ -236,14 +237,48 @@ async function website(t, page, browser, source, fixture) {
     "select destination_id, status from deliveries where event_id = any($1::text[])", [[revoked.eventId, queued.eventId]],
   );
   assert.deepEqual(rows.map(r => r.status), ["blocked_consent", "blocked_consent"]);
-  assert.equal(withdrawal.results.length, 1);
+  assert.deepEqual(withdrawal.results.map(r => r.status), ["accepted"]);
+  t.diagnostic("After reload and opt-out, both earlier deliveries were blocked_consent.");
+
+  // A separate grant creates fresh pending work. Removing just marketing must
+  // stop those sends even if the shopper never produces another track event.
+  await shop.reload();
+  assert.equal((await shop.consent("denied")).results.length, 0);
+  await shop.consent("marketing");
+  const identity = await shop.identify("web-1", "shopper@example.test");
+  const item = await shop.track("product_added");
+  const statuses = async () => (await db.pool.query(
+    "select status from deliveries where event_id = any($1::text[])", [[identity.eventId, item.eventId]],
+  )).rows.map(r => r.status);
+  assert.deepEqual(await statuses(), ["pending", "pending"]);
+  await shop.reload();
+  const downgrade = await shop.consent("analytics");
+  assert.deepEqual(downgrade.results.map(r => r.status), ["accepted"]);
+  await drain();
+  assert.deepEqual(await statuses(), ["blocked_consent", "blocked_consent"]);
+  assert.equal(requests.length, beforeWithdrawal);
+  t.diagnostic("An analytics-only decision on the next page stopped both new marketing deliveries without another track event.");
+
+  // Simulate a lost response *after* the collector has committed a full opt-out.
+  // The fixture retains the two upstream receipts until a page call succeeds.
+  await shop.reload();
+  shop.loseNextResponse();
+  await assert.rejects(shop.consent("denied"), /Connections declined the consent update/);
+  await shop.reload();
+  const retried = await shop.consent("denied");
+  assert.deepEqual(retried.results.map(r => r.status), ["accepted", "duplicate"]);
+  assert.ok(retried.results[0].event_id);
+  assert.equal(retried.results[0].event_id, retried.results[1].event_id);
+  await shop.reload();
+  assert.equal((await shop.consent("denied")).results.length, 0);
+  t.diagnostic("Lost consent response recovered across reload with one accepted update, one duplicate and no further sends.");
   assert.equal(requests.length, beforeWithdrawal);
   await page.goto(appOrigin + "/destinations/" + rows[0].destination_id);
   await click(page, "Replay deliveries");
   await page.locator("#replay-to").fill(new Date().toISOString());
   const replay = await post(page, "Replay failed", "/replay");
   assert.equal(replay.requeued, 0);
-  assert.ok(replay.blocked_consent >= 2);
+  assert.ok(replay.blocked_consent >= 4);
   await visible(page, "Replay receipt");
   await screenshot(page, "04-replay");
   await drain();

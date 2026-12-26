@@ -26,6 +26,7 @@ export async function createStorefront({ browser, apiBaseUrl, writeKey }) {
   }).outputText;
 
   const receipts = [];
+  let loseResponse = false;
   const server = createServer(async (req, res) => {
     try {
       if (req.url === "/") {
@@ -45,6 +46,10 @@ export async function createStorefront({ browser, apiBaseUrl, writeKey }) {
       }));
       const body = await upstream.text();
       receipts.push({ status: upstream.status, body: JSON.parse(body) });
+      if (loseResponse) {
+        loseResponse = false;
+        return res.writeHead(503).end();
+      }
       res.writeHead(upstream.status, Object.fromEntries(upstream.headers));
       res.end(body);
     } catch {
@@ -78,7 +83,7 @@ export async function createStorefront({ browser, apiBaseUrl, writeKey }) {
             decided: scope !== "unknown", source: "cmp",
             categories: { analytics: marketing || scope === "analytics", marketing, saleOfData: marketing, preferences: false },
           });
-          if (scope === "denied" || scope === "unknown") await bridge.withdraw(scope);
+          if (!marketing) await bridge.withdraw(scope);
         } else {
           event = pixel[method](...args);
           if (!event.sequence) throw new Error("Pixel rejected " + event.event_name);
@@ -108,6 +113,7 @@ export async function createStorefront({ browser, apiBaseUrl, writeKey }) {
 
   return {
     page, close,
+    loseNextResponse() { loseResponse = true; },
     async reload() {
       await page.reload();
       await boot();

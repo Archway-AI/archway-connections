@@ -52,3 +52,109 @@ it("withdraws only a previous subject, retries an unconfirmed update and omits t
   assert.equal(result.event.identity.session_id, null);
   assert.deepEqual(result.event.traits, {});
 });
+
+function store() {
+  const rows = new Map<string, string>();
+  return {
+    rows,
+    getItem: (key: string) => rows.get(key) ?? null,
+    setItem: (key: string, value: string) => rows.set(key, value),
+    removeItem: (key: string) => rows.delete(key),
+  };
+}
+
+const batch = { consent: consent("marketing"), events: [event("marketing")], sent_at };
+const accepted = () => Response.json({ results: [{ status: "accepted" }] }, { status: 202 });
+
+it("restores only the permitted subject for this source and retries a lost withdrawal receipt across navigation", async () => {
+  const withdrawalStore = store();
+  const calls: string[] = [];
+  const options = {
+    writeKey: "test-key", withdrawalStore,
+    fetch: async (_: unknown, init?: RequestInit) => {
+      calls.push(String(init?.body));
+      if (calls.length === 1) throw new Error("offline");
+      return Response.json({ results: [{ status: "duplicate" }] }, { status: 202 });
+    },
+  };
+  const encoded = createPixelCollector(options);
+  encoded.encode({ ...batch, consent: consent("unknown") });
+  assert.equal(withdrawalStore.rows.size, 0);
+  encoded.encode(batch);
+  assert.equal(withdrawalStore.rows.size, 1);
+  await createPixelCollector({ ...options, writeKey: "other" }).withdraw();
+  await createPixelCollector({ ...options, collector: "/other/v1/batch" }).withdraw();
+  assert.equal(calls.length, 0);
+  await assert.rejects(createPixelCollector(options).withdraw(), /offline/);
+  const saved = [...withdrawalStore.rows.values()][0]!;
+  assert.doesNotMatch(saved, /session-111|example-event|test-key|collect|traits|consent_updated/);
+  const reloaded = createPixelCollector(options);
+  assert.equal(reloaded.encode(batch), null);
+  await reloaded.withdraw();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0], calls[1]);
+  assert.deepEqual(JSON.parse(calls[0]!).events[0].identity, { instance_id: "shop-instance", user_id: "shopper-01" });
+  assert.equal(withdrawalStore.rows.size, 0);
+  await createPixelCollector(options).withdraw();
+  assert.equal(calls.length, 2);
+});
+
+it("keeps an analytics subject for a subsequent full opt-out and ignores stale acknowledgements", async () => {
+  const withdrawalStore = store();
+  const late = Promise.withResolvers<Response>();
+  const scopes: string[] = [];
+  const options = {
+    writeKey: "test-key", withdrawalStore,
+    fetch: async (_: unknown, init?: RequestInit) => {
+      scopes.push(JSON.parse(String(init?.body)).events[0].consent.scope);
+      if (scopes.length === 2) return late.promise;
+      if (scopes.length === 3) return new Response(null, { status: 503 });
+      return accepted();
+    },
+  };
+  const first = createPixelCollector(options);
+  first.encode(batch);
+  await first.withdraw("analytics");
+  assert.equal(withdrawalStore.rows.size, 1);
+  const pending = createPixelCollector(options).withdraw("analytics");
+  await assert.rejects(createPixelCollector(options).withdraw("denied"), /declined/);
+  late.resolve(accepted());
+  await pending;
+  await createPixelCollector(options).withdraw("unknown");
+  assert.deepEqual(scopes, ["analytics", "analytics", "denied", "denied"]);
+  assert.equal(withdrawalStore.rows.size, 0);
+});
+
+it("does not forward malformed persisted data or trust a mismatched receipt", async () => {
+  const withdrawalStore = store();
+  let calls = 0;
+  const options = {
+    writeKey: "test-key", withdrawalStore,
+    fetch: async () => {
+      calls++;
+      return Response.json({ results: [{ status: "accepted", event_id: "another-event" }] }, { status: 202 });
+    },
+  };
+  const bridge = createPixelCollector(options);
+  bridge.encode(batch);
+  await assert.rejects(bridge.withdraw(), /did not confirm/);
+  const [key, value] = [...withdrawalStore.rows.entries()][0]!;
+  for (const bad of ["{", "{}", value.replace('"denied"', '"marketing"'), value.replace('"shopper-01"', '[]')]) {
+    withdrawalStore.setItem(key, bad);
+    await createPixelCollector(options).withdraw();
+  }
+  assert.equal(calls, 1);
+});
+
+it("can still withdraw on the same page when the browser denies storage", async () => {
+  const blocked = () => { throw new Error("Storage blocked"); };
+  let calls = 0;
+  const bridge = createPixelCollector({
+    writeKey: "test-key", withdrawalStore: { getItem: blocked, setItem: blocked, removeItem: blocked },
+    fetch: async () => { calls++; return accepted(); },
+  });
+  bridge.encode(batch);
+  await bridge.withdraw("unknown");
+  await bridge.withdraw();
+  assert.equal(calls, 1);
+});
