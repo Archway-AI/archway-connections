@@ -15,6 +15,7 @@ export { snowflakeAuth, snowflakeErasureSql, snowflakeEventsTableDdl, snowflakeM
 export type { SnowflakeBindings, SnowflakeSinkConfig } from "./snowflake-sink.ts";
 export { awsUriEncode, buildObjectBatch, icebergEventsTableDdl, objectStorageEndpointProblem, objectStorageSinkAdapter, objectStorageSinkConfig, resolveObjectStorageEndpointFetch, signV4 } from "./object-storage-sink.ts";
 export type { ObjectBatch, ObjectStorageSinkConfig, SigV4Input } from "./object-storage-sink.ts";
+export { openPartitionCatalog } from "./partition-catalog.ts";
 export * from "./parquet-writer.ts";
 export * from "./iceberg-catalog.ts";
 export * from "./databricks-sink.ts";
