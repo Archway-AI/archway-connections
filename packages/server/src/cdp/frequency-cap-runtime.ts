@@ -1,5 +1,5 @@
 // Live storage and Admin API for the pure frequency cap engine in @archwayai/connections-cdp.
-// One policy per workspace, one ledger row per counted send. The journey worker evaluates before a send and records after it.
+// One policy per workspace, one ledger row per counted send. The journey worker reserves a slot before dispatch.
 import {
   evaluateFrequencyCap,
   FREQUENCY_CAP_CHANNELS,
@@ -219,7 +219,7 @@ export async function reserveFrequencyCapSend(db: Db, input: {
       const priorSends = await loadPriorSends(txDb, input.workspaceId, input.profileId, input.at, lookbackSec, input.idempotencyKey);
       const verdict = evaluateFrequencyCap(input.policy, priorSends, {
         channel: input.channel, at: input.at.toISOString(), transactional: Boolean(input.transactional),
-      });
+      }, "committed");
       if (!verdict.allowed) {
         return { verdict, policyApplied: true, priorSendCount: priorSends.length, reserved: false };
       }

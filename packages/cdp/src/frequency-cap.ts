@@ -117,10 +117,12 @@ function quietHoursWait(quiet: z.output<typeof QuietHoursSchema>, at: number): n
 
 type Send = { readonly channel: FrequencyCapChannel; readonly at: number; readonly transactional: boolean };
 
-function evaluateParsed(policy: FrequencyCapPolicy, sends: readonly Send[], candidate: Send): FrequencyCapVerdict {
+type HistoryMode = "as_of" | "committed";
+
+function evaluateParsed(policy: FrequencyCapPolicy, sends: readonly Send[], candidate: Send, mode: HistoryMode = "as_of"): FrequencyCapVerdict {
   const blocks: FrequencyCapBlocked[] = [];
-  // Sends after the candidate are not history yet.
-  const history = sends.filter((send) => send.at <= candidate.at);
+  // Live reservations have already committed, even if another worker's clock is ahead.
+  const history = mode === "committed" ? sends : sends.filter((send) => send.at <= candidate.at);
   if (!candidate.transactional) {
     if (policy.quietHours) {
       const wait = quietHoursWait(policy.quietHours, candidate.at);
@@ -170,8 +172,9 @@ function candidateOf(input: SendCandidateInput): Send {
 /** Throws `FrequencyCapError` on an invalid policy (an unknown timezone included), so nothing is sent on bad input. */
 export function evaluateFrequencyCap(
   policy: FrequencyCapPolicyInput, priorSends: readonly PriorSendInput[], candidate: SendCandidateInput,
+  mode: HistoryMode = "as_of",
 ): FrequencyCapVerdict {
-  return evaluateParsed(parse(FrequencyCapPolicySchema, policy, "frequency cap policy"), sendsOf(priorSends), candidateOf(candidate));
+  return evaluateParsed(parse(FrequencyCapPolicySchema, policy, "frequency cap policy"), sendsOf(priorSends), candidateOf(candidate), mode);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

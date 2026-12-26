@@ -32,7 +32,7 @@ import { errorFacts } from "../safe-error.ts";
 import { canonicalJson } from "../retl/runner.ts";
 import { loadDataGraph, loadDataGraphSnapshot, materializerLockKey, validateDataGraph, validateDataGraphStorage } from "./data-graph.ts";
 import { invalidateProfileDecisionCache } from "./decision-api.ts";
-import { loadWorkspaceFrequencyCapPolicy, mapJourneyChannelToCapChannel, recordFrequencyCapSend } from "./frequency-cap-runtime.ts";
+import { loadWorkspaceFrequencyCapPolicy, mapJourneyChannelToCapChannel, reserveFrequencyCapSend } from "./frequency-cap-runtime.ts";
 import { moveMemberships, refuseUnsafeLink } from "./idr.ts";
 import { revokeCohorts } from "./cohort-sync.ts";
 import { materializeWorkspaceCdp } from "./materializer.ts";
@@ -1482,32 +1482,29 @@ export function mountAdminCdpCrudRoutes(
       const curNode = parsedGraph.data.nodes.find((n) => n.id === run.current_node_id);
       const nextNodeId = curNode && "next" in curNode ? curNode.next : null;
 
-      const releasedRes = await tx.db.execute<{ message_id: string }>(
-        sql`UPDATE in_app_messages
-            SET delivery_status = 'delivered'
-            WHERE workspace_id = ${w.id}::uuid AND journey_run_id = ${runId}::uuid AND delivery_status = 'queued' AND retracted_at IS NULL
-            RETURNING message_id`,
-      );
-      if (releasedRes.rows.length > 0 && curNode?.type === "send_message") {
-        const capChannel = mapJourneyChannelToCapChannel(curNode.channel);
-        if (capChannel) {
-          const capPolicy = await loadWorkspaceFrequencyCapPolicy(tx.db, w.id);
-          if (capPolicy) {
-            const freqLockKey = `freqcap:${w.id.toLowerCase()}:${profileId.toLowerCase()}`;
-            await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${freqLockKey}, 0))`);
-            await recordFrequencyCapSend(tx.db, {
-              workspaceId: w.id,
-              profileId,
-              channel: capChannel,
-              transactional: Boolean(curNode.transactional),
-              journeyRunId: runId,
-              nodeId: run.current_node_id,
-              idempotencyKey: `journey:${journeyId}:run:${runId}:node:${run.current_node_id}`,
-              sentAt: new Date(nowIso),
-            });
-          }
+      const queued = sql`workspace_id = ${w.id}::uuid AND journey_run_id = ${runId}::uuid
+          AND delivery_status = 'queued' AND retracted_at IS NULL`;
+      if (curNode?.type === "send_message" && mapJourneyChannelToCapChannel(curNode.channel) === "in_app") {
+        const pending = await tx.db.execute(sql`SELECT message_id FROM in_app_messages WHERE ${queued} FOR UPDATE`);
+        const policy = pending.rows.length > 0 ? await loadWorkspaceFrequencyCapPolicy(tx.db, w.id) : null;
+        if (policy) {
+          const { verdict } = await reserveFrequencyCapSend(tx.db, {
+            workspaceId: w.id,
+            profileId,
+            channel: "in_app",
+            transactional: Boolean(curNode.transactional),
+            journeyRunId: runId,
+            nodeId: run.current_node_id,
+            idempotencyKey: `journey:${journeyId}:run:${runId}:node:${run.current_node_id}`,
+            at: new Date(nowIso),
+            policy,
+          });
+          if (!verdict.allowed) return { kind: "frequency_cap" as const, verdict };
         }
       }
+      const releasedRes = await tx.db.execute<{ message_id: string }>(
+        sql`UPDATE in_app_messages SET delivery_status = 'delivered' WHERE ${queued} RETURNING message_id`,
+      );
       const nextStatus = nextNodeId ? "waiting_time" : "completed";
       await tx.db.execute(
         sql`UPDATE journey_runs
@@ -1537,6 +1534,9 @@ export function mountAdminCdpCrudRoutes(
     });
 
     if (outcome.kind === "not_found") return c.json({ error: "not_found" }, 404);
+    if (outcome.kind === "frequency_cap") {
+      return c.json({ error: "frequency_cap", reason: outcome.verdict.reason, retry_after_sec: outcome.verdict.retryAfterSec }, 409);
+    }
     if (outcome.kind === "not_awaiting_review") return c.json({ error: "run_not_awaiting_review", status: outcome.status }, 409);
     if (outcome.kind === "erased") return c.json({ error: "profile_erased" }, 409);
     if (outcome.kind === "invalid_graph") return c.json({ error: "invalid_graph" }, 400);
