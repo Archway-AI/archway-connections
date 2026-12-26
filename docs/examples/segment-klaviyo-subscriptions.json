@@ -1,0 +1,81 @@
+{
+  "data": {
+    "pagination": {
+      "current": "MA==",
+      "totalEntries": 4
+    },
+    "subscriptions": [
+      {
+        "id": "DemoSubscription1",
+        "name": "Storefront export · Product Viewed",
+        "actionId": "DemoEventAction",
+        "actionSlug": "trackEvent",
+        "destinationId": "DemoKlaviyoDestination",
+        "enabled": true,
+        "trigger": "type = \"track\" and event = \"Product Viewed\"",
+        "settings": {
+          "metric_name": { "@path": "$.event" },
+          "properties": { "@path": "$.properties" },
+          "time": { "@path": "$.timestamp" },
+          "unique_id": { "@path": "$.messageId" },
+          "profile": {
+            "external_id": { "@path": "$.userId" }
+          }
+        },
+        "modelId": ""
+      },
+      {
+        "id": "DemoSubscription2",
+        "name": "Storefront export · Identify",
+        "actionId": "DemoProfileAction",
+        "actionSlug": "upsertProfile",
+        "destinationId": "DemoKlaviyoDestination",
+        "enabled": true,
+        "trigger": "type = \"identify\"",
+        "settings": {
+          "email": { "@path": "$.traits.email" },
+          "external_id": { "@path": "$.userId" }
+        },
+        "modelId": ""
+      },
+      {
+        "id": "DemoSubscription3",
+        "name": "Storefront export · Checkout Started",
+        "actionId": "DemoEventAction",
+        "actionSlug": "trackEvent",
+        "destinationId": "DemoKlaviyoDestination",
+        "enabled": false,
+        "trigger": "type = \"track\" and event = \"Checkout Started\"",
+        "settings": {
+          "metric_name": { "@path": "$.event" },
+          "properties": { "@path": "$.properties" },
+          "time": { "@path": "$.timestamp" },
+          "unique_id": { "@path": "$.messageId" },
+          "profile": {
+            "external_id": { "@path": "$.userId" }
+          }
+        },
+        "modelId": ""
+      },
+      {
+        "id": "DemoSubscription4",
+        "name": "Storefront export · Product Added",
+        "actionId": "DemoEventAction",
+        "actionSlug": "trackEvent",
+        "destinationId": "DemoKlaviyoDestination",
+        "enabled": true,
+        "trigger": "type = \"track\" and event = \"Product Added\"",
+        "settings": {
+          "metric_name": { "@path": "$.event" },
+          "properties": { "@path": "$.properties" },
+          "time": { "@path": "$.timestamp" },
+          "unique_id": { "@path": "$.messageId" },
+          "profile": {
+            "external_id": { "@path": "$.userId" }
+          }
+        },
+        "modelId": ""
+      }
+    ]
+  }
+}
