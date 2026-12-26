@@ -1392,6 +1392,23 @@ describe("Estate Config-as-Code v1 (4-surface HTTP, JSON+overlay, CLI, MCP, dura
       assert.equal(rollbackDiff.json.has_changes, true);
       assert.equal(rollbackDiff.json.risk.level, "high");
 
+      // Live deleting prune without explicit authorize_destructive: true fails closed with 403 DESTRUCTIVE_NOT_AUTHORIZED
+      const rollbackUnconfirmed = await t.call("POST", "/v1/config/apply", {
+        admin: true,
+        headers: {
+          "x-archway-workspace": "ws-a",
+          "if-match": `"${revA1}"`,
+        },
+        body: {
+          config: rollbackSnapshotA0,
+          dry_run: false,
+          prune: true,
+          plan_hash: rollbackDiff.json.plan_hash,
+        },
+      });
+      assert.equal(rollbackUnconfirmed.status, 403, rollbackUnconfirmed.text);
+      assert.equal(rollbackUnconfirmed.json.code, "DESTRUCTIVE_NOT_AUTHORIZED");
+
       const rollbackApply = await t.call("POST", "/v1/config/apply", {
         admin: true,
         headers: {
@@ -1403,6 +1420,7 @@ describe("Estate Config-as-Code v1 (4-surface HTTP, JSON+overlay, CLI, MCP, dura
           config: rollbackSnapshotA0,
           dry_run: false,
           prune: true,
+          authorize_destructive: true,
           plan_hash: rollbackDiff.json.plan_hash,
         },
       });
@@ -1745,10 +1763,24 @@ describe("Estate Config-as-Code v1 (4-surface HTTP, JSON+overlay, CLI, MCP, dura
         body: { config: pruneBothCfg, prune: true },
       });
       assert.equal(pruneBothDiff.status, 200, pruneBothDiff.text);
-      const pruneBothApply = await t.call("POST", "/v1/config/apply", {
+      const pruneBothUnconfirmed = await t.call("POST", "/v1/config/apply", {
         admin: true,
         headers: { "x-archway-workspace": "sec-a" },
         body: { config: pruneBothCfg, dry_run: false, prune: true, plan_hash: pruneBothDiff.json.plan_hash },
+      });
+      assert.equal(pruneBothUnconfirmed.status, 403, pruneBothUnconfirmed.text);
+      assert.equal(pruneBothUnconfirmed.json.code, "DESTRUCTIVE_NOT_AUTHORIZED");
+
+      const pruneBothApply = await t.call("POST", "/v1/config/apply", {
+        admin: true,
+        headers: { "x-archway-workspace": "sec-a" },
+        body: {
+          config: pruneBothCfg,
+          dry_run: false,
+          prune: true,
+          authorize_destructive: true,
+          plan_hash: pruneBothDiff.json.plan_hash,
+        },
       });
       assert.equal(pruneBothApply.status, 200, pruneBothApply.text);
 
