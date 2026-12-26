@@ -3218,6 +3218,7 @@ export async function applyWorkspaceConfigV1(
     readonly expectedPlanHash?: string;
     readonly idempotencyKey?: string;
     readonly auditActor?: ConfigAuditActor;
+    readonly independentReview?: boolean;
   } = {},
 ): Promise<
   | { readonly ok: true; readonly receipt: ConnectionsConfigV1ApplyReceipt }
@@ -3232,7 +3233,7 @@ export async function applyWorkspaceConfigV1(
   }
   const idempotencyKey = options.idempotencyKey?.trim();
 
-  if (dryRun) {
+  const preview = async () => {
     const planned = await planWorkspaceConfigV1(deps, workspaceId, desiredRaw, {
       overlay: options.overlay,
       prune,
@@ -3255,7 +3256,7 @@ export async function applyWorkspaceConfigV1(
     }
 
     return {
-      ok: true,
+      ok: true as const,
       receipt: {
         schema: CONNECTIONS_CONFIG_V1_SCHEMA_ID,
         schema_version: CONNECTIONS_CONFIG_V1_SCHEMA_VERSION,
@@ -3274,7 +3275,8 @@ export async function applyWorkspaceConfigV1(
         ...(planned.adapted_from ? { adapted_from: planned.adapted_from } : {}),
       },
     };
-  }
+  };
+  if (dryRun && !options.independentReview) return preview();
 
   const desiredBounds = checkConnectionsConfigTreeBounds(desiredRaw, "config");
   if (!desiredBounds.ok) {
@@ -3317,44 +3319,38 @@ export async function applyWorkspaceConfigV1(
       prune,
       expectedRevision: options.expectedRevision ?? null,
       expectedPlanHash: options.expectedPlanHash ?? null,
+      ...(options.independentReview && { independentReview: { actor: options.auditActor?.actorId } }),
     }),
   );
+
+  const replay = async (tx: Deps) => {
+    if (!idempotencyKey) return;
+    const [stored] = await tx.db
+      .select()
+      .from(configApplyReceipts)
+      .where(and(eq(configApplyReceipts.workspaceId, workspaceId), eq(configApplyReceipts.idempotencyKey, idempotencyKey)))
+      .limit(1);
+    if (!stored) return;
+    if (stored.requestFingerprint !== requestFingerprint) {
+      throw new ConfigV1ApplyError(
+        409,
+        "IDEMPOTENCY_CONFLICT",
+        `Idempotency-Key "${idempotencyKey}" was already used with a different request payload`,
+      );
+    }
+    const receipt = stored.receiptJson as unknown as ConnectionsConfigV1ApplyReceipt;
+    return { ok: true as const, receipt: { ...receipt, idempotent_replay: true } };
+  };
+  // An approved write may have committed even when the client never received the response.
+  if (dryRun) return (await replay(deps)) ?? preview();
 
   return changeDestinations(deps, workspaceId, async (tx, currentDestinations) => {
     if (tx.cdpEnabled) {
       await tx.db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${materializerLockKey(workspaceId)}, 0))`);
     }
 
-    // Durable idempotency pre-check inside the serialized transaction BEFORE revision/plan gates!
-    if (idempotencyKey) {
-      const [existingReceipt] = await tx.db
-        .select()
-        .from(configApplyReceipts)
-        .where(
-          and(
-            eq(configApplyReceipts.workspaceId, workspaceId),
-            eq(configApplyReceipts.idempotencyKey, idempotencyKey),
-          ),
-        )
-        .limit(1);
-      if (existingReceipt) {
-        if (existingReceipt.requestFingerprint !== requestFingerprint) {
-          throw new ConfigV1ApplyError(
-            409,
-            "IDEMPOTENCY_CONFLICT",
-            `Idempotency-Key "${idempotencyKey}" was already used with a different request payload`,
-          );
-        }
-        const stored = existingReceipt.receiptJson as unknown as ConnectionsConfigV1ApplyReceipt;
-        return {
-          ok: true as const,
-          receipt: {
-            ...stored,
-            idempotent_replay: true,
-          },
-        };
-      }
-    }
+    const stored = await replay(tx);
+    if (stored) return stored;
 
     const planned = await planWorkspaceConfigV1(tx, workspaceId, desiredRaw, {
       overlay: options.overlay,

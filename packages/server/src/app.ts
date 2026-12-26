@@ -555,11 +555,13 @@ async function handleConfigV1Apply(
   const idempotencyKey = headerIdem ?? bodyIdempotencyKey;
 
   c.header("cache-control", "no-store");
+  const independentReview = !dryRun && getRequestGovernanceBridge(c)?.independentConfigReview === true;
   const runApply = async (preview = dryRun) => {
     try {
       const res = await applyWorkspaceConfigV1(deps, workspaceId, config, {
         overlay,
         dryRun: preview,
+        independentReview,
         prune,
         expectedRevision,
         expectedPlanHash,
@@ -578,7 +580,7 @@ async function handleConfigV1Apply(
           400,
         );
       }
-      if (preview && !dryRun) return c.body(null, 204);
+      if (preview && !dryRun && !res.receipt.idempotent_replay) return c.body(null, 204);
       c.header("etag", `"${res.receipt.revision}"`);
       c.header("x-archway-config-sha256", res.receipt.content_sha256);
       return c.json({ ok: true, ...res.receipt });
@@ -594,12 +596,12 @@ async function handleConfigV1Apply(
   };
   if (!dryRun) {
     let configReview;
-    if (getRequestGovernanceBridge(c)?.independentConfigReview) {
+    if (independentReview) {
       if (auditActor?.actorKind !== "person") return c.json({ error: "independent_review_required" }, 403);
       if (!expectedRevision || !expectedPlanHash || !idempotencyKey) return c.json({ error: "config_review_incomplete" }, 400);
       // Check before consuming the warrant. The writer repeats the checks under its transaction lock.
       const preview = await runApply(true);
-      if (!preview.ok) return preview;
+      if (preview.status !== 204) return preview;
       configReview = {
         expected_revision: expectedRevision,
         plan_hash: expectedPlanHash,

@@ -514,6 +514,9 @@ it("requires an independent review of the exact target plan before promoting a d
 
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const grants = new Map<string, { approver: string; digest: string }>();
+  const settlements: string[] = [];
+  const settlementKeys = new Set<string>();
+  let redeemed = 0;
   const proposals: Array<{
     actor: { id: string };
     workspace_id: string;
@@ -539,11 +542,13 @@ it("requires an independent review of the exact target plan before promoting a d
         if (!grant) return Response.json({ error: "warrant_invalid" }, { status: 403 });
         grants.delete(body.warrant_token);
         return Response.json({
-          action_id: "promotion", warrant_id: "warrant_01",
+          action_id: "promotion", warrant_id: `warrant_${++redeemed}`,
           config_review: { approver: { kind: "person", id: grant.approver }, request_sha256: grant.digest },
         });
       }
       assert.equal(path, "/v1/actions/promotion/settle");
+      settlements.push(`${body.warrant_id}:${body.outcome}`);
+      settlementKeys.add(new Headers(init?.headers).get("idempotency-key")!);
       const unsigned = { ...body, action_id: "promotion", version: RECEIPT_VERSION, key_id: "fixture" };
       const signature = signBytes(null, receiptSigningBytes(unsigned), privateKey).toString("base64url");
       return Response.json({ receipt: { ...unsigned, signature } });
@@ -551,7 +556,7 @@ it("requires an independent review of the exact target plan before promoting a d
   });
   const idp = createEphemeralIdp();
   const { adminKey: _removedAdminKey, ...deps } = t.deps;
-  const app = createApp({
+  const startApp = () => createApp({
     ...deps, actionLedgerBridge: ledger,
     consoleOidc: {
       issuer: ISSUER, audience: AUDIENCE, clientId: CLIENT_ID, storeScope: "optional",
@@ -559,6 +564,7 @@ it("requires an independent review of the exact target plan before promoting a d
     },
     consoleOidcOptions: { jwks: idp.jwks() },
   });
+  const app = startApp();
   const token = idp.sign({ sub: "operator", store_id: STORE_B });
   const draft = await callOn(app, "GET", "/v1/config/export", { token: idp.sign({ store_id: STORE_A }) });
   assert.equal(draft.status, 200, draft.text);
@@ -599,6 +605,8 @@ it("requires an independent review of the exact target plan before promoting a d
   const self = await submit(reviewed, "self");
   assert.equal(self.status, 403);
   assert.equal(self.json.error, "independent_review_required");
+  const refused = await ledger.receipts.get(target.workspaceId, "promotion");
+  assert.equal((await submit(reviewed, "self")).status, 403);
   assert.equal(card.actor.id, "console:operator");
   assert.equal(card.workspace_id, target.workspaceId);
   assert.equal(card.config_review.expected_revision, reviewed.expected_revision);
@@ -621,6 +629,13 @@ it("requires an independent review of the exact target plan before promoting a d
   const read = () => t.call("GET", "/admin/v1/workspaces/preview/destinations", { admin: true });
   assert.deepEqual((await read()).json, []);
 
+  await ctx.test("settles every consumed refusal once without applying or accepting a second use", () => {
+    assert.deepEqual(settlements, ["warrant_1:failed", "old:failed", "warrant_2:failed", "warrant_3:failed"]);
+    assert.equal(refused?.verified, true);
+    assert.equal(refused?.receipt?.warrant_id, "warrant_1");
+    assert.equal(refused?.receipt?.outcome, "failed");
+  });
+
   approve("approved", "console:reviewer");
   const applied = await submit(reviewed, "approved", adminPath);
   assert.equal(applied.status, 200, applied.text);
@@ -636,11 +651,35 @@ it("requires an independent review of the exact target plan before promoting a d
   assert.equal(fresh.status, 200, fresh.text);
   assert.equal(fresh.json.has_changes, false);
   const beforeStale = proposals.length;
-  const stale = await submit(switched, "stale");
+  await ctx.test("recovers a lost response only for the same person, workspace, review policy and request", async () => {
+    const recovered = await callOn(startApp(), "POST", "/v1/config/apply", {
+      token: idp.sign({ sub: "operator", store_id: STORE_B }), body: reviewed,
+    });
+    assert.equal(recovered.status, 200);
+    assert.deepEqual(recovered.json, { ...applied.json, idempotent_replay: true });
+    assert.equal((await submit(switched)).json.code, "IDEMPOTENCY_CONFLICT");
+    const other = await callOn(app, "POST", adminPath, {
+      token: idp.sign({ sub: "colleague", store_id: STORE_B }), body: reviewed,
+    });
+    assert.equal(other.json.code, "IDEMPOTENCY_CONFLICT");
+    const elsewhere = await callOn(app, "POST", "/v1/config/apply", {
+      token: idp.sign({ sub: "operator", store_id: STORE_A }), body: reviewed,
+    });
+    assert.equal(elsewhere.json.code, "REVISION_MISMATCH");
+    assert.equal((await t.call("POST", adminPath, { admin: true, body: reviewed })).json.code, "IDEMPOTENCY_CONFLICT");
+    assert.equal(proposals.length, beforeStale);
+    assert.deepEqual((await read()).json, local.json);
+  });
+  const stale = await submit({ ...switched, idempotency_key: "stale_plan" }, "stale");
   assert.equal(stale.status, 409);
   assert.equal(stale.json.code, "REVISION_MISMATCH");
   assert.equal(proposals.length, beforeStale);
   assert.deepEqual((await read()).json, local.json);
+  assert.equal(settlementKeys.size, 5);
+  assert.equal(settlements.at(-1), "warrant_4:succeeded");
+  const ordinary = { ...await plan("preview_slot"), idempotency_key: "ordinary" };
+  assert.equal((await t.call("POST", adminPath, { admin: true, body: ordinary })).status, 200);
+  assert.equal((await submit(ordinary)).json.code, "IDEMPOTENCY_CONFLICT");
 });
 
 describe("live PG18 conformance: /healthz, /readyz single-flight, deep-links, OIDC storeScope=optional, audit actor, and security headers", () => {

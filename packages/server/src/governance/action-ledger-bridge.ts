@@ -447,9 +447,10 @@ export function createActionLedgerBridge(config: ActionLedgerConfig, o: BridgeOp
   }
 
   async function settle(r: GovernedMutationRequest, actionId: string, warrantId: string | null, outcome: SettledOutcome, warrantToken: string | undefined): Promise<{ stored: StoredReceipt; warning?: string }> {
+    const settlementKey = r.configReview && warrantId ? `${r.idempotencyKey}:settle:${sha(warrantId).slice(0, 16)}` : `${r.idempotencyKey}:settle`;
     const reply = await call("POST", `/v1/actions/${encodeURIComponent(actionId)}/settle`, SettleReply, {
       workspace_id: r.workspaceId, action_type: r.actionType, idempotency_key: r.idempotencyKey, warrant_id: warrantId, outcome, settled_at: now().toISOString(),
-    }, [warrantToken], `${r.idempotencyKey}:settle`);
+    }, [warrantToken], settlementKey);
     const base = { workspaceId: r.workspaceId, actionId, actionType: r.actionType, outcome, recordedAt: now().toISOString() };
     if (!reply.ok) {
       const stored: StoredReceipt = { ...base, state: "unsettled", receipt: null, verified: false };
@@ -518,8 +519,11 @@ export function createActionLedgerBridge(config: ActionLedgerConfig, o: BridgeOp
           } else if (redeemed.ok) {
             if (requireReview) {
               const approval = ConfigApproval.safeParse(redeemed.body.config_review);
-              if (!approval.success || approval.data.approver.id === r.actorId) return refuse("independent_review_required", 403, proposal);
-              if (approval.data.request_sha256 !== r.configReview?.request_sha256) return refuse("warrant_invalid", 403, proposal);
+              const independent = approval.success && approval.data.approver.id !== r.actorId;
+              if (!independent || approval.data.request_sha256 !== r.configReview?.request_sha256) {
+                await settle(r, proposal.actionId, redeemed.body.warrant_id, "failed", warrantToken);
+                return refuse(independent ? "warrant_invalid" : "independent_review_required", 403, proposal);
+              }
             }
             warrantId = redeemed.body.warrant_id;
           }
