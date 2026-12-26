@@ -289,9 +289,7 @@ const storeEngineEventIn = (deps: Deps, source: SourceRow, parsed: ArchwayEvent,
           lockedProfileIds,
           blocked: result.blocked,
         });
-        if (plan && result.correction && stored.status === "accepted") {
-          await resolveCorrections(tx, source, plan, [result.correction], nowOf(tx));
-        }
+        await resolveCorrections(tx, source, plan, [result], [stored], nowOf(tx));
         return stored;
       };
       if (result.blocked && (!ownConsent || effectiveScope(event.consent) === "marketing")) {
@@ -1669,10 +1667,7 @@ async function storeIngressBatch(
     extraPersonKeys: seedLocks.extraPersonKeys,
     extraProfileIds: seedLocks.extraProfileIds,
   });
-  if (plan) {
-    const accepted = items.flatMap(({ correction }, i) => correction && results[i]?.status === "accepted" ? [correction] : []);
-    if (accepted.length) await resolveCorrections(tx, source, plan, accepted, receivedAt);
-  }
+  await resolveCorrections(tx, source, plan, items, results, receivedAt);
   return results;
 }
 

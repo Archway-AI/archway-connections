@@ -6,4 +6,4 @@ ALTER TABLE tracking_plan_violations
 --> statement-breakpoint
 CREATE INDEX tracking_plan_review_ix
   ON tracking_plan_violations (workspace_id, source_id, plan_id, plan_version, event_id, event_name)
-  WHERE action_taken = 'quarantined' AND plan_version IS NOT NULL AND resolved_at IS NULL;
+  WHERE action_taken = 'quarantined' AND plan_version IS NOT NULL;

@@ -31,6 +31,7 @@ import type { DestinationRow } from "../router.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { activeTrackingPlan } from "../contracts/plans.ts";
+import { resolveCorrections } from "../contracts/review.ts";
 import { enforceTrackingPlan } from "../contracts/enforce.ts";
 import { storeAndRouteIn } from "../ingest.ts";
 import type { SourceRow } from "../ingest.ts";
@@ -307,7 +308,8 @@ async function persistInboxEvents(
   // All telemetry in this operation is for the one profile already locked by the inbox transaction.
   for (const item of assessed) {
     if ("blocked" in item && item.blocked) continue;
-    await storeAndRouteIn(tx, { ...source, userIdKind: "profile" }, item.event, false, opts.dests, undefined, { prelocked: true });
+    const result = await storeAndRouteIn(tx, { ...source, userIdKind: "profile" }, item.event, false, opts.dests, undefined, { prelocked: true });
+    await resolveCorrections(tx, source, plan, [item], [result], nowOf(tx));
   }
 }
 

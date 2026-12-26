@@ -148,7 +148,7 @@ export function validateTrackingPlan(input: unknown): PlanCheck {
       sources.forEach((entry, index) => {
         const path = `rules.sources.${index}`;
         if (isRecord(entry)) unknownKeys(entry, ["name", "version", "enforcement_mode"], path, issues);
-        if (!isRecord(entry) || typeof entry.name !== "string" || !entry.name.trim() || entry.name.length > 128
+        if (!isRecord(entry) || typeof entry.name !== "string" || !entry.name || entry.name !== entry.name.trim() || entry.name.length > 128
           || seen.has(entry.name) || !ENFORCEMENT_MODES.includes(entry.enforcement_mode as EnforcementMode)
           || typeof entry.version !== "string" || !isRecord(versions) || !Object.hasOwn(versions, entry.version)) {
           issues.push({ path, message: "Choose a unique source name, a declared version and an enforcement mode." });

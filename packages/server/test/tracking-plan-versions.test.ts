@@ -150,6 +150,7 @@ test("invalid source bindings and unreachable conditional rules fail in Studio a
     { sources: [source, source] },
     { sources: [{ ...source, version: "unknown" }] },
     { sources: [{ ...source, name: " " }] },
+    { sources: [{ ...source, name: "Checkout " }] },
     { sources: [{ ...source, enforcement_mode: "bypass" }] },
     { versions: { ...rules.versions, v2: versionWith("currency", "web") } },
     { versions: { ...rules.versions, v2: versionWith("channel", "other") } },

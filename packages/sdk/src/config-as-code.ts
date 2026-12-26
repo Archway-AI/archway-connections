@@ -151,7 +151,7 @@ export const ConnectionsTrackingRulesSchema = trackingContract.extend({
   versions: z.record(trackingVersion, trackingContract)
     .refine((versions) => Object.keys(versions).length > 0 && Object.keys(versions).length <= 20).optional(),
   sources: z.array(z.strictObject({
-    name: z.string().min(1).max(128).refine((name) => name.trim().length > 0),
+    name: z.string().min(1).max(128).refine((name) => name === name.trim()),
     version: trackingVersion,
     enforcement_mode: z.enum(["observe", "quarantine", "drop"]),
   })).max(100).optional(),

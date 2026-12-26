@@ -12,6 +12,7 @@ import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { RETL_DRIVERS, destinations, retlSyncState, retlSyncs, sources, workspaces } from "../db/schema.ts";
 import type { RetlColumnMappingRecord, RetlRowIdentityRecord, RetlRunSummaryRecord } from "../db/schema.ts";
+import { resolveCorrections } from "../contracts/review.ts";
 import { enforceTrackingPlan } from "../contracts/enforce.ts";
 import type { BlockedContract } from "../contracts/enforce.ts";
 import { activeTrackingPlan } from "../contracts/plans.ts";
@@ -775,6 +776,7 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
                 items.map((item) => ({ event: item.event, stated: item.stated, blocked: item.blocked })),
               )
             : [];
+        await resolveCorrections(tx, source, plan, items, results, nowOf(tx));
         let accepted = 0;
         let rejected = 0;
         const upserts: StateUpsert[] = [...eventlessUpserts];

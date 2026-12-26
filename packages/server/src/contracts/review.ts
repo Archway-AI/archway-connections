@@ -9,10 +9,14 @@ const open = sql`action_taken = 'quarantined' AND plan_version IS NOT NULL AND r
 export async function resolveCorrections(
   tx: Deps,
   source: { workspaceId: string; id: string },
-  plan: TrackingPlan,
-  accepted: readonly CorrectionKey[],
+  plan: TrackingPlan | undefined,
+  items: readonly { event: unknown; correction?: CorrectionKey }[],
+  results: readonly { status: string }[],
   now: Date,
 ) {
+  if (!plan) return;
+  const accepted = items.flatMap(({ correction }, i) => correction && results[i]?.status === "accepted" ? [correction] : []);
+  if (!accepted.length) return;
   await tx.db.execute(sql`
     UPDATE tracking_plan_violations SET resolved_at = ${now}
     WHERE workspace_id = ${source.workspaceId} AND source_id = ${source.id}
@@ -44,24 +48,31 @@ export async function reviewQuarantine(deps: Deps, workspaceId: string, limit: n
 // take ten seconds. Allow 20 minutes for the batch before reclaiming a lost worker.
 export async function claimQuarantines(deps: Deps, now: Date) {
   const until = new Date(now.getTime() + 20 * 60_000);
-  const { rows } = await deps.db.execute<{
-    workspace_id: string; source_id: string; plan_id: string; plan_version: number; claim: string; events: number;
-  }>(sql`
-    WITH incidents AS MATERIALIZED (
-      SELECT workspace_id, source_id, plan_id, plan_version, uuidv7() AS claim
-      FROM tracking_plan_violations WHERE ${open}
-      GROUP BY workspace_id, source_id, plan_id, plan_version
-      HAVING bool_and(alert_claim IS NULL OR (alert_claim_until IS NOT NULL AND alert_claim_until <= ${now}))
-      ORDER BY min(occurred_at), source_id, plan_id, plan_version LIMIT 100
-    ), claimed AS (
-      UPDATE tracking_plan_violations v SET alert_claim = i.claim, alert_claim_until = ${until} FROM incidents i
-      WHERE v.workspace_id = i.workspace_id AND v.source_id = i.source_id
-        AND v.plan_id = i.plan_id AND v.plan_version = i.plan_version AND (v.alert_claim IS NULL OR v.alert_claim_until <= ${now})
-        AND v.resolved_at IS NULL AND v.action_taken = 'quarantined'
-      RETURNING i.*, v.event_id, v.event_name
-    )
-    SELECT workspace_id, source_id, plan_id, plan_version, claim,
-      count(DISTINCT (event_id, event_name))::int AS events
-    FROM claimed GROUP BY workspace_id, source_id, plan_id, plan_version, claim`);
-  return rows;
+  return deps.db.transaction(async tx => {
+    // A retry can append rows between two workers' snapshots. Claim with a
+    // fresh snapshot after winning the lock. Never hold it during a webhook.
+    const lock = await tx.execute<{ acquired: boolean }>(sql`
+      SELECT pg_try_advisory_xact_lock(hashtextextended('connections:quarantine:claim', 0)) AS acquired`);
+    if (!lock.rows[0]?.acquired) return [];
+    const { rows } = await tx.execute<{
+      workspace_id: string; source_id: string; plan_id: string; plan_version: number; claim: string; events: number;
+    }>(sql`
+      WITH incidents AS MATERIALIZED (
+        SELECT workspace_id, source_id, plan_id, plan_version, uuidv7() AS claim
+        FROM tracking_plan_violations WHERE ${open}
+        GROUP BY workspace_id, source_id, plan_id, plan_version
+        HAVING bool_and(alert_claim IS NULL OR (alert_claim_until IS NOT NULL AND alert_claim_until <= ${now}))
+        ORDER BY min(occurred_at), source_id, plan_id, plan_version LIMIT 100
+      ), claimed AS (
+        UPDATE tracking_plan_violations v SET alert_claim = i.claim, alert_claim_until = ${until} FROM incidents i
+        WHERE v.workspace_id = i.workspace_id AND v.source_id = i.source_id
+          AND v.plan_id = i.plan_id AND v.plan_version = i.plan_version AND (v.alert_claim IS NULL OR v.alert_claim_until <= ${now})
+          AND v.resolved_at IS NULL AND v.action_taken = 'quarantined'
+        RETURNING i.*, v.event_id, v.event_name
+      )
+      SELECT workspace_id, source_id, plan_id, plan_version, claim,
+        count(DISTINCT (event_id, event_name))::int AS events
+      FROM claimed GROUP BY workspace_id, source_id, plan_id, plan_version, claim`);
+    return rows;
+  });
 }

@@ -72,11 +72,7 @@ export async function enforceTrackingPlan<T extends { event: ArchwayEvent }>(
   const violations: (typeof trackingPlanViolations.$inferInsert)[] = [];
   const results = assessed.map(({ item, event, problems, rate }) => {
     if (rate && rate.ordinal > availableByBucket.get(rate.bucket)!) problems.add("event_rate_cap");
-    if (problems.size === 0) {
-      if (mode !== "quarantine") return item;
-      const eventId = fingerprint(tx.secretKey, `${workspaceId}:${source.id}`, "id", event.event_id);
-      return { ...item, correction: { eventId, eventName: safeName(event.event_name) } };
-    }
+    if (!problems.size && mode !== "quarantine") return item;
     const rule_codes = [...problems];
     const enforcing = mode !== "observe";
     const blocking = enforcing && rule_codes.some((code) => code !== "unlisted_property");
@@ -92,8 +88,25 @@ export async function enforceTrackingPlan<T extends { event: ArchwayEvent }>(
       const status = mode === "drop" ? "dropped_contract" : "quarantined_contract";
       return { ...item, blocked: { event_id: eventId, status, rule_codes } satisfies BlockedContract };
     }
+    if (mode === "quarantine") return { ...item, event, correction: { eventId, eventName: safeName(event.event_name) } };
     return enforcing ? { ...item, event } : item;
   });
+  const held = violations.filter(v => v.actionTaken === "quarantined");
+  if (held.length) {
+    // A delayed copy of the original invalid input is still blocked. Preserve
+    // its diagnostic without reopening an already corrected identifier.
+    const { rows } = await tx.db.execute<{ event_id: string; event_name: string; resolved_at: Date }>(sql`
+      SELECT event_id, event_name, max(resolved_at) AS resolved_at FROM tracking_plan_violations
+      WHERE workspace_id = ${workspaceId} AND source_id = ${source.id} AND plan_id = ${plan.id}
+        AND plan_version = ${plan.version} AND action_taken = 'quarantined' AND resolved_at IS NOT NULL
+        AND event_id = ANY(${sql.param(held.map(v => v.eventId))}::text[])
+      GROUP BY event_id, event_name`);
+    const closed = new Map(rows.map(v => [v.event_id + ":" + v.event_name, v.resolved_at]));
+    for (const v of held) {
+      const at = closed.get(v.eventId + ":" + v.eventName);
+      if (at) v.resolvedAt = new Date(at);
+    }
+  }
   if (violations.length > 0) await tx.db.insert(trackingPlanViolations).values(violations);
   return results;
 }

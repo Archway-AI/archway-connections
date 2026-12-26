@@ -432,7 +432,7 @@ export const trackingPlanViolations = pgTable("tracking_plan_violations", {
   occurredAt: ts("occurred_at").notNull().defaultNow(),
 }, t => [
   index("tracking_plan_review_ix").on(t.workspaceId, t.sourceId, t.planId, t.planVersion, t.eventId, t.eventName)
-    .where(sql`${t.actionTaken} = 'quarantined' AND ${t.planVersion} IS NOT NULL AND ${t.resolvedAt} IS NULL`),
+    .where(sql`${t.actionTaken} = 'quarantined' AND ${t.planVersion} IS NOT NULL`),
   index("tracking_plan_violations_recent_ix").on(t.workspaceId, t.occurredAt.desc()),
   index("tracking_plan_violations_prune_ix").on(t.occurredAt),
 ]);
