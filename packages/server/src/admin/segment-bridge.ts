@@ -58,25 +58,31 @@ function singleSource(d: Route): string {
   return ids[0]!;
 }
 
-async function validateRoutes(tx: Deps, workspaceId: string, previous: readonly Route[]) {
+async function validateRoutes(tx: Deps, workspaceId: string, previous: readonly DestinationRow[]) {
   const rows = await tx.db.select().from(destinations).where(eq(destinations.workspaceId, workspaceId));
   if (!rows.some(d => d.type === "segment" || d.eventFilter.rehearsal)) return;
   const eligible = await tx.db.select({ id: sources.id }).from(sources).where(and(
     eq(sources.workspaceId, workspaceId), inArray(sources.kind, ["http", "pixel"]),
   ));
-  validateRouteOwnership(rows, new Set(eligible.map(s => s.id)), previous);
+  const recovery = new Set<string>();
+  if (previous.some(d => d.eventFilter.rehearsal)) {
+    for (const route of rows) {
+      if (route.testMode || route.eventFilter.rehearsal) continue;
+      const before = previous.find(d => d.id === route.id);
+      if (!before) continue;
+      const pause = before.enabled && !route.enabled;
+      const expected = pause ? { ...before, enabled: false, updatedAt: route.updatedAt } : before;
+      if (isDeepStrictEqual(expected, route)) recovery.add(route.id);
+    }
+  }
+  validateRouteOwnership(rows, new Set(eligible.map(s => s.id)), recovery);
 }
 
-export function validateRouteOwnership(rows: readonly Route[], eligible: ReadonlySet<string>, previous: readonly Route[] = []) {
-  const rehearsals = rows.filter(d => d.eventFilter.rehearsal);
-  if (rehearsals.length) {
-    const existing = previous.some(d => d.eventFilter.rehearsal);
+export function validateRouteOwnership(rows: readonly Route[], eligible: ReadonlySet<string>, recovery?: ReadonlySet<string>) {
+  if (rows.some(d => d.eventFilter.rehearsal)) {
     for (const route of rows) {
       if (route.eventFilter.rehearsal) singleSource(route);
-      if (route.testMode) continue;
-      const unchangedDuringRecovery = existing && !route.eventFilter.rehearsal &&
-        previous.some(before => before.id === route.id && isDeepStrictEqual(before, route));
-      if (!unchangedDuringRecovery) conflict("test_route_required");
+      if (!route.testMode && !recovery?.has(route.id)) conflict("test_route_required");
     }
   }
   const relays = rows.filter(d => d.type === "segment");
