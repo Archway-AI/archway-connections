@@ -119,14 +119,18 @@ fn softplus(x: f64) -> f64 {
 
 pub fn score_clv_bgnbd_batch(rows: &[ClvFeatures], model: Model) -> Vec<ClvScore> {
     let m = model.normalized();
-    rows.iter()
-        .map(|row| {
+    let normalized: Vec<_> = rows.iter().map(|row| row.normalized()).collect();
+    let forecasts = Quadrature::default().forecast(&normalized, m);
+    normalized
+        .into_iter()
+        .zip(forecasts)
+        .map(|(row, [orders_90d, orders_365d])| {
             let ClvFeatures {
                 frequency: x,
                 recency,
                 age,
                 monetary_avg,
-            } = row.normalized();
+            } = row;
             let shape = m.r + x;
             let rate = m.alpha + age;
             let p_alive = if x == 0. {
@@ -134,7 +138,6 @@ pub fn score_clv_bgnbd_batch(rows: &[ClvFeatures], model: Model) -> Vec<ClvScore
             } else {
                 (-softplus(log_dropout(x, recency, age, m))).exp()
             };
-            let [orders_90d, orders_365d] = expected_transactions(shape, rate, m.a, m.b + x);
             let observed = if monetary_avg > 0. { x } else { 0. };
             let spend = m.p * (m.gamma + observed * monetary_avg) / (m.p * observed + m.q - 1.);
             ClvScore {
@@ -152,60 +155,112 @@ pub fn score_clv_bgnbd_batch(rows: &[ClvFeatures], model: Model) -> Vec<ClvScore
         .collect()
 }
 
-// Integrate the BG/NBD expectation over a Beta posterior for per-order dropout. Logit-space
-// Gauss-Legendre quadrature avoids the a=1 singularity in the hypergeometric closed form.
-fn expected_transactions(shape: f64, rate: f64, a: f64, b: f64) -> [f64; 2] {
-    const NODES: [f64; 8] = [
-        -0.9602898564975363,
-        -0.7966664774136267,
-        -0.525532409916329,
-        -0.1834346424956498,
-        0.1834346424956498,
-        0.525532409916329,
-        0.7966664774136267,
-        0.9602898564975363,
-    ];
-    const WEIGHTS: [f64; 8] = [
-        0.1012285362903763,
-        0.2223810344533745,
-        0.3137066458778873,
-        0.362683783378362,
-        0.362683783378362,
-        0.3137066458778873,
-        0.2223810344533745,
-        0.1012285362903763,
-    ];
-    const PANELS: usize = 64;
-    let mode = a.ln() - b.ln();
-    let log_density = |s: f64| -a * softplus(-s) - b * softplus(s);
-    let peak = log_density(mode);
-    let width = 6. * (1. / a.sqrt() + 1. / b.sqrt());
-    let low = mode - 42. / a - width;
-    let high = mode + 42. / b + width;
-    let horizons = [90. / rate, 365. / rate];
-    let mut integrals = [0.; 2];
-    let mut denominator = 0.;
-    for (left, right) in [(low, mode), (mode, high)] {
-        let half = (right - left) / (2. * PANELS as f64);
-        for j in 0..PANELS {
-            let mid = left + (2 * j + 1) as f64 * half;
-            for (node, w) in NODES.into_iter().zip(WEIGHTS) {
-                let s = mid + node * half;
-                let p = (-softplus(-s)).exp();
-                let weight = w * half * (log_density(s) - peak).exp();
-                denominator += weight;
-                for (integral, &horizon) in integrals.iter_mut().zip(&horizons) {
-                    let conditional = if p == 0. {
-                        shape * horizon
-                    } else {
-                        -(-shape * (p * horizon).ln_1p()).exp_m1() / p
-                    };
-                    *integral += weight * conditional;
+// The dropout distribution depends on frequency and the current model. Reuse one grid
+// for all ages of that frequency, then overwrite it for the next frequency.
+#[derive(Default)]
+struct Quadrature {
+    nodes: Vec<(f64, f64)>,
+    denominator: f64,
+    #[cfg(test)]
+    grids: usize,
+    #[cfg(test)]
+    integrations: usize,
+}
+
+impl Quadrature {
+    fn forecast(&mut self, rows: &[ClvFeatures], model: Model) -> Vec<[f64; 2]> {
+        let mut order: Vec<_> = (0..rows.len()).collect();
+        order.sort_unstable_by(|&i, &j| {
+            rows[i]
+                .frequency
+                .total_cmp(&rows[j].frequency)
+                .then_with(|| rows[i].age.total_cmp(&rows[j].age))
+        });
+        let mut forecasts = vec![[0.; 2]; rows.len()];
+        for group in order.chunk_by(|&i, &j| rows[i].frequency == rows[j].frequency) {
+            let frequency = rows[group[0]].frequency;
+            self.prepare(model.a, model.b + frequency);
+            for same_age in group.chunk_by(|&i, &j| rows[i].age == rows[j].age) {
+                let rate = model.alpha + rows[same_age[0]].age;
+                let expected = self.integrate(model.r + frequency, rate);
+                for &i in same_age {
+                    forecasts[i] = expected;
+                }
+            }
+        }
+        forecasts
+    }
+
+    // Logit-space Gauss-Legendre quadrature avoids the a=1 singularity.
+    fn prepare(&mut self, a: f64, b: f64) {
+        #[cfg(test)]
+        {
+            self.grids += 1;
+        }
+        const NODES: [f64; 8] = [
+            -0.9602898564975363,
+            -0.7966664774136267,
+            -0.525532409916329,
+            -0.1834346424956498,
+            0.1834346424956498,
+            0.525532409916329,
+            0.7966664774136267,
+            0.9602898564975363,
+        ];
+        const WEIGHTS: [f64; 8] = [
+            0.1012285362903763,
+            0.2223810344533745,
+            0.3137066458778873,
+            0.362683783378362,
+            0.362683783378362,
+            0.3137066458778873,
+            0.2223810344533745,
+            0.1012285362903763,
+        ];
+        const PANELS: usize = 64;
+        let mode = a.ln() - b.ln();
+        let log_density = |s: f64| -a * softplus(-s) - b * softplus(s);
+        let peak = log_density(mode);
+        let width = 6. * (1. / a.sqrt() + 1. / b.sqrt());
+        let low = mode - 42. / a - width;
+        let high = mode + 42. / b + width;
+        self.nodes.clear();
+        self.nodes.reserve(2 * PANELS * NODES.len());
+        self.denominator = 0.;
+        for (left, right) in [(low, mode), (mode, high)] {
+            let half = (right - left) / (2. * PANELS as f64);
+            for j in 0..PANELS {
+                let mid = left + (2 * j + 1) as f64 * half;
+                for (node, w) in NODES.into_iter().zip(WEIGHTS) {
+                    let s = mid + node * half;
+                    let p = (-softplus(-s)).exp();
+                    let weight = w * half * (log_density(s) - peak).exp();
+                    self.denominator += weight;
+                    self.nodes.push((p, weight));
                 }
             }
         }
     }
-    integrals.map(|sum| sum / denominator)
+
+    fn integrate(&mut self, shape: f64, rate: f64) -> [f64; 2] {
+        #[cfg(test)]
+        {
+            self.integrations += 1;
+        }
+        let horizons = [90. / rate, 365. / rate];
+        let mut integrals = [0.; 2];
+        for &(p, weight) in &self.nodes {
+            for (integral, &horizon) in integrals.iter_mut().zip(&horizons) {
+                let conditional = if p == 0. {
+                    shape * horizon
+                } else {
+                    -(-shape * (p * horizon).ln_1p()).exp_m1() / p
+                };
+                *integral += weight * conditional;
+            }
+        }
+        integrals.map(|sum| sum / self.denominator)
+    }
 }
 
 pub(crate) fn log_gamma(x: f64) -> f64 {
@@ -285,21 +340,22 @@ pub fn calibrate(rows: &[ClvFeatures]) -> Model {
     if rows.len() >= 5 && rows.iter().filter(|r| r.frequency > 0.).count() >= 2 {
         m = optimize(m, 0..4, |m| {
             let baseline = m.r * m.alpha.ln() - log_gamma(m.r) - log_beta(m.a, m.b);
-            rows.iter()
-                .map(|row| {
-                    let x = row.frequency;
-                    let shape = m.r + x;
-                    let survived = baseline + log_gamma(shape) + log_beta(m.a, m.b + x)
-                        - shape * (m.alpha + row.age).ln();
-                    survived
+            let mut sum = 0.;
+            for group in rows.chunk_by(|l, r| l.frequency == r.frequency) {
+                let x = group[0].frequency;
+                let shape = m.r + x;
+                let common = baseline + log_gamma(shape) + log_beta(m.a, m.b + x);
+                for row in group {
+                    let survived = common - shape * (m.alpha + row.age).ln();
+                    sum += survived
                         + if x > 0. {
                             softplus(log_dropout(x, row.recency, row.age, m))
                         } else {
                             0.
-                        }
-                })
-                .sum::<f64>()
-                / rows.len() as f64
+                        };
+                }
+            }
+            sum / rows.len() as f64
         });
     }
     if monetary.len() >= 5
@@ -309,19 +365,19 @@ pub fn calibrate(rows: &[ClvFeatures]) -> Model {
     {
         m = optimize(m, 4..7, |m| {
             let baseline = m.q * m.gamma.ln() - log_gamma(m.q);
-            monetary
-                .iter()
-                .map(|row| {
-                    let x = row.frequency;
+            let mut sum = 0.;
+            for group in monetary.chunk_by(|l, r| l.frequency == r.frequency) {
+                let x = group[0].frequency;
+                let px = m.p * x;
+                let common = baseline + log_gamma(px + m.q) - log_gamma(px);
+                let log_frequency = px * x.ln();
+                for row in group {
                     let mean = row.monetary_avg;
-                    let px = m.p * x;
-                    baseline + log_gamma(px + m.q) - log_gamma(px)
-                        + (px - 1.) * mean.ln()
-                        + px * x.ln()
-                        - (px + m.q) * (m.gamma + mean * x).ln()
-                })
-                .sum::<f64>()
-                / monetary.len() as f64
+                    sum += common + (px - 1.) * mean.ln() + log_frequency
+                        - (px + m.q) * (m.gamma + mean * x).ln();
+                }
+            }
+            sum / monetary.len() as f64
         });
     }
     m
@@ -357,4 +413,86 @@ fn optimize(
         }
     }
     Model::from_array(parameters)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quadrature_work_scales_with_distinct_frequencies_and_exact_ages() {
+        for size in [60, 600] {
+            let rows: Vec<_> = (0..size)
+                .map(|i| ClvFeatures {
+                    frequency: [0., 1., 2., 1e6][i % 4],
+                    age: [30., 30.000001, 40.][i % 3],
+                    recency: (i % 30) as f64,
+                    monetary_avg: i as f64,
+                })
+                .collect();
+            let mut grid = Quadrature::default();
+            let forecasts = grid.forecast(&rows, Model::default());
+            assert_eq!(forecasts.len(), size);
+            assert_eq!(grid.grids, 4);
+            assert_eq!(grid.integrations, 12);
+            assert_ne!(forecasts[0], forecasts[4]);
+            assert_eq!(forecasts[0], forecasts[12]);
+        }
+    }
+
+    #[test]
+    fn mixed_batches_preserve_row_specific_survival_and_spend_across_models() {
+        let rows = [
+            ClvFeatures {
+                frequency: 2.9,
+                age: 40.25,
+                recency: 1.,
+                monetary_avg: 7.,
+            },
+            ClvFeatures {
+                frequency: 1e6,
+                age: 0.,
+                recency: 1.,
+                monetary_avg: 1e12,
+            },
+            ClvFeatures {
+                frequency: 0.,
+                age: 40.,
+                recency: 0.,
+                monetary_avg: 0.,
+            },
+            ClvFeatures {
+                frequency: 2.,
+                age: 40.25,
+                recency: 30.,
+                monetary_avg: 19.,
+            },
+            ClvFeatures {
+                frequency: f64::NAN,
+                age: f64::INFINITY,
+                recency: -1.,
+                monetary_avg: -1.,
+            },
+        ];
+        for model in [
+            Model::default(),
+            Model {
+                r: 2.,
+                alpha: 15.,
+                a: 1.,
+                b: 1.,
+                gamma: 10.,
+                ..Model::default()
+            },
+        ] {
+            let scores = score_clv_bgnbd_batch(&rows, model);
+            assert_ne!(scores[0].p_alive, scores[3].p_alive);
+            assert_ne!(scores[0].predicted_aov, scores[3].predicted_aov);
+            for (row, actual) in rows.iter().zip(&scores) {
+                let single = score_clv_bgnbd_batch(std::slice::from_ref(row), model)[0];
+                assert_eq!(actual.predicted_orders_90d, single.predicted_orders_90d);
+                assert_eq!(actual.predicted_clv_365d, single.predicted_clv_365d);
+            }
+        }
+    }
 }
