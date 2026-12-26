@@ -52,7 +52,13 @@ test("Connections and Campaigns use the same profile, channel, template and revi
   const { workspaceId, writeKey } = await seedWorkspace(cdp, { scope: "marketing" });
   await cdp.pool.query("CREATE SCHEMA campaign_fixture");
   const pool = new Pool({ connectionString: cdp.url, options: "-c search_path=campaign_fixture", max: 8 });
-  cleanup.defer(() => pool.end());
+  // pg-pool can resolve end() before its idle clients finish disconnecting.
+  const disconnects = [];
+  pool.on("connect", client => disconnects.push(new Promise(resolve => client.once("end", resolve))));
+  cleanup.defer(async () => {
+    await pool.end();
+    await Promise.all(disconnects);
+  });
   await campaigns.applyCampaignsWorkerMigrations(pool);
 
   const adminKey = randomUUID();
@@ -79,12 +85,14 @@ test("Connections and Campaigns use the same profile, channel, template and revi
   const flows = new campaigns.PostgresFlowStudioStore(pool);
   const lookups = [];
   let unavailable = false;
+  let pauseLookup;
   const directory = new campaigns.HttpConnectionsAudienceDirectory({
     baseUrl: "https://connections.test", adminKey: cdp.deps.adminKey,
-    fetch(url, init) {
+    async fetch(url, init) {
       const dest = new URL(url);
       assert.equal(dest.origin, "https://connections.test");
       lookups.push(dest.searchParams.get("channel"));
+      if (pauseLookup) await pauseLookup();
       if (unavailable) return new Response(null, { status: 503 });
       return cdp.app.request(new Request(url, init));
     },
@@ -167,8 +175,8 @@ test("Connections and Campaigns use the same profile, channel, template and revi
   await request(`flows/${journeyId}/publish`, { ...publication, actor_kind: "eve" }, 403);
   const { versionId } = await request(`flows/${journeyId}/publish`, { ...publication, actor_kind: "person" }, 201);
   const graph = { journeyId, versionId, versionNum: 1, entryNodeId: "entry", exitRules: [], nodes };
-  const activate = nextGraph => cdp.call("POST", `/admin/v1/workspaces/${workspaceId}/cdp/journeys`, {
-    admin: true, body: { journey_id: journeyId, name: "Welcome", status: "active", graph: nextGraph,
+  const activate = (nextGraph, name = "Welcome") => cdp.call("POST", `/admin/v1/workspaces/${workspaceId}/cdp/journeys`, {
+    admin: true, body: { journey_id: nextGraph.journeyId, name, status: "active", graph: nextGraph,
       node_statuses: { email: "live", code: "live", sms: "live", push: "live", notice: "live" } },
   });
   const unsupported = await activate({ ...graph, nodes: nodes.map(n => n.id === "push" ? { ...n, channel: "whatsapp" } : n) });
@@ -280,9 +288,76 @@ test("Connections and Campaigns use the same profile, channel, template and revi
     assert.ok(event_id);
     return event_id;
   };
-  assert.equal(await unsubscribe(), await unsubscribe());
+  const subscriberId = subscriber.json.profile_id;
+  const base = `/admin/v1/workspaces/${workspaceId}/cdp`;
+  const list = await cdp.call("POST", `${base}/lists`, { admin: true, body: { name: "Weekly" } });
+  assert.equal(list.status, 201);
+  const members = `${base}/lists/${list.json.list_id}/members`;
+  const added = await cdp.call("POST", members + "/add", { admin: true, body: { profile_ids: [subscriberId] } });
+  assert.equal(added.json.added, 1);
+  const policy = await cdp.call("PUT", `${base}/frequency-caps`, {
+    admin: true, body: { rules: [{ id: "one_email", scope: "email", maxSends: 1, windowSec: 60 }] },
+  });
+  assert.equal(policy.status, 200);
+  const emailSlots = async () => (await cdp.pool.query(`SELECT 1 FROM cdp_frequency_sends
+    WHERE workspace_id = $1 AND profile_id = $2 AND channel = 'email'`, [workspaceId, subscriberId])).rowCount;
+  const reminder = randomUUID();
+  await request("flows/drafts", {
+    flow_id: reminder, tenant_key: tenant, actor_kind: "person",
+    graph_json: { entryNodeId: "entry", nodes },
+  }, 201);
+  const published = await request(`flows/${reminder}/publish`, { ...publication, name: "Reminder", actor_kind: "person" }, 201);
+  const otherGraph = { ...graph, journeyId: reminder, versionId: published.versionId };
+  const secondJourney = await activate(otherGraph, "Reminder");
+  assert.equal(secondJourney.status, 201, secondJourney.json.error);
+  for (const channel of Object.keys(templates)) await flows.setNodeMode(workspaceId, reminder, channel, "live");
+  const pending = await Promise.all([graph, otherGraph].map(g => runner.enroll({ workspaceId, graph: g, profileId: subscriberId })));
+  const emailAttempts = () => dispatches.filter(d => d.profile_id === subscriberId && d.node_id === "email" &&
+    pending.some(run => run.runId === d.journey_run_id));
+  assert.equal((await cycle()).waiting, 2);
+  assert.equal(emailAttempts().length, 0);
+  clock += 61_000;
+  const lookup = Promise.withResolvers();
+  const releaseLookup = Promise.withResolvers();
+  pauseLookup = () => {
+    pauseLookup = undefined;
+    lookup.resolve();
+    return releaseLookup.promise;
+  };
+  unavailable = true;
+  const firstWorker = runJourneyWorkerCycle(cdp.deps, { channelPort: port, workerId: "first", limit: 1, deferRetrySec: 60 });
+  try {
+    await Promise.race([lookup.promise, firstWorker]);
+    assert.equal(await emailSlots(), 1);
+    assert.equal((await cycle()).deferred, 1);
+    assert.equal(emailAttempts().length, 1);
+    assert.equal(await unsubscribe(), await unsubscribe());
+  } finally {
+    releaseLookup.resolve();
+    await firstWorker;
+    unavailable = false;
+  }
+  assert.equal((await firstWorker).deferred, 1);
+  assert.equal(await emailSlots(), 0);
+  clock += 60_000;
+  await cycle();
+  assert.equal(emailAttempts().length, 2);
+  clock += 2_000;
+  await cycle();
+  assert.equal(emailAttempts().length, 3);
+  const [initial] = emailAttempts();
+  for (const { runId } of pending) {
+    const history = await cdp.pool.query(`SELECT outcome FROM journey_run_steps
+      WHERE workspace_id = $1 AND run_id = $2 AND node_id = 'email' ORDER BY step_log_id`, [workspaceId, runId]);
+    const reason = runId === initial.journey_run_id ? "deferred_retry" : "frequency_cap_deferred";
+    assert.deepEqual(history.rows, [{ outcome: reason }, { outcome: "suppressed" }]);
+  }
+  const retry = emailAttempts().slice(1).find(d => d.journey_run_id === initial.journey_run_id);
+  assert.equal(initial.idempotency_key, retry.idempotency_key);
+  assert.deepEqual((await cdp.call("GET", members, { admin: true })).json.profile_ids, [subscriberId]);
+  assert.equal(await emailSlots(), 0);
   assert.equal((await sendOther()).status, "suppressed");
   assert.equal(mail.sent.length, 3);
   assert.deepEqual(cdp.vendor.requests, []);
-  t.diagnostic("One-click unsubscribe returned the same event ID twice and blocked a new message");
+  t.diagnostic("Two journeys shared one email slot. A concurrent unsubscribe blocked both retries and a new message without removing list membership or consuming quota.");
 });

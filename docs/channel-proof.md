@@ -18,10 +18,12 @@ The worker waits 60 seconds on a controlled clock. A simulated directory outage 
 
 | Channel | Delivery proof | Stop or recovery proof |
 | --- | --- | --- |
-| Email | Validated and published template renders the customer's name. Two releases of the same review item produce one capture. | Retraction cancels a held item. A hard bounce blocks release. A second subscriber's one-click unsubscribe yields a stable event ID on retry and blocks the next send. |
+| Email | Validated and published template renders the customer's name. Two releases of the same review item produce one capture. | Retraction cancels a held item. A hard bounce blocks release. A one-click unsubscribe yields a stable event ID on retry and blocks scheduled and new sends. |
 | SMS | A seeded published template renders the journey code for the consented phone. | A STOP event prevents another capture. Foreign templates and push templates fail. |
 | Push | A seeded published template renders the code for the registered device token. | Revoking the token in Connections prevents another capture. |
 | In-app feed | The local inbox stores one delivered row for the profile and run. | The test covers storage only. |
 | WhatsApp | Connections refuses the journey definition. | The journey channel remains unavailable. |
+
+Two published journeys target a second subscriber on a static list. While the first worker holds the only email slot and waits for a directory lookup, the second worker defers at the cap. The subscriber unsubscribes twice before the lookup returns a 503. The first worker releases its reservation and retries with the same key at 60 seconds. The second retries after the cap window closes. Both journey histories must show suppression. The list still contains the subscriber, no email quota remains consumed and no additional email reaches the capture.
 
 The test supplies synthetic publication authority and a simulated clock. It seeds the same graph in both applications. External transport, automated publication between services, sender approvals, localization, device display, inbox placement, carrier receipts and provider feedback authentication require separate evidence. The bounce, STOP and token events enter through Connections' batch API. One-click unsubscribe runs in Campaigns. The test makes no assertion about downstream synchronization of that unsubscribe.
