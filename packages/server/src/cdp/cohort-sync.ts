@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { evaluateColumnAccess } from "@archwayai/connections-cdp";
 import type { SchemaGraph } from "@archwayai/connections-cdp";
+import { compareMatchRates } from "@archwayai/connections-sdk";
+import { ConsentBlock } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import type { Pool } from "pg";
@@ -361,6 +363,86 @@ export async function runDueCohortSyncs(deps: Deps) {
     }
   }
   return { attempted: due.rows.length, failed };
+}
+
+const matchTarget = z.strictObject({
+  workspaceId: z.uuid(), audienceId: z.uuid(), syncId: z.uuid(),
+  accountId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+  provider: z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/),
+  region: z.string().regex(/^[a-z0-9-]{2,32}$/),
+  revision: z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/),
+});
+type MatchTarget = z.infer<typeof matchTarget>;
+const assignment = z.strictObject({
+  subject: z.uuid(), arm: z.enum(["treatment", "holdout"]), consent: ConsentBlock, suppressed: z.boolean(),
+});
+const roster = z.strictObject({ asOf: z.iso.datetime(), assignments: z.array(assignment).max(100_000) });
+const receipt = z.strictObject({
+  target: matchTarget, asOf: z.iso.datetime(),
+  outcomes: z.array(z.strictObject({
+    subject: z.uuid(), match: z.enum(["matched", "unmatched", "unobservable"]), exposed: z.boolean(),
+  })).max(100_000),
+});
+export type CohortMatchReader = {
+  target: MatchTarget;
+  read: (asOf: string) => Promise<unknown>;
+};
+
+function sameTarget(a: MatchTarget, b: MatchTarget) {
+  return a.workspaceId === b.workspaceId && a.audienceId === b.audienceId && a.syncId === b.syncId &&
+    a.accountId === b.accountId && a.provider === b.provider && a.region === b.region && a.revision === b.revision;
+}
+
+/**
+ * Read a pre-existing account snapshot. The host owns the grants, assignment and consent at the cutoff.
+ * A provider supplies only match and exposure outcomes. No roster or identifiers go to the reader.
+ */
+export async function readCohortMatchReport(
+  deps: Deps, readers: readonly CohortMatchReader[], requested: MatchTarget, snapshot: z.infer<typeof roster>,
+) {
+  const target = matchTarget.parse(requested);
+  function approvedReader() {
+    const eligible = readers.filter(r => sameTarget(r.target, target));
+    if (eligible.length !== 1) throw new Error("Cohort measurement target is not uniquely approved");
+    return eligible[0]!;
+  }
+  const reader = approvedReader();
+  const { asOf, assignments } = roster.parse(snapshot);
+  const subjects = new Set(assignments.map(row => row.subject.toLowerCase()));
+  if (subjects.size !== assignments.length) throw new Error("Duplicate cohort assignment");
+  const { workspaceId, syncId, audienceId, accountId, ...provider } = target;
+  const scope = () => runWithWorkspaceScope(workspaceId, () => deps.db.execute(sql`
+    SELECT 1 FROM cdp_audience_syncs
+    WHERE workspace_id=${workspaceId} AND id=${syncId} AND audience_id=${audienceId}
+      AND (SELECT count(*) FROM cdp_profiles WHERE workspace_id=${workspaceId}
+        AND profile_id = ANY(${sql.param([...subjects])}::uuid[])) = ${subjects.size}`));
+  if ((await scope()).rowCount !== 1) throw new Error("Cohort measurement scope mismatch");
+  // Both scope verification and remote reads yield to the host. A revoked or replaced reader
+  // can neither start a lookup nor release results from an earlier grant.
+  if (approvedReader() !== reader) throw new Error("Cohort measurement reader changed");
+  let raw: unknown;
+  try {
+    raw = await reader.read(asOf);
+  } catch {
+    throw new Error("Cohort measurement lookup failed");
+  }
+  if ((await scope()).rowCount !== 1) throw new Error("Cohort measurement scope mismatch");
+  const result = receipt.safeParse(raw);
+  if (approvedReader() !== reader) throw new Error("Cohort measurement reader changed");
+  if (!result.success || result.data.asOf !== asOf || !sameTarget(result.data.target, target)) {
+    throw new Error("Cohort measurement receipt mismatch");
+  }
+  const outcomes = new Map(result.data.outcomes.map(row => [row.subject.toLowerCase(), row]));
+  if (outcomes.size !== subjects.size || outcomes.size !== result.data.outcomes.length) {
+    throw new Error("Cohort measurement requires one outcome per assignment");
+  }
+  const observations = assignments.map(row => {
+    const outcome = outcomes.get(row.subject.toLowerCase());
+    if (!outcome) throw new Error("Missing cohort measurement outcome");
+    return { ...row, match: outcome.match, exposed: outcome.exposed };
+  });
+  const source = { workspaceId, ...provider };
+  return { syncId, audienceId, accountId, ...compareMatchRates([source], { ...source, asOf, observations }) };
 }
 
 export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: string) => Promise<{ id: string } | undefined>) {
