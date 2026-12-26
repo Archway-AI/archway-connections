@@ -93,7 +93,7 @@ function experimentDiagnostics(
     if (report.insufficient_sample) return "insufficient_sample";
     if (declaredShare === undefined || !assigned || !report.srm) return "unknown_allocation";
     if (row.incomplete) return "window_open";
-    if (thresholds && conversion && conversion[1] < -thresholds.max_conversion_loss) return "harm";
+    if (conversion && conversion[1] < -(thresholds?.max_conversion_loss ?? 0)) return "harm";
     if (!report.statistically_significant || !revenue) return "inconclusive";
     if (revenue[1] < 0) return "harm";
     return revenue[0] > 0 ? "positive" : "inconclusive";

@@ -12,6 +12,7 @@ import {
   STUDIO_CSRF_HEADER,
   STUDIO_IDEMPOTENCY_HEADER,
   type CohortSyncsResponse,
+  type LiftSummary,
   type MetricSampleEvent,
   type ObjectTypesResponse,
   type StudioCsrfResponse,
@@ -747,7 +748,7 @@ export async function handleLiftGet(request: Request, options: ReadOptions = {})
   const id = normalizeUuidLower(params.get("journeyId") ?? "");
   const query = queryFrom(request, ["currency", "journeyVersionId", "splitNodeId"]);
   if (!id || !/^[A-Z]{3}$/.test(query.currency ?? "")) return studioErrorResponse("invalid_lift_options", 400);
-  const res = await fetchConnectionsBackendJson<import("./cdp-types.ts").LiftSummary>(
+  const res = await fetchConnectionsBackendJson<LiftSummary>(
     gate.auth, `/cdp/journeys/${id}/lift`, backendOptions(options, query),
   );
   if (!res.ok) {
@@ -761,13 +762,14 @@ export async function handleLiftGet(request: Request, options: ReadOptions = {})
     }
     return studioErrorResponse(res.error, res.status);
   }
-  const { arms, experiment, net_revenue_per_user, currency, window_days, split_node_id } = res.data;
-  const { status, journey_version_id, incomplete_profiles, assigned_profiles } = experiment;
+  const { arms, experiment, net_revenue_per_user, conversion, currency, window_days, split_node_id } = res.data;
+  const { status, recommendation, journey_version_id, incomplete_profiles, assigned_profiles } = experiment;
   const { absolute_lift_minor, ci95_minor } = net_revenue_per_user;
   return studioJsonResponse({
     currency, window_days, split_node_id,
     arms: { treatment: { profiles: arms.treatment.profiles }, holdout: { profiles: arms.holdout.profiles } },
-    experiment: { status, journey_version_id, incomplete_profiles, assigned_profiles },
+    experiment: { status, recommendation, journey_version_id, incomplete_profiles, assigned_profiles },
+    conversion: { absolute_lift: conversion.absolute_lift, ci95: conversion.ci95 },
     net_revenue_per_user: { absolute_lift_minor, ci95_minor },
   }, 200);
 }

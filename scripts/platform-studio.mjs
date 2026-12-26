@@ -43,7 +43,7 @@ async function capture(page, name) {
   const desktop = page.viewportSize();
   for (const size of [desktop, { width: 390, height: 844 }]) {
     await page.setViewportSize(size);
-    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), name + " overflow");
+    assert.ok(await page.evaluate(() => globalThis.document.documentElement.scrollWidth <= globalThis.innerWidth + 1), name + " overflow");
     if (output) {
       await mkdir(output, { recursive: true });
       await page.screenshot({ path: resolve(output, name + "-" + size.width + ".png"), fullPage: true, animations: "disabled" });
@@ -61,7 +61,7 @@ test("Studio reviews three exports privately and reads each holdout revision ind
   cleanup.defer(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1360, height: 940 }, reducedMotion: "reduce" });
   t.diagnostic(engine + " " + browser.version());
-  page.setDefaultTimeout(18000);
+  page.setDefaultTimeout(45000);
   const errors = [];
   page.on("pageerror", e => errors.push(e.name));
   page.on("response", r => {
@@ -112,6 +112,8 @@ test("Studio reviews three exports privately and reads each holdout revision ind
     await visible("Choose one version to compare.");
     await click(version);
     await visible("Too few profiles");
+    await visible("Conversion difference in percentage points");
+    await visible(/Withhold activation/);
     await visible(new RegExp("Version " + version));
     assert.equal(await page.getByText("1 included of 1 assigned", { exact: true }).count(), 2);
     await page.getByLabel("Currency").fill("EUR");

@@ -21,10 +21,12 @@ const labels: Record<string, string> = {
 function LiftResult({ data }: { data: LiftSummary }) {
   const { experiment, arms, net_revenue_per_user: revenue } = data;
   const interval = revenue.ci95_minor;
+  const { absolute_lift: difference, ci95 } = data.conversion;
   const decimal = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: 2 });
   return (
     <div aria-live="polite" className="space-y-3 border-t border-ds-line pt-4 text-sm">
-      <Badge tone="neutral">{labels[experiment.status] ?? "Review required"}</Badge>
+      <Badge tone={experiment.status === "harm" ? "warn" : "neutral"}>{labels[experiment.status] ?? "Review required"}</Badge>
+      {ci95 && ci95[1] < 0 && <p className="text-ds-danger">Conversion fell. The entire 95% interval is below zero.</p>}
       <p className="break-words text-xs text-ds-muted">
         {experiment.journey_version_id && <>Version {experiment.journey_version_id} · </>}
         {data.split_node_id && <>Split {data.split_node_id} · </>}{data.window_days} days per profile
@@ -43,7 +45,14 @@ function LiftResult({ data }: { data: LiftSummary }) {
         {revenue.absolute_lift_minor === null ? "Unavailable" : decimal(revenue.absolute_lift_minor)}
         {interval ? ` · 95% interval ${decimal(interval[0])} to ${decimal(interval[1])}` : " · Interval unavailable"}
       </p>
-      <p className="text-xs text-ds-muted">Review only. This report cannot enable delivery or change a journey.</p>
+      <p>Conversion difference in percentage points</p>
+      <p className="font-medium tabular-nums">
+        {difference === null ? "Unavailable" : decimal(difference * 100)}
+        {ci95 ? ` · 95% interval ${decimal(ci95[0] * 100)} to ${decimal(ci95[1] * 100)}` : " · Interval unavailable"}
+      </p>
+      <p className="text-xs text-ds-muted">
+        {experiment.recommendation === "review_only" ? "Review only." : "Withhold activation."} This report cannot enable delivery or change a journey.
+      </p>
     </div>
   );
 }

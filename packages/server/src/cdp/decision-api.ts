@@ -285,6 +285,14 @@ function lookupKeys(input: ProfileDecisionRequest) {
  * appear: an email or phone match is reported by its hash. Erased and missing profiles are never served from cache.
  */
 export async function decideProfile(deps: Deps, workspaceId: string, input: ProfileDecisionRequest): Promise<ProfileDecision> {
+  const result = await readDecision(deps, workspaceId, input) ?? await readDecision(deps, workspaceId, input);
+  if (!result) throw new DecisionChangedError();
+  return result;
+}
+
+export class DecisionChangedError extends Error {}
+
+async function readDecision(deps: Deps, workspaceId: string, input: ProfileDecisionRequest): Promise<ProfileDecision | null> {
   const ws = workspaceId.toLowerCase();
   const fields = [...new Set(input.fields)].sort();
   const traitKeys = input.trait_keys && fields.includes("traits") ? [...new Set(input.trait_keys)].sort() : undefined;
@@ -334,6 +342,8 @@ export async function decideProfile(deps: Deps, workspaceId: string, input: Prof
     ...(want.has("holdouts") ? { holdouts: await loadHoldouts(deps, ws, profile.profile_id) } : {}),
     ...(want.has("consent") ? { consent: profile.consent } : {}),
   };
+  // Holdout assignments use a separate transaction. A concurrent withdrawal supersedes both reads.
+  if (decisionCache.token(ws) !== token) return null;
   const etag = decisionEtag(state);
   const personKeys = [
     `uid:${profile.profile_id}`,

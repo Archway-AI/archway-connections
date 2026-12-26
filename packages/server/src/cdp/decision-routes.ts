@@ -8,7 +8,7 @@ import type { Deps } from "../deps.ts";
 import { nowOf } from "../deps.ts";
 import type { SourceRateLimiter } from "../ratelimit.ts";
 import { sha256Hex } from "../secrets.ts";
-import { DECISION_CACHE_TTL_MS, decideProfile, ProfileDecisionRequestSchema } from "./decision-api.ts";
+import { DECISION_CACHE_TTL_MS, DecisionChangedError, decideProfile, ProfileDecisionRequestSchema } from "./decision-api.ts";
 import type { ProfileDecision } from "./decision-api.ts";
 
 const MAX_DECISION_BODY_BYTES = 16 * 1024;
@@ -38,6 +38,15 @@ function respond(c: Context, decision: ProfileDecision): Response {
   return c.json(body, 200, headers);
 }
 
+async function respondToDecision(c: Context, ...args: Parameters<typeof decideProfile>) {
+  try {
+    return respond(c, await decideProfile(...args));
+  } catch (error) {
+    if (error instanceof DecisionChangedError) return c.json({ error: "decision_changed" }, 503, { "Retry-After": "1" });
+    throw error;
+  }
+}
+
 /** `POST /admin/v1/workspaces/:ws/cdp/profiles/decision`. Honors `bypass_cache`. */
 export function mountAdminProfileDecisionRoute(
   admin: Hono,
@@ -49,7 +58,7 @@ export function mountAdminProfileDecisionRoute(
     if (!w) return c.json({ error: "not_found" }, 404);
     const body = ProfileDecisionRequestSchema.safeParse(await c.req.json().catch(() => null));
     if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
-    return respond(c, await decideProfile(deps, w.id, body.data));
+    return respondToDecision(c, deps, w.id, body.data);
   });
 }
 
@@ -88,7 +97,7 @@ export function mountPublicProfileDecisionRoute<E extends Env>(
         if (!gate.ok) return c.json({ error: "rate_limited" }, 429, { "retry-after": String(gate.retryAfterSec) });
         const body = ProfileDecisionRequestSchema.safeParse(await c.req.json().catch(() => null));
         if (!body.success) return c.json({ error: "invalid_body", issues: body.error.issues }, 400);
-        return respond(c, await decideProfile(deps, source.workspaceId, { ...body.data, bypass_cache: false }));
+        return respondToDecision(c, deps, source.workspaceId, { ...body.data, bypass_cache: false });
       });
     },
   );

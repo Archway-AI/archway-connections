@@ -45,12 +45,12 @@ async function consoleFixture(cleanup, appOrigin, workspaceId) {
   const pending = new Map();
   const redirect = appOrigin + "/auth/callback";
   const lifetime = 45 * 60;
-  function tokenFor(subject) {
+  function tokenFor(subject, role = "owner") {
     const now = Math.floor(Date.now() / 1000);
     const encode = obj => Buffer.from(JSON.stringify(obj)).toString("base64url");
     const payload = encode({ alg: "RS256", typ: "at+jwt", kid }) + "." + encode({
       iss: issuer, aud: appOrigin, sub: subject, client_id: clientId, actor_kind: "person",
-      org_id: orgId, org_role: "owner", store_id: storeId, iat: now - 5, exp: now + lifetime, name: "Studio operator",
+      org_id: orgId, org_role: role, store_id: storeId, iat: now - 5, exp: now + lifetime, name: "Studio operator",
     });
     return payload + "." + sign("RSA-SHA256", Buffer.from(payload), privateKey).toString("base64url");
   }
@@ -101,7 +101,7 @@ async function consoleFixture(cleanup, appOrigin, workspaceId) {
   const verifier = createConsoleOidcVerifier(parsed.config, {
     jwks, authorizeOrgScope: createStaticOrgScopeAuthorizer(parsed.config.orgGrants),
   });
-  return { verifier, env, readbackKey: tokenFor("usr_stage1_readback") };
+  return { verifier, env, readbackKey: tokenFor("usr_stage1_readback"), viewerKey: tokenFor("usr_stage1_viewer", "viewer") };
 }
 
 async function startStudio(cleanup, env, port) {
@@ -269,6 +269,7 @@ export async function startFixture(cleanup, { cdpEnabled = false } = {}) {
   return {
     appOrigin, apiBaseUrl, db, vendor, warehouse, deps, cleanup, workspaceId: ws.json.id,
     readbackKey: oidc.readbackKey,
+    viewerKey: oidc.viewerKey,
     async drain() {
       for (let i = 0; i < 10; i++) {
         const result = await runWorkerOnce(deps);

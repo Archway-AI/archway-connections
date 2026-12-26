@@ -40,9 +40,20 @@ async function readMcp(env, name = "connections_config_export", parameters = {})
   return result.structuredContent;
 }
 
-export async function verifyDiagnosis({ apiBaseUrl, readbackKey }, id) {
-  assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && readbackKey);
-  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: readbackKey };
+export async function verifyDiagnosis({ apiBaseUrl, viewerKey }, id) {
+  assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(apiBaseUrl) && viewerKey);
+  const env = { CONNECTIONS_URL: apiBaseUrl, CONNECTIONS_ADMIN_KEY: viewerKey };
+  const headers = { authorization: "Bearer " + viewerKey };
+  const base = apiBaseUrl + "/admin/v1/workspaces/";
+  const path = "/retl/syncs/" + id;
+  for (const [method, url] of [
+    ["GET", base + "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" + path + "/diagnosis"],
+    ["PATCH", base + "studio" + path],
+  ]) {
+    const res = await fetch(url, { method, headers, redirect: "error", signal: AbortSignal.timeout(15000) });
+    assert.equal(res.status, 403, "Viewer may only read the authorized workspace");
+    await res.body?.cancel();
+  }
   const [cli, mcp] = await Promise.all([
     run(env, "cli", ["retl", "explain", "studio", id, "--json"]),
     readMcp(env, "connections_explain_retl_sync", { sync_id: id }),
