@@ -1,0 +1,288 @@
+// Both handlers run in process. Only disposable PostgreSQL uses a socket.
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
+import test from "node:test";
+import { pathToFileURL } from "node:url";
+import { HttpCampaignsChannelActionPort } from "../packages/server/src/cdp/campaigns-channel-port.ts";
+import { PostgresJourneyRunner } from "@archwayai/connections-cdp";
+import { runJourneyWorkerCycle } from "../packages/server/src/cdp/journey-worker.ts";
+import { createTestApp, evt, seedWorkspace } from "../packages/server/test/helpers.ts";
+
+const admin = URL.parse(process.env.TEST_DATABASE_ADMIN_URL);
+assert.ok(admin?.hostname === "127.0.0.1" && admin.pathname === "/postgres" && !admin.search && !process.env.TEST_DB_PREFIX,
+  "Use a disposable local PostgreSQL test cluster");
+assert.ok(process.env.CAMPAIGNS_ROOT, "Set CAMPAIGNS_ROOT to a trusted Archway Campaigns checkout with dependencies installed");
+const runtime = resolve(process.env.CAMPAIGNS_ROOT, "packages/runtime");
+const { Pool } = createRequire(resolve(runtime, "package.json"))("pg");
+const campaigns = await import(pathToFileURL(resolve(runtime, "src/index.ts")));
+const { CaptureMailProvider, UnifiedSenderService } = await import(pathToFileURL(
+  resolve(runtime, "node_modules/@archwayai/sender-port/dist/index.js"),
+));
+let clock = Date.parse("2026-12-15T15:00:00.000Z");
+const now = () => new Date(clock);
+const tenant = "commerce:local:flow";
+const email = "riley@example.test";
+const phone = "+12125550130";
+const document = {
+  schemaVersion: "archway-email-block/1", isMarketing: true, subject: "Your update",
+  documentTheme: { backgroundColor: "#ffffff", textColor: "#111827", accentColor: "#2563eb", fontFamily: "Inter" },
+  sections: [{ sectionId: "body", showOn: "all", blocks: [
+    { blockId: "first", type: "text", showOn: "all", variants: [], content: { text: "Welcome {{ person.first_name }}" } },
+    { blockId: "last", type: "text", showOn: "all", variants: [], content: { text: "Unsubscribe {{ unsubscribe_url }}" } },
+  ] }],
+};
+
+async function storedTemplate(pool, ws, channel, content) {
+  const id = randomUUID();
+  const version = randomUUID();
+  await pool.query(`INSERT INTO templates (id, workspace_id, tenant_key, name, channel, editor_mode, latest_published_version_id)
+    VALUES ($1,$2,$3,'Reminder',$4,$4,$5)`, [id, ws, tenant, channel, version]);
+  await pool.query(`INSERT INTO template_versions (id, workspace_id, template_id, version_num, status, block_json, published_at)
+    VALUES ($1,$2,$3,1,'published',$4,now())`, [version, ws, id, content]);
+  return version;
+}
+
+test("Connections and Campaigns use the same profile, channel, template and review decision", async t => {
+  const cleanup = new globalThis.AsyncDisposableStack();
+  t.after(() => cleanup.disposeAsync());
+  const cdp = await createTestApp({ cdpEnabled: true, now });
+  cleanup.defer(() => cdp.drop());
+  const { workspaceId, writeKey } = await seedWorkspace(cdp, { scope: "marketing" });
+  await cdp.pool.query("CREATE SCHEMA campaign_fixture");
+  const pool = new Pool({ connectionString: cdp.url, options: "-c search_path=campaign_fixture", max: 8 });
+  cleanup.defer(() => pool.end());
+  await campaigns.applyCampaignsWorkerMigrations(pool);
+
+  const adminKey = randomUUID();
+  const hmacSecret = randomUUID();
+  const sms = new campaigns.CaptureSmsProvider();
+  const push = new campaigns.CapturePushProvider();
+  class CapturedEmail extends CaptureMailProvider {
+    rendered = [];
+    sendRaw(payload) {
+      this.rendered.push(payload.html);
+      return super.sendRaw(payload);
+    }
+  }
+  const mail = new CapturedEmail();
+  const suppressions = new campaigns.PostgresSuppressionStore(pool);
+  const deliverability = new campaigns.PostgresTenantDeliverabilityStore(pool, () => now().getTime());
+  const sender = new UnifiedSenderService({
+    hmacSecret, suppressions, deliverability: deliverability.senderView(), marketingProvider: mail,
+    transactionalProvider: mail, defaultUnsubscribeBaseUrl: "https://unsubscribe.example.test/v1/unsubscribe",
+    idempotencyStore: new campaigns.PostgresSendIdempotencyStore(pool), now: () => now().getTime(),
+  });
+  const smsSenders = new campaigns.PostgresSmsSenderStore(pool);
+  const pushStore = new campaigns.PostgresPushStore(pool, hmacSecret);
+  const flows = new campaigns.PostgresFlowStudioStore(pool);
+  const lookups = [];
+  let unavailable = false;
+  const directory = new campaigns.HttpConnectionsAudienceDirectory({
+    baseUrl: "https://connections.test", adminKey: cdp.deps.adminKey,
+    fetch(url, init) {
+      const dest = new URL(url);
+      assert.equal(dest.origin, "https://connections.test");
+      lookups.push(dest.searchParams.get("channel"));
+      if (unavailable) return new Response(null, { status: 503 });
+      return cdp.app.request(new Request(url, init));
+    },
+  });
+  const api = campaigns.createCampaignsApi({
+    adminKey, hmacSecret, sender, suppressions, deliverability, directory, flows, now,
+    repo: new campaigns.PostgresCampaignRepository(pool), coupons: new campaigns.PostgresCouponPoolAllocator(pool),
+    smsProvider: sms, smsSenders, smsSuppressions: new campaigns.PostgresSuppressionStore(pool, "sms"),
+    pushProvider: push, pushStore, pushSuppressions: new campaigns.PostgresSuppressionStore(pool, "push"),
+    trackingBuffer: { mode: "sync" },
+  });
+  cleanup.defer(() => api.close());
+  const request = async (path, body, expected = 200) => {
+    const result = await api.fetch(new Request(`https://campaigns.test/admin/v1/workspaces/${workspaceId}/${path}`, {
+      method: "POST", headers: { authorization: `Bearer ${adminKey}`, "content-type": "application/json" }, body: JSON.stringify(body),
+    }));
+    const reply = await result.json();
+    assert.equal(result.status, expected, path + " " + reply.error);
+    return reply;
+  };
+  const dispatches = [];
+  const port = new HttpCampaignsChannelActionPort({
+    db: cdp.runtimeDb, campaignsBaseUrl: "https://campaigns.test", campaignsAdminKey: adminKey,
+    defaultFromEmail: "shop@mail.example.test", now,
+    fetch(url, init) {
+      assert.equal(new URL(url).origin, "https://campaigns.test");
+      if (new URL(url).pathname === "/internal/channels/send") dispatches.push(JSON.parse(init.body));
+      return api.fetch(new Request(url, init));
+    },
+  });
+  const profiles = `/admin/v1/workspaces/${workspaceId}/cdp/profiles`;
+  const profile = await cdp.call("POST", profiles, { admin: true, body: {
+    customer_id: "subscriber", email, phone, attributes: { first_name: "Riley", timezone: "UTC" },
+    consent: ["email", "push", "sms", "in_app"].map(channel => ({
+      channel, status: "subscribed", effective_at: "2026-12-14T15:00:00Z",
+      ...(channel === "sms" && { tcpa_evidence: { opt_in_method: "import", sender_id: "SHOP", disclosure_copy_hash: "b".repeat(64) } }),
+    })),
+  } });
+  assert.equal(profile.status, 201, profile.json.error);
+  const profileId = profile.json.profile_id;
+  const ingest = async (event_name, fields) => {
+    const result = await cdp.call("POST", "/v1/batch", { key: writeKey, body: { events: [evt({
+      type: "track", event_name, occurred_at: now().toISOString(), identity: { user_id: "subscriber", instance_id: "instance_1" }, ...fields,
+    })] } });
+    assert.equal(result.json.accepted, 1);
+  };
+  const token = "test_" + randomUUID();
+  await ingest("push_token_registered", { context: { device: { platform: "ios", push_token: token, push_permission: "granted" } }, properties: { platform: "ios" } });
+  const quietHoursPolicy = { startHour: 8, endHour: 21, defaultTimezone: "UTC" };
+  await smsSenders.upsertSender({
+    workspaceId, tenantKey: tenant, provider: "twilio", credentialRef: "env:CAPTURE", countryCode: "US", quietHoursPolicy,
+    senderType: "toll_free", senderIdentifier: "+18005550111", status: "active", orgPrefix: "Fixture",
+  });
+  const app = { workspaceId, platform: "ios_apns", appIdentifier: "test.example.reminders" };
+  await pushStore.upsertPushApp({ ...app, tenantKey: tenant, credentialRef: "env:CAPTURE", environment: "capture", quietHoursPolicy });
+  await pushStore.registerDeviceToken({ ...app, profileId, token, timezone: "UTC" });
+  await request("sender-domains", { tenant_key: tenant, domain: "mail.example.test", physical_postal_address: "100 Fixture Road, Test, TX 78701", status: "active" }, 201);
+  const template = await request("templates", { tenant_key: tenant, name: "Welcome", document }, 201);
+  for (const event of ["validate", "publish"]) await request(`templates/version/${template.version.id}/transition`, { event, actor: "marketer" });
+  const templates = {
+    email: template.version.id,
+    sms: await storedTemplate(pool, workspaceId, "sms", { body: "Your code is {{coupon_code}}" }),
+    push: await storedTemplate(pool, workspaceId, "push", { title: "Welcome", body: "Use {{coupon_code}}" }),
+  };
+  const journeyId = randomUUID();
+  const nodes = [
+    { id: "entry", type: "entry", triggerKind: "event", eventName: "checkout_started", next: "delay" },
+    { id: "delay", type: "time_delay", delaySec: 60, next: "email" },
+    { id: "email", type: "send_message", channel: "email", templateVersionId: templates.email, next: "code" },
+    { id: "code", type: "set_variable", key: "coupon_code", value: "WELCOME20", next: "sms" },
+    { id: "sms", type: "send_message", channel: "sms", templateVersionId: templates.sms, next: "push" },
+    { id: "push", type: "send_message", channel: "push", templateVersionId: templates.push, next: "notice" },
+    { id: "notice", type: "send_message", channel: "in_app_feed", templateVersionId: randomUUID(), next: null },
+  ];
+  await request("flows/drafts", {
+    flow_id: journeyId, tenant_key: tenant, actor_kind: "person",
+    graph_json: { entryNodeId: "entry", nodes },
+  }, 201);
+  const publication = { name: "Welcome", trigger_event: "checkout_started", rollout_policy: "stay", base_receipt_ref: "fixture_review" };
+  await request(`flows/${journeyId}/publish`, { ...publication, actor_kind: "eve" }, 403);
+  const { versionId } = await request(`flows/${journeyId}/publish`, { ...publication, actor_kind: "person" }, 201);
+  const graph = { journeyId, versionId, versionNum: 1, entryNodeId: "entry", exitRules: [], nodes };
+  const activate = nextGraph => cdp.call("POST", `/admin/v1/workspaces/${workspaceId}/cdp/journeys`, {
+    admin: true, body: { journey_id: journeyId, name: "Welcome", status: "active", graph: nextGraph,
+      node_statuses: { email: "live", code: "live", sms: "live", push: "live", notice: "live" } },
+  });
+  const unsupported = await activate({ ...graph, nodes: nodes.map(n => n.id === "push" ? { ...n, channel: "whatsapp" } : n) });
+  assert.equal(unsupported.status, 400);
+  const activated = await activate(graph);
+  assert.equal(activated.status, 201, activated.json.error);
+  const send = (channel, options = {}) => port.send({
+    channel, profileId, workspaceId, journeyId, nodeId: channel, journeyRunId: randomUUID(),
+    templateVersionId: templates[channel], idempotencyKey: randomUUID(),
+    contextVars: { __journey_version_id: versionId, coupon_code: "WELCOME20" }, ...options,
+  });
+  const release = receipt => request(`flows/review-queue/${receipt.sendId.split(":").at(-1)}/release`, {});
+  await flows.setNodeMode(workspaceId, journeyId, "email", "manual");
+  const held = await send("email");
+  assert.equal(held.status, "held_for_review");
+  assert.equal(mail.sent.length, 0);
+  const first = await release(held);
+  assert.equal(first.status, "sent");
+  assert.equal(first.provider_message_id, mail.sent[0].providerMessageId);
+  assert.equal((await release(held)).provider_message_id, first.provider_message_id);
+  assert.equal(mail.sent.length, 1);
+  assert.equal(mail.sent[0].toEmail, email);
+  assert.match(mail.rendered[0], /Welcome Riley/);
+  t.diagnostic("One captured email after two review releases");
+  const cancel = await send("email");
+  await port.retract(cancel.sendId, "exited", workspaceId);
+  assert.equal((await release(cancel)).status, "retracted");
+  for (const channel of Object.keys(templates)) await flows.setNodeMode(workspaceId, journeyId, channel, "live");
+  const foreign = await storedTemplate(pool, randomUUID(), "sms", { body: "Other workspace" });
+  await assert.rejects(send("sms", { templateVersionId: foreign }), /failed \(404\)/);
+  await assert.rejects(send("sms", { templateVersionId: templates.push }), /failed \(422\)/);
+  assert.equal(sms.sent.length, 0);
+  t.diagnostic("Foreign workspace and mismatched channel templates refused");
+  const runner = new PostgresJourneyRunner({ sql: cdp.pool, now, channelPort: port });
+  const { runId } = await runner.enroll({ workspaceId, graph, profileId });
+  const cycle = () => runJourneyWorkerCycle(cdp.deps, { channelPort: port, workerId: "channel-proof", deferRetrySec: 60 });
+  await cycle();
+  clock += 59_000;
+  await cycle();
+  const attempts = () => dispatches.filter(d => d.journey_run_id === runId);
+  assert.equal(attempts().length, 0);
+  clock += 2_000;
+  unavailable = true;
+  assert.equal((await cycle()).deferred, 1);
+  assert.equal(mail.sent.length, 1);
+  unavailable = false;
+  clock += 61_000;
+  const final = await cycle();
+  assert.equal(final.completed, 1);
+  assert.equal(mail.sent.length, 2);
+  assert.equal(mail.sent[1].toEmail, email);
+  assert.match(mail.rendered[1], /Welcome Riley/);
+  assert.deepEqual(attempts().map(a => a.node_id), ["email", "email", "sms", "push"]);
+  assert.equal(attempts()[0].idempotency_key, attempts()[1].idempotency_key);
+  for (const attempt of attempts()) {
+    assert.equal(attempt.version_id, versionId);
+    assert.equal(attempt.workspace_id, workspaceId);
+    assert.equal(attempt.profile_id, profileId);
+    assert.equal(attempt.template_version_id, templates[attempt.node_id]);
+  }
+  const receipts = await cdp.pool.query(`SELECT node_id, detail->>'send_id' AS id FROM journey_run_steps
+    WHERE workspace_id = $1 AND run_id = $2 AND outcome = 'sent' ORDER BY step_log_id`, [workspaceId, runId]);
+  assert.deepEqual(receipts.rows, [
+    { node_id: "email", id: mail.sent[1].providerMessageId },
+    { node_id: "sms", id: sms.sent[0].providerMessageId },
+    { node_id: "push", id: push.sent[0].providerMessageId },
+  ]);
+  const notices = await cdp.pool.query(`SELECT delivery_status FROM in_app_messages
+    WHERE workspace_id = $1 AND profile_id = $2 AND journey_run_id = $3`, [workspaceId, profileId, runId]);
+  assert.deepEqual(notices.rows, [{ delivery_status: "delivered" }]);
+  t.diagnostic("One delayed journey retried with the same key and delivered an in-app notice. WhatsApp unavailable.");
+  const blocked = await send("email", { contextVars: { __journey_version_id: versionId, __node_mode: "manual" } });
+  assert.equal(blocked.status, "held_for_review");
+  await ingest("message_bounced", { properties: { channel: "email", bounce_type: "hard" }, traits: { email } });
+  assert.equal((await release(blocked)).status, "suppressed");
+  assert.equal(mail.sent.length, 2);
+  t.diagnostic("Exit retraction, CDP outage retry and hard bounce during review passed");
+  assert.equal(sms.sent[0].toPhoneE164, phone);
+  assert.match(sms.sent[0].body, /Your code is WELCOME20/);
+  await ingest("sms_opt_out", { properties: { keyword: "STOP" } });
+  assert.equal((await send("sms")).status, "suppressed");
+  assert.equal(sms.sent.length, 1);
+  t.diagnostic("SMS template and STOP passed");
+  assert.equal(push.sent[0].deviceToken, token);
+  assert.equal(push.sent[0].body, "Use WELCOME20");
+  await ingest("push_token_revoked", { context: { device: { platform: "ios", push_token: token } }, properties: { platform: "ios", reason: "uninstalled" } });
+  assert.equal((await send("push")).status, "suppressed");
+  assert.equal(push.sent.length, 1);
+  assert.deepEqual(new Set(lookups), new Set(["email", "sms", "push"]));
+  t.diagnostic("Push template and revoked token passed");
+  const subscriber = await cdp.call("POST", profiles, { admin: true, body: {
+    customer_id: "other", email: "other@example.test",
+    consent: [{ channel: "email", status: "subscribed", effective_at: "2026-12-14T15:00:00Z" }],
+  } });
+  assert.equal(subscriber.status, 201);
+  const sendOther = () => send("email", { profileId: subscriber.json.profile_id });
+  assert.equal((await sendOther()).status, "sent");
+  assert.equal(mail.sent[2].toEmail, "other@example.test");
+  const { headers } = mail.sent[2];
+  assert.equal(headers["List-Unsubscribe-Post"], "List-Unsubscribe=One-Click");
+  const url = headers["List-Unsubscribe"].slice(1, -1);
+  const unsubscribe = async () => {
+    const response = await api.fetch(new Request(url, {
+      method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: headers["List-Unsubscribe-Post"],
+    }));
+    assert.equal(response.status, 200);
+    const { event_id } = await response.json();
+    assert.ok(event_id);
+    return event_id;
+  };
+  assert.equal(await unsubscribe(), await unsubscribe());
+  assert.equal((await sendOther()).status, "suppressed");
+  assert.equal(mail.sent.length, 3);
+  assert.deepEqual(cdp.vendor.requests, []);
+  t.diagnostic("One-click unsubscribe returned the same event ID twice and blocked a new message");
+});

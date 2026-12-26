@@ -93,7 +93,9 @@ it("a withdrawal committed while a cold decision waits for holdouts supersedes t
     await lock.query("ROLLBACK");
     lock.release();
   }
-  assert.equal((await pending).state.consent?.["email:marketing"], "unsubscribed");
+  const { state } = await pending;
+  assert.equal(state.status, "resolved");
+  assert.equal(state.consent?.["email:marketing"], "unsubscribed");
 });
 
 it("incremental and batch membership agree after late and duplicate events, then expire a warm decision on rebuild", async (ctx) => {
