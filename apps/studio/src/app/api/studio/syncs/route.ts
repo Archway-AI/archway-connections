@@ -1,6 +1,7 @@
 import {
   authorizeStudioRequest,
   fetchConnectionsBackendJson,
+  proxyConnectionsMutation,
   studioErrorResponse,
   studioJsonResponse,
 } from "../../../../lib/studio-backend.ts";
@@ -49,4 +50,8 @@ export async function GET(request: Request): Promise<Response> {
     },
     200,
   );
+}
+
+export async function POST(request: Request): Promise<Response> {
+  return proxyConnectionsMutation(request, "POST", "/retl/klaviyo", { timeoutMs: 40_000 });
 }

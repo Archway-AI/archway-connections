@@ -536,6 +536,7 @@ export interface AudiencesResponse {
 }
 
 export interface RetlSyncRecord {
+  readonly klaviyo_test_revision?: string;
   readonly id: string;
   readonly source_id: string;
   readonly name: string;
@@ -554,6 +555,7 @@ export interface RetlSyncRecord {
   readonly last_run_status: string | null;
   readonly last_run_error: string | null;
   readonly last_run_summary: Readonly<Record<string, unknown>> | null;
+  readonly last_completed_summary?: Readonly<Record<string, unknown>>;
   readonly updated_at: string;
 }
 

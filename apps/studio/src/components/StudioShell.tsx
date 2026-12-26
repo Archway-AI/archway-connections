@@ -87,6 +87,7 @@ function resolveActiveNavId(pathname: string): string {
   if (pathname.startsWith("/sources")) return "sources";
   if (pathname.startsWith("/debugger")) return "debugger";
   if (pathname.startsWith("/destinations")) return "destinations";
+  if (pathname.startsWith("/migration")) return "migration";
   if (pathname.startsWith("/profiles")) return "profiles";
   if (pathname.startsWith("/schemas")) return "schemas";
   if (pathname.startsWith("/audiences")) return "audiences";
@@ -106,6 +107,8 @@ function resolveSectionTitle(activeId: string): string {
       return "Live Event Debugger";
     case "destinations":
       return "Destinations";
+    case "migration":
+      return "Website migration";
     case "profiles":
       return "Profiles & Identity";
     case "schemas":
@@ -231,6 +234,7 @@ function StudioWorkspaceFrame({
         icon: "route",
         ...(dlqCount !== undefined ? { count: dlqCount } : {}),
       },
+      { id: "migration", label: "Website migration", href: "/migration", icon: "flow" },
       { id: "profiles", label: "Profiles", href: "/profiles", icon: "people" },
       { id: "schemas", label: "Schemas", href: "/schemas", icon: "check" },
       { id: "audiences", label: "Audiences", href: "/audiences", icon: "pie" },

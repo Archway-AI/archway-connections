@@ -1,0 +1,249 @@
+"use client";
+
+import Link from "next/link";
+import { useCallback, useEffect, useState } from "react";
+import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, SelectField } from "@archwayai/ui/ui";
+import { useStudio } from "../../components/StudioProvider.tsx";
+import { StudioApiError } from "../../lib/studio-client.ts";
+import type { SourceRecord } from "../../lib/types.ts";
+import { Field, TextArea } from "../audiences/write-ui.tsx";
+
+const example = `{
+  "schema_version": "1",
+  "destination": "Klaviyo",
+  "subscriptions": [
+    { "trigger": "Identify", "enabled": true },
+    { "trigger": "Product Added", "enabled": true },
+    { "trigger": "Product Viewed", "enabled": true },
+    { "trigger": "Checkout Started", "enabled": false },
+    { "trigger": "Order Completed", "enabled": false }
+  ]
+}`;
+
+type Mapping = { trigger: string; event: string; enabled: boolean; action: string | null };
+type Owner = "segment" | "direct";
+type Preview = {
+  revision: string;
+  comparison: { both: number; segment_only: number; direct_only: number; neither: number };
+  segment: Record<string, number>;
+  direct: Record<string, number>;
+  unsettled: number;
+};
+type Migration =
+  | { state: "empty" }
+  | { state: "review"; mappings: Mapping[]; revision: string }
+  | { state: "ready"; mappings: Mapping[]; owner: Owner; result?: Preview }
+  | { state: "preview"; mappings: Mapping[]; owner: Owner; result: Preview };
+
+const messages: Record<string, string> = {
+  test_pixel_required: "Choose an enabled test Pixel source. Marketing consent must be explicit.",
+  website_route_conflict: "This source has a conflicting route or edited mappings. Check Destinations before continuing.",
+  invalid_website_migration: "Unsupported mappings. Use each trigger in the example once and keep checkout and order events disabled. Enable at least one supported trigger.",
+  website_adapters_unavailable: "This workspace needs both Segment and Klaviyo adapters.",
+  invalid_handoff_state: "The active route changed. Refresh to review the current owner.",
+  stale_preview: "Settings changed since your review. Refresh and preview again.",
+  unsettled_deliveries: "Deliveries are still open. Resolve them and preview again.",
+  destination_paused: "The next destination is paused. Check its status in Destinations.",
+};
+
+function errorMessage(err: unknown) {
+  if (err instanceof SyntaxError) return "Check the JSON in Segment mappings.";
+  const message = err instanceof StudioApiError && messages[err.code];
+  if (message) return message;
+  return "Couldn’t load the migration. Refresh to check the saved routes.";
+}
+
+function Comparison({ result }: { result: Preview }) {
+  const { comparison, segment, direct, unsettled } = result;
+  const sample = comparison.both + comparison.segment_only + comparison.direct_only + comparison.neither;
+  return (
+    <div className="space-y-3 border-t border-ds-line pt-4">
+      <div>
+        <h3 className="text-sm font-semibold">Current eligibility · {sample} recent {sample === 1 ? "event" : "events"}</h3>
+        <p className="mt-1 text-xs text-ds-muted">Uses the latest consent decisions for up to 100 events. Withdrawing consent can change eligibility after delivery.</p>
+      </div>
+      <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        {[
+          ["Both routes", comparison.both],
+          ["Segment only", comparison.segment_only],
+          ["Klaviyo only", comparison.direct_only],
+          ["Neither route", comparison.neither],
+        ].map(([label, count]) => (
+          <div key={label} className="rounded-ds-sm border border-ds-line px-3 py-2">
+            <dt className="text-xs text-ds-muted">{label}</dt>
+            <dd className="text-lg font-semibold tabular-nums">{count}</dd>
+          </div>
+        ))}
+      </dl>
+      {(comparison.segment_only > 0 || comparison.direct_only > 0) && (
+        <p className="text-sm text-ds-muted">Some events qualify for only one route. Review their identity and integration settings in the debugger.</p>
+      )}
+      <p className="text-sm tabular-nums">
+        Delivery history · Segment {segment.delivered ?? 0} · Klaviyo {direct.delivered ?? 0} · Blocked by consent {(segment.blocked_consent ?? 0) + (direct.blocked_consent ?? 0)} · Open {unsettled}
+      </p>
+      {unsettled > 0 && (
+        <p role="alert" className="text-sm text-ds-danger">
+          Wait for open deliveries to finish or resolve them in <Link className="underline" href="/destinations">Destinations</Link>, then preview again.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function MigrationPanel({ sourceId }: { sourceId: string }) {
+  const { mutateJson, refreshOverview } = useStudio();
+  const [state, setState] = useState<Migration | null>(null);
+  const [raw, setRaw] = useState("");
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const request = useCallback(async (
+    action: "inspect" | "review" | "setup" | "preview" | "apply",
+    { text, ...params }: { text?: string; to?: Owner; revision?: string } = {},
+    signal?: AbortSignal,
+  ) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const body = {
+        source_id: sourceId, action, ...params,
+        ...(text !== undefined ? { manifest: JSON.parse(text) } : {}),
+      };
+      const next = await mutateJson<Migration>("/api/studio/migration", { method: "POST", body, signal });
+      if (signal?.aborted) return;
+      setState(next);
+      if (action === "apply" || action === "setup") void refreshOverview();
+    } catch (err) {
+      if (!signal?.aborted) {
+        setError(errorMessage(err));
+        if (action !== "review") setState(null);
+      }
+    } finally {
+      if (!signal?.aborted) setBusy(false);
+    }
+  }, [mutateJson, sourceId, refreshOverview]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void request("inspect", {}, controller.signal);
+    return () => controller.abort();
+  }, [request]);
+
+  const configured = state?.state === "ready" || state?.state === "preview";
+  const direct = configured && state.owner === "direct";
+  const to = direct ? "segment" : "direct";
+  return (
+    <Card>
+      <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
+        <div>
+          <CardTitle>{configured ? "Test delivery" : "Import Segment mappings"}</CardTitle>
+          <CardDescription>
+            {configured
+              ? "Only future events move. Earlier deliveries stay with their original route."
+              : "Use a sanitized mapping manifest. Leave out keys, customer data and workspace exports."}
+          </CardDescription>
+        </div>
+        <Button size="sm" variant="secondary" disabled={busy} onClick={() => void request("inspect")}>Refresh</Button>
+      </CardHeader>
+      <CardContent className="space-y-4" aria-busy={busy}>
+        {error && <p role="alert" className="text-sm text-ds-danger">{error}</p>}
+        {state === null && busy && <p role="status" className="text-sm text-ds-muted">Checking saved routes…</p>}
+        {state?.state === "empty" && (
+          <>
+            <Field htmlFor="segment-mappings" label="Segment mappings" hint="Paste version 1 JSON or load the example to rehearse the migration.">
+              <TextArea id="segment-mappings" rows={11} spellCheck={false} value={raw} maxLength={6000} disabled={busy} onChange={e => setRaw(e.target.value)} />
+            </Field>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="secondary" disabled={busy} onClick={() => setRaw(example)}>Load example</Button>
+              <Button variant="primary" disabled={busy || !raw.trim()} onClick={() => void request("review", { text: raw })}>Review mappings</Button>
+            </div>
+          </>
+        )}
+        {configured && (
+          <p role="status" className="text-sm font-semibold">
+            {direct ? "Klaviyo owns test delivery" : "Segment owns test delivery"}
+          </p>
+        )}
+        {state && state.state !== "empty" && (
+          <>
+            <ul className="divide-y divide-ds-line">
+              {state.mappings.map(m => (
+                <li key={m.event} className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-sm">
+                  <span className="font-medium">{m.trigger}</span>
+                  <span className="flex flex-wrap items-center gap-2 text-xs text-ds-muted">
+                    {m.enabled && m.action}
+                    <Badge tone={m.enabled ? "ok" : "neutral"}>{m.enabled ? "Enabled" : "Disabled"}</Badge>
+                  </span>
+                </li>
+              ))}
+            </ul>
+            <p className="text-sm text-ds-muted">Both routes require a user ID and marketing consent. Profile updates leave subscriptions unchanged.</p>
+          </>
+        )}
+        {state?.state === "review" && (
+          <>
+            <p className="text-sm">Segment starts active. Klaviyo stays paused until you switch.</p>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="secondary" disabled={busy} onClick={() => setState({ state: "empty" })}>Edit mappings</Button>
+              <Button variant="primary" disabled={busy} onClick={() => void request("setup", { text: raw, revision: state.revision })}>Set up test routes</Button>
+            </div>
+          </>
+        )}
+        {state?.state === "preview" && <Comparison result={state.result} />}
+        {configured && (
+          <div className="flex flex-wrap gap-2">
+            <Button variant={state.state === "preview" ? "secondary" : "primary"} disabled={busy} onClick={() => void request("preview", { to })}>
+              {direct ? "Preview rollback" : "Preview switch"}
+            </Button>
+            {state.state === "preview" && (
+              <Button variant="primary" disabled={busy || state.result.unsettled > 0} onClick={() => void request("apply", { to, revision: state.result.revision })}>
+                {direct ? "Return to Segment" : "Switch to Klaviyo"}
+              </Button>
+            )}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+export default function MigrationPage() {
+  const { canWrite, fetchJson } = useStudio();
+  const [sources, setSources] = useState<SourceRecord[] | null>(null);
+  const [selected, setSelected] = useState("");
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    setSources(null);
+    setFailed(false);
+    void fetchJson<SourceRecord[]>("/api/studio/sources", controller.signal).then(rows => {
+      if (controller.signal.aborted) return;
+      const eligible = rows.filter(s => s.kind === "pixel" && s.environment === "test" && !s.disabled && s.default_consent_scope !== "marketing");
+      setSources(eligible);
+      setSelected(eligible[0]?.id ?? "");
+    }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
+    return () => controller.abort();
+  }, [fetchJson]);
+
+  return (
+    <div className="mx-auto flex w-full min-w-0 max-w-3xl flex-col gap-5">
+      <Card>
+        <CardHeader>
+          <div className="flex flex-wrap items-center gap-2">
+            <CardTitle>Website → Klaviyo</CardTitle>
+            <Badge tone="warn">Test only</Badge>
+          </div>
+          <CardDescription>Rehearse a switch from Segment with a test Pixel. Production routing stays unchanged.</CardDescription>
+        </CardHeader>
+        <CardContent>
+          {failed ? <p role="alert">Couldn’t load website sources. Reload this page to retry.</p>
+            : sources === null ? <p>Loading sources…</p>
+            : !sources.length ? <p className="text-sm"><Link href="/sources" className="underline">Add a test Pixel</Link> with default consent set to Unknown.</p>
+            : <SelectField aria-label="Website source" value={selected} onValueChange={setSelected} options={sources.map(s => ({ value: s.id, label: s.name }))} className="w-full" />}
+          {!canWrite && <p className="mt-2 text-xs text-ds-muted">You need an operator role to review and switch test routes.</p>}
+        </CardContent>
+      </Card>
+      {canWrite && selected && sources && <MigrationPanel key={selected} sourceId={selected} />}
+    </div>
+  );
+}

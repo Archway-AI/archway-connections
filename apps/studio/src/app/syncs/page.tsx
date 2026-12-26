@@ -20,10 +20,11 @@ import {
 import { ConsentPill, StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
 import { formatCount, formatRelativeTime, formatTimestamp } from "../../lib/format.ts";
+import { KlaviyoSetup, KlaviyoSyncControls } from "./KlaviyoSync.tsx";
 import type { SyncsResponse } from "../../lib/types.ts";
 
 export default function SyncsPage() {
-  const { fetchJson } = useStudio();
+  const { fetchJson, canWrite, activeWorkspaceId } = useStudio();
   const [activeTab, setActiveTab] = useState("retl");
   const defaultTabAppliedRef = useRef(false);
   const [data, setData] = useState<SyncsResponse | null>(null);
@@ -62,11 +63,11 @@ export default function SyncsPage() {
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-w-0 flex-col gap-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <TabsList>
-          <TabsTrigger value="retl">
+        <TabsList className="max-w-full">
+          <TabsTrigger value="retl" className="max-sm:px-2 max-sm:text-xs">
             Warehouse syncs ({formatCount(syncs.length)})
           </TabsTrigger>
-          <TabsTrigger value="attribution">
+          <TabsTrigger value="attribution" className="max-sm:px-2 max-sm:text-xs">
             Order attribution ({formatCount(attributionRows.length)})
           </TabsTrigger>
         </TabsList>
@@ -91,7 +92,8 @@ export default function SyncsPage() {
         </div>
       ) : null}
 
-      <TabsContent value="retl" className="m-0">
+      <TabsContent value="retl" className="m-0 min-w-0 space-y-4">
+        {canWrite ? <KlaviyoSetup key={activeWorkspaceId} refresh={loadSyncs} /> : null}
         <Card>
           <CardHeader>
             <CardTitle>Reverse ETL warehouse syncs</CardTitle>
@@ -105,7 +107,7 @@ export default function SyncsPage() {
               <EmptyState
                 icon={<Database className="size-5 text-ds-muted" aria-hidden="true" />}
                 title="No warehouse syncs configured"
-                description="Configure Reverse ETL syncs for PostgreSQL, BigQuery, Snowflake, or Databricks via the Connections API."
+                description="Warehouse models and their latest results appear here after setup."
               />
             ) : (
               <div className="space-y-3">
@@ -129,7 +131,11 @@ export default function SyncsPage() {
                             />
                             <Badge tone="neutral">{sync.driver}</Badge>
                             <Badge tone="neutral">{sync.sync_mode}</Badge>
-                            <ConsentPill scope={sync.default_consent_scope} />
+                            {sync.klaviyo_test_revision ? (
+                              <Badge tone="neutral">Klaviyo · Test mode</Badge>
+                            ) : (
+                              <ConsentPill scope={sync.default_consent_scope} />
+                            )}
                           </div>
                           <p className="text-xs text-ds-muted">
                             Emits <span className="aui-mono text-ds-foreground">{sync.event_name}</span>{" "}
@@ -160,11 +166,41 @@ export default function SyncsPage() {
                         </div>
                       </div>
 
+                      {sync.klaviyo_test_revision ? (
+                        <KlaviyoSyncControls sync={sync} refresh={loadSyncs} />
+                      ) : null}
+
                       {sync.last_run_error ? (
                         <p className="mt-2 text-xs text-ds-danger">{sync.last_run_error}</p>
                       ) : null}
 
-                      {summary && Object.keys(summary).length > 0 ? (
+                      {sync.klaviyo_test_revision && sync.last_run_status === "error" && sync.last_completed_summary ? (
+                        <div className="mt-3 border-t border-ds-line pt-3 text-xs text-ds-muted">
+                          <p className="font-semibold text-ds-foreground">Last completed run</p>
+                          <p className="aui-num mt-1">
+                            {String(sync.last_completed_summary.rows_scanned)} rows scanned ·{" "}
+                            {String(sync.last_completed_summary.queued_for_test ?? 0)} queued for test ·{" "}
+                            {String(sync.last_completed_summary.held_by_consent ?? 0)} held by consent
+                          </p>
+                        </div>
+                      ) : null}
+
+                      {summary && sync.klaviyo_test_revision ? (
+                        <div className="aui-num mt-3 border-t border-ds-line pt-3 text-xs text-ds-muted">
+                          <p className="font-semibold text-ds-foreground">
+                            {summary.phase === "Silent baseline" ? "Silent baseline" : "Latest changes"}
+                          </p>
+                          <p className="mt-1">
+                            {String(summary.rows_scanned)} scanned · {String(summary.added)} new ·{" "}
+                            {String(summary.updated)} updated · {String(summary.unchanged)} unchanged
+                          </p>
+                          <p className="mt-1">
+                            {String(summary.queued_for_test ?? 0)} queued for test ·{" "}
+                            {String(summary.held_by_consent ?? 0)} held by consent ·{" "}
+                            {String(summary.events_rejected)} rejected
+                          </p>
+                        </div>
+                      ) : summary && Object.keys(summary).length > 0 ? (
                         <div className="mt-2 flex flex-wrap gap-3 text-[0.75rem] text-ds-muted">
                           {Object.entries(summary).map(([k, v]) => (
                             <span key={k} className="aui-num">
