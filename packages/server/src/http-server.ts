@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { getRequestListener } from "@hono/node-server";
-import { createApp, isAdminSurfacePath } from "./app.ts";
+import { createApp, isAdminSurfacePath, MAX_BODY_BYTES } from "./app.ts";
 import { depsFromEnv } from "./config.ts";
 import { CONNECTIONS_STATIC_ADMIN_SECRET_ENV_KEYS } from "./console-app-manifest.ts";
 import {
@@ -144,6 +144,16 @@ export async function startConnectionsServer(
       // client must send its resized batch on a fresh HTTP/1 connection.
       if (response.status === 413 && bindings.incoming.httpVersionMajor === 1 && !bindings.incoming.readableEnded) {
         bindings.outgoing.setHeader("Connection", "close");
+        // Discard a modest overrun so the uploader can read the 413 before
+        // its write hits a closed socket. Never wait for an unknown or large
+        // body, and leave cancellation to the HTTP adapter on timeout.
+        const bytes = Number(bindings.incoming.headers["content-length"]);
+        if (bytes <= 2 * MAX_BODY_BYTES && request.body && !request.body.locked) {
+          await request.body.pipeTo(new WritableStream(), {
+            signal: AbortSignal.timeout(100),
+            preventCancel: true,
+          }).catch(() => {});
+        }
       }
       return response;
     });

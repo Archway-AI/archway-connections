@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { request } from "node:http";
 import { it } from "node:test";
 import { gzipSync } from "node:zlib";
 import { eq } from "drizzle-orm";
@@ -85,4 +86,27 @@ it("accepts a resized batch after refusing an oversized HTTP upload", async (ctx
   assert.equal(retry.status, 202);
   assert.equal((await retry.json()).results[0].status, "duplicate");
   assert.equal((await t.db.select().from(events)).length, 1);
+});
+
+it("returns 413 even if a client stops sending after its upload headers", async (ctx) => {
+  const t = await createTestApp();
+  ctx.after(() => t.drop());
+  const server = await startConnectionsServer({ deps: t.deps, host: "127.0.0.1", port: 0, env: {} });
+  ctx.after(() => server.close());
+
+  const status = await new Promise<number | undefined>((resolve, reject) => {
+    const upload = request(server.url + "/v1/batch", {
+      method: "POST",
+      headers: { "content-length": MAX_BODY_BYTES + 1, "content-type": "application/json" },
+      signal: AbortSignal.timeout(3_000),
+    }, (response) => {
+      response.on("error", reject);
+      response.on("end", () => resolve(response.statusCode));
+      response.resume();
+    });
+    upload.on("error", reject);
+    upload.flushHeaders();
+  });
+  assert.equal(status, 413);
+  assert.equal((await t.db.select().from(events)).length, 0);
 });
