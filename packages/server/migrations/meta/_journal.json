@@ -197,6 +197,13 @@
       "when": 1798689600000,
       "tag": "0032_contract_review",
       "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1798776000000,
+      "tag": "0033_pruned_backfills",
+      "breakpoints": true
     }
   ]
 }

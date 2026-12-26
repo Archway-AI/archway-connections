@@ -70,10 +70,27 @@ export async function pruneOnce(deps: Deps, retention: Retention = DEFAULT_RETEN
   await loop(() => del(sql`DELETE FROM shopify_order_bodies WHERE sha256 IN (
     SELECT sha256 FROM shopify_order_bodies WHERE created_at < ${cutoff(SHOPIFY_ORDER_BODY_DAYS)} ORDER BY created_at LIMIT ${batch})`));
   // The same statement records, per destination, how far back finished deliveries are gone. Replay reads it: an event older than that with no delivery row may have been delivered.
+  // Backfills and clock skew can predate creation. A second source sharing the delivery key can arrive after the cutoff.
+  // Remember the destination on just the rows outside the normal horizon, until the events themselves expire.
   const delCutoff = cutoff(retention.deliveriesDays);
   const dels = await loop(async () => (await deps.db.execute<{ n: number }>(sql`
-    with gone as (delete from deliveries where id in (select id from deliveries where status not in ('pending', 'in_flight') and updated_at < ${delCutoff} limit ${batch}) returning destination_id),
-    marked as (update destinations set deliveries_pruned_through = greatest(coalesce(deliveries_pruned_through, ${delCutoff}), ${delCutoff}) where id in (select destination_id from gone) returning id)
+    with gone as (
+      delete from deliveries where id in (select id from deliveries where status not in ('pending', 'in_flight') and updated_at < ${delCutoff} limit ${batch})
+      returning workspace_id, event_id, destination_id
+    ), marked as (
+      update destinations set deliveries_pruned_through = greatest(coalesce(deliveries_pruned_through, ${delCutoff}), ${delCutoff})
+      where id in (select destination_id from gone) returning id, workspace_id, created_at, deliveries_pruned_through
+    ), exceptions as (
+      select e.id, array_agg(g.destination_id) as ids from gone g
+      join marked m on m.id = g.destination_id and m.workspace_id = g.workspace_id
+      join events e on e.workspace_id = g.workspace_id and e.event_id = g.event_id
+      where e.received_at < m.created_at or e.received_at >= m.deliveries_pruned_through
+      group by e.id
+    ), remembered as (
+      update events e set pruned_delivery_destinations = array(
+        select distinct id from unnest(e.pruned_delivery_destinations || b.ids) as dest(id)
+      ) from exceptions b where e.id = b.id and (e.pruned_delivery_destinations @> b.ids) is not true
+    )
     select count(*)::int as n from gone`)).rows[0]!.n);
   // Attribution: facts that the view hides are emptied (they keep their key), and whole facts go only past both the retention of events and the replay window of orders.
   // A dated refusal belongs to the message that stated it, and a message that is sent again while its event is retained is a duplicate of it. So a refusal is compacted only past the same time as a fact:

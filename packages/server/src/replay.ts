@@ -4,7 +4,7 @@
 //                  (past_retention): its delivery may have been delivered and pruned. Delivery rows are pruned after RETENTION_DELIVERIES_DAYS (30), events after 90.
 //   mode "all":    the same, plus deliveries that were delivered or maybe_delivered (a deliberate re-send).
 import { SEGMENT_TARGETS, segmentConfig } from "@archwayai/connections-destinations";
-import { and, asc, eq, gt, gte, lte } from "drizzle-orm";
+import { and, asc, eq, getTableColumns, gt, gte, lte, sql } from "drizzle-orm";
 import { runWithWorkspaceScope } from "./db/client.ts";
 import { inTransaction, type Deps } from "./deps.ts";
 import { deliveries, destinations, events } from "./db/schema.ts";
@@ -30,17 +30,26 @@ export async function replayRange(deps: Deps, dest: DestinationRow, range: { fro
     const result: ReplayResult = { examined: 0, requeued: 0, blocked_consent: 0, skipped: 0, filtered: 0, left_alone: 0, past_retention: 0 };
     let after: string | null = null;
     for (;;) {
-      const page = await deps.db.select().from(events)
-        .where(and(eq(events.workspaceId, dest.workspaceId), gte(events.occurredAt, range.from), lte(events.occurredAt, range.to), after ? gt(events.id, after) : undefined))
-        .orderBy(asc(events.id)).limit(500);
-      if (page.length === 0) return result;
-      after = page.at(-1)!.id;
-      await inTransaction(deps, async tx => {
+      after = await inTransaction(deps, async (tx): Promise<string | null> => {
         const [current] = await tx.db.select().from(destinations).where(eq(destinations.id, dest.id)).for("share");
+        // Prune updates this destination and any exceptions atomically. Read both after taking the lock.
+        // Compare timestamps in PostgreSQL so a sub-millisecond gap still allows a genuine first backfill.
+        const page = await tx.db.select({
+          ...getTableColumns(events),
+          pastRetention: sql<boolean>`(
+            (${events.receivedAt} >= ${destinations.createdAt} and ${events.receivedAt} < ${destinations.deliveriesPrunedThrough})
+            or ${destinations.id} = any(${events}.pruned_delivery_destinations)
+          ) is true`,
+        }).from(events)
+          .leftJoin(destinations, eq(destinations.id, dest.id))
+          .where(and(eq(events.workspaceId, dest.workspaceId), gte(events.occurredAt, range.from), lte(events.occurredAt, range.to), after ? gt(events.id, after) : undefined))
+          .orderBy(asc(events.id)).limit(500);
+        if (page.length === 0) return null;
+        const last = page.at(-1)!.id;
         if (!current || (!current.enabled && await reservedForHandoff(tx, current))) {
           result.examined += page.length;
           result.left_alone += page.length;
-          return;
+          return last;
         }
         // A route owns only future events. Even deliberate replay cannot send another route's history.
         const cutoff = current.eventFilter.handoff?.at ?? current.eventFilter.segment_since;
@@ -48,9 +57,7 @@ export async function replayRange(deps: Deps, dest: DestinationRow, range: { fro
           result.examined++;
           if (cutoff && row.receivedAt <= new Date(cutoff)) { result.left_alone++; continue; }
           const [existing] = await tx.db.select({ status: deliveries.status }).from(deliveries).where(and(eq(deliveries.destinationId, current.id), eq(deliveries.eventId, row.eventId)));
-          // No delivery row, but finished deliveries of this destination were pruned back past this event (and the destination existed then): the event may have been delivered, so mode "failed" cannot tell.
-          // Mode "all" asked for a deliberate resend and goes ahead.
-          if (!existing && range.mode === "failed" && current.deliveriesPrunedThrough && row.receivedAt < current.deliveriesPrunedThrough && row.receivedAt >= current.createdAt) { result.past_retention++; continue; }
+          if (!existing && range.mode === "failed" && row.pastRetention) { result.past_retention++; continue; }
           if (existing) {
             const redo = ["dead", "dropped", "skipped", "blocked_consent"].includes(existing.status) || (range.mode === "all" && (existing.status === "delivered" || existing.status === "maybe_delivered"));
             if (!redo) { result.left_alone++; continue; }
@@ -61,7 +68,9 @@ export async function replayRange(deps: Deps, dest: DestinationRow, range: { fro
           else if (d.kind === "skipped") result.skipped++;
           else result.filtered++;
         }
+        return last;
       });
+      if (!after) return result;
     }
   });
 }

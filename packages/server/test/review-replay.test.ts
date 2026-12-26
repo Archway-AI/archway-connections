@@ -64,6 +64,37 @@ describe("M5: replay after the delivery rows were pruned", () => {
     assert.equal(r.json.requeued, 1);
     assert.equal(r.json.past_retention, 0);
   });
+  it("keeps a genuine first backfill open even when the destination was created 100 microseconds later", async () => {
+    await post("m5_precise_0001", clock.toISOString());
+    await t.db.execute(sql`delete from deliveries`);
+    await t.db.execute(sql`update destinations set created_at = ${clock}::timestamptz + interval '100 microseconds',
+      deliveries_pruned_through = ${clock}::timestamptz + interval '1 day'`);
+    assert.equal((await replay("failed")).json.requeued, 1);
+  });
+  it("protects a normal delivery when the application clock is 100ms behind the database", async () => {
+    await t.db.update(destinations).set({ createdAt: new Date(clock.getTime() + 100) });
+    await post("m5_skew_000001", clock.toISOString());
+    await runWorkerOnce(t.deps);
+    clock = new Date(clock.getTime() + 31 * DAY);
+    assert.equal((await pruneOnce(t.deps)).deliveries, 1);
+    assert.equal((await replay("failed")).json.past_retention, 1);
+    await runWorkerOnce(t.deps);
+    assert.equal(t.vendor.received.get("m5_skew_000001"), 1);
+  });
+  it("retains a pruned key for a second source that reused it after the cutoff", async () => {
+    const id = "m5_reused_0001";
+    await post(id, clock.toISOString());
+    await runWorkerOnce(t.deps);
+    clock = new Date(clock.getTime() + 31 * DAY);
+    const source = await t.call("POST", `/admin/v1/workspaces/${w.slug}/sources`, { admin: true, body: { kind: "http", name: "second", default_consent_scope: "marketing" } });
+    assert.equal(source.status, 201, source.text);
+    const r = await t.call("POST", "/v1/track", { key: source.json.write_key, body: evt({ event_id: id, occurred_at: clock.toISOString() }) });
+    assert.equal(r.status, 202, r.text);
+    assert.equal((await pruneOnce(t.deps)).deliveries, 1);
+    assert.equal((await replay("failed")).json.past_retention, 2);
+    await runWorkerOnce(t.deps);
+    assert.equal(t.vendor.received.get(id), 1);
+  });
   it("events newer than the pruned horizon with no delivery are replayed as before", async () => {
     await post("m5_new_000001", "2026-10-01T11:00:00Z");
     await t.db.execute(sql`delete from deliveries`);
@@ -80,4 +111,62 @@ describe("M5: replay after the delivery rows were pruned", () => {
     assert.ok(d!.deliveriesPrunedThrough);
     assert.equal(d!.deliveriesPrunedThrough!.getTime(), clock.getTime() - 30 * DAY);
   });
+});
+
+it("remembers a first backfill across pruning, per destination and shared delivery key", async () => {
+  const workspace = await seedWorkspace(t, { slug: "backfill", scope: "marketing" });
+  const base = `/admin/v1/workspaces/${workspace.slug}`;
+  const source = await t.call("POST", `${base}/sources`, { admin: true, body: { kind: "http", name: "other", default_consent_scope: "marketing" } });
+  assert.equal(source.status, 201, source.text);
+  const eventId = "m5_backfill_000001";
+  const since = new Date(Date.now() - DAY);
+  clock = since;
+  // Two sources share one delivery key. Reusing the ID in another workspace must leave that workspace untouched.
+  const control = await seedWorkspace(t, { slug: "control", scope: "marketing" });
+  for (const key of [workspace.writeKey, source.json.write_key, control.writeKey]) {
+    const r = await t.call("POST", "/v1/track", { key, body: evt({ event_id: eventId, occurred_at: since.toISOString() }) });
+    assert.equal(r.status, 202, r.text);
+  }
+  clock = new Date();
+  const createDestination = async (name: string) => {
+    const r = await t.call("POST", `${base}/destinations`, { admin: true, body: { name, type: "fake_marketing", enabled: true, config: {} } });
+    assert.equal(r.status, 201, r.text);
+    return r.json.id as string;
+  };
+  const backfill = async (id: string, mode: "failed" | "all") => {
+    const r = await t.call("POST", `${base}/destinations/${id}/replay`, { admin: true, body: { mode, from: since.toISOString(), to: clock.toISOString() } });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.examined, 2);
+    await runWorkerOnce(t.deps);
+    return r.json;
+  };
+  const first = await createDestination("first");
+  const second = await createDestination("second");
+  for (const id of [first, second]) assert.equal((await backfill(id, "failed")).requeued, 1);
+  assert.equal(t.vendor.received.get(eventId), 2);
+  clock = new Date(clock.getTime() + 31 * DAY);
+  assert.equal((await pruneOnce(t.deps)).deliveries, 2);
+  for (const id of [first, second]) {
+    const result = await backfill(id, "failed");
+    assert.equal(result.requeued, 0);
+    assert.equal(result.past_retention, 2);
+  }
+  assert.equal(t.vendor.received.get(eventId), 2);
+  const inspected = await t.call("GET", `${base}/events`, { admin: true });
+  assert.equal(inspected.status, 200, inspected.text);
+  assert.equal(inspected.json.length, 2);
+  assert.ok(!inspected.text.includes(first) && !inspected.text.includes(second));
+  assert.equal((await backfill(await createDestination("third"), "failed")).requeued, 1);
+  assert.equal((await backfill(first, "all")).requeued, 1);
+  assert.equal(t.vendor.received.get(eventId), 4);
+  clock = new Date(clock.getTime() + 31 * DAY);
+  assert.equal((await pruneOnce(t.deps, undefined, { batch: 1 })).deliveries, 2);
+  const evidence = await t.db.execute(sql`select workspace_id, cardinality(pruned_delivery_destinations) as n from events order by n`);
+  assert.deepEqual(evidence.rows, [
+    { workspace_id: workspace.workspaceId, n: 3 },
+    { workspace_id: workspace.workspaceId, n: 3 },
+    { workspace_id: control.workspaceId, n: null },
+  ]);
+  clock = new Date(clock.getTime() + 31 * DAY);
+  assert.equal((await pruneOnce(t.deps)).events, 3);
 });
