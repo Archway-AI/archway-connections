@@ -54,6 +54,7 @@ import type {
   ConnectionsLinkDomainV1,
   ConnectionsTrackingPlanV1,
   ConnectionsWorkspaceConfig,
+  SecretRef,
 } from "@archwayai/connections-sdk";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { HTTPException } from "hono/http-exception";
@@ -404,6 +405,13 @@ async function loadCoreConfigSnapshot(deps: Deps, workspaceId: string): Promise<
       ) ld) AS link_domain
   `);
   const row = res.rows[0];
+  // The warehouse rehearsal stores {} to use the adapter defaults. Compare
+  // those defaults to the normalized plan without rewriting the stored route.
+  for (const route of row?.destinations ?? []) {
+    if (route.event_filter.rehearsal !== "warehouse" || Object.keys(route.config).length) continue;
+    const defaults = adapterOf(deps, route.type)?.configSchema.safeParse({});
+    if (defaults?.success) route.config = defaults.data as Record<string, unknown>;
+  }
   return {
     sources: row?.sources ?? [],
     destinations: row?.destinations ?? [],
@@ -645,6 +653,7 @@ async function readWorkspaceConfig(deps: Deps, workspaceId: string, purpose: "ex
   };
 
   return {
+    core,
     available,
     unbound,
     destRows,
@@ -1106,6 +1115,64 @@ function configuredFilter(dest: ConfigDestination, now: Date, sourceId: (name: s
   }, existing?.eventFilter);
 }
 
+function environmentBinding(ref: string | SecretRef | null) {
+  const value = typeof ref === "string" ? ref : secretRefToDbRef(ref);
+  return value?.replace(/^env:/, "").toUpperCase().replaceAll("-", "_");
+}
+
+// Portable documents omit the rehearsal marker and warehouse checkpoint.
+// Only Studio's reviewed setup can create or change these resources safely.
+function checkRehearsalChanges(
+  core: CoreConfigSnapshot,
+  desired: ConnectionsWorkspaceConfig | ConnectionsConfigV1Resources,
+  changes: ConnectionsConfigDiffResult["changes"] | ConnectionsConfigV1DiffPlan["changes"],
+) {
+  const actions = new Map(changes.filter(c => c.action !== "unchanged").map(c => [c.section + ":" + c.key, c.action]));
+  if (!actions.size) return;
+  function conflict(): never {
+    throw new HTTPException(409, { res: Response.json({ error: "use_rehearsal_controls" }, { status: 409 }) });
+  }
+  const pixels = new Set<string>();
+  const routeBindings = new Map<string, string | undefined>();
+  for (const route of core.destinations) {
+    routeBindings.set(route.name.trim(), environmentBinding(route.credential_ref));
+    if (!route.event_filter.rehearsal) continue;
+    if (actions.has("destinations:" + route.name.trim())) conflict();
+    if (route.event_filter.rehearsal === "website") {
+      for (const id of route.event_filter.source_ids ?? []) pixels.add(id);
+    }
+  }
+  const testSources = new Set(core.sources.filter(s => s.environment === "test").map(s => s.id));
+  const syncBindings = new Map<string, string | undefined>();
+  for (const sync of core.retl_syncs) {
+    syncBindings.set(sync.name.trim(), environmentBinding(sync.connection_ref));
+    if (testSources.has(sync.source_id) && actions.has("retlSyncs:" + sync.name.trim())) conflict();
+  }
+  if (pixels.size) {
+    const pixelNames = new Set(core.sources.filter(s => pixels.has(s.id)).map(s => s.name.trim()));
+    for (const name of pixelNames) if (actions.get("sources:" + name) === "delete") conflict();
+    for (const source of desired.sources ?? []) {
+      if (!actions.has("sources:" + source.name)) continue;
+      if (source.environment === "production") conflict();
+      if (pixelNames.has(source.name) && (source.environment !== "test" || source.defaultConsentScope === "marketing")) conflict();
+    }
+  }
+  for (const sync of desired.retlSyncs ?? []) {
+    const action = actions.get("retlSyncs:" + sync.name);
+    if (!action) continue;
+    if (pixels.size && action === "create") conflict();
+    const ref = environmentBinding(sync.connectionRef);
+    if (ref === "TEST_WAREHOUSE" && syncBindings.get(sync.name) !== ref) conflict();
+  }
+  for (const dest of desired.destinations ?? []) {
+    if (!actions.has("destinations:" + dest.name)) continue;
+    const ref = environmentBinding(dest.credentialRef);
+    if (routeBindings.get(dest.name) === ref) continue;
+    if (dest.type === "klaviyo" && (ref === "TEST_KLAVIYO" || ref === "WEBSITE_TEST_KLAVIYO")) conflict();
+    if (dest.type === "segment" && ref === "WEBSITE_TEST_SEGMENT") conflict();
+  }
+}
+
 export async function diffWorkspaceConfig(
   deps: Deps,
   workspaceId: string,
@@ -1123,7 +1190,7 @@ export async function diffWorkspaceConfig(
   return runWithWorkspaceScope(workspaceId, async () => {
   const checked = await validateWorkspaceConfigForServer(deps, desiredRaw, workspaceId);
   if (!checked.ok) return checked;
-  const { exported: { config: current }, available, unbound, destRows } = await readWorkspaceConfig(deps, workspaceId, "plan", checked.cdpSnapshot);
+  const { exported: { config: current }, available, unbound, destRows, core } = await readWorkspaceConfig(deps, workspaceId, "plan", checked.cdpSnapshot);
   const existing = indexByTrimmedKey(current.destinations, d => d.name);
 
   // Preview-only keys let new routes share a source without allocating or exposing database IDs.
@@ -1175,6 +1242,7 @@ export async function diffWorkspaceConfig(
   }
   validateRouteOwnership([...projected.values()], eligible);
   const diff = diffConnectionsConfigs(current, normalized);
+  checkRehearsalChanges(core, normalized, diff.changes);
   return { ok: true, diff, validation: { ...checked.validation, normalized, digest: diff.desiredDigest }, normalized };
   });
 }
@@ -2818,6 +2886,7 @@ async function planWorkspaceConfigV1(
   });
 
   const plan = diffConnectionsConfigV1(current, normalizedDesired, { prune });
+  checkRehearsalChanges(core, normalizedDesired.resources, plan.changes);
 
   // Validate Segment route ownership and safe prune constraints
   const eligible = new Set(
