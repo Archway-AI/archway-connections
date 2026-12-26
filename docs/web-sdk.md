@@ -139,7 +139,7 @@ Only opt in where local event storage is permitted. The offline client uses a se
 - Restored entries go ahead of new page events with their original event IDs and occurrence times. The journal retires a batch after acceptance or permanent rejection. An interrupted request may be repeated with the same IDs. Keep collector deduplication enabled. HTTP acceptance establishes collector receipt only.
 - Use one active client for each namespace. A storage event announcing a changed journal, logout or replacement stops the older tab. Recreate the client when returning to a stopped tab. Simultaneous tab writes have no transactional guarantee.
 
-The local `scripts/offline-studio.mjs` exercise uses a persistent Playwright profile, loopback collector and simulated prior library label with the same storage schema. It covers restart, upgrade, logout, replacement, consent withdrawal and sibling-tab reset. It does not test an earlier published library or native mobile storage.
+The local `scripts/offline-studio.mjs` exercise uses a persistent Playwright profile, loopback collector and simulated prior library label with the same storage schema. Set `PREVIOUS_WEB_DIST` to a trusted, separately built SDK directory with a compatible journal to exercise an actual build change. The runner verifies that the two offline modules differ and both load. It covers restart, upgrade, logout, replacement, consent withdrawal and sibling-tab reset. It does not test an earlier published library or native mobile storage.
 
 ### Unload delivery
 

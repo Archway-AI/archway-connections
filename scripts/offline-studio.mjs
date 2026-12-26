@@ -12,6 +12,7 @@ assert.ok(["chromium", "firefox"].includes(engine));
 const tools = createRequire(resolve(process.env.PLAYWRIGHT_DIR ?? ".", "package.json"));
 const browser = tools("playwright-core")[engine];
 const dist = resolve(process.env.WEB_DIST ?? "packages/web/dist");
+const prior = process.env.PREVIOUS_WEB_DIST && resolve(process.env.PREVIOUS_WEB_DIST);
 const shop = `<!doctype html><title>Offline shop</title><link rel="icon" href="data:,">
 <script type="module">
 import { createOfflineWebClient, LIBRARY_VERSION } from "/index.js";
@@ -25,6 +26,11 @@ test("offline journal survives a browser restart, same-schema library upgrade an
   const receipts = [];
   const errors = [];
   let previousBuild = true;
+  const loaded = new Set();
+  if (prior) {
+    assert.notEqual(await readFile(join(prior, "offline.js"), "utf8"), await readFile(join(dist, "offline.js"), "utf8"),
+      "Use distinct SDK builds for upgrade testing");
+  }
   const server = createServer(async (request, response) => {
     response.setHeader("Cache-Control", "no-store");
     if (request.url === "/") {
@@ -42,9 +48,12 @@ test("offline journal survives a browser restart, same-schema library upgrade an
       return response.writeHead(202).end();
     }
     if (/^\/[a-z-]+\.js$/.test(request.url)) {
-      let source = await readFile(join(dist, request.url.slice(1)), "utf8");
+      const root = previousBuild && prior ? prior : dist;
+      let source = await readFile(join(root, request.url.slice(1)), "utf8");
+      if (request.url === "/offline.js") loaded.add(root);
+      response.setHeader("Cache-Control", "no-store");
       // Simulate an older build with the same persisted schema. This is not a published release.
-      if (previousBuild && request.url === "/client.js") {
+      if (!prior && previousBuild && request.url === "/client.js") {
         source = source.replace(/export const LIBRARY_VERSION = "[^"]+";/, 'export const LIBRARY_VERSION = "prior-fixture";');
       }
       response.setHeader("Content-Type", "text/javascript");
@@ -75,7 +84,7 @@ test("offline journal survives a browser restart, same-schema library upgrade an
     c.setConsent("analytics");
     const ids = [c.track("before_login"), c.identify("a"), c.track("cart")];
     await c.flush();
-    return { ids, instance: c.getAnonymousId(), queued: c.stats().queued,
+    return { ids, instance: c.getAnonymousId(), queued: c.stats().queued, version: globalThis.libraryVersion,
       leaked: JSON.stringify(globalThis.localStorage).includes("wk_restart_fixture"),
       cookieContainsQueue: globalThis.document.cookie.includes("before_login") };
   });
@@ -97,8 +106,12 @@ test("offline journal survives a browser restart, same-schema library upgrade an
   await second.evaluate(async () => { globalThis.client.setConsent("analytics"); await globalThis.client.flush(); });
   assert.deepEqual(receipts.map(e => e.event_id), [...before.ids, restored.fresh]);
   assert.deepEqual(receipts.map(e => e.identity.user_id), [undefined, "a", "a", "a"]);
-  assert.deepEqual(receipts.map(e => e.context.library.version), [...Array(3).fill("prior-fixture"), restored.version]);
-  t.diagnostic(engine + " preserved all three original IDs, capture order and login across browser processes. A simulated same-schema upgrade kept the original version per event. No request before fresh consent.");
+  if (!prior) assert.equal(before.version, "prior-fixture");
+  else assert.deepEqual([...loaded], [prior, dist]);
+  assert.deepEqual(receipts.map(e => e.context.library.version), [...Array(3).fill(before.version), restored.version]);
+  t.diagnostic(engine + " preserved all three original IDs, capture order and login across browser processes. " +
+    (prior ? "Two distinct local SDK builds loaded." : "Simulated a same-schema library version change.") +
+    " No request before fresh consent.");
 
   await second.context().setOffline(true);
   await second.evaluate(() => {
