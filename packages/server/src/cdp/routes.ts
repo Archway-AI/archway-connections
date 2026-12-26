@@ -25,6 +25,8 @@ import { and, eq, sql } from "drizzle-orm";
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
+import { resolveJourneyObjectTrigger } from "./journey-enroll.ts";
+import { matchesJourneyReview, ReviewBinding, reviewSendAllowed } from "./review-context.ts";
 import { runWithWorkspaceScope, withScopedClient } from "../db/client.ts";
 import { destinations, sources } from "../db/schema.ts";
 import type { DestinationRow } from "../router.ts";
@@ -775,6 +777,35 @@ export function mountAdminCdpRoutes(
     }
   });
 
+  admin.get("/workspaces/:ws/cdp/journeys/:journeyId/runs/:runId/review-context", async (c) => {
+    const w = await workspaceOf(c.req.param("ws"));
+    if (!w) return c.json({ error: "not_found" }, 404);
+    const journeyId = c.req.param("journeyId").toLowerCase();
+    const runId = c.req.param("runId").toLowerCase();
+    const query = ReviewBinding.safeParse(c.req.query());
+    if (!query.success || !z.string().uuid().safeParse(journeyId).success || !z.string().uuid().safeParse(runId).success) {
+      return c.json({ error: "invalid_review" }, 400);
+    }
+    c.header("Cache-Control", "private, no-store");
+    const review = query.data;
+    return runWithWorkspaceScope(w.id, async () => {
+      if (!await matchesJourneyReview(deps.db, w.id, journeyId, runId, review)) {
+        return c.json({ error: "review_not_pending" }, 409);
+      }
+      if (!await reviewSendAllowed(deps.db, w.id, journeyId, review, nowOf(deps))) {
+        return c.json({ error: "review_deferred" }, 409);
+      }
+      const source = await resolveJourneyObjectTrigger(deps, w.id, runId, {
+        profileId: review.profile_id, journeyId, versionId: review.version_id,
+      });
+      if (source.status === "unavailable") return c.json({ error: "review_no_longer_eligible" }, 409);
+      return c.json({
+        status: "ready", workspace_id: w.id, journey_id: journeyId, run_id: runId, ...review,
+        ...(source.status === "resolved" ? { trigger: source.trigger } : {}),
+      });
+    });
+  });
+
   admin.post("/workspaces/:ws/cdp/journeys/simulate", async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
     if (!w) return c.json({ error: "not_found" }, 404);
@@ -789,6 +820,10 @@ export function mountAdminCdpRoutes(
             attributes: z.record(z.string(), z.unknown()).default({}),
             correlationKey: z.string().optional(),
             consentEmailSubscribed: z.boolean().optional(),
+            consentSmsSubscribed: z.boolean().optional(),
+            consentPushSubscribed: z.boolean().optional(),
+            triggerProps: z.record(z.string(), z.unknown()).optional(),
+            traits: z.record(z.string(), z.unknown()).optional(),
             futureEvents: z.array(z.object({ eventName: z.string(), atOffsetSec: z.number().int().min(0), correlationKey: z.string().optional(), properties: z.record(z.string(), z.unknown()).optional() })).optional(),
           }),
         ).min(1).max(100),
@@ -798,6 +833,7 @@ export function mountAdminCdpRoutes(
 
     try {
       const report = simulateJourney(body.data.graph, body.data.profiles, {
+        dataGraph: await loadDataGraph(deps.db, w.id),
         horizonSec: body.data.horizon_sec,
         nodeStatuses: body.data.node_statuses,
       });
@@ -1098,7 +1134,16 @@ export function mountAdminCdpRoutes(
             included.clear();
             for (const row of members.rows) included.add(row.profile_id);
           }
-          return c.json({ as_of: nowIso, profile_ids: [...included].sort(), ...(listIds.length ? { lists_resolved: true } : {}) });
+          const exporting = body.data.context === "warehouse_export";
+          if (exporting && isGovernedDataGraph(graph)) {
+            const access = evaluateColumnAccess(graph, graph.parentModel, "profile_id", "warehouse_export");
+            if (!access.allowed) throw new AudienceCompileError(access.reason ?? "Profile export is blocked.");
+          }
+          return c.json({
+            as_of: nowIso, profile_ids: [...included].sort(),
+            ...(listIds.length ? { lists_resolved: true } : {}),
+            ...(exporting ? { export_workspace_id: w.id } : {}),
+          });
         },
         {
           beginSql: "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",

@@ -48,6 +48,26 @@ describe("journey runtime (Live Postgres 18)", () => {
     });
     assert.equal(res.status, 201, res.text);
   };
+  it("pages tied journey timestamps and checks one journey inside the workspace independently of the page", async () => {
+    const w = await seedWorkspace(t, { slug: "jr-page", scope: "marketing" });
+    const graphs = [1, 2].map(() => journey({ nodes: [
+      { id: "entry", type: "entry", triggerKind: "event", eventName: "store_visited", next: null },
+    ] }));
+    for (const graph of graphs) await activate(w.slug, graph);
+    const ids = graphs.map(g => g.journeyId).sort();
+    const read = (params: string) => t.call("GET", `/admin/v1/workspaces/${w.slug}/cdp/journeys?${params}`, { admin: true });
+    const first = await read("limit=1");
+    assert.equal(first.json.journeys[0].journey_id, ids[0]);
+    assert.equal(first.json.next_offset, 1);
+    const next = await read("limit=1&offset=1");
+    assert.equal(next.json.journeys[0].journey_id, ids[1]);
+    assert.equal(next.json.journeys[0].awaiting_review, 0);
+    assert.equal(next.json.next_offset, null);
+    assert.equal((await read("journey_id=" + ids[1])).json.journeys[0].journey_id, ids[1]);
+    assert.deepEqual((await read("journey_id=" + randomUUID())).json.journeys, []);
+    assert.equal((await read("offset=-1")).status, 400);
+  });
+
   const insertProfiles = async (workspaceId: string, attributes: Record<string, unknown>[]) => {
     const ids = attributes.map(() => randomUUID());
     await t.db.$client.query(

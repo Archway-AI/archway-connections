@@ -174,3 +174,18 @@ The engine's payloads carry no consent, client id, click ids or user agent. Unde
 Gaps in the engine today: `orders/paid` is `reserved` in its catalogue (only `orders/create` is queued, and a paid check is needed); `checkouts/abandoned` carries no email or value, so Klaviyo skips it without an identity.
 
 Without the `archway` block (the engine today), the router borrows what the browser reported for the same event id: consent, client id, click ids, user agent, ip, page URL and referrer. A server copy that a destination would skip (for example Meta without a page URL) never replaces a not-yet-sent browser copy. The server copy replaces it only when it is deliverable or consent-blocked. This is covered by the end-to-end test "the engine as it is today".
+
+## Compare current and historical order visibility
+
+Run `node scripts/compare-attribution.ts` with JSON on standard input. Use two authorized, complete snapshots from the same workspace and half-open receipt interval. Read `GET /admin/v1/workspaces/<workspace>/order-attribution?from=<iso>&to=<iso>` and follow every cursor independently in each environment. Concatenate the pages in each snapshot, including any terminal empty page. Supply the workspace UUID and original bounds alongside the final cursor and rows. The tool checks the envelope and row bounds. A terminal cursor alone cannot prove that the caller supplied every page.
+
+```json
+{
+  "live": {"workspace_id":"11000000-0000-4000-8000-000000000002","from":"2026-01-01T00:00:00Z","to":"2026-02-01T00:00:00Z","rows":[],"next_cursor":null},
+  "backfill": {"workspace_id":"11000000-0000-4000-8000-000000000002","from":"2026-01-01T00:00:00Z","to":"2026-02-01T00:00:00Z","rows":[],"next_cursor":null}
+}
+```
+
+An exit code of 0 requires nonempty agreement by order ID, visitor, consent scope, order time, ordered touches and click IDs. Exit 1 means either no readable evidence or a difference. Exit 2 means the input failed validation. Receipt time can differ within the same interval. Conflict counters overlap when several fields differ on one order. The command emits counts only and makes no writes.
+
+Keep one-sided orders and disputed fields out of an equivalence claim. Compare ingestion outcomes, retained identifiers, unknown consent and sender clock corrections using the original authorized evidence. Honor erasure and withdrawal. Do not reconstruct a dropped identifier, grant consent or change a paid order based on this comparison. Financial totals come from Commerce. The Campaigns message comparison separately checks how eligible interactions would change the channel receiving credit.

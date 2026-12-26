@@ -1,11 +1,12 @@
-// The backfill of migration 0023 never shows more than the live step. For each case of a corpus, two worlds are run and their readable rows are compared:
+// For migration 0023, compare each readable order in two histories and prove each difference against the data actually retained.
 //   world 1  every message arrives after the migration (the live step records all of them).
 //   world 2  the "old" messages are stored as main stores them, with no attribution rows (they are sent, then every attribution table is dropped and the migration is applied again, which runs the backfill),
 //            then the "new" messages arrive.
-// The property: world 2 never shows a row, or a click id, that world 1 hides. A row or a click id that world 2 hides and world 1 shows is allowed only where the docs name the limit (docs/engine-source.md, "Known limits").
+// Either direction can differ only under a documented storage or consent limitation. A documented difference still holds that order out of the comparison.
 // Each difference that the test accepts has a label that names its limit, and the docs name the same limit. A difference with no label fails.
 // The corpus holds every event type that names a visitor, an order, a checkout or a previous id, each with every consent; the clocks of the sender; ids as a Shopify gid and with spaces; and, as the new messages, a
 // signed paid order that the old event names (or whose cart names the old visitor), then a denial or an erasure of each key that the old event held.
+import { compareAttribution } from "../src/admin/compare-attribution.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
@@ -170,8 +171,12 @@ function lessCauses(t: Tags): { labels: string[]; consent: Consent; clock: Clock
 /** The differences that no limit explains, and those that a limit explains (by label). */
 const unexplained: string[] = [];
 const explained = new Map<string, number>();
+// Several fields on a single order can differ. Count the affected histories once.
+const heldHistories = new Map<string, number>();
 /** How many cases the corpus ran, and in how many the live world and the upgraded world read a row: a corpus whose worlds are empty proves nothing. */
 const ran = { cases: 0, liveRows: 0, upgradedRows: 0 };
+const conflicts = { consent_scope: 0, visitor_id: 0, ordered_at: 0, touches: 0, click_ids: 0 };
+const comparisons = { matched: 0, hold: 0, empty: 0, agreed: 0, liveOnly: 0, backfillOnly: 0, different: 0 };
 async function check(c: Case): Promise<void> {
   if (posts > 150) await rotate();
   const live = await world(c, false);
@@ -182,15 +187,28 @@ async function check(c: Case): Promise<void> {
   ran.cases += 1;
   if (live.length > 0) ran.liveRows += 1;
   if (upgraded.length > 0) ran.upgradedRows += 1;
+  const scope = { workspace_id: h.w.workspaceId, from: "2020-01-01T00:00:00Z", to: "2030-01-01T00:00:00Z", next_cursor: null };
+  const result = compareAttribution({ ...scope, rows: live }, { ...scope, rows: upgraded });
+  comparisons[result.status]++;
+  for (const key of Object.keys(conflicts) as (keyof typeof conflicts)[]) conflicts[key] += result.conflicts[key];
+  for (const key of ["agreed", "liveOnly", "backfillOnly", "different"] as const) comparisons[key] += result[key];
+  assert.equal(result.agreed + result.liveOnly + result.different, live.length);
+  assert.equal(result.agreed + result.backfillOnly + result.different, upgraded.length);
   const more = shownMore(live, upgraded);
   const less = shownLess(live, upgraded);
+  if (more.length || less.length) assert.equal(result.status, "hold");
   // The reason of a limit that shows more is proved against the world that holds what main stored.
   const proof = new Map<string, string[]>();
   const proofOf = async (label: string): Promise<string[]> => {
     if (!proof.has(label)) proof.set(label, shownMore(await world(c, false, label === "ids-lost-by-gate" ? c.oldWithoutIds : nothing), upgraded));
     return proof.get(label)!;
   };
-  const accept = (label: string, direction: string) => explained.set(`${label}: ${direction}`, (explained.get(`${label}: ${direction}`) ?? 0) + 1);
+  const causes = new Set<string>();
+  const accept = (label: string, direction: string) => {
+    causes.add(label);
+    const key = `${label}: ${direction}`;
+    explained.set(key, (explained.get(key) ?? 0) + 1);
+  };
   for (const problem of more) {
     const label = labelOf(c.tags, "more");
     if (label && !(await proofOf(label)).includes(problem)) accept(label, "more");
@@ -204,6 +222,13 @@ async function check(c: Case): Promise<void> {
       if (cause.labels.length > 0 && !proven.includes(problem)) accept(cause.labels.join("+"), "less");
       else unexplained.push(`${c.name}: ${problem}${cause.labels.length > 0 ? ` (the cause ${cause.labels.join("+")} does not explain it: the live world of the same event read as the cause says shows it)` : ""}`);
     }
+  }
+  if (result.status === "hold") {
+    assert.equal(result.held, 1, "Each isolated history covers one order");
+    assert.ok(causes.size, "No proven cause for an attribution hold");
+    const side = result.different ? "field disagreement" : result.liveOnly ? "live only" : "backfill only";
+    const key = side + " / " + [...causes].sort().join(", ");
+    heldHistories.set(key, (heldHistories.get(key) ?? 0) + 1);
   }
 }
 
@@ -256,6 +281,11 @@ describe("the backfill never shows more than the live step", () => {
     for (const [label, count] of [...explained].sort()) console.log(`ACCEPTED ${label}: ${count}`);
     console.log(`CASES: ${ran.cases}, live world reads a row in ${ran.liveRows}, upgraded world in ${ran.upgradedRows}`);
     assert.ok(ran.liveRows > ran.cases / 4 && ran.upgradedRows > ran.cases / 4, "most of the corpus must read a row, or it proves nothing");
+    assert.equal([...heldHistories.values()].reduce((total, count) => total + count, 0), comparisons.hold);
+    console.log("HOLDS", JSON.stringify(Object.fromEntries([...heldHistories].sort())));
+    console.log("COMPARISON", JSON.stringify({ ...comparisons, conflicts }));
+    assert.equal(comparisons.matched + comparisons.hold + comparisons.empty, ran.cases);
+    assert.ok(comparisons.hold > 0 && comparisons.matched > 0);
     console.log(`UNEXPLAINED: ${unexplained.length}`);
     for (const line of unexplained) console.log(`  ${line}`);
     assert.deepEqual(unexplained, []);

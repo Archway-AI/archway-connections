@@ -428,6 +428,7 @@ export async function runCdpMigrations(db: Db): Promise<void> {
         { migration: "0027_cdp_campaigns_parity.sql" },
         { migration: "0028_cdp_identities_lower_uuid_idx.sql" },
         { migration: "0029_frequency_caps_and_stripe_idx.sql" },
+        { migration: "0031_cdp_object_feeds.sql" },
       ];
       let applied = 0;
       for (const { migration, ddl } of migrations) {
