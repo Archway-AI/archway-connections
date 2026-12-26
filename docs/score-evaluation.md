@@ -24,6 +24,10 @@ Supply `ordersCompleteThrough` only after reconciling the source. This is the ca
 
 ## Read the result
 
+Compare the three replay choices on a fixed snapshot. `policy.no_action` contacts nobody and reports the historical eligible holdout. `policy.randomized` draws without replacement from the same consent and score threshold pool as `policy.selected`. It matches the ranked count in each historical arm. For a repeatable draw, order the cohort by profile ID, assign zero-based positions before filtering and sort by the SHA-256 bytes of `order-replay-v1/<position>`. Changing a future outcome cannot change the draw. Changing the cohort can. The response contains aggregate counts only.
+
+Use the holdout slices to compare how many historical orders the two rules capture at equal budgets. A single simulated draw cannot measure causal lift. The full eligible holdout has a different denominator. Compare its per-profile rate, or use the uniform expected count below. No contacts are sent.
+
 - The count model refits the existing BG/NBD scorer on this cohort's paid purchases strictly before `forecastAt`. The response includes its parameters, engine, revision, Data Graph version and assigned journey revision. This is a retrospective fit on current order records. The stored production model may have trained on a different population.
 - `calibration.holdout` compares expected counts with paid orders in the following 2,160 hours, including the forecast instant and excluding the end. The four holdout bands include their lower bounds and exclude their upper bounds. Use mean absolute error to inspect individual forecast error. Treatment counts remain separate because the intervention may have changed them.
 - `policy.selected` ranks currently sendable marketing email profiles by forecast, then by profile ID. Both arms use the same rule and share one profile budget. The held-out slice measures order concentration. `uniform_holdout_expected_orders` gives the expected observed count for a uniformly sampled set of the same size from eligible controls. Current consent can change membership. The ranking is descriptive.

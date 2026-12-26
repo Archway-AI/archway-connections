@@ -68,6 +68,15 @@ test("90-day calibration uses pre-split features, a complete holdout and a fixed
   assert.equal(first.json.activation_allowed, false);
   assert.equal(first.json.policy.exploration_budget, 0);
   assert.equal(first.json.policy.no_action.contacts, 0);
+  assert.equal(first.json.policy.no_action.historical_holdout.profiles, 120);
+  assert.equal(first.json.policy.no_action.historical_holdout.observed_orders, 60);
+  const random = first.json.policy.randomized;
+  assert.equal(random.seed, "order-replay-v1");
+  assert.equal(random.profiles, 40);
+  assert.equal(random.holdout.profiles, 20);
+  assert.equal(random.treatment.profiles, 20);
+  assert.equal(random.holdout.observed_orders, 11);
+  assert.equal(random.treatment.observed_orders, 12);
   assert.equal(first.json.policy.selected.profiles, 40);
   assert.equal(first.json.policy.selected.holdout.profiles, 20);
   assert.equal(first.json.policy.selected.holdout.observed_orders, 20);
@@ -87,14 +96,28 @@ test("90-day calibration uses pre-split features, a complete holdout and a fixed
   const revised = await evaluate();
   assert.deepEqual(revised.json.model, first.json.model);
   assert.deepEqual(revised.json.policy.selected, first.json.policy.selected);
+  assert.equal(revised.json.policy.randomized.holdout.predicted_orders, random.holdout.predicted_orders);
+  assert.equal(revised.json.policy.randomized.holdout.observed_orders, 14);
+  assert.equal(revised.json.policy.randomized.treatment.observed_orders, 13);
+  assert.equal(revised.json.activation_allowed, false);
   assert.equal(revised.json.calibration.holdout.observed_orders, 70);
-  assert.equal((await evaluate({ budgetProfiles: 0 })).json.policy.selected.profiles, 0);
-  assert.equal((await evaluate({ minPredictedOrders: 1e5 })).json.policy.selected.profiles, 0);
+  for (const options of [{ budgetProfiles: 0 }, { minPredictedOrders: 1e5 }]) {
+    const result = await evaluate(options);
+    assert.equal(result.json.policy.selected.profiles, 0);
+    assert.equal(result.json.policy.randomized.profiles, 0);
+  }
   await t.pool.query(`INSERT INTO cdp_consent_ledger (consent_id,workspace_id,profile_id,channel,purpose,status,source,effective_at)
     VALUES (gen_random_uuid(),$1,$2,'email','marketing','unsubscribed','test','2026-07-31')`, [workspaceId, ids[1]]);
   const withdrawn = await evaluate();
   assert.equal(withdrawn.json.policy.eligible, 239);
   assert.equal(withdrawn.json.policy.selected.holdout.profiles, 19);
+  assert.equal(withdrawn.json.policy.randomized.holdout.profiles, 19);
+  assert.equal(withdrawn.json.policy.no_action.historical_holdout.profiles, 119);
+  const all = await evaluate({ budgetProfiles: 240 });
+  assert.equal(all.json.policy.randomized.profiles, 239);
+  for (const arm of ["treatment", "holdout"]) {
+    assert.equal(all.json.policy.randomized[arm].observed_orders, all.json.policy.selected[arm].observed_orders);
+  }
   assert.deepEqual(withdrawn.json.calibration, revised.json.calibration);
   assert.equal((await t.pool.query("SELECT 1 FROM cdp_profile_computed_traits WHERE workspace_id=$1", [workspaceId])).rowCount, 0);
 
