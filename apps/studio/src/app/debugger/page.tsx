@@ -38,11 +38,7 @@ import {
 } from "../../components/EventPayloadInspector.tsx";
 import { ConsentPill, StatusPill } from "../../components/StatusPill.tsx";
 import { useStudio } from "../../components/StudioProvider.tsx";
-import {
-  prependStreamEvents,
-  subscribeStudioEventStream,
-  type StreamTransportMode,
-} from "../../lib/studio-sse.ts";
+import { useEventFeed } from "../../lib/use-event-feed.ts";
 import {
   formatCount,
   formatCurrencyMinor,
@@ -52,15 +48,13 @@ import {
   humanizeSourceName,
 } from "../../lib/format.ts";
 import type {
-  DeliveryLogEntry,
-  DeliveryLogResponse,
   EventRecord,
   OrderTraceResponse,
   SchemasResponse,
   TrackingViolationRecord,
 } from "../../lib/types.ts";
 
-const STREAM_INTERVAL_MS = 5000;
+
 
 const EVENT_KIND_FILTERS: readonly ("all" | EventKind)[] = [
   "all",
@@ -142,7 +136,7 @@ function DebuggerInner() {
   const initialEvent = searchParams.get("event") ?? "";
   const initialOrder = searchParams.get("order") ?? "";
 
-  const { activeWorkspaceId, overview, fetchJson, refreshOverview } = useStudio();
+  const { overview, fetchJson } = useStudio();
   const [activeTab, setActiveTab] = useState<string>(initialTab);
   const [sourceFilter, setSourceFilter] = useState<string>(initialSource);
   const [eventNameFilter, setEventNameFilter] = useState<string>(initialEvent);
@@ -158,13 +152,11 @@ function DebuggerInner() {
   const [kindFilter, setKindFilter] = useState<"all" | EventKind>("all");
   const [deliveryFilter, setDeliveryFilter] = useState<DeliveryFilterKey>("all");
   const [streaming, setStreaming] = useState<boolean>(true);
-  const [streamMode, setStreamMode] = useState<StreamTransportMode>("connecting");
-  const [lastLoadedAt, setLastLoadedAt] = useState<string | null>(null);
-
-  const [events, setEvents] = useState<readonly EventRecord[]>([]);
-  const [eventsLoading, setEventsLoading] = useState<boolean>(true);
-  const [eventsError, setEventsError] = useState<string | null>(null);
-  const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
+  const { events, loading: eventsLoading, error: eventsError, selected: selectedEventId,
+    select: setSelectedEventId, refresh: loadEvents, fetchEventLog, streamMode, notice, lastLoadedAt } = useEventFeed({
+    sourceId: sourceFilter === "all" ? "" : sourceFilter,
+    eventName: debouncedEventNameFilter, limit: 200, live: streaming && activeTab === "stream",
+  });
   const [violations, setViolations] = useState<readonly TrackingViolationRecord[]>([]);
 
   // Order Trace state
@@ -188,73 +180,6 @@ function DebuggerInner() {
     }
     return map;
   }, [overview?.destinations_summary]);
-
-  const loadEvents = useCallback(
-    async (silent = false) => {
-      if (!silent) setEventsLoading(true);
-      setEventsError(null);
-      try {
-        const params = new URLSearchParams({ limit: "200" });
-        if (sourceFilter && sourceFilter !== "all") params.set("source_id", sourceFilter);
-        if (eventNameFilter.trim()) params.set("event_name", eventNameFilter.trim());
-        const data = await fetchJson<readonly EventRecord[]>(
-          `/api/studio/events?${params.toString()}`,
-        );
-        const list = Array.isArray(data) ? data : [];
-        setEvents(list);
-        setLastLoadedAt(new Date().toISOString());
-        setSelectedEventId((prev) => {
-          if (prev && list.some((e) => String(e.id) === prev)) return prev;
-          return list[0] ? String(list[0].id) : null;
-        });
-      } catch (err) {
-        setEventsError(err instanceof Error ? err.message : "Failed to load events.");
-      } finally {
-        if (!silent) setEventsLoading(false);
-      }
-    },
-    [fetchJson, sourceFilter, eventNameFilter],
-  );
-
-  useEffect(() => {
-    void loadEvents();
-  }, [loadEvents]);
-
-  useEffect(() => {
-    if (!streaming || activeTab !== "stream") {
-      setStreamMode("paused");
-      return;
-    }
-    const controller = new AbortController();
-    setStreamMode("connecting");
-    const params = new URLSearchParams({ poll_ms: "1000" });
-    if (sourceFilter && sourceFilter !== "all") params.set("source_id", sourceFilter);
-    if (debouncedEventNameFilter) params.set("event_name", debouncedEventNameFilter);
-
-    subscribeStudioEventStream({
-      path: `/api/studio/events/stream?${params.toString()}`,
-      workspaceId: activeWorkspaceId,
-      signal: controller.signal,
-      onModeChange: setStreamMode,
-      onUnauthorized: () => {
-        void refreshOverview();
-      },
-      onEvent: (incoming) => {
-        setEvents((prev) => prependStreamEvents(prev, [incoming], 200));
-        setLastLoadedAt(new Date().toISOString());
-        setSelectedEventId((prev) => prev ?? String(incoming.id));
-      },
-    });
-    return () => controller.abort();
-  }, [streaming, activeTab, sourceFilter, debouncedEventNameFilter, activeWorkspaceId, refreshOverview]);
-
-  useEffect(() => {
-    if (!streaming || activeTab !== "stream" || streamMode !== "polling") return;
-    const timer = window.setInterval(() => {
-      void loadEvents(true);
-    }, STREAM_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [streaming, activeTab, streamMode, loadEvents]);
 
   // Violations only decorate the stream, so a failed load stays silent.
   useEffect(() => {
@@ -280,16 +205,6 @@ function DebuggerInner() {
     }
     return map;
   }, [violations]);
-
-  const fetchEventLog = useCallback(
-    async (rowId: string): Promise<readonly DeliveryLogEntry[]> => {
-      const res = await fetchJson<DeliveryLogResponse>(
-        `/api/studio/log?event_row_id=${encodeURIComponent(rowId)}&limit=30`,
-      );
-      return res.entries ?? [];
-    },
-    [fetchJson],
-  );
 
   const runOrderTrace = useCallback(
     async (rawOrderId: string) => {
@@ -530,6 +445,7 @@ function DebuggerInner() {
           </div>
         </div>
 
+        {notice && <p role="status" className="text-xs text-ds-muted">{notice}</p>}
         {eventsError ? (
           <div
             role="alert"
@@ -576,6 +492,7 @@ function DebuggerInner() {
                   return (
                     <button
                       key={String(ev.id)}
+                      aria-label={`Inspect ${ev.event_id}`}
                       type="button"
                       onClick={() => setSelectedEventId(String(ev.id))}
                       className={`flex w-full cursor-pointer flex-col gap-1.5 px-4 py-3 text-left transition-colors ${
@@ -584,15 +501,15 @@ function DebuggerInner() {
                     >
                       <div className="flex min-w-0 items-center justify-between gap-2">
                         <span className="flex min-w-0 items-center gap-2">
-                          {violationCount > 0 || failedCount > 0 ? (
+                          {violationCount > 0 || failedCount > 0 || uncertainCount > 0 || blockedCount > 0 ? (
                             <AlertTriangle
                               className="size-3.5 shrink-0 text-ds-danger"
-                              aria-label={violationCount > 0 ? "Tracking-plan violation" : "Delivery failed"}
+                              aria-label={violationCount > 0 ? "Tracking-plan violation" : failedCount ? "Delivery failed" : uncertainCount ? "Outcome uncertain" : "Consent blocked"}
                             />
                           ) : (
                             <CheckCircle2
                               className="size-3.5 shrink-0 text-ds-accent"
-                              aria-label="Allowed"
+                              aria-label="Received"
                             />
                           )}
                           <span className="w-16 shrink-0 text-[0.6875rem] font-semibold tracking-wide text-ds-muted">
@@ -931,6 +848,7 @@ function DebuggerInner() {
 }
 
 export default function DebuggerPage() {
+  const { activeWorkspaceId } = useStudio();
   return (
     <Suspense
       fallback={
@@ -939,7 +857,7 @@ export default function DebuggerPage() {
         </div>
       }
     >
-      <DebuggerInner />
+      <DebuggerInner key={activeWorkspaceId} />
     </Suspense>
   );
 }

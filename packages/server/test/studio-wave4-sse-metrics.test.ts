@@ -561,7 +561,10 @@ it("the debugger ties an attempt to its exact source row when message IDs repeat
   assert.equal(records.json.length, 2);
   const routed = records.json.find((r: { source_id: string }) => r.source_id === w.httpSourceId);
   const second = records.json.find((r: { source_id: string }) => r.source_id === source.json.id);
-  assert.equal((await inspect(routed.id)).json.entries.length, 1);
+  const log = (await inspect(routed.id)).json;
+  assert.equal(log.entries.length, 1);
+  assert.deepEqual(log.deliveries, routed.deliveries);
+  assert.deepEqual((await inspect(routed.id, other.slug)).json.deliveries, []);
   assert.deepEqual((await inspect(second.id)).json.entries, []);
   assert.deepEqual((await inspect(routed.id, other.slug)).json.entries, []);
   assert.equal((await inspect("bad")).status, 400);

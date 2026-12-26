@@ -221,7 +221,16 @@ export async function listLog(deps: Deps, workspaceId: string, q: { destinationI
         .where(and(eq(deliveries.workspaceId, workspaceId), eq(deliveries.eventRowId, q.eventRowId)))) : undefined,
       q.status ? sql`${deliveryLog.outcome} = ${q.status}` : undefined, q.eventId ? eq(deliveryLog.eventId, q.eventId) : undefined, q.beforeId ? lt(deliveryLog.id, q.beforeId) : undefined,
     )).orderBy(desc(deliveryLog.id)).limit(limit);
-    return { entries: rows, next_before_id: rows.length === limit ? rows.at(-1)!.id : null };
+    const result = { entries: rows, next_before_id: rows.length === limit ? rows.at(-1)!.id : null };
+    if (!q.eventRowId) return result;
+    const current = await deps.db.select({
+      destination_id: deliveries.destinationId, status: deliveries.status,
+      attempts: deliveries.attempts, last_error: deliveries.lastError,
+    }).from(deliveries).where(and(
+      eq(deliveries.workspaceId, workspaceId), eq(deliveries.eventRowId, q.eventRowId),
+      q.destinationId ? eq(deliveries.destinationId, q.destinationId) : undefined,
+    ));
+    return { ...result, deliveries: current };
   });
 }
 

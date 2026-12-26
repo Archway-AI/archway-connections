@@ -431,8 +431,8 @@ export function EventPayloadInspector({
             </dd>
           </div>
           <div>
-            <dt className="text-[0.6875rem] text-ds-muted">Consent origin</dt>
-            <dd>{event.consent_stated === undefined ? "Unknown" : event.consent_stated ? "Explicit" : "Source default"}</dd>
+            <dt className="text-[0.6875rem] text-ds-muted">Consent stated in record</dt>
+            <dd>{event.consent_stated === undefined ? "Unknown" : event.consent_stated ? "Yes" : "No"}</dd>
           </div>
           <div className="min-w-0">
             <dt className="text-[0.6875rem] text-ds-muted">Stored protocol</dt>
@@ -599,7 +599,7 @@ export function EventPayloadInspector({
                         <p className="break-words text-[0.75rem] text-ds-danger">{del.last_error}</p>
                       ) : null}
                       <Link
-                        href={`/destinations/${encodeURIComponent(del.destination_id)}?tab=tester&event=${encodeURIComponent(event.event_id)}`}
+                        href={`/destinations/${encodeURIComponent(del.destination_id)}?tab=tester&event=${encodeURIComponent(String(event.id))}`}
                         className="inline-flex items-center gap-1 text-[0.6875rem] font-medium text-ds-accent hover:underline"
                       >
                         <FlaskConical className="size-3" aria-hidden="true" />
@@ -618,6 +618,9 @@ export function EventPayloadInspector({
             </div>
           )}
 
+          {logOpen && log.status === "loaded" && log.entries.length > 30 && (
+            <p className="text-xs text-ds-muted">Showing the 30 most recent attempts. Earlier attempts are outside this view.</p>
+          )}
           {logOpen ? <AttemptLog state={log} destinationMap={destinationMap} /> : null}
         </section>
       </CardContent>
@@ -765,7 +768,7 @@ function AttemptLog({
           </tr>
         </thead>
         <tbody className="divide-y divide-ds-line-soft">
-          {state.entries.map((entry) => {
+          {state.entries.slice(0, 30).map((entry) => {
             const destId = entry.destination_id ?? entry.destinationId ?? null;
             const httpStatus = entry.response_status ?? entry.responseStatus ?? null;
             const duration = entry.duration_ms ?? entry.durationMs ?? null;

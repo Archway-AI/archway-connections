@@ -295,6 +295,7 @@ export interface DeliveryLogEntry {
 }
 
 export interface DeliveryLogResponse {
+  readonly deliveries?: readonly EventDeliveryOutcome[];
   readonly entries: readonly DeliveryLogEntry[];
   readonly next_before_id: number | null;
 }

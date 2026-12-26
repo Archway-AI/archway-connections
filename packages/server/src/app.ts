@@ -2613,7 +2613,13 @@ function adminApp(deps: Deps, helpers: AdminAppHelpers) {
     if (q.destination_id && !UUID_RE.test(q.destination_id)) return c.json({ error: "invalid_query", detail: "destination_id must be a UUID" }, 400);
     const limit = parseQueryInt(q.limit, { min: 1, max: 200 });
     if (!limit.ok) return c.json({ error: "invalid_query", detail: "limit must be an integer between 1 and 200" }, 400);
-    return c.json(await listEvents(deps, w.id, { sourceId: q.source_id, destinationId: q.destination_id, eventName: q.event_name, limit: limit.value }));
+    const startedAt = nowOf(deps);
+    const rows = await listEvents(deps, w.id, { sourceId: q.source_id, destinationId: q.destination_id, eventName: q.event_name, limit: limit.value });
+    if (q.with_cursor !== "1") return c.json(rows);
+    // Start at the beginning of the newest millisecond. A concurrent insert can
+    // sort before the newest UUID. Studio deduplicates this overlap by row ID.
+    const cursor = formatEventStreamCursor(rows[0]?.received_at ?? startedAt, "00000000-0000-0000-0000-000000000000");
+    return c.json({ events: rows, cursor });
   });
   const MAX_SSE_STREAMS_PER_WORKSPACE = 8;
   const SSE_OVERLAP_LOOKBACK_MS = 2_000;

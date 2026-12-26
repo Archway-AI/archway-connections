@@ -70,11 +70,7 @@ import {
 import { MiniSparkline, SparklineChart, type SparklinePoint } from "../../../components/SparklineChart.tsx";
 import { ConsentPill, StatusPill } from "../../../components/StatusPill.tsx";
 import { useStudio } from "../../../components/StudioProvider.tsx";
-import {
-  prependStreamEvents,
-  subscribeStudioEventStream,
-  type StreamTransportMode,
-} from "../../../lib/studio-sse.ts";
+import { useEventFeed } from "../../../lib/use-event-feed.ts";
 import { formatCsvCell } from "../../../lib/studio-ui-helpers.ts";
 import {
   formatCount,
@@ -85,8 +81,6 @@ import {
   humanizeSourceName,
 } from "../../../lib/format.ts";
 import type {
-  DeliveryLogEntry,
-  DeliveryLogResponse,
   DestinationRecord,
   EventRecord,
   RotateSourceCredentialsPayload,
@@ -922,7 +916,7 @@ function CopyRow({ label, value }: { readonly label: string; readonly value: str
 
 /* ── Debugger tab (Real-time by default, Live|Pause, Track/Page/Identify/Screen/Order, Pretty/Raw/Violations) ── */
 
-const LIVE_POLL_MS = 4000;
+
 
 function DebuggerTab({
   source,
@@ -935,73 +929,11 @@ function DebuggerTab({
   readonly violations: readonly TrackingViolationRecord[];
   readonly onViewInSchema: (eventName: string) => void;
 }) {
-  const { activeWorkspaceId, fetchJson, refreshOverview } = useStudio();
-  const [events, setEvents] = useState<readonly EventRecord[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
   const [live, setLive] = useState(true);
-  const [streamMode, setStreamMode] = useState<StreamTransportMode>("connecting");
+  const { events, loading, error, selected: selectedKey, select: setSelectedKey,
+    refresh: load, fetchEventLog, streamMode, notice } = useEventFeed({ sourceId: source.id, limit: 150, live });
   const [kindFilter, setKindFilter] = useState<"all" | EventKind>("all");
   const [search, setSearch] = useState("");
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
-
-  const load = useCallback(
-    async (silent = false) => {
-      if (!silent) setLoading(true);
-      try {
-        const data = await fetchJson<readonly EventRecord[]>(
-          `/api/studio/events?source_id=${encodeURIComponent(source.id)}&limit=150`,
-        );
-        const list = Array.isArray(data) ? data : [];
-        setEvents(list);
-        setSelectedKey((prev) => {
-          if (prev && list.some((e) => String(e.id) === prev)) return prev;
-          return list[0] ? String(list[0].id) : null;
-        });
-        setError(null);
-      } catch (err) {
-        setError(errorMessage(err, "Failed to load events."));
-      } finally {
-        if (!silent) setLoading(false);
-      }
-    },
-    [fetchJson, source.id],
-  );
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  // Real-time Server-Sent Events stream with Bearer auth + automatic fallback to polling
-  useEffect(() => {
-    if (!live) {
-      setStreamMode("paused");
-      return;
-    }
-    const controller = new AbortController();
-    setStreamMode("connecting");
-    subscribeStudioEventStream({
-      path: `/api/studio/events/stream?source_id=${encodeURIComponent(source.id)}&poll_ms=1000`,
-      workspaceId: activeWorkspaceId,
-      signal: controller.signal,
-      onModeChange: setStreamMode,
-      onUnauthorized: () => {
-        void refreshOverview();
-      },
-      onEvent: (incoming) => {
-        setEvents((prev) => prependStreamEvents(prev ?? [], [incoming], 150));
-        setSelectedKey((prev) => prev ?? String(incoming.id));
-      },
-    });
-    return () => controller.abort();
-  }, [live, source.id, activeWorkspaceId, refreshOverview]);
-
-  useEffect(() => {
-    if (!live || streamMode !== "polling") return;
-    const timer = window.setInterval(() => void load(true), LIVE_POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [live, streamMode, load]);
-
   const destinationMap = useMemo(
     () =>
       new Map(
@@ -1020,16 +952,6 @@ function DebuggerTab({
     }
     return map;
   }, [violations, source.id]);
-
-  const fetchEventLog = useCallback(
-    async (rowId: string): Promise<readonly DeliveryLogEntry[]> => {
-      const res = await fetchJson<DeliveryLogResponse>(
-        `/api/studio/log?event_row_id=${encodeURIComponent(rowId)}&limit=30`,
-      );
-      return res.entries ?? [];
-    },
-    [fetchJson],
-  );
 
   const kindCounts = useMemo(() => {
     const counts: Record<"all" | EventKind, number> = {
@@ -1164,6 +1086,7 @@ function DebuggerTab({
         })}
       </div>
 
+      {notice && <p role="status" className="text-xs text-ds-muted">{notice}</p>}
       {error ? (
         <p role="alert" className="text-xs text-ds-danger">
           {error}
@@ -1181,7 +1104,7 @@ function DebuggerTab({
               </span>
             </div>
           </CardHeader>
-          {events === null ? (
+          {loading && !events.length ? (
             <CardContent className="py-8 text-xs text-ds-muted">Loading live events…</CardContent>
           ) : filtered.length === 0 ? (
             <CardContent className="py-10 text-center text-xs text-ds-muted">

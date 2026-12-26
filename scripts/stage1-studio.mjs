@@ -7,6 +7,7 @@ import test from "node:test";
 import { createStorefront } from "./stage1-pixel.mjs";
 import { runDueRetlSyncs } from "../packages/server/src/retl/scheduler.ts";
 import { startFixture } from "./stage1-fixtures.mjs";
+import { verifyDebugger } from "./stage1-debugger.mjs";
 import { verifyDiagnosis, verifySurfaces } from "./stage1-surfaces.mjs";
 import { completeRehearsal } from "./stage1-proof.mjs";
 
@@ -84,11 +85,12 @@ test("Stage 1 in Studio", { timeout: 240_000 }, async t => {
     const source = await createWebsite(page, fixture.appOrigin);
     t.diagnostic("OIDC login, test Pixel creation and reopen passed");
     await screenshot(page, "01-source");
-    const websiteProfile = await website(t, page, browser, source, fixture);
+    const { websiteProfile, retryEventId } = await website(t, page, browser, source, fixture);
     await warehouse(t, page, fixture, websiteProfile);
     await verifySurfaces(fixture, "paused");
     assert.ok(completeRehearsal(fixture.vendor.checkpoints), "The receiver checks must match the qualification command");
     t.diagnostic("Owner API, built CLI and MCP stdio agreed with Studio on both paused syncs and their schedules.");
+    await verifyDebugger(t, page, fixture, source, retryEventId, screenshot);
     assert.deepEqual(errors, []);
     if (output) await writeReceipts(fixture.vendor);
   } catch (err) {
@@ -434,7 +436,7 @@ async function website(t, page, browser, source, fixture) {
   assert.deepEqual(returned.integrations, { All: false, "Klaviyo (Actions)": true });
   await vendor.check("Return to Segment", [web], ["web-2"]);
   t.diagnostic("Mobile rollback restored Segment alone. The next Identify and Product Viewed matched the imported Actions rules without replay.");
-  return web;
+  return { websiteProfile: web, retryEventId: added.eventId };
 }
 
 

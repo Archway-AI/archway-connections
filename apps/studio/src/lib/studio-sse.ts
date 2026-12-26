@@ -64,22 +64,20 @@ export function prependStreamEvents(
   maxItems = 200,
 ): readonly EventRecord[] {
   if (incoming.length === 0) return existing;
-  const seen = new Set<string>();
-  const next: EventRecord[] = [];
-  for (const ev of incoming) {
-    const key = String(ev.id);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    next.push(ev);
-  }
-  for (const ev of existing) {
-    const key = String(ev.id);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    next.push(ev);
-    if (next.length >= maxItems) break;
-  }
-  return next.slice(0, maxItems);
+  const rows = new Map(existing.map((event) => [event.id, event]));
+  for (const event of incoming) rows.set(event.id, event);
+  // Reconnects and overlapping polls can return an older row after a newer one.
+  // Server timestamps are normalized ISO strings and ties use descending UUID.
+  return [...rows.values()].sort((a, b) =>
+    b.received_at.localeCompare(a.received_at) || String(b.id).localeCompare(String(a.id)),
+  ).slice(0, maxItems);
+}
+
+// Match the server's two-second overlap, including late commits that sort
+// before the last emitted UUID. The list merges repeated row IDs.
+export function resumeCursor(position: string): string {
+  const millis = Date.parse(position.split("|")[0] ?? "");
+  return new Date(Math.max(0, millis - 2000)).toISOString() + "|00000000-0000-0000-0000-000000000000";
 }
 
 export interface StudioEventStreamOptions {
@@ -135,7 +133,7 @@ export function subscribeStudioEventStream(options: StudioEventStreamOptions): v
         headers["X-Workspace-Id"] = workspaceId;
       }
       if (lastCursor) {
-        headers["Last-Event-ID"] = lastCursor;
+        headers["Last-Event-ID"] = resumeCursor(lastCursor);
       }
 
       let cleanRotate = false;
@@ -163,9 +161,6 @@ export function subscribeStudioEventStream(options: StudioEventStreamOptions): v
           continue;
         }
 
-        backoffMs = 3_000;
-        onModeChange("sse");
-
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
@@ -179,28 +174,21 @@ export function subscribeStudioEventStream(options: StudioEventStreamOptions): v
             buffer = parsed.remainder;
 
             for (const frame of parsed.frames) {
-              if (frame.id) {
-                lastCursor = frame.id;
-              }
+              if (signal.aborted) return;
               if (frame.event === "ready") {
-                try {
-                  const readyData = JSON.parse(frame.data) as { cursor?: unknown };
-                  if (typeof readyData.cursor === "string" && readyData.cursor.length > 0) {
-                    lastCursor = readyData.cursor;
-                  }
-                } catch {
-                  // ignore malformed ready payload
-                }
+                const ready = JSON.parse(frame.data) as { cursor?: unknown };
+                if (typeof ready.cursor !== "string" || !ready.cursor) throw new Error("Missing stream cursor");
+                if (!lastCursor) lastCursor = ready.cursor;
+                backoffMs = 3_000;
                 onModeChange("sse");
               } else if (frame.event === "event") {
-                try {
-                  const ev = JSON.parse(frame.data) as EventRecord;
-                  if (ev && typeof ev === "object" && "event_name" in ev) {
-                    onEvent(ev);
-                  }
-                } catch {
-                  // ignore malformed frame payload
+                const ev = JSON.parse(frame.data) as EventRecord;
+                if (!frame.id || !ev?.id || !ev.event_name || !ev.received_at || !Array.isArray(ev.deliveries)) {
+                  throw new Error("Incomplete event frame");
                 }
+                onEvent(ev);
+                // A malformed frame must never move the resume point past unseen data.
+                if (!lastCursor || frame.id > lastCursor) lastCursor = frame.id;
               } else if (frame.event === "end") {
                 cleanRotate = true;
               }
