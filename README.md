@@ -80,6 +80,8 @@ node scripts/verify-meta.ts    # also verify-ga4, verify-google-ads, verify-goog
 
 ## Docs
 
+[Rehearse a worker rollback](docs/recovery-outage.md) with two local PostgreSQL clusters and independent receipt checks.
+
 - [Rehearse a Klaviyo migration in Studio](docs/studio-klaviyo.md) covers Website handoff, Warehouse profile changes, consent, recovery and rollback in an isolated test workspace.
 - [Destination amounts](docs/destination-money.md) covers choosing and previewing revenue, order total and individual refunds for each destination.
 - [Creator credit from discount codes](docs/creator-credit.md) covers creators, their codes and the report that credits an order by the code a shopper typed.
