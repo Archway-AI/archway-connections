@@ -479,7 +479,8 @@ export function diagnoseRetlSync(sync: RetlSyncRow, revision: string) {
     op: "remove", path: `/column_mapping/${key}`,
   }));
   return {
-    source: "retl_syncs.last_run_summary", sync_id: sync.id, last_attempt_at: sync.lastRunAt,
+    source: current ? "retl_syncs.last_run_summary" : "retl_syncs.last_run_status",
+    sync_id: sync.id, last_attempt_at: sync.lastRunAt,
     as_of: sync.lastRunStatus === "error" ? sync.lastRunAt : current?.as_of ?? null,
     finding: syncFinding(sync.lastRunStatus, current, change?.events_accepted),
     mapping_draft: diff.length ? { status: "review_required", base_revision: revision, diff } : null,

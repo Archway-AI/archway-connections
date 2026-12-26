@@ -4,6 +4,10 @@
 
 ## Reviewing sync findings
 
+For a restricted assistant, start a dedicated stdio server with a workspace viewer credential and `CONNECTIONS_MCP_REVIEW_SYNC_ID` set to one sync UUID. The server offers only `connections_explain_retl_sync` for that sync. It exposes no resources and rejects calls to other tools, even if mutation support was enabled in the parent environment. An empty or malformed ID prevents startup.
+
+This setting applies to the MCP process. Keep its credentials, terminal and launcher configuration outside the assistant’s tools. A separate CLI, the full MCP server or a viewer with direct API access may read broader configuration including SQL.
+
 A viewer can use `connections_explain_retl_sync` or `archway-connections retl explain`. Cite `source`, `sync_id` and `as_of` with the finding. On failure the timestamp refers to the failed attempt. Use `previous.as_of` for the last completed counts.
 
 The optional `mapping_draft` shows which standard name and address mappings an operator could remove to minimize profile data. It excludes identity, consent, custom traits and source columns. A null draft means none of these standard targets are mapped. Removing a mapping leaves other copies of the data intact. The draft grants no authority to write, run or send.

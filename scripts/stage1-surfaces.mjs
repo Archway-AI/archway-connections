@@ -61,7 +61,7 @@ export async function verifyDiagnosis({ apiBaseUrl, viewerKey, readbackKey }, id
   }
   const [cli, mcp] = await Promise.all([
     run(env, "cli", ["retl", "explain", "studio", id, "--json"]),
-    readMcp(env, "connections_explain_retl_sync", { sync_id: id }),
+    readMcp({ ...env, CONNECTIONS_MCP_REVIEW_SYNC_ID: id }, "connections_explain_retl_sync", { sync_id: id }),
   ]);
   assert.deepEqual(parse(cli), mcp);
   assert.deepEqual([mcp.current.rows_scanned, mcp.previous.rows_scanned, mcp.change.events_accepted], [101, 100, 2]);

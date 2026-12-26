@@ -117,6 +117,7 @@ it("reviews the exact warehouse snapshot, admits only changes, recovers and roll
   const failedReport = await explain();
   assert.equal(failedReport.json.current, null);
   assert.match(failedReport.json.finding, /failed/i);
+  assert.equal(failedReport.json.source, "retl_syncs.last_run_status");
   assert.equal(failedReport.json.as_of, problem.last_run_at);
   assert.equal(failedReport.json.mapping_draft.base_revision, problem.klaviyo_test_revision);
   assert.equal(failedReport.json.previous.held_by_consent, 3);
