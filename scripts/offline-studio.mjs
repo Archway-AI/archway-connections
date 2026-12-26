@@ -138,6 +138,32 @@ test("offline journal survives a browser restart, same-schema library upgrade an
   await fourth.evaluate(() => globalThis.client.flush());
   assert.equal(receipts.length, 5);
   t.diagnostic("Logout in a sibling tab stopped the older writer before it could retry.");
-  assert.deepEqual(errors, []);
   t.diagnostic("Reset, replacement by a different customer and withdrawal left no stale receipt. The loopback collector received exactly five permitted events.");
+
+  for (const loginFirst of [true, false]) {
+    const previous = await sibling.evaluate(() => {
+      const c = globalThis.client;
+      c.reset();
+      c.setConsent("marketing");
+      const id = c.track("first_session");
+      c.destroy();
+      return id;
+    });
+    await sibling.reload();
+    await sibling.waitForFunction(() => !!globalThis.openClient);
+    const count = receipts.length;
+    const login = await sibling.evaluate(async loginFirst => {
+      await globalThis.openClient(null);
+      const c = globalThis.client;
+      if (!loginFirst) c.setConsent("marketing");
+      const id = c.identify("u", { email: "demo@example.test" });
+      if (loginFirst) await c.flush();
+      return id;
+    }, loginFirst);
+    assert.equal(receipts.length, count);
+    await sibling.evaluate(async () => { globalThis.client.setConsent("marketing"); await globalThis.client.flush(); });
+    assert.deepEqual(receipts.slice(count).map(e => [e.event_id, e.identity.user_id]), [[previous, undefined], [login, "u"]]);
+  }
+  t.diagnostic("Across page reloads, login before or after the consent callback preserved the original anonymous event and its ID.");
+  assert.deepEqual(errors, []);
 });

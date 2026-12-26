@@ -35,6 +35,7 @@ function validEvent(event: WireEvent, instanceId: string, userId: string | undef
 class OfflineClient extends ConnectionsWebClient {
   private readonly storage?: StorageLike;
   private readonly key: string;
+  private readonly openingOwner: string | null;
   private readonly limit: number;
   private readonly entries = new Map<WireEvent, string>();
   private restored = false;
@@ -46,9 +47,11 @@ class OfflineClient extends ConnectionsWebClient {
     this.storage = attempt(() => this.win.localStorage);
     this.key = storageKey + ":queue";
     this.limit = Math.min(opts.maxQueueSize ?? 200, 200);
-    if ((this.state.uid ?? null) !== opts.currentUserId) {
+    // A login can change the live identity before the first consent callback restores the previous page.
+    this.openingOwner = opts.currentUserId;
+    if ((this.state.uid ?? null) !== this.openingOwner) {
       this.reset();
-      this.state.uid = opts.currentUserId ?? undefined;
+      this.state.uid = this.openingOwner ?? undefined;
     }
     const changed = (event?: unknown) => {
       if (!record(event)) return;
@@ -103,10 +106,10 @@ class OfflineClient extends ConnectionsWebClient {
     if (!raw) return;
     const snapshot = raw.length <= MAX_CHARS && attempt(() => JSON.parse(raw) as Snapshot);
     const now = this.now().getTime();
-    if (snapshot && snapshot.version === 1 && snapshot.owner === (this.state.uid ?? null) && Array.isArray(snapshot.entries)) {
+    if (snapshot && snapshot.version === 1 && snapshot.owner === this.openingOwner && Array.isArray(snapshot.entries)) {
       for (const entry of snapshot.entries.slice(-this.limit)) {
         if (!Number.isSafeInteger(entry?.expires) || entry.expires <= now || entry.expires > now + DAY) continue;
-        const encoded = attempt(() => validEvent(entry.event, this.state.id, this.state.uid, consent) && JSON.stringify(entry));
+        const encoded = attempt(() => validEvent(entry.event, this.state.id, this.openingOwner ?? undefined, consent) && JSON.stringify(entry));
         if (encoded) this.entries.set(entry.event, encoded);
       }
     }

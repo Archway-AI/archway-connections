@@ -336,3 +336,42 @@ test("evicting a queued event does not retire an earlier in-flight request", asy
   await sending;
   assert.deepEqual(sent.map(e => e.event_id), [first]);
 });
+
+test("a returning anonymous visitor can log in before or after fresh consent without losing the previous page", async t => {
+  for (const beforeConsent of [true, false]) {
+    const { open, records, sent } = fixture(t);
+    const first = await open();
+    first.setConsent("marketing");
+    const track = first.track("first_session");
+    first.destroy();
+    const second = await open();
+    if (!beforeConsent) second.setConsent("marketing");
+    const login = second.identify("u", { email: "demo@example.test" });
+    if (beforeConsent) {
+      await second.flush();
+      assert.deepEqual(sent, []);
+      second.setConsent("marketing");
+    }
+    assert.doesNotMatch(JSON.stringify([...records]), /demo@example/);
+    await second.flush();
+    assert.deepEqual(sent.map(e => [e.event_id, e.identity.user_id]), [[track, undefined], [login, "u"]]);
+    assert.ok(sent.every(e => e.identity.instance_id === first.getAnonymousId()));
+  }
+});
+
+test("reset or replacement before fresh consent invalidates the anonymous opening session", async t => {
+  for (const replace of [true, false]) {
+    const { open, sent } = fixture(t);
+    const first = await open(null, grants);
+    first.track("first_session");
+    first.destroy();
+    const second = await open();
+    second.identify("u");
+    if (!replace) second.reset();
+    const login = second.identify("new");
+    second.setConsent("analytics");
+    await second.flush();
+    assert.deepEqual(sent.map(e => e.event_id), [login]);
+    assert.notEqual(second.getAnonymousId(), first.getAnonymousId());
+  }
+});
