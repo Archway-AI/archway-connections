@@ -34,6 +34,8 @@ it("binds each warehouse key to one valid customer ID across preview and silent 
   const { t, warehouse, preview, start, run } = await setup(ctx);
   const review = await preview();
   assert.equal(review.status, 200);
+  const overlap = { ...definition.column_mapping, user_id: "scope" };
+  assert.equal((await preview({ ...definition, column_mapping: overlap })).status, 400);
   assert.ok(!review.text.includes("member-1"));
   await warehouse.query("UPDATE profiles SET row_id = 3 - row_id");
   assert.equal((await start(review.json.revision)).status, 409);
@@ -72,10 +74,16 @@ it("uses the customer ID for delivery and preserves a withdrawal when a match be
   assert.equal((await run(id)).status, 409);
   assert.equal((await t.db.select().from(events)).length, 1);
   await warehouse.query("UPDATE profiles SET scope = 'denied' WHERE row_id = 1");
+  await warehouse.query("INSERT INTO profiles VALUES (1, 'member-1', 'new@example.test', 'analytics')");
   assert.equal((await run(id)).status, 409);
   assert.equal((await runWorkerOnce(t.deps)).claimed, 0);
   const queue = await t.db.select({ status: deliveries.status }).from(deliveries);
   assert.deepEqual(queue.map(d => d.status), ["blocked_consent", "blocked_consent"]);
+  const withdrawal = await t.pool.query("SELECT scope FROM consent_withdrawals WHERE person_key = 'uid:member-1'");
+  assert.deepEqual(withdrawal.rows, [{ scope: "denied" }]);
+  await warehouse.query("UPDATE profiles SET row_id = 3, member = 'member-3' WHERE scope = 'analytics'");
   await warehouse.query("UPDATE profiles SET member = 'member-1' WHERE row_id = 1");
-  assert.equal((await run(id)).json.unchanged, 2);
+  const repaired = await run(id);
+  assert.equal(repaired.json.unchanged, 2);
+  assert.equal(repaired.json.queued_for_test, 0);
 });

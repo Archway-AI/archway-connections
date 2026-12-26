@@ -11,7 +11,6 @@ type Refresh = { refresh: () => Promise<void> };
 
 const fieldStyle = "block w-full rounded-ds-sm border border-ds-line bg-ds-card px-3 py-2 text-sm text-ds-foreground";
 const columns = [
-  ["Primary key", "user_id"],
   ["Email column", "email"],
   ["First name column", "first_name"],
   ["Consent column", "consent_scope"],
@@ -33,8 +32,9 @@ export function KlaviyoSetup({ refresh }: Refresh) {
       driver: form.get("driver"),
       connection_ref: "test_warehouse",
       query_sql: form.get("sql"),
-      primary_key_column: form.get("user_id"),
+      primary_key_column: form.get("primary_key"),
       column_mapping: {
+        user_id: form.get("user_id") || undefined,
         email: form.get("email"),
         first_name: form.get("first_name") || undefined,
         consent_scope: form.get("consent_scope"),
@@ -122,7 +122,21 @@ export function KlaviyoSetup({ refresh }: Refresh) {
                 <textarea name="sql" required rows={3} maxLength={16384} className={`${fieldStyle} aui-mono`}
                   defaultValue="SELECT user_id, email, first_name, consent_scope FROM warehouse_profiles" />
               </label>
-              <div className="grid gap-3 text-xs font-medium sm:grid-cols-2 lg:grid-cols-4">
+              <div className="grid gap-3 text-xs font-medium sm:grid-cols-2">
+                <label className="min-w-0 space-y-1">
+                  <span>Primary key</span>
+                  <Input name="primary_key" required defaultValue="user_id" maxLength={128} />
+                </label>
+                <label className="min-w-0 space-y-1">
+                  <span>Klaviyo external ID column</span>
+                  <Input name="user_id" placeholder="Use primary key" maxLength={128} />
+                </label>
+              </div>
+              <p className="text-xs text-ds-muted">
+                The primary key tracks changes to each row. Klaviyo matches customers by external ID.
+                Use a unique, stable value for each. Leave the external ID column blank to use the primary key for both.
+              </p>
+              <div className="grid gap-3 text-xs font-medium sm:grid-cols-3">
                 {columns.map(([label, name]) => (
                   <label className="min-w-0 space-y-1" key={name}>
                     <span>{label}</span>
@@ -131,7 +145,7 @@ export function KlaviyoSetup({ refresh }: Refresh) {
                 ))}
               </div>
               <p className="text-xs text-ds-muted">
-                Use a unique customer ID as the primary key. Only marketing consent qualifies for Klaviyo.
+                Only marketing consent qualifies for Klaviyo.
                 Leave the first name column blank to omit it.
               </p>
               {preview ? (

@@ -545,6 +545,7 @@ export interface RetlSyncRecord {
   readonly connection_ref: string;
   readonly query_sql: string;
   readonly primary_key_column: string;
+  readonly column_mapping?: { readonly user_id?: string };
   readonly event_name: string;
   readonly event_type: string;
   readonly sync_mode: string;

@@ -270,10 +270,20 @@ function projectRow(row: Record<string, unknown>, sync: RetlSyncRow): Omit<Proje
   return { rowKey, identity, traits, properties, consent, effectiveConsentScope, storedIdentity };
 }
 
-export function projectRetlRows(rawRows: Record<string, unknown>[], sync: RetlSyncRow, testOnly: boolean) {
+type SyncState = Map<string, typeof retlSyncState.$inferSelect>;
+
+export function projectRetlRows(rawRows: Record<string, unknown>[], sync: RetlSyncRow, testOnly: boolean, existing?: SyncState) {
+  const matchColumn = sync.columnMapping.user_id ?? sync.primaryKeyColumn;
+  const separateMatch = testOnly && matchColumn !== sync.primaryKeyColumn;
+  const owners = new Map<string, string>();
+  if (separateMatch && existing) {
+    // Only separate matches store a stable fingerprint beside the content hash. A held
+    // row keeps its binding without retaining a raw customer ID in lastIdentity.
+    for (const entry of existing.values()) owners.set(entry.rowHash.split(":")[0]!, entry.rowKey);
+  }
   if (testOnly) {
     const { email, consent_scope, first_name } = sync.columnMapping;
-    const required = [sync.primaryKeyColumn, email, consent_scope, ...(first_name ? [first_name] : [])];
+    const required = [sync.primaryKeyColumn, matchColumn, email, consent_scope, ...(first_name ? [first_name] : [])];
     if (rawRows.some(row => required.some(key => !key || !Object.hasOwn(row, key)))) {
       throw new RetlSafeError("Check the primary key, email, name and consent columns in the model.");
     }
@@ -286,17 +296,32 @@ export function projectRetlRows(rawRows: Record<string, unknown>[], sync: RetlSy
     ));
     rows.forEach((row, i) => {
       if (projected.has(row.rowKey)) throw new RetlSafeError("Reverse ETL query returned duplicate primary key values");
+      let rowHash = hashes[i]!;
       if (testOnly) {
-        const rawId = ownCell(rawRows[offset + i]!, sync.columnMapping.user_id ?? sync.primaryKeyColumn);
+        const rawId = ownCell(rawRows[offset + i]!, matchColumn);
+        const rawKey = ownCell(rawRows[offset + i]!, sync.primaryKeyColumn);
         const identity = Identity.safeParse(row.identity);
-        if (!identity.success || !identity.data.user_id || identity.data.user_id !== String(rawId) ||
-            (typeof rawId === "number" && !Number.isSafeInteger(rawId))) {
+        if (!identity.success || !identity.data.user_id || identity.data.user_id !== String(rawId) || row.rowKey !== String(rawKey) ||
+            [rawId, rawKey].some(value => typeof value === "boolean" || (typeof value === "number" && !Number.isSafeInteger(value)))) {
           throw new RetlSafeError("Use a stable customer ID that is valid as a Klaviyo external ID.");
         }
+        if (separateMatch) {
+          const fingerprint = sha256(canonicalJson([sync.workspaceId, sync.name, identity.data.user_id]));
+          const owner = owners.get(fingerprint);
+          const previous = existing?.get(row.rowKey);
+          if ((owner && owner !== row.rowKey) || (previous && !previous.rowHash.startsWith(fingerprint + ":"))) {
+            throw new RetlSafeError("Each warehouse key must match one unique, stable Klaviyo external ID.");
+          }
+          owners.set(fingerprint, row.rowKey);
+          rowHash = fingerprint + ":" + rowHash;
+        }
         // Hash the complete row for change detection, but never let a bad profile field reject a withdrawal.
-        if (row.effectiveConsentScope !== "marketing") row.traits = {};
+        if (row.effectiveConsentScope !== "marketing") {
+          row.traits = {};
+          row.storedIdentity = {};
+        }
       }
-      projected.set(row.rowKey, { ...row, rowHash: hashes[i]! });
+      projected.set(row.rowKey, { ...row, rowHash });
     });
   }
   return projected;
@@ -447,10 +472,37 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
 
     if (!dryRun) await assertAndRenewLease(deps, activeSync.id, leaseToken!);
 
-    const projected = projectRetlRows(rawRows, activeSync, testOnly);
-
     const existingRows = await deps.db.select().from(retlSyncState).where(eq(retlSyncState.syncId, activeSync.id));
     const existing = new Map(existingRows.map((r) => [r.rowKey, r]));
+    let projected: Map<string, ProjectedRow>;
+    let projectionError: RetlSafeError | undefined;
+    try {
+      projected = projectRetlRows(rawRows, activeSync, testOnly, existing);
+    } catch (error) {
+      if (!testOnly || dryRun || !(error instanceof RetlSafeError)) throw error;
+      // Never redirect a pending withdrawal to a new identity. Process only known
+      // grants through the ordinary consent gate, then report the rejected snapshot.
+      const { primaryKeyColumn, columnMapping } = activeSync;
+      const withdrawals = new Map<string, Record<string, unknown>>();
+      for (const raw of rawRows) {
+        const key = asString(ownCell(raw, primaryKeyColumn));
+        if (!key) continue;
+        const prior = existing.get(key);
+        if (prior?.lastConsentScope !== "marketing" || !prior.lastIdentity.user_id) continue;
+        const scopeColumn = columnMapping.consent_scope;
+        if (!scopeColumn || !Object.hasOwn(raw, scopeColumn) || asString(raw[scopeColumn])?.toLowerCase() === "marketing") continue;
+        const earlier = withdrawals.get(key);
+        if (earlier) {
+          const oldScope = asString(earlier[scopeColumn])?.toLowerCase();
+          const newScope = asString(raw[scopeColumn])?.toLowerCase();
+          if (oldScope === "denied" || newScope === "analytics") continue;
+        }
+        withdrawals.set(key, { ...raw, [columnMapping.user_id ?? primaryKeyColumn]: prior.lastIdentity.user_id });
+      }
+      if (!withdrawals.size) throw error;
+      projected = projectRetlRows([...withdrawals.values()], activeSync, true, existing);
+      projectionError = error;
+    }
 
     type Change =
       | { kind: "added" | "updated"; row: ProjectedRow; version: number; stated: boolean; event: Record<string, unknown> }
@@ -694,6 +746,7 @@ export async function runRetlSync(deps: Deps, syncId: string, opts: RetlRunOptio
       eventsRejected += chunkRejected + chunk.rejected;
     }
 
+    if (projectionError) throw projectionError;
     const summary: RetlRunSummaryRecord = {
       dry_run: false,
       rows_scanned: projected.size,

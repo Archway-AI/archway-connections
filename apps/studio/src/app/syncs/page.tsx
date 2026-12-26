@@ -140,6 +140,9 @@ export default function SyncsPage() {
                           <p className="text-xs text-ds-muted">
                             Emits <span className="aui-mono text-ds-foreground">{sync.event_name}</span>{" "}
                             · PK <span className="aui-mono text-ds-foreground">{sync.primary_key_column}</span>{" "}
+                            {sync.klaviyo_test_revision && (
+                              <>· Klaviyo external ID <span className="aui-mono text-ds-foreground">{sync.column_mapping?.user_id ?? sync.primary_key_column}</span>{" "}</>
+                            )}
                             ·{" "}
                             {sync.schedule_minutes
                               ? `Every ${formatCount(sync.schedule_minutes)} min`

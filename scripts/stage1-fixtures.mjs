@@ -132,7 +132,9 @@ async function startStudio(cleanup, env, port) {
 async function warehouseFixture(cleanup) {
   const db = await createTestDb();
   cleanup.defer(() => db.drop());
-  await db.runtimePool.query("create table warehouse_profiles (user_id text primary key, email text, first_name text, consent_scope text)");
+  await db.runtimePool.query(`create table warehouse_profiles (
+    user_id text unique, email text, first_name text, consent_scope text, row_id int generated always as identity primary key
+  )`);
   await db.runtimePool.query(
     "insert into warehouse_profiles select 'wh-'||i, 'profile'||i||'@example.test', 'Initial', 'marketing' from generate_series(1,100) i",
   );

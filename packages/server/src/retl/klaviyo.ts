@@ -16,9 +16,14 @@ const definition = z.strictObject({
   connection_ref: z.literal("test_warehouse"),
   query_sql: z.string().trim().min(1).max(16_384),
   primary_key_column: RetlColumnName,
-  column_mapping: z.strictObject({ email: RetlColumnName, first_name: RetlColumnName.optional(), consent_scope: RetlColumnName }),
+  column_mapping: z.strictObject({
+    user_id: RetlColumnName.optional(), email: RetlColumnName,
+    first_name: RetlColumnName.optional(), consent_scope: RetlColumnName,
+  }),
   schedule_minutes: z.number().int().min(1).max(10_080).nullable(),
-});
+}).refine(({ primary_key_column, column_mapping }) =>
+  column_mapping.consent_scope !== primary_key_column && column_mapping.consent_scope !== column_mapping.user_id,
+"Keep consent separate from the row key and customer ID.");
 const revision = z.string().regex(/^[a-f0-9]{64}$/);
 export const KlaviyoSyncAction = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("preview"), definition }),
@@ -90,7 +95,7 @@ export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: 
   const marketing = projected.filter(r => r.effectiveConsentScope === "marketing").length;
   const receipt = {
     rows: projected.length, marketing, held: projected.length - marketing,
-    revision: sha256Hex(canonicalJson([workspaceId, d, projected.map(r => r.rowHash).sort()])),
+    revision: sha256Hex(canonicalJson([workspaceId, d, projected.map(r => canonicalJson([r.rowKey, r.rowHash])).sort()])),
   };
   if (input.action === "preview") return receipt;
   if (receipt.revision !== input.revision) throw new RetlSafeError("The model or rows changed. Preview profiles again.");

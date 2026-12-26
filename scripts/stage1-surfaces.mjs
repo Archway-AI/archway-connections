@@ -73,9 +73,11 @@ function verifySettings({ sources, destinations, retlSyncs }, phase) {
     assert.ok(sync?.driver === driver && sync.enabled === false && sync.scheduleMinutes === schedule,
       "Unexpected Warehouse schedule or activation");
     assert.ok(sync.eventType === "identify" && sync.syncMode === "upsert" && sync.defaultConsentScope === "unknown");
-    assert.ok(sync.querySql === "SELECT user_id, email, first_name, consent_scope FROM warehouse_profiles");
-    assert.ok(sync.primaryKeyColumn === "user_id" && isDeepStrictEqual(sync.columnMapping,
-      { email: "email", first_name: "first_name", consent_scope: "consent_scope" }));
+    const columns = "user_id, email, first_name, consent_scope FROM warehouse_profiles";
+    const distinct = driver === "postgres";
+    assert.equal(sync.querySql, (distinct ? "SELECT row_id, " : "SELECT ") + columns);
+    assert.ok(sync.primaryKeyColumn === (distinct ? "row_id" : "user_id") && isDeepStrictEqual(sync.columnMapping,
+      { ...(distinct && { user_id: "user_id" }), email: "email", first_name: "first_name", consent_scope: "consent_scope" }));
     const route = destinations.find(d => isDeepStrictEqual(d.eventFilter.sourceNames, ["retl:" + name]));
     assert.ok(route?.type === "klaviyo" && route.enabled === false && isDeepStrictEqual(route.eventFilter.include, ["identify"]),
       "Expected a paused Klaviyo profile route for each warehouse");

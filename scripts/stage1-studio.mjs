@@ -447,6 +447,9 @@ async function warehouse(t, page, fixture, web) {
   await page.locator('a[href="/syncs"]:visible').first().click();
   await click(page, "New Klaviyo sync");
   await page.getByRole("combobox", { name: "Schedule" }).selectOption("15");
+  await page.getByLabel("Model SQL").fill("SELECT row_id, user_id, email, first_name, consent_scope FROM warehouse_profiles");
+  await page.getByLabel("Primary key", { exact: true }).fill("row_id");
+  await page.getByLabel("Klaviyo external ID column").fill("user_id");
   await sync("Preview profiles", "preview");
   await visible(page, "100 rows · 100 marketing · 0 held by consent");
   await screenshot(page, "06-warehouse-preview");
@@ -457,10 +460,14 @@ async function warehouse(t, page, fixture, web) {
   const started = await sync("Start with silent baseline", "start");
   await visible(page, "Silent baseline saved.");
   await page.reload();
+  await visible(page, "PK row_id · Klaviyo external ID user_id");
   const stateCount = async () => Number((await db.pool.query(
     "select count(*) from retl_sync_state where sync_id = $1", [started.id],
   )).rows[0].count);
   assert.equal(await stateCount(), 100);
+  const keys = await db.pool.query("select row_key from retl_sync_state where sync_id = $1", [started.id]);
+  assert.ok(keys.rows.every(row => /^\d+$/.test(row.row_key)));
+  t.diagnostic("Studio reopened the row_id checkpoint key and user_id customer match. All 100 baseline keys were numeric.");
   const same = await sync("Run changes", "run");
   assert.equal(same.unchanged, 100);
   assert.equal(same.events_emitted, 0);
@@ -531,10 +538,20 @@ async function warehouse(t, page, fixture, web) {
   assert.equal(scheduled.results[0].held_by_consent, 3);
   assert.equal(scheduled.results[0].events_rejected, 0);
   t.diagnostic("All three non-marketing decisions applied despite invalid names. No pending profile reached the receiver.");
+  // Leave a worker lease behind without a process to release it.
+  const until = new Date(deps.now().getTime() + 5 * 60_000);
+  await db.pool.query("update retl_syncs set running_token = $1, running_until = $2 where id = $3",
+    [randomUUID(), until, started.id]);
+  await page.reload();
+  await click(page, "Pause sync");
+  await sync("Confirm pause", "pause", 409);
+  advance(5);
+  await page.clock.setSystemTime(deps.now());
   await page.reload();
   await click(page, "Pause sync");
   await sync("Confirm pause", "pause");
   await visible(page, "Paused. Production routing is unchanged.");
+  t.diagnostic("An active worker lease blocked pause. After expiry Studio paused the sync without an extra run.");
   await change("update warehouse_profiles set first_name = 'After pause' where user_id = 'wh-101'");
   advance(16);
   await page.clock.setSystemTime(deps.now());
