@@ -400,9 +400,26 @@ export function createDb(connectionString: string, options: { max?: number } = {
 
 export const MIGRATIONS_DIR = new URL("../../migrations", import.meta.url).pathname;
 
+/**
+ * Drizzle applies only what is newer than the newest migration applied, and it says nothing about an older one that never ran. This stops the start instead, before anything is applied.
+ * A migration is known by its time in the journal, as Drizzle knows it, so two migrations with one time count as one.
+ */
+async function assertNoneSkipped(db: Db, migrationsFolder: string): Promise<void> {
+  const table = await db.execute<{ found: boolean }>(sql`SELECT to_regclass('drizzle.__drizzle_migrations') IS NOT NULL AS found`);
+  if (!table.rows[0]!.found) return;
+  const applied = new Set((await db.execute<{ at: string }>(sql`SELECT created_at AS at FROM drizzle.__drizzle_migrations`)).rows.map((r) => Number(r.at)));
+  const newest = Math.max(...applied);
+  const { entries } = JSON.parse(readFileSync(`${migrationsFolder}/meta/_journal.json`, "utf8")) as { entries: { tag: string; when: number }[] };
+  const skipped = entries.filter((e) => e.when < newest && !applied.has(e.when)).map((e) => e.tag);
+  if (skipped.length > 0) throw new Error(`these migrations are older than the newest one applied and never ran: ${skipped.join(", ")}. A build without them ran on this database first.`);
+}
+
 /** Applies core Connections migrations (routing, rETL, order trace, and always-on privacy tombstones — zero CDP tables). */
-export async function runMigrations(db: Db): Promise<void> {
-  await runWithSystemScope(() => migrate(db, { migrationsFolder: MIGRATIONS_DIR }));
+export async function runMigrations(db: Db, migrationsFolder = MIGRATIONS_DIR): Promise<void> {
+  await runWithSystemScope(async () => {
+    await assertNoneSkipped(db, migrationsFolder);
+    await migrate(db, { migrationsFolder });
+  });
 }
 
 /** Applies optional CDP, Unified JourneyEngine, and Bell Inbox DDL idempotently on top of an existing Connections DB. */

@@ -264,10 +264,10 @@ describe("a signed post of the engine that is rejected or ignored", () => {
   });
 
   it("a step that maps a stale body and does not guard the mapper answers 500: the test notices", async () => {
-    h.t.deps.attributionBreak = "unguarded";
+    h.t.deps.attributionVariant = "unguarded";
     try {
       const r = await a.post("orders/paid", a.order("re7", attrs("marketing", { cid: V }), { processed_at: stale, line_items: [throwing] }));
       assert.equal(r.status, 500);
-    } finally { h.t.deps.attributionBreak = undefined; }
+    } finally { h.t.deps.attributionVariant = undefined; }
   });
 });

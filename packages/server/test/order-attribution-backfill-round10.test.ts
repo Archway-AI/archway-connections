@@ -7,9 +7,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { after, before, beforeEach, describe, it } from "node:test";
+import { legacyPhonePersonKeys } from "@archwayai/connections-spec";
 import { sql } from "drizzle-orm";
 import { runWithSystemScope } from "../src/db/client.ts";
-import { erasePerson } from "../src/lifecycle.ts";
+import { erasePerson, erasureHashOf } from "../src/lifecycle.ts";
 import { ANALYTICS, api, attrs, DENIED, MARKETING, reset, startAttribution } from "./attribution-harness.ts";
 
 let h: Awaited<ReturnType<typeof startAttribution>>;
@@ -159,7 +160,11 @@ describe("P3: the backfill links the order of an old group event to the email an
     const old = group({ email: " Mixed.Case+tag@Example.ORG ", phone: "+44 (0)20 7946 0958" });
     await reset(h.t);
     await old();
-    const live = await links();
+    // The live step also links the hash of the phone behind "00" (`legacyPhonePersonKeys`). The backfill holds the digits as written, which every erasure of the phone looks for.
+    const [prefixed] = legacyPhonePersonKeys("+44 (0)20 7946 0958").map(erasureHashOf);
+    const all = await links();
+    const live = all.filter((l) => !l.endsWith(prefixed!));
+    assert.equal(live.length, all.length - 1);
     assert.ok(live.length >= 2, "the live step links the order to the email and the phone");
     await reapplyMigration();
     assert.deepEqual(await links(), live);

@@ -32,7 +32,7 @@ export function idText(value: unknown): string | undefined {
  */
 export const readableTime = (v: unknown): v is string => typeof v === "string" && Touch.shape.at.safeParse(v).success && !Number.isNaN(Date.parse(v));
 
-/** Switches for the tests only: the reading before a number was known by every text that a reader can make of it. The entry points of the step set it from `attributionBreak` on every call. */
+/** Switches for the tests only: the reading before a number was known by every text that a reader can make of it. The entry points of the step set it from `attributionVariant` on every call. */
 export const testReading = { oneForm: false };
 
 /**

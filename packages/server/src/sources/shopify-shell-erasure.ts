@@ -5,10 +5,11 @@ import { runWithSystemScope, runWithWorkspaceScope } from "../db/client.ts";
 import type { Deps } from "../deps.ts";
 import { inTransaction, nowOf } from "../deps.ts";
 import { shopifyErasures, shopifyOrderBodies, shopifyShops } from "../db/schema.ts";
-import { discoverBuyerPersonKeysForOrders, eraseAnonymousVisits, eraseBrowserVisits, eraseOrders, erasePerson, eraseWorkspace, linkedOrderIds, sweepLateCheckoutEvents, type EraseOrdersDiscovered, type ErasureScope, type WarehouseEventTarget } from "../lifecycle.ts";
+import { discoverBuyerPersonKeysForOrders, eraseAnonymousVisits, eraseBrowserVisits, eraseOrders, erasePerson, eraseWorkspace, erasureGuardsForKeys, linkedOrderIds, sweepLateCheckoutEvents, type EraseOrdersDiscovered, type ErasureScope, type WarehouseEventTarget } from "../lifecycle.ts";
+import { anchorsOfEvents, forgetRefused } from "../order-attribution.ts";
 import { ERASURE_SWEEP_DELAY_MS } from "../worker.ts";
-import type { PersonSubject } from "@archwayai/connections-spec";
-import { errorFacts } from "../safe-error.ts";
+import { personKeysOf, type PersonSubject } from "@archwayai/connections-spec";
+import { errorFacts, retryDeadlock } from "../safe-error.ts";
 import { seal, unseal } from "../secrets.ts";
 
 const LEASE_MS = 15 * 60_000;
@@ -222,6 +223,12 @@ async function erase(deps: Deps, job: Claimed): Promise<void> {
     for (const sink of deps.erasureSinks ?? []) {
       await sink.erase({ workspaceId: job.workspaceId, personKeys, eventIds, orderIds: swept, ...(receivedBefore ? { receivedBefore } : {}), keepOtherPeople: true });
     }
+    // An order whose attribution was being written while the first pass ran could not see the redaction, and the first pass could not see it. A browser's key only says where to look: it is not erased, so another
+    // buyer of the browser keeps her orders.
+    await retryDeadlock(deps, () => inTransaction(deps, (tx) => forgetRefused(tx, job.workspaceId, {
+      refuse: anchorsOfEvents(swept.map((orderId) => ({ eventId: "", orderId }))),
+      keys: erasureGuardsForKeys(job.workspaceId, [...personKeysOf(subject), ...personKeys]).tombstoneHashes,
+    })));
     return;
   }
   const priorScope = openScope(deps, job.scopeSealed);

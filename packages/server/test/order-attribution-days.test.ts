@@ -59,7 +59,7 @@ describe("a link that a later message states again is kept while that message is
   });
 
   it("a link that keeps the day of its first statement loses the denial (a switch of the tests)", async () => {
-    h.t.deps.attributionBreak = "oneday";
+    h.t.deps.attributionVariant = "oneday";
     try {
       await pageView(0, "browser_day_07");
       await pageView(89, "browser_day_08");
@@ -68,6 +68,6 @@ describe("a link that a later message states again is kept while that message is
       await a.post("orders/paid", { id: "o5", currency: "USD", totalMinor: "4250", processed_at: at(91, "11:00"), note_attributes: attrs("marketing", { cid: "v1" }) });
       await a.track({ event_id: "denial_day_02", event_name: "consent_updated", occurred_at: at(91, "11:30"), sent_at: at(91, "11:30"), identity: { instance_id: "v2" }, consent: { scope: "denied" } });
       assert.equal((await a.read()).length, 1, "the order is readable: the break is noticed");
-    } finally { h.t.deps.attributionBreak = undefined; }
+    } finally { h.t.deps.attributionVariant = undefined; }
   });
 });
