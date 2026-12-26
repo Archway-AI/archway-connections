@@ -4,7 +4,8 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { chQuery, chRows, clickhouseAdapter } from "@archwayai/connections-destinations";
+import { batchToken, chQuery, chRows, clickhouseAdapter, rowVersion } from "@archwayai/connections-destinations";
+import type { EventsRow } from "@archwayai/connections-destinations";
 import { createTestClickHouse, SKIP_MESSAGE } from "@archwayai/connections-destinations/clickhouse/testing";
 import { backfillEvents } from "../src/sinks/backfill.ts";
 import { drain } from "../src/worker.ts";
@@ -174,4 +175,56 @@ test("a partial or invalid confirmation never authorizes insertion and a late wi
   });
   assert.equal(result.skippedConsent, 2);
   assert.deepEqual(inserts.map(line => JSON.parse(line).event_id), ["fixture_second"]);
+});
+
+test("a newer event from a second source survives a bounded replay with the same event ID and trust", async t => {
+  const ch = await createTestClickHouse();
+  if (!ch) return t.skip(SKIP_MESSAGE);
+  t.after(() => ch.drop());
+  let now = new Date("2026-12-07T10:00:00Z");
+  const app = await createTestApp({ now: () => now });
+  t.after(() => app.drop());
+  const { workspaceId, writeKey, slug } = await seedWorkspace(app, { scope: "analytics" });
+  const other = await app.call("POST", `/admin/v1/workspaces/${slug}/sources`, {
+    admin: true, body: { kind: "http", name: "second", default_consent_scope: "analytics" },
+  });
+  assert.equal(other.status, 201);
+  const track = async (key: string) => {
+    const response = await app.call("POST", "/v1/track", {
+      key, body: evt({ event_id: "two_sources", occurred_at: now.toISOString(), consent: { scope: "analytics" } }),
+    });
+    assert.equal(response.status, 202);
+  };
+  const inserts: { token: string; row: EventsRow }[] = [];
+  const target = { ...ch.target, fetch: (async (input, init) => {
+    const token = new URL(String(input)).searchParams.get("insert_deduplication_token");
+    if (token) inserts.push({ token, row: JSON.parse(String(init?.body)) });
+    return fetch(input, init);
+  }) as typeof fetch };
+  const bounded = { workspaceId, maxRows: 2 };
+  await track(writeKey);
+  assert.equal((await backfillEvents(app.runtimeDb, target, bounded)).sent, 1);
+
+  const second = new Date("2026-12-07T11:00:00Z");
+  now = second;
+  await track(other.json.write_key);
+  const replay = await backfillEvents(app.runtimeDb, target, bounded);
+  assert.deepEqual([replay.sent, replay.skippedConfirmed], [1, 1]);
+  const [older, newer] = inserts;
+  assert.ok(older && newer);
+  assert.equal(newer.row.trust, older.row.trust);
+  const version = rowVersion(older.row.trust, second);
+  assert.equal(newer.row.version, version);
+  assert.deepEqual(await chRows(target, "SELECT event_id, version FROM events FINAL"), [["two_sources", String(version)]]);
+  assert.notEqual(newer.token, older.token);
+  assert.equal((await backfillEvents(app.runtimeDb, target, bounded)).skippedConfirmed, 2);
+
+  now = new Date("2026-12-08T10:00:00Z");
+  await backfillEvents(app.runtimeDb, target, { ...bounded, from: second, resendConfirmed: true });
+  assert.equal(inserts[2]!.row.version, version);
+  assert.equal(inserts[2]!.token, newer.token);
+  assert.equal((await chRows(target, "SELECT count() FROM events WHERE version = " + version))[0]![0], "1");
+  await backfillEvents(app.runtimeDb, target, { workspaceId, from: second });
+  assert.equal(inserts[3]!.token, batchToken([newer.row]));
+  t.diagnostic("ClickHouse FINAL returned the second source's version. A later retry kept its stored timestamp and token. Unbounded replay kept its existing token.");
 });

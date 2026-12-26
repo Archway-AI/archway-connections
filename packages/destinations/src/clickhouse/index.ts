@@ -13,7 +13,7 @@
 // Test mode is a dry run: this destination has no sandbox, and a test destination would write into the live table.
 import { createHash } from "node:crypto";
 import { classifyByStatus, failAll, httpError, okAll, redactUrl, request } from "@archwayai/connections-sdk";
-import type { DeliveryError, DestinationAdapter, MappedItem, SendResult } from "@archwayai/connections-sdk";
+import type { DeliveryError, DestinationAdapter, MappedItem, SendContext, SendResult } from "@archwayai/connections-sdk";
 import { chAuthHeaders, insertSettings } from "./client.ts";
 import { clickhouseConfig, mapClickHouse } from "./map.ts";
 import type { ClickHouseConfig, EventsRow } from "./map.ts";
@@ -26,13 +26,21 @@ export type { ClickHouseConfig, EventsRow } from "./map.ts";
 /**
  * The deduplication token of a batch: a hash of its sorted `workspace_id:event_id:trust` triples.
  * The adapter contract gives a send() no claimed-batch id, and a worker maps again on a retry, so the id could not be stable anyway. A content hash is stronger:
- * the same events at the same trust always give the same token, whichever worker, retry or backfill run sends them, and a batch with any other event gets another token.
+ * the same events at the same trust always give the same token for live delivery and unbounded backfill.
  * The workspace is in the hash because two workspaces can share an event id (`purchase_1001`) and write to one table: without it the second insert would be dropped as a repeat, with a 200.
  * Trust is in the hash so that the verified server copy of an order, which shares the browser copy's `event_id`, is not dropped as a repeat of the browser's insert.
  */
 export function batchToken(rows: { workspace_id: string; event_id: string; trust: number }[]): string {
   const lines = rows.map((r) => `${r.workspace_id}:${r.event_id}:${r.trust}`).sort();
   return createHash("sha256").update(lines.join("\n")).digest("hex");
+}
+
+// Bounded backfill may remove confirmed rows from a page. Two sources can share
+// both event ID and trust, so a remaining newer version needs its own token.
+// Only stored timestamps survive remapping. Live retry timestamps can change.
+function backfillToken(rows: EventsRow[]): string {
+  const lines = rows.map(row => JSON.stringify([row.workspace_id, row.event_id, row.trust, row.version])).sort();
+  return createHash("sha256").update("clickhouse-backfill-v1\n").update(lines.join("\n")).digest("hex");
 }
 
 /** ClickHouse ends its message with `(ERROR_NAME) (version ...)`. The last such name is taken, so a quoted row cannot pose as one. */
@@ -65,10 +73,12 @@ export function clickhouseUrlProblem(url: string, env: Record<string, string | u
   return allowed.includes(origin) ? undefined : `ClickHouse url ${origin} is not allowed: use the CLICKHOUSE_URL server, or list its origin in CONNECTIONS_CLICKHOUSE_ALLOWED_ORIGINS`;
 }
 
-async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<ClickHouseConfig>["send"]>[1]): Promise<SendResult> {
+type ClickHouseSendContext = SendContext<ClickHouseConfig> & { versionedBackfill?: boolean };
+
+async function send(items: MappedItem[], ctx: ClickHouseSendContext): Promise<SendResult> {
   if (items.length === 0) return { http: [], outcomes: [] };
   const rows = items.map((i) => i.item as EventsRow);
-  const token = batchToken(rows);
+  const token = ctx.versionedBackfill ? backfillToken(rows) : batchToken(rows);
   const base = resolveUrl(ctx.config);
   const summary = { database: ctx.config.database, table: ctx.config.table, rows: rows.length, token };
   if (ctx.testMode) return { dryRun: true, http: [{ method: "POST", url: base ? redactUrl(base) : "clickhouse/", durationMs: 0, request: summary }], outcomes: okAll(items.length) };
@@ -99,7 +109,7 @@ async function send(items: MappedItem[], ctx: Parameters<DestinationAdapter<Clic
   return { http: [res.record], outcomes: failAll(items.length, error) };
 }
 
-export const clickhouseAdapter: DestinationAdapter<ClickHouseConfig> = {
+export const clickhouseAdapter: DestinationAdapter<ClickHouseConfig> & { send: typeof send } = {
   type: "clickhouse",
   label: "ClickHouse",
   category: "analytics",

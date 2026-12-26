@@ -229,7 +229,9 @@ async function runBackfill(db: Db, ch: ClickHouseTarget, o: BackfillOptions): Pr
     } else if (items.length > 0) {
       result.attemptedRows += items.length;
       if (through) o.log?.({ msg: "backfill attempt", rows: items.length, attemptedRows: result.attemptedRows, resume: checkpoint(through, lastId) });
-      const sent = await clickhouseAdapter.send(items, { config, credentials, testMode: false, fetch: ch.fetch ?? fetch, now: new Date() });
+      const sent = await clickhouseAdapter.send(items, {
+        config, credentials, testMode: false, fetch: ch.fetch ?? fetch, now: new Date(), versionedBackfill: bounded,
+      });
       const failed = sent.outcomes.find((x) => !x.ok);
       if (failed && !failed.ok) throw new Error(`backfill stopped after ${result.sent} rows; re-run to continue: ${failed.error.message}`);
       // Post-send erasure reconciliation: if any person in this batch was erased concurrently while the HTTP insert was in flight,
