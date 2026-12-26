@@ -1,27 +1,15 @@
 // Separate operator command. The browser never receives credentials or sends provider traffic.
 import { readFile, writeFile } from "node:fs/promises";
-import { isDeepStrictEqual } from "node:util";
+import { completeRehearsal } from "./stage1-proof.mjs";
 import { klaviyoAdapter } from "@archwayai/connections-destinations";
 import { verifyReadback, verifyTarget } from "./stage1-readback.mjs";
-
-// [profiles, events, confirmed absent] for each independent GET in the browser run.
-const expected = [
-  [0, 0, 2], [1, 0, 1], [1, 1, 1], [1, 1, 1], [1, 2, 1], [1, 2, 1], [1, 2, 1],
-  [0, 0, 100], [2, 0, 2], [2, 0, 2], [2, 0, 2], [2, 0, 2], [4, 2, 3], [0, 0, 99],
-];
-
-function complete(rows) {
-  return Array.isArray(rows) && rows.length === expected.length &&
-    rows.every((row, i) => row && typeof row.step === "string" && row.step.trim() && Object.keys(row).length === 4 &&
-      isDeepStrictEqual([row.profiles, row.events, row.confirmedAbsent], expected[i]));
-}
 
 // Only the timestamp and namespace come from the file. Never replay captured payloads.
 function projection(proof, mode) {
   const run = proof?.run;
   const match = typeof run === "string" && /^([1-9]\d{12})-([a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/.exec(run);
   if (!match || Object.keys(proof).length !== 4 || proof.transport !== "loopback-http" ||
-      proof.liveProvider !== false || !complete(proof.checkpoints)) {
+      proof.liveProvider !== false || !completeRehearsal(proof.checkpoints, mode)) {
     throw new Error("Invalid Stage 1 proof");
   }
   const ms = Number(match[1]);

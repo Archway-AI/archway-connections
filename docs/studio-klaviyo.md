@@ -81,7 +81,7 @@ check_klaviyo() {
 check_klaviyo --target
 ```
 
-**The following command writes to Klaviyo.** Use it once with a successful rehearsal completed within 15 minutes. The command checks that the run’s synthetic identities are absent. It then claims that proof file before sending. Keep the original file and its `.send-claimed` companion together.
+**The following command writes to Klaviyo.** Use it once with a successful rehearsal completed within 15 minutes. The command checks all 15 browser checkpoints, including the withdrawal after a key change, and confirms the run’s synthetic identities are absent. Older 14-checkpoint files support readback only. It then claims that proof file before sending. Keep the original file and its `.send-claimed` companion together.
 
 ```sh
 check_klaviyo --send-test "$STUDIO_EVIDENCE_DIR/readback.json"

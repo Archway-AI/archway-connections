@@ -8,6 +8,7 @@ import { createStorefront } from "./stage1-pixel.mjs";
 import { runDueRetlSyncs } from "../packages/server/src/retl/scheduler.ts";
 import { startFixture } from "./stage1-fixtures.mjs";
 import { verifySurfaces } from "./stage1-surfaces.mjs";
+import { completeRehearsal } from "./stage1-proof.mjs";
 
 const tools = createRequire(resolve(process.env.PLAYWRIGHT_DIR ?? ".", "package.json"));
 const { chromium, firefox } = tools("playwright-core");
@@ -86,6 +87,7 @@ test("Stage 1 in Studio", { timeout: 240_000 }, async t => {
     const websiteProfile = await website(t, page, browser, source, fixture);
     await warehouse(t, page, fixture, websiteProfile);
     await verifySurfaces(fixture, "paused");
+    assert.ok(completeRehearsal(fixture.vendor.checkpoints), "The receiver checks must match the qualification command");
     t.diagnostic("Owner API, built CLI and MCP stdio agreed with Studio on both paused syncs and their schedules.");
     assert.deepEqual(errors, []);
     if (output) await writeReceipts(fixture.vendor);

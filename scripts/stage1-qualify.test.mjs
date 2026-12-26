@@ -4,16 +4,12 @@ import { mkdtempDisposable } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { expectedCheckpoints } from "./stage1-proof.mjs";
 import { qualify } from "./stage1-qualify.mjs";
 import { startReceiver } from "./stage1-receiver.mjs";
 
 function completedRun() {
-  const checkpoints = [
-    [0, 0, 2], [1, 0, 1], [1, 1, 1], [1, 1, 1], [1, 2, 1], [1, 2, 1], [1, 2, 1],
-    [0, 0, 100], [2, 0, 2], [2, 0, 2], [2, 0, 2], [2, 0, 2], [4, 2, 3], [0, 0, 99],
-  ].map(([profiles, events, confirmedAbsent], i) => ({ step: "Check " + i, profiles, events, confirmedAbsent }));
-  checkpoints[12].step = "Both warehouse schedules paused";
-  checkpoints[13].step = "Other baseline rows still absent";
+  const checkpoints = expectedCheckpoints();
   return { transport: "loopback-http", liveProvider: false, run: Date.now() + "-" + randomUUID(), checkpoints };
 }
 
@@ -56,6 +52,8 @@ test("a fresh synthetic namespace supports one send and repeatable GET-only reco
   for (let i = 0; i < 2; i++) {
     assert.deepEqual(await qualify({ ...target, mode: "readback", proof }), { profiles: 4, events: 2 });
   }
+  const legacy = { ...proof, checkpoints: proof.checkpoints.toSpliced(11, 1) };
+  assert.deepEqual(await qualify({ ...target, mode: "readback", proof: legacy }), { profiles: 4, events: 2 });
   await assert.rejects(qualify({ ...target, mode: "send-test", proof }));
   assert.equal(writes.length, 8);
 });
@@ -90,6 +88,9 @@ test("invalid, incomplete or stale runs cannot reach the target", async () => {
     proof => proof.checkpoints.pop(),
     proof => proof.checkpoints[3].events++,
     proof => proof.checkpoints[7].profiles++,
+    proof => proof.checkpoints.splice(11, 1),
+    proof => proof.checkpoints[11].step = "Other check",
+    proof => proof.checkpoints[11].confirmedAbsent--,
     proof => proof.checkpoints[12].profiles--,
     proof => proof.payload = "unexpected",
   ]) {
