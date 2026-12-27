@@ -1,6 +1,7 @@
 import { createHash, createHmac } from "node:crypto";
 import { klaviyoAdapter } from "@archwayai/connections-destinations";
 import { createPinnedFetch, isBlockedHostname, readBoundedText, resolvePublicDns } from "@archwayai/connections-sdk";
+import { z } from "zod";
 import { resolveShadowFence, sendShadowSinkSummary } from "../shadow-fence.ts";
 import type { ShadowFenceConfig } from "../shadow-fence.ts";
 
@@ -137,6 +138,87 @@ export function validCohortMember(destination: CohortDestination, member: Cohort
   return true;
 }
 
+async function cohortTransport(target: string, input: Pick<Input, "transport" | "loopbackOrigin">, signal: AbortSignal) {
+  const url = new URL(target);
+  if (input.transport) return { url, transport: input.transport };
+  if (input.loopbackOrigin) {
+    validateLoopback(input.loopbackOrigin);
+    const loop = new URL(input.loopbackOrigin);
+    loop.pathname = url.pathname;
+    loop.search = url.search;
+    return { url: loop, transport: fetch };
+  }
+  signal.throwIfAborted();
+  const aborted = Promise.withResolvers<never>();
+  const onAbort = () => aborted.reject(signal.reason);
+  signal.addEventListener("abort", onAbort, { once: true });
+  const resolution = await Promise.race([resolvePublicDns(url.hostname), aborted.promise])
+    .finally(() => signal.removeEventListener("abort", onAbort));
+  if (!resolution.ok) throw new Error();
+  return { url, transport: createPinnedFetch(url.hostname, resolution.addresses) };
+}
+
+function klaviyoList({ config, credentials }: Pick<Input, "config" | "credentials">) {
+  return {
+    target: `https://a.klaviyo.com/api/lists/${id(config, "list_id")}/relationships/profiles`,
+    headers: {
+      authorization: `Klaviyo-API-Key ${required(credentials, "token")}`,
+      revision: klaviyoAdapter.configSchema.parse({}).revision,
+      accept: "application/vnd.api+json",
+    },
+  };
+}
+
+const pageSize = 100;
+export const klaviyoProfileId = z.string().max(2048).regex(/^[a-zA-Z0-9_-]+$/);
+const relationshipPage = z.object({
+  data: z.array(z.object({ type: z.literal("profile"), id: klaviyoProfileId })).max(pageSize),
+  links: z.object({ self: z.string(), next: z.string().nullable() }),
+  errors: z.never().optional(),
+});
+
+// A page can supply a cursor, never a new target or a filter.
+function listCursor(link: string, target: string): string | null {
+  const url = new URL(link);
+  if (url.origin + url.pathname.replace(/\/$/, "") !== target || url.username || url.password || url.hash) throw new Error();
+  const query = url.searchParams;
+  const cursor = query.get("page[cursor]");
+  if (query.has("page[size]") && query.get("page[size]") !== String(pageSize)) throw new Error();
+  if (cursor !== null && (!cursor.trim() || cursor.length > 4096)) throw new Error();
+  if (query.size !== Number(query.has("page[size]")) + Number(cursor !== null)) throw new Error();
+  return cursor;
+}
+
+export async function readKlaviyoList(input: Pick<Input, "config" | "credentials" | "loopbackOrigin" | "shadowFence">, signal: AbortSignal) {
+  if (resolveShadowFence(input.shadowFence).dryRunAll) return { error: "membership_unavailable" } as const;
+  const { target, headers } = klaviyoList(input);
+  const { url, transport } = await cohortTransport(target, input, signal);
+  url.searchParams.set("page[size]", String(pageSize));
+  const members = new Set<string>();
+  const cursors = new Set<string>();
+  for (let pages = 1; pages <= 100; pages++) {
+    const response = await transport(url, { method: "GET", headers, redirect: "manual", signal });
+    const mediaType = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+    if (response.status !== 200 || (mediaType !== "application/vnd.api+json" && mediaType !== "application/json")) {
+      void response.body?.cancel().catch(() => {});
+      throw new Error();
+    }
+    const { text } = await readBoundedText(response, 1024 * 1024, { throwOnOverflow: true });
+    const { data, links } = relationshipPage.parse(JSON.parse(text));
+    if (listCursor(links.self, target) !== url.searchParams.get("page[cursor]")) throw new Error();
+    for (const profile of data) {
+      if (members.has(profile.id)) throw new Error();
+      members.add(profile.id);
+    }
+    if (links.next === null) return { members, pages };
+    const cursor = listCursor(links.next, target);
+    if (!cursor || cursors.has(cursor)) throw new Error();
+    cursors.add(cursor);
+    url.searchParams.set("page[cursor]", cursor);
+  }
+  return { error: "membership_limit" } as const;
+}
+
 export async function sendCohortBatch(input: Input): Promise<void> {
   validateCohortDestination(input.destination, input.config, input.credentials, input.loopbackOrigin);
   try {
@@ -176,26 +258,7 @@ export async function sendCohortBatch(input: Input): Promise<void> {
       extra?: Record<string, string>,
       expectedCount = members.length,
     ): Promise<Record<string, unknown>> => {
-      let url = new URL(target);
-      let transport: typeof fetch = fetch;
-      if (input.transport) {
-        // Tests only: receives the real platform URL and skips DNS pinning. Production callers never set it.
-        transport = input.transport;
-      } else if (input.loopbackOrigin) {
-        const loop = new URL(input.loopbackOrigin);
-        loop.pathname = url.pathname;
-        loop.search = url.search;
-        url = loop;
-      } else {
-        signal.throwIfAborted();
-        const aborted = Promise.withResolvers<never>();
-        const onAbort = () => aborted.reject(signal.reason);
-        signal.addEventListener("abort", onAbort, { once: true });
-        const resolution = await Promise.race([resolvePublicDns(url.hostname), aborted.promise])
-          .finally(() => signal.removeEventListener("abort", onAbort));
-        if (!resolution.ok) throw new Error();
-        transport = createPinnedFetch(url.hostname, resolution.addresses);
-      }
+      const { url, transport } = await cohortTransport(target, input, signal);
       const requestHeaders = { ...headers, ...extra };
       let payload: string | Uint8Array<ArrayBuffer> | undefined;
       if (body instanceof FormData) {
@@ -413,19 +476,16 @@ export async function sendCohortBatch(input: Input): Promise<void> {
         }
         break;
       }
-      case "klaviyo_list":
+      case "klaviyo_list": {
+        const list = klaviyoList(input);
         await request(
-          `https://a.klaviyo.com/api/lists/${id(config, "list_id")}/relationships/profiles`,
+          list.target,
           action === "add" ? "POST" : "DELETE",
           { data: members.map((m) => ({ type: "profile", id: m.external_id })) },
-          {
-            authorization: `Klaviyo-API-Key ${credentials.token!}`,
-            revision: klaviyoAdapter.configSchema.parse({}).revision,
-            accept: "application/vnd.api+json",
-            "content-type": "application/vnd.api+json",
-          },
+          { ...list.headers, "content-type": "application/vnd.api+json" },
         );
         break;
+      }
     }
   } catch {
     throw new Error("Cohort batch delivery failed");

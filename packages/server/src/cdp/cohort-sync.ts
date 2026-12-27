@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { evaluateColumnAccess } from "@archwayai/connections-cdp";
 import type { SchemaGraph } from "@archwayai/connections-cdp";
 import { compareMatchRates } from "@archwayai/connections-sdk";
@@ -11,7 +12,9 @@ import { currentRlsScope, rlsScopeSql, runWithSystemScope, runWithWorkspaceScope
 import { inTransaction, nowOf } from "../deps.ts";
 import type { Deps } from "../deps.ts";
 import { seal, sha256Hex, unseal } from "../secrets.ts";
-import { destinationTypes, emailOnlyDestinations, sendCohortBatch, validateCohortDestination, validCohortMember } from "./cohort-adapters.ts";
+import {
+  destinationTypes, emailOnlyDestinations, klaviyoProfileId, readKlaviyoList, sendCohortBatch, validateCohortDestination, validCohortMember,
+} from "./cohort-adapters.ts";
 import type { CohortDestination, CohortMember } from "./cohort-adapters.ts";
 import { planWorkspaceAudiences } from "./audience-plan.ts";
 import type { SavedAudienceRow } from "./audience-plan.ts";
@@ -445,6 +448,50 @@ export async function readCohortMatchReport(
   return { syncId, audienceId, accountId, ...compareMatchRates([source], { ...source, asOf, observations }) };
 }
 
+const maxLocalMembers = 10_000;
+const listMember = z.strictObject({ external_id: klaviyoProfileId });
+type ListSnapshot = Sync & {
+  members: { profile_id: string; sealed_payload: string }[];
+  pending: number;
+  dead_letter: number;
+};
+
+// One statement captures the sync, its sealed membership and the unsettled work at one database snapshot.
+async function listSnapshot(deps: Deps, workspace: string, id: string) {
+  const result = await deps.db.execute<ListSnapshot>(sql`
+    SELECT s.*, s.xmin::text AS sync_version, jobs.*,
+      (SELECT coalesce(json_agg(m ORDER BY m.profile_id),'[]') FROM (
+        SELECT profile_id, sealed_payload, payload_digest FROM cdp_sync_members
+        WHERE workspace_id=s.workspace_id AND sync_id=s.id ORDER BY profile_id LIMIT ${maxLocalMembers + 1}
+      ) m) AS members
+    FROM cdp_audience_syncs s
+    CROSS JOIN LATERAL (
+      SELECT count(*) FILTER (WHERE status IN ('pending','leased'))::int AS pending,
+             count(*) FILTER (WHERE status='dead_letter')::int AS dead_letter,
+             count(*) FILTER (WHERE status='leased')::int AS leased,
+             sum(attempts)::text AS attempts, max(updated_at)::text AS last_change
+      FROM cdp_cohort_outbox WHERE workspace_id=s.workspace_id AND sync_id=s.id AND status<>'delivered'
+    ) jobs
+    WHERE s.workspace_id=${workspace} AND s.id=${id} AND s.destination_type='klaviyo_list'`);
+  return result.rows[0];
+}
+
+function openListSnapshot(deps: Deps, sync: ListSnapshot) {
+  const settings = openSettings(deps, sync);
+  validateCohortDestination("klaviyo_list", settings.config, settings.credentials, deps.cohortLoopbackOrigin);
+  const field = settings.config.external_id_field;
+  if (typeof field !== "string" || !field || field !== sync.config_json.external_id_field) throw new Error();
+  const expected = new Set<string>();
+  for (const row of sync.members) {
+    const payload = unseal(row.sealed_payload, deps.secretKey, {
+      aad: memberAad(sync, row.profile_id),
+      previousSecretKeys: deps.previousSecretKeys,
+    });
+    expected.add(listMember.parse(JSON.parse(payload)).external_id);
+  }
+  return { expected, settings };
+}
+
 export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: string) => Promise<{ id: string } | undefined>) {
   const path = "/workspaces/:ws/cdp/audience-syncs";
   admin.get(path, async (c) => {
@@ -452,6 +499,43 @@ export function mountCohortRoutes(admin: Hono, deps: Deps, workspaceOf: (ref: st
     if (!w) return c.json({ error: "not_found" }, 404);
     const result = await deps.db.execute<Sync>(sql`SELECT * FROM cdp_audience_syncs WHERE workspace_id=${w.id} ORDER BY id`);
     return c.json(result.rows.map(publicSync));
+  });
+  admin.get(`${path}/:syncId/klaviyo-membership`, async (c) => {
+    c.header("Cache-Control", "no-store");
+    if (c.req.method !== "GET" || new URL(c.req.url).search || c.req.raw.body ||
+        c.req.header("transfer-encoding") || (c.req.header("content-length") ?? "0") !== "0") {
+      return c.json({ error: "invalid_request" }, 400);
+    }
+    const w = await workspaceOf(c.req.param("ws"));
+    const id = c.req.param("syncId");
+    if (!w || !z.uuid().safeParse(id).success) return c.json({ error: "not_found" }, 404);
+    const sync = await listSnapshot(deps, w.id, id);
+    if (!sync) return c.json({ error: "not_found" }, 404);
+    if (sync.members.length > maxLocalMembers) return c.json({ error: "membership_limit" }, 422);
+    let local;
+    try {
+      local = openListSnapshot(deps, sync);
+    } catch {
+      return c.json({ error: "membership_unavailable" }, 409);
+    }
+    let remote;
+    try {
+      remote = await readKlaviyoList({
+        ...local.settings, loopbackOrigin: deps.cohortLoopbackOrigin, shadowFence: deps.shadowFence,
+      }, AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(12_000)]));
+    } catch {
+      return c.json({ error: "membership_read_failed" }, 502);
+    }
+    if (remote.error) return c.json({ error: remote.error }, remote.error === "membership_limit" ? 422 : 409);
+    if (!isDeepStrictEqual(sync, await listSnapshot(deps, w.id, id))) return c.json({ error: "membership_changed" }, 409);
+    const expected = local.expected.size;
+    const observed = remote.members.size;
+    const matched = local.expected.intersection(remote.members).size;
+    return c.json({
+      sync_id: sync.id, checked_at: nowOf(deps).toISOString(), expected, observed, matched,
+      missing: expected - matched, other: observed - matched, pages: remote.pages,
+      pending: sync.pending, dead_letter: sync.dead_letter,
+    });
   });
   admin.post(path, async (c) => {
     const w = await workspaceOf(c.req.param("ws"));
