@@ -680,6 +680,47 @@ it("requires an independent review of the exact target plan before promoting a d
   const ordinary = { ...await plan("preview_slot"), idempotency_key: "ordinary" };
   assert.equal((await t.call("POST", adminPath, { admin: true, body: ordinary })).status, 200);
   assert.equal((await submit(ordinary)).json.code, "IDEMPOTENCY_CONFLICT");
+
+  await ctx.test("checks permission to prune before proposing or redeeming an independent review", async () => {
+    const desired = { config: applied.json.rollback_snapshot, prune: true };
+    const before = proposals.length;
+    const previouslyRedeemed = redeemed;
+    const preview = await submit({ ...desired, dry_run: true });
+    assert.equal(preview.status, 200, preview.text);
+    assert.equal((preview.json.plan as { summary: { delete: number } }).summary.delete, 1);
+    assert.equal(proposals.length, before);
+
+    const prune = {
+      ...desired, dry_run: false, expected_revision: preview.json.revision, plan_hash: preview.json.plan_hash,
+      idempotency_key: "prune_preview",
+    };
+    const confirmed = { ...prune, authorize_destructive: true };
+    assert.equal((await submit(confirmed)).status, 428);
+    assert.equal(proposals.length, before + 1);
+    grants.set("prune", { approver: "console:reviewer", digest: proposals.at(-1)!.config_review.request_sha256 });
+
+    const denied = await submit(prune, "prune");
+    assert.equal(denied.status, 403, denied.text);
+    assert.equal(denied.json.code, "DESTRUCTIVE_NOT_AUTHORIZED");
+    assert.equal(proposals.length, before + 1);
+    assert.equal(redeemed, previouslyRedeemed);
+    assert.deepEqual((await read()).json, local.json);
+
+    const removed = await submit(confirmed, "prune");
+    assert.equal(removed.status, 200, removed.text);
+    assert.equal((removed.json.applied_counts as { pruned: number }).pruned, 1);
+    assert.deepEqual((await read()).json, []);
+    assert.equal(redeemed, previouslyRedeemed + 1);
+    const replay = await submit(confirmed);
+    assert.equal(replay.status, 200, replay.text);
+    assert.deepEqual(replay.json, { ...removed.json, idempotent_replay: true });
+    const missingConfirmation = await submit(prune);
+    assert.equal(missingConfirmation.status, 409);
+    assert.equal(missingConfirmation.json.code, "IDEMPOTENCY_CONFLICT");
+    assert.ok(!missingConfirmation.text.includes("prune_preview"));
+    assert.equal(proposals.length, before + 2);
+    assert.equal(redeemed, previouslyRedeemed + 1);
+  });
 });
 
 describe("live PG18 conformance: /healthz, /readyz single-flight, deep-links, OIDC storeScope=optional, audit actor, and security headers", () => {

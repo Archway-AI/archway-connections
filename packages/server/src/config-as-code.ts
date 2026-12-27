@@ -3209,6 +3209,10 @@ export async function diffWorkspaceConfigV1(
   return runWithWorkspaceScope(workspaceId, () => planWorkspaceConfigV1(deps, workspaceId, desiredRaw, options));
 }
 
+export interface ConfigV1DestructiveAuthorization {
+  readonly authorized: boolean;
+}
+
 /**
  * Applies an `archway.connections.config.v1` (or adapted legacy) configuration transactionally.
  * Defaults to `dryRun: true` and `prune: false`. Enforces `expectedRevision`, `expectedPlanHash`,
@@ -3227,6 +3231,7 @@ export async function applyWorkspaceConfigV1(
     readonly idempotencyKey?: string;
     readonly auditActor?: ConfigAuditActor;
     readonly independentReview?: boolean;
+    readonly destructiveAuthorization?: ConfigV1DestructiveAuthorization;
   } = {},
 ): Promise<
   | { readonly ok: true; readonly receipt: ConnectionsConfigV1ApplyReceipt }
@@ -3240,6 +3245,16 @@ export async function applyWorkspaceConfigV1(
     throw new ConfigV1ApplyError(400, "INVALID_BODY", "idempotencyKey must be a non-empty string");
   }
   const idempotencyKey = options.idempotencyKey?.trim();
+
+  const requireDestructiveAuthorization = (plan: ConnectionsConfigV1DiffPlan) => {
+    if (plan.summary.delete > 0 && options.destructiveAuthorization?.authorized !== true) {
+      throw new ConfigV1ApplyError(
+        403,
+        "DESTRUCTIVE_NOT_AUTHORIZED",
+        "Destructive config apply requires an authorized person and explicit confirmation",
+      );
+    }
+  };
 
   const preview = async () => {
     const planned = await planWorkspaceConfigV1(deps, workspaceId, desiredRaw, {
@@ -3262,6 +3277,8 @@ export async function applyWorkspaceConfigV1(
         `Expected plan_hash ${options.expectedPlanHash} but computed ${planned.plan.plan_hash}`,
       );
     }
+
+    if (options.independentReview) requireDestructiveAuthorization(planned.plan);
 
     return {
       ok: true as const,
@@ -3327,6 +3344,7 @@ export async function applyWorkspaceConfigV1(
       prune,
       expectedRevision: options.expectedRevision ?? null,
       expectedPlanHash: options.expectedPlanHash ?? null,
+      ...(options.destructiveAuthorization?.authorized && { authorizeDestructive: true }),
       ...(options.independentReview && { independentReview: { actor: options.auditActor?.actorId } }),
     }),
   );
@@ -3343,7 +3361,7 @@ export async function applyWorkspaceConfigV1(
       throw new ConfigV1ApplyError(
         409,
         "IDEMPOTENCY_CONFLICT",
-        `Idempotency-Key "${idempotencyKey}" was already used with a different request payload`,
+        "Idempotency-Key was already used with a different request payload.",
       );
     }
     const receipt = stored.receiptJson as unknown as ConnectionsConfigV1ApplyReceipt;
@@ -3380,6 +3398,8 @@ export async function applyWorkspaceConfigV1(
         `Expected plan_hash ${options.expectedPlanHash} but computed ${planned.plan.plan_hash}`,
       );
     }
+
+    requireDestructiveAuthorization(planned.plan);
 
     const desired = planned.desired.resources;
     const warnings = [...planned.plan.warnings];
