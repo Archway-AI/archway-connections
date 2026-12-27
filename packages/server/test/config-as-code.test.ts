@@ -1031,6 +1031,70 @@ describe("Estate Config-as-Code v1 (4-surface HTTP, JSON+overlay, CLI, MCP, dura
     };
   }
 
+  it("counts only reviewed writes when a graph update recompiles an unchanged trait during prune", async ctx => {
+    const t = await createTestApp({ cdpEnabled: true });
+    ctx.after(() => t.drop());
+    const headers = { "x-archway-workspace": "shop" };
+    const created = await t.call("POST", "/admin/v1/workspaces", { admin: true, body: { slug: "shop", name: "Shop" } });
+    assert.equal(created.status, 201);
+    const read = async () => (await t.call("GET", "/v1/config/export", { admin: true, headers })).json.config;
+    const apply = async (config: ConnectionsConfigV1Input, prune: boolean) => {
+      const diff = await t.call("POST", "/v1/config/diff", { admin: true, headers, body: { config, prune } });
+      assert.equal(diff.status, 200, diff.text);
+      const result = await t.call("POST", "/v1/config/apply", {
+        admin: true, headers,
+        body: {
+          config, prune, dry_run: false, authorize_destructive: prune,
+          expected_revision: diff.json.current_revision, plan_hash: diff.json.plan_hash,
+        },
+      });
+      assert.equal(result.status, 200, result.text);
+      return result.json;
+    };
+
+    const seed = await read();
+    seed.resources.cdp.computedTraits = [{
+      key: "purchases_30d", name: "Purchases 30d", sourceKind: "events", eventName: "purchase",
+      propertyPath: null, aggregation: "count", window: "30d", filterJson: {}, enabled: true,
+    }];
+    seed.resources.cdp.lists = [{ name: "Retired" }];
+    const first = await apply(seed, false);
+    assert.equal(first.applied_counts.cdpComputedTraits, 1);
+
+    const config = await read();
+    config.resources.cdp.lists = [];
+    const field = (name: string, valueType: string) => ({
+      name, valueType, sensitivity: "public", allowed_uses: ["segmentation", "personalization"],
+    });
+    config.resources.cdp.dataGraph = {
+      parentModel: "person",
+      traits: { purchases_30d: field("purchases_30d", "number") },
+      models: {
+        person: {
+          name: "person", kind: "parent", tableName: "cdp_profiles", primaryKey: "profile_id",
+          columns: { profile_id: field("profile_id", "uuid") },
+        },
+        events: {
+          name: "events", kind: "event", tableName: "cdp_events", primaryKey: "event_id",
+          columns: {
+            event_id: field("event_id", "string"), profile_id: field("profile_id", "uuid"),
+            event_name: field("event_name", "string"), effective_at: field("effective_at", "timestamp"),
+          },
+        },
+      },
+    };
+    const changed = await apply(config, true);
+    assert.equal(changed.plan.summary.update, 1);
+    assert.equal(changed.plan.summary.delete, 1);
+    assert.equal(changed.applied_counts.pruned, 1);
+    assert.equal(changed.applied_counts.cdpDataGraph, 1);
+    assert.equal(changed.applied_counts.cdpComputedTraits, 0);
+    const saved = await read();
+    assert.deepEqual(saved.resources.cdp.computedTraits, config.resources.cdp.computedTraits);
+    assert.equal(saved.resources.cdp.computedTraits[0].enabled, true);
+    assert.deepEqual(saved.resources.cdp.lists, []);
+  });
+
   it("proves identical fixture across HTTP (/v1/config/* & /admin/v1/*), JSON+overlay, CLI, and MCP with durable idempotency, CAS, isolation, rollback, and safe prune", async () => {
     const t = await createTestApp({
       cdpEnabled: true,

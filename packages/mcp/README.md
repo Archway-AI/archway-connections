@@ -67,7 +67,7 @@ CONNECTIONS_MCP_ALLOW_MUTATIONS=1 archway-connections config apply my-shop \
 
 `--dry-run` always prevents execution. Retry a lost acknowledgement with the same inputs and key. Review a fresh diff if the workspace or request changes. Omit `--authorize-destructive` for plans without deletions.
 
-Check `pruned` and `written` against the reviewed counts, including on replay. The CLI exits with code 1 and returns `partial` when the counts disagree. Changes may already have taken effect. If the counts differ or `warning_count` is positive, export the workspace and run a fresh diff before retrying. A live prune requires a server that understands explicit deletion authorization.
+For a reviewed deletion, check `pruned` and `written` against the reviewed counts, including on replay. The CLI exits with code 1 and returns `partial` when the counts disagree. Changes may already have taken effect. If the counts differ or `warning_count` is positive, export the workspace and run a fresh diff before retrying. A live prune requires a server that understands explicit deletion authorization.
 
 MCP's `connections_config_apply` can propose deletions with `prune: true` and `authorize_destructive: true`. It cannot authorize them, even with a CLI digest. Keep the operator CLI and credentials outside the agent's reach. A shared static key alone cannot establish human identity. Servers requiring independent review also require a person authenticated through Console and a separate approval.
 

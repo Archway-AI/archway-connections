@@ -3900,7 +3900,8 @@ export async function applyWorkspaceConfigV1(
 
       for (const trait of desiredCdp?.computedTraits ?? []) {
         const action = actionByKey.get(`cdp.computedTraits:${trait.key}`);
-        if (!dataGraphChanged && action !== "create" && action !== "update") continue;
+        const plannedWrite = action === "create" || action === "update";
+        if (!dataGraphChanged && !plannedWrite) continue;
         const parsed = TraitDefinitionSchema.parse({
           key: trait.key,
           name: trait.name,
@@ -3915,7 +3916,7 @@ export async function applyWorkspaceConfigV1(
         });
         try {
           await upsertTrait(tx, workspaceId, parsed, { allowDisabledUncompiled: true });
-          appliedCounts.cdpComputedTraits! += 1;
+          if (plannedWrite) appliedCounts.cdpComputedTraits! += 1;
         } catch (err) {
           if (err instanceof TraitDefinitionError) {
             warnings.push(`cdp.computedTraits.${trait.key}: skipped (${err.message})`);
