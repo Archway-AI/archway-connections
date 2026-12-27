@@ -20,6 +20,10 @@ const folder = resolve(roots[2], "packages/server/migrations");
 const journal = JSON.parse(await readFile(resolve(folder, "meta/_journal.json"), "utf8"));
 const attribution = journal.entries.find(entry => entry.tag === "0031_attribution_links_key");
 assert.ok(attribution, "The target must include the upstream attribution migration.");
+const stop = journal.entries.find(entry => entry.tag === "0040_retl_warehouse_stop");
+assert.ok(stop, "The target must store warehouse cancellation receipts.");
+const sourceJournal = JSON.parse(await readFile(resolve(roots[0], "packages/server/migrations/meta/_journal.json"), "utf8"));
+const hasReceipts = sourceJournal.entries.some(entry => entry.tag === stop.tag);
 const expected = await Promise.all(journal.entries.map(async entry => ({
   created_at: String(entry.when),
   hash: createHash("sha256").update(await readFile(resolve(folder, entry.tag + ".sql"))).digest("hex"),
@@ -34,7 +38,9 @@ async function state(pool) {
     ORDER BY relname`);
   const result = {};
   for (const { name } of rows) {
-    const records = await pool.query(`SELECT to_jsonb(t)::text AS record FROM public.${name} t ORDER BY to_jsonb(t)::text COLLATE "C"`);
+    // A legacy cancellation has no evidence. Preserve every field, including any existing non-null receipt.
+    const row = name === "retl_sync_runs" ? `'{"warehouse_stop":null}'::jsonb || to_jsonb(t)` : "to_jsonb(t)";
+    const records = await pool.query(`SELECT (${row})::text AS record FROM public.${name} t ORDER BY (${row})::text COLLATE "C"`);
     const hash = createHash("sha256");
     for (const { record } of records.rows) hash.update(record + "\n");
     result[name] = { rows: records.rowCount, digest: hash.digest("hex") };
@@ -120,6 +126,13 @@ for (const cdp of [false, true]) {
     assert.equal(deleted.status, 200);
     const receipt = await deleted.json();
     const replacement = await seed("First");
+    const runId = randomUUID();
+    await source.pool.query(`insert into retl_sync_runs
+      (id, workspace_id, sync_id, lease_token, status, trigger, started_at, finished_at)
+      values ($1, $2, $3, $4, 'cancelled', 'manual', now(), now())`, [runId, workspaceId, replacement, randomUUID()]);
+    if (hasReceipts) {
+      await source.pool.query("update retl_sync_runs set warehouse_stop = 'stopped' where id = $1", [runId]);
+    }
     const { recordWithdrawal } = await previous("src/consent-withdrawal.ts");
     const { inTransaction } = await previous("src/deps.ts");
     const { erasePerson } = await previous("src/lifecycle.ts");
@@ -150,7 +163,8 @@ for (const cdp of [false, true]) {
     const original = await history(source.pool);
     const canonical = await history(target.pool);
     assert.deepEqual(canonical, expected);
-    assert.deepEqual(original, canonical.filter(row => row.created_at !== String(attribution.when)));
+    assert.deepEqual(original, canonical.filter(row => row.created_at !== String(attribution.when) &&
+      (hasReceipts || row.created_at !== String(stop.when))));
     const before = await state(source.pool);
     await copyBusinessData(source, target);
     assert.deepEqual(await state(target.pool), before);
@@ -190,6 +204,11 @@ for (const cdp of [false, true]) {
     const listing = await target.call("GET", base + "/syncs", { admin: true });
     assert.equal(listing.status, 200);
     assert.deepEqual(listing.json.map(row => row.id), [replacement]);
+    const run = await target.call("GET", base + "/syncs/" + replacement + "/runs/" + runId, { admin: true });
+    assert.equal(run.status, 200);
+    assert.equal(run.json.status, "cancelled");
+    assert.equal(run.json.warehouse_stop, hasReceipts ? "stopped" : "unconfirmed");
+    ctx.diagnostic("Restored cancellation evidence after two restarts: " + run.json.warehouse_stop);
     assert.equal((await target.pool.query("select count(*)::int as n from retl_sync_state where sync_id=$1", [replacement])).rows[0].n, 1);
     assert.deepEqual((await call("author", "/syncs")).json.map(row => row.id), [replacement]);
     ctx.diagnostic("Consent withdrawal and erasure still enforced. Unrelated identity unaffected. Both APIs agree.");
