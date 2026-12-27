@@ -72,6 +72,18 @@ export function isKlaviyoProfileSync(sync: RetlSyncRow) {
     }).success;
 }
 
+export async function previewProfileRows(sync: RetlSyncRow, deps: Deps) {
+  const rows = await defaultRetlDriver.query(sync, deps, DEFAULT_RETL_MAX_ROWS, true);
+  if (!rows.length || rows.length > DEFAULT_RETL_MAX_ROWS) {
+    throw new RetlSafeError("Preview between 1 and 10,000 rows to establish the baseline.");
+  }
+  const projected = [...projectRetlRows(rows, sync, true).values()];
+  if (projected.some(row => !Traits.safeParse(row.traits).success)) {
+    throw new RetlSafeError("Check the lengths of the mapped profile fields before starting the sync.");
+  }
+  return projected;
+}
+
 export function syncRevision(sync: RetlSyncRow) {
   // Existing test syncs cannot have a prerequisite. Keep their review tokens valid across the additive migration.
   const { dependsOnSyncId, ...previous } = sync;
@@ -224,14 +236,7 @@ export async function manageKlaviyoSync(deps: Deps, workspaceId: string, input: 
     scheduleMinutes: d.schedule_minutes, dependsOnSyncId: null, runningToken: null, runningUntil: null, createdAt: now, updatedAt: now,
     lastRunAt: now, lastRunStatus: "ok", lastRunError: null, lastRunSummary: null,
   };
-  const rows = await defaultRetlDriver.query(sync, deps, DEFAULT_RETL_MAX_ROWS, true);
-  if (!rows.length || rows.length > DEFAULT_RETL_MAX_ROWS) {
-    throw new RetlSafeError("Preview between 1 and 10,000 rows to establish the baseline.");
-  }
-  const projected = [...projectRetlRows(rows, sync, true).values()];
-  if (projected.some(row => !Traits.safeParse(row.traits).success)) {
-    throw new RetlSafeError("Check the lengths of the mapped profile fields before starting the sync.");
-  }
+  const projected = await previewProfileRows(sync, deps);
   const marketing = projected.filter(r => r.effectiveConsentScope === "marketing").length;
   const receipt = {
     rows: projected.length, marketing, held: projected.length - marketing,
