@@ -27,16 +27,19 @@ export default function SyncsPage() {
   const { fetchJson, canWrite, activeWorkspaceId } = useStudio();
   const [activeTab, setActiveTab] = useState("retl");
   const defaultTabAppliedRef = useRef(false);
+  const latestLoad = useRef(0);
   const [data, setData] = useState<SyncsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [expandedSqlId, setExpandedSqlId] = useState<string | null>(null);
 
   const loadSyncs = useCallback(async () => {
+    const request = ++latestLoad.current;
     setLoading(true);
     setError(null);
     try {
       const res = await fetchJson<SyncsResponse>("/api/studio/syncs");
+      if (request !== latestLoad.current) return;
       setData(res);
       if (
         !defaultTabAppliedRef.current &&
@@ -47,9 +50,11 @@ export default function SyncsPage() {
       }
       defaultTabAppliedRef.current = true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load warehouse syncs.");
+      if (request === latestLoad.current) {
+        setError(err instanceof Error ? err.message : "Failed to load warehouse syncs.");
+      }
     } finally {
-      setLoading(false);
+      if (request === latestLoad.current) setLoading(false);
     }
   }, [fetchJson]);
 
@@ -171,7 +176,11 @@ export default function SyncsPage() {
                       </div>
 
                       {sync.klaviyo_test_revision ? (
-                        <KlaviyoSyncControls sync={sync} refresh={loadSyncs} />
+                        <KlaviyoSyncControls
+                          key={`${canWrite}:${sync.enabled}:${sync.schedule_minutes}`}
+                          sync={sync}
+                          refresh={loadSyncs}
+                        />
                       ) : null}
 
                       {sync.last_run_error ? (

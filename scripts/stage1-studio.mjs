@@ -862,6 +862,110 @@ async function warehouse(t, page, fixture, web) {
 
 
 // No URLs, provider headers, raw identifiers, tokens or event properties in retained evidence.
+for (const driver of ["postgres", "bigquery"]) {
+  test("Review and resume " + driver + " in Studio", { timeout: 240_000 }, t =>
+    withWebsite(t, (page, _browser, _source, fixture) => resumeWarehouse(t, page, fixture, driver)));
+}
+
+async function resumeWarehouse(t, page, fixture, driver) {
+  const { db, warehouse, deps, advance, drain, vendor, apiBaseUrl, readbackKey } = fixture;
+  const postgres = driver === "postgres";
+  const schedule = postgres ? 15 : null;
+  const sync = (name, action, status) => post(page, name, "/api/studio/syncs", action, status);
+  const pause = async () => {
+    await click(page, "Pause sync");
+    await sync("Confirm pause", "pause");
+    await page.reload();
+    await visible(page, "Paused. Production routing is unchanged.");
+  };
+  const verifySettings = async (enabled, minutes) => {
+    const { config } = await verifyConfigAccess(apiBaseUrl, readbackKey);
+    const { retlSyncs, destinations } = config.resources;
+    assert.equal(retlSyncs.length, 1);
+    const [saved] = retlSyncs;
+    assert.deepEqual([saved.driver, saved.enabled, saved.scheduleMinutes], [driver, enabled, minutes]);
+    const routes = destinations.filter(d => d.eventFilter.sourceNames?.includes("retl:" + saved.name));
+    assert.equal(routes.length, 1);
+    assert.deepEqual([routes[0].type, routes[0].enabled, routes[0].testMode], ["klaviyo", enabled, true]);
+  };
+  await page.clock.install({ time: deps.now() });
+  await page.locator('a[href="/syncs"]:visible').first().click();
+  await click(page, "New Klaviyo sync");
+  await page.getByLabel("Warehouse driver").selectOption(driver);
+  await page.getByRole("combobox", { name: "Schedule", exact: true }).selectOption("60");
+  await sync("Preview profiles", "preview");
+  const { id } = await sync("Start with silent baseline", "start");
+  await visible(page, "Silent baseline saved.");
+  const checkpoint = async () => (await db.pool.query(
+    "select row_key, row_hash, version from retl_sync_state where sync_id = $1 order by row_key", [id],
+  )).rows;
+  const baseline = await checkpoint();
+  assert.equal(baseline.length, postgres ? 100 : 1);
+  const initial = await sync("Preview changes", "preview_changes");
+  assert.deepEqual([initial.unchanged, initial.marketing, initial.held], [baseline.length, 0, 0]);
+  await pause();
+
+  const sql = query => warehouse.db.runtimePool.query(query);
+  if (postgres) {
+    await sql("update warehouse_profiles set first_name = 'Draft' where user_id = 'wh-1'");
+    await sql("update warehouse_profiles set consent_scope = 'denied' where user_id = 'wh-2'");
+    await sql("insert into warehouse_profiles (user_id, email, first_name, consent_scope) values ('wh-101', 'new@example.test', 'New', 'marketing')");
+  } else {
+    warehouse.bigqueryRows[0][2] = "Draft";
+  }
+  const selector = page.getByLabel("Resume schedule");
+  assert.equal(await selector.inputValue(), "60");
+  await sync("Review resume", "preview_changes");
+  await button(page, "Confirm resume").waitFor();
+  await selector.selectOption(String(schedule ?? ""));
+  assert.equal(await button(page, "Confirm resume").count(), 0);
+  await sync("Review resume", "preview_changes");
+  if (postgres) await sql("update warehouse_profiles set first_name = 'Reviewed' where user_id = 'wh-1'");
+  else warehouse.bigqueryRows[0][2] = "Reviewed";
+  await sync("Confirm resume", "resume", 409);
+  await page.getByRole("alert").first().waitFor();
+  await verifySettings(false, 60);
+  await page.reload();
+  await selector.selectOption(String(schedule ?? ""));
+  const preview = await sync("Review resume", "preview_changes");
+  assert.deepEqual(Object.keys(preview).sort(), ["added", "held", "marketing", "revision", "rows", "unchanged", "updated"]);
+  await visible(page, postgres ? "101 rows · 1 added · 2 updated · 98 unchanged" : "1 row · 0 added · 1 updated · 0 unchanged");
+  await visible(page, postgres ? "2 eligible for marketing · 1 held by consent" : "1 eligible for marketing · 0 held by consent");
+  await screenshot(page, "resume-" + driver);
+  await page.setViewportSize(mobile);
+  await button(page, "Confirm resume").scrollIntoViewIfNeeded();
+  await screenshot(page, "resume-" + driver + "-mobile");
+  await sync("Confirm resume", "resume");
+  await page.reload();
+  await button(page, "Run changes").waitFor();
+  await verifySettings(true, schedule);
+  assert.deepEqual(await checkpoint(), baseline);
+  await drain();
+  assert.equal(vendor.requests.length, 0);
+  advance(16);
+  await page.clock.setSystemTime(deps.now());
+  const scheduled = await runDueRetlSyncs(deps);
+  assert.equal(scheduled.executed, postgres ? 1 : 0);
+  const result = postgres ? scheduled.results[0] : await sync("Run changes", "run");
+  assert.deepEqual([result.added, result.updated, result.unchanged, result.queued_for_test, result.held_by_consent],
+    postgres ? [1, 2, 98, 2, 1] : [0, 1, 0, 1, 0]);
+  await drain();
+  await page.reload();
+  const repeated = await sync("Run changes", "run");
+  assert.deepEqual([repeated.unchanged, repeated.events_emitted], [preview.rows, 0]);
+  await pause();
+  await verifySettings(false, schedule);
+  advance(61);
+  assert.equal((await runDueRetlSyncs(deps)).checked, 0);
+  await drain();
+  const profiles = [{ externalId: postgres ? "wh-1" : "bq-1", firstName: "Reviewed", events: [] }];
+  if (postgres) profiles.push({ externalId: "wh-101", firstName: "New", events: [] });
+  assert.equal(vendor.requests.length, profiles.length);
+  await vendor.check("Resumed changes and second pause", profiles, postgres ? ["wh-2", "wh-3"] : []);
+  t.diagnostic(driver + " rejected stale review, resumed the same checkpoint, sent only eligible changes and paused again. API, CLI and MCP agreed.");
+  if (output) await writeReceipts(vendor, "resume-" + driver + "-");
+}
+
 async function writeReceipts({ requests, checkpoints }, prefix = "") {
   const effects = new Map();
   const receipts = requests.flatMap(({ path, body, status, revision }) => {

@@ -7,6 +7,14 @@ import { formatCount } from "../../lib/format.ts";
 import type { RetlSyncRecord } from "../../lib/types.ts";
 
 type Preview = { revision: string; rows: number; marketing: number; held: number };
+type ChangePreview = Preview & { added: number; updated: number; unchanged: number };
+type Review =
+  | { kind: "pause"; baseRevision: string }
+  | { kind: "changes"; baseRevision: string; preview: ChangePreview };
+type SyncAction =
+  | { action: "run" }
+  | { action: "pause"; revision: string }
+  | { action: "resume"; revision: string; schedule_minutes: number | null };
 type Refresh = { refresh: () => Promise<void> };
 
 const fieldStyle = "block w-full rounded-ds-sm border border-ds-line bg-ds-card px-3 py-2 text-sm text-ds-foreground";
@@ -19,6 +27,22 @@ const optionalColumns = [
   ["Postal code", "postal_code"],
   ["Country", "country"],
 ] as const;
+
+const schedules = new Map([
+  [15, "Every 15 minutes"],
+  [60, "Hourly"],
+  [1440, "Daily"],
+]);
+
+function ScheduleOptions({ saved }: { saved?: number | null }) {
+  return (
+    <>
+      <option value="">Manual</option>
+      {[...schedules].map(([minutes, label]) => <option key={minutes} value={minutes}>{label}</option>)}
+      {saved && !schedules.has(saved) ? <option value={saved}>Every {formatCount(saved)} min</option> : null}
+    </>
+  );
+}
 
 export function KlaviyoSetup({ refresh }: Refresh) {
   const { mutateJson, refreshOverview } = useStudio();
@@ -133,10 +157,7 @@ export function KlaviyoSetup({ refresh }: Refresh) {
                 <label className="min-w-0 space-y-1">
                   <span>Schedule</span>
                   <select name="schedule" className={fieldStyle}>
-                    <option value="">Manual</option>
-                    <option value="15">Every 15 minutes</option>
-                    <option value="60">Hourly</option>
-                    <option value="1440">Daily</option>
+                    <ScheduleOptions />
                   </select>
                 </label>
               </div>
@@ -263,54 +284,136 @@ export function KlaviyoProfileColumns({ sync }: { sync: RetlSyncRecord }) {
 
 export function KlaviyoSyncControls({ sync, refresh }: Refresh & { sync: RetlSyncRecord }) {
   const { mutateJson, refreshOverview, canWrite } = useStudio();
-  const [pauseRevision, setPauseRevision] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [schedule, setSchedule] = useState(sync.schedule_minutes);
+  const [review, setReview] = useState<Review | null>(null);
+  const [pending, setPending] = useState<SyncAction["action"] | "preview" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const revision = sync.klaviyo_test_revision;
+  const busy = pending !== null;
+  const stale = review && review.baseRevision !== revision;
+  const preview = !stale && review?.kind === "changes" ? review.preview : null;
+  const pausing = !stale && review?.kind === "pause";
 
-  async function execute(action: "run" | "pause") {
-    setBusy(true);
+  function resetReview(minutes: number | null) {
+    setSchedule(minutes);
+    setReview(null);
     setError(null);
+  }
+
+  async function previewChanges() {
+    if (!canWrite || busy || !revision) return;
+    setPending("preview");
+    resetReview(schedule);
     try {
-      await mutateJson("/api/studio/syncs", {
+      const result = await mutateJson<ChangePreview>("/api/studio/syncs", {
         method: "POST",
-        body: { action, id: sync.id, ...(action === "pause" && { revision: pauseRevision }) },
+        body: { action: "preview_changes", id: sync.id, ...(!sync.enabled && { schedule_minutes: schedule }) },
       });
+      if (!result?.revision || ![result.rows, result.added, result.updated, result.unchanged, result.marketing, result.held]
+        .every(count => Number.isSafeInteger(count) && count >= 0)) {
+        throw new Error("The preview was incomplete. Review changes again.");
+      }
+      setReview({ kind: "changes", baseRevision: revision, preview: result });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to update the sync.");
+      setError(err instanceof Error ? err.message : "Unable to preview changes.");
     } finally {
-      setPauseRevision(null);
-      await Promise.all([refresh(), refreshOverview()]);
-      setBusy(false);
+      setPending(null);
     }
   }
 
-  if (!sync.enabled) return <p role="status" className="mt-3 text-xs">Paused. Production routing is unchanged.</p>;
+  async function execute(input: SyncAction) {
+    if (!canWrite || busy || !revision) return;
+    setPending(input.action);
+    setError(null);
+    try {
+      await mutateJson("/api/studio/syncs", { method: "POST", body: { ...input, id: sync.id } });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Unable to update the sync.");
+    } finally {
+      setReview(null);
+      await Promise.all([refresh(), refreshOverview()]);
+      setPending(null);
+    }
+  }
+
   return (
     <div className="mt-3 space-y-2 text-xs text-ds-muted">
-      <p>{pauseRevision
-        ? "Stop future runs and disable this test destination. Previously processed profiles stay unchanged."
-        : sync.last_run_status === "error"
-          ? "Check the model and warehouse connection, then retry from the saved checkpoint."
-          : "Only new or changed profiles enter the test pipeline. Check delivery outcomes in Destinations."}</p>
-      {canWrite ? (
-        <div className="flex flex-wrap gap-2">
-          {pauseRevision ? (
+      {sync.enabled ? (
+        <p>{pausing
+          ? "Stop future runs and disable this test destination. Previously processed profiles stay unchanged."
+          : sync.last_run_status === "error"
+            ? "Check the model and warehouse connection, then retry from the saved checkpoint."
+            : "Only new or changed profiles enter the test pipeline. Check delivery outcomes in Destinations."}</p>
+      ) : (
+        <p role="status" className="text-ds-foreground">Paused. Production routing is unchanged.</p>
+      )}
+      {canWrite && revision ? (
+        <>
+          {!sync.enabled ? (
             <>
-              <Button size="sm" variant="ink" disabled={busy} onClick={() => void execute("pause")}>Confirm pause</Button>
-              <Button size="sm" variant="secondary" disabled={busy} onClick={() => setPauseRevision(null)}>Cancel</Button>
+              <p>{schedule === null
+                ? "After resuming, choose Run changes to process updates from the saved checkpoint."
+                : "The next run uses the saved checkpoint. If the schedule is overdue, that run can start immediately."}</p>
+              <div className="flex flex-wrap items-end gap-2">
+                <label className="min-w-0 space-y-1 font-medium text-ds-foreground">
+                  <span>Resume schedule</span>
+                  <select className={fieldStyle} value={schedule ?? ""} disabled={busy}
+                    onChange={event => resetReview(Number(event.target.value) || null)}>
+                    <ScheduleOptions saved={sync.schedule_minutes} />
+                  </select>
+                </label>
+                <Button size="sm" variant="secondary" disabled={busy} onClick={() => void previewChanges()}>
+                  {pending === "preview" ? "Previewing…" : "Review resume"}
+                </Button>
+              </div>
             </>
-          ) : (
-            <>
-              <Button size="sm" variant="ink" disabled={busy} onClick={() => void execute("run")}>
-                {busy ? "Working…" : sync.last_run_status === "error" ? "Retry changes" : "Run changes"}
+          ) : null}
+          {preview ? (
+            <div role="status" className="space-y-1 rounded-ds-sm bg-ds-card p-3">
+              <p className="font-semibold text-ds-foreground">Changes since the saved checkpoint</p>
+              <p className="aui-num text-ds-foreground">
+                {formatCount(preview.rows)} {preview.rows === 1 ? "row" : "rows"} · {formatCount(preview.added)} added ·{" "}
+                {formatCount(preview.updated)} updated · {formatCount(preview.unchanged)} unchanged
+              </p>
+              <p className="aui-num">
+                Model consent for changed profiles · {formatCount(preview.marketing)} eligible for marketing · {formatCount(preview.held)} held by consent
+              </p>
+              <p>The next run reads the model again. Delivery checks current consent.</p>
+            </div>
+          ) : null}
+          <div className="flex flex-wrap gap-2">
+            {pausing ? (
+              <Button size="sm" variant="ink" disabled={busy}
+                onClick={() => void execute({ action: "pause", revision })}>Confirm pause</Button>
+            ) : sync.enabled ? (
+              <>
+                <Button size="sm" variant="secondary" disabled={busy} onClick={() => void previewChanges()}>
+                  {pending === "preview" ? "Previewing…" : "Preview changes"}
+                </Button>
+                <Button size="sm" variant="ink" disabled={busy} onClick={() => void execute({ action: "run" })}>
+                  {pending === "run" ? "Working…" : sync.last_run_status === "error" ? "Retry changes" : "Run changes"}
+                </Button>
+                <Button size="sm" variant="secondary" disabled={busy}
+                  onClick={() => {
+                    setError(null);
+                    setReview({ kind: "pause", baseRevision: revision });
+                  }}>Pause sync</Button>
+              </>
+            ) : preview ? (
+              <Button size="sm" variant="ink" disabled={busy}
+                onClick={() => void execute({ action: "resume", revision: preview.revision, schedule_minutes: schedule })}>
+                {pending === "resume" ? "Resuming…" : "Confirm resume"}
               </Button>
+            ) : null}
+            {review || (!sync.enabled && (error || schedule !== sync.schedule_minutes)) ? (
               <Button size="sm" variant="secondary" disabled={busy}
-                onClick={() => setPauseRevision(sync.klaviyo_test_revision ?? null)}>Pause sync</Button>
-            </>
-          )}
-        </div>
+                onClick={() => resetReview(sync.schedule_minutes)}>Cancel</Button>
+            ) : null}
+          </div>
+          {stale ? <p role="alert">The sync changed. Review it again before continuing.</p> : null}
+          {error ? <p role="alert" className="text-ds-danger">{error}</p> : null}
+        </>
       ) : null}
-      {error ? <p role="alert" className="text-ds-danger">{error}</p> : null}
     </div>
   );
 }

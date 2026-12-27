@@ -45,6 +45,16 @@ Selecting an export does not authenticate its origin. Confirm that it comes from
 4. **Run changes** emits profile updates for new and changed rows. Unchanged rows have no effect. Consent holds are reported separately from profiles queued for testing. A query failure shows the previous completed run separately. Repair the input and choose **Retry changes**. For a destination retry, inspect Deliveries and let the worker handle backoff.
 5. Choose **Pause sync** and **Confirm pause** once open deliveries settle. If a worker stops responding, refresh after its lease expires and pause without rerunning the query. Pause disables the destination and schedule, retaining the checkpoint and completed effects. The warehouse rehearsal leaves the incumbent integration alone throughout.
 
+### Review and resume
+
+Choose **Preview changes** on an active sync to compare the model with the saved checkpoint. Studio counts new, updated and unchanged rows. The marketing and consent counts cover only new and updated rows and reflect the model’s consent column. Delivery still checks current consent. Preview leaves the checkpoint and delivery queue untouched. An active schedule can still run while you review.
+
+For a paused sync, choose a **Resume schedule** and select **Review resume**. Choose **Manual** if you want to control the first run. A scheduled sync can be due as soon as the scheduler checks it. Check the counts and choose **Confirm resume**. Studio reads the warehouse again. If the review is stale, refresh and review again. Changing the schedule also requires a new review.
+
+Confirmation enables the same test destination and sync. It preserves the checkpoint. The next run reads the model again, so later changes can also enter that run. Rows missing from this upsert model do not delete profiles. To stop future runs, wait for pending deliveries to settle and pause the sync again.
+
+### Review profile mappings
+
 Open **Profile mappings** to check the saved column names after a reload. Location fields go to Klaviyo’s profile location, with postal code mapped to `zip`. A null cell omits the field from the update. It does not clear an existing value in Klaviyo.
 
 Use **Add property** for extra columns. For example, select `tier` from your model and enter **Loyalty tier** as the Klaviyo property. Studio accepts up to 32 mappings. Use a different name for each property, ignoring case. Start with an English letter and use up to 64 letters, digits, spaces, underscores or hyphens. Keep contact, identity, subscription and consent fields separate. Editing a mapping requires a new preview.
@@ -78,6 +88,8 @@ The test uses real navigation, signed OIDC login, Studio’s backend proxy, Post
 The evidence directory contains screenshots, simulated requests in `receipts.json` and 15 independent readbacks in `readback.json`. The first 503 follows a stored event. The retry must leave one copy. A later 503 precedes storage and consent withdrawal on the next page must prevent a retry. The test also checks that Global Privacy Control stops new marketing deliveries, then drops the response to a full opt-out after the collector commits it. Retrying after reload must return a duplicate for that same decision and the database must still show the shopper’s denial.
 
 The warehouse checks cover the silent baseline, a postal-code-only change, a properties-only update after recovery and the identities that must remain absent. The BigQuery fixture returns boolean and integer cells as strings. The receiver checks that they arrive as a boolean and a number. Counts in each readback cover the identities queried at that step.
+
+Two isolated workspaces exercise pause and resume. Both change a value after review, reject the stale confirmation and verify that the original checkpoint survives a fresh confirmation. The PostgreSQL case resumes on a 15-minute schedule and the BigQuery fixture resumes manually. Each repeats the run, pauses again and checks saved settings through the API, CLI and MCP. Their local receipts and readbacks use the prefixes `resume-postgres-` and `resume-bigquery-`.
 
 A separate Studio run enables all five mappings in a new test workspace. It checks both commerce event names before handoff, reads both metrics back from the local receiver, rejects a repeated order, checks that a pending checkout becomes `blocked_consent` after withdrawal and compares the restored settings across the API, CLI and MCP. The extra events go to `commerce-receipts.json` and `commerce-readback.json` so the three-trigger qualification receipt stays separate.
 
